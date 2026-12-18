@@ -502,9 +502,11 @@ MCP reads the same report. ERC checks no-connect markers and open endpoints,
 [bus names and entries](schematic/net-labels.md#bus-wires-and-entries),
 [hierarchical labels on sheets without a parent placement](schematic/hierarchical-sheets.md),
 and [pin-type and interface conflicts](schematic/erc-pin-conflict-table.md).
-Choose **Show** to navigate to a no-connect or unmatched label finding. Pin-conflict rows show
-the severity, net and conflicting connection types, with the endpoint count and reason
-underneath; the report also includes the participating pins or interfaces. Parent sheet-pin
+Choose **Show** to navigate to a no-connect, unmatched label or pin-conflict finding.
+**Show pin conflict** opens the sheet and centers on the first participating pin, sheet pin
+or hierarchical label. For a component pin it also selects the symbol. The row summarizes
+the severity, conflicting types, net, endpoint count and reason; hover over it for the full text.
+The report also includes the participating pins or interfaces. Parent sheet-pin
 mismatch, boundary direction and power-driver checks are not part of this report.
 See the [identity and storage contract](schematic/no-connect-markers.md).
 

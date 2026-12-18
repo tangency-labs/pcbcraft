@@ -352,6 +352,29 @@ impl PcbApp {
         rows
     }
 
+    /// Show jumps to the first located member, without copying a multi-unit pin's entire appearance list.
+    fn pin_conflict_rows(report: &erc::pin_conflict::Report) -> Vec<Row> {
+        use erc::pin_conflict::Endpoint;
+        report
+            .findings
+            .iter()
+            .enumerate()
+            .map(|(index, finding)| {
+                let position = finding.members.iter().find_map(|member| match &member.endpoint {
+                    Endpoint::Pin { appearances, .. } => appearances.first().map(Navigation::from),
+                    Endpoint::SheetPin { sheet, at, .. } | Endpoint::HierarchicalLabel { sheet, at, .. } => {
+                        Some(Navigation { sheet: *sheet, selection: Selection::default(), at: *at })
+                    }
+                });
+                let label = format!("pin conflict {}", index + 1);
+                let reason = finding.reason.unwrap_or("Conflicting connection types");
+                let severity = finding.severity.as_str();
+                let summary = format!("{severity} · {} · {} · {} endpoints · {reason}", finding.cell, finding.net, finding.total_members);
+                Row { target: None, label, summary, positions: position.into_iter().collect(), issue: Some(finding.rule) }
+            })
+            .collect()
+    }
+
     /// Convert unmatched hierarchical label findings into navigable report rows naming the label and sheet path.
     fn hierarchy_pairing_rows(report: &erc::hierarchy_pairing::Report) -> Vec<Row> {
         report
@@ -425,7 +448,6 @@ impl PcbApp {
         let no_connect = current_report.and_then(|report| report.no_connect());
         let pairing = current_report.and_then(|report| report.hierarchy_pairing());
         let conflicts = current_report.and_then(|report| report.pin_conflict());
-        let conflict_rows = conflicts.map_or(&[][..], |conflicts| conflicts.findings.as_slice());
         let snapshot = self.session.snapshot();
         let rows: &[Row] = match current_report {
             Some(ran_report) => {
@@ -438,7 +460,10 @@ impl PcbApp {
                         }
                 });
                 if !hit {
-                    let mut built = no_connect.map(|report| self.no_connect_rows(report)).unwrap_or_default();
+                    let mut built = conflicts.map(Self::pin_conflict_rows).unwrap_or_default();
+                    if let Some(report) = no_connect {
+                        built.extend(self.no_connect_rows(report));
+                    }
                     if let Some(pairing) = pairing {
                         built.extend(Self::hierarchy_pairing_rows(pairing));
                     }
@@ -495,21 +520,13 @@ impl PcbApp {
                 let shown_findings = no_connect.map_or(0, |report| report.findings.len() + report.wire_findings.len())
                     + ran.bus().map_or(0, |report| report.findings.len().min(BUS_ROWS))
                     + pairing.map_or(0, |report| report.findings.len())
-                    + conflict_rows.len();
+                    + conflicts.map_or(0, |report| report.findings.len());
                 ui.label(format!("Showing {shown_markers} marker records and {shown_findings} findings."));
             }
-            let count = conflict_rows.len() + rows.len();
+            let count = rows.len();
             let row_height = Tokens::get().control_height * 2. + Tokens::get().space_8;
             egui::ScrollArea::vertical().id_salt("no_connect_findings").max_height(420.).show_rows(ui, row_height, count, |ui, range| {
                 for index in range {
-                    if let Some(finding) = conflict_rows.get(index) {
-                        let label = format!("{} · {} · {}", finding.severity.as_str(), finding.cell, finding.net);
-                        ui.add(egui::Label::new(label.as_str()).truncate().show_tooltip_when_elided(false)).on_hover_text(label.as_str());
-                        let detail = format!("{} endpoints · {}", finding.total_members, finding.reason.unwrap_or("Conflicting connection types"));
-                        ui.add(egui::Label::new(detail.as_str()).truncate().show_tooltip_when_elided(false)).on_hover_text(detail.as_str());
-                        continue;
-                    }
-                    let index = index - conflict_rows.len();
                     let Some(Row { target, label, summary, positions, issue }) = rows.get(index) else { continue };
                     ui.add(egui::Label::new(summary.as_str()).truncate().show_tooltip_when_elided(false)).on_hover_text(summary.as_str());
                     ui.horizontal(|ui| {

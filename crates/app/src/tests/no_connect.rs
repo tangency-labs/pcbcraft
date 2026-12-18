@@ -1013,12 +1013,26 @@ fn erc_dialog_shows_current_pin_conflicts_only() {
         "Revision {revision} · No-connect and unconnected pins · Bus names and entries · Unmatched hierarchical labels · Pin-type and interface conflicts"
     ));
     let label = format!("error · output:output · {}", conflicts.findings[0].net);
-    h.get_by_label(&label);
+    h.get_by_label_contains(&label);
     h.get_by_label("Pin conflicts · Errors: 1 · Warnings: 0");
     assert!(h.query_by_label("No problems found.").is_none());
+    let pcbcraft_engine::erc::pin_conflict::Endpoint::Pin { appearances, .. } = &conflicts.findings[0].members[0].endpoint else {
+        panic!("expected an output pin");
+    };
+    let expected = &appearances[0];
+    click(&mut h, "Show pin conflict 1");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    let active = &h.state().views.active;
+    assert_eq!(active.target(), Some(crate::editor_view::DocumentTarget::Sheet(expected.sheet)));
+    assert!(active.schematic.selection.symbols.contains(&expected.symbol));
+    let center = active.camera.center();
+    assert!(center.x_nm.abs_diff(expected.at.x_nm) < 100 && center.y_nm.abs_diff(expected.at.y_nm) < 100);
+    assert_eq!(h.state().session.revision(), revision);
+    open_erc(&mut h);
     h.state_mut().run("project.rename", &json!({"name":"Changed"}));
     h.run();
-    assert!(h.query_by_label(&label).is_none());
+    assert!(h.query_by_label_contains(&label).is_none());
+    assert!(h.query_by_label("Show pin conflict 1").is_none());
     h.get_by_label("The schematic changed since this check. Run again to refresh.");
 }
 
