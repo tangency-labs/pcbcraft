@@ -104,8 +104,9 @@ fn editing_a_driving_value_moves_the_second_pick_and_its_followers() {
     assert_eq!(board_format(&s), plain_format);
 }
 
-/// After a native move takes the driven part across its first pick, a new value places it on
-/// the side it is on now, not the side the dimension was authored on.
+/// A driving dimension from the board origin refuses a native move across its first pick. As a
+/// reference it lets the part move, and a new driving value then places it on the side it is
+/// on now, not the side the dimension was authored on.
 #[test]
 fn a_new_value_lands_on_the_current_side_after_a_native_move_across_the_anchor() {
     let mut s = fixture(false);
@@ -114,12 +115,16 @@ fn a_new_value_lands_on_the_current_side_after_a_native_move_across_the_anchor()
     edit(&mut s, &dimension, json!({"driving":true})).unwrap();
     let authored = measured(&mut s, &dimension);
     let items = json!({"footprints":[footprint_id(&s, 0)]});
-    let preview = reviewed(&mut s, MOVE_ITEMS, json!({"items":items,"dx_nm":-2 * authored,"dy_nm":0}));
+    let across = json!({"items":items,"dx_nm":-2 * authored,"dy_nm":0});
+    let error = unchanged(&mut s, |s| run(s, MOVE_ITEMS, across.clone()));
+    assert_eq!((&error.details()["reason"], &error.details()["rows"]["id"]), (&json!("held_by_origin"), &dimension), "{error}");
+    edit(&mut s, &dimension, json!({"driving":false})).unwrap();
+    let preview = reviewed(&mut s, MOVE_ITEMS, across);
     run(&mut s, APPLY, decision(&preview)).unwrap();
     assert_eq!(measured(&mut s, &dimension), -authored);
 
     let value = authored.abs() + 1_000_000;
-    edit(&mut s, &dimension, json!({"value_nm":value})).unwrap();
+    edit(&mut s, &dimension, json!({"driving":true,"value_nm":value})).unwrap();
     assert_eq!(measured(&mut s, &dimension), -authored.signum() * value);
     assert_eq!(row(&mut s, &dimension)["target_nm"], row(&mut s, &dimension)["measure"]["signed_nm"]);
 }
@@ -142,6 +147,44 @@ fn a_zero_measure_reference_can_become_driving_with_an_explicit_value() {
     let changed = edit(&mut s, &dimension, json!({"driving":true,"value_nm":value})).unwrap();
     assert_eq!((&changed["driving"], &changed["moved"]), (&json!(true), &json!([footprint])));
     assert_eq!(measured(&mut s, &dimension), authored.signum() * value);
+}
+
+/// Add a dimension through the public command, asking for it to be driving.
+fn add_driving(s: &mut Session, kind: &str, a: Value, b: Value) -> Result<Value, crate::CommandError> {
+    run(s, ADD, json!({"relation":{"kind":kind,"refs":[a,b]},"driving":true}))
+}
+
+/// Adding a dimension as driving gives the outcomes of making it driving, in one command and one
+/// undo step: a free axis is set at its current value, an implied one is added as a reference,
+/// and a second setter or a slanted one is refused with the existing dimension named and nothing added.
+#[test]
+fn adding_a_driving_dimension_sets_a_free_axis_or_keeps_an_implied_one_as_reference() {
+    let mut s = fixture(false);
+    let (a0, a1, a2) = (pick(&mut s, 0, "fp.origin", None), pick(&mut s, 1, "fp.origin", None), pick(&mut s, 2, "fp.origin", None));
+    let start = positions(&s);
+    let undo = s.undo.len();
+    let first = add_driving(&mut s, "horizontal", origin(), a0.clone()).unwrap();
+    assert_eq!(first["driving"], true);
+    assert_eq!((s.undo.len(), positions(&s)), (undo + 1, start.clone()));
+    assert_eq!(row(&mut s, &first["id"])["status"], "driving");
+    let plain = run(&mut s, ADD, json!({"relation":{"kind":"vertical","refs":[origin(),a2.clone()]}})).unwrap();
+    assert_eq!(plain["driving"], false);
+
+    // A second setter from another root is refused, naming the dimension that sets the axis.
+    let refused = unchanged(&mut s, |s| add_driving(s, "horizontal", a1.clone(), a0.clone()));
+    assert!(matches!(refused, crate::CommandError::RelationRefused { reason: "axis_already_set", .. }), "{refused:?}");
+    assert!(refused.to_string().contains(first["id"].as_str().unwrap()), "{refused}");
+
+    // Once both parts hang from the board origin, the same dimension is implied: a reference.
+    add_driving(&mut s, "horizontal", origin(), a1.clone()).unwrap();
+    let kept = add_driving(&mut s, "horizontal", a1, a0.clone()).unwrap();
+    assert_eq!(kept["driving"], false);
+    assert_eq!(row(&mut s, &kept["id"])["status"], "reference");
+
+    // A slanted distance only measures.
+    let slanted = unchanged(&mut s, |s| add_driving(s, "aligned", a0, a2));
+    assert!(matches!(slanted, crate::CommandError::RelationRefused { reason: "not_driving", .. }), "{slanted:?}");
+    assert_eq!(positions(&s), start);
 }
 
 #[test]
@@ -379,10 +422,16 @@ fn driving_rows_with_an_island_area_limit_select_format_82() {
         decode_documents(&doc).map(drop).unwrap_err()
     };
     let error = as_header("pcbcraft-board/80");
-    assert!(error.contains("min_unconnected_island_area_nm2 requires board format 73, 81, 82, 83, 84, 85, 86 or 87"), "{error}");
+    assert!(
+        error.contains("min_unconnected_island_area_nm2 requires board format 73, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93 or 94"),
+        "{error}"
+    );
     for header in ["pcbcraft-board/73", "pcbcraft-board/81"] {
         let error = as_header(header);
-        assert!(error.contains("driving relations require board format 80, 82, 83, 84, 85, 86 or 87"), "{header}: {error}");
+        assert!(
+            error.contains("driving relations require board format 80, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93 or 94"),
+            "{header}: {error}"
+        );
     }
 
     // Clearing the limit leaves only the driving row: format 80. Making the row a reference

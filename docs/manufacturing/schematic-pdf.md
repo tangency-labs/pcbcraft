@@ -1,11 +1,39 @@
-# Schematic PDF writer
+# Schematic PDF
+
+Choose **File → Export Schematic PDF…** to export all sheets. To export
+one sheet from a multi-sheet project, open it in the Schematic workspace
+first, then select its name under **Sheets** in the export dialog. From
+PCB Layout, the dialog omits **Sheets** and exports every sheet.
+
+**Print in** selects black and white or colour. The save dialog opens in
+the project folder. The browser downloads the PDF directly.
+
+## Command
+
+`schematic.export_pdf` draws the same PDF without editing the project.
+
+| Parameter | Meaning |
+| --- | --- |
+| `sheet` | Only this sheet UUID. Absent exports every sheet. |
+| `style` | `monochrome`, the default, or `color`. |
+
+`execute` returns `file` with the suggested `name` (`<project>-Schematic.pdf`,
+or `<project>-<sheet>.pdf` for one sheet), `encoding` (`base64`) and `contents`,
+and the number of `pages`. The caller writes the file. The command also runs in
+a `--read-only` session. It is refused when a sheet has no paper.
+
+Live MCP replies are limited to 16 MiB, including base64 encoding and the
+reply envelope. If the command returns `cap_exceeded`, export one sheet at
+a time with `sheet` or save the PDF from the desktop export dialog.
+
+## Engine API
 
 `pcbcraft_engine::schematic_pdf::export` takes an immutable `Project` and an
 explicit `SheetTarget` and returns a one-page PDF 1.4 document as bytes.
 `pcbcraft_engine::schematic_pdf::export_project` takes the same immutable
-project and returns a PDF with one page per sheet occurrence. Both are engine
-APIs, not File menu actions or MCP commands. The caller decides whether and
-where to write the bytes. Export does not change the native project format.
+project and returns a PDF with one page per sheet occurrence. The caller decides
+whether and where to write the bytes. Export does not change the native project
+format.
 
 ## Page order and bookmarks
 
@@ -23,6 +51,10 @@ same electrical net, wrapping from the last page back to the first. They use
 the resolved connectivity of the exported snapshot, not the printed label text.
 A net with no other page has no link. Link regions are clipped to the paper.
 Single-sheet export has no navigation annotations.
+
+When the project shows [page references](../schematic/page-references.md), they
+print beside the labels and sheet pins, in both exports. In a project PDF each
+listed place links to its own page.
 
 The exporter associates pages with occurrences, not unique sheet definitions.
 PCBcraft's [current project model](../formats/sheet-occurrence-storage.md) still rejects
@@ -52,7 +84,8 @@ retaining their original search text.
 `export` and `export_project` default to monochrome. Use `export_with_style`
 or `export_project_with_style` for an explicit `PrintStyle`. Monochrome is
 black on white; colour keeps frames black and uses fixed dark green for wires,
-dark blue for symbols and their fields, and plum for labels and sheet interfaces.
+dark blue for symbols and their fields, and plum for labels, sheet interfaces,
+text notes and sheet drawings.
 Paper knockouts remain white in both modes. Ink selection does not change the
 layout, stroke widths, text or links, and does not read the editor theme.
 

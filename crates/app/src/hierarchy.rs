@@ -10,7 +10,7 @@ use pcbcraft_chrome::{MenuItem, Tokens, canvas_text, shell, theme};
 use pcbcraft_engine::{
     Project, SheetTarget,
     hierarchy::{self as engine, Direction, PinEdge},
-    schematic::{GRID_NM, PinOrientation, Point},
+    schematic::{GRID_NM, PinOrientation, Point, TextAlign, WireEndpoint},
 };
 use serde_json::json;
 
@@ -202,6 +202,7 @@ pub(super) fn paint(
         Some(Tool::Hierarchy { kind, id, offset, .. }) => Some((*kind, *id, pointer.map(|p| camera.snap(p + *offset, rect)))),
         _ => None,
     };
+    let references = crate::page_references::Shown::of(project, step);
     for block in project.sheet_symbols() {
         let at = moving.filter(|(kind, id, _)| *kind == Kind::Sheet && *id == Some(block.id)).and_then(|(_, _, at)| at).unwrap_or(block.at);
         let size = project.sheet_symbol_size(block);
@@ -215,10 +216,21 @@ pub(super) fn paint(
             let chosen = selected == Some((Kind::SheetPin, pin.label.id));
             let (stroke, text_color) =
                 if chosen { (Stroke::new(theme::SCHEMATIC_SYMBOL_STROKE, tokens.accent), tokens.accent) } else { (stroke, tokens.text) };
-            let ink = pin_ink(painter, bounds, camera.screen(point, rect), pin.edge, &pin.label.name, step, text_color);
+            let ink = pin_ink(
+                painter,
+                bounds,
+                camera.screen(point, rect),
+                pin.edge,
+                &project.resolved_sheet_pin_name(block, &pin.label.name),
+                step,
+                text_color,
+            );
             painter.line_segment(ink.stub, stroke);
             if let Some((text, galley)) = ink.text {
                 painter.galley(text.min, galley, text_color);
+            }
+            if let Some(references) = &references {
+                references.paint_pin(painter, pin.label.id, pin.edge, camera.screen(point, rect), tokens.text);
             }
         }
         if (selected == Some((Kind::Sheet, block.id)) || pointer.is_some_and(|p| bounds.expand(theme::SCHEMATIC_HANDLE_HIT_RADIUS).contains(p)))
@@ -238,7 +250,20 @@ pub(super) fn paint(
     for label in project.hierarchical_labels() {
         let at = moving.filter(|(kind, id, _)| *kind == Kind::Label && *id == Some(label.id)).and_then(|(_, _, at)| at).unwrap_or(label.at);
         let color = if selected == Some((Kind::Label, label.id)) { tokens.accent } else { tokens.schematic_wire };
-        paint_label(painter, camera.screen(at, rect), &label.name, label.direction, label.orientation(), step, color);
+        let (pos, name, orientation) = (camera.screen(at, rect), project.resolved_net_name(&label.name), label.orientation());
+        paint_label(painter, pos, &name, label.direction, orientation, step, color);
+        if let Some(references) = &references {
+            let ink = label_ink(painter, pos, &name, label.direction, orientation, step, color);
+            let reach = ink.text.map_or(0., |text| text.galley.size().x) + step * 1.65;
+            let (axis, align) = match orientation {
+                PinOrientation::Right => (Vec2::X, TextAlign::Start),
+                PinOrientation::Left => (-Vec2::X, TextAlign::End),
+                PinOrientation::Up => (-Vec2::Y, TextAlign::Start),
+                PinOrientation::Down => (Vec2::Y, TextAlign::End),
+            };
+            let turned = matches!(orientation, PinOrientation::Up | PinOrientation::Down);
+            references.paint(painter, WireEndpoint::Label(label.id), pos + axis * reach, align, turned, tokens.schematic_wire);
+        }
     }
     if let Some((kind, None, Some(at))) = moving {
         let pos = camera.screen(at, rect);
@@ -287,12 +312,20 @@ pub(super) fn bounds(painter: &Painter, project: &Project, camera: &Camera, rect
         }),
         Kind::Label => project.hierarchical_labels().iter().find(|label| label.id == id).map(|label| {
             let pos = camera.screen(label.at, rect);
-            let ink = label_ink(painter, pos, &label.name, label.direction, label.orientation(), shown, color);
+            let ink = label_ink(painter, pos, &project.resolved_net_name(&label.name), label.direction, label.orientation(), shown, color);
             let drawn = ink.text.map_or(Rect::NOTHING, |text| text.visual_bounding_rect()).union(Rect::from_points(&ink.outline));
             scaled(drawn, pos, step / shown)
         }),
         Kind::SheetPin => sheet_pin(project, id).map(|(block, pin)| {
-            let ink = pin_ink(painter, block_rect(project, block, camera, rect), camera.screen(pin.at, rect), pin.edge, &pin.label.name, step, color);
+            let ink = pin_ink(
+                painter,
+                block_rect(project, block, camera, rect),
+                camera.screen(pin.at, rect),
+                pin.edge,
+                &project.resolved_sheet_pin_name(block, &pin.label.name),
+                step,
+                color,
+            );
             ink.text.map_or(Rect::NOTHING, |(text, _)| text).union(Rect::from_two_pos(ink.stub[0], ink.stub[1]))
         }),
     }
@@ -367,7 +400,15 @@ fn pin_at<'a>(
         project
             .sheet_pins(block)
             .filter_map(|pin| {
-                let ink = pin_ink(painter, bounds, camera.screen(pin.at, rect), pin.edge, &pin.label.name, step, egui::Color32::PLACEHOLDER);
+                let ink = pin_ink(
+                    painter,
+                    bounds,
+                    camera.screen(pin.at, rect),
+                    pin.edge,
+                    &project.resolved_sheet_pin_name(block, &pin.label.name),
+                    step,
+                    egui::Color32::PLACEHOLDER,
+                );
                 let [a, b] = ink.stub;
                 let t = ((pointer - a).dot(b - a) / (b - a).length_sq().max(0.001)).clamp(0., 1.);
                 let distance = (a + (b - a) * t).distance(pointer);
@@ -504,7 +545,8 @@ pub(super) fn hit(
     let tokens = Tokens::drawing();
     for label in project.hierarchical_labels().iter().rev().filter(|_| filters.labels) {
         let pos = camera.screen(label.at, rect);
-        let ink = label_ink(&painter, pos, &label.name, label.direction, label.orientation(), step, tokens.schematic_wire);
+        let ink =
+            label_ink(&painter, pos, &project.resolved_net_name(&label.name), label.direction, label.orientation(), step, tokens.schematic_wire);
         let marker = Rect::from_points(&ink.outline).expand(theme::SCHEMATIC_PIN_HIT_RADIUS);
         if marker.contains(pointer) || ink.text.is_some_and(|text| text.visual_bounding_rect().contains(pointer)) {
             return Some((Kind::Label, label.id, label.at));
@@ -674,24 +716,22 @@ pub(super) fn input(
             |ui| {
                 let edit_key = keymap.display_or_empty(crate::keymap::SCHEMATIC_EDIT);
                 let move_key = keymap.display_or_empty(crate::keymap::SCHEMATIC_MOVE);
+                use pcbcraft_chrome::{menu::MenuIcon, workspace::ToolIcon};
                 let rows = match kind {
                     Kind::Sheet => vec![
-                        ("Enter Sheet", "", Action::Enter),
-                        ("Rename Sheet…", edit_key.as_str(), Action::Edit),
-                        ("Move", move_key.as_str(), Action::Move),
-                        ("Remove Sheet Symbol", "Del", Action::Delete),
+                        (MenuItem::new("Enter Sheet").tool_icon(ToolIcon::Subsheet), Action::Enter),
+                        (MenuItem::new("Rename Sheet…").icon(MenuIcon::Rename).shortcut(&edit_key), Action::Edit),
+                        (MenuItem::new("Move").tool_icon(ToolIcon::Move).shortcut(&move_key), Action::Move),
+                        (MenuItem::new("Remove Sheet Symbol").tool_icon(ToolIcon::Delete).shortcut("Del").danger(), Action::Delete),
                     ],
                     Kind::Label => vec![
-                        ("Properties…", edit_key.as_str(), Action::Edit),
-                        ("Move", move_key.as_str(), Action::Move),
-                        ("Delete Hierarchical Label", "Del", Action::Delete),
+                        (MenuItem::new("Properties…").tool_icon(ToolIcon::Settings).shortcut(&edit_key), Action::Edit),
+                        (MenuItem::new("Move").tool_icon(ToolIcon::Move).shortcut(&move_key), Action::Move),
+                        (MenuItem::new("Delete Hierarchical Label").tool_icon(ToolIcon::Delete).shortcut("Del").danger(), Action::Delete),
                     ],
-                    Kind::SheetPin => vec![("Move", move_key.as_str(), Action::Move)],
+                    Kind::SheetPin => vec![(MenuItem::new("Move").tool_icon(ToolIcon::Move).shortcut(&move_key), Action::Move)],
                 };
-                if let Some(action) = rows
-                    .into_iter()
-                    .find_map(|(name, key, action)| MenuItem::new(name).shortcut(key).show(ui).then_some(Click::HierarchyAction(kind, id, action)))
-                {
+                if let Some(action) = rows.into_iter().find_map(|(row, action)| row.show(ui).then_some(Click::HierarchyAction(kind, id, action))) {
                     return Some(action);
                 }
                 if kind == Kind::SheetPin {
@@ -708,7 +748,11 @@ pub(super) fn input(
                 ]
                 .into_iter()
                 .find_map(|(label, key, action)| {
-                    MenuItem::new(label).shortcut(key).show(ui).then(|| Click::HierarchyClipboard(kind, id, action, ui.ctx().clone()))
+                    MenuItem::new(label)
+                        .tool_icon(ToolIcon::Sheet)
+                        .shortcut(key)
+                        .show(ui)
+                        .then(|| Click::HierarchyClipboard(kind, id, action, ui.ctx().clone()))
                 })
             },
         )

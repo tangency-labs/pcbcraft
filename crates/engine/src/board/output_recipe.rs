@@ -95,6 +95,10 @@ pub struct Content {
     /// selects at least one Gerber layer or the drill files.
     #[serde(default, skip_serializing_if = "off")]
     pub assembly_layers: bool,
+    /// Add the bare-board test netlist to the package. Like the assembly layers it only adds a
+    /// file.
+    #[serde(default, skip_serializing_if = "off")]
+    pub test_netlist: bool,
     #[serde(default, deserialize_with = "present_keyed", skip_serializing_if = "Option::is_none")]
     pub origin: Option<Anchor>,
     #[serde(default, deserialize_with = "present_keyed", skip_serializing_if = "Option::is_none")]
@@ -146,8 +150,8 @@ fn is_edge_whitespace(ch: char) -> bool {
     ch.is_whitespace() || ch == '\u{feff}'
 }
 
-/// Leave the assembly-layer switch out of recipes that keep it off, so their saved bytes and
-/// the projects that predate the switch do not change.
+/// Leave a switch out of recipes that keep it off, so their saved bytes and the projects that
+/// predate the switch do not change.
 fn off(value: &bool) -> bool {
     !value
 }
@@ -155,7 +159,8 @@ fn off(value: &bool) -> bool {
 impl Content {
     /// Validate authored data without resolving layers or profile revisions at save time.
     /// A later design change may leave a selection unresolved; that is not a save error.
-    /// Assembly layers only add files, so they never stand in for a Gerber layer or drill.
+    /// Assembly layers and the test netlist only add files, so they never stand in for a Gerber
+    /// layer or drill.
     pub fn validate(&self) -> Result<(), String> {
         if self.board.is_nil()
             || self.name.is_empty()
@@ -200,8 +205,9 @@ pub(crate) fn validate_recipes(recipes: &[Recipe], board: Option<Uuid>) -> Resul
     Ok(())
 }
 
-/// Describe a complete recipe replacement, or null to remove it. The assembly-layer switch is an
-/// optional boolean property; the published `anyOf` still requires drill or a Gerber layer.
+/// Describe a complete recipe replacement, or null to remove it. The assembly-layer and test
+/// netlist switches are optional boolean properties; the published `anyOf` still requires drill
+/// or a Gerber layer.
 pub(crate) fn schema() -> Value {
     let id = crate::non_nil_uuid_schema();
     let mut layer_id = id.clone();
@@ -217,6 +223,7 @@ pub(crate) fn schema() -> Value {
             "gerber_layers":{"type":"array","maxItems":MAX_RECIPE_LAYERS,"uniqueItems":true,"items":layer_id},
             "drill":{"type":"boolean"},
             "assembly_layers":{"type":"boolean"},
+            "test_netlist":{"type":"boolean"},
             "origin":{"oneOf":origin["oneOf"].as_array().into_iter().flatten().filter(|item| item["type"] != "null").collect::<Vec<_>>()},
             "assembly_profile":{"type":"object","additionalProperties":false,"required":["profile","revision"],
                 "properties":{"profile":id,"revision":{"type":"integer","minimum":1,"maximum":u32::MAX}}}

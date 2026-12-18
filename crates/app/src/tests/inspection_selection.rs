@@ -7,7 +7,7 @@ use pcbcraft_engine::{
 
 /// Document state is captured independently of view selection and display settings.
 #[derive(Debug, PartialEq)]
-struct DocumentState {
+pub(super) struct DocumentState {
     bytes: Vec<(String, Vec<u8>)>,
     revision: u64,
     dirty: bool,
@@ -16,7 +16,7 @@ struct DocumentState {
 }
 
 /// Snapshot bytes, history and dirty state must survive every view-only inspection gesture.
-fn document(h: &Harness<'_, PcbApp>) -> DocumentState {
+pub(super) fn document(h: &Harness<'_, PcbApp>) -> DocumentState {
     let app = h.state();
     DocumentState {
         bytes: encode_documents(app.session.snapshot().unwrap()).unwrap().into_iter().collect(),
@@ -470,7 +470,8 @@ fn pin_inspection_respects_modal_focus_and_does_not_drag_its_owner() {
     h.run();
     let (source, at) = pin(&h, 0);
     let before = document(&h);
-    h.state_mut().open_preferences();
+    // Preferences is no longer modal; About still is.
+    h.state_mut().dialog = Dialog::About;
     h.run();
     click_at(&mut h, at, Modifiers::NONE);
     assert!(h.state().views.active.inspection.is_empty());
@@ -850,7 +851,7 @@ fn pad_stack_flip_preview_matches_committed_mounting_side() {
         let board = app.session.project().unwrap().boards().next().unwrap();
         let source = app.views.active.input(&app.session).unwrap();
         let mut preview = board.footprint(&footprint).unwrap();
-        crate::board_canvas::preview_footprint(&mut preview, source, board.setup(), position, 0, true);
+        crate::board_canvas::preview_footprint(&mut preview, source, board, position, 0, true);
         assert!(preview.pads[0].copper_land_on(layer).is_none());
         preview.pads[0].clone()
     };

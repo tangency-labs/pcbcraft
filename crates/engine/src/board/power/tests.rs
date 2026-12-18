@@ -719,7 +719,7 @@ pub(crate) mod command {
             session.apply(arc::SET_ARCS, &json!({"board":board,"arcs":[arc_track],"expected_revision":session.revision()})).unwrap();
             for id in [json!(straight), arc_track["id"].clone()] {
                 let error = session.execute(VOLTAGE_DROP_CONTEXT, &json!({"board":board,"track":id})).unwrap_err();
-                assert!(matches!(error, crate::CommandError::Unavailable(ref reason) if reason.contains("circular copper arcs")));
+                assert!(matches!(error, crate::CommandError::Unavailable(ref reason) if reason == arc::UNSUPPORTED));
             }
             assert_eq!(drop_query(&mut session, &target, &source, &[(load, "0.5")]).unwrap()["voltage_drop"]["status"], "calculated");
         }
@@ -1036,6 +1036,7 @@ pub(crate) mod command {
                     center: local,
                     diameter_nm: 400_000,
                     machining: vec![Operation::Counterbore { side, diameter_nm: 1_000_000, depth_nm: 300_000 }],
+                    finished_hole: None,
                 });
                 session.open_snapshot(snapshot);
                 view(&session).require_post_machining_support().unwrap();

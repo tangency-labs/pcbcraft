@@ -30,7 +30,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/tangency-labs/pcbcraft/actions/workflows/ci.yml"><img src="https://github.com/tangency-labs/pcbcraft/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI" /></a>
+  <a href="https://github.com/tangency-labs/pcbcraft/actions/workflows/ci.yml?query=branch%3Amain+event%3Apush"><img src="https://raw.githubusercontent.com/tangency-labs/pcbcraft/ci-badge/ci.svg" alt="CI on main" /></a>
   <a href="https://github.com/tangency-labs/pcbcraft/releases/latest"><img src="https://img.shields.io/github/v/release/tangency-labs/pcbcraft?label=release" alt="Latest release" /></a>
   <a href="https://github.com/tangency-labs/pcbcraft/releases"><img src="https://img.shields.io/github/downloads/tangency-labs/pcbcraft/total?label=downloads" alt="Downloads" /></a>
   <a href="https://github.com/tangency-labs/pcbcraft/milestone/1"><img src="https://img.shields.io/badge/status-early_development-d97706" alt="Status: early development" /></a>
@@ -39,9 +39,9 @@
 </p>
 
 <p align="center">
-  <picture><source media="(prefers-reduced-motion: reduce)" srcset="docs/media/readme/mcp-live-edits-still.webp" /><img src="docs/media/readme/mcp-live-edits.webp" width="100%" alt="An MCP client edits the dual LED example in a schematic and PCB split: it highlights the COL_B net, changes the C2 value and moves J2 and J1 while their tracks follow." /></picture>
+  <picture><source media="(prefers-reduced-motion: reduce)" srcset="docs/media/readme/mcp-live-edits-still.webp" /><img src="docs/media/readme/mcp-live-edits.webp" width="100%" alt="A live MCP client works on the Sensor node example in a PCB layout and 3D render split: it highlights the +3V3 net, orbits the populated board with its USB-C connector, flips both views to the underside, adds a QR code and a line of text on the back silkscreen, runs DRC with no findings and switches the render to ray tracing." /></picture>
   <br />
-  <sub>An MCP client edits the bundled dual LED example in the open editor. Each command shows on the canvas at once.</sub>
+  <sub>An MCP client works on the bundled Sensor node example in the open editor. Its edits appear in the layout and the 3D render at once; each view command moves the pane it names.</sub>
 </p>
 
 ## Download
@@ -66,20 +66,20 @@ Privacy on macOS 11 and 12).
 
 <table>
   <tr>
-    <td width="50%"><a href="docs/quickstart.md"><img src="docs/book/images/led-flasher-schematic.png" alt="The dual LED transistor flasher in the schematic editor." /></a><br /><sub>Schematic editor with the dual LED flasher. <a href="docs/quickstart.md">Quickstart</a></sub></td>
+    <td width="50%"><a href="docs/quickstart.md"><img src="docs/book/images/sensor-node-schematic.png" alt="The Sensor node schematic in the schematic editor: USB-C input, ESD protection, regulator, STM32 microcontroller, BME280 sensor, LEDs and headers." /></a><br /><sub>Schematic editor with the Sensor node example. <a href="docs/quickstart.md">Quickstart</a></sub></td>
     <td width="50%"><a href="docs/pcb-layout-workflow.md#bring-the-schematic-onto-the-board"><img src="docs/book/images/update-pcb.png" alt="Update PCB from Schematic dialog with its list of changes." /></a><br /><sub>Review schematic changes before they reach the board. <a href="docs/pcb-layout-workflow.md#bring-the-schematic-onto-the-board">Layout guide</a></sub></td>
   </tr>
   <tr>
-    <td><a href="docs/pcb-layout-workflow.md#draw-the-outline-and-route-copper"><img src="docs/book/images/route-preview.png" alt="Track tool active with a route preview and one unrouted connection." /></a><br /><sub>Track tool with a live route preview. <a href="docs/pcb-layout-workflow.md#draw-the-outline-and-route-copper">Routing</a></sub></td>
-    <td><a href="docs/pcb-layout-workflow.md#check-the-board"><img src="docs/book/images/drc-unrouted.png" alt="DRC panel reporting one unconnected item on the dual LED board." /></a><br /><sub>DRC marks an unrouted connection on the board. <a href="docs/pcb-layout-workflow.md#check-the-board">Checks</a></sub></td>
+    <td><a href="docs/pcb-layout-workflow.md#draw-the-outline-and-route-copper"><img src="docs/book/images/sensor-node-route-preview.png" alt="Track tool on the Sensor node routing PA2 from header J3 toward the STM32, with a 45-degree route preview and its unrouted connection." /></a><br /><sub>Track tool with a live route preview. <a href="docs/pcb-layout-workflow.md#draw-the-outline-and-route-copper">Routing</a></sub></td>
+    <td><a href="docs/pcb-layout-workflow.md#check-the-board"><img src="docs/book/images/sensor-node-drc.png" alt="DRC panel reporting the unrouted PA2 connection on the Sensor node board." /></a><br /><sub>DRC marks an unrouted connection on the board. <a href="docs/pcb-layout-workflow.md#check-the-board">Checks</a></sub></td>
   </tr>
   <tr>
-    <td><a href="docs/pcb-layout-workflow.md#export-and-review-fabrication-files"><img src="docs/book/images/manufacturing-review.png" alt="Manufacturing workspace reviewing a verified fabrication ZIP with layer toggles and drill tools." /></a><br /><sub>Review an exported Gerber and drill ZIP. <a href="docs/pcb-layout-workflow.md#export-and-review-fabrication-files">Fabrication output</a></sub></td>
-    <td><a href="docs/pcb-layout-workflow.md#preview-the-board-in-3d"><img src="docs/book/images/board-3d-bga-finished.png" alt="3D render of a multilayer BGA board with connectors." /></a><br /><sub>3D render workspace on a 10-layer BGA example. <a href="docs/pcb-layout-workflow.md#preview-the-board-in-3d">3D preview</a></sub></td>
+    <td><a href="docs/pcb-layout-workflow.md#export-and-review-fabrication-files"><img src="docs/book/images/sensor-node-manufacturing.png" alt="Manufacturing workspace reviewing the Sensor node fabrication ZIP: top copper with its ground pour, mask openings and silkscreen, beside layer toggles and drill tools." /></a><br /><sub>Review an exported Gerber and drill ZIP. <a href="docs/pcb-layout-workflow.md#export-and-review-fabrication-files">Fabrication output</a></sub></td>
+    <td><a href="docs/pcb-layout-workflow.md#preview-the-board-in-3d"><img src="docs/book/images/sensor-node-3d.png" alt="Ray-traced 3D render of the populated Sensor node example, with its USB-C connector facing the camera." /></a><br /><sub>3D render workspace with the populated, ray-traced Sensor node. <a href="docs/pcb-layout-workflow.md#preview-the-board-in-3d">3D preview</a></sub></td>
   </tr>
   <tr>
-    <td><a href="docs/libraries/library-workspace.md"><img src="docs/book/images/parts-library.png" alt="Parts Library searching the built-in source for resistor 0603 with a footprint preview." /></a><br /><sub>Parts Library search with footprint preview. <a href="docs/libraries/library-workspace.md">Libraries</a></sub></td>
-    <td><a href="docs/libraries/properties-and-library-editors.md#authoring-basics"><img src="docs/book/images/footprint-editor.png" alt="Footprint Editor with an editable copy of the Resistor 0603 footprint." /></a><br /><sub>Footprint Editor on a copy of Resistor 0603. <a href="docs/libraries/properties-and-library-editors.md#authoring-basics">Library editors</a></sub></td>
+    <td><a href="docs/libraries/library-workspace.md"><img src="docs/book/images/sensor-node-parts-library.png" alt="Parts Library listing the Sensor node's generic parts with the references that use them; the selected USB-C part previews its symbol, its USB4105 footprint and its STEP model seated on the footprint pads." /></a><br /><sub>Parts Library: a part's symbol, footprint and 3D model together. <a href="docs/libraries/library-workspace.md">Libraries</a></sub></td>
+    <td><a href="docs/libraries/properties-and-library-editors.md#authoring-basics"><img src="docs/book/images/usb4105-footprint-editor.png" alt="Footprint Editor with an editable copy of the USB4105 USB-C footprint, its pads listed in the Browser." /></a><br /><sub>Footprint Editor on a copy of the USB4105 USB-C footprint. <a href="docs/libraries/properties-and-library-editors.md#authoring-basics">Library editors</a></sub></td>
   </tr>
 </table>
 
@@ -90,22 +90,24 @@ in the browser.
 
 | Area | What works | Guide |
 | --- | --- | --- |
-| Schematics | Place and edit symbols, draw and reshape orthogonal wires, mark unused pins, name nets with labels and power symbols, flat or hierarchical sheets, run an on-demand ERC report | [Editor guide](docs/editor-guide.md) |
-| PCB layout | Assign pinned footprints, review changes before applying them, draw a Board Outline, move, rotate and flip footprints, place tracks and through vias, route around fixed copper, draw copper zones with derived pours, highlight nets | [Layout guide](docs/pcb-layout-workflow.md) |
-| Checks | DRC for shorts, copper clearance, track width, via annular rings, unrouted connections, board edges and courtyard overlap | [Check the board](docs/pcb-layout-workflow.md#check-the-board) |
-| Outputs | Gerber X2 copper (including poured zones), mask, paste, silkscreen and outline layers; plated and non-plated Excellon drill files with straight slots; optional Gerber X3 assembly layers, all in one archive; a BOM and placement CSV from **Analyze → Reports → BOM** | [Manufacturing](docs/capabilities/manufacturing.md) |
-| Views | Schematic and PCB panes side by side, or several desktop windows on one project session | [Quickstart](docs/quickstart.md) |
-| 3D preview | Board substrate, pads, round through holes and selected copper layers in the desktop 3D render workspace | [3D preview](docs/pcb-layout-workflow.md#preview-the-board-in-3d) |
-| Libraries | Browse built-in, project-pinned and registered native libraries; author symbols and footprints, with plated and non-plated slots and separate pad mask and paste openings, and publish revisions on desktop | [Libraries](docs/capabilities/libraries.md) |
+| Schematics | Place parts from the Parts Catalog, draw and reshape orthogonal wires, buses and bus entries, mark unused pins, name nets with labels and power symbols, add text notes, lines and rectangles, use flat or hierarchical sheets and run an on-demand ERC report | [Editor guide](docs/editor-guide.md) |
+| PCB layout | Assign pinned footprints, review changes before applying them, draw a Board Outline, move, rotate and flip footprints, place tracks and through vias, route around fixed copper, [route differential pairs over MCP](docs/pcb/route-planning.md#differential-pairs), round track corners into arcs, draw copper zones with derived pours, add QR codes on silkscreen, route a group of tracks side by side, [tune track and pair lengths over MCP](docs/pcb/length-tuning.md), import SVG or DXF artwork and outlines, highlight nets | [Layout guide](docs/pcb-layout-workflow.md) |
+| Checks | DRC for shorts, copper clearance, track width, via annular rings, unrouted connections, board edges and courtyard overlap, plus optional [hole spacing, solder mask sliver and parallel-run limits](docs/pcb/board-rules.md) | [Check the board](docs/pcb-layout-workflow.md#check-the-board) |
+| Simulation | A desktop Simulation workspace on the schematic: DC operating point, DC sweep, AC response and transient analyses, with probes on the drawn circuit and bundled source, diode and transistor models | [Simulation](docs/schematic/simulation.md) |
+| Outputs | Gerber X2 copper (including poured zones), mask, paste, silkscreen and outline layers; plated and non-plated Excellon drill files with straight slots; optional Gerber X3 assembly layers and an IPC-D-356A test netlist, all in one archive; Specctra DSN export for external autorouters; vector PDF assembly drawings; a [schematic PDF](docs/manufacturing/schematic-pdf.md) from **File → Export Schematic PDF…**; a BOM and placement CSV from **Analyze → Reports → BOM**, with assembly variants from **Analyze → Reports → Variants** | [Manufacturing](docs/capabilities/manufacturing.md) |
+| Views | Workspace tabs in the title bar, with panes in columns, rows or a grid, or several desktop windows on one project session | [Quickstart](docs/quickstart.md) |
+| 3D preview | The board with its copper, pours, solder mask and silkscreen, and placed parts from their pinned STEP models, in the desktop 3D render workspace; GPU ray tracing; PNG snapshots from the CLI and headless MCP | [3D preview](docs/pcb-layout-workflow.md#preview-the-board-in-3d) |
+| Libraries | Browse built-in, project-pinned and registered native libraries; see a part's symbol, footprint and STEP model together and import STEP models; author symbols and footprints, with plated slots, non-plated holes and separate pad mask and paste openings (non-plated slots over MCP), and publish revisions on desktop | [Libraries](docs/capabilities/libraries.md) |
 | Projects | Git-friendly project folder or a shareable `.pc` archive; KiCad 6 to 10 schematic import, and desktop and CLI KiCad project import | [Projects](docs/capabilities/projects.md) |
 | AI tools | Desktop Assistant with an installed agent or model endpoint, a live MCP connection to the open editor, or a headless MCP session | [AI and MCP](docs/mcp.md) |
 
 **Not there yet**
 
 - Full ERC and DRC coverage, the remaining copper-zone output, advanced routing, and
-  assembled 3D models and STEP export remain in development.
-- Arbitrary pad shapes, slot contours in the Outline Gerber, assembly variants and
-  assembly drawings are not yet supported.
+  STEP export of the assembled board remain in development.
+- The Outline Gerber carries the board outline only, not slot contours.
+- Specctra DSN export skips pads with curved edges outside the basic shapes, openings or several
+  copper regions.
 - The current checks and exporters do not establish manufacturing readiness.
 
 The [capability inventory](docs/capabilities.md) separates available features from
@@ -117,25 +119,38 @@ the longer-term direction, including familiar KiCad controls and links with Soli
 
 ### Place a part and wire it
 
-A resistor is placed on the dual LED schematic, then the Wire tool joins it to the COL_B net and the ground rail.
+A 10k resistor is chosen in the Parts Catalog and placed on the dual LED schematic, then the Wire tool joins it to the COL_B net and the ground rail.
 
 <p align="center">
-  <picture><source media="(prefers-reduced-motion: reduce)" srcset="docs/media/readme/schematic-place-and-wire-still.webp" /><img src="docs/media/readme/schematic-place-and-wire.webp" width="100%" alt="Placing a resistor R5 on the dual LED schematic and drawing two wires with the Wire tool." /></picture>
+  <picture><source media="(prefers-reduced-motion: reduce)" srcset="docs/media/readme/schematic-place-and-wire-still.webp" /><img src="docs/media/readme/schematic-place-and-wire.webp" width="100%" alt="Choosing a resistor in the Parts Catalog, placing it as R5 on the dual LED schematic and drawing two wires with the Wire tool." /></picture>
 </p>
 
 ### Route a track
 
-On the dual LED board, the Track tool routes the open COL_B connection from J2 to Q2 and the unrouted count drops to zero.
+On the dual LED board, the Track tool routes the open COL_B connection on the bottom layer from J2 to the via beside Q2, and Unrouted drops from 1 to 0.
 
 <p align="center">
-  <picture><source media="(prefers-reduced-motion: reduce)" srcset="docs/media/readme/pcb-route-track-still.webp" /><img src="docs/media/readme/pcb-route-track.webp" width="100%" alt="Routing a track with the Track tool from connector J2 to transistor Q2 on the dual LED board." /></picture>
+  <picture><source media="(prefers-reduced-motion: reduce)" srcset="docs/media/readme/pcb-route-track-still.webp" /><img src="docs/media/readme/pcb-route-track.webp" width="100%" alt="Routing a bottom-layer track with the Track tool from connector J2 to the via beside transistor Q2 on the dual LED board." /></picture>
+</p>
+
+### Simulate a multivibrator
+
+This demo uses a separate two-transistor multivibrator built with modeled transistors and a
+simulation voltage source. During transient playback at 1×, current markers flow along the
+branches, the probe readouts update, and the cursor sweeps the collector waveform as Q1 and Q2
+take turns.
+
+<p align="center">
+  <picture><source media="(prefers-reduced-motion: reduce)" srcset="docs/media/readme/simulation-transient-still.webp" /><img src="docs/media/readme/simulation-transient.webp" width="100%" alt="The Simulation workspace playing back a 6 ms transient result of an astable multivibrator beside its settings panel: current markers flow along the wires, fastest through the conducting collector branch, two collector voltage readouts change, and a cursor sweeps the square-wave collector voltage in the Waveforms pane." /></picture>
 </p>
 
 ### An agent edits through MCP
 
 The header animation shows a live MCP client driving the open editor: `view.highlight_net`,
-`schematic.set_symbol_fields` and `pcb.set_footprint_transform`. Its edits run through the
-editor's commands and share the undo history with your own. See [AI assistants and MCP](#ai-assistants-and-mcp) to connect one.
+`ui.drag` to orbit the 3D render, `view.set_board_flipped` and `view.set_render_orientation`,
+`pcb.add_drawing` for a silkscreen QR code and text, `pcb.check_design`, and `app.board_image`
+for GPU ray tracing. Its edits run through the editor's commands and share the undo history
+with your own. See [AI assistants and MCP](#ai-assistants-and-mcp) to connect one.
 
 ## How it fits together
 
@@ -152,10 +167,12 @@ uses, so a person and an agent edit one project model.
 | `crates/app` | Desktop and browser composition, canvas tools |
 | `crates/chrome` | Shared presentation primitives |
 | `crates/mcp` | Tool discovery and dispatch over the engine: a restricted live adapter and a separate headless session |
+| `crates/simulation` | Schematic circuit simulation and result mapping |
 | `crates/craft-control` | Bounded framing and authenticated local transport |
 | `crates/craft-agents` | Coding agents and model endpoints for the Assistant chat |
 | `crates/storage` | Native folder and archive I/O and publication |
 | `crates/geometry` · `crates/units` | Regions, solids and STEP behind a kernel-neutral API; units |
+| `crates/text` | Document text formatting and variable-token recognition |
 | `crates/board-solid` | Read-only board substrate geometry and the STEP assembly writer |
 | `crates/kicad` · `crates/altium-ascii` | KiCad schematic reader; read-only Altium ASCII schematic reader |
 | `crates/appimage` | Packs and launches the Linux AppImage |
@@ -165,12 +182,9 @@ The [code map in CONTRIBUTING.md](CONTRIBUTING.md#build-and-find-your-way-around
 
 ## Get started
 
-**Download a build:** the scheduled PCBcraft Nightly workflow builds desktop packages from `main`
-and updates the rolling [Nightly prerelease](https://github.com/tangency-labs/pcbcraft/releases/tag/nightly)
-after package checks pass ([release notes](docs/releasing.md)).
-
-**Build from source** with **Rust 1.95 or later**. From the repository root, build the desktop app
-and its companion CLI, then launch the editor:
+For a release or Nightly build, see [Download](#download). To **build from source**, use
+**Rust 1.95 or later**. From the repository root, build the desktop app and its companion CLI,
+then launch the editor:
 
 ```sh
 cargo build --locked -p pcbcraft -p pcbcraft-cli

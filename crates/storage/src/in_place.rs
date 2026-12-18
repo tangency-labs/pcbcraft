@@ -97,6 +97,11 @@ impl Baseline {
         self.documents.as_deref()
     }
 
+    /// The archive's exact bytes; empty for a folder.
+    pub fn bytes(&self) -> &Arc<[u8]> {
+        &self.bytes
+    }
+
     /// Whether the archive lacks a current manifest, which its next save adds.
     pub fn needs_manifest(&self) -> bool {
         self.needs_manifest
@@ -128,13 +133,37 @@ impl Baseline {
         previous: Option<&Arc<Project>>,
         checkpoint: &mut impl FnMut(&str) -> Result<(), String>,
     ) -> Result<(Arc<Project>, Baseline), SaveError> {
+        self.save_inner(snapshot, previous, false, checkpoint).map(|(snapshot, target, _)| (snapshot, target))
+    }
+
+    /// Write `snapshot` back to this location like [`Self::save`], and when an existing archive
+    /// is replaced return a temporary sibling hard link to the published file (not an open
+    /// handle) so a background history writer can verify identity before rotating a `.bak` copy.
+    /// A failed hard link skips only the witness, never the project save.
+    pub fn save_with_witness(
+        &self,
+        snapshot: Arc<Project>,
+        previous: Option<&Arc<Project>>,
+        checkpoint: &mut impl FnMut(&str) -> Result<(), String>,
+    ) -> Result<(Arc<Project>, Baseline, Option<tempfile::TempPath>), SaveError> {
+        self.save_inner(snapshot, previous, true, checkpoint)
+    }
+
+    /// Shared publication path for [`Self::save`] and [`Self::save_with_witness`].
+    fn save_inner(
+        &self,
+        snapshot: Arc<Project>,
+        previous: Option<&Arc<Project>>,
+        create_witness: bool,
+        checkpoint: &mut impl FnMut(&str) -> Result<(), String>,
+    ) -> Result<(Arc<Project>, Baseline, Option<tempfile::TempPath>), SaveError> {
         let mut target = self.clone();
         // After a published failure the folder holds the committed layout, so plan against it;
         // retained bytes still come from `documents`, which pairs with `previous`.
         let layout = target.committed.as_deref().or(target.documents.as_deref());
         let snapshot = crate::layout::prepare(snapshot, (target.encoding == Encoding::Json).then_some(target.path.as_path()), layout)?;
         let unchanged = previous.is_some_and(|old| Arc::ptr_eq(old, &snapshot));
-        if target.encoding == Encoding::Zip {
+        let witness = if target.encoding == Encoding::Zip {
             let bytes = if unchanged && !target.needs_upgrade {
                 target.bytes.clone()
             } else {
@@ -143,10 +172,11 @@ impl Baseline {
                 target.documents = Some(Arc::new(documents));
                 Arc::from(bytes)
             };
-            publish(&target.path, previous.map(|_| target.bytes.as_ref()), &bytes, || checkpoint("staged"))?;
+            let witness = publish(&target.path, previous.map(|_| target.bytes.as_ref()), &bytes, create_witness, checkpoint)?;
             target.needs_manifest = false;
             target.needs_upgrade = false;
             target.bytes = bytes;
+            witness
         } else {
             let documents = working_documents(&snapshot, previous, target.documents.as_deref())?;
             if let Err(failure) =
@@ -158,8 +188,9 @@ impl Baseline {
             target.needs_upgrade = false;
             target.documents = Some(Arc::new(documents));
             target.committed = None;
-        }
-        Ok((snapshot, target))
+            None
+        };
+        Ok((snapshot, target, witness))
     }
 
     /// Take the archive's writer lock, for a caller that must keep the published archive from
@@ -276,7 +307,7 @@ pub fn create(
         if deflated && decode_packed(&target.bytes)?.documents != documents {
             return Err("The archive did not reproduce the saved project documents.".into());
         }
-        publish(&target.path, None, &target.bytes, || Ok(()))?;
+        publish(&target.path, None, &target.bytes, false, &mut |_| Ok(()))?;
     } else {
         crate::folder::save(&target.path, None, &documents, &mut |_| Ok(()))?;
     }
@@ -348,15 +379,22 @@ fn existing(path: &Path) -> Result<Option<Vec<u8>>, String> {
 /// A lock held by another writer fails at once rather than waiting.
 fn lock_archive(path: &Path) -> Result<File, String> {
     let lock = crate::open_archive_save_lock(path).map_err(|error| format!("Could not open save lock: {error}"))?;
-    lock.try_lock().map_err(|error| format!("Could not lock project for saving: {error}"))?;
+    crate::try_lock(&lock).map_err(|error| format!("Could not lock project for saving: {error}"))?;
     Ok(lock)
 }
 
 /// Serialize writers using a persistent sibling lock. Stage, flush, check the destination again,
 /// then atomically publish. Preserve Unix permissions on replacement and leave an unchanged file
-/// untouched; the lock is taken before that check, so a held lock refuses even an unchanged save. `expected` is the archive's bytes at the baseline, or `None` for a new archive; a
-/// mismatch refuses the save before anything is replaced.
-fn publish(path: &Path, expected: Option<&[u8]>, bytes: &[u8], after_staging: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+/// untouched; the lock is taken before that check, so a held lock refuses even an unchanged save.
+/// `expected` is the archive's bytes at the baseline, or `None` for a new archive; a mismatch
+/// refuses the save before anything is replaced.
+fn publish(
+    path: &Path,
+    expected: Option<&[u8]>,
+    bytes: &[u8],
+    create_witness: bool,
+    checkpoint: &mut impl FnMut(&str) -> Result<(), String>,
+) -> Result<Option<tempfile::TempPath>, String> {
     let verify = || {
         if existing(path)?.as_deref() != expected {
             let message = if expected.is_some() {
@@ -371,13 +409,13 @@ fn publish(path: &Path, expected: Option<&[u8]>, bytes: &[u8], after_staging: im
     // Take the writer lock first, so an unchanged save is refused under contention too.
     let _lock = lock_archive(path)?;
     if expected == Some(bytes) {
-        return verify();
+        return verify().map(|()| None);
     }
     let parent = path.parent().ok_or("Project file has no parent directory")?;
 
     let mut staged = tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
     staged.write_all(bytes).and_then(|()| staged.as_file().sync_all()).map_err(|error| format!("Could not stage project: {error}"))?;
-    after_staging()?;
+    checkpoint("staged")?;
     #[cfg(unix)]
     if expected.is_some() {
         let metadata = fs::symlink_metadata(path).map_err(|error| format!("Could not read project permissions: {error}"))?;
@@ -391,12 +429,25 @@ fn publish(path: &Path, expected: Option<&[u8]>, bytes: &[u8], after_staging: im
             .map_err(|error| format!("Could not preserve project permissions: {error}"))?;
     }
     verify()?;
+    checkpoint("verified")?;
+    // Pin the staged file's identity without keeping it open after publication. A failed
+    // link (for example on FAT) skips only the sibling backup, never the project save.
+    let witness = if create_witness && expected.is_some() {
+        tempfile::Builder::new()
+            .prefix(".pcbcraft-backup-")
+            .make_in(parent, |name| fs::hard_link(staged.path(), name))
+            .ok()
+            .map(tempfile::NamedTempFile::into_temp_path)
+    } else {
+        None
+    };
     if expected.is_some() {
         staged.persist(path).map_err(|error| format!("Could not replace project: {error}"))?;
     } else {
         staged.persist_noclobber(path).map_err(|error| format!("Could not publish project: {error}"))?;
     }
-    Ok(())
+    checkpoint("published")?;
+    Ok(witness)
 }
 
 #[cfg(test)]

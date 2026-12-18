@@ -22,6 +22,7 @@ pub fn session() -> Result<Session, Box<dyn std::error::Error>> {
                     center: Point { x_nm: 20_000_000, y_nm: 20_000_000 },
                     diameter_nm: 6_000_000,
                     machining: Vec::new(),
+                    finished_hole: None,
                 },
             },
         },

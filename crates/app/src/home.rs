@@ -15,7 +15,16 @@ enum Action {
     NewBoard,
     Open,
     #[cfg(not(target_arch = "wasm32"))]
+    StopWaiting(u64),
+    #[cfg(not(target_arch = "wasm32"))]
+    OpenPath,
+    #[cfg(not(target_arch = "wasm32"))]
     ImportKiCad,
+    /// Start a new project from a saved one.
+    #[cfg(not(target_arch = "wasm32"))]
+    NewFromTemplate,
+    /// Import SVG or DXF artwork onto the open board.
+    ImportArtwork,
     Save,
     SaveAs,
     CloseProject,
@@ -51,7 +60,24 @@ impl PcbApp {
         self.files.recent.prepare_previews(ui.ctx());
         self.example_previews.prepare(ui.ctx());
         let (mut navigation, mut start) = (None, None);
-        home::page(ui, |ui| self.home_navigation(ui, &mut navigation), |ui| self.home_start(ui, &mut start));
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut path = self.home_open_path.take();
+        home::page(
+            ui,
+            |ui| self.home_navigation(ui, &mut navigation),
+            |ui| {
+                self.home_start(
+                    ui,
+                    &mut start,
+                    #[cfg(not(target_arch = "wasm32"))]
+                    &mut path,
+                )
+            },
+        );
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.home_open_path = path;
+        }
         if let Some(action) = navigation.or(start) {
             self.home_action(ui.ctx(), action);
         }
@@ -78,8 +104,14 @@ impl PcbApp {
             rows.push(("home:save_as", "Save As…", key(keymap::FILE_SAVE_AS), can_save, Some(Action::SaveAs)));
         }
         #[cfg(not(target_arch = "wasm32"))]
-        rows.insert(3, ("home:import_kicad", "Import…", String::new(), file_ready, Some(Action::ImportKiCad)));
-        let first_save = if IN_BROWSER { 3 } else { 4 };
+        {
+            rows.insert(2, ("home:new_from_template", "New from Template…", String::new(), file_ready, Some(Action::NewFromTemplate)));
+            rows.insert(4, ("home:import_kicad", "Import…", String::new(), file_ready, Some(Action::ImportKiCad)));
+        }
+        let can_import_artwork = self.can_import_artwork();
+        let artwork_row = if IN_BROWSER { 3 } else { 5 };
+        rows.insert(artwork_row, ("home:import_artwork", "Import Artwork…", String::new(), can_import_artwork, Some(Action::ImportArtwork)));
+        let first_save = artwork_row + 1;
         #[cfg(not(target_arch = "wasm32"))]
         if self.session.project().is_none() {
             rows.push(("home:recovery", "Recover unsaved work…", String::new(), file_ready, Some(Action::Recovery)));
@@ -97,8 +129,11 @@ impl PcbApp {
                 home::separator(ui);
             }
             let row = home::nav_row(ui, id, label, &shortcut, picked.is_none(), enabled);
+            if picked == Some(Action::ImportArtwork) {
+                pcbcraft_chrome::automation::publish_enabled(ui, &row, id, enabled);
+            }
             #[cfg(not(target_arch = "wasm32"))]
-            if matches!(picked, Some(Action::ImportKiCad | Action::Recovery)) {
+            if matches!(picked, Some(Action::ImportKiCad | Action::NewFromTemplate | Action::Recovery)) {
                 pcbcraft_chrome::automation::publish_enabled(ui, &row, id, enabled);
             }
             if row.clicked() {
@@ -109,8 +144,38 @@ impl PcbApp {
 
     /// The Start section: project actions, desktop history from successful file jobs, then the
     /// bundled examples, so a returning user's recent work stays at the top.
-    fn home_start(&self, ui: &mut Ui, action: &mut Option<Action>) {
+    fn home_start(&self, ui: &mut Ui, action: &mut Option<Action>, #[cfg(not(target_arch = "wasm32"))] path: &mut Option<String>) {
         home::heading(ui, "Start", "Create a schematic or PCB, or open a saved project.");
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(activity) = self.files.home_activity() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(activity);
+                if self.waiting.is_none()
+                    && let Some(id) = self.files.abandonable_operation()
+                    && pcbcraft_chrome::controls::named_button(ui, true, "Stop waiting", "home:stop_waiting").clicked()
+                {
+                    *action = Some(Action::StopWaiting(id));
+                }
+            });
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if !self.files.busy()
+            && let Some(value) = path
+        {
+            let field = pcbcraft_chrome::properties::named_text(ui, "Project path", value, "home:project_path");
+            let valid = std::path::Path::new(value.trim()).is_absolute();
+            let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let mut dismiss = false;
+            ui.horizontal(|ui| {
+                if pcbcraft_chrome::controls::named_button(ui, valid, "Open by path", "home:open_path").clicked() || (valid && enter) {
+                    *action = Some(Action::OpenPath);
+                }
+                dismiss = pcbcraft_chrome::controls::button(ui, "Dismiss").clicked();
+            });
+            if dismiss {
+                *path = None;
+            }
+        }
         let open_caption = if IN_BROWSER {
             "Choose a .pc project file".to_owned()
         } else if let Some(shortcut) = self.keymap.display_for(keymap::FILE_OPEN) {
@@ -191,17 +256,12 @@ impl PcbApp {
         home::section(ui, "Example projects", |ui| {
             home::grid(ui, "example_projects", examples.len(), |ui, index, width| {
                 let Some(example) = examples.get(index) else { return };
-                let preview = self.example_previews.preview(example.id);
-                let state = match preview {
-                    Some(Some(preview)) if preview.is_empty() => home::PreviewState::Empty,
-                    Some(Some(_)) => home::PreviewState::Ready,
-                    Some(None) => home::PreviewState::Unavailable,
-                    None => home::PreviewState::Loading,
-                };
+                let preview = self.example_previews.preview(index);
+                let state = if preview.is_some() { home::PreviewState::Ready } else { home::PreviewState::Unavailable };
                 let card = home::ExampleCard { title: example.title, description: example.description, enabled: !self.files.busy(), preview: state };
                 let picked = home::example_card(ui, &example.target(), width, card, |painter, rect| {
-                    if let Some(Some(preview)) = preview {
-                        preview.paint(painter, rect, self.preferences.paper());
+                    if let Some(texture) = preview {
+                        crate::project_thumbnail::paint_texture(painter, rect, texture);
                     }
                 });
                 if picked.clicked() {
@@ -233,7 +293,28 @@ impl PcbApp {
             Action::NewBoard => self.unless_unsaved(super::unsaved::Then::NewBoard, ctx),
             Action::Open => self.open_project_file(ctx),
             #[cfg(not(target_arch = "wasm32"))]
+            Action::StopWaiting(id) => {
+                let opening = self.files.opening_project();
+                if let Err(error) = self.stop_waiting_for_file(Some(id)) {
+                    self.message = Some(error);
+                } else if opening {
+                    self.home_open_path.get_or_insert_with(String::new);
+                }
+                ctx.request_repaint();
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Action::OpenPath => {
+                if !self.files.busy()
+                    && let Some(path) = self.home_open_path.as_deref()
+                {
+                    self.unless_unsaved(super::unsaved::Then::OpenRecent(path.trim().into()), ctx);
+                }
+            }
+            #[cfg(not(target_arch = "wasm32"))]
             Action::ImportKiCad => self.request_kicad_import(ctx),
+            #[cfg(not(target_arch = "wasm32"))]
+            Action::NewFromTemplate => self.new_from_template(ctx),
+            Action::ImportArtwork => self.open_artwork_import(),
             Action::Save => {
                 self.home = false;
                 self.primary_save(ctx);

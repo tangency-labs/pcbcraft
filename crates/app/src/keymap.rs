@@ -69,9 +69,14 @@ pub const SCHEMATIC_EDIT: &str = "schematic.edit";
 pub const SCHEMATIC_DATASHEET: &str = "schematic.datasheet";
 pub const SCHEMATIC_NO_CONNECT: &str = "schematic.no_connect";
 pub const SCHEMATIC_LEAVE_SHEET: &str = "schematic.leave_sheet";
+pub const SCHEMATIC_FIND_REPLACE: &str = "schematic.find_replace";
 
 // Board
 pub const BOARD_ROUTE: &str = "board.route";
+/// Start Route › Pair, which routes both tracks of a differential pair together.
+pub const BOARD_ROUTE_PAIR: &str = "board.route_pair";
+/// Start Route › Track group, which routes several nets side by side.
+pub const BOARD_ROUTE_GROUP: &str = "board.route_group";
 pub const BOARD_VIA: &str = "board.via";
 pub const BOARD_MEASURE: &str = "board.measure";
 pub const BOARD_POUR_COPPER: &str = "board.pour_copper";
@@ -86,6 +91,24 @@ pub const BOARD_ROTATE_CW: &str = "board.rotate_cw";
 pub const BOARD_FLIP: &str = "board.flip";
 pub const BOARD_SELECT_CONNECTED: &str = "board.select_connected";
 pub const BOARD_DRAG_TRACK: &str = "board.drag_track";
+/// Switch between an angle and a step sideways while routing a differential pair.
+pub const BOARD_ROUTE_OFFSET: &str = "board.route_offset";
+/// Make the corner radius larger while routing.
+pub const BOARD_RADIUS_UP: &str = "board.corner_radius_up";
+/// Make the corner radius smaller while routing; below half the track width the corners are sharp.
+pub const BOARD_RADIUS_DOWN: &str = "board.corner_radius_down";
+/// Switch between 45° and 90° corners while routing.
+pub const BOARD_ROUTE_CORNERS: &str = "board.route_corners";
+pub const BOARD_VIEW_PRESET_ALL: &str = "board.view_preset_all";
+pub const BOARD_VIEW_PRESET_TOP: &str = "board.view_preset_top";
+pub const BOARD_VIEW_PRESET_BOTTOM: &str = "board.view_preset_bottom";
+pub const BOARD_VIEW_PRESET_INNER: &str = "board.view_preset_inner";
+pub const BOARD_VIEW_PRESET_TOP_ASSEMBLY: &str = "board.view_preset_top_assembly";
+pub const BOARD_VIEW_PRESET_BOTTOM_ASSEMBLY: &str = "board.view_preset_bottom_assembly";
+pub const BOARD_VIEW_PRESET_SAVED_1: &str = "board.view_preset_saved_1";
+pub const BOARD_VIEW_PRESET_SAVED_2: &str = "board.view_preset_saved_2";
+pub const BOARD_VIEW_PRESET_SAVED_3: &str = "board.view_preset_saved_3";
+pub const BOARD_VIEW_PRESET_SAVED_4: &str = "board.view_preset_saved_4";
 
 // Library Editors
 pub const LIBRARY_PLACE_PIN_PAD: &str = "library.place_pin_pad";
@@ -290,6 +313,19 @@ const fn read_only(id: &'static str, section: &'static str, label: &'static str,
 }
 
 /// Static catalog of every shortcut registered in PCBCraft.
+/// Actions whose default shortcut came after users could save their own, with the scope it applies
+/// in. On load, a saved shortcut of another action that uses such a default keeps it, and the newer
+/// action starts unbound until the chord is free again.
+const NEWER_DEFAULTS: [(&str, Scope); 7] = [
+    (BOARD_ROUTE_PAIR, Scope::Board),
+    (BOARD_ROUTE_GROUP, Scope::Board),
+    (BOARD_ROUTE_OFFSET, Scope::Board),
+    (BOARD_RADIUS_UP, Scope::Board),
+    (BOARD_RADIUS_DOWN, Scope::Board),
+    (BOARD_ROUTE_CORNERS, Scope::Board),
+    (SCHEMATIC_FIND_REPLACE, Scope::Schematic),
+];
+
 pub const SHORTCUTS: &[ShortcutSpec] = &[
     // File
     desktop(FILE_NEW, "File", "New project", &["Ctrl+N"], Scope::Everywhere),
@@ -332,8 +368,11 @@ pub const SHORTCUTS: &[ShortcutSpec] = &[
     spec(SCHEMATIC_DATASHEET, "Schematic", "Open component datasheet", &["D"], Scope::Schematic),
     spec(SCHEMATIC_NO_CONNECT, "Schematic", "Mark no connect", &["Q"], Scope::Schematic),
     spec(SCHEMATIC_LEAVE_SHEET, "Schematic", "Leave sheet", &["Alt+Backspace"], Scope::Schematic),
+    spec(SCHEMATIC_FIND_REPLACE, "Schematic", "Find and replace", &["Ctrl+Alt+F"], Scope::Schematic),
     // Board
     spec(BOARD_ROUTE, "Board", "Route track", &["X"], Scope::Board),
+    spec(BOARD_ROUTE_PAIR, "Board", "Route differential pair", &["6"], Scope::Board),
+    spec(BOARD_ROUTE_GROUP, "Board", "Route track group", &["Shift+X"], Scope::Board),
     spec(BOARD_VIA, "Board", "Place via", &["Ctrl+Shift+X"], Scope::Board),
     spec(BOARD_MEASURE, "Board", "Measure distance", &["Ctrl+Shift+M"], Scope::Board),
     spec(BOARD_POUR_COPPER, "Board", "Pour copper", &["B"], Scope::Board),
@@ -348,6 +387,20 @@ pub const SHORTCUTS: &[ShortcutSpec] = &[
     spec(BOARD_FLIP, "Board", "Flip", &["F"], Scope::Board),
     spec(BOARD_SELECT_CONNECTED, "Board", "Select connected copper", &["U"], Scope::Board),
     spec(BOARD_DRAG_TRACK, "Board", "Drag track segment", &["D"], Scope::Board),
+    spec(BOARD_ROUTE_OFFSET, "Board", "Turn or step sideways while routing", &["O"], Scope::Board),
+    spec(BOARD_RADIUS_UP, "Board", "Larger corner radius while routing", &["Period"], Scope::Board),
+    spec(BOARD_RADIUS_DOWN, "Board", "Smaller corner radius while routing", &["Comma"], Scope::Board),
+    spec(BOARD_ROUTE_CORNERS, "Board", "Switch 45° and 90° corners while routing", &["Ctrl+Slash"], Scope::Board),
+    spec(BOARD_VIEW_PRESET_ALL, "Board", "View preset: all layers", &[], Scope::Board),
+    spec(BOARD_VIEW_PRESET_TOP, "Board", "View preset: top side", &[], Scope::Board),
+    spec(BOARD_VIEW_PRESET_BOTTOM, "Board", "View preset: bottom side", &[], Scope::Board),
+    spec(BOARD_VIEW_PRESET_INNER, "Board", "View preset: inner copper", &[], Scope::Board),
+    spec(BOARD_VIEW_PRESET_TOP_ASSEMBLY, "Board", "View preset: top assembly", &[], Scope::Board),
+    spec(BOARD_VIEW_PRESET_BOTTOM_ASSEMBLY, "Board", "View preset: bottom assembly", &[], Scope::Board),
+    spec(BOARD_VIEW_PRESET_SAVED_1, "Board", "View preset: saved 1", &[], Scope::Board),
+    spec(BOARD_VIEW_PRESET_SAVED_2, "Board", "View preset: saved 2", &[], Scope::Board),
+    spec(BOARD_VIEW_PRESET_SAVED_3, "Board", "View preset: saved 3", &[], Scope::Board),
+    spec(BOARD_VIEW_PRESET_SAVED_4, "Board", "View preset: saved 4", &[], Scope::Board),
     // Library Editors
     spec(LIBRARY_PLACE_PIN_PAD, "Library Editors", "Place pin / pad", &["P"], Scope::LibraryEditor),
     spec(LIBRARY_PLACE_LINE, "Library Editors", "Draw line", &["L"], Scope::LibraryEditor),
@@ -476,7 +529,26 @@ impl Keymap {
             };
             keymap.set_keys(spec, keys);
         }
+        // Saved shortcuts take priority over newly introduced defaults, in the new action's scope.
+        let mut suppressed = Vec::new();
+        for (id, scope) in NEWER_DEFAULTS {
+            let defaults = keymap.keys(id);
+            if !keymap.custom.contains_key(id)
+                && SHORTCUTS.iter().any(|spec| {
+                    scopes_clash(spec.scope, scope) && keymap.custom.get(spec.id).is_some_and(|keys| keys.iter().any(|key| defaults.contains(key)))
+                })
+            {
+                suppressed.push(id);
+                keymap.custom.insert(id.to_owned(), Vec::new());
+            }
+        }
         keymap.drop_conflicting_overrides();
+        for id in suppressed {
+            keymap.custom.remove(id);
+            if keymap.first_conflict().is_some() {
+                keymap.custom.insert(id.to_owned(), Vec::new());
+            }
+        }
         keymap
     }
 
@@ -1242,12 +1314,17 @@ mod tests {
         assert_eq!(canonical_key("Ctrl+NotAKey"), None);
         assert_eq!(canonical_key(&"A".repeat(MAX_KEY_BYTES + 1)), None);
 
-        // Platform chord formatting via solidcraft_ui_kit::chord_label_for_platform.
+        // Platform chord formatting via pcbcraft_chrome::chord_label_for_platform.
         assert_eq!(pcbcraft_chrome::chord_label_for_platform("Ctrl+Shift+S", true), "Cmd+Shift+S");
         assert_eq!(pcbcraft_chrome::chord_label_for_platform("Alt+Backspace", true), "Option+Backspace");
         assert_eq!(pcbcraft_chrome::chord_label_for_platform("Ctrl+Cmd+K", true), "Ctrl+Cmd+K");
         assert_eq!(pcbcraft_chrome::chord_label_for_platform("Ctrl+Shift+S", false), "Ctrl+Shift+S");
         assert_eq!(pcbcraft_chrome::chord_label_for_platform("Alt+Backspace", false), "Alt+Backspace");
+        // Punctuation keys show their character.
+        assert_eq!(pcbcraft_chrome::chord_label_for_platform("Ctrl+Slash", false), "Ctrl+/");
+        assert_eq!(pcbcraft_chrome::chord_label_for_platform("Ctrl+Slash", true), "Cmd+/");
+        assert_eq!(pcbcraft_chrome::chord_label_for_platform("Period", false), ".");
+        assert_eq!(pcbcraft_chrome::chord_label_for_platform("Ctrl+Plus", false), "Ctrl+Plus");
     }
 
     #[test]
@@ -1741,6 +1818,22 @@ mod tests {
         assert_eq!(km.keys(BOARD_PREV_LAYER), vec!["Minus"]);
     }
 
+    /// Pair shortcuts leave pre-existing board and schematic assignments intact across reloads.
+    #[test]
+    fn pair_defaults_preserve_saved_keys() {
+        let saved = Keymap::load(&json!({BOARD_MOVE:"6",SCHEMATIC_MOVE:"End"}));
+        let loaded = Keymap::load(&saved.prefs());
+        assert_eq!(loaded.keys(BOARD_MOVE), ["6"]);
+        assert_eq!(loaded.keys(SCHEMATIC_MOVE), ["End"]);
+        assert!(loaded.keys(BOARD_ROUTE_PAIR).is_empty());
+        let group = Keymap::load(&json!({"board.move":"Shift+X"}));
+        assert_eq!(group.keys("board.move"), ["Shift+X"]);
+        assert!(group.keys(BOARD_ROUTE_GROUP).is_empty());
+        let restored = Keymap::load(&json!({"board.move":["Shift+X","X"]}));
+        assert_eq!(restored.keys(BOARD_ROUTE_GROUP), ["Shift+X"]);
+        assert_eq!(Keymap::default().keys(BOARD_ROUTE_PAIR), ["6"]);
+    }
+
     #[test]
     fn loading_rejects_exact_conflicts_and_keeps_explicit_transfers() {
         // A saved override duplicating an uncleared binding is dropped, whichever comes first.
@@ -1765,6 +1858,17 @@ mod tests {
         let mut km = Keymap::default();
         assert_eq!(km.bind(BOARD_FLIP, "R", true), Ok(()));
         assert_eq!(Keymap::parse(&km.to_text()), km);
+    }
+
+    /// A shortcut saved before Find and replace had a default keeps its chord: Save on Ctrl+Alt+F
+    /// stays, and Find and replace starts unbound; without that clash it gets its default.
+    #[test]
+    fn a_saved_shortcut_keeps_the_find_and_replace_chord() {
+        let saved = Keymap::load(&json!({ FILE_SAVE: "Ctrl+Alt+F" }));
+        assert_eq!(saved.keys(FILE_SAVE), ["Ctrl+Alt+F"]);
+        assert!(saved.keys(SCHEMATIC_FIND_REPLACE).is_empty());
+        assert_eq!(Keymap::load(&json!({})).keys(SCHEMATIC_FIND_REPLACE), ["Ctrl+Alt+F"]);
+        assert_eq!(Keymap::load(&json!({ FILE_SAVE: "Ctrl+Alt+S" })).keys(SCHEMATIC_FIND_REPLACE), ["Ctrl+Alt+F"]);
     }
 
     #[test]

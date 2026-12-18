@@ -237,14 +237,117 @@ fn board_previews_cancel_without_partial_mutation() {
     }
 }
 
-/// Ordinary drawing actions remain available beside circular copper. Circular clipboard
-/// fragments are still refused, and cancellation/history leave the arc unchanged.
+/// Canvas handlers carry circular arcs through the engine's mixed commands: Select all includes
+/// them, a mixed group move starts, Delete and an original-position paste are one undoable step
+/// each, and Copy publishes no edit.
+#[test]
+fn arc_canvas_clipboard_edits_are_single_undoable_steps() {
+    use pcbcraft_engine::board::{arc::SET_ARCS, setup::LayerPurpose};
+
+    let mut h = board();
+    let app = h.state_mut();
+    let target = app.views.active.board.target.unwrap();
+    let layers = app.session.project().unwrap().board_view(target).unwrap().layers();
+    let outline = layers.iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
+    let copper = layers.iter().find(|l| l.purpose == LayerPurpose::Copper).unwrap().id;
+    for y in [10_000_000, 12_000_000] {
+        app.session
+            .apply(
+                ADD_DRAWING,
+                &json!({"board":target.board,"layer":outline,"closed":false,
+            "points":[{"x_nm":0,"y_nm":y},{"x_nm":10_000_000,"y_nm":y}],"expected_revision":app.session.revision()}),
+            )
+            .unwrap();
+    }
+    let linear = app.session.snapshot().unwrap();
+    let drawings: BTreeSet<_> = linear.board_view(target).unwrap().drawings().iter().map(|d| d.id).collect();
+    let arc = Uuid::from_u128(1);
+    app.session
+        .apply(
+            SET_ARCS,
+            &json!({"board":target.board,"arcs":[{
+        "id":arc,"layer":copper,"width_nm":250_000,"center":{"x_nm":0,"y_nm":0},
+        "start":{"x_nm":5_000_000,"y_nm":0},"end":{"x_nm":0,"y_nm":5_000_000},"direction":"clockwise"}],
+        "expected_revision":app.session.revision()}),
+        )
+        .unwrap();
+    let curved = app.session.snapshot().unwrap();
+    let external = BoardFragment::capture(&curved, &BoardSelection { arcs: [arc].into(), ..Default::default() }, false).unwrap().to_text().unwrap();
+    let ctx = Context::default();
+    assert_eq!(summary(&BoardFragment::from_text(&external).unwrap()), "0 footprints · 0 graphics · 0 tracks · 1 circular track · 0 vias");
+    // Rotate turns an arc by itself, not while graphics or zones are selected with it.
+    let turn = |others: bool| {
+        let source = app.views.active.input(&app.session).unwrap();
+        crate::board_tracks::arc_turn(curved.board_view(target).unwrap(), &BTreeSet::from([arc]), others, 90, false, source).unwrap()
+    };
+    assert!(turn(false).is_ok() && turn(true).is_err());
+
+    app.message = None;
+    app.select_all_board();
+    assert_eq!(app.message, None);
+    let all = selection(&app.views.active.board, &curved);
+    assert_eq!(all.arcs, BTreeSet::from([arc]));
+    assert_eq!(all.drawings, drawings);
+    assert!(!all.footprints.is_empty());
+
+    // A group with a footprint moves too, because no arc ends on one of its pads.
+    app.views.active.board.move_requested = true;
+    let id = app.views.active.id();
+    assert!(app.board_move_ready(&ctx, id, true));
+    assert_eq!(app.message, None);
+    assert!(app.views.active.board.movement.active());
+    app.views.active.board.movement = Default::default();
+
+    // Graphics and an arc form an ordinary rigid group move on an arc board.
+    let all = BoardSelection { drawings: drawings.clone(), arcs: BTreeSet::from([arc]), ..Default::default() };
+    app.select_board_items(all.clone());
+    app.message = None;
+    app.views.active.board.move_requested = true;
+    assert!(app.board_move_ready(&ctx, id, true));
+    assert_eq!(app.message, None);
+    assert!(app.views.active.board.movement.active());
+    app.views.active.board.movement = Default::default();
+
+    let revision = app.session.revision();
+    app.board_clipboard_action(&ctx, Action::Delete);
+    assert_eq!(app.message, None);
+    assert_eq!(app.session.revision(), revision + 1, "one edit removes graphics and the arc");
+    let after = app.session.project().unwrap().board_view(target).unwrap();
+    assert!(after.arc_tracks().is_empty() && after.drawings().is_empty());
+    app.session.apply("edit.undo", &serde_json::Value::Null).unwrap();
+    assert_same_content(&curved, &app.session.snapshot().unwrap());
+
+    app.select_board_items(all);
+    let revision = app.session.revision();
+    app.board_clipboard_action(&ctx, Action::Copy);
+    assert_eq!(app.message, None);
+    assert_eq!(app.session.revision(), revision, "Copy is not an edit");
+
+    // An arc fragment pastes at its original position onto a linear board as one step.
+    app.session.apply("edit.undo", &serde_json::Value::Null).unwrap();
+    assert_same_content(&linear, &app.session.snapshot().unwrap());
+    let revision = app.session.revision();
+    app.message = None;
+    app.receive_prepared_board_clipboard(external, true);
+    assert_eq!(app.message, None);
+    assert!(matches!(app.dialog, Dialog::None));
+    assert_eq!(app.session.revision(), revision + 1);
+    let pasted = app.session.project().unwrap().board_view(target).unwrap().arc_tracks().to_vec();
+    let [copy] = pasted.as_slice() else { panic!("expected one pasted arc, got {pasted:?}") };
+    assert_eq!(
+        (copy.start, copy.end, copy.center),
+        (Point { x_nm: 5_000_000, y_nm: 0 }, Point { x_nm: 0, y_nm: 5_000_000 }, Point { x_nm: 0, y_nm: 0 })
+    );
+    assert_eq!(selection(&app.views.active.board, &app.session.snapshot().unwrap()).arcs, BTreeSet::from([copy.id]), "the pasted arc is selected");
+    app.session.apply("edit.undo", &serde_json::Value::Null).unwrap();
+    assert_same_content(&linear, &app.session.snapshot().unwrap());
+}
+
+/// Ordinary drawing actions remain available beside circular copper, and cancellation and history
+/// leave the arc unchanged.
 #[test]
 fn circular_board_clipboard_supports_ordinary_objects() {
-    use pcbcraft_engine::board::{
-        arc::{SET_ARCS, UNSUPPORTED},
-        setup::LayerPurpose,
-    };
+    use pcbcraft_engine::board::{arc::SET_ARCS, setup::LayerPurpose};
     let mut h = board();
     let app = h.state_mut();
     let target = app.views.active.board.target.unwrap();
@@ -265,13 +368,6 @@ fn circular_board_clipboard_supports_ordinary_objects() {
     app.session.apply(SET_ARCS, &json!({"board":target.board,"arcs":[{"id":arc,"layer":copper,"width_nm":250_000,
         "center":{"x_nm":0,"y_nm":0},"start":{"x_nm":5_000_000,"y_nm":0},"end":{"x_nm":0,"y_nm":5_000_000},"direction":"clockwise"}],"expected_revision":app.session.revision()})).unwrap();
     let before = app.session.snapshot().unwrap();
-    let external = BoardFragment::capture(&before, &BoardSelection { arcs: [arc].into(), ..Default::default() }, false).unwrap().to_text().unwrap();
-    for special in [false, true] {
-        app.message = None;
-        app.receive_board_clipboard(external.clone(), special);
-        assert_eq!(app.message.as_deref(), Some(UNSUPPORTED));
-        assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
-    }
     app.message = None;
     app.select_all_board();
     assert!(selection(&app.views.active.board, &before).drawings.contains(&drawing));

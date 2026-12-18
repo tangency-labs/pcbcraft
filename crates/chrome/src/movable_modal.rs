@@ -148,7 +148,6 @@ pub(crate) fn show<T>(ctx: &Context, id: Id, frame: Frame, content: impl FnOnce(
 }
 
 /// The card rectangle drawn for dialog `id` in the latest pass, if it has been shown.
-#[cfg(test)]
 pub(crate) fn card_rect(ctx: &Context, id: Id) -> Option<Rect> {
     ctx.data(|data| data.get_temp::<Placement>(id.with("movable_modal"))).and_then(|placement| placement.card)
 }

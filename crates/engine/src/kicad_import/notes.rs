@@ -242,7 +242,12 @@ fn lines(text: &str, width_nm: Option<i64>, height_nm: i64) -> Vec<String> {
 
 /// How wide the native lettering of `line` is at `height_nm`.
 fn width(line: &str, height_nm: i64) -> i64 {
-    let style = crate::board::silkscreen::Settings { text_height_nm: height_nm, stroke_width_nm: (height_nm / 8).max(1), pad_clearance_nm: 0 };
+    let style = crate::board::silkscreen::Settings {
+        text_height_nm: height_nm,
+        stroke_width_nm: (height_nm / 8).max(1),
+        pad_clearance_nm: 0,
+        ..Default::default()
+    };
     let paths = crate::board::silkscreen::lettering(line, 0, style);
     let xs = paths.iter().flatten().map(|p| p.x_nm);
     xs.clone().max().unwrap_or(0) - xs.min().unwrap_or(0)

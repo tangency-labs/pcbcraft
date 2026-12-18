@@ -92,7 +92,7 @@ fn probe(dir: &Path, id: &str) -> Result<bool, String> {
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error.to_string()),
     };
-    match gate.try_lock() {
+    match crate::try_lock(&gate) {
         Ok(()) => {}
         Err(TryLockError::WouldBlock) => return Err("Recovery entries are being opened or removed. Refresh to try again.".into()),
         Err(TryLockError::Error(error)) => return Err(error.to_string()),
@@ -122,7 +122,7 @@ fn lock_entry(dir: &Path, id: &str) -> Result<Option<File>, String> {
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.to_string()),
     };
-    match lock.try_lock() {
+    match crate::try_lock(&lock) {
         Ok(()) => {
             if check_lock(&path, &lock, &metadata)? {
                 Ok(Some(lock))

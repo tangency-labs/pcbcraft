@@ -10,9 +10,12 @@ and inspects them from schematic and PCB views.
 
 ## Authored definitions
 
-The dimensional catalog has `format: "pcbcraft-net-classes/1"` and a `definitions` array.
-A definition may also carry optional [authored electrical intent](electrical-intent.md),
-which remains separate from `rules` and does not change the catalog format.
+The catalog has a `format` and a `definitions` array. It uses
+`pcbcraft-net-classes/6` when a class-to-class clearance entry exists.
+Otherwise it uses `pcbcraft-net-classes/2` with [thermal settings](#class-thermal-settings)
+and `pcbcraft-net-classes/1` without them. A definition may also carry
+optional [authored electrical intent](electrical-intent.md), which remains
+separate from `rules` and does not change the catalog format.
 Each definition has a non-nil UUID `id`, positive `revision`, editable `name` and
 sparse `rules` object. A class ID also identifies its dimensional rule set;
 individual contributions are qualified by that ID, definition revision and
@@ -50,6 +53,47 @@ internally reversed bounds or incompatible authored preferences, including via
 drill/diameter/ring relationships. It does not populate omitted fields with
 policy defaults.
 
+## Class thermal settings
+
+A definition's optional `thermal` object sets how pads of the class's nets join
+copper zones of the same net, so one class edit replaces adjusting each zone or
+pad. It mirrors the zone's own settings, with the same names, values and range:
+
+| Field | Values | Replaces the zone's |
+| --- | --- | --- |
+| `connection` | `thermal`, `solid` or `none` | `connection` |
+| `thermal_gap_nm` | 10000–10000000 nm | `thermal_gap_nm` |
+| `spoke_width_nm` | 10000–10000000 nm | `spoke_width_nm` |
+
+Each field is optional; an omitted field has no class opinion, and an empty
+object is not stored. Spoke angle is pad-relative and stays a pad or footprint
+setting. Required and prohibited pour policy and its checks are a follow-up in
+[#304](https://github.com/tangency-labs/pcbcraft/issues/304); class thermal
+settings never create zones or change zone outlines.
+
+For a pad joining a zone, each setting is taken from the first of these that
+sets it:
+
+1. The pad's own override.
+2. Its footprint's override.
+3. The classes bound to the zone's net.
+4. The zone's own setting.
+
+Classes have equal precedence among themselves. A setting on which every
+authoring class agrees resolves to that value. A setting on which they disagree
+has no class value, so the zone's own setting applies; the disagreement is
+reported, not broken by class UUID order, file order or name. Thermal settings
+apply only to the pad's relief to same-net fill. Clearance from fill to other
+nets still uses the larger of the board, object class and zone clearance, and a
+`none` connection still isolates the pad by at least the board clearance, so
+class thermal settings never weaken a hard clearance limit.
+
+Class intent follows the zone net's saved identity and its class bindings, so a
+class or assignment edit from the schematic reaches the board without an Update
+PCB step. The edit replaces only the project catalog or net registry: zone records
+and the board document are unchanged, and any completed fill becomes pending until
+the next refill, as for other class edits.
+
 ## Resolution contract
 
 `Project::resolve_net_classes(classes, board)` accepts an explicit set of class
@@ -70,7 +114,11 @@ For example, raising minimum track width above the default preference requires
 an explicit compatible preference to obtain a conflict-free result.
 
 The result includes the sorted class set, addressed board, per-property `values`,
-all applicable `contributions`, and structured `conflicts`. Contributions retain
+all applicable `contributions`, and structured `conflicts`. When a class in the
+set has thermal settings, `thermal` adds the agreed `values`, each authoring
+class's `contributions` (`rule`, `revision` and its `thermal` object) and the
+`conflicts` list of contested settings (`connection`, `thermal_gap_nm`,
+`spoke_width_nm`); it is omitted otherwise. Contributions retain
 the baseline plus each relevant class, including overridden preferences and
 weaker limits, so the decision can be explained. Each class source names its
 rule UUID and definition revision; board sources name the saved board-rule UUID,
@@ -98,17 +146,45 @@ route preferences on different objects are valid; conflicting preferences within
 one object's class set remain in that object's report and the pair's deduplicated
 conflict list. Each object retains its own dimensions rather than acquiring the
 other object's routing preferences. This slice supports board-default overrides
-only, not pair-specific exceptions or request-local weakening overrides.
+and the class-to-class minimums below, not request-local weakening overrides.
+
+### Class-to-class clearance
+
+A class can name another class and the minimum copper spacing between them, in
+its optional sparse `clearance_to` object (other class UUID to integer
+nanometres). For example, Mains needs 1.5 mm and SELV 0.2 mm on their own, but
+Mains copper must stay 6 mm from SELV copper. Before this, the only way to say so
+was to give Mains a 6 mm clearance, which also forced 6 mm between two Mains nets.
+
+`resolve_class_clearance` applies an entry when a class of one object names a
+class of the other object, in either direction. The pair clearance is the largest
+of both objects' own clearances and every applicable entry, so an entry only
+tightens; an entry smaller than either own clearance has no effect. Applicable
+entries are returned in `class_pairs` (holder `rule`, its `revision`, the `other`
+class and `value_nm`); the field is omitted when no entry applies, so other
+results are unchanged. Single-object resolution never uses entries.
+
+An entry must name a different existing class with a clearance in the
+`clearance_nm` range. `net_classes.create` accepts `clearance_to`;
+`net_classes.update` replaces it when given and keeps the current entries when it
+is omitted, and `{}` clears them. `net_classes.remove` refuses a class that
+another class's entry names, even with `rebind`, and lists those classes; change
+or clear those entries first. Routing, clearance queries, DRC and fills do not
+apply class-to-class entries yet; they still use each object's own clearance.
 
 ## Shared commands
 
 | Command | Parameters and result |
 | --- | --- |
-| `net_classes.create` | `expected_revision`, `name`, sparse `rules`; allocates one stable ID at definition revision 1 |
-| `net_classes.update` | `expected_revision`, `class`, `name`, complete replacement sparse `rules`; retains ID, increments definition revision on actual changes |
-| `net_classes.remove` | `expected_revision`, `class`, optional `rebind`; refuses referenced definitions unless all references are atomically rebound to a different existing class |
+| `net_classes.create` | `expected_revision`, `name`, sparse `rules`, optional `clearance_to` and `thermal`; allocates one stable ID at definition revision 1 |
+| `net_classes.update` | `expected_revision`, `class`, `name`, complete replacement sparse `rules`, optional complete replacements `clearance_to` and `thermal`; omitting either keeps its settings and `{}` clears them; retains ID, increments definition revision on actual changes |
+| `net_classes.remove` | `expected_revision`, `class`, optional `rebind`; refuses a class referenced by net assignments or parallel run limits unless those references are atomically rebound to a different existing class. Refuses a class named by another class's `clearance_to`, even with `rebind`. |
 | `net_classes.inspect` | No parameters; returns `net_classes` and unchanged session `revision` without preparing connectivity |
 | `net_classes.resolve` | Required `classes` UUID array, optional `board` UUID and optional `other_classes`; returns `resolution` and unchanged session `revision` |
+
+The command API version does not change: `clearance_to` is optional, `class_pairs`
+is omitted when no entry applies, and the new removal refusal applies only to
+references created by `clearance_to`.
 
 Both queries return their data through MCP `execute` even with `inspect: false`.
 Normal project inspection includes a nonempty `net_classes` catalog. Commands
@@ -135,13 +211,26 @@ The current project format stores the catalog with optional bindings,
 parameters, generated numbers, part groups, profiles, pairs, locks and authored
 electrical intent.
 Board-owned bindings use the [current instance format](native-project-storage.md#board-instance-records).
-The nonempty `net_classes` record is stored in `project.json`, with definitions sorted by UUID
-and one definition per line. It extends the existing folder/occurrence vocabulary
+The nonempty `net_classes` record is stored in `project.json`, with definitions
+sorted by UUID and one definition per line. Its format is `pcbcraft-net-classes/6`
+when at least one class has a `clearance_to` entry, with or without thermal settings.
+Readers that know only formats 1 or 2 refuse format 6 rather than drop the entries,
+and a catalog whose format does not match its entries is refused.
+The catalog extends the existing folder/occurrence vocabulary
 and permits the supported optional no-connect and persistent-net records
 together. Physical board, sheet, archive and library formats are unchanged.
 Older project headers reject class records; formats 20/21 reject missing, null,
 empty or invalid catalogs. The historical single-document encoder refuses to
 discard classes.
+
+Thermal settings are versioned by the project header and the catalog's own. While at
+least one class has them, the project is written as `pcbcraft-project/75`;
+otherwise the project keeps its earlier header. Without class-to-class entries,
+the catalog uses `pcbcraft-net-classes/2` with thermal settings and
+`pcbcraft-net-classes/1` without them. Format 2 requires a class with thermal settings and format 1 refuses them,
+so each catalog has one encoding. Project/75 likewise requires the settings and other
+project formats refuse them. An older build reports that the project was saved by a
+newer version.
 
 Inspection does not migrate a legacy snapshot. A successful authored class edit
 adopts current folder/occurrence metadata atomically when needed; Undo restores

@@ -162,7 +162,11 @@ impl PartsBrowser {
             .collect();
         match self.sort {
             Sort::Name => matches.sort_by_cached_key(|e| (e.name().to_lowercase(), e.library().to_owned())),
-            Sort::Library => matches.sort_by(|a, b| a.library().cmp(b.library())),
+            // Group a plain symbol with its packaged variants within each library.
+            // Group the starter symbols with their packaged variants. Other sources keep catalog order.
+            Sort::Library => {
+                matches.sort_by_cached_key(|e| (e.library().to_owned(), (e.library() == "basic-components").then(|| e.name().to_lowercase())))
+            }
         }
         let matches = Arc::new(matches);
         self.query_results = Some((scope, matches.clone()));

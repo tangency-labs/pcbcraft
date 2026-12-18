@@ -529,7 +529,14 @@ impl Validation {
             }
             use crate::board::footprint_rule_area::Restriction;
             if let Some(restriction) = Restriction::for_copper(object.kind)
-                && let Some(area) = query.authority().restricted_area(&object.contour, &object.layers, restriction)?
+                // The nets the copper ends up on, as the design check will see it: new copper gains
+                // a pad's net here, and a joint with a second net loses the exception.
+                && let Some(area) = query.authority().restricted_area(
+                    &object.contour,
+                    &object.layers,
+                    restriction,
+                    &self.final_geometry.items[index].intended_nets,
+                )?
             {
                 return Err(CommandError::InvalidParams(format!("The compound route violates {area}.")));
             }

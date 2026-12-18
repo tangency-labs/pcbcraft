@@ -86,6 +86,36 @@ ordinary design-check path. The report is capped separately
 from other DRC checks; consumers must validate its snapshot authority before
 showing it as current. This engine API does not schedule jobs or add a command.
 
+`board::drc::PlacementCheck` does the same for courtyard overlaps, silkscreen
+clearance (including openings it could not measure) and the optional
+hole-to-hole and hole-to-copper rules. After every update its findings equal
+the findings of those kinds in a full design check of the same snapshot and
+rules. Each update captures the courtyards, legend ink, mask openings and holes
+of the whole board again, which takes time at least linear in the board
+(index builds are n log n); each changed courtyard queries same-face
+courtyards with intersecting bounds, and any copper change repeats every
+hole's copper window query, though not its measurements. The pair and gap
+decisions are made again only where one of their inputs changed:
+
+- A pair of courtyards is decided again only if one of them changed, appeared
+  or moved.
+- A legend object keeps its findings while its strokes, face and the clearance
+  stay the same and no mask opening that changed, before or after, lies within
+  the clearance of a stroke's bounds.
+- A pair of holes is decided again only if one of them changed.
+- A hole keeps its hole-to-copper findings while no copper in its window, of its
+  own object or named by those findings changed. A change to copper counts for
+  its whole old and new contact islands.
+
+If captured order or drill-spacing rules change, that family is checked in
+full. `report()` returns the default first capped page with exact totals, and
+`report_page(Page)` reads later pages over the cached findings by `next`
+cursor or `next_offset` without re-running the check. Courtyard rule-area
+findings stay with the ordinary design check. The same refusals apply as for
+`CopperCheck`: another board, session or opening, an earlier revision, or a
+projection. A refused update keeps the previous report. Zones and circular
+copper are accepted, because none of these checks read zone fill.
+
 `probe()` replaces one source object when `intended_from` is given, or starts
 with unknown membership otherwise. It combines the intended memberships of all
 contacted obstacles before evaluating the result, so an initially unnamed probe
@@ -131,8 +161,17 @@ exhaustive shared-layer pairs on original command-built fixtures. They cover all
 supported pad shapes, rotations/reflections, fractional radii, equality and nearby
 values, through vias, differing layers, equal-name distinct nets, connected copper,
 conflicting islands, unset membership, long diagonals, coordinate limits and stale
-source authority. Existing DRC contour and scoped short-rejection regressions
-remain part of the same board suite. The tests run natively and as WebAssembly
+source authority. A live-versus-full DRC equivalence harness runs `CopperCheck`
+and `PlacementCheck` together across scripted and randomized board-edit sequences
+(including moves, rotations, flips, drawings, via protection, via nets, net
+classes, multi-layer copper, zones, circular arcs, multi-page over-cap reports,
+rule edits, and undo/redo). After each accepted edit or query change, the harness
+compares supported live reports with the corresponding findings and metadata from
+synchronous full DRC. With zones or circular arcs it checks copper refusal and
+preservation of the prior report while placement stays live. At selected steps it
+also compares the resumable and synchronous checks’ fingerprints and ordered
+findings for the seven live kinds. Existing DRC contour and scoped short-rejection
+regressions remain part of the same board suite. The tests run natively and as WebAssembly
 under WASI; the browser target is checked separately. This does not establish
 browser interaction performance or native-window endurance.
 

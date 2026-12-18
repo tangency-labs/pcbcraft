@@ -118,7 +118,7 @@ fn held_lock_refuses_an_unchanged_archive_save() {
     let (snapshot, baseline) = published(&path, Encoding::Zip);
     let before = tree(&path);
     let other = crate::open_archive_save_lock(&path).unwrap();
-    other.try_lock().unwrap();
+    crate::try_lock(&other).unwrap();
     let refused = baseline.save(snapshot.clone(), Some(&snapshot), &mut |_| Err("a refused save must not stage".to_owned())).unwrap_err();
     assert!(refused.message().contains("lock"), "{refused}");
     assert_eq!(tree(&path), before);

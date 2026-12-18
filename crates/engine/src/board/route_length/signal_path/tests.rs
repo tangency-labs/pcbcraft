@@ -17,15 +17,15 @@ use crate::{
 use serde_json::{Value, json};
 
 /// A part to place: schematic symbol, built-in footprint and terminal-to-pad mapping.
-type PartSpec<'a> = (&'a str, &'a str, Value);
+pub(crate) type PartSpec<'a> = (&'a str, &'a str, Value);
 
 /// A schematic terminal: part index and terminal number.
-type Terminal<'a> = (usize, &'a str);
+pub(crate) type Terminal<'a> = (usize, &'a str);
 
 /// Place `parts` in a row, wire `connections` (part index and terminal at each
 /// end) in the schematic, then set up a two-layer board with known thicknesses
 /// and accept the connectivity. Returns the session and each part's footprint ID.
-fn chain_fixture(parts: &[PartSpec<'_>], connections: &[(Terminal<'_>, Terminal<'_>)]) -> (Session, Vec<String>) {
+pub(crate) fn chain_fixture(parts: &[PartSpec<'_>], connections: &[(Terminal<'_>, Terminal<'_>)]) -> (Session, Vec<String>) {
     let mut session = Session::default();
     session.apply("project.new", &json!({"create_board":true})).unwrap();
     let mut symbols = Vec::new();
@@ -73,7 +73,7 @@ fn chain_fixture(parts: &[PartSpec<'_>], connections: &[(Terminal<'_>, Terminal<
 }
 
 /// A two-pad resistor with the identity mapping.
-fn resistor() -> PartSpec<'static> {
+pub(crate) fn resistor() -> PartSpec<'static> {
     ("resistor", "resistor-0402", json!({"1":"1","2":"2"}))
 }
 
@@ -90,20 +90,20 @@ fn pads(session: &Session, footprint: &str) -> Vec<(Value, Option<usize>, Point)
 }
 
 /// The only pad of `footprint` that is on a net.
-fn netted_pad(session: &Session, footprint: &str) -> (Value, usize, Point) {
+pub(crate) fn netted_pad(session: &Session, footprint: &str) -> (Value, usize, Point) {
     let netted: Vec<_> = pads(session, footprint).into_iter().filter_map(|(address, net, center)| net.map(|net| (address, net, center))).collect();
     assert_eq!(netted.len(), 1, "{footprint} has one connected pad");
     netted.into_iter().next().unwrap()
 }
 
 /// The pad of `footprint` on `net`.
-fn pad_on(session: &Session, footprint: &str, net: usize) -> (Value, Point) {
+pub(crate) fn pad_on(session: &Session, footprint: &str, net: usize) -> (Value, Point) {
     pads(session, footprint).into_iter().find(|(_, membership, _)| *membership == Some(net)).map(|(address, _, center)| (address, center)).unwrap()
 }
 
 /// Route a U between two pad centres that leaves both vertically by `depth`;
 /// returns its length.
-fn route_u(session: &mut Session, a: Point, b: Point, depth: i64) -> i64 {
+pub(crate) fn route_u(session: &mut Session, a: Point, b: Point, depth: i64) -> i64 {
     let layer = copper_layers(session)[0];
     let turn = a.y_nm + depth;
     let points = [a, Point { x_nm: a.x_nm, y_nm: turn }, Point { x_nm: b.x_nm, y_nm: turn }, b];
@@ -123,17 +123,17 @@ fn measure(session: &mut Session, from: &Value, to: &Value, through: Option<&[&s
 /// Three resistors in a row: R1 pad 2 drives net N1 to R2 pad 1, and R2 pad 2
 /// carries net N2 to R3 pad 1. Returns the session, footprints, the end pads
 /// with their centres, and R2's pads on N1 and N2 with their centres.
-struct Chain {
-    session: Session,
-    footprints: Vec<String>,
-    from: (Value, Point),
-    to: (Value, Point),
-    entry: (Value, Point),
-    exit: (Value, Point),
+pub(crate) struct Chain {
+    pub session: Session,
+    pub footprints: Vec<String>,
+    pub from: (Value, Point),
+    pub to: (Value, Point),
+    pub entry: (Value, Point),
+    pub exit: (Value, Point),
 }
 
 /// Build [`Chain`], with an optional fourth resistor in parallel with R2.
-fn chain(parallel: bool) -> Chain {
+pub(crate) fn chain(parallel: bool) -> Chain {
     let mut parts = vec![resistor(), resistor(), resistor()];
     let mut connections = vec![((0, "2"), (1, "1")), ((1, "2"), (2, "1"))];
     if parallel {
@@ -291,7 +291,23 @@ fn a_part_pending_removal_is_never_a_series_part() {
     assert_eq!(found["series_selection"], "automatic");
 }
 
-/// A segment whose net awaits a board update cannot match its filled zones, so
+/// A series part waiting for removal still joins the nets a path can run on, so its copper
+/// stays protected until Update PCB removes it.
+#[test]
+fn chain_nets_keep_a_part_pending_removal() {
+    let Chain { mut session, footprints, from, to, .. } = chain(false);
+    let name = |pad: &Value| format!("{}:{}", pad["footprint"].as_str().unwrap(), pad["pad"].as_str().unwrap());
+    let nets = |session: &Session| super::PlacedFootprints::new(view(session)).chain_nets(&name(&from.0), &name(&to.0)).unwrap();
+    let before = nets(&session);
+    assert_eq!(before.len(), 2, "the two nets either side of the series part: {before:?}");
+    let symbol = session.project().unwrap().symbols[1].id();
+    session.apply(crate::DELETE_SYMBOL, &json!({"symbol":symbol,"expected_revision":session.revision()})).unwrap();
+    assert!(view(&session).footprints().find(|placed| placed.id == footprints[1]).unwrap().pending_removal);
+    let ends = [&footprints[0], &footprints[2]].map(|footprint| netted_pad(&session, footprint).1);
+    assert_eq!(nets(&session), std::collections::BTreeSet::from(ends), "the end nets, joined through the part");
+}
+
+/// A segment whose net awaits a board update cannot match its zones, so
 /// it is `unsupported` with that reason while the other segment is measured.
 #[test]
 fn a_segment_awaiting_a_board_update_is_unsupported() {
@@ -523,4 +539,56 @@ fn a_long_unique_chain_is_decided_by_one_bridge_search() {
     let other = super::alternative_chain(&parts, &adjacency, 0, LENGTH, &steps).expect("the detour is a second chain");
     assert_eq!(other.len(), LENGTH + 1);
     assert_eq!(other[LENGTH - 1..].iter().map(|&(part, _)| part).collect::<Vec<_>>(), [LENGTH + 3, LENGTH + 4]);
+}
+
+/// On small graphs of every shape, with parallel parts, loops and dead ends, the parts between
+/// two nets are exactly those that some chain without a repeated net uses.
+#[test]
+fn parts_between_are_those_on_any_chain() {
+    /// Add the parts of every chain from `net` to `to` that continues `chain`.
+    fn walk(pairs: &[(usize, usize)], net: usize, to: usize, crossed: &mut Vec<usize>, chain: &mut Vec<usize>, found: &mut BTreeSet<usize>) {
+        if net == to {
+            found.extend(chain.iter().copied());
+            return;
+        }
+        for (part, &(a, b)) in pairs.iter().enumerate() {
+            let next = if a == net { b } else { a };
+            if (a == net || b == net) && !crossed.contains(&next) {
+                crossed.push(next);
+                chain.push(part);
+                walk(pairs, next, to, crossed, chain, found);
+                chain.pop();
+                crossed.pop();
+            }
+        }
+    }
+    use std::collections::BTreeSet;
+    let mut state = 1_u64;
+    let mut draw = |below: usize| {
+        // A fixed sequence, so a failure repeats.
+        state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        (state >> 33) as usize % below
+    };
+    let mut sizes = BTreeSet::new();
+    for _ in 0..2_000 {
+        let nets = 2 + draw(6);
+        let pairs: Vec<_> = (0..draw(11))
+            .map(|_| {
+                let a = draw(nets);
+                (a, (a + 1 + draw(nets - 1)) % nets)
+            })
+            .collect();
+        let mut expected = BTreeSet::new();
+        walk(&pairs, 0, 1, &mut vec![0], &mut Vec::new(), &mut expected);
+        let between = super::parts_between(&graph_parts(&pairs), 0, 1);
+        sizes.insert(expected.len());
+        assert_eq!(between.len(), expected.len(), "each part is named once: {pairs:?}");
+        assert_eq!(BTreeSet::from_iter(between), expected, "{pairs:?}");
+    }
+    assert!(sizes.len() > 8, "the graphs cover none, one and many chains: {sizes:?}");
+    assert!(super::parts_between(&graph_parts(&[(0, 1)]), 0, 0).is_empty());
+
+    // Every one of many parallel chains counts, not only the first few.
+    let wide: Vec<_> = (2..42).flat_map(|net| [(0, net), (net, 1)]).collect();
+    assert_eq!(super::parts_between(&graph_parts(&wide), 0, 1).len(), 80);
 }

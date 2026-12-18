@@ -36,28 +36,32 @@ pub(super) fn idle(ui: &mut Ui, spacing_nm: i64, unit: pcbcraft_chrome::units::U
     let wire_key = keymap.display_or_empty(crate::keymap::SCHEMATIC_DRAW_WIRE);
     let symbol_key = keymap.display_or_empty(crate::keymap::SCHEMATIC_ADD_SYMBOL);
     let drawing = [
-        ("Draw wires", wire_key.as_str(), Action::Wire),
-        ("Place symbol…", symbol_key.as_str(), Action::Symbols),
-        ("Place ground", "", Action::Ground),
+        ("Draw wires", ToolIcon::Wire, wire_key.as_str(), Action::Wire),
+        ("Place symbol…", ToolIcon::Symbol, symbol_key.as_str(), Action::Symbols),
+        ("Place ground", ToolIcon::Ground, "", Action::Ground),
     ]
     .into_iter()
-    .find_map(|(label, key, action)| MenuItem::new(label).shortcut(key).show(ui).then_some(action));
+    .find_map(|(label, icon, key, action)| MenuItem::new(label).tool_icon(icon).shortcut(key).show(ui).then_some(action));
     if drawing.is_some() {
         return drawing;
     }
     menu::separator(ui);
     let select_all_key = keymap.display_or_empty(crate::keymap::EDIT_SELECT_ALL);
-    let selection = [("Select all", select_all_key.as_str(), Action::SelectAll), ("Unselect all", "", Action::UnselectAll)]
-        .into_iter()
-        .find_map(|(label, key, action)| MenuItem::new(label).shortcut(key).show(ui).then_some(action));
+    let selection = [
+        (MenuItem::new("Select all").tool_icon(ToolIcon::Select).shortcut(&select_all_key), Action::SelectAll),
+        (MenuItem::new("Unselect all"), Action::UnselectAll),
+    ]
+    .into_iter()
+    .find_map(|(row, action)| row.show(ui).then_some(action));
     if selection.is_some() {
         return selection;
     }
     menu::separator(ui);
-    if MenuItem::new("Fit schematic").show(ui) {
+    if MenuItem::new("Fit schematic").tool_icon(ToolIcon::Fit).show(ui) {
         return Some(Action::Fit);
     }
     MenuItem::new("Grid")
+        .tool_icon(ToolIcon::Grid)
         .shortcut("›")
         .submenu(ui, |ui| {
             canvas_grid::SCHEMATIC_SPACING_PRESETS_NM.into_iter().find_map(|preset| {
@@ -100,6 +104,7 @@ pub(super) fn clipboard(ui: &mut Ui, selected: bool, keymap: &crate::keymap::Key
     let paste_key = keymap.display_or_empty(crate::keymap::EDIT_PASTE);
     let paste_options_key = keymap.display_or_empty(crate::keymap::EDIT_PASTE_OPTIONS);
     let duplicate_key = keymap.display_or_empty(crate::keymap::EDIT_DUPLICATE);
+    // The ribbon's Clipboard group draws every clipboard action with its sheet glyph.
     [
         ("Copy", copy_key.as_str(), Action::Copy, selected),
         ("Cut", cut_key.as_str(), Action::Cut, selected),
@@ -108,16 +113,18 @@ pub(super) fn clipboard(ui: &mut Ui, selected: bool, keymap: &crate::keymap::Key
         ("Duplicate", duplicate_key.as_str(), Action::Duplicate, selected),
     ]
     .into_iter()
-    .find_map(|(label, key, action, enabled)| MenuItem::new(label).shortcut(key).enabled(enabled).show(ui).then_some(action))
+    .find_map(|(label, key, action, enabled)| {
+        MenuItem::new(label).tool_icon(ToolIcon::Sheet).shortcut(key).enabled(enabled).show(ui).then_some(action)
+    })
 }
 
 /// Moving selected symbols or wires to a new child sheet opens a form; nothing changes until Move.
 /// Zoom to Selection frames the selected objects and changes the view only.
 pub(super) fn split(ui: &mut Ui, selected: bool, any: bool) -> Option<Action> {
-    if MenuItem::new("Move to New Sheet…").enabled(selected).show(ui) {
+    if MenuItem::new("Move to New Sheet…").tool_icon(ToolIcon::Sheet).enabled(selected).show(ui) {
         return Some(Action::MoveToNewSheet);
     }
-    MenuItem::new("Zoom to Selection").enabled(any).show(ui).then_some(Action::ZoomToSelection)
+    MenuItem::new("Zoom to Selection").tool_icon(ToolIcon::ZoomSelection).enabled(any).show(ui).then_some(Action::ZoomToSelection)
 }
 
 /// The Align submenu of a multi-object selection's menu, followed by a divider: the Modify

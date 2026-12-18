@@ -10,11 +10,11 @@ BIN := $(TARGET_DIR)/release
 all: build
 
 build:
-	cargo build --release --locked --target-dir "$(TARGET_DIR)" -p pcbcraft -p pcbcraft-cli
+	cargo build --release --locked --target-dir "$(TARGET_DIR)" -p pcbcraft -p pcbcraft-cli -p pcbcraft-cli-bundle
 
 install: build
-	install -Dm755 -- "$(BIN)/pcbcraft" "$(DESTDIR)$(PREFIX)/bin/pcbcraft"
-	install -Dm755 -- "$(BIN)/pcbcraft-cli" "$(DESTDIR)$(PREFIX)/bin/pcbcraft-cli"
+	install -s -Dm755 -- "$(BIN)/pcbcraft" "$(DESTDIR)$(PREFIX)/bin/pcbcraft"
+	install -s -Dm755 -- "$(BIN)/pcbcraft-cli-bundle" "$(DESTDIR)$(PREFIX)/bin/pcbcraft-cli"
 	install -Dm644 -- "packaging/linux/io.tangencylabs.pcbcraft.desktop" "$(DESTDIR)$(PREFIX)/share/applications/io.tangencylabs.pcbcraft.desktop"
 	install -Dm644 -- "crates/app/assets/icon/io.tangencylabs.pcbcraft.svg" "$(DESTDIR)$(PREFIX)/share/icons/hicolor/scalable/apps/io.tangencylabs.pcbcraft.svg"
 	install -Dm644 -- "crates/app/assets/icon/io.tangencylabs.pcbcraft-256.png" "$(DESTDIR)$(PREFIX)/share/icons/hicolor/256x256/apps/io.tangencylabs.pcbcraft.png"

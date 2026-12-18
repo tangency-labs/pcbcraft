@@ -12,6 +12,7 @@ workspace = true
 
 [dependencies]
 pcbcraft-units = { workspace = true }
+pcbcraft-text = { workspace = true }
 solidcraft-ui-kit = { workspace = true }
 solidcraft-ui-text = { workspace = true }
 solidcraft-ui-registry = { workspace = true }

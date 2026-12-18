@@ -25,11 +25,11 @@ fn grid(x: i64, y: i64) -> Point {
     Point { x_nm: x * GRID_NM, y_nm: y * GRID_NM }
 }
 
-/// A project whose wire is styled with the active theme accent at the maximum drawn width through
+/// A project whose wire is styled with the drawing accent at the maximum drawn width through
 /// the shared net appearance command: the pathological case where a net color equals the selection
 /// ink and the ink is already the widest stroke.
 fn styled_harness() -> Harness<'static, PcbApp> {
-    styled_harness_with(pcbcraft_chrome::Tokens::get().accent)
+    styled_harness_with(pcbcraft_chrome::Tokens::drawing().accent)
 }
 
 /// A single-wire project whose net is styled with `color` at the maximum drawn width.
@@ -278,7 +278,7 @@ fn highlight_outlines_the_original_wire_ink() {
     h.run();
     let route = routes(&h)[0].clone();
     right_click_in(&mut h, 0, grid(8, 3));
-    let tokens = pcbcraft_chrome::Tokens::get();
+    let tokens = pcbcraft_chrome::Tokens::drawing();
     let camera = &view(&h, 1).camera;
     let width = super::active_outline_width(super::wire_width(camera, None));
     assert_painted_width(&h, 1, &route, tokens.schematic_highlight, width);
@@ -292,7 +292,7 @@ fn highlight_outlines_the_original_wire_ink() {
 /// repaint the shared result and use one undo history without changing the grid preference.
 #[test]
 fn split_wire_actions_share_history_and_keep_highlights_view_local() {
-    let ink = pcbcraft_chrome::Tokens::get();
+    let ink = pcbcraft_chrome::Tokens::drawing();
     for narrow in [false, true] {
         for source in [0, 1] {
             for (action, expected) in [
@@ -770,7 +770,7 @@ fn emphasis_cue_contrasts_with_paper_and_ink_in_both_themes() {
     let ctx = egui::Context::default();
     for dark in [false, true] {
         pcbcraft_chrome::theme::apply(&ctx, dark);
-        let tokens = pcbcraft_chrome::Tokens::get();
+        let tokens = pcbcraft_chrome::Tokens::drawing();
         for (color, width) in [
             (tokens.accent, pcbcraft_engine::nets::MAX_WIDTH_CP as f32 / 100.0),
             (tokens.error, 2.0 * pcbcraft_chrome::theme::SCHEMATIC_SYMBOL_STROKE),
@@ -797,7 +797,7 @@ fn selected_wire_paints_a_thin_outline_without_a_bright_border() {
     let points: Vec<_> = route.iter().map(|point| screen(&h, *point)).collect();
     h.state_mut().select(pcbcraft_engine::selection::Selection::one_wire(wire));
     h.run();
-    let tokens = pcbcraft_chrome::Tokens::get();
+    let tokens = pcbcraft_chrome::Tokens::drawing();
     let width = f32::from(pcbcraft_engine::nets::MAX_WIDTH_CP) / 100.0 * h.state().views.active.camera.zoom();
     assert!(painted_stroke(&h, &points, super::active_outline_width(width), tokens.accent));
     assert!(!painted_stroke(&h, &points, width + 2.0 * super::EMPHASIS_HALO, tokens.text));
@@ -835,7 +835,7 @@ fn saved_wire_width_scales_with_zoom_and_selection_has_no_white_outline() {
             h.run();
             let project = h.state().session.project().unwrap();
             let points: Vec<_> = project.wire_path(&project.wires()[0]).iter().map(|point| screen(&h, *point)).collect();
-            let tokens = pcbcraft_chrome::Tokens::get();
+            let tokens = pcbcraft_chrome::Tokens::drawing();
             let ink = egui::Color32::from_rgb(40, 180, 110);
             let width = f32::from(width_cp) / 100.0 * zoom;
             assert!(painted_stroke(&h, &points, width, ink), "selected={selected}, zoom={zoom}, width={width}");
@@ -844,6 +844,100 @@ fn saved_wire_width_scales_with_zoom_and_selection_has_no_white_outline() {
         }
     }
     assert_eq!(h.state().session.inspect()["project"], before);
+}
+
+/// A connected T stays visible in proportion to its wire, including a wide styled net.
+#[test]
+fn junction_dot_tracks_zoom_and_wire_appearance() {
+    let ink = egui::Color32::from_rgb(40, 180, 110);
+    let mut h = styled_harness_with(ink);
+    let at = grid(10, 0);
+    let session = &mut h.state_mut().session;
+    let wire = session.project().unwrap().wires()[0].id();
+    let target = session
+        .project()
+        .unwrap()
+        .net_class_target_for_endpoint(session.project().unwrap().sheet_target(), session.project().unwrap().wires()[0].endpoints()[0])
+        .unwrap()
+        .unwrap();
+    session
+        .apply(
+            DRAW_WIRE,
+            &json!({
+                "from":grid(10, 6), "to":{"wire":wire,"at":at}, "bends":[], "expected_revision":session.revision()
+            }),
+        )
+        .unwrap();
+    assert!(session.project().unwrap().junctions().any(|(_, point)| point == at));
+
+    for (width_cp, color, appearance) in [
+        (pcbcraft_engine::nets::MAX_WIDTH_CP, ink, json!({"color":[ink.r(),ink.g(),ink.b()],"width_cp":pcbcraft_engine::nets::MAX_WIDTH_CP})),
+        (pcbcraft_engine::nets::DEFAULT_WIDTH_CP, pcbcraft_chrome::Tokens::drawing().schematic_wire, Value::Null),
+    ] {
+        let session = &mut h.state_mut().session;
+        session
+            .apply(
+                pcbcraft_engine::nets::SET_APPEARANCE,
+                &json!({
+                    "target":target,"appearance":appearance,"expected_revision":session.revision()
+                }),
+            )
+            .unwrap();
+        for zoom in [0.2, 1.0, 1.6, 24.0] {
+            let camera = &mut h.state_mut().views.active.camera;
+            camera.set_zoom(zoom);
+            camera.center_on(at);
+            h.run();
+            let center = screen(&h, at);
+            let width = (f32::from(width_cp) / 100.0 * zoom).max(0.75);
+            let dot = h
+                .output()
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Circle(dot) if dot.center == center && dot.fill == color => Some(dot),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing junction dot at zoom {zoom}, width {width}"));
+            let expected_diameter = 2.5 * width + (1.5 * width).min(2.5);
+            assert!((2.0 * dot.radius - expected_diameter).abs() < 0.001, "junction diameter at zoom {zoom}, width {width}",);
+        }
+    }
+
+    let paper = h.state().preferences.paper();
+    let ink = paper.canvas;
+    let width_cp = pcbcraft_engine::nets::MAX_WIDTH_CP;
+    let session = &mut h.state_mut().session;
+    session
+        .apply(
+            pcbcraft_engine::nets::SET_APPEARANCE,
+            &json!({
+                "target":target,"appearance":{"color":[ink.r(),ink.g(),ink.b()],"width_cp":width_cp},"expected_revision":session.revision()
+            }),
+        )
+        .unwrap();
+    let width = f32::from(width_cp) / 100.0 * h.state().views.active.camera.zoom();
+    let radius = super::junction_radius(width);
+    let underlay = super::surface_underlay(egui::Stroke::new(width, ink), paper).unwrap();
+    let outer_radius = radius + (underlay.width - width) / 2.0;
+    let canvas = h.get_by_label("Schematic canvas").rect();
+    let center = screen(&h, at);
+    // Place the dot just far enough outside that only its underlay overlaps the canvas.
+    let edge_center = canvas.left() - (radius + outer_radius) / 2.0;
+    h.state_mut().views.active.camera.pan_by(vec2(edge_center - center.x, 0.0));
+    h.run();
+    let center = screen(&h, at);
+    assert!(center.x + radius < canvas.left() && center.x + outer_radius > canvas.left());
+    assert!(h.output().shapes.iter().any(|shape| matches!(
+        &shape.shape,
+        egui::Shape::Circle(dot) if dot.center == center && dot.radius == outer_radius && dot.fill == underlay.color
+    )));
+
+    h.state_mut().views.active.camera.pan_by(vec2(-outer_radius, 0.0));
+    h.run();
+    let center = screen(&h, at);
+    assert!(center.x + outer_radius < canvas.left());
+    assert!(!h.output().shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Circle(dot) if dot.center == center)));
 }
 
 /// Assert both the saved ink and its wider contrasting underlay were painted on the unselected
@@ -871,6 +965,26 @@ fn wire_surface_color(paper: impl Fn(&mut crate::preferences::Preferences)) -> e
     super::super::surface_at(project, midpoint, app.preferences.paper())
 }
 
+/// Put an A4 page on the sheet so the styled wire starts and has its midpoint outside the page's
+/// left edge and ends on the paper. Returns the wire's start, midpoint and end.
+fn place_page_across_wire(h: &mut Harness<'_, PcbApp>) -> [Point; 3] {
+    let project = h.state().session.project().unwrap();
+    let route = project.wire_path(&project.wires()[0]);
+    let &[from, to] = route.as_slice() else { panic!("expected a straight route, got {route:?}") };
+    let symbols = project.symbols();
+    assert!(symbols[0].position.x_nm < from.x_nm && from.x_nm < to.x_nm && to.x_nm < symbols[1].position.x_nm);
+    let midpoint = Point { x_nm: from.x_nm + (to.x_nm - from.x_nm) / 2, y_nm: from.y_nm };
+    let paper_at = Point { x_nm: midpoint.x_nm + (to.x_nm - midpoint.x_nm) / 2, y_nm: midpoint.y_nm - 5_000_000 };
+    let sheet = project.sheet_target().id();
+    let expected_revision = h.state().session.revision();
+    h.state_mut()
+        .session
+        .apply("sheet.set_page", &json!({"sheet":sheet,"paper":"a4","orientation":"landscape","at":paper_at,"expected_revision":expected_revision}))
+        .unwrap();
+    h.run();
+    [from, midpoint, to]
+}
+
 /// A wire crossing onto custom paper with the same colour as its ink and the light-theme text
 /// needs a visible underlay. Its midpoint is on the canvas and would miss the matching fill.
 #[test]
@@ -884,50 +998,84 @@ fn wire_crossing_canvas_and_matching_custom_paper_keeps_a_cue() {
         preferences.schematic_paper_background = PaperBackground::Custom;
         preferences.schematic_paper_color_light = Some(rgb);
     });
-    let project = h.state().session.project().unwrap();
-    let route = project.wire_path(&project.wires()[0]);
-    let [from, to] = route.as_slice() else { panic!("expected a straight route, got {route:?}") };
-    let symbols = project.symbols();
-    assert!(symbols[0].position.x_nm < from.x_nm && from.x_nm < to.x_nm && to.x_nm < symbols[1].position.x_nm);
-    let midpoint = Point { x_nm: from.x_nm + (to.x_nm - from.x_nm) / 2, y_nm: from.y_nm };
-    let paper_at = Point { x_nm: midpoint.x_nm + (to.x_nm - midpoint.x_nm) / 2, y_nm: midpoint.y_nm - 5_000_000 };
-    let sheet = project.sheet_target().id();
-    let expected_revision = h.state().session.revision();
-    h.state_mut()
-        .session
-        .apply("sheet.set_page", &json!({"sheet":sheet,"paper":"a4","orientation":"landscape","at":paper_at,"expected_revision":expected_revision}))
-        .unwrap();
-    h.run();
-
+    let [from, midpoint, to] = place_page_across_wire(&mut h);
     let app = h.state();
     let project = app.session.project().unwrap();
     let paper = app.preferences.paper();
-    assert_eq!(pcbcraft_chrome::Tokens::get().text, color);
+    assert_eq!(pcbcraft_chrome::Tokens::drawing().text, color);
     assert_ne!(paper.canvas, color);
-    assert_eq!(super::super::surface_at(project, *from, paper), paper.canvas);
-    assert_eq!(super::super::surface_at(project, midpoint, paper), paper.canvas);
-    assert_eq!(super::super::surface_at(project, *to, paper), color);
-    let points: Vec<_> = route.iter().map(|point| screen(&h, *point)).collect();
+    assert_eq!(super::super::surface_at(project, from, paper), paper.surround);
+    assert_eq!(super::super::surface_at(project, midpoint, paper), paper.surround);
+    assert_eq!(super::super::surface_at(project, to, paper), color);
+    let points = [from, to].map(|point| screen(&h, point));
     let width = f32::from(pcbcraft_engine::nets::MAX_WIDTH_CP) / 100.0 * h.state().views.active.camera.zoom();
     assert!(painted_stroke(&h, &points, width, color));
     assert!(painted_stroke(&h, &points, width + 2.0 * super::EMPHASIS_HALO, egui::Color32::WHITE));
 }
 
 /// On the default dark, uniform background the whole sheet is painted with `tokens.canvas`
-/// (#2E3440), not the shaded-paper token. A wire saved with that exact colour must still get the
+/// instead of the shaded-paper token. A wire saved with that exact colour must still get the
 /// contrasting underlay, without selection or highlight, or it vanishes into the canvas.
 #[test]
 fn default_uniform_background_canvas_colored_wire_keeps_a_cue() {
     let ctx = egui::Context::default();
     pcbcraft_chrome::theme::apply(&ctx, true);
-    let canvas = pcbcraft_chrome::Tokens::get().canvas;
-    assert_eq!(canvas, egui::Color32::from_rgb(0x2E, 0x34, 0x40), "the default dark canvas is #2E3440");
-    assert_ne!(canvas, pcbcraft_chrome::Tokens::get().schematic_paper, "the canvas differs from the shaded-paper token");
+    let canvas = pcbcraft_chrome::Tokens::drawing().canvas;
+    assert_eq!(canvas, pcbcraft_chrome::Tokens::dark().canvas);
+    assert_ne!(canvas, pcbcraft_chrome::Tokens::drawing().schematic_paper, "the canvas differs from the shaded-paper token");
 
     let h = styled_harness_with(canvas);
     assert_eq!(h.state().preferences.schematic_paper_background, crate::preferences::PaperBackground::Uniform);
     assert_eq!(h.state().preferences.paper().fill(), canvas, "uniform paper fills with the resolved canvas");
     assert_matching_wire_has_cue(&h, canvas, "default uniform canvas");
+}
+
+/// Under a shared theme the surround outside the page differs from the canvas even on a uniform
+/// page. A wire whose saved colour equals only the surround must still count as matching a
+/// surface, or the unselected part of it beyond the page edge has no underlay and disappears.
+/// Shaded and custom paper keep the same rule; a colour matching no surface needs no cue.
+#[test]
+fn wire_matching_only_the_surround_counts_as_on_a_surface() {
+    let canvas = egui::Color32::from_rgb(0xF4, 0xF1, 0xEA);
+    let surround = egui::Color32::from_rgb(0xC8, 0xC4, 0xBC);
+    let shaded = egui::Color32::from_rgb(0xE6, 0xE2, 0xD8);
+    let other = egui::Color32::from_rgb(0x20, 0x80, 0x40);
+    for fill in [None, Some(shaded)] {
+        let paper = pcbcraft_chrome::paper::Appearance { canvas, surround, paper: fill };
+        assert!(super::matches_any_surface(surround, paper), "surround-coloured wire with paper {fill:?}");
+        assert!(super::matches_any_surface(canvas, paper), "canvas-coloured wire with paper {fill:?}");
+        assert_eq!(super::matches_any_surface(shaded, paper), fill.is_some(), "paper-coloured wire with paper {fill:?}");
+        assert!(!super::matches_any_surface(other, paper), "unrelated wire with paper {fill:?}");
+    }
+}
+
+/// SolidCraft 95 draws its uniform white page over a teal surround. A wire saved in that teal and
+/// crossing the page edge is unselected, so only the underlay shows the part outside the page: the
+/// painted route has it, in a colour apart from both surfaces.
+#[test]
+fn surround_colored_wire_crossing_the_page_edge_keeps_a_cue_under_a_shared_theme() {
+    let mut preferences = crate::preferences::Preferences::default();
+    pcbcraft_chrome::theme::install_themes();
+    preferences.select_theme("solidcraft-95").unwrap();
+    let ctx = egui::Context::default();
+    pcbcraft_chrome::theme::apply_theme(&ctx, false, preferences.active_theme_file());
+    let surround = pcbcraft_chrome::Tokens::drawing().backdrop;
+
+    let mut h = styled_harness_with_paper(surround, |preferences| preferences.select_theme("solidcraft-95").unwrap());
+    let [from, midpoint, to] = place_page_across_wire(&mut h);
+    let app = h.state();
+    let project = app.session.project().unwrap();
+    let paper = app.preferences.paper();
+    assert_eq!(paper.paper, None, "the page is uniform");
+    assert_eq!(paper.surround, surround);
+    assert_ne!(paper.canvas, surround, "the theme's page and surround are distinct");
+    assert_eq!(super::super::surface_at(project, from, paper), surround);
+    assert_eq!(super::super::surface_at(project, midpoint, paper), surround);
+    assert_eq!(super::super::surface_at(project, to, paper), paper.canvas);
+    assert_matching_wire_has_cue(&h, surround, "wire leaving a shared theme's page");
+    let halo = super::emphasis_strokes(surround, 1.0)[0].1;
+    assert!(halo != surround && halo != paper.canvas, "the underlay {halo:?} shows on both sides of the page edge");
+    pcbcraft_chrome::theme::apply(&ctx, true);
 }
 
 /// A wire whose saved colour matches the resolved surface also gets the cue under Shaded and Custom
@@ -939,7 +1087,7 @@ fn shaded_and_custom_paper_matching_wires_keep_a_cue() {
 
     let shaded = |p: &mut crate::preferences::Preferences| p.schematic_paper_background = crate::preferences::PaperBackground::Shaded;
     let shaded_surface = wire_surface_color(shaded);
-    assert_eq!(shaded_surface, pcbcraft_chrome::Tokens::get().schematic_paper, "the shaded wire sits on paper");
+    assert_eq!(shaded_surface, pcbcraft_chrome::Tokens::drawing().schematic_paper, "the shaded wire sits on paper");
     let h = styled_harness_with_paper(shaded_surface, shaded);
     assert_matching_wire_has_cue(&h, shaded_surface, "shaded paper");
 

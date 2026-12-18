@@ -638,10 +638,27 @@ fn pin_name(project: &Project, terminal: Terminal) -> String {
     }
 }
 
+/// The group index of each member, and each group's name.
+type Membership = (BTreeMap<WireEndpoint, usize>, Vec<String>);
+
+/// The members of every named net in the project, whichever sheet they are on.
+fn named_membership(project: &Project) -> Membership {
+    let connectivity = project.borrowed_electrical_connectivity();
+    let mut of = BTreeMap::new();
+    let mut names = Vec::new();
+    for index in 0..connectivity.nets.len() {
+        if let Some(name) = connectivity.borrowed_net_name(index) {
+            of.extend(connectivity.endpoints(index).filter(|end| !matches!(end, WireEndpoint::Junction(_))).map(|end| (end, names.len())));
+            names.push(name.to_owned());
+        }
+    }
+    (of, names)
+}
+
 /// Every pin and named anchor of the sheet with the index of its connected group, and each
 /// group's name. An unconnected pin forms its own group named after its symbol and pin; an
 /// unnamed group is named after its first pin. Junctions are geometry and are left out.
-fn membership(project: &Project) -> (BTreeMap<WireEndpoint, usize>, Vec<String>) {
+fn membership(project: &Project) -> Membership {
     let connectivity = project.connectivity();
     let mut of = BTreeMap::new();
     let mut names = Vec::new();
@@ -666,37 +683,100 @@ fn membership(project: &Project) -> (BTreeMap<WireEndpoint, usize>, Vec<String>)
     (of, names)
 }
 
-/// How electrical membership changes from `before` to `after`: groups of pins and named
-/// anchors that were joined, split, or kept together under another name.
+/// The nets on one side of a join or split, named only as they are read, so a caller with a
+/// response budget can stop early and still give the total.
+pub(crate) struct NetGroup<'a> {
+    groups: &'a BTreeSet<usize>,
+    names: &'a [String],
+}
+
+impl<'a> NetGroup<'a> {
+    /// How many nets take part, whether or not their names are read.
+    pub(crate) fn len(&self) -> usize {
+        self.groups.len()
+    }
+
+    /// The nets' names in group order.
+    pub(crate) fn names(&self) -> impl Iterator<Item = &'a str> + use<'a> {
+        let names = self.names;
+        self.groups.iter().map(move |&group| names[group].as_str())
+    }
+}
+
+/// One change of electrical membership, borrowing its names from a [`ConnectivityDiff`].
+pub(crate) enum ConnectivityChange<'a> {
+    Joined { net: &'a str, from: NetGroup<'a> },
+    Split { net: &'a str, into: NetGroup<'a> },
+    Renamed { from: &'a str, to: &'a str },
+}
+
+/// How electrical membership changes from one project to another: groups of pins and named
+/// anchors that were joined, split, or kept together under another name. It holds group indices
+/// and one name per group; [`Self::changes`] reads the changes out of it without copying names.
+pub(crate) struct ConnectivityDiff {
+    old_names: Vec<String>,
+    new_names: Vec<String>,
+    /// The old groups that share a member with each new group.
+    sources: BTreeMap<usize, BTreeSet<usize>>,
+    /// The new groups that share a member with each old group.
+    targets: BTreeMap<usize, BTreeSet<usize>>,
+}
+
+impl ConnectivityDiff {
+    /// Compare the addressed sheets of `before` and `after` by shared pins and named anchors.
+    pub(crate) fn new(before: &Project, after: &Project) -> Self {
+        Self::between(membership(before), membership(after))
+    }
+
+    /// Match the groups of two memberships by the members they share.
+    fn between((old_of, old_names): Membership, (new_of, new_names): Membership) -> Self {
+        let mut sources: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+        let mut targets: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+        for (member, &old) in &old_of {
+            if let Some(&new) = new_of.get(member) {
+                sources.entry(new).or_default().insert(old);
+                targets.entry(old).or_default().insert(new);
+            }
+        }
+        Self { old_names, new_names, sources, targets }
+    }
+
+    /// Compare the named nets of two whole projects by the pins and named anchors on every
+    /// sheet. Unnamed nets and lone pins are left out, as only an edit of names is compared.
+    pub(crate) fn named(before: &Project, after: &Project) -> Self {
+        Self::between(named_membership(before), named_membership(after))
+    }
+
+    /// Every join in new-group order, then every split and rename in old-group order.
+    pub(crate) fn changes(&self) -> impl Iterator<Item = ConnectivityChange<'_>> {
+        let joined = self.sources.iter().filter(|(_, olds)| olds.len() > 1).map(move |(&new, olds)| ConnectivityChange::Joined {
+            net: &self.new_names[new],
+            from: NetGroup { groups: olds, names: &self.old_names },
+        });
+        let split_or_renamed = self.targets.iter().filter_map(move |(&old, news)| {
+            let net = self.old_names[old].as_str();
+            if news.len() > 1 {
+                return Some(ConnectivityChange::Split { net, into: NetGroup { groups: news, names: &self.new_names } });
+            }
+            let &new = news.first()?;
+            let alone = self.sources.get(&new).is_some_and(|olds| olds.len() == 1);
+            (alone && self.new_names[new] != net).then(|| ConnectivityChange::Renamed { from: net, to: &self.new_names[new] })
+        });
+        joined.chain(split_or_renamed)
+    }
+}
+
+/// Every connectivity change from `before` to `after` (see [`ConnectivityDiff`]) with all its
+/// net names, as the arrangement plan reports them.
 fn connectivity_changes(before: &Project, after: &Project) -> Vec<Value> {
-    let (old_of, old_names) = membership(before);
-    let (new_of, new_names) = membership(after);
-    let mut sources: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
-    let mut targets: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
-    for (member, &old) in &old_of {
-        if let Some(&new) = new_of.get(member) {
-            sources.entry(new).or_default().insert(old);
-            targets.entry(old).or_default().insert(new);
-        }
-    }
-    let named = |groups: &BTreeSet<usize>, names: &[String]| groups.iter().map(|&group| names[group].clone()).collect::<Vec<_>>();
-    let mut changes = Vec::new();
-    for (&new, olds) in &sources {
-        if olds.len() > 1 {
-            changes.push(json!({"change": "joined", "net": new_names[new], "from": named(olds, &old_names)}));
-        }
-    }
-    for (&old, news) in &targets {
-        if news.len() > 1 {
-            changes.push(json!({"change": "split", "net": old_names[old], "into": named(news, &new_names)}));
-        } else if let Some(&new) = news.first()
-            && sources.get(&new).is_some_and(|olds| olds.len() == 1)
-            && new_names[new] != old_names[old]
-        {
-            changes.push(json!({"change": "renamed", "from": old_names[old], "to": new_names[new]}));
-        }
-    }
-    changes
+    ConnectivityDiff::new(before, after)
+        .changes()
+        .map(|change| match change {
+            ConnectivityChange::Joined { net, from } => json!({"change": "joined", "net": net, "from": from.names().collect::<Vec<_>>()}),
+            ConnectivityChange::Split { net, into } => json!({"change": "split", "net": net, "into": into.names().collect::<Vec<_>>()}),
+            ConnectivityChange::Renamed { from, to } => json!({"change": "renamed", "from": from, "to": to}),
+        })
+        .collect()
 }
 
 /// One reported connectivity change in words, for a refusal message.

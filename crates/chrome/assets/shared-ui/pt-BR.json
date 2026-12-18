@@ -102,5 +102,8 @@
   "Updating the preview": "Atualizando a visualização",
   "X": "X",
   "Y": "Y",
-  "Z": "Z"
+  "Z": "Z",
+  "prefs.restore_page_defaults": "Restaurar os padrões da página",
+  "prefs.search": "Pesquisar preferências",
+  "prefs.search_empty": "Nenhuma preferência corresponde"
 }

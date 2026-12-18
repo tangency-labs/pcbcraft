@@ -84,7 +84,7 @@ fn address(pad: crate::board::Pad) -> Value {
 /// or rebuilding the shared trunk. One airwire returns, and Undo/Redo and save/reopen agree.
 #[test]
 fn unroute_tee_preserves_shared_trunk() {
-    let Tee { mut session, mut args, mut trunk, arm, orphan, standalone, net, .. } = tee();
+    let Tee { mut session, mut args, mut trunk, arm, orphan, standalone, right, net, .. } = tee();
     session
         .apply(SET_COPPER_LOCKED, &json!({"board":args["board"],"tracks":[trunk.id],"locked":true,"expected_revision":session.revision()}))
         .unwrap();
@@ -97,7 +97,7 @@ fn unroute_tee_preserves_shared_trunk() {
     let preview = session.execute(UNROUTE_CONNECTION, &args).unwrap();
     assert_eq!(preview["removed"], json!({"tracks":[arm],"vias":[orphan]}));
     assert_eq!(preview["requested"], json!({"from":args["from"],"to":args["to"]}));
-    assert_eq!(preview["unrouted"], json!([{"from":args["to"],"to":args["from"]}]));
+    assert_eq!(preview["unrouted"], json!([{"from":args["from"],"to":right}]));
     assert_eq!(preview["revision"], revision);
     assert_eq!(session.revision(), revision);
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
@@ -178,7 +178,7 @@ fn unroute_follows_the_barrel_on_a_layer_without_a_land() {
 /// midway is inert; changing batch size leaves the preview and real display delta identical.
 #[test]
 fn unroute_preparation_yields_and_preserves_report() {
-    let Tee { mut session, mut args, arm, orphan, .. } = tee();
+    let Tee { mut session, mut args, arm, orphan, right, .. } = tee();
     let revision = session.revision();
     let before = session.snapshot().unwrap();
     let mut abandoned = session.prepare_copper_edit(UNROUTE_CONNECTION, &args).unwrap();
@@ -197,7 +197,7 @@ fn unroute_preparation_yields_and_preserves_report() {
     args["dry_run"] = json!(true);
     let oracle = session.execute(UNROUTE_CONNECTION, &args).unwrap();
     assert_eq!(oracle["removed"], json!({"tracks":[arm],"vias":[orphan]}));
-    assert_eq!(oracle["unrouted"], json!([{"from":args["to"],"to":args["from"]}]));
+    assert_eq!(oracle["unrouted"], json!([{"from":args["from"],"to":right}]));
     for budget in [1, 7] {
         let mut job = session.prepare_copper_edit(UNROUTE_CONNECTION, &args).unwrap();
         let mut pending = 0;
@@ -262,12 +262,11 @@ fn sparse_unroute_index_prunes_at_budget_one() {
 }
 
 /// Overlapping end caps let the shortest walk skip the pad-side segment. Remove both UUIDs,
-/// preserve the trunk, and report the left-to-middle edge even though `to` is the right pad.
+/// preserve the trunk, and report the shortest MST edge (middle-to-right) even though `to` is the left pad.
 #[test]
 fn segmented_arm_reports_actual_display_delta() {
     let Tee { mut session, mut args, front, tip, junction, trunk, arm, right, .. } = tee();
     session.apply(DELETE_TRACKS, &json!({"tracks":[arm],"expected_revision":session.revision()})).unwrap();
-    let retained_left = std::mem::replace(&mut args["to"], right);
     let split = Point { x_nm: tip.x_nm, y_nm: tip.y_nm - 400_000 };
     route(&mut session, front, &[tip, split, junction]).unwrap();
     let removed: Vec<_> = view(&session).tracks().iter().filter(|t| t.id != trunk.id).map(|t| t.id).collect();
@@ -277,7 +276,8 @@ fn segmented_arm_reports_actual_display_delta() {
     let preview = session.execute(UNROUTE_CONNECTION, &args).unwrap();
     assert_eq!(preview["removed"]["tracks"], json!(removed));
     assert_eq!(preview["requested"]["to"], args["to"]);
-    assert_eq!(preview["unrouted"], json!([{"from":retained_left,"to":args["from"]}]));
+    assert_ne!(preview["requested"]["to"], right);
+    assert_eq!(preview["unrouted"], json!([{"from":args["from"],"to":right}]));
     args["dry_run"] = json!(false);
     let committed = session.execute(UNROUTE_CONNECTION, &args).unwrap();
     assert_eq!(committed["unrouted"], preview["unrouted"]);
@@ -407,7 +407,7 @@ fn invalid_endpoints_and_nonexclusive_arms_do_not_edit() {
 /// work, and applying the cut leaves the same board as the shared deletion command.
 #[test]
 fn large_board_candidate_and_delta_work_is_bounded_per_step() {
-    let Tee { mut session, mut args, front, trunk, arm, orphan, net, .. } = tee();
+    let Tee { mut session, mut args, front, trunk, arm, orphan, right, net, .. } = tee();
     let mut project = session.snapshot().unwrap().as_ref().clone();
     let board = Arc::make_mut(&mut project.board);
     for i in 0..1024_i64 {
@@ -427,6 +427,7 @@ fn large_board_candidate_and_delta_work_is_bounded_per_step() {
             stroke_nm: Some(150_000),
             arcs: Vec::new(),
             text: None,
+            code: None,
         })
         .collect();
     let drawing_count = drawing_items.len();
@@ -484,7 +485,7 @@ fn large_board_candidate_and_delta_work_is_bounded_per_step() {
     let (_, preview) = session.commit_copper_edit_with_report(job.take_result().unwrap().unwrap()).unwrap();
     let preview = preview.unwrap();
     assert_eq!(preview["removed"], json!({"tracks":[arm],"vias":[orphan]}));
-    assert_eq!(preview["unrouted"], json!([{"from":args["to"],"to":args["from"]}]));
+    assert_eq!(preview["unrouted"], json!([{"from":args["from"],"to":right}]));
 
     args["dry_run"] = json!(false);
     let applied = session.execute(UNROUTE_CONNECTION, &args).unwrap();
@@ -574,7 +575,7 @@ fn assigned_via_on_selected_path_keeps_its_copper() {
     let mut tee = tee();
     let anchor = Point { x_nm: tee.tip.x_nm, y_nm: tee.tip.y_nm - 2_000_000 };
     layered_branch(&mut tee, anchor);
-    let Tee { mut session, mut args, tip, .. } = tee;
+    let Tee { mut session, mut args, tip, right, .. } = tee;
     let cut = view(&session).tracks().iter().find(|track| track.start == tip || track.end == tip).unwrap().id;
     let kept: Vec<_> = view(&session).tracks().iter().filter(|track| track.id != cut).cloned().collect();
     let vias: Vec<_> = view(&session).vias().iter().map(|via| via.id).collect();
@@ -584,7 +585,7 @@ fn assigned_via_on_selected_path_keeps_its_copper() {
     args["dry_run"] = json!(true);
     let preview = session.execute(UNROUTE_CONNECTION, &args).unwrap();
     assert_eq!(preview["removed"], json!({"tracks":[cut],"vias":[]}));
-    assert_eq!(preview["unrouted"], json!([{"from":args["to"],"to":args["from"]}]));
+    assert_eq!(preview["unrouted"], json!([{"from":args["from"],"to":right}]));
     assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
     args["dry_run"] = json!(false);
     let applied = session.execute(UNROUTE_CONNECTION, &args).unwrap();

@@ -242,17 +242,25 @@ impl Layout {
     }
 
     /// Compute each pane using shared chrome dividers, scoped to the stable leaf identities.
-    pub(super) fn panes(&mut self, ui: &mut Ui) -> Vec<(ViewId, Rect)> {
+    pub(super) fn panes(&mut self, ui: &mut Ui, gutters: &mut Vec<Rect>) -> Vec<(ViewId, Rect)> {
         match self {
             Self::View(id) => vec![(*id, ui.available_rect_before_wrap())],
             Self::Tabs { active, .. } => vec![(*active, ui.available_rect_before_wrap())],
             Self::Split { first, second, ratio, axis } => {
                 let rects = editor::split(ui, ratio, *axis);
+                // Collect the exposed strip once per split while its actual geometry is known.
+                let [a, b] = rects;
+                let gutter = if a.right() <= b.left() {
+                    Rect::from_min_max(a.right_top(), b.left_bottom())
+                } else {
+                    Rect::from_min_max(a.left_bottom(), b.right_top())
+                };
+                gutters.push(gutter);
                 let mut panes = Vec::new();
                 for (index, (layout, rect)) in [(first, rects[0]), (second, rects[1])].into_iter().enumerate() {
                     ui.scope_builder(egui::UiBuilder::new().id_salt(index).max_rect(rect), |ui| {
                         ui.set_clip_rect(rect);
-                        panes.extend(layout.panes(ui));
+                        panes.extend(layout.panes(ui, gutters));
                     });
                 }
                 panes
@@ -311,5 +319,48 @@ impl ViewHost {
     /// Whether this host currently displays more than one pane.
     pub(super) fn split(&self) -> bool {
         matches!(self.layout, Layout::Split { .. })
+    }
+}
+
+impl Layout {
+    /// Reflow whole pane groups without replacing their document caches or cameras.
+    pub(super) fn arrange(&mut self, preset: editor::Arrangement) {
+        use editor::{Arrangement, SplitAxis};
+        let mut groups = Vec::new();
+        self.collect_groups(&mut groups);
+        *self = match preset {
+            Arrangement::Columns => Self::balanced(&groups, SplitAxis::Columns),
+            Arrangement::Rows => Self::balanced(&groups, SplitAxis::Rows),
+            Arrangement::Grid => {
+                let count = groups.len();
+                let columns = (count - 1).isqrt() + 1;
+                let rows = count.div_ceil(columns);
+                // Spread extra panes across the first rows, keeping row lengths within one.
+                let mut remaining = groups.as_slice();
+                let lines: Vec<_> = (1..=rows)
+                    .rev()
+                    .map(|left| {
+                        let (row, rest) = remaining.split_at(remaining.len().div_ceil(left));
+                        remaining = rest;
+                        Self::balanced(row, SplitAxis::Columns)
+                    })
+                    .collect();
+                Self::balanced(&lines, SplitAxis::Rows)
+            }
+        };
+    }
+
+    /// Divide a nonempty row or column in proportion to its child counts.
+    fn balanced(groups: &[Self], axis: editor::SplitAxis) -> Self {
+        if groups.len() == 1 {
+            return groups[0].clone();
+        }
+        let mid = groups.len().div_ceil(2);
+        Self::Split {
+            first: Box::new(Self::balanced(&groups[..mid], axis)),
+            second: Box::new(Self::balanced(&groups[mid..], axis)),
+            ratio: mid as f32 / groups.len() as f32,
+            axis,
+        }
     }
 }

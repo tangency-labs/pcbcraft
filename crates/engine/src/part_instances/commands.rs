@@ -84,8 +84,8 @@ pub(crate) const COMMANDS: [Command; 2] = [
                 kind: ParamKind::Text,
             },
             Param { name: "rotation", required: false, summary: "Counterclockwise degrees", kind: ParamKind::Rotation },
-            crate::SYMBOL_X,
-            crate::SYMBOL_Y,
+            crate::PLACE_X,
+            crate::PLACE_Y,
             crate::EXPECTED_REVISION,
             crate::AUTO_HEAL,
         ],
@@ -173,6 +173,31 @@ fn edited(session: &Session, params: &Value, mut selection: Selection) -> Result
         )));
     }
     Ok(selection)
+}
+/// Resolve a variant's substitute as a placement would: the exact part revision and its digest,
+/// then the package and optional manufacturer record through [`edited`], so a manufacturer
+/// alternative must belong to that part and meet its requirements. A manufacturer alternative of
+/// the Base part keeps Base's package and requirements unless the request names others.
+pub(crate) fn substitute(session: &Session, params: &Value, base: Option<&Selection>) -> Result<Selection, CommandError> {
+    let reference = Reference {
+        library: params["library"].as_str().unwrap_or_default().into(),
+        id: params["definition"].as_str().unwrap_or_default().into(),
+        revision: params["definition_revision"].as_u64().and_then(|v| u32::try_from(v).ok()).unwrap_or(0),
+    };
+    if params.get("manufacturer").is_some_and(|record| !record.is_null()) && params.get("manufacturer_digest").is_none_or(Value::is_null) {
+        return Err(CommandError::InvalidParams("A manufacturer record needs its manufacturer_digest; inspect the native catalog for it.".into()));
+    }
+    let resolved = session.libraries.resolve_part(&reference).map_err(CommandError::InvalidParams)?.clone();
+    if params["definition_digest"].as_str() != Some(part_digest(&resolved).as_str()) {
+        return Err(CommandError::InvalidParams("Part or one of its dependencies changed; inspect the catalog again.".into()));
+    }
+    let same = base.filter(|base| base.resolved.definition.reference() == reference);
+    let package = match same {
+        Some(base) => base.package.clone(),
+        None => (resolved.definition.packages.len() == 1).then(|| resolved.definition.packages.keys().next().cloned()).flatten(),
+    };
+    let requirements = same.map(|base| base.requirements.clone()).unwrap_or_default();
+    edited(session, params, Selection { resolved: Arc::new(resolved), package, manufacturer: None, requirements })
 }
 /// The units a placement adds and where each goes. Without `units` this is the single requested
 /// unit at `x_nm`/`y_nm`; with it, the listed units laid out from that point by `columns` and

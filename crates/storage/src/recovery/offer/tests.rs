@@ -101,7 +101,7 @@ fn lock_identity_check_skips_an_unlinked_candidate() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("vanished.lock");
     let lock = File::create(&path).unwrap();
-    lock.try_lock().unwrap();
+    crate::try_lock(&lock).unwrap();
     let before = lock.metadata().unwrap();
     fs::remove_file(&path).unwrap();
     assert!(!check_lock(&path, &lock, &before).unwrap());

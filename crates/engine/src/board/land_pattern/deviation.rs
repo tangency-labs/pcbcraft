@@ -346,7 +346,7 @@ fn compare(pad: &RectPad, land: &Land) -> Result<LandDeviation, DeviationError> 
 }
 
 /// JSON Schema for an inclusive `{min_nm, max_nm}` dimension limit object.
-fn limits_schema() -> Value {
+pub(super) fn limits_schema() -> Value {
     json!({
         "type": "object",
         "additionalProperties": false,

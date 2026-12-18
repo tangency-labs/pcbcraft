@@ -43,6 +43,8 @@ pub(super) enum Kind {
     Bom,
     /// One assembly drawing PDF from Output Setup.
     Drawing,
+    /// The schematic PDF from the File menu.
+    Schematic,
 }
 
 impl Kind {
@@ -53,6 +55,7 @@ impl Kind {
             Self::Assembly => "BOM and placement ZIP",
             Self::Bom => "BOM file",
             Self::Drawing => "assembly drawing",
+            Self::Schematic => "schematic PDF",
         }
     }
 
@@ -63,6 +66,7 @@ impl Kind {
             Self::Assembly => "BOM and placement export",
             Self::Bom => "BOM export",
             Self::Drawing => "assembly drawing export",
+            Self::Schematic => "schematic PDF export",
         }
     }
 }
@@ -176,7 +180,7 @@ impl Exports {
     }
 
     /// Refuse a second export while one is running.
-    fn idle(&self) -> Result<(), String> {
+    pub(super) fn idle(&self) -> Result<(), String> {
         match &self.pending {
             Some(pending) => Err(format!("Finish the current {} first.", pending.kind.export())),
             None => Ok(()),
@@ -240,6 +244,7 @@ fn native(kind: Kind, name: &str, bytes: &[u8], directory: Option<&Path>) -> Res
         Kind::Assembly => ("Save BOM and placement files", "Zip archive"),
         Kind::Bom => ("Save BOM", "BOM file"),
         Kind::Drawing => ("Save assembly drawing", "PDF document"),
+        Kind::Schematic => ("Save schematic PDF", "PDF document"),
     };
     let mut dialog = rfd::FileDialog::new().set_title(title).set_file_name(name).add_filter(filter, &[extension]);
     if let Some(directory) = directory {

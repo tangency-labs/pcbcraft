@@ -39,8 +39,9 @@ impl Motion {
         let mut job = pin!(async {
             let chains = chains::capture(query).await.unwrap();
             let guide = super::super::posture::elbow(request.head, request.target, request.posture, request.flipped);
-            let route = gesture_geometry(query, request, &guide).unwrap();
-            Self::vias(query, &route, &chains, &pickup(query, request).unwrap(), MAX_BUDGET, &AtomicUsize::new(0)).await.unwrap().vias
+            let pickup = pickup(query, request).unwrap();
+            let route = gesture_geometry(query, request, &pickup.nets, &guide).unwrap();
+            Self::vias(query, &route, &chains, &pickup, MAX_BUDGET, &AtomicUsize::new(0)).await.unwrap().vias
         });
         let mut cx = Context::from_waker(Waker::noop());
         for _ in 0..MAX_BUDGET {
@@ -181,7 +182,7 @@ impl Motion {
             let old = &query.objects()[i];
             use crate::board::footprint_rule_area::Restriction;
             if let Some(rule) = Restriction::for_copper(old.kind)
-                && query.authority().restricted_area(shape, &old.layers, rule)?.is_some()
+                && query.authority().restricted_area(shape, &old.layers, rule, &old.intended_nets)?.is_some()
             {
                 return Ok(false);
             }
@@ -262,7 +263,7 @@ impl Motion {
         progress: Arc<AtomicUsize>,
     ) -> Result<Option<Plan>, CommandError> {
         let guide = super::super::posture::elbow(request.head, request.target, request.posture, request.flipped);
-        let route = gesture_geometry(query, request, &guide)?;
+        let route = gesture_geometry(query, request, &pickup.nets, &guide)?;
         let motion = Self::vias(query, &route, chains, pickup, budget, &progress).await?;
         let Some((projected, frozen)) = motion.projection(query, chains)? else { return Ok(None) };
         let search = Search::prepare(&projected, chains, request, budget, progress, pickup.clone(), &frozen).await?;
@@ -289,8 +290,8 @@ impl Motion {
 }
 
 /// Reserve the exact fixed pieces and open segment geometry used for this candidate.
-fn gesture_geometry(query: &ClearanceQuery, request: &Request, points: &[Point]) -> Result<Vec<(Contour, Vec<Uuid>)>, CommandError> {
-    let mut route: Vec<_> = request.fixed.iter().map(|p| p.geometry(query)).collect::<Result<_, _>>()?;
+fn gesture_geometry(query: &ClearanceQuery, request: &Request, nets: &[usize], points: &[Point]) -> Result<Vec<(Contour, Vec<Uuid>)>, CommandError> {
+    let mut route: Vec<_> = request.fixed.iter().map(|p| p.geometry(query, nets)).collect::<Result<_, _>>()?;
     route.extend(points.windows(2).map(|p| (Contour::capsule(p[0], p[1], request.width_nm as f64 / 2.), vec![request.layer])));
     Ok(route)
 }
@@ -414,7 +415,7 @@ pub(in crate::board::route) async fn drag(
     };
     let pickup = Pickup { source: origin, nets, islands: BTreeSet::from([island]) };
     let motion = if mode == Mode::ShoveVias {
-        let route = gesture_geometry(&projected, &request, &[head, target])?;
+        let route = gesture_geometry(&projected, &request, &pickup.nets, &[head, target])?;
         Motion::vias(&projected, &route, &chains, &pickup, budget, &progress).await?
     } else {
         Motion::default()

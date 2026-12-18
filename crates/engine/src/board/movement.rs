@@ -42,15 +42,11 @@ fn invalid(message: impl ToString) -> CommandError {
 }
 impl MovePlan {
     /// Capture existing IDs on the explicit board and refuse empty, foreign or locked targets.
-    /// Teardrop intents block moves; on an arc board, footprint selections are refused because
-    /// attached pad ends can only carry straight tracks.
+    /// Teardrop intents block moves, and so does a circular track that ends on a pad of a
+    /// selected footprint: pads carry straight track ends only.
     pub fn new(source: Arc<Project>, target: BoardTarget, items: BoardSelection) -> Result<Self, CommandError> {
         let view = source.board_view(target).ok_or_else(|| invalid("Unknown board move target."))?;
-        if items.footprints.is_empty() {
-            view.require_no_teardrops().map_err(CommandError::Unavailable)?;
-        } else {
-            view.require_linear_copper().map_err(CommandError::Unavailable)?;
-        }
+        view.require_no_teardrops().map_err(CommandError::Unavailable)?;
         if items.is_empty()
             || view.drawings().iter().filter(|d| items.drawings.contains(&d.id)).count() != items.drawings.len()
             || view.zones().iter().filter(|z| items.zones.contains(&z.id)).count() != items.zones.len()
@@ -67,6 +63,7 @@ impl MovePlan {
                 error => error,
             },
         )?;
+        view.require_no_attached_arcs(&items.footprints).map_err(invalid)?;
         let carried = super::track::carried_ends(view, &items.footprints);
         if view.tracks().iter().any(|t| t.locked && (items.tracks.contains(&t.id) || carried.contains_key(&t.id)))
             || view.vias().iter().any(|v| v.locked && items.vias.contains(&v.id))
@@ -152,6 +149,62 @@ impl MovePlan {
         self.reshape_tracks(&mut next, delta)?;
         Ok(Arc::new(next))
     }
+    /// A preview from [`Self::at`] or [`Self::connected_at`] with the parts that follow the
+    /// selection to keep driving dimensions (see `relations::follow`) and their track ends, placed
+    /// as the committed move places them. An error is the refusal the command would give.
+    pub fn followed(&self, shown: Arc<Project>) -> Result<Arc<Project>, CommandError> {
+        if Arc::ptr_eq(&shown, &self.source) || shown.board.relations.is_none() {
+            return Ok(shown);
+        }
+        let mut next = Arc::unwrap_or_clone(shown);
+        self.follow_selection(&mut next)?;
+        Ok(Arc::new(next))
+    }
+    /// Move the parts that follow the selection in `next`, a candidate of this plan, and bring the
+    /// track ends that sat on their pads in the source with them. Ownership comes from the source:
+    /// an end the selection already moved (a selected track, or an end on a selected pad) is not
+    /// moved again, and an end that only reached a follower's pad by the move does not follow it.
+    /// Refuses when a circular track ended on a follower's pad in the source.
+    /// Returns the follower footprint IDs and the tracks whose ends followed them.
+    fn follow_selection(&self, next: &mut Project) -> Result<(BTreeSet<String>, BTreeSet<Uuid>), CommandError> {
+        if next.board.relations.is_none() {
+            return Ok(Default::default());
+        }
+        let fixed = self.items.footprints.iter().filter_map(|id| crate::schematic::wiring::parse_id(id, "footprint-")).collect();
+        let placed = next.clone();
+        let followers: BTreeSet<String> =
+            super::relations::follow(&self.source, next, &fixed)?.into_iter().map(|id| format!("footprint-{id}")).collect();
+        if followers.is_empty() {
+            return Ok((followers, BTreeSet::new()));
+        }
+        let view = self.source.board_view(self.target).ok_or_else(|| invalid("Board is unavailable."))?;
+        view.require_no_attached_arcs(&followers).map_err(invalid)?;
+        let owned = super::track::carried_ends(view, &followers);
+        let dragged = super::track::install_carried_tracks(&placed, next, &followers)?;
+        let tracks = &mut Arc::make_mut(&mut next.board).tracks;
+        let mut followed = BTreeSet::new();
+        for track in &dragged.tracks {
+            let (Ok(index), Ok(old)) =
+                (tracks.binary_search_by_key(&track.id, |t| t.id), placed.board.tracks.binary_search_by_key(&track.id, |t| t.id))
+            else {
+                continue;
+            };
+            let old = &placed.board.tracks[old];
+            let selected = self.items.tracks.contains(&track.id);
+            let (start, end) = owned.get(&track.id).copied().unwrap_or_default();
+            let (carried_start, carried_end) = self.carried.get(&track.id).copied().unwrap_or_default();
+            if !start || carried_start || selected {
+                tracks[index].start = old.start;
+            }
+            if !end || carried_end || selected {
+                tracks[index].end = old.end;
+            }
+            if tracks[index] != *old {
+                followed.insert(track.id);
+            }
+        }
+        Ok((followers, followed))
+    }
 }
 /// The original undo entry of successive canvas nudge steps. Kept by the input owner;
 /// the session still checks revision and undo-tip identity on every attempted repeat.
@@ -211,7 +264,8 @@ pub(crate) fn is_copper_contact_move(command: &str, params: &Value) -> bool {
 }
 
 /// The validated candidate of a [`MOVE_ITEMS`] edit against `source`, and the footprints it
-/// moves, or `None` when the move changes nothing. Shared by the synchronous command and the
+/// moves (the selection and the parts that follow it to keep driving dimensions, see
+/// `relations::follow`), or `None` when the move changes nothing. Shared by the synchronous command and the
 /// prepared copper-edit job so both publish the same document and refuse with the same errors:
 /// locked geometry, detached contacts (with `preserve_contacts`), shorts, out-of-range points
 /// and invalid references. Reads only `source`; the caller checks the revision and publishes.
@@ -238,6 +292,9 @@ pub(crate) fn move_candidate(source: &Arc<Project>, params: &Value) -> Result<Op
     if preserve_contacts && next.board == source.board {
         return Ok(None);
     }
+    let (followers, followed) = plan.follow_selection(&mut next)?;
+    let mut footprints = plan.items.footprints.clone();
+    footprints.extend(followers);
     let (mut tracks, mut vias) = (next.board.tracks.clone(), next.board.vias.clone());
     super::track::validate(&next, &mut tracks, &mut vias).map_err(invalid)?;
     super::arc::validate(&next, &next.board.arcs).map_err(invalid)?;
@@ -250,16 +307,17 @@ pub(crate) fn move_candidate(source: &Arc<Project>, params: &Value) -> Result<Op
         .chain(plan.items.arcs.iter().copied())
         .chain(plan.carried.keys().copied())
         .chain(reshaped)
+        .chain(followed)
         .collect();
-    if preserve_contacts && (!affected.is_empty() || !plan.items.footprints.is_empty()) {
+    if preserve_contacts && (!affected.is_empty() || !footprints.is_empty()) {
         let before = source.board_view(target).ok_or_else(|| invalid("Board is unavailable."))?;
         let after = next.board_view(target).ok_or_else(|| invalid("Board is unavailable."))?;
-        if super::track::loses_contact(before, after, &affected, &plan.items.footprints) {
+        if super::track::loses_contact(before, after, &affected, &footprints) {
             return Err(invalid("This move would detach existing copper. Move the anchor with the selection or choose a different direction."));
         }
     }
-    if (!affected.is_empty() || !plan.items.footprints.is_empty())
-        && let Some(join) = super::track::short_for_copper_edit(&next, &affected, &plan.items.footprints).map_err(invalid)?
+    if (!affected.is_empty() || !footprints.is_empty())
+        && let Some(join) = super::track::short_for_copper_edit(&next, &affected, &footprints).map_err(invalid)?
     {
         return Err(join.refuse(|a, b| format!("This move would connect nets {a} and {b}."), &Default::default()));
     }
@@ -269,7 +327,7 @@ pub(crate) fn move_candidate(source: &Arc<Project>, params: &Value) -> Result<Op
         board.vias = vias;
     }
     let next = crate::clipboard::validate_candidate(next)?;
-    Ok(Some((next, plan.items.footprints)))
+    Ok(Some((next, footprints)))
 }
 
 impl Session {
@@ -281,7 +339,7 @@ impl Session {
         self.check_revision(params)?;
         let source = self.snapshot().ok_or_else(|| invalid("No project is open."))?;
         let Some((next, footprints)) = move_candidate(&source, params)? else { return Ok(()) };
-        self.change_with_checked_arcs_and_poses(next, footprints.iter().filter_map(|id| crate::schematic::wiring::parse_id(id, "footprint-")))
+        self.change_with_native_poses(next, footprints.iter().filter_map(|id| crate::schematic::wiring::parse_id(id, "footprint-")))
     }
 }
 

@@ -146,6 +146,24 @@ pub fn help<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> Option<R> {
         .map(|shown| shown.inner)
 }
 
+/// Draw a compact button that opens a menu of [`MenuItem`] rows below it, on the same surface as
+/// File. `handle` names the button for live control; a disabled button opens nothing. Returns the
+/// content's value while the menu shows.
+pub fn named_button<R>(ui: &mut Ui, enabled: bool, label: &str, handle: &str, add: impl FnOnce(&mut Ui) -> R) -> Option<R> {
+    let t = Tokens::get();
+    let response = ui.add_enabled_ui(enabled, |ui| crate::controls::small_button(ui, label)).inner;
+    crate::automation::publish_enabled(ui, &response, handle, enabled);
+    // A fixed width, as File and Help have: menu rows fill whatever width they are given.
+    egui::Popup::menu(&response)
+        .frame(frame())
+        .show(|ui| {
+            ui.set_width(t.control_height * 8.0);
+            ui.spacing_mut().item_spacing.y = 0.0;
+            add(ui)
+        })
+        .map(|shown| shown.inner)
+}
+
 /// Open a pointer context menu with the same surface and rows as the menu bar.
 pub fn context<R>(response: &Response, add: impl FnOnce(&mut Ui) -> R) -> Option<egui::InnerResponse<R>> {
     context_with_click(response, None, add)
@@ -227,6 +245,8 @@ pub struct MenuItem<'a> {
     /// `Some` for a row that displays a check mark when checked.
     checked: Option<(CheckKind, bool)>,
     handle: Option<&'a str>,
+    /// Draw the label, shortcut and glyph in the toolkit's danger ink.
+    danger: bool,
 }
 
 impl<'a> MenuItem<'a> {
@@ -248,7 +268,15 @@ impl<'a> MenuItem<'a> {
 
     /// Start with an enabled text row. Use the builders to add a glyph or shortcut.
     pub fn new(label: &'a str) -> Self {
-        Self { label, shortcut: "", enabled: true, icon: None, tool: None, checked: None, handle: None }
+        Self { label, shortcut: "", enabled: true, icon: None, tool: None, checked: None, handle: None, danger: false }
+    }
+
+    /// Mark an action that removes or discards work, such as Delete, with the shared menu's
+    /// danger ink on its label, shortcut and glyph. It changes only the row's look: activation,
+    /// enabled state and the live MCP target stay the same.
+    pub fn danger(mut self) -> Self {
+        self.danger = true;
+        self
     }
 
     /// Give this action an identity scoped to the object or menu that owns it.
@@ -314,12 +342,14 @@ impl<'a> MenuItem<'a> {
     }
 
     /// Draw and size the shared row. Its check state takes precedence over a PCBcraft glyph.
+    /// A danger row paints its glyph in the same danger ink the toolkit gives its label.
     fn row(&self, ui: &mut Ui, submenu: bool) -> Response {
         let mut item = solidcraft_ui_kit::MenuItem::new(self.handle.unwrap_or(self.label), self.label, "");
         item.enabled = self.enabled && ui.is_enabled();
         item.shortcut = self.shortcut;
         item.checked = self.checked.map(|(_, checked)| checked);
         item.submenu = submenu;
+        item.danger = self.danger;
         let response = item.show(ui);
         crate::automation::publish_enabled(ui, &response, format!("menu:{}", self.label), self.enabled);
         if let Some(handle) = self.handle {
@@ -340,9 +370,11 @@ impl<'a> MenuItem<'a> {
             if !item.enabled {
                 painter.multiply_opacity(0.4);
             }
+            let danger = self.danger.then_some(shared.form_error);
             if let Some(tool) = self.tool {
-                crate::workspace::paint_menu_glyph(&painter, tool, lead, shared.space_16);
+                crate::workspace::paint_menu_glyph(&painter, tool, lead, shared.space_16, danger);
             } else if let Some(icon) = self.icon {
+                let t = danger.map_or(t, |ink| Tokens { text: ink, text_dim: ink, accent: ink, ..t });
                 icon.paint_sized(&painter, lead, shared.space_16, t, item.enabled && (response.hovered() || response.has_focus()));
             }
         }
@@ -401,6 +433,82 @@ mod tests {
             let target = crate::automation::targets(&ctx).into_iter().find(|target| target.name == "button:Save Project");
             assert_eq!(target.map(|target| target.enabled), Some(enabled && parent_enabled));
         }
+    }
+
+    /// A danger row draws its label in the toolkit's error ink and an ordinary row does not; the
+    /// danger style keeps the row's live MCP target and click behaviour.
+    #[test]
+    fn danger_row_uses_error_ink_and_keeps_target() {
+        let ctx = egui::Context::default();
+        crate::install(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 300.0))),
+            focused: true,
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            crate::automation::begin(ui.ctx(), true);
+            egui::CentralPanel::default().show(ui, |ui| {
+                ui.set_width(240.0);
+                MenuItem::new("Copy").tool_icon(crate::workspace::ToolIcon::Sheet).shortcut("Ctrl+C").show(ui);
+                MenuItem::new("Delete").tool_icon(crate::workspace::ToolIcon::Delete).shortcut("Del").danger().show(ui);
+            });
+        });
+        output.textures_delta.clear();
+        let ink = |label: &str| {
+            output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.job.text == label => Some(text.fallback_color),
+                _ => None,
+            })
+        };
+        let error = solidcraft_theme::Tokens::get().form_error;
+        assert_eq!(ink("Delete"), Some(error));
+        assert_eq!(ink("Del"), Some(error), "the shortcut takes the danger ink too");
+        assert_ne!(ink("Copy"), Some(error));
+        let targets = crate::automation::targets(&ctx);
+        assert!(targets.iter().any(|target| target.name == "menu:Delete" && target.enabled));
+    }
+
+    /// A danger row whose glyph has a shared master (Delete maps to the pinned `delete` master)
+    /// paints the toolkit's danger finish of that master, the same texture `paint_danger` gives,
+    /// while an ordinary Delete row paints the theme-coloured master.
+    #[test]
+    fn danger_row_paints_shared_master_in_danger_finish() {
+        let ctx = egui::Context::default();
+        crate::install(&ctx);
+        // Each frame paints one thing; the image textures it uses identify the artwork.
+        let textures = |paint: &dyn Fn(&mut Ui)| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 300.0))),
+                focused: true,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    ui.set_width(240.0);
+                    paint(ui);
+                });
+            });
+            output.textures_delta.clear();
+            let mut ids: Vec<_> = output.shapes.iter().map(|shape| shape.shape.texture_id()).filter(|id| *id != egui::TextureId::default()).collect();
+            ids.dedup();
+            ids
+        };
+        let size = solidcraft_theme::Tokens::get().space_16;
+        let danger = textures(&|ui| {
+            let rect = egui::Rect::from_center_size(ui.max_rect().center(), vec2(size, size));
+            solidcraft_ui_kit::icons::paint_danger(ui.painter(), rect, "delete", 1.0);
+        });
+        let ordinary = textures(&|ui| {
+            MenuItem::new("Delete").tool_icon(crate::workspace::ToolIcon::Delete).shortcut("Del").show(ui);
+        });
+        let danger_row = textures(&|ui| {
+            MenuItem::new("Delete").tool_icon(crate::workspace::ToolIcon::Delete).shortcut("Del").danger().show(ui);
+        });
+        assert_eq!(danger.len(), 1, "paint_danger draws one image");
+        assert_eq!(danger_row, danger, "the danger row's glyph is the danger finish of the shared master");
+        assert_eq!(ordinary.len(), 1, "the ordinary row draws its glyph as one image");
+        assert_ne!(ordinary, danger, "an ordinary row keeps the theme-coloured master");
     }
 
     /// Routed context menus convert layer-local click coordinates to global popup coordinates.

@@ -4,7 +4,7 @@ use crate::{
     Dialog, PcbApp, ViewInput,
     schematic_canvas::{Camera, Click, Tool},
 };
-use egui::{Key, Modifiers, Pos2, Rect, Response, Ui};
+use egui::{Key, Modifiers, Painter, Pos2, Rect, Response, Ui};
 use pcbcraft_chrome::{MenuItem, Tokens, shell, units};
 use pcbcraft_engine::{
     Project, SheetTarget,
@@ -164,7 +164,7 @@ fn at<'a>(
     point: Pos2,
     filters: crate::selection_filters::Filters,
 ) -> Option<&'a Text> {
-    project.texts().iter().rev().filter(|_| filters.text).find(|text| bounds(ctx, camera, rect, text).contains(point))
+    project.texts().iter().rev().filter(|_| filters.text).find(|text| bounds(ctx, camera, rect, &text.resolved(project)).contains(point))
 }
 
 /// Whether the pointer is over an enabled note; shortcut routing leaves its keys to the canvas.
@@ -184,14 +184,22 @@ fn stroke_paths(painter: &egui::Painter, paths: &[Vec<Point>], to_screen: impl F
 }
 
 /// Paint committed notes and the placement preview with the stroke font used everywhere else.
-pub(super) fn paint(ui: &Ui, rect: Rect, camera: &Camera, project: &Project, tool: Option<&Tool>, pointer: Option<Point>, selected: &Selection) {
-    let painter = ui.painter_at(rect);
+pub(super) fn paint(
+    painter: &Painter,
+    rect: Rect,
+    camera: &Camera,
+    project: &Project,
+    tool: Option<&Tool>,
+    pointer: Option<Point>,
+    selected: &Selection,
+) {
     let tokens = Tokens::drawing();
     let scale = camera.unit_step() / GRID_NM as f32;
     let draw = |text: &Text, ink| {
-        let lettering = lettering(ui.ctx(), text);
+        let projected = text.resolved(project);
+        let lettering = lettering(painter.ctx(), &projected);
         let width = (lettering.stroke_nm as f32 * scale).max(pcbcraft_chrome::authoring::MIN_DRAWING_STROKE);
-        stroke_paths(&painter, &lettering.paths, |p| camera.screen(p, rect), width, ink);
+        stroke_paths(painter, &lettering.paths, |p| camera.screen(p, rect), width, ink);
     };
     for text in project.texts() {
         draw(text, if selected.texts.contains(&text.object_id()) { tokens.accent } else { tokens.text });
@@ -286,15 +294,22 @@ pub(super) fn input(
         && let Some(text) = project.texts().iter().find(|text| text.id == id && filters.text)
         && let Some(menu) =
             pcbcraft_chrome::menu::named_context_with_click(response, format!("canvas_menu:{}:schematic:text:{id}", view.0), routed, |ui| {
-                for (name, key, action) in [
-                    ("Properties…", keymap.display_or_empty(crate::keymap::SCHEMATIC_EDIT), Action::Properties),
-                    ("Move", keymap.display_or_empty(crate::keymap::SCHEMATIC_MOVE), Action::Move),
-                    ("Rotate", keymap.display_or_empty(crate::keymap::SCHEMATIC_ROTATE), Action::Rotate),
-                    ("Mirror X", keymap.display_or_empty(crate::keymap::SCHEMATIC_MIRROR_X), Action::Mirror(MirrorAxis::Horizontal)),
-                    ("Mirror Y", keymap.display_or_empty(crate::keymap::SCHEMATIC_MIRROR_Y), Action::Mirror(MirrorAxis::Vertical)),
-                    ("Delete Text", "Del".to_owned(), Action::Delete),
+                use pcbcraft_chrome::workspace::ToolIcon;
+                for (name, icon, key, action) in [
+                    ("Properties…", ToolIcon::Settings, keymap.display_or_empty(crate::keymap::SCHEMATIC_EDIT), Action::Properties),
+                    ("Move", ToolIcon::Move, keymap.display_or_empty(crate::keymap::SCHEMATIC_MOVE), Action::Move),
+                    ("Rotate", ToolIcon::Rotate, keymap.display_or_empty(crate::keymap::SCHEMATIC_ROTATE), Action::Rotate),
+                    (
+                        "Mirror X",
+                        ToolIcon::Mirror,
+                        keymap.display_or_empty(crate::keymap::SCHEMATIC_MIRROR_X),
+                        Action::Mirror(MirrorAxis::Horizontal),
+                    ),
+                    ("Mirror Y", ToolIcon::Mirror, keymap.display_or_empty(crate::keymap::SCHEMATIC_MIRROR_Y), Action::Mirror(MirrorAxis::Vertical)),
+                    ("Delete Text", ToolIcon::Delete, "Del".to_owned(), Action::Delete),
                 ] {
-                    if MenuItem::new(name).shortcut(&key).show(ui) {
+                    let row = MenuItem::new(name).tool_icon(icon).shortcut(&key);
+                    if if matches!(action, Action::Delete) { row.danger() } else { row }.show(ui) {
                         return Some(Click::TextAction(text.clone(), action));
                     }
                 }

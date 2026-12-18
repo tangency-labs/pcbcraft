@@ -2,6 +2,7 @@ use super::*;
 use crate::schematic::GRID_NM as G;
 
 mod drag;
+mod name_loss;
 mod shape;
 mod vector_bus;
 
@@ -388,4 +389,109 @@ fn obsolete_power_marker_styles_are_refused_atomically() {
         assert!(serde_json::from_value::<Label>(json!({"id":1,"name":"RAIL","style":style,"at":{"x_nm":0,"y_nm":0},"rotation":0})).is_err());
     }
     assert_eq!(crate::command(ADD).unwrap().to_json()["params"]["properties"]["style"]["enum"], json!(["local", "global", "bus"]));
+}
+
+/// Variable edits rebuild named connectivity, while authored expressions survive Undo and save.
+#[test]
+fn scalar_variable_names_follow_parameters_without_losing_authored_text() {
+    let mut s = session();
+    let sheet = s.project().unwrap().sheet_target();
+    let a = resistor(&mut s, sheet, 0);
+    let b = resistor(&mut s, sheet, 20 * G);
+    label(&mut s, sheet, a, "${SIGNAL}", "local");
+    label(&mut s, sheet, b, "~{RESET}", "local");
+    apply(&mut s, crate::parameters::SET, json!({"scope":"project","name":"SIGNAL","value":"~{RESET}"}));
+    let old = s.snapshot().unwrap();
+    assert_eq!(old.electrical_connectivity().net_for(a).unwrap(), &[a, b]);
+    let graph = old.electrical_connectivity();
+    let displayed = graph.net_name(graph.net_index_for(a).unwrap());
+    assert!(displayed.contains("RESET") && !displayed.contains("SIGNAL"), "{displayed}");
+    assert_eq!(old.net_labels()[0].name, "${SIGNAL}");
+    let docs = persistence::encode_documents(old.clone()).unwrap();
+    let header: Value = serde_json::from_slice(&docs[persistence::ENTRY_POINT]).unwrap();
+    assert_eq!(header["format"], "pcbcraft-project/73");
+    let reopened = persistence::decode_documents(&docs).unwrap();
+    assert_eq!(reopened.electrical_connectivity().net_for(a).unwrap(), &[a, b]);
+    assert_eq!(persistence::encode_documents(reopened).unwrap(), docs);
+    apply(&mut s, crate::parameters::SET, json!({"scope":"project","name":"SIGNAL","value":"OTHER"}));
+    assert_eq!(s.project().unwrap().electrical_connectivity().net_for(a).unwrap(), &[a]);
+    assert_eq!(old.electrical_connectivity().net_for(a).unwrap(), &[a, b]);
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(s.project().unwrap().electrical_connectivity().net_for(a).unwrap(), &[a, b]);
+}
+
+/// Power annotations and electrical names share one namespace, including unresolved locals.
+#[test]
+fn power_annotation_variables_match_electrical_names() {
+    let mut s = session();
+    let sheet = s.project().unwrap().sheet_target();
+    let definition = s.libraries().latest_symbol("power", "vcc").unwrap();
+    apply(
+        &mut s,
+        PLACE_SYMBOL,
+        json!({"sheet":sheet.id(),"library":"power","definition":"vcc","definition_revision":definition.revision(),"definition_digest":library::sources::symbol_digest(&definition).unwrap(),"x_nm":0,"y_nm":0}),
+    );
+    let symbol = s.project().unwrap().symbols()[0].id();
+    let reference = s.project().unwrap().reference(&s.project().unwrap().symbols()[0]);
+    apply(&mut s, crate::parameters::SET, json!({"scope":"project","name":"SIGNAL","value":"VDD"}));
+    for (expression, expected) in [("${SIGNAL}", "VDD"), ("${REFERENCE}", "${REFERENCE}")] {
+        apply(&mut s, crate::SET_SYMBOL_FIELDS, json!({"sheet":sheet.id(),"symbol":symbol,"reference":reference,"value":expression}));
+        let project = s.project().unwrap();
+        let symbol = &project.symbols()[0];
+        let terminal = symbol.terminals()[0];
+        assert_eq!(project.resolve_symbol_text(symbol, expression).text, expected);
+        let graph = project.electrical_connectivity();
+        assert_eq!(graph.net_name(graph.net_index_for(terminal).unwrap()), expected);
+    }
+    apply(&mut s, crate::SET_SYMBOL_FIELDS, json!({"sheet":sheet.id(),"symbol":symbol,"reference":reference,"value":"${SIGNAL}"}));
+    let caption = crate::schematic::fields::Layout { visible: true, show_name: true, ..Default::default() };
+    for (variable, expected) in [(" VDD".to_owned(), "${SIGNAL}".to_owned()), ("X".repeat(200), "X".repeat(200))] {
+        apply(&mut s, crate::parameters::SET, json!({"scope":"project","name":"SIGNAL","value":variable}));
+        let project = s.project().unwrap();
+        let symbol = &project.symbols()[0];
+        assert_eq!(project.resolved_net_name("${SIGNAL}"), expected);
+        assert_eq!(crate::schematic::fields::shown_text(Some(project), symbol, &caption, "Value", "${SIGNAL}"), Some(format!("Value: {expected}")));
+    }
+}
+
+/// A warmed graph must agree with a save-name copy, a command rename and a fresh reopen.
+#[test]
+fn project_name_variables_reconcile_after_rename_and_save_as() {
+    let mut s = session();
+    s.apply("project.rename", &json!({"name":"Before"})).unwrap();
+    let sheet = s.project().unwrap().sheet_target();
+    let a = resistor(&mut s, sheet, 0);
+    let b = resistor(&mut s, sheet, 20 * G);
+    label(&mut s, sheet, a, "${PROJECTNAME}", "local");
+    label(&mut s, sheet, b, "Before", "local");
+    let original = s.snapshot().unwrap();
+    assert_eq!(original.electrical_connectivity().net_for(a).unwrap(), &[a, b]);
+    let saved = Arc::new(original.renamed("After").unwrap());
+    assert_eq!(saved.electrical_connectivity().net_for(a).unwrap(), &[a]);
+    let reopened = persistence::decode_documents(&persistence::encode_documents(saved.clone()).unwrap()).unwrap();
+    assert_eq!(reopened.electrical_connectivity().net_for(a).unwrap(), &[a]);
+    s.apply("project.rename", &json!({"name":"After"})).unwrap();
+    assert_eq!(s.project().unwrap().electrical_connectivity().net_for(a).unwrap(), &[a]);
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(s.project().unwrap().electrical_connectivity().net_for(a).unwrap(), &[a, b]);
+}
+
+/// Only a change to electrical names advances the revision and invalidates an ERC report
+/// produced after the save started.
+#[test]
+fn save_name_adoption_invalidates_only_changed_electrical_erc() {
+    for variable in [false, true] {
+        let mut s = session();
+        let sheet = s.project().unwrap().sheet_target();
+        let a = resistor(&mut s, sheet, 0);
+        label(&mut s, sheet, a, if variable { "${PROJECTNAME}" } else { "Literal" }, "local");
+        let original = s.snapshot().unwrap();
+        let saved = Arc::new(original.renamed("Saved").unwrap());
+        apply(&mut s, crate::sheet_text::ADD, json!({"text":"Edit during save","x_nm":0,"y_nm":40 * G,"height_nm":1_270_000}));
+        s.run_erc().unwrap();
+        let revision = s.revision();
+        assert!(s.adopt_saved_name(&original, &saved));
+        assert_eq!(s.revision(), revision + u64::from(variable));
+        assert_eq!(s.erc_report().is_none(), variable);
+    }
 }

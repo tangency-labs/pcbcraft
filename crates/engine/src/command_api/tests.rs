@@ -1202,6 +1202,19 @@ fn all_of_guards_on_equivalent_composite_values_are_breaking() {
     }
 }
 
+#[test]
+fn appended_distance_form_must_exclude_both_existing_selectors() {
+    let forms = json!([{"required":["profile"]}, {"required":["references"]}]);
+    let old = json!({"oneOf":forms});
+    let mut new = old.clone();
+    new["oneOf"].as_array_mut().unwrap().push(json!({"required":["maximum_return_via_distance_nm"],"not":{"anyOf":forms}}));
+    let changes = differences(old.clone(), new.clone());
+    assert!(changes.iter().any(|change| change.starts_with("compatible:") && change.contains("params.oneOf")), "{changes:?}");
+    new["oneOf"][2]["not"]["anyOf"].as_array_mut().unwrap().pop();
+    let changes = differences(old, new);
+    assert!(changes.iter().any(|change| change.starts_with("breaking:") && change.contains("params.oneOf")), "{changes:?}");
+}
+
 /// A top-level `oneOf` of exclusive `required` forms joins a closed schema compatibly when the
 /// old required parameters select one form and every other form needs a parameter the old
 /// schema refused, as the bulk no-connect `target`/`targets` rule does. Other shapes stay breaking.
@@ -1244,6 +1257,85 @@ fn exclusive_required_forms_added_beside_an_old_form_are_compatible() {
     existing["oneOf"] = json!([{"required": ["target"]}]);
     let changes = differences(existing, with(exclusive, json!(["marked"])));
     assert!(changes.iter().any(|change| change.starts_with("breaking:") && change.contains("params.oneOf")), "changed oneOf: {changes:?}");
+}
+
+/// Alternatives told apart by a required text `const` compare as ordinary schemas. Sharing the
+/// text, leaving it optional or changing it keeps the conservative rule.
+#[test]
+fn tagged_one_of_alternatives_compare_as_ordinary_schemas() {
+    let arm = |tag: &str, extra: bool, required: &[&str]| {
+        let mut arm = json!({"type": "object", "additionalProperties": false, "required": required,
+            "properties": {"command": {"const": tag}, "params": {"type": "object", "additionalProperties": false, "properties": {}}}});
+        if extra {
+            arm["properties"]["params"]["properties"]["code"] = json!({"type": "string"});
+        }
+        arm
+    };
+    let wrap = |arms: Value| json!({"type": "object", "additionalProperties": false, "properties": {"intent": {"oneOf": arms}}});
+    let both = ["command", "params"];
+    let old = wrap(json!([arm("a", false, &both), arm("b", false, &both)]));
+    for (case, new) in [
+        ("optional field", json!([arm("a", true, &both), arm("b", false, &both)])),
+        ("appended arm", json!([arm("a", false, &both), arm("b", false, &both), arm("c", false, &both)])),
+    ] {
+        let changes = differences(old.clone(), wrap(new));
+        assert!(!changes.is_empty() && changes.iter().all(|change| change.starts_with("compatible:")), "{case}: {changes:?}");
+    }
+    for (case, new) in [
+        ("shared tag", json!([arm("a", true, &both), arm("a", false, &both)])),
+        ("optional tag", json!([arm("a", true, &["params"]), arm("b", false, &both)])),
+        ("changed tag", json!([arm("c", true, &both), arm("b", false, &both)])),
+        ("removed arm", json!([arm("a", false, &both)])),
+        ("new requirement", json!([arm("a", true, &["command", "params", "code"]), arm("b", false, &both)])),
+    ] {
+        let changes = differences(old.clone(), wrap(new));
+        assert!(changes.iter().any(|change| change.starts_with("breaking:")), "{case}: {changes:?}");
+    }
+}
+
+/// A tagged list beside one `null` arm, as an optional member reference, compares as a tagged
+/// list: an arm appended before the null arm is compatible. Dropping the null arm, removing or
+/// retagging an arm, or an untagged arm keeps the conservative rule.
+#[test]
+fn a_nullable_tagged_one_of_compares_as_a_tagged_list() {
+    let arm = |tag: &str| {
+        json!({"type": "object", "additionalProperties": false, "required": ["kind", "id"],
+            "properties": {"kind": {"const": tag}, "id": {"type": "string"}}})
+    };
+    let none = json!({"type": "null"});
+    let wrap = |arms: Value| json!({"type": "object", "additionalProperties": false, "properties": {"reference": {"oneOf": arms}}});
+    let old = wrap(json!([arm("net"), arm("path"), none.clone()]));
+    let changes = differences(old.clone(), wrap(json!([arm("net"), arm("path"), arm("pair"), none.clone()])));
+    assert!(!changes.is_empty() && changes.iter().all(|change| change.starts_with("compatible:")), "{changes:?}");
+    for (case, new) in [
+        ("null dropped", json!([arm("net"), arm("path"), arm("pair")])),
+        ("arm removed", json!([arm("net"), none.clone()])),
+        ("arm retagged", json!([arm("net"), arm("pad"), none.clone()])),
+        ("untagged arm", json!([arm("net"), arm("path"), {"type": "string"}, none.clone()])),
+        ("second null", json!([arm("net"), arm("path"), none.clone(), none.clone()])),
+    ] {
+        let changes = differences(old.clone(), wrap(new));
+        assert!(changes.iter().any(|change| change.starts_with("breaking:")), "{case}: {changes:?}");
+    }
+}
+
+/// An optional field added to the schema of a nullable parameter is compatible. Without the
+/// `null` arm, or beside an arm of no type, the conservative rule stays.
+#[test]
+fn a_nullable_object_compares_as_an_ordinary_schema() {
+    let object = |extra: bool| {
+        let mut object = json!({"type": "object", "additionalProperties": false, "properties": {"name": {"type": "string"}}});
+        if extra {
+            object["properties"]["test"] = json!({"type": "boolean"});
+        }
+        object
+    };
+    let wrap = |arms: Value| json!({"type": "object", "additionalProperties": false, "properties": {"content": {"oneOf": arms}}});
+    let null = json!({"type": "null"});
+    for (first, compatible) in [(null, true), (json!({"type": "array"}), false), (json!({}), false)] {
+        let changes = differences(wrap(json!([first, object(false)])), wrap(json!([first, object(true)])));
+        assert!(!changes.is_empty() && changes.iter().all(|change| change.starts_with("compatible:") == compatible), "{first}: {changes:?}");
+    }
 }
 
 /// Widening an integer column field to `oneOf [old, array]` is compatible only while the old arm

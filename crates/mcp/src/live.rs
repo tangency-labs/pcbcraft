@@ -1,13 +1,15 @@
 //! The live editor's MCP adapter. Document commands run on the editor's own session, sharing
 //! its undo history; window commands run through the editor's own handlers.
 
+use std::io;
+#[cfg(not(target_arch = "wasm32"))]
 use std::{
-    io,
     path::Path,
     sync::Arc,
     time::{Duration, Instant},
 };
 
+#[cfg(not(target_arch = "wasm32"))]
 use craft_control::loopback::{AUTH_LIMIT, Connection, Token};
 use pcbcraft_engine::{
     CommandError, Session,
@@ -18,23 +20,28 @@ use serde_json::{Value, json};
 
 use crate::{
     Failure,
-    backend::{
-        Backend, Catalog, api_metadata, call_session, call_session_timed, command_id, describe_engine_commands, execute_warnings,
-        headless_only_refusal, is_window_command, legacy_api_metadata,
-    },
+    backend::{api_metadata, call_session, command_id, describe_engine_commands, execute_warnings, headless_only_refusal, is_window_command},
+};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::{
+    backend::{Backend, Catalog, call_session_timed, legacy_api_metadata},
     timing::{EditorTiming, PhaseDetails, TIMING_ENVELOPE_OVERHEAD, WIRE_TIMING_KEY, elapsed_ns},
 };
 
 /// Environment variable used by the desktop configuration and the MCP CLI.
 pub const TOKEN_ENV: &str = "PCBCRAFT_CONTROL_TOKEN";
 /// The longest reply wait [`Remote::with_wait`] allows.
+#[cfg(not(target_arch = "wasm32"))]
 pub const MAX_WAIT: Duration = Duration::from_secs(900);
 /// Bound credential file reads before parsing.
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_CREDENTIAL_FILE: u64 = 4096;
 
+#[cfg(not(target_arch = "wasm32"))]
 const TIMEOUT: Duration = Duration::from_secs(5);
 const VERSIONED_EXECUTE: &str = "engine.execute_versioned";
 
+#[cfg(not(target_arch = "wasm32"))]
 pub mod setup_upload;
 
 /// Existing live JSON success-frame bound, including the result wrapper and excluding LF.
@@ -67,17 +74,19 @@ pub fn check_package_completion_reply_size_limit(request: &Value, report: &Value
     })
 }
 
-/// Refuse a `pcb.inspect_zone_fill` reply whose complete frame, the status report with its
-/// diagnostics plus any requested geometry, the `{"result":...}` envelope and deprecation
-/// warnings, would exceed `max_bytes`. The query changed nothing, so the caller can retry with
-/// a lower `max_points` or a narrower `zones` or `region` selection.
-fn check_zone_fill_reply_size(request: &Value, reply: &Value, max_bytes: usize) -> Result<(), Failure> {
-    check_execute_reply_size(request, reply, max_bytes).map_err(|_| {
-        Failure::new(
-            ErrorCode::CapExceeded,
-            "The zone fill inspection exceeds the 16 MiB live reply limit. Lower `max_points`, or narrow the query with `zones` or `region`.",
-        )
-    })
+/// Count the serialized result, envelope and warnings before sending a large read-only
+/// report. Keep the transport limit out of desktop file saves and headless commands.
+fn check_report_reply_size(id: &str, request: &Value, reply: &Value, max_bytes: usize) -> Result<(), Failure> {
+    let guidance = match id {
+        pcbcraft_engine::board::fill::INSPECT_FILL => {
+            "The zone fill inspection exceeds the 16 MiB live reply limit. Lower `max_points`, or narrow the query with `zones` or `region`."
+        }
+        pcbcraft_engine::schematic_pdf::EXPORT_PDF => {
+            "The schematic PDF exceeds the 16 MiB live reply limit. Export one sheet at a time with `sheet` or use the desktop export dialog."
+        }
+        _ => return Ok(()),
+    };
+    check_execute_reply_size(request, reply, max_bytes).map_err(|_| Failure::new(ErrorCode::CapExceeded, guidance))
 }
 
 /// Count the complete command reply, including transport warnings.
@@ -117,6 +126,7 @@ fn check_reply_size_within(result: &Value, max_bytes: usize, extra_overhead: usi
 }
 
 /// MCP backend for an explicitly selected local desktop editor.
+#[cfg(not(target_arch = "wasm32"))]
 pub struct Remote {
     port: u16,
     token: Token,
@@ -128,6 +138,7 @@ pub struct Remote {
 }
 
 /// A discovered live catalog and the session scope it was read under.
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug)]
 struct CachedCatalog {
     catalog: Arc<Catalog>,
@@ -136,11 +147,13 @@ struct CachedCatalog {
 
 /// The live bridge's catalog cache: at most one catalog, for one session scope, revalidated with
 /// the editor by `catalog_revision` before every use.
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Default)]
 pub(crate) struct CatalogCache {
     entry: Option<CachedCatalog>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl CatalogCache {
     /// The catalog for `scope`. `discover` sends `engine.commands` with the given params and
     /// returns the editor's whole reply. A cached catalog read under the same scope is offered as
@@ -199,6 +212,7 @@ pub fn live_catalog(window_commands: Vec<Value>) -> Vec<Value> {
 
 /// Read discovery metadata beside an `engine.commands` result. An old endpoint keeps the
 /// previous metadata, so the bridge never promises version checks or warnings it cannot provide.
+#[cfg(not(target_arch = "wasm32"))]
 fn discovery_metadata(reply: &mut Value) -> Value {
     let metadata = reply["command_api"].take();
     if metadata["command_api_version"].as_u64().is_some_and(|version| version > 0) && metadata["capabilities"].is_array() {
@@ -208,6 +222,7 @@ fn discovery_metadata(reply: &mut Value) -> Value {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Remote {
     /// Validate the copied credential. Connections are opened only when tools make requests.
     pub fn new(port: u16, token: &str) -> Result<Self, String> {
@@ -392,17 +407,87 @@ impl Remote {
 }
 
 /// Bytes the `,"_timing":true` opt-in member adds to a serialized request object.
+#[cfg(not(target_arch = "wasm32"))]
 const TIMING_FLAG_BYTES: usize = b",\"_timing\":true".len();
 
 /// Bytes the editor's `"_timing":{...}` member added to a compact reply frame: its key, its
 /// value as re-encoded here and the separating comma when the reply has other members.
 /// Re-encoding a value decoded from compact serde_json output gives the same length, and never a
 /// longer one, so the stripped size is never underestimated.
+#[cfg(not(target_arch = "wasm32"))]
 fn timing_member_bytes(value: &Value, has_other_members: bool) -> usize {
     let value_bytes = serde_json::to_vec(value).map_or(0, |encoded| encoded.len());
     b"\"_timing\":".len().saturating_add(value_bytes).saturating_add(usize::from(has_other_members))
 }
 
+/// Encode a successful live edit that carries a full project inspection. The socket
+/// worker uses the resulting bytes directly, so a normal reply is serialized once.
+/// Takes the response when returning Some, leaving other replies untouched.
+/// Command-specific pre-publication refusals and standalone reads stay on their own paths.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn inspected_edit_frame(method: &str, command: Option<&str>, response: &mut Value) -> Option<io::Result<Vec<u8>>> {
+    let id = command?;
+    let result = response.get("result")?;
+    if method != "engine.execute"
+        || !result["revision"].is_u64()
+        || result.get("project").is_none()
+        || result.get("footprint_catalog").is_none()
+        || result["dry_run"] == true
+        || pcbcraft_engine::is_read_command(id)
+        || is_window_command(id)
+    {
+        return None;
+    }
+    Some(encode_edit_frame(response.take(), MAX_REPLY_BYTES))
+}
+
+/// Budget the final envelope, including escaped strings and all warnings. As in
+/// Remote::request_timed, only the opt-in timing member has a separate allowance.
+#[cfg(not(target_arch = "wasm32"))]
+fn encode_edit_frame(mut response: Value, limit: usize) -> io::Result<Vec<u8>> {
+    let mut bytes = serde_json::to_vec(&response)?;
+    if bytes.len() <= limit {
+        return Ok(bytes);
+    }
+    let extra = response.get(WIRE_TIMING_KEY).map_or(0, |timing| timing_member_bytes(timing, true)).min(TIMING_ENVELOPE_OVERHEAD);
+    let budget = limit.saturating_add(extra);
+    if bytes.len() <= budget {
+        return Ok(bytes);
+    }
+    // Remove only Session::inspect's fields. Preserve every command's own reports
+    // and identifiers without replaying the edit or rebuilding the inspection.
+    if let Some(fields) = response["result"].as_object_mut() {
+        for key in ["project", "footprint_catalog", "scope", "can_undo", "can_redo", "board_update_preview"] {
+            fields.remove(key);
+        }
+        fields.insert("inspection_omitted".into(), true.into());
+    }
+    bytes.clear();
+    serde_json::to_writer(&mut bytes, &response)?;
+    if bytes.len() > budget
+        && let Some(envelope) = response.as_object_mut()
+        && envelope.remove("warnings").is_some()
+    {
+        // Prefer the command report to unrelated editor notices if both cannot fit.
+        response["result"]["warnings_omitted"] = true.into();
+        bytes.clear();
+        serde_json::to_writer(&mut bytes, &response)?;
+    }
+    if bytes.len() > budget {
+        // Even the report alone is too large. Never imply the committed edit failed.
+        let revision = response["result"]["revision"].take();
+        response["result"] = json!({"revision":revision,"inspection_omitted":true,"report_omitted":true});
+
+        bytes.clear();
+        serde_json::to_writer(&mut bytes, &response)?;
+    }
+    Ok(bytes)
+}
+
+/// Read a credential file as UTF-8 text for the native credential loaders. At most
+/// [`MAX_CREDENTIAL_FILE`] bytes are read before parsing: a larger file is refused as too large,
+/// and an unreadable or non-UTF-8 file is refused with the I/O error and its path.
+#[cfg(not(target_arch = "wasm32"))]
 fn read_credential_file(path: &Path, kind: &str) -> Result<String, String> {
     use std::io::Read;
 
@@ -415,6 +500,7 @@ fn read_credential_file(path: &Path, kind: &str) -> Result<String, String> {
     Ok(text)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Backend for Remote {
     fn call(&mut self, method: &str, params: Value) -> Result<Value, Failure> {
         self.request(method, params).map(|mut reply| reply["result"].take())
@@ -611,6 +697,7 @@ pub fn call_editor_with_package_commit(
 
 /// Like [`call_editor_with_package_commit`], recording editor-side dispatch checks, command
 /// execution, post-edit inspection and reply-size checks into `timing`.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn call_editor_with_package_commit_timed(
     editor: &mut dyn Editor,
     request: &Value,
@@ -620,6 +707,15 @@ pub fn call_editor_with_package_commit_timed(
     call_editor_with_commit_limit_timed(editor, request, MAX_REPLY_BYTES, timing, authorize)
 }
 
+/// Answer one live request by its method: the command catalog, project and editor inspection, or
+/// one command. `engine.execute` refuses headless-only commands and those the editor has
+/// disabled, then runs the rest through the editor session, the window or the UI queue.
+/// `authorize` runs just before an edit that needs the host's consent is committed.
+///
+/// `reply_limit` is the largest reply in bytes for commands that check it before they commit;
+/// beyond it they fail and leave the project as it was. The netlist, Specctra and IPC-2581
+/// exports and the netlist comparison fail with their own message when their file is too large for
+/// a live reply. An unknown method is an invalid request.
 fn call_editor_with_commit_limit(
     editor: &mut dyn Editor,
     request: &Value,
@@ -726,6 +822,9 @@ fn call_editor_with_commit_limit(
                 if pcbcraft_engine::is_document_preview(id, &params["params"]) && check_reply_size(&result).is_err() {
                     let what = match id {
                         pcbcraft_engine::SET_SYMBOL_FIELDS => "symbol-field",
+                        pcbcraft_engine::sheet_graphics::ADD | pcbcraft_engine::sheet_graphics::SET | pcbcraft_engine::sheet_graphics::DELETE => {
+                            "sheet-drawing"
+                        }
                         _ if id.starts_with("schematic.") && id.contains("bus") => "bus",
                         _ => "net-label",
                     };
@@ -734,11 +833,11 @@ fn call_editor_with_commit_limit(
                         format!("The {what} preview exceeds the 16 MiB live reply limit; no edit was applied."),
                     ));
                 }
-                if id == pcbcraft_engine::board::fill::INSPECT_FILL {
-                    check_zone_fill_reply_size(request, &result, reply_limit)?;
-                }
+                check_report_reply_size(id, request, &result, reply_limit)?;
                 return match id {
                     pcbcraft_engine::netlist::EXPORT_BOARD_NETLIST => board_netlist_reply(result),
+                    pcbcraft_engine::board::specctra::EXPORT_SPECCTRA_DSN => specctra_dsn_reply(result),
+                    pcbcraft_engine::board::fabrication::ipc2581::EXPORT_IPC2581 => ipc2581_reply(result),
                     pcbcraft_engine::netlist::COMPARE_NETLIST => comparison_netlist_reply(result),
                     _ => Ok(result),
                 };
@@ -752,6 +851,7 @@ fn call_editor_with_commit_limit(
 }
 
 /// Timed counterpart to [`call_editor_with_commit_limit`] used only when live timing is active.
+#[cfg(not(target_arch = "wasm32"))]
 fn call_editor_with_commit_limit_timed(
     editor: &mut dyn Editor,
     request: &Value,
@@ -982,9 +1082,9 @@ fn call_editor_with_commit_limit_timed(
                         ));
                     }
                 }
-                if id == pcbcraft_engine::board::fill::INSPECT_FILL {
+                if matches!(id, pcbcraft_engine::board::fill::INSPECT_FILL | pcbcraft_engine::schematic_pdf::EXPORT_PDF) {
                     let size_start = Instant::now();
-                    let checked = check_zone_fill_reply_size(request, &result, reply_limit);
+                    let checked = check_report_reply_size(id, request, &result, reply_limit);
                     timing.reply_size_check_ns = timing.reply_size_check_ns.saturating_add(elapsed_ns(size_start));
                     checked?;
                 }
@@ -992,6 +1092,18 @@ fn call_editor_with_commit_limit_timed(
                     pcbcraft_engine::netlist::EXPORT_BOARD_NETLIST => {
                         let size_start = Instant::now();
                         let checked = board_netlist_reply(result);
+                        timing.reply_size_check_ns = timing.reply_size_check_ns.saturating_add(elapsed_ns(size_start));
+                        checked
+                    }
+                    pcbcraft_engine::board::specctra::EXPORT_SPECCTRA_DSN => {
+                        let size_start = Instant::now();
+                        let checked = specctra_dsn_reply(result);
+                        timing.reply_size_check_ns = timing.reply_size_check_ns.saturating_add(elapsed_ns(size_start));
+                        checked
+                    }
+                    pcbcraft_engine::board::fabrication::ipc2581::EXPORT_IPC2581 => {
+                        let size_start = Instant::now();
+                        let checked = ipc2581_reply(result);
                         timing.reply_size_check_ns = timing.reply_size_check_ns.saturating_add(elapsed_ns(size_start));
                         checked
                     }
@@ -1039,6 +1151,23 @@ fn board_netlist_reply(result: Value) -> Result<Value, Failure> {
     )
 }
 
+/// Cap the live Specctra design reply with the board netlist's budget and point to the
+/// headless export for a design too large for the live editor.
+fn specctra_dsn_reply(result: Value) -> Result<Value, Failure> {
+    bounded_netlist_reply(
+        result,
+        "Specctra design reply exceeds the live editor's 16 MiB limit. Save the project and run pcb.export_specctra_dsn in a headless session.",
+    )
+}
+
+/// Cap the live IPC-2581 reply with the same budget and point to the headless export.
+fn ipc2581_reply(result: Value) -> Result<Value, Failure> {
+    bounded_netlist_reply(
+        result,
+        "IPC-2581 reply exceeds the live editor's 16 MiB limit. Save the project and run pcb.export_ipc2581 in a headless session.",
+    )
+}
+
 /// Cap the live comparison reply using the same budget as a board export.
 fn comparison_netlist_reply(result: Value) -> Result<Value, Failure> {
     bounded_netlist_reply(result, "Netlist comparison reply exceeds the live editor's 16 MiB limit.")
@@ -1069,6 +1198,64 @@ fn bounded_netlist_reply(result: Value, too_large: &str) -> Result<Value, Failur
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    /// Count escaping and warnings in the exact wire frame. Inline timing has a separate
+    /// allowance, so turning it on must never change which inspection fits.
+    #[test]
+    fn edit_frame_boundary_preserves_reports_and_warnings() {
+        let original = json!({"result":{"revision":7,"project":{"text":"é\n\"".repeat(256)},
+            "footprint_catalog":[1],"scope":"edit","can_undo":true,"can_redo":false,"board_update_preview":{},
+            "track_ids":["track"],"via_ids":["via"],"net_names_lost":["gnd"]},"warnings":["warning"]});
+        let bytes = serde_json::to_vec(&original).unwrap().len();
+        for timed in [false, true] {
+            let mut reply = original.clone();
+            if timed {
+                reply[WIRE_TIMING_KEY] = json!({"execute_ns":123});
+            }
+            assert_eq!(encode_edit_frame(reply.clone(), bytes).unwrap(), serde_json::to_vec(&reply).unwrap());
+            let encoded = encode_edit_frame(reply.clone(), bytes - 1).unwrap();
+            let compact: Value = serde_json::from_slice(&encoded).unwrap();
+            assert_eq!(
+                compact["result"],
+                json!({"revision":7,"track_ids":["track"],"via_ids":["via"],"net_names_lost":["gnd"],"inspection_omitted":true})
+            );
+            assert_eq!(compact["warnings"], reply["warnings"]);
+            assert_eq!(compact.get(WIRE_TIMING_KEY), reply.get(WIRE_TIMING_KEY));
+        }
+    }
+
+    /// A report too large even without the inspection must still acknowledge publication.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn oversized_edit_report_still_acknowledges_revision() {
+        let mut reply = json!({"result":{"revision":42,"project":{},"footprint_catalog":[],"track_ids":["id"]},"warnings":["x".repeat(512)]});
+        let bytes = encode_edit_frame(reply.clone(), 256).unwrap();
+        let compact: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(compact["result"]["track_ids"], json!(["id"]));
+        assert_eq!(compact["result"]["warnings_omitted"], true);
+        reply["result"]["report"] = "y".repeat(512).into();
+        let bytes = encode_edit_frame(reply, 256).unwrap();
+        assert!(bytes.len() <= 256);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap()["result"],
+            json!({"revision":42,"inspection_omitted":true,"report_omitted":true})
+        );
+    }
+
+    /// Standalone reads, dry runs and compact replies do not go through the edit fallback.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn only_inspected_edits_use_compact_fallback() {
+        let mut reply = json!({"result":{"revision":7,"project":{},"footprint_catalog":[]}});
+        let edit = Some(pcbcraft_engine::ADD_TRACKS);
+        assert!(inspected_edit_frame("project.inspect", edit, &mut reply).is_none());
+        assert!(inspected_edit_frame("engine.execute", Some(pcbcraft_engine::CHECK_DESIGN), &mut reply).is_none());
+        reply["result"]["dry_run"] = true.into();
+        assert!(inspected_edit_frame("engine.execute", edit, &mut reply).is_none());
+        let mut compact = json!({"result":{"revision":7}});
+        assert!(inspected_edit_frame("engine.execute", edit, &mut compact).is_none());
+    }
 
     /// Live exports fit at the escaped reply limit and refuse one byte beyond it.
     #[test]
@@ -1179,6 +1366,21 @@ mod reply_size_tests {
         assert_eq!(editor.0.revision(), revision);
     }
 
+    /// The live catalog and execute path expose the same authored setup edit as the desktop.
+    #[test]
+    fn live_editor_discovers_and_sets_simulation_setup() {
+        let mut editor = TestEditor(Session::default());
+        editor.0.apply("project.new", &json!({})).unwrap();
+        let command = pcbcraft_engine::simulation_setup::SET_SETUP;
+        let catalog = call_editor(&mut editor, &json!({"method":"engine.commands"})).unwrap();
+        assert!(catalog.as_array().unwrap().iter().any(|entry| entry["id"] == command));
+        let sheet = editor.0.project().unwrap().sheet_target().id();
+        let request = json!({"method":"engine.execute","params":{"command":command,"inspect":false,
+            "params":{"sheet":sheet,"configuration":{"playback_speed":2.0},"expected_revision":editor.0.revision()}}});
+        call_editor(&mut editor, &request).unwrap();
+        assert_eq!(editor.0.project().unwrap().simulation_setup().unwrap().playback_speed, 2.0);
+    }
+
     /// Match the actual frame reader's success-wrapper budget, accepting the last JSON byte
     /// and refusing the next. UTF-8 characters and JSON escapes count as their encoded bytes.
     #[test]
@@ -1260,6 +1462,125 @@ mod reply_size_tests {
         assert!(Arc::ptr_eq(&before, &editor.0.snapshot().unwrap()));
     }
 
+    /// Two capacitors with joined top pins and a VCC label on the free end of a wire to them,
+    /// built through the session's own commands. Returns the session and the label ID.
+    fn labelled_supply() -> (Session, String) {
+        use pcbcraft_engine::{CONNECT_PINS, DRAW_WIRE, PLACE_SYMBOL, net_labels};
+        let g = pcbcraft_engine::schematic::GRID_NM;
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"name":"Net changes"})).unwrap();
+        let run = |session: &mut Session, id: &str, mut params: Value| {
+            params["expected_revision"] = json!(session.revision());
+            session.apply(id, &params).unwrap();
+        };
+        let mut caps = Vec::new();
+        for x in [0, 8 * g] {
+            run(&mut session, PLACE_SYMBOL, json!({"definition":"capacitor","x_nm":x,"y_nm":0,"rotation":0}));
+            caps.push(session.project().unwrap().symbols().last().unwrap().id());
+        }
+        let top = |session: &Session, id: &str| {
+            let symbol = session.project().unwrap().symbol(id).unwrap();
+            symbol
+                .terminals()
+                .into_iter()
+                .zip(symbol.pins())
+                .min_by_key(|(_, at)| (at.y_nm, at.x_nm))
+                .map(|(t, at)| (t.number().to_owned(), at))
+                .unwrap()
+        };
+        let ((first, at), (second, _)) = (top(&session, &caps[0]), top(&session, &caps[1]));
+        run(&mut session, CONNECT_PINS, json!({"from":{"symbol":caps[0],"terminal":first},"to":{"symbol":caps[1],"terminal":second}}));
+        let end = json!({"x_nm": at.x_nm - 8 * g, "y_nm": at.y_nm});
+        run(&mut session, DRAW_WIRE, json!({"from":end,"to":{"symbol":caps[0],"terminal":first},"bends":[]}));
+        run(&mut session, net_labels::ADD, json!({"name":"VCC","style":"local","x_nm":at.x_nm - 8 * g,"y_nm":at.y_nm}));
+        let label = session.project().unwrap().net_labels().last().unwrap().object_id();
+        (session, label)
+    }
+
+    /// A schematic move that takes the label off its wire (`disconnect`, since a connected grab
+    /// would be refused) answers the same `net_changes` report, with and without inspection and
+    /// as a dry run, through the headless dispatcher and the live editor. Fresh persistent IDs
+    /// differ between the two projects, so ID rows are compared by change and net name. Neither
+    /// dry run changes its project.
+    #[test]
+    fn schematic_move_reports_the_same_net_changes_headless_and_live() {
+        let ids = |reply: &Value| -> Vec<(Value, Value)> {
+            reply["net_changes"]["net_ids"]["changes"].as_array().unwrap().iter().map(|row| (row["change"].clone(), row["name"].clone())).collect()
+        };
+        let (mut headless, label) = labelled_supply();
+        let (live, live_label) = labelled_supply();
+        assert_eq!(label, live_label);
+        let mut editor = TestEditor(live);
+        for (dry_run, inspect) in [(true, true), (true, false), (false, false)] {
+            let request = |revision: u64| {
+                json!({"method":"engine.execute","params":{"command":pcbcraft_engine::MOVE_ITEMS,"inspect":inspect,"params":{
+                    "items":{"net_labels":[label]},"dx_nm":-4 * pcbcraft_engine::schematic::GRID_NM,"dy_nm":0,
+                    "disconnect":true,"dry_run":dry_run,"expected_revision":revision}}})
+            };
+            let (headless_before, live_before) = (headless.snapshot().unwrap(), editor.0.snapshot().unwrap());
+            let request_headless = request(headless.revision());
+            let answer = call_session(&mut headless, "engine.execute", &request_headless["params"]).unwrap();
+            let live_revision = editor.0.revision();
+            let live_answer = call_editor(&mut editor, &request(live_revision)).unwrap();
+            assert_eq!(answer["net_changes"]["connectivity"], live_answer["net_changes"]["connectivity"], "{answer} {live_answer}");
+            assert!(answer["net_changes"]["connectivity"]["count"].as_u64().unwrap() > 0, "{answer}");
+            assert_eq!(ids(&answer), ids(&live_answer));
+            assert_eq!(answer["revision"], live_answer["revision"]);
+            assert_eq!(answer.get("dry_run"), live_answer.get("dry_run"));
+            assert_eq!(answer.get("project").is_some(), live_answer.get("project").is_some());
+            assert_eq!(Arc::ptr_eq(&headless_before, &headless.snapshot().unwrap()), dry_run);
+            assert_eq!(Arc::ptr_eq(&live_before, &editor.0.snapshot().unwrap()), dry_run);
+        }
+    }
+
+    /// One edit that splits a net into more branches than a report row carries, and the one that
+    /// joins them again, answer the same bounded `net_changes` headless and live: the first
+    /// names, the total and the truncation flag, within the report's byte budget.
+    #[test]
+    fn dense_schematic_move_bounds_net_changes_alike_headless_and_live() {
+        use pcbcraft_engine::schematic::net_changes::{MAX_REPORT_BYTES, MAX_REPORTED_DETAIL};
+        use pcbcraft_engine::{MOVE_ITEMS, PLACE_SYMBOL, net_labels};
+
+        let g = pcbcraft_engine::schematic::GRID_NM;
+        let pins = MAX_REPORTED_DETAIL + 4;
+        let mut headless = Session::default();
+        headless.apply("project.new", &json!({"name":"Dense net changes"})).unwrap();
+        for index in 0..pins as i64 {
+            let place = json!({"definition":"capacitor","x_nm":index % 8 * 16 * g,"y_nm":index / 8 * 16 * g,"rotation":0,"expected_revision":headless.revision()});
+            headless.apply(PLACE_SYMBOL, &place).unwrap();
+            let at = headless.project().unwrap().symbols().last().unwrap().pins().into_iter().min_by_key(|at| (at.y_nm, at.x_nm)).unwrap();
+            let label = json!({"name":"VCC","style":"local","x_nm":at.x_nm,"y_nm":at.y_nm,"expected_revision":headless.revision()});
+            headless.apply(net_labels::ADD, &label).unwrap();
+        }
+        let labels: Vec<_> = headless.project().unwrap().net_labels().iter().map(|label| label.object_id()).collect();
+        let mut live = Session::default();
+        live.open_snapshot(headless.snapshot().unwrap());
+        let mut editor = TestEditor(live);
+        for (dx, change, nested, total) in [(-4, "split", "into", "into_count"), (4, "joined", "from", "from_count")] {
+            for dry_run in [true, false] {
+                let request = |revision: u64| {
+                    json!({"method":"engine.execute","params":{"command":MOVE_ITEMS,"inspect":false,"params":{
+                        "items":{"net_labels":labels},"dx_nm":dx * g,"dy_nm":0,
+                        "disconnect":true,"dry_run":dry_run,"expected_revision":revision}}})
+                };
+                let headless_request = request(headless.revision());
+                let answer = call_session(&mut headless, "engine.execute", &headless_request["params"]).unwrap();
+                let live_revision = editor.0.revision();
+                let live_answer = call_editor(&mut editor, &request(live_revision)).unwrap();
+                let report = &answer["net_changes"]["connectivity"];
+                assert_eq!(report, &live_answer["net_changes"]["connectivity"]);
+                assert_eq!(answer["net_changes"]["net_ids"]["count"], live_answer["net_changes"]["net_ids"]["count"]);
+                assert_eq!(report["truncated"], true, "{report}");
+                let row = report["changes"].as_array().unwrap().iter().find(|row| row["change"] == change).unwrap();
+                assert_eq!(row[nested].as_array().unwrap().len(), MAX_REPORTED_DETAIL, "{report}");
+                assert!(row[total].as_u64().unwrap() >= pins as u64, "{report}");
+                for reply in [&answer, &live_answer] {
+                    assert!(reply["net_changes"].to_string().len() <= MAX_REPORT_BYTES);
+                }
+            }
+        }
+    }
+
     /// A footprint move whose complete reply, inspection plus `dragged_tracks` and
     /// `courtyard_overlaps`, would not fit the live frame is refused before publication: project,
     /// revision and Undo/Redo stay as they were. The same move fits at exactly its size,
@@ -1321,6 +1642,32 @@ mod reply_size_tests {
         assert_eq!(planned["revision"], answered["revision"]);
         assert_eq!(planned["dry_run"], true);
         assert!(planned["courtyard_overlaps"].is_object() && planned.get("project").is_none(), "{planned}");
+        assert!(Arc::ptr_eq(&before, &editor.0.snapshot().unwrap()));
+    }
+
+    /// Both socket paths must reject an oversized PDF before writing the frame.
+    #[test]
+    fn schematic_pdf_reply_limit_includes_the_envelope() {
+        let mut editor = TestEditor(Session::default());
+        editor.0.apply("project.new", &json!({"name":"Power stage"})).unwrap();
+        let request = json!({"method":"engine.execute","params":{"command":pcbcraft_engine::schematic_pdf::EXPORT_PDF,"params":{}}});
+        let before = editor.0.snapshot().unwrap();
+        let reply = editor.0.execute(pcbcraft_engine::schematic_pdf::EXPORT_PDF, &json!({})).unwrap();
+        let size = serde_json::to_vec(&success_reply(&request, reply.clone())).unwrap().len();
+        for timed in [false, true] {
+            let mut run = |limit| {
+                let authorize = || panic!("PDF export requested commit authority");
+                if timed {
+                    call_editor_with_commit_limit_timed(&mut editor, &request, limit, &mut EditorTiming::default(), authorize)
+                } else {
+                    call_editor_with_commit_limit(&mut editor, &request, limit, authorize)
+                }
+            };
+            let error = run(size - 1).unwrap_err();
+            assert_eq!(error.code(), ErrorCode::CapExceeded.as_str());
+            assert!(error.message().contains("`sheet`"));
+            assert_eq!(run(size).unwrap(), reply);
+        }
         assert!(Arc::ptr_eq(&before, &editor.0.snapshot().unwrap()));
     }
 

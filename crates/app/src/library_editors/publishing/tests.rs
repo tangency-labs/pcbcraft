@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 /// Original connector/header definitions exercise the complete host folder and catalog path.
 #[allow(clippy::unwrap_used)]
-fn fixture() -> (PcbApp, tempfile::TempDir) {
+pub(in crate::library_editors) fn fixture() -> (PcbApp, tempfile::TempDir) {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("workshop");
     let manifest = engine::new_library("workshop", "Workshop", "MIT OR Apache-2.0").unwrap();
@@ -433,6 +433,7 @@ fn gui_definition_selection_remains_enabled_during_publication() {
     app.library_editors.publisher.pending = Some(receive);
     let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).with_max_steps(64).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
     h.run();
+    crate::tests::click(&mut h, "Expand Browser");
     crate::tests::click(&mut h, "Pin 1 · 1");
     assert!(h.query_by_label("Length (mm)").is_some());
     assert!(h.state().library_editors.publisher.busy());
@@ -1245,4 +1246,49 @@ fn browser_lists_imported_models_under_their_own_node() {
     crate::tests::click(&mut h, "3D models in Workshop");
     h.get_by_label("3D model workshop/box-body r1");
     assert!(h.query_by_label("Symbol workshop/connector r4").is_none());
+}
+
+/// Publishing a STEP record and attaching it are distinct operations. Even a stale draft
+/// leaves the imported model available without overwriting edits made during the file job.
+#[test]
+fn package_step_import_observes_draft_revision() {
+    for (stale, disconnect) in [(false, None), (true, None), (false, Some(false)), (true, Some(false)), (false, Some(true))] {
+        let (mut app, temp, id) = crate::part_documents::tests::fixture();
+        let step = temp.path().join("box.step");
+        std::fs::write(&step, BOX).unwrap();
+        let ctx = Context::default();
+        let before = app.session.revision();
+        let revision = app.library_editors.parts[&id].session.revision();
+        app.import_library_model(&ctx, &json!({"source":"workshop","path":step,"metadata":box_metadata()})).unwrap();
+        app.library_editors.publisher.package = Some(PackageTarget { document: id, revision, package: Some("header".into()) });
+        if let Some(disconnect) = disconnect {
+            // Let the real write finish, then simulate losing its acknowledgement.
+            let publisher = &mut app.library_editors.publisher;
+            let events = publisher.pending.take().unwrap();
+            let timeout = Duration::from_secs(5);
+            let Event::Prepared(request) = events.recv_timeout(timeout).unwrap() else { panic!() };
+            assert!(matches!(events.recv_timeout(timeout), Ok(Event::Finished(Ok(Completion::Published(..))))));
+            let (tx, rx) = std::sync::mpsc::channel();
+            publisher.pending = Some(rx);
+            tx.send(Event::Prepared(request.clone())).unwrap();
+            if !disconnect {
+                tx.send(Event::Finished(Ok(Completion::Unconfirmed(request, "lost acknowledgement".into())))).unwrap();
+            }
+            drop(tx);
+            finish(&mut app, &ctx);
+            app.verify_model_import(&ctx).unwrap();
+        }
+        if stale {
+            let mut record = app.library_editors.parts[&id].session.record().clone();
+            let pcbcraft_engine::part_authoring::Record::Part(p) = &mut record else { panic!() };
+            p.name = "Edited while importing".into();
+            app.replace_part_document(id, revision, record).unwrap();
+        }
+        finish(&mut app, &ctx);
+        let pcbcraft_engine::part_authoring::Record::Part(p) = app.library_editors.parts[&id].session.record() else { panic!() };
+        let model = p.packages["header"].model.as_ref().and_then(|m| m.definition());
+        assert_eq!(model.is_some(), !stale, "{:?}", app.library_editors.notice);
+        assert!(app.session.libraries().source_items("workshop").iter().any(|i| i.model().is_some()));
+        assert_eq!(app.session.revision(), before);
+    }
 }

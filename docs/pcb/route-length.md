@@ -37,14 +37,14 @@ The reply carries `revision` and `route_length` with `version` 1, `board`,
 
 | Field | Meaning |
 | --- | --- |
-| `length_nm` | Routed track and arc length, rounded to the nanometre. |
+| `length_nm` | Routed track and arc length, rounded to the nanometre. Arcs count by swept length, so [rounding corners](round-corners.md) changes it by exactly the reported `length_change_nm`. |
 | `layers` | One row per copper layer in stackup order, top first: `layer`, `name`, `length_nm`, `tracks`, `arcs`. |
 | `tracks`, `arcs`, `vias` | Counts on the net. |
 | `via_barrels` | One row per contacted layer pair: `layers` (upper, lower), `vias`, `length_nm`. Each via counts once, between its outermost contacted layers. |
 | `unspanned_vias` | Vias contacted on fewer than two layers, so no barrel is in use. Not reliable when `reasons` names the copper-object cap or a refused contact, because via contacts are then unresolved. |
 | `barrel_length_nm`, `with_vias_nm` | Barrel total and track length plus barrels; `null` when a distance is unknown or via contacts are unresolved. |
 | `reasons` | Why a barrel length is `null`: an unspecified stackup distance, the copper-object cap, or a contact the copper model refuses. |
-| `notes` | Facts that did not stop the measurement, such as unfilled zones. |
+| `notes` | Facts that did not stop the measurement. |
 
 `path` has a `status`:
 
@@ -54,12 +54,12 @@ The reply carries `revision` and `route_length` with `version` 1, `board`,
   `barrel_length_nm`, `with_vias_nm`, `objects` (track, arc and via IDs in
   order from `from` to `to`, up to 1000, with `object_total`) and `stubs`.
 - `not_connected`: no routed copper joins the pads, and the copper at one of
-  them, or the pad itself, touches no filled zone.
+  them, or the pad itself, touches no same-net zone.
 - `ambiguous`: the length is not unique. Copper outside the path joins two of
   its points (a second route, or a duplicated or overlapping collinear segment), or the path, a stub,
-  a branch from an end pad or the pads touch a filled same-net zone, or no
-  routed copper joins the pads but the copper at both of them touches a filled
-  zone, so a pour may join them.
+  a branch from an end pad or the pads touch a same-net zone, or no
+  routed copper joins the pads but the copper at both of them touches a
+  same-net zone, so a pour may join them. See [Zone contact](#zone-contact).
 - `unsupported`: the copper model refuses a contact it cannot place, such as a
   track crossing an arc twice or two arcs overlapping along one circle, or the
   net has more than 4096 copper objects.
@@ -92,7 +92,9 @@ stubs are listed, with `stub_total` and `stubs_omitted`.
 Lengths are geometric: no propagation delay or skew is computed.
 [Length-matching groups](../formats/matching-groups.md#evaluating-groups) are
 evaluated by `pcb.matching_group_report`, which measures each member net as
-`path` here. Straight track records in project inspection also carry
+`path` here. A differential pair member measures both of its nets this way and
+reports their mean as its length, with the skew between them; see
+[pair members](../formats/matching-groups.md#pair-members). Straight track records in project inspection also carry
 `length_nm`, so a caller can sum a selection without this command; see
 [board commands](../automation/board-commands.md#footprint-moves-and-dragged-tracks).
 
@@ -184,8 +186,10 @@ pads. When the chain cannot be chosen, `segments` and `series_parts` are empty.
 **Series span convention.** A series part adds the straight distance between
 its two pad centres, whatever its side or rotation. Copper inside its pads is
 not counted, and segment copper ending inside the pad is measured from its own
-end, as for `pcb.measure_routes`. Stored path definitions, matching groups,
-pin and package delays and tuning are not part of this command.
+end, as for `pcb.measure_routes`. Pin and package delays and tuning are not part of this command. A
+[matching group](../formats/matching-groups.md) can store a signal path as a
+`path` member; `pcb.matching_group_report` measures it with this command's
+automatic chain.
 
 ## How it is computed
 
@@ -196,3 +200,22 @@ resistance model and without zones. The path is the shortest route by length
 through that graph. It is reported only when no other copper joins two of its
 points, so a reported path length never depends on which of two routes was
 picked.
+
+### Zone contact
+
+Zones never add routed length; they only decide whether the copper they touch
+makes a path `ambiguous`. When the board has a completed, current fill, the
+contact is the fill's own: a pad, track, arc or via of the net that a retained
+island of a same-net zone touches on that island's layer. While no fill is
+current (pending after an edit, failed, or removed with **Remove pours**), each
+same-net zone's authored outline, with its cutouts, stands in for its copper
+on each of the zone's layers and is tested with the same contact predicate.
+You do not need to refill zones before measuring.
+
+Retained fill always lies inside its outline, so the fallback only errs towards
+`ambiguous`. Copper that touches the outline where the fill leaves a gap
+(clearance to other copper or the board edge, a thermal-relief gap, or an
+island removed for its area or for touching nothing) is `ambiguous` while no
+fill is current and can become `measured` once the zones are poured. A path
+that touches no outline is `measured` in both states, and one whose copper the
+fill touches is `ambiguous` in both.

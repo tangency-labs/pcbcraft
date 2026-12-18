@@ -75,6 +75,15 @@ pub fn field<R>(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
     .inner
 }
 
+/// Align one focusable control with its visible label and expose the same name to assistive tools.
+pub fn labelled_field(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui) -> egui::Response) -> egui::Response {
+    ui.horizontal(|ui| {
+        let label = label_cell(ui, label);
+        ui.with_layout(Layout::left_to_right(Align::Center), add).inner.labelled_by(label.id)
+    })
+    .inner
+}
+
 /// Shared single-line input padding and height keep table cells and labelled forms aligned.
 pub fn input(value: &mut String) -> egui::TextEdit<'_> {
     let t = Tokens::get();
@@ -107,10 +116,9 @@ pub fn named_text(ui: &mut Ui, label: &str, value: &mut String, handle: impl Int
 /// scrolling past them) and takes at most `limit` characters; the caller owns validation. Its
 /// accessible name is `label`, and it publishes `field:{label}` and `handle` as live targets.
 pub fn named_text_area(ui: &mut Ui, label: &str, value: &mut String, handle: impl Into<String>, rows: usize, limit: usize) -> egui::Response {
-    let t = Tokens::get();
     let handle = handle.into();
     ui.horizontal_top(|ui| {
-        let label_response = ui.add_sized(vec2(72.0, t.control_height), egui::Label::new(label).halign(Align::Min));
+        let label_response = label_cell(ui, label);
         let id = ui.make_persistent_id(("named_text_area", handle.as_str()));
         let response = crate::controls::text_area(ui, label, id, value, rows, limit).labelled_by(label_response.id);
         crate::automation::publish(ui, &response, format!("field:{label}"));
@@ -750,7 +758,12 @@ pub fn geometry_preview_sized(ui: &mut Ui, label: &str, footprint: bool, height:
     let t = Tokens::get();
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), height.max(40.)), egui::Sense::click_and_drag());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Pane, ui.is_enabled(), label));
-    ui.painter_at(rect).rect_filled(rect, t.radius_md, if footprint { crate::canvas_scheme::active().background } else { t.canvas });
+    // A symbol sits on the schematic's opaque sheet; a footprint on the board canvas.
+    if footprint {
+        ui.painter_at(rect).rect_filled(rect, t.radius_md, crate::canvas_scheme::active().background);
+    } else {
+        ui.painter().extend(crate::paper::card(rect, t.radius_md.into(), t.canvas));
+    }
     (rect.shrink(t.space_12), response)
 }
 

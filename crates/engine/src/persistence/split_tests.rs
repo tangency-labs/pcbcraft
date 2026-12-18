@@ -97,6 +97,26 @@ fn bare_board_migrates_to_current_folder_and_archive_bytes() {
     assert_eq!(encode_documents(decode_documents(&first_save).unwrap()).unwrap(), first_save);
 }
 
+/// The split and packed readers accept exactly the byte limit and refuse the first extra
+/// byte. Padding a valid document with whitespace does not change its canonical encoding.
+#[test]
+fn split_document_byte_boundary_is_inclusive() {
+    let canonical = documents(&session());
+    let mut documents = canonical.clone();
+    documents.get_mut(ENTRY_POINT).unwrap().resize(MAX_DOCUMENT_BYTES, b' ');
+    assert_eq!(encode_documents(decode_documents(&documents).unwrap()).unwrap(), canonical);
+    for prefix in ["", "wrapped/"] {
+        let archive = zip_files(&documents, prefix, false);
+        assert_eq!(encode_documents(decode_packed(&archive).unwrap().project).unwrap(), canonical);
+    }
+    documents.get_mut(ENTRY_POINT).unwrap().push(b' ');
+    assert_eq!(decode_documents(&documents).unwrap_err(), "project.json: document exceeds its size limit");
+    for prefix in ["", "wrapped/"] {
+        let archive = zip_files(&documents, prefix, false);
+        assert_eq!(decode_packed(&archive).err().unwrap(), format!("{prefix}project.json: ZIP payload exceeds its size limit"));
+    }
+}
+
 /// Split and legacy forms retain identities, pin mappings, wire geometry and sheet names.
 /// The oldest split fixture opens; its entry point with the preceding format is refused.
 #[test]
@@ -630,6 +650,18 @@ fn explicit_conversion_preserves_old_split_packages_and_validates_integrity() {
     assert!(decode_legacy_packed(&encode_packed_documents(expected).unwrap()).is_err());
 }
 
+/// Every sheet format that carries drawings is above sheet/17, the newest sheet format of the
+/// releases before drawings, so their reader (which checks the tag against that newest format
+/// before naming the unknown `graphics` field) refuses such a sheet as saved by a newer build.
+#[test]
+fn drawing_sheet_formats_are_newer_than_releases_without_drawings() {
+    use super::documents::{DRAWING_BUS_SHEET_FORMAT, DRAWING_LOCK_SHEET_FORMAT, DRAWING_SHEET_FORMAT, refuse_newer_format};
+    for format in [DRAWING_SHEET_FORMAT, DRAWING_BUS_SHEET_FORMAT, DRAWING_LOCK_SHEET_FORMAT] {
+        let refused = refuse_newer_format("sheets/s.json", format, "pcbcraft-sheet/17").unwrap_err();
+        assert!(refused.contains("saved by a newer PCBCraft"), "{format}: {refused}");
+    }
+}
+
 /// The refusal for a document written by a newer release, naming the found and newest formats.
 fn newer(path: &str, found: &str, newest: &str) -> String {
     format!("{path}: saved by a newer PCBCraft in format {found}; this version reads formats up to {newest}.")
@@ -649,11 +681,11 @@ fn newer_document_formats_are_refused_as_newer() {
     apply(&mut s, PLACE_FOOTPRINT, json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":0,"y_nm":0}));
     let saved = documents(&s);
     let newest = |path: &str| match path {
-        ENTRY_POINT => super::documents::MODEL_PROJECT_FORMAT,
+        ENTRY_POINT => super::documents::PAGE_REFERENCE_PROJECT_FORMAT,
         path if path.ends_with("/instances.json") => CURRENT_INSTANCES_FORMAT,
-        path if path.ends_with("/board.json") => super::documents::SLANTED_RELATION_BOARD_FORMAT,
-        path if path.starts_with("sheets/") => super::documents::LOCKED_BUS_SHEET_FORMAT,
-        path if path.starts_with("library/symbols/") => crate::library::SYMBOL_FORMAT_V9,
+        path if path.ends_with("/board.json") => super::documents::READABLE_TEXT_BOARD_FORMAT,
+        path if path.starts_with("sheets/") => super::documents::DRAWING_LOCK_SHEET_FORMAT,
+        path if path.starts_with("library/symbols/") => crate::library::SYMBOL_FORMAT_V11,
         path if path.starts_with("library/footprints/") => *crate::board::definition::FORMATS.last().unwrap(),
         path => panic!("unexpected versioned document {path}"),
     };
@@ -686,12 +718,18 @@ fn newer_document_formats_are_refused_as_newer() {
         value["format"] = json!("pcbcraft-board/99");
         value["field_from_the_future"] = json!(true);
     });
-    assert_eq!(decode_documents(&extended).unwrap_err(), newer(&board, "pcbcraft-board/99", super::documents::SLANTED_RELATION_BOARD_FORMAT));
+    assert_eq!(decode_documents(&extended).unwrap_err(), newer(&board, "pcbcraft-board/99", super::documents::READABLE_TEXT_BOARD_FORMAT));
 
     // Retired or skipped older numbers keep their own refusal.
     let mut skipped = saved.clone();
     edit(&mut skipped, &board, |value| value["format"] = json!("pcbcraft-board/30"));
     assert!(!decode_documents(&skipped).unwrap_err().contains("newer"));
+    // Sheet format 13 was reserved for drawings but never written; it is refused by name.
+    let sheet = saved.keys().find(|path| path.starts_with("sheets/")).unwrap().clone();
+    let mut unassigned = saved.clone();
+    edit(&mut unassigned, &sheet, |value| value["format"] = json!("pcbcraft-sheet/13"));
+    let refused = decode_documents(&unassigned).unwrap_err();
+    assert!(refused.contains("sheet format 13 is not a PCBCraft sheet format") && !refused.contains("newer"), "{refused}");
 
     // A packed project from a newer release names its container format the same way, whether
     // its files sit at the archive root or under one top-level folder, and when the newer
@@ -712,7 +750,7 @@ fn newer_document_formats_are_refused_as_newer() {
             let mut raised = saved.clone();
             raised.insert("manifest.json".to_owned(), serde_json::to_vec(&manifest).unwrap());
             packed_refusals.0.push(decode_packed(&zip_files(&raised, prefix, false)).err().unwrap_or_default());
-            packed_refusals.1.push(newer("manifest.json", "pcbcraft-container/99", "pcbcraft-container/3"));
+            packed_refusals.1.push(newer("manifest.json", "pcbcraft-container/99", "pcbcraft-container/4"));
         }
     }
     assert_eq!(packed_refusals.0, packed_refusals.1);
@@ -1455,6 +1493,7 @@ fn shared_definition_padstack_scan_runs_once_per_board_pass() {
             opposite_copper: None,
             pad_stack: None,
             process: None,
+            finished_hole: None,
         })
         .collect();
     let ordinary_def = Arc::new(FootprintDefinition {
@@ -1532,6 +1571,7 @@ fn shared_definition_padstack_scan_runs_once_per_board_pass() {
                     ..PadStack::default()
                 })),
                 process: None,
+                finished_hole: None,
             },
             RectPad {
                 number: "2".into(),
@@ -1548,6 +1588,7 @@ fn shared_definition_padstack_scan_runs_once_per_board_pass() {
                 opposite_copper: None,
                 pad_stack: None,
                 process: None,
+                finished_hole: None,
             },
         ],
         non_plated_holes: Vec::new(),
@@ -1769,10 +1810,10 @@ fn shared_definition_padstack_scan_runs_once_per_board_pass() {
 }
 
 /// Phase 31 checks board drawings one item per step for curved-drawing write-format selection,
-/// short-circuits on the first curved drawing, matches `Project::board_write_format()` and
+/// reads past the first curved drawing, stops at the first code, matches `Project::board_write_format()` and
 /// `check_board_document_size`, and restores the lower precedence format once curved drawings are removed.
 #[test]
-fn metered_board_drawing_checks_select_curved_format_and_short_circuit() {
+fn metered_board_drawing_checks_select_curved_format_and_stop_at_a_code() {
     use crate::{ADD_DRAWING, DELETE_DRAWING, board::setup::LayerPurpose};
 
     let mut s = Session::default();
@@ -1845,13 +1886,37 @@ fn metered_board_drawing_checks_select_curved_format_and_short_circuit() {
         Ok(encoded)
     })
     .unwrap();
-    assert_eq!(seen_curved, vec![0, 1, 2], "phase 31 must short-circuit on the first curved drawing");
+    assert_eq!(seen_curved, vec![0, 1, 2, 3, 4, 5], "a code after the curved drawing would need a newer header");
     assert_eq!(curved_docs, encode_documents(curved.clone()).unwrap());
     let curved_board: Value = serde_json::from_slice(&curved_docs[&board_path(&curved_docs)]).unwrap();
     assert_eq!(curved_board["format"], super::documents::CURVED_DRAWING_BOARD_FORMAT);
     assert_eq!(curved.board_write_format(), super::documents::CURVED_DRAWING_BOARD_FORMAT);
     assert!(super::documents::check_board_document_size(&curved).is_ok());
     assert_eq!(encode_documents(decode_documents(&curved_docs).unwrap()).unwrap(), curved_docs);
+
+    // A code settles the highest header a drawing needs, so nothing after it is read.
+    let mut laid_out = Session::default();
+    laid_out.apply("project.new", &json!({"name":"Metered code check","create_board":true})).unwrap();
+    apply(&mut laid_out, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
+    let layers = laid_out.project().unwrap().boards().next().unwrap().layers();
+    let silkscreen = layers.into_iter().find(|layer| layer.purpose == LayerPurpose::Silkscreen).unwrap().id;
+    for index in 0..5_i64 {
+        apply(&mut laid_out, ADD_DRAWING, json!({"layer":silkscreen,"points":straight_points(index),"closed":false,"stroke_nm":150_000}));
+    }
+    let mut coded = (*laid_out.snapshot().unwrap()).clone();
+    let item = &mut Arc::make_mut(&mut coded.board).drawings.as_mut().unwrap().items[3];
+    item.points.truncate(1);
+    item.stroke_nm = None;
+    item.code = Some(serde_json::from_value(json!({"symbology":"qr","content":"A1","module_nm":250_000})).unwrap());
+    let mut encoder = DocumentsEncoder::new(Arc::new(coded));
+    let mut seen_code = Vec::new();
+    bounded_document_steps("code drawing check save", 2048, || {
+        let encoded = encoder.step(1)?;
+        seen_code.extend(encoder.board_drawing_checks_progress());
+        Ok(encoded)
+    })
+    .unwrap();
+    assert_eq!(seen_code, vec![0, 1, 2, 3], "the first code ends the check");
 
     // Curved drawings take precedence over board-only footprints and pad overrides, and revert once removed.
     apply(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":0,"y_nm":0}));
@@ -2107,3 +2172,59 @@ fn curved_board_76_coexists_with_63_through_67_and_downgrades_cleanly() {
 }
 
 mod solder_mask_format;
+
+/// Model assets have their own bounds, 64 MiB each and 256 MiB together, and the 48 MiB
+/// document-set total does not count them.
+#[test]
+fn model_asset_bounds_are_counted_apart_from_documents() {
+    let path = |n: u8| format!("assets/{}.step", format!("{n:02x}").repeat(32));
+    let mib = 1024 * 1024;
+    let mut documents = Documents::new();
+    documents.insert(path(1), vec![0; 64 * mib]);
+    assert_eq!(super::documents::check_documents(&documents), Ok(()));
+    documents.insert(path(1), vec![0; 64 * mib + 1]);
+    let error = super::documents::check_documents(&documents).unwrap_err();
+    assert!(error.contains(&path(1)) && error.contains("size limit"), "{error}");
+    for n in 1..=4 {
+        documents.insert(path(n), vec![0; 64 * mib]);
+    }
+    assert_eq!(super::documents::check_documents(&documents), Ok(()));
+    documents.insert(path(5), vec![0; 1]);
+    let error = super::documents::check_documents(&documents).unwrap_err();
+    assert!(error.contains("model asset"), "{error}");
+}
+
+/// Reject aliased sheet UUIDs and unknown fields rather than silently dropping data.
+#[test]
+fn simulation_setup_documents_reject_ambiguous_or_unknown_fields() {
+    let mut s = session();
+    let target = s.project().unwrap().sheet_target();
+    let sheet = target.sheet.to_string();
+    apply(&mut s, crate::simulation_setup::SET_SETUP, json!({"sheet":target.id(), "configuration":{"playback_speed":2.0}}));
+    let original = documents(&s);
+    let mut duplicate = original.clone();
+    duplicate.insert(
+        SIMULATION_SETUP_PATH.into(),
+        format!(
+            r#"{{"format":"pcbcraft-project-simulation/1","sheets":{{"{sheet}":{{"playback_speed":2.0}},"{}":{{"playback_speed":3.0}}}}}}"#,
+            target.sheet.simple(),
+        )
+        .into_bytes(),
+    );
+    let error = decode_documents(&duplicate).unwrap_err();
+    assert!(error.contains("duplicate Simulation sheet UUID"), "{error}");
+
+    let pin = json!({"symbol":"symbol-1","number":"1","extra":true});
+    let wire = json!({"id":"wire-1","at":{"x_nm":0,"y_nm":0},"extra":true});
+    for invalid in [
+        json!({"setup":{"stop_ms":10,"stop_mss":20}}),
+        json!({"probes":[{"anchor":{"Pin":pin},"reading":{"Voltage":"n"}}]}),
+        json!({"probes":[{"anchor":{"WirePoint":wire},"reading":{"Voltage":"n"}}]}),
+        json!({"probes":[{"anchor":{"Wire":"wire-1"},"reading":{"Voltage":"n"},"extra":true}]}),
+    ] {
+        let mut documents = original.clone();
+        edit(&mut documents, SIMULATION_SETUP_PATH, |document| document["sheets"][&sheet] = invalid);
+        let error = decode_documents(&documents).unwrap_err();
+        assert!(error.contains("unknown field"), "{error}");
+    }
+}

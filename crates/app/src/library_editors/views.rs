@@ -157,17 +157,10 @@ impl PcbApp {
             });
         if let Some(view) = pending
             && self.views.view(view).is_some_and(|view| view.definition == Some(id))
-            && let Some(host) = self.views.owner(view)
+            // A pane parked by a collapsed split has no owner; reopen it below instead.
+            && self.views.owner(view).is_some()
         {
-            self.home = false;
-            if host == self.views.host {
-                self.activate_editor(ctx, view);
-            } else if let Some(layout) = self.views.hosts.get_mut(&host) {
-                layout.focused = view;
-                layout.layout.activate(view);
-            }
-            self.bind_library_view(view);
-            ctx.send_viewport_cmd_to(crate::editor_windows::viewport(host), egui::ViewportCommand::Focus);
+            self.focus_definition_view(ctx, view);
         } else {
             self.message = self.place_library_document(ctx, id, Placement::Here).err();
             if let Some(doc) = self.library_editors.documents.get_mut(&id)
@@ -198,6 +191,9 @@ impl PcbApp {
     }
     /// Native titles and pane headers resolve the actual document instead of its parked project target.
     pub(crate) fn view_title(&self, view: ViewId) -> String {
+        if self.views.view(view).is_some_and(crate::editor_view::EditorView::is_simulation) {
+            return "Simulation".into();
+        }
         if self.views.view(view).is_some_and(|view| view.render.is_some()) {
             return "3D render".into();
         }
@@ -342,6 +338,19 @@ impl PcbApp {
         let id = if self.home && self.views.host == self.views.main { None } else { self.bind_library_view(self.views.active.id()) };
         self.library_editors.active = id;
     }
+    /// Bring an existing definition pane to the front in whichever window shows it.
+    pub(super) fn focus_definition_view(&mut self, ctx: &Context, view: ViewId) {
+        let Some(host) = self.views.owner(view) else { return };
+        self.home = false;
+        if host == self.views.host {
+            self.activate_editor(ctx, view);
+        } else if let Some(layout) = self.views.hosts.get_mut(&host) {
+            layout.focused = view;
+            layout.layout.activate(view);
+        }
+        self.bind_library_view(view);
+        ctx.send_viewport_cmd_to(crate::editor_windows::viewport(host), egui::ViewportCommand::Focus);
+    }
     /// Place an existing definition through the same pane/window layout as project editors.
     /// The old project target stays parked in that pane, and neither placement nor closing a
     /// view changes the definition session, save worker or project history.
@@ -426,6 +435,10 @@ impl PcbApp {
         let array = std::mem::take(&mut doc.array_requested).then(|| editing::ArrayDraft::new(id, view, doc));
         let courtyard_dialog = std::mem::take(&mut doc.courtyard_requested).then(|| courtyard::CourtyardDraft::new(id, view, doc));
         let land_pattern_dialog = std::mem::take(&mut doc.land_pattern_requested).then(|| land_pattern::Draft::new(id, doc));
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(import) = doc.model_requested.take() {
+            self.message = self.begin_footprint_model(ui.ctx(), id, import).err();
+        }
         if let Some(array) = array {
             self.dialog = Dialog::LibraryArray(Box::new(array));
         } else if let Some(draft) = courtyard_dialog {

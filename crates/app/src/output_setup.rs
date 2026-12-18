@@ -59,7 +59,6 @@ impl Draft {
     }
 
     /// The form's Cancel target, which `editor.inspect` reports as the dialog's dismiss.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn dismiss_target(&self) -> String {
         format!("{}:cancel", self.scope())
     }
@@ -190,6 +189,11 @@ fn form(ui: &mut Ui, draft: &mut Draft, idle: bool) -> bool {
     ui.horizontal_wrapped(|ui| {
         changed |= controls::named_checkbox(ui, &mut draft.content.drill, "Excellon drill files", format!("{scope}:drill")).changed();
         ui.label(shell::dim("Plated and any non-plated holes"));
+    });
+    ui.horizontal_wrapped(|ui| {
+        changed |=
+            controls::named_checkbox(ui, &mut draft.content.test_netlist, "IPC-D-356A test netlist", format!("{scope}:test_netlist")).changed();
+        ui.label(shell::dim("Nets and positions for the bare-board test"));
     });
     ui.horizontal_wrapped(|ui| {
         changed |= controls::checkbox(ui, &mut draft.content.assembly_layers, "Gerber X3 assembly layers").changed();
@@ -324,6 +328,7 @@ impl PcbApp {
             gerber_layers: layers.iter().map(|layer| layer.id).collect(),
             drill: true,
             assembly_layers: false,
+            test_netlist: false,
             origin: None,
             assembly_profile: None,
         };

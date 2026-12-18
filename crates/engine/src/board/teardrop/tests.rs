@@ -207,6 +207,15 @@ mod regeneration {
         assert_eq!(before, encode_documents(session.snapshot().unwrap()).unwrap());
     }
 
+    /// Model state inspection reads no copper, so a board with teardrops still reports.
+    #[test]
+    fn model_states_inspect_teardrop_boards() {
+        let (mut session, _) = checked_site();
+        let report = session.execute(crate::board::model_states::INSPECT_MODEL_STATES, &json!({"board":view(&session).target.board})).unwrap();
+        let rows = report["model_states"]["footprints"].as_array().unwrap();
+        assert!(!rows.is_empty() && rows.iter().all(|row| row["state"] == "unbound"), "{report}");
+    }
+
     /// Moving a via carries its authored teardrop in the same checked edit.
     #[test]
     fn moved_via_teardrop_follows_and_undo_restores_both() {

@@ -145,6 +145,7 @@ fn revision_history_limit_preserves_source_availability_on_refresh() {
 #[test]
 fn newer_source_command_invalidates_an_inflight_folder_result() {
     let mut session = Session::default();
+    let default_sources = session.libraries().inspect().as_array().unwrap().len();
     let mut manager = Sources::default();
     let (send, receive) = mpsc::channel();
     manager.statuses.insert("loading".into(), "Loading…".into());
@@ -161,7 +162,7 @@ fn newer_source_command_invalidates_an_inflight_folder_result() {
     send.send(Ok(Some((Arc::new(NativeSource::load(&documents()).unwrap()), None, false)))).unwrap();
     manager.poll(&mut session, &egui::Context::default());
     assert!(manager.statuses["loading"].contains("changed during loading"));
-    assert_eq!(session.libraries().inspect().as_array().unwrap().len(), 3);
+    assert_eq!(session.libraries().inspect().as_array().unwrap().len(), default_sources + 1);
     assert_eq!(session.libraries().search("Workshop", None)[0].0, "mcp");
 }
 
@@ -336,10 +337,10 @@ fn desktop_native_part_relocation_and_offline_handoff() {
         let moved = root.path().join("relocated-library");
         std::fs::rename(&original, &moved).unwrap();
         load_desktop_source(&mut h, &original);
-        assert!(h.state().session.libraries().search("", Some(Kind::Part)).is_empty());
+        assert!(h.state().session.libraries().search("parts-demo", Some(Kind::Part)).is_empty());
         assert!(Arc::ptr_eq(&snapshot, &h.state().session.snapshot().unwrap()));
         load_desktop_source(&mut h, &moved);
-        assert_eq!(h.state().session.libraries().search("", Some(Kind::Part)).len(), 1);
+        assert_eq!(h.state().session.libraries().search("parts-demo", Some(Kind::Part)).len(), 1);
         // Compare the parsed path: the JSON text escapes the backslashes of a Windows path.
         let registered: serde_json::Value = serde_json::from_str(&h.state().library_sources.storage_text()).unwrap();
         assert!(
@@ -354,7 +355,7 @@ fn desktop_native_part_relocation_and_offline_handoff() {
             assert_eq!(reopened.board_target(), Some(board));
             assert_eq!(encode_documents(reopened.clone()).unwrap(), docs);
             let mut clean = Session::default();
-            assert!(clean.libraries().search("", Some(Kind::Part)).is_empty());
+            assert!(clean.libraries().search("parts-demo", Some(Kind::Part)).is_empty());
             clean.open_snapshot(reopened);
             let selected = clean.project().unwrap().components().next().unwrap().part.as_ref().unwrap();
             assert_eq!(selected.package.as_deref(), Some("0603"));

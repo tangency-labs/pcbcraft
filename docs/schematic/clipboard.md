@@ -92,7 +92,15 @@ placements reject the entire operation. The envelope is bounded to 8 MiB before
 JSON parsing; native project budgets still apply after insertion. Clipboard text
 never grants authority to write a file or execute a command.
 
-A schematic fragment that pins a part with [device supply ranges](../libraries/part-schema.md#device-supply-range)
+When a retained STEP file contains bytes outside UTF-8, the schematic clipboard
+uses `pcbcraft-clipboard/16`. The `binary_steps` map carries those files as
+base64 under their content-addressed STEP paths. Text documents keep their
+usual representation. The 8 MiB limit applies to the encoded envelope.
+This version supports flat and hierarchical selections, including locks,
+ratings and holes. Only `/16` accepts `binary_steps`, so it takes precedence
+over every schematic version below. Older builds reject these fragments.
+
+Otherwise, a schematic fragment that pins a part with [device supply ranges](../libraries/part-schema.md#device-supply-range)
 uses `pcbcraft-clipboard/8`, or `/10` when the fragment also carries plated slots.
 Both allow flat or rooted hierarchy content and can carry designator locks.
 
@@ -139,8 +147,8 @@ ordinary Undo recovers it.
 one selected root and its complete reachable child tree, addressed by an explicit
 `root_sheet` UUID independently of native display order, with optional `cut_sheets`
 metadata. Orphan payload sheets/components, board owners, invalid
-records and oversized input are rejected. Without locks, pinned holes or rated
-parts, flat schematic exports retain version 1 and hierarchy exports retain version 2;
+records and oversized input are rejected. Without binary STEP files, locks, pinned holes
+or rated parts, flat schematic exports retain version 1 and hierarchy exports retain version 2;
 older clients reject versions they do not recognize. Copying does not change the source
 project's saved format. Clipboard metadata suggests
 relocation but never bypasses live ownership, cycle, revision or geometry checks.
@@ -307,7 +315,8 @@ connected named-net boundaries and related excluded native power annotations;
 it does not flatten sheets or carry unrelated components. Source and destination
 projects need no shared library installation. The same 8 MiB bound applies.
 Pinned footprint geometry and device supply ranges select the clipboard format
-below; the board column assumes no filled silkscreen polygons, standalone silkscreen text,
+below. The schematic column assumes all retained STEP files are UTF-8.
+Otherwise `/16` takes precedence. The board column assumes no filled silkscreen polygons, standalone silkscreen text,
 circular copper arcs or curved drawings.
 
 | Copied features | Schematic | Board |
@@ -325,7 +334,9 @@ or board drawings with circular-arc edges use `pcbcraft-clipboard/14`, which can
 also carry track/via locks, explicit via assignments, filled silkscreen drawings
 and editable silkscreen text. Without copper arcs or curved drawings, text
 drawings select `pcbcraft-clipboard/13`, even alongside filled drawings; filled
-drawings without text keep `pcbcraft-clipboard/12`. Combining circular copper
+drawings without text keep `pcbcraft-clipboard/12`. A fragment with a
+[QR code](../pcb/qr-codes.md) uses `pcbcraft-clipboard/15`, which can carry all of these
+and requires a code. Combining circular copper
 arcs with any of the pinned features in the table is refused; curved drawings
 without copper arcs keep the pinned definitions above in `/14`. Paste transforms
 curved-drawing arc centers with the paste position and rotation. Engine and MCP

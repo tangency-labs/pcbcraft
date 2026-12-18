@@ -50,13 +50,14 @@ here.
 | Ctrl+S | Save project | Desktop only, with a project open |
 | Ctrl+Shift+S | Save project as | Desktop only, with a project open; opens the encoding dialog |
 | Ctrl+, | Preferences | Opens the preferences window |
-| Ctrl+K | Search commands | Desktop only; finds a live command by name or ID and runs it (see the [editor guide](../editor-guide.md#preferences-and-grid)) |
+| Ctrl+K | Search commands | Desktop only (in the browser use the ribbon's Search commands control or File → Search Commands…); finds a live command by name or ID and runs it (see the [editor guide](../editor-guide.md#preferences-and-grid)) |
 | Ctrl+Q | Quit | Desktop only; asks about unsaved changes |
 | Ctrl+Z | Undo | When the undo history has an entry |
 | Ctrl+Y | Redo | When the redo history has an entry |
 | Ctrl+Shift+Z | Redo | Same as Ctrl+Y; never undoes |
 | Ctrl+A | Select all | Idle focused canvas; selects supported items on the current sheet and respects Selection filters |
 | Ctrl+C / Ctrl+X / Ctrl+V | Copy / cut / paste | Canvas owns input; uses the OS clipboard, so fields keep normal editing |
+| Ctrl+Alt+F | Find and replace | Idle focused schematic canvas; opens [Find and Replace](find-and-replace.md) |
 | Ctrl+Shift+V | Paste with options | Reference, named-net and original-position choices |
 | Ctrl+D | Duplicate | Duplicates the selection without replacing the clipboard |
 | N / Shift+N | Finer / coarser grid | Applies to the focused pane's snap spacing |

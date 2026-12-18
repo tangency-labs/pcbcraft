@@ -2,7 +2,7 @@
 
 use std::{fmt, sync::Mutex};
 
-use egui::{Color32, ColorImage, Painter, Pos2, Rect, TextureHandle, TextureOptions, vec2};
+use egui::{Color32, ColorImage, Painter, Rect, TextureHandle, TextureOptions};
 use pcbcraft_board_solid::display_board;
 use pcbcraft_chrome::render_workspace::Visibility;
 use pcbcraft_engine::{
@@ -51,9 +51,22 @@ impl Thumbnail {
 
     /// Prepare a still from an addressed immutable board on a preview worker. Missing or invalid
     /// stock, scene errors, and oversized inputs yield no image so Home can try the layout.
-    pub(crate) fn new(board: BoardView<'_>) -> Option<Self> {
-        let pixels = Self::build(board).map_err(|error| log::debug!("3D project thumbnail unavailable: {error}")).ok()?;
+    pub(crate) fn new(board: BoardView<'_>, source: &pcbcraft_engine::Project) -> Option<Self> {
+        // Placed models belong to the primary board. Preserve a bare-board fallback for oversized scenes.
+        let models = (source.board_target() == Some(board.target)).then_some(source);
+        let pixels = Self::build(board, models)
+            .or_else(|error| {
+                models.ok_or(error)?;
+                Self::build(board, None)
+            })
+            .map_err(|error| log::debug!("3D project thumbnail unavailable: {error}"))
+            .ok()?;
         Some(Self(Mutex::new(Picture::Pixels(pixels))))
+    }
+
+    /// First pass for Home. Never enter the STEP reader on the ordinary card queue.
+    pub(crate) fn bare(board: BoardView<'_>) -> Option<Self> {
+        Self::build(board, None).ok().map(Self::from_pixels)
     }
 
     /// Adopt a validated still loaded from the persistent Home cache.
@@ -71,7 +84,7 @@ impl Thumbnail {
     }
 
     /// Preserve the geometry provider or preview budget failure for diagnostics.
-    fn build(board: BoardView<'_>) -> Result<ColorImage, String> {
+    fn build(board: BoardView<'_>, source: Option<&pcbcraft_engine::Project>) -> Result<ColorImage, String> {
         let layers = scene::layers(board);
         let detail = thumbnail_detail(board, &layers).ok_or("board exceeds the preview input budget")?;
         let (stock, thickness) = display_board(board, detail.chord_nm).map_err(|error| format!("board substrate: {error}"))?;
@@ -80,23 +93,39 @@ impl Thumbnail {
         let project = |point: Vec3| Vec3::new(point.dot(right), -point.dot(up), point.dot(back));
         let stock_points = || stock.positions_nm.iter().map(|&[x, y, z]| Vec3::new(x as f64, y as f64, z as f64) * MM_PER_NM);
         let origin = bounds(stock_points()).center();
-        let mut raster = Raster::new(bounds(stock_points().map(|point| project(point - origin))))?;
+        let mut extent = bounds(stock_points().map(|point| project(point - origin)));
+        let bodies = source.map(|saved| {
+            super::components::Bodies::build(saved, None, &stock, thickness.nm(), None, super::components::MeshCache::open().as_ref(), |_| {})
+        });
+        if let Some(parts) = &bodies {
+            parts.visit(|points, _, _| {
+                for point in points {
+                    extent.add(project(point));
+                }
+            });
+        }
+        let mut raster = Raster::new(extent)?;
         let light = Vec3::new(-0.4, -0.6, 1.0).normalized().unwrap_or(Vec3::Z);
         // The camera looks onto the front face. Inner and rear artwork are hidden by the stock.
         let layers =
             layers.iter().enumerate().filter(|(_, layer)| layer.side == Some(Side::Front)).fold(0, |mask, (index, _)| mask | scene::layer_bit(index));
         // Saved previews use authored geometry and never start or depend on a copper-pour job.
         let selection = Selection { layers, visibility: Visibility { pours: false, ..Visibility::ALL }, fill: None, artwork_only: false };
-        scene::visit_with_detail(&stock, board, thickness.nm(), RASTER_OFFSET_MM, detail, selection, |material, _, points, normals| {
-            let normal = (normals[0] + normals[1] + normals[2]) * (1.0 / 3.0);
+        let mut draw = |points: [Vec3; 3], normal: Vec3, [r, g, b, _]: [u8; 4]| {
             if normal.dot(back) <= 0.0 {
                 return;
             }
-            let [r, g, b, _] = material.rgba();
             let strength = 0.68 + 0.38 * normal.dot(light).max(0.0);
             let shade = |channel| (f64::from(channel) * strength).round().min(255.0) as u8;
             raster.draw(points.map(project), Color32::from_rgb(shade(r), shade(g), shade(b)));
+        };
+        scene::visit_with_detail(&stock, board, thickness.nm(), RASTER_OFFSET_MM, detail, selection, |material, _, points, normals| {
+            let normal = (normals[0] + normals[1] + normals[2]) * (1.0 / 3.0);
+            draw(points, normal, material.rgba());
         })?;
+        if let Some(parts) = bodies {
+            parts.visit(|points, normal, color| draw(points, normal, color.unwrap_or([110, 110, 110, 255])));
+        }
         raster.finish().map_err(str::to_owned)
     }
 
@@ -112,11 +141,7 @@ impl Thumbnail {
             *image = Picture::Texture(texture);
         }
         if let Picture::Texture(texture) = &*image {
-            let size = vec2(SIZE[0] as f32, SIZE[1] as f32);
-            let scale = (rect.width() / size.x).min(rect.height() / size.y);
-            let destination = Rect::from_center_size(rect.center(), size * scale);
-            let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
-            painter.image(texture.id(), destination, uv, Color32::WHITE);
+            crate::project_thumbnail::paint_texture(painter, rect, texture);
         }
     }
 }
@@ -138,7 +163,8 @@ fn thumbnail_detail(board: BoardView<'_>, layers: &[Layer]) -> Option<Detail> {
             board_silk = board_silk
                 .saturating_add(drawing.points.len())
                 .saturating_add(arc_extra)
-                .saturating_add(drawing.text.as_ref().map_or(0, |text| text_cost(text.content.len())));
+                .saturating_add(drawing.text.as_ref().map_or(0, |text| text_cost(text.content.len())))
+                .saturating_add(4 * board.drawing_code_ink(&drawing).len());
         } else if Some(drawing.layer) == front_mask || outline.contains(&drawing.layer) {
             remaining = remaining.checked_sub(drawing.points.len().saturating_add(arc_extra))?;
         }
@@ -412,7 +438,7 @@ mod tests {
             assert!(!schematic.is_empty());
             let schematic_time = started.elapsed();
             let started = std::time::Instant::now();
-            let image = Thumbnail::build(board).unwrap_or_else(|error| panic!("missing 3D picture for {}: {error}", example.id));
+            let image = Thumbnail::build(board, Some(&project)).unwrap_or_else(|error| panic!("missing 3D picture for {}: {error}", example.id));
             eprintln!("{} preview preparation, schematic {:?}, 3D {:?}", example.id, schematic_time, started.elapsed());
             assert_eq!(image.size, SIZE);
             assert_eq!(image.pixels[0], Color32::TRANSPARENT);
@@ -425,6 +451,16 @@ mod tests {
             }
         }
     }
+    /// The saved-project path must render the embedded components, even outside the example gallery.
+    #[test]
+    fn recent_project_includes_embedded_models() {
+        let project = crate::example_projects::find("dual-led").unwrap().decode().unwrap();
+        let board = project.boards().next().unwrap();
+        let still = Thumbnail::new(board, &project).unwrap().pixels_for_cache().unwrap();
+        assert_ne!(still.pixels, Thumbnail::build(board, None).unwrap().pixels);
+        assert_eq!(still, Thumbnail::build(board, Some(&project)).unwrap());
+    }
+
     /// Optional local replay for user boards, preserving their saved documents.
     #[test]
     fn local_saved_board_pictures() {

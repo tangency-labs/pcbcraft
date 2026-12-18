@@ -14,7 +14,7 @@ use crate::timing::elapsed_ns;
 use crate::{
     Failure,
     backend::{Backend, Catalog, headless_only_refusal, is_window_command, needs_live_editor},
-    compact::{COMPACT_LIST_BUDGET, compact_list_admitted},
+    compact::{COMPACT_LIST_BUDGET, compact_list_admitted, continuation},
     timing::PhaseDetails,
 };
 #[cfg(not(target_arch = "wasm32"))]
@@ -50,8 +50,8 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "list_commands",
             "List commands",
-            "Every available command, with its summary and parameters. Set `detail` to false for a compact list. Without a filter it stays within 40,000 characters: the most used commands with IDs and opening summary sentences, then less common ones with IDs and titles, then lines such as `{\"namespace\": \"pcb\", \"more\": 12, \"summary\": \"12 more pcb commands: use search\"}` that count the rest, which `filter` finds and `describe_commands` describes. With a filter, every hit carries its ID and opening summary sentence. `describe_command` gives the full descriptor for one command, and `describe_commands` describes several in one call. `filter` runs ranked keyword and EDA-synonym search across command IDs, titles and summaries and returns hits in ranked order; unless `detail` is false, the top 5 hits carry full summaries and parameter schemas (compact summaries for further hits) so a discovered command can be invoked in one round trip. A command this session refuses with `out_of_scope` carries `\"allowed\": false`; set `allowed_only` to true to leave those out. A second part gives the command API version, the catalog revision, the session scope and the optional features this build offers. Set `if_none_match` to a catalog revision you already hold: while it is still current and no `filter` is set, the reply is only `{\"unchanged\": true, \"catalog_revision\": ...}` (with `scope` in a scoped session), so reuse the list you have; a filtered search always returns its hits.",
-            json!({"filter": {"type": "string"}, "detail": {"type": "boolean", "default": true}, "allowed_only": {"type": "boolean", "default": false}, "if_none_match": {"type": "string"}}),
+            "Every available command, with its summary and parameters. Set `detail` to false for a compact list. Without a filter it stays within 40,000 characters: the most used commands with IDs and opening summary sentences, then less common ones with IDs and titles, then lines such as `{\"namespace\": \"pcb\", \"more\": 12, \"summary\": \"12 more pcb commands: use search\"}` that count the rest, which `filter` finds and `describe_commands` describes. Pass `structuredContent.next_cursor` as `cursor` without a filter to continue through opening summaries, including title-only previews. Stop when absent; on `catalog_changed`, omit both `cursor` and `if_none_match` to restart from the first page. With a filter, every hit carries its ID and opening summary sentence. `describe_command` gives the full descriptor for one command, and `describe_commands` describes several in one call. `filter` runs ranked keyword and EDA-synonym search across command IDs, titles and summaries and returns hits in ranked order; unless `detail` is false, the top 5 hits carry full summaries and parameter schemas (compact summaries for further hits) so a discovered command can be invoked in one round trip. A command this session refuses with `out_of_scope` carries `\"allowed\": false`; set `allowed_only` to true to leave those out. A second part gives the command API version, the catalog revision, the session scope and the optional features this build offers. Set `if_none_match` to a catalog revision you already hold: while it is still current and no `filter` is set, the reply is only `{\"unchanged\": true, \"catalog_revision\": ...}` (with `scope` in a scoped session), so reuse the list you have; a filtered search always returns its hits.",
+            json!({"filter": {"type": "string"}, "detail": {"type": "boolean", "default": true}, "allowed_only": {"type": "boolean", "default": false}, "if_none_match": {"type": "string"}, "cursor": {"type": "string"}}),
             &[],
             Effect::ReadOnly,
         ),
@@ -337,7 +337,7 @@ fn screenshot(mut result: Value, warnings: Vec<Value>) -> Value {
     json!({"content": [{"type": "image", "data": data, "mimeType": mime}, {"type": "text", "text": result.to_string()}], "structuredContent": result})
 }
 
-/// Run `execute` on the backend. A screenshot or headless 3D snapshot becomes image content.
+/// Run `execute` on the backend. A screenshot or headless board or sheet picture becomes image content.
 /// Otherwise the first text part is the command's result. A warned success appends
 /// `{"warnings": [...]}` as a second text part and returns `{"result": ..., "warnings": [...]}`
 /// as the structured result, so a client that reads only `structuredContent` still sees the
@@ -348,7 +348,7 @@ fn execute(backend: &mut dyn Backend, args: &Value, recorder: &mut Recorder<'_>)
         if let Some(version) = args.get("version") {
             request["version"] = version.clone();
         }
-        (request, matches!(args["command"].as_str(), Some("ui.screenshot" | "pcb.render_snapshot")))
+        (request, matches!(args["command"].as_str(), Some("ui.screenshot" | "pcb.render_snapshot" | "pcb.render_layout" | "schematic.render_sheet")))
     });
     let executed = on_backend(backend, recorder, |backend| backend.execute(request));
     measure(recorder, serialize_slot, || match executed {
@@ -375,6 +375,9 @@ fn list_commands(backend: &mut dyn Backend, args: &Value, recorder: &mut Recorde
     measure(recorder, serialize_slot, || {
         let scope = backend.scope();
         let filtered = args["filter"].as_str().is_some_and(|filter| !filter.trim().is_empty());
+        if args.get("cursor").is_some() {
+            return continuation(&catalog, scope, &|id| backend.admits_command(id), args);
+        }
         if !filtered && args["if_none_match"].as_str() == Some(catalog.revision()) {
             return unchanged(&catalog, scope);
         }

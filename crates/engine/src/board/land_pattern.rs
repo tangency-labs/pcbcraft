@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use super::definition::{MAX_OFFSET_NM, MAX_PADS};
 
 pub(crate) mod deviation;
+pub mod generate;
 pub use deviation::{CheckedFootprint, DeviationError, DeviationReport, LandDeviation, LandPatternDeviationCheck, check_authoring_item, deviation};
 
 /// The edition whose equations and goal tables this calculator implements.

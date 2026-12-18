@@ -644,3 +644,131 @@ fn pin_table_applies_a_pin_beyond_twelve_point_seven_millimetres() {
     assert_eq!(pins(&app, id).len(), 2);
     assert_eq!(format(&app), "pcbcraft-symbol/5");
 }
+
+/// The pin table uses the kit's compact rows (#766): consecutive rows are one compact row
+/// height apart, and the opened text editor fits inside its row.
+#[test]
+fn pin_table_shows_compact_rows_with_a_fitting_editor() {
+    let (mut h, _) = table_harness();
+    // The kit's compact row is exactly `control_height` tall; a regular row adds `space_8`.
+    let row = pcbcraft_chrome::Tokens::get().control_height;
+    let first = h.get_by_role_and_label(egui::Role::Button, "1").rect();
+    let second = h.get_by_role_and_label(egui::Role::Button, "2").rect();
+    assert!((second.center().y - first.center().y - row).abs() < 0.5, "row pitch {} instead of {row}", second.center().y - first.center().y);
+    h.get_by_label("IN").click();
+    h.run();
+    let editor = h.get_all_by_role(egui::Role::TextInput).find(|node| node.is_focused()).expect("the opened Name editor has focus").rect();
+    assert!(editor.height() < row, "editor {} tall in a {row} row", editor.height());
+    assert!(editor.top() >= first.center().y - row / 2.0 && editor.bottom() <= first.center().y + row / 2.0, "editor {editor:?} leaves its row");
+}
+
+/// A pin table over the editor canvas in a 1400 x 900 window, with the camera moved so that the
+/// symbol starts behind the dialog.
+fn table_over_canvas(app: PcbApp, id: u64) -> Harness<'static, PcbApp> {
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1400.0, 900.0))
+        .with_context_setup(pcbcraft_chrome::install)
+        .build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    assert!(h.state_mut().begin_library_pin_list(id).is_ok());
+    h.run();
+    h
+}
+
+/// Where the canvas draws the connection point of the highlighted pin, and the dialog's rectangle.
+fn highlighted(h: &Harness<'_, PcbApp>, id: u64) -> Option<(u64, egui::Pos2, egui::Rect)> {
+    let doc = &h.state().library_editors.documents[&id];
+    let (object, dialog) = doc.pin_highlight.as_ref()?.place();
+    let item = doc.session.snapshot();
+    let pins = std::iter::once(&item.objects).chain(item.other_units.values());
+    let Some(Primitive::Pin { at, .. }) = pins.flatten().find(|(id, _)| **id == object).map(|(_, pin)| pin) else { panic!("a pin") };
+    Some((object, doc.camera.screen(*at, doc.camera.painted_rect().unwrap()), dialog))
+}
+
+/// Picking a row highlights its pin beside the dialog, without touching the symbol, the selection
+/// or the table's edits; closing the table ends it (#1438).
+#[test]
+fn pin_table_highlights_the_picked_pin_beside_the_dialog() {
+    let mut app = PcbApp::default();
+    app.new_library_item(Kind::Symbol);
+    let id = app.library_editors.active.unwrap();
+    let mut h = table_over_canvas(app, id);
+    let revision = h.state().library_editors.documents[&id].session.revision();
+    assert!(highlighted(&h, id).is_none(), "nothing is highlighted before a row is picked");
+    for (key, name) in [(0, "IN"), (1, "OUT")] {
+        h.get_by_label(name).click();
+        h.run();
+        let Dialog::LibraryPinList(draft) = &h.state().dialog else { panic!("pin table expected") };
+        assert!(!draft.has_edits());
+        let expected = draft.rows.iter().find(|row| row.key == key).unwrap().object.unwrap();
+        let (object, at, dialog) = highlighted(&h, id).unwrap();
+        assert_eq!(object, expected);
+        assert!(!dialog.contains(at), "pin at {at:?} is behind the dialog at {dialog:?}");
+        assert!(h.ctx.content_rect().contains(at), "{at:?}");
+    }
+    let doc = &h.state().library_editors.documents[&id];
+    assert_eq!((doc.session.revision(), doc.selection.len()), (revision, 0));
+    crate::tests::click(&mut h, "Cancel");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert!(highlighted(&h, id).is_none());
+}
+
+/// A command in another window can replace the table. Its highlight ends with it.
+#[test]
+fn pin_highlight_ends_when_another_window_closes_the_table() {
+    let mut app = PcbApp::default();
+    app.new_library_item(Kind::Symbol);
+    let id = app.library_editors.active.unwrap();
+    let mut h = table_over_canvas(app, id);
+    h.get_by_label("IN").click();
+    h.run();
+    assert!(highlighted(&h, id).is_some());
+    h.state_mut().dialog = Dialog::About;
+    h.step();
+    assert!(highlighted(&h, id).is_none());
+}
+
+/// A pin too long for the canvas keeps its connection point in view beside the dialog.
+#[test]
+fn a_pin_larger_than_the_canvas_shows_where_it_connects() {
+    let mut app = PcbApp::default();
+    app.new_library_item(Kind::Symbol);
+    let id = app.library_editors.active.unwrap();
+    let mut h = table_over_canvas(app, id);
+    h.get_by_label("OUT").click();
+    h.run();
+    h.state_mut().library_editors.documents.get_mut(&id).unwrap().camera.zoom_step(100);
+    h.run();
+    let (_, at, dialog) = highlighted(&h, id).unwrap();
+    assert!(h.ctx.content_rect().contains(at) && !dialog.contains(at), "{at:?}");
+}
+
+/// A row of another unit shows that unit's drawing while it is picked, and the active unit stays.
+/// A pin added in the table has nothing to highlight.
+#[test]
+fn pin_table_highlights_a_pin_of_another_unit() {
+    let (mut app, id) = open_table();
+    take_draft(&mut app);
+    let first = app.library_editors.documents[&id].session.snapshot().unit.clone();
+    let revision = app.library_editors.documents[&id].session.revision();
+    app.library_editors.edit(id, revision, Action::AddUnit { unit: "unit-b".into() }).unwrap();
+    let mut h = table_over_canvas(app, id);
+    // The Unit column is the first one in the dialog.
+    let dialog = shell::dialog_rect(&h.ctx, HANDLE).unwrap();
+    let at = egui::pos2(dialog.left() + 40.0, h.get_by_label("IN").rect().center().y);
+    h.hover_at(at);
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+        h.step();
+    }
+    h.run();
+    let doc = &h.state().library_editors.documents[&id];
+    assert!(highlighted(&h, id).is_some(), "a click on the read-only Unit cell picks the row");
+    let Dialog::LibraryPinList(draft) = &h.state().dialog else { panic!("pin table expected") };
+    assert_eq!((draft.editing, draft.picked), (None, Some(0)));
+    assert_eq!(doc.session.snapshot().unit, "unit-b");
+    assert_eq!(doc.pin_highlight.as_ref().unwrap().shown_unit(), Some(first.as_str()));
+    h.get_by_label("Add pin").click();
+    h.run();
+    assert!(highlighted(&h, id).is_none(), "the added pin is not on the symbol yet");
+}

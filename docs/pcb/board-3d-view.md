@@ -1,12 +1,49 @@
 # 3D board views and headless snapshots
 
 The desktop [3D render workspace](../pcb-layout-workflow.md#preview-the-board-in-3d)
-renders the board substrate, copper, solder mask and silkscreen on
+renders the substrate, copper, solder mask, silkscreen and bound STEP components on
 `solidcraft_viewport::{Camera, StandardView}`. `pcbcraft-cli snapshot` and
-headless MCP `pcb.render_snapshot` reuse the same 3D scene and CPU software
+headless MCP `pcb.render_snapshot` use the bare board surfaces and CPU software
 rasterizer (`crates/app/src/render_workspace/`) without a window or GPU. They
 read the project without editing its native files, adding undo steps or changing
 its revision.
+
+## Component models
+
+The desktop preview and ray tracer use the same neutral-shaded component
+geometry. **Visibility filters → Components** starts enabled. Each occurrence
+uses the pinned package's [alignment and mounting side](../design/3d-model-records.md#component-pose).
+Linked files come from installed libraries. Embedded models travel with the
+project and work offline. The renderer never opens the source locator.
+
+While STEP models load, you can orbit the board and inspect components as they
+appear. The desktop viewer stores triangles and colors in `step-meshes` under
+PCBcraft’s per-user cache directory. On Linux this defaults to
+`~/.cache/pcbcraft/step-meshes` unless you set `XDG_CACHE_HOME`. These files
+can retain component geometry after you close a project. You can delete the
+directory while PCBcraft is closed and the viewer will rebuild it as needed.
+
+The viewer checks the source before reusing a mesh. It skips caching entries
+larger than 16 MiB and prunes older entries toward a 256 MiB target. On the next use it also checks for interrupted writes and removes abandoned staging files older than an hour.
+
+This two-sided board uses one embedded STEP model for eight resistors.
+Press `0` for the isometric view and `2` to inspect the two parts underneath.
+
+[![Six resistors on the top face of a routed board](../book/images/board-3d-components.png)](../book/images/board-3d-components.png)
+[![R7 and R8 on the underside of the same board](../book/images/board-3d-components-bottom.png)](../book/images/board-3d-components-bottom.png)
+
+Unbound parts and packages marked as having no body leave the board visible.
+Use `pcb.inspect_model_states` to check missing records, unavailable files,
+hash mismatches or STEP reader failures. To bound memory, the viewer limits
+each model to 500,000 triangles and all placed models to 1,000,000 triangles.
+If a placement exceeds the remaining budget, the viewer skips that whole
+occurrence. Headless snapshots still show the bare board.
+
+On desktop, **Recent projects** includes the primary board’s embedded STEP
+models in the thumbnail. Home skips linked models so that browsing recent files
+doesn’t open external libraries. If the board exceeds 32 distinct embedded
+model records, 8 MiB of combined STEP input or the thumbnail raster budget,
+Home tries a bare board preview before falling back to the layout.
 
 ## Named-view keyboard shortcuts
 

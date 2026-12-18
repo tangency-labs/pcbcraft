@@ -109,9 +109,9 @@ pub(crate) fn direction_schema() -> Value {
     json!({"type":"string","enum":Direction::NAMES})
 }
 
-/// Describe the footprint net filter for command clients.
-pub(crate) fn nets_schema() -> Value {
-    json!({"type":"array","minItems":1,"maxItems":MAX_NET_FILTER,"uniqueItems":true,"items":{"type":"string","minLength":1,"maxLength":256}})
+/// Describe a list of up to `most` net names for command clients.
+pub(crate) fn nets_schema(most: usize) -> Value {
+    json!({"type":"array","minItems":1,"maxItems":most,"uniqueItems":true,"items":{"type":"string","minLength":1,"maxLength":256}})
 }
 
 /// Describe the reach limit for command clients.
@@ -137,20 +137,20 @@ pub(crate) fn validate_direction(value: &Value) -> Result<(), &'static str> {
     value.as_str().and_then(Direction::parse).map(drop).ok_or("must be auto, outward, left, right, up or down")
 }
 
-/// Accept 1 to [`MAX_NET_FILTER`] distinct net names of 1 to 256 characters (not bytes), as the
-/// published schema counts them.
+/// Accept 1 to [`MAX_NET_FILTER`] distinct net names.
 pub(crate) fn validate_nets(value: &Value) -> Result<(), &'static str> {
+    if distinct_nets(value, MAX_NET_FILTER) { Ok(()) } else { Err("must list 1 to 64 distinct net names") }
+}
+
+/// Whether `value` lists 1 to `most` distinct net names of 1 to 256 characters (not bytes), as the
+/// published schema counts them.
+pub(crate) fn distinct_nets(value: &Value, most: usize) -> bool {
     let names: Option<Vec<&str>> = value.as_array().and_then(|names| names.iter().map(Value::as_str).collect());
-    match names {
-        Some(names)
-            if (1..=MAX_NET_FILTER).contains(&names.len())
-                && names.iter().all(|name| (1..=256).contains(&name.chars().count()))
-                && names.iter().collect::<BTreeSet<_>>().len() == names.len() =>
-        {
-            Ok(())
-        }
-        _ => Err("must list 1 to 64 distinct net names"),
-    }
+    names.is_some_and(|names| {
+        (1..=most).contains(&names.len())
+            && names.iter().all(|name| (1..=256).contains(&name.chars().count()))
+            && names.iter().collect::<BTreeSet<_>>().len() == names.len()
+    })
 }
 
 /// The planned edit: a candidate board (absent for a preview, an all-or-nothing refusal or no
@@ -562,10 +562,10 @@ impl<'q> Planner<'q> {
             return block("outside_plane", view.zones()[zone].id.to_string(), None, None);
         }
         let authority = self.query.authority();
-        if let Some(area) = authority.restricted_area(via, &self.copper, Restriction::Vias)? {
+        if let Some(area) = authority.restricted_area(via, &self.copper, Restriction::Vias, &source.intended_nets)? {
             return block("rule_area", area, None, None);
         }
-        if let Some(area) = authority.restricted_area(stub, &[layer], Restriction::Tracks)? {
+        if let Some(area) = authority.restricted_area(stub, &[layer], Restriction::Tracks, &source.intended_nets)? {
             return block("rule_area", area, None, None);
         }
         for (contour, layers) in [(via, &self.copper[..]), (stub, std::slice::from_ref(&layer))] {

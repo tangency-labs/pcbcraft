@@ -57,7 +57,7 @@ jobs:
         run: |
           revision="$(git rev-parse --short HEAD)"
           echo "revision=$revision" >> "$GITHUB_OUTPUT"
-      - run: cargo build --locked --release -p pcbcraft -p pcbcraft-cli
+      - run: cargo build --locked --release -p pcbcraft -p pcbcraft-cli -p pcbcraft-cli-bundle
         env:
           MACOSX_DEPLOYMENT_TARGET: '11.0'
           PCBCRAFT_PACKAGED_BUILD: "1"
@@ -77,6 +77,22 @@ jobs:
           mkdir nfpm-bin
           tar -xzf "$archive" -C nfpm-bin nfpm
           echo "$PWD/nfpm-bin" >> "$GITHUB_PATH"
+      - name: Save Linux symbols before stripping the packaged copies
+        if: matrix.platform == 'linux-x86_64'
+        shell: bash
+        run: |
+          mkdir -p dist/symbols
+          for program in pcbcraft pcbcraft-cli pcbcraft-cli-bundle; do
+            objcopy --only-keep-debug "target/release/$program" "dist/symbols/$program.debug"
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: matrix.platform == 'linux-x86_64'
+        with:
+          name: symbols-${{ inputs.artifact-prefix || 'pcbcraft-preview' }}-${{ matrix.platform }}
+          path: dist/symbols/*
+          if-no-files-found: error
+          retention-days: 14
+          overwrite: true
       - run: python -B scripts/package-desktop.py ${{ matrix.platform }} --bin-dir target/release --output dist/preview
         env:
           PCBCRAFT_PACKAGE_RELEASE: ${{ inputs.nightly && format('0.{0}.{1}', github.run_id, github.run_attempt) || '1' }}

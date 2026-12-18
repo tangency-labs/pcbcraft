@@ -67,7 +67,7 @@ pub struct PlaneZoneChange {
 impl PlaneZonePlan {
     /// Resolve one layer's explicit active default and valid stock. A new whole-board zone needs
     /// an empty layer and the ordinary zone edit's geometry support. An exact existing match
-    /// changes nothing and does not require an arc-free board, but unresolved same-layer nets
+    /// changes nothing and also works beside teardrops, but unresolved same-layer nets
     /// must be reviewed before that match can be confirmed.
     fn on_board(view: BoardView<'_>, layer: Uuid, net: Option<Uuid>, options: Options) -> Result<Self, CommandError> {
         if !view.setup().is_some_and(|setup| setup.copper_stack().any(|copper| copper.layer == layer)) {
@@ -140,7 +140,6 @@ impl PlaneZonePlan {
                 "Cannot generate a full-board zone on a layer that already has copper zones. In Layout, use Place → Zone to draw the intended regions, or edit ordinary zones with explicit boundaries or holes.{properties} Existing zones: {ids}."
             )));
         }
-        view.require_no_arcs().map_err(CommandError::Unavailable)?;
         if !view.teardrops().is_empty() {
             return Err(CommandError::Unavailable(super::teardrop::UNSUPPORTED.into()));
         }

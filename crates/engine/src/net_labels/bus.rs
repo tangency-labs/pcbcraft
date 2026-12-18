@@ -92,10 +92,15 @@ impl Project {
     pub(crate) fn member_contact(&self, name: &str) -> Option<WireEndpoint> {
         self.net_labels()
             .iter()
-            .filter(|label| label.style.contact() && label.name == name)
+            .filter(|label| label.style.contact() && self.resolved_net_name(&label.name) == name)
             .map(|label| WireEndpoint::NetLabel(label.id))
-            .chain(self.hierarchical_labels().iter().filter(|label| label.name == name).map(|label| WireEndpoint::Label(label.id)))
-            .chain(self.power_terminals().filter(|(_, value, _)| *value == name).map(|(end, _, _)| end))
+            .chain(
+                self.hierarchical_labels()
+                    .iter()
+                    .filter(|label| self.resolved_net_name(&label.name) == name)
+                    .map(|label| WireEndpoint::Label(label.id)),
+            )
+            .chain(self.power_terminals().filter(|(_, value, _)| self.resolved_net_name(value) == name).map(|(end, _, _)| end))
             .next()
     }
 }

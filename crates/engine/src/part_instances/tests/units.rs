@@ -168,3 +168,18 @@ fn single_unit_part_with_all_units_matches_an_ordinary_placement() {
     };
     assert_eq!(symbols(&all), symbols(&plain));
 }
+
+/// A part placed as if (0, 0) were the paper corner can land off the sheet (#1497). The part is
+/// kept and its reply names the paper's corners; with `units`, only the anchor is checked.
+#[test]
+fn placing_a_part_off_the_paper_is_kept_and_reported() {
+    let (mut session, params) = amplifier();
+    let reply = place(&mut session, &params, json!({"x_nm":300_000_000,"y_nm":200_000_000})).unwrap();
+    let [top_left, bottom_right] = session.project().unwrap().page().unwrap().corners();
+    assert_eq!(reply["off_sheet"]["x_nm"], 300_000_000, "{reply}");
+    assert_eq!(reply["off_sheet"]["paper"]["top_left_nm"], json!([top_left.x_nm, top_left.y_nm]));
+    assert_eq!(reply["off_sheet"]["paper"]["bottom_right_nm"], json!([bottom_right.x_nm, bottom_right.y_nm]));
+    assert!(!session.project().unwrap().symbols().is_empty(), "the off-sheet part is kept");
+    let on_paper = place(&mut session, &params, json!({"units":"all"})).unwrap();
+    assert!(on_paper.get("off_sheet").is_none(), "{on_paper}");
+}

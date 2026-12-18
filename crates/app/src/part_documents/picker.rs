@@ -34,6 +34,7 @@ pub(crate) struct State {
     older: bool,
     selected: Option<Key>,
     cache: Option<Query>,
+    identity: std::sync::Arc<()>,
     rows: Vec<Choice>,
     libraries: Vec<(String, String)>,
     page: usize,
@@ -60,6 +61,7 @@ impl State {
             older,
             selected,
             cache: None,
+            identity: catalog.cache_identity(),
             rows: Vec::new(),
             libraries: Vec::new(),
             page: 0,
@@ -80,9 +82,12 @@ impl State {
     /// Rebuild small result metadata only after a query, source generation or filter changes.
     /// Selection does not survive changed membership; initial exact selection stays explicit.
     fn refresh(&mut self, catalog: &Catalog) {
+        let identity = catalog.cache_identity();
+        let changed = !std::sync::Arc::ptr_eq(&self.identity, &identity);
+        self.identity = identity;
         let key =
             Query { generation: catalog.generation(), text: self.query.trim().to_lowercase(), library: self.library.clone(), older: self.older };
-        if self.cache.as_ref() == Some(&key) {
+        if !changed && self.cache.as_ref() == Some(&key) {
             return;
         }
         if self.cache.is_some() {
@@ -91,7 +96,7 @@ impl State {
             self.symbol_camera = Default::default();
             self.footprint_camera = Default::default();
         }
-        if self.cache.as_ref().is_none_or(|old| old.generation != key.generation) {
+        if changed || self.cache.as_ref().is_none_or(|old| old.generation != key.generation) {
             let loaded = catalog.inspect();
             let mut libraries = BTreeMap::new();
             for source in loaded.as_array().into_iter().flatten().filter(|source| source["available"] == true) {
@@ -181,9 +186,10 @@ impl PcbApp {
         if doc.has_unapplied() {
             return Err("Apply or reset typed fields before choosing another definition.".into());
         }
+        let draft = self.draft_catalog(doc.project);
+        let catalog = draft.as_deref().unwrap_or_else(|| self.session.libraries());
         let current = doc.session.record().reference_field(&field)?;
-        self.dialog =
-            Dialog::PartReference(Box::new(State::new(document, doc.session.revision(), field, self.views.host, current, self.session.libraries())));
+        self.dialog = Dialog::PartReference(Box::new(State::new(document, doc.session.revision(), field, self.views.host, current, catalog)));
         ctx.request_repaint();
         Ok(())
     }
@@ -198,11 +204,12 @@ impl PcbApp {
         if self.library_sources.mutating() {
             return Err("Finish the library folder operation before choosing a definition.".into());
         }
+        let draft = self.draft_catalog(self.library_editors.parts.get(&document).and_then(|doc| doc.project));
         let doc = self.library_editors.parts.get_mut(&document).ok_or("The part document closed.")?;
         if doc.has_unapplied() {
             return Err("Apply or reset typed fields before choosing another definition.".into());
         }
-        let candidate = doc.session.record().select_reference(field, reference, self.session.libraries())?;
+        let candidate = doc.session.record().select_reference(field, reference, draft.as_deref().unwrap_or_else(|| self.session.libraries()))?;
         let changed = &candidate != doc.session.record();
         doc.session.replace(revision, candidate)?;
         if changed {
@@ -220,7 +227,8 @@ impl PcbApp {
     pub(crate) fn part_reference_dialog(&mut self, ctx: &egui::Context, mut state: State) {
         let Some(doc) = self.library_editors.parts.get(&state.document) else { return };
         let stale = doc.session.revision() != state.revision;
-        let catalog = self.session.libraries();
+        let draft = self.draft_catalog(doc.project);
+        let catalog = draft.as_deref().unwrap_or_else(|| self.session.libraries());
         state.refresh(catalog);
         let candidate = state.candidate(catalog);
         let mut enter = false;
@@ -294,7 +302,7 @@ impl PcbApp {
         }
         if action.primary || (enter && !stale) {
             match state
-                .candidate(self.session.libraries())
+                .candidate(catalog)
                 .and_then(|reference| self.choose_part_reference(state.document, state.revision, &state.field, Some(reference)))
             {
                 Ok(()) => {

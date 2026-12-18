@@ -14,6 +14,7 @@ workspace = true
 base64 = "=0.22.1"
 pcbcraft-kicad = { workspace = true }
 pcbcraft-units = { workspace = true }
+pcbcraft-text = { workspace = true }
 pcbcraft-geometry = { workspace = true }
 serde = { workspace = true, features = ["rc"] }
 serde_json = { workspace = true, features = ["raw_value"] }
@@ -21,12 +22,23 @@ sha2 = "=0.10.9"
 zip = { version = "=9.1.3", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 getrandom = "=0.3.4"
 png = "=0.18.1"
+# Reads SVG artwork for pcb.import_artwork (MIT OR Apache-2.0, no dependencies).
+roxmltree = "=0.20.0"
 # Writes the BOM table as an Excel (XLSX) workbook.
 rust_xlsxwriter = { version = "=0.105.0", default-features = false }
 uuid = { version = "=1.29.0", features = ["serde"] }
 web-time = "=1.1.0"
+# Encodes QR code drawings; no dependencies.
+qrcodegen = "=1.8.0"
 # Immutable packed index selected by the #244 bounds comparison.
 geo-index = { version = "=0.4.0", default-features = false }
+craft-plugin = { workspace = true, optional = true }
+
+[target.'cfg(any(target_arch = "x86_64", target_arch = "aarch64"))'.dependencies]
+craft-plugin-wasm = { workspace = true, optional = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rayon = "=1.12.0"
 
 [dev-dependencies]
 # Alternative implementation retained only for the reproducible comparison.
@@ -40,5 +52,10 @@ rust_xlsxwriter = { version = "=0.105.0", default-features = false, features = [
 [features]
 # Opt-in diagnostics for editor regression tests; not used by production builds.
 copper-test-diagnostics = []
+# Records nested engine command phase timings for the wire commit diagnostic (#646); never
+# enabled in a normal build, where the timers compile to plain calls.
+command-phase-timing = []
 # Lets host crates' tests shrink the catalog data budget; never enabled in a normal build.
 test-budget = []
+# Shared Craft plugin contracts and native WASM runtime (docs/RFC/plugin-host.md); off by default.
+plugins = ["dep:craft-plugin", "dep:craft-plugin-wasm"]

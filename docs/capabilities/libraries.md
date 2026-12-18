@@ -4,9 +4,9 @@
 
 ### Available
 
-- Bundled Basic components and Power native libraries with ordinary component instances, explicit
+- Bundled Basic components, Power and Simulation native libraries with ordinary component instances, explicit
   global-terminal roles and editable instance defaults.
-- 30 Basic components and 11 Power symbol types.
+- 30 Basic components symbols, 11 Power symbols and two independent Simulation source symbols.
 - 18 original SMD and plated-header footprint definitions.
 - Saved built-in library switches and configurable typed placement filters.
 - Native generic part/package/MPN selection, typed exact/min/max/range/one-of requirements with
@@ -18,7 +18,7 @@
   workspace picker, with Draw/Library/View ribbons, mixed splits, detach/dock/native windows,
   per-pane navigation/selection and primitive properties, integrated pin leads/labels/styles, oval
   and alphanumeric pads, editable curves/text and technical layers, generated footprint references
-  with editable default offsets, group transforms, numbered duplication/arrays, internal clipboard,
+  with editable default offsets, group transforms, numbered duplication and row/column or circular pad arrays, internal clipboard,
   native validation, separate undo, draft-save/open/export, desktop native-folder publication with
   stable item identities and immutable revisions.
 - Generic/orderable part documents inside Parts Library with exact symbol/package references,
@@ -51,9 +51,14 @@
 - [3D model records](../design/3d-model-records.md) load from `models/` and appear in search
   and the library list. A part's package can bind one with an alignment, or be marked
   as having no body, in `pcbcraft-part/7`. A placed part pins the bound record that was
-  loaded when it was placed, as the record only; a record loaded later is not added to
-  parts already placed. No geometry is read or saved. A STEP file can be
+  loaded when it was placed; a record loaded later is not added to parts already placed.
+  Pinned records are linked by default (the record only). `project.set_model_storage`
+  [embeds](../formats/native-project-storage.md#3d-model-storage) the exact STEP bytes from
+  the library folder, for the whole project or one model at a time. A STEP file can be
   [prepared as a model record](../libraries/native-library-sources.md#importing-a-3d-model).
+  `pcb.inspect_model_states` reports the
+  [model state](../design/3d-model-records.md#model-states) of each placed footprint
+  through MCP, reading the bytes and running the STEP reader off the editor thread.
 - Native part placement and typed requirements.
 - External footprint assignment.
 - Complete project pinning and offline reopen after source relocation/removal.
@@ -83,6 +88,12 @@ drill tool resolution. When drill files are
 selected, export stops with an error, and writes no files, when a slot's width rounds to zero, or when a slot longer than
 its width has both cap centres on the same point of the 1 nm board grid. A round slot, whose
 length equals its width, is written as a single drill hit.
+
+Plated pad holes and slots can have a
+[tolerance and a press-fit mark](../libraries/footprint-schema-v14.md#hole-tolerance-and-press-fit),
+and round non-plated holes a tolerance. Holes of one size with different
+requirements are separate tools in the drill files and separate rows in the
+drill chart.
 
 Typed quantities accept and display engineering prefixes from atto (`a`) through
 exa (`E`), including femto (`f`) and peta (`P`), with exact canonical values and
@@ -138,6 +149,10 @@ package dimension limits and report per-land deviations in the footprint's drawn
 tolerance pass/fail). Both routes share the same validation, work without an open
 project and in read-only sessions (including live and headless MCP with
 `inspect: false`), and never alter footprint geometry or undo history.
+Read-only `library.generate_land_pattern_footprint` builds a new chip or gull-wing
+footprint draft from the same inputs (pads, fabrication outline, courtyard and
+silkscreen with a pin 1 mark) and returns it unsaved for `library.prepare_publication`;
+see [the footprint library guide](../libraries/footprint-library.md#footprints-generated-from-a-land-pattern).
 Symbol **Library → Remap pins…** and live `app.library_pin_remap` preview explicit
 pin renumbering with separate draft names and pinned-before-number names/nets/native
 package-pad evidence before an effective
@@ -162,14 +177,14 @@ loaded native revisions, including through live/headless MCP with `inspect: fals
 It preserves project pins and history, reports missing/conflicting/unresolved
 sources explicitly, and makes no compatibility or adoption decision; see
 [query available revisions](../libraries/native-library-sources.md#query-available-revisions).
-Reviewed [adoption](../libraries/native-library-sources.md#adopt-non-geometric-revisions)
-moves chosen instances to a newer symbol or generic-part revision whose changes
-are limited to names and default values, through `library.preview_adoption` and
-`library.apply_adoption` or the Parts Library review, as one undoable edit.
+Reviewed [adoption](../libraries/native-library-sources.md#adopt-compatible-revisions)
+moves chosen instances to a newer revision as one undoable edit: a plain symbol may
+change its drawing, name and default value while every connection stays the same, and a
+generic part may change its name. Use `library.preview_adoption` and
+`library.apply_adoption` or the Parts Library review.
 [Preview footprint pad changes](../libraries/native-library-sources.md#preview-footprint-pad-changes)
-reports altered pads and lost contact for straight track ends and through vias
-on one placed instance. It does not check standalone circular track ends or edit
-the project. A separate [reviewed Apply command](../libraries/native-library-sources.md#apply-a-reviewed-footprint-revision)
+reports altered pads and lost contact for straight and circular track ends and
+through vias on one placed instance. It does not edit the project. A separate [reviewed Apply command](../libraries/native-library-sources.md#apply-a-reviewed-footprint-revision)
 requires a complete pad map, pins the exact replacement and leaves copper in
 place. Undo restores the old package in one step.
 The shared read-only `library.check` command reports repeated footprint pad

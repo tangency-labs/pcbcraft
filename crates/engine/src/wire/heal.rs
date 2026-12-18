@@ -1098,13 +1098,7 @@ impl Edit {
     /// Where labels and power pins sit: the contacts a route passes. Loop removal and
     /// straightening must keep each one on the route that carries it.
     fn kept_points(&self) -> Vec<Point> {
-        self.project
-            .net_labels()
-            .iter()
-            .filter(|label| label.style.contact())
-            .map(|label| label.at)
-            .chain(self.project.power_terminals().map(|(_, _, at)| at))
-            .collect()
+        self.project.wire_markers().map(|(_, _, at, _)| at).collect()
     }
 
     /// A wire's simplified route from its lower endpoint identity to its higher one.
@@ -1347,7 +1341,7 @@ impl Edit {
             }
         }
         for _ in 0..64 {
-            if self.remove_redundant_loop()? {
+            if self.remove_redundant_loop(&keep)? {
                 continue;
             }
             if self.straighten_return()? {

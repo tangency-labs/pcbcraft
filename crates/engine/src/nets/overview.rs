@@ -172,7 +172,7 @@ impl Project {
                 page: pages.get(&sheet.target.id()).copied().ok_or("Missing page while building the sheet overview.")?,
             });
             let own = self.for_sheet(sheet.target).ok_or("Unknown sheet while building the sheet overview.")?;
-            let power: BTreeMap<_, _> = own.power_terminals().map(|(end, name, _)| (end, name.to_owned())).collect();
+            let power: BTreeMap<_, _> = own.power_terminals().map(|(end, name, _)| (end, own.resolved_net_name(name).into_owned())).collect();
             for symbol in own.symbols() {
                 for terminal in symbol.terminals() {
                     let end = WireEndpoint::Terminal(terminal);
@@ -195,7 +195,12 @@ impl Project {
                 if let Some(row) = rows.mark(electrical, sheet.target, WireEndpoint::NetLabel(label.id), 0)
                     && label.style.global()
                 {
-                    global_markers.entry((row, label.name.clone())).or_default().entry(sheet.target.id()).or_default().0 = true;
+                    global_markers
+                        .entry((row, own.resolved_net_name(&label.name).into_owned()))
+                        .or_default()
+                        .entry(sheet.target.id())
+                        .or_default()
+                        .0 = true;
                 }
             }
             for label in own.hierarchical_labels() {

@@ -236,3 +236,32 @@ fn text_selection_filter_governs_click_and_box_selection() {
     assert_eq!(boxed(&mut h), 1);
     assert_eq!(document(&h), before);
 }
+
+/// Variable edits update the note's pick bounds without storing the rendered string.
+#[test]
+fn expression_notes_pick_the_resolved_ink_and_follow_parameter_edits() {
+    let mut h = editor();
+    let text = place(&mut h, "${NOTE}", 0, 0);
+    let parameter = |h: &mut Harness<'_, PcbApp>, value| {
+        let revision = h.state().session.revision();
+        h.state_mut().run(pcbcraft_engine::parameters::SET, &json!({"scope":"project","name":"NOTE","value":value,"expected_revision":revision}));
+        h.run();
+        assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    };
+    parameter(&mut h, "Board revision ~{RESET} V_{out}");
+    let project = h.state().session.project().unwrap();
+    assert_eq!(project.texts()[0].text, "${NOTE}");
+    let [min, max] = crate::sheet_text::extent(&text.resolved(project));
+    let [_, raw_max] = crate::sheet_text::extent(&text);
+    assert!(max.x_nm > raw_max.x_nm);
+    let canvas = h.get_by_label("Schematic canvas").rect();
+    let point = h.state().views.active.camera.screen(Point { x_nm: (raw_max.x_nm + max.x_nm) / 2, y_nm: (min.y_nm + max.y_nm) / 2 }, canvas);
+    click_canvas_at(&mut h, point);
+    assert_eq!(h.state().views.active.schematic.selection.single_text(), Some(text.id));
+    parameter(&mut h, "A");
+    let empty = at(&h, -5, -5);
+    click_canvas_at(&mut h, empty);
+    click_canvas_at(&mut h, point);
+    assert!(h.state().views.active.schematic.selection.is_empty());
+    assert_eq!(h.state().session.project().unwrap().texts()[0].text, "${NOTE}");
+}

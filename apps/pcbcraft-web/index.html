@@ -12,12 +12,18 @@
   <style>
     html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #272b34; }
     #pcbcraft_canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
-    #pcbcraft_loading { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
-      color: #dee2e8; font: 14px system-ui, sans-serif; background: #272b34; z-index: 10; }
+    #pcbcraft_loading { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
+      color: #dee2e8; font: 14px system-ui, sans-serif; background: #272b34; z-index: 10; transition: opacity 300ms ease; }
+    #pcbcraft_loading.done { opacity: 0; pointer-events: none; }
+    #pcbcraft_loading svg { width: min(30vmin, 220px); height: auto; }
+    .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
   </style>
 </head>
 <body>
   <canvas id="pcbcraft_canvas"></canvas>
-  <div id="pcbcraft_loading" role="status">Loading PCBCraft&hellip;</div>
+  <div id="pcbcraft_loading" role="status">
+    <link data-trunk rel="inline" type="svg" href="../../assets/branding/pcbcraft-loading.svg" />
+    <span class="sr-only">Loading PCBCraft&hellip;</span>
+  </div>
 </body>
 </html>

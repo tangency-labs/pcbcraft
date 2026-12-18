@@ -1840,8 +1840,10 @@ fn bus_sheet_pins_and_interface_labels_are_refused() {
 /// committed board with the divider, and a small hierarchy are imported and packed, and the
 /// SHA-256 of each result ("refused" for a refusal) is compared with `fixture_digests.txt`,
 /// recorded from the code before #1029, except `notes-kicad10.kicad_sch`, recorded after #897
-/// kept imported notes' line breaks; after blessing on pre-#1029 code, restore that one line
-/// from Git (or bless again on current code and keep only that line). Run with `PCBCRAFT_BLESS_IMPORT_DIGESTS=1` to rewrite
+/// kept imported notes' line breaks, and the two `divider.kicad_sch+…kicad_pcb` lines,
+/// recorded after #1110 derived board IDs from narrower seeds. After
+/// blessing on pre-#1029 code, restore those lines from Git (or bless again on current code
+/// and keep only those lines). Run with `PCBCRAFT_BLESS_IMPORT_DIGESTS=1` to rewrite
 /// that record instead; do so only on the code whose output is the reference.
 #[test]
 fn existing_fixtures_import_byte_identical() {
@@ -1886,11 +1888,15 @@ fn existing_fixtures_import_byte_identical() {
     }
     let recorded = std::fs::read_to_string(record).unwrap_or_default();
     // `notes-kicad10.kicad_sch` was re-recorded when imported notes kept their line breaks
-    // (#897), so code before #1029 no longer reproduces that one digest.
+    // (#897), and the paired board lines when board IDs got stable seeds (#1110), and the
+    // `zone-keepout.kicad_pcb` pair when a zone's minimum width was imported (#855), so code
+    // before #1029 no longer reproduces those digests.
     assert_eq!(
         recorded, found,
         "record the reference with PCBCRAFT_BLESS_IMPORT_DIGESTS=1 on the code before #1029, \
-         except notes-kicad10.kicad_sch, which is recorded on the code after #897's multi-line notes"
+         except notes-kicad10.kicad_sch, which is recorded on the code after #897's multi-line notes, \
+         and the paired board lines, recorded on the code after #1110's stable board IDs \
+         (zone-keepout.kicad_pcb after #855's imported minimum width)"
     );
 }
 
@@ -1954,4 +1960,110 @@ fn lost_content_and_other_sheet_reasons_are_named_together() {
         message.contains(&format!("\n- bus.kicad_sch (/{ROOT}/{B}): a bus from (0.00 mm, 20.00 mm) to (5.00 mm, 25.00 mm) is diagonal")),
         "{message}"
     );
+}
+
+/// Scalar formatting and variable delimiters must not be mistaken for group buses.
+#[test]
+fn scalar_text_expressions_are_not_bus_groups() {
+    for name in ["~{RESET}", "~{SPI_SS}", "V_{out}", "V^{2}", "~{V_{out}}", "~{A{B}}"] {
+        let imported = import(&file(&format!("(label \"{name}\" (at 0 0 0))")), "Expressions").unwrap();
+        assert_eq!(imported.project.net_labels()[0].name, name);
+        let docs = encode_documents(imported.project.clone()).unwrap();
+        assert_eq!(encode_documents(decode_documents(&docs).unwrap()).unwrap(), docs);
+    }
+}
+
+/// Project variables use native commands before matching scalar names and keep unsupported entries visible in the report.
+#[test]
+fn imported_project_text_variables_drive_scalar_names_and_roundtrip() {
+    let settings = json!({"text_variables":{"SIGNAL":"~{RESET}","bad name":"value","NotText":42}});
+    let imported = import_with_settings(&file("(label \"${SIGNAL}\" (at 0 0 0))"), "Expressions", Some(&settings)).unwrap();
+    assert_eq!(imported.project.resolved_net_name("${SIGNAL}"), "~{RESET}");
+    assert_eq!(imported.project.net_labels()[0].name, "${SIGNAL}");
+    assert!(imported.report.notes().any(|(note, _)| note.contains("bad name")));
+    assert!(imported.report.notes().any(|(note, _)| note.contains("NotText")));
+    let docs = encode_documents(imported.project.clone()).unwrap();
+    let reopened = decode_documents(&docs).unwrap();
+    assert_eq!(reopened.resolved_net_name("${SIGNAL}"), "~{RESET}");
+    assert_eq!(encode_documents(reopened).unwrap(), docs);
+}
+
+/// Board text uses the same project aliases before and after a native save.
+#[test]
+fn standard_project_aliases_resolve_after_import_and_reopen() {
+    let settings = json!({"text_variables":{"REVISION":"v0.2","COMPANY":"Workshop"}});
+    let imported = import_with_settings(&file("(label \"Signal\" (at 0 0 0))"), "Expressions", Some(&settings)).unwrap();
+    let docs = encode_documents(imported.project.clone()).unwrap();
+    let reopened = decode_documents(&docs).unwrap();
+    for project in [&imported.project, &reopened] {
+        let result = project.resolve_text(None, "${COMPANY} ${REVISION} @project.Revision");
+        assert_eq!(result.text, "Workshop v0.2 v0.2");
+        assert!(result.unknown.is_empty());
+    }
+}
+
+/// Case-sensitive source variables must not overwrite each other through native case folding.
+#[test]
+fn project_variable_case_collisions_are_refused_without_publishing_partial_settings() {
+    for variables in [json!({"SIGNAL":"A","signal":"B"}), json!({"revision":"C"}), json!({"Revision":"A","REVISION":"B"}), json!({"DATE":"today"})] {
+        let mut imported = import(&file("(label \"Signal\" (at 0 0 0))"), "Expressions").unwrap();
+        let before = encode_documents(imported.project.clone()).unwrap();
+        let error = super::project_settings::apply(&mut imported, &json!({"text_variables":variables})).unwrap_err();
+        assert!(error.to_string().contains("case"), "{error}");
+        assert_eq!(encode_documents(imported.project).unwrap(), before);
+    }
+}
+
+/// Without source metadata, system aliases and unresolved variables must not adopt native defaults.
+#[test]
+fn electrical_variables_require_supported_source_context() {
+    for name in ["${TITLE}", "${SIGNAL}", "${R1:VALUE}", "${NET_NAME}", "${bad${SIGNAL}}"] {
+        let error = import(&file(&format!("(label \"{name}\" (at 0 0 0))")), "Expressions").unwrap_err();
+        assert!(error.to_string().contains("electrical text expression"), "{error}");
+        assert!(!error.to_string().contains("bus name"), "{error}");
+    }
+}
+
+/// Native @ references, source case differences, cycles and local fields cannot alter imported net identity.
+#[test]
+fn electrical_variables_refuse_ambiguous_or_different_expansion() {
+    let source = file("(label \"${SIGNAL}\" (at 0 0 0))");
+    for variables in [
+        json!({"SIGNAL":"@project.Company"}),
+        json!({"SIGNAL":"@@"}),
+        json!({"signal":"other"}),
+        json!({"SIGNAL":"${SIGNAL}"}),
+        json!({"SIGNAL":"D[0..1]"}),
+        json!({"SIGNAL":"${TITLE}","TITLE":"other"}),
+    ] {
+        let error = import_with_settings(&source, "Expressions", Some(&json!({"text_variables":variables}))).unwrap_err();
+        assert!(error.to_string().contains("electrical text expression"), "{error}");
+    }
+    let settings = json!({"text_variables":{"SIGNAL":"${BASE}_OUT","BASE":"RESET"}});
+    let imported = import_with_settings(&source, "Expressions", Some(&settings)).unwrap();
+    assert_eq!(imported.project.resolved_net_name("${SIGNAL}"), "RESET_OUT");
+    let field_source = file("(label \"${SIGNAL}\" (at 0 0 0) (property \"SIGNAL\" \"other\"))");
+    let error = import_with_settings(&field_source, "Expressions", Some(&settings)).unwrap_err();
+    assert!(error.to_string().contains("label-field context"), "{error}");
+}
+
+/// Hierarchical sources need their own sheet-field context even when project values exist.
+#[test]
+fn electrical_variables_refuse_unmodeled_sheet_context() {
+    let source = pcbcraft_kicad::read_schematic(&file("(label \"${SIGNAL}\" (at 0 0 0))")).unwrap();
+    let settings = json!({"text_variables":{"SIGNAL":"RESET"}});
+    let error = super::text_variables::validate_source(&source, Some(&settings), false).unwrap_err();
+    assert!(error.to_string().contains("sheet or label-field context"), "{error}");
+}
+
+/// Expanded names must pass the same mixed-marker guard as authored literal names.
+#[test]
+fn electrical_variables_check_the_finished_name_and_marker_kind() {
+    let settings = json!({"text_variables":{"SIGNAL":"RESET","SUFFIX":"","SPACE":" "}});
+    let source = file("(label \"A${SPACE}B${SUFFIX}\" (at 0 0 0))");
+    let imported = import_with_settings(&source, "Expressions", Some(&settings)).unwrap();
+    assert_eq!(imported.project.resolved_net_name("A${SPACE}B${SUFFIX}"), "A B");
+    let mixed = file("(label \"${SIGNAL}\" (at 0 0 0)) (global_label \"RESET\" (at 10 0 0) (shape input))");
+    let error = import_with_settings(&mixed, "Expressions", Some(&settings)).unwrap_err();
+    assert!(error.to_string().contains("different kinds of electrical marker"), "{error}");
 }

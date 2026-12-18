@@ -61,7 +61,7 @@ pub fn normalize(text: &str) -> String {
 /// Check note text: some text, at most [`MAX_CHARS`] characters in at most [`MAX_LINES`]
 /// lines of at most [`MAX_LINE_CHARS`] each, no control character except the `\n` line
 /// break, and no blank first or last line (see [`normalize`]).
-fn check_text(text: &str) -> Result<(), String> {
+pub(crate) fn check_text(text: &str) -> Result<(), String> {
     if text.trim().is_empty() {
         return Err(format!("Enter 1–{MAX_CHARS} characters of text."));
     }
@@ -99,6 +99,21 @@ pub struct Text {
 }
 
 impl Text {
+    /// Resolve a disposable display/output note in its addressed sheet. Authored text stays
+    /// editable and unchanged; values exceeding note limits retain their original expression.
+    pub fn resolved<'a>(&'a self, project: &Project) -> std::borrow::Cow<'a, Self> {
+        if !crate::parameters::needs_resolution(&self.text) {
+            return std::borrow::Cow::Borrowed(self);
+        }
+        let shown = project.resolve_text(Some(project.sheet_target()), &self.text).text;
+        if shown == self.text || (!shown.is_empty() && check_text(&shown).is_err()) {
+            return std::borrow::Cow::Borrowed(self);
+        }
+        let mut projected = self.clone();
+        projected.text = shown;
+        std::borrow::Cow::Owned(projected)
+    }
+
     /// Stable command identity independent of the displayed text.
     pub fn object_id(&self) -> String {
         format!("text-{}", self.id)

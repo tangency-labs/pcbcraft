@@ -306,6 +306,9 @@ pub struct Finding {
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Report {
     pub total_findings: usize,
+    /// How many of `total_findings` are errors, counted past the detailed list. Not serialized.
+    #[serde(skip)]
+    pub total_errors: usize,
     pub truncated: bool,
     pub findings: Vec<Finding>,
 }
@@ -587,6 +590,7 @@ impl Project {
         let mut report = Report::default();
         let mut add = |finding: Finding| {
             report.total_findings += 1;
+            report.total_errors += usize::from(finding.severity == "error");
             if report.findings.len() < MAX_FINDINGS {
                 report.findings.push(finding);
             } else {

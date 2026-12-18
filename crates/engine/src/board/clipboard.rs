@@ -32,6 +32,8 @@ const RATED_CIRCUIT_FORMAT: &str = "pcbcraft-clipboard/9";
 const RATED_SLOT_FORMAT: &str = "pcbcraft-clipboard/11";
 const FILLED_DRAWING_FORMAT: &str = "pcbcraft-clipboard/12";
 const TEXT_DRAWING_FORMAT: &str = "pcbcraft-clipboard/13";
+/// Carries any drawing, arcs included, and requires a code; older releases refuse the number.
+const CODE_DRAWING_FORMAT: &str = "pcbcraft-clipboard/15";
 
 /// Select the board format for the ratings and hole definitions carried by its circuits.
 fn circuit_format(circuits: &[Circuit]) -> Option<&'static str> {
@@ -171,6 +173,7 @@ pub struct Circuit {
     pub source_sheet: Uuid,
     /// Source sheet name for presentation only.
     pub name: String,
+    source_page: Option<(usize, usize)>,
     fragment: Fragment,
 }
 impl Circuit {
@@ -209,6 +212,8 @@ struct CircuitEnvelope {
     sheet: Uuid,
     name: String,
     text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_page: Option<(usize, usize)>,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -323,6 +328,10 @@ fn transform_drawing(drawing: &mut Drawing, anchor: Point, at: Point, turns: u8)
     }
     if let Some(text) = &mut drawing.text {
         text.rotation_mdeg = (text.rotation_mdeg + u32::from(turns % 4) * 90_000) % 360_000;
+        drawing.validate().map_err(invalid)?;
+    }
+    if let Some(code) = &mut drawing.code {
+        code.rotation_deg = (code.rotation_deg + u16::from(turns % 4) * 90) % 360;
         drawing.validate().map_err(invalid)?;
     }
     Ok(())
@@ -476,6 +485,7 @@ impl BoardFragment {
             return Err(invalid("a copied footprint must have a live board-eligible schematic component"));
         }
         let mut circuits = Vec::new();
+        let page_order = std::cell::LazyCell::new(|| project.page_order());
         for sheet in project.sheets() {
             let projection = project.for_sheet(sheet.target).ok_or_else(|| invalid("source sheet unavailable"))?;
             let items = circuit_selection(&projection, &components);
@@ -508,7 +518,12 @@ impl BoardFragment {
                 }
             }
             Arc::make_mut(&mut fragment.project).schematic_packages = Arc::new(packages);
-            circuits.push(Circuit { source_sheet: sheet.target.id(), name: sheet.name.into(), fragment });
+            let source_page = connectivity::expression_names(&fragment.project)
+                .next()
+                .and_then(|_| page_order.iter().position(|page| *page == sheet.target))
+                .map(|index| (index + 1, page_order.len()))
+                .filter(|page| *page != (1, 1));
+            circuits.push(Circuit { source_sheet: sheet.target.id(), name: sheet.name.into(), source_page, fragment });
         }
         connectivity::validate(project, &circuits, &components)?;
         let used: BTreeSet<_> = drawings.iter().map(|d| d.layer).chain(tracks.iter().map(|t| t.layer)).chain(arcs.iter().map(|a| a.layer)).collect();
@@ -558,15 +573,26 @@ impl BoardFragment {
         let has_drawing_arcs = envelope.drawings.iter().any(|drawing| !drawing.arcs.is_empty());
         let filled = envelope.drawings.iter().any(|drawing| drawing.filled);
         let has_arcs = !envelope.arcs.is_empty();
-        let arc_format = envelope.format == ARC_FORMAT;
+        let code = envelope.drawings.iter().any(|drawing| drawing.code.is_some());
+        let code_format = envelope.format == CODE_DRAWING_FORMAT;
+        // Both carry arcs, text and fills without requiring them.
+        let arc_format = envelope.format == ARC_FORMAT || code_format;
         let curved = has_arcs || has_drawing_arcs;
         let text = envelope.drawings.iter().any(|drawing| drawing.text.is_some());
-        if (has_drawing_arcs && !arc_format)
+        if code != code_format
+            || (has_drawing_arcs && !arc_format)
             || (!curved && text) != (envelope.format == TEXT_DRAWING_FORMAT) && !arc_format
             || (!curved && !text && filled) != (envelope.format == FILLED_DRAWING_FORMAT) && !arc_format
             || (!matches!(
                 envelope.format.as_str(),
-                ARC_FORMAT | TEXT_DRAWING_FORMAT | FILLED_DRAWING_FORMAT | NPTH_FORMAT | SLOT_FORMAT | RATED_CIRCUIT_FORMAT | RATED_SLOT_FORMAT
+                ARC_FORMAT
+                    | CODE_DRAWING_FORMAT
+                    | TEXT_DRAWING_FORMAT
+                    | FILLED_DRAWING_FORMAT
+                    | NPTH_FORMAT
+                    | SLOT_FORMAT
+                    | RATED_CIRCUIT_FORMAT
+                    | RATED_SLOT_FORMAT
             ) && envelope.format != legacy)
             || envelope.kind != "board"
             || envelope.source_project.is_nil()
@@ -597,6 +623,7 @@ impl BoardFragment {
             if circuit.sheet != fragment.project.sheet_target().id()
                 || fragment.project.id() != envelope.source_project
                 || !sheets.insert(circuit.sheet)
+                || circuit.source_page.is_some_and(|(page, total)| page == 0 || page > total || total > crate::sheets::MAX_SHEETS)
                 || circuit.name.trim() != circuit.name
                 || circuit.name.is_empty()
                 || circuit.name.chars().count() > 200
@@ -609,14 +636,14 @@ impl BoardFragment {
                     return Err(invalid("component occurs in two clipboard circuits"));
                 }
             }
-            circuits.push(Circuit { source_sheet: circuit.sheet, name: circuit.name, fragment });
+            circuits.push(Circuit { source_sheet: circuit.sheet, name: circuit.name, source_page: circuit.source_page, fragment });
         }
         let pinned_format = circuit_format(&circuits);
         refuse_mixed_arc_clipboard(pinned_format, has_arcs)?;
         if !arc_format && !text && !filled && envelope.format != pinned_format.unwrap_or(legacy) {
             return Err(invalid("board clipboard format does not match its pinned footprint holes or device supply ranges"));
         }
-        if arc_format != curved {
+        if !code_format && arc_format != curved {
             return Err(invalid("board clipboard format does not match its circular copper arcs or curved drawings"));
         }
         let mut owners = BTreeSet::new();
@@ -743,10 +770,12 @@ impl BoardFragment {
         let circuits = self
             .circuits
             .iter()
-            .map(|c| Ok(CircuitEnvelope { sheet: c.source_sheet, name: c.name.clone(), text: c.fragment.to_text()? }))
+            .map(|c| Ok(CircuitEnvelope { sheet: c.source_sheet, name: c.name.clone(), text: c.fragment.to_text()?, source_page: c.source_page }))
             .collect::<Result<_, CommandError>>()?;
         let text = serde_json::to_string(&Envelope {
-            format: if has_arcs || self.drawings.iter().any(|drawing| !drawing.arcs.is_empty()) {
+            format: if self.drawings.iter().any(|drawing| drawing.code.is_some()) {
+                CODE_DRAWING_FORMAT
+            } else if has_arcs || self.drawings.iter().any(|drawing| !drawing.arcs.is_empty()) {
                 ARC_FORMAT
             } else if self.drawings.iter().any(|drawing| drawing.text.is_some()) {
                 TEXT_DRAWING_FORMAT
@@ -931,6 +960,13 @@ impl BoardFragment {
                 }
                 cursor = candidate.allocation_high_water().checked_add(1).ok_or_else(|| invalid("clipboard exhausts object IDs"))?;
                 next = candidate;
+            }
+            for circuit in &self.circuits {
+                let placement = &options.schematic_targets[&circuit.source_sheet];
+                let sheet = next.resolve_sheet(Some(&placement.sheet.to_string()))?;
+                let projection = next.for_sheet(sheet).ok_or_else(|| invalid("destination sheet unavailable"))?;
+                let fragment = &circuit.fragment.project;
+                connectivity::validate_names(fragment, fragment, circuit.source_page, &projection, None, &options.items.net_name_suffix)?;
             }
             next.sheet_index = 0;
             if let Some(accepted) = destination.board.baseline.as_ref() {
@@ -1163,7 +1199,7 @@ impl Session {
         }
         super::arc::validate(&next, &next.board.arcs).map_err(invalid)?;
         let next = crate::clipboard::validate_candidate(next)?;
-        self.change_with_checked_arcs(next)
+        self.change(next)
     }
     /// Revalidate a complete paste at the captured revision and publish one electrical/history
     /// transaction. No unrelated pending board update can be accepted by duplication.
@@ -1191,7 +1227,7 @@ impl Session {
         let at = Point { x_nm: params["x_nm"].as_i64().unwrap_or_default(), y_nm: params["y_nm"].as_i64().unwrap_or_default() };
         let (next, _) = fragment.placed(project, at, self.next_object_id()?, &options)?;
         let next = crate::clipboard::validate_candidate(next)?;
-        self.change_with_checked_arcs(next)
+        self.change(next)
     }
 }
 

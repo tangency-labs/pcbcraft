@@ -271,9 +271,7 @@ check reuses those contacts too, instead of walking the board's copper a second
 time. Some stages are still input-sized single steps: validating
 the arcs and land materials when projection ends, grouping the finished islands
 with direct pad contacts, projecting the final obstacle query or candidate
-geometry, and the checks that run on it. The PCB canvas does not yet
-route on arc boards, because picking circular copper is follow-up work in
-[#779](https://github.com/tangency-labs/pcbcraft/issues/779). Routes are still
+geometry, and the checks that run on it. Routes are still
 made of straight legs; numeric-radius route creation is tracked in
 [#261](https://github.com/tangency-labs/pcbcraft/issues/261).
 
@@ -535,6 +533,366 @@ revision around the placed copper.
 Filled copper does not yet act as a pickup target, and routing does not predict
 islands that a new route would cut below the zone's minimum area or thermal
 spokes it would remove; the design check reports those after placement.
+
+## Differential pairs
+
+`pcb.route_pair` routes both tracks of a saved
+[differential pair](../formats/net-registry-storage.md#differential-pair-records) along one
+centerline you give, in one undo step. It does not search for a path: the centerline is the
+route, and the command turns it into two coupled tracks and checks them.
+
+```json
+{"command": "pcb.route_pair", "params": {
+  "pair": "<pair UUID>", "layer": "<copper layer UUID>",
+  "centerline": [{"x_nm": 7000000, "y_nm": 6000000}, {"x_nm": 23000000, "y_nm": 6000000}],
+  "width_nm": 200000, "gap_nm": 200000,
+  "start_positive": {"footprint": "footprint-1", "pad": "2"},
+  "start_negative": {"footprint": "footprint-2", "pad": "2"},
+  "end_positive": {"footprint": "footprint-3", "pad": "1"},
+  "end_negative": {"footprint": "footprint-4", "pad": "1"},
+  "dry_run": true, "expected_revision": 12
+}}
+```
+
+- **Coupled run.** The centerline runs between the two tracks, horizontally, vertically or at
+  45°, and turns by 45° or 90° at a vertex. Each track is offset half a pitch
+  (`width_nm + gap_nm`, centre to centre) to one side. At a bend the track vertex is the mitre
+  point of its two offset lines, so both the inner and the outer track stay exactly one pitch
+  apart on every segment; a 90° bend made of two 45° corners keeps the gap constant. Offset
+  vertices round to whole nanometres away from the centerline, never closer. A centerline point
+  that the line runs straight through, without a layer change, changes nothing.
+- **Corner radius.** `corner_radius_nm` rounds the bends of the coupled run. The inner track of a
+  bend gets an arc of that centreline radius and the outer track one about the same centre, a
+  pitch larger, so the gap stays constant through the bend. Arc centres and ends are whole
+  nanometres, so a rounded pair runs 6 nm further apart than asked and never inside its clearance.
+  Pad and via steps can use smaller arcs or stay sharp when space or clearance is limited.
+  Pair-side convergence keeps the pad fan sharp. Without a radius every corner is sharp.
+  To round tracks that are already routed, use
+  [Round Corners](round-corners.md).
+- **Sideways steps.** `sideways_steps` marks centerline segments that shift the route and keep its
+  direction, as `{"at": 1}` for the segment from point 1 to point 2. That segment may have any
+  angle: point 2 is how far ahead and how far sideways the route goes. With a corner radius the
+  step is two opposite arcs with the full radius. A small step turns by less than 45°, so it needs
+  no smaller radius; a large one has a straight 45° part. Without a radius it is a 45° leg. The
+  step is taken right before the second point, or right after the first with `"early": true`. If the
+  second point is too near, the refusal names the distance ahead that the step needs. A step at the
+  first point runs along the axis on which it moves most, whatever follows it.
+- **Sides.** The positive track takes the side that keeps both fans shortest;
+  `positive_side` reports it, looking along the centerline from its first point on screen.
+- **Fan-in and fan-out.** Each track leaves its start pad straight along the centerline until it
+  is clear of the pad, steps onto its line at 45°, and the pair runs at its gap from there. With a
+  corner radius the step normally uses two opposite arcs. A transition stays sharp when convergence is set to `"pair"` or a rounded escape cannot clear adjacent copper.
+  Where the centerline starts between the pads, the coupled run starts later to make room for
+  that; on a short first segment the straight part shrinks, then the step is taken inside the
+  pad. With
+  `end_positive` and `end_negative` (both or neither) the tracks fan out to those pads the same
+  way. Without them the tracks end beside the centerline's last point, half a pitch to each
+  side; the last entry of each member's `points` is where to continue. Each pad number used
+  by the route must identify one land on its footprint. Preview and commit refuse a number
+  shared by multiple lands.
+- **Layer changes.** `layer_changes` lists centerline vertices, after the first and in
+  increasing order, where both tracks change copper layer, in the same `{"at", "layer"}` form
+  as [`pcb.add_tracks`](#command): the route starts on `layer` and continues on each change's
+  layer. At each change a through via pair sits on the vertex, one via per member, symmetric
+  about the centerline and on its perpendicular. Each track steps out at 45° to its via, so the
+  vias are at least a via diameter plus the clearance between the nets apart centre to centre,
+  and the run on the new layer starts the same distance past the vertex with the tracks stepping
+  back in. The centerline must run straight on or turn straight back at a via pair; turn after
+  it. Turning back, each track leaves its via on the side it came from, so the run on the new
+  layer lies under the one before it and the tracks do not cross. A change at
+  the last vertex ends both tracks on their vias, ready to continue on that layer, and cannot be
+  combined with end pads. Start pads need copper on `layer`, end pads on the last change's
+  layer. `via_diameter_nm` and `via_drill_nm` set the via size; omitted, they come from the net
+  class at the start pads: the larger of the two members' preferences, adjusted where needed to the
+  limits that both share. Without a class it is the board's preferred via.
+  The board models through vias only, which span every copper layer; blind, buried and micro
+  vias are not offered yet.
+- **Where the tracks converge.** A fan either turns towards its partner next to the pad and
+  then runs out with it (`pads`), or leaves the pad straight and turns in next to the coupled
+  run (`pair`). `start_converge` and `end_converge` choose one for each end. Without them the
+  command takes `pads` unless that fan, or the straight step out past the pad that comes before
+  it, comes within clearance of other copper, so close pads of a small part leave straight and
+  converge farther out.
+
+The command refuses, with the board, revision and history unchanged:
+
+- a pad that is missing, has no copper on `layer`, or is not on its member's net (the
+  parameter, pad, part reference and both nets are named);
+- `gap_nm` below the clearance between the pair's two nets, as DRC resolves it from the board
+  rules and net classes;
+- a centerline segment off the 45° grid, a turn sharper than 90°, a centerline that crosses
+  itself, or a bend too tight for the pitch (the segment and the centerline length it needs);
+- a corner radius below half the track width or too large for a bend (the largest that fits is
+  named), and any corner radius on a board with teardrops;
+- a misplaced layer change, a change to a layer no via spans (not a copper layer of the board,
+  or the layer the route is already on), a change where the centerline turns, a change at the
+  last vertex together with end pads, and a via pair without enough straight centerline either
+  side for its via pitch (the vertex, segment, pitch and via size are named);
+- a fan that would turn back into the coupled run, or tracks and vias of the two members that
+  come within their clearance of each other;
+- a new via drill that would overlap or touch an existing hole, of any net, or come closer
+  to it than the board's hole-to-hole rule when one is set (the new via and the hole are named);
+- any track or via coming within clearance of other copper or the board edge (its net class's
+  edge clearance when one applies), naming the obstacle as `pcb.tune_track_length` does, and
+  copper that would join two nets.
+
+The tracks and vias are then validated together with the same copper job as `pcb.add_tracks`:
+contacts, shorts, net-class track widths and footprint rule areas. The reply's `route_pair`
+report gives each member's `points` (the whole path through the via centres), its `sections`
+(`layer` and `points` per run), the `arcs` of rounded corners (the sharp `corner`, `center`, `start`, `end`, `direction` and
+`layer`), total `length_nm`, `barrel_nm` (the via barrels between the
+layers each via joins, from the stackup, `null` where a stratum has no thickness; a via
+counts between the outermost layers where it meets a pad, via, track or arc, the
+route's own tracks included: a via reached on L2 that also meets tracks on L1 and L3 counts
+from L1 to L3),
+`with_vias_nm`, `coupled_nm`, `fan_in_nm` at the start and end, the new `track_ids`, `arc_ids`
+and `via_ids` (empty on a dry run) and `routed`: the net's routed length with and without barrels
+and, with end pads, the pad-to-pad path as [`pcb.measure_routes`](route-length.md) measures it
+on the routed board. `points` and `sections` keep the sharp corners; `length_nm` and `coupled_nm`
+follow the arcs; the measured path leaves out track
+copper inside a pad or via land, so through a via pair it is shorter by the steps out to the
+vias. `vias` lists each via pair: its vertex `at`, `from_layer` and `to_layer`,
+its `span` (`kind: "through"` and the first and last copper layer), `pitch_nm`, `barrel_nm` from
+the one layer to the other and each member's via centre and ID. `coupled.gap_nm` is the measured edge-to-edge gap of the
+coupled runs. `skew_nm` is the positive minus the negative length. It includes via barrels
+when both lengths are known and uses planar lengths for both members otherwise. `end_layer` is the layer the route ends
+on. `dry_run` runs every check and changes nothing.
+
+Live MCP calls plan and validate on the copper worker, like `pcb.tune_track_length`.
+Not yet covered: blind and buried via pairs, routing around obstacles, and skew tuning between
+the members. To lengthen the whole pair, meander both tracks together with
+[`pcb.tune_pair_length`](length-tuning.md#differential-pairs).
+
+### Interactive pair routing
+
+**Route › Pair** in the Layout ribbon's Route menu, or **6** as in KiCad, arms the pair tool on
+the active copper layer. It is the canvas client of `pcb.route_pair`: every preview is the
+command run as a `dry_run` on the view's copper worker, and finishing submits the same command
+with `expected_revision`, so the canvas and MCP add the same tracks in one undo step.
+
+1. Click a pad of either member of a saved pair. The tool finds the partner pad: the pad on the
+   other member's net, with copper on the active layer, nearest to the clicked pad. Pads of the
+   same footprint come first; otherwise the nearest such pad anywhere on the board is used. If
+   two partner pads are exactly as near, the start is refused as ambiguous; start from the other
+   member's pad instead. A pad on no saved pair, or on a pair awaiting review, is refused with a
+   status-bar message.
+2. Until the next click, the pair starts at the pointer and each track fans out from its pad
+   to it. **/** switches whether the tracks converge next to the pads or next to the pair
+   (`start_converge`). Click where the pair should start running together: the click fixes that
+   point and one pitch of the pair leading straight away from the pads, so the next leg can turn.
+   With a corner radius the stub is longer by two radii, so the turns at both of its ends fit.
+3. From there the centerline follows the pointer in the single-track posture: a straight leg
+   and a 45° leg, swapped with **/**. **Ctrl+/** switches to a horizontal and a vertical leg,
+   with 90° corners, and back, as for single tracks. A leg that would turn back on the route by
+   more than 90° takes the other order. Click to fix the vertices up to the pointer;
+   **Backspace** removes the last one, the join last of all. Free points snap to the view's
+   grid laid from the midpoint between the points where tracks meet the two pads, normally
+   their centres, not from the board origin, so a pair leaves pads whose midpoint is off the
+   grid in whole grid steps. A leg whose 45° or straight part would be shorter than half the
+   pair pitch runs without it; at end pads the fans take up that offset. With a corner radius,
+   a leg that would bend at the last fixed vertex where the arcs have no room runs straight on
+   from it first and bends later. **O** switches to a sideways offset: the route keeps its
+   direction and steps over to the pointer's line, early or late with **/**. If the pointer is
+   too near for the two bends, the next vertex moves ahead as far as they need. **O** again
+   turns towards the pointer as before. Near the midpoint between a pair of pads the route can
+   end on, a free point snaps to it, and near the horizontal or vertical line through that
+   midpoint it snaps onto the line, which is drawn to the midpoint, so the pair runs straight
+   into its end pads. The horizontal and vertical lines through the midpoint of the start pads
+   snap the same way, so the pair can leave them straight. **Ctrl** turns this snapping off along
+   with the grid.
+4. Click a pad of the pair, other than the start pads, to finish on it and its partner (found by
+   the same rule): the centerline turns to come in centred on the pads, square to the line between
+   them, and splits before them, so each track leaves the coupled run with a 45° leg where the
+   pads lie wider than the pair and runs straight into its pad, as it leaves the start pads. Where
+   there is no room for that, or the pads lie at an odd angle, the centerline runs to their
+   midpoint and the tracks fan out from there.
+   Clicked before the join, the centerline runs from the start pads' midpoint instead.
+   The pads the pair can end on are outlined while you route. On a pad of another net the pointer
+   says which net it is, and a click there is refused instead of fixing a vertex.
+   Where both tracks of the pair already end side by side in the open on the active layer, the two
+   ends are marked as well. Near them the route runs straight into them, and a click finishes
+   there, so a pair can be routed from both sides and meet in the middle. A sideways step absorbs up to
+   half the pair pitch of offset without moving a fixed vertex. The ends have to lie about as far apart as
+   the new tracks and have matching lane order. The editor skips this snap on very fragmented nets that exceed its search budget.
+   **Enter** or **End** finishes at the fixed vertices without end pads; a double-click on a free
+   point past the join's stub fixes that point first and finishes there. A double-click on the
+   join or its stub, with nothing routed after it yet, finishes nothing.
+   **Esc** drops the unfinished route without editing; a second **Esc** disarms the tool.
+5. To change layers, press **V** (or **PgUp**/**PgDn** for the front or back copper, as for a
+   single track), as in KiCad's pair router: the pointer's centerline point becomes a fixed
+   vertex with a via pair on it, the view's active layer follows and the route continues on the
+   other layer. **V** again at the same point takes the pair back. **Backspace** removes the
+   last vertex together with any via pair on it. The preview chooses the leg order that keeps
+   the centerline straight through the vias, even with sharp corners, or straight back to run
+   under the route on the other layer. If neither order works, a free point ahead of the via pair
+   or behind it moves onto the line. For a destination pad that requires an immediate turn, click
+   once straight ahead or back first, then route to the pad. The line arrives diagonally when its
+   45° leg comes last: press **/** before **V** to bend first and reach the vias on the straight
+   leg.
+
+The preview draws both tracks in their layers' colours, the via pairs, their clearance halo,
+the centerline and markers on the pads.
+When the command refuses the current centerline, its reason is shown in the status bar and the
+last accepted preview stays dimmed. A clicked vertex stays pending until its check passes.
+**Backspace** cancels a pending click without removing an earlier vertex. A result for an older
+pointer position or revision is not drawn as current, and an edit from another client drops the
+draft. The right-click menu offers **Finish pair**, **Remove last vertex**, **Switch layer**
+(the via pair at the menu's opening point), **Flip pair posture** (**Switch where the tracks
+converge** before the join), **90° corners**, **Step sideways** or **Turn towards the pointer**,
+the two corner radius steps and **Cancel**.
+
+**Pair width** and **Pair gap** take the place of the track and via sizes in the ribbon while the
+tool is armed. At each start they
+take the wider class track width and the larger class clearance of the two start pads, otherwise
+the board's preferred track width and clearance; a typed value is kept for this view until the
+board or its rules change. Once you place a vertex beyond the join, use **Backspace** to return
+to the join before changing either size. There is no pair width or gap rule yet (#302). **Corner radius** next
+to them is the command's `corner_radius_nm`; 0 keeps sharp corners. The preview draws the arcs.
+While routing, **.** and **,** make the radius larger and smaller, and so does the wheel over the
+canvas with **Alt** held; the plain wheel still zooms. The steps are round numbers in the display unit, finer
+for small radii. One step below half the track width gives sharp corners, and a step up from there
+a radius again. The radius applies to every corner of the route, also those already fixed.
+
+Changing the active layer any other way drops an unfinished pair route with a message. Via
+sizes come from the command's defaults (net class at the start pads, else the board's preferred
+via); there is no pair via-size field yet. The tool and its fields are live MCP targets: `toolbar:Route:menu:Pair`, `routing_size:{view}:pair_width`,
+`routing_size:{view}:pair_gap`, `routing_size:{view}:pair_radius` and the `canvas_menu:{view}:route_pair:…` rows.
+`inspect_editor` reports the armed routing tool of each PCB view as `board.route_tool`:
+`track`, `via`, `pair`, `track_group`, `follow_circle`, `radius` or null.
+
+## Rounded corners
+
+`pcb.add_tracks` with `corner_radius_nm` adds an arc at each corner of the path, tangent to both
+segments, in the same undo step. The radius is that of the centerline. A corner gets less when there
+is no room for it, so a lack of room never refuses the route. The rounded route must still
+pass every board check, which includes the limit of 4,096 arcs on a board:
+
+- Two corners that share a segment too short for both give up the same part of their radii. The
+  first and the last segment keep half a track width, so the track leaves a pad straight.
+- An arc lies inside its corner. Where it would come too near other copper or the board edge, or
+  enter an area that forbids tracks, the router samples smaller radii from largest to smallest
+  and refines the first clear result. A narrow gap between obstacles can fall between samples.
+  A distance that the sharp corner already fell short of does not count against the arc.
+- An arc never cuts away a joint: a via, a pad centre or the end of another track on a leg stays
+  on the track.
+- A corner stays sharp where the width changes, where the path doubles back, where other copper ends
+  on it, and where no radius of at least half the track width fits. A vertex with a layer change has
+  its via and is not a corner.
+
+The reply has the new arcs in `arc_ids` and, in `reduced_corners`, each corner `vertex` (zero-based index into `points`) and position `at` where the radius
+is smaller than requested, with the `radius_nm` it got, 0 for a sharp one. `track_ids` leaves out a
+segment that the arcs at both its ends use up. `replacements` and `via_moves` work as without a
+radius and are checked against the arcs. A `dry_run` also lists `reduced_corners`. `remove_loops` is
+refused with a radius, because loop removal does not follow arcs. Omit `remove_loops` for a rounded route. A board with teardrops refuses a corner radius on a route with a corner
+to round, as it does every arc edit; a straight route is added as drawn. A circular guide accepts `prefix.corner_radius_nm` for the tracks leading into its arc.
+
+In the editor the **Corner radius** field of the route tool gives the radius. The preview draws the
+arcs at once; a corner that other copper leaves less room settles when the candidate has been
+checked. To round corners of tracks already on the board, use
+[`pcb.round_track_corners`](round-corners.md).
+
+## Several nets side by side
+
+`pcb.route_bundle` routes 2 to 32 nets next to each other along one centerline you give, in
+one undo step: a memory, display or connector bus. Like the pair router it does not search for
+a path.
+
+```json
+{"command": "pcb.route_bundle", "params": {
+  "layer": "<copper layer UUID>",
+  "starts": [
+    {"footprint": "footprint-1", "pad": "1"},
+    {"via": "<via UUID>"},
+    {"track": "<track UUID>", "at": "end"}
+  ],
+  "centerline": [{"x_nm": 7000000, "y_nm": 6000000}, {"x_nm": 23000000, "y_nm": 6000000}],
+  "gap_nm": 200000,
+  "dry_run": true, "expected_revision": 12
+}}
+```
+
+- **Starts and ends.** Each start is a pad, a via or one end of a track, on a net of its own.
+  `ends`, when given, lists one place for each start in the same order and on the same net.
+  Without it the tracks stop beside the centerline's last point.
+- **Order.** The tracks take their places from the left of the centerline to its right in the
+  order their starts lie across its first segment, so no two have to cross. `lane` in the
+  report counts them from 0. If the ends lie in another order, the command names two nets that
+  would cross and refuses. It does not choose another order or change pin assignments.
+- **Spacing.** Neighbouring tracks are `gap_nm` apart, edge to edge, along the whole
+  centerline, through 45° and 90° turns too. The bundle is centred on the centerline. Positions round to whole
+  nanometres, which can widen a gap by a few nanometres and never narrows one.
+- **Width.** `width_nm` applies to every track. Without it each net uses its preferred width
+  from its net classes or the board rules, so widths can differ within a bundle.
+- **Fans.** Each track joins its start, and its end, in at most two segments: a 45° leg and a
+  straight one. The 45° legs go next to the pads, or next to the bundle when the pads are closer
+  together than the tracks. Where the pads do not leave room for `gap_nm`, the fans come closer
+  than that, but never within clearance.
+- **Rounded bends.** `corner_radius_nm` turns every bend of the bundle into one arc per track about
+  the same centre. The innermost track gets this radius and each other track as much more as it lies
+  further out, so the gaps hold through the bend; they are 6 nm wider than `gap_nm`, so rounding to
+  whole nanometres never takes them below your clearance. A radius without room is refused with the
+  largest one that fits. The bends of a single track beside its pad get the same radius or the largest
+  that fits, and stay sharp where there is no room. Boards with teardrops refuse a radius.
+- **Sideways steps.** `sideways_steps` marks centerline segments that shift the bundle and keep its
+  direction, exactly as [for a pair](#differential-pairs). The second point must lie far enough ahead
+  for the bends of the whole bundle; the refusal names the distance.
+
+For a row of pads, start the centerline in the middle of the row or in front of it and run it away
+from the pads. The tracks join the bundle as soon as their 45° legs have brought them there. A
+centerline that runs along the row has every start at the same place across the route, and is
+usually refused because the tracks would cross neighbouring pads.
+
+The command refuses, with the board, revision and history unchanged, when a start is on no net,
+two starts share a net, `gap_nm` is below the clearance between two neighbours, a bend is too
+short for the width of the bundle, or a track would come within clearance of another track, of
+other copper or of the board edge. The command also refuses when separate sections of the coupled run
+would bring neighbours closer than the requested gap. The message names the nets, the segment or the obstacle. The
+tracks then pass the same checks as `pcb.add_tracks`, and `dry_run` runs all of them without
+changing anything.
+
+`length_spread_nm` is the difference between the longest and the shortest track; even it out
+with [Length tuning](length-tuning.md). Not yet covered: layer changes within
+the bundle. Two nets of a differential pair belong in [`pcb.route_pair`](#differential-pairs).
+
+### Interactive group routing
+
+**Route › Track group** in the Layout ribbon's Route menu, or **Shift+X**, arms the canvas client of
+`pcb.route_bundle` on the active copper layer. As for a pair, every preview is the command's `dry_run`
+on the view's copper worker, and finishing is one undo step.
+
+1. Click the pads to route from, one per net, or drag a box around them. A second click takes a pad out
+   again. A net with several pads in the box is left out with a message; click the pad you mean.
+2. With two or more pads the tracks follow the pointer. Click beside the pads to fix the first vertex;
+   the group then stays as it is. The centerline starts in the middle of the pads and takes the same
+   keys as [a pair](#interactive-pair-routing): **/** flips the posture, **Ctrl+/** switches 45° and 90°
+   corners, **O** steps sideways, and **.**, **,** or the wheel
+   over the canvas with **Alt** held change the corner radius. A vertex is fixed only once the dry run
+   for that click passes; a refused click, such as one back along the last run, keeps the route as it
+   was and shows why.
+3. Click another pad of one of the nets to finish there. Every other net ends on its pad nearest to the
+   clicked one, on the same footprint if it has one there. The pads of these nets are outlined once the
+   route has left its start, and a click on a pad of another net is refused with the name of its net. **Enter**, **End** or a double-click finishes
+   at the last vertex without end pads.
+4. To route a group from both sides, finish the first half beside its last vertex and start the second
+   at the other pads. Where tracks of all the nets end in the open side by side on this layer, their ends
+   are marked. Near them the route runs to them, in line with the old tracks, and a click finishes there.
+   Where the old tracks lie about as far apart as the **Track gap** would lay the new ones, the new ones
+   take the old half's gap and run straight into them. Others close up or spread to them, up to three
+   times their own width across. For up to 64 combinations per starting end, the router chooses the tightest group
+   across the row. Above that limit it takes the nearest end of each net to the starting end. The nets have to lie in the same order in both halves. Rounded bends
+   lay three or more tracks a few nanometres wider apart than the gap, so they cannot meet tracks that
+   lie at the clearance; the pointer then says so, and sharp corners meet them.
+
+**Backspace** takes back the last vertex, then the last pad. **Esc** drops the group, and a second
+**Esc** the tool. A group stays on one layer: **V** says so, and changing the active layer drops the
+unfinished tracks. Vias and track ends can be starts in the command, not yet on the canvas, and neither
+can vias be ends.
+
+**Track width**, **Track gap** and **Corner radius** take the place of the track and via sizes in the
+ribbon. Each net keeps the width of its own rules until you enter one; the field reads *By net* while
+they differ. The gap starts as the largest clearance of the picked nets. The live MCP targets are
+`toolbar:Route:menu:Track group`, `routing_size:{view}:group_width`, `group_gap` and `group_radius`, and
+the `canvas_menu:{view}:route_bundle:…` rows.
 
 ## Measurement
 
