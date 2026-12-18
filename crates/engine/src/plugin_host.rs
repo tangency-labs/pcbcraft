@@ -1,6 +1,6 @@
 //! Engine side of a Craft command run (see `docs/RFC/plugin-host.md`, sections 3–5).
 //!
-//! Only capture and adoption need the live session. The guest, its commands, and the
+//! Only capture, design-token reads and adoption need the live session. Guest commands and the
 //! caller's event sink all run without holding the live lock. No runtime is needed here.
 
 use std::{
@@ -72,14 +72,18 @@ fn token(session: &Session) -> Option<DesignToken> {
 
 impl Transaction {
     fn capture(live: &Session) -> Result<Self> {
+        // A temporary sheet projection is missing the outer transaction's final
+        // reconciliation. Never treat it as the canonical open project.
+        if live.defer_net_reconciliation {
+            return Err(refused("cannot start a plugin on an isolated sheet"));
+        }
         let base = live.snapshot().ok_or_else(|| refused("open a project first"))?;
         let scratch = Session {
             scope: live.scope(),
             project: Some(base.clone()),
             revision: live.revision(),
             history_root_revision: live.history_root_revision(),
-            libraries: live.libraries.clone(),
-            ..Session::default()
+            ..Session::empty_with_libraries(live.libraries.clone())
         };
         Ok(Self {
             base,

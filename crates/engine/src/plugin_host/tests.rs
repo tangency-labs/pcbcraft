@@ -99,6 +99,11 @@ fn unlisted_commands_never_reach_dispatch_and_poison_prior_edits() {
         "library.prepare_model_import",
         "schematic.capture_block",
         "schematic.insert_block",
+        "pcb.preview_relation",
+        "pcb.apply_relation_preview",
+        "pcb.preview_board_setup",
+        "schematic.run_erc",
+        "schematic.erc_report",
         "view.fit",
         "window.new",
         "arrangement.save",
@@ -117,6 +122,34 @@ fn unlisted_commands_never_reach_dispatch_and_poison_prior_edits() {
         assert!(host.commit_transaction().is_err());
         before.unchanged(&live);
     }
+}
+
+#[test]
+fn isolated_sheet_is_not_a_live_session() {
+    let live = open();
+    let before = Before::capture(&live);
+    let projection = live.lock().unwrap().sheet_projection(PLACE_SYMBOL, &resistor(before.revision)).unwrap();
+    let isolated = Mutex::new(projection);
+    let mut host = host(&isolated);
+    assert!(host.begin_transaction().unwrap_err().to_string().contains("isolated sheet"));
+    before.unchanged(&live);
+}
+
+#[test]
+fn next_run_starts_without_the_callers_review_state() {
+    let live = open();
+    let token = live.lock().unwrap().execute(annotation::PREVIEW, &json!({})).unwrap()["token"].clone();
+    let mut host = host(&live);
+    host.begin_transaction().unwrap();
+    let scratch = &host.transaction.as_ref().unwrap().scratch;
+    assert!(scratch.update_plan.is_none());
+    assert!(scratch.setup_preview.is_none());
+    assert!(scratch.erc.is_none());
+    assert!(scratch.annotation_preview.is_none());
+    let error = host.run_command(annotation::APPLY, &json!({"token":token})).unwrap_err();
+    assert!(error.to_string().contains("unknown or replaced annotation preview"));
+    host.rollback_transaction().unwrap();
+    live.lock().unwrap().execute(annotation::APPLY, &json!({"token":token})).unwrap();
 }
 
 #[test]
