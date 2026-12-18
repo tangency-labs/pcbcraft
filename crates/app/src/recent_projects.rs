@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use crate::schematic_canvas::Thumbnail;
+use crate::project_thumbnail::Thumbnail;
 use pcbcraft_chrome::preview::PreviewCache;
 use pcbcraft_storage::plain_path_if_equivalent;
 use serde::{Deserialize, Serialize};
@@ -22,18 +22,33 @@ pub(super) struct RecentProject {
     pub path: PathBuf,
 }
 
+/// Retain a snapshot only until the separate STEP queue takes ownership.
+struct FirstPass {
+    image: Thumbnail,
+    upgrade: std::cell::Cell<Option<std::sync::Arc<pcbcraft_engine::Project>>>,
+}
+
+impl FirstPass {
+    fn build(project: std::sync::Arc<pcbcraft_engine::Project>) -> Option<Self> {
+        let mut upgrade = false;
+        let image = Thumbnail::prepare(&project, Some(&mut upgrade))?;
+        Some(Self { image, upgrade: std::cell::Cell::new(upgrade.then_some(project)) })
+    }
+}
+
 /// Bounded application history, with a change flag for prompt persistence.
 #[derive(Debug)]
 pub(super) struct RecentProjects {
     entries: Vec<RecentProject>,
     changed: bool,
-    previews: PreviewCache<PathBuf, Thumbnail>,
+    previews: PreviewCache<PathBuf, FirstPass>,
+    populated: PreviewCache<PathBuf, Thumbnail>,
 }
 
 impl Default for RecentProjects {
     /// History and preview storage share the same bound; preview work never owns the editor.
     fn default() -> Self {
-        Self { entries: Vec::new(), changed: false, previews: PreviewCache::new(MAX_RECENT) }
+        Self { entries: Vec::new(), changed: false, previews: PreviewCache::new(MAX_RECENT), populated: PreviewCache::new(MAX_RECENT) }
     }
 }
 
@@ -105,7 +120,8 @@ impl RecentProjects {
     pub(super) fn remember_project(&mut self, project: std::sync::Arc<pcbcraft_engine::Project>, path: PathBuf) {
         self.remember(&project.name, path.clone());
         self.retain_previews();
-        self.previews.enqueue(path, move || Thumbnail::new(&project));
+        self.populated.retain(|key| key != &path);
+        self.previews.enqueue(path, move || FirstPass::build(project));
     }
 
     /// Read missing previews independently of Open/Save, without modifying the files or session.
@@ -115,21 +131,35 @@ impl RecentProjects {
         for entry in &self.entries {
             if !self.previews.contains(&entry.path) {
                 let path = entry.path.clone();
-                self.previews.enqueue(path.clone(), move || pcbcraft_storage::preview(&path).ok().and_then(|project| Thumbnail::new(&project)));
+                self.previews.enqueue(path.clone(), move || pcbcraft_storage::preview(&path).ok().and_then(FirstPass::build));
             }
         }
         self.previews.poll(ctx);
+        for entry in &self.entries {
+            if let Some(Some(first)) = self.previews.get(&entry.path)
+                && let Some(project) = first.upgrade.take()
+            {
+                self.populated.enqueue(entry.path.clone(), move || Thumbnail::new(&project));
+            }
+        }
+        self.populated.poll(ctx);
     }
 
     /// Borrow a ready schematic, a terminal unavailable result, or a still-pending request.
     pub(super) fn preview(&self, path: &std::path::Path) -> Option<Option<&Thumbnail>> {
-        self.previews.get(&path.to_owned())
+        let path = path.to_owned();
+        if let Some(Some(full)) = self.populated.get(&path) {
+            return Some(Some(full));
+        }
+        self.previews.get(&path).map(|result| result.map(|first| &first.image))
     }
 
     /// Release queued work and cached geometry for forgotten paths, retaining running worker
     /// slots until their results arrive so repeated clearing cannot spawn unbounded threads.
     fn retain_previews(&mut self) {
-        self.previews.retain(|path| self.entries.iter().any(|entry| &entry.path == path));
+        let keep = |path: &PathBuf| self.entries.iter().any(|entry| &entry.path == path);
+        self.previews.retain(keep);
+        self.populated.retain(keep);
     }
 
     /// Consume the flag used to flush successful file operations and removals promptly.
@@ -163,6 +193,35 @@ mod tests {
         assert!(recent.entries().iter().all(|entry| entry.name != "Renamed"));
         recent.clear();
         assert!(recent.entries().is_empty());
+    }
+
+    /// Saved/opened snapshots choose the same 3D preview as demos. A replacement snapshot
+    /// at the same path invalidates that cached choice before its new preview is published.
+    #[test]
+    fn remembered_projects_refresh_the_preferred_thumbnail() {
+        let mut recent = RecentProjects::default();
+        let path = std::env::temp_dir().join("thumbnail-choice.pc");
+        let project = crate::example_projects::find("sensor-node").unwrap().decode().unwrap();
+        let ctx = egui::Context::default();
+        recent.remember_project(project, path.clone());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while recent.preview(&path).is_none() {
+            recent.prepare_previews(&ctx);
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(matches!(recent.preview(&path), Some(Some(Thumbnail::ThreeD(_)))));
+        let mut session = pcbcraft_engine::Session::default();
+        session.apply("project.new", &serde_json::json!({})).unwrap();
+        recent.remember_project(session.snapshot().unwrap(), path.clone());
+        assert!(recent.preview(&path).is_none());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while recent.preview(&path).is_none() {
+            recent.prepare_previews(&ctx);
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(matches!(recent.preview(&path), Some(Some(Thumbnail::Schematic(_)))));
     }
 
     /// Invalid settings do not prevent startup, and stored relative paths are never reopened.
