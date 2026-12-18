@@ -72,6 +72,9 @@ const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FO
                         DESTINATION, a .pc package or a new folder, and list what was left out.
        pcbcraft-cli import-kicad --board BOARD SCHEMATIC DESTINATION
                         Also import footprints, routed copper, and the outline from the matching .kicad_pcb file.
+       pcbcraft-cli import-easyeda SOURCE DESTINATION
+                        Import an EasyEDA Pro .epru row database or .epro2 archive board as a new project
+                        at DESTINATION and list what was left out or converted.
        pcbcraft-cli snapshot PROJECT VIEW OUTPUT.png [--size WIDTHxHEIGHT]
                         Write a PNG of the board in a named 3D view: top, bottom, front, back,
                         left, right, iso or isometric. The project is read without a lock and never changed.
@@ -114,6 +117,7 @@ pub fn run(args: Vec<OsString>) -> ExitCode {
         [command, flag, board, source, destination] if command == "import-kicad" && flag == "--board" => {
             import_kicad(Path::new(source), Some(Path::new(board)), Path::new(destination))
         }
+        [command, source, destination] if command == "import-easyeda" => import_easyeda(Path::new(source), Path::new(destination)),
         [command, project, view, output, options @ ..] if command == "snapshot" => match snapshot_options(view, options) {
             Some((view, size)) => write_snapshot(Path::new(project), view, size, Path::new(output)),
             None => Err(format!("unrecognized snapshot view or options\n{}", usage())),
@@ -549,6 +553,18 @@ impl Backend for CliHeadless {
 /// refused, too large or the destination is taken.
 fn import_kicad(source: &Path, board: Option<&Path>, destination: &Path) -> Result<(), String> {
     let imported = pcbcraft_storage::kicad::import_project(source, board)?;
+    pcbcraft_storage::conversion::create(imported.project, destination, pcbcraft_storage::conversion::encoding_for(destination))?;
+    println!("Imported project written to {}", destination.display());
+    for (note, count) in imported.report.notes() {
+        println!("  left out or changed: {note} ({count}×)");
+    }
+    Ok(())
+}
+
+/// Import an EasyEDA Pro `.epru` or `.epro2` board through the shared conformance path and write
+/// the result as a new project; what was left out or converted is printed.
+fn import_easyeda(source: &Path, destination: &Path) -> Result<(), String> {
+    let imported = pcbcraft_storage::easyeda::import_project(source)?;
     pcbcraft_storage::conversion::create(imported.project, destination, pcbcraft_storage::conversion::encoding_for(destination))?;
     println!("Imported project written to {}", destination.display());
     for (note, count) in imported.report.notes() {
@@ -1535,5 +1551,34 @@ mod tests {
         assert_eq!(inspected["project"]["duplicate_references"][0]["reference"], "R5");
         let saved = save(&mut session);
         assert_ne!(saved["isError"], true, "{saved}");
+    }
+
+    /// A minimal EasyEDA board imports through the CLI entry point and writes a native project.
+    #[test]
+    fn import_easyeda_writes_a_native_project() {
+        let fixture = concat!(
+            r#"{"type":"DOCHEAD","ticket":1}||{"docType":"PCB","uuid":"0123456789abcdef"}|"#,
+            "\n",
+            r#"{"type":"LAYER_PHYS","ticket":2,"id":"[\"LAYER_PHYS\",1]"}||{"material":null,"thickness":1.4,"zIndex":1000}|"#,
+            "\n",
+            r#"{"type":"LAYER_PHYS","ticket":3,"id":"[\"LAYER_PHYS\",361]"}||{"material":"FR4","thickness":59,"permittivity":4.5,"lossTangent":0.02,"zIndex":1001}|"#,
+            "\n",
+            r#"{"type":"LAYER_PHYS","ticket":4,"id":"[\"LAYER_PHYS\",2]"}||{"material":null,"thickness":1.4,"zIndex":9000}|"#,
+            "\n",
+            r#"{"type":"LINE","ticket":5,"id":"line-main"}||{"layerId":1,"netName":"SIG","startX":10,"startY":10,"endX":30,"endY":10,"width":10}|"#,
+            "\n",
+            r#"{"type":"BOARD","ticket":6,"id":"BOARD"}||{"path":["R",0,50,100,50,0,0]}|"#,
+            "\n",
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("EasyEDA.epru");
+        std::fs::write(&source, fixture).unwrap();
+        let destination = dir.path().join("Imported.pc");
+        import_easyeda(&source, &destination).unwrap();
+        let project = pcbcraft_storage::open(&destination).unwrap();
+        assert_eq!(project.name, "EasyEDA");
+        let board = project.boards().next().unwrap();
+        assert_eq!(board.tracks().len(), 1);
+        assert!(board.outline_bounds().is_some());
     }
 }

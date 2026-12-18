@@ -65,6 +65,8 @@ mod desktop_update;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod diagnostics;
 mod dialog_report;
+#[cfg(not(target_arch = "wasm32"))]
+mod easyeda_import_ui;
 mod editor_layout;
 mod editor_view;
 mod editor_windows;
@@ -80,7 +82,6 @@ mod inspection_selection;
 mod issue_report;
 mod junction_detach;
 pub mod keymap;
-#[cfg(not(target_arch = "wasm32"))]
 mod kicad_import_ui;
 mod label_pins;
 mod launch_splash;
@@ -371,6 +372,8 @@ enum Dialog {
     NoConnects(Box<no_connect::Inspection>),
     #[cfg(not(target_arch = "wasm32"))]
     KiCadImport(kicad_import_ui::Status),
+    #[cfg(not(target_arch = "wasm32"))]
+    EasyEDAImport(easyeda_import_ui::Status),
     /// Name and title block values of a new project started from a template.
     #[cfg(not(target_arch = "wasm32"))]
     Template(Box<project_template::Edit>),
@@ -1258,6 +1261,10 @@ impl PcbApp {
         #[cfg(not(target_arch = "wasm32"))]
         if MenuItem::new("Import…").named("file:import").enabled(file_ready).show(ui) {
             self.request_kicad_import(ui.ctx());
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if MenuItem::new("Import EasyEDA Pro…").named("file:import_easyeda").enabled(file_ready).show(ui) {
+            self.request_easyeda_import(ui.ctx());
         }
         let can_import_artwork = self.can_import_artwork();
         if MenuItem::new("Import Artwork…").named("file:import_artwork").enabled(can_import_artwork).show(ui) {
@@ -3710,6 +3717,8 @@ impl PcbApp {
             Dialog::NoConnects(inspection) => self.no_connect_dialog(ctx, inspection),
             #[cfg(not(target_arch = "wasm32"))]
             Dialog::KiCadImport(status) => self.kicad_import_dialog(ctx, status),
+            #[cfg(not(target_arch = "wasm32"))]
+            Dialog::EasyEDAImport(status) => self.easyeda_import_dialog(ctx, status),
             Dialog::ComponentTable(table) => self.component_table_dialog(ctx, table),
             Dialog::Variants(table) => self.variants_dialog(ctx, table),
             Dialog::Bom(table) => self.bom_dialog(ctx, table),
@@ -4259,10 +4268,15 @@ impl PcbApp {
                     }
                     self.finish_kicad_import(report, standalone_board)
                 }
+                project_files::Update::EasyEDAImported { report } => self.finish_easyeda_import(report),
                 project_files::Update::Error(error) => {
                     #[cfg(not(target_arch = "wasm32"))]
                     if matches!(self.dialog, Dialog::KiCadImport(kicad_import_ui::Status::Loading)) {
                         self.dialog = Dialog::KiCadImport(kicad_import_ui::Status::Failed(error.clone()));
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if matches!(self.dialog, Dialog::EasyEDAImport(easyeda_import_ui::Status::Loading)) {
+                        self.dialog = Dialog::EasyEDAImport(easyeda_import_ui::Status::Failed(error.clone()));
                     }
                     #[cfg(not(target_arch = "wasm32"))]
                     let shown = self.refuse_template(&error);

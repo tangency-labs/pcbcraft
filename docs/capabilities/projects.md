@@ -122,6 +122,12 @@
 
 - Desktop and CLI [KiCad project import](../schematic/kicad-import.md) open schematic
   hierarchies, projects with matching boards, and standalone routed boards.
+- [EasyEDA Pro board import](../formats/easyeda-pro-reader.md) reads `.epru` row
+  databases and `.epro2` archives through headless MCP
+  (`project.import_easyeda_board`), `pcbcraft-cli import-easyeda`, desktop Home and
+  File import actions, and the live window command `file.import_easyeda`. Supported
+  pads, routed copper, outline, silkscreen and process artwork import as a standalone
+  native board with explicit reporting or refusal for unsupported data.
 
 ### Remaining scope
 

@@ -38,7 +38,7 @@ jobs:
           areas = {
               "area: agents": r"\bmcp\b",
               "area: checks": r"\b(?:drc|erc)\b",
-              "area: interchange": r"\b(?:kicad|altium|eagle)\b.*\b(?:import|export)\w*\b|\b(?:import|export)\w*\b.*\b(?:kicad|altium|eagle)\b",
+              "area: interchange": r"\b(?:kicad|altium|eagle|easyeda)\b.*\b(?:import|export)\w*\b|\b(?:import|export)\w*\b.*\b(?:kicad|altium|eagle|easyeda)\b",
               "area: libraries": r"^librar(?:y|ies)\s*:|\b(?:parts library|library browser|symbol editor|footprint editor)\b",
               "area: pcb layout": r"\b(?:update pcb|pcb layout|board editor)\b",
               "area: schematic": r"\b(?:schematics?|sheet editor)\b",

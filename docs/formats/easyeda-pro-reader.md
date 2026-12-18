@@ -1,0 +1,93 @@
+# EasyEDA Pro board reader and import
+
+`crates/easyeda` (`pcbcraft-easyeda`) reads EasyEDA Pro `.epru` row databases and
+`.epro2` project archives without writing the input. The reader is independent of
+PCBCraft's native model, like `crates/kicad` and `crates/altium-ascii`. The engine's
+`easyeda_import` module converts a PCB document into a standalone native board
+project with pinned footprint definitions, board-local nets, drawings, tracks and
+vias.
+
+The public format reference and JSON schemas are at
+<https://prodocs.easyeda.com/en/format/>. The conversion was written from that
+documentation and from black-box inspection of a user-supplied `.epro2` sample; no
+EasyEDA or other EDA implementation source was read or copied. The sample itself is
+not committed.
+
+## Input and limits
+
+- `.epru` is a line-oriented database. Each line contains an outer JSON header and
+  an optional inner JSON body separated by `||`, with an optional trailing `|`.
+  Records are resolved per document and identifier: a larger `ticket` replaces an
+  earlier record, and an empty body deletes it. `DOCHEAD` starts each document;
+  `DELETE_DOC` with `isDelete: true` removes its document.
+- `.epro2` is a ZIP container. The reader accepts `project2.json` metadata and one
+  `.epru` row database, ignores auxiliary members such as images, and bounds the
+  archive entry count, metadata size and row-database size before allocating.
+  Fill, pour, region and outline paths accept either an array of sub-paths or one flat
+  single-path array, as EasyEDA writes for single-contour shapes.
+- The reader bounds each physical line (16 MiB), record count (1,000,000),
+  document count (4,096), `.epru` size (64 MiB) and archive metadata (1 MiB).
+  The headless command and the CLI/desktop file entry points cap direct `.epru`
+  text at 8 MiB; an `.epro2` archive may be up to 64 MiB. Malformed JSON, unknown
+  path commands and malformed record fields return typed errors instead of panicking.
+
+## Supported conversion
+
+The PCB document is imported as a standalone board (there is no schematic-page
+conversion in this slice). Coordinates and `LAYER_PHYS` thicknesses are mil in
+EasyEDA's Y-up frame and become native nanometres in the Y-down board frame; angles
+retain their counter-clockwise positive convention.
+
+- **Board setup**: active outer and inner copper layers, physical copper and
+  dielectric thicknesses, FR4/material dielectric data and copper/dielectric stack
+  order from `LAYER_PHYS`, plus front/back solder-mask surface entries when their
+  physical properties are complete.
+- **Components and footprints**: `COMPONENT` placements resolve designator and
+  footprint UUIDs through `ATTR` rows and `DEVICE` metadata. Each referenced
+  `FOOTPRINT` document becomes one pinned native definition shared by its
+  placements. `PAD_NET` rows (component id, pad number and footprint-local pad id)
+  become native board-local pad assignments, including visible component text.
+- **Pads**: EasyEDA `ELLIPSE`/`RECT`/`OVAL` lands on top or multi-layer pads,
+  round plated through-holes, plated slots, non-plated round holes/slots, pad
+  rotations, mask and paste expansions, solder-mask openings, paste omissions,
+  thermal connection overrides and unused inner layers. Footprint pad ids are kept
+  for `PAD_NET` resolution even when an invalid or duplicate source pad number is
+  renamed to a native physical pad identity.
+- **Routed copper**: board `LINE` records on copper become native tracks; two-point
+  board `ARC` records with `DOT` geometry are parsed and copper arcs are refused
+  because this slice does not preserve full circular copper routing; `VIA` records
+  become through vias. Net names become native local-net rows for pads, tracks and
+  vias.
+- **Outline and artwork**: board `POLY` `BOARD_OUTLINE`/layer-11 paths and `BOARD`
+  polygon paths become native Board Outline drawings. Board lines and polylines
+  on mapped silkscreen, mask, paste and technical layers become native stroked
+  drawings, and silkscreen fills and text become native filled drawings and
+  labels; fills and text on other layers are reported left out as native technical
+  drawings require strokes and filled/text artwork is silkscreen-only. Layer-4
+  footprint silkscreen becomes board drawings at each placement. Footprint
+  layer-3 (mounting silkscreen), layer-48 (fabrication outline), layers 5-8
+  (mask/paste) and their text become native footprint artwork or layer artwork.
+  Curved footprint artwork is approximated with chords within 10 µm and reported.
+- **Deterministic identities**: the import is seeded by the source content and
+  record IDs derive from project, kind and record content, so reimporting the same
+  source produces the same project identities.
+
+## Explicitly reported or refused data
+
+Non-blocking omissions and conversions are listed in the UI, CLI and command report:
+copper pours and cached `POURED` fills, dimensions, regions, design rules and
+selectors (including via and test-point mask expansion settings; pad mask and paste
+expansions are applied), silkscreen color settings, unreadable or unsupported
+footprint-internal layers (document, component marking, pin
+soldering/floating), additional PCB documents, board fills and text on
+non-silkscreen technical layers, unmapped board artwork, and missing default
+expansion rules.
+
+The whole import is refused with addressed reasons when data that would change
+connectivity, copper or an exact supported fabrication feature cannot be
+represented: unsupported pads (polygon, special layer-specific shapes, non-normal
+function, opposite-layer footprint pads, offset holes, non-round hole shapes,
+unsupported pad layers), invalid component identities or duplicate/missing
+footprints, unsupported board copper polylines/arcs/fills/slots/cutouts, unknown
+board primitive types, fractional/unsupported stack configurations, and invalid
+native validation results. A refused import publishes no partial project.

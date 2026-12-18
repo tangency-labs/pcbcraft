@@ -4029,6 +4029,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "pcbcraft-easyeda"
+version = "0.3.0"
+dependencies = [
+ "serde_json",
+ "zip",
+]
+
+[[package]]
 name = "pcbcraft-engine"
 version = "0.3.0"
 dependencies = [
@@ -4037,6 +4045,7 @@ dependencies = [
  "craft-plugin-wasm",
  "geo-index",
  "getrandom 0.3.4",
+ "pcbcraft-easyeda",
  "pcbcraft-geometry",
  "pcbcraft-kicad",
  "pcbcraft-text",
@@ -4109,6 +4118,7 @@ name = "pcbcraft-storage"
 version = "0.3.0"
 dependencies = [
  "dunce",
+ "pcbcraft-easyeda",
  "pcbcraft-engine",
  "rustix 1.1.6",
  "serde",

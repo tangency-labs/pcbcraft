@@ -11,7 +11,7 @@ use super::{Job, Outcome, ProjectFiles, inspection::Finished};
 const MAX_STALLED: usize = 4;
 
 /// The jobs that only read, so nothing is lost when their result is dropped.
-const ABANDONABLE: [&str; 4] = ["open", "import_kicad", "pick_template", "new_from_template"];
+const ABANDONABLE: [&str; 5] = ["open", "import_kicad", "import_easyeda", "pick_template", "new_from_template"];
 
 /// The workers of abandoned opens and imports, kept only to count those still running.
 pub(super) type Stalled = Vec<Receiver<Result<Outcome, String>>>;
@@ -55,7 +55,7 @@ impl ProjectFiles {
         }
         let Job { receiver, operation, destination, .. } = self.job.take().ok_or("No file operation is running.")?;
         #[cfg(not(target_arch = "wasm32"))]
-        if operation == "import_kicad"
+        if (operation == "import_kicad" || operation == "import_easyeda")
             && let Some(cancel) = self.import_cancel.take()
         {
             self.import_progress = None;
@@ -64,6 +64,8 @@ impl ProjectFiles {
         self.stalled.push(receiver);
         let notice = if operation == "import_kicad" {
             "KiCad import canceled. The current project is unchanged."
+        } else if operation == "import_easyeda" {
+            "EasyEDA import canceled. The current project is unchanged."
         } else {
             "Stopped waiting for the open. The current project is unchanged."
         };

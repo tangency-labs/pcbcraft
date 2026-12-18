@@ -357,13 +357,14 @@ editor and the agent share one undo history and the status bar names each edit
 [last-label warning](schematic/net-labels.md#removing-the-last-label) there.
 `project.new` waits until the open
 project's unsaved changes are saved or discarded in the editor. Headless-only
-commands, such as the [KiCad schematic import](schematic/kicad-import.md), are not in the
-live `list_commands` and fail with `unavailable` there. Commands normally
+commands, such as the [KiCad schematic import](schematic/kicad-import.md) and the
+[EasyEDA Pro board import](formats/easyeda-pro-reader.md), are not in the live
+`list_commands` and fail with `unavailable` there. Commands normally
 wait while an inline text edit, dialog or file operation is open. Addressed
 `app.library_pin_remap` apply/cancel may resolve its own remap dialog; a new live
 preview and other gated document/presentation commands still refuse that dialog.
 Inspection remains available; separate `ui.*` automation uses its own input lifecycle.
-`file.abandon` can release a stalled open, KiCad import or template copy without waiting for the file job.
+`file.abandon` can release a stalled open, KiCad or EasyEDA import or template copy without waiting for the file job.
 `inspect_editor` reports `text_editing`, `dialog_open` and `file_operation` so
 clients can identify the state holding input. Its `dialog` field is null when no
 dialog is open, otherwise `{"kind", "title", "window", "dismiss"}`: a stable
@@ -372,14 +373,16 @@ dialog's `title` when it is fixed, the `window` ID (as in `windows[].id`) that
 draws it, and `dismiss`, a named UI target that cancels or closes the dialog
 without applying it. `title` is omitted for dialogs whose heading depends on their
 state. Every dialog reports `dismiss` except `add_library`, an anchored action menu
-that Escape (`ui.key`) or a click outside closes, `kicad_import` while it loads and
-`project_template` while it makes the copy: UI input or the form's Cancel waits for the
-file job, so those reports give `abandon_operation`, the `file.operation.id` to pass to
-`file.abandon` instead, and `project_template` reports `dismiss` again once the form is
+that Escape (`ui.key`) or a click outside closes, `kicad_import` or `easyeda_import` while
+they load and `project_template` while it makes the copy: UI input or the form's Cancel waits
+for the file job, so those reports give `abandon_operation`, the `file.operation.id` to pass
+to `file.abandon` instead, and `project_template` reports `dismiss` again once the form is
 editable. The target exists only while
-the dialog is drawn; the completed and failed import reports name
+the dialog is drawn; the completed and failed KiCad import reports name
 `file:import:kicad:close` and also give `close_command`, `file.close_import_report`, which
-closes them without UI input when the editor window lacks the focus `ui.click` needs. Simple app-owned dialogs, such as Rename Project, About, the paste
+closes them without UI input when the editor window lacks the focus `ui.click` needs. EasyEDA
+import reports name `file:import:easyeda:close` and give `close_command`,
+`file.close_easyeda_import_report`. Simple app-owned dialogs, such as Rename Project, About, the paste
 options, Rules, Board Rules and Board setup, name their buttons
 `dialog:<kind>:<action>` (for example `dialog:rename_project:cancel` and
 `dialog:rename_project:ok`) beside the generic `button:<label>` names. Dialogs bound
@@ -516,8 +519,10 @@ view and arrangement IDs they take, with each view's workspace, selection, zoom,
 | `file.open_example` | **Home → Example projects**: open a fresh copy of the bundled example named by its stable `example` ID, `sensor-node`, `dual-led` or `stm32-led-controller`. The copy is unsaved and has no location, like an Untitled project: `file.save` is refused until `file.save_as` gives it one, and the bundled example never changes. Opening the same example again starts from the original. Refuses to replace a project with unsaved changes. Track the background result by `file.operation.id` as with `file.open`; `file.last.operation` is `open_example` and its `path` is `example:<id>`. The Home cards are also the live targets `home:example:sensor-node` and `home:example:dual-led` |
 | `file.new_from_template` | **File → New from Template…**: start a new unsaved project from the project at the absolute `path`, called `name`. The copy has its own project ID and empty Revision and Date; everything else is as in the template, whose files are only read. Set other title block values with `parameter.set`. Refuses to replace a project with unsaved changes. Track the background result by `file.operation.id` as with `file.open`. The form opened by the editor has the live targets `project_template:name`, `project_template:revision`, `project_template:date`, `project_template:company`, `project_template:drawn_by`, `project_template:create` and `project_template:cancel` |
 | `file.import_kicad` | Import an absolute `path` to a `.kicad_pro` with its companions, or to a root `.kicad_sch` and its child sheets, as a new unsaved project. An optional absolute `board` path selects the matching `.kicad_pcb`. Refuses to replace a project with unsaved changes. Track the background result by `file.operation.id` as with `file.open`. The desktop shows the conversion report when the import succeeds |
-| `file.abandon` | **Stop waiting** in the Close Project wait: releases the editor from a running open, KiCad import or New from Template job, such as one stalled on an unresponsive disk. Pass the observed `file.operation.id` as `operation`; a different running job is left alone. Other commands wait while a file job runs, but this one does not. The late result is discarded, the current project is unchanged and `file.last` reports `abandoned`. Saves are refused because they may still be writing; the editor's Close Project wait always offers **Close without waiting**, which warns that unsaved edits are lost and that a first save may leave nothing on disk. At most four abandoned jobs, counting opens, imports and New from Template reads and copies, may still be running before abandoning is refused |
-| `file.close_import_report` | The KiCad import report's **Close**, without UI input or window focus: closes the completed or failed report so other commands can run. The imported project, revision and history are unchanged. Refused when no import report is open; a loading import is stopped with `file.abandon` instead |
+| `file.import_easyeda` | Import an absolute `.epru` row database or `.epro2` project archive board as a new unsaved native project. Refuses to replace unsaved changes. Track the background result by `file.operation.id` as with `file.open`. The desktop shows the EasyEDA conversion report when the import succeeds |
+| `file.abandon` | **Stop waiting** in the Close Project wait: releases the editor from a running open, KiCad or EasyEDA import or New from Template job, such as one stalled on an unresponsive disk. Pass the observed `file.operation.id` as `operation`; a different running job is left alone. Other commands wait while a file job runs, but this one does not. The late result is discarded, the current project is unchanged and `file.last` reports `abandoned`. Saves are refused because they may still be writing; the editor's Close Project wait always offers **Close without waiting**, which warns that unsaved edits are lost and that a first save may leave nothing on disk. At most four abandoned jobs, counting opens, imports and New from Template reads and copies, may still be running before abandoning is refused |
+| `file.close_import_report` | The KiCad import report's **Close**, without UI input or window focus: closes the completed or failed report so other commands can run. The imported project, revision and history are unchanged. Refused when no KiCad import report is open; a loading import is stopped with `file.abandon` instead |
+| `file.close_easyeda_import_report` | The EasyEDA Pro import report's **Close**, without UI input or window focus. The imported project, revision and history are unchanged. Refused when no completed or failed EasyEDA import report is open |
 
 Use `view.highlight_net` with a view ID, its `history_root_revision`, the
 current `expected_revision`, and a `target` from the addressed document.

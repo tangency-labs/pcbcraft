@@ -23,6 +23,8 @@ pub(crate) enum Then {
     OpenExample(&'static str),
     #[cfg(not(target_arch = "wasm32"))]
     ImportKiCad,
+    #[cfg(not(target_arch = "wasm32"))]
+    ImportEasyEDA,
     /// Pick a project to start a new one from.
     #[cfg(not(target_arch = "wasm32"))]
     NewFromTemplate,
@@ -204,6 +206,8 @@ impl PcbApp {
             Then::OpenExample(id) => self.begin_example_open(id, ctx),
             #[cfg(not(target_arch = "wasm32"))]
             Then::ImportKiCad => self.pick_kicad_source(),
+            #[cfg(not(target_arch = "wasm32"))]
+            Then::ImportEasyEDA => self.pick_easyeda_source(ctx),
             #[cfg(not(target_arch = "wasm32"))]
             Then::NewFromTemplate => self.pick_template(ctx),
             #[cfg(not(target_arch = "wasm32"))]

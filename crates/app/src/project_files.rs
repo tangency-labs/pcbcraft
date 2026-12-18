@@ -96,6 +96,13 @@ pub(super) enum KiCadInput {
     Paths { source: std::path::PathBuf, board: Option<std::path::PathBuf> },
 }
 
+/// Native EasyEDA Pro import either selects a file interactively or receives an explicit path.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) enum EasyedaInput {
+    Picker,
+    Paths { source: std::path::PathBuf },
+}
+
 /// Where a new project's template comes from.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) enum Template {
@@ -143,6 +150,8 @@ pub(super) struct ProjectFiles {
     pub(super) kicad_import_source: Option<std::path::PathBuf>,
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(super) kicad_import_schematic: Option<std::path::PathBuf>,
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(super) easyeda_import_source: Option<std::path::PathBuf>,
 }
 
 /// A save waiting for a test to say how the person answered the picker.
@@ -258,6 +267,10 @@ enum Outcome {
         standalone_board: bool,
         remember_directory: Option<String>,
     },
+    #[cfg(not(target_arch = "wasm32"))]
+    EasyEDAImported {
+        data: pcbcraft_engine::easyeda_import::Imported,
+    },
     /// A completed desktop save and its captured snapshot. Even when the saved snapshot is
     /// unchanged, the capture lets the session adopt its saved metadata into older history.
     #[cfg(not(target_arch = "wasm32"))]
@@ -288,6 +301,10 @@ pub(super) enum Update {
         report: pcbcraft_engine::kicad_import::Report,
         standalone_board: bool,
         remember_directory: Option<String>,
+    },
+    #[cfg(not(target_arch = "wasm32"))]
+    EasyEDAImported {
+        report: pcbcraft_engine::easyeda_import::Report,
     },
     Message(String),
     Error(String),
@@ -447,7 +464,7 @@ impl ProjectFiles {
         Some(match self.job.as_ref()?.operation {
             "open" | "open_example" => "Opening project…",
             "pick_template" | "new_from_template" => "Opening template…",
-            "import_kicad" => "Importing project…",
+            "import_kicad" | "import_easyeda" => "Importing project…",
             "save" => "Saving project…",
             _ => "File operation in progress…",
         })
@@ -724,6 +741,56 @@ impl ProjectFiles {
         Ok(())
     }
 
+    /// Pick and convert an EasyEDA Pro `.epru` row database or `.epro2` archive on a worker.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn import_easyeda(&mut self, input: EasyedaInput, revision: u64, ctx: &egui::Context) -> Result<(), String> {
+        if self.busy() {
+            return Err("A project file operation is already running".to_owned());
+        }
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (send, receiver) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancelled = Arc::clone(&cancel);
+        let ctx = ctx.clone();
+        let destination = match &input {
+            EasyedaInput::Picker => None,
+            EasyedaInput::Paths { source } => Some(source.display().to_string()),
+        };
+        #[cfg(test)]
+        let picked = self.easyeda_import_source.take();
+        std::thread::Builder::new()
+            .name("pcbcraft-import-easyeda".to_owned())
+            .spawn(move || {
+                let result = (|| {
+                    let path = match input {
+                        EasyedaInput::Paths { source } => source,
+                        EasyedaInput::Picker => {
+                            #[cfg(not(test))]
+                            let pick = native::pick_easyeda_source;
+                            #[cfg(test)]
+                            let pick = || picked;
+                            let Some(path) = pick_if_import_active(&cancelled, pick) else {
+                                return Ok(Outcome::Cancelled);
+                            };
+                            path
+                        }
+                    };
+                    if cancelled.load(Ordering::Relaxed) {
+                        return Ok(Outcome::Cancelled);
+                    }
+                    pcbcraft_storage::easyeda::import_project(&path)
+                        .map(|data| Outcome::EasyEDAImported { data })
+                        .map_err(|error| format!("Could not import {}: {error}", path.display()))
+                })();
+                let _ = send.send(result);
+                ctx.request_repaint();
+            })
+            .map_err(|error| format!("Could not start the EasyEDA import: {error}"))?;
+        self.import_cancel = Some(cancel);
+        self.job = Some(Job { receiver, revision, operation: "import_easyeda", destination });
+        Ok(())
+    }
+
     /// Capture an immutable snapshot. An explicit encoding starts a Save As or browser download.
     /// Browser exports of migrated files encode the current schema instead of reusing old bytes.
     pub(super) fn save(&mut self, session: &Session, encoding: Option<SaveFormat>, ctx: &egui::Context) -> Result<(), String> {
@@ -883,7 +950,7 @@ impl ProjectFiles {
         };
         let Job { operation, destination, .. } = self.job.take()?;
         #[cfg(not(target_arch = "wasm32"))]
-        if operation == "import_kicad" {
+        if operation == "import_kicad" || operation == "import_easyeda" {
             self.import_progress = None;
             self.import_cancel = None;
         }
@@ -960,6 +1027,16 @@ impl ProjectFiles {
             }
             #[cfg(not(target_arch = "wasm32"))]
             Ok(Outcome::Imported { .. }) => {
+                Some(Update::Error("The current project changed during import. Import the file again to open it.".to_owned()))
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Ok(Outcome::EasyEDAImported { data }) if session.revision() == revision => {
+                session.open_snapshot(data.project);
+                self.release_project();
+                Some(Update::EasyEDAImported { report: data.report })
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Ok(Outcome::EasyEDAImported { .. }) => {
                 Some(Update::Error("The current project changed during import. Import the file again to open it.".to_owned()))
             }
             #[cfg(not(target_arch = "wasm32"))]

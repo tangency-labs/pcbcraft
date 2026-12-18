@@ -54,6 +54,8 @@ mod designator_locks;
 #[cfg(not(target_arch = "wasm32"))]
 mod detached_editors;
 mod display_units;
+#[cfg(not(target_arch = "wasm32"))]
+mod easyeda_import;
 mod editor_views;
 #[cfg(not(target_arch = "wasm32"))]
 mod example_projects;
@@ -67,7 +69,6 @@ mod group_grab;
 pub(super) mod hierarchy;
 mod inspection_selection;
 mod issue_report;
-#[cfg(not(target_arch = "wasm32"))]
 mod kicad_import;
 mod label_pins;
 #[cfg(not(target_arch = "wasm32"))]
@@ -2609,6 +2610,7 @@ mod live_mcp {
         let ids: Vec<&str> = commands.as_array().unwrap().iter().filter_map(|command| command["id"].as_str()).collect();
         assert_eq!(ids.len(), live);
         assert!(!ids.contains(&pcbcraft_engine::kicad_import::IMPORT));
+        assert!(!ids.contains(&pcbcraft_engine::easyeda_import::IMPORT));
         for id in [
             MOVE_SYMBOL,
             pcbcraft_engine::DELETE_WIRE,
