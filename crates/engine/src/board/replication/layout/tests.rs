@@ -647,7 +647,14 @@ fn a_kept_track_in_a_short_is_refused() {
     };
     let track = next.board.tracks[0].clone();
     assert_eq!(copied(&next, track.id), Ok(()));
-    let bridge = Track { id: Uuid::from_u128(1), start: pad(&session, &ids[0], "1"), end: pad(&session, &ids[0], "2"), ..track.clone() };
+    // Tracks are sorted by random ID. The first can be on the back, away from both surface pads.
+    let bridge = Track {
+        id: Uuid::from_u128(1),
+        layer: copper_layers(&session)[0],
+        start: pad(&session, &ids[0], "1"),
+        end: pad(&session, &ids[0], "2"),
+        ..track.clone()
+    };
     Arc::make_mut(&mut next.board).tracks.push(bridge);
     assert!(copied(&next, track.id).unwrap_err().contains("another net"));
 }
