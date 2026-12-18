@@ -3445,6 +3445,8 @@ fn drc_kind_filter_and_keyboard_step_use_the_visible_rows() {
     h.get_by_role_and_label(Role::ComboBox, "Kind").click();
     h.run();
     click(&mut h, "Clearance");
+    h.get_by_role_and_label(Role::TextInput, "Net").click();
+    h.run();
     h.get_by_role_and_label(Role::TextInput, "Net").type_text("N1");
     h.run();
     click(&mut h, "Apply filters");
@@ -3463,6 +3465,8 @@ fn drc_kind_filter_and_keyboard_step_use_the_visible_rows() {
     click(&mut h, "Run again");
     finish_drc(&mut h);
     assert_eq!(report(&h), expected);
+    h.get_by_role_and_label(Role::TextInput, "Net").click();
+    h.run();
     h.get_by_role_and_label(Role::TextInput, "Net").type_text("missing");
     h.run();
     click(&mut h, "Apply filters");

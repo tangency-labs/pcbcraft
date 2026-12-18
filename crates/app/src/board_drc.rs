@@ -513,7 +513,10 @@ impl Drc {
             } else if let Some(notice) = &self.notice {
                 ui.label(shell::dim(notice));
             }
-            if self.filters(ui) {
+            // Leave the first finding reachable in a short pane. The surrounding card
+            // scrolls to reveal the filter form and rule details below the list.
+            let short = area.height() < 360.;
+            if (!short || self.result.is_none()) && self.filters(ui) {
                 action = Action::Rerun;
             }
             let Some(ran) = &self.result else {
@@ -526,7 +529,10 @@ impl Drc {
             if !current {
                 ui.label(shell::dim("The board changed since this check. Run again to refresh."));
             }
-            ui.label(shell::dim(format!("Revision {}", ran.source.revision())));
+            let revision_label = format!("Revision {}", ran.source.revision());
+            if !short {
+                ui.label(shell::dim(&revision_label));
+            }
             let report = &ran.report;
             if report.filter.active() {
                 ui.label(format!("{} matching (filtered)", report.total));
@@ -552,7 +558,9 @@ impl Drc {
                     rules.push_str(&format!(" · {name} ≥ {}", units::label(value, unit)));
                 }
             }
-            ui.label(shell::dim(rules));
+            if !short {
+                ui.label(shell::dim(&rules));
+            }
             if current {
                 if let Some(hint) = &self.hidden_layers_hint {
                     ui.label(shell::dim(hint));
@@ -648,6 +656,13 @@ impl Drc {
                     }
                 }
             });
+            if short {
+                ui.label(shell::dim(revision_label));
+                ui.label(shell::dim(rules));
+                if self.filters(ui) {
+                    action = Action::Rerun;
+                }
+            }
         });
         self.rect = rect;
         if collapse {

@@ -1515,7 +1515,7 @@ fn named_drc_pages_list_every_finding_with_global_row_targets() {
     h.run();
     finish_card_check(&mut h);
     assert_eq!(listed(&h).0, 0);
-    assert!(h.query_by_label_contains(&format!("{MAX_LISTED} of {total}")).is_some());
+    assert!(h.query_by_label(&format!("{MAX_LISTED} of {total}")).is_some());
     h.key_press(egui::Key::F3);
     h.run();
     finish_card_check(&mut h);
