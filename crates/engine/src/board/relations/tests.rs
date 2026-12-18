@@ -1950,6 +1950,11 @@ fn a_eco_compat_exact_base_command_contracts() {
                 assert!(props.remove("solder_mask").is_some());
                 assert!(props.remove("parallel_runs").is_some());
             }
+            // Placement can opt into the same output frame as the configured Gerbers.
+            crate::EXPORT_ASSEMBLY => {
+                let fabrication = &current["commands"][board::fabrication::EXPORT_FABRICATION]["params"]["properties"];
+                assert_eq!(props.remove("configuration").as_ref(), fabrication.get("configuration"));
+            }
             board::fabrication::EXPORT_FABRICATION => {
                 assert!(props.remove("variant").is_some());
                 assert!(props.remove("recipe").is_some());
