@@ -1581,7 +1581,7 @@ history, Undo clears the lock but keeps that saved metadata. Lock inspection
 always reports a boolean, including false. See [Properties and shared commands](../quickstart.md#designator-locks).
 
 Ordinary Apply validates the model but does not encode the entire native project.
-Adding a lock can push an otherwise valid document over the 16 MiB per-document
+Adding a lock can push an otherwise valid document over the 18 MiB per-document
 or 48 MiB document-set limit. Preview performs both encodes after ordinary command
 validation and refuses if either does not fit, without changing the live project.
 A successful Apply is therefore not a promise that Save will fit: a refused Save
@@ -2281,7 +2281,7 @@ comments. A first save of a manifest-less archive intentionally adds the manifes
 | Bound | Limit |
 |---|---|
 | Legacy single JSON document | 4 MiB |
-| Each split JSON document | 16 MiB |
+| Each split JSON document | 18 MiB |
 | Each binary asset payload | 8 MiB |
 | All split documents and assets combined, apart from model assets | 48 MiB |
 | Each embedded model asset | 64 MiB |
@@ -2291,7 +2291,14 @@ comments. A first save of a manifest-less archive intentionally adds the manifes
 | Packed file | 512 MiB |
 
 These bounds supplement existing symbol, wire, geometry and library-definition
-limits; separating files does not remove those model constraints.
+limits; separating files does not remove those model constraints. A command-built
+regression combines 65,536 tracks, 16,384 vias, 16,384 pads in 4,096 footprints
+and 64 copper layers. It checks that 18 MiB is the smallest whole-MiB per-document
+budget for this fixture, that the total documents and packed file remain within
+their unchanged limits, and that decoding and re-encoding yields identical
+canonical document and archive bytes. This is not a filesystem no-op Save test.
+Documents larger than 16 MiB need a reader with the raised byte limit. No saved
+fields, format versions or model admission limits change.
 
 ## Folder publication and recovery
 

@@ -974,9 +974,11 @@ fn touching_same_net_pads_close_loop_on_default_board() {
     }
 }
 
-/// Fill a board's baseline historical net names to within 32..36 bytes of the 16 MiB document limit.
+/// Fill a board to within 32..36 bytes of the native document limit while keeping the embedded
+/// accepted baseline under its separate 16 MiB cap.
 fn pad_board_near_document_limit(session: &mut Session) -> (String, usize) {
     let mut project = session.project().unwrap().clone();
+    super::capacity_tests::add_unrouted_board_padding(&mut project, 36);
     let path = project.board_document_path().unwrap();
     let bytes = encode_documents(std::sync::Arc::new(project.clone())).unwrap()[&path].len();
     let baseline = std::sync::Arc::make_mut(std::sync::Arc::make_mut(&mut project.board).baseline.as_mut().unwrap());
@@ -1006,10 +1008,10 @@ fn pad_board_near_document_limit(session: &mut Session) -> (String, usize) {
 }
 
 /// Worker-thread `Session::prepare_change_from_snapshot` gives `dry_run` and apply identical
-/// 16 MiB document-size enforcement: both refuse when kept copper pushes the board over the
+/// document-size enforcement: both refuse when kept copper pushes the board over the
 /// limit, and both succeed when loop removal frees enough bytes to stay under the ceiling.
 #[test]
-fn dry_run_and_apply_share_16_mib_document_size_limit_and_worker_preparation() {
+fn dry_run_and_apply_share_document_size_limit_and_worker_preparation() {
     let mut s = tests::routed_fixture();
     let front = tests::copper_layers(&s)[0];
     let pads = accepted_pads(&s);
@@ -1023,8 +1025,9 @@ fn dry_run_and_apply_share_16_mib_document_size_limit_and_worker_preparation() {
     let before = s.snapshot().unwrap();
     let rev = s.revision();
     let can_undo = s.inspect()["can_undo"].clone();
+    let limit_mib = format!("{} MiB", crate::persistence::MAX_DOCUMENT_BYTES >> 20);
 
-    // Case 1: Narrower route keeps the wide old loop (`kept_narrower`), exceeding 16 MiB.
+    // Case 1: Narrower route keeps the wide old loop (`kept_narrower`), exceeding the document limit.
     // Both `dry_run: true` and `dry_run: false` must refuse identically during preparation.
     for dry_run in [true, false] {
         let params = json!({
@@ -1037,14 +1040,14 @@ fn dry_run_and_apply_share_16_mib_document_size_limit_and_worker_preparation() {
             "expected_revision": rev,
         });
         let err = s.execute(ADD_TRACKS, &params).unwrap_err();
-        assert!(matches!(err, CommandError::InvalidParams(ref msg) if msg.contains("16 MiB")), "dry_run={dry_run}: {err:?}");
+        assert!(matches!(err, CommandError::InvalidParams(ref msg) if msg.contains(&limit_mib)), "dry_run={dry_run}: {err:?}");
         assert!(std::sync::Arc::ptr_eq(&before, &s.snapshot().unwrap()));
         assert_eq!(s.revision(), rev);
         assert_eq!(s.inspect()["can_undo"], can_undo);
     }
 
     // Case 2: Equal-width straighter 3-segment route replaces the 5-segment old route,
-    // shrinking the serialized document below 16 MiB. Both dry_run and apply succeed, and
+    // shrinking the serialized document below the document limit. Both dry_run and apply succeed, and
     // prepared edits carry worker-prepared validation (`is_worker_prepared()`).
     let apply_params = json!({
         "board": board(&s),

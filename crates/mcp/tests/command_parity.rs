@@ -648,6 +648,32 @@ fn schematic_cases(coverage: &mut Coverage) {
     }
 }
 
+/// Draw a T-junction so both adapters inspect and detach the same branch; the fresh free end
+/// takes the next sequential object ID in each opening of the shared snapshot.
+fn junction_cases(coverage: &mut Coverage) {
+    let mut s = Session::default();
+    s.execute("project.new", &json!({"name":"Junction parity"})).unwrap();
+    let point = |x: i64, y: i64| json!({"x_nm":x * 1_270_000,"y_nm":y * 1_270_000});
+    let state = seed(&mut s, "schematic.draw_wire", json!({"from":point(0, 0),"to":point(10, 0),"bends":[]}));
+    let trunk = state["project"]["schematic"]["wires"][0]["id"].clone();
+    let state = seed(&mut s, "schematic.draw_wire", json!({"from":{"wire":trunk,"at":point(5, 0)},"to":point(5, 6),"bends":[]}));
+    let wires = state["project"]["schematic"]["wires"].as_array().unwrap();
+    let branch = wires.iter().find(|wire| wire["path"].as_array().unwrap().contains(&point(5, 6))).unwrap()["id"].clone();
+    let junction = wires
+        .iter()
+        .flat_map(|wire| [wire["from"].clone(), wire["to"].clone()])
+        .find(|end| wires.iter().filter(|wire| wire["from"] == *end || wire["to"] == *end).count() == 3)
+        .expect("T-junction")["junction"]
+        .clone();
+    coverage.run(
+        &s,
+        &[
+            ("schematic.detach_junction_branch", Edit, json!({"junction":junction,"wire":branch,"expected_revision":null})),
+            ("schematic.inspect_junction", Read, json!({"junction":junction,"wire":branch,"expected_revision":null})),
+        ],
+    );
+}
+
 /// Use the real command-assigned class, group and net addresses, shared by both sessions.
 fn classification_cases(coverage: &mut Coverage) {
     let mut s = Session::default();
@@ -744,8 +770,26 @@ fn board_cases(coverage: &mut Coverage) {
     s.execute("project.new", &json!({"create_board":true})).unwrap();
     let state = seed(&mut s, "pcb.initialize_board_setup", json!({"copper_layers":2}));
     let board = &state["project"]["boards"][0]["id"];
+    let copper_stack: Vec<_> = s.project().unwrap().board_setup().unwrap().copper_stack().map(|facts| facts.layer).collect();
     // Before any footprints are placed, the board has a well-defined empty accepted netlist.
-    coverage.run(&s, &[("pcb.export_netlist", Payload("netlist"), json!({"board":board,"dry_run":true}))]);
+    coverage.run(
+        &s,
+        &[
+            ("pcb.export_netlist", Payload("netlist"), json!({"board":board,"dry_run":true})),
+            (
+                "pcb.calculate_impedance",
+                Payload("impedance"),
+                json!({
+                    "board": board,
+                    "signal_layer": copper_stack[0],
+                    "reference_layers": [copper_stack[1]],
+                    "topology": "surface_microstrip",
+                    "mode": "forward",
+                    "width_nm": 300_000,
+                }),
+            ),
+        ],
+    );
     let layers = state["project"]["boards"][0]["layers"].as_array().unwrap();
     let outline = &layers.iter().find(|l| l["purpose"] == "outline").unwrap()["id"];
     let copper = &layers.iter().find(|l| l["purpose"] == "copper").unwrap()["id"];
@@ -794,6 +838,7 @@ fn board_cases(coverage: &mut Coverage) {
             ),
             ("pcb.export_assembly_drawing", Payload("file"), json!({})),
             ("pcb.export_fabrication", Payload("fabrication"), json!({})),
+            ("pcb.export_ipc2581", Payload("ipc2581"), json!({})),
             ("pcb.export_specctra_dsn", Payload("specctra_dsn"), json!({})),
             (
                 "pcb.check_capability",
@@ -877,6 +922,7 @@ fn board_cases(coverage: &mut Coverage) {
                 Edit,
                 json!({"settings":{"text_height_nm":1_100_000,"stroke_width_nm":150_000,"pad_clearance_nm":250_000},"expected_revision":null}),
             ),
+            ("pcb.straighten_tracks", Payload("straighten_tracks"), json!({"tracks":[track],"dry_run":true,"expected_revision":null})),
             // The 5 mm track holds two bumps at 0.25 mm spacing; they rise toward +y, clear of
             // the board edge and the footprint.
             (
@@ -1058,11 +1104,25 @@ fn replication_cases(coverage: &mut Coverage) {
         footprints.push(placed.iter().find(|fp| fp["component"] == *component).unwrap()["id"].clone());
     }
     seed(&mut s, "pcb.initialize_update_baseline", json!({}));
+    // The two connected nets each have a surface pad a bare-board probe can reach.
+    let mut probed = Session::default();
+    probed.open_snapshot(s.snapshot().unwrap());
+    seed(&mut probed, "pcb.initialize_board_setup", json!({"copper_layers":2,"resolve_existing_footprints":true}));
+    let choose = json!({"purpose":"fabrication","side":"top","spacing_nm":100_000,"land_nm":100_000,"expected_revision":null});
+    coverage.run(&probed, &[("pcb.choose_test_points", EditReport("test_points"), choose)]);
     let params = json!({"footprints":[footprints[0], footprints[1]]});
     let expected = s.execute("pcb.match_block_targets", &params).unwrap();
     assert_eq!(expected["block"]["targets"].as_array().unwrap().len(), 1);
     assert_eq!(expected["block"]["targets"][0]["parts"].as_array().unwrap().len(), 2);
-    coverage.run(&s, &[("pcb.match_block_targets", Payload("block"), params)]);
+    let target = &expected["block"]["targets"][0]["parts"];
+    let copy = json!({"items":{"footprints":[footprints[0], footprints[1]]},"targets":[{"parts":target,"at":{"x_nm":10_000_000,"y_nm":5_000_000}}],"expected_revision":null});
+    coverage.run(
+        &s,
+        &[
+            ("pcb.match_block_targets", Payload("block"), params),
+            ("pcb.copy_block_layout", EditWith(&["dragged_tracks", "courtyard_overlaps", "block_layout"]), copy),
+        ],
+    );
 }
 
 /// Compare circular arc transforms on a seeded arc board without affecting straight-copper cases.
@@ -1338,6 +1398,7 @@ fn command_parity_catalog_and_successful_cases() {
     assert!(uncovered.iter().all(|id| !is_window_command(id)), "window command in the project catalog");
     let mut coverage = Coverage::default();
     schematic_cases(&mut coverage);
+    junction_cases(&mut coverage);
     project_library_case(&mut coverage);
     classification_cases(&mut coverage);
     hierarchy_cases(&mut coverage);
