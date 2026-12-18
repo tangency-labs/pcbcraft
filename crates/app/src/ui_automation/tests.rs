@@ -2988,6 +2988,7 @@ fn named_definition_library_menu_reaches_pin_table_and_publish() {
 /// automation handles for its inputs, presets and close action.
 #[test]
 fn named_definition_library_menu_reaches_land_pattern_checker() {
+    use egui_kittest::kittest::NodeT as _;
     let mut h = ready();
     let ctx = h.ctx.clone();
     h.state_mut().run_window_command(&ctx, "app.library_new", &json!({"kind":"footprint"})).unwrap();
