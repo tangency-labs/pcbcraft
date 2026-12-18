@@ -24,6 +24,28 @@ struct Barrier<'a> {
     measured: i64,
     clearance: i64,
     layer: Uuid,
+    bounds: [i64; 4],
+}
+
+/// A via inside the walk needs a legal centre inside its bounding box. Prove exclusion
+/// only when every tile lies strictly inside a foreign land's expanded anchor disk.
+/// Failure to cover a tile says nothing about whether a via can actually be placed.
+fn excludes_vias(pad: &CheckedPad, neighbors: &[&Land<'_>], [x0, y0, x1, y1]: [i64; 4]) -> bool {
+    let intervals = |lo: i64, hi: i64| {
+        let at = move |i: i64| lo as f64 + (hi - lo) as f64 * i as f64 / 4.;
+        (0..4).map(move |i| (at(i), at(i + 1)))
+    };
+    intervals(x0, x1).all(|(left, right)| {
+        intervals(y0, y1).all(|(top, bottom)| {
+            neighbors.iter().any(|other| {
+                let anchor = other.shape.core[0];
+                let dx = (left - anchor.x_nm as f64).abs().max((right - anchor.x_nm as f64).abs());
+                let dy = (top - anchor.y_nm as f64).abs().max((bottom - anchor.y_nm as f64).abs());
+                let clearance = pair_clearance(pad.clearance_nm, other.pad.clearance_nm);
+                dx.hypot(dy) < other.shape.radius + pad.min_via_nm as f64 / 2. + clearance as f64
+            })
+        })
+    })
 }
 
 /// Half-open ray crossing: a shared vertex counts on only one side of the ray.
@@ -37,7 +59,7 @@ fn crosses(origin: Point, a: Point, b: Point) -> bool {
 /// For convex obstacles a common point strictly inside both expanded lands can be
 /// joined to their core vertices entirely within forbidden space. Recheck the rounded
 /// midpoint, and reject edges crossing *any* possible track contact with the source.
-fn edge(source: &Contour, radius: f64, a: &Contour, b: &Contour, clearance: i64) -> Option<bool> {
+fn edge(source: &Contour, radius: f64, a: &Contour, b: &Contour, clearance: i64) -> Option<(bool, Point)> {
     let middle = a.gap_midpoint(b);
     let point = Contour::capsule(middle, middle, 0.);
     let mut parity = false;
@@ -48,7 +70,7 @@ fn edge(source: &Contour, radius: f64, a: &Contour, b: &Contour, clearance: i64)
         }
         parity ^= crosses(source.core[0], anchor, middle);
     }
-    Some(parity)
+    Some((parity, middle))
 }
 
 fn barrier<'a>(pad: &CheckedPad, source: &Contour, neighbors: &[&Land<'a>], steps: &mut usize) -> Result<Option<Barrier<'a>>, CommandError> {
@@ -57,6 +79,7 @@ fn barrier<'a>(pad: &CheckedPad, source: &Contour, neighbors: &[&Land<'a>], step
     // exactly when all cycles in the component cross the ray an even number of times.
     let mut parity = vec![None; neighbors.len()];
     let mut stack = Vec::new();
+    let mut bounds = [i64::MAX, i64::MAX, i64::MIN, i64::MIN];
     for root in 0..neighbors.len() {
         if parity[root].is_some() {
             continue;
@@ -76,7 +99,13 @@ fn barrier<'a>(pad: &CheckedPad, source: &Contour, neighbors: &[&Land<'a>], step
                 if gap >= (pad.width_nm + 2 * clearance) as f64 {
                     continue;
                 }
-                let Some(crossing) = edge(source, radius, a.shape, b.shape, clearance) else { continue };
+                let Some((crossing, middle)) = edge(source, radius, a.shape, b.shape, clearance) else { continue };
+                for point in [a.shape.core[0], middle, b.shape.core[0]] {
+                    bounds[0] = bounds[0].min(point.x_nm);
+                    bounds[1] = bounds[1].min(point.y_nm);
+                    bounds[2] = bounds[2].max(point.x_nm);
+                    bounds[3] = bounds[3].max(point.y_nm);
+                }
                 let next = odd ^ crossing;
                 match parity[j] {
                     None => {
@@ -90,6 +119,7 @@ fn barrier<'a>(pad: &CheckedPad, source: &Contour, neighbors: &[&Land<'a>], step
                             measured: gap.floor() as i64,
                             clearance,
                             layer: a.layer,
+                            bounds,
                         }));
                     }
                     _ => {}
@@ -100,7 +130,7 @@ fn barrier<'a>(pad: &CheckedPad, source: &Contour, neighbors: &[&Land<'a>], step
     Ok(None)
 }
 
-pub(super) fn check(pads: &[CheckedPad], findings: &mut Vec<Finding>) -> Result<(), CommandError> {
+pub(super) fn check(pads: &[CheckedPad], copper_layers: usize, findings: &mut Vec<Finding>) -> Result<(), CommandError> {
     let lands: Vec<_> = pads.iter().flat_map(|pad| pad.lands.iter().map(move |(layer, shape)| Land { pad, layer: *layer, shape })).collect();
     let index = PairIndex::new(lands.iter().map(|land| land.shape));
     let max_clearance = pads.iter().map(|pad| pad.clearance_nm).max().unwrap_or_default();
@@ -109,6 +139,7 @@ pub(super) fn check(pads: &[CheckedPad], findings: &mut Vec<Finding>) -> Result<
     let mut neighbors = Vec::new();
     'pads: for pad in pads.iter().filter(|pad| pad.membership.is_some()) {
         let mut witness = None;
+        let mut possible_escape = false;
         for (layer, source) in &pad.lands {
             if source.rounded_core().is_none() {
                 continue 'pads;
@@ -133,15 +164,21 @@ pub(super) fn check(pads: &[CheckedPad], findings: &mut Vec<Finding>) -> Result<
                 }
             }
             witness = barrier(pad, source, &neighbors, &mut steps)?;
-            if witness.is_none() {
-                continue 'pads;
+            let Some(closed) = &witness else { continue 'pads };
+            if pad.lands.len() < copper_layers && !excludes_vias(pad, &neighbors, closed.bounds) {
+                possible_escape = true;
             }
         }
-        if let Some(Barrier { left, right, measured, clearance, layer }) = witness {
+        if let Some(Barrier { left, right, measured, clearance, layer, .. }) = witness {
+            let (rule, severity, note) = if possible_escape {
+                ("pad.layer_enclosed", Severity::Warning, " Check for a via escape inside the barrier.")
+            } else {
+                ("pad.unreachable", Severity::Error, "")
+            };
             let required = pad.width_nm + 2 * clearance;
             findings.push(Finding {
-                rule_id: "pad.unreachable".into(),
-                severity: Severity::Error,
+                rule_id: rule.into(),
+                severity,
                 object_ids: vec![pad.object_id.clone(), left.into(), right.into()],
                 net: pad.net.clone(),
                 measured_nm: Some(measured),
@@ -149,7 +186,7 @@ pub(super) fn check(pads: &[CheckedPad], findings: &mut Vec<Finding>) -> Result<
                 width_nm: Some(pad.width_nm),
                 clearance_nm: Some(clearance),
                 message: format!(
-                    "Foreign pads enclose every occupied layer. On {layer}, {left} to {right} leaves {measured} nm; at least {required} nm needed."
+                    "Foreign pads enclose every occupied layer. On {layer}, {left} to {right} leaves {measured} nm; at least {required} nm needed.{note}"
                 ),
             });
         }

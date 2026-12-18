@@ -28,13 +28,19 @@
 ### Available
 
 - `pcb.preroute_check` and `pcbcraft-cli preroute-check` run a read-only pre-route check catalogue
-  (`pad.unreachable`, `board.no_outline`, and `pad.off_grid` when `grid_nm` is supplied) with
+  (`pad.unreachable`, `pad.layer_enclosed`, `board.no_outline`, and `pad.off_grid` when `grid_nm` is supplied) with
   per-severity counts and exact nanometre measurements, without editing or blocking routing (CLI
   exits 0 when clean, 1 when findings exist). Use a grid of 1–987300000 nm. The sorted list
   stops at 1000 findings; `truncated` indicates omissions and counts include all findings.
-  `pad.unreachable` requires a closed barrier of foreign pads on every occupied land layer,
-  using minimum legal trace width, not preferred width. The reported gap is one link in that
-  barrier. This local check searches within twice the width-plus-two-clearances distance
+  A closed barrier of foreign pads on every occupied land layer is evaluated using minimum
+  legal trace width, not preferred width. If other copper layers exist, this is only a
+  `pad.layer_enclosed` warning unless foreign copper excludes even the minimum legal via
+  on each enclosed layer. The check splits the barrier bounding box into 16 tiles and requires
+  each tile to lie strictly inside one via exclusion disk. It does not validate via escapes
+  inside the barrier (including dog-bones or vias in pads). Otherwise, enclosure on all
+  board layers or proven via exclusion yields a `pad.unreachable` error. The reported gap
+  is one link in the barrier. Failed pad copper projection aborts the report.
+  This local check searches within twice the width-plus-two-clearances distance
   (using the largest pad clearance). It considers only convex, non-analytic lands and cannot
   certify routability. `blocked_checks` lists limitations. Above 32768 lands, 64 nearby
   foreign candidates per land or 2000000 index and pair steps, the command returns an error

@@ -212,6 +212,44 @@ fn tight_neighbor_does_not_block_an_open_side() {
 }
 
 #[test]
+fn failed_pad_copper_projection_rejects_direct_and_catalog_checks() {
+    use crate::{
+        board::{
+            definition::USER_ARTWORK_FORMAT,
+            user_artwork::{Artwork, CopperOwner, LayerRef, LocalSide},
+        },
+        library_graphics::{Fill, Geometry, Graphic},
+    };
+    let mut session = preroute_fixture(true, false).session;
+    let mut snapshot = session.snapshot().unwrap();
+    let physical = Arc::make_mut(&mut Arc::make_mut(&mut snapshot).board);
+    let key = physical.footprints[0].key().unwrap();
+    let definition = Arc::make_mut(physical.definitions.get_mut(&key).unwrap());
+    definition.format = USER_ARTWORK_FORMAT.into();
+    definition.layer_artwork.push(Artwork::Shape {
+        layer: LayerRef::Copper { side: LocalSide::Mounting, owner: CopperOwner::Pad { number: "1".into() } },
+        shape: Graphic {
+            geometry: Geometry::Rectangle { min: Point { x_nm: 0, y_nm: 5_000_000 }, max: Point { x_nm: 500_000, y_nm: 5_500_000 } },
+            stroke_nm: 0,
+            fill: Fill::Solid,
+        },
+    });
+    session.open_snapshot(snapshot);
+    let before = session.snapshot().unwrap();
+    let revision = session.revision();
+    let view = before.board_view(before.board_target().unwrap()).unwrap();
+    let expected = view.footprints().next().unwrap().pad_copper_error.unwrap();
+    assert!(expected.contains("pad 1: the artwork and pad land must form one connected copper region"));
+    let direct = session.preroute_check(None, None, None).unwrap_err();
+    let catalog = session.execute(PREROUTE_CHECK, &json!({})).unwrap_err();
+    for error in [direct, catalog] {
+        assert!(matches!(error, CommandError::Unavailable(reason) if reason == expected));
+    }
+    assert_eq!(session.revision(), revision);
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+}
+
+#[test]
 fn standard_fine_pitch_packages_have_open_exits() {
     let fixture = package_fixture(true, false, "sot563", "resistor-0402", 6);
     assert!(fixture.session.preroute_check(None, None, None).unwrap().is_clean());
@@ -252,19 +290,24 @@ fn per_layer_override_and_suppression_replace_the_default_land() {
 }
 
 fn ring() -> Vec<CheckedPad> {
+    ball_grid(600_000, 100_000., 300_000, 100_000)
+}
+
+fn ball_grid(pitch: i64, radius: f64, width_nm: i64, clearance_nm: i64) -> Vec<CheckedPad> {
     let mut pads = Vec::new();
     for x in -1..=1 {
         for y in -1..=1 {
-            let center = Point { x_nm: x * 600_000, y_nm: y * 600_000 };
+            let center = Point { x_nm: x * pitch, y_nm: y * pitch };
             let subject = x == 0 && y == 0;
             pads.push(CheckedPad {
                 object_id: format!("{x}:{y}"),
                 center,
-                lands: vec![(Uuid::nil(), Contour::capsule(center, center, 100_000.))],
+                lands: vec![(Uuid::nil(), Contour::capsule(center, center, radius))],
                 net: Some("Unconnected".into()),
                 membership: Some(usize::from(subject)),
-                width_nm: 300_000,
-                clearance_nm: 100_000,
+                width_nm,
+                clearance_nm,
+                min_via_nm: 250_000,
             });
         }
     }
@@ -276,13 +319,14 @@ fn only_closed_foreign_barriers_on_every_layer_block_escape() {
     let mut pads = ring();
     let check = |pads: &[CheckedPad]| {
         let mut findings = Vec::new();
-        enclosure::check(pads, &mut findings).unwrap();
+        enclosure::check(pads, 1, &mut findings).unwrap();
         findings
     };
     let findings = check(&pads);
     assert_eq!(findings.len(), 1);
     let finding = &findings[0];
     assert_eq!(finding.object_ids[0], "0:0");
+    assert_eq!(finding.severity, Severity::Error);
     assert_eq!((finding.measured_nm, finding.required_nm), (Some(400_000), Some(500_000)));
     assert_eq!((finding.width_nm, finding.clearance_nm), (Some(300_000), Some(100_000)));
     pads[4].width_nm = 200_000;
@@ -301,13 +345,35 @@ fn only_closed_foreign_barriers_on_every_layer_block_escape() {
 }
 
 #[test]
+fn bga_layer_enclosure_is_only_an_error_when_vias_cannot_fit() {
+    let mut pads = ball_grid(800_000, 200_000., 150_000, 200_000);
+    // At 0.8 mm pitch a 0.33 mm dog-bone via at (0.4, 0.4) clears the foreign balls.
+    let check = |pads: &[CheckedPad]| {
+        let mut findings = Vec::new();
+        enclosure::check(pads, 2, &mut findings).unwrap();
+        assert_eq!(findings.len(), 1);
+        findings.pop().unwrap()
+    };
+    let warning = check(&pads);
+    assert_eq!(warning.rule_id, "pad.layer_enclosed");
+    assert_eq!(warning.severity, Severity::Warning);
+    assert!(BLOCKED_CHECKS.iter().any(|text| text.contains("via escapes")));
+    pads[4].min_via_nm = 800_000; // exact fit at the centre remains possible
+    assert_eq!(check(&pads).severity, Severity::Warning);
+    pads[4].min_via_nm = 900_000;
+    let error = check(&pads);
+    assert_eq!(error.rule_id, "pad.unreachable");
+    assert_eq!(error.severity, Severity::Error);
+}
+
+#[test]
 fn excessive_local_density_returns_an_error_instead_of_a_clean_report() {
     let mut pads = ring();
     pads.swap(0, 4);
     for _ in 0..9 {
         pads.extend(ring());
     }
-    assert!(matches!(enclosure::check(&pads, &mut Vec::new()), Err(CommandError::Unavailable(_))));
+    assert!(matches!(enclosure::check(&pads, 2, &mut Vec::new()), Err(CommandError::Unavailable(_))));
 }
 
 #[test]

@@ -29,7 +29,8 @@ pub const PREROUTE_CHECK: &str = "pcb.preroute_check";
 /// Checks in the pre-route catalogue that require unlanded rule-model extensions.
 pub const BLOCKED_CHECKS: &[&str] = &[
     "net.width_exceeds_layer_max (per-layer maximum track width rules are not yet supported)",
-    "pad.unreachable checks local convex pad enclosures only; nonconvex or analytic lands, traces, vias and global pathfinding are not checked",
+    "Local convex pad enclosures only; nonconvex or analytic lands, traces, via obstacles and global pathfinding are not checked",
+    "pad.layer_enclosed: via escapes inside the barrier are not checked for legality; a warning does not establish via feasibility",
 ];
 
 /// Finding severity reported by `pcb.preroute_check`.
@@ -114,6 +115,7 @@ struct CheckedPad {
     membership: Option<usize>,
     width_nm: i64,
     clearance_nm: i64,
+    min_via_nm: i64,
 }
 
 const MAX_LISTED: usize = 1000;
@@ -130,6 +132,9 @@ fn collect_checked_pads(view: BoardView<'_>) -> Result<Vec<CheckedPad>, CommandE
     let mut pads = Vec::new();
     let mut remaining = MAX_LANDS;
     for footprint in view.footprints() {
+        if let Some(reason) = footprint.pad_copper_error {
+            return Err(CommandError::Unavailable(reason));
+        }
         for pad in footprint.pads {
             let lands = resolved_lands(&pad);
             if lands.is_empty() {
@@ -151,6 +156,7 @@ fn collect_checked_pads(view: BoardView<'_>) -> Result<Vec<CheckedPad>, CommandE
                 membership: pad.net_membership,
                 width_nm: hard.min_track_width_nm.max(super::track::MIN_WIDTH_NM),
                 clearance_nm: hard.clearance_nm,
+                min_via_nm: hard.min_via_diameter_nm.max(hard.min_via_drill_nm + (2 * hard.min_annular_ring_nm).max(1)),
             });
         }
     }
@@ -205,7 +211,8 @@ pub fn evaluate_preroute(view: BoardView<'_>, revision: u64, grid_nm: Option<i64
     }
 
     let pads = collect_checked_pads(view)?;
-    enclosure::check(&pads, &mut findings)?;
+    let copper_layers = view.layers().iter().filter(|layer| layer.purpose == super::setup::LayerPurpose::Copper).count();
+    enclosure::check(&pads, copper_layers, &mut findings)?;
     if let Some(grid) = grid_nm {
         check_off_grid_pads(&pads, grid, &mut findings);
     }
