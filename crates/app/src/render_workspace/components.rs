@@ -143,6 +143,27 @@ impl Bodies {
         result
     }
 
+    /// Visit one occurrence at a time in board/1, before viewport recentering.
+    pub(super) fn visit_meshes<E>(&self, mut visit: impl FnMut(&BoardMesh) -> Result<(), E>) -> Result<(), E> {
+        for group in self.groups.values() {
+            for &placement in &group.placements {
+                let transform = pose(placement, self.thickness, Vec3::new(0., 0., 0.));
+                let mut mesh = BoardMesh { positions_nm: Vec::new(), triangles: Vec::new() };
+                for (triangle, _) in group.local.iter() {
+                    // MAX_TRIANGLES keeps three indices per face within u32.
+                    let first = mesh.positions_nm.len() as u32;
+                    mesh.positions_nm.extend(triangle.map(|v| {
+                        let p = transform(v);
+                        [p.x, p.y, p.z].map(|mm| (mm * 1e6).round() as i64)
+                    }));
+                    mesh.triangles.push([first, first + 1, first + 2]);
+                }
+                visit(&mesh)?;
+            }
+        }
+        Ok(())
+    }
+
     /// All placements preserve handedness, so the transformed winding gives the outward normal.
     pub(super) fn visit(&self, mut emit: impl FnMut([Vec3; 3], Vec3, Option<[u8; 4]>)) {
         let Some(center) = self.center else { return };
@@ -243,6 +264,19 @@ fn kicad_import_builds_component_surfaces_offline() {
     let stock = BoardMesh { positions_nm: vec![[0; 3], [20_000_000, 20_000_000, 1_600_000]], triangles: Vec::new() };
     let bodies = Bodies::build(&project, Some(&Catalog::default()), &stock, 1_600_000, None, None, |_| {});
     assert_eq!(bodies.skipped, 0);
+    let mut cuts = Vec::new();
+    bodies
+        .visit_meshes::<()>(|mesh| {
+            use pcbcraft_board_solid::section::{Axis, Keep, Plane, segments};
+            let min = mesh.positions_nm.iter().map(|p| p[0]).min().unwrap();
+            let max = mesh.positions_nm.iter().map(|p| p[0]).max().unwrap();
+            let plane = Plane::new(Axis::X, min.midpoint(max), 0., Keep::Positive).unwrap();
+            cuts.push(segments(mesh, &plane));
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(cuts.len(), 1);
+    assert!(!cuts[0].is_empty());
     let thumbnail = Bodies::build(&project, None, &stock, 1_600_000, None, None, |_| {});
     assert_eq!(thumbnail.groups.len(), 1);
     let external = Bodies::build(&linked, Some(&Catalog::default()), &stock, 1_600_000, None, None, |_| {});

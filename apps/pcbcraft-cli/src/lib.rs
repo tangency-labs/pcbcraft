@@ -40,6 +40,7 @@ const RENDER_LAYOUT_COMMAND: &str = "pcb.render_layout";
 const EXPORT_STEP_COMMAND: &str = "pcb.export_step";
 
 mod checks;
+mod inspection;
 mod new_output;
 mod recovery;
 #[cfg(test)]
@@ -311,9 +312,9 @@ fn picture_reply(reply: Value, size: [u32; 2]) -> Result<Value, Failure> {
     Ok(reply)
 }
 
-/// Headless MCP backend that augments `Headless` with the read-only picture commands
-/// (`pcb.render_snapshot`, `pcb.render_layout` and `schematic.render_sheet`) and the STEP
-/// assembly export (`pcb.export_step`), keeping live `ui.screenshot` semantics untouched.
+/// Headless MCP backend that augments `Headless` with read-only picture and
+/// mechanical inspection commands and the STEP assembly export (`pcb.export_step`),
+/// keeping live `ui.screenshot` semantics untouched.
 struct CliHeadless {
     inner: Headless,
     /// The opened split project folder, which `pcb.export_step` never writes into.
@@ -594,6 +595,7 @@ impl CliHeadless {
     /// Run `command` if it is one of the picture commands, or return `None`.
     fn picture(&self, command: &Value, request: &Value) -> Option<Result<Value, Failure>> {
         match command.as_str()? {
+            id @ (inspection::MEASURE | inspection::SECTION) => Some(self.inspect_board(id, request)),
             RENDER_SNAPSHOT_COMMAND => Some(self.execute_render_snapshot(request)),
             RENDER_SHEET_COMMAND => Some(self.execute_render_sheet(request)),
             RENDER_LAYOUT_COMMAND => Some(self.execute_render_layout(request)),
@@ -611,6 +613,7 @@ impl CliHeadless {
                 Self::render_layout_descriptor(),
                 Self::export_step_descriptor(),
             ]);
+            list.extend(inspection::descriptors());
         }
         commands
     }
@@ -636,7 +639,10 @@ impl Backend for CliHeadless {
     }
 
     fn admits_command(&self, id: &str) -> bool {
-        matches!(id, RENDER_SNAPSHOT_COMMAND | RENDER_SHEET_COMMAND | RENDER_LAYOUT_COMMAND | EXPORT_STEP_COMMAND) || self.inner.admits_command(id)
+        matches!(
+            id,
+            RENDER_SNAPSHOT_COMMAND | RENDER_SHEET_COMMAND | RENDER_LAYOUT_COMMAND | EXPORT_STEP_COMMAND | inspection::MEASURE | inspection::SECTION
+        ) || self.inner.admits_command(id)
     }
 
     fn describe(&self) -> String {
