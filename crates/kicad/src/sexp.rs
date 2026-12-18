@@ -78,6 +78,35 @@ impl<'a> Node<'a> {
     pub(crate) fn flag(&self, word: &str) -> bool {
         self.args().iter().any(|part| part.word() == Some(word))
     }
+
+    /// Appends this node to `out` in one canonical form: one space between parts, no line
+    /// breaks, and quoted strings with `\` and `"` escaped. Files that differ only in layout give
+    /// the same text; a bare word and the same word quoted stay different.
+    pub(crate) fn write_canonical(&self, out: &mut String) {
+        match self {
+            Node::Atom(word) => out.push_str(word),
+            Node::Quoted(word) => {
+                out.push('"');
+                for c in word.chars() {
+                    if matches!(c, '\\' | '"') {
+                        out.push('\\');
+                    }
+                    out.push(c);
+                }
+                out.push('"');
+            }
+            Node::List(parts) => {
+                out.push('(');
+                for (i, part) in parts.iter().enumerate() {
+                    if i > 0 {
+                        out.push(' ');
+                    }
+                    part.write_canonical(out);
+                }
+                out.push(')');
+            }
+        }
+    }
 }
 
 /// Reads the items of one outer list, one at a time.

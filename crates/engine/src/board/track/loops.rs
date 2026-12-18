@@ -16,8 +16,11 @@
 //! disconnect any surviving item, create a new contact between a split tail and copper
 //! outside the original island (or hit the narrow-phase pair cap during that check), or
 //! delete an island's only board-local assignment whole, are cancelled for the island.
+//!
+//! Circular tracks take part like straight ones, with their exact sweep, but are never split.
 use super::*;
 use crate::board::{
+    arc::{ArcTrack, Direction, geometry::ArcGeometry},
     local_nets::LocalNets,
     pad_groups::{DirectPadTies, allows_direct_pad_tie},
     work::yield_unit,
@@ -57,6 +60,12 @@ const MAX_INTERIOR_CONTACTS: usize = 65_536;
 /// resumable spatial index over the split tails instead of testing every tail directly.
 pub(super) const TAIL_INDEX_THRESHOLD: usize = 16;
 
+// A cancelled split leaves no tails in the report. Observe the index build in stepped tests.
+#[cfg(test)]
+thread_local! {
+    pub(super) static INDEXED_TAILS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Result of loop removal for one `pcb.add_tracks` edit.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LoopRemovalReport {
@@ -66,6 +75,8 @@ pub struct LoopRemovalReport {
     pub added_vias: Vec<Uuid>,
     /// Redundant old track segments removed (including originals replaced by split tails), in UUID order.
     pub removed_tracks: Vec<Uuid>,
+    /// Redundant old circular tracks removed, in UUID order.
+    pub removed_arcs: Vec<Uuid>,
     /// Redundant old vias removed along with their loops, in UUID order.
     pub removed_vias: Vec<Uuid>,
     /// Authored teardrops removed because their attached track or via was removed, in UUID order.
@@ -84,9 +95,9 @@ pub struct LoopRemovalReport {
 }
 
 impl LoopRemovalReport {
-    /// Whether any old track, via or teardrop was removed.
+    /// Whether any old track, circular track, via or teardrop was removed.
     pub fn changed(&self) -> bool {
-        !self.removed_tracks.is_empty() || !self.removed_vias.is_empty() || !self.removed_teardrops.is_empty()
+        !self.removed_tracks.is_empty() || !self.removed_arcs.is_empty() || !self.removed_vias.is_empty() || !self.removed_teardrops.is_empty()
     }
 
     /// JSON diff returned to command and MCP callers.
@@ -96,6 +107,7 @@ impl LoopRemovalReport {
             "added_tracks": self.added_tracks,
             "added_vias": self.added_vias,
             "removed_tracks": self.removed_tracks,
+            "removed_arcs": self.removed_arcs,
             "removed_vias": self.removed_vias,
             "removed_teardrops": self.removed_teardrops,
             "split_tracks": self.split_tracks,
@@ -108,8 +120,8 @@ impl LoopRemovalReport {
     }
 }
 
-/// Resumable planner future returning either the updated candidate and report or a cap or
-/// identity-allocation error.
+/// Resumable planner future returning the updated candidate and report or a command
+/// error, including a cap, identity-allocation or footprint rule-area refusal.
 type PlannerFuture = Pin<Box<dyn Future<Output = Result<(Arc<Project>, LoopRemovalReport), CommandError>> + Send>>;
 
 /// Own candidate inputs while native or browser work queues advance loop removal in
@@ -120,17 +132,19 @@ pub(super) struct Planner {
 }
 
 impl Planner {
-    /// Capture owned candidate state; the first planning unit runs when polled.
+    /// Keep the pre-edit snapshot for split-tail rule checks. The first planning unit runs when polled.
+    /// `Some(displaced)` indicates compound clearance validation, even for an empty set.
     pub(super) fn new(
+        source: Arc<Project>,
         candidate: Arc<Project>,
         lands: Arc<Vec<Land>>,
         members: Vec<Vec<usize>>,
         added: BTreeSet<Uuid>,
-        displaced: BTreeSet<Uuid>,
+        displaced: Option<BTreeSet<Uuid>>,
         remove_vias: bool,
     ) -> Self {
         Self {
-            work: Box::pin(async move { remove_redundant_loops_async(candidate, lands, members, added, displaced, remove_vias).await }),
+            work: Box::pin(async move { remove_redundant_loops_async(source, candidate, lands, members, added, displaced, remove_vias).await }),
             completed: 0,
         }
     }
@@ -153,16 +167,28 @@ impl Planner {
     }
 }
 
-/// Remove redundant old loop copper replaced by the newly added route on the affected
-/// island(s), yielding cooperatively so `CopperEditJob::step` stays bounded and cancellable.
+/// Return the cleaned candidate and report without publishing either. Displaced tracks and
+/// vias are protected, not new route copper. With `remove_vias` off, keep chains that need
+/// an old internal via removed. Only straight tracks can split; remove arcs only whole.
+/// Without added straight tracks, return the candidate unchanged.
+///
+/// Keep the island's old copper if its tails would break connectivity, risk an external
+/// contact, escape the original copper after compound clearance validation, exhaust the
+/// external pair budget or exceed the track limit. Invalid arc geometry,
+/// graph contact/expansion limits, ID allocation failures and forbidden split tails instead
+/// fail the edit. Yield cooperatively so dropping the planner cancels the work without
+/// changing the session.
 async fn remove_redundant_loops_async(
+    source: Arc<Project>,
     candidate: Arc<Project>,
     lands: Arc<Vec<Land>>,
     members: Vec<Vec<usize>>,
     added: BTreeSet<Uuid>,
-    displaced: BTreeSet<Uuid>,
+    displaced: Option<BTreeSet<Uuid>>,
     remove_vias: bool,
 ) -> Result<(Arc<Project>, LoopRemovalReport), CommandError> {
+    let compound = displaced.is_some();
+    let displaced = displaced.unwrap_or_default();
     let mut added_tracks = BTreeSet::new();
     let mut displaced_tracks = BTreeSet::new();
     let mut new_width_nm: Option<i64> = None;
@@ -194,7 +220,7 @@ async fn remove_redundant_loops_async(
         added_vias: collect_set_async(&added_vias).await,
         ..LoopRemovalReport::default()
     };
-    if added_tracks.is_empty() || !candidate.board.arcs.is_empty() {
+    if added_tracks.is_empty() {
         return Ok((candidate, report));
     }
     let new_width_nm = new_width_nm.unwrap_or(0);
@@ -204,6 +230,8 @@ async fn remove_redundant_loops_async(
 
     let n_lands = lands.len();
     let n_tracks = candidate.board.tracks.len();
+    let n_vias = candidate.board.vias.len();
+    let strands = Strand::all_async(&candidate).await?;
     let mut removed_tracks = BTreeSet::new();
     let mut removed_vias = BTreeSet::new();
     let mut planned_splits: Vec<PlannedSplit> = Vec::new();
@@ -213,6 +241,7 @@ async fn remove_redundant_loops_async(
     let mut member_steps = 0usize;
     let mut pours = PourScan::new(candidate.board.zones.len());
     let mut accepted_split_tails: Vec<AcceptedSplitTail> = Vec::new();
+    let mut projected_track_count = n_tracks;
 
     for (island_idx, island) in members.iter().enumerate() {
         member_steps = member_steps.saturating_add(1);
@@ -242,15 +271,17 @@ async fn remove_redundant_loops_async(
                     safe_local_nets.insert(member);
                 }
             } else if let Some(ti) = node.checked_sub(n_lands) {
-                if let Some(track) = candidate.board.tracks.get(ti) {
-                    island_tracks.push(ti);
-                    if added_tracks.contains(&track.id) {
+                // The nodes follow as tracks, vias, then arcs; a strand index skips the vias.
+                let strand = if ti < n_tracks { Some(ti) } else { ti.checked_sub(n_vias).filter(|strand| *strand >= n_tracks) };
+                if let Some((index, strand)) = strand.and_then(|index| Some((index, strands.get(index)?))) {
+                    island_tracks.push(index);
+                    if added_tracks.contains(&strand.id()) {
                         has_added = true;
-                        safe_local_nets.extend(local_nets.copper(track.id));
-                    } else if displaced_tracks.contains(&track.id) {
+                        safe_local_nets.extend(local_nets.copper(strand.id()));
+                    } else if displaced_tracks.contains(&strand.id()) {
                         // Displaced neighbor copper is never removed by loop removal, so it
                         // always survives like added copper.
-                        safe_local_nets.extend(local_nets.copper(track.id));
+                        safe_local_nets.extend(local_nets.copper(strand.id()));
                     } else {
                         has_old_track = true;
                     }
@@ -272,10 +303,20 @@ async fn remove_redundant_loops_async(
             continue;
         }
 
-        let pour_items = pours.old_items_in_pours_async(&candidate, &lands, &island_lands, &island_tracks, &island_vias, &added).await;
+        let mut strands_here = Vec::with_capacity(island_tracks.len());
+        for &ti in &island_tracks {
+            member_steps = member_steps.saturating_add(1);
+            if member_steps.is_multiple_of(WORK_CHUNK) {
+                yield_unit().await;
+            }
+            if let Some(strand) = strands.get(ti) {
+                strands_here.push(strand);
+            }
+        }
+        let pour_items = pours.old_items_in_pours_async(&candidate, &lands, &island_lands, &strands_here, &island_vias, &added).await;
         let ctx = IslandContext {
             lands: &lands,
-            tracks: &candidate.board.tracks,
+            tracks: &strands,
             vias: &candidate.board.vias,
             local_nets,
             safe_local_nets: &safe_local_nets,
@@ -289,13 +330,39 @@ async fn remove_redundant_loops_async(
             displaced_vias: &displaced_vias,
             pour_items: &pour_items,
             prior_split_tails: &accepted_split_tails,
+            compound,
             new_width_nm,
             remove_vias,
         };
         let outcome = ctx.solve_async().await?;
-        // Deliberately conservative: record planned split tails before the post-loop `MAX_TRACKS`
-        // materialization check and keep earlier islands' pre-removal copper in the external scan,
-        // so later islands can never publish a short even if `MAX_TRACKS` skips an earlier split.
+        // Reserve the entire island before publishing any tails or dependent removals. Whole
+        // deletions free slots; each split reuses its original slot for the first tail.
+        let mut island_count = projected_track_count;
+        // Arcs share the removal set until reporting, but never free a straight-track slot.
+        for id in &outcome.removed_tracks {
+            member_steps = member_steps.saturating_add(1);
+            if member_steps.is_multiple_of(WORK_CHUNK) {
+                yield_unit().await;
+            }
+            if candidate.board.tracks.binary_search_by_key(id, |track| track.id).is_ok() {
+                island_count = island_count.saturating_sub(1);
+            }
+        }
+        for split in &outcome.planned_splits {
+            member_steps = member_steps.saturating_add(1);
+            if member_steps.is_multiple_of(WORK_CHUNK) {
+                yield_unit().await;
+            }
+            island_count = island_count.saturating_add(split.tail_spans.len().saturating_sub(1));
+        }
+        if island_count > MAX_TRACKS {
+            extend_set_async(&mut kept_narrower, outcome.initial_kept_narrower).await;
+            extend_set_async(&mut kept_locked, outcome.initial_kept_locked).await;
+            extend_set_async(&mut kept_vias, outcome.initial_kept_vias).await;
+            continue;
+        }
+        projected_track_count = island_count;
+        // The external scan conservatively also checks earlier islands' original copper.
         if island_idx + 1 < members.len() && !outcome.planned_splits.is_empty() {
             for split in &outcome.planned_splits {
                 member_steps = member_steps.saturating_add(1);
@@ -322,7 +389,6 @@ async fn remove_redundant_loops_async(
         extend_set_async(&mut kept_vias, outcome.kept_vias).await;
     }
 
-    let mut projected_track_count = candidate.board.tracks.len().saturating_sub(removed_tracks.len());
     let mut added_split_tracks: Vec<Track> = Vec::new();
     let mut split_tracks_map: BTreeMap<Uuid, Vec<Uuid>> = BTreeMap::new();
     let mut split_origins: BTreeMap<Uuid, Uuid> = BTreeMap::new();
@@ -332,10 +398,6 @@ async fn remove_redundant_loops_async(
         materialize_steps = materialize_steps.saturating_add(1);
         if materialize_steps.is_multiple_of(WORK_CHUNK) {
             yield_unit().await;
-        }
-        let extra = split.tail_spans.len().saturating_sub(1);
-        if projected_track_count.saturating_add(extra) > MAX_TRACKS {
-            continue;
         }
         let mut kept_ids = Vec::with_capacity(split.tail_spans.len());
         for (start, end) in split.tail_spans {
@@ -359,7 +421,6 @@ async fn remove_redundant_loops_async(
         sort_uuids_async(&mut kept_ids, &mut materialize_steps).await;
         removed_tracks.insert(split.original.id);
         split_tracks_map.insert(split.original.id, kept_ids);
-        projected_track_count = projected_track_count.saturating_add(extra);
     }
 
     // A teardrop on a split old track follows the surviving tail that still ends at its via;
@@ -407,11 +468,21 @@ async fn remove_redundant_loops_async(
                 None => removed_teardrops.push(td.id),
             }
         }
-        removed_teardrops.sort_unstable();
+        sort_uuids_async(&mut removed_teardrops, &mut teardrop_steps).await;
     }
 
+    drop(strands);
+    let mut removed_arcs = BTreeSet::new();
+    for (step, arc) in candidate.board.arcs.iter().enumerate() {
+        if step > 0 && step.is_multiple_of(WORK_CHUNK) {
+            yield_unit().await;
+        }
+        if removed_tracks.remove(&arc.id) {
+            removed_arcs.insert(arc.id);
+        }
+    }
     let mut project = Arc::unwrap_or_clone(candidate);
-    if !removed_tracks.is_empty() || !removed_vias.is_empty() {
+    if !removed_tracks.is_empty() || !removed_arcs.is_empty() || !removed_vias.is_empty() {
         let board = Arc::make_mut(&mut project.board);
         if !removed_tracks.is_empty() {
             retain_vec_async(&mut board.tracks, |track| !removed_tracks.contains(&track.id)).await;
@@ -421,6 +492,9 @@ async fn remove_redundant_loops_async(
             if let Some(nets) = board.local_nets.with_track_fragments_async(&split_origins, WORK_CHUNK).await {
                 board.local_nets = Arc::new(nets);
             }
+        }
+        if !removed_arcs.is_empty() {
+            retain_vec_async(&mut board.arcs, |arc| !removed_arcs.contains(&arc.id)).await;
         }
         if !removed_vias.is_empty() {
             retain_vec_async(&mut board.vias, |via| !removed_vias.contains(&via.id)).await;
@@ -437,13 +511,21 @@ async fn remove_redundant_loops_async(
         }
     }
 
+    // Rounding a cut can put new copper outside the original capsule. Check the actual
+    // tails with their final connectivity, without counting them as route additions.
+    if !split_origins.is_empty() {
+        check_split_tails_async(&source, &project, &split_origins).await?;
+    }
+
     let removed_tracks_len = removed_tracks.len();
+    let removed_arcs_len = removed_arcs.len();
     let removed_vias_len = removed_vias.len();
     let split_tracks_len = split_tracks_map.len();
     let kept_narrower_len = kept_narrower.len();
     let kept_locked_len = kept_locked.len();
     let kept_vias_len = kept_vias.len();
     report.removed_tracks = into_vec_async(removed_tracks, removed_tracks_len).await;
+    report.removed_arcs = into_vec_async(removed_arcs, removed_arcs_len).await;
     report.removed_vias = into_vec_async(removed_vias, removed_vias_len).await;
     report.removed_teardrops = removed_teardrops;
     report.split_tracks =
@@ -452,6 +534,33 @@ async fn remove_redundant_loops_async(
     report.kept_locked = into_vec_async(kept_locked, kept_locked_len).await;
     report.kept_vias = into_vec_async(kept_vias, kept_vias_len).await;
     Ok((Arc::new(project), report))
+}
+
+/// Compare only split tails with their pre-edit tracks, yielding between chunks.
+/// The route changes neither footprint placements nor pad assignments; share one
+/// area index, but resolve intended copper nets lazily on each snapshot separately.
+async fn check_split_tails_async(source: &Project, project: &Project, origins: &BTreeMap<Uuid, Uuid>) -> Result<(), CommandError> {
+    use crate::board::footprint_rule_area::{AddedCopper, CopperKeepouts, Restriction};
+    let view =
+        project.board_target().and_then(|target| project.board_view(target)).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
+    let keepouts = CopperKeepouts::forbidding(view, &[Restriction::Tracks]).map_err(CommandError::Unavailable)?;
+    if !keepouts.has(Restriction::Tracks) {
+        return Ok(());
+    }
+    let before = source.board_view(view.target).ok_or_else(|| CommandError::Unavailable("source board unavailable".into()))?;
+    let original = AddedCopper::new(before);
+    let copper = AddedCopper::new(view);
+    let tracks = view.tracks();
+    for (step, (id, origin)) in origins.iter().enumerate() {
+        if step > 0 && step.is_multiple_of(WORK_CHUNK) {
+            yield_unit().await;
+        }
+        let index = tracks.binary_search_by_key(id, |track| track.id).map_err(|_| CommandError::Unavailable("split tail missing".into()))?;
+        let old =
+            before.tracks().binary_search_by_key(origin, |track| track.id).map_err(|_| CommandError::Unavailable("split origin missing".into()))?;
+        copper.refuse_split_tail(&keepouts, &tracks[index], &original, &before.tracks()[old])?;
+    }
+    Ok(())
 }
 
 /// One materialized surviving tail of a split track with its precomputed bounding box.
@@ -479,6 +588,7 @@ struct PlannedSplit {
 /// Per-island loop removal result before applying deletions and splits to the board.
 #[derive(Default)]
 struct IslandOutcome {
+    /// Straight and circular tracks to remove.
     removed_tracks: BTreeSet<Uuid>,
     removed_vias: BTreeSet<Uuid>,
     planned_splits: Vec<PlannedSplit>,
@@ -490,6 +600,133 @@ struct IslandOutcome {
     initial_kept_narrower: BTreeSet<Uuid>,
     initial_kept_locked: BTreeSet<Uuid>,
     initial_kept_vias: BTreeSet<Uuid>,
+}
+
+/// One routed segment on a copper layer: a straight track, or a circular one with its sweep.
+/// Strands are numbered as every track of the board followed by every arc.
+pub(super) enum Strand<'a> {
+    Straight(&'a Track),
+    Circular(&'a ArcTrack, Box<ArcGeometry>),
+}
+
+impl<'a> Strand<'a> {
+    /// Every strand of the board. Fails when a stored arc has no valid sweep.
+    async fn all_async(project: &'a Project) -> Result<Vec<Self>, CommandError> {
+        let (tracks, arcs) = (&project.board.tracks, &project.board.arcs);
+        let mut strands = Vec::with_capacity(tracks.len() + arcs.len());
+        for (step, track) in tracks.iter().enumerate() {
+            if step > 0 && step.is_multiple_of(WORK_CHUNK) {
+                yield_unit().await;
+            }
+            strands.push(Self::Straight(track));
+        }
+        for (step, arc) in arcs.iter().enumerate() {
+            if step > 0 && step.is_multiple_of(WORK_CHUNK) {
+                yield_unit().await;
+            }
+            strands.push(Self::Circular(arc, Box::new(ArcGeometry::from_track(arc).map_err(CommandError::InvalidParams)?)));
+        }
+        Ok(strands)
+    }
+
+    /// The ID of the track or the arc.
+    fn id(&self) -> Uuid {
+        match self {
+            Self::Straight(track) => track.id,
+            Self::Circular(arc, _) => arc.id,
+        }
+    }
+
+    /// The copper layer of the track or the arc.
+    fn layer(&self) -> Uuid {
+        match self {
+            Self::Straight(track) => track.layer,
+            Self::Circular(arc, _) => arc.layer,
+        }
+    }
+
+    /// The copper width of the track or the arc.
+    fn width_nm(&self) -> i64 {
+        match self {
+            Self::Straight(track) => track.width_nm,
+            Self::Circular(arc, _) => arc.width_nm,
+        }
+    }
+
+    /// Both ends of the centerline.
+    fn ends(&self) -> [Point; 2] {
+        match self {
+            Self::Straight(track) => [track.start, track.end],
+            Self::Circular(arc, _) => [arc.start, arc.end],
+        }
+    }
+
+    /// Whether the strand runs far from its ends although they are close together: an arc of more
+    /// than half a turn. Any other strand is at most π/2 times as long as its ends are apart.
+    fn loops_back(&self) -> bool {
+        matches!(self, Self::Circular(_, sweep) if sweep.sweep() > std::f64::consts::PI)
+    }
+
+    /// Whether the author locked it. Circular tracks have no lock.
+    fn locked(&self) -> bool {
+        matches!(self, Self::Straight(track) if track.locked)
+    }
+
+    /// The copper outline.
+    fn contour(&self) -> PadContour {
+        match self {
+            Self::Straight(track) => PadContour::capsule(track.start, track.end, track.width_nm as f64 / 2.),
+            Self::Circular(_, geometry) => PadContour::from_arc(**geometry),
+        }
+    }
+
+    /// Rounded length along the centerline in nanometres, for deterministic chain comparison.
+    fn length_nm(&self) -> u128 {
+        match self {
+            Self::Straight(track) => {
+                let dx = (track.end.x_nm - track.start.x_nm) as f64;
+                let dy = (track.end.y_nm - track.start.y_nm) as f64;
+                dx.hypot(dy).round() as u128
+            }
+            Self::Circular(_, geometry) => (geometry.radius() * geometry.sweep()).round() as u128,
+        }
+    }
+
+    /// Where `p` lies along the strand, from 0 at its start to 1 at its end. A point beside the
+    /// strand projects onto it, and one beyond an end gives that end.
+    fn project(&self, (x, y): (f64, f64)) -> f64 {
+        match self {
+            Self::Straight(track) => {
+                let (dx, dy) = ((track.end.x_nm - track.start.x_nm) as f64, (track.end.y_nm - track.start.y_nm) as f64);
+                let len2 = dx * dx + dy * dy;
+                if len2 <= 0. {
+                    return 0.;
+                }
+                (((x - track.start.x_nm as f64) * dx + (y - track.start.y_nm as f64) * dy) / len2).clamp(0., 1.)
+            }
+            Self::Circular(_, geometry) => {
+                let center = geometry.center();
+                let turn = (y - center.1).atan2(x - center.0) - geometry.start_angle();
+                // Y points down, so a clockwise sweep runs towards larger angles.
+                let turn = if geometry.direction() == Direction::Clockwise { turn } else { -turn }.rem_euclid(std::f64::consts::TAU);
+                let sweep = geometry.sweep();
+                if turn <= sweep {
+                    turn / sweep
+                } else if turn - sweep < std::f64::consts::TAU - turn {
+                    1.
+                } else {
+                    0.
+                }
+            }
+        }
+    }
+}
+
+/// Stubs of a removed path that must stay: protected ones, and ones wider than the new route.
+#[derive(Default)]
+struct KeptStubs {
+    locked: Vec<Uuid>,
+    wider: Vec<Uuid>,
 }
 
 /// One topological junction vertex after merging touching ports.
@@ -671,7 +908,7 @@ impl ContactGraph {
         start_caps: &[PadContour],
         end_caps: &[PadContour],
         lands: &[Land],
-        tracks: &[Track],
+        tracks: &[Strand<'_>],
         vias: &[Via],
         island_lands: &[usize],
         island_tracks: &[usize],
@@ -702,8 +939,8 @@ impl ContactGraph {
                     && !hit_e
                     && let Some(track) = island_tracks.get(t).and_then(|&ti| tracks.get(ti))
                 {
-                    let center = item_center(lo, lands, vias, island_lands, island_vias);
-                    self.push_interior(t, project_s(track, center), lo)?;
+                    let center = as_f64(item_center(lo, lands, vias, island_lands, island_vias));
+                    self.push_interior(t, track.project(center), lo)?;
                 }
             }
             (true, true) => {
@@ -743,32 +980,35 @@ impl ContactGraph {
                         return Ok(());
                     };
                     let mut tip_on_interior = false;
+                    let ([start1, end1], [start2, end2]) = (tr1.ends().map(as_f64), tr2.ends().map(as_f64));
                     if sc1.touches(c2) {
-                        self.push_interior(t2, project_s(tr2, tr1.start), p1s)?;
+                        self.push_interior(t2, tr2.project(start1), p1s)?;
                         tip_on_interior = true;
                     }
                     if ec1.touches(c2) {
-                        self.push_interior(t2, project_s(tr2, tr1.end), p1e)?;
+                        self.push_interior(t2, tr2.project(end1), p1e)?;
                         tip_on_interior = true;
                     }
                     if sc2.touches(c1) {
-                        self.push_interior(t1, project_s(tr1, tr2.start), p2s)?;
+                        self.push_interior(t1, tr1.project(start2), p2s)?;
                         tip_on_interior = true;
                     }
                     if ec2.touches(c1) {
-                        self.push_interior(t1, project_s(tr1, tr2.end), p2e)?;
+                        self.push_interior(t1, tr1.project(end2), p2e)?;
                         tip_on_interior = true;
                     }
                     if !tip_on_interior {
-                        if self.interior_contacts.saturating_add(2) > MAX_INTERIOR_CONTACTS {
+                        let crossings = crossings(tr1, tr2);
+                        if self.interior_contacts.saturating_add(2 * crossings.len()) > MAX_INTERIOR_CONTACTS {
                             return Err(CommandError::CapExceeded(format!(
                                 "loop removal exceeds the {MAX_INTERIOR_CONTACTS}-contact expansion bound on one dense island"
                             )));
                         }
-                        let cross_port = self.uf.alloc();
-                        let (s1, s2) = crossing_params(tr1, tr2);
-                        self.push_interior(t1, s1, cross_port)?;
-                        self.push_interior(t2, s2, cross_port)?;
+                        for (s1, s2) in crossings {
+                            let cross_port = self.uf.alloc();
+                            self.push_interior(t1, s1, cross_port)?;
+                            self.push_interior(t2, s2, cross_port)?;
+                        }
                     }
                 }
             }
@@ -811,7 +1051,7 @@ impl PourScan {
         project: &Project,
         lands: &[Land],
         island_lands: &[usize],
-        island_tracks: &[usize],
+        island_tracks: &[&Strand<'_>],
         island_vias: &[usize],
         added: &BTreeSet<Uuid>,
     ) -> BTreeSet<Uuid> {
@@ -820,10 +1060,7 @@ impl PourScan {
         if zones.is_empty() {
             return touching;
         }
-        let tracks = island_tracks
-            .iter()
-            .filter_map(|&ti| project.board.tracks.get(ti))
-            .map(|track| (track.id, Some(track.layer), PadContour::capsule(track.start, track.end, track.width_nm as f64 / 2.)));
+        let tracks = island_tracks.iter().map(|strand| (strand.id(), Some(strand.layer()), strand.contour()));
         let vias = island_vias
             .iter()
             .filter_map(|&vi| project.board.vias.get(vi))
@@ -904,7 +1141,8 @@ impl PourScan {
 /// Borrowed board data and island membership for one loop-removal solve.
 struct IslandContext<'a> {
     lands: &'a [Land],
-    tracks: &'a [Track],
+    /// Straight and circular tracks; `island_tracks` holds indexes into it.
+    tracks: &'a [Strand<'a>],
     vias: &'a [Via],
     local_nets: &'a LocalNets,
     /// Board-local net memberships held by island items that always survive.
@@ -913,6 +1151,7 @@ struct IslandContext<'a> {
     island_lands: &'a [usize],
     island_tracks: &'a [usize],
     island_vias: &'a [usize],
+    /// New route tracks only, excluding displaced legs.
     added_tracks: &'a BTreeSet<Uuid>,
     added_vias: &'a BTreeSet<Uuid>,
     displaced_tracks: &'a BTreeSet<Uuid>,
@@ -922,13 +1161,16 @@ struct IslandContext<'a> {
     pour_items: &'a BTreeSet<Uuid>,
     /// Materialized split tails already accepted on earlier islands in this edit.
     prior_split_tails: &'a [AcceptedSplitTail],
+    /// The edit checked compound clearance on the unsplit candidate.
+    compound: bool,
     new_width_nm: i64,
     remove_vias: bool,
 }
 
 impl IslandContext<'_> {
     /// Build the topological graph for one island and remove eligible redundant old chains
-    /// inside each `added`-containing biconnected block.
+    /// inside each `added`-containing biconnected block. Keep the island if a split
+    /// would invalidate the compound edit's clearance check.
     async fn solve_async(&self) -> Result<IslandOutcome, CommandError> {
         let lands = self.lands;
         let tracks = self.tracks;
@@ -936,7 +1178,6 @@ impl IslandContext<'_> {
         let island_lands = self.island_lands;
         let island_tracks = self.island_tracks;
         let island_vias = self.island_vias;
-        let added_tracks = self.added_tracks;
         let added_vias = self.added_vias;
         let displaced_tracks = self.displaced_tracks;
         let displaced_vias = self.displaced_vias;
@@ -991,15 +1232,16 @@ impl IslandContext<'_> {
                 yield_unit().await;
             }
             if let Some(track) = tracks.get(ti) {
-                let radius = track.width_nm as f64 / 2.;
-                let contour = PadContour::capsule(track.start, track.end, radius);
+                let radius = track.width_nm() as f64 / 2.;
+                let contour = track.contour();
                 bounds.push(contour.bounds());
                 contours.push(contour);
-                layers.push(Some(vec![track.layer]));
-                start_caps.push(PadContour::capsule(track.start, track.start, radius));
-                end_caps.push(PadContour::capsule(track.end, track.end, radius));
-                track_is_added.push(added_tracks.contains(&track.id));
-                track_is_displaced.push(displaced_tracks.contains(&track.id));
+                layers.push(Some(vec![track.layer()]));
+                let [start, end] = track.ends();
+                start_caps.push(PadContour::capsule(start, start, radius));
+                end_caps.push(PadContour::capsule(end, end, radius));
+                track_is_added.push(self.added_tracks.contains(&track.id()));
+                track_is_displaced.push(displaced_tracks.contains(&track.id()));
             }
         }
 
@@ -1198,6 +1440,10 @@ impl IslandContext<'_> {
         let mut sub_edge_count: Vec<usize> = vec![0; n_tracks];
         let mut splittable: Vec<bool> = vec![false; n_tracks];
         let mut track_sub_edges: Vec<Vec<(Point, Point)>> = vec![Vec::new(); n_tracks];
+        // Old tracks so short that both ends touch the same neighbor, by that vertex. They join
+        // nothing, so they are in no chain. An arc around most of a circle is no such stub: it is
+        // copper of its own, and the connectivity check below keeps what it hangs on.
+        let mut stubs: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
         let mut split_steps = 0usize;
         for (local_ti, &is_added) in track_is_added.iter().enumerate() {
             split_steps = split_steps.saturating_add(1);
@@ -1208,7 +1454,8 @@ impl IslandContext<'_> {
             let is_displaced = track_is_displaced.get(local_ti).copied().unwrap_or(false);
             let vs = vert_of(track_port_base + 2 * local_ti, &mut post_graph.uf, &mut verts);
             let ve = vert_of(track_port_base + 2 * local_ti + 1, &mut post_graph.uf, &mut verts);
-            let mut seq: Vec<(usize, Point)> = vec![(vs, track.start)];
+            let [start, end] = track.ends();
+            let mut seq: Vec<(usize, Point)> = vec![(vs, start)];
             if let Some(slot) = post_graph.interior.get_mut(local_ti) {
                 sort_interior_async(slot, &mut split_steps).await;
                 for &(s, port) in slot.iter() {
@@ -1223,14 +1470,20 @@ impl IslandContext<'_> {
                         vert.has_displaced = true;
                     }
                     if seq.last().map(|&(v, _)| v) != Some(vm) {
-                        seq.push((vm, point_on_track(track, s)));
+                        // Only straight sub-edges can become physical tails. An arc is
+                        // indivisible; its interior ports need only the graph vertex.
+                        let point = match track {
+                            Strand::Straight(line) => point_on_track(line, s),
+                            Strand::Circular(..) => start,
+                        };
+                        seq.push((vm, point));
                     }
                 }
             }
             if seq.last().map(|&(v, _)| v) != Some(ve) {
-                seq.push((ve, track.end));
+                seq.push((ve, end));
             } else if let Some((_, last_pt)) = seq.last_mut() {
-                *last_pt = track.end;
+                *last_pt = end;
             }
             let mut emitted = 0usize;
             let mut all_nonzero = true;
@@ -1244,7 +1497,11 @@ impl IslandContext<'_> {
                     if start_pt == end_pt {
                         all_nonzero = false;
                     }
-                    let length_nm = segment_length_nm(start_pt, end_pt);
+                    let length_nm = match track {
+                        Strand::Straight(_) => segment_length_nm(start_pt, end_pt),
+                        Strand::Circular(..) if emitted == 0 => track.length_nm(),
+                        Strand::Circular(..) => 0,
+                    };
                     edges.push(Edge { u, v, track_local: local_ti, sub_index: emitted, length_nm, is_added, is_displaced });
                     sub_pts.push((start_pt, end_pt));
                     emitted += 1;
@@ -1254,10 +1511,13 @@ impl IslandContext<'_> {
                 *count = emitted;
             }
             if let Some(slot) = splittable.get_mut(local_ti) {
-                *slot = emitted > 0 && all_nonzero && !is_displaced;
+                *slot = matches!(track, Strand::Straight(_)) && emitted > 0 && all_nonzero && !is_displaced;
             }
             if let Some(slot) = track_sub_edges.get_mut(local_ti) {
                 *slot = sub_pts;
+            }
+            if emitted == 0 && !is_added && !is_displaced && !track.loops_back() {
+                stubs.entry(vs).or_default().push(local_ti);
             }
         }
 
@@ -1344,7 +1604,7 @@ impl IslandContext<'_> {
         // so any whole deletion of an island's only board-local assignment is caught here.
         let mut lost_local_net_tracks: Vec<Uuid> = Vec::new();
         let mut finalize_steps = 0usize;
-        for (local_ti, removed_subs) in removed_sub_edges {
+        for (&local_ti, removed_subs) in &removed_sub_edges {
             finalize_steps = finalize_steps.saturating_add(1);
             if finalize_steps.is_multiple_of(WORK_CHUNK) {
                 yield_unit().await;
@@ -1361,9 +1621,9 @@ impl IslandContext<'_> {
             }
             if removed_subs.len() >= total {
                 if self.holds_unsafe_local_net(track) {
-                    lost_local_net_tracks.push(track.id);
+                    lost_local_net_tracks.push(track.id());
                 }
-                outcome.removed_tracks.insert(track.id);
+                outcome.removed_tracks.insert(track.id());
                 continue;
             }
             let mut tail_spans: Vec<(Point, Point)> = Vec::new();
@@ -1394,11 +1654,15 @@ impl IslandContext<'_> {
             }
             if tail_spans.is_empty() {
                 if self.holds_unsafe_local_net(track) {
-                    lost_local_net_tracks.push(track.id);
+                    lost_local_net_tracks.push(track.id());
                 }
-                outcome.removed_tracks.insert(track.id);
+                outcome.removed_tracks.insert(track.id());
             } else {
-                outcome.planned_splits.push(PlannedSplit { local_track: local_ti, original: track.clone(), tail_spans });
+                let Strand::Straight(line) = track else {
+                    // A partial circular chain cannot be materialized. Keep the entire island.
+                    return Ok(IslandOutcome::default());
+                };
+                outcome.planned_splits.push(PlannedSplit { local_track: local_ti, original: (*line).clone(), tail_spans });
             }
         }
 
@@ -1411,6 +1675,8 @@ impl IslandContext<'_> {
             let kept_vias = std::mem::take(&mut outcome.initial_kept_vias);
             return Ok(IslandOutcome { kept_locked, kept_narrower, kept_vias, ..IslandOutcome::default() });
         }
+
+        let kept_stubs = self.remove_stubs_async(&stubs, &verts, &edges, &adj, &removed_sub_edges, &mut outcome).await;
 
         // Verify exact surviving-copper connectivity and split-tail isolation before publishing
         // removals: if deleting the planned old chains or split spans would split any surviving
@@ -1448,6 +1714,7 @@ impl IslandContext<'_> {
                     island_vias,
                     &outcome.planned_splits,
                     self.prior_split_tails,
+                    self.compound,
                 )
                 .await;
             }
@@ -1463,10 +1730,88 @@ impl IslandContext<'_> {
                     kept_vias: initial_kept_vias,
                     ..IslandOutcome::default()
                 };
+                extend_set_async(&mut outcome.kept_locked, kept_stubs.locked).await;
+                extend_set_async(&mut outcome.kept_narrower, kept_stubs.wider).await;
             }
         }
 
         Ok(outcome)
+    }
+
+    /// Remove the `stubs` at vertices that lost every track, via and pad with the planned chains;
+    /// such a stub, for example a small corner arc, is part of the removed path. Returns the ones
+    /// that must stay. They would be left without contact, which cancels the island's removals.
+    async fn remove_stubs_async(
+        &self,
+        stubs: &BTreeMap<usize, Vec<usize>>,
+        verts: &[Vertex],
+        edges: &[Edge],
+        adj: &[Vec<(usize, usize)>],
+        removed_sub_edges: &BTreeMap<usize, BTreeSet<usize>>,
+        outcome: &mut IslandOutcome,
+    ) -> KeptStubs {
+        let mut kept = KeptStubs::default();
+        if removed_sub_edges.is_empty() {
+            return kept;
+        }
+        let strand = |local: usize| self.island_tracks.get(local).and_then(|&index| self.tracks.get(index));
+        let mut steps = 0usize;
+        for (&vertex, stubs) in stubs {
+            steps = steps.saturating_add(1);
+            if steps.is_multiple_of(WORK_CHUNK) {
+                yield_unit().await;
+            }
+            let (Some(vert), Some(neighbors)) = (verts.get(vertex), adj.get(vertex)) else { continue };
+            let mut used = vert.has_pad || vert.has_added || vert.has_displaced || neighbors.is_empty();
+            for &(edge, _) in neighbors {
+                steps = steps.saturating_add(1);
+                if steps.is_multiple_of(WORK_CHUNK) {
+                    yield_unit().await;
+                }
+                used = used
+                    || edges.get(edge).is_none_or(|edge| {
+                        edge.is_added
+                            || edge.is_displaced
+                            || !removed_sub_edges.get(&edge.track_local).is_some_and(|subs| subs.contains(&edge.sub_index))
+                    });
+                if used {
+                    break;
+                }
+            }
+            if used {
+                continue;
+            }
+            for &local in &vert.old_vias {
+                steps = steps.saturating_add(1);
+                if steps.is_multiple_of(WORK_CHUNK) {
+                    yield_unit().await;
+                }
+                if self.island_vias.get(local).and_then(|&index| self.vias.get(index)).is_some_and(|via| !outcome.removed_vias.contains(&via.id)) {
+                    used = true;
+                    break;
+                }
+            }
+            if used {
+                continue;
+            }
+            for &local in stubs {
+                steps = steps.saturating_add(1);
+                if steps.is_multiple_of(WORK_CHUNK) {
+                    yield_unit().await;
+                }
+                let Some(stub) = strand(local) else {
+                    continue;
+                };
+                if self.is_protected_track(stub, false) {
+                    kept.locked.push(stub.id());
+                } else if stub.width_nm() > self.new_width_nm {
+                    kept.wider.push(stub.id());
+                } else {
+                    outcome.removed_tracks.insert(stub.id());
+                }
+            }
+        }
+        kept
     }
 
     /// Compress one `added`-containing block into junction-to-junction chains and solve it in
@@ -1968,7 +2313,7 @@ impl IslandContext<'_> {
                                         yield_unit().await;
                                     }
                                     if let Some(track) = self.island_tracks.get(lt).and_then(|&ti| self.tracks.get(ti)) {
-                                        blocked_narrower.push(track.id);
+                                        blocked_narrower.push(track.id());
                                     }
                                 }
                             }
@@ -2308,10 +2653,10 @@ impl IslandContext<'_> {
                         dst.incomplete_tracks += 1;
                     }
                     if let Some(track) = self.island_tracks.get(lt).and_then(|&ti| self.tracks.get(ti)) {
-                        dst.max_width_nm = dst.max_width_nm.max(track.width_nm);
-                        dst.min_id = dst.min_id.min(track.id);
+                        dst.max_width_nm = dst.max_width_nm.max(track.width_nm());
+                        dst.min_id = dst.min_id.min(track.id());
                         if self.is_protected_track(track, can_split && cnt != total_sub) {
-                            dst.locked_ids.push(track.id);
+                            dst.locked_ids.push(track.id());
                         }
                     }
                 }
@@ -2339,10 +2684,10 @@ impl IslandContext<'_> {
                         && old_cnt != total_sub
                         && new_cnt == total_sub
                         && let Some(track) = self.island_tracks.get(lt).and_then(|&ti| self.tracks.get(ti))
-                        && !track.locked
+                        && !track.locked()
                         && self.holds_unsafe_local_net(track)
                     {
-                        dst.locked_ids.push(track.id);
+                        dst.locked_ids.push(track.id());
                     }
                 }
             }
@@ -2447,10 +2792,10 @@ impl IslandContext<'_> {
                 incomplete_tracks += 1;
             }
             if let Some(track) = self.island_tracks.get(lt).and_then(|&ti| self.tracks.get(ti)) {
-                max_width_nm = max_width_nm.max(track.width_nm);
-                min_id = min_id.min(track.id);
+                max_width_nm = max_width_nm.max(track.width_nm());
+                min_id = min_id.min(track.id());
                 if self.is_protected_track(track, can_split && sub_edge_count.get(lt).copied() != Some(subs.len())) {
-                    locked_ids.push(track.id);
+                    locked_ids.push(track.id());
                 }
             }
         }
@@ -2522,14 +2867,14 @@ impl IslandContext<'_> {
     /// deleted object and does not move it to replacement copper). `partial` marks a splittable
     /// track of which the chain holds only some sub-spans: removing that chain splits the track
     /// and its surviving tails inherit the assignment, so only a lock or pour contact protects it.
-    fn is_protected_track(&self, track: &Track, partial: bool) -> bool {
-        track.locked || self.pour_items.contains(&track.id) || (!partial && self.holds_unsafe_local_net(track))
+    fn is_protected_track(&self, track: &Strand<'_>, partial: bool) -> bool {
+        track.locked() || self.pour_items.contains(&track.id()) || (!partial && self.holds_unsafe_local_net(track))
     }
 
     /// Whether an old track holds a board-local net assignment that no always-surviving island
     /// item (pad, via, added or displaced copper) also carries.
-    fn holds_unsafe_local_net(&self, track: &Track) -> bool {
-        self.local_nets.copper(track.id).is_some_and(|member| !self.safe_local_nets.contains(&member))
+    fn holds_unsafe_local_net(&self, track: &Strand<'_>) -> bool {
+        self.local_nets.copper(track.id()).is_some_and(|member| !self.safe_local_nets.contains(&member))
     }
 
     /// Whether an old via carries a lock, explicit net assignment (including board-local nets)
@@ -3537,7 +3882,7 @@ fn process_contact_pair(
     start_caps: &[PadContour],
     end_caps: &[PadContour],
     lands: &[Land],
-    tracks: &[Track],
+    tracks: &[Strand<'_>],
     vias: &[Via],
     island_lands: &[usize],
     island_tracks: &[usize],
@@ -3628,7 +3973,7 @@ fn record_added_via_contact(
     start_caps: &[PadContour],
     end_caps: &[PadContour],
     lands: &[Land],
-    tracks: &[Track],
+    tracks: &[Strand<'_>],
     vias: &[Via],
     island_lands: &[usize],
     island_tracks: &[usize],
@@ -3666,9 +4011,9 @@ fn record_added_via_contact(
         && !hit_e
         && let Some(track) = island_tracks.get(t).and_then(|&ti| tracks.get(ti))
     {
-        let center = item_center(via_item, lands, vias, island_lands, island_vias);
+        let center = as_f64(item_center(via_item, lands, vias, island_lands, island_vias));
         let hit_port = post_graph.uf.alloc();
-        post_graph.push_interior(t, project_s(track, center), hit_port)?;
+        post_graph.push_interior(t, track.project(center), hit_port)?;
         push_link(via_item, hit_port)?;
     }
     Ok(())
@@ -3832,18 +4177,18 @@ async fn connect_surviving_pair_async(
 /// Lazily resolved contour for an external board copper item tested against split tails.
 enum ExternalContour<'a> {
     Ready(&'a PadContour),
-    Track { start: Point, end: Point, radius: f64 },
     Via { at: Point, radius: f64 },
 }
 
 impl<'a> ExternalContour<'a> {
+    /// Borrow a ready contour or build a via disc once on first use. Start with an empty
+    /// cache for each external item and reuse it only across that item's tail comparisons.
     fn get<'b>(&'a self, cached: &'b mut Option<PadContour>) -> &'b PadContour
     where
         'a: 'b,
     {
         match self {
             Self::Ready(contour) => contour,
-            Self::Track { start, end, radius } => cached.get_or_insert_with(|| PadContour::capsule(*start, *end, *radius)),
             Self::Via { at, radius } => cached.get_or_insert_with(|| round_end(*at, *radius)),
         }
     }
@@ -3920,17 +4265,19 @@ async fn external_touches_any_tail_async(
 
 /// Verify that no materialized split tail creates a new geometric contact with copper outside
 /// the current island (external pads, tracks, vias, or split tails already accepted on earlier
-/// islands). Returns `false` if any new contact is detected or the narrow-phase cap is reached.
+/// islands). Return `false` on a new contact, pair cap, or a compound cut outside the
+/// original centerline: even a fraction of a nanometre can consume the clearance margin.
 #[allow(clippy::too_many_arguments)]
 async fn verify_split_tails_clear_external_copper_async(
     lands: &[Land],
-    tracks: &[Track],
+    tracks: &[Strand<'_>],
     vias: &[Via],
     island_lands: &[usize],
     island_tracks: &[usize],
     island_vias: &[usize],
     planned_splits: &[PlannedSplit],
     prior_split_tails: &[AcceptedSplitTail],
+    compound: bool,
 ) -> bool {
     let mut tail_layers: BTreeSet<Uuid> = BTreeSet::new();
     let mut tail_contours: Vec<PadContour> = Vec::new();
@@ -3949,6 +4296,12 @@ async fn verify_split_tails_clear_external_copper_async(
             steps = steps.saturating_add(1);
             if steps.is_multiple_of(WORK_CHUNK) {
                 yield_unit().await;
+            }
+            // Compound validation ran before cleanup. With unchanged width and layer,
+            // a closed subsegment's capsule is contained in the original, so no gap to
+            // other copper or the board edge can shrink. Test both rounded ends exactly.
+            if compound && ![start, end].into_iter().all(|p| crate::board::geometry::point_on_segment(p, split.original.start, split.original.end)) {
+                return false;
             }
             let contour = PadContour::capsule(start, end, radius);
             let b = contour.bounds();
@@ -4007,7 +4360,14 @@ async fn verify_split_tails_clear_external_copper_async(
         return true;
     }
 
-    let tail_index = if tail_contours.len() >= TAIL_INDEX_THRESHOLD { Some(PairIndex::new_async(&tail_contours, WORK_CHUNK).await) } else { None };
+    let tail_index = if tail_contours.len() >= TAIL_INDEX_THRESHOLD {
+        let index = PairIndex::new_async(&tail_contours, WORK_CHUNK).await;
+        #[cfg(test)]
+        INDEXED_TAILS.set(tail_contours.len());
+        Some(index)
+    } else {
+        None
+    };
     let mut search = Search::default();
     let mut narrow_checks = 0usize;
 
@@ -4047,23 +4407,18 @@ async fn verify_split_tails_clear_external_copper_async(
         if steps.is_multiple_of(WORK_CHUNK) {
             yield_unit().await;
         }
-        if in_island_track.get(ti).copied().unwrap_or(false) || !tail_layers.contains(&track.layer) {
+        if in_island_track.get(ti).copied().unwrap_or(false) || !tail_layers.contains(&track.layer()) {
             continue;
         }
-        let radius = track.width_nm as f64 / 2.;
-        let eb = [
-            track.start.x_nm.min(track.end.x_nm) as f64 - radius,
-            track.start.y_nm.min(track.end.y_nm) as f64 - radius,
-            track.start.x_nm.max(track.end.x_nm) as f64 + radius,
-            track.start.y_nm.max(track.end.y_nm) as f64 + radius,
-        ];
+        let contour = track.contour();
+        let eb = contour.bounds();
         if !boxes_overlap(eb, union_bounds) {
             continue;
         }
         if external_touches_any_tail_async(
-            Some(std::slice::from_ref(&track.layer)),
+            Some(&[track.layer()]),
             eb,
-            ExternalContour::Track { start: track.start, end: track.end, radius },
+            ExternalContour::Ready(&contour),
             &tail_contours,
             &tail_bounds,
             &tail_layer_ids,
@@ -4147,7 +4502,7 @@ async fn verify_surviving_connectivity_async(
     n_vias: usize,
     n_items: usize,
     lands: &[Land],
-    tracks: &[Track],
+    tracks: &[Strand<'_>],
     vias: &[Via],
     island_lands: &[usize],
     island_tracks: &[usize],
@@ -4176,7 +4531,7 @@ async fn verify_surviving_connectivity_async(
         if local_ti > 0 && local_ti.is_multiple_of(WORK_CHUNK) {
             yield_unit().await;
         }
-        if tracks.get(ti).is_some_and(|track| outcome.removed_tracks.contains(&track.id))
+        if tracks.get(ti).is_some_and(|track| outcome.removed_tracks.contains(&track.id()))
             && let Some(slot) = surviving.get_mut(track_port_base + local_ti)
         {
             *slot = false;
@@ -4396,17 +4751,47 @@ fn item_center(item: usize, lands: &[Land], vias: &[Via], island_lands: &[usize]
     Point { x_nm: 0, y_nm: 0 }
 }
 
-/// Normalized projection parameter `s` in `[0, 1]` of `p` onto `track`.
-fn project_s(track: &Track, p: Point) -> f64 {
-    let dx = (track.end.x_nm - track.start.x_nm) as f64;
-    let dy = (track.end.y_nm - track.start.y_nm) as f64;
-    let len2 = dx * dx + dy * dy;
-    if len2 <= 0. {
-        return 0.;
-    }
-    let px = (p.x_nm - track.start.x_nm) as f64;
-    let py = (p.y_nm - track.start.y_nm) as f64;
-    ((px * dx + py * dy) / len2).clamp(0., 1.)
+/// A board point as floating-point nanometres.
+fn as_f64(p: Point) -> (f64, f64) {
+    (p.x_nm as f64, p.y_nm as f64)
+}
+
+/// The positions along `a` and `b` where their centerlines cross: one for two straight tracks,
+/// up to two with a circular one. Strands whose copper meets without their centerlines crossing
+/// give one pair at their closest approach.
+pub(super) fn crossings(a: &Strand<'_>, b: &Strand<'_>) -> Vec<(f64, f64)> {
+    let at = |point: (f64, f64)| (a.project(point), b.project(point));
+    let (points, nearest) = match (a, b) {
+        (Strand::Straight(a), Strand::Straight(b)) => return vec![crossing_params(a, b)],
+        (Strand::Straight(track), Strand::Circular(_, arc)) | (Strand::Circular(_, arc), Strand::Straight(track)) => {
+            let (start, end, (cx, cy)) = (as_f64(track.start), as_f64(track.end), arc.center());
+            let (dx, dy) = (end.0 - start.0, end.1 - start.1);
+            let length2 = (dx * dx + dy * dy).max(1.);
+            // The foot of the circle's center on the line, then half the chord to either side.
+            let foot = ((cx - start.0) * dx + (cy - start.1) * dy) / length2;
+            let distance2 = (start.0 + foot * dx - cx).powi(2) + (start.1 + foot * dy - cy).powi(2);
+            let half = ((arc.radius().powi(2) - distance2).max(0.) / length2).sqrt();
+            let on = |s: f64| (start.0 + s * dx, start.1 + s * dy);
+            let crosses = distance2 <= arc.radius().powi(2);
+            ([foot - half, foot + half].into_iter().filter(|s| crosses && (0. ..=1.).contains(s)).map(on).collect::<Vec<_>>(), on(foot.clamp(0., 1.)))
+        }
+        (Strand::Circular(_, a), Strand::Circular(_, b)) => {
+            let ((ax, ay), (bx, by)) = (a.center(), b.center());
+            let (dx, dy) = (bx - ax, by - ay);
+            let distance = dx.hypot(dy).max(1.);
+            let along = (distance * distance + a.radius().powi(2) - b.radius().powi(2)) / (2. * distance);
+            let half2 = a.radius().powi(2) - along * along;
+            let half = half2.max(0.).sqrt();
+            let on = |along: f64, side: f64| (ax + (along * dx - side * dy) / distance, ay + (along * dy + side * dx) / distance);
+            (if half2 >= 0. { vec![on(along, half), on(along, -half)] } else { Vec::new() }, on(a.radius(), 0.))
+        }
+    };
+    let on_sweep = |strand: &Strand<'_>, (x, y): (f64, f64)| match strand {
+        Strand::Straight(_) => true,
+        Strand::Circular(_, arc) => arc.contains_angle((y - arc.center().1).atan2(x - arc.center().0)),
+    };
+    let crossed: Vec<_> = points.into_iter().filter(|point| on_sweep(a, *point) && on_sweep(b, *point)).map(at).collect();
+    if crossed.is_empty() { vec![at(nearest)] } else { crossed }
 }
 
 /// Normalized intersection parameters `(s_a, s_b)` for two crossing track segments.
@@ -4644,4 +5029,50 @@ async fn biconnected_blocks_async(n_verts: usize, adj: &[Vec<(usize, usize)>]) -
     }
 
     blocks
+}
+
+/// Poll only the indexed lookup: neither building the index nor preparing the edit can
+/// contribute a yield. Count both tree visits and exact checks against the shared budget.
+#[test]
+fn indexed_split_tail_walk_yields_at_work_chunk_boundaries() {
+    // Every tail passes all four projection tests, but its end is just over two radii
+    // from the via center. The walk must exhaust the index rather than stop on contact.
+    let tail = PadContour::capsule(Point { x_nm: -200_000, y_nm: 0 }, Point { x_nm: 0, y_nm: 0 }, 50_000.);
+    let via = round_end(Point { x_nm: 95_000, y_nm: 40_000 }, 50_000.);
+    let tails = vec![tail; 2 * WORK_CHUNK];
+    let bounds = vec![tails[0].bounds(); tails.len()];
+    let layers = vec![Uuid::nil(); tails.len()];
+    let index = PairIndex::new(tails.iter());
+    let mut search = Search::default();
+    // Count work independently, including tree visits. Start one step short of a yield
+    // so skipping the first branch suspension cannot hide behind later candidate checks.
+    let target = PairBounds::from_contour(&via);
+    let mut steps = WORK_CHUNK - 1;
+    let mut expected_steps = steps;
+    index.begin(&mut search, 0.);
+    while !matches!(index.next_for(target, &mut search), Hit::Done) {
+        expected_steps += 1;
+    }
+    let mut narrow_checks = 0;
+    {
+        let mut walk = std::pin::pin!(external_touches_any_tail_async(
+            None,
+            via.bounds(),
+            ExternalContour::Ready(&via),
+            &tails,
+            &bounds,
+            &layers,
+            Some(&index),
+            &mut search,
+            &mut narrow_checks,
+            &mut steps,
+        ));
+        let mut context = Context::from_waker(Waker::noop());
+        for chunk in 1..=expected_steps / WORK_CHUNK {
+            assert!(walk.as_mut().poll(&mut context).is_pending(), "missing yield for chunk {chunk}");
+        }
+        assert_eq!(walk.as_mut().poll(&mut context), Poll::Ready(false));
+    }
+    assert_eq!(steps, expected_steps);
+    assert_eq!(narrow_checks, tails.len());
 }

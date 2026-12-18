@@ -105,7 +105,7 @@ pub fn publish(root: &Path, prepared: &impl Publication) -> Result<(), Failure> 
     }
     let directory = Directory::open(root).map_err(|e| before(e.to_string()))?;
     let lock = directory.lock_file(".library-publish.pcbcraft-lock").map_err(|e| before(e.to_string()))?;
-    lock.try_lock().map_err(|e| before(format!("Another publisher is using this library: {e}")))?;
+    crate::try_lock(&lock).map_err(|e| before(format!("Another publisher is using this library: {e}")))?;
     let _lock = Lock(lock);
     let manifest = directory
         .read("library.json", MAX_FILE_BYTES)

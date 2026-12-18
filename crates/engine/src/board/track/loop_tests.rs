@@ -98,6 +98,64 @@ fn reroute(session: &mut Session, layer: Uuid, width_nm: i64, points: &[Point], 
     result["loop_removal"].clone()
 }
 
+/// A two-tail split costs one slot. Its internal via must survive if the split cannot fit.
+#[test]
+fn split_and_internal_via_removal_are_atomic_at_track_limit() {
+    for free in [0usize, 1] {
+        let (mut s, front, _) = blank_two_layer_board();
+        add(&mut s, front, DEFAULT_WIDTH_NM, &[at(0, 0), at(20 * MM, 0)]);
+        let original = all_tracks(&s)[0];
+        s.apply(ADD_VIA, &json!({"board": board(&s), "at": at(10 * MM, 0), "expected_revision": s.revision()})).unwrap();
+        let via = all_vias(&s)[0];
+        let points = detour(at(4 * MM, 0), at(16 * MM, 0), 4 * MM);
+        let mut project = s.project().unwrap().clone();
+        let tracks = &mut std::sync::Arc::make_mut(&mut project.board).tracks;
+        for i in 0..MAX_TRACKS - 4 - free {
+            let x = (i % 256) as i64 * 2 * MM;
+            let y = (i / 256) as i64 * MM + 20 * MM;
+            tracks.push(Track {
+                id: Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_0000 | i as u128),
+                layer: front,
+                width_nm: DEFAULT_WIDTH_NM,
+                start: at(x, y),
+                end: at(x + MM, y),
+                locked: false,
+            });
+        }
+        tracks.sort_by_key(|track| track.id);
+        s.open_snapshot(std::sync::Arc::new(project));
+        let before = all_tracks(&s);
+        assert_eq!(before.len() + 3, MAX_TRACKS - free);
+        let report = reroute(&mut s, front, DEFAULT_WIDTH_NM, &points, false);
+        let after = all_tracks(&s);
+        assert_eq!(after.len(), MAX_TRACKS);
+        assert_eq!(report["added_tracks"].as_array().unwrap().len(), 3);
+        assert_eq!(report["changed"], free == 1);
+        if free == 0 {
+            assert!(after.contains(&original));
+            assert_eq!(all_vias(&s), vec![via]);
+            assert_eq!(report["removed_tracks"], json!([]));
+            assert_eq!(report["removed_vias"], json!([]));
+            assert_eq!(report["split_tracks"], json!([]));
+        } else {
+            assert!(!after.contains(&original));
+            assert!(all_vias(&s).is_empty());
+            assert_eq!(report["removed_tracks"], json!([original]));
+            assert_eq!(report["removed_vias"], json!([via]));
+            assert_eq!(report["split_tracks"][0]["kept_tracks"].as_array().unwrap().len(), 2);
+        }
+
+        // One undo restores the same unsplit island at either capacity boundary.
+        let after_vias = all_vias(&s);
+        s.apply("edit.undo", &Value::Null).unwrap();
+        assert_eq!(all_tracks(&s), before);
+        assert_eq!(all_vias(&s), vec![via]);
+        s.apply("edit.redo", &Value::Null).unwrap();
+        assert_eq!(all_tracks(&s), after);
+        assert_eq!(all_vias(&s), after_vias);
+    }
+}
+
 /// Done test: routing a new path parallel to an old one removes the old redundant segments
 /// in the same undo step, keeps pad connectivity unchanged, and survives save/reopen.
 #[test]
@@ -1619,7 +1677,7 @@ fn interior_contact_on_added_segment_preserves_existing_via_and_matches_split_ro
     let mut ib = super::IslandBuilder::new(&lands, &cand_arc.board.tracks, &cand_arc.board.vias);
     while !ib.step(usize::MAX) {}
     let (_, members) = ib.finish(&lands, &cand_arc.board.tracks, &cand_arc.board.vias);
-    let mut planner = super::loops::Planner::new(cand_arc, lands, members, added, BTreeSet::new(), true);
+    let mut planner = super::loops::Planner::new(cand_arc.clone(), cand_arc, lands, members, added, None, true);
     let (cleaned, report_ml) = loop {
         if let Some(done) = planner.step(usize::MAX) {
             break done.unwrap();
@@ -2364,7 +2422,7 @@ fn general_peeling_matches_reference_greedy_removal_order() {
         let mut ib = super::IslandBuilder::new(&lands, &cand_arc.board.tracks, &cand_arc.board.vias);
         while !ib.step(usize::MAX) {}
         let (_, members) = ib.finish(&lands, &cand_arc.board.tracks, &cand_arc.board.vias);
-        let mut planner = super::loops::Planner::new(cand_arc, lands, members, added, BTreeSet::new(), true);
+        let mut planner = super::loops::Planner::new(cand_arc.clone(), cand_arc, lands, members, added, None, true);
         let (cleaned, report) = loop {
             if let Some(done) = planner.step(usize::MAX) {
                 break done.unwrap();
@@ -3191,13 +3249,33 @@ fn bounded_cooperative_yields_for_mid_segment_splits() {
     let actual = prepared.loop_removal().unwrap().report(board(&s_step), false);
     assert_eq!(actual["changed"], expected["changed"]);
     assert_eq!(actual["removed_tracks"], expected["removed_tracks"]);
-    assert_eq!(actual["split_tracks"].as_array().unwrap().len(), split_len);
     assert_eq!(actual["added_tracks"].as_array().unwrap().len(), expected["added_tracks"].as_array().unwrap().len());
     let mut s_commit = s_step;
     s_commit.commit_copper_edit(prepared).unwrap();
     let tracks_step = tests::view(&s_commit).tracks();
     assert_eq!(tracks_step.len(), tracks_sync.len());
     assert!(tracks_step.windows(2).all(|pair| pair[0].id < pair[1].id), "committed tracks must stay strictly sorted");
+    // Each run allocates fresh tail IDs. Compare their geometry under the stable
+    // original IDs, keeping duplicate spans and ignoring direction and UUID order.
+    let split_geometry = |report: &Value, tracks: &[Track]| {
+        let mut splits = BTreeMap::new();
+        for entry in report["split_tracks"].as_array().unwrap() {
+            let original: Uuid = serde_json::from_value(entry["original"].clone()).unwrap();
+            let mut spans = Vec::new();
+            for kept in entry["kept_tracks"].as_array().unwrap() {
+                let id: Uuid = serde_json::from_value(kept.clone()).unwrap();
+                let tail = &tracks[tracks.binary_search_by_key(&id, |track| track.id).expect("missing committed tail")];
+                let mut ends = [pt_key(tail.start), pt_key(tail.end)];
+                ends.sort_unstable();
+                spans.push(ends);
+            }
+            assert!(!spans.is_empty());
+            spans.sort_unstable();
+            assert!(splits.insert(original, spans).is_none(), "duplicate split for {original}");
+        }
+        splits
+    };
+    assert_eq!(split_geometry(&actual, tracks_step), split_geometry(&expected, tracks_sync));
     let step_nets = &s_commit.project().unwrap().board.local_nets;
     assert!(step_nets.rows().windows(2).all(|pair| pair[0] < pair[1]), "committed local_nets.rows must stay strictly sorted");
     assert_eq!(step_nets.rows().len(), sync_nets.rows().len());
@@ -4841,6 +4919,73 @@ fn via_inspection_rebuilds_when_loop_removal_changes_candidate_and_reuses_when_u
     }
 }
 
+/// Moving a via leaves 200000.077 nm to the original but only 199999.637 nm to the
+/// rounded tail. Shift the pickup leg 7 nm in X for an exact cut at the same via gap.
+#[test]
+fn compound_loop_cleanup_preserves_moved_via_clearance() {
+    let start = at(0, 0);
+    let end = at(12_000_000, 5_000_000);
+    let before = at(2_200_003, 3_000_000);
+    let moved = at(2_200_003, 1_647_918);
+    let gap = |a, b| segment_distance(a, b, moved, moved) - 475_000.;
+    let clearance = crate::board::drc::DEFAULT_CLEARANCE_NM as f64;
+    assert!(gap(start, end) >= clearance);
+    assert!(gap(start, at(2_582_694, 1_076_123)) < clearance);
+
+    for (dx, split) in [(0, false), (7, true)] {
+        let (mut s, front, _) = blank_two_layer_board();
+        add(&mut s, front, 250_000, &[start, end]);
+        let original = all_tracks(&s)[0];
+        s.apply(
+            ADD_VIA,
+            &json!({
+                "board": board(&s), "at": before, "via_diameter_nm": 700_000, "via_drill_nm": 300_000, "expected_revision": s.revision(),
+            }),
+        )
+        .unwrap();
+        let via = all_vias(&s)[0];
+        let revision = s.revision();
+        let mut params = json!({
+            "board": board(&s), "layer": front, "width_nm": 250_000,
+            "points": [at(2_650_001 + dx, 914_586), at(3_150_001 + dx, -285_414), end],
+            "remove_loops": true, "dry_run": true, "expected_revision": revision,
+        });
+        if !split {
+            // An ordinary route may round this cut. Explicit empty replacements still
+            // request compound validation even though no neighbor ID was displaced.
+            assert_eq!(s.execute(ADD_TRACKS, &params).unwrap()["loop_removal"]["changed"], true);
+            let mut compound = params.clone();
+            compound["replacements"] = json!([]);
+            assert_eq!(s.execute(ADD_TRACKS, &compound).unwrap()["loop_removal"]["changed"], false);
+        }
+        params["via_moves"] = json!([{"via": via, "at": moved}]);
+        for dry_run in [true, false] {
+            params["dry_run"] = json!(dry_run);
+            let result = s.execute(ADD_TRACKS, &params).unwrap();
+            let report = &result["loop_removal"];
+            assert_eq!(report["changed"], split, "{report}");
+            assert_eq!(report["added_tracks"].as_array().unwrap().len(), 2);
+            assert_eq!(report["added_vias"], json!([]));
+            assert_eq!(report["removed_tracks"], if split { json!([original]) } else { json!([]) });
+            assert_eq!(report["split_tracks"].as_array().unwrap().len(), usize::from(split));
+            if dry_run {
+                assert_eq!(s.revision(), revision);
+                assert_eq!(all_tracks(&s), vec![original]);
+                assert_eq!(tests::view(&s).vias()[0].at, before);
+            }
+        }
+        assert_eq!(s.revision(), revision + 1);
+        assert_eq!(all_vias(&s), vec![via]);
+        let view = tests::view(&s);
+        assert_eq!(view.vias()[0].at, moved);
+        assert_eq!(view.tracks().len(), 3);
+        let survivor = view.tracks().iter().find(|track| track.start == start).unwrap();
+        assert_eq!(survivor.id != original, split);
+        assert_eq!(survivor.end, if split { at(2_582_700, 1_076_125) } else { end });
+        assert!(view.tracks().iter().all(|track| gap(track.start, track.end) >= clearance));
+    }
+}
+
 /// Regression: `point_on_track` rounds split coordinates independently, so a rounded split tail
 /// can step off the original centerline and overlap nearby copper outside the original island.
 /// Loop removal must check materialized tail geometry against external copper (vias, tracks, pads)
@@ -5055,8 +5200,8 @@ fn rounded_split_tail_new_contact_with_external_copper_cancels_removal() {
         assert!(all_tracks(&s).contains(&old_id));
     }
 
-    // 4) Indexed split-tail check (>= 16 materialized tails) catches a new external-via contact
-    //    and yields cooperatively under budget = 1; shifting the via +1 nm in Y lets all splits run.
+    // 4) Indexed split-tail check (>= 16 materialized tails) catches a new external-via contact;
+    //    shifting the via +1 nm in Y lets all splits run. The private walk test checks yields.
     for (shift_y, expect_changed) in [(0i64, false), (1i64, true)] {
         let (mut s, front, _) = blank_two_layer_board();
         let rows = 10usize;
@@ -5113,15 +5258,14 @@ fn rounded_split_tail_new_contact_with_external_copper_cancels_removal() {
             "remove_loops": true,
             "expected_revision": s.revision(),
         });
+        loops::INDEXED_TAILS.set(0);
         let mut job = s.prepare_copper_edit(ADD_TRACKS, &params).unwrap();
-        let mut steps = 0usize;
-        loop {
-            steps += 1;
-            if job.step(1) {
-                break;
-            }
+        let mut polls = 1;
+        while !job.step(1) {
+            polls += 1;
         }
-        assert!(steps > 1, "indexed split-tail check must yield cooperatively under budget = 1 (shift_y={shift_y}), got {steps} step(s)");
+        assert!(polls > 1, "indexed cleanup must yield at budget one (shift_y={shift_y})");
+        assert_eq!(loops::INDEXED_TAILS.get(), baseline_tails, "indexed tail count at shift_y={shift_y}");
         let prepared = job.take_result().unwrap().unwrap();
         let report = prepared.loop_removal().unwrap().report(board(&s), false);
         assert_eq!(report["changed"], expect_changed, "indexed tails shift_y={shift_y}: {report}");
@@ -5205,7 +5349,7 @@ fn rounded_split_tail_earlier_island_accepted_tail_cancels_later_island() {
         assert!(members[0].contains(&(lands.len() + t1_idx)), "island 1 must come first in members");
 
         let added: BTreeSet<Uuid> = [r1_a, r1_b, r2_a, r2_b].into_iter().collect();
-        let mut planner = loops::Planner::new(candidate, std::sync::Arc::new(lands), members, added, BTreeSet::new(), true);
+        let mut planner = loops::Planner::new(candidate.clone(), candidate, std::sync::Arc::new(lands), members, added, None, true);
         let (updated, report) = loop {
             if let Some(res) = planner.step(1) {
                 break res.unwrap();
@@ -5548,4 +5692,426 @@ fn loop_removal_preview_reports_exact_split_middle_span_and_outer_tails() {
     assert_eq!(cut.track, trunk.id);
     let (c0, c1) = if cut.start.x_nm <= cut.end.x_nm { (cut.start, cut.end) } else { (cut.end, cut.start) };
     assert_eq!((c0, c1), (cut_a, cut_b));
+}
+
+/// Round the corner that `points` makes, on a track routed for this with `width_nm`. Returns the
+/// straight tracks and the arcs of the result.
+fn add_rounded(session: &mut Session, layer: Uuid, width_nm: i64, points: &[Point], radius_nm: i64) -> (Vec<Uuid>, Vec<Uuid>) {
+    let (tracks, arcs) = (all_tracks(session), all_arcs(session));
+    add(session, layer, width_nm, points);
+    let added: Vec<Uuid> = all_tracks(session).into_iter().filter(|id| !tracks.contains(id)).collect();
+    let params = json!({"board":board(session),"tracks":added,"radius_nm":radius_nm,"expected_revision":session.revision()});
+    session.apply(crate::board::round_corners::ROUND_CORNERS, &params).unwrap();
+    let new = |ids: Vec<Uuid>, old: Vec<Uuid>| ids.into_iter().filter(|id| !old.contains(id)).collect::<Vec<_>>();
+    let result = (new(all_tracks(session), tracks), new(all_arcs(session), arcs));
+    assert_eq!((result.0.len(), result.1.len()), (points.len() - 1, points.len() - 2));
+    result
+}
+
+fn all_arcs(session: &Session) -> Vec<Uuid> {
+    tests::view(session).arc_tracks().iter().map(|arc| arc.id).collect()
+}
+
+/// The IDs of one report field, in order.
+fn ids(report: &Value, field: &str) -> Vec<Uuid> {
+    serde_json::from_value(report[field].clone()).unwrap()
+}
+
+fn sorted(mut ids: Vec<Uuid>) -> Vec<Uuid> {
+    ids.sort_unstable();
+    ids
+}
+
+/// A single cleanup can trim both straight legs and remove the intervening arc whole, whether the
+/// arc spans a wide radius or collapses to a stub-sized corner inside the straight legs' round ends.
+#[test]
+fn split_straight_legs_around_a_removed_arc() {
+    for radius_nm in [2 * MM, DEFAULT_WIDTH_NM / 2] {
+        let (mut s, front, _) = blank_two_layer_board();
+        let (straight, arcs) = add_rounded(&mut s, front, DEFAULT_WIDTH_NM, &[at(0, 0), at(20 * MM, 0), at(20 * MM, 20 * MM)], radius_nm);
+        assert_eq!((straight.len(), arcs.len()), (2, 1), "radius {radius_nm}");
+        let route = [at(4 * MM, 0), at(4 * MM, 16 * MM), at(20 * MM, 16 * MM)];
+        let revision = s.revision();
+        let preview = reroute(&mut s, front, DEFAULT_WIDTH_NM, &route, true);
+        assert_eq!(s.revision(), revision, "dry run edits nothing for radius {radius_nm}");
+        let report = reroute(&mut s, front, DEFAULT_WIDTH_NM, &route, false);
+        assert_eq!(s.revision(), revision + 1, "single undo step for radius {radius_nm}");
+        for rep in [&preview, &report] {
+            assert_eq!(rep["changed"], true, "radius {radius_nm}: {rep}");
+            assert_eq!(ids(rep, "removed_arcs"), arcs, "radius {radius_nm}");
+            assert_eq!(ids(rep, "removed_tracks"), sorted(straight.clone()), "radius {radius_nm}");
+            assert_eq!(rep["split_tracks"].as_array().unwrap().len(), 2, "radius {radius_nm}");
+        }
+        assert_eq!((all_tracks(&s).len(), all_arcs(&s).len()), (4, 0), "radius {radius_nm}");
+        s.apply("edit.undo", &json!({})).unwrap();
+        assert_eq!(all_tracks(&s), sorted(straight), "radius {radius_nm}");
+        assert_eq!(all_arcs(&s), arcs, "radius {radius_nm}");
+        s.apply("edit.redo", &json!({})).unwrap();
+        assert_eq!((all_tracks(&s).len(), all_arcs(&s).len()), (4, 0), "radius {radius_nm}");
+    }
+}
+
+/// Splitting straight legs across a short straight corner stub deletes the stub when eligible, and
+/// cancels the island's cleanup with the stub reported when it is locked or wider (lock takes
+/// precedence over width).
+#[test]
+fn split_straight_legs_around_a_straight_corner_stub_respects_lock_and_width() {
+    let step = DEFAULT_WIDTH_NM / 4;
+    let route = [at(4 * MM, 0), at(4 * MM, 16 * MM), at(20 * MM, 16 * MM)];
+    let cases = [(false, DEFAULT_WIDTH_NM), (true, DEFAULT_WIDTH_NM), (false, 2 * DEFAULT_WIDTH_NM), (true, 2 * DEFAULT_WIDTH_NM)];
+    for (locked, stub_width_nm) in cases {
+        let (mut s, front, _) = blank_two_layer_board();
+        add(&mut s, front, DEFAULT_WIDTH_NM, &[at(0, 0), at(20 * MM - step, 0)]);
+        let leg1 = all_tracks(&s)[0];
+        add(&mut s, front, stub_width_nm, &[at(20 * MM - step, 0), at(20 * MM, step)]);
+        let stub = all_tracks(&s).into_iter().find(|&id| id != leg1).unwrap();
+        add(&mut s, front, DEFAULT_WIDTH_NM, &[at(20 * MM, step), at(20 * MM, 20 * MM)]);
+        let leg2 = all_tracks(&s).into_iter().find(|&id| id != leg1 && id != stub).unwrap();
+        let original = sorted(vec![leg1, stub, leg2]);
+        if locked {
+            let params = json!({"board":board(&s),"tracks":[stub],"locked":true,"expected_revision":s.revision()});
+            s.apply(SET_COPPER_LOCKED, &params).unwrap();
+        }
+        let report = reroute(&mut s, front, DEFAULT_WIDTH_NM, &route, false);
+        let wider = stub_width_nm > DEFAULT_WIDTH_NM;
+        if !locked && !wider {
+            assert_eq!(report["changed"], true, "{report}");
+            assert_eq!(ids(&report, "removed_tracks"), original);
+            assert_eq!(report["split_tracks"].as_array().unwrap().len(), 2);
+            assert_eq!(ids(&report, "kept_locked"), Vec::<Uuid>::new());
+            assert_eq!(ids(&report, "kept_narrower"), Vec::<Uuid>::new());
+            assert_eq!(all_tracks(&s).len(), 4);
+            s.apply("edit.undo", &json!({})).unwrap();
+            assert_eq!(all_tracks(&s), original);
+        } else {
+            assert_eq!(report["changed"], false, "locked={locked} wider={wider}: {report}");
+            assert_eq!(ids(&report, "removed_tracks"), Vec::<Uuid>::new());
+            assert_eq!(report["split_tracks"].as_array().unwrap().len(), 0);
+            assert_eq!(ids(&report, "kept_locked"), if locked { vec![stub] } else { Vec::new() });
+            assert_eq!(ids(&report, "kept_narrower"), if !locked && wider { vec![stub] } else { Vec::new() });
+            let after = all_tracks(&s);
+            assert!(original.iter().all(|id| after.contains(id)));
+            assert_eq!(after.len(), 5);
+        }
+    }
+}
+
+/// Displaced copper touching a corner stub keeps that stub intact even while both surrounding
+/// straight legs split.
+#[test]
+fn displaced_copper_touching_corner_stub_keeps_stub_intact() {
+    // 1) A same-net displaced track bends from the route's middle vertex to the corner vertex:
+    // both straight legs split, while the displaced track keeps the stub-sized corner arc intact.
+    {
+        let mut s = tests::routed_fixture();
+        let front = tests::copper_layers(&s)[0];
+        let target = s.project().unwrap().inspect_net_registry().unwrap()["nets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["name"].as_str() == Some("ACCEPTED"))
+            .map(|row| json!({"kind": "derived", "anchor": row["anchor"]}))
+            .unwrap();
+        let (straight, arcs) =
+            add_rounded(&mut s, front, DEFAULT_WIDTH_NM, &[at(30 * MM, 30 * MM), at(50 * MM, 30 * MM), at(50 * MM, 50 * MM)], DEFAULT_WIDTH_NM / 2);
+        s.apply(ADD_VIA, &json!({"board":board(&s),"at":at(30 * MM, 30 * MM),"expected_revision":s.revision()})).unwrap();
+        let net_via = all_vias(&s)[0];
+        s.apply(ADD_VIA, &json!({"board":board(&s),"at":at(34 * MM, 46 * MM),"expected_revision":s.revision()})).unwrap();
+        let anchor_via = all_vias(&s).into_iter().find(|&id| id != net_via).unwrap();
+        s.apply(crate::SET_VIA_NET, &json!({"vias": [net_via, anchor_via], "target": target, "expected_revision": s.revision()})).unwrap();
+        add(&mut s, front, DEFAULT_WIDTH_NM, &[at(34 * MM, 46 * MM), at(34 * MM, 54 * MM)]);
+        let displaced = all_tracks(&s).into_iter().find(|id| !straight.contains(id)).unwrap();
+        let params = json!({
+            "board": board(&s),
+            "layer": front,
+            "width_nm": DEFAULT_WIDTH_NM,
+            "points": [at(34 * MM, 30 * MM), at(34 * MM, 46 * MM), at(50 * MM, 46 * MM)],
+            "replacements": [{
+                "track": displaced,
+                "points": [at(34 * MM, 46 * MM), at(50 * MM, 30 * MM), at(56 * MM, 30 * MM), at(56 * MM, 54 * MM), at(34 * MM, 54 * MM)],
+            }],
+            "merge_same_net": true,
+            "remove_loops": true,
+            "expected_revision": s.revision(),
+        });
+        let report = s.execute(ADD_TRACKS, &params).unwrap()["loop_removal"].clone();
+        assert_eq!(report["changed"], true, "{report}");
+        assert_eq!(ids(&report, "removed_tracks"), sorted(straight));
+        assert_eq!(ids(&report, "removed_arcs"), Vec::<Uuid>::new());
+        assert_eq!(report["split_tracks"].as_array().unwrap().len(), 2);
+        assert_eq!(all_arcs(&s), arcs);
+        assert!(all_tracks(&s).contains(&displaced));
+    }
+
+    // 2) A displaced via at the corner vertex keeps the stub-sized corner arc intact while both
+    // front straight legs split (exercised at the planner level because `pcb.add_tracks` refuses
+    // moving a via onto an un-replaced track or arc under `retained_land_contact`).
+    {
+        let (mut s, front, back) = blank_two_layer_board();
+        let (straight, arcs) = add_rounded(&mut s, front, DEFAULT_WIDTH_NM, &[at(0, 0), at(20 * MM, 0), at(20 * MM, 20 * MM)], DEFAULT_WIDTH_NM / 2);
+        s.apply(ADD_VIA, &json!({"board":board(&s),"at":at(20 * MM, 0),"expected_revision":s.revision()})).unwrap();
+        let moved_via = all_vias(&s)[0];
+        s.apply(ADD_VIA, &json!({"board":board(&s),"at":at(4 * MM, 16 * MM),"expected_revision":s.revision()})).unwrap();
+        let anchor_via = all_vias(&s).into_iter().find(|&id| id != moved_via).unwrap();
+        add(&mut s, back, DEFAULT_WIDTH_NM, &[at(4 * MM, 16 * MM), at(20 * MM, 0)]);
+        let follower = all_tracks(&s).into_iter().find(|id| !straight.contains(id)).unwrap();
+        let before_route = all_tracks(&s);
+        add(&mut s, front, DEFAULT_WIDTH_NM, &[at(4 * MM, 0), at(4 * MM, 16 * MM), at(20 * MM, 16 * MM)]);
+        let added: BTreeSet<Uuid> = all_tracks(&s).into_iter().filter(|id| !before_route.contains(id)).collect();
+        let displaced: BTreeSet<Uuid> = [moved_via, follower].into_iter().collect();
+        let candidate = std::sync::Arc::new(s.project().unwrap().clone());
+        let view = candidate.board_view(candidate.board_target().unwrap()).unwrap();
+        let lands = super::lands(view);
+        let total = lands.len() + view.tracks().len() + view.vias().len() + view.arc_tracks().len();
+        let members = vec![(0..total).collect()];
+        let mut planner = loops::Planner::new(candidate.clone(), candidate, std::sync::Arc::new(lands), members, added, Some(displaced), true);
+        let (updated, report) = loop {
+            if let Some(res) = planner.step(64) {
+                break res.unwrap();
+            }
+        };
+        assert!(report.changed(), "{report:?}");
+        assert_eq!(report.removed_tracks, sorted(straight));
+        assert!(report.removed_arcs.is_empty());
+        assert!(report.removed_vias.is_empty());
+        assert_eq!(report.split_tracks.len(), 2);
+        assert_eq!(updated.board.arcs.iter().map(|a| a.id).collect::<Vec<_>>(), arcs);
+        let mut vias_after: Vec<Uuid> = updated.board.vias.iter().map(|v| v.id).collect();
+        vias_after.sort_unstable();
+        assert_eq!(vias_after, sorted(vec![anchor_via, moved_via]));
+    }
+
+    // 3) A standalone displaced via at the corner vertex (no displaced track): one straight leg
+    // splits while the other stays to keep the displaced via connected, and the corner arc stays.
+    {
+        let (mut s, front, _) = blank_two_layer_board();
+        let (straight, arcs) = add_rounded(&mut s, front, DEFAULT_WIDTH_NM, &[at(0, 0), at(20 * MM, 0), at(20 * MM, 20 * MM)], DEFAULT_WIDTH_NM / 2);
+        s.apply(ADD_VIA, &json!({"board":board(&s),"at":at(20 * MM, 0),"expected_revision":s.revision()})).unwrap();
+        let moved_via = all_vias(&s)[0];
+        let before_route = all_tracks(&s);
+        add(&mut s, front, DEFAULT_WIDTH_NM, &[at(4 * MM, 0), at(4 * MM, 16 * MM), at(20 * MM, 16 * MM)]);
+        let added: BTreeSet<Uuid> = all_tracks(&s).into_iter().filter(|id| !before_route.contains(id)).collect();
+        let displaced: BTreeSet<Uuid> = [moved_via].into_iter().collect();
+        let candidate = std::sync::Arc::new(s.project().unwrap().clone());
+        let view = candidate.board_view(candidate.board_target().unwrap()).unwrap();
+        let lands = super::lands(view);
+        let total = lands.len() + view.tracks().len() + view.vias().len() + view.arc_tracks().len();
+        let members = vec![(0..total).collect()];
+        let mut planner = loops::Planner::new(candidate.clone(), candidate, std::sync::Arc::new(lands), members, added, Some(displaced), true);
+        let (updated, report) = loop {
+            if let Some(res) = planner.step(64) {
+                break res.unwrap();
+            }
+        };
+        assert!(report.changed(), "{report:?}");
+        assert_eq!(report.removed_tracks.len(), 1);
+        assert!(straight.contains(&report.removed_tracks[0]));
+        assert!(report.removed_arcs.is_empty());
+        assert!(report.removed_vias.is_empty());
+        assert_eq!(report.split_tracks.len(), 1);
+        assert_eq!(updated.board.arcs.iter().map(|a| a.id).collect::<Vec<_>>(), arcs);
+        assert_eq!(updated.board.vias.iter().map(|v| v.id).collect::<Vec<_>>(), vec![moved_via]);
+    }
+}
+
+/// An arc elsewhere on the board neither stops loop removal nor changes itself.
+#[test]
+fn an_unrelated_arc_does_not_stop_loop_removal() {
+    let mut s = tests::routed_fixture();
+    let front = tests::copper_layers(&s)[0];
+    let pads = accepted_pads(&s);
+    let (straight, arcs) = add_rounded(&mut s, front, DEFAULT_WIDTH_NM, &[at(30 * MM, 30 * MM), at(40 * MM, 30 * MM), at(40 * MM, 40 * MM)], 2 * MM);
+    add(&mut s, front, DEFAULT_WIDTH_NM, &detour(pads[0], pads[1], 6 * MM));
+    let old: Vec<Uuid> = all_tracks(&s).into_iter().filter(|id| !straight.contains(id)).collect();
+
+    let report = reroute(&mut s, front, DEFAULT_WIDTH_NM, &detour(pads[0], pads[1], -4 * MM), false);
+    assert_eq!(ids(&report, "removed_tracks"), sorted(old));
+    assert_eq!(ids(&report, "removed_arcs"), Vec::<Uuid>::new());
+    assert_eq!(all_arcs(&s), arcs);
+}
+
+/// An old path with rounded corners is removed whole, in one undo step, whether its arcs are
+/// longer than the track is wide or vanish inside the round ends beside them.
+#[test]
+fn an_old_path_with_arcs_is_removed_whole() {
+    for radius_nm in [MM, DEFAULT_WIDTH_NM / 2] {
+        let mut s = tests::routed_fixture();
+        let front = tests::copper_layers(&s)[0];
+        let pads = accepted_pads(&s);
+        let (old_tracks, old_arcs) = add_rounded(&mut s, front, DEFAULT_WIDTH_NM, &detour(pads[0], pads[1], 6 * MM), radius_nm);
+        let before = encode_documents(s.snapshot().unwrap()).unwrap();
+        let revision = s.revision();
+
+        let new = detour(pads[0], pads[1], -4 * MM);
+        let preview = reroute(&mut s, front, DEFAULT_WIDTH_NM, &new, true);
+        assert_eq!((s.revision(), &encode_documents(s.snapshot().unwrap()).unwrap()), (revision, &before), "a dry run edits nothing");
+        let report = reroute(&mut s, front, DEFAULT_WIDTH_NM, &new, false);
+        assert_eq!(s.revision(), revision + 1);
+        for report in [&preview, &report] {
+            assert_eq!(report["changed"], true, "radius {radius_nm}: {report}");
+            assert_eq!(ids(report, "removed_tracks"), sorted(old_tracks.clone()), "radius {radius_nm}");
+            assert_eq!(ids(report, "removed_arcs"), sorted(old_arcs.clone()), "radius {radius_nm}");
+        }
+        assert_eq!((all_tracks(&s).len(), all_arcs(&s).len()), (3, 0), "only the new route remains");
+        let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+        assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
+        s.apply("edit.undo", &json!({})).unwrap();
+        assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+    }
+}
+
+/// Short straight tracks that vanish inside the round ends beside them go with their path, and
+/// a locked one keeps the whole path and is named.
+#[test]
+fn a_stub_goes_with_its_path_unless_it_is_locked() {
+    for locked in [false, true] {
+        let mut s = tests::routed_fixture();
+        let front = tests::copper_layers(&s)[0];
+        let pads = accepted_pads(&s);
+        let (a, b, step) = (pads[0], pads[1], DEFAULT_WIDTH_NM / 4);
+        let mut path = detour(a, b, 6 * MM);
+        path.splice(1..2, [at(a.x_nm, 6 * MM - step), at(a.x_nm + step, 6 * MM)]);
+        add(&mut s, front, DEFAULT_WIDTH_NM, &path);
+        let old = all_tracks(&s);
+        let stub = tests::view(&s).tracks().iter().find(|track| track.start == path[1] && track.end == path[2]).unwrap().id;
+        if locked {
+            let params = json!({"board":board(&s),"tracks":[stub],"locked":true,"expected_revision":s.revision()});
+            s.apply(SET_COPPER_LOCKED, &params).unwrap();
+        }
+        let report = reroute(&mut s, front, DEFAULT_WIDTH_NM, &detour(a, b, -4 * MM), false);
+        assert_eq!(ids(&report, "removed_tracks"), if locked { Vec::new() } else { sorted(old) });
+        assert_eq!(ids(&report, "kept_locked"), if locked { vec![stub] } else { Vec::new() });
+    }
+}
+
+/// An arc wider than the new route keeps its path and is reported with it.
+#[test]
+fn a_wider_path_with_arcs_is_kept_and_reported() {
+    let mut s = tests::routed_fixture();
+    let front = tests::copper_layers(&s)[0];
+    let pads = accepted_pads(&s);
+    let (tracks, arcs) = add_rounded(&mut s, front, 2 * DEFAULT_WIDTH_NM, &detour(pads[0], pads[1], 6 * MM), MM);
+    let report = reroute(&mut s, front, DEFAULT_WIDTH_NM, &detour(pads[0], pads[1], -4 * MM), false);
+    assert_eq!(report["changed"], false);
+    assert_eq!(ids(&report, "kept_narrower"), sorted(tracks.into_iter().chain(arcs.clone()).collect()));
+    assert_eq!(all_arcs(&s), arcs);
+}
+
+/// A route that ends partway along an arc leaves that arc whole; only straight tracks can split.
+#[test]
+fn a_route_onto_the_middle_of_an_arc_keeps_the_arc() {
+    let mut s = tests::routed_fixture();
+    let front = tests::copper_layers(&s)[0];
+    let pads = accepted_pads(&s);
+    let (a, b) = (pads[0], pads[1]);
+    let (tracks, arcs) = add_rounded(&mut s, front, DEFAULT_WIDTH_NM, &detour(a, b, 6 * MM), 2 * MM);
+    let middle = tests::view(&s)
+        .arc_tracks()
+        .iter()
+        .find(|arc| arc.start.x_nm.min(arc.end.x_nm) < a.x_nm + MM)
+        .map(|arc| ArcGeometry::from_track(arc).unwrap().midpoint())
+        .unwrap();
+    let report = reroute(&mut s, front, DEFAULT_WIDTH_NM, &[a, at(a.x_nm + 3 * MM, a.y_nm), middle], false);
+    assert_eq!((ids(&report, "removed_tracks"), ids(&report, "removed_arcs")), (Vec::new(), Vec::new()));
+    assert!(tracks.iter().all(|id| all_tracks(&s).contains(id)));
+    assert_eq!(all_arcs(&s), arcs);
+}
+
+/// Crossings with a circular track are placed on both strands, also when a track cuts it twice.
+#[test]
+fn strands_cross_where_their_centerlines_do() {
+    let track =
+        |start: Point, end: Point| Track { id: Uuid::from_u128(1), layer: Uuid::from_u128(2), width_nm: DEFAULT_WIDTH_NM, start, end, locked: false };
+    // The half circle above the center, from (-5, 0) to (5, 0) over (0, -5) mm.
+    let half = crate::board::arc::ArcTrack {
+        id: Uuid::from_u128(1),
+        layer: Uuid::from_u128(2),
+        width_nm: DEFAULT_WIDTH_NM,
+        center: at(0, 0),
+        start: at(-5 * MM, 0),
+        end: at(5 * MM, 0),
+        direction: crate::board::arc::Direction::Clockwise,
+    };
+    let circular = |arc: &crate::board::arc::ArcTrack| -> Box<ArcGeometry> { Box::new(ArcGeometry::from_track(arc).unwrap()) };
+    let arc = loops::Strand::Circular(&half, circular(&half));
+    let near = |found: Vec<(f64, f64)>, expected: &[(f64, f64)]| {
+        assert_eq!(found.len(), expected.len(), "{found:?}");
+        for ((a, b), (x, y)) in found.iter().zip(expected) {
+            assert!((a - x).abs() < 1e-6 && (b - y).abs() < 1e-6, "{found:?} is not {expected:?}");
+        }
+    };
+    let up = track(at(0, 0), at(0, -10 * MM));
+    near(loops::crossings(&loops::Strand::Straight(&up), &arc), &[(0.5, 0.5)]);
+    let through = track(at(-4 * MM, -3 * MM), at(4 * MM, -3 * MM));
+    let turn = (3f64 / 5.).asin() / std::f64::consts::PI;
+    near(loops::crossings(&arc, &loops::Strand::Straight(&through)), &[(turn, 0.), (1. - turn, 1.)]);
+    // The lower half of the circle is not part of the arc, so this one only comes near its end.
+    let below = track(at(-6 * MM, MM), at(-4 * MM, MM));
+    assert_eq!(loops::crossings(&loops::Strand::Straight(&below), &arc).len(), 1);
+    let shifted = crate::board::arc::ArcTrack { center: at(6 * MM, 0), start: at(MM, 0), end: at(11 * MM, 0), ..half.clone() };
+    let meeting = (4f64 / 5.).asin() / std::f64::consts::PI;
+    near(loops::crossings(&arc, &loops::Strand::Circular(&shifted, circular(&shifted))), &[(1. - meeting, meeting)]);
+}
+
+/// An arc around most of a circle, with both ends at the corner of the old path, is copper of its
+/// own and not a short corner. It is never removed with the path, and the path it hangs on stays.
+#[test]
+fn a_ring_on_the_old_path_is_not_taken_for_a_stub() {
+    use crate::board::arc::{ArcTrack, Direction, SET_ARCS};
+    let mut s = tests::routed_fixture();
+    let front = tests::copper_layers(&s)[0];
+    let pads = accepted_pads(&s);
+    let (a, b) = (pads[0], pads[1]);
+    add(&mut s, front, DEFAULT_WIDTH_NM, &detour(a, b, 6 * MM));
+    let old = all_tracks(&s);
+    let outward = (a.x_nm - b.x_nm).signum() * 3 * MM;
+    let ring = [Direction::Clockwise, Direction::Counterclockwise]
+        .map(|direction| ArcTrack {
+            id: Uuid::from_u128(0x1001),
+            layer: front,
+            width_nm: DEFAULT_WIDTH_NM,
+            center: at(a.x_nm + outward, 6 * MM),
+            start: at(a.x_nm, 6 * MM),
+            end: at(a.x_nm, 6 * MM - 1),
+            direction,
+        })
+        .into_iter()
+        .find(|ring| ArcGeometry::from_track(ring).unwrap().sweep() > 6.)
+        .unwrap();
+    s.apply(SET_ARCS, &json!({"board":board(&s),"arcs":[ring],"expected_revision":s.revision()})).unwrap();
+
+    let report = reroute(&mut s, front, DEFAULT_WIDTH_NM, &detour(a, b, -4 * MM), false);
+    assert_eq!((ids(&report, "removed_tracks"), ids(&report, "removed_arcs")), (Vec::new(), Vec::new()));
+    assert_eq!(all_arcs(&s), [ring.id]);
+    assert!(old.iter().all(|id| all_tracks(&s).contains(id)));
+}
+
+/// The inspection prepared with a route describes the board after its loops are removed, with and
+/// without an arc on the board.
+#[test]
+fn prepared_inspection_leaves_out_the_removed_path() {
+    for with_arc in [false, true] {
+        let mut s = tests::routed_fixture();
+        let front = tests::copper_layers(&s)[0];
+        let pads = accepted_pads(&s);
+        if with_arc {
+            add_rounded(&mut s, front, DEFAULT_WIDTH_NM, &[at(30 * MM, 30 * MM), at(40 * MM, 30 * MM), at(40 * MM, 40 * MM)], 2 * MM);
+        }
+        add(&mut s, front, DEFAULT_WIDTH_NM, &detour(pads[0], pads[1], 6 * MM));
+        let count = all_tracks(&s).len();
+        let params = json!({
+            "board": board(&s),
+            "layer": front,
+            "width_nm": DEFAULT_WIDTH_NM,
+            "points": detour(pads[0], pads[1], -4 * MM),
+            "remove_loops": true,
+            "expected_revision": s.revision(),
+        });
+        let mut job = s.prepare_copper_edit(ADD_TRACKS, &params).unwrap().with_via_inspection();
+        while !job.step(64) {}
+        let prepared = job.take_result().unwrap().unwrap();
+        let inspection = s.commit_copper_edit_with_via_inspection(prepared).unwrap();
+        assert_eq!(all_tracks(&s).len(), count, "three tracks replace three");
+        assert_eq!(inspection, s.inspect());
+    }
 }
