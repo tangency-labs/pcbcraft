@@ -32,6 +32,13 @@ enum Column {
 }
 
 impl Column {
+    fn edit_text<'a>(&self, text: &'a str) -> &'a str {
+        match self {
+            Self::Reference | Self::Value => text.trim(),
+            Self::Standard(_) | Self::Named(_) | Self::Footprint => text,
+        }
+    }
+
     /// The grouped edit's field choice. Unlike the label it tells a custom field apart from a
     /// standard column with the same header.
     fn key(&self) -> String {
@@ -253,7 +260,7 @@ impl Table {
                         return None;
                     }
                     let new = old.replace(&self.find, &self.replacement);
-                    (new.trim() != old).then_some((row, new))
+                    (column.edit_text(&new) != old).then_some((row, new))
                 })
                 .collect(),
         }
@@ -276,7 +283,7 @@ impl Table {
         };
         rows.iter()
             .map(|(row, text)| {
-                let value = text.trim();
+                let value = column.edit_text(text);
                 let mut edit = json!({"component": row.component});
                 match column {
                     Column::Reference => edit["reference"] = json!(value),
@@ -396,13 +403,14 @@ impl PcbApp {
         let closing = shell::dialog_width(ctx, "component_table", "Component fields", 1040., |ui| {
             controls::search(ui, ui.make_persistent_id("component_table_filter"), &mut table.filter, "Filter components", "Filter components");
             ui.label(format!("{} components · {} shown · {} selected", rows.len(), shown.len(), targets.len()));
+            let active_row = table.draft.as_ref().and_then(|draft| shown.iter().position(|row| row.component == draft.component));
             let row_click = tables::sortable_table_with_cells(
                 ui,
                 "component_table",
                 &header_refs,
                 &mut table.sort,
                 &entries,
-                ("No matching components", 360.),
+                ("No matching components", 360., active_row),
                 |ui, index, col| {
                     let row = shown[index];
                     let column = &columns[col];
@@ -416,7 +424,8 @@ impl PcbApp {
                     {
                         let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
                         let response = tables::cell_field(ui, &mut draft.value, std::mem::take(&mut draft.opening), &handle);
-                        editing = response.has_focus();
+                        // Widget focus survives switching applications, unlike Response::has_focus.
+                        editing = ctx.memory(|memory| memory.has_focus(response.id));
                         if (editing || response.lost_focus()) && enter {
                             preview = table.draft.take().map(Operation::Inline);
                         }

@@ -117,6 +117,40 @@ fn inline_enter_edits_only_one_cell_and_undo_restores_it() {
 }
 
 #[test]
+fn inline_draft_survives_window_focus_loss_and_scrolling_off_screen() {
+    let mut h = editor();
+    for i in 4..34 {
+        let revision = h.state().session.revision();
+        h.state_mut().run(PLACE_RESISTOR, &json!({"x_nm": i * 10_160_000, "y_nm": 0, "expected_revision": revision}));
+    }
+    open(&mut h);
+    row(&mut h, "R1", Modifiers::NONE);
+    h.key_press(Key::Enter);
+    h.run();
+    h.event(egui::Event::Text("R99".into()));
+    h.run();
+    h.input_mut().focused = false;
+    h.step();
+    h.input_mut().focused = true;
+    h.run();
+    let at = h.get_by_label("R3").rect().center();
+    h.hover_at(at);
+    h.run();
+    h.event(egui::Event::MouseWheel {
+        source: egui::MouseWheelSource::Unknown,
+        unit: egui::MouseWheelUnit::Line,
+        delta: egui::vec2(0., -30.),
+        phase: egui::TouchPhase::Move,
+        modifiers: Modifiers::NONE,
+    });
+    h.run();
+    assert!(h.query_by_label("R2").is_none());
+    h.key_press(Key::Enter);
+    h.run();
+    assert_eq!(field_of(&h, "R99", "datasheet").as_deref(), Some("https://example.com/r.pdf"));
+}
+
+#[test]
 fn inline_double_click_cancels_on_escape_and_refuses_a_stale_draft() {
     let mut h = editor();
     open(&mut h);
@@ -169,6 +203,38 @@ fn fill_down_from_a_selected_cell_uses_one_undo_for_three_rows() {
     assert_eq!(field_of(&h, "R4", "datasheet"), None);
     h.state_mut().run("edit.undo", &json!({}));
     assert_eq!(bytes(&h), before);
+}
+
+#[test]
+fn fill_and_replace_keep_optional_field_whitespace() {
+    let mut h = editor();
+    set_field(&mut h, "R1", "manufacturer", "Manufacturer", " ACME ");
+    open(&mut h);
+    row(&mut h, "R1", Modifiers::NONE);
+    row(&mut h, "R3", Modifiers::SHIFT);
+    field(&mut h, "Manufacturer");
+    click(&mut h, "Preview fill-down");
+    click(&mut h, "Apply");
+    for reference in ["R1", "R2", "R3"] {
+        assert_eq!(field_of(&h, reference, "manufacturer").as_deref(), Some(" ACME "));
+    }
+    for label in ["Find", "Replace with"] {
+        h.get_by_label(label).click();
+        h.run();
+        h.get_by_label(label).type_text("ACME");
+        h.run();
+    }
+    click(&mut h, "Preview replacements in shown rows");
+    h.get_by_label("No matching changes.");
+    h.get_by_label("Replace with").click();
+    h.run();
+    h.key_press(Key::End);
+    h.run();
+    h.event(egui::Event::Text("2".into()));
+    h.run();
+    click(&mut h, "Preview replacements in shown rows");
+    click(&mut h, "Apply");
+    assert_eq!(field_of(&h, "R2", "manufacturer").as_deref(), Some(" ACME2 "));
 }
 
 #[test]
