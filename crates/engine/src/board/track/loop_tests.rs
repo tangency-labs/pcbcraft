@@ -124,7 +124,8 @@ fn split_and_internal_via_removal_are_atomic_at_track_limit() {
         }
         tracks.sort_by_key(|track| track.id);
         s.open_snapshot(std::sync::Arc::new(project));
-        assert_eq!(all_tracks(&s).len() + 3, MAX_TRACKS - free);
+        let before = all_tracks(&s);
+        assert_eq!(before.len() + 3, MAX_TRACKS - free);
         let report = reroute(&mut s, front, DEFAULT_WIDTH_NM, &points, false);
         let after = all_tracks(&s);
         assert_eq!(after.len(), MAX_TRACKS);
@@ -143,6 +144,15 @@ fn split_and_internal_via_removal_are_atomic_at_track_limit() {
             assert_eq!(report["removed_vias"], json!([via]));
             assert_eq!(report["split_tracks"][0]["kept_tracks"].as_array().unwrap().len(), 2);
         }
+
+        // One undo restores the same unsplit island at either capacity boundary.
+        let after_vias = all_vias(&s);
+        s.apply("edit.undo", &Value::Null).unwrap();
+        assert_eq!(all_tracks(&s), before);
+        assert_eq!(all_vias(&s), vec![via]);
+        s.apply("edit.redo", &Value::Null).unwrap();
+        assert_eq!(all_tracks(&s), after);
+        assert_eq!(all_vias(&s), after_vias);
     }
 }
 
