@@ -69,6 +69,7 @@ mod group_grab;
 pub(super) mod hierarchy;
 mod inspection_selection;
 mod issue_report;
+#[cfg(not(target_arch = "wasm32"))]
 mod kicad_import;
 mod label_pins;
 #[cfg(not(target_arch = "wasm32"))]

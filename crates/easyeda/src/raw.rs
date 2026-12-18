@@ -64,6 +64,7 @@ struct PendingDocument {
 }
 
 impl PendingDocument {
+    /// Start a document from its `DOCHEAD` body; a missing `docType` is an error.
     fn new(body: &Value) -> Result<Self, Error> {
         let doc_type = body.get("docType").and_then(Value::as_str).unwrap_or_default();
         if doc_type.is_empty() {

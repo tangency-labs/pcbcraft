@@ -136,10 +136,13 @@ struct RecordIds {
 }
 
 impl RecordIds {
+    /// An empty identity table for the project `project`.
     fn new(project: Uuid) -> Self {
         Self { project, seen: BTreeMap::new() }
     }
 
+    /// A deterministic identity for a record of `kind` with serialized `content`. Identical
+    /// records get distinct identities by occurrence order; serialization failure is an error.
     fn id(&mut self, kind: &str, content: &impl Serialize) -> Result<Uuid, CommandError> {
         use sha2::{Digest, Sha256};
         let bytes = serde_json::to_vec(content).map_err(|error| CommandError::Unavailable(format!("imported record identity: {error}")))?;
@@ -153,6 +156,7 @@ impl RecordIds {
         Ok(id)
     }
 
+    /// The identity of a drawing on the named source `layer`, ignoring its own placeholder ids.
     fn drawing(&mut self, layer: &str, drawing: &Drawing) -> Result<Uuid, CommandError> {
         let content = Drawing { id: Uuid::nil(), layer: Uuid::nil(), ..drawing.clone() };
         self.id("drawing", &(layer, content))

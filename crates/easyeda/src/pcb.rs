@@ -349,18 +349,22 @@ pub struct DeviceDocument {
     pub attributes: BTreeMap<String, String>,
 }
 
+/// The JSON object behind `value`, or an invalid-record error.
 fn object(value: &Value) -> Result<&Map<String, Value>, Error> {
     value.as_object().ok_or_else(|| Error::InvalidRecord("expected a JSON object".into()))
 }
 
+/// A finite number from `value`; `what` names the field in the error.
 fn number(value: &Value, what: &str) -> Result<f64, Error> {
     value.as_f64().filter(|value| value.is_finite()).ok_or_else(|| Error::InvalidRecord(format!("{what} must be a finite number")))
 }
 
+/// The required finite number stored under `key`.
 fn field_number(map: &Map<String, Value>, key: &str) -> Result<f64, Error> {
     map.get(key).ok_or_else(|| Error::InvalidRecord(format!("missing field `{key}`"))).and_then(|value| number(value, key))
 }
 
+/// The finite number under `key`, `None` when absent or null; a non-numeric value is an error.
 fn optional_number(map: &Map<String, Value>, key: &str) -> Result<Option<f64>, Error> {
     match map.get(key) {
         None | Some(Value::Null) => Ok(None),
@@ -368,6 +372,7 @@ fn optional_number(map: &Map<String, Value>, key: &str) -> Result<Option<f64>, E
     }
 }
 
+/// The string under `key`, `None` when absent or null; a non-string value is an error.
 fn optional_string(map: &Map<String, Value>, key: &str) -> Result<Option<String>, Error> {
     match map.get(key) {
         None | Some(Value::Null) => Ok(None),
@@ -376,14 +381,17 @@ fn optional_string(map: &Map<String, Value>, key: &str) -> Result<Option<String>
     }
 }
 
+/// The required string stored under `key`.
 fn string(map: &Map<String, Value>, key: &str) -> Result<String, Error> {
     map.get(key).and_then(Value::as_str).map(str::to_owned).ok_or_else(|| Error::InvalidRecord(format!("`{key}` must be a string")))
 }
 
+/// The boolean under `key`; absent or non-boolean values read as false.
 fn optional_bool(map: &Map<String, Value>, key: &str) -> bool {
     map.get(key).and_then(Value::as_bool).unwrap_or(false)
 }
 
+/// An integral number from `value`; fractional values are an error.
 fn integer(value: &Value, what: &str) -> Result<i64, Error> {
     if let Some(value) = value.as_i64() {
         return Ok(value);
@@ -398,6 +406,7 @@ fn integer(value: &Value, what: &str) -> Result<i64, Error> {
     Ok(value as i64)
 }
 
+/// The integer under `key`, `None` when absent or null; a fractional or non-numeric value is an error.
 fn optional_integer(map: &Map<String, Value>, key: &str) -> Result<Option<i64>, Error> {
     match map.get(key) {
         None | Some(Value::Null) => Ok(None),
@@ -405,19 +414,23 @@ fn optional_integer(map: &Map<String, Value>, key: &str) -> Result<Option<i64>, 
     }
 }
 
+/// The required non-negative integer under `key` that fits in `u32`.
 fn field_u32(map: &Map<String, Value>, key: &str) -> Result<u32, Error> {
     let value = integer(map.get(key).ok_or_else(|| Error::InvalidRecord(format!("missing field `{key}`")))?, key)?;
     u32::try_from(value).map_err(|_| Error::InvalidRecord(format!("`{key}` must be a non-negative 32-bit integer")))
 }
 
+/// The required integer under `key`.
 fn field_i64(map: &Map<String, Value>, key: &str) -> Result<i64, Error> {
     integer(map.get(key).ok_or_else(|| Error::InvalidRecord(format!("missing field `{key}`")))?, key)
 }
 
+/// A point from EasyEDA coordinates.
 fn point(x: f64, y: f64) -> Point {
     Point { x, y }
 }
 
+/// Decode a record id written as a JSON array string, such as `["LAYER_PHYS",1]`.
 fn parse_keyed_id(id: &str) -> Result<Vec<Value>, Error> {
     let values: Vec<Value> =
         serde_json::from_str(id).map_err(|error| Error::InvalidRecord(format!("keyed id {id:?} is not a JSON array: {error}")))?;
@@ -433,6 +446,7 @@ fn keyed_string(parts: &[Value], index: usize, kind: &str) -> Result<String, Err
         .ok_or_else(|| Error::InvalidRecord(format!("{kind} keyed id is missing string segment {index}")))
 }
 
+/// The numeric code of a keyed id whose first part must equal `kind`.
 fn keyed_code(parts: &[Value], kind: &str) -> Result<u32, Error> {
     let value = parts.get(1).ok_or_else(|| Error::InvalidRecord(format!("{kind} keyed id is missing its layer code")))?;
     let code = integer(value, "layer code")?;
@@ -567,6 +581,7 @@ pub fn parse_pad_def(value: &Value) -> Result<PadDef, Error> {
     }
 }
 
+/// Decode an optional pad hole; `null` is no hole and any other non-object value is an error.
 fn parse_hole(value: &Value) -> Result<Option<HoleDef>, Error> {
     match value {
         Value::Null => Ok(None),
@@ -580,6 +595,7 @@ fn parse_hole(value: &Value) -> Result<Option<HoleDef>, Error> {
     }
 }
 
+/// Decode a `PAD` record into its shape, hole, layer and rotation fields.
 fn parse_pad(row: &Row) -> Result<Pad, Error> {
     let map = object(&row.body)?;
     let special = match map.get("specialPad") {
@@ -638,6 +654,7 @@ fn parse_pad(row: &Row) -> Result<Pad, Error> {
     Ok(pad)
 }
 
+/// Decode a `LINE` record.
 fn parse_line(row: &Row) -> Result<Line, Error> {
     let map = object(&row.body)?;
     Ok(Line {
@@ -651,6 +668,7 @@ fn parse_line(row: &Row) -> Result<Line, Error> {
     })
 }
 
+/// Decode an `ARC` record, including its `DOT` geometry.
 fn parse_arc(row: &Row) -> Result<Arc, Error> {
     let map = object(&row.body)?;
     Ok(Arc {
@@ -666,6 +684,7 @@ fn parse_arc(row: &Row) -> Result<Arc, Error> {
     })
 }
 
+/// Decode a `POLY` record and its paths.
 fn parse_poly(row: &Row) -> Result<Poly, Error> {
     let map = object(&row.body)?;
     Ok(Poly {
@@ -679,6 +698,7 @@ fn parse_poly(row: &Row) -> Result<Poly, Error> {
     })
 }
 
+/// Decode a `FILL` record and its paths.
 fn parse_fill(row: &Row) -> Result<Fill, Error> {
     let map = object(&row.body)?;
     Ok(Fill {
@@ -692,6 +712,7 @@ fn parse_fill(row: &Row) -> Result<Fill, Error> {
     })
 }
 
+/// Decode a `TEXT` record.
 fn parse_text(row: &Row) -> Result<Text, Error> {
     let map = object(&row.body)?;
     Ok(Text {
@@ -712,6 +733,7 @@ fn parse_text(row: &Row) -> Result<Text, Error> {
     })
 }
 
+/// Decode a `REGION` record and its paths.
 fn parse_region(row: &Row) -> Result<Region, Error> {
     let map = object(&row.body)?;
     let prohibit_type = match map.get("prohibitType") {
@@ -737,6 +759,7 @@ fn parse_region(row: &Row) -> Result<Region, Error> {
     })
 }
 
+/// Decode a `DIMENSION` record.
 fn parse_dimension(row: &Row) -> Result<Dimension, Error> {
     let map = object(&row.body)?;
     let coords = map
@@ -758,6 +781,7 @@ fn parse_dimension(row: &Row) -> Result<Dimension, Error> {
     })
 }
 
+/// Decode a `VIA` record.
 fn parse_via(row: &Row) -> Result<Via, Error> {
     let map = object(&row.body)?;
     Ok(Via {
@@ -774,6 +798,7 @@ fn parse_via(row: &Row) -> Result<Via, Error> {
     })
 }
 
+/// Decode a copper `POUR` record.
 fn parse_pour(row: &Row) -> Result<Pour, Error> {
     let map = object(&row.body)?;
     let pour_type = match map.get("pourType") {
@@ -793,6 +818,7 @@ fn parse_pour(row: &Row) -> Result<Pour, Error> {
     })
 }
 
+/// Decode a cached `POURED` fill record.
 fn parse_poured(row: &Row) -> Result<Poured, Error> {
     let parts = parse_keyed_id(&row.id)?;
     if parts.first().and_then(Value::as_str) != Some("POURED") {
@@ -803,6 +829,7 @@ fn parse_poured(row: &Row) -> Result<Poured, Error> {
     Ok(Poured { id: row.id.clone(), pour_id, fill_count })
 }
 
+/// Decode a `COMPONENT` placement.
 fn parse_component(row: &Row) -> Result<Component, Error> {
     let map = object(&row.body)?;
     Ok(Component {
@@ -815,6 +842,7 @@ fn parse_component(row: &Row) -> Result<Component, Error> {
     })
 }
 
+/// Decode an `ATTR` record attached to a parent object.
 fn parse_attr(row: &Row) -> Result<Attr, Error> {
     let map = object(&row.body)?;
     let key = optional_string(map, "key")?.unwrap_or_default();
@@ -836,6 +864,7 @@ fn parse_attr(row: &Row) -> Result<Attr, Error> {
     })
 }
 
+/// Decode a `PAD_NET` row linking a component pad to its net.
 fn parse_pad_net(row: &Row) -> Result<PadNet, Error> {
     let parts = parse_keyed_id(&row.id)?;
     if parts.first().and_then(Value::as_str) != Some("PAD_NET") {
@@ -850,6 +879,7 @@ fn parse_pad_net(row: &Row) -> Result<PadNet, Error> {
     })
 }
 
+/// Decode a `LAYER` record; `None` when it names neither a layer name nor a layer type.
 fn parse_layer(row: &Row) -> Result<Option<Layer>, Error> {
     let map = object(&row.body)?;
     if map.get("layerName").is_none() && map.get("layerType").is_none() {
@@ -870,6 +900,7 @@ fn parse_layer(row: &Row) -> Result<Option<Layer>, Error> {
     }))
 }
 
+/// Decode a `LAYER_PHYS` stackup row.
 fn parse_layer_phys(row: &Row) -> Result<LayerPhys, Error> {
     let code = keyed_code(&parse_keyed_id(&row.id)?, "LAYER_PHYS")?;
     let map = object(&row.body)?;
@@ -884,6 +915,7 @@ fn parse_layer_phys(row: &Row) -> Result<LayerPhys, Error> {
     })
 }
 
+/// Fold the pad solder-mask or paste expansion of one design-rule row into `rules`; other rules are ignored.
 fn parse_rules(row: &Row, rules: &mut Rules) -> Result<(), Error> {
     let map = object(&row.body)?;
     let Some(context) = map.get("ruleContext").and_then(Value::as_object) else { return Ok(()) };
@@ -903,6 +935,7 @@ fn parse_rules(row: &Row, rules: &mut Rules) -> Result<(), Error> {
     Ok(())
 }
 
+/// The title of the first `META` row, empty when none is set.
 fn parse_meta_title(document: &Document) -> String {
     document.rows.iter().find(|row| row.kind == "META").and_then(|row| row.body.get("title")).and_then(Value::as_str).unwrap_or_default().to_owned()
 }

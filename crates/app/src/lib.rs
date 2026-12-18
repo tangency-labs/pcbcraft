@@ -82,6 +82,7 @@ mod inspection_selection;
 mod issue_report;
 mod junction_detach;
 pub mod keymap;
+#[cfg(not(target_arch = "wasm32"))]
 mod kicad_import_ui;
 mod label_pins;
 mod launch_splash;
@@ -4268,6 +4269,7 @@ impl PcbApp {
                     }
                     self.finish_kicad_import(report, standalone_board)
                 }
+                #[cfg(not(target_arch = "wasm32"))]
                 project_files::Update::EasyEDAImported { report } => self.finish_easyeda_import(report),
                 project_files::Update::Error(error) => {
                     #[cfg(not(target_arch = "wasm32"))]
