@@ -819,10 +819,7 @@ impl Tree<'_> {
                     self.picked = Some(Action::UpdatePcb);
                 }
                 if matches!(node, Node::Board(_))
-                    && MenuItem::new("Renumber by position…")
-                        .tool_icon(ToolIcon::Annotate)
-                        .named(&format!("{menu}:renumber_references"))
-                        .show(ui)
+                    && MenuItem::new("Renumber by position…").tool_icon(ToolIcon::Annotate).named(&format!("{menu}:renumber_references")).show(ui)
                 {
                     self.picked = Some(Action::RenumberReferences);
                 }

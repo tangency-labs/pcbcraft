@@ -4,7 +4,10 @@ use egui::{Context, Ui};
 use pcbcraft_chrome::{Tokens, automation, controls, shell};
 use pcbcraft_engine::{APPLY_REFERENCE_RENAME, PREVIEW_REFERENCE_RENUMBER, SessionScope, board::view::BoardTarget};
 use serde_json::{Value, json};
+use std::sync::atomic::{AtomicU64, Ordering};
 use uuid::Uuid;
+
+static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SymbolRef {
@@ -36,7 +39,7 @@ pub(super) struct Edit {
     project: Uuid,
     board: BoardTarget,
     opening: u64,
-    instance: Uuid,
+    instance: u64,
     preview: Option<Preview>,
     error: Option<String>,
     stale: bool,
@@ -96,7 +99,7 @@ impl PcbApp {
             project: project.id(),
             board,
             opening: self.session.history_root_revision(),
-            instance: Uuid::new_v4(),
+            instance: NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed),
             preview: None,
             error: None,
             stale: false,
@@ -123,9 +126,7 @@ impl PcbApp {
             return;
         };
         edit.source = source;
-        let result = self
-            .session
-            .execute(PREVIEW_REFERENCE_RENUMBER, &json!({"board": edit.board.board, "expected_revision": source.revision}));
+        let result = self.session.execute(PREVIEW_REFERENCE_RENUMBER, &json!({"board": edit.board.board, "expected_revision": source.revision}));
         match result {
             Ok(reply) => {
                 edit.preview = parse_preview(&reply);
@@ -143,18 +144,14 @@ impl PcbApp {
         let context = self.board_renumber_context(&edit);
         let read_only = self.session.scope() == SessionScope::ReadOnly;
         let revision = self.session.revision();
-        let source_current =
-            context && self.views.view(edit.source.view()).and_then(|view| view.input(&self.session)) == Some(edit.source);
+        let source_current = context && self.views.view(edit.source.view()).and_then(|view| view.input(&self.session)) == Some(edit.source);
         let current_preview = source_current && edit.preview.as_ref().is_some_and(|preview| preview.revision == revision);
         let stale = context && !source_current;
         if stale != edit.stale {
             edit.stale = stale;
             self.repaint_editors(ctx);
         }
-        let can_apply = current_preview
-            && !read_only
-            && !self.files.busy()
-            && edit.preview.as_ref().is_some_and(|preview| !preview.changes.is_empty());
+        let can_apply = current_preview && !read_only && !self.files.busy() && edit.preview.as_ref().is_some_and(|preview| !preview.changes.is_empty());
         let scope = edit.scope();
         let mut apply = false;
         let mut cancel = false;
@@ -214,17 +211,10 @@ impl PcbApp {
             self.dialog = Dialog::BoardRenumber(edit);
             return;
         }
-        if apply
-            && can_apply
-            && let Some(preview) = &edit.preview
-        {
+        if apply && can_apply && let Some(preview) = &edit.preview {
             self.run(
                 APPLY_REFERENCE_RENAME,
-                &json!({
-                    "board": edit.board.board,
-                    "token": preview.token,
-                    "expected_revision": edit.source.revision,
-                }),
+                &json!({"board": edit.board.board, "token": preview.token, "expected_revision": edit.source.revision}),
             );
             edit.error = self.message.take();
             self.repaint_editors(ctx);
@@ -238,7 +228,7 @@ impl PcbApp {
 
 /// Show one row per proposed reference change in aligned Before and After columns, with
 /// internal component, footprint, sheet and symbol IDs collapsed under Details.
-fn draw_preview(ui: &mut Ui, preview: &Preview, instance: Uuid, scope: &str) {
+fn draw_preview(ui: &mut Ui, preview: &Preview, instance: u64, scope: &str) {
     let t = Tokens::get();
     let summary = match preview.changes.len() {
         0 => "No references need to change.".to_owned(),
