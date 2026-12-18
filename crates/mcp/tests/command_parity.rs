@@ -664,6 +664,7 @@ fn design_rule_cases(coverage: &mut Coverage) {
         &s,
         &[
             ("rules.inspect", Payload("rules"), json!({})),
+            ("rules.kinds", Payload("kinds"), json!({})),
             ("rules.update", Edit, json!({"rule":rule,"definition":definition,"expected_revision":null})),
             ("rules.remove", Edit, json!({"rule":rule,"expected_revision":null})),
         ],
@@ -797,6 +798,7 @@ fn board_cases(coverage: &mut Coverage) {
     coverage.run(
         &s,
         &[
+            ("pcb.check_heights", Payload("height_check"), json!({"board":board,"max_nm":2_000_000,"heights":{}})),
             ("pcb.export_netlist", Payload("netlist"), json!({"board":board,"dry_run":true})),
             (
                 "pcb.calculate_impedance",

@@ -1879,6 +1879,10 @@ fn a_eco_compat_exact_base_command_contracts() {
     // The zone layer selectors (#1062) raised the API version from the retained base's 2, and
     // the check command's exclusive-selection oneOf raised it again to 4.
     assert_eq!((base["command_api_version"].as_u64(), current["command_api_version"].as_u64()), (Some(2), Some(4)));
+    // Assembly is absent from the frozen base. Check both current output contracts directly.
+    let assembly = &current["commands"][crate::EXPORT_ASSEMBLY]["params"]["properties"];
+    let fabrication = &current["commands"][board::fabrication::EXPORT_FABRICATION]["params"]["properties"];
+    assert_eq!(assembly.get("configuration").unwrap(), fabrication.get("configuration").unwrap());
     for (name, prior) in base["commands"].as_object().unwrap() {
         let mut now = current["commands"][name].clone();
         without_graphics(&mut now);

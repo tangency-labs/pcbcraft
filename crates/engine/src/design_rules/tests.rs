@@ -373,6 +373,58 @@ fn the_first_rule_adopts_storage_in_a_historical_project() {
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), documents);
 }
 
+/// One owner per kind; specialist targets must not become scalar design-rule fields.
+#[test]
+fn kinds_have_unique_owners_and_discovery_does_not_edit_or_evaluate() {
+    let mut author = Session::default();
+    author.apply("project.new", &json!({})).unwrap();
+    let mut reader = Session::with_scope(crate::SessionScope::ReadOnly);
+    reader.open_snapshot(author.snapshot().unwrap());
+    let before = reader.revision();
+    let reply = reader.execute(KINDS, &json!({})).unwrap();
+    assert_eq!(reply["format"], "pcbcraft-rule-kinds/1");
+    assert_eq!(reply["evaluation"], "not_evaluated");
+    assert_eq!(reply["revision"], before);
+    let mut owners = std::collections::BTreeMap::new();
+    for row in reply["kinds"].as_array().unwrap() {
+        let kind = row["kind"].as_str().unwrap();
+        let owner = row["owner"].as_str().unwrap();
+        assert!(owners.insert(kind, owner).is_none(), "duplicate {kind}");
+        let expected = match owner {
+            "design_rule" => json!(CREATE),
+            "matching_group" => json!(crate::board::matching_groups::CREATE),
+            "electrical_intent" if kind == "working_voltage" => json!(crate::nets::intent::SET),
+            "electrical_intent" | "routing_policy" | "pair_class" => Value::Null,
+            _ => panic!("unknown owner for {kind}"),
+        };
+        assert_eq!(row.get("authoring_command"), Some(&expected));
+        if let Some(command) = expected.as_str() {
+            assert!(crate::command(command).is_some());
+        }
+    }
+    for property in RULE_KINDS {
+        assert_eq!(owners.remove(property.as_str()), Some("design_rule"));
+    }
+    // Plated drill and slot limits are not rule kinds, so discovery does not offer them.
+    for property in Property::ALL.into_iter().filter(|property| !RULE_KINDS.contains(property)) {
+        assert!(!owners.contains_key(property.as_str()), "{}", property.as_str());
+    }
+    for (owner, kinds) in [
+        ("matching_group", &["tolerance", "max_pair_skew_nm"][..]),
+        ("electrical_intent", &["working_voltage", "impedance_target", "impedance_tolerance", "max_length_nm", "max_delay_ps"]),
+        ("routing_policy", &["allowed_layers", "allowed_vias", "reference_net"]),
+        ("pair_class", &["pair_gap_nm", "pair_width_nm", "max_uncoupled_length_nm", "max_skew_nm"]),
+    ] {
+        for kind in kinds {
+            assert_eq!(owners.remove(kind), Some(owner), "{kind}");
+        }
+    }
+    assert!(owners.is_empty());
+    assert!(reader.execute(KINDS, &json!({"kind":"clearance_nm"})).is_err());
+    assert_eq!(reader.execute(KINDS, &json!({})).unwrap(), reply);
+    assert_eq!(reader.revision(), before);
+}
+
 /// A read-only session may inspect rules but not edit them.
 #[test]
 fn read_only_sessions_inspect_but_do_not_edit_rules() {
@@ -495,8 +547,8 @@ fn discovery_schema_and_param_checks_match_every_kind_and_scope_bound() {
             }
         }
         let all_of = published["allOf"].as_array().unwrap();
-        assert_eq!(all_of.len(), KINDS.len());
-        for property in KINDS {
+        assert_eq!(all_of.len(), RULE_KINDS.len());
+        for property in RULE_KINDS {
             let (min, max) = property.range();
             let entry = all_of.iter().find(|item| item["if"]["properties"]["kind"]["const"] == json!(property.as_str())).unwrap();
             assert_eq!(entry["if"]["required"], json!(["kind"]));
@@ -506,7 +558,7 @@ fn discovery_schema_and_param_checks_match_every_kind_and_scope_bound() {
     }
 
     // Net-class properties outside the rule vocabulary are refused as kinds, whatever the value.
-    for property in Property::ALL.into_iter().filter(|property| !KINDS.contains(property)) {
+    for property in Property::ALL.into_iter().filter(|property| !RULE_KINDS.contains(property)) {
         let kind = property.as_str();
         assert!(!published_kinds(create_cmd).contains(&json!(kind)), "{kind}");
         let saved = session.snapshot().unwrap();
@@ -519,7 +571,7 @@ fn discovery_schema_and_param_checks_match_every_kind_and_scope_bound() {
     }
 
     // Exercise exact min/max boundaries and first out-of-range values for every rule kind.
-    for property in KINDS {
+    for property in RULE_KINDS {
         let (min, max) = property.range();
         let kind = property.as_str();
         for accepted in [min, max] {
