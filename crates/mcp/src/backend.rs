@@ -246,7 +246,10 @@ pub const SAVE: &str = "file.save";
 /// when the host supplies [`ReadCopy`].
 pub const COMPARE_BOARD: &str = "file.compare_board";
 
-/// The longest `file.save_as` and `file.compare_board` path accepted, in characters, as the live editor's path schema.
+/// Compare the accepted board input with a saved schematic and embedded footprints.
+pub const COMPARE_DESIGN: &str = "file.compare_design";
+
+/// The longest file command path accepted, in characters, as the live editor's path schema.
 const MAX_PATH_CHARS: usize = 4096;
 
 /// A host's way to write a validated snapshot as a new project at an unused absolute
@@ -426,7 +429,7 @@ pub struct ReadCopy(Box<CopyReader>);
 type CopyReader = dyn Fn(&Path) -> Result<std::sync::Arc<Project>, Failure> + Send;
 
 impl ReadCopy {
-    /// Wrap the host's reader. Nothing is read until an edit-scope session runs `file.compare_board`.
+    /// Wrap the host's reader. Nothing is read until an edit-scope session runs a comparison.
     pub fn new(read: impl Fn(&Path) -> Result<std::sync::Arc<Project>, Failure> + Send + 'static) -> Self {
         Self(Box::new(read))
     }
@@ -463,17 +466,31 @@ fn compare_board_descriptor() -> Value {
     })
 }
 
+/// Both comparisons use the same path and board constraints; design has fixed category limits.
+fn compare_design_descriptor() -> Value {
+    let mut descriptor = compare_board_descriptor();
+    descriptor["id"] = json!(COMPARE_DESIGN);
+    descriptor["title"] = json!("Compare Accepted Design");
+    descriptor["summary"] = json!(
+        "Compare the open board's accepted baseline with a saved schematic and exact embedded footprint revisions. Reports numbered components, uncertain matches and logical terminal groups. Reads another project copy in edit scope only; changes nothing."
+    );
+    let properties = descriptor["params"]["properties"].as_object_mut().unwrap();
+    properties.remove("limit");
+    properties["path"]["description"] = json!("Absolute path of the selected project folder or archive");
+    descriptor
+}
+
 /// Compare `session`'s board with the copy at `path`. Scope, parameters and the open project are
 /// checked before the host reads anything, so a read-only session never reaches another project.
 /// Neither the session nor the copy changes.
-fn compare_board(session: &Session, read: &ReadCopy, params: &Value) -> Result<Value, Failure> {
+fn compare_copy(command: &'static str, session: &Session, read: &ReadCopy, params: &Value) -> Result<Value, Failure> {
     if session.scope() != SessionScope::Edit {
-        return Err(Failure::from(CommandError::OutOfScope { command: COMPARE_BOARD }));
+        return Err(Failure::from(CommandError::OutOfScope { command }));
     }
     let invalid = |message: String| Failure::new(ErrorCode::InvalidParams, message);
-    let fields = params.as_object().ok_or_else(|| invalid(format!("`{COMPARE_BOARD}` params must be an object")))?;
-    if let Some(key) = fields.keys().find(|key| !matches!(key.as_str(), "path" | "board" | "limit")) {
-        return Err(invalid(format!("`{COMPARE_BOARD}` has no parameter `{key}`")));
+    let fields = params.as_object().ok_or_else(|| invalid(format!("`{command}` params must be an object")))?;
+    if let Some(key) = fields.keys().find(|key| !matches!(key.as_str(), "path" | "board") && !(command == COMPARE_BOARD && *key == "limit")) {
+        return Err(invalid(format!("`{command}` has no parameter `{key}`")));
     }
     let path = absolute_path(fields)?;
     let board = match fields.get("board") {
@@ -491,6 +508,10 @@ fn compare_board(session: &Session, read: &ReadCopy, params: &Value) -> Result<V
     let after = session.snapshot().ok_or_else(|| Failure::new(ErrorCode::Unavailable, "No project is open."))?;
     let target = after.resolve_board(board).map_err(Failure::from)?;
     let before = (read.0)(&path)?;
+    if command == COMPARE_DESIGN {
+        let report = diff::design::compare(&after, &before, target).map_err(|message| Failure::new(ErrorCode::Unavailable, message))?;
+        return Ok(json!({"path": path.display().to_string(), "revision": session.revision(), "comparison": report}));
+    }
     let report = diff::compare(&before, &after, target, limit).map_err(|error| match error {
         diff::BoardDiffError::MissingBeforeBoard => {
             invalid("The project at `path` does not have this board. Choose an earlier copy of the open project.".to_owned())
@@ -499,6 +520,44 @@ fn compare_board(session: &Session, read: &ReadCopy, params: &Value) -> Result<V
     })?;
     let report = serde_json::to_value(report).map_err(|error| Failure::new(ErrorCode::Unavailable, error.to_string()))?;
     Ok(json!({"path": path.display().to_string(), "revision": session.revision(), "comparison": report}))
+}
+
+/// The host reader is unreachable outside edit scope, even with a valid path.
+#[cfg(test)]
+#[test]
+fn compare_design_reads_selected_copy_without_changing_the_session() {
+    let mut setup = Session::default();
+    setup.apply("project.new", &json!({"create_board":true})).unwrap();
+    let edit = |setup: &mut Session, id: &str, mut params: Value| {
+        params["expected_revision"] = json!(setup.revision());
+        setup.apply(id, &params).unwrap();
+    };
+    edit(&mut setup, pcbcraft_engine::PLACE_RESISTOR, json!({"x_nm":0,"y_nm":0}));
+    let symbol = setup.project().unwrap().symbols()[0].id();
+    edit(
+        &mut setup,
+        pcbcraft_engine::PLACE_FOOTPRINT,
+        json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":0,"y_nm":0}),
+    );
+    edit(&mut setup, pcbcraft_engine::INITIALIZE_UPDATE_BASELINE, json!({}));
+    let board = setup.snapshot().unwrap();
+    edit(&mut setup, pcbcraft_engine::SET_SYMBOL_FIELDS, json!({"symbol":symbol,"reference":"R1","value":"22k"}));
+    let selected = setup.snapshot().unwrap();
+    let path = std::env::current_dir().unwrap().join("selected.pc");
+    let request = json!({"command":COMPARE_DESIGN,"params":{"path":path}});
+    let mut restricted =
+        Headless::with_scope(SessionScope::ReadOnly, Some(board.clone())).with_read_copy(ReadCopy::new(|_| panic!("unexpected read")));
+    assert_eq!(restricted.execute(request.clone()).unwrap_err(), Failure::from(CommandError::OutOfScope { command: COMPARE_DESIGN }));
+    let mut host = Headless::with_project(board).with_read_copy(ReadCopy::new(move |input| {
+        assert_eq!(input, path);
+        Ok(selected.clone())
+    }));
+    assert!(host.described_commands().iter().any(|entry| entry["id"] == COMPARE_DESIGN));
+    let revision = host.session.revision();
+    assert!(host.execute(json!({"command":COMPARE_DESIGN,"params":{"path":"relative"}})).is_err());
+    let (result, _) = host.execute(request).unwrap();
+    assert_eq!(result["comparison"]["components"]["rows"][0]["after"]["value"], "22k");
+    assert_eq!(host.session.revision(), revision);
 }
 
 /// A session of its own, with no window.
@@ -565,14 +624,13 @@ impl Headless {
         self
     }
 
-    /// Offer `file.compare_board` through the host's project reader. Discovery then lists it; an
-    /// edit-scope session runs it and a read-only one refuses it with `out_of_scope`. Without this, `file.compare_board` is refused like every other window command.
+    /// Offer both file comparisons through the host's project reader in edit scope only.
     pub fn with_read_copy(mut self, read: ReadCopy) -> Self {
         self.read_copy = Some(read);
         self
     }
 
-    /// Run `file.save_as`, `file.save` or `file.compare_board` when the host offered it, else
+    /// Run a file command when the host offered it, else
     /// `None` so ordinary dispatch refuses it like any other window command. A stated command API
     /// `version` is checked first, as for every other command, so a call pinned to another
     /// version reads and writes nothing.
@@ -589,9 +647,10 @@ impl Headless {
                 let write = self.save.as_mut()?;
                 Some(pinned(SAVE).and_then(|()| save_in_place(&mut self.session, write, params)))
             }
-            COMPARE_BOARD => {
+            COMPARE_BOARD | COMPARE_DESIGN => {
                 let read = self.read_copy.as_ref()?;
-                Some(pinned(COMPARE_BOARD).and_then(|()| compare_board(&self.session, read, params)))
+                let command = if request["command"] == COMPARE_BOARD { COMPARE_BOARD } else { COMPARE_DESIGN };
+                Some(pinned(command).and_then(|()| compare_copy(command, &self.session, read, params)))
             }
             _ => None,
         }
@@ -603,6 +662,7 @@ impl Headless {
         commands.extend(self.save.is_some().then(save_descriptor));
         commands.extend(self.save_as.is_some().then(save_as_descriptor));
         commands.extend(self.read_copy.is_some().then(compare_board_descriptor));
+        commands.extend(self.read_copy.is_some().then(compare_design_descriptor));
         commands
     }
 
@@ -689,11 +749,12 @@ impl Backend for Headless {
     }
 
     /// Describe this headless process, the scope it actually enforces and which file commands
-    /// its host offers: `file.save`, `file.save_as` and `file.compare_board`.
+    /// its host offers: saves and saved-copy comparisons.
     fn describe(&self) -> String {
         let save = if self.save.is_some() { "; file.save writes back to the project this session opened, in edit scope" } else { "" };
         let save_as = if self.save_as.is_some() { "; file.save_as writes a new project copy in edit scope" } else { "" };
-        let compare = if self.read_copy.is_some() { "; file.compare_board compares the board with another saved copy in edit scope" } else { "" };
+        let compare =
+            if self.read_copy.is_some() { "; file.compare_board and file.compare_design read another saved copy in edit scope" } else { "" };
         format!(
             "a headless session in this process with scope `{}`, not an open window. Window commands (view., window., arrangement., app. and file.) need a live editor{save}{save_as}{compare}",
             self.session.scope().as_str()

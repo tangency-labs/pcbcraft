@@ -62,8 +62,7 @@ fn one_value_change_reports_only_that_part_instance_without_mutation() {
     let (before_bytes, before) = packed(&session);
     let target = before.board_target().unwrap();
     let symbol = symbol_id(session.project().unwrap(), 0);
-    let counter = *before.components.keys().next().unwrap();
-    let id = before.object_uuid(Kind::PartInstance, counter).unwrap();
+    let id = *before.components.keys().next().unwrap();
     edit(&mut session, SET_SYMBOL_FIELDS, json!({"symbol":symbol,"reference":"R1","value":"22k"}));
     let revision = session.revision();
     let (after_bytes, after) = packed(&session);
@@ -75,7 +74,7 @@ fn one_value_change_reports_only_that_part_instance_without_mutation() {
     assert_eq!(change.fields, ["value"]);
     assert_eq!(change.before.as_ref().unwrap().value, "1k");
     assert_eq!(change.after.as_ref().unwrap().value, "22k");
-    let nets = report.connections.unwrap();
+    let nets = report.connections;
     assert_eq!((nets.added.total, nets.removed.total, report.library.total, report.unresolved_board_part_instances.total), (0, 0, 0, 0));
     let same = compare(&before, &before, target).unwrap();
     assert_eq!((same.components.total, same.library.total), (0, 0));
@@ -109,7 +108,7 @@ fn typed_baseline_and_plain_schematic_with_identical_text_differ() {
     assert!(row.after.as_ref().unwrap().primary_quantity.is_none());
 }
 
-/// A schematic wire creates a group of UUID-addressed terminals; the changed footprint
+/// A schematic wire creates a group of numbered terminals; the changed footprint
 /// is separate, and the selected library's missing pin is counted only once.
 #[test]
 fn compares_connections_and_saved_library_without_substituting_another_footprint() {
@@ -126,12 +125,11 @@ fn compares_connections_and_saved_library_without_substituting_another_footprint
     let report = compare(&before, &after, before.board_target().unwrap()).unwrap();
     assert_eq!(report.components.total, 2);
     assert!(report.components.rows.iter().all(|row| row.fields == ["footprint"]));
-    let connections = report.connections.unwrap();
+    let connections = report.connections;
     assert_eq!((connections.added.total, connections.removed.total), (1, 0));
     let group = &connections.added.rows[0];
     assert_eq!(group.terminal_count, 2);
-    let expected: Vec<_> =
-        after.components.keys().zip(["1", "2"]).map(|(&id, pin)| (after.object_uuid(Kind::PartInstance, id).unwrap(), pin)).collect();
+    let expected = after.components.keys().copied().zip(["1", "2"]);
     for (id, number) in expected {
         assert!(group.terminals.iter().any(|pin| pin.component == id && pin.terminal == number));
     }
@@ -184,20 +182,20 @@ fn isolated_labels_do_not_change_connections_but_same_name_joins_do() {
     ] {
         let report = compare(board, schematic, board.board_target().unwrap()).unwrap();
         assert_eq!(report.components.total, 0, "{case}");
-        let nets = report.connections.unwrap();
+        let nets = report.connections;
         assert_eq!((nets.added.total, nets.removed.total), expected, "{case}");
         for group in nets.added.rows.iter().chain(&nets.removed.rows) {
             assert_eq!(group.terminal_count, 2, "{case}");
-            let pins: BTreeSet<_> = schematic.components.keys().map(|&counter| schematic.object_uuid(Kind::PartInstance, counter).unwrap()).collect();
+            let pins: BTreeSet<_> = schematic.components.keys().copied().collect();
             assert_eq!(group.terminals.iter().map(|pin| pin.component).collect::<BTreeSet<_>>(), pins, "{case}");
             assert!(group.terminals.iter().all(|pin| pin.terminal == "1"), "{case}");
         }
     }
 }
 
-/// A historical record without a UUID must not be matched to a live part by its counter.
+/// Only the selected watermark can distinguish a deletion from an unknown number.
 #[test]
-fn retired_board_identity_is_reported_without_guessing_a_match() {
+fn deletion_and_older_or_unmarked_save_are_distinct() {
     let mut session = schematic();
     let symbols = [0, 1].map(|index| symbol_id(session.project().unwrap(), index));
     edit(&mut session, CONNECT_PINS, json!({"from":{"symbol":symbols[0],"terminal":"1"},"to":{"symbol":symbols[1],"terminal":"2"}}));
@@ -207,10 +205,26 @@ fn retired_board_identity_is_reported_without_guessing_a_match() {
     let symbol = symbol_id(&still_live, 0);
     edit(&mut session, DELETE_SYMBOL, json!({"symbol":symbol}));
     let retired = session.snapshot().unwrap();
-    let report = compare(&retired, &still_live, retired.board_target().unwrap()).unwrap();
-    assert_eq!(report.unresolved_board_part_instances.total, 1);
-    assert_eq!(report.components.total, 0);
-    assert!(report.connections.is_none());
+    let target = retired.board_target().unwrap();
+    let mut selected = (*retired).clone();
+    selected.numeric_id_high_water = still_live.numeric_id_high_water;
+    let report = compare(&still_live, &selected, target).unwrap();
+    assert_eq!(report.components.total, 1);
+    assert!(report.components.rows[0].after.is_none());
+    assert_eq!(report.connections.removed.total, 1);
+    selected.numeric_id_high_water = None;
+    let unknown = compare(&still_live, &selected, target).unwrap();
+    assert_eq!(unknown.unresolved_board_part_instances.total, 1);
+    assert_eq!(unknown.components.total, 0);
+    let mut earlier = Session::default();
+    earlier.apply("project.new", &json!({"create_board":true})).unwrap();
+    let empty = earlier.snapshot().unwrap();
+    edit(&mut earlier, PLACE_RESISTOR, json!({"x_nm":0,"y_nm":0}));
+    place(&mut earlier, "resistor-0402");
+    edit(&mut earlier, INITIALIZE_UPDATE_BASELINE, json!({}));
+    let board = earlier.snapshot().unwrap();
+    let report = compare(&board, &empty, board.board_target().unwrap()).unwrap();
+    assert_eq!((report.components.total, report.unresolved_board_part_instances.total), (0, 1));
 }
 
 /// Missing history or an unrelated revision is a refusal, not a zero-difference report.
@@ -246,25 +260,28 @@ fn schematic_only_revision_is_supported_but_another_board_is_not() {
     assert!(compare(&accepted, &other, target).unwrap_err().contains("package intent for a different board"));
 }
 
-/// Independent creations on sibling branches may reuse numeric handles and designators but
-/// must appear as a removal and an addition, never as an in-place change or agreement.
+/// Each sibling removes a different inherited part, then reuses the same new number.
 #[test]
 fn independently_created_part_instances_are_not_matched_by_counter_or_reference() {
-    let mut source = Session::default();
-    source.apply("project.new", &json!({"create_board":true})).unwrap();
-    let root = source.snapshot().unwrap();
+    let root = schematic().snapshot().unwrap();
     let mut session = Session::default();
     let mut sibling = Session::default();
-    for branch in [&mut session, &mut sibling] {
+    for (index, branch) in [&mut session, &mut sibling].into_iter().enumerate() {
         branch.open_snapshot(Arc::clone(&root));
-        edit(branch, PLACE_RESISTOR, json!({"x_nm":0,"y_nm":0}));
+        edit(branch, DELETE_SYMBOL, json!({"symbol":symbol_id(&root, index)}));
+        edit(branch, PLACE_RESISTOR, json!({"x_nm":20_000_000,"y_nm":0}));
+        let symbol = symbol_id(branch.project().unwrap(), 1);
+        edit(branch, SET_SYMBOL_FIELDS, json!({"symbol":symbol,"reference":"R3","value":format!("{index}k")}));
         place(branch, "resistor-0402");
         edit(branch, INITIALIZE_UPDATE_BASELINE, json!({}));
     }
     let before = session.snapshot().unwrap();
     let after = sibling.snapshot().unwrap();
-    assert!(before.components.keys().eq(after.components.keys()));
     let report = compare(&before, &after, before.board_target().unwrap()).unwrap();
+    assert_eq!(report.matching.divergence_detected, Some(true));
+    assert_eq!(report.uncertain.total, 1);
+    assert_eq!(report.uncertain.rows[0].reason, "divergent_saves");
+    assert_eq!(report.uncertain.rows[0].candidates.fields, ["value"]);
     assert_eq!(report.components.total, 2);
     assert_eq!(report.components.rows.iter().filter(|row| row.before.is_none()).count(), 1);
     assert_eq!(report.components.rows.iter().filter(|row| row.after.is_none()).count(), 1);
@@ -273,7 +290,7 @@ fn independently_created_part_instances_are_not_matched_by_counter_or_reference(
 /// Check the last complete and first truncated result without long or timing-sensitive fixtures.
 #[test]
 fn connection_detail_limits_keep_full_group_and_terminal_counts() {
-    let groups: Vec<Group<'_>> = (1..=ROW_LIMIT + 1).map(|i| vec![(Uuid::from_u128(i as u128), "1"); TERMINAL_LIMIT + usize::from(i > 1)]).collect();
+    let groups: Vec<Group<'_>> = (1..=ROW_LIMIT + 1).map(|i| vec![(i as u64, "1"); TERMINAL_LIMIT + usize::from(i > 1)]).collect();
     let complete = group_changes(groups.iter().take(ROW_LIMIT));
     assert_eq!((complete.total, complete.rows.len()), (ROW_LIMIT, ROW_LIMIT));
     let truncated = group_changes(groups.iter());

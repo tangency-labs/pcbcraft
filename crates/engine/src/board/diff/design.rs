@@ -3,7 +3,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
-use uuid::Uuid;
 
 use crate::{
     Project,
@@ -11,7 +10,6 @@ use crate::{
         update::{Baseline, NetState, Package, PartInstanceState, SourceCapture},
         view::BoardTarget,
     },
-    identity::Kind,
 };
 
 /// Each category retains a bounded prefix independently of the total number of changes.
@@ -44,16 +42,36 @@ impl<T> Default for Rows<T> {
 /// Changed logical fields. An absent side means a component was added or removed.
 #[derive(Debug, Serialize)]
 pub struct PartChange {
-    pub id: Uuid,
+    pub id: u64,
+    pub possible_matches: Rows<u64>,
     pub fields: Vec<&'static str>,
     pub before: Option<PartInstanceState>,
     pub after: Option<PartInstanceState>,
 }
 
-/// A terminal address uses its component UUID and logical pin number, not its pad or reference.
+/// An uncertain pair is not a component edit. Include even unchanged groups on both sides.
+#[derive(Debug, Serialize)]
+pub struct Uncertain {
+    pub candidates: PartChange,
+    pub reason: &'static str,
+    pub accepted_groups: Rows<ConnectionGroup>,
+    pub selected_groups: Rows<ConnectionGroup>,
+}
+
+/// Evidence from the two live schematics, not inferred history from the board capture.
+#[derive(Debug, Serialize)]
+pub struct Matching {
+    pub basis: &'static str,
+    pub board_watermark: Option<u64>,
+    pub selected_watermark: Option<u64>,
+    pub divergence_detected: Option<bool>,
+    pub compares_primary_quantity: bool,
+}
+
+/// A terminal address uses its component number and logical pin number, not its pad or reference.
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub struct Terminal {
-    pub component: Uuid,
+    pub component: u64,
     pub terminal: String,
 }
 
@@ -96,10 +114,10 @@ pub struct DesignDiff {
     pub board: BoardTarget,
     pub accepted_source: SourceCapture,
     pub components: Rows<PartChange>,
-    /// These historical handles lack a recoverable UUID in the board revision.
-    pub unresolved_board_part_instances: Rows<String>,
-    /// Absent when an accepted multi-terminal group includes a terminal without recoverable identity.
-    pub connections: Option<Connections>,
+    pub matching: Matching,
+    pub uncertain: Rows<Uncertain>,
+    pub unresolved_board_part_instances: Rows<PartChange>,
+    pub connections: Connections,
     pub library: Rows<LibraryChange>,
 }
 
@@ -123,59 +141,81 @@ pub fn compare(board_revision: &Project, schematic: &Project, board: BoardTarget
     let desired = Baseline::logical_input(schematic, &choices, false);
 
     let mut unresolved = Rows::default();
-    let mut unknown = BTreeSet::new();
-    let mut before_ids = BTreeMap::new();
-    let mut before = BTreeMap::new();
-    for (&counter, part) in &accepted.components {
-        // A deleted component may have had a random UUID. Never invent its identity from its counter.
-        if board_revision.components.contains_key(&counter) {
-            let id = board_revision.object_uuid(Kind::PartInstance, counter).ok_or("a live board component lacks a permanent UUID")?;
-            before_ids.insert(counter, id);
-            before.insert(id, part);
-        } else {
-            unknown.insert(counter);
-            unresolved.push(|| crate::identity::handle((Kind::PartInstance, counter)));
-        }
-    }
-    let after_ids: BTreeMap<_, _> = desired
-        .components
-        .keys()
-        .map(|&counter| {
-            schematic.object_uuid(Kind::PartInstance, counter).map(|id| (counter, id)).ok_or("a schematic component lacks a permanent UUID")
-        })
-        .collect::<Result<_, _>>()?;
-    let after: BTreeMap<_, _> = desired.components.iter().map(|(&counter, part)| (after_ids[&counter], (counter, part))).collect();
+    let before = &accepted.components;
+    let after = &desired.components;
+    let mut prior = groups(&accepted.nets);
+    let mut current = groups(&desired.nets);
+    let mut uncertain = Rows::default();
+    let mut excluded = BTreeSet::new();
+    let divergence_detected = board_revision.numeric_id_high_water.zip(schematic.numeric_id_high_water).map(|(left, right)| {
+        let a = objects(board_revision);
+        let b = objects(schematic);
+        a.difference(&b).any(|&(id, _)| id <= right) && b.difference(&a).any(|&(id, _)| id <= left)
+    });
+    let known = |id| schematic.numeric_id_high_water.is_some_and(|high| id <= high);
+    let changed_members: BTreeSet<_> = prior.symmetric_difference(&current).flatten().map(|&(id, _)| id).collect();
     let compare_quantities = accepted.supports_primary_quantity();
     let mut components = Rows::default();
     for id in before.keys().chain(after.keys()).copied().collect::<BTreeSet<_>>() {
-        let old = before.get(&id).copied();
-        let new = after.get(&id).copied();
-        // A live row with the same legacy handle on the other branch might be the
-        // unresolved historical part. Do not silently match it or call it an addition.
-        if old.is_none() && new.is_some_and(|(counter, _)| unknown.contains(&counter)) {
-            continue;
-        }
-        let new = new.map(|(_, part)| part);
-        let fields = match (old, new) {
+        let old = before.get(&id);
+        let new = after.get(&id);
+        let row = |fields, possible_matches| PartChange { id, fields, possible_matches, before: old.cloned(), after: new.cloned() };
+        match (old, new) {
             (Some(old), Some(new)) => {
                 let fields = changed_fields(old, new, compare_quantities);
-                if fields.is_empty() {
+                let touching = |group: &&Group<'_>| group.iter().any(|&(part, _)| part == id);
+                let both = fields.contains(&"symbol") && fields.contains(&"reference");
+                let changed_group = divergence_detected == Some(true) && changed_members.contains(&id);
+                if fields.is_empty() && !changed_group {
                     continue;
                 }
-                fields
+                if both || divergence_detected == Some(true) {
+                    excluded.insert(id);
+                    uncertain.push(|| Uncertain {
+                        candidates: row(fields, Rows::default()),
+                        reason: if both { "symbol_and_reference" } else { "divergent_saves" },
+                        accepted_groups: group_changes(prior.iter().filter(touching)),
+                        selected_groups: group_changes(current.iter().filter(touching)),
+                    });
+                } else {
+                    components.push(|| row(fields, Rows::default()));
+                }
             }
-            _ => Vec::new(),
-        };
-        components.push(|| PartChange { id, fields, before: old.cloned(), after: new.cloned() });
+            (Some(_), None) if !known(id) => {
+                excluded.insert(id);
+                unresolved.push(|| row(Vec::new(), Rows::default()));
+            }
+            (Some(part), None) | (None, Some(part)) => components.push(|| {
+                let mut hints = Rows::default();
+                let others = if old.is_some() { after } else { before };
+                for (&other, candidate) in others {
+                    let opposite = if old.is_some() { !before.contains_key(&other) } else { !after.contains_key(&other) && known(other) };
+                    if opposite && candidate.reference == part.reference && symbol_key(candidate) == symbol_key(part) {
+                        hints.push(|| other);
+                    }
+                }
+                row(Vec::new(), hints)
+            }),
+            (None, None) => unreachable!(),
+        }
     }
 
-    let connections = groups(&accepted.nets, &before_ids)
-        .zip(groups(&desired.nets, &after_ids))
-        .map(|(before, after)| Connections { added: group_changes(after.difference(&before)), removed: group_changes(before.difference(&after)) });
+    let certain = |group: &Group<'_>| !group.iter().any(|(id, _)| excluded.contains(id));
+    prior.retain(certain);
+    current.retain(certain);
+    let connections = Connections { added: group_changes(current.difference(&prior)), removed: group_changes(prior.difference(&current)) };
     Ok(DesignDiff {
         board,
         accepted_source: accepted.source.clone(),
         components,
+        matching: Matching {
+            basis: "component_number",
+            board_watermark: board_revision.numeric_id_high_water,
+            selected_watermark: schematic.numeric_id_high_water,
+            divergence_detected,
+            compares_primary_quantity: compare_quantities,
+        },
+        uncertain,
         unresolved_board_part_instances: unresolved,
         connections,
         library: library_changes(board_revision, schematic, accepted),
@@ -192,7 +232,7 @@ fn changed_fields(before: &PartInstanceState, after: &PartInstanceState, compare
     if before.value != after.value || (compare_quantities && before.primary_quantity != after.primary_quantity) {
         fields.push("value");
     }
-    if (&before.library, &before.definition, before.revision) != (&after.library, &after.definition, after.revision) {
+    if symbol_key(before) != symbol_key(after) {
         fields.push("symbol");
     }
     if before.terminals != after.terminals {
@@ -214,19 +254,33 @@ fn package_key(package: Option<&Package>) -> Option<(Option<&str>, &str, u32)> {
     package.map(|p| (p.library.as_deref(), p.definition.as_str(), p.revision))
 }
 
-type Group<'a> = Vec<(Uuid, &'a str)>;
+/// Keep kinds distinct: an independently allocated wire can reuse a symbol number.
+fn objects(project: &Project) -> BTreeSet<(u64, &'static str)> {
+    project
+        .components
+        .keys()
+        .map(|&id| (id, "part"))
+        .chain(project.all_symbols().map(|symbol| (symbol.ordinal, "symbol")))
+        .chain(project.sheets.iter().flat_map(|sheet| sheet.wires.iter()).map(|wire| (wire.ordinal(), "wire")))
+        .collect()
+}
+
+/// The complete versioned symbol identity, independent of its designator.
+fn symbol_key(part: &PartInstanceState) -> (&str, &str, u32) {
+    (&part.library, &part.definition, part.revision)
+}
+
+type Group<'a> = Vec<(u64, &'a str)>;
 
 /// Retain only connections between distinct logical terminals. The update projection
 /// can also retain singletons for authored names or multiple physical pads per pin.
-/// A retained group with a missing component UUID makes comparison unavailable.
-fn groups<'a>(nets: &'a [NetState], ids: &BTreeMap<u64, Uuid>) -> Option<BTreeSet<Group<'a>>> {
+fn groups(nets: &[NetState]) -> BTreeSet<Group<'_>> {
     nets.iter()
         .filter(|net| net.terminals.len() >= 2)
         .map(|net| {
-            let mut terminals =
-                net.terminals.iter().map(|key| Some((*ids.get(&key.component)?, key.terminal.as_str()))).collect::<Option<Vec<_>>>()?;
+            let mut terminals: Vec<_> = net.terminals.iter().map(|key| (key.component, key.terminal.as_str())).collect();
             terminals.sort_unstable();
-            Some(terminals)
+            terminals
         })
         .collect()
 }
