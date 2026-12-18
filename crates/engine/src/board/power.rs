@@ -77,6 +77,13 @@ pub(crate) enum CopperClass {
 }
 
 impl CopperClass {
+    fn coefficient(self) -> f64 {
+        match self {
+            Self::Outer => IPC2221_K_OUTER,
+            Self::Inner => IPC2221_K_INNER,
+        }
+    }
+
     /// The stable command-vocabulary name of the class.
     fn as_str(self) -> &'static str {
         match self {
@@ -133,11 +140,7 @@ pub(crate) struct SegmentCapacity {
 pub(crate) fn ipc2221_capacity_a(width_nm: i64, thickness_nm: i64, rise_k: f64, class: CopperClass) -> f64 {
     let mils = pcbcraft_units::NM_PER_MIL as f64;
     let area_mil_sq = width_nm as f64 / mils * (thickness_nm as f64 / mils);
-    let k = match class {
-        CopperClass::Outer => IPC2221_K_OUTER,
-        CopperClass::Inner => IPC2221_K_INNER,
-    };
-    k * rise_k.powf(RISE_EXPONENT) * area_mil_sq.powf(AREA_EXPONENT)
+    class.coefficient() * rise_k.powf(RISE_EXPONENT) * area_mil_sq.powf(AREA_EXPONENT)
 }
 
 /// Evaluate one routed track segment against a requested current.
@@ -164,6 +167,8 @@ pub(crate) fn evaluate(width_nm: i64, thickness_nm: Option<i64>, rise_k: f64, cl
 
 /// The stackup facts a capacity evaluation needs, collected once per query.
 struct StackFacts {
+    /// Ordered foil is a separate fallback for sizing only, never a finished capacity input.
+    base: BTreeMap<Uuid, i64>,
     /// Finished copper thickness with its basis per layer; a layer without
     /// a stratum, or one whose thickness is unspecified, is absent.
     thickness: BTreeMap<Uuid, (i64, Option<ThicknessBasis>)>,
@@ -171,11 +176,56 @@ struct StackFacts {
     outer: BTreeSet<Uuid>,
 }
 
+/// Invert IPC-2221A Figure 6-4, rounding up to a whole nanometre. Reject
+/// unrepresentable rules rather than clamping an unsafe result to the track limit.
+fn width_min(current_a: f64, rise_k: f64, thickness_nm: i64, class: CopperClass) -> Option<i64> {
+    if !current_a.is_finite() || current_a <= 0.0 || !rise_k.is_finite() || rise_k <= 0.0 || thickness_nm <= 0 {
+        return None;
+    }
+    let area = (current_a / (class.coefficient() * rise_k.powf(RISE_EXPONENT))).powf(AREA_EXPONENT.recip());
+    let width = (area * (pcbcraft_units::NM_PER_MIL as f64).powi(2) / thickness_nm as f64).ceil();
+    if !(1.0..=super::track::MAX_WIDTH_NM as f64 + 1.0).contains(&width) {
+        return None;
+    }
+    // Correct a possible one-nanometre roundoff at exact integer boundaries.
+    let width = width as i64;
+    let meets = |w| ipc2221_capacity_a(w, thickness_nm, rise_k, class) >= current_a;
+    (width.saturating_sub(1).max(1)..=(width + 1).min(super::track::MAX_WIDTH_NM)).find(|&w| meets(w))
+}
+
+/// Report sizing inputs even when a layer lacks usable thickness. No weight-to-thickness conversion.
+pub(crate) fn width_estimate(setup: Option<&BoardSetup>, layer: Uuid, current: &str, rise: &str) -> (Option<i64>, Value) {
+    let facts = StackFacts::collect(setup);
+    let class = facts.class(layer);
+    let copper = facts
+        .thickness
+        .get(&layer)
+        .map(|&(nm, basis)| (nm, basis, "finished"))
+        .or_else(|| facts.base.get(&layer).map(|&nm| (nm, None, "stated_base")));
+    let width = copper.and_then(|(nm, _, _)| width_min(current.parse().ok()?, rise.parse().ok()?, nm, class));
+    let status = if copper.is_none() {
+        "unknown_thickness"
+    } else if width.is_none() {
+        "out_of_range"
+    } else {
+        "unverified"
+    };
+    (
+        width,
+        json!({
+            "method":"IPC-2221A Figure 6-4", "status":status, "layer":layer, "value_nm":width,
+            "constants":{"outer_k":IPC2221_K_OUTER,"inner_k":IPC2221_K_INNER,"rise_exponent":RISE_EXPONENT,"area_exponent":AREA_EXPONENT},
+            "current_a":current,"rise_k":rise,"copper_class":copper.map(|_|class.as_str()),
+            "thickness_nm":copper.map(|c|c.0),"thickness_basis":copper.and_then(|c|c.1),"thickness_source":copper.map(|c|c.2)
+        }),
+    )
+}
+
 impl StackFacts {
     /// Collect from a board setup; a board without a setup knows nothing,
     /// which leaves every segment at `unknown_thickness`.
     fn collect(setup: Option<&BoardSetup>) -> Self {
-        let mut facts = Self { thickness: BTreeMap::new(), outer: BTreeSet::new() };
+        let mut facts = Self { base: BTreeMap::new(), thickness: BTreeMap::new(), outer: BTreeSet::new() };
         let Some(setup) = setup else { return facts };
         let layers: Vec<_> = setup.copper_stack().collect();
         if let (Some(first), Some(last)) = (layers.first(), layers.last()) {
@@ -183,6 +233,9 @@ impl StackFacts {
             facts.outer.insert(last.layer);
         }
         for layer in layers {
+            if let Some(base) = layer.base_copper.and_then(|foil| foil.thickness_nm) {
+                facts.base.insert(layer.layer, base);
+            }
             if let Some(finished) = layer.finished {
                 facts.thickness.insert(layer.layer, (finished.thickness_nm, finished.basis));
             }

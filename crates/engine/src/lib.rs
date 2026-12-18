@@ -7235,7 +7235,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: nets::intent::SET,
         title: "Set Authored Electrical Intent",
-        summary: "Replace the working-voltage requirement on one net or class in one undo step, or validate it without changing it.",
+        summary: "Set net or class electrical intent. Replace voltage, continuous current and rise together or validate without saving.",
         params: &[
             INTENT_VERSION,
             EXPECTED_REVISION,
@@ -7252,7 +7252,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: nets::intent::INSPECT,
         title: "Inspect Authored Electrical Intent",
-        summary: "Read the authored working voltage, its source, unverified status and review state on one net or class; unset is null.",
+        summary: "Read net or class electrical intent. Returns authored voltage, current, rise and unverified review status.",
         params: &[INTENT_VERSION, INTENT_TARGET],
     },
     Command {

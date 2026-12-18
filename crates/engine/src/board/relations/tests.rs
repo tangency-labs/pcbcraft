@@ -1890,6 +1890,14 @@ fn a_eco_compat_exact_base_command_contracts() {
         }
         let props = now["params"]["properties"].as_object_mut().unwrap();
         match name.as_str() {
+            crate::nets::intent::SET => {
+                let fields = props["intent"]["properties"].as_object_mut().unwrap();
+                for (field, unit) in [("maximum_continuous_current", "A"), ("allowed_temperature_rise", "K")] {
+                    let mut quantity = fields["working_voltage"]["oneOf"][0]["properties"]["magnitude"].clone();
+                    quantity["properties"]["unit"]["const"] = json!(unit);
+                    assert_eq!(fields.remove(field), Some(json!({"oneOf":[quantity,{"type":"null"}]})));
+                }
+            }
             // Final pose is optional for single assigned placement (#841).
             crate::PLACE_ASSIGNED_FOOTPRINT => {
                 assert_eq!(props.remove("rotation"), Some(json!({"type":"integer","minimum":0,"maximum":359})));

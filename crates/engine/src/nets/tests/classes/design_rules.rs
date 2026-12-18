@@ -99,3 +99,55 @@ fn inspection_filters_modes_and_kinds_and_breaks_ties_by_id() {
     }
     assert_eq!(s.revision(), revision);
 }
+
+#[test]
+fn current_width_uses_one_owner_and_prefers_finished_copper() {
+    let (mut s, pins) = circuit(2, true);
+    connect(&mut s, &pins[0], &pins[1]);
+    let power = class(&mut s, "Power", json!({}));
+    let other = class(&mut s, "Other", json!({}));
+    let net = assign(&mut s, &pins[0], &[power, other]);
+    apply(&mut s, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
+    let project = s.project().unwrap();
+    let board = project.board_target().unwrap().board;
+    let id = project.id();
+    let target = json!({"kind":"net","address":{"project":id,"scope":project.net_scope(),"net":net}});
+    let mut setup = serde_json::to_value(project.board_setup().unwrap()).unwrap();
+    let layer = setup["stackup"]["strata"][0]["layer"].clone();
+    let query = json!({"resolve":{"board":board,"net":net,"layer":layer,"kind":"min_track_width_nm","mode":"full"}});
+    let set =
+        |s: &mut Session, target: Value, intent: Value| apply(s, crate::nets::intent::SET, json!({"version":1,"target":target,"intent":intent}));
+    let class_target = |class: Uuid| json!({"kind":"net_class","project":id,"class":class});
+    let inputs = json!({"maximum_continuous_current":{"value":"1","unit":"A"},"allowed_temperature_rise":{"value":"10","unit":"K"}});
+    set(&mut s, class_target(power), inputs.clone());
+    let unknown = s.execute(INSPECT, &query).unwrap();
+    assert_eq!(unknown["derived"]["status"], "unknown_thickness");
+    assert!(unknown["value_nm"].is_null());
+    setup["stackup"]["layer_groups"] = json!([]);
+    setup["stackup"]["strata"][0]["base_copper"] = json!({"thickness_nm":20_000});
+    apply(&mut s, crate::SET_BOARD_SETUP, json!({"board":board,"setup":setup}));
+    let base = s.execute(INSPECT, &query).unwrap();
+    assert_eq!(base["derived"]["thickness_source"], "stated_base");
+    assert_eq!(base["derived"]["source"]["net_classes"], json!([power]));
+    setup["stackup"]["strata"][0]["thickness_nm"] = json!(40_000);
+    apply(&mut s, crate::SET_BOARD_SETUP, json!({"board":board,"setup":setup}));
+    let finished = s.execute(INSPECT, &query).unwrap();
+    assert_eq!(finished["derived"]["thickness_source"], "finished");
+    assert_eq!(finished["derived"]["rise_k"], "10");
+    assert!(finished["value_nm"].as_i64().unwrap() < base["value_nm"].as_i64().unwrap());
+    let partial = json!({"maximum_continuous_current":{"value":"2","unit":"A"}});
+    set(&mut s, class_target(other), partial.clone());
+    assert_eq!(s.execute(INSPECT, &query).unwrap()["derived"]["status"], "conflicting_classes");
+    set(&mut s, target.clone(), partial);
+    assert_eq!(s.execute(INSPECT, &query).unwrap()["derived"]["status"], "incomplete_intent");
+    set(&mut s, target, inputs);
+    apply(
+        &mut s,
+        CREATE,
+        json!({"definition":{"name":"Floor","kind":"min_track_width_nm","value_nm":900000,"scope":{},"priority":0,"enabled":{"live":true,"full":true}}}),
+    );
+    let resolved = s.execute(INSPECT, &query).unwrap();
+    assert_eq!(resolved["derived"]["source"]["net"], json!(net));
+    assert_eq!(resolved["value_nm"], 900_000);
+    assert_eq!(resolved["derived"]["value_nm"], finished["value_nm"]);
+}

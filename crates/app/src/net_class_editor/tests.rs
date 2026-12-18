@@ -529,12 +529,16 @@ fn working_voltage_page_authors_inspects_and_flags_review() {
     assert!(status_shown(&h, "Requirement source: Not declared"));
     click(&mut h, "Declare working voltage");
     replace(&mut h, "Working voltage value", "48");
+    replace(&mut h, "Continuous current", "1.25");
+    replace(&mut h, "Allowed rise", "10");
     let revision = h.state().session.revision();
     click(&mut h, "Save working voltage");
     assert_eq!(h.state().session.revision(), revision + 1);
     let report = h.state().session.project().unwrap().inspect_electrical_intent(&target).unwrap();
     let earth = json!({"magnitude":{"value":"48","unit":"V"},"basis":"dc","reference":{"kind":"earth"}});
     assert_eq!(report["intent"]["working_voltage"], earth);
+    assert_eq!(report["intent"]["maximum_continuous_current"], json!({"value":"1.25","unit":"A"}));
+    assert_eq!(report["intent"]["allowed_temperature_rise"], json!({"value":"10","unit":"K"}));
     assert_eq!(report["requirement"], json!({"source":"authored_on_net","verification":"unverified","review":"current","reasons":[]}));
     assert!(status_shown(&h, "Requirement source: Entered on this net"));
     assert!(status_shown(&h, "Verification: Unverified: no ERC, DRC or solver checks this value yet"));

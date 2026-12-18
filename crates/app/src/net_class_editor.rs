@@ -126,6 +126,8 @@ enum Reference {
 /// Editable requirement text. The magnitude stays exact decimal text for the engine to check.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct VoltageFields {
+    current: String,
+    rise: String,
     declared: bool,
     value: String,
     peak_ac: bool,
@@ -321,7 +323,7 @@ impl Edit {
             nets.push(NetChoice { label, key, target: ClassTarget::Derived { anchor } });
         }
         for record in registry["records"].as_array().into_iter().flatten() {
-            if record["state"]["kind"] == "active" || record["authored_intent"]["voltage"].is_null() {
+            if record["state"]["kind"] == "active" || record["authored_intent"].is_null() {
                 continue;
             }
             let Some(id) = record["id"].as_str().and_then(|id| Uuid::parse_str(id).ok()) else { continue };
@@ -412,14 +414,19 @@ impl Edit {
         let owner = self.owners.get(index).ok_or("Net or class no longer available.")?;
         let report = self.project.inspect_electrical_intent(&owner.target).map_err(|error| error.to_string())?;
         let saved = &report["intent"]["working_voltage"];
+        let quantity = |name: &str| report["intent"][name]["value"].as_str().unwrap_or_default().to_owned();
+        let current = quantity("maximum_continuous_current");
+        let rise = quantity("allowed_temperature_rise");
         let fields = if saved.is_null() {
-            VoltageFields { declared: false, value: String::new(), peak_ac: false, reference: Reference::Earth }
+            VoltageFields { current, rise, declared: false, value: String::new(), peak_ac: false, reference: Reference::Earth }
         } else {
             let reference = match saved["reference"]["address"]["net"].as_str() {
                 Some(net) => Reference::Net(Uuid::parse_str(net).map_err(|error| error.to_string())?),
                 None => Reference::Earth,
             };
             VoltageFields {
+                current,
+                rise,
                 declared: true,
                 value: saved["magnitude"]["value"].as_str().unwrap_or_default().to_owned(),
                 peak_ac: saved["basis"] == "peak_ac",
@@ -432,14 +439,22 @@ impl Edit {
     }
     /// Build the `electrical_intent.set` replacement. An undeclared requirement clears it.
     fn voltage_intent(&self, fields: &VoltageFields) -> Value {
+        let mut intent = json!({"working_voltage": null});
+        for (key, text, unit) in [("maximum_continuous_current", &fields.current, "A"), ("allowed_temperature_rise", &fields.rise, "K")] {
+            if !text.trim().is_empty() {
+                intent[key] = json!({"value":text.trim(),"unit":unit});
+            }
+        }
         if !fields.declared {
-            return json!({"working_voltage": null});
+            return intent;
         }
         let reference = match fields.reference {
             Reference::Earth => json!({"kind":"earth"}),
             Reference::Net(net) => json!({"kind":"net","address":{"project":self.project.id(),"scope":self.scope,"net":net}}),
         };
-        json!({"working_voltage":{"magnitude":{"value":fields.value.trim(),"unit":"V"},"basis":if fields.peak_ac { "peak_ac" } else { "dc" },"reference":reference}})
+        intent["working_voltage"] =
+            json!({"magnitude":{"value":fields.value.trim(),"unit":"V"},"basis":if fields.peak_ac { "peak_ac" } else { "dc" },"reference":reference});
+        intent
     }
     /// Use exact class UUIDs for selection and retain all sparse source integers in the draft.
     fn load_class(&mut self, id: Option<Uuid>) {
@@ -873,6 +888,17 @@ fn voltage_page(ui: &mut egui::Ui, edit: &mut Edit, dirty: bool, pick_owner: &mu
             });
         });
     });
+    form::section(ui, "Current sizing targets", |ui| {
+        for (label, field, unit, id) in
+            [("Continuous current", &mut draft.fields.current, "A", "current"), ("Allowed rise", &mut draft.fields.rise, "K", "rise")]
+        {
+            properties::field(ui, label, |ui| {
+                let value = controls::text(ui, field).accessible_name(label);
+                automation::publish(ui, &value, format!("{scope}:{id}"));
+                ui.label(unit);
+            });
+        }
+    });
     form::section(ui, "Status", |ui| {
         let requirement = &draft.report["requirement"];
         let source = match requirement["source"].as_str() {
@@ -948,7 +974,7 @@ impl Edit {
             Page::Classes => self.draft.as_ref().is_some_and(|d| d.valid(self.unit).is_ok()) && self.changed(),
             Page::Net => self.target.is_some() && self.changed(),
             Page::Voltage => self.voltage.as_ref().is_some_and(|draft| {
-                let confirm = draft.fields.declared && split_review(&draft.report);
+                let confirm = split_review(&draft.report);
                 (self.changed() || confirm) && (!draft.fields.declared || !draft.fields.value.trim().is_empty())
             }),
         }

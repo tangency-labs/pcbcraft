@@ -1762,3 +1762,17 @@ pub(crate) mod command {
         }
     }
 }
+
+#[test]
+fn inverse_width_is_minimal_for_both_layer_classes() {
+    for class in [CopperClass::Outer, CopperClass::Inner] {
+        let exact = ipc2221_capacity_a(500_000, 35_000, 10.0, class);
+        assert_eq!(width_min(exact, 10.0, 35_000, class), Some(500_000));
+        let width = width_min(1.0, 10.0, 35_000, class).unwrap();
+        assert!(ipc2221_capacity_a(width, 35_000, 10.0, class) >= 1.0);
+        assert!(ipc2221_capacity_a(width - 1, 35_000, 10.0, class) < 1.0);
+        assert_eq!(width_min(1.0, 0.0, 35_000, class), None);
+        assert_eq!(width_min(1.0, 10.0, 0, class), None);
+        assert_eq!(width_min(1e30, 10.0, 35_000, class), None);
+    }
+}

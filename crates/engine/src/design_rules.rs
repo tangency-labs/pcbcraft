@@ -423,7 +423,7 @@ pub(crate) fn parse_draft(value: &Value) -> Result<Draft, String> {
 }
 
 mod resolve;
-pub use resolve::Mode;
+pub use resolve::{Mode, Resolution};
 pub(crate) use resolve::{parse_query, query_schema};
 
 impl Project {
@@ -489,8 +489,11 @@ impl Session {
         let project = self.open_project()?;
         if let Some(value) = params.get("resolve") {
             let query = parse_query(value).map_err(CommandError::InvalidParams)?;
-            let winner = project.resolve_design_rule(query.board, query.net, query.kind, query.mode)?;
-            return Ok(json!({"revision":self.revision(),"winner":winner,"level":winner.map(|rule| rule.scope.level())}));
+            let Resolution { winner, value_nm, derived } =
+                project.resolve_design_rule_on_layer(query.board, query.net, query.kind, query.mode, query.layer)?;
+            return Ok(
+                json!({"revision":self.revision(),"winner":winner,"level":winner.map(|rule| rule.scope.level()),"value_nm":value_nm,"derived":derived}),
+            );
         }
         Ok(json!({"revision":self.revision(),"rules":project.design_rules()}))
     }
