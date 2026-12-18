@@ -577,6 +577,7 @@ fn schematic_cases(coverage: &mut Coverage) {
             ("parameter.set", ParameterEdit, json!({"scope":"project","name":"TITLE","value":"Parity","expected_revision":null})),
             ("part_groups.create", Allocate(&[&["/project/part_groups/groups/0/id"]]), json!({"name":"Inputs","expected_revision":null})),
             ("part_groups.inspect", Read, json!({})),
+            ("part_instances.find_group_candidates", Payload("candidates"), json!({"field":"Rating","pattern":"HV*"})),
             ("part_instances.inspect_groups", Read, json!({"part_instance":part})),
             ("project.export_netlist", Payload("netlist"), json!({})),
             ("project.rename", Edit, json!({"name":"Renamed project"})),

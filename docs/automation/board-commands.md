@@ -359,6 +359,10 @@ when more matches or split aliases remain. It returns data with `inspect: false`
 and does not edit the project. See
 [pattern candidates](../formats/net-class-assignments.md#pattern-candidates)
 for applying reviewed choices with `nets.set_properties`.
+`part_instances.find_group_candidates` likewise previews part instances whose named
+part field matches a value pattern, with their complete group sets, and does not edit
+the project. See [field candidates](../formats/part-groups.md#field-candidates) for
+applying reviewed choices with `part_instances.set_groups`.
 `nets.set_classes` replaces the full class set with revision checking and promotes
 an eligible derived target in the same history step. The assignment query retains
 its payload with `inspect: false`. See the [assignment contract](../formats/net-class-assignments.md)

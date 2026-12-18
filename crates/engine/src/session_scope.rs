@@ -160,6 +160,7 @@ pub fn is_read_command(id: &str) -> bool {
             | board::matching_groups::INSPECT
             | board::matching_groups::report::REPORT
             | part_instances::INSPECT_FIELDS
+            | part_groups::FIND_GROUP_CANDIDATES
             | sources::LIST
             | sources::SEARCH
             | sources::AVAILABLE_REVISIONS
