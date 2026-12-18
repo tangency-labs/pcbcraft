@@ -421,7 +421,7 @@ impl FillJob {
             return true;
         }
         let result = self.source.snapshot.board_view(self.source.target).ok_or_else(|| "Fill board is unavailable.".to_owned()).and_then(|view| {
-            super::compute_cancellable(view, super::super::parallel::default_worker_count(), Some(&self.canceled), &mut |completed| {
+            super::compute_cancellable(view, Some(&self.canceled), &mut |completed| {
                 self.progress.completed = completed;
                 report(self.progress);
             })
