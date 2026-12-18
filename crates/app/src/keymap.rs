@@ -241,11 +241,7 @@ pub fn active_in_definition_editors() -> Vec<&'static str> {
 /// on the current target. Desktop-only actions cannot claim browser key events.
 pub fn active_in(scope: Scope) -> Vec<&'static str> {
     let web = cfg!(target_arch = "wasm32");
-    SHORTCUTS
-        .iter()
-        .filter(|spec| spec.editable && scopes_clash(spec.scope_on(web), scope) && spec.available_on(web))
-        .map(|spec| spec.id)
-        .collect()
+    SHORTCUTS.iter().filter(|spec| spec.editable && scopes_clash(spec.scope_on(web), scope) && spec.available_on(web)).map(|spec| spec.id).collect()
 }
 
 const WINDOWS: bool = cfg!(target_os = "windows");
