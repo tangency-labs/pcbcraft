@@ -2574,7 +2574,7 @@ mod tests {
         let mut session = Session::default();
         session.execute("project.new", &serde_json::json!({"name":"Before"})).unwrap();
         let result = session.execute(IMPORT, &serde_json::json!({"name":"Minimal","text":MINIMAL_BOARD})).unwrap();
-        assert!(result["report"].is_object(), "{result}");
+        assert!(result["report"].is_array(), "{result}");
         assert_eq!(session.snapshot().unwrap().name, "Minimal");
         session.execute("edit.undo", &serde_json::Value::Null).unwrap();
         assert_eq!(session.snapshot().unwrap().name, "Before");
