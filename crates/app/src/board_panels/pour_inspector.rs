@@ -1616,7 +1616,8 @@ pub(crate) mod tests {
         h.run();
         assert_eq!(h.state().views.active.board.pour_inspector.active_highlight(), Some(PourKey { zone: zone_a, layer: top }));
         let net_a = h.state().views.active.board.pour_inspector.rows[0].net.clone();
-        assert!(h.query_by_label(&format!("Board overview: highlighting {net_a} on Top")).is_some());
+        let top_name = h.state().views.active.board.pour_inspector.rows[0].layer.clone();
+        assert!(h.query_by_label(&format!("Board overview: highlighting {net_a} on {top_name}")).is_some());
         let ov_a = overview_highlight_rects(&h);
         assert_eq!(ov_a.len(), 1);
 
