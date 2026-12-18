@@ -35,6 +35,12 @@ use serde::{Deserialize, Serialize};
 use chat::{Chat, Item, State};
 use settings::Settings;
 
+/// The main workspace supplies the panel bounds and the desktop decoration policy.
+pub(super) struct Workspace {
+    pub bounds: Rect,
+    pub integrated_titlebar: bool,
+}
+
 /// Longest tool input or output shown on its card.
 const MAX_TOOL_DETAIL: usize = 2000;
 
@@ -227,7 +233,7 @@ impl Assistant {
     pub(super) fn show(
         &mut self,
         ctx: &Context,
-        workspace: Option<Rect>,
+        workspace: Option<Workspace>,
         session: &Session,
         can_edit: bool,
         has_document: bool,
@@ -247,7 +253,7 @@ impl Assistant {
             self.connect_on_first_frame = false;
             self.connect(ctx);
         }
-        let Some(workspace) = workspace else {
+        let Some(Workspace { bounds: workspace, integrated_titlebar }) = workspace else {
             self.release_focus(ctx);
             self.window_placed = false;
             return;
@@ -261,7 +267,7 @@ impl Assistant {
                 }
                 None
             }
-            Visibility::Open if self.popped => self.show_window(ctx, session, can_edit, has_document, keymap),
+            Visibility::Open if self.popped => self.show_window(ctx, session, can_edit, has_document, keymap, integrated_titlebar),
             Visibility::Open => {
                 let mut dock = self.dock;
                 let (action, rect) = chrome::drawer(ctx, workspace, &mut dock, self.connection_status(), |ui| {
@@ -286,9 +292,18 @@ impl Assistant {
         can_edit: bool,
         has_document: bool,
         keymap: &crate::keymap::Keymap,
+        integrated_titlebar: bool,
     ) -> Option<chrome::Action> {
         let title = session.project().map_or_else(|| "Assistant".to_owned(), |p| format!("{} — Assistant", p.name));
-        let mut builder = egui::ViewportBuilder::default().with_title(title).with_app_id(crate::APP_ID).with_min_inner_size([320.0, 320.0]);
+        let builder = egui::ViewportBuilder::default().with_title(title).with_app_id(crate::APP_ID).with_min_inner_size([320.0, 320.0]);
+        // Embedded egui windows use the default title bar as their drag handle.
+        let mut builder = if ctx.embed_viewports() {
+            builder
+        } else if integrated_titlebar {
+            crate::desktop_window_chrome(builder)
+        } else {
+            builder.with_decorations(true)
+        };
         if !self.window_placed {
             builder = match self.window_place {
                 Some((position, size)) => builder.with_position(position).with_inner_size(size),
@@ -318,7 +333,9 @@ impl Assistant {
                 self.panel_rect = Some(ui.max_rect());
             }
             let status = self.connection_status();
-            chrome::window(ui, status, |ui| self.panel(ui, session, can_edit, has_document))
+            chrome::window(ui, status, integrated_titlebar && class != egui::ViewportClass::EmbeddedWindow, |ui| {
+                self.panel(ui, session, can_edit, has_document)
+            })
         })
     }
 
@@ -558,6 +575,11 @@ impl Assistant {
     /// Whether the chat is answering a message, so its tool calls may run.
     pub(crate) fn turn_open(&self) -> bool {
         self.chat.turn_open()
+    }
+
+    /// Chat can connect even when the local endpoint fails to start.
+    pub(crate) fn connected(&self) -> bool {
+        self.chat.connected()
     }
 
     /// The chat endpoint's current request generation, if it is running.
@@ -1249,6 +1271,40 @@ mod chat_tests {
 
     fn option(id: &str, kind: &str) -> PermissionOption {
         PermissionOption { id: id.to_owned(), name: id.to_owned(), kind: kind.to_owned() }
+    }
+
+    // Isolate the process-wide logger and force tempdir creation to fail before bind.
+    #[cfg(unix)]
+    #[test]
+    fn diagnostics_revoke_preview_before_assistant_workdir_failure() {
+        const CHILD: &str = "PCBCRAFT_TEST_ASSISTANT_WORKDIR_FAILURE";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env(CHILD, "1")
+                .env("TMPDIR", "/dev/null")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let _guard = crate::diagnostics::start(None, None, None);
+        let valid = crate::diagnostics::preview_validity();
+        assert!(valid());
+        let mut chat = Chat::default();
+        chat.connect(&egui::Context::default(), entry());
+        assert!(matches!(chat.state, State::Failed(ref msg) if msg.contains("working folder")));
+        assert!(!valid());
+    }
+
+    #[test]
+    fn diagnostics_restrict_history_for_chat_without_endpoint() {
+        let mut app = PcbApp::default();
+        app.assistant.chat.attach(Box::new(Fake(Arc::default())), entry());
+        assert!(app.assistant.generation().is_none());
+        assert!(app.assistant.connected());
+        app.assistant.chat.disconnect();
+        assert!(!app.assistant.connected());
     }
 
     /// The window, the scripted agent and the chat endpoint's port and token file.

@@ -216,7 +216,8 @@ impl Session {
         let plan = self.eco_plan()?;
         Some(json!({"plan_token":plan.base.token,"board":plan.proposed.board,"revision":plan.base.revision,
             "component_changes":plan.changes.components.len(),"removed_nets":plan.changes.removed_nets.len(),
-            "added_nets":plan.changes.added_nets.len(),"blockers":plan.changes.blockers,"can_apply":plan.changes.blockers.is_empty()}))
+            "added_nets":plan.changes.added_nets.len(),"promoted_nets":plan.changes.promoted_nets.len(),
+            "blockers":plan.changes.blockers,"can_apply":plan.changes.blockers.is_empty()}))
     }
 
     /// Replace the one runtime preview only after its immutable input, complete

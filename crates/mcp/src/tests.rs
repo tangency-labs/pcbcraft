@@ -1626,6 +1626,7 @@ fn native_source_search_and_placement_share_the_mcp_session() {
     let commands = commands.as_array().expect("library command list");
     for id in [
         "library.apply_adoption",
+        "library.save_project_item",
         "library.available_revisions",
         "library.check",
         "library.check_land_pattern_deviation",

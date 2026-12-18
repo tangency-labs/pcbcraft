@@ -74,17 +74,19 @@ pub fn check_package_completion_reply_size_limit(request: &Value, report: &Value
     })
 }
 
-/// Refuse a `pcb.inspect_zone_fill` reply whose complete frame, the status report with its
-/// diagnostics plus any requested geometry, the `{"result":...}` envelope and deprecation
-/// warnings, would exceed `max_bytes`. The query changed nothing, so the caller can retry with
-/// a lower `max_points` or a narrower `zones` or `region` selection.
-fn check_zone_fill_reply_size(request: &Value, reply: &Value, max_bytes: usize) -> Result<(), Failure> {
-    check_execute_reply_size(request, reply, max_bytes).map_err(|_| {
-        Failure::new(
-            ErrorCode::CapExceeded,
-            "The zone fill inspection exceeds the 16 MiB live reply limit. Lower `max_points`, or narrow the query with `zones` or `region`.",
-        )
-    })
+/// Count the serialized result, envelope and warnings before sending a large read-only
+/// report. Keep the transport limit out of desktop file saves and headless commands.
+fn check_report_reply_size(id: &str, request: &Value, reply: &Value, max_bytes: usize) -> Result<(), Failure> {
+    let guidance = match id {
+        pcbcraft_engine::board::fill::INSPECT_FILL => {
+            "The zone fill inspection exceeds the 16 MiB live reply limit. Lower `max_points`, or narrow the query with `zones` or `region`."
+        }
+        pcbcraft_engine::schematic_pdf::EXPORT_PDF => {
+            "The schematic PDF exceeds the 16 MiB live reply limit. Export one sheet at a time with `sheet` or use the desktop export dialog."
+        }
+        _ => return Ok(()),
+    };
+    check_execute_reply_size(request, reply, max_bytes).map_err(|_| Failure::new(ErrorCode::CapExceeded, guidance))
 }
 
 /// Count the complete command reply, including transport warnings.
@@ -416,6 +418,70 @@ const TIMING_FLAG_BYTES: usize = b",\"_timing\":true".len();
 fn timing_member_bytes(value: &Value, has_other_members: bool) -> usize {
     let value_bytes = serde_json::to_vec(value).map_or(0, |encoded| encoded.len());
     b"\"_timing\":".len().saturating_add(value_bytes).saturating_add(usize::from(has_other_members))
+}
+
+/// Encode a successful live edit that carries a full project inspection. The socket
+/// worker uses the resulting bytes directly, so a normal reply is serialized once.
+/// Takes the response when returning Some, leaving other replies untouched.
+/// Command-specific pre-publication refusals and standalone reads stay on their own paths.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn inspected_edit_frame(method: &str, command: Option<&str>, response: &mut Value) -> Option<io::Result<Vec<u8>>> {
+    let id = command?;
+    let result = response.get("result")?;
+    if method != "engine.execute"
+        || !result["revision"].is_u64()
+        || result.get("project").is_none()
+        || result.get("footprint_catalog").is_none()
+        || result["dry_run"] == true
+        || pcbcraft_engine::is_read_command(id)
+        || is_window_command(id)
+    {
+        return None;
+    }
+    Some(encode_edit_frame(response.take(), MAX_REPLY_BYTES))
+}
+
+/// Budget the final envelope, including escaped strings and all warnings. As in
+/// Remote::request_timed, only the opt-in timing member has a separate allowance.
+#[cfg(not(target_arch = "wasm32"))]
+fn encode_edit_frame(mut response: Value, limit: usize) -> io::Result<Vec<u8>> {
+    let mut bytes = serde_json::to_vec(&response)?;
+    if bytes.len() <= limit {
+        return Ok(bytes);
+    }
+    let extra = response.get(WIRE_TIMING_KEY).map_or(0, |timing| timing_member_bytes(timing, true)).min(TIMING_ENVELOPE_OVERHEAD);
+    let budget = limit.saturating_add(extra);
+    if bytes.len() <= budget {
+        return Ok(bytes);
+    }
+    // Remove only Session::inspect's fields. Preserve every command's own reports
+    // and identifiers without replaying the edit or rebuilding the inspection.
+    if let Some(fields) = response["result"].as_object_mut() {
+        for key in ["project", "footprint_catalog", "scope", "can_undo", "can_redo", "board_update_preview"] {
+            fields.remove(key);
+        }
+        fields.insert("inspection_omitted".into(), true.into());
+    }
+    bytes.clear();
+    serde_json::to_writer(&mut bytes, &response)?;
+    if bytes.len() > budget
+        && let Some(envelope) = response.as_object_mut()
+        && envelope.remove("warnings").is_some()
+    {
+        // Prefer the command report to unrelated editor notices if both cannot fit.
+        response["result"]["warnings_omitted"] = true.into();
+        bytes.clear();
+        serde_json::to_writer(&mut bytes, &response)?;
+    }
+    if bytes.len() > budget {
+        // Even the report alone is too large. Never imply the committed edit failed.
+        let revision = response["result"]["revision"].take();
+        response["result"] = json!({"revision":revision,"inspection_omitted":true,"report_omitted":true});
+
+        bytes.clear();
+        serde_json::to_writer(&mut bytes, &response)?;
+    }
+    Ok(bytes)
 }
 
 /// Read a credential file as UTF-8 text for the native credential loaders. At most
@@ -761,9 +827,7 @@ fn call_editor_with_commit_limit(
                         format!("The {what} preview exceeds the 16 MiB live reply limit; no edit was applied."),
                     ));
                 }
-                if id == pcbcraft_engine::board::fill::INSPECT_FILL {
-                    check_zone_fill_reply_size(request, &result, reply_limit)?;
-                }
+                check_report_reply_size(id, request, &result, reply_limit)?;
                 return match id {
                     pcbcraft_engine::netlist::EXPORT_BOARD_NETLIST => board_netlist_reply(result),
                     pcbcraft_engine::board::specctra::EXPORT_SPECCTRA_DSN => specctra_dsn_reply(result),
@@ -1011,9 +1075,9 @@ fn call_editor_with_commit_limit_timed(
                         ));
                     }
                 }
-                if id == pcbcraft_engine::board::fill::INSPECT_FILL {
+                if matches!(id, pcbcraft_engine::board::fill::INSPECT_FILL | pcbcraft_engine::schematic_pdf::EXPORT_PDF) {
                     let size_start = Instant::now();
-                    let checked = check_zone_fill_reply_size(request, &result, reply_limit);
+                    let checked = check_report_reply_size(id, request, &result, reply_limit);
                     timing.reply_size_check_ns = timing.reply_size_check_ns.saturating_add(elapsed_ns(size_start));
                     checked?;
                 }
@@ -1113,6 +1177,64 @@ fn bounded_netlist_reply(result: Value, too_large: &str) -> Result<Value, Failur
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    /// Count escaping and warnings in the exact wire frame. Inline timing has a separate
+    /// allowance, so turning it on must never change which inspection fits.
+    #[test]
+    fn edit_frame_boundary_preserves_reports_and_warnings() {
+        let original = json!({"result":{"revision":7,"project":{"text":"é\n\"".repeat(256)},
+            "footprint_catalog":[1],"scope":"edit","can_undo":true,"can_redo":false,"board_update_preview":{},
+            "track_ids":["track"],"via_ids":["via"],"net_names_lost":["gnd"]},"warnings":["warning"]});
+        let bytes = serde_json::to_vec(&original).unwrap().len();
+        for timed in [false, true] {
+            let mut reply = original.clone();
+            if timed {
+                reply[WIRE_TIMING_KEY] = json!({"execute_ns":123});
+            }
+            assert_eq!(encode_edit_frame(reply.clone(), bytes).unwrap(), serde_json::to_vec(&reply).unwrap());
+            let encoded = encode_edit_frame(reply.clone(), bytes - 1).unwrap();
+            let compact: Value = serde_json::from_slice(&encoded).unwrap();
+            assert_eq!(
+                compact["result"],
+                json!({"revision":7,"track_ids":["track"],"via_ids":["via"],"net_names_lost":["gnd"],"inspection_omitted":true})
+            );
+            assert_eq!(compact["warnings"], reply["warnings"]);
+            assert_eq!(compact.get(WIRE_TIMING_KEY), reply.get(WIRE_TIMING_KEY));
+        }
+    }
+
+    /// A report too large even without the inspection must still acknowledge publication.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn oversized_edit_report_still_acknowledges_revision() {
+        let mut reply = json!({"result":{"revision":42,"project":{},"footprint_catalog":[],"track_ids":["id"]},"warnings":["x".repeat(512)]});
+        let bytes = encode_edit_frame(reply.clone(), 256).unwrap();
+        let compact: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(compact["result"]["track_ids"], json!(["id"]));
+        assert_eq!(compact["result"]["warnings_omitted"], true);
+        reply["result"]["report"] = "y".repeat(512).into();
+        let bytes = encode_edit_frame(reply, 256).unwrap();
+        assert!(bytes.len() <= 256);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap()["result"],
+            json!({"revision":42,"inspection_omitted":true,"report_omitted":true})
+        );
+    }
+
+    /// Standalone reads, dry runs and compact replies do not go through the edit fallback.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn only_inspected_edits_use_compact_fallback() {
+        let mut reply = json!({"result":{"revision":7,"project":{},"footprint_catalog":[]}});
+        let edit = Some(pcbcraft_engine::ADD_TRACKS);
+        assert!(inspected_edit_frame("project.inspect", edit, &mut reply).is_none());
+        assert!(inspected_edit_frame("engine.execute", Some(pcbcraft_engine::CHECK_DESIGN), &mut reply).is_none());
+        reply["result"]["dry_run"] = true.into();
+        assert!(inspected_edit_frame("engine.execute", edit, &mut reply).is_none());
+        let mut compact = json!({"result":{"revision":7}});
+        assert!(inspected_edit_frame("engine.execute", edit, &mut compact).is_none());
+    }
 
     /// Live exports fit at the escaped reply limit and refuse one byte beyond it.
     #[test]
@@ -1499,6 +1621,32 @@ mod reply_size_tests {
         assert_eq!(planned["revision"], answered["revision"]);
         assert_eq!(planned["dry_run"], true);
         assert!(planned["courtyard_overlaps"].is_object() && planned.get("project").is_none(), "{planned}");
+        assert!(Arc::ptr_eq(&before, &editor.0.snapshot().unwrap()));
+    }
+
+    /// Both socket paths must reject an oversized PDF before writing the frame.
+    #[test]
+    fn schematic_pdf_reply_limit_includes_the_envelope() {
+        let mut editor = TestEditor(Session::default());
+        editor.0.apply("project.new", &json!({"name":"Power stage"})).unwrap();
+        let request = json!({"method":"engine.execute","params":{"command":pcbcraft_engine::schematic_pdf::EXPORT_PDF,"params":{}}});
+        let before = editor.0.snapshot().unwrap();
+        let reply = editor.0.execute(pcbcraft_engine::schematic_pdf::EXPORT_PDF, &json!({})).unwrap();
+        let size = serde_json::to_vec(&success_reply(&request, reply.clone())).unwrap().len();
+        for timed in [false, true] {
+            let mut run = |limit| {
+                let authorize = || panic!("PDF export requested commit authority");
+                if timed {
+                    call_editor_with_commit_limit_timed(&mut editor, &request, limit, &mut EditorTiming::default(), authorize)
+                } else {
+                    call_editor_with_commit_limit(&mut editor, &request, limit, authorize)
+                }
+            };
+            let error = run(size - 1).unwrap_err();
+            assert_eq!(error.code(), ErrorCode::CapExceeded.as_str());
+            assert!(error.message().contains("`sheet`"));
+            assert_eq!(run(size).unwrap(), reply);
+        }
         assert!(Arc::ptr_eq(&before, &editor.0.snapshot().unwrap()));
     }
 

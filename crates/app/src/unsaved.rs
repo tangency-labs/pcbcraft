@@ -23,6 +23,9 @@ pub(crate) enum Then {
     OpenExample(&'static str),
     #[cfg(not(target_arch = "wasm32"))]
     ImportKiCad,
+    /// Pick a project to start a new one from.
+    #[cfg(not(target_arch = "wasm32"))]
+    NewFromTemplate,
     /// Capture the chosen path so a save can reorder history without changing the destination.
     #[cfg(not(target_arch = "wasm32"))]
     OpenRecent(std::path::PathBuf),
@@ -191,7 +194,9 @@ impl PcbApp {
             Then::Open => self.pick_project_file(ctx),
             Then::OpenExample(id) => self.begin_example_open(id, ctx),
             #[cfg(not(target_arch = "wasm32"))]
-            Then::ImportKiCad => self.pick_kicad_source(ctx),
+            Then::ImportKiCad => self.pick_kicad_source(),
+            #[cfg(not(target_arch = "wasm32"))]
+            Then::NewFromTemplate => self.pick_template(ctx),
             #[cfg(not(target_arch = "wasm32"))]
             Then::OpenRecent(path) => {
                 self.file_notice = None;
