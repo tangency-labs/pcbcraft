@@ -1410,6 +1410,18 @@ pub(crate) mod command {
             assert!(high > low);
             let kinds: Vec<&str> = report["edges"].as_array().unwrap().iter().map(|edge| edge["kind"].as_str().unwrap()).collect();
             assert!(kinds.contains(&"via_barrel"));
+            assert_eq!(report["islands"], json!([]));
+
+            // From the isolated pad, both layers form one island. Each barrel
+            // belongs to it once, even though it has two layer contacts.
+            let reply = drop_query(&mut session, &target, &pads[1].1, &[(load, "0.5")]).unwrap();
+            let islands = reply["voltage_drop"]["islands"].as_array().unwrap();
+            assert_eq!(islands.len(), 1);
+            let board = view(&session);
+            let mut objects: Vec<_> = board.tracks().iter().map(|track| track.id).collect();
+            objects.extend(board.vias().iter().map(|via| via.id));
+            objects.sort();
+            assert_eq!(islands[0]["objects"], json!(objects));
         }
 
         /// A load with no copper path from the source is unsupported, not zero.
