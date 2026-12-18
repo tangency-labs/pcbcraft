@@ -4717,7 +4717,14 @@ fn drill_census_matches_board_counts_for_plated_and_non_plated_holes() {
     let history = (mixed.undo.len(), mixed.redo.len());
     let direct = view(&mixed).fabrication().unwrap();
     let expected_entries = vec![
-        DrillCensusEntry { plating: DrillPlating::Plated, tool: 1, diameter_nm: 300_000, diameter_mm: "0.300".into(), board_count: 1, file_count: Some(1) },
+        DrillCensusEntry {
+            plating: DrillPlating::Plated,
+            tool: 1,
+            diameter_nm: 300_000,
+            diameter_mm: "0.300".into(),
+            board_count: 1,
+            file_count: Some(1),
+        },
         DrillCensusEntry {
             plating: DrillPlating::Plated,
             tool: 2,

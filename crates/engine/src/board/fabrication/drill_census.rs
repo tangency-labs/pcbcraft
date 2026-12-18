@@ -80,10 +80,9 @@ impl DrillCensus {
         };
 
         let mut entries = Vec::new();
-        for (plating, board_map, file_map) in [
-            (DrillPlating::Plated, &board_plated, file_plated.as_ref()),
-            (DrillPlating::NonPlated, &board_non_plated, file_non_plated.as_ref()),
-        ] {
+        for (plating, board_map, file_map) in
+            [(DrillPlating::Plated, &board_plated, file_plated.as_ref()), (DrillPlating::NonPlated, &board_non_plated, file_non_plated.as_ref())]
+        {
             let tools: BTreeSet<_> = board_map.keys().chain(file_map.into_iter().flat_map(BTreeMap::keys)).copied().collect();
             for key @ (tool, diameter_nm) in tools {
                 let board_count = board_map.get(&key).copied().unwrap_or(0);
