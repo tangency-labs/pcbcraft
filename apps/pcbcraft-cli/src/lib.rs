@@ -1183,11 +1183,8 @@ mod tests {
         let other = path.with_file_name("other.pc");
         let symbol = base.project().unwrap().symbols()[0].id();
         let value = base.project().unwrap().components().next().unwrap().value().to_owned();
-        base.apply(
-            pcbcraft_engine::SET_SYMBOL_FIELDS,
-            &json!({"symbol":symbol,"reference":"D99","value":value,"expected_revision":base.revision()}),
-        )
-        .unwrap();
+        base.apply(pcbcraft_engine::SET_SYMBOL_FIELDS, &json!({"symbol":symbol,"reference":"D99","value":value,"expected_revision":base.revision()}))
+            .unwrap();
         std::fs::write(&other, pcbcraft_engine::persistence::encode_packed(base.snapshot().unwrap()).unwrap()).unwrap();
         let renamed = compare(&other);
         assert_eq!(renamed["uncertain"]["total"], 0);
