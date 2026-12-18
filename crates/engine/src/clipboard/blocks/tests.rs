@@ -2138,269 +2138,9 @@ fn insert_rejects_block_carrying_project_metadata_layout_root_net_registry_or_li
     }
 }
 
-/// Compare every touched net and added wire reported by `block_preview.electrical` against the
-/// connectivity and wires produced when the same insertion is committed, and verify untouched
-/// destination nets are omitted and one-step undo restores the original project.
+/// Shared destination nets must not expand the preview or impose a dry-run-only validation limit.
 #[test]
-fn electrical_preview_matches_applied_connectivity() {
-    let (mut source, sheet) = fixture();
-    let child = source.project().unwrap().for_sheet(sheet).unwrap();
-    let pins: Vec<_> = child.symbols().iter().map(|symbol| symbol.terminals()).collect();
-    let p1 = child.endpoint_position(WireEndpoint::Terminal(pins[1][0])).unwrap();
-    let p2 = child.endpoint_position(WireEndpoint::Terminal(pins[2][0])).unwrap();
-    apply(
-        &mut source,
-        crate::DRAW_WIRE,
-        json!({
-            "sheet": sheet.id(),
-            "from": WireEndpoint::Terminal(pins[1][0]).inspect(),
-            "to": WireEndpoint::Terminal(pins[2][0]).inspect(),
-            "bends": [{"x_nm": p1.x_nm, "y_nm": p1.y_nm + 4 * GRID_NM}, {"x_nm": p2.x_nm, "y_nm": p2.y_nm + 4 * GRID_NM}],
-            "auto_heal": false,
-        }),
-    );
-    let text = saved_block(&mut source, sheet);
-    drop(source);
-
-    let mut target = Session::default();
-    target.apply("project.new", &json!({"name":"Electrical destination"})).unwrap();
-    let root = target.project().unwrap().sheet_target();
-    apply(&mut target, crate::PLACE_SYMBOL, json!({"sheet":root.id(),"definition":"resistor","x_nm":0,"y_nm":0}));
-    apply(&mut target, crate::PLACE_SYMBOL, json!({"sheet":root.id(),"definition":"resistor","x_nm":30*GRID_NM,"y_nm":0}));
-    apply(&mut target, net_labels::ADD, json!({"sheet":root.id(),"name":"COMMON","style":"global","x_nm":0,"y_nm":-8*GRID_NM}));
-    apply(&mut target, net_labels::ADD, json!({"sheet":root.id(),"name":"KEEP_ME","style":"local","x_nm":30*GRID_NM,"y_nm":-8*GRID_NM}));
-    let dest = target.project().unwrap().for_sheet(root).unwrap();
-    let dest_pins: Vec<_> = dest.symbols().iter().map(|symbol| symbol.terminals()).collect();
-    let dest_common = dest.net_labels().iter().find(|label| label.name == "COMMON").unwrap().id;
-    let dest_keep = dest.net_labels().iter().find(|label| label.name == "KEEP_ME").unwrap().id;
-    connect(&mut target, root, WireEndpoint::Terminal(dest_pins[0][0]), WireEndpoint::NetLabel(dest_common));
-    connect(&mut target, root, WireEndpoint::Terminal(dest_pins[1][0]), WireEndpoint::NetLabel(dest_keep));
-
-    let before = target.snapshot().unwrap();
-    let watermark = before.allocation_high_water();
-    let revision = target.revision();
-    let mut params = json!({"sheet":root.id(),"text":text,"x_nm":40*GRID_NM,"y_nm":0,"expected_revision":revision,"dry_run":true});
-    let reply = target.execute(INSERT, &params).unwrap();
-    assert!(Arc::ptr_eq(&before, &target.snapshot().unwrap()));
-    assert_eq!(target.revision(), revision);
-
-    let preview = &reply["block_preview"]["electrical"];
-    let preview_wires = preview["wires"].as_array().unwrap();
-    let preview_symbols = preview["sheet_symbols"].as_array().unwrap();
-    let preview_nets = preview["nets"].as_array().unwrap();
-    assert_eq!(preview_wires.len(), 7);
-    assert_eq!(preview_symbols.len(), 1);
-    assert_eq!(preview_symbols[0]["parent_sheet"], "Main");
-    assert_eq!(preview_symbols[0]["child_sheet"], "Filter");
-    assert_eq!(preview_symbols[0]["pins"].as_array().unwrap().len(), 1);
-    assert_eq!(preview_symbols[0]["pins"][0]["name"], "VIN");
-    assert_eq!(preview_symbols[0]["pins"][0]["direction"], "input");
-    assert!(preview_nets.iter().all(|net| net["name"] != "KEEP_ME"), "untouched destination net leaked into preview");
-    let joined = preview_nets.iter().find(|net| net["name"] == "COMMON").unwrap();
-    assert_eq!(joined["prior_nets"].as_array().unwrap().len(), 1);
-    assert_eq!(joined["prior_nets"][0]["name"], "COMMON");
-    assert_eq!(joined["existing_endpoints"].as_array().unwrap().len(), 2);
-    assert!(!joined["added_endpoints"].as_array().unwrap().is_empty());
-    assert!(preview_nets.iter().any(|net| net["names"].as_array().unwrap().is_empty()), "expected unnamed wire net in preview");
-
-    params["dry_run"] = json!(false);
-    target.apply(INSERT, &params).unwrap();
-    let after = target.project().unwrap();
-    let mut actual_wires = Vec::new();
-    for sheet in after.sheets.iter() {
-        for wire in sheet.wires.iter().filter(|wire| wire.ordinal() > watermark) {
-            let mut row = wire.inspect();
-            row.as_object_mut().unwrap().insert("sheet".into(), json!(sheet.sheet_name));
-            actual_wires.push(row);
-        }
-    }
-    assert_eq!(preview_wires, &actual_wires);
-
-    let actual = after.electrical_connectivity();
-    let mut actual_touched = Vec::new();
-    for group in 0..actual.nets.len() {
-        let mut added = Vec::new();
-        let mut existing = Vec::new();
-        for end in actual.endpoints(group) {
-            let id = match end {
-                WireEndpoint::Terminal(terminal) => terminal.symbol,
-                WireEndpoint::Junction(id) | WireEndpoint::Label(id) | WireEndpoint::NetLabel(id) | WireEndpoint::SheetPin(id) => id,
-            };
-            if id > watermark {
-                added.push(end.inspect());
-            } else {
-                existing.push(end.inspect());
-            }
-        }
-        if !added.is_empty() {
-            actual_touched.push((actual.net_name(group), actual.net_names(group).to_vec(), added, existing));
-        }
-    }
-    let preview_touched: Vec<_> = preview_nets
-        .iter()
-        .map(|net| {
-            (
-                net["name"].as_str().unwrap().to_owned(),
-                net["names"].as_array().unwrap().iter().map(|item| item.as_str().unwrap().to_owned()).collect::<Vec<_>>(),
-                net["added_endpoints"].as_array().unwrap().clone(),
-                net["existing_endpoints"].as_array().unwrap().clone(),
-            )
-        })
-        .collect();
-    assert_eq!(preview_touched, actual_touched);
-
-    target.apply("edit.undo", &Value::Null).unwrap();
-    crate::assert_same_content(&before, &target.snapshot().unwrap());
-}
-
-/// Exceeding the electrical preview response cap refuses `dry_run: true` cleanly without mutating
-/// project state or history, and never prevents committing the same valid insertion.
-#[test]
-fn electrical_preview_cap_refuses_without_mutation_or_blocking_insert() {
-    let (mut source, sheet) = fixture();
-    let text = saved_block(&mut source, sheet);
-    drop(source);
-
-    let mut target = Session::default();
-    target.apply("project.new", &json!({"name":"Cap destination"})).unwrap();
-    let root = target.project().unwrap().sheet_target();
-    let before = target.snapshot().unwrap();
-    let revision = target.revision();
-    let history = (target.undo.len(), target.redo.len());
-    let mut params = json!({"sheet":root.id(),"text":text,"x_nm":0,"y_nm":0,"expected_revision":revision,"dry_run":true});
-
-    let err = electrical::with_test_report_limit(160, || target.execute(INSERT, &params)).unwrap_err();
-    assert!(matches!(err, CommandError::CapExceeded(ref msg) if msg.contains("Block electrical preview")), "{err:?}");
-    assert!(Arc::ptr_eq(&before, &target.snapshot().unwrap()));
-    assert_eq!(target.revision(), revision);
-    assert_eq!((target.undo.len(), target.redo.len()), history);
-
-    let err = electrical::with_test_report_limit(160, || target.apply(INSERT, &params)).unwrap_err();
-    assert!(matches!(err, CommandError::CapExceeded(ref msg) if msg.contains("Block electrical preview")), "{err:?}");
-    assert!(Arc::ptr_eq(&before, &target.snapshot().unwrap()));
-    assert_eq!(target.revision(), revision);
-    assert_eq!((target.undo.len(), target.redo.len()), history);
-
-    params["dry_run"] = json!(false);
-    electrical::with_test_report_limit(160, || target.execute(INSERT, &params)).unwrap();
-    assert_ne!(target.revision(), revision);
-    assert_eq!(target.project().unwrap().components.len(), 5);
-    target.apply("edit.undo", &Value::Null).unwrap();
-    crate::assert_same_content(&before, &target.snapshot().unwrap());
-}
-
-/// Cover multi-net joins, direct contact with a previously unconnected existing terminal, and an
-/// insertion that adds no wires, ports or nets.
-#[test]
-fn electrical_preview_joins_multiple_prior_nets_and_unconnected_terminal() {
-    let mut target = Session::default();
-    target.apply("project.new", &json!({"name":"Edge destination"})).unwrap();
-    let root = target.project().unwrap().sheet_target();
-    for x in [0, 20 * GRID_NM, 40 * GRID_NM, 60 * GRID_NM] {
-        apply(&mut target, crate::PLACE_SYMBOL, json!({"sheet":root.id(),"definition":"resistor","x_nm":x,"y_nm":0}));
-    }
-    apply(&mut target, net_labels::ADD, json!({"sheet":root.id(),"name":"NET_A","style":"global","x_nm":0,"y_nm":-8*GRID_NM}));
-    apply(&mut target, net_labels::ADD, json!({"sheet":root.id(),"name":"NET_B","style":"global","x_nm":20*GRID_NM,"y_nm":-8*GRID_NM}));
-    apply(&mut target, net_labels::ADD, json!({"sheet":root.id(),"name":"UNTOUCHED","style":"local","x_nm":40*GRID_NM,"y_nm":-8*GRID_NM}));
-    let view = target.project().unwrap().for_sheet(root).unwrap();
-    let pins: Vec<_> = view.symbols().iter().map(|symbol| symbol.terminals()).collect();
-    let net_a = view.net_labels().iter().find(|label| label.name == "NET_A").unwrap().id;
-    let net_b = view.net_labels().iter().find(|label| label.name == "NET_B").unwrap().id;
-    let untouched = view.net_labels().iter().find(|label| label.name == "UNTOUCHED").unwrap().id;
-    connect(&mut target, root, WireEndpoint::Terminal(pins[0][0]), WireEndpoint::NetLabel(net_a));
-    connect(&mut target, root, WireEndpoint::Terminal(pins[1][0]), WireEndpoint::NetLabel(net_b));
-    connect(&mut target, root, WireEndpoint::Terminal(pins[2][0]), WireEndpoint::NetLabel(untouched));
-    let free_terminal = pins[3][0];
-    let free_at = target.project().unwrap().for_sheet(root).unwrap().endpoint_position(WireEndpoint::Terminal(free_terminal)).unwrap();
-
-    // Capture a selection that wires global NET_A to NET_B and places a local marker to land on R4 pin 1.
-    let mut bridge_src = Session::default();
-    bridge_src.apply("project.new", &json!({"name":"Bridge source"})).unwrap();
-    let src_root = bridge_src.project().unwrap().sheet_target();
-    apply(&mut bridge_src, net_labels::ADD, json!({"sheet":src_root.id(),"name":"NET_A","style":"global","x_nm":0,"y_nm":0}));
-    apply(&mut bridge_src, net_labels::ADD, json!({"sheet":src_root.id(),"name":"NET_B","style":"global","x_nm":8*GRID_NM,"y_nm":0}));
-    apply(&mut bridge_src, net_labels::ADD, json!({"sheet":src_root.id(),"name":"TOUCH_PIN","style":"local","x_nm":0,"y_nm":10*GRID_NM}));
-    let src_view = bridge_src.project().unwrap().for_sheet(src_root).unwrap();
-    let src_a = src_view.net_labels().iter().find(|label| label.name == "NET_A").unwrap().id;
-    let src_b = src_view.net_labels().iter().find(|label| label.name == "NET_B").unwrap().id;
-    let src_touch = src_view.net_labels().iter().find(|label| label.name == "TOUCH_PIN").unwrap();
-    let src_touch_at = src_touch.at;
-    let src_touch_id = src_touch.id;
-    connect(&mut bridge_src, src_root, WireEndpoint::NetLabel(src_a), WireEndpoint::NetLabel(src_b));
-    let wire_id = bridge_src.project().unwrap().for_sheet(src_root).unwrap().wires()[0].id();
-    let bridge_text = bridge_src
-        .execute(
-            CAPTURE,
-            &json!({
-                "name": "Bridge and tap",
-                "sheet": src_root.id(),
-                "items": {
-                    "symbols": [],
-                    "wires": [wire_id],
-                    "net_labels": [format!("net-label-{src_a}"), format!("net-label-{src_b}"), format!("net-label-{src_touch_id}")],
-                },
-                "expected_revision": bridge_src.revision(),
-            }),
-        )
-        .unwrap()["block"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let doc: Value = serde_json::from_str(&bridge_text).unwrap();
-    let anchor_x = doc["anchor"]["x_nm"].as_i64().unwrap();
-    let anchor_y = doc["anchor"]["y_nm"].as_i64().unwrap();
-    let place_x = free_at.x_nm - (src_touch_at.x_nm - anchor_x);
-    let place_y = free_at.y_nm - (src_touch_at.y_nm - anchor_y);
-
-    let preview = target
-        .execute(
-            INSERT,
-            &json!({"sheet":root.id(),"text":bridge_text,"x_nm":place_x,"y_nm":place_y,"expected_revision":target.revision(),"dry_run":true}),
-        )
-        .unwrap();
-    let nets = preview["block_preview"]["electrical"]["nets"].as_array().unwrap();
-    assert!(nets.iter().all(|net| net["name"] != "UNTOUCHED"));
-
-    let merged = nets
-        .iter()
-        .find(|net| {
-            let names = net["names"].as_array().unwrap();
-            names.iter().any(|n| n == "NET_A") && names.iter().any(|n| n == "NET_B")
-        })
-        .expect("expected merged NET_A + NET_B group");
-    let prior_names: BTreeSet<_> = merged["prior_nets"].as_array().unwrap().iter().map(|p| p["name"].as_str().unwrap()).collect();
-    assert_eq!(prior_names, BTreeSet::from(["NET_A", "NET_B"]));
-    assert_eq!(merged["existing_endpoints"].as_array().unwrap().len(), 4);
-
-    let tapped = nets.iter().find(|net| net["name"].as_str().unwrap().starts_with("TOUCH_PIN")).expect("expected tapped terminal group");
-    assert_eq!(tapped["existing_endpoints"], json!([WireEndpoint::Terminal(free_terminal).inspect()]));
-    assert!(tapped["prior_nets"].as_array().unwrap().is_empty(), "previously unconnected terminal must not appear in prior_nets");
-
-    // A block containing only an unconnected part produces empty electrical lists.
-    let mut bare_src = Session::default();
-    bare_src.apply("project.new", &json!({"name":"Bare source"})).unwrap();
-    let bare_root = bare_src.project().unwrap().sheet_target();
-    apply(&mut bare_src, crate::PLACE_SYMBOL, json!({"sheet":bare_root.id(),"definition":"resistor","x_nm":0,"y_nm":0}));
-    let bare_sym = bare_src.project().unwrap().for_sheet(bare_root).unwrap().symbols()[0].id();
-    let bare_text = bare_src
-        .execute(
-            CAPTURE,
-            &json!({"name":"Bare part","sheet":bare_root.id(),"items":{"symbols":[bare_sym],"wires":[]},"expected_revision":bare_src.revision()}),
-        )
-        .unwrap()["block"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let bare_preview = target
-        .execute(INSERT, &json!({"sheet":root.id(),"text":bare_text,"x_nm":80*GRID_NM,"y_nm":0,"expected_revision":target.revision(),"dry_run":true}))
-        .unwrap();
-    assert_eq!(bare_preview["block_preview"]["electrical"], json!({"wires":[],"sheet_symbols":[],"nets":[]}));
-}
-
-/// Previewing an insertion into a heavily populated schematic reports only newly touched nets and
-/// matches committed connectivity endpoint-for-endpoint without scanning or leaking untouched nets.
-#[test]
-fn electrical_preview_scale_matches_applied_connectivity() {
+fn repeated_block_preview_and_commit_share_validation() {
     let mut source = Session::default();
     source.apply("project.new", &json!({"name":"Scale electrical block"})).unwrap();
     let root = source.project().unwrap().sheet_target();
@@ -2432,15 +2172,14 @@ fn electrical_preview_scale_matches_applied_connectivity() {
     let revision = target.revision();
     let mut params = json!({"sheet":dest_root.id(),"text":block_text,"x_nm":480*GRID_NM,"y_nm":0,"expected_revision":revision,"dry_run":true});
     let reply = target.execute(INSERT, &params).unwrap();
-    let preview = &reply["block_preview"]["electrical"];
-    assert_eq!(preview["wires"].as_array().unwrap().len(), 24);
-    assert_eq!(preview["sheet_symbols"].as_array().unwrap().len(), 1);
-    let preview_nets = preview["nets"].as_array().unwrap();
-    // Only the 6 local nets of the new block plus the shared global COMMON net are touched.
-    assert_eq!(preview_nets.len(), 7);
-    let common = preview_nets.iter().find(|net| net["name"] == "COMMON").unwrap();
-    assert_eq!(common["prior_nets"].as_array().unwrap().len(), 1);
-    assert_eq!(common["existing_endpoints"].as_array().unwrap().len(), 16);
+    let preview = &reply["block_preview"];
+    assert!(preview.get("electrical").is_none());
+    assert_eq!(preview["references"].as_array().unwrap().len(), 24);
+    assert_eq!(preview["counts"]["wires"], 24);
+    assert_eq!(preview["counts"]["sheets"], 1);
+    target.apply(INSERT, &params).unwrap();
+    assert_eq!(target.revision(), revision);
+    assert_eq!(target.project().unwrap().allocation_high_water(), watermark);
 
     params["dry_run"] = json!(false);
     target.apply(INSERT, &params).unwrap();
@@ -2458,7 +2197,8 @@ fn electrical_preview_scale_matches_applied_connectivity() {
             })
         })
         .count();
-    assert_eq!(preview_nets.len(), touched_groups);
+    // Six local nets plus the shared global COMMON net.
+    assert_eq!(touched_groups, 7);
     assert!(actual.nets.len() > 50, "expected large untouched net population");
 }
 

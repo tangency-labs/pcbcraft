@@ -698,12 +698,10 @@ when `inspect: false`; omit `items` to capture the addressed sheet subtree, or
 supply `items` and optional `objects` to capture a selection.
 `schematic.insert_block` takes `text`, `x_nm`, `y_nm`, `expected_revision` and
 optional `sheet` and `dry_run`. With `dry_run: true`, it validates and prepares
-the exact candidate without editing and retains `block_preview` (including
-`block_preview.electrical` for added wires, sheet-symbol pin bindings and
-touched nets, bounded to 4 MiB) even when `inspect: false`; committing inserts
-an independent copy with fresh references and isolated local nets in one undo
-step. Live editors omit both commands from their catalogs and refuse them with
-`unavailable`.
+the exact candidate without editing and retains `block_preview` even when
+`inspect: false`; committing inserts an independent copy with fresh references
+and isolated local nets in one undo step. Live editors omit both commands from
+their catalogs and refuse them with `unavailable`.
 
 `schematic.align_symbols` and `schematic.distribute_symbols` move `symbols` along one
 `axis` so their origins line up or are evenly spaced, with attached wiring kept

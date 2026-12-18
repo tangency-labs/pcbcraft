@@ -3,10 +3,7 @@
 //! independent editable schematic objects with fresh identities and isolated local nets while
 //! retaining exposed hierarchical interfaces.
 use super::{Fragment, IntentScope, PasteOptions, allocate, hierarchy::unique_sheet_name, hierarchy_objects, invalid, validate_candidate};
-use crate::{
-    CommandError, Project, Session, SheetTarget, board::relations::Prepared, hierarchy::SheetSymbol, schematic::Point, selection::Selection,
-    sheets::SchematicSheet,
-};
+use crate::{CommandError, Project, Session, SheetTarget, hierarchy::SheetSymbol, schematic::Point, selection::Selection, sheets::SchematicSheet};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -1061,9 +1058,8 @@ impl Session {
     /// Plan a validated disposable insertion on the addressed sheet. Neither preview nor a failed
     /// insertion consumes object IDs, history, or the saved `.pcblock` document.
     /// Refuse changes to existing electrical names on any sheet, including earlier block copies.
-    /// Only the execute dry-run needs the rendered preview; apply skips preview collection while
-    /// still checking the electrical preview size cap on `dry_run: true`.
-    pub(crate) fn block_candidate(&self, params: &Value, render_preview: bool) -> Result<(Prepared, Value), CommandError> {
+    /// Only the execute dry-run needs the rendered preview; apply skips preview collection.
+    pub(crate) fn block_candidate(&self, params: &Value, render_preview: bool) -> Result<(crate::board::relations::Prepared, Value), CommandError> {
         self.check_revision(params)?;
         let destination = self.open_project()?;
         let destination =
@@ -1087,14 +1083,10 @@ impl Session {
         let mut next = validate_candidate(next)?;
         next.sheet_index = 0;
         let prepared = self.prepare_change(next)?;
-        let next = prepared.snapshot.as_ref();
-        let dry_run = params.get("dry_run").and_then(Value::as_bool) == Some(true);
         if !render_preview {
-            if dry_run {
-                electrical::changes(&destination, next)?;
-            }
             return Ok((prepared, Value::Null));
         }
+        let next = &prepared.snapshot;
         let references: Vec<_> =
             next.components.iter().filter(|(key, _)| !destination.components.contains_key(key)).map(|(_, part)| part.reference()).collect();
         let mut labels = Vec::new();
@@ -1126,37 +1118,31 @@ impl Session {
             let old_texts = original.map_or(0, |original| original.texts.len());
             texts.extend(sheet.texts.iter().skip(old_texts).map(|note| json!({"sheet": sheet.sheet_name, "text": note.text})));
         }
-        let mut block_preview = json!({
-            "id": id,
-            "revision": version,
-            "name": name,
-            "references": references,
-            "labels": labels,
-            "ports": ports,
-            "sheets": sheets,
-            "texts": texts,
-            "counts": {
-                "symbols": symbols_added,
-                "wires": wires_added,
-                "junctions": junctions_added,
-                "net_labels": labels.len(),
-                "ports": ports.len(),
-                "sheets": sheets.len(),
-                "texts": texts.len(),
-            },
-        });
-        if dry_run && let Some(fields) = block_preview.as_object_mut() {
-            fields.insert("electrical".into(), electrical::changes(&destination, next)?);
-        }
         let preview = json!({
             "revision": self.revision(),
-            "block_preview": block_preview,
+            "block_preview": {
+                "id": id,
+                "revision": version,
+                "name": name,
+                "references": references,
+                "labels": labels,
+                "ports": ports,
+                "sheets": sheets,
+                "texts": texts,
+                "counts": {
+                    "symbols": symbols_added,
+                    "wires": wires_added,
+                    "junctions": junctions_added,
+                    "net_labels": labels.len(),
+                    "ports": ports.len(),
+                    "sheets": sheets.len(),
+                    "texts": texts.len(),
+                },
+            },
         });
         Ok((prepared, preview))
     }
 }
-
-mod electrical;
 
 #[cfg(test)]
 mod tests;

@@ -178,27 +178,10 @@ allocating IDs or modifying project state:
   keep their authored names.
 - Pass `dry_run: true` to run the same validation and preparation path without
   mutating the project, returning `block_preview` (`id`, `revision`, `name`,
-  `references`, `labels`, `ports`, `sheets`, `texts`, `counts` and
-  `electrical`).
-- `block_preview.electrical` summarizes the electrical changes the validated
-  candidate would introduce:
-  - `wires`: newly added wires with their sheet name, provisional `id`,
-    endpoints and authored bends
-  - `sheet_symbols`: newly added sheet symbols with parent/child sheet names and
-    parent `sheet_pin` to child `label` port bindings
-  - `nets`: every resulting electrical group that contains at least one newly
-    added endpoint, with its resulting display `name`, authored `names`,
-    `added_endpoints`, `existing_endpoints` and `prior_nets` (`name` plus an
-    identifying endpoint from each existing destination net merged into the
-    group). Existing terminals that were unconnected before insertion appear in
-    `existing_endpoints` when contacted but are not listed in `prior_nets`;
-    unchanged destination groups and isolated unconnected terminals are omitted.
-  - Addresses in `block_preview.electrical` are provisional for that candidate
-    revision and do not consume object IDs.
-  - The serialized `block_preview.electrical` payload is bounded to 4 MiB; an
-    oversized dry-run preview refuses with `cap_exceeded` without mutating
-    project state, while committing (`dry_run: false`) skips building the
-    electrical preview report and is not blocked by the preview response cap.
+  `references`, `labels`, `ports`, `sheets`, `texts` and `counts`). The preview
+  counts added wires but does not list wire paths, resulting nets or joins to
+  existing nets. Placement still checks for unintended shorts before both
+  preview and commit.
 - Committing (`dry_run: false` or omitted) applies the insertion as one undo
   step. Invalid envelopes, unsupported formats, stale `expected_revision`,
   project/sheet capacity limits or exhausted net-identity registries refuse the
