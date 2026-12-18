@@ -163,6 +163,9 @@ formats for [symbols](../libraries/symbol-schema.md),
 Placing a version-5 symbol in an older project adopts the folder and occurrence
 metadata in the placement edit. Portable board setup exports use
 [`pcbcraft-setup-profile/6`](../pcb/board-materials.md#silkscreen-and-portable-setup-profiles).
+Standalone reusable schematic blocks use `.pcblock` files with format
+[`pcbcraft-block/1`](../schematic/reusable-blocks.md), wrapping native
+schematic-only documents without altering the project or sheet write formats.
 
 ## Bundled library address migration
 
@@ -896,7 +899,9 @@ match the file name; names are 1 to 80 trimmed non-control characters, not `Base
 and unique without regard to case among the project's at most 128 variants. A component absent from `population` follows its
 Base do-not-populate attribute. A choice for a component that no longer exists is
 kept as written. The diagnostic single-file writer refuses variants rather than
-losing them.
+losing them. Reusable `.pcblock` blocks never carry the source project's
+variants: block capture omits them and block decoding refuses a block that
+lists any.
 
 A variant with field overrides or substituted parts is written as
 `pcbcraft-variant/2`; a variant with neither keeps `pcbcraft-variant/1` and its
