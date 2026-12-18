@@ -1008,7 +1008,7 @@ mod live {
         WindowCommand {
             id: "app.part_pin_map",
             title: "Review Part Pin Map",
-            summary: "Preview a complete package pad remap, apply the same reviewed edit in one step, or cancel the preview.",
+            summary: "Review a package pad remap. Preview the change, apply the reviewed edit in one step, or cancel the preview.",
             params: &[
                 Param { name: "document", summary: "Part document ID", required: true, kind: Kind::LibraryDocument },
                 Param { name: "expected_revision", summary: "Captured document revision", required: true, kind: Kind::LibraryRevision },
