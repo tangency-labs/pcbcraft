@@ -719,14 +719,25 @@ fn required(walk: &mut Walk, path: &str, before: Option<&Value>, after: Option<&
 /// Compare two lists of schemas under `anyOf`, `oneOf` or `prefixItems`. Common positions are
 /// compared as schemas. Under `anyOf` appended alternatives are compatible; under `oneOf` every
 /// difference is breaking, also a compatible one inside an alternative, since a value may then
-/// match two alternatives. Disjoint nullable or tagged lists allow ordinary schema comparisons.
+/// match two alternatives. Nullable, tagged or explicitly excluded forms can prove disjointness,
+/// and so does a tagged list beside one `null` arm in both, compared without that arm.
 /// Under `prefixItems` a changed length is breaking. A list added or dropped is breaking.
 fn alternatives(walk: &mut Walk, path: &str, key: &str, before: Option<&Value>, after: Option<&Value>) {
     let (Some(old), Some(new)) = (before.and_then(Value::as_array), after.and_then(Value::as_array)) else {
         walk.push(true, path, format!("changed from {} to {}", shown(before), shown(after)));
         return;
     };
-    let disjoint_one_of = key == "oneOf" && ((is_nullable(old) && is_nullable(new)) || is_tagged_one_of(old, new));
+    if key == "oneOf"
+        && let (Some(old_tagged), Some(new_tagged)) = (without_null(old), without_null(new))
+        && is_tagged_one_of(&old_tagged, &new_tagged)
+    {
+        // A value is null or an object, never both, so the null arm cannot overlap a tagged arm;
+        // the tagged arms compare by position once it is set aside, wherever it stood.
+        let (old_tagged, new_tagged) = (Value::Array(old_tagged), Value::Array(new_tagged));
+        alternatives(walk, &format!("{path}(without null)"), key, Some(&old_tagged), Some(&new_tagged));
+        return;
+    }
+    let disjoint_one_of = key == "oneOf" && ((is_nullable(old) && is_nullable(new)) || is_tagged_one_of(old, new) || excludes_old_forms(old, new));
     let mut inner = Vec::new();
     let mut nested = Walk { id: walk.id, out: &mut inner };
     for (index, (a, b)) in old.iter().zip(new).enumerate() {
@@ -744,6 +755,17 @@ fn alternatives(walk: &mut Walk, path: &str, key: &str, before: Option<&Value>, 
         }
         walk.out.push(change);
     }
+}
+
+/// An appended form guarded by `not: {anyOf: [all original required forms]}` cannot
+/// match a previously accepted call. Keep the old arms verbatim and limit the proof to
+/// plain required lists, whose meaning does not depend on schema location.
+fn excludes_old_forms(old: &[Value], new: &[Value]) -> bool {
+    let Some([extra]) = new.strip_prefix(old) else { return false };
+    let Some(guard) = extra.get("not").and_then(Value::as_object) else { return false };
+    guard.len() == 1
+        && guard.get("anyOf").and_then(Value::as_array).is_some_and(|arms| arms.as_slice() == old)
+        && old.iter().all(|arm| arm.as_object().is_some_and(|fields| fields.len() == 1 && fields.contains_key("required")))
 }
 
 /// Whether one property tells every alternative of both `oneOf` lists apart: each alternative is
@@ -768,6 +790,13 @@ fn is_tagged_one_of(old: &[Value], new: &[Value]) -> bool {
         (Some(old), Some(new)) => old.iter().zip(&new).all(|(a, b)| a == b),
         _ => false,
     })
+}
+
+/// The alternatives other than a single `{"type": "null"}` arm, or `None` unless exactly one arm
+/// is that bare `null` schema.
+fn without_null(list: &[Value]) -> Option<Vec<Value>> {
+    let is_null = |arm: &Value| arm.as_object().is_some_and(|arm| arm.len() == 1 && arm.get("type").and_then(Value::as_str) == Some("null"));
+    (list.iter().filter(|arm| is_null(arm)).count() == 1).then(|| list.iter().filter(|arm| !is_null(arm)).cloned().collect())
 }
 
 /// Whether the alternatives are `null` and one schema of a single other type, in this order. No

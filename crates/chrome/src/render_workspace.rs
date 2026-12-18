@@ -73,10 +73,12 @@ pub struct Visibility {
     pub through_hole: bool,
     pub vias: bool,
     pub plating: bool,
+    pub components: bool,
 }
 
 impl Visibility {
-    pub const ALL: Self = Self { substrate: true, tracks: true, pours: true, smd: true, through_hole: true, vias: true, plating: true };
+    pub const ALL: Self =
+        Self { substrate: true, tracks: true, pours: true, smd: true, through_hole: true, vias: true, plating: true, components: true };
 }
 
 impl Default for Visibility {
@@ -96,6 +98,7 @@ pub fn visibility_card(ui: &Ui, id: Id, area: Rect, collapsed: bool, visibility:
             (&mut visibility.through_hole, "Through-hole pads"),
             (&mut visibility.vias, "Vias"),
             (&mut visibility.plating, "Plating"),
+            (&mut visibility.components, "Components"),
         ] {
             crate::controls::checkbox(ui, value, label);
         }
@@ -158,7 +161,7 @@ pub fn compass(ui: &mut Ui, rect: Rect, axes: [[f64; 3]; 3], drag: &mut Drag) ->
             orbiting: orbit.orbiting,
             snap_hint: false,
             home_label: "Isometric view".into(),
-            turn_around_label: None,
+            turn_around_label: Some("Flip board view".into()),
         },
     );
     (action, orbit.step)
