@@ -1,5 +1,6 @@
 //! Prepare one all-or-nothing edit for a selection of library updates that keep every connection.
 use super::{Catalog, Inventory, Key, Kind, inspect_revision};
+use crate::library::sources::ResolvedPart;
 use crate::{CommandError, Project, Session, board::assignment::component_ids, part_instances::Selection, schematic::SymbolDefinition};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -8,9 +9,10 @@ use std::{
     sync::Arc,
 };
 
-/// A generic part keeps its exact dependency closure; a plain symbol replaces its drawing pin.
+/// A generic part keeps its exact dependency closure, and also replaces the drawing pin when its
+/// new revision names a redrawn symbol; a plain symbol replaces its drawing pin.
 enum Replacement {
-    Part(Selection),
+    Part(Selection, Option<Arc<SymbolDefinition>>),
     Symbol(Arc<SymbolDefinition>),
 }
 
@@ -76,15 +78,13 @@ fn prepare(project: &Project, catalog: &Catalog, mut ids: Vec<u64>) -> Result<(P
             let part = loaded.part().ok_or("The candidate is not a generic part.")?;
             let resolved = catalog.resolve_part(&part.reference())?;
             let old = &selection.resolved;
+            let symbol = redrawn_symbol(old, resolved).map_err(|reason| invalid(&reason))?;
             let mut comparable = (*part).clone();
             comparable.name.clone_from(&old.definition.name);
             comparable.revision = old.definition.revision;
-            if comparable != *old.definition
-                || resolved.symbol != old.symbol
-                || resolved.category != old.category
-                || resolved.footprints != old.footprints
-            {
-                return Err(invalid("The update changes part semantics or exact dependencies; only a name change is supported."));
+            comparable.symbol.clone_from(&old.definition.symbol);
+            if comparable != *old.definition || resolved.category != old.category || resolved.footprints != old.footprints {
+                return Err(invalid("The update changes part semantics or exact dependencies; only the name and a redrawn symbol may change."));
             }
             if selection.manufacturer.is_some() {
                 return Err(invalid("The orderable selection names the old exact generic part revision; it cannot be carried forward."));
@@ -92,7 +92,7 @@ fn prepare(project: &Project, catalog: &Catalog, mut ids: Vec<u64>) -> Result<(P
             let mut next = selection.clone();
             next.resolved = Arc::new(resolved.clone());
             next.validate().map_err(|reason| invalid(&reason))?;
-            (Replacement::Part(next), changed_text([("name", &old.definition.name, &part.name)]))
+            (Replacement::Part(next, symbol), changed_text([("name", &old.definition.name, &part.name)]))
         } else {
             let next = loaded.symbol().ok_or("The candidate is not a symbol.")?;
             let old = &instance.definition;
@@ -105,7 +105,8 @@ fn prepare(project: &Project, catalog: &Catalog, mut ids: Vec<u64>) -> Result<(P
             let fields = changed_text([("name", &old.name, &next.name), ("default_value", &old.value, &next.value)]);
             (Replacement::Symbol(next), fields)
         };
-        let drawing_changed = matches!(&replacement, Replacement::Symbol(next) if drawing_changed(&instance.definition, next));
+        let drawing_changed = matches!(&replacement, Replacement::Symbol(next) | Replacement::Part(_, Some(next))
+            if drawing_changed(&instance.definition, next));
         changes.push(json!({"part_instance":instance.id(),"reference":instance.reference(),"from":key,"to":target,
             "digest":discovery["latest_digest"],"fields":fields,"drawing_changed":drawing_changed}));
         replacements.insert(id, replacement);
@@ -117,7 +118,13 @@ fn prepare(project: &Project, catalog: &Catalog, mut ids: Vec<u64>) -> Result<(P
     for (id, replacement) in replacements {
         let component = components.get_mut(&id).ok_or("Part instance disappeared during preparation.")?;
         match replacement {
-            Replacement::Part(selection) => component.part = Some(selection),
+            Replacement::Part(selection, symbol) => {
+                component.part = Some(selection);
+                if let Some(symbol) = symbol {
+                    component.definition = symbol.clone();
+                    drawings.insert(id, symbol);
+                }
+            }
             Replacement::Symbol(symbol) => {
                 component.definition = symbol.clone();
                 drawings.insert(id, symbol);
@@ -137,6 +144,29 @@ fn prepare(project: &Project, catalog: &Catalog, mut ids: Vec<u64>) -> Result<(P
     }
     Inventory::from_project(&candidate)?;
     Ok((candidate, changes))
+}
+
+/// The symbol a newer part revision brings when it only redraws the old one, `None` when both
+/// revisions name the same exact symbol, or why the symbol change can't be adopted. A redrawn
+/// symbol must keep every connection and all metadata, exactly as a symbol-only update must; the
+/// caller still checks that the rest of the part, its category and its footprints are unchanged.
+fn redrawn_symbol(old: &ResolvedPart, next: &ResolvedPart) -> Result<Option<Arc<SymbolDefinition>>, String> {
+    let (Some(before), Some(after)) = (&old.symbol, &next.symbol) else {
+        return if old.symbol == next.symbol { Ok(None) } else { Err("The update adds or removes the part's symbol.".into()) };
+    };
+    if before == after {
+        return Ok(None);
+    }
+    if before.library != after.library || before.id != after.id {
+        return Err("The update replaces the part's symbol with a different one.".into());
+    }
+    if let Some(reason) = before.connection_change(after) {
+        return Err(format!("The update changes connections: {reason}."));
+    }
+    if let Some(part) = metadata_change(before, after) {
+        return Err(format!("The update changes {part}; only the drawing, name and default value may change."));
+    }
+    Ok(Some(after.clone()))
 }
 
 /// Which part of the definition outside its connections and drawing differs, or `None` when only
