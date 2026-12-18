@@ -62,6 +62,9 @@ pub fn import(text: &str, name: &str) -> Result<Imported, CommandError> {
     if text.len() > MAX_TEXT_BYTES {
         return Err(CommandError::CapExceeded("An Altium schematic may be at most 8 MiB.".into()));
     }
+    if text.as_bytes().contains(&0) {
+        return Err(refusal("binary data in the schematic"));
+    }
     let sheet = read_conversion_sheet(text.as_bytes()).map_err(|error| match error {
         NetReadError::Sheet { reason, .. } if reason.ends_with("limit exceeded") => CommandError::CapExceeded(error.to_string()),
         _ => refusal(error),

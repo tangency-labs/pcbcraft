@@ -1,12 +1,12 @@
 //! Decoding of property values into exact lengths, angles, flags, words and text.
 //!
-//! An ASCII save writes each kind of value in its own form:
+//! Callers choose the decoder that matches the property's encoding:
 //!
-//! - Object lengths and positions are mils with a `mil` suffix and at most four decimals, for
+//! - Mil lengths have a `mil` suffix and are exact to four decimal places, for
 //!   example `5940.942mil`, `1000mil` or `-25mil`. The smallest step is one internal unit of
 //!   1/10,000 mil (2.54 nm), so these decode exactly to [`Length`].
-//! - Region and pour-fill vertices and grid settings are raw internal units with up to six
-//!   decimals and no suffix, for example `37548426.765643`. They decode exactly to
+//! - Raw internal-unit lengths have up to six significant fractional places, ignoring trailing zero
+//!   digits, and no suffix, for example `37548426.765643`. They decode exactly to
 //!   [`FineLength`], which keeps the fraction of an internal unit.
 //! - Angles are decimal numbers, usually in exponent form such as `2.70000000000000E+0002`.
 //!   They decode to whole microdegrees, rounded once.

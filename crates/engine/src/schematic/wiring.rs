@@ -38,7 +38,7 @@ impl PinNumber {
 }
 
 /// An exact terminal on a symbol, including each member of a shared contact.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Terminal {
     pub(crate) symbol: u64,
     number: PinNumber,
@@ -82,7 +82,7 @@ impl Terminal {
 
 /// An explicit electrical endpoint. Ordinary coincident endpoints remain separate unless
 /// joined by a wire or an authored named contact marker.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum WireEndpoint {
     Terminal(Terminal),
     Junction(u64),
@@ -138,6 +138,9 @@ pub struct Wire {
     pub(crate) ordinal: u64,
     pub(crate) endpoints: [WireEndpoint; 2],
     pub(crate) bends: Option<Vec<super::Point>>,
+    /// Reviewed-route intent: Clean Up Wires keeps a locked wire exactly as drawn. Other edits
+    /// do not check it yet; an edit that keeps the wire's ID keeps the lock.
+    pub(crate) locked: bool,
 }
 
 impl Wire {
@@ -172,6 +175,11 @@ impl Wire {
         self.bends.as_deref()
     }
 
+    /// Whether this wire is locked against Clean Up Wires.
+    pub fn locked(&self) -> bool {
+        self.locked
+    }
+
     /// Publish the persistent identity, endpoints and authored geometry without display caches.
     pub(crate) fn inspect(&self) -> Value {
         let [from, to] = self.endpoints;
@@ -179,8 +187,19 @@ impl Wire {
         if let Some(bends) = &self.bends {
             out["bends"] = json!(bends);
         }
+        if self.locked {
+            out["locked"] = json!(true);
+        }
         out
     }
+}
+
+/// Incremental state for populating [`Connectivity::overview_interfaces`] within a frame budget.
+#[derive(Default)]
+pub(crate) struct OverviewIndexBuilder {
+    group: usize,
+    item: usize,
+    map: BTreeMap<WireEndpoint, usize>,
 }
 
 /// The typed connectivity of a project snapshot, derived from explicit edges and endpoints.
@@ -374,13 +393,15 @@ impl Connectivity {
         self.names.get(index).map_or(&[], Vec::as_slice)
     }
     /// Iterate transient members for read-only presentation without a second graph traversal.
-    pub(crate) fn endpoints(&self, index: usize) -> impl Iterator<Item = WireEndpoint> + '_ {
-        self.nets[index]
-            .iter()
+    pub fn endpoints(&self, index: usize) -> impl Iterator<Item = WireEndpoint> + '_ {
+        self.nets
+            .get(index)
+            .into_iter()
+            .flatten()
             .copied()
             .map(WireEndpoint::Terminal)
-            .chain(self.interfaces[index].iter().copied())
-            .chain(self.junctions[index].iter().copied().map(WireEndpoint::Junction))
+            .chain(self.interfaces.get(index).into_iter().flatten().copied())
+            .chain(self.junctions.get(index).into_iter().flatten().copied().map(WireEndpoint::Junction))
     }
     /// Find a group from any endpoint, including label-only and free-wire groups.
     pub fn net_index_for_endpoint(&self, endpoint: WireEndpoint) -> Option<usize> {
@@ -389,6 +410,44 @@ impl Connectivity {
             WireEndpoint::Junction(id) => self.junctions.iter().position(|group| group.contains(&id)),
             _ => self.interfaces.iter().position(|group| group.contains(&endpoint)),
         }
+    }
+    /// Report whether the shared interface endpoint lookup index is already populated.
+    pub(crate) fn has_overview_index(&self) -> bool {
+        self.overview_interfaces.get().is_some()
+    }
+    /// Populate [`Self::overview_interfaces`] incrementally, advancing at most `budget` interface
+    /// endpoints or empty groups per call. Returns `(used, ready)` where `ready` is `true` once
+    /// the cached index is available for indexed [`Self::overview_net_index`] lookups.
+    pub(crate) fn step_overview_index(&self, builder: &mut OverviewIndexBuilder, budget: usize) -> (usize, bool) {
+        if self.overview_interfaces.get().is_some() {
+            builder.map.clear();
+            return (0, true);
+        }
+        if self.interfaces.is_empty() {
+            let _ = self.overview_interfaces.set(Arc::new(BTreeMap::new()));
+            return (0, true);
+        }
+        let mut used = 0;
+        while used < budget && builder.group < self.interfaces.len() {
+            let group = &self.interfaces[builder.group];
+            if let Some(&endpoint) = group.get(builder.item) {
+                builder.map.insert(endpoint, builder.group);
+                builder.item += 1;
+                if builder.item >= group.len() {
+                    builder.item = 0;
+                    builder.group += 1;
+                }
+            } else {
+                builder.item = 0;
+                builder.group += 1;
+            }
+            used += 1;
+        }
+        if builder.group >= self.interfaces.len() {
+            let _ = self.overview_interfaces.set(Arc::new(std::mem::take(&mut builder.map)));
+            return (used, true);
+        }
+        (used, false)
     }
     /// Look up the overview's terminals, labels and sheet pins. Build the interface index once
     /// from the cached graph and share it between overview collection and anchor resolution.

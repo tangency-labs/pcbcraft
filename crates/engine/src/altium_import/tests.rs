@@ -67,8 +67,11 @@ fn refuses_wrong_or_ambiguous_input_without_replacing_project() -> Result<(), Bo
     let saved = snapshot(&session)?;
     let revision = session.revision();
     let inputs = [
-        ("binary\0invalid\n".to_owned(), "missing or repeated required property"),
-        (SHEET.replace("TEXT=signal", "TEXT=ALONE"), "connected labels disagree"),
+        (format!("{SHEET}|RECORD=41|TEXT=binary\0invalid\n"), "binary data"),
+        (SHEET.replacen("PINLENGTH=5", "PINLENGTH=oops", 1), "whole number"),
+        (SHEET.replacen("PARTCOUNT=2", "PARTCOUNT=2|COMPONENTKIND=1", 1), "standard component"),
+        (SHEET.replacen("PINLENGTH=5", "PINLENGTH=5|CONNECTTO=GND", 1), "hidden-pin"),
+        (format!("{SHEET}|RECORD=25|LOCATION.X=10|LOCATION.Y=30|TEXT=ALONE\n"), "connected labels disagree"),
         (SHEET.replacen("PARTCOUNT=2", "PARTCOUNT=3", 1), "single-unit"),
         (SHEET.replacen("PINCONGLOMERATE=0", "PINCONGLOMERATE=4", 1), "unsupported or hidden pin flags"),
         (format!("{SHEET}|RECORD=999|TEXT=unrecognized\n"), "could change schematic connectivity"),
@@ -76,9 +79,7 @@ fn refuses_wrong_or_ambiguous_input_without_replacing_project() -> Result<(), Bo
     for (text, reason) in inputs {
         let result = session.execute(IMPORT, &json!({"text":text}));
         let error = result.err().ok_or("ambiguous import succeeded")?;
-        if !reason.starts_with("missing") {
-            assert!(error.to_string().contains(reason), "{error}");
-        }
+        assert!(error.to_string().contains(reason), "{error}");
         assert_eq!(revision, session.revision());
         assert!(Arc::ptr_eq(&saved, &snapshot(&session)?));
     }

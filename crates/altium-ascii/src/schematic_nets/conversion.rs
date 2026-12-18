@@ -45,19 +45,6 @@ pub struct ConversionSheet {
     pub omissions: BTreeMap<&'static str, usize>,
 }
 
-fn optional<'a>(record: &'a Record, name: &str) -> Result<Option<&'a [u8]>, NetReadError> {
-    let mut found = record.properties().iter().filter(|p| p.name().eq_ignore_ascii_case(name.as_bytes()));
-    let value = found.next().map(|p| p.value());
-    if found.next().is_some() {
-        return Err(sheet_error(record.line(), "repeated optional property"));
-    }
-    Ok(value)
-}
-
-fn optional_integer(record: &Record, name: &str) -> Result<i64, NetReadError> {
-    optional(record, name)?.map_or(Ok(0), |value| decode_integer(value).map_err(|_| sheet_error(record.line(), "expected a whole number in range")))
-}
-
 fn count(notes: &mut BTreeMap<&'static str, usize>, what: &'static str) {
     *notes.entry(what).or_default() += 1;
 }
@@ -90,14 +77,7 @@ pub fn read_conversion_sheet(input: impl BufRead) -> Result<ConversionSheet, Net
                 if parts.len() == MAX_PARTS {
                     return Err(sheet_error(line, "part limit exceeded"));
                 }
-                if integer(&record, "PARTCOUNT")? != 2
-                    || integer(&record, "CURRENTPARTID")? != 1
-                    || integer(&record, "DISPLAYMODECOUNT")? != 1
-                    || !(0..=3).contains(&optional_integer(&record, "ORIENTATION")?)
-                    || optional(&record, "ISMIRRORED")?.is_some_and(|value| !value.eq_ignore_ascii_case(b"FALSE"))
-                {
-                    return Err(sheet_error(line, "only unmirrored single-unit, single-display parts are supported"));
-                }
+                part(&record, 3)?;
                 parts.insert(index, (line, location(&record)?));
             }
             Some(b"2") => {
@@ -109,11 +89,11 @@ pub fn read_conversion_sheet(input: impl BufRead) -> Result<ConversionSheet, Net
                 if integer(&record, "PINCONGLOMERATE")? & !0x1b != 0 {
                     return Err(sheet_error(line, "unsupported or hidden pin flags"));
                 }
-                let electrical = u8::try_from(optional_integer(&record, "ELECTRICAL")?)
+                let electrical = u8::try_from(optional_integer(&record, "ELECTRICAL")?.unwrap_or(0))
                     .ok()
                     .filter(|kind| *kind <= 7)
                     .ok_or_else(|| sheet_error(line, "unsupported pin electrical type"))?;
-                pins.push((pin_with_direction(&record, true)?, electrical));
+                pins.push((pin(&record, true)?, electrical));
             }
             Some(b"17" | b"25") => {
                 if markers.len() == MAX_MARKERS {

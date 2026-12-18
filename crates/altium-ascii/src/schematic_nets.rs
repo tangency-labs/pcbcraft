@@ -3,21 +3,23 @@
 //! Only explicit wire vertices and electrical pin ends participate. This is not a
 //! general schematic importer; unsupported connectivity is an error, not a partial netlist.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::fmt;
 use std::io::BufRead;
 use std::ops::Bound::Excluded;
 
-mod conversion;
-pub use conversion::{ConversionSheet, Part, TerminalPin, read_conversion_sheet};
-
 use crate::framing::{Dialect, FrameError, Limits, Record, Records};
 use crate::values::decode_integer;
+
+mod conversion;
+pub use conversion::{ConversionSheet, Part, TerminalPin, read_conversion_sheet};
 
 const MAX_RECORDS: usize = 100_000;
 const MAX_VERTICES: usize = 200_000;
 const MAX_WIRE_VERTICES: usize = 4_096;
 const MAX_IDENTIFIER_BYTES: usize = 128;
+const PASSIVE_PIN_TYPE: i64 = 4;
+const HIDDEN_PIN_FLAG: u8 = 0x04;
 
 type Point = (i64, i64);
 
@@ -30,7 +32,7 @@ pub struct PinRef {
     pub number: String,
 }
 
-/// The net names and their complete, sorted pin membership. Names are case-sensitive here.
+/// The net names and their complete, sorted pin membership. Names keep their case; no two differ only by case.
 pub type NetMembership = BTreeMap<String, Vec<PinRef>>;
 
 /// Why a netlist could not be read. No partial netlist is returned on error.
@@ -73,11 +75,13 @@ fn sheet_error(line: u64, reason: &'static str) -> NetReadError {
 
 /// Read a schematic's point-to-point net membership without creating or saving a project.
 ///
-/// Supports numbered pins attached to wire ends, shared wire ends or junction-marked vertices,
-/// and power names attached at a vertex. Refuses unsupported record kinds, ambiguous geometry,
-/// duplicate pin identities, disconnected groups with the same net name, and nets with fewer than two pins.
-/// The sheet is limited to 100,000 data records and 200,000 wire vertices, in addition to the
-/// underlying framing limits. No physical-unit conversion is performed.
+/// Supports integer-grid, passive, visible numbered pins on single-unit unmirrored standard
+/// components attached to wire ends, shared wire ends or junction-marked vertices, and power names
+/// attached at a vertex. Refuses unsupported record kinds, fractional coordinates or pin lengths,
+/// unverified component or pin attributes, ambiguous geometry, duplicate pin identities,
+/// disconnected groups whose net names are equal or differ only by ASCII case, and nets with fewer
+/// than two pins. The sheet is limited to 100,000 data records and 200,000 wire vertices, in
+/// addition to the underlying framing limits. No physical-unit conversion is performed.
 pub fn read_schematic_nets(input: impl BufRead) -> Result<NetMembership, NetReadError> {
     let mut records = Records::new(input, Dialect::new().with_kind_property("RECORD"), Limits::default());
     let header = records.next().ok_or_else(|| sheet_error(1, "missing header"))?.map_err(NetReadError::Frame)?;
@@ -119,12 +123,10 @@ impl Sheet {
         let line = record.line();
         match record.kind() {
             Some(b"1") => {
-                if integer(record, "PARTCOUNT")? != 2 || integer(record, "CURRENTPARTID")? != 1 || integer(record, "DISPLAYMODECOUNT")? != 1 {
-                    return Err(sheet_error(line, "only single-unit, single-display parts are supported"));
-                }
+                part(record, 2)?;
                 self.parts.insert(index);
             }
-            Some(b"2") => self.pins.push(pin(record)?),
+            Some(b"2") => self.pins.push(pin(record, false)?),
             Some(b"17") => self.power.push((line, location(record)?, identifier(record, "TEXT")?)),
             Some(b"27") => {
                 let vertices = wire(record, MAX_VERTICES - self.vertex_count)?;
@@ -180,6 +182,7 @@ impl Sheet {
             *current_name = Some(name);
         }
         let mut membership = BTreeMap::new();
+        let mut folded = BTreeSet::new();
         for (group, (mut pins, name)) in nets {
             let line = self.wires[group].0;
             pins.sort_unstable();
@@ -190,8 +193,13 @@ impl Sheet {
                 return Err(sheet_error(line, "automatic naming for multiple pins on the first component is unsupported"));
             }
             let name = name.unwrap_or_else(|| format!("Net{}_{}", first.designator, first.number));
+            let folded_name = name.to_ascii_lowercase();
             if membership.insert(name, pins).is_some() {
                 return Err(sheet_error(line, "disconnected wire groups have the same net name"));
+            }
+            // Whether names that differ only by letter case merge is not established, so neither answer is guessed.
+            if !folded.insert(folded_name) {
+                return Err(sheet_error(line, "disconnected wire groups have net names that differ only by case"));
             }
         }
         Ok(membership)
@@ -207,9 +215,32 @@ fn required<'a>(record: &'a Record, name: &str) -> Result<&'a [u8], NetReadError
     }
 }
 
+/// Read an optional property from a record, refusing duplicates.
+fn optional<'a>(record: &'a Record, name: &str) -> Result<Option<&'a [u8]>, NetReadError> {
+    let mut values = record.properties().iter().filter(|p| p.name().eq_ignore_ascii_case(name.as_bytes()));
+    match (values.next(), values.next()) {
+        (None, _) => Ok(None),
+        (Some(value), None) => Ok(Some(value.value())),
+        (Some(_), Some(_)) => Err(sheet_error(record.line(), "repeated property")),
+    }
+}
+
 /// Read the shared number grammar without accepting fractional coordinates in this slice.
 fn integer(record: &Record, name: &str) -> Result<i64, NetReadError> {
     decode_integer(required(record, name)?).map_err(|_| sheet_error(record.line(), "expected a whole number in range"))
+}
+
+/// Read an optional whole number from a record, refusing duplicates and non-integers.
+fn optional_integer(record: &Record, name: &str) -> Result<Option<i64>, NetReadError> {
+    optional(record, name)?.map(|v| decode_integer(v).map_err(|_| sheet_error(record.line(), "expected a whole number in range"))).transpose()
+}
+
+/// Refuse fractional coordinate properties on integer-grid records.
+fn reject_fractional_location(record: &Record) -> Result<(), NetReadError> {
+    if record.property("LOCATION.X_FRAC").is_some() || record.property("LOCATION.Y_FRAC").is_some() {
+        return Err(sheet_error(record.line(), "fractional coordinates are unsupported"));
+    }
+    Ok(())
 }
 
 /// Keep only bounded ASCII identifiers; richer encodings are not interpreted by this reader.
@@ -226,29 +257,61 @@ fn owner(record: &Record) -> Result<usize, NetReadError> {
     usize::try_from(integer(record, "OWNERINDEX")?).map_err(|_| sheet_error(record.line(), "invalid component index"))
 }
 
-/// Read a point without applying a scale or a part-body transform.
+/// Read an integer-grid point without applying a scale or a part-body transform.
 fn location(record: &Record) -> Result<Point, NetReadError> {
+    reject_fractional_location(record)?;
     Ok((integer(record, "LOCATION.X")?, integer(record, "LOCATION.Y")?))
 }
 
-/// Work from the already-rotated sheet position and direction, not the symbol's body position.
-fn pin(record: &Record) -> Result<Pin, NetReadError> {
-    pin_with_direction(record, false)
+/// Validate that a component stays within the verified single-unit, unmirrored, standard subset.
+fn part(record: &Record, max_orientation: i64) -> Result<(), NetReadError> {
+    let line = record.line();
+    reject_fractional_location(record)?;
+    if integer(record, "PARTCOUNT")? != 2
+        || integer(record, "CURRENTPARTID")? != 1
+        || integer(record, "DISPLAYMODECOUNT")? != 1
+        || optional_integer(record, "DISPLAYMODE")?.unwrap_or(0) != 0
+    {
+        return Err(sheet_error(line, "only single-unit, single-display parts are supported"));
+    }
+    if optional(record, "ISMIRRORED")?.is_some_and(|value| !value.eq_ignore_ascii_case(b"F") && !value.eq_ignore_ascii_case(b"FALSE")) {
+        return Err(sheet_error(line, "mirrored components are unsupported"));
+    }
+    if !(0..=max_orientation).contains(&optional_integer(record, "ORIENTATION")?.unwrap_or(0)) {
+        return Err(sheet_error(line, "component orientation is outside the verified subset"));
+    }
+    if optional_integer(record, "COMPONENTKIND")?.unwrap_or(0) != 0 {
+        return Err(sheet_error(line, "only standard component kinds are supported"));
+    }
+    Ok(())
 }
 
-fn pin_with_direction(record: &Record, down: bool) -> Result<Pin, NetReadError> {
+/// Work from the already-rotated sheet position and direction, not the symbol's body position.
+fn pin(record: &Record, conversion: bool) -> Result<Pin, NetReadError> {
     let line = record.line();
     let (x, y) = location(record)?;
+    if record.property("PINLENGTH_FRAC").is_some() {
+        return Err(sheet_error(line, "fractional pin length is unsupported"));
+    }
     let length = integer(record, "PINLENGTH")?;
     let flags = u8::try_from(integer(record, "PINCONGLOMERATE")?).map_err(|_| sheet_error(line, "pin flags are out of range"))?;
-    if integer(record, "OWNERPARTID")? != 1 || length <= 0 {
+    if flags & HIDDEN_PIN_FLAG != 0 {
+        return Err(sheet_error(line, "hidden pins are unsupported"));
+    }
+    if record.property("CONNECTTO").is_some() {
+        return Err(sheet_error(line, "hidden-pin net connections are unsupported"));
+    }
+    if integer(record, "OWNERPARTID")? != 1 || optional_integer(record, "OWNERPARTDISPLAYMODE")?.unwrap_or(0) != 0 || length <= 0 {
         return Err(sheet_error(line, "expected a pin of the active unit with positive length"));
+    }
+    if !conversion && optional_integer(record, "ELECTRICAL")?.unwrap_or(0) != PASSIVE_PIN_TYPE {
+        return Err(sheet_error(line, "only passive pins are supported"));
     }
     let end = match flags & 3 {
         0 => x.checked_add(length).map(|end| (end, y)),
         1 => y.checked_add(length).map(|end| (x, end)),
         2 => x.checked_sub(length).map(|end| (end, y)),
-        3 if down => y.checked_sub(length).map(|end| (x, end)),
+        3 if conversion => y.checked_sub(length).map(|end| (x, end)),
         _ => return Err(sheet_error(line, "pin direction is outside the verified subset")),
     };
     Ok(Pin {
@@ -294,12 +357,21 @@ fn wire(record: &Record, remaining: usize) -> Result<Vec<Point>, NetReadError> {
 }
 
 #[derive(Clone, Copy)]
-struct Contact {
-    wire: usize,
-    endpoint: bool,
+struct PointContact {
+    first_wire: usize,
+    last_wire: usize,
+    shared: bool,
+    any_endpoint: bool,
+    all_endpoints: bool,
 }
 
-type Contacts = BTreeMap<Point, Vec<Contact>>;
+impl PointContact {
+    fn first(wire: usize, endpoint: bool) -> Self {
+        Self { first_wire: wire, last_wire: wire, shared: false, any_endpoint: endpoint, all_endpoints: endpoint }
+    }
+}
+
+type Contacts = BTreeMap<Point, PointContact>;
 
 /// Index visible contacts, joining coincident wire ends or vertices marked by a junction.
 /// A shared vertex that is not an end of every touching wire requires a junction.
@@ -308,13 +380,26 @@ type Contacts = BTreeMap<Point, Vec<Contact>>;
 fn wire_groups(wires: &[(u64, Vec<Point>)], junctions: &BTreeMap<Point, u64>) -> Result<(Contacts, Groups), NetReadError> {
     let mut contacts = Contacts::new();
     let mut transposed = BTreeSet::new();
+    let mut groups = Groups::new(wires.len());
     for (wire, (line, points)) in wires.iter().enumerate() {
         for (pos, &(x, y)) in points.iter().enumerate() {
-            let at = contacts.entry((x, y)).or_default();
-            if at.last().is_some_and(|prior| prior.wire == wire) {
-                return Err(sheet_error(*line, "wire repeats a vertex"));
+            let endpoint = pos == 0 || pos + 1 == points.len();
+            match contacts.entry((x, y)) {
+                Entry::Vacant(slot) => {
+                    slot.insert(PointContact::first(wire, endpoint));
+                }
+                Entry::Occupied(mut slot) => {
+                    let contact = slot.get_mut();
+                    if contact.last_wire == wire {
+                        return Err(sheet_error(*line, "wire repeats a vertex"));
+                    }
+                    contact.last_wire = wire;
+                    contact.shared = true;
+                    contact.any_endpoint |= endpoint;
+                    contact.all_endpoints &= endpoint;
+                    groups.join(contact.first_wire, wire);
+                }
             }
-            at.push(Contact { wire, endpoint: pos == 0 || pos + 1 == points.len() });
             transposed.insert((y, x));
         }
     }
@@ -336,30 +421,24 @@ fn wire_groups(wires: &[(u64, Vec<Point>)], junctions: &BTreeMap<Point, u64>) ->
             return Err(sheet_error(*line, "junction is not on a wire vertex"));
         }
     }
-    let mut groups = Groups::new(wires.len());
-    for (point, at) in &contacts {
-        let [first, rest @ ..] = at.as_slice() else { continue };
-        if junctions.contains_key(point) || at.iter().all(|contact| contact.endpoint) {
-            for other in rest {
-                groups.join(first.wire, other.wire);
-            }
-        } else if !rest.is_empty() {
-            return Err(sheet_error(wires[first.wire].0, "shared non-endpoint vertex requires a junction"));
+    for (point, contact) in &contacts {
+        if contact.shared && !contact.all_endpoints && !junctions.contains_key(point) {
+            return Err(sheet_error(wires[contact.first_wire].0, "shared non-endpoint vertex requires a junction"));
         }
     }
     Ok((contacts, groups))
 }
 
-/// A terminal must resolve to a single wire group. Pins additionally need a wire end.
+/// Resolve a terminal at a wire vertex to its wire group; pins additionally need a wire end.
+/// Every valid shared vertex was already joined by `wire_groups`, so `first_wire` identifies its group.
 fn terminal_group(contacts: &Contacts, groups: &mut Groups, point: Point, line: u64, pin: bool) -> Result<usize, NetReadError> {
-    let Some([first, rest @ ..]) = contacts.get(&point).map(Vec::as_slice) else {
+    let Some(contact) = contacts.get(&point) else {
         return Err(sheet_error(line, "terminal is not on a wire vertex"));
     };
-    let root = groups.root(first.wire);
-    if (pin && !first.endpoint && !rest.iter().any(|contact| contact.endpoint)) || rest.iter().any(|contact| groups.root(contact.wire) != root) {
+    if pin && !contact.any_endpoint {
         return Err(sheet_error(line, "terminal lacks a supported, unambiguous wire attachment"));
     }
-    Ok(root)
+    Ok(groups.root(contact.first_wire))
 }
 
 /// Union by size with path halving. All indices refer to entries in the wire array.

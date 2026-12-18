@@ -11,7 +11,7 @@ pub struct Report {
 
 impl Report {
     /// Count one more of `what`.
-    pub(crate) fn note(&mut self, what: &str) {
+    pub fn note(&mut self, what: &str) {
         self.add(what, 1);
     }
 
