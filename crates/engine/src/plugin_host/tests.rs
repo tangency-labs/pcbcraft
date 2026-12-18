@@ -1,0 +1,470 @@
+//! Drive the shared trait directly: no guest or runtime participates in these checks.
+
+use super::*;
+use crate::{
+    SessionScope, assert_same_content,
+    edits::{CommittedEdit, EditObserver},
+    library, persistence,
+};
+
+const HASH: &str = "approved-package-hash";
+
+fn open() -> Mutex<Session> {
+    let mut session = Session::default();
+    session.execute("project.new", &json!({})).unwrap();
+    // Start with a fresh history, like opening an existing design.
+    session.open_snapshot(session.snapshot().unwrap());
+    Mutex::new(session)
+}
+
+fn host(live: &Mutex<Session>) -> SessionHost<'_> {
+    SessionHost::new(live, HASH, Arc::default(), |_| {})
+}
+
+/// Include both stacks: an aborted transaction must not even discard pending redo.
+struct Before {
+    project: Arc<Project>,
+    revision: u64,
+    undo: usize,
+    redo: usize,
+}
+
+impl Before {
+    fn capture(live: &Mutex<Session>) -> Self {
+        let session = live.lock().unwrap();
+        Self { project: session.snapshot().unwrap(), revision: session.revision(), undo: session.undo.len(), redo: session.redo.len() }
+    }
+
+    fn unchanged(&self, live: &Mutex<Session>) {
+        let after = Self::capture(live);
+        assert!(Arc::ptr_eq(&after.project, &self.project));
+        assert_eq!((after.revision, after.undo, after.redo), (self.revision, self.undo, self.redo));
+    }
+}
+
+fn rename(host: &mut impl PluginHost) {
+    host.run_command("project.rename", &json!({"name":"Guest"})).unwrap();
+}
+
+fn resistor(revision: u64) -> Value {
+    json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":revision})
+}
+
+#[test]
+fn catalog_is_exactly_the_runnable_contracts() {
+    let live = open();
+    let mut host = host(&live);
+    let catalog = host.command_catalog();
+    assert_eq!(catalog.iter().map(|schema| schema.name.as_str()).collect::<Vec<_>>(), COMMANDS);
+    host.begin_transaction().unwrap();
+    let revision = live.lock().unwrap().revision();
+    let mut token = Value::Null;
+    for schema in catalog {
+        let id = schema.name.as_str();
+        assert!(!crate::replaces_project(id) && !crate::headless_only(id));
+        assert_eq!(schema.input_schema, command(id).unwrap().to_json()["params"]);
+        assert_eq!(schema.output_schema, json!({}));
+        assert_eq!(schema.group, None);
+        let (effect, args) = match id {
+            INSPECT_SHEET | annotation::PREVIEW => (Effect::Read, json!({})),
+            "project.rename" => (Effect::Edit, json!({"name":"Guest"})),
+            PLACE_SYMBOL => (Effect::Edit, resistor(revision + 1)),
+            annotation::APPLY => (Effect::Edit, json!({"token":token})),
+            _ => (Effect::Open, Value::Null), // No unreviewed additions.
+        };
+        assert_ne!(effect, Effect::Open);
+        assert_eq!(schema.effect, effect);
+        let result = host.run_command(id, &args).unwrap();
+        if id == annotation::PREVIEW {
+            token = result["token"].clone();
+        }
+    }
+    host.commit_transaction().unwrap();
+    assert_eq!(live.lock().unwrap().project().unwrap().symbols().len(), 1);
+}
+
+#[test]
+fn unlisted_commands_never_reach_dispatch_and_poison_prior_edits() {
+    let live = open();
+    let before = Before::capture(&live);
+    let mut host = host(&live);
+    for id in [
+        "project.new",
+        "project.import_kicad_schematic",
+        "edit.undo",
+        "edit.redo",
+        "library.load_source",
+        "library.remove_source",
+        "library.check",
+        "library.prepare_model_import",
+        "schematic.capture_block",
+        "schematic.insert_block",
+        "pcb.preview_relation",
+        "pcb.apply_relation_preview",
+        "pcb.preview_board_setup",
+        "schematic.run_erc",
+        "schematic.erc_report",
+        "view.fit",
+        "window.new",
+        "arrangement.save",
+        "app.quit",
+        "file.save",
+        "ui.open",
+        "plugin.run",
+        "unknown",
+    ] {
+        host.begin_transaction().unwrap();
+        rename(&mut host);
+        let snapshot = host.transaction.as_ref().unwrap().scratch.snapshot().unwrap();
+        assert!(matches!(host.run_command(id, &json!({})), Err(HostError::PermissionDenied { .. })), "{id}");
+        assert!(Arc::ptr_eq(&snapshot, &host.transaction.as_ref().unwrap().scratch.snapshot().unwrap()));
+        assert!(host.run_command(INSPECT_SHEET, &json!({})).is_err());
+        assert!(host.commit_transaction().is_err());
+        before.unchanged(&live);
+    }
+}
+
+#[test]
+fn isolated_sheet_is_not_a_live_session() {
+    let live = open();
+    let before = Before::capture(&live);
+    let projection = live.lock().unwrap().sheet_projection(PLACE_SYMBOL, &resistor(before.revision)).unwrap();
+    let isolated = Mutex::new(projection);
+    let mut host = host(&isolated);
+    assert!(host.begin_transaction().unwrap_err().to_string().contains("isolated sheet"));
+    before.unchanged(&live);
+}
+
+#[test]
+fn next_run_starts_without_the_callers_review_state() {
+    let live = open();
+    let token = live.lock().unwrap().execute(annotation::PREVIEW, &json!({})).unwrap()["token"].clone();
+    let mut host = host(&live);
+    host.begin_transaction().unwrap();
+    let scratch = &host.transaction.as_ref().unwrap().scratch;
+    assert!(scratch.update_plan.is_none());
+    assert!(scratch.setup_preview.is_none());
+    assert!(scratch.erc.is_none());
+    assert!(scratch.annotation_preview.is_none());
+    let error = host.run_command(annotation::APPLY, &json!({"token":token})).unwrap_err();
+    assert!(error.to_string().contains("unknown or replaced annotation preview"));
+    host.rollback_transaction().unwrap();
+    live.lock().unwrap().execute(annotation::APPLY, &json!({"token":token})).unwrap();
+}
+
+#[test]
+fn adoption_independently_refuses_replacement() {
+    let live = open();
+    let before = Before::capture(&live);
+    let mut host = host(&live);
+    host.begin_transaction().unwrap();
+    let scratch = &mut host.transaction.as_mut().unwrap().scratch;
+    scratch.execute("project.new", &json!({})).unwrap();
+    assert_ne!(before.project.id(), scratch.project().unwrap().id());
+    assert!(host.commit_transaction().unwrap_err().to_string().contains("cannot replace"));
+    before.unchanged(&live);
+}
+
+#[derive(Debug, Default)]
+struct Recovery(Mutex<Vec<CommittedEdit>>);
+
+impl EditObserver for Recovery {
+    fn opened(&self, _: Arc<Project>) {}
+    fn committed(&self, edit: CommittedEdit) {
+        self.0.lock().unwrap().push(edit);
+    }
+}
+
+#[test]
+fn two_edits_are_one_history_entry_and_one_recovery_snapshot() {
+    let live = open();
+    let recovery = Arc::new(Recovery::default());
+    live.lock().unwrap().observe_edits(Some(recovery.clone()));
+    let before = Before::capture(&live);
+    let mut host = host(&live);
+    host.begin_transaction().unwrap();
+    host.run_command(PLACE_SYMBOL, &resistor(before.revision)).unwrap();
+    rename(&mut host);
+    before.unchanged(&live);
+    assert!(recovery.0.lock().unwrap().is_empty());
+    host.commit_transaction().unwrap();
+    assert!(host.commit_transaction().is_err());
+    let mut session = live.lock().unwrap();
+    let adopted = session.snapshot().unwrap();
+    assert_eq!(adopted.name, "Guest");
+    assert_eq!(adopted.symbols().len(), 1);
+    assert!(matches!(session.undo.as_slice(), [crate::HistoryEntry::Project(_)]));
+    {
+        let records = recovery.0.lock().unwrap();
+        assert_eq!(records.len(), 1);
+        let edit = &records[0];
+        assert_eq!(edit.command, "plugin.run");
+        assert_eq!(edit.params, json!({"package_hash":HASH}));
+        assert_eq!(edit.revision, session.revision());
+        assert!(Arc::ptr_eq(&edit.project, &adopted));
+        assert_eq!(persistence::encode_documents(edit.project.clone()).unwrap(), persistence::encode_documents(adopted.clone()).unwrap());
+    }
+    session.execute("edit.undo", &json!({})).unwrap();
+    assert_same_content(&before.project, &session.snapshot().unwrap());
+    assert_eq!((session.undo.len(), session.redo.len()), (0, 1));
+    session.execute("edit.redo", &json!({})).unwrap();
+    assert_same_content(&adopted, &session.snapshot().unwrap());
+    assert_eq!((session.undo.len(), session.redo.len()), (1, 0));
+}
+
+#[test]
+fn invalid_edit_poison_survives_nested_begin_and_preserves_redo() {
+    let live = open();
+    {
+        let mut session = live.lock().unwrap();
+        session.execute("project.rename", &json!({"name":"Human"})).unwrap();
+        session.execute("edit.undo", &json!({})).unwrap();
+    }
+    let before = Before::capture(&live);
+    assert_eq!(before.redo, 1);
+    let mut host = host(&live);
+    assert!(host.run_command(INSPECT_SHEET, &json!({})).is_err());
+    host.begin_transaction().unwrap();
+    rename(&mut host);
+    let error = host.run_command("project.rename", &json!({})).unwrap_err();
+    assert!(error.to_string().contains("invalid_params"));
+    assert!(host.begin_transaction().is_err());
+    assert!(host.commit_transaction().is_err());
+    host.rollback_transaction().unwrap();
+    before.unchanged(&live);
+}
+
+#[test]
+fn read_only_scope_and_preview_tokens_are_transaction_local() {
+    let mut reader = Session::with_scope(SessionScope::ReadOnly);
+    reader.open_snapshot(open().into_inner().unwrap().snapshot().unwrap());
+    let live = Mutex::new(reader);
+    let before = Before::capture(&live);
+    let mut host = host(&live);
+    host.begin_transaction().unwrap();
+    host.run_command(INSPECT_SHEET, &json!({})).unwrap();
+    host.run_command(annotation::PREVIEW, &json!({})).unwrap();
+    host.commit_transaction().unwrap();
+    before.unchanged(&live);
+    assert!(live.lock().unwrap().annotation_preview.is_none());
+    host.begin_transaction().unwrap();
+    let error = host.run_command("project.rename", &json!({"name":"Forbidden"})).unwrap_err();
+    assert!(error.to_string().contains("out_of_scope"));
+    assert!(host.commit_transaction().is_err());
+    before.unchanged(&live);
+}
+
+#[test]
+fn annotation_token_expires_on_commit_or_rollback() {
+    let live = open();
+    let before = Before::capture(&live);
+    let mut host = host(&live);
+    for rollback in [false, true] {
+        host.begin_transaction().unwrap();
+        let preview = host.run_command(annotation::PREVIEW, &json!({})).unwrap();
+        if rollback {
+            host.rollback_transaction().unwrap();
+        } else {
+            host.commit_transaction().unwrap();
+        }
+        host.begin_transaction().unwrap();
+        let error = host.run_command(annotation::APPLY, &json!({"token":preview["token"]})).unwrap_err();
+        assert!(error.to_string().contains("unknown or replaced annotation preview"));
+        assert!(host.commit_transaction().is_err());
+        before.unchanged(&live);
+    }
+}
+
+fn stale(change: impl FnOnce(&mut Session)) {
+    let live = open();
+    let mut host = host(&live);
+    host.begin_transaction().unwrap();
+    rename(&mut host);
+    change(&mut live.lock().unwrap());
+    let after_change = Before::capture(&live);
+    assert!(matches!(host.commit_transaction(), Err(HostError::StaleRevision { .. })));
+    after_change.unchanged(&live);
+}
+
+#[test]
+fn live_edits_and_even_reopening_the_same_arc_make_adoption_stale() {
+    stale(|live| {
+        live.execute("project.rename", &json!({"name":"Human"})).unwrap();
+    });
+    stale(|live| {
+        let original = live.snapshot().unwrap();
+        let revision = live.revision();
+        live.open_snapshot(original.clone());
+        assert!(Arc::ptr_eq(&original, &live.snapshot().unwrap()));
+        assert_ne!(live.revision(), revision);
+    });
+}
+
+#[test]
+fn only_snapshot_replacing_saves_invalidate_adoption() {
+    stale(|live| {
+        let original = live.snapshot().unwrap();
+        let revision = live.revision();
+        let saved = Arc::new(original.renamed("Saved").unwrap());
+        assert!(live.adopt_saved_metadata(&original, &saved));
+        assert_eq!(live.revision(), revision);
+        assert!(Arc::ptr_eq(&saved, &live.snapshot().unwrap()));
+    });
+    let live = open();
+    let mut host = host(&live);
+    host.begin_transaction().unwrap();
+    rename(&mut host);
+    {
+        let mut session = live.lock().unwrap();
+        let original = session.snapshot().unwrap();
+        session.adopt_saved_metadata(&original, &original);
+        assert!(Arc::ptr_eq(&original, &session.snapshot().unwrap()));
+    }
+    host.commit_transaction().unwrap();
+    assert_eq!(live.lock().unwrap().project().unwrap().name, "Guest");
+}
+
+#[test]
+fn check_both_generation_and_cache_identity() {
+    stale(|live| {
+        let generation = live.libraries.generation();
+        let revision = live.revision();
+        live.set_builtin_library_enabled("power", false).unwrap();
+        assert_ne!(live.libraries.generation(), generation);
+        assert_eq!(live.revision(), revision);
+    });
+    stale(|live| {
+        let old = live.libraries.clone();
+        live.libraries = Arc::new(library::sources::Catalog::bundled());
+        assert_eq!(old.generation(), live.libraries.generation());
+        assert!(!Arc::ptr_eq(&old.cache_identity(), &live.libraries.cache_identity()));
+    });
+}
+
+#[test]
+fn custom_library_placement_resolves_the_same_definition() {
+    let live = open();
+    let mut session = live.lock().unwrap();
+    let (_, mut documents) = library::bundled_documents().find(|(id, _)| *id == "power").unwrap();
+    let mut manifest: Value = serde_json::from_str(&documents["library.json"]).unwrap();
+    manifest["id"] = json!("custom-rails");
+    documents.insert("library.json".into(), manifest.to_string());
+    documents.retain(|path, _| path == "library.json" || path == "symbols/gnd.json");
+    session.execute(library::sources::LOAD, &json!({"source":"custom","documents":documents})).unwrap();
+    let definition = session.libraries.latest_symbol("custom-rails", "gnd").unwrap();
+    let mut args = json!({"library":"custom-rails","definition":"gnd","definition_revision":definition.revision(),
+        "definition_digest":library::sources::symbol_digest(&definition).unwrap(),"x_nm":0,"y_nm":0,"expected_revision":session.revision()});
+    session.execute(PLACE_SYMBOL, &args).unwrap();
+    let outside = session.project().unwrap().symbols()[0].definition.clone();
+    session.execute("edit.undo", &json!({})).unwrap();
+    args["expected_revision"] = json!(session.revision());
+    drop(session);
+    let mut host = host(&live);
+    host.begin_transaction().unwrap();
+    assert!(Arc::ptr_eq(&host.transaction.as_ref().unwrap().scratch.libraries, &live.lock().unwrap().libraries));
+    host.run_command(PLACE_SYMBOL, &args).unwrap();
+    host.commit_transaction().unwrap();
+    let session = live.lock().unwrap();
+    let inside = &session.project().unwrap().symbols()[0].definition;
+    assert_eq!(library::sources::symbol_digest(inside).unwrap(), library::sources::symbol_digest(&outside).unwrap());
+}
+
+#[test]
+fn cancellation_rolls_back_and_also_guards_commit() {
+    let live = open();
+    let before = Before::capture(&live);
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let mut host = SessionHost::new(&live, HASH, cancelled.clone(), |_| {});
+    for rollback in [true, false] {
+        cancelled.store(false, Ordering::Release);
+        host.begin_transaction().unwrap();
+        assert!(!host.is_cancelled());
+        rename(&mut host);
+        cancelled.store(true, Ordering::Release);
+        assert!(host.is_cancelled());
+        if rollback {
+            host.rollback_transaction().unwrap();
+        } else {
+            assert!(matches!(host.commit_transaction(), Err(HostError::Cancelled)));
+        }
+        before.unchanged(&live);
+    }
+}
+
+#[test]
+fn design_token_tracks_committed_state_and_open_identity() {
+    let live = Mutex::new(Session::default());
+    let mut host = host(&live);
+    assert!(host.design_token().unwrap().is_none());
+    assert!(host.begin_transaction().is_err());
+    live.lock().unwrap().execute("project.new", &json!({})).unwrap();
+    let original = host.design_token().unwrap().unwrap();
+    host.begin_transaction().unwrap();
+    rename(&mut host);
+    assert_eq!(host.design_token().unwrap().unwrap(), original);
+    host.commit_transaction().unwrap();
+    let edited = host.design_token().unwrap().unwrap();
+    assert_eq!(edited.document_id, original.document_id);
+    assert_ne!(edited.revision, original.revision);
+    {
+        let mut session = live.lock().unwrap();
+        let snapshot = session.snapshot().unwrap();
+        assert_eq!(edited.document_id, format!("{}:{}", snapshot.id(), session.history_root_revision()));
+        assert_eq!(edited.revision, session.revision().to_string());
+        session.open_snapshot(snapshot);
+    }
+    assert_ne!(host.design_token().unwrap().unwrap().document_id, original.document_id);
+}
+
+#[test]
+fn control_is_forwarded_and_usage_survives_commit() {
+    let live = open();
+    let mut events = Vec::new();
+    let mut sink = |event: Event<'_>| {
+        assert!(live.try_lock().is_ok());
+        events.push(format!("{event:?}"));
+    };
+    let mut host = SessionHost::new(&live, HASH, Arc::default(), &mut sink);
+    host.begin_transaction().unwrap();
+    host.log("start");
+    host.log_level(LogLevel::Warn, "warning");
+    host.progress(0.5, "halfway");
+    rename(&mut host);
+    let usage = RunUsage {
+        fuel_consumed: 1,
+        fuel_limit: 2,
+        host_calls: 3,
+        host_calls_limit: 4,
+        memory_peak_bytes: 5,
+        memory_limit_bytes: 6,
+        running_ms: 7,
+        deadline_ms: 8,
+    };
+    host.run_usage(usage);
+    host.commit_transaction().unwrap();
+    let report = host.report();
+    assert_eq!(report.usage, Some(usage));
+    assert!(report.begin + report.commands + report.commit > Duration::ZERO);
+    host.begin_transaction().unwrap();
+    assert!(host.report().usage.is_none());
+    host.rollback_transaction().unwrap();
+    drop(host);
+    assert_eq!(events, ["Log(Info, \"start\")", "Log(Warn, \"warning\")", "Progress(0.5, \"halfway\")"]);
+}
+
+#[test]
+fn no_file_groups_storage_or_interactive_authority() {
+    let live = open();
+    let mut host = host(&live);
+    assert!(host.granted_folders().is_empty());
+    assert!(host.granted_input_folders().is_empty());
+    assert!(host.granted_command_groups().is_empty());
+    assert!(host.open_form("form", &json!({})).is_err());
+    assert!(host.storage_put_blob("file", &[], false, false).is_err());
+    assert!(host.storage_get_blob(None, "file", 0, 1).is_err());
+    assert!(host.storage_get_document(None, 0, 1).is_err());
+    assert!(host.user_storage_get("key").is_err());
+    assert!(host.user_storage_set("key", &Value::Null).is_err());
+    assert!(host.user_storage_remove("key").is_err());
+    assert!(host.user_storage_list().is_err());
+}
