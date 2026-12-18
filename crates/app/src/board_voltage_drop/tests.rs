@@ -101,9 +101,10 @@ fn disconnected_island_overlay_follows_trial_lifetime() {
     assert_eq!(islands[0].objects, [track]);
     let board = app.session.project().unwrap().board_view(target).unwrap();
     let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1550., 1000.));
-    let output = egui::Context::default().run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
+    let mut output = egui::Context::default().run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
         card.paint_islands(ui.painter(), rect, &view.camera, board, &BTreeSet::new(), root, revision);
     });
+    output.textures_delta.clear();
     assert!(output.shapes.iter().any(|item| matches!(&item.shape, egui::Shape::LineSegment { stroke, .. } if stroke.color == island_color(0))));
     assert!(output.shapes.iter().any(|item| matches!(&item.shape, egui::Shape::Circle(circle) if circle.stroke.color == island_color(0))));
     assert!(card.current_islands(target, root, revision + 1).is_empty());
