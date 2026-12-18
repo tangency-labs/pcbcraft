@@ -21,7 +21,8 @@ mask files write a via's own opening only on the faces its protection leaves
 uncovered. Pad openings and authored mask artwork are written independently and
 can still expose a covered face. Export requires a board setup, a
 resolvable placement origin, and at least one closed Board Outline loop. The Gerber
-profile includes the closed loops and omits open outline paths. Copper zones are
+profile includes loops formed by joining open paths with footprint outline
+segments. It omits outline paths that remain open. Copper zones are
 written from the board's current fill as conductor regions in their layer's copper
 file ([zone output](../pcb/copper-zone-outlines.md#fabrication-output)). In an edit
 session, export does not pour copper: while the fill is pending, after `pcb.unfill_zones`,
@@ -44,9 +45,9 @@ A tool for holes with a tolerance or press-fit also has
 [`finished_hole`](../libraries/footprint-schema-v14.md#hole-tolerance-and-press-fit).
 The rows are built from the same holes as the drill files, so their counts always
 match the files' hits. `fabrication.outline` describes the board edge the outline
-file draws, in the same output frame: `contours` lists every closed Board Outline
-drawing (cut-outs included; open outline lines are not the edge and are left out)
-as its vertices. When a contour has curved edges, `arcs` maps its zero-based contour
+file draws, in the same output frame: `contours` lists the vertices of each
+closed loop in the resolved Board Outline, including cut-outs. When a contour
+has curved edges, `arcs` maps its zero-based contour
 index to those edges, each with an `edge` index, output-frame `center` and winding
 `direction`. The `min` and `max` corners include the extrema of those curves;
 `width_nm` and `height_nm` are the overall dimensions,
