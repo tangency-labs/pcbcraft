@@ -92,12 +92,14 @@ impl BoardView<'_> {
             writer.aperture(Aperture::Circle(MAIN_FLASH_NM), Some(ApertureFunction::PartMain));
             let body = &mut writer.body;
             attribute(body, ".C", reference);
-            if let Some(manufacturer) = manufacturer {
-                // Explicit ordering overrides take precedence even over a substitute's record.
-                let fields = variant.and_then(|build| build.overrides.get(&placement.component));
-                let overridden = |key: &str| fields.and_then(|fields| fields.get(key));
-                attribute(body, ".CMfr", overridden("manufacturer").unwrap_or(&manufacturer.manufacturer));
-                attribute(body, ".CMPN", overridden("manufacturer_part_number").unwrap_or(&manufacturer.mpn));
+            // A generic part can have ordering overrides without a selected manufacturer.
+            let fields = variant.and_then(|build| build.overrides.get(&placement.component));
+            let overridden = |key: &str| fields.and_then(|fields| fields.get(key));
+            if let Some(name) = overridden("manufacturer").or_else(|| manufacturer.map(|part| &part.manufacturer)) {
+                attribute(body, ".CMfr", name);
+            }
+            if let Some(mpn) = overridden("manufacturer_part_number").or_else(|| manufacturer.map(|part| &part.mpn)) {
+                attribute(body, ".CMPN", mpn);
             }
             attribute(body, ".CVal", &value);
             if let Some(definition) = definition {

@@ -4524,7 +4524,11 @@ fn fabrication_variant_changes_only_x3_and_manifest() {
 
     s.apply(
         crate::SET_VARIANT_OVERRIDES,
-        &json!({"variant": variant_b, "overrides": {&r3_component: {"value": "4k7"}}, "expected_revision": s.revision()}),
+        &json!({
+            "variant": variant_b,
+            "overrides": {&r3_component: {"value": "4k7", "manufacturer": "Acme", "manufacturer_part_number": "X1"}},
+            "expected_revision": s.revision()
+        }),
     )
     .unwrap();
 
@@ -4559,7 +4563,10 @@ fn fabrication_variant_changes_only_x3_and_manifest() {
     let placement = &by_name(&assembly, "-Placement.csv").contents;
     let value = placement.lines().find_map(|line| line.strip_prefix("R3,")).unwrap().split(',').next().unwrap();
     assert_eq!(value, "4k7");
-    assert!(asm_top_b.contains(&format!("%TO.C,R3*%\n%TO.CVal,{value}*%\n")), "R3 agrees with the variant placement file");
+    let bom = &by_name(&assembly, "-BOM.csv").contents;
+    assert!(bom.lines().any(|line| line.starts_with("R3,") && line.contains(",Acme,X1")));
+    assert!(asm_top_base.contains("%TO.C,R3*%\n%TO.CVal,"));
+    assert!(asm_top_b.contains(&format!("%TO.C,R3*%\n%TO.CMfr,Acme*%\n%TO.CMPN,X1*%\n%TO.CVal,{value}*%\n")));
     assert_eq!(by_name(&cfg_b, "-Assembly_Bottom.gbr"), by_name(&cfg_base, "-Assembly_Bottom.gbr"));
     let unchanged = |files: &[Output]| files.iter().filter(|file| !file.name.ends_with("-Assembly_Top.gbr")).cloned().collect::<Vec<_>>();
     assert_eq!(unchanged(&cfg_b), unchanged(&cfg_base));
