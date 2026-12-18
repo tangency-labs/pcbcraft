@@ -74,6 +74,48 @@ fn offline_restore_rechecks_deferred_conflicts_after_provider_loads() {
 }
 
 #[test]
+fn offline_restore_does_not_outvote_a_split_rival_with_duplicate_registrations() {
+    let mut good = resistor_documents();
+    let provider = git(Documents::from([
+        ("library.json".into(), good["library.json"].clone()),
+        ("symbols/resistor.json".into(), good.remove("symbols/resistor.json").unwrap()),
+    ]));
+    let mut rival = good.clone();
+    let mut part: Value = serde_json::from_str(&rival["parts/resistor.json"]).unwrap();
+    part["packages"]["0603"]["footprint"]["id"] = json!("alt");
+    rival.insert("parts/resistor.json".into(), part.to_string());
+    let mut footprint: Value = serde_json::from_str(&rival.remove("footprints/resistor-0603.json").unwrap()).unwrap();
+    footprint["id"] = json!("alt");
+    part["id"] = json!("additional");
+    let alt = Documents::from([
+        ("library.json".into(), good["library.json"].clone()),
+        ("footprints/alt.json".into(), footprint.to_string()),
+        ("parts/additional.json".into(), part.to_string()),
+    ]);
+    let copies: BTreeMap<String, _> = BTreeMap::from([("a1".into(), git(good.clone())), ("a2".into(), git(good))]);
+    let split = BTreeMap::from([("b".into(), git(rival)), ("c".into(), git(alt))]);
+    let reference = json!({"library":"parts-demo","definition":"resistor","definition_revision":1});
+    for mut side in [copies.clone(), split.clone()] {
+        let mut control = Session::default();
+        control.install_library_source("provider", provider.clone()).unwrap();
+        assert!(control.restore_git_sources(&mut side).is_empty());
+        control.execute("library.resolve_part", &reference).unwrap();
+    }
+
+    let mut deferred = copies;
+    deferred.extend(split);
+    let mut session = Session::default();
+    assert_eq!(session.restore_git_sources(&mut deferred).len(), 4);
+    assert_eq!(deferred.len(), 4);
+    session.install_library_source("provider", provider).unwrap();
+    let generation = session.libraries().generation();
+    assert_eq!(session.restore_git_sources(&mut deferred).len(), 4);
+    assert_eq!(deferred.len(), 4);
+    assert_eq!(session.libraries().generation(), generation);
+    assert!(session.execute("library.resolve_part", &reference).is_err());
+}
+
+#[test]
 fn offline_restore_rechecks_rivals_after_pruning_a_broken_provider() {
     let mut good = resistor_documents();
     let provider = git(Documents::from([

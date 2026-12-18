@@ -1987,16 +1987,35 @@ impl Session {
             if retry.len() > 2 && viable.len() < retry.len() {
                 let mut group = (*self.libraries).clone();
                 if retry.iter().all(|id| group.install_inner(id, deferred[id].clone()).is_ok()) {
-                    for omitted in &retry {
+                    // A revision can be advertised by several registrations. For each
+                    // candidate also try excluding all copies of incompatible content at
+                    // once, so duplicate sources cannot outvote a split alternative.
+                    let alternatives = retry.iter().filter_map(|id| {
+                        let source = &deferred[id];
+                        let keys: BTreeMap<_, _> = source.items.iter().filter(|i| group.conflicting(&i.key)).map(|i| (&i.key, i.digest)).collect();
+                        let rivals: Vec<_> = retry
+                            .iter()
+                            .filter(|peer| {
+                                let other = &deferred[*peer];
+                                other.library == source.library
+                                    && (source.git_history.conflicts(&other.git_history)
+                                        || other.items.iter().any(|i| keys.get(&i.key).is_some_and(|digest| *digest != i.digest)))
+                            })
+                            .collect();
+                        (rivals.len() > 1).then_some(rivals)
+                    });
+                    for omitted in retry.iter().map(|id| vec![id]).chain(alternatives) {
                         let mut probe = group.clone();
-                        if probe.remove(omitted).is_err() {
+                        if omitted.iter().any(|id| probe.remove(id).is_err()) {
                             continue;
                         }
                         // A rejected provider can make a rival look usable for one round.
                         // Remove failures together, then recheck even standalone successes
                         // until no remaining source depends on a discarded definition.
                         let mut remaining = retry.clone();
-                        remaining.remove(omitted);
+                        for id in omitted {
+                            remaining.remove(id);
+                        }
                         while !remaining.is_empty() {
                             let failed: Vec<_> = remaining.iter().filter(|id| probe.validate_git(&deferred[*id]).is_err()).cloned().collect();
                             if failed.is_empty() {
