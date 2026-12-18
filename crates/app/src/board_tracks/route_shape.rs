@@ -50,7 +50,7 @@ impl State {
             response.hover_pos()
         }
         .filter(|p| response.rect.contains(*p));
-        let contact_gesture = (routing.auto_finish_on_contact && routing.continue_past_contact_modifier.matches(modifiers))
+        let contact_gesture = routing.continue_past_contact_modifier.matches(modifiers)
             || (routing.modifier_loop_removal && routing.remove_loops_modifier.matches(modifiers));
         let over_contact = contact_gesture
             && !self.committing()

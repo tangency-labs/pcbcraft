@@ -530,6 +530,7 @@ pub(super) struct State {
     pub(super) corners: Posture,
     /// The key that switches `corners`, as the routing menu shows it.
     pub(super) corners_key: String,
+    pub(super) loop_toggle_key: String,
     /// Corner radius of new tracks, apart from the pair tool's.
     pub(crate) corner_radius: radius_step::CornerRadius,
     /// Ribbon field text of the corner radius and whether the field is being edited.
@@ -604,6 +605,7 @@ impl Default for State {
             last_route: None,
             corners: Posture::default(),
             corners_key: String::new(),
+            loop_toggle_key: String::new(),
             corner_radius: Default::default(),
             corner_radius_text: String::new(),
             corner_radius_editing: false,
@@ -1933,7 +1935,7 @@ fn route_menu(ui: &mut Ui, state: &mut State, via: bool, routing: RoutingPrefere
         return Some(RouteAction::ToggleMerge);
     }
     menu::separator(ui);
-    if MenuItem::new("Auto-clean up tracks").toggle(routing.auto_remove_loops).shortcut("Shift+D").show(ui) {
+    if MenuItem::new("Auto-clean up tracks").toggle(routing.auto_remove_loops).shortcut(&state.loop_toggle_key).show(ui) {
         return Some(RouteAction::ToggleRemoveLoops);
     }
     if MenuItem::new("Remove loops with vias").toggle(routing.remove_loops_with_vias).enabled(routing.any_loop_removal_enabled()).show(ui) {
@@ -1952,13 +1954,13 @@ enum ShapeAction {
 
 /// Right-click menu while shaping an existing track, letting the user toggle Auto-clean up tracks
 /// or Remove loops with vias without leaving the active drag.
-fn shape_menu(ui: &mut Ui, routing: RoutingPreferences) -> Option<ShapeAction> {
+fn shape_menu(ui: &mut Ui, routing: RoutingPreferences, loop_toggle_key: &str) -> Option<ShapeAction> {
     let keys = egui::Modifiers { ctrl: ui.input(|input| input.modifiers.ctrl), ..egui::Modifiers::NONE };
     if ui.input_mut(|input| input.consume_key(keys, egui::Key::Escape)) {
         ui.close();
         return None;
     }
-    if MenuItem::new("Auto-clean up tracks").toggle(routing.auto_remove_loops).shortcut("Shift+D").show(ui) {
+    if MenuItem::new("Auto-clean up tracks").toggle(routing.auto_remove_loops).shortcut(loop_toggle_key).show(ui) {
         return Some(ShapeAction::ToggleAutoCleanup);
     }
     if MenuItem::new("Remove loops with vias").toggle(routing.remove_loops_with_vias).enabled(routing.any_loop_removal_enabled()).show(ui) {
@@ -2494,10 +2496,7 @@ pub(super) fn interact(
                     let remove_loops_modifier = routing.modifier_loop_removal && routing.remove_loops_modifier.matches(click_modifiers);
                     let auto_finish = contact.is_some() && routing.auto_finish_on_contact && !continue_past_contact;
                     let finish_route = auto_finish || response.double_clicked();
-                    if contact.is_some()
-                        && click_modifiers.alt
-                        && ((routing.auto_finish_on_contact && continue_past_contact) || remove_loops_modifier)
-                    {
+                    if contact.is_some() && click_modifiers.alt && (continue_past_contact || remove_loops_modifier) {
                         state.auto_follow_suppressed = true;
                     }
                     if finish_route {
@@ -2603,7 +2602,8 @@ pub(super) fn interact(
     if state.segment.is_some() {
         let menu_open = response.context_menu_opened();
         let shape_action =
-            menu::named_context(response, format!("canvas_menu:{}:shape", source.view().0), |ui| shape_menu(ui, routing)).and_then(|menu| menu.inner);
+            menu::named_context(response, format!("canvas_menu:{}:shape", source.view().0), |ui| shape_menu(ui, routing, &state.loop_toggle_key))
+                .and_then(|menu| menu.inner);
         if let Some(shape_action) = shape_action {
             out.consumed = true;
             match shape_action {

@@ -95,7 +95,7 @@ shared focus gates still apply.
 | F | Flip side | Moves the hovered or single-selected footprint (or move draft) to the opposite board side |
 | U | Select connected copper | Seeds from copper under the pointer, or selected copper when no copper is hovered, including when the pointer is outside the canvas; expands to the connected set allowed by visibility and selection filters |
 | D | Drag track segment | Picks up a segment or its selected connected group on one layer and stretches the attached legs. Click to place. Choose a policy under **Dragging existing tracks** in Router Settings |
-| Shift+D | Toggle automatic loop removal while routing | Only while the routing tool is active; loops closed while it is off stay intact when it is turned back on |
+| Shift+D | Toggle automatic loop removal | While routing or shaping a track (Drag track); loops closed while it is off stay intact when it is turned back on |
 | ` (backtick) | Highlight net | Highlights the net under the pointer, respecting copper-layer visibility; over empty space it clears the highlight |
 | Esc | Cancel | Order: a pending DRC job first, then movement, measure, tracks, zones, drawing, a move draft, reference drag, placement preview, box selection, then the selection itself; panels, popups and dialogs come earlier still |
 | Right-click | Cancel / menu | Cancels an in-progress gesture; on an idle canvas opens the clipboard context menu |

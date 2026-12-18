@@ -283,12 +283,23 @@ fn auto_finish_on_contact_and_continue_past_contact_modifier() {
     h.state_mut().run("edit.undo", &json!({}));
     h.run();
 
-    // 3. Automatically finish on contact = ON + Option/Alt + Left Click places a multi-section
+    for auto_finish in [true, false] {
+        alt_contact_with_eligible_circle(auto_finish);
+    }
+}
+
+fn alt_contact_with_eligible_circle(auto_finish: bool) {
+    let TwoNetBoard { mut h, a: (a1, a2), .. } = two_net_board();
+    add_horizontal_trunk(&mut h, a1, a2, -5_080_000, 250_000);
+    h.state_mut().preferences.routing.auto_remove_loops = false;
+    h.key_press(Key::X);
+    h.run();
+    // With either auto-finish setting, Option/Alt + Left Click places a multi-section
     //    (>=3-section walkaround detour around a locked via obstacle) onto a same-net contact in
     //    ONE click and keeps routing without ending early, even when Follow circles with Alt is
     //    ON, an unrelated eligible circle is visible, and Alt is held across frames before the
     //    pointer reaches the contact.
-    h.state_mut().preferences.routing.auto_finish_on_contact = true;
+    h.state_mut().preferences.routing.auto_finish_on_contact = auto_finish;
     h.state_mut().preferences.routing.continue_past_contact_modifier = RouteClickModifier::Alt;
     assert!(h.state().views.active.board.tracks.auto_follow_circle, "Follow circles with Alt defaults on");
     let rev_via = h.state().session.revision();
@@ -389,6 +400,12 @@ fn auto_finish_on_contact_and_continue_past_contact_modifier() {
         after_pts.len()
     );
     assert_eq!(after_pts.last(), Some(&contact_pt));
+    h.hover_at(at(&h, empty_pt));
+    h.run_steps(20);
+    let tracks = &h.state().views.active.board.tracks;
+    assert!(tracks.routing() && !tracks.radius.active, "held Alt must not recapture the circle after leaving the contact");
+    assert_eq!(tracks.fixed_route_points().unwrap().last(), Some(&contact_pt));
+    assert_eq!(h.state().session.revision(), rev2);
     h.event(egui::Event::ModifiersChanged(Modifiers::NONE));
     h.key_press(Key::Escape);
     h.run();

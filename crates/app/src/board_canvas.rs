@@ -589,6 +589,7 @@ pub(super) fn show(
         && state.drawing.tool.is_none()
         && state.drawing.source().is_none();
     state.tracks.corners_key = keymap.display_or_empty(crate::keymap::BOARD_ROUTE_CORNERS);
+    state.tracks.loop_toggle_key = keymap.display_or_empty(crate::keymap::BOARD_TOGGLE_LOOP_REMOVAL);
     let route = crate::board_tracks::interact(
         ui,
         &response,

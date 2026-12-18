@@ -1672,19 +1672,23 @@ fn pcb_editor(ui: &mut Ui, data: &mut PageData<'_>) {
         );
     });
     settings::section(ui, "Loop removal", |ui| {
+        let toggle = data.keymap.display_or_empty(crate::keymap::BOARD_TOGGLE_LOOP_REMOVAL);
         settings::row_with_keywords(
             ui,
             "Automatic loop removal",
-            &["routing", "shaping", "auto-clean", "cleanup", "loop", "loops", "remove", "shift+d", "altium"],
+            &["routing", "shaping", "auto-clean", "cleanup", "loop", "loops", "remove", &toggle, "altium"],
             |ui| {
                 let response = settings::checkbox(ui, "Enabled", "Automatic loop removal", &mut routing.auto_remove_loops);
                 pcbcraft_chrome::automation::publish(ui, &response, "preferences:routing:auto_remove_loops");
             },
         );
-        settings::hint(
-            ui,
-            "Auto-clean up tracks: removes the redundant old span when routing or shaping tracks reconnects to the same net. Press Shift+D while routing or shaping to toggle on the fly; loops closed while off remain intact.",
+        let mut hint = String::from(
+            "Auto-clean up tracks removes the redundant old span when a track reconnects to the same net. Loops closed while off remain intact.",
         );
+        if !toggle.is_empty() {
+            hint.push_str(&format!(" Press {toggle} while routing or shaping to toggle it."));
+        }
+        settings::hint(ui, &hint);
         settings::row_with_keywords(
             ui,
             "Remove loops when holding modifier during placement",
@@ -1720,7 +1724,7 @@ fn pcb_editor(ui: &mut Ui, data: &mut PageData<'_>) {
         }
         settings::hint(
             ui,
-            "Whenever automatic loop removal is off (globally, via Shift+D, or by per-net override), holding this modifier on a route-finishing click removes redundant loops. Ctrl (grid snap off), Shift (place next section), and the Continue past contact modifier are reserved.",
+            "Whenever automatic loop removal is off (globally, via the routing toggle, or by per-net override), holding this modifier on a route-finishing click removes redundant loops. Ctrl (grid snap off), Shift (place next section), and the Continue past contact modifier are reserved.",
         );
         settings::row_with_keywords(
             ui,

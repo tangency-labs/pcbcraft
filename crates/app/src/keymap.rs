@@ -518,7 +518,15 @@ impl Keymap {
         }
         // Saved shortcuts take priority over newly introduced routing defaults.
         let mut suppressed = Vec::new();
-        for id in [BOARD_ROUTE_PAIR, BOARD_ROUTE_GROUP, BOARD_ROUTE_OFFSET, BOARD_RADIUS_UP, BOARD_RADIUS_DOWN, BOARD_ROUTE_CORNERS] {
+        for id in [
+            BOARD_ROUTE_PAIR,
+            BOARD_ROUTE_GROUP,
+            BOARD_ROUTE_OFFSET,
+            BOARD_RADIUS_UP,
+            BOARD_RADIUS_DOWN,
+            BOARD_ROUTE_CORNERS,
+            BOARD_TOGGLE_LOOP_REMOVAL,
+        ] {
             let defaults = keymap.keys(id);
             if !keymap.custom.contains_key(id)
                 && SHORTCUTS.iter().any(|spec| {
@@ -1804,6 +1812,19 @@ mod tests {
         assert_eq!(km.bind(LIBRARY_PLACE_LINE, "Equals", false), Ok(()));
         assert_eq!(km.bind(BOARD_MEASURE, "Shift+Equals", false), Ok(()));
         assert_eq!(km.keys(BOARD_PREV_LAYER), vec!["Minus"]);
+    }
+
+    #[test]
+    fn loop_toggle_preserves_saved_shortcuts_in_overlapping_scopes() {
+        for id in [BOARD_FLIP, FILE_PREFERENCES] {
+            let saved = Keymap::load(&json!({(id): "Shift+D"}));
+            let loaded = Keymap::load(&saved.prefs());
+            assert_eq!(loaded.keys(id), ["Shift+D"]);
+            assert!(loaded.display_or_empty(BOARD_TOGGLE_LOOP_REMOVAL).is_empty());
+        }
+        for saved in [json!({}), json!({SCHEMATIC_MOVE: "Shift+D"})] {
+            assert_eq!(Keymap::load(&saved).keys(BOARD_TOGGLE_LOOP_REMOVAL), ["Shift+D"]);
+        }
     }
 
     /// Pair shortcuts leave pre-existing board and schematic assignments intact across reloads.
