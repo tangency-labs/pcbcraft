@@ -68,7 +68,8 @@ fn counterbore_cutting_plating_refuses_either_revision() {
         let setup = board.setup.as_ref().unwrap();
         let mut stack = setup.stackup().clone();
         for stratum in &mut stack.strata {
-            if let Stratum::Copper { thickness_basis, .. } = stratum {
+            if let Stratum::Copper { thickness_nm, thickness_basis, .. } = stratum {
+                *thickness_nm = Some(35_000);
                 *thickness_basis = Some(ThicknessBasis::Minimum);
             }
         }
