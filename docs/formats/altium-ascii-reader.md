@@ -197,7 +197,9 @@ scenarios, not verified board export rules. There are no built-in rules.
 
 For a match, the caller skips the ASCII object. The router asks each
 `ReplacementSource` in order and records the first source to supply outlines
-in nanometres. If none does, the report marks the object `source_lossy` with
+in nanometres. For `RegionWithoutVertices`, the router skips sources whose
+outlines contain no points and tries the next source. If no source supplies
+a replacement, the report marks the object `source_lossy` with
 its kind, byte offset and line, and `can_sign_off()` returns false. The tests
 use stand-ins for a binary board and Gerber X2 and STEP exports; no replacement
 reader is implemented. Unmatched records stay on the normal reader path.
