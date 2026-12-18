@@ -246,6 +246,12 @@ fn variant_matrix_navigation_and_preview_are_read_only() {
     click(&mut h, &reference);
     assert!(h.state().views.active.schematic.selection.symbols.contains("symbol-2"));
     assert!(h.state().views.view(board).unwrap().board.selection.contains("footprint-3"));
+    click(&mut h, "Export matrix CSV");
+    let (name, bytes) = h.state().fabrication_exports.captured_file.as_ref().unwrap();
+    assert_eq!(name, "Variants.csv");
+    assert_eq!(bytes.as_slice(), csv.as_bytes());
+    h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Cancelled)).unwrap();
+    h.run();
     live_click(&mut h, "dialog:variants:preview");
     live_click(&mut h, &format!("dialog:variants:preview:{id}"));
     live_click(&mut h, "dialog:variants:close");

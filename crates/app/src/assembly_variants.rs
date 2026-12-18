@@ -166,7 +166,7 @@ impl PcbApp {
                 .variant_matrix_csv()
                 .map_err(|error| error.to_string())
                 .and_then(|csv| {
-                    self.fabrication_exports.start_file(ctx, crate::board_outputs::Kind::Bom, "Variants.csv".into(), csv.into_bytes(), directory)
+                    self.fabrication_exports.start_file(ctx, crate::board_outputs::Kind::Matrix, "Variants.csv".into(), csv.into_bytes(), directory)
                 })
                 .err();
         }

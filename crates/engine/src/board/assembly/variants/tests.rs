@@ -428,6 +428,9 @@ fn a_not_fitted_part_keeps_its_overrides() {
     let placement = file(&lite, "-Placement.csv");
     assert!(!placement.contains(&r2) && placement.contains(&r1), "{placement}");
     assert_eq!(inspect(&mut f.s)[0]["overrides"][0]["fields"], json!({"value":"4k7"}));
+    let csv = f.s.project().unwrap().variant_matrix_csv().unwrap();
+    assert_eq!(csv.matches("U1,Dual amplifier,").count(), 1);
+    assert!(csv.contains("R2,10k,Fitted,Not fitted; value=4k7\r\n"), "{csv}");
     populate(&mut f.s, LITE, json!({r2.clone(): null}));
     let lite = export(&mut f.s, json!(LITE)).unwrap();
     assert!(lines(&file(&lite, "-BOM.csv")).contains(&format!("R2,4k7,{R0402},,,,,,{r2},1").as_str()));
