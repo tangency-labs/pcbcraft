@@ -4316,6 +4316,8 @@ impl PcbApp {
         self.poll_remote_copper(ctx);
         self.poll_remote_pair(ctx);
         self.poll_remote_package_completion(ctx);
+        self.poll_reusable_block_files(ctx);
+        self.poll_remote_block(ctx);
         self.poll_remote_screenshots(ctx);
         // Finish library and zone fill workers a hidden window started, before the next request.
         self.poll_library_sources(ctx);

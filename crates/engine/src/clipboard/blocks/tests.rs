@@ -1233,11 +1233,17 @@ fn flat_block_refuses_a_host_wire_bridge_but_inserts_clear_of_it() {
         let params = json!({"text":text,"x_nm":0,"y_nm":0,"expected_revision":revision,"dry_run":dry_run});
         let err = target.execute(INSERT, &params).unwrap_err();
         assert!(matches!(&err, CommandError::InvalidParams(reason) if reason.contains("merge copied electrical groups")), "{err:?}");
+        let prepared = target.prepare_insert_block(&params).unwrap().finish();
+        let Err(CommandError::InvalidParams(reason)) = prepared else {
+            panic!("expected the worker to reject the host wire bridge (dry_run={dry_run})");
+        };
+        assert!(matches!(&err, CommandError::InvalidParams(expected) if expected == &reason));
         assert!(Arc::ptr_eq(&before, &target.snapshot().unwrap()));
         assert_eq!(target.revision(), revision);
     }
     for dry_run in [true, false] {
         let params = json!({"text":text,"x_nm":0,"y_nm":40*GRID_NM,"expected_revision":revision,"dry_run":dry_run});
+        target.prepare_insert_block(&params).unwrap().finish().unwrap();
         target.execute(INSERT, &params).unwrap();
     }
     let docs = crate::persistence::encode_documents(target.snapshot().unwrap()).unwrap();
