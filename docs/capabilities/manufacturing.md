@@ -43,7 +43,9 @@
   disables it.
 - The embedded manifest records member byte sizes and SHA-256. Desktop saves one ZIP and the browser
   requests one download. [Fabrication through MCP](../manufacturing/fabrication-mcp.md) returns file
-  text, the resolved origin and member integrity metadata.
+  text, the resolved origin and member integrity metadata. The [pad-opening query](../manufacturing/fabrication-mcp.md#inspect-a-pads-openings)
+  reports resolved mask and paste openings (including windowed paste), provenance, analytic area
+  and paste coverage for one placed pad and board side without generating files.
 - **BOM table** from **Analyze → Reports → BOM** in both design workspaces, with or without a
   board: per part or grouped, for Base or a variant, sortable, and saved as CSV, TSV, XLSX or
   HTML; agents read the same rows with `project.bom` and the files with `project.export_bom`.
