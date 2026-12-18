@@ -1862,19 +1862,24 @@ fn paint(
             };
             if artwork.filled() {
                 // Filled silkscreen may be concave, so paint its triangles as Layout does.
+                let width = artwork.graphic.stroke_nm as f32 * scale;
                 for path in artwork.graphic.paths() {
                     let triangles = artwork.fill_triangles(&path);
                     let points: Vec<_> = path.into_iter().map(&at).collect();
                     match preview_state {
                         PreviewState::Solid => {
-                            board::GraphicDrawing::paint_physical(painter, &points, &triangles, true, artwork.graphic.stroke_nm as f32 * scale, ink);
+                            board::GraphicDrawing::paint_physical(painter, &points, &triangles, true, width, ink);
                         }
                         PreviewState::CommitHatched => {
-                            preview_style::hatched_polygon(painter, &points, &[], Some(&triangles), ink);
+                            let outline = if width > 0.0 { 0.0 } else { preview_style::HATCH_OUTLINE_WIDTH };
+                            preview_style::hatched_polygon_with_stroke(painter, &points, &[], Some(&triangles), egui::Stroke::new(outline, ink));
+                            if width > 0.0 {
+                                board::physical_stroke(painter, &points, true, width, ink);
+                            }
                         }
                         PreviewState::DeferredDimmed => {
                             let dimmed = preview_style::deferred_painter(painter);
-                            board::GraphicDrawing::paint_physical(&dimmed, &points, &triangles, true, artwork.graphic.stroke_nm as f32 * scale, ink);
+                            board::GraphicDrawing::paint_physical(&dimmed, &points, &triangles, true, width, ink);
                         }
                     }
                 }
@@ -3326,5 +3331,69 @@ mod tests {
             output.textures_delta.clear();
             assert!(matches!(doc.tool, Tool::Paste { .. }), "{kind:?}: normal Ctrl+D must still duplicate");
         }
+    }
+
+    #[test]
+    fn filled_artwork_hatched_preview_preserves_physical_stroke() {
+        use pcbcraft_chrome::preview_style::{self, PreviewState};
+        use pcbcraft_engine::{
+            board::definition::{Artwork, GraphicPurpose},
+            library_graphics::{Fill, Geometry, Graphic, LetteringFills},
+        };
+        let mut camera = crate::canvas_camera::Camera::default();
+        camera.set_zoom(20.0);
+        let area = Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(800.0, 600.0));
+        let scale = camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32;
+        let p = |x_nm, y_nm| Point { x_nm, y_nm };
+        let poly = Geometry::Polyline {
+            points: vec![p(-2_000_000, -1_000_000), p(2_000_000, -1_000_000), p(2_000_000, 1_000_000), p(-2_000_000, 1_000_000)],
+            closed: true,
+        };
+        let thick_stroke_nm = (10.0 / scale).round() as i64;
+        let expected_width = thick_stroke_nm as f32 * scale;
+        assert!(expected_width > preview_style::HATCH_OUTLINE_WIDTH * 4.0);
+        let thick_artwork = Primitive::Artwork {
+            artwork: Artwork::new(GraphicPurpose::Silkscreen, Graphic { geometry: poly.clone(), stroke_nm: thick_stroke_nm, fill: Fill::Solid }),
+        };
+        let fills = LetteringFills::new(std::iter::empty());
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            paint(&ui.painter().with_clip_rect(area), &thick_artwork, &camera, area, false, &fills, true, PreviewState::CommitHatched);
+        });
+        output.textures_delta.clear();
+        let physical_edges = output
+            .shapes
+            .iter()
+            .filter(|s| matches!(&s.shape, egui::Shape::LineSegment { stroke, .. } if (stroke.width - expected_width).abs() < 0.05))
+            .count();
+        let physical_joins = output
+            .shapes
+            .iter()
+            .filter(|s| matches!(&s.shape, egui::Shape::Circle(circle) if (circle.radius - expected_width * 0.5).abs() < 0.05))
+            .count();
+        let hatches = output
+            .shapes
+            .iter()
+            .filter(|s| matches!(&s.shape, egui::Shape::LineSegment { stroke, .. } if (stroke.width - preview_style::HATCH_STROKE_WIDTH).abs() < 0.05))
+            .count();
+        assert_eq!(physical_edges, 4, "hatched filled artwork must keep all physical perimeter segments");
+        assert_eq!(physical_joins, 4, "hatched filled artwork must keep physical round corner joins");
+        assert!((1..=preview_style::MAX_HATCH_STROKES_PER_PRIMITIVE).contains(&hatches));
+
+        // Zero-stroke filled artwork still gets the crisp preview outline instead of disappearing.
+        let zero_stroke = Primitive::Artwork {
+            artwork: Artwork::new(GraphicPurpose::Silkscreen, Graphic { geometry: poly, stroke_nm: 0, fill: Fill::Solid }),
+        };
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            paint(&ui.painter().with_clip_rect(area), &zero_stroke, &camera, area, false, &fills, true, PreviewState::CommitHatched);
+        });
+        output.textures_delta.clear();
+        let outline_width = preview_style::HATCH_OUTLINE_WIDTH;
+        let outline_paths = output
+            .shapes
+            .iter()
+            .filter(|s| matches!(&s.shape, egui::Shape::Path(path) if path.closed && (path.stroke.width - outline_width).abs() < 0.05))
+            .count();
+        assert_eq!(outline_paths, 1, "zero-stroke filled artwork keeps its crisp preview outline");
     }
 }

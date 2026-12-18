@@ -478,41 +478,8 @@ fn paint_stroke_paths(p: &Painter, paths: &[Vec<Pos2>], width: f32, color: Color
     let mut emitted = 0;
     for (path, distance) in paths.iter().zip(distances) {
         let closed = path.len() > 3 && path.first() == path.last();
-        let outline = stroke_band_outline(path, r, closed);
-        let mut mesh = Mesh::default();
-        for &point in &outline {
-            mesh.colored_vertex(point, fill);
-        }
-        // The band is a strip of quads between its two offset sides, closed by two cap fans.
-        let n = path.len();
-        let caps = if closed { 0 } else { CAP_STEPS as u32 - 1 };
-        let right = |i: usize| i as u32;
-        let left = |i: usize| (n + caps as usize + (n - 1 - i)) as u32;
-        for i in 0..n - 1 {
-            mesh.add_triangle(right(i), right(i + 1), left(i + 1));
-            mesh.add_triangle(right(i), left(i + 1), left(i));
-        }
-        let end_cap = n as u32;
-        let start_cap = (2 * n) as u32 + caps;
-        let mut fan = |center: Pos2, from: u32, first: u32, to: u32| {
-            let hub = mesh.vertices.len() as u32;
-            mesh.colored_vertex(center, fill);
-            let ring = std::iter::once(from).chain(first..first + caps).chain(std::iter::once(to)).collect::<Vec<_>>();
-            for pair in ring.windows(2) {
-                mesh.add_triangle(hub, pair[0], pair[1]);
-            }
-        };
-        if !closed {
-            fan(path[n - 1], right(n - 1), end_cap, left(n - 1));
-            fan(path[0], left(0), start_cap, right(0));
-        }
-        p.add(Shape::mesh(mesh));
-        let (outer, holes) = if closed {
-            let (a, b) = (&outline[..n - 1], &outline[n..2 * n - 1]);
-            if Rect::from_points(a).area() >= Rect::from_points(b).area() { (a, vec![b.to_vec()]) } else { (b, vec![a.to_vec()]) }
-        } else {
-            (outline.as_slice(), Vec::new())
-        };
+        let band = build_stroke_band(path, r, closed, fill);
+        p.add(Shape::mesh(band.mesh));
         if total > 0.0 {
             let through = (distance / total * MAX_HATCH_STROKES_PER_PRIMITIVE as f32).round() as usize;
             let stripe = |seg| {
@@ -524,66 +491,442 @@ fn paint_stroke_paths(p: &Painter, paths: &[Vec<Pos2>], width: f32, color: Color
                 let mut previous = 0;
                 let legs = || path.windows(2).filter_map(|w| clip_segment_to_rect(w[0], w[1], clip.expand(r)));
                 let length: f32 = legs().map(|[a, b]| a.distance(b)).sum();
-                for [a, b] in legs() {
-                    along += a.distance(b);
-                    let next = (along / length * (through - allocated) as f32).round() as usize;
-                    emitted += segment_hatch_strokes(a, b, width, clip, next - previous, stripe);
-                    previous = next;
+                if length > 0.0 {
+                    for [a, b] in legs() {
+                        along += a.distance(b);
+                        let next = (along / length * (through - allocated) as f32).round() as usize;
+                        emitted += segment_hatch_strokes(a, b, width, clip, next - previous, stripe);
+                        previous = next;
+                    }
                 }
             } else {
-                emitted += polygon_hatches_with_budget(outer, &holes, clip, through - allocated, stripe);
+                emitted += polygon_hatches_with_budget(&band.outer, &band.holes, clip, through - allocated, stripe);
             }
             allocated = through;
         }
-        p.add(Shape::closed_line(outer.to_vec(), outline_stroke));
-        for hole in holes {
+        p.add(Shape::closed_line(band.outer, outline_stroke));
+        for hole in band.holes {
             p.add(Shape::closed_line(hole, outline_stroke));
         }
     }
     emitted
 }
 
-/// Segments per semicircular end cap of [`stroke_band_outline`].
+/// Segments per semicircular end cap (and full 180° round join) of [`build_stroke_band`].
 const CAP_STEPS: usize = 8;
 
-/// The closed outline of a round-capped band of half-width `r` around an open centerline of at
-/// least two distinct points: the right side forward, the end cap, the left side backward and the
-/// start cap (`2 * points.len() + 2 * (CAP_STEPS - 1)` points).
-/// For a loop the endpoint repeats, both end normals match and both cap fans are omitted.
-fn stroke_band_outline(points: &[Pos2], r: f32, closed: bool) -> Vec<Pos2> {
-    let n = points.len();
-    let direction = |i: usize| (points[i + 1] - points[i]).normalized();
-    let normals: Vec<Vec2> = (0..n)
-        .map(|i| {
-            let tangent = match i {
-                i if closed && (i == 0 || i == n - 1) => (direction(n - 2) + direction(0)).normalized(),
-                0 => direction(0),
-                i if i == n - 1 => direction(n - 2),
-                i => {
-                    let sum = direction(i - 1) + direction(i);
-                    if sum.length_sq() > 1e-6 { sum.normalized() } else { direction(i) }
+/// Built constant-width band geometry for one open or closed polyline: a single fill mesh,
+/// one continuous exterior outline, and zero or one genuine inner hole contour.
+struct StrokeBand {
+    mesh: Mesh,
+    outer: Vec<Pos2>,
+    holes: Vec<Vec<Pos2>>,
+}
+
+/// Signed area (doubled) of a closed polygon ring; positive means clockwise in screen space (+y down).
+fn ring_signed_area2(ring: &[Pos2]) -> f32 {
+    if ring.len() < 3 {
+        return 0.0;
+    }
+    let mut sum = 0.0_f32;
+    for i in 0..ring.len() {
+        let a = ring[i];
+        let b = ring[(i + 1) % ring.len()];
+        sum += a.x * b.y - b.x * a.y;
+    }
+    sum
+}
+
+/// Squared distance from `p` to segment `[a, b]`.
+fn point_segment_distance_sq(p: Pos2, a: Pos2, b: Pos2) -> f32 {
+    let ab = b - a;
+    let len_sq = ab.length_sq();
+    if len_sq <= f32::EPSILON {
+        return p.distance_sq(a);
+    }
+    let t = ((p - a).dot(ab) / len_sq).clamp(0.0, 1.0);
+    p.distance_sq(a + ab * t)
+}
+
+/// Minimum squared distance from `p` to any leg of a closed loop `loop_pts` (without repeated endpoint).
+fn point_loop_distance_sq(p: Pos2, loop_pts: &[Pos2]) -> f32 {
+    let mut min_sq = f32::INFINITY;
+    for i in 0..loop_pts.len() {
+        let a = loop_pts[i];
+        let b = loop_pts[(i + 1) % loop_pts.len()];
+        min_sq = min_sq.min(point_segment_distance_sq(p, a, b));
+    }
+    min_sq
+}
+
+/// Even-odd point-in-polygon test on a closed ring (without repeated endpoint).
+fn point_in_ring(p: Pos2, ring: &[Pos2]) -> bool {
+    let mut inside = false;
+    for i in 0..ring.len() {
+        let a = ring[i];
+        let b = ring[(i + 1) % ring.len()];
+        if (a.y > p.y) != (b.y > p.y) && p.x < a.x + (p.y - a.y) * (b.x - a.x) / (b.y - a.y) {
+            inside = !inside;
+        }
+    }
+    inside
+}
+
+/// True when two open segments `(a, b)` and `(c, d)` strictly cross each other.
+fn segments_properly_intersect(a: Pos2, b: Pos2, c: Pos2, d: Pos2) -> bool {
+    let orient = |p: Pos2, q: Pos2, r: Pos2| (q.x - p.x) * (r.y - p.y) - (q.y - p.y) * (r.x - p.x);
+    let o1 = orient(a, b, c);
+    let o2 = orient(a, b, d);
+    let o3 = orient(c, d, a);
+    let o4 = orient(c, d, b);
+    ((o1 > 1e-6 && o2 < -1e-6) || (o1 < -1e-6 && o2 > 1e-6)) && ((o3 > 1e-6 && o4 < -1e-6) || (o3 < -1e-6 && o4 > 1e-6))
+}
+
+/// Check whether `inner` is a genuine, non-collapsed, non-inverted hole of closed centerline `loop_pts`
+/// stroked at half-width `r`. Returns `false` whenever the inward offset reverses direction, leaves
+/// the centerline interior, collapses, self-intersects, or leaves no interior point outside the swept stroke.
+fn is_valid_inner_hole(
+    inner: &[Pos2],
+    inner_spans: &[(usize, usize)],
+    legs: &[(Vec2, f32)],
+    loop_pts: &[Pos2],
+    r: f32,
+    expected_sign: f32,
+) -> bool {
+    if inner.len() < 3 || expected_sign.abs() <= 1e-3 {
+        return false;
+    }
+    let area2 = ring_signed_area2(inner);
+    if area2 * expected_sign <= 1e-3 {
+        return false;
+    }
+    // Each inner offset leg must advance in the same direction as its centerline leg; an inward
+    // offset that passes through the center or pinches a narrow loop reverses leg direction.
+    for (i, &(dir, _)) in legs.iter().enumerate() {
+        let start = inner[inner_spans[i].1];
+        let end = inner[inner_spans[i + 1].0];
+        if (end - start).dot(dir) <= 1e-4 {
+            return false;
+        }
+    }
+    let r_tol_sq = (r * 0.95).powi(2);
+    for &v in inner {
+        if !point_in_ring(v, loop_pts) || point_loop_distance_sq(v, loop_pts) < r_tol_sq {
+            return false;
+        }
+    }
+    let m = inner.len();
+    for i in 0..m {
+        let a = inner[i];
+        let b = inner[(i + 1) % m];
+        let mid = a.lerp(b, 0.5);
+        if !point_in_ring(mid, loop_pts) || point_loop_distance_sq(mid, loop_pts) < r_tol_sq {
+            return false;
+        }
+        // Only check non-adjacent edges for self-intersection; keep work bounded for fine loops.
+        if m <= 256 {
+            for j in (i + 2)..m {
+                if i == 0 && j == m - 1 {
+                    continue;
                 }
-            };
-            vec2(-tangent.y, tangent.x)
+                if segments_properly_intersect(a, b, inner[j], inner[(j + 1) % m]) {
+                    return false;
+                }
+            }
+        }
+    }
+    let centroid = inner.iter().fold(Vec2::ZERO, |acc, p| acc + p.to_vec2()) / m as f32;
+    let center = centroid.to_pos2();
+    if point_in_ring(center, inner) && point_in_ring(center, loop_pts) && point_loop_distance_sq(center, loop_pts) >= r_tol_sq {
+        return true;
+    }
+    // Concave holes may have their centroid outside; verify an interior point slightly inward from an edge.
+    let sign = expected_sign.signum();
+    for i in 0..m {
+        let a = inner[i];
+        let b = inner[(i + 1) % m];
+        let edge = b - a;
+        let len = edge.length();
+        if len <= 1e-4 {
+            continue;
+        }
+        let inward = vec2(-edge.y / len, edge.x / len) * sign;
+        let probe = a.lerp(b, 0.5) + inward * (len * 0.05).min(0.5);
+        if point_in_ring(probe, inner) && point_in_ring(probe, loop_pts) && point_loop_distance_sq(probe, loop_pts) >= r_tol_sq {
+            return true;
+        }
+    }
+    false
+}
+
+/// True when `ring` is star-shaped with respect to `center` (all edges turn monotonically around it).
+fn is_star_shaped_from(ring: &[Pos2], center: Pos2) -> bool {
+    if ring.len() < 3 {
+        return false;
+    }
+    let mut sign = 0.0_f32;
+    for i in 0..ring.len() {
+        let a = ring[i] - center;
+        let b = ring[(i + 1) % ring.len()] - center;
+        let cross = a.x * b.y - a.y * b.x;
+        if cross.abs() <= 1e-5 {
+            continue;
+        }
+        if sign == 0.0 {
+            sign = cross.signum();
+        } else if cross * sign < 0.0 {
+            return false;
+        }
+    }
+    sign != 0.0
+}
+
+/// Push an arc of radius `r` around `center` from angle `from` through signed sweep `sweep`
+/// (excluding both endpoints).
+fn push_arc(out: &mut Vec<Pos2>, center: Pos2, from: f32, sweep: f32, r: f32) {
+    let steps = ((sweep.abs() / std::f32::consts::PI * CAP_STEPS as f32).ceil() as usize).clamp(1, CAP_STEPS);
+    for step in 1..steps {
+        let angle = from + sweep * (step as f32 / steps as f32);
+        out.push(center + Vec2::angled(angle) * r);
+    }
+}
+
+/// Push a constant-width round-outer / miter-inner corner join at `vertex` from incoming leg
+/// `(d_prev, l_prev)` to outgoing leg `(d_next, l_next)` into the two offset sides (`minus` is
+/// `-normal(d)`, `plus` is `+normal(d)` where `normal(d) = (-d.y, d.x)`).
+#[allow(clippy::too_many_arguments)]
+fn push_join(minus: &mut Vec<Pos2>, plus: &mut Vec<Pos2>, vertex: Pos2, d_prev: Vec2, l_prev: f32, d_next: Vec2, l_next: f32, r: f32) {
+    let n_prev = vec2(-d_prev.y, d_prev.x);
+    let n_next = vec2(-d_next.y, d_next.x);
+    let cross = d_prev.x * d_next.y - d_prev.y * d_next.x;
+    let dot = d_prev.dot(d_next).clamp(-1.0, 1.0);
+    if cross.abs() <= 1e-5 && dot > 0.0 {
+        minus.push(vertex - n_prev * r);
+        plus.push(vertex + n_prev * r);
+        return;
+    }
+    let miter_point = |n0: Vec2, n1: Vec2| -> Pos2 {
+        let denom = 1.0 + dot;
+        if denom > 1e-4 {
+            let t = r * cross.abs() / denom;
+            if t <= l_prev.min(l_next) + 1e-4 {
+                return vertex + (n0 + n1) * (r / denom);
+            }
+        }
+        // Sharp hairpin or short leg: bevel the inner join inside the swept envelope.
+        let sum = n0 + n1;
+        if sum.length_sq() > 1e-6 { vertex + sum.normalized() * r } else { vertex + n0 * r }
+    };
+    // For very gentle bends (e.g. finely sampled arcs), the exact outer miter matches the round
+    // join within a quarter pixel while keeping one vertex per sample.
+    let gentle_outer_miter = dot > 0.9 && {
+        let cos_half = ((1.0 + dot) * 0.5).sqrt();
+        r * (1.0 / cos_half - 1.0) <= 0.25
+    };
+    if cross > 0.0 {
+        // Turning toward +normal: -normal is the outer side (round join), +normal is the inner side (miter).
+        if gentle_outer_miter {
+            minus.push(vertex - (n_prev + n_next) * (r / (1.0 + dot)));
+        } else {
+            let p_in = vertex - n_prev * r;
+            let p_out = vertex - n_next * r;
+            minus.push(p_in);
+            let sweep = cross.atan2(dot);
+            push_arc(minus, vertex, (-n_prev).angle(), sweep, r);
+            minus.push(p_out);
+        }
+        plus.push(miter_point(n_prev, n_next));
+    } else if cross < 0.0 {
+        // Turning toward -normal: +normal is the outer side (round join), -normal is the inner side (miter).
+        if gentle_outer_miter {
+            plus.push(vertex + (n_prev + n_next) * (r / (1.0 + dot)));
+        } else {
+            let p_in = vertex + n_prev * r;
+            let p_out = vertex + n_next * r;
+            plus.push(p_in);
+            let sweep = -(-cross).atan2(dot);
+            push_arc(plus, vertex, n_prev.angle(), sweep, r);
+            plus.push(p_out);
+        }
+        minus.push(miter_point(-n_prev, -n_next));
+    } else {
+        // 180° reversal: cap around the turn on the minus side and pivot at the vertex on plus.
+        let a0 = (-n_prev).angle();
+        minus.push(vertex - n_prev * r);
+        push_arc(minus, vertex, a0, std::f32::consts::PI, r);
+        minus.push(vertex - n_next * r);
+        plus.push(vertex);
+    }
+}
+
+/// Build constant-width band geometry (mesh, continuous exterior outline, and genuine hole if any)
+/// for an open or closed polyline of half-width `r`.
+fn build_stroke_band(points: &[Pos2], r: f32, closed: bool, fill: Color32) -> StrokeBand {
+    let n = points.len();
+    let leg_count = n - 1;
+    let legs: Vec<(Vec2, f32)> = (0..leg_count)
+        .map(|i| {
+            let delta = points[i + 1] - points[i];
+            let len = delta.length();
+            (if len > 1e-6 { delta / len } else { Vec2::X }, len)
         })
         .collect();
-    let mut outline = Vec::with_capacity(2 * n + 2 * (CAP_STEPS - 1));
-    outline.extend((0..n).map(|i| points[i] - normals[i] * r));
-    let cap = |outline: &mut Vec<Pos2>, center: Pos2, outward: Vec2| {
-        let base = outward.angle();
-        for step in 1..CAP_STEPS {
-            let angle = base + std::f32::consts::PI * (step as f32 / CAP_STEPS as f32 - 0.5);
-            outline.push(center + Vec2::angled(angle) * r);
+
+    // Build constant-width minus (-normal) and plus (+normal) offset chains.
+    let mut minus = Vec::with_capacity(n * 3);
+    let mut plus = Vec::with_capacity(n * 3);
+    let mut minus_spans = Vec::with_capacity(n);
+    let mut plus_spans = Vec::with_capacity(n);
+
+    for i in 0..n {
+        let m0 = minus.len();
+        let p0 = plus.len();
+        if closed {
+            if i == n - 1 {
+                // Closed loops reuse vertex 0's join; do not duplicate it in the ring.
+                minus_spans.push(minus_spans[0]);
+                plus_spans.push(plus_spans[0]);
+                continue;
+            }
+            let prev = if i == 0 { leg_count - 1 } else { i - 1 };
+            let next = i;
+            push_join(&mut minus, &mut plus, points[i], legs[prev].0, legs[prev].1, legs[next].0, legs[next].1, r);
+        } else if i == 0 {
+            let n0 = vec2(-legs[0].0.y, legs[0].0.x);
+            minus.push(points[0] - n0 * r);
+            plus.push(points[0] + n0 * r);
+        } else if i == n - 1 {
+            let nl = vec2(-legs[leg_count - 1].0.y, legs[leg_count - 1].0.x);
+            minus.push(points[n - 1] - nl * r);
+            plus.push(points[n - 1] + nl * r);
+        } else {
+            push_join(&mut minus, &mut plus, points[i], legs[i - 1].0, legs[i - 1].1, legs[i].0, legs[i].1, r);
+        }
+        minus_spans.push((m0, minus.len() - 1));
+        plus_spans.push((p0, plus.len() - 1));
+    }
+
+    // Triangulate the fill cleanly: one quad per constant-width leg, round join fans on outer corners,
+    // and semicircular cap fans at open ends.
+    let mut mesh = Mesh::default();
+    let mut push_vert = |pt: Pos2| -> u32 {
+        let idx = mesh.vertices.len() as u32;
+        mesh.colored_vertex(pt, fill);
+        idx
+    };
+    let minus_base = 0u32;
+    for &pt in &minus {
+        push_vert(pt);
+    }
+    let plus_base = mesh.vertices.len() as u32;
+    for &pt in &plus {
+        push_vert(pt);
+    }
+
+    let add_fan = |mesh: &mut Mesh, center: Pos2, ring: &[Pos2]| {
+        if ring.len() < 2 {
+            return;
+        }
+        let hub = mesh.vertices.len() as u32;
+        mesh.colored_vertex(center, fill);
+        let first = mesh.vertices.len() as u32;
+        for &pt in ring {
+            mesh.colored_vertex(pt, fill);
+        }
+        for i in 0..(ring.len() as u32 - 1) {
+            mesh.add_triangle(hub, first + i, first + i + 1);
         }
     };
-    if !closed {
-        cap(&mut outline, points[n - 1], direction(n - 2));
+
+    // For each leg i -> i+1, connect the exit of vertex i to the entry of vertex i+1.
+    for i in 0..leg_count {
+        let m_start = minus_base + minus_spans[i].1 as u32;
+        let m_end = minus_base + minus_spans[i + 1].0 as u32;
+        let p_start = plus_base + plus_spans[i].1 as u32;
+        let p_end = plus_base + plus_spans[i + 1].0 as u32;
+        mesh.add_triangle(m_start, m_end, p_end);
+        mesh.add_triangle(m_start, p_end, p_start);
     }
-    outline.extend((0..n).rev().map(|i| points[i] + normals[i] * r));
-    if !closed {
-        cap(&mut outline, points[0], -direction(0));
+
+    // Fill every round outer join fan from its inner join pivot.
+    let join_vertices = if closed { 0..leg_count } else { 1..(n - 1) };
+    for i in join_vertices {
+        let (m0, m1) = minus_spans[i];
+        let (p0, p1) = plus_spans[i];
+        if m1 > m0 {
+            let hub = plus_base + p0 as u32;
+            for k in m0..m1 {
+                mesh.add_triangle(hub, minus_base + k as u32, minus_base + (k + 1) as u32);
+            }
+        } else if p1 > p0 {
+            let hub = minus_base + m0 as u32;
+            for k in p0..p1 {
+                mesh.add_triangle(hub, plus_base + k as u32, plus_base + (k + 1) as u32);
+            }
+        }
     }
-    outline
+
+    if closed {
+        let loop_pts = &points[..leg_count];
+        let loop_area2 = ring_signed_area2(loop_pts);
+        // In screen space (+y down), positive signed area is clockwise, so -normal points outward and
+        // +normal points inward; negative signed area reverses that.
+        let pick_minus_outer = if loop_area2.abs() > 1e-6 {
+            loop_area2 > 0.0
+        } else {
+            Rect::from_points(&minus).area() >= Rect::from_points(&plus).area()
+        };
+        let (outer, inner, inner_spans) = if pick_minus_outer { (minus, plus, &plus_spans) } else { (plus, minus, &minus_spans) };
+        let holes = if is_valid_inner_hole(&inner, inner_spans, &legs, loop_pts, r, loop_area2) {
+            vec![inner]
+        } else {
+            // The inner contour collapsed or inverted: the swept stroke covers the entire interior.
+            // Fill the outer ring directly so the translucent preview covers the center seamlessly.
+            if outer.len() >= 3 {
+                let centroid = outer.iter().fold(Vec2::ZERO, |acc, p| acc + p.to_vec2()) / outer.len() as f32;
+                let center = centroid.to_pos2();
+                if is_star_shaped_from(&outer, center) {
+                    let mut filled = Mesh::default();
+                    add_fan(&mut filled, center, &outer);
+                    filled.add_triangle(0, outer.len() as u32, 1);
+                    mesh = filled;
+                } else {
+                    // Fallback for non-star-shaped collapsed loops: keep the leg quads and fill the inner region.
+                    let inner_center = inner.iter().fold(Vec2::ZERO, |acc, p| acc + p.to_vec2()) / inner.len().max(1) as f32;
+                    add_fan(&mut mesh, inner_center.to_pos2(), &inner);
+                    if inner.len() >= 3 {
+                        let base = mesh.vertices.len() as u32 - inner.len() as u32;
+                        mesh.add_triangle(base - 1, base + inner.len() as u32 - 1, base);
+                    }
+                }
+            }
+            Vec::new()
+        };
+        StrokeBand { mesh, outer, holes }
+    } else {
+        let mut end_cap_arc = Vec::with_capacity(CAP_STEPS + 1);
+        let d_end = legs[leg_count - 1].0;
+        let a_end = (-vec2(-d_end.y, d_end.x)).angle();
+        end_cap_arc.push(*minus.last().unwrap());
+        push_arc(&mut end_cap_arc, points[n - 1], a_end, std::f32::consts::PI, r);
+        end_cap_arc.push(*plus.last().unwrap());
+        add_fan(&mut mesh, points[n - 1], &end_cap_arc);
+
+        let mut start_cap_arc = Vec::with_capacity(CAP_STEPS + 1);
+        let d_start = legs[0].0;
+        let a_start = vec2(-d_start.y, d_start.x).angle();
+        start_cap_arc.push(plus[0]);
+        push_arc(&mut start_cap_arc, points[0], a_start, std::f32::consts::PI, r);
+        start_cap_arc.push(minus[0]);
+        add_fan(&mut mesh, points[0], &start_cap_arc);
+
+        let mut outer = Vec::with_capacity(minus.len() + plus.len() + 2 * CAP_STEPS);
+        outer.extend_from_slice(&minus);
+        outer.extend_from_slice(&end_cap_arc[1..end_cap_arc.len() - 1]);
+        outer.extend(plus.iter().rev().copied());
+        outer.extend_from_slice(&start_cap_arc[1..start_cap_arc.len() - 1]);
+        StrokeBand { mesh, outer, holes: Vec::new() }
+    }
 }
 
 /// Collect clipped diagonal hatch strokes for a circle or annulus `(center, radius, inner_radius)`.
@@ -929,10 +1272,12 @@ pub fn hatched_polygon_with_stroke(p: &Painter, points: &[Pos2], holes: &[Vec<Po
     polygon_hatch_strokes(points, holes, clip, |seg| {
         p.line_segment(seg, hatch_stroke);
     });
-    p.add(Shape::closed_line(points.to_vec(), outline));
-    for hole in holes {
-        if hole.len() >= 3 {
-            p.add(Shape::closed_line(hole.clone(), outline));
+    if outline.width > 0.0 {
+        p.add(Shape::closed_line(points.to_vec(), outline));
+        for hole in holes {
+            if hole.len() >= 3 {
+                p.add(Shape::closed_line(hole.clone(), outline));
+            }
         }
     }
 }
@@ -1126,6 +1471,132 @@ mod tests {
             assert_eq!(count(|s| matches!(s, Shape::Path(path) if path.closed)), if closed { 2 } else { 1 });
             assert!((1..=MAX_HATCH_STROKES_PER_PRIMITIVE).contains(&count(|s| matches!(s, Shape::LineSegment { .. }))));
         }
+    }
+
+    #[test]
+    fn wide_polyline_join_preserves_constant_stroke_width_and_contains_hatches() {
+        let ctx = egui::Context::default();
+        let clip = Rect::from_min_max(Pos2::ZERO, pos2(300.0, 300.0));
+        // Both turn directions of a 90° L-bend with width 20 (half-width 10).
+        let right_turn = [pos2(20.0, 50.0), pos2(80.0, 50.0), pos2(80.0, 110.0)];
+        let left_turn = [pos2(20.0, 150.0), pos2(80.0, 150.0), pos2(80.0, 90.0)];
+        for (pts, probe_outer, expected_edges) in [
+            (right_turn, pos2(75.0, 41.0), [pos2(20.0, 40.0), pos2(80.0, 40.0), pos2(90.0, 50.0), pos2(90.0, 110.0), pos2(70.0, 60.0)]),
+            (left_turn, pos2(75.0, 159.0), [pos2(20.0, 160.0), pos2(80.0, 160.0), pos2(90.0, 150.0), pos2(90.0, 90.0), pos2(70.0, 140.0)]),
+        ] {
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                hatched_polyline(&ui.painter().with_clip_rect(clip), &pts, false, 20.0, Color32::WHITE);
+            });
+            output.textures_delta.clear();
+            let meshes = output.shapes.iter().filter(|s| matches!(s.shape, Shape::Mesh(_))).count();
+            let outlines: Vec<&Vec<Pos2>> = output
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    Shape::Path(path) if path.closed => Some(&path.points),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(meshes, 1);
+            assert_eq!(outlines.len(), 1);
+            let outer = outlines[0];
+            for expected in expected_edges {
+                assert!(outer.iter().any(|p| p.distance(expected) < 1e-2), "outline missing constant-width corner/edge point {expected:?}");
+            }
+            assert!(point_in_ring(probe_outer, outer), "outer edge tapered inward and excluded {probe_outer:?}");
+            let mut hatches = 0;
+            for shape in &output.shapes {
+                if let Shape::LineSegment { points: [a, b], .. } = shape.shape {
+                    hatches += 1;
+                    for pt in [a, b, a.lerp(b, 0.5)] {
+                        let dist = point_segment_distance_sq(pt, pts[0], pts[1]).min(point_segment_distance_sq(pt, pts[1], pts[2])).sqrt();
+                        assert!(dist <= 10.05, "hatch point {pt:?} extends beyond constant-width band (dist={dist})");
+                        // Endpoints on the semicircular cap can lie at most one chord sagitta (~0.2 px) outside the polygonal arc.
+                        assert!(
+                            point_in_ring(pt, outer) || point_loop_distance_sq(pt, outer).sqrt() <= 0.3,
+                            "hatch point {pt:?} outside exterior outline"
+                        );
+                    }
+                }
+            }
+            assert!((1..=MAX_HATCH_STROKES_PER_PRIMITIVE).contains(&hatches));
+        }
+    }
+
+    #[test]
+    fn closed_wide_stroke_drops_collapsed_inner_contour_and_preserves_genuine_hole() {
+        let ctx = egui::Context::default();
+        let clip = Rect::from_min_max(Pos2::ZERO, pos2(200.0, 200.0));
+        let center = pos2(100.0, 100.0);
+        let circle = |radius: f32| -> Vec<Pos2> {
+            (0..96).map(|i| center + Vec2::angled(std::f32::consts::TAU * i as f32 / 96.0) * radius).collect()
+        };
+
+        // Native unfilled circle with projected radius 4 and stroke width 12 (r = 6 > 4):
+        // inward offset collapses past the center and must not become a false hole.
+        let small_circle = circle(4.0);
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            hatched_polyline(&ui.painter().with_clip_rect(clip), &small_circle, true, 12.0, Color32::WHITE);
+        });
+        output.textures_delta.clear();
+        let outlines: Vec<&Vec<Pos2>> = output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Path(path) if path.closed => Some(&path.points),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(outlines.len(), 1, "collapsed inner contour must not emit a false hole outline");
+        assert!(outlines[0].iter().all(|p| (p.distance(center) - 10.0).abs() < 0.2));
+        let mut hatches = 0;
+        let mut covers_center = false;
+        for shape in &output.shapes {
+            if let Shape::LineSegment { points: [a, b], .. } = shape.shape {
+                hatches += 1;
+                if point_segment_distance_sq(center, a, b).sqrt() <= 3.5 {
+                    covers_center = true;
+                }
+            }
+        }
+        assert!((1..=MAX_HATCH_STROKES_PER_PRIMITIVE).contains(&hatches));
+        assert!(covers_center, "hatches must cover the center when the closed stroke covers it");
+
+        // Collapsed thin rectangle (100x8 with width 12, r = 6 > 4): no false inner contour.
+        let thin_rect = [pos2(50.0, 96.0), pos2(150.0, 96.0), pos2(150.0, 104.0), pos2(50.0, 104.0)];
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            hatched_polyline(&ui.painter().with_clip_rect(clip), &thin_rect, true, 12.0, Color32::WHITE);
+        });
+        output.textures_delta.clear();
+        let rect_outlines = output.shapes.iter().filter(|s| matches!(&s.shape, Shape::Path(path) if path.closed)).count();
+        assert_eq!(rect_outlines, 1);
+
+        // Genuine hole: circle with projected radius 20 and stroke width 12 (inner radius 14 > 0).
+        let wide_circle = circle(20.0);
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            hatched_polyline(&ui.painter().with_clip_rect(clip), &wide_circle, true, 12.0, Color32::WHITE);
+        });
+        output.textures_delta.clear();
+        let hole_outlines: Vec<&Vec<Pos2>> = output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Path(path) if path.closed => Some(&path.points),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(hole_outlines.len(), 2, "genuine inner hole must be preserved");
+        assert!(hole_outlines[0].iter().all(|p| (p.distance(center) - 26.0).abs() < 0.25));
+        assert!(hole_outlines[1].iter().all(|p| (p.distance(center) - 14.0).abs() < 0.25));
+        let mut ring_hatches = 0;
+        for shape in &output.shapes {
+            if let Shape::LineSegment { points: [a, b], .. } = shape.shape {
+                ring_hatches += 1;
+                let mid_dist = a.lerp(b, 0.5).distance(center);
+                assert!(mid_dist >= 13.5, "hatch stroke must stay outside the genuine hole (dist={mid_dist})");
+            }
+        }
+        assert!((1..=MAX_HATCH_STROKES_PER_PRIMITIVE).contains(&ring_hatches));
     }
 
     #[test]
