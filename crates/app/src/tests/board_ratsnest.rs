@@ -739,10 +739,8 @@ fn board_batch_renumber_dialog_stale_and_error_states() {
 
     // A locked designator blocks renumbering; the dialog shows the refusal and disables Apply.
     let revision = h.state().session.revision();
-    h.state_mut().run(
-        pcbcraft_engine::SET_SYMBOL_FIELDS,
-        &json!({"symbol":symbol,"reference":"R9","designator_locked":true,"expected_revision":revision}),
-    );
+    let lock = json!({"symbol":symbol,"reference":"R9","designator_locked":true,"expected_revision":revision});
+    h.state_mut().run(pcbcraft_engine::SET_SYMBOL_FIELDS, &lock);
     assert!(h.state().message.is_none(), "{:?}", h.state().message);
     let locked = h.state().session.snapshot().unwrap();
     h.run();
