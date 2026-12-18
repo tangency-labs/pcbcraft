@@ -103,8 +103,16 @@ project inspection disabled. `dry_run` and `all_or_nothing` are supported. See
 
 `pcb.check_design` checks the addressed board without editing it; `execute` returns
 `design_check` with the `rules` used, `violations` (each with a `kind`, `message`,
-representative `at` point and `items`), `counts` per kind and the `total`. `counts` and
-`total` always cover every finding, while `violations` lists one page of them in a
+representative `at` point and `items`), `counts` per kind and the `total`.
+Optional `kinds` and `nets` arrays restrict the report, not the checks. For example,
+`{"kinds":["clearance"],"nets":["N1"]}` shows clearances involving N1. An empty or
+omitted list allows all values. A finding must match both lists, but any one value
+within a list suffices. Net names match exactly, including case and sheet qualifiers,
+against a finding's named nets, involved copper memberships or active zone net.
+The reply's `filter` gives both lists without duplicates. Zero matches does not mean
+the board is clean. Keep the same filters when paging; start again without a cursor
+when changing them. `counts`, `total` and `fingerprint` cover all matching findings,
+while `violations` lists one page of them in a
 deterministic order (kind, then position, then items). `limit` (1–1000, default 1000)
 sets the page size. The report gives `next`, an opaque cursor for the last listed finding,
 or `null` once the page reaches the last finding. Repeat the request with `after` set to
@@ -113,7 +121,7 @@ however late the page is. `offset` (0–9000, default 0) is also accepted and th
 echoes `offset`, the position of its first listed finding, and `limit`, and gives
 `next_offset`. An offset page keeps its whole prefix in memory, so offsets above 9000 are
 refused and point to `after`; `offset` and `after` cannot be combined. Pages of the same
-revision and rules never overlap or skip while the copper pours stay as they are. Each
+revision, rules and filters never overlap or skip while the copper pours stay as they are. Each
 report also gives `fingerprint`, 32 hex digits that digest every finding, listed or not,
 so all pages of one finding set share it. `pcb.unfill_zones` and `pcb.refill_zones` keep
 the revision but can change the findings: pass the first page's `fingerprint` with each

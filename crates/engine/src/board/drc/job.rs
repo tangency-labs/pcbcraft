@@ -169,7 +169,8 @@ impl CheckJob {
     }
     /// Keep the source and violation summary of a finished check, before or after consuming
     /// its report, without keeping the job or its scratch geometry. Returns `None` until
-    /// every checker phase has finished.
+    /// every checker phase has finished. A filtered report never certifies the whole board
+    /// for a fabrication run, even when the filtered total is zero.
     pub fn completed_source(&self) -> Option<CompletedCheck> {
         (self.phase == 15)
             .then_some(self.completed_violations)
@@ -273,7 +274,7 @@ impl CheckJob {
                             std::mem::take(&mut self.found.filter),
                             message,
                         );
-                        self.completed_violations = Some(report.total);
+                        self.completed_violations = (!report.filter.active()).then_some(report.total);
                         self.report = Some(report);
                         self.phase = 15;
                         return true;
@@ -506,7 +507,7 @@ impl CheckJob {
             }
             14 => {
                 let report = std::mem::take(&mut self.found).finish(view, self.source.effective.clone(), self.class_rules.take());
-                self.completed_violations = Some(report.total);
+                self.completed_violations = (!report.filter.active()).then_some(report.total);
                 self.report = Some(report);
             }
             _ => {}

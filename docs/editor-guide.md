@@ -1356,7 +1356,16 @@ canvas markers. Desktop checks run on bounded workers; the browser advances the
 same engine checker in cooperative batches. Live MCP `pcb.check_design` waits for
 its report without blocking editor input, and fails if its source changes or its
 request expires. A headless command still returns its report directly. The card
-lists 1,000 findings at a time; `counts` and `total` always cover every finding.
+lists 1,000 findings at a time; `counts` and `total` cover every matching finding.
+
+Choose one or more entries under **Kind**, enter an exact **Net** name (including
+case and any sheet qualifier), or do both. Use **Add net** for additional names.
+**Apply filters** starts on page one. Select **All kinds**, remove added names and
+clear the net field to see all findings again. Zero matches does not mean the board
+is clean. **Next finding** (**F3**) and **Previous finding** (**Shift+F3**) select
+and frame matches just like a click. The position counts across pages, wrapping
+from the last match to the first and vice versa.
+
 When there are more, a row above the list shows the listed range and the total, such
 as "1001–2000 of 2500 findings", with **Previous page** and **Next page** (live
 targets `board_drc:{view}:page:previous` and `:next`). The buttons are disabled at

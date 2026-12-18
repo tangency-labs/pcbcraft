@@ -178,6 +178,7 @@ fn filtered_clearance_pages_match_across_reruns() {
         let report = s.check_design(&params).unwrap();
         let mut job = s.design_check_job(&params).unwrap();
         assert!((0..100_000).any(|_| job.step(3)));
+        assert!(job.completed_source().is_none(), "a filtered total cannot certify a fabrication run");
         assert_eq!(json!(job.take_report()), report);
         report
     };
@@ -282,7 +283,7 @@ fn exact_net_matches_unfilled_zone_without_vias() {
     check(&s, filter(name), 1);
     check(&s, filter("zonenet"), 0);
 
-    let label = s.project().unwrap().net_labels()[0].id();
+    let label = s.project().unwrap().net_labels()[0].object_id();
     s.apply(crate::net_labels::DELETE, &json!({"id":label,"expected_revision":s.revision()})).unwrap();
     s.apply(crate::net_labels::ADD, &json!({"name":name,"style":"local","x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
     s.execute(UNFILL_ZONES, &json!({})).unwrap();
