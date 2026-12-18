@@ -1601,6 +1601,23 @@ fn neighbours_cross(edge: ContourEdge, next: ContourEdge, corners: &[Point]) -> 
     }
 }
 
+/// The area a closed loop of straight edges encloses, whichever way it runs. Each edge counts
+/// from its start to the next edge's start, so an arc counts as its chord; callers pass the
+/// straight loops of [`Outline::long_boundaries`]. Coordinates are taken from the first corner,
+/// which keeps the products small on boards drawn far from the origin.
+fn straight_loop_area_nm2(edges: &[pcbcraft_geometry::planar::Edge]) -> f64 {
+    use pcbcraft_geometry::planar::Edge;
+    let starts: Vec<[f64; 2]> = edges
+        .iter()
+        .map(|edge| match edge {
+            Edge::Line { start_nm } | Edge::Arc { start_nm, .. } => *start_nm,
+        })
+        .collect();
+    let Some(&[ox, oy]) = starts.first() else { return 0. };
+    let doubled: f64 = starts.iter().zip(starts.iter().cycle().skip(1)).map(|(a, b)| (a[0] - ox) * (b[1] - oy) - (b[0] - ox) * (a[1] - oy)).sum();
+    doubled.abs() / 2.
+}
+
 /// Whether two closed contours cross, touch or share any boundary point. Only edges that reach
 /// the other contour's bounds are compared, so contours far apart, or a small cut-out well
 /// inside the outer contour, cost little.
@@ -1759,8 +1776,9 @@ impl Outline {
     }
 
     /// The area of the board material in square nanometres, cut-outs removed. Straight outlines
-    /// use [`Self::closed_material`]. A curved outline is measured contour by contour along its
-    /// true arcs, so it needs contours that neither meet each other nor cross themselves.
+    /// use [`Self::closed_material`], or [`Self::long_boundaries`] when a contour is too long for
+    /// it. A curved outline is measured contour by contour along its true arcs, so it needs
+    /// contours that neither meet each other nor cross themselves.
     ///
     /// # Errors
     ///
@@ -1771,6 +1789,12 @@ impl Outline {
             return Err("The board has no closed Board Outline.".into());
         }
         if !self.polygons.iter().any(|contour| contour.curved) {
+            if let Some(pieces) = self.long_boundaries()? {
+                let piece = |boundary: &pcbcraft_geometry::planar::Boundary| {
+                    straight_loop_area_nm2(&boundary.outer) - boundary.holes.iter().map(|hole| straight_loop_area_nm2(hole)).sum::<f64>()
+                };
+                return Ok(pieces.iter().map(piece).sum());
+            }
             let (material, _) = self.closed_material()?;
             return material.area().map(|area| area.value_nm2).map_err(|error| error.to_string());
         }
