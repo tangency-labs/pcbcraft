@@ -1595,21 +1595,42 @@ by hand without a matching group is straightened like any other, so lock its
 tracks first. See [Straighten tracks](pcb/straighten-tracks.md).
 
 When re-routing an existing connection through `pcb.add_tracks`, passing
-`remove_loops: true` deletes the redundant old segments, arcs included (and any now-redundant
-internal vias, reporting any removed authored teardrops in `removed_teardrops`)
-of the cycle closed by the new route in the same undo step, leaving pad
-connectivity and copper outside the cycle unchanged; a ring that already had two
-old paths keeps both. Loop removal keeps and reports old paths that are wider
-than the new route, contain locked copper, or contain an internal via with an
-explicit net assignment (including board-local net assignments) or a test-point
-mark, or a segment whose board-local net no pad, via or new copper on the same
-island also carries (every such old segment is kept, so the island never loses
-that net), or copper that touches a copper pour of the same net (or of a net
-that cannot be confirmed), since the pour may connect it to other pads. Locked
-copper is reported in place of the wider-path reason when a path has both.
-Previewing loop removals without changing the board requires both
-`remove_loops: true` and `dry_run: true`, with `replacements` and `via_moves`
-omitted.
+`remove_loops: true` deletes the redundant old span (and any now-redundant
+internal vias unless `remove_vias: false` is set, reporting any removed authored
+teardrops in `removed_teardrops`) of the cycle closed by the new route in the
+same undo step, splitting straight segments at interior contact points so
+surviving outer tails stay intact (a teardrop on a split segment moves to the
+tail that still ends at its via) while pad connectivity and copper outside the
+cycle remain unchanged; a ring that already had two old paths keeps both. Loop
+removal works alongside `replacements` and `via_moves` (excluding displaced
+copper from loop removal) and keeps and reports old paths that are wider than
+the new route, contain locked copper, contain an internal via with an explicit
+net assignment (including board-local net assignments) or a test-point mark,
+contain a segment whose board-local net no pad, via or new copper on the same
+island also carries (such a segment is kept whenever it would be deleted whole,
+so the island never loses that net; a segment that is only split keeps the
+assignment on its surviving tails), touch a copper pour of the same net (or
+of a net that cannot be confirmed), since the pour may connect them to other
+pads, or (when `remove_vias: false`) contain an internal old via. Locked copper is
+reported in place of the wider-path reason when a path has both. If removing the
+planned paths would disconnect surviving copper, if a materialized split tail
+would touch copper outside the island, or if that split-tail external-copper
+check reaches its narrow-phase pair cap, the island keeps all of its old copper
+instead of failing with `cap_exceeded`. If the split tails would put the board
+above 65,536 tracks, the new route stays and the island keeps all its old
+tracks and vias. Circular tracks can be removed whole (`removed_arcs`), but
+only straight segments can be split.
+
+A split tail that newly violates a footprint rule area rejects the **entire
+route** in preview and on apply, even if the new route itself misses the area.
+This can happen if rounding moves the tail into the area or the tail loses a
+pad-net exception. An exact subsegment can keep an existing violation.
+
+To preview loop removal without changing the board, set both `remove_loops: true`
+and `dry_run: true`. The preview returns the same `loop_removal` diff fields
+(including `split_tracks` and `kept_vias`), but newly allocated IDs are
+provisional. Use `split_tracks[].kept_tracks` from the applied response for
+the actual tail IDs.
 
 The **Tracks** and **Vias**
 selection filters turn picking of each off, by click, drag, U or box, and drop that kind

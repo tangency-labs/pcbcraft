@@ -276,6 +276,7 @@ impl RoutingProposal {
                 }
             });
         }
+        self.check_pour_authority()?;
         let mut overlay = query.overlay();
         for entry in &self.tracks {
             let contour = Contour::segment(entry.track.start, entry.track.end, entry.track.width_nm)?;
@@ -292,6 +293,7 @@ impl RoutingProposal {
     }
 
     /// Project every proposed track and via into the shared [`Overlay`] and check clearance.
+    /// Returns [`CommandError::CapExceeded`] rather than a partial report above 65,536 decisions.
     pub fn check_overlay(&self, query: &ClearanceQuery) -> Result<ProposalOverlayReport, CommandError> {
         let overlay = self.populate_overlay(query)?;
         let results = if self.is_empty() {
@@ -322,10 +324,15 @@ impl RoutingProposal {
 
     fn baseline(&self) -> Result<Project, CommandError> {
         let detached = self.authority.snapshot().routing_snapshot();
+        self.check_pour_authority()?;
+        Ok(detached)
+    }
+
+    fn check_pour_authority(&self) -> Result<(), CommandError> {
         if !self.authority.fill_is_current() {
             return Err(CommandError::Unavailable("Pour policy changed since routing capture.".into()));
         }
-        Ok(detached)
+        Ok(())
     }
 
     fn additions(&self, baseline: &Project) -> Result<(Project, BTreeSet<Uuid>), CommandError> {
@@ -503,8 +510,12 @@ pub struct ProposalApplyReport {
     pub census: ApplyCensusGate,
 }
 
-/// Canonical string key comparing DRC findings by kind, location, items, nets and message.
+/// Clearance messages include mutable display names and rounded distances. Compare the
+/// canonical object pair and the exact measured and required distances instead.
 fn violation_key(violation: &DrcViolation) -> String {
+    if let Some(measurement) = violation.clearance {
+        return format!("Clearance|{:?}|{}|{}", violation.items, measurement.gap_nm_bits, measurement.required_nm);
+    }
     format!("{:?}|{},{}|{:?}|{:?}|{}", violation.kind, violation.at.x_nm, violation.at.y_nm, violation.items, violation.nets, violation.message)
 }
 

@@ -110,7 +110,9 @@
   and through vias onto the shared disposable clearance overlay, compare candidate DRC findings
   against the captured snapshot without editing, and commit all added copper in a single undo
   step. Each proposal can add up to 8,192 tracks and through vias combined, subject to the
-  remaining board limits. Existing circular arcs stay in place and participate in clearance and
+  remaining board limits. Overlay preview returns an error instead of a partial report if it
+  would retain more than 65,536 obstacle decisions across all probes, including clean contacts.
+  Existing circular arcs stay in place and participate in clearance and
   connectivity checks. The overlay report follows declared and contacted nets through both new and existing
   routes and checks class spacing even for the first assigned via on an unplaced net. A via
   inside an authored zone on any layer needs an explicit net unless the completed route already
@@ -138,10 +140,15 @@
 - Properties › Corner radius and `pcb.round_track_corners` replace corners between selected
   segments with tangent arcs in one undo step; differential pairs bend concentrically with a
   constant gap and the report gives each bend's skew. See [Round track corners](../pcb/round-corners.md).
-- Loop removal after re-route in the same undo step: `pcb.add_tracks` with `remove_loops` and
-  optional `dry_run` removes the old path, arcs included, and keeps and reports wider old paths, paths with locked copper, paths that
-  touch a copper pour that may carry the same net, and paths with internal vias that have an explicit net assignment or a test-point mark. The flags
-  cannot be used with `replacements` or `via_moves`.
+- Loop removal after re-route in the same undo step: `pcb.add_tracks` with `remove_loops`,
+  optional `remove_vias` (default true) and optional `dry_run` splits straight segments at
+  interior loop contacts to keep outer tails, removes redundant arcs whole, works alongside
+  `replacements` and `via_moves` without removing displaced copper, and keeps and reports wider old
+  paths, paths with locked copper, paths that touch a copper pour that may carry the same net,
+  paths with internal vias that have an explicit net assignment
+  (including board-local net assignments) or a test-point mark, and (when `remove_vias` is false)
+  paths containing an internal old via; teardrops on removed copper are reported in
+  `removed_teardrops`.
 - Inspect › DRC and `pcb.check_design` check shorts (including direct pad and via-mediated contact),
   clearance to resolved pad contours, width, annular ring, optional hole-to-hole and
   hole-to-copper spacing (see [Board rules](../pcb/board-rules.md#drill-spacing)), an optional
@@ -181,9 +188,10 @@
   provenance identifies each reference and gap by physical side, with separate heights; symmetric
   stripline requires equal heights. Stack geometries that break those rules, crossed spans and
   embedded microstrip (which needs the other side's dielectric model) return `unsupported` with
-  `reasons`, no `estimate` or `cross_section`, and never reach a solver. Even with complete supported
-  inputs, the command currently returns `unsupported`: this interface does not yet ship a numeric
-  solver. A complete result returns the typed `cross_section` it used: signal copper thickness, Dk, one
+  `reasons`, no `estimate` or `cross_section`, and never reach a solver. For single-ended
+  [`symmetric_stripline` and `asymmetric_stripline`](../pcb/board-materials.md#single-ended-stripline),
+  use `forward` with `width_nm` or `inverse_width` with `target_z0_milliohm`. Other complete
+  structures return `unsupported`. A complete result returns the typed `cross_section` it used: signal copper thickness, Dk, one
   dielectric span per reference side, and for surface topologies the cover. Pass that `cross_section`
   back with a new `width_nm` or `gap_nm` to try another trial without resolving the stackup again; it
   replaces `signal_layer`, `reference_layers`, `topology`, `selector` and the cover inputs.
@@ -200,7 +208,7 @@
   belong to `pcb.estimate_impedance` only. For `pcb.calculate_impedance`, `status` is `estimated` (a
   built-in closed-form estimate), `qualified` (field-solved for this cross-section), `external` (an
   imported value), `missing_input` or `unsupported`; only the first three carry an `estimate`. Its
-  `method` block lists the method's name, sources, assumptions, scope/validity, numeric error limits,
+  `method` block lists the method's name, sources, assumptions, scope/validity, any stated error limits,
   supported structures, accuracy and the laminate-to-cover rule; a structure the method does not list
   is `unsupported` without running it, and a section the method reports outside its validity range is
   `unsupported` with no `estimate`. An optional `model` input is returned separately as
@@ -345,7 +353,7 @@
 
 ### Remaining scope
 
-- Manufacturing-profile editors, stripline and differential-pair impedance and general layer bindings
+- Manufacturing-profile editors, differential-pair impedance and general layer bindings
   [#76](https://github.com/tangency-labs/pcbcraft/issues/76), shared nets/rules
   [#77](https://github.com/tangency-labs/pcbcraft/issues/77), editable board canvas
   [#54](https://github.com/tangency-labs/pcbcraft/issues/54) and the rest of basic track/via editing
