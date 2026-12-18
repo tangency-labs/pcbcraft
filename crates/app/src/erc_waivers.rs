@@ -8,6 +8,7 @@ use pcbcraft_engine::erc::{
     waivers::{FindingId, WAIVE},
 };
 use serde_json::json;
+use std::sync::Arc;
 
 /// One finding about to be accepted, as the ERC dialog described it.
 #[derive(Debug)]
@@ -16,6 +17,9 @@ pub(super) struct Draft {
     source: ViewInput,
     /// The revision the check describes; the engine refuses the waiver after an edit.
     revision: u64,
+    /// The check result the finding was listed in. A save that renames nets drops it without a new
+    /// revision, and the next run at that revision is a different result nobody reviewed.
+    report: Arc<Report>,
     finding: FindingId,
     summary: String,
     reason: String,
@@ -26,10 +30,10 @@ pub(super) struct Draft {
 impl Draft {
     /// Start from a listed finding. When its circuit changed under an earlier waiver, the reason
     /// of that waiver is offered again.
-    pub(super) fn new(source: ViewInput, report: &Report, finding: FindingId, summary: String) -> Self {
+    pub(super) fn new(source: ViewInput, report: &Arc<Report>, finding: FindingId, summary: String) -> Self {
         let earlier = report.stale_waivers.iter().find(|stale| stale.waiver.finding == finding);
         let reason = earlier.map(|stale| stale.waiver.reason.clone()).unwrap_or_default();
-        Self { source, revision: report.revision, finding, summary, reason, focused: false, error: None }
+        Self { source, revision: report.revision, report: Arc::clone(report), finding, summary, reason, focused: false, error: None }
     }
 }
 
@@ -62,7 +66,9 @@ impl PcbApp {
             self.dialog = Dialog::NoConnects(Box::new(Inspection::new(draft.source)));
             return;
         }
-        let reviewed = self.session.erc_report().is_some_and(|(report, status)| status == Status::Current && report.revision == draft.revision);
+        // Only the very result the finding was listed in counts: a rerun at the same revision after a
+        // renaming save is not one the person reviewed.
+        let reviewed = self.session.erc_report().is_some_and(|(report, status)| status == Status::Current && Arc::ptr_eq(&report, &draft.report));
         if submit && !reviewed {
             draft.error = Some("The check results changed since this finding was listed. Cancel and run the check again.".into());
         } else if submit {
