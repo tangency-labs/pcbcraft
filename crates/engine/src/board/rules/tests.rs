@@ -171,10 +171,10 @@ fn request_hole_limits_keep_saved_bounds_without_authored_rules() {
         refused.push(limit(&[(*name, below)]));
         refused.push(limit(&[(*name, MAX_HOLE_DRILL_NM + 1)]));
     }
-    for pair in HOLE_DRILL_LIMIT_FIELDS.chunks(2) {
-        let [min, max] = pair else { unreachable!() };
+    for pair in HOLE_DRILL_LIMIT_FIELDS.chunks_exact(2) {
+        let (min, max) = (pair[0], pair[1]);
         assert!(min.starts_with("min_") && max.starts_with("max_") && min[4..] == max[4..], "{min} {max}");
-        refused.push(limit(&[(*min, 600_000), (*max, 500_000)]));
+        refused.push(limit(&[(min, 600_000), (max, 500_000)]));
     }
     assert_eq!(refused.len(), 20);
     let view = session.project().unwrap().board_view(target).unwrap();
