@@ -255,7 +255,8 @@ enum FinalCheck {
 }
 
 struct PendingFinalize {
-    project: Project,
+    project: Arc<Project>,
+    documents: Option<Box<crate::persistence::DocumentsEncoder>>,
     highest: u64,
     class_rules: Option<Context>,
     final_check: FinalCheck,
@@ -2129,8 +2130,13 @@ impl CopperEditJob {
                     let total = crate::board::zones::ZoneValidationSteps::total(&next);
                     FinalCheck::Zones { steps: crate::board::zones::ZoneValidationSteps::new(), completed: 0, total }
                 };
-                self.finalize =
-                    Some(PendingFinalize { project: next, highest: regeneration.highest, class_rules: regeneration.class_rules, final_check });
+                self.finalize = Some(PendingFinalize {
+                    project: Arc::new(next),
+                    documents: None,
+                    highest: regeneration.highest,
+                    class_rules: regeneration.class_rules,
+                    final_check,
+                });
                 self.phase = 6;
                 self.work = 0;
                 return Ok(false);
@@ -2139,16 +2145,26 @@ impl CopperEditJob {
                 let Some(finalize) = self.finalize.as_mut() else {
                     return Err(CommandError::Unavailable("board finalization state is unavailable".into()));
                 };
-                let done = match &mut finalize.final_check {
-                    FinalCheck::Size(size_check) => size_check.as_mut().step(&finalize.project, budget).map_err(CommandError::InvalidParams)?,
-                    FinalCheck::Zones { steps, completed, .. } => {
-                        let mut remaining = budget;
-                        let done = steps.step(&finalize.project, &mut remaining).map_err(CommandError::InvalidParams)?;
-                        *completed = completed.saturating_add(budget - remaining);
-                        done
+                let done = if let Some(encoder) = &mut finalize.documents {
+                    encoder.step(budget).map_err(CommandError::InvalidParams)?.is_some()
+                } else {
+                    match &mut finalize.final_check {
+                        FinalCheck::Size(size_check) => size_check.as_mut().step(&finalize.project, budget).map_err(CommandError::InvalidParams)?,
+                        FinalCheck::Zones { steps, completed, .. } => {
+                            let mut remaining = budget;
+                            let done = steps.step(&finalize.project, &mut remaining).map_err(CommandError::InvalidParams)?;
+                            *completed = completed.saturating_add(budget - remaining);
+                            done
+                        }
                     }
                 };
                 if !done {
+                    return Ok(false);
+                }
+                // Per-route reservations cover board.json only. Check the final native folder
+                // in cancellable batches for both preview and apply, retaining the records proof.
+                if self.command == ESCAPE_PADS && finalize.documents.is_none() {
+                    finalize.documents = Some(Box::new(crate::persistence::DocumentsEncoder::size_preflight(finalize.project.clone())));
                     return Ok(false);
                 }
                 let Some(finalize) = self.finalize.take() else {
@@ -2173,7 +2189,7 @@ impl CopperEditJob {
                     displacements: if self.command == RESHAPE_TRACKS { self.displacements.take() } else { None },
                     clearance_collisions: std::mem::take(&mut self.clearance_collisions),
                     source: source.clone(),
-                    candidate: keep.then(|| Arc::new(finalize.project)),
+                    candidate: keep.then_some(finalize.project),
                     prepared_highest: keep.then_some(finalize.highest),
                     command: self.command,
                     params: self.params.clone(),

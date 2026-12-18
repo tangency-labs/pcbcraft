@@ -688,6 +688,37 @@ fn escape_pads_reserves_native_bytes_in_order() {
     assert!(view(&s).tracks().is_empty());
 }
 
+/// Simulate retained non-board bytes using individually valid payloads rather than
+/// constructing a full library. The unchanged folder fits exactly, but no track fits.
+#[test]
+fn escape_pads_checks_aggregate_bytes_before_publication() {
+    use crate::persistence::{MAX_DOCUMENTS_BYTES, assets, check_documents_size, encode_documents};
+    use std::sync::Arc;
+    let (mut s, footprints) = decoupling_board();
+    let mut snapshot = s.snapshot().unwrap();
+    let mut remaining = MAX_DOCUMENTS_BYTES - encode_documents(snapshot.clone()).unwrap().values().map(Vec::len).sum::<usize>();
+    let payloads = Arc::make_mut(&mut Arc::make_mut(&mut snapshot).asset_payloads);
+    while remaining > 0 {
+        let count = remaining.min(assets::MAX_ASSET_BYTES);
+        let mut chunk = assets::Payloads::new();
+        assets::store(&mut chunk, vec![payloads.len() as u8; count]).unwrap();
+        payloads.extend(chunk);
+        remaining -= count;
+    }
+    check_documents_size(snapshot.clone()).unwrap();
+    s.open_snapshot(snapshot);
+    let before = s.snapshot().unwrap();
+    let revision = s.revision();
+    for dry_run in [true, false] {
+        let params = json!({"board":board(&s),"pads":[{"footprint":footprints[0],"pad":"2"}],"direction":"right","dry_run":dry_run,"expected_revision":revision});
+        let error = s.execute(ESCAPE_PADS, &params).unwrap_err();
+        assert!(error.to_string().contains("total size limit"), "{error}");
+        assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+        assert_eq!(s.revision(), revision);
+        assert!(!s.next_undo_is_authored());
+    }
+}
+
 /// A full via table refuses only the dogbone; the surface pick still applies once.
 #[test]
 fn escape_pads_respects_capacity_in_preview_and_apply() {

@@ -98,14 +98,6 @@ impl Planner<'_> {
     ) -> Result<Result<Escaped, Value>, CommandError> {
         let refuse = |reason: &str, message: String| Ok(Err(json!({"reason":reason,"message":message})));
         let name = format!("{footprint}:{number}");
-        let Some(objects) = self.pads.get(&name).cloned() else {
-            return refuse("no_copper", format!("{name} has no copper land"));
-        };
-        let index = objects[0];
-        let pad = &self.query.objects()[index];
-        if objects.len() > 1 || pad.layers.len() != 1 {
-            return refuse("through_hole", format!("{name} already spans several copper layers"));
-        }
         // An island can lend a net to an otherwise unused land. Require the pad's own
         // board assignment (including board-local nets), not an inherited net or UUID.
         let source = &request.sources[footprint];
@@ -116,6 +108,14 @@ impl Planner<'_> {
             .is_some_and(|(component, pin)| project.components.get(&component).is_some_and(|part| part.no_connects.contains_key(pin)));
         if marked || (!assigned && view.placement(footprint).is_some_and(|fp| fp.unconnected_pads.iter().any(|p| p == number))) {
             return refuse("unconnected", format!("{name} is intentionally unconnected; pick a signal pad instead"));
+        }
+        let Some(objects) = self.pads.get(&name).cloned() else {
+            return refuse("no_copper", format!("{name} has no copper land"));
+        };
+        let index = objects[0];
+        let pad = &self.query.objects()[index];
+        if objects.len() > 1 || pad.layers.len() != 1 {
+            return refuse("through_hole", format!("{name} already spans several copper layers"));
         }
         if !assigned {
             return refuse("unassigned", format!("{name} has no assigned signal; assign a board net before escaping it"));
@@ -164,7 +164,7 @@ impl Planner<'_> {
             let mut minimum_reach = f64::INFINITY;
             for &direction in &candidate_dirs {
                 let unit = unit(direction);
-                let pad_extent = ray_exit(bounds, center, unit);
+                let pad_extent = copper_exit(&pad_contour, center, direction);
                 let array_extent = ray_exit(fp_bounds, center, unit);
                 let required = array_extent - pad_extent;
                 minimum_reach = minimum_reach.min(required);
@@ -379,11 +379,25 @@ fn escape_pads_measures_the_crossed_edge_and_actual_travel() {
     let array = ray_exit([-4e6, -1e6, 4e6, 1e6], origin, diagonal);
     let pad = ray_exit([-1e5, -1e5, 1e5, 1e5], origin, diagonal);
     assert_eq!((array - pad).round(), 1_272_792.);
+    let circle = Contour::capsule(origin, origin, 250_000.);
+    let square = Contour::quadrilateral([(-1, -1), (1, -1), (1, 1), (-1, 1)].map(|(x, y)| Point { x_nm: x * 250_000, y_nm: y * 250_000 }));
+    let array = ray_exit([-1e6, -1e6, 1e6, 1e6], origin, diagonal);
+    assert_eq!((array - copper_exit(&circle, origin, [1, 1])).round(), 1_164_214.);
+    assert_eq!((array - copper_exit(&square, origin, [1, 1])).round(), 1_060_660.);
 }
 
 /// Project a candidate onto the same grid as plane fan-out.
 fn offset(origin: Point, unit: [f64; 2], distance: f64) -> Point {
     Point { x_nm: grid(origin.x_nm as f64 + unit[0] * distance), y_nm: grid(origin.y_nm as f64 + unit[1] * distance) }
+}
+
+/// Extend an unsnapped cardinal or diagonal ray past the land and use its last copper
+/// contact. A ray missing an offset land gets no credit toward the reach limit.
+fn copper_exit(contour: &Contour, center: Point, [dx, dy]: [i64; 2]) -> f64 {
+    let [left, top, right, bottom] = contour.bounds();
+    let span = (right - left).max(bottom - top).ceil() as i64 + 1;
+    let end = Point { x_nm: center.x_nm + dx * span, y_nm: center.y_nm + dy * span };
+    contour.track_proximity([center, end], 0.).map_or(0., |(_, t)| t * span as f64 * (dx as f64).hypot(dy as f64))
 }
 
 /// Distance to the first side crossed by a ray starting inside the bounds.

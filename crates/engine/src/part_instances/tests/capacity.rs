@@ -517,11 +517,20 @@ fn raised_limits_accept_the_last_good_value_and_refuse_the_next() {
 
 /// Two single-land components; the first optionally has no assigned net.
 fn escape_fixture(first: Option<&str>, second_x: i64) -> (Session, Json) {
+    escape_fixture_with_drill(first, second_x, false)
+}
+
+/// Use plated holes to exercise intent before geometry refusals on the same two picks.
+fn escape_fixture_with_drill(first: Option<&str>, second_x: i64, drilled: bool) -> (Session, Json) {
     use crate::{ADD_DRAWING, INITIALIZE_BOARD_SETUP, board::setup::LayerPurpose};
     let mut session = Session::default();
     session.apply("project.new", &json!({"create_board":true})).unwrap();
     let mut grid = footprint(1, 0);
     grid["pads"][0]["center"] = json!({"x_nm":0,"y_nm":0});
+    if drilled {
+        grid["pads"][0]["copper"] = json!("all_copper");
+        grid["pads"][0]["drill_nm"] = json!(200_000);
+    }
     grid["pads"][0]["width_nm"] = json!(400_000);
     grid["pads"][0]["height_nm"] = json!(400_000);
     grid["graphics"][0]["width_nm"] = json!(600_000);
@@ -586,6 +595,17 @@ fn escape_pads_distinguishes_a_marked_terminal_from_an_unassigned_pad() {
         assert_eq!(preview["escape"]["refused"][0]["reason"], "unconnected", "{preview}");
         assert_eq!(preview["escape"]["escaped"][0]["pad"], params["pads"][1]);
     }
+}
+
+#[test]
+fn escape_pads_reports_no_connect_before_through_hole() {
+    let (mut session, mut params) = escape_fixture_with_drill(None, 1_150_000, true);
+    let component = session.project().unwrap().components().next().unwrap().id();
+    apply(&mut session, crate::no_connect::SET, json!({"target":{"part":component,"terminal":"A1"},"marked":true}));
+    params["expected_revision"] = json!(session.revision());
+    let preview = session.execute(crate::ESCAPE_PADS, &params).unwrap();
+    assert_eq!(preview["escape"]["refused"][0]["reason"], "unconnected", "{preview}");
+    assert_eq!(preview["escape"]["refused"][1]["reason"], "through_hole", "{preview}");
 }
 
 #[test]

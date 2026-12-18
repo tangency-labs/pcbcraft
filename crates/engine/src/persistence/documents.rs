@@ -3599,7 +3599,7 @@ impl DocumentsEncoder {
         }
     }
 
-    fn size_preflight(project: Arc<Project>) -> Self {
+    pub(crate) fn size_preflight(project: Arc<Project>) -> Self {
         Self { registry_check: RegistryCheck::ReuseProof, borrow_assets: true, ..Self::new(project) }
     }
 
