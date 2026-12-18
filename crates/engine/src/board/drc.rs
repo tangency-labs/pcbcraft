@@ -913,6 +913,7 @@ impl BoardView<'_> {
 
     /// Sync and incremental checks retain identical request provenance and object policy.
     /// Every finding is computed and counted; only `page` of the canonical order is listed.
+    #[cfg(test)]
     fn check_design_resolved(self, effective: super::rules::Effective, page: Page) -> Report {
         self.check_design_resolved_with_workers(effective, page, super::parallel::default_worker_count())
     }
