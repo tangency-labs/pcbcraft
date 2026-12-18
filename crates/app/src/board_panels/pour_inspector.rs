@@ -9,7 +9,7 @@ use pcbcraft_chrome::{controls, pour_inspector as chrome, shell, workspace};
 use pcbcraft_engine::{
     board::{
         drawing::Drawing,
-        fill::{Fill, ZoneFill, ZoneMetrics, summarize_fill},
+        fill::{Fill, ZoneFill, ZoneMetrics, pour_center, summarize_fill},
         setup::LayerPurpose,
         view::{BoardTarget, BoardView},
     },
@@ -404,7 +404,14 @@ impl State {
             return (Rect::NOTHING, None);
         }
         let fill_state = self.refresh(view, revision, appearance);
-        self.show_card(ui, area, view_id, &fill_state, viewport, mirrored, enabled)
+        let (rect, request) = self.show_card(ui, area, view_id, &fill_state, viewport, mirrored, enabled);
+        let center = request.and_then(|key| {
+            let zone = view.zones().iter().find(|zone| zone.id == key.zone)?;
+            let fill = self.cache.as_ref()?.fill.as_ref();
+            let filled = fill.and_then(|fill| fill.zones.iter().find(|z| z.id == key.zone && z.layer == key.layer));
+            pour_center(zone, filled)
+        });
+        (rect, center)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -417,7 +424,7 @@ impl State {
         viewport: Option<Rect>,
         mirrored: bool,
         enabled: bool,
-    ) -> (Rect, Option<Point>) {
+    ) -> (Rect, Option<PourKey>) {
         let row_id = |key: PourKey| Id::unique(("pour_inspector_row", view_id.0, key.zone, key.layer));
         let focused = ui.memory(|memory| memory.focused());
         let row_focused = focused.is_some_and(|id| self.rows.iter().any(|row| row_id(row.key) == id));
@@ -505,19 +512,9 @@ impl State {
                                     Some(&ov_handle),
                                 );
                                 overview_rect = ov_response.rect;
-                                if enabled
-                                    && ov_response.clicked()
-                                    && let Some(index) = highlighted_index
-                                {
-                                    let bounds = Rect::from_points(&overview.pours[index].outer);
-                                    if bounds.is_finite() {
-                                        let center = bounds.center();
-                                        center_request = Some(Point {
-                                            x_nm: (f64::from(center.x) / MM_PER_NM).round() as i64,
-                                            y_nm: (f64::from(center.y) / MM_PER_NM).round() as i64,
-                                        });
-                                        ov_response.surrender_focus();
-                                    }
+                                if enabled && ov_response.clicked() {
+                                    center_request = self.highlighted;
+                                    ov_response.surrender_focus();
                                 }
                                 overview_shown_height = overview_height;
                                 ui.add_space(4.0);
@@ -645,7 +642,7 @@ impl crate::PcbApp {
         let (rect, center) =
             self.views.active.board.pour_inspector.show(ui, area, view_id, board, revision, &self.board_appearance, viewport, mirrored, enabled);
         if let Some(point) = center {
-            self.views.active.camera.center_on(point);
+            self.views.active.camera.request_center(point);
             ui.ctx().request_repaint();
         }
         rect

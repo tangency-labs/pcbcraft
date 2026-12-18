@@ -4300,9 +4300,10 @@ fn named_pour_inspector_discovery_collapse_expand_select_and_close() {
             .collect()
     };
 
-    // Discovery while expanded: collapse header, board overview, both rows and close button are live and enabled.
+    // The overview is visible, but cannot center until a row is selected.
     let expanded = list_handles(&mut h);
-    for handle in [&collapse, &overview, &row_a, &row_b, &close] {
+    assert!(expanded.contains(&(overview.clone(), false)));
+    for handle in [&collapse, &row_a, &row_b, &close] {
         assert!(expanded.iter().any(|(name, enabled)| name == handle && *enabled), "expected live enabled {handle} in {expanded:?}");
         assert!(command(&mut h, "ui.at", json!({"window":0,"handle":handle})).is_ok(), "{handle}");
     }
@@ -4325,7 +4326,8 @@ fn named_pour_inspector_discovery_collapse_expand_select_and_close() {
     click_handle(&mut h, &collapse);
     assert!(!h.state().views.active.board.pour_inspector.collapsed);
     let reopened = list_handles(&mut h);
-    for handle in [&collapse, &overview, &row_a, &row_b, &close] {
+    assert!(reopened.contains(&(overview.clone(), false)));
+    for handle in [&collapse, &row_a, &row_b, &close] {
         assert!(reopened.iter().any(|(name, enabled)| name == handle && *enabled), "expected {handle} after expand: {reopened:?}");
     }
 
@@ -4340,6 +4342,13 @@ fn named_pour_inspector_discovery_collapse_expand_select_and_close() {
     let highlights_b = painted_pour_highlights(&h);
     assert_eq!(highlights_b.len(), 1);
     assert!(highlights_b[0].center().x > highlights_a[0].center().x);
+
+    assert!(list_handles(&mut h).contains(&(overview.clone(), true)));
+    let zoom = h.state().views.active.camera.zoom();
+    click_handle(&mut h, &overview);
+    let center = h.state().views.active.camera.center();
+    assert!(center.x_nm.abs_diff(31_000_000) < 100 && center.y_nm.abs_diff(10_000_000) < 100, "{center:?}");
+    assert_eq!(h.state().views.active.camera.zoom(), zoom);
 
     // Close by named handle: closes panel, clears canvas highlight, removes all panel handles.
     click_handle(&mut h, &close);

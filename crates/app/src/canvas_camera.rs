@@ -1041,7 +1041,11 @@ impl Camera {
             if pan != Vec2::ZERO || zoom != 0.0 || pinch != 0.0 {
                 self.center_requested = None;
             }
-            self.offset += pan;
+            if pan != Vec2::ZERO {
+                self.offset += pan;
+                // The overview sampled the viewport before canvas input this frame.
+                response.ctx.request_repaint();
+            }
             if pan != Vec2::ZERO || self.wheel_zoom.as_ref().is_some_and(|motion| motion.navigation != navigation) {
                 self.cancel_zoom();
             }

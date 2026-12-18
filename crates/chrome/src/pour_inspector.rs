@@ -280,6 +280,18 @@ fn paint_pour_loops(painter: &egui::Painter, pour: &OverviewPour, projection: Ov
     }
 }
 
+/// Shorten only the span of each real edge; never move an off-map edge onto the map.
+fn viewport_edges(view: Rect, clip: Rect) -> impl Iterator<Item = [Pos2; 2]> {
+    let span = view.intersect(clip);
+    let horizontal = [view.top(), view.bottom()]
+        .into_iter()
+        .filter_map(move |y| (span.is_positive() && clip.y_range().contains(y)).then_some([pos2(span.left(), y), pos2(span.right(), y)]));
+    let vertical = [view.left(), view.right()]
+        .into_iter()
+        .filter_map(move |x| (span.is_positive() && clip.x_range().contains(x)).then_some([pos2(x, span.top()), pos2(x, span.bottom())]));
+    horizontal.chain(vertical)
+}
+
 /// Render a compact read-only board overview showing the board outline, all pours,
 /// the highlighted pour's location and filled copper islands, and the zoomed-in viewport box.
 pub fn overview(ui: &mut Ui, id: egui::Id, height: f32, data: &Overview<'_>, accessible_label: &str, handle: Option<&str>) -> Response {
@@ -328,7 +340,7 @@ pub fn overview(ui: &mut Ui, id: egui::Id, height: f32, data: &Overview<'_>, acc
     response.widget_info(|| WidgetInfo::labeled(role, ui.is_enabled(), accessible_label));
     let response = if selectable { response.on_hover_text("Center the canvas on this pour at the current zoom") } else { response };
     if let Some(handle) = handle {
-        automation::publish(ui, &response, handle);
+        automation::publish_enabled(ui, &response, handle, selectable);
     }
 
     if ui.is_rect_visible(rect) {
@@ -403,11 +415,10 @@ pub fn overview(ui: &mut Ui, id: egui::Id, height: f32, data: &Overview<'_>, acc
                 let raw_vp = Rect::from_two_pos(proj.map(vp.min), proj.map(vp.max));
                 if !raw_vp.contains_rect(board_screen.shrink(1.0)) && raw_vp.intersects(rect) {
                     let min_size = vec2(raw_vp.width().max(4.0), raw_vp.height().max(4.0));
-                    let visible = Rect::from_center_size(raw_vp.center(), min_size).intersect(rect.shrink(1.5));
-                    if visible.is_positive() {
-                        let corners = [visible.left_top(), visible.right_top(), visible.right_bottom(), visible.left_bottom(), visible.left_top()];
-                        let stroke = Stroke::new(OVERVIEW_VIEWPORT_STROKE, s.text.gamma_multiply(0.65));
-                        p.add(egui::Shape::dashed_line(&corners, stroke, 3.0, 2.0));
+                    let viewport = Rect::from_center_size(raw_vp.center(), min_size);
+                    let stroke = Stroke::new(OVERVIEW_VIEWPORT_STROKE, s.text.gamma_multiply(0.65));
+                    for edge in viewport_edges(viewport, rect.shrink(1.5)) {
+                        p.add(egui::Shape::dashed_line(&edge, stroke, 3.0, 2.0));
                     }
                 }
             }
@@ -422,6 +433,22 @@ pub fn overview(ui: &mut Ui, id: egui::Id, height: f32, data: &Overview<'_>, acc
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn viewport_clips_spans_without_inventing_edges() {
+        let clip = Rect::from_min_max(pos2(0.0, 0.0), pos2(10.0, 10.0));
+        let view = clip.shrink(2.0);
+        assert_eq!(viewport_edges(view, clip).count(), 4);
+        for delta in [vec2(-3.0, 0.0), vec2(3.0, 0.0), vec2(0.0, -3.0), vec2(0.0, 3.0)] {
+            let edges: Vec<_> = viewport_edges(view.translate(delta), clip).collect();
+            assert_eq!(edges.len(), 3);
+            for [a, b] in edges {
+                assert!(clip.contains(a) && clip.contains(b));
+                assert!(!view.translate(delta).shrink(0.1).contains(a.lerp(b, 0.5)));
+            }
+        }
+        assert_eq!(viewport_edges(clip.expand(2.0), clip).count(), 0);
+    }
 
     #[test]
     fn column_layout_partitions_inner_width_without_overlap() {
