@@ -41,6 +41,8 @@ pub(crate) struct Index {
     pairs: OrderedRows,
     nets: OrderedRows,
     members: BTreeMap<Uuid, (bool, Arc<str>)>,
+    /// The registry's display name of each indexed net, without the UUID the chooser label adds.
+    names: BTreeMap<Uuid, Arc<str>>,
     pub(crate) active_unpaired: usize,
 }
 
@@ -49,6 +51,12 @@ impl Index {
     /// UUID was not indexed: a net neither active nor claimed by a pair, or an unknown UUID.
     pub(crate) fn label(&self, id: Uuid) -> Option<&str> {
         self.members.get(&id).map(|(_, label)| label.as_ref())
+    }
+
+    /// The net registry's display name of an indexed net, such as `CLK_P`, without the UUID
+    /// [`Index::label`] adds; `None` for a UUID that was not indexed.
+    pub(crate) fn name(&self, id: Uuid) -> Option<&str> {
+        self.names.get(&id).map(AsRef::as_ref)
     }
 
     /// Whether an indexed net is active. `false` both for an indexed inactive net and for a
@@ -213,6 +221,7 @@ impl Work for Job {
                                 let entry = Row::new(id, &label, active, owner);
                                 index.active_unpaired += usize::from(active && owner.is_none());
                                 index.members.insert(id, (active, entry.entry.1.clone()));
+                                index.names.insert(id, Arc::from(label.as_str()));
                                 index.nets.insert(entry.entry.1.clone(), entry);
                             }
                             *row += 1;

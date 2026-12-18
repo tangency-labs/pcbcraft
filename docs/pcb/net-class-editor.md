@@ -140,18 +140,23 @@ edits the board's [length-matching groups](../formats/matching-groups.md), for
 example a MIPI CSI interface whose clock pair and data-lane pairs must match
 within a tolerance.
 
-The left side lists the groups with their report status: **Pass**, **Fail** or
-**Incomplete**. Select a group to edit it, or use **New group**. **Remove group**
-removes the group, not its nets or pairs.
+The left column lists the groups with their report status: **Pass**, **Fail** or
+**Incomplete**, with the selected group's **Report** below the list. Select a
+group to edit it, or use **New group**. **Remove group** removes the group, not
+its nets or pairs.
 
-The group's setup sits beside the list, in the order a group is built, so two
-nets can be picked and applied without scrolling. Enter the group's name, then
+The group's setup fills the right column, in the order a group is built, so two
+nets can be picked and applied without scrolling, and the setup and the report
+are both in view when the window opens at 1280 × 800. Each column scrolls on
+its own, and the window opens scrolled to the top. A narrow window stacks the
+list, the setup and the report in one scrolling column. Enter the group's name, then
 add members with **Add net** or **Add pair**; **Filter choices** narrows both
 lists by name or UUID. Both lists leave out the draft's members before they are
 limited to 50 entries. The net list shows active nets that belong to no
 differential pair, so a pair's nets are matched through the pair. The selected
 members are listed below the choosers; select one and use **Remove member** to
-drop it. Signal-path members are listed and can be removed, but are added
+drop it. Members are named by their net or pair name, including nets added
+since the last Apply. Signal-path members are listed and can be removed, but are added
 through the [`matching_groups` commands](../formats/matching-groups.md#commands).
 
 Below the members, **Tolerance** uses the display length unit; a value can also
@@ -164,7 +169,7 @@ basis shows **Reference** so it can be cleared. **Limit pair skew** and **Max
 skew** appear only while the group lists a pair; a limit stored on a group
 without pairs is kept.
 
-The **Report** table below the setup shows each member's kind, routed length,
+The **Report** table under the group list shows each member's kind, routed length,
 deviation from the target, a status of **Pass**, **Fail**, **Not measured**,
 **Not judged** or, for members added since the last Apply, **Not applied**,
 and, while the group lists a pair, each pair's own skew. The values and the

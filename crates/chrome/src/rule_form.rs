@@ -104,8 +104,46 @@ pub fn rows<T>(ui: &mut Ui, id: &str, title: &str, headings: [&str; 2], items: &
 /// The host supplies edit text and enabled state; this adapter retains shared styling and the
 /// contextual accessible name without parsing values or acquiring document authority.
 pub fn length_field(ui: &mut Ui, text: &mut String, enabled: bool, name: impl Into<String>) -> egui::Response {
+    text_field(ui, text, enabled, name)
+}
+
+/// A single-line text input as wide as its row, in the interface font, drawn like
+/// [`length_field`] so a name and a length in one form look alike. `name` is its accessible
+/// name; the host owns the text, its validation and any live target.
+pub fn text_field(ui: &mut Ui, text: &mut String, enabled: bool, name: impl Into<String>) -> egui::Response {
     ui.add_enabled_ui(enabled, |ui| {
         ui.add_sized(vec2(ui.available_width(), Tokens::get().control_height), crate::properties::input(text)).accessible_name(name)
+    })
+    .inner
+}
+
+/// Draw `add`'s inputs in the toolkit's form scope (`kit::scope`), which gives text and length
+/// inputs the form's control fill and border, so they read as fields in every theme, including
+/// light themes whose field fill matches the dialog body. Shared settings bodies restore the
+/// host style for their content; a form whose fields need the frame wraps them in this.
+pub fn fields<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    kit::scope(ui, add)
+}
+
+/// One vertical scroll area filling the space `ui` offers, for a column of a form that scrolls
+/// independently of its neighbours. The scrollbar takes its own width beside the content
+/// instead of floating over the controls, and the viewport is described for UI automation so
+/// `ui.scroll` reaches it. `to_top` scrolls it back to the top this frame, as a reopened dialog
+/// does; scroll areas inside keep the theme's own style.
+pub fn scroll_column<R>(ui: &mut Ui, id_salt: impl std::hash::Hash, to_top: bool, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let mut area = egui::ScrollArea::vertical().id_salt(id_salt).auto_shrink([false, false]);
+    if to_top {
+        area = area.vertical_scroll_offset(0.);
+    }
+    let scroll = ui.spacing().scroll;
+    ui.scope(|ui| {
+        ui.spacing_mut().scroll.floating = false;
+        area.show(ui, |ui| {
+            ui.spacing_mut().scroll = scroll;
+            crate::workspace::describe_scroll_viewport(ui);
+            add(ui)
+        })
+        .inner
     })
     .inner
 }

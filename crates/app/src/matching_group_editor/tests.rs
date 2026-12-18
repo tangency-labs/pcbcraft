@@ -149,26 +149,41 @@ fn click(h: &mut Harness<'_, PcbApp>, handle: &str) {
     interact(h, "ui.click", json!({"window": 0, "target": {"handle": handle}}));
 }
 
-/// Scroll the window's form until `handle` is painted, as a person scrolls before clicking.
-/// The form scrolls vertically, so a control above or below the visible part has no handle
-/// until it is in view. Handles outside the form (footer, ribbon) are returned unchanged.
-/// Scrolls down first, then up; panics if the handle never appears.
+/// The control part of a window target, `matching_groups:<view>:<control>`, or `None` for a
+/// handle outside the window's columns (footer, ribbon).
+fn control(handle: &str) -> Option<&str> {
+    handle.strip_prefix("matching_groups:")?.split_once(':').map(|(_, control)| control)
+}
+
+/// Whether a window control is in the left column of the wide window: the group list and the
+/// report. The setup is in the right column.
+fn in_list_column(control: &str) -> bool {
+    control.starts_with("group:") || control.starts_with("report:") || control == "new" || control == "remove"
+}
+
+/// Scroll the window until `handle` is painted, as a person scrolls before clicking. Each
+/// column scrolls on its own, so it scrolls from a painted control in the handle's column,
+/// enabled when there is one; a control above or below the visible part has no handle until it
+/// is in view. Handles outside the columns (footer, ribbon) are returned unchanged. Scrolls
+/// down first, then up; panics if the handle never appears.
 fn reveal(h: &mut Harness<'_, PcbApp>, handle: &str) {
-    if !handle.starts_with("matching_groups:") {
-        return;
-    }
+    let Some(wanted) = control(handle) else { return };
+    let column = in_list_column(wanted);
     for step in 0..24 {
         let handles = command(h, "ui.handles", json!({"window": 0, "prefix": "matching_groups:"})).unwrap();
         let list = handles["handles"].as_array().cloned().unwrap_or_default();
         if list.iter().any(|item| item["name"] == handle) {
             return;
         }
-        let anchor = list
+        let same: Vec<&Value> =
+            list.iter().filter(|item| item["name"].as_str().and_then(control).is_some_and(|name| in_list_column(name) == column)).collect();
+        let anchor = same
             .iter()
             .find(|item| item["enabled"] == true)
+            .or_else(|| same.first())
             .and_then(|item| item["name"].as_str())
             .map(str::to_owned)
-            .unwrap_or_else(|| panic!("no painted control to scroll from: {handles}"));
+            .unwrap_or_else(|| panic!("no painted control in the column of {handle} to scroll from: {handles}"));
         let delta = if step < 8 { -200 } else { 200 };
         interact(h, "ui.scroll", json!({"window": 0, "target": {"handle": anchor}, "delta_x": 0, "delta_y": delta}));
     }
@@ -298,6 +313,25 @@ fn assert_unelided(h: &Harness<'_, PcbApp>, top: bool, labels_in_view: bool) {
 fn painted(h: &mut Harness<'_, PcbApp>, handle: &str) -> bool {
     let handles = command(h, "ui.handles", json!({"window": 0, "prefix": handle})).unwrap();
     handles["handles"].as_array().is_some_and(|list| list.iter().any(|item| item["name"] == handle))
+}
+
+/// The painted rectangle of `handle`, `[x, y, width, height]`, without scrolling the window.
+fn rect(h: &mut Harness<'_, PcbApp>, handle: &str) -> [f64; 4] {
+    let handles = command(h, "ui.handles", json!({"window": 0, "prefix": handle})).unwrap();
+    let item = handles["handles"].as_array().and_then(|list| list.iter().find(|item| item["name"] == handle)).cloned();
+    serde_json::from_value(item.unwrap_or_else(|| panic!("{handle} is not painted: {handles}"))["rect"].clone()).unwrap()
+}
+
+/// The texts drawn this frame, including open popups.
+fn drawn_texts(h: &Harness<'_, PcbApp>) -> Vec<String> {
+    h.output()
+        .shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) => Some(text.galley.job.text.clone()),
+            _ => None,
+        })
+        .collect()
 }
 
 /// The create parameters for a group of both pairs and the fifth net.
@@ -532,4 +566,91 @@ fn discard_drops_a_changed_draft_over_a_changed_board() {
     assert!(!window(h).changed(), "the draft is dropped");
     assert!(std::ptr::eq(h.state().session.project().unwrap(), window(h).project.as_ref()), "the window reloads the changed board");
     assert_eq!(window(h).draft.name, "Renamed");
+}
+
+/// A net added to a new draft is named from the net registry before Apply, when the report has
+/// no row for it yet: the member list and the Reference chooser show its name, never its ID.
+#[test]
+fn a_draft_net_is_named_from_the_registry_before_apply() {
+    let mut fixture = fixture();
+    let net = fixture.nets[4];
+    let h = &mut fixture.h;
+    let scope = open(h);
+    click(h, &format!("{scope}:add_net"));
+    click(h, &format!("{scope}:add_net:{net}"));
+    let member = Member::Net { net };
+    assert!(window(h).member_report(&member).is_none(), "the net is only in the draft");
+    let label = window(h).index.as_ref().and_then(|index| index.label(net)).unwrap().to_owned();
+    let name = label.strip_suffix(&format!(" · {net}")).unwrap_or_else(|| panic!("chooser label {label}")).to_owned();
+    assert_eq!(window(h).member_name(&member), name);
+
+    click(h, &format!("{scope}:basis"));
+    click(h, &format!("{scope}:basis:reference"));
+    click(h, &format!("{scope}:reference"));
+    assert!(painted(h, &format!("{scope}:reference:{}", member_key(&member))), "the Reference chooser offers the net");
+    let texts = drawn_texts(h);
+    let id = net.to_string();
+    assert!(texts.iter().all(|text| !text.contains(&id)), "no drawn text shows the net's ID: {texts:?}");
+    assert!(texts.iter().filter(|text| **text == name).count() >= 2, "the member list and the Reference option name {name}: {texts:?}");
+}
+
+/// At 1280 by 800 the window opens with the group list, the setup and the selected group's
+/// report all in view: the report sits under the group list, left of the setup. Remove member
+/// and Discard changes keep a button's own width instead of filling the column.
+#[test]
+fn setup_and_report_are_in_view_together_at_1280_by_800() {
+    let mut fixture = fixture();
+    let created = mipi(&fixture);
+    edit(&mut fixture.h, matching_groups::CREATE, created);
+    let h = &mut fixture.h;
+    h.set_size(egui::vec2(1280., 800.));
+    h.run();
+    let scope = open(h);
+    let group = window(h).selected.unwrap();
+    let members = window(h).draft.members.clone();
+    let visible = [format!("group:{group}"), "name".into(), "filter".into(), "add_net".into(), "tolerance".into()]
+        .into_iter()
+        .chain(members.iter().map(|member| format!("report:{}", member_key(member))));
+    for control in visible {
+        assert!(painted(h, &format!("{scope}:{control}")), "{control} is in view when the window opens");
+    }
+    let filter = rect(h, &format!("{scope}:filter"));
+    let list = rect(h, &format!("{scope}:group:{group}"));
+    for member in &members {
+        let report = rect(h, &format!("{scope}:report:{}", member_key(member)));
+        assert!(
+            report[0] < filter[0] && report[1] > list[1],
+            "the report is under the group list, left of the setup: {report:?} {list:?} {filter:?}"
+        );
+    }
+    for button in ["remove_member", "discard"] {
+        reveal(h, &format!("{scope}:{button}"));
+        let button_rect = rect(h, &format!("{scope}:{button}"));
+        assert!(button_rect[2] < filter[2] / 2., "{button} keeps its own width: {button_rect:?}, column {filter:?}");
+    }
+}
+
+/// Closing the window scrolled down and opening it again starts both columns at the top, so the
+/// group list and the group's name are in view.
+#[test]
+fn a_reopened_window_starts_scrolled_to_the_top() {
+    let mut fixture = fixture();
+    let created = mipi(&fixture);
+    edit(&mut fixture.h, matching_groups::CREATE, created);
+    let h = &mut fixture.h;
+    h.set_size(egui::vec2(1000., 520.));
+    h.run();
+    let scope = open(h);
+    let group = window(h).selected.unwrap();
+    for anchor in [format!("{scope}:filter"), format!("{scope}:group:{group}")] {
+        interact(h, "ui.scroll", json!({"window": 0, "target": {"handle": anchor}, "delta_x": 0, "delta_y": -2000}));
+    }
+    assert!(!painted(h, &format!("{scope}:name")), "the setup column is scrolled down");
+    click(h, "dialog:matching_groups:cancel");
+    assert!(matches!(h.state().dialog, Dialog::None));
+
+    let scope = open(h);
+    for control in [format!("group:{group}"), "name".into(), "filter".into()] {
+        assert!(painted(h, &format!("{scope}:{control}")), "{control} is in view after reopening");
+    }
 }

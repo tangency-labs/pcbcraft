@@ -181,6 +181,10 @@ Member keys are `net:UUID`, `pair:UUID` or
 `path:FOOTPRINT:PAD:FOOTPRINT:PAD`; `add_net:NET_UUID` and `add_pair:PAIR_UUID`
 are the chooser rows, `basis:longest` and `basis:reference` the basis choices,
 and `reference:none` or `reference:MEMBER_KEY` the reference choices.
+The group rows, `new`, `remove` and the `report:` rows are in the left column
+and the setup controls in the right; each column scrolls on its own, so a
+`ui.scroll` reveals a control only when its target is in the same column. The
+window opens scrolled to the top.
 
 Routing sizes use `routing_size:VIEW_ID:width` and
 `routing_size:VIEW_ID:via` in the Layout ribbon, and while the route tool is armed

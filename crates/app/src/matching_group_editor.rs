@@ -1,5 +1,6 @@
-//! Revision-bound window for a board's length-matching groups: the group list beside each
-//! group's setup (members, then tolerance), and the routed-length report below them. Every edit is one
+//! Revision-bound window for a board's length-matching groups: the group list with the
+//! selected group's routed-length report below it, beside that group's setup (members, then
+//! tolerance). Each column scrolls on its own. Every edit is one
 //! `matching_groups.create`, `matching_groups.update` or `matching_groups.remove` command,
 //! prepared on the shared job queue as live MCP prepares it; every length shown comes from
 //! `pcb.matching_group_report`. The window never measures copper.
@@ -152,6 +153,10 @@ pub(super) struct Edit {
     preparation: jobs::Queue<MatchingGroupEditJob>,
     /// The command of the queued edit, which decides the selection after it commits.
     submitted: Option<&'static str>,
+    /// Scroll both columns to the top on the next frame: set when the window opens, so a
+    /// reopened window does not keep the scroll position it was closed at. A reload after an
+    /// edit keeps the position.
+    scroll_to_top: bool,
 }
 
 impl Edit {
@@ -198,6 +203,7 @@ impl Edit {
             error: None,
             preparation: jobs::Queue::default(),
             submitted: None,
+            scroll_to_top: false,
         }
     }
 
@@ -311,13 +317,15 @@ impl Edit {
         report["members"].as_array()?.iter().find(|row| row["member"] == json!(member))
     }
 
-    /// A readable member name: the report's net name, the chooser label, the stored pair name,
-    /// or a path's pads. Removed identities are named by UUID.
+    /// A readable member name, never an ID where a name exists: a net's name from the report of
+    /// the saved group, else from the net registry the choosers indexed, so a net added to the
+    /// draft is named before Apply; a pair's stored name; or a path's pads. Only a net that is not
+    /// yet indexed or no longer in the registry, or a removed pair, is named by UUID.
     fn member_name(&self, member: &Member) -> String {
         let named = self.member_report(member).and_then(|row| row["net_name"].as_str()).map(str::to_owned);
         match *member {
             Member::Net { net } => {
-                named.or_else(|| self.index.as_ref().and_then(|index| index.label(net)).map(str::to_owned)).unwrap_or_else(|| format!("Net {net}"))
+                named.or_else(|| self.index.as_ref().and_then(|index| index.name(net)).map(str::to_owned)).unwrap_or_else(|| format!("Net {net}"))
             }
             Member::Pair { pair } => {
                 let pairs = self.project.differential_pairs();
@@ -427,25 +435,45 @@ struct Actions {
     discard: bool,
 }
 
-/// Draw the group list and the group's setup side by side when there is room, each only as
-/// tall as its content so the Report section follows directly below. Narrow windows stack the
-/// two, as [`properties::split`] does. (`ui.columns` inside the form's scroll area left the
-/// rest of the viewport empty above the report.)
-fn top_columns(ui: &mut egui::Ui, mut section: impl FnMut(&mut egui::Ui, usize)) {
+/// One part of the window, in reading order: [`columns`] places each.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Part {
+    Groups,
+    Setup,
+    Report,
+}
+
+/// Fill the space below the window's messages with the parts. When there is room, the group
+/// list with the selected group's report below it sits beside the group's setup, each column
+/// in its own [`form::scroll_column`], so the setup and the report are both in view when the
+/// window opens and either column scrolls without moving the other. Narrow windows stack the
+/// list, the setup and the report in one scroll column, as [`properties::split`] stacks its
+/// sections. `to_top` scrolls every column back to the top.
+fn columns(ui: &mut egui::Ui, to_top: bool, mut part: impl FnMut(&mut egui::Ui, Part)) {
     if ui.available_width() < 600. {
-        section(ui, 0);
-        ui.separator();
-        section(ui, 1);
+        form::scroll_column(ui, "matching_group_form", to_top, |ui| {
+            part(ui, Part::Groups);
+            ui.separator();
+            part(ui, Part::Setup);
+            part(ui, Part::Report);
+        });
         return;
     }
     let spacing = ui.spacing().item_spacing.x * 2.;
-    let width = (ui.available_width() - spacing) / 2.;
+    let width = ((ui.available_width() - spacing) / 2.).floor();
+    let height = ui.available_height();
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = spacing;
-        for column in 0..2 {
-            ui.allocate_ui_with_layout(egui::vec2(width, 0.), egui::Layout::top_down_justified(egui::Align::LEFT), |ui| {
+        for (salt, parts) in [("matching_group_list_column", &[Part::Groups, Part::Report][..]), ("matching_group_setup_column", &[Part::Setup][..])]
+        {
+            ui.allocate_ui_with_layout(egui::vec2(width, height), egui::Layout::top_down_justified(egui::Align::LEFT), |ui| {
                 ui.set_width(width);
-                section(ui, column);
+                ui.set_height(height);
+                form::scroll_column(ui, salt, to_top, |ui| {
+                    for &which in parts {
+                        part(ui, which);
+                    }
+                });
             });
         }
     });
@@ -498,16 +526,29 @@ fn group_form(ui: &mut egui::Ui, edit: &mut Edit, enabled: bool, preparing: bool
     let title = if edit.selected.is_some() { "Group" } else { "New group" };
     form::section(ui, title, |ui| {
         ui.add_enabled_ui(enabled, |ui| {
-            properties::label_column(ui, ui.available_width() * 0.4, |ui| {
-                properties::named_text(ui, "Group name", &mut edit.draft.name, format!("{scope}:name"));
-                add_members(ui, edit, scope);
-                selected_members(ui, edit, scope);
-                tolerance_fields(ui, edit, scope);
+            form::fields(ui, |ui| {
+                properties::label_column(ui, ui.available_width() * 0.4, |ui| {
+                    name_field(ui, &mut edit.draft.name, scope);
+                    add_members(ui, edit, scope);
+                    selected_members(ui, edit, scope);
+                    tolerance_fields(ui, edit, scope);
+                });
             });
         });
-        let discard = controls::named_button(ui, edit.changed() && !preparing, "Discard changes", format!("{scope}:discard"));
-        actions.discard = discard.clicked();
+        // In a row, so the button keeps its own width in the justified column.
+        ui.horizontal(|ui| {
+            let discard = controls::named_button(ui, edit.changed() && !preparing, "Discard changes", format!("{scope}:discard"));
+            actions.discard = discard.clicked();
+        });
     });
+}
+
+/// The group name in the interface font, framed like the length fields below it, published as
+/// `field:Group name` and `{scope}:name`.
+fn name_field(ui: &mut egui::Ui, name: &mut String, scope: &str) {
+    let field = properties::labelled_field(ui, "Group name", |ui| form::text_field(ui, name, true, "Group name"));
+    automation::publish(ui, &field, "field:Group name");
+    automation::publish(ui, &field, format!("{scope}:name"));
 }
 
 /// The draft's members by kind and name, published as `member:<key>` rows, with Remove member
@@ -533,7 +574,9 @@ fn selected_members(ui: &mut egui::Ui, edit: &mut Edit, scope: &str) {
     {
         edit.member = edit.draft.members.get(index).copied();
     }
-    if controls::named_button(ui, edit.member.is_some(), "Remove member", format!("{scope}:remove_member")).clicked()
+    // In a row, so the button keeps its own width in the justified column.
+    let remove = ui.horizontal(|ui| controls::named_button(ui, edit.member.is_some(), "Remove member", format!("{scope}:remove_member"))).inner;
+    if remove.clicked()
         && let Some(member) = edit.member.take()
     {
         edit.draft.members.retain(|kept| *kept != member);
@@ -543,14 +586,14 @@ fn selected_members(ui: &mut egui::Ui, edit: &mut Edit, scope: &str) {
     }
 }
 
-/// Draw the report across the window's width, below the setup: each member's routed length,
+/// Draw the selected group's report below the group list: each member's routed length,
 /// deviation, status and, while the draft lists a pair, the pair's own skew, published as
 /// `report:<key>` rows. Selecting a row selects that member and shows its details below the
 /// table. Over a changed draft of a saved group, a note says the values are the saved group's.
 fn report_section(ui: &mut egui::Ui, edit: &mut Edit, enabled: bool, scope: &str) {
     form::section(ui, "Report", |ui| {
         if edit.changed() && edit.current().is_some() {
-            ui.label(shell::dim("Length, deviation, pair skew and status are for the saved group, not these changes."));
+            ui.add(egui::Label::new(shell::dim("Length, deviation, pair skew and status are for the saved group, not these changes.")).wrap());
         }
         let pairs = edit.draft.has_pair();
         ui.add_enabled_ui(enabled, |ui| {
@@ -681,7 +724,8 @@ impl PcbApp {
     /// Open the window for the board of `source`'s project, replacing the current dialog, as
     /// Rules hands off to Differential pairs. Refused when the view changed or there is no board.
     pub(super) fn begin_matching_groups_from(&mut self, source: ViewInput) -> Result<(), String> {
-        let edit = self.capture_matching_groups(source, None)?;
+        let mut edit = self.capture_matching_groups(source, None)?;
+        edit.scroll_to_top = true;
         self.dialog = Dialog::MatchingGroups(Box::new(edit));
         Ok(())
     }
@@ -732,32 +776,27 @@ impl PcbApp {
         let mut actions = Actions::default();
         let action = catalog::settings_form_width(ctx, crate::dialog_target!("matching_groups"), "Matching groups", 960., "Apply", can_apply, |ui| {
             form::body(ui, |ui| {
-                egui::ScrollArea::vertical().id_salt("matching_group_form").auto_shrink([false, false]).show(ui, |ui| {
-                    pcbcraft_chrome::workspace::describe_scroll_viewport(ui);
-                    if !current {
-                        ui.label(shell::error("The board changed. Discard changes or close and reopen Matching groups."));
-                    }
-                    if let Some(error) = &edit.error {
-                        ui.label(shell::error(error));
-                    }
-                    if let Some(error) = &edit.choice_error {
-                        ui.label(shell::error(format!("Choices unavailable: {error}")));
-                    }
-                    if preparing && current {
-                        ui.label("Checking native document capacity…");
-                    }
-                    if dirty && let Err(error) = &candidate {
-                        ui.label(shell::dim(error));
-                    }
-                    let enabled = current && !preparing;
-                    top_columns(ui, |ui, column| {
-                        if column == 0 {
-                            group_list(ui, &edit, enabled, dirty, &scope, &mut actions);
-                        } else {
-                            group_form(ui, &mut edit, enabled, preparing, &scope, &mut actions);
-                        }
-                    });
-                    report_section(ui, &mut edit, enabled, &scope);
+                if !current {
+                    ui.label(shell::error("The board changed. Discard changes or close and reopen Matching groups."));
+                }
+                if let Some(error) = &edit.error {
+                    ui.label(shell::error(error));
+                }
+                if let Some(error) = &edit.choice_error {
+                    ui.label(shell::error(format!("Choices unavailable: {error}")));
+                }
+                if preparing && current {
+                    ui.label("Checking native document capacity…");
+                }
+                if dirty && let Err(error) = &candidate {
+                    ui.label(shell::dim(error));
+                }
+                let enabled = current && !preparing;
+                let to_top = std::mem::take(&mut edit.scroll_to_top);
+                columns(ui, to_top, |ui, part| match part {
+                    Part::Groups => group_list(ui, &edit, enabled, dirty, &scope, &mut actions),
+                    Part::Setup => group_form(ui, &mut edit, enabled, preparing, &scope, &mut actions),
+                    Part::Report => report_section(ui, &mut edit, enabled, &scope),
                 });
             });
         });
