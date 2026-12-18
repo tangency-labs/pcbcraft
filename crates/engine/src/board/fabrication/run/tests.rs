@@ -68,6 +68,22 @@ fn completed_check(session: &Session, params: &Value) -> CompletedCheck {
     panic!("fixture DRC did not complete");
 }
 
+#[test]
+fn captured_fabrication_run_marks_only_profile_limits_that_raised_a_minimum() {
+    let (mut session, content) = clean_fixture();
+    set_recipe(&mut session, &content);
+    let checked_revision = session.revision();
+    let clearance = crate::board::drc::DEFAULT_CLEARANCE_NM;
+    for (spacing, uses_rule_overrides) in [(clearance - 1, false), (clearance, false), (clearance + 1, true)] {
+        let profile = json!({"format":crate::board::fabrication_profile::CURRENT_FORMAT,"id":Uuid::from_u128(7),"revision":1,"name":"Standard",
+            "version_date":"2026-12-13","provenance":{"document":"Synthetic capability table"},"units":{"length":"nm","ratio":"1"},
+            "constraints":{"copper":{"min_copper_spacing_nm":spacing}}});
+        let completed = completed_check(&session, &json!({"board":content["board"],"fabrication_profile":profile}));
+        let captured = session.capture_fabrication_run(RECIPE, checked_revision, Some(&completed)).unwrap();
+        assert_eq!(captured.drc(), DrcFreshness::Clean { checked_revision, uses_rule_overrides });
+    }
+}
+
 /// A clean DRC records `Clean`, stays isolated in an already captured run across later edits,
 /// and turns `Stale` on any post-capture edit while a fresh check restores `Clean`.
 #[test]
