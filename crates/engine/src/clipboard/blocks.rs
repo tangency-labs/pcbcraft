@@ -1076,7 +1076,7 @@ impl BlockSource {
 
 enum PreparedOutcome {
     Captured(Value),
-    Preview(Value),
+    Preview(Value, Box<super::SchematicPastePreview>),
     Insert { candidate: Arc<Project>, highest: u64, next_revision: u64 },
 }
 
@@ -1089,6 +1089,14 @@ pub struct PreparedBlock {
 }
 
 impl PreparedBlock {
+    /// Disposable geometry for a dry-run cursor. Publication still requires a fresh insert at the click point.
+    pub fn cursor_preview(&self) -> Option<super::SchematicPastePreview> {
+        match &self.outcome {
+            PreparedOutcome::Preview(_, cursor) => Some((**cursor).clone()),
+            _ => None,
+        }
+    }
+
     /// Snapshot authority validated during preparation.
     pub fn source(&self) -> &BlockSource {
         &self.source
@@ -1108,7 +1116,7 @@ impl PreparedBlock {
     /// the complete wire frame against `MAX_REPLY_BYTES` before committing.
     pub fn reply(&self, session: &Session, inspect: bool) -> Value {
         match &self.outcome {
-            PreparedOutcome::Captured(report) | PreparedOutcome::Preview(report) => report.clone(),
+            PreparedOutcome::Captured(report) | PreparedOutcome::Preview(report, _) => report.clone(),
             PreparedOutcome::Insert { candidate, next_revision, .. } => {
                 if inspect {
                     session.inspect_candidate(candidate, *next_revision)
@@ -1227,7 +1235,8 @@ impl BlockJob {
                 }
                 if dry_run {
                     let preview = build_preview(&destination, &next, self.source.revision, id, version, name);
-                    PreparedOutcome::Preview(preview)
+                    let shown = next.for_sheet(sheet).ok_or_else(|| invalid("missing destination sheet"))?;
+                    PreparedOutcome::Preview(preview, Box::new(super::SchematicPastePreview::block(&destination, shown, at)))
                 } else {
                     let next_revision = (self.source.revision + 1).max(highest);
                     PreparedOutcome::Insert { candidate: Arc::new(next), highest, next_revision }
@@ -1363,7 +1372,7 @@ impl Session {
             return Err(CommandError::StaleRevision { current: self.revision() });
         }
         match prepared.outcome {
-            PreparedOutcome::Captured(report) | PreparedOutcome::Preview(report) => Ok(report),
+            PreparedOutcome::Captured(report) | PreparedOutcome::Preview(report, _) => Ok(report),
             PreparedOutcome::Insert { candidate, highest, .. } => {
                 let candidate = self.retain_allocation_watermark(candidate);
                 self.publish_change(candidate, highest);

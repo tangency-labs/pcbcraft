@@ -840,6 +840,9 @@ impl Tree<'_> {
                     if MenuItem::new("Rename Sheet…").named(&format!("{menu}:rename_sheet")).show(ui) {
                         self.picked = Some(Action::ManageSheet { command: pcbcraft_engine::sheets::RENAME_SHEET, sheet: Some(sheet) });
                     }
+                    if MenuItem::new("Save Sheet as Block…").named(&format!("{menu}:save_block")).enabled(self.can_save_block).show(ui) {
+                        self.picked = Some(Action::SaveBlock(sheet));
+                    }
                     if MenuItem::new("Delete Sheet…")
                         .named(&format!("{menu}:delete_sheet"))
                         .tool_icon(ToolIcon::Delete)
@@ -850,9 +853,6 @@ impl Tree<'_> {
                         self.picked = Some(Action::ManageSheet { command: pcbcraft_engine::sheets::DELETE_SHEET, sheet: Some(sheet) });
                     }
                     pcbcraft_chrome::menu::separator(ui);
-                    if MenuItem::new("Save as Block…").named(&format!("{menu}:save_block")).enabled(self.can_save_block).show(ui) {
-                        self.picked = Some(Action::SaveBlock(sheet));
-                    }
                     if MenuItem::new("Insert Block…").named(&format!("{menu}:insert_block")).enabled(self.can_insert_block).show(ui) {
                         self.picked = Some(Action::InsertBlock(sheet));
                     }

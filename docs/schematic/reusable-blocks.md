@@ -191,8 +191,9 @@ allocating IDs or modifying project state:
 
 - **Entry points**: **Save as Block…** and **Insert Block…** appear in the
   **Capture → Clipboard** ribbon group, the schematic canvas context menu
-  (inserting at the clicked grid point), and the Project Browser sheet context
-  menu. Right-clicking a hierarchy object also offers **Save as Block…**.
+  (defaulting to the clicked grid point), and the Project Browser sheet context
+  menu (where saving is called **Save Sheet as Block…**). Right-clicking a
+  hierarchy object also offers **Save as Block…**.
 - **Save as Block…**: opens a modal dialog to set the block name and choose
   between the active selection and the full addressed sheet. Capturing runs
   through `schematic.capture_block` without altering project revision, dirty
@@ -203,8 +204,10 @@ allocating IDs or modifying project state:
   runs `schematic.insert_block` with `dry_run: true` to display the engine
   preview (name, revision, object counts, generated references, net labels with
   scope and sheet, hierarchical ports, child sheets and free text notes)
-  alongside editable X/Y coordinates, leaves Cancel completely inert, and
-  applies the insertion in one undo step via `schematic.insert_block`.
+  alongside editable X/Y coordinates. Choose **Place** to move the preview
+  with the cursor, then click to insert or press Esc to cancel. Alternatively,
+  **Insert at X/Y** uses the displayed coordinates. Both paths validate the
+  final position and insert in one undo step via `schematic.insert_block`.
 - **Live MCP and Assistant**: open desktop editors expose
   `schematic.capture_block` and `schematic.insert_block` with headless parity.
   Capture, dry-run preview and insert preparation run off the editor thread;

@@ -20,13 +20,29 @@ impl Fragment {
         let mut policy = options.clone();
         policy.quarter_turns = 0;
         let (project, selected) = self.placed(destination, self.anchor, first_id, &policy)?;
-        let junctions = project.junctions.keys().filter(|id| !destination.junctions.contains_key(id)).copied().collect();
-        let labels = project.labels.iter().filter(|l| !destination.labels.iter().any(|old| old.id == l.id)).map(|l| l.id).collect();
-        let blocks = project.subsheets.iter().filter(|b| !destination.subsheets.iter().any(|old| old.id == b.id)).map(|b| b.id).collect();
-        Ok(SchematicPastePreview { project: Arc::new(project), anchor: self.anchor, selected, junctions, labels, blocks })
+        Ok(SchematicPastePreview::new(destination, project, self.anchor, selected))
     }
 }
 impl SchematicPastePreview {
+    pub(super) fn block(destination: &Project, project: Project, anchor: Point) -> Self {
+        let selected = Selection {
+            symbols: project.symbols.iter().skip(destination.symbols.len()).map(|s| s.id()).collect(),
+            wires: project.wires.iter().skip(destination.wires.len()).map(|w| w.id()).collect(),
+            net_labels: project.net_labels.iter().skip(destination.net_labels.len()).map(|l| l.object_id()).collect(),
+            texts: project.texts.iter().skip(destination.texts.len()).map(|t| t.object_id()).collect(),
+            graphics: project.graphics.iter().skip(destination.graphics.len()).map(|g| g.object_id()).collect(),
+            ..Default::default()
+        };
+        Self::new(destination, project, anchor, selected)
+    }
+
+    fn new(destination: &Project, project: Project, anchor: Point, selected: Selection) -> Self {
+        let junctions = project.junctions.keys().filter(|id| !destination.junctions.contains_key(id)).copied().collect();
+        let labels = project.labels.iter().filter(|l| !destination.labels.iter().any(|old| old.id == l.id)).map(|l| l.id).collect();
+        let blocks = project.subsheets.iter().filter(|b| !destination.subsheets.iter().any(|old| old.id == b.id)).map(|b| b.id).collect();
+        Self { project: Arc::new(project), anchor, selected, junctions, labels, blocks }
+    }
+
     /// Introduced flat objects on the addressed destination root, excluding child-sheet contents.
     pub fn selection(&self) -> &Selection {
         &self.selected

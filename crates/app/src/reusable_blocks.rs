@@ -134,6 +134,7 @@ pub(crate) struct InsertDraft {
     pub(crate) units: Unit,
     pub(crate) preview: Result<BlockPreview, String>,
     pub(crate) preview_target: Option<(i64, i64)>,
+    pub(super) cursor: Option<pcbcraft_engine::clipboard::SchematicPastePreview>,
     pub(crate) preview_job: Option<u64>,
     pub(crate) insert_job: Option<u64>,
     pub(crate) error: Option<String>,
@@ -142,7 +143,7 @@ pub(crate) struct InsertDraft {
 
 impl InsertDraft {
     /// Parse editable X and Y fields in the dialog's unit into nanometer coordinates.
-    fn parsed_point(&self) -> Result<Point, String> {
+    pub(super) fn parsed_point(&self) -> Result<Point, String> {
         let x_nm = parse_length(&self.x, self.units).map_err(|_| "Enter a valid X coordinate.".to_owned())?;
         let y_nm = parse_length(&self.y, self.units).map_err(|_| "Enter a valid Y coordinate.".to_owned())?;
         Ok(Point { x_nm, y_nm })
@@ -150,7 +151,10 @@ impl InsertDraft {
 
     /// Whether a ready preview and valid coordinates allow committing the block insertion.
     fn can_insert(&self) -> bool {
-        self.preview.is_ok() && self.parsed_point().is_ok() && self.preview_job.is_none() && self.insert_job.is_none()
+        self.preview.is_ok()
+            && self.parsed_point().is_ok_and(|p| self.preview_target == Some((p.x_nm, p.y_nm)))
+            && self.preview_job.is_none()
+            && self.insert_job.is_none()
     }
 
     /// Named cancel control handle reported by `editor.inspect` as this dialog's dismiss target.
@@ -901,6 +905,7 @@ impl PcbApp {
                     } else {
                         draft.preview = match result.and_then(|prepared| {
                             let prepared = prepared.ok_or_else(|| CommandError::Unavailable("Block preview canceled.".into()))?;
+                            draft.cursor = prepared.cursor_preview();
                             self.session.commit_block(prepared, false)
                         }) {
                             Ok(value) => serde_json::from_value::<BlockPreview>(value["block_preview"].clone())
@@ -1004,6 +1009,7 @@ impl PcbApp {
             units,
             preview: Err("Preparing block preview…".into()),
             preview_target: None,
+            cursor: None,
             preview_job: None,
             insert_job: None,
             error: None,
@@ -1189,6 +1195,7 @@ impl PcbApp {
         self.refresh_block_preview(ctx, &mut draft);
         let scope = format!("insert_block:{}:{}", draft.source.view().0, draft.sheet.id());
         let mut insert = false;
+        let mut place = false;
         let mut cancel = false;
         let preview_loading = draft.preview_job.is_some();
         let inserting = draft.insert_job.is_some();
@@ -1216,7 +1223,8 @@ impl PcbApp {
             ui.add_space(8.0);
             let can_insert = draft.can_insert() && !self.reusable_block_busy();
             ui.horizontal(|ui| {
-                if controls::named_button(ui, can_insert, "Insert Block", format!("{scope}:ok")).clicked() || (enter && can_insert) {
+                place = controls::named_button(ui, can_insert && draft.cursor.is_some(), "Place", format!("{scope}:place")).clicked();
+                if controls::named_button(ui, can_insert, "Insert at X/Y", format!("{scope}:ok")).clicked() || (enter && can_insert) {
                     insert = true;
                 }
                 if controls::named_button(ui, true, "Cancel", draft.dismiss_target()).clicked() {
@@ -1228,11 +1236,38 @@ impl PcbApp {
             self.reusable_block_files.cancel_job();
             return;
         }
+        if place {
+            let target = crate::editor_view::DocumentTarget::Sheet(draft.sheet);
+            if let Some(id) = self.views.open_document(draft.source.view(), target, &self.session)
+                && let Some(view) = self.views.view_mut(id)
+                && let Some(source) = view.input(&self.session)
+            {
+                view.cancel_gesture();
+                draft.source = source;
+                view.schematic.clipboard.block = Some(draft);
+                self.message = None;
+            } else {
+                draft.error = Some("Target sheet is no longer available.".into());
+                self.dialog = Dialog::InsertBlock(draft);
+            }
+            return;
+        }
         if !insert {
             self.refresh_block_preview(ctx, &mut draft);
             self.dialog = Dialog::InsertBlock(draft);
             return;
         }
+        if let Ok(point) = draft.parsed_point() {
+            self.commit_block_at(ctx, draft, point);
+        } else {
+            self.dialog = Dialog::InsertBlock(draft);
+        }
+    }
+
+    /// Both exact coordinates and cursor clicks require authoritative validation at the final point.
+    pub(super) fn commit_block_at(&mut self, ctx: &Context, mut draft: Box<InsertDraft>, point: Point) {
+        draft.x = edit_label(point.x_nm, draft.units);
+        draft.y = edit_label(point.y_nm, draft.units);
         if self.session.scope() == SessionScope::ReadOnly {
             draft.error = Some("This project is read-only.".into());
             self.dialog = Dialog::InsertBlock(draft);
@@ -1243,14 +1278,6 @@ impl PcbApp {
             self.dialog = Dialog::InsertBlock(draft);
             return;
         }
-        let point = match draft.parsed_point() {
-            Ok(point) => point,
-            Err(error) => {
-                draft.error = Some(error);
-                self.dialog = Dialog::InsertBlock(draft);
-                return;
-            }
-        };
         let Some(before_project) = self.session.project().and_then(|p| p.for_sheet(draft.sheet)) else {
             draft.error = Some("Target sheet is no longer available.".into());
             self.dialog = Dialog::InsertBlock(draft);

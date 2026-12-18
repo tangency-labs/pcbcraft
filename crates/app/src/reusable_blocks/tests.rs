@@ -706,6 +706,34 @@ fn selection_scope_and_validation_errors_keep_dialogs_safe() {
     click_handle(&mut h, &format!("{insert_scope}:cancel"));
     assert!(matches!(h.state().dialog, Dialog::None));
 
+    // Place reuses the paste cursor; neither entering it nor pressing Escape changes the project.
+    let mut dest = harness_with_project("Block cursor");
+    let target = dest.state().session.project().unwrap().sheet_target();
+    let place = format!("insert_block:{}:{}:place", dest.state().views.active.id().0, target.id());
+    let before = dest.state().session.snapshot().unwrap();
+    for cancel in [true, false] {
+        let ctx = dest.ctx.clone();
+        dest.state_mut().begin_insert_block_active(&ctx, None);
+        dest.state_mut().reusable_block_files.complete_open_for_test(Ok(Outcome::Loaded { text: sel_text.clone() })).unwrap();
+        dest.step();
+        wait_for_block_job(&mut dest);
+        click_handle(&mut dest, &place);
+        assert!(dest.state().views.active.schematic.clipboard.active());
+        assert!(Arc::ptr_eq(&before, &dest.state().session.snapshot().unwrap()));
+        if cancel {
+            press_escape(&mut dest);
+            assert!(!dest.state().views.active.schematic.clipboard.active());
+            assert!(Arc::ptr_eq(&before, &dest.state().session.snapshot().unwrap()));
+        } else {
+            let rect = dest.get_by_label("Schematic canvas").rect();
+            let at = dest.state().views.active.camera.screen(Point { x_nm: 12 * GRID_NM, y_nm: 8 * GRID_NM }, rect);
+            crate::tests::click_canvas_at(&mut dest, at);
+            wait_for_block_job(&mut dest);
+            assert!(!dest.state().views.active.schematic.clipboard.active());
+            assert_eq!(dest.state().session.project().unwrap().symbols().len(), 1);
+        }
+    }
+
     // Valid `.pcblock` with unparseable X coordinate disables Insert Block button.
     let ctx = h.ctx.clone();
     h.state_mut().begin_insert_block_active(&ctx, None);
