@@ -622,7 +622,7 @@ struct ProjectDocument {
     assembly_variants: Option<Vec<Uuid>>,
     #[serde(default, deserialize_with = "present")]
     model_storage: Option<crate::part_instances::model_storage::Stored>,
-    /// Project/78 only, which requires it: how page references are shown.
+    /// How page references are shown. Required in project/78, optional in project/79.
     #[serde(default, deserialize_with = "present")]
     page_references: Option<crate::page_references::Settings>,
     /// Project/75 and later: true when the Simulation setup document exists, otherwise omitted.
@@ -1100,7 +1100,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         }
         (true, false) | (false, true) => {
             return Err(format!(
-                "{SIMULATION_SETUP_PATH} and {SIMULATION_SETUP_PROJECT_FORMAT}, or simulation_setup in {CLASS_THERMAL_PROJECT_FORMAT} and {PAGE_REFERENCE_PROJECT_FORMAT}, require each other."
+                "{SIMULATION_SETUP_PATH} and a setup declaration ({SIMULATION_SETUP_PROJECT_FORMAT} or simulation_setup: true in {CLASS_THERMAL_PROJECT_FORMAT}, {ALTERNATES_PROJECT_FORMAT}, {PAGE_REFERENCE_PROJECT_FORMAT} or {PLACEMENT_COLUMNS_PROJECT_FORMAT}) require each other."
             ));
         }
         (false, false) => Default::default(),
