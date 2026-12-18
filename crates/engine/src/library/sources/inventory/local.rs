@@ -1,6 +1,6 @@
 //! Immutable project revisions, independent of writable source folders.
 use super::*;
-use crate::library::parts::{ManufacturerPart, PartDefinition};
+use crate::library::parts::{Category, ManufacturerPart, PartDefinition};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -18,6 +18,9 @@ pub(crate) struct LocalLibrary {
     items: Vec<Revision>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     git_pins: Vec<GitPin>,
+    // Unlike a resolved part, a standalone symbol stores only a binding, not its schema.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    symbol_categories: Vec<Category>,
     /// Byte counts keyed by digest for external footprint assets. Locators stay on the bodies.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     linked_sizes: BTreeMap<String, u64>,
@@ -76,9 +79,27 @@ impl Catalog {
         if !self.sources.values().any(|s| s.git.is_some()) && next.local_library.git_pins.is_empty() {
             return;
         }
-        let Ok(inventory) = Inventory::from_project(next) else {
+        let Ok(mut inventory) = Inventory::from_project(next) else {
             return;
         };
+        let prior = before.and_then(|p| Inventory::from_project(p).ok());
+        let mut categories = BTreeMap::new();
+        for component in next.components().filter(|c| c.part.is_none()) {
+            let Some(binding) = &component.definition.category else { continue };
+            let reference = &binding.definition;
+            let key = category_key(reference);
+            // Reuse the project copy even offline or after its source has moved on. Never
+            // attach a newly registered source to an old placement on an unrelated edit.
+            let existing = inventory.item(&key).or_else(|| prior.as_ref()?.item(&key)).and_then(Item::category);
+            let unchanged = before
+                .and_then(|p| p.components.get(&component.ordinal))
+                .is_some_and(|old| old.part.is_none() && old.definition.category == component.definition.category);
+            let Some(category) = existing.or_else(|| (!unchanged).then(|| self.category(reference).ok()).flatten()) else { continue };
+            if binding.validate_category(&category).is_ok() && inventory.insert(Definition::Category(category.clone()), component.reference()).is_ok()
+            {
+                categories.insert(key, category);
+            }
+        }
         let mut pins: BTreeMap<_, _> = next
             .local_library
             .git_pins
@@ -86,7 +107,6 @@ impl Catalog {
             .filter(|p| inventory.item_digest(&p.key).as_ref() == Some(&p.definition_sha256))
             .map(|p| (p.key.clone(), p.clone()))
             .collect();
-        let prior = before.and_then(|p| Inventory::from_project(p).ok());
         for entry in inventory.entries() {
             let key = &entry.item.key;
             if pins.contains_key(key) || prior.as_ref().is_some_and(|p| p.item(key).is_some()) {
@@ -113,16 +133,26 @@ impl Catalog {
             pin.provenance_sha256 = pin.fingerprint();
             pins.insert(key.clone(), pin);
         }
+        let categories: Vec<_> = categories.into_iter().filter(|(key, _)| pins.contains_key(key)).map(|(_, category)| (*category).clone()).collect();
         let pins: Vec<_> = pins.into_values().collect();
-        if next.local_library.git_pins != pins {
+        if next.local_library.git_pins != pins || next.local_library.symbol_categories != categories {
             let local = Arc::make_mut(&mut Arc::make_mut(next).local_library);
             local.format = LocalLibrary::FORMAT.into();
             local.git_pins = pins;
+            local.symbol_categories = categories;
         }
     }
 }
 
+fn category_key(reference: &Reference) -> Key {
+    Key { library: reference.library.clone(), kind: Kind::Category, id: reference.id.clone(), revision: reference.revision }
+}
+
 impl LocalLibrary {
+    pub(super) fn categories(&self) -> BTreeMap<Reference, Arc<Category>> {
+        self.symbol_categories.iter().map(|category| (category.reference(), Arc::new(category.clone()))).collect()
+    }
+
     const FORMAT: &'static str = "pcbcraft-project-library/1";
     pub(super) fn owned_libraries(&self) -> impl Iterator<Item = &str> {
         self.items.iter().map(|revision| revision.key.library.as_str())
@@ -148,6 +178,9 @@ impl LocalLibrary {
         if records.format != Self::FORMAT
             || records.git_pins.len() > 65536
             || records.git_pins.iter().any(|pin| !seen.insert(&pin.key) || !pin.valid())
+            || records.symbol_categories.len() > records.git_pins.len()
+            || records.symbol_categories.iter().any(|c| !seen.contains(&category_key(&c.reference())))
+            || records.categories().len() != records.symbol_categories.len()
             || records.is_empty()
             || records.items.len() > 65536
             || records.linked_sizes.len() > 65536
@@ -211,7 +244,12 @@ impl Inventory {
     }
 
     pub(super) fn validate_git_pins(&self, local: &LocalLibrary) -> Result<(), String> {
-        if local.git_pins.iter().any(|pin| self.item_digest(&pin.key).as_ref() != Some(&pin.definition_sha256)) {
+        if local.git_pins.iter().any(|pin| self.item_digest(&pin.key).as_ref() != Some(&pin.definition_sha256))
+            || local
+                .symbol_categories
+                .iter()
+                .any(|category| self.item(&category_key(&category.reference())).and_then(Item::category).as_deref() != Some(category))
+        {
             return Err("Git provenance does not match the project definition.".into());
         }
         Ok(())

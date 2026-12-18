@@ -1562,10 +1562,25 @@ impl Catalog {
     // Compare individual consumers so a pre-existing broken reference cannot block repairs.
     fn check_git_consumers(&self, replaced: &str, candidate: &Self) -> Result<(), CommandError> {
         for (id, peer) in &self.sources {
-            if id == replaced || !self.source_available(id) {
+            if !self.source_available(id) {
                 continue;
             }
             for item in &peer.items {
+                // A symbol may arrive before its category in a split library. Protect only
+                // bindings that already resolve, including symbols retained by this refresh.
+                if let Some(symbol) = item.symbol()
+                    && let Some(binding) = &symbol.category
+                    && (id != replaced || candidate.item(&item.key).is_ok())
+                    && self.category(&binding.definition).and_then(|category| binding.validate_category(&category)).is_ok()
+                {
+                    candidate
+                        .category(&binding.definition)
+                        .and_then(|category| binding.validate_category(&category))
+                        .map_err(CommandError::InvalidParams)?;
+                }
+                if id == replaced {
+                    continue;
+                }
                 if let Some(part) = item.part()
                     && self.resolve_part(&part.reference()).is_ok()
                 {
