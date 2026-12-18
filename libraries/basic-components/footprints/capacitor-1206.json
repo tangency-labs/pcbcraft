@@ -1,0 +1,92 @@
+{
+  "format": "pcbcraft-footprint/1",
+  "library": "basic-components",
+  "id": "capacitor-1206",
+  "revision": 1,
+  "name": "Capacitor 1206 (3216 metric)",
+  "license": "MIT OR Apache-2.0",
+  "source": {
+    "kind": "original",
+    "reference": "https://ele.kyocera.com/en/product/capacitor/ceramic/mlcc-handling/mounting-01/",
+    "locator": "3216 / EIA 1206, nominal L=3.2 mm; a=2.2, b=1.2, c=1.6 mm; PCBcraft rounded pads, courtyard and silk"
+  },
+  "pads": [
+    {
+      "number": "1",
+      "center": {
+        "x_nm": -1700000,
+        "y_nm": 0
+      },
+      "width_nm": 1200000,
+      "height_nm": 1600000,
+      "rotation": 0,
+      "shape": "rounded_rectangle",
+      "copper": "component_side",
+      "corner_radius_nm": 300000
+    },
+    {
+      "number": "2",
+      "center": {
+        "x_nm": 1700000,
+        "y_nm": 0
+      },
+      "width_nm": 1200000,
+      "height_nm": 1600000,
+      "rotation": 0,
+      "shape": "rounded_rectangle",
+      "copper": "component_side",
+      "corner_radius_nm": 300000
+    }
+  ],
+  "graphics": [
+    {
+      "purpose": "fabrication",
+      "center": {
+        "x_nm": 0,
+        "y_nm": 0
+      },
+      "width_nm": 3200000,
+      "height_nm": 1600000,
+      "rotation": 0
+    },
+    {
+      "purpose": "courtyard",
+      "center": {
+        "x_nm": 0,
+        "y_nm": 0
+      },
+      "width_nm": 5100000,
+      "height_nm": 2100000,
+      "rotation": 0
+    }
+  ],
+  "reference": "pcbcraft-technical-1",
+  "silkscreen": [
+    {
+      "points": [
+        {
+          "x_nm": -1100000,
+          "y_nm": -1150000
+        },
+        {
+          "x_nm": 1100000,
+          "y_nm": -1150000
+        }
+      ],
+      "closed": false
+    },
+    {
+      "points": [
+        {
+          "x_nm": -1100000,
+          "y_nm": 1150000
+        },
+        {
+          "x_nm": 1100000,
+          "y_nm": 1150000
+        }
+      ],
+      "closed": false
+    }
+  ]
+}

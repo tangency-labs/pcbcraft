@@ -5,12 +5,13 @@ use pcbcraft_engine::{
     persistence::{ENTRY_POINT, Encoding, decode_documents, decode_packed, read_bytes},
 };
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, File, OpenOptions, TryLockError},
     path::{Path, PathBuf},
     sync::Arc,
 };
 
 mod bound;
+pub use bound::{ExternalOutput, PreviewFolder, output_filename};
 pub mod conversion;
 mod folder;
 pub mod in_place;
@@ -18,7 +19,13 @@ pub mod kicad;
 pub mod layout;
 pub mod library;
 pub mod recovery;
-pub use folder::{load, load_with_upgrade, save, trash_archived_folder};
+pub use folder::{RECOVERY_PENDING, load, load_with_upgrade, save, trash_archived_folder};
+#[cfg(test)]
+mod class_thermal_tests;
+#[cfg(test)]
+mod model_format_tests;
+#[cfg(test)]
+mod model_storage_tests;
 mod trash;
 
 /// Return the plain `C:\…` spelling of a Windows `\\?\C:\…` path when Windows reads that spelling
@@ -106,6 +113,46 @@ fn share_spelling(given: &Path, canonical: &Path, same_folder: &dyn Fn(&Path) ->
 #[cfg(windows)]
 const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
 
+/// Held for writing by a test that runs a child process, and for reading by a refused lock
+/// attempt in this crate. A new child holds copies of all open files of the test binary until its
+/// exec closes them, so a lock that another test closed and takes again can still look held.
+#[cfg(test)]
+static SPAWNING: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+/// Make a refused lock attempt in this test binary wait while a test runs a child process, then
+/// try again. Hold the guard until the child is reaped: `Command::spawn` can return before the
+/// child has closed its copies. A test that panicked while holding it must not block the others.
+#[cfg(test)]
+pub(crate) fn spawning() -> std::sync::RwLockWriteGuard<'static, ()> {
+    SPAWNING.write().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Run a lock `attempt`. Under test, a refused attempt waits for a running child process (see
+/// `spawning`) and tries once more, so the wait never delays a lock that is free, such as the
+/// folder gate a recovery discard takes within its deadline.
+fn retry_after_children(attempt: impl Fn() -> Result<(), TryLockError>) -> Result<(), TryLockError> {
+    let result = attempt();
+    #[cfg(test)]
+    if result.is_err() {
+        let _spawning = SPAWNING.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        return attempt();
+    }
+    result
+}
+
+/// Try to lock `file` exclusively without waiting, as [`File::try_lock`]. Under test, a refusal
+/// is checked again after a running child process ends (see `retry_after_children`).
+pub(crate) fn try_lock(file: &File) -> Result<(), TryLockError> {
+    retry_after_children(|| file.try_lock())
+}
+
+/// Try to take a shared lock on `file` without waiting, as [`File::try_lock_shared`]. Under
+/// test, a refusal is checked again after a running child process ends (see
+/// `retry_after_children`).
+pub(crate) fn try_lock_shared(file: &File) -> Result<(), TryLockError> {
+    retry_after_children(|| file.try_lock_shared())
+}
+
 /// Open the sibling save lock at `path` for reading and writing, creating it if it's missing and
 /// never truncating it. It serializes writers of a folder or archive and is kept after they finish.
 /// On Windows a new lock file is created hidden, as its leading dot hides it on Linux and macOS;
@@ -135,22 +182,31 @@ pub fn open_archive_save_lock(path: &Path) -> std::io::Result<File> {
 /// Open a folder, its project.json entry point, or a packed archive.
 /// Interrupted folder saves recover under the writer lock before any documents are adopted.
 pub fn open(path: &Path) -> Result<Arc<Project>, String> {
-    open_with(path, load)
+    let (project, folder) = read_project_with(path, |root| Ok((load(root)?, root.to_owned())))?;
+    let mut project = pcbcraft_engine::persistence::prepare_opened(project)?;
+    kicad::restore_links(&mut project, folder.as_deref().unwrap_or(path), None);
+    Ok(project)
 }
 
 /// Read a disposable preview without creating locks, recovering interrupted saves, or writing
 /// project data. Busy, invalid or recovery-pending projects return an error for a placeholder.
 pub fn preview(path: &Path) -> Result<Arc<Project>, String> {
-    open_with(path, folder::preview)
+    let (project, _) = read_project_with(path, |root| Ok((folder::preview(root)?, ())))?;
+    pcbcraft_engine::persistence::prepare_opened(project)
 }
 
-/// Share bounded format detection and decoding while the caller selects recovery or read-only I/O.
-fn open_with(path: &Path, folder: fn(&Path) -> Result<pcbcraft_engine::persistence::Documents, String>) -> Result<Arc<Project>, String> {
-    pcbcraft_engine::persistence::prepare_opened(read_project_with(path, folder)?)
+/// Preview a project and return the folder the storage reader used, if it was a split project.
+/// Packed archives do not have a folder root, even if the archive is named `project.pc`.
+pub fn preview_with_folder_root(path: &Path) -> Result<(Arc<Project>, Option<PreviewFolder>), String> {
+    let (project, folder_root) = read_project_with(path, folder::bound_preview)?;
+    Ok((pcbcraft_engine::persistence::prepare_opened(project)?, folder_root))
 }
 
-/// Keep raw document validation separate from opening upgrades and disk publication.
-fn read_project_with(path: &Path, folder: fn(&Path) -> Result<pcbcraft_engine::persistence::Documents, String>) -> Result<Arc<Project>, String> {
+/// Detect the native layout and decode its bounded documents, using the caller's folder I/O policy.
+fn read_project_with<T>(
+    path: &Path,
+    folder: impl Fn(&Path) -> Result<(pcbcraft_engine::persistence::Documents, T), String>,
+) -> Result<(Arc<Project>, Option<T>), String> {
     let name = path.file_name().ok_or("Project path has no filename")?;
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     // Canonical so the desktop and CLI agree on one path. Errors name the spelling people chose
@@ -160,25 +216,29 @@ fn read_project_with(path: &Path, folder: fn(&Path) -> Result<pcbcraft_engine::p
 }
 
 /// Read the project at the canonical `path` that [`read_project_with`] resolved for `name`.
-fn read_resolved(
+fn read_resolved<T>(
     path: &Path,
     name: &std::ffi::OsStr,
-    folder: fn(&Path) -> Result<pcbcraft_engine::persistence::Documents, String>,
-) -> Result<Arc<Project>, String> {
+    folder: impl Fn(&Path) -> Result<(pcbcraft_engine::persistence::Documents, T), String>,
+) -> Result<(Arc<Project>, Option<T>), String> {
+    let split = |root: PathBuf| {
+        let (documents, binding) = folder(&root)?;
+        decode_documents(&documents).map(|project| (project, Some(binding)))
+    };
     let parent = path.parent().ok_or("Project path has no parent folder")?.to_path_buf();
     // Recent history may still point at the entry removed by a completed migration.
     if name == "project.pc"
         && matches!(fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
         && parent.join(ENTRY_POINT).try_exists().map_err(|e| e.to_string())?
     {
-        return decode_documents(&folder(&parent)?);
+        return split(parent);
     }
     if (name == ENTRY_POINT || name == "project.pc") && parent.join(".pcbcraft-save").try_exists().map_err(|e| e.to_string())? {
-        return decode_documents(&folder(&parent)?);
+        return split(parent);
     }
     let metadata = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
     if metadata.is_dir() {
-        return decode_documents(&folder(path)?);
+        return split(path.to_path_buf());
     }
     if !metadata.is_file() {
         return Err("Project path is not a regular file or directory.".to_owned());
@@ -186,12 +246,17 @@ fn read_resolved(
     let bytes = read_bytes(File::open(path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     if Encoding::detect(&bytes) == Encoding::Json {
         if name == ENTRY_POINT || name == "project.pc" {
-            return decode_documents(&folder(&parent)?);
+            return split(parent);
         }
         return Err(pcbcraft_engine::persistence::UNSUPPORTED_PROJECT_LAYOUT.to_owned());
     }
-    decode_packed(&bytes).map(|packed| packed.project)
+    decode_packed(&bytes).map(|packed| (packed.project, None))
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod power_cut_guest;
+#[cfg(test)]
+mod power_loss;
 
 #[cfg(test)]
 mod tests {
@@ -475,7 +540,7 @@ mod tests {
         let documents = encode_documents(original.clone()).unwrap();
         save(&root, None, &documents, &mut |_| Ok(())).unwrap();
         let lock = fs::OpenOptions::new().read(true).write(true).open(dir.path().join(".project.pcbcraft-lock")).unwrap();
-        lock.try_lock().unwrap();
+        crate::try_lock(&lock).unwrap();
         assert!(preview(&root).is_err());
         lock.unlock().unwrap();
         let changed = encode_documents(Arc::new(original.renamed("Changed").unwrap())).unwrap();
@@ -509,7 +574,7 @@ mod tests {
         save(&root, None, &documents, &mut |_| Ok(())).unwrap();
         assert!(!hidden(&earlier));
         let held = open_lock_file(&earlier).unwrap();
-        held.try_lock().unwrap();
+        crate::try_lock(&held).unwrap();
         assert!(open(&root).unwrap_err().contains("Could not lock"));
         held.unlock().unwrap();
         assert_eq!(encode_documents(open(&root).unwrap()).unwrap(), documents);

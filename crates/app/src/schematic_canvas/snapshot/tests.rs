@@ -1,0 +1,255 @@
+use super::*;
+use pcbcraft_engine::Session;
+use serde_json::json;
+
+const MM: i64 = 1_000_000;
+
+/// Run one edit at the current revision.
+fn run(s: &mut Session, command: &str, mut params: serde_json::Value) {
+    params["expected_revision"] = json!(s.revision());
+    s.execute(command, &params).unwrap_or_else(|error| panic!("{command}: {error}"));
+}
+
+/// A sheet with every kind of object an agent has to see: parts with text, a wire, a net label, a
+/// no-connect mark, a note and a drawn rectangle.
+fn sheet() -> Session {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"name": "Picture"})).unwrap();
+    let g = GRID_NM;
+    run(&mut s, "schematic.place_symbol", json!({"definition": "resistor", "x_nm": 0, "y_nm": 0}));
+    run(&mut s, "schematic.place_symbol", json!({"definition": "capacitor", "x_nm": 20 * g, "y_nm": 0, "rotation": 90}));
+    let (pins, part) = {
+        let project = s.project().unwrap();
+        let [a, b] = project.symbols() else { panic!("two symbols") };
+        ([a.id(), b.id()], b.component_id())
+    };
+    run(&mut s, "schematic.connect_pins", json!({"from": {"symbol": pins[0], "terminal": "2"}, "to": {"symbol": pins[1], "terminal": "1"}}));
+    run(&mut s, "schematic.set_no_connect", json!({"target": {"part": part, "terminal": "2"}, "marked": true}));
+    run(&mut s, "schematic.place_net_label", json!({"name": "OUT", "x_nm": 30 * g, "y_nm": 10 * g, "style": "global"}));
+    run(&mut s, "schematic.place_text", json!({"text": "Check this", "x_nm": -10 * g, "y_nm": 12 * g}));
+    let corner = |x: i64, y: i64| json!({"x_nm": x * g, "y_nm": y * g});
+    run(&mut s, "schematic.place_graphic", json!({"shape": {"kind": "rectangle", "start": corner(-12, -8), "end": corner(28, 16)}}));
+    s
+}
+
+fn begin(ctx: &egui::Context) -> egui::RawInput {
+    pcbcraft_chrome::install(ctx);
+    pcbcraft_chrome::theme::apply_theme(ctx, false, None);
+    egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200., 800.))), ..Default::default() }
+}
+
+fn shapes(mut output: egui::FullOutput) -> Vec<egui::epaint::ClippedShape> {
+    output.textures_delta.clear();
+    output.shapes.retain(|shape| !matches!(shape.shape, egui::Shape::Noop));
+    output.shapes
+}
+
+/// The picture is the editor's own drawing: for one view, the same shapes, text and arcs in the
+/// same order as an editor canvas with nothing selected.
+#[test]
+fn a_picture_paints_what_the_editor_paints() {
+    let session = sheet();
+    let project = session.snapshot().unwrap();
+    let mut camera = Camera::default();
+    camera.frame_sheet(&project, None, Rect::from_min_size(Pos2::ZERO, vec2(1200., 800.)), 4.0);
+
+    let editor = egui::Context::default();
+    let input = begin(&editor);
+    let display = Display { opacity: 0, outside_paper: false, appearance: Default::default() };
+    let mut view = camera.clone();
+    let mut canvas = Rect::NOTHING;
+    let shown = shapes(editor.run_ui(input, |ui| {
+        canvas = ui.available_rect_before_wrap();
+        let _ = show(
+            ui,
+            &project,
+            &Default::default(),
+            session.revision(),
+            crate::editor_view::ViewId(1),
+            &mut view,
+            &mut OverlapCache::default(),
+            &mut PreviewCache::default(),
+            None,
+            &Selection::default(),
+            None,
+            false,
+            None,
+            None,
+            &Selection::default(),
+            None,
+            &[],
+            &[],
+            Default::default(),
+            true,
+            true,
+            Navigation::default(),
+            display,
+            true,
+            false,
+            pcbcraft_chrome::units::Unit::Mil,
+            &Draft::default(),
+            "Schematic canvas",
+            None,
+            &crate::keymap::Keymap::default(),
+            None,
+        );
+    }));
+
+    let picture = egui::Context::default();
+    picture.begin_pass(begin(&picture));
+    paint(&picture.layer_painter(egui::LayerId::background()).with_clip_rect(canvas), &project, &camera, canvas);
+    let painted = shapes(picture.end_pass());
+    assert!(painted.len() > 40, "{} shapes", painted.len());
+    assert_eq!(painted.len(), shown.len());
+    for (index, (painted, shown)) in painted.iter().zip(&shown).enumerate() {
+        assert_eq!(painted, shown, "shape {index}");
+    }
+}
+
+/// A region fills the image and is reported with the margin its proportions leave; the whole
+/// sheet is framed without one.
+#[test]
+fn a_region_is_framed_exactly_and_reported() {
+    let project = sheet().snapshot().unwrap();
+    let region = [Point { x_nm: -10 * MM, y_nm: -10 * MM }, Point { x_nm: 30 * MM, y_nm: 10 * MM }];
+    let close = |shown: [Point; 2], expected: [i64; 4]| {
+        let shown = [shown[0].x_nm, shown[0].y_nm, shown[1].x_nm, shown[1].y_nm];
+        assert!(shown.iter().zip(expected).all(|(a, b)| a.abs_diff(b) < 20_000), "{shown:?} {expected:?}");
+    };
+    // Twice as wide as high, so a square image shows more above and below.
+    let wide = render_sheet(&project, Some(region), [400, 200], false).unwrap();
+    close(wide.region, [-10 * MM, -10 * MM, 30 * MM, 10 * MM]);
+    assert!(wide.component_text);
+    let square = render_sheet(&project, Some(region), [200, 200], false).unwrap();
+    close(square.region, [-10 * MM, -20 * MM, 30 * MM, 20 * MM]);
+
+    let whole = render_sheet(&project, None, DEFAULT_SIZE, false).unwrap();
+    let [min, max] = project.page().unwrap().corners();
+    assert!(whole.region[0].x_nm < min.x_nm && whole.region[0].y_nm < min.y_nm);
+    assert!(whole.region[1].x_nm > max.x_nm && whole.region[1].y_nm > max.y_nm);
+    assert!(whole.component_text, "the default size reads on A4");
+    assert!(!render_sheet(&project, None, [400, 283], false).unwrap().component_text);
+
+    for region in [[region[1], region[0]], [region[0], region[0]]] {
+        assert!(render_sheet(&project, Some(region), [200, 200], false).is_err());
+    }
+}
+
+/// However small the image is, it shows all of the requested area.
+#[test]
+fn small_pictures_show_everything() {
+    let project = sheet().snapshot().unwrap();
+    let page = project.page().unwrap().corners();
+    let large = [Point { x_nm: -900 * MM, y_nm: -900 * MM }, Point { x_nm: 900 * MM, y_nm: 900 * MM }];
+    for size in [[64, 64], [8, 8], [1, 1]] {
+        for (region, all) in [(Some(large), large), (None, page)] {
+            let [min, max] = render_sheet(&project, region, size, false).unwrap().region;
+            // Single precision leaves the edges within a thousandth of the area.
+            let slack = (max.x_nm - min.x_nm) / 1000;
+            assert!(min.x_nm <= all[0].x_nm + slack && min.y_nm <= all[0].y_nm + slack, "{size:?} {min:?} {all:?}");
+            assert!(max.x_nm >= all[1].x_nm - slack && max.y_nm >= all[1].y_nm - slack, "{size:?} {max:?} {all:?}");
+        }
+    }
+}
+
+/// A source's value is drawn beside it, as in an editor without simulation settings.
+#[test]
+fn source_values_are_drawn() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"name": "Source"})).unwrap();
+    let source = s.libraries().latest_symbol("simulation", "voltage-source").unwrap();
+    let digest = pcbcraft_engine::library::sources::symbol_digest(&source).unwrap();
+    run(
+        &mut s,
+        "schematic.place_symbol",
+        json!({"library": "simulation", "definition": "voltage-source", "definition_revision": source.revision(),
+            "definition_digest": digest, "x_nm": 0, "y_nm": 0}),
+    );
+    let project = s.snapshot().unwrap();
+    let ctx = egui::Context::default();
+    ctx.begin_pass(begin(&ctx));
+    let rect = Rect::from_min_size(Pos2::ZERO, vec2(400., 400.));
+    paint(&ctx.layer_painter(egui::LayerId::background()), &project, &Camera::default(), rect);
+    let drawn = shapes(ctx.end_pass());
+    assert!(drawn.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text().contains("Pulse 0–5 V"))));
+}
+
+/// Both themes draw ink on their own paper, and the same input gives the same pixels.
+#[test]
+fn pictures_are_repeatable_in_both_themes() {
+    let project = sheet().snapshot().unwrap();
+    let region = Some([Point { x_nm: -15 * MM, y_nm: -10 * MM }, Point { x_nm: 45 * MM, y_nm: 20 * MM }]);
+    let [light, dark] = [false, true].map(|dark| render_sheet(&project, region, [600, 300], dark).unwrap().image);
+    assert_eq!(render_sheet(&project, region, [600, 300], false).unwrap().image, light);
+    let brightness =
+        |image: &Image| image.rgba().as_chunks::<4>().0.iter().map(|[r, g, b, _]| u64::from(*r) + u64::from(*g) + u64::from(*b)).sum::<u64>();
+    assert!(brightness(&light) > brightness(&dark));
+}
+
+/// A region as wide as the coordinate range is framed whole: each edge lands on the picture's.
+#[test]
+fn the_widest_region_is_framed_whole() {
+    let session = sheet();
+    let project = session.snapshot().unwrap();
+    let rect = Rect::from_min_size(Pos2::ZERO, vec2(400., 400.));
+    let corner = |nm| Point { x_nm: nm, y_nm: nm };
+    let mut camera = Camera::default();
+    camera.frame_sheet(&project, Some([corner(-REGION_LIMIT_NM), corner(REGION_LIMIT_NM)]), rect, 4.0);
+    for (nm, edge) in [(-REGION_LIMIT_NM, 0.), (REGION_LIMIT_NM, 400.)] {
+        let at = camera.screen(corner(nm), rect);
+        assert!((at.x - edge).abs() < 1. && (at.y - edge).abs() < 1., "{at:?}");
+    }
+}
+
+/// A name moved far from its label or symbol is in the picture, whichever way its owner is turned.
+#[test]
+fn names_far_from_their_owner_are_framed() {
+    let offset = json!({"x_nm": 900 * MM, "y_nm": 300 * MM});
+    let text = json!({"offset": offset, "visible": true, "show_name": false, "rotation": 0, "align": "start", "height_nm": 5 * MM});
+    let rect = Rect::from_min_size(Pos2::ZERO, vec2(1200., 800.));
+    let framed = |session: &Session| {
+        let project = session.snapshot().unwrap();
+        let mut camera = Camera::default();
+        camera.frame_sheet(&project, None, rect, 4.0);
+        (project, camera)
+    };
+    // The last name is a short variable for a long text.
+    for (rotation, written) in [(0, "FAR_AWAY"), (90, "FAR_AWAY"), (180, "FAR_AWAY"), (270, "FAR_AWAY"), (0, "${SIGNAL}")] {
+        let mut session = sheet();
+        run(&mut session, pcbcraft_engine::parameters::SET, json!({"scope": "project", "name": "SIGNAL", "value": "W".repeat(100)}));
+        let label = json!({"name": written, "x_nm": 0, "y_nm": 20 * GRID_NM, "style": "local", "rotation": rotation, "text": text});
+        run(&mut session, "schematic.place_net_label", label);
+        let (project, camera) = framed(&session);
+        let label = project.net_labels().iter().find(|label| label.name == written).unwrap();
+        let ctx = egui::Context::default();
+        let mut name = None;
+        shapes(ctx.run_ui(begin(&ctx), |ui| {
+            let (at, step) = (camera.screen(label.at, rect), camera.unit_step());
+            let (style, text) = (crate::net_labels::visual(label), crate::net_labels::visual_text(label, step));
+            name =
+                pcbcraft_chrome::net_label::name_ink(ui.painter(), at, &project.resolved_net_name(&label.name), style, rotation, step, text.as_ref());
+        }));
+        let bounds = name.unwrap().bounds;
+        assert!(rect.contains_rect(bounds), "{written} turned {rotation}: {bounds:?}");
+    }
+    let mut session = sheet();
+    let symbol = session.project().unwrap().symbols()[0].id();
+    run(&mut session, pcbcraft_engine::SET_SYMBOL_FIELDS, json!({"symbol": symbol, "field_layout": {"reference": text}}));
+    let (project, camera) = framed(&session);
+    let at = project.symbols()[0].position;
+    let moved = camera.screen(Point { x_nm: at.x_nm + 900 * MM, y_nm: at.y_nm + 300 * MM }, rect);
+    assert!(rect.contains(moved), "{moved:?}");
+}
+
+/// A region that reaches past where anything can be placed is refused on either axis.
+#[test]
+fn a_region_off_the_sheet_is_refused() {
+    let session = sheet();
+    let project = session.snapshot().unwrap();
+    let at = |x_nm, y_nm| Point { x_nm, y_nm };
+    let past = REGION_LIMIT_NM + 1;
+    for region in [[at(0, 0), at(past, 1)], [at(0, -past), at(1, 0)], [at(i64::MAX - 1_000_000, 0), at(i64::MAX, 1)], [at(i64::MIN, 0), at(0, 1)]] {
+        let refused = render_sheet(&project, Some(region), [40, 40], false).unwrap_err();
+        assert!(refused.contains("within 1000 mm"), "{refused}");
+    }
+}

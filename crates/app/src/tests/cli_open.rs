@@ -5,6 +5,28 @@
 use super::recent_projects::finish_file;
 use super::*;
 
+/// File completion depends on the adopted result, even when unrelated background work keeps
+/// requesting frames beyond the harness's idle budget.
+#[test]
+fn startup_file_completion_does_not_wait_for_unrelated_repaints() {
+    let (_copy, project_json) = dual_led_copy();
+    let mut h = Harness::builder().with_max_steps(4).with_size(egui::vec2(1000.0, 700.0)).build_ui_state(
+        |ui, app: &mut PcbApp| {
+            app.frame(ui);
+            ui.ctx().request_repaint();
+        },
+        PcbApp::default().with_startup_project(project_json),
+    );
+    h.step();
+    finish_file(&mut h);
+    assert_eq!(h.state().session.project().unwrap().name, "Dual LED · transistor flasher");
+    assert!(!h.state().files.busy());
+    assert!(!h.state().home);
+    assert!(!h.state().startup_open_pending);
+    assert!(h.state().startup_reports.is_empty());
+    assert!(!h.state().files.dirty(&h.state().session));
+}
+
 /// A project path named at startup opens without a native picker, in both the project folder
 /// and the `project.json` entry point spellings. The completed open enters the editor, leaves
 /// the project clean, and is remembered in desktop history like a recent-project reopen.
@@ -93,6 +115,28 @@ fn startup_live_mcp_preserves_an_existing_file_and_keeps_the_connection_off() {
 fn a_startup_project_fits_pcb_layout_when_first_shown() {
     use pcbcraft_engine::{board::setup::LayerPurpose, schematic::Point};
 
+    fn click_until(h: &mut Harness<'_, PcbApp>, label: &str, ready: impl Fn(&Harness<'_, PcbApp>) -> bool) {
+        h.get_by_label(label).click();
+        // Other work can keep requesting frames after the view has switched.
+        for _ in 0..16 {
+            h.step();
+            if ready(h) {
+                return;
+            }
+        }
+        panic!("{label}: workspace did not reach the expected state");
+    }
+
+    fn board_painted(h: &Harness<'_, PcbApp>) -> bool {
+        let views = &h.state().views;
+        views.hosts[&views.main]
+            .layout
+            .visible_views()
+            .iter()
+            .filter_map(|id| views.view(*id))
+            .any(|view| view.workspace == Workspace::Board && view.camera.painted_rect().is_some())
+    }
+
     let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/dual-led.pc");
     let mut session = pcbcraft_engine::Session::default();
     session.open_snapshot(pcbcraft_storage::preview(&fixture).unwrap());
@@ -122,10 +166,10 @@ fn a_startup_project_fits_pcb_layout_when_first_shown() {
             let saved = serde_json::to_vec(&h.state().arrangement_snapshot().unwrap()).unwrap();
             let app = h.state_mut();
             app.views.restore_state(&serde_json::from_slice(&saved).unwrap(), &app.session).unwrap();
-            h.run();
+            h.step();
         }
-        click(&mut h, "Choose workspace");
-        click(&mut h, choice);
+        click_until(&mut h, "Choose workspace", |h| h.query_by_label(choice).is_some());
+        click_until(&mut h, choice, board_painted);
         let views = &h.state().views;
         let pcb = views.hosts[&views.main]
             .layout
@@ -143,10 +187,10 @@ fn a_startup_project_fits_pcb_layout_when_first_shown() {
         if choice == "PCB Layout" {
             h.state_mut().views.active.camera.center_on(corners[0]);
             let camera = h.state().views.active.camera.saved_state();
-            click(&mut h, "Choose workspace");
-            click(&mut h, "Schematic");
-            click(&mut h, "Choose workspace");
-            click(&mut h, "PCB Layout");
+            click_until(&mut h, "Choose workspace", |h| h.query_by_label("Schematic").is_some());
+            click_until(&mut h, "Schematic", |h| h.state().views.active.workspace == Workspace::Schematic);
+            click_until(&mut h, "Choose workspace", |h| h.query_by_label("PCB Layout").is_some());
+            click_until(&mut h, "PCB Layout", |h| h.state().views.active.workspace == Workspace::Board && board_painted(h));
             assert_eq!(h.state().views.active.camera.saved_state(), camera);
         }
         assert!(!h.state().files.dirty(&h.state().session));
