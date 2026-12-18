@@ -25,9 +25,29 @@ from black-box inspection of a file EasyEDA Pro itself saved, not from guessing.
   `BEZIER`, `ELLIPSE` and `TEXT` records for symbol artwork.
 - Net flags and ports are `COMPONENT` symbols, not separate record types.
 
+## Observed in a saved sample
+
+A PCB-only `.epro2` saved by EasyEDA Pro 4.1.128 (not committed) holds `SYMBOL`, `DEVICE`
+and `FOOTPRINT` library documents but **no `SCH` or `SCH_PAGE` document**. Its `SYMBOL`
+rows disagree with the public reference above, so the reference alone is not a safe
+basis for writing files:
+
+- Polylines use `points: [{x, y}, …]` objects, not flat `X Y` lists; positions are `x`/`y`,
+  not `positionX`/`positionY`; `pinShape` is a string such as `"NONE"`; `align` is a string
+  such as `"LEFT_BOTTOM"`; each `ATTR` has `"version": "2.0"`.
+- Pins are `PIN` rows (`x`, `y`, `length`, `rotation`, `display`) with child `ATTR` rows
+  keyed `Pin Name`, `Pin Number` and `Pin Type` through `parentId`.
+- Symbol-level `ATTR` rows (`Symbol`, `Designator`, `parentId: ""`) and a `PART` row with a
+  `BBOX` precede the artwork; `ELE_PLACEHOLDER` rows (`dataType`, `max`) reserve ids.
+- Every `SYMBOL`/`DEVICE` ends in a `META` row (`title`, `description`, `tags`, `docType`,
+  `source`).
+- A two-pin capacitor symbol spans x = -20…20 with 10-unit pins and the pin tip at the
+  symbol edge; the unit is still unconfirmed and the Y direction is unconfirmed.
+
 ## Open questions (block implementation)
 
-1. Coordinate unit and Y direction are not stated. Needed for every placement.
+1. Coordinate unit and Y direction are not stated. Needed for every placement. Needs a
+   sample that contains a schematic page.
 2. `SCH_PAGE`/`SYMBOL`/`DEVICE` metadata rows (`META`) and how a placed `COMPONENT`
    references its symbol and device.
 3. Whether a `.epro2` archive needs the `SCH` document, a `BOARD` document or other members
