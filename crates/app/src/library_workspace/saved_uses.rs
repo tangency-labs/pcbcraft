@@ -8,6 +8,28 @@ use std::{
     thread,
 };
 
+enum Selection {
+    Registered(Vec<String>),
+    Pick { folders: bool },
+}
+
+impl Selection {
+    /// Freeze the whole workspace list on click; never enumerate the user's directories.
+    fn registered(entries: &[crate::recent_projects::RecentProject]) -> Self {
+        Self::Registered(entries.iter().map(|entry| entry.path.to_string_lossy().into_owned()).collect())
+    }
+
+    /// Both modes run on a worker without opening a project in the editor.
+    fn search(self, key: Key, cancelled: impl Fn() -> bool) -> Result<Option<Report>, String> {
+        match self {
+            Self::Registered(paths) => {
+                Query::registered(key, paths).and_then(|query| query.search(cancelled)).map(Some).map_err(|error| error.to_string())
+            }
+            Self::Pick { folders } => pick_and_search(key, folders, cancelled),
+        }
+    }
+}
+
 type WorkerOutcome = Result<Option<Arc<Report>>, String>;
 type Answer = Option<WorkerOutcome>;
 
@@ -42,12 +64,12 @@ impl SavedUses {
 
     /// Pick one explicit set for this query. A dismissed native dialog starts no read; a pane
     /// that no longer owns the request drops its result and stops before the next project file.
-    fn start(&mut self, ctx: &egui::Context, key: Key, folders: bool) {
+    fn start(&mut self, ctx: &egui::Context, key: Key, selection: Selection) {
         let slot = Arc::new(Mutex::new(None));
         let weak = Arc::downgrade(&slot);
         let ctx = ctx.clone();
         let started = thread::Builder::new().name("pcbcraft-pick-saved-projects".into()).spawn(move || {
-            let result = pick_and_search(key, folders, || weak.strong_count() == 0).map(|report| report.map(Arc::new));
+            let result = selection.search(key, || weak.strong_count() == 0).map(|report| report.map(Arc::new));
             if let Some(slot) = weak.upgrade()
                 && let Ok(mut answer) = slot.lock()
             {
@@ -82,16 +104,21 @@ fn pick_and_search(key: Key, folders: bool, cancelled: impl Fn() -> bool) -> Res
 
 /// Present saved project queries independently of the open-project where-used report. Only ordinary
 /// human input may open a native file chooser; external clients supply paths to MCP instead.
-pub(super) fn show(ui: &mut egui::Ui, state: &mut State, key: &Key) {
+pub(super) fn show(ui: &mut egui::Ui, state: &mut State, key: &Key, recent: &[crate::recent_projects::RecentProject]) {
     let saved = &mut state.saved_where_used;
     saved.poll();
     let pending = matches!(&saved.0, Some(Search::Pending(_)));
     let human = pcbcraft_chrome::automation::human_input(ui.ctx());
     let response = controls::enabled_button(ui, human && !pending, "Where used in saved projects…");
     egui::Popup::menu(&response).frame(menu::frame()).show(|ui| {
+        if menu::MenuItem::new("Count uses in all Recent Projects").enabled(!recent.is_empty() && !pending && human).show(ui)
+            && pcbcraft_chrome::automation::human_input(ui.ctx())
+        {
+            saved.start(ui.ctx(), key.clone(), Selection::registered(recent));
+        }
         for (label, folders) in [("Choose project files…", false), ("Choose project folders…", true)] {
             if menu::MenuItem::new(label).enabled(!pending && human).show(ui) && pcbcraft_chrome::automation::human_input(ui.ctx()) {
-                saved.start(ui.ctx(), key.clone(), folders);
+                saved.start(ui.ctx(), key.clone(), Selection::Pick { folders });
             }
         }
     });
@@ -126,6 +153,10 @@ fn show_report(ui: &mut egui::Ui, report: &Report) {
         ui.push_id(index, |ui| match &input.outcome {
             Outcome::Searched { name, instance_count, instances, .. } => {
                 let heading = project_heading(name, *instance_count);
+                if instances.is_empty() {
+                    ui.add(egui::Label::new(&heading).truncate()).on_hover_text(heading);
+                    return;
+                }
                 let id = ui.make_persistent_id("saved_uses_project");
                 let mut header = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, false);
                 let response = ui
@@ -194,12 +225,28 @@ mod tests {
         let key = sample_key();
         let mut h = Harness::builder().with_max_steps(64).with_size(egui::vec2(width, 600.)).build_ui_state(
             move |ui, state: &mut State| {
-                show(ui, state, &key);
+                show(ui, state, &key, &[]);
             },
             state,
         );
         h.run();
         h
+    }
+
+    /// Snapshot the whole workspace history, not just the explicit picker's first eight paths.
+    #[test]
+    fn registered_selection_preserves_every_recent_project_in_order() {
+        let mut recent = crate::recent_projects::RecentProjects::default();
+        let dir = tempfile::tempdir().unwrap();
+        for index in 0..pcbcraft_storage::where_used::MAX_REGISTERED_PROJECTS {
+            recent.remember("Saved", dir.path().join(format!("{index}.pc")));
+        }
+        let Selection::Registered(paths) = Selection::registered(recent.entries()) else { unreachable!() };
+        assert_eq!(paths.len(), pcbcraft_storage::where_used::MAX_REGISTERED_PROJECTS);
+        assert!(paths.len() > MAX_PROJECT_PATHS);
+        for (path, entry) in paths.iter().zip(recent.entries()) {
+            assert_eq!(std::path::Path::new(path), entry.path);
+        }
     }
 
     /// Dismissing the native chooser clears pending state so no empty Clear button remains.

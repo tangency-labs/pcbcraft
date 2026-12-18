@@ -215,7 +215,7 @@ fn selected_with_reader(
     let lock_name = lock.file_name().and_then(|name| name.to_str()).ok_or("Invalid save lock name")?;
     let probe = || -> Result<bool, String> {
         let Some(file) = parent.open_file(lock_name).map_err(error)? else { return Ok(false) };
-        file.try_lock_shared().map_err(|e| format!("Could not read while the project is being saved: {e}"))?;
+        crate::try_lock_shared(&file).map_err(|e| format!("Could not read while the project is being saved: {e}"))?;
         file.unlock().map_err(error)?;
         Ok(true)
     };
@@ -244,15 +244,22 @@ fn read_selected(root: &crate::bound::Directory) -> Result<Documents, String> {
     let entry = root.read(ENTRY_POINT, MAX_DOCUMENT_BYTES).map_err(error)?.ok_or("No project.json in the selected project folder")?;
     let paths = project_sheet_paths(&entry)?.into_iter().chain(project_board_path(&entry)?).chain(project_instances_path(&entry)?);
     // Only a variant entry point owns `variants/`; older projects may keep unrelated data there.
-    let owns_variants = document_format(&entry).is_some_and(|format| format == VARIANT_PROJECT_FORMAT);
-    let mut remaining_bytes = MAX_DOCUMENTS_BYTES - entry.len();
+    let owns_variants = project_owns_variants(&entry);
+    let owns_setup = project_owns_simulation_setup(&entry);
+    let mut remaining_bytes = MAX_STORED_BYTES - entry.len();
     let mut documents = Documents::from([(ENTRY_POINT.into(), entry)]);
     for relative in paths {
         read_selected_document(root, &relative, &mut documents, &mut remaining_bytes)?;
     }
+    if owns_setup {
+        read_selected_document(root, SIMULATION_SETUP_PATH, &mut documents, &mut remaining_bytes)?;
+    }
     let mut remaining_entries = MAX_DOCUMENTS * 2;
     if let Some(library) = root.child("library", false).map_err(error)? {
-        for kind in ["symbols", "footprints", "parts", "categories", "manufacturer-parts"] {
+        for relative in ["library/project-items.json", "library/lifecycle.json"] {
+            read_selected_document(root, relative, &mut documents, &mut remaining_bytes)?;
+        }
+        for kind in ["symbols", "footprints", "parts", "categories", "manufacturer-parts", "models"] {
             let Some(family) = library.child(kind, false).map_err(error)? else { continue };
             for id in family.names(&mut remaining_entries).map_err(error)? {
                 let prefix = format!("library/{kind}/{id}");
@@ -279,7 +286,7 @@ fn read_selected(root: &crate::bound::Directory) -> Result<Documents, String> {
             let relative = format!("assets/{name}");
             if is_document_path(&relative) {
                 append_selected(
-                    assets.read(&name, remaining_bytes.min(MAX_DOCUMENT_BYTES)).map_err(error)?,
+                    assets.read(&name, remaining_bytes.min(document_limit(&relative))).map_err(error)?,
                     relative,
                     &mut documents,
                     &mut remaining_bytes,

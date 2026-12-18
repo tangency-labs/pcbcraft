@@ -9,7 +9,7 @@ use pcbcraft_storage::plain_path_if_equivalent;
 use serde::{Deserialize, Serialize};
 
 /// Match the family start page's bounded history, newest first.
-const MAX_RECENT: usize = 12;
+const MAX_RECENT: usize = pcbcraft_storage::where_used::MAX_REGISTERED_PROJECTS;
 /// Bound settings parsing independently of the project loader.
 const MAX_SETTINGS_BYTES: usize = 256 * 1024;
 

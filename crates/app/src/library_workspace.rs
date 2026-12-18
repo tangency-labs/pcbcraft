@@ -1517,7 +1517,7 @@ impl PcbApp {
             if imported.is_none() && !inventory.as_ref().is_some_and(|inv| inv.grouped_definition(&item.key)) {
                 self.where_used_preview(ui, state, &item.key);
                 #[cfg(not(target_arch = "wasm32"))]
-                saved_uses::show(ui, state, &item.key);
+                saved_uses::show(ui, state, &item.key, self.files.recent.entries());
             }
             if let Some(symbol) = item.symbol() {
                 crate::library_preview::workspace_symbol(ui, &symbol, &mut state.symbol_camera);

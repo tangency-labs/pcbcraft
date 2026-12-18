@@ -39,6 +39,40 @@ fn search(query: Query, cancelled: impl Fn() -> bool) -> Result<Report, CommandE
     query.search_in(&Mutex::new(()), cancelled, |parent| fs::canonicalize(parent))
 }
 
+/// A full workspace still reaches both ends of the list, even across invalid and stale entries.
+#[test]
+fn registered_where_used_counts_shared_footprint_in_both_saved_projects() {
+    let tmp = tempfile::tempdir().unwrap();
+    let save = |name, uses| {
+        let file = tmp.path().join(format!("{name}.pc"));
+        fs::write(&file, encode_packed(fixture(name, uses).snapshot().unwrap()).unwrap()).unwrap();
+        file.into_os_string().into_string().unwrap()
+    };
+    let mut paths = vec![save("Alpha", 2), "invalid".into(), save("Unrelated", 0)];
+    paths.push(paths[0].clone());
+    while paths.len() < MAX_REGISTERED_PROJECTS - 1 {
+        paths.push(tmp.path().join(format!("missing-{}.pc", paths.len())).into_os_string().into_string().unwrap());
+    }
+    paths.push(save("Beta", 1));
+    let report = search(Query::registered(key(), paths).unwrap(), || false).unwrap();
+    assert_eq!(report.inputs.len(), MAX_REGISTERED_PROJECTS);
+    assert_eq!(report.instance_count, 3);
+    assert!(matches!(report.inputs[1].outcome, Outcome::Unreadable { .. }));
+    assert!(matches!(report.inputs[3].outcome, Outcome::Duplicate { searched_input: 0 }));
+    let counts: Vec<_> = report
+        .inputs
+        .iter()
+        .filter_map(|input| match &input.outcome {
+            Outcome::Searched { name, instance_count, instances, .. } => {
+                assert!(instances.is_empty());
+                Some((name.as_str(), *instance_count))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(counts, [("Alpha", 2), ("Unrelated", 0), ("Beta", 1)]);
+}
+
 /// The two explicitly selected projects contribute 2 + 1 instances. Extra unrelated content,
 /// a non-project parent, aliases, and pending recovery do not expand that set or mutate files.
 #[test]

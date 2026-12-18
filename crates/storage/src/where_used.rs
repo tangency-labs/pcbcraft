@@ -25,6 +25,9 @@ use std::{
 /// The maximum total returned instances; a larger result is refused, never silently truncated.
 pub const MAX_INSTANCES: usize = 4096;
 
+/// The desktop workspace retains at most this many registered project paths.
+pub const MAX_REGISTERED_PROJECTS: usize = 12;
+
 static SEARCH: Mutex<()> = Mutex::new(());
 
 /// A validated exact item address and the complete caller-selected path list, in caller order.
@@ -32,6 +35,7 @@ static SEARCH: Mutex<()> = Mutex::new(());
 pub struct Query {
     key: Key,
     paths: Vec<String>,
+    counts_only: bool,
 }
 
 /// The saved-project result, independent of any editor session or loaded catalog.
@@ -76,16 +80,20 @@ impl Query {
             return Err(CommandError::InvalidParams(format!("Select 1 to {MAX_PROJECT_PATHS} saved project paths")));
         }
         for path in &paths {
-            if path.len() <= MAX_PATH_BYTES && !path.chars().any(char::is_control) && network_path(Path::new(path)) {
-                return Err(CommandError::InvalidParams(NETWORK_REFUSAL.into()));
-            }
-            if path.len() > MAX_PATH_BYTES || path.chars().any(char::is_control) || !absolute_project_path(Path::new(path)) {
-                return Err(CommandError::InvalidParams(format!(
-                    "Project paths must be absolute filesystem paths without parent traversal or control characters, at most {MAX_PATH_BYTES} UTF-8 bytes each"
-                )));
-            }
+            validate_path(path).map_err(CommandError::InvalidParams)?;
         }
-        Ok(Self { key, paths })
+        Ok(Self { key, paths, counts_only: false })
+    }
+
+    /// Count uses across a snapshot of desktop registrations. Unlike explicit requests, an
+    /// unsupported history path is reported individually and cannot hide valid neighbours.
+    /// Searched rows carry counts only (empty `instances`), independent of the detail limit.
+    pub fn registered(key: Key, paths: Vec<String>) -> Result<Self, CommandError> {
+        validate_key(&key)?;
+        if paths.len() > MAX_REGISTERED_PROJECTS {
+            return Err(CommandError::InvalidParams("Too many registered projects".into()));
+        }
+        Ok(Self { key, paths, counts_only: true })
     }
 
     /// Search serially, dropping each decoded snapshot before opening the next. Only one scan per
@@ -113,7 +121,8 @@ impl Query {
         let mut instance_count = 0;
         for path in self.paths {
             check_cancelled(&cancelled)?;
-            let outcome = match target(Path::new(&path), &resolve_parent).and_then(|target| target.identity().map(|identity| (target, identity))) {
+            let bound = validate_path(&path).and_then(|()| target(Path::new(&path), &resolve_parent));
+            let outcome = match bound.and_then(|target| target.identity().map(|identity| (target, identity))) {
                 Ok((target, identity)) => {
                     if let Some(&searched_input) = seen.get(&identity) {
                         Outcome::Duplicate { searched_input }
@@ -122,7 +131,7 @@ impl Query {
                             Ok(project) => {
                                 let instances = instances(&project, &self.key);
                                 instance_count += instances.len();
-                                if instance_count > MAX_INSTANCES {
+                                if !self.counts_only && instance_count > MAX_INSTANCES {
                                     return Err(CommandError::CapExceeded(format!("More than {MAX_INSTANCES} uses; select fewer projects")));
                                 }
                                 seen.insert(identity, inputs.len());
@@ -130,7 +139,7 @@ impl Query {
                                     project: project.id().to_string(),
                                     name: project.name().into(),
                                     instance_count: instances.len(),
-                                    instances,
+                                    instances: if self.counts_only { Vec::new() } else { instances },
                                 }
                             }
                             Err(reason) => unreadable(&reason),
@@ -144,6 +153,19 @@ impl Query {
         check_cancelled(&cancelled)?;
         Ok(Report { item: self.key, inputs, instance_count })
     }
+}
+
+/// Apply the native path policy before resolution, including for restored desktop settings.
+fn validate_path(path: &str) -> Result<(), String> {
+    if path.len() <= MAX_PATH_BYTES && !path.chars().any(char::is_control) && network_path(Path::new(path)) {
+        return Err(NETWORK_REFUSAL.into());
+    }
+    if path.len() > MAX_PATH_BYTES || path.chars().any(char::is_control) || !absolute_project_path(Path::new(path)) {
+        return Err(format!(
+            "Project paths must be absolute filesystem paths without parent traversal or control characters, at most {MAX_PATH_BYTES} UTF-8 bytes each"
+        ));
+    }
+    Ok(())
 }
 
 /// A disconnected consumer gets no partial report.
