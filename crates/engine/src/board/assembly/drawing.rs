@@ -23,7 +23,7 @@ use crate::{
 };
 use base64::Engine as _;
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 /// Generate a board's assembly drawing as one PDF, without editing it.
@@ -32,7 +32,7 @@ pub const EXPORT_ASSEMBLY_DRAWING: &str = "pcb.export_assembly_drawing";
 pub(crate) const COMMAND: Command = Command {
     id: EXPORT_ASSEMBLY_DRAWING,
     title: "Generate Assembly Drawing",
-    summary: "Draw a board's assembly drawing as one vector PDF without editing the project. It has one page per side with placed parts, top first: the closed Board Outline, that side's footprint fabrication outlines, each part's reference designator at its footprint's assembly label position as searchable text (at the origin, along the part's rotation, for a placement without a pinned definition), and the paths of an optional User layer as notes. Parts that are not fitted in Base, or in the given variant, are crossed out; a variant is named on every page. The bottom page is the view from below, mirrored left to right, and its title says so. Refused without a closed Board Outline or without placed parts, for a variant with entries that no longer fit the project, and while a placed part awaits removal by Update PCB. Returns the suggested file name, its base64 contents and the sides drawn; the caller writes the file.",
+    summary: "Draw a board's assembly drawing as one vector PDF without editing the project. It has one page per side with placed parts, top first: the closed Board Outline, that side's footprint fabrication outlines, each part's reference designator at its footprint's assembly label position as searchable text (at the origin, along the part's rotation, for a placement without a pinned definition), and the paths of an optional User layer as notes. Parts that are not fitted in Base, or in the given variant, are crossed out; a variant is named on every page. The bottom page is the view from below, mirrored left to right, and its title says so. Refused without a closed Board Outline or without placed parts, when placed parts have duplicate references, for a variant with entries that no longer fit the project, and while a placed part awaits removal by Update PCB. Returns the suggested file name, its base64 contents and the sides drawn; the caller writes the file.",
     params: &[
         crate::BOARD,
         Param {
@@ -203,12 +203,54 @@ impl Frame {
     }
 }
 
+/// Check the same nonempty labels as the drawing. A live duplicate is ambiguous even if
+/// only one claimant is placed. A retired claimant survives only on the board, so also
+/// count schematic placements by their resolved label, including accepted history.
+/// Board-only text is not a schematic designator and cannot be repaired in Annotate.
+fn check_labels(project: &crate::Project) -> Result<(), CommandError> {
+    let live = super::duplicated_references(project);
+    let mut labels = BTreeMap::new();
+    for footprint in project.board.footprints() {
+        if footprint.schematic_owner().is_none() {
+            continue;
+        }
+        if let Some(reference) = footprint.reference_on(project).filter(|text| !text.is_empty()) {
+            let (count, pending) = labels.entry(reference).or_insert((0usize, false));
+            *count += 1;
+            *pending |= footprint.pending_removal(project);
+        }
+    }
+    let mut ambiguous = Vec::new();
+    let mut update = false;
+    let mut repair = false;
+    for (reference, (count, pending)) in labels {
+        let duplicate = live.contains(reference);
+        if duplicate || count > 1 {
+            ambiguous.push(reference);
+            update |= count > 1 && pending;
+            repair |= duplicate;
+        }
+    }
+    if ambiguous.is_empty() {
+        return Ok(());
+    }
+    let references = super::natural_list(ambiguous);
+    let mut message = format!("Duplicate references in the selected output: {references}.");
+    if update {
+        message.push_str(" Apply Update PCB to remove pending footprints.");
+    }
+    if repair {
+        message.push_str(" Repair duplicate references in Annotate (Reset duplicates only) before exporting.");
+    }
+    Err(CommandError::Unavailable(message))
+}
+
 impl BoardView<'_> {
     /// Draw this board's assembly drawing as one PDF, as [`EXPORT_ASSEMBLY_DRAWING`] describes.
     /// `notes_layer` must be a User layer of this board; its drawings print on every page.
     /// `variant` is the build to draw, `None` for Base; parts it does not fit are crossed out.
     /// Refuses a variant that is not one of this project's usable variants, a board without a
-    /// closed Board Outline or without placed parts, and a placement whose part was removed from
+    /// closed Board Outline or without placed parts, ambiguous schematic labels, and a placement whose part was removed from
     /// the schematic or kept off the board until Update PCB removes it, since the drawing could
     /// call it neither fitted nor left out. Returns nothing else on refusal.
     pub fn assembly_drawing(self, notes_layer: Option<Uuid>, variant: Option<&Variant>) -> Result<AssemblyDrawing, CommandError> {
@@ -237,6 +279,7 @@ impl BoardView<'_> {
         if parts.is_empty() {
             return Err(CommandError::Unavailable("Place a part on the board before generating an assembly drawing.".into()));
         }
+        check_labels(self.project())?;
         let removed: Vec<_> =
             self.footprints().filter(|footprint| footprint.pending_removal).map(|footprint| footprint.reference.into_owned()).collect();
         if !removed.is_empty() {

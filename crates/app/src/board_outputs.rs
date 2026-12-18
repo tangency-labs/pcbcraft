@@ -180,7 +180,7 @@ impl Exports {
     }
 
     /// Refuse a second export while one is running.
-    fn idle(&self) -> Result<(), String> {
+    pub(super) fn idle(&self) -> Result<(), String> {
         match &self.pending {
             Some(pending) => Err(format!("Finish the current {} first.", pending.kind.export())),
             None => Ok(()),
