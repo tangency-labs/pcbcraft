@@ -8,13 +8,18 @@ use crate::{
 };
 use serde_json::json;
 
+mod alternates;
 mod capacity;
 mod fields;
 mod library_fields;
 mod metadata;
+mod model_storage;
+mod models;
 mod retained;
 mod supply_range;
 mod table;
+mod tolerance;
+mod units;
 mod voltage_rating;
 
 /// Inventory mirrors native Save's complete pinned closure and remains authoritative offline.
@@ -45,7 +50,6 @@ fn project_inventory_matches_native_dependency_closure_and_deduplicates_uses() {
                     sources::Kind::Part => "parts",
                     sources::Kind::Category => "categories",
                     sources::Kind::ManufacturerPart => "manufacturer-parts",
-                    // Projects do not pin model records yet, so no entry maps here.
                     sources::Kind::Model => "models",
                 };
                 format!("library/{kind}/{}/{}.r{}.json", key.library, key.id, key.revision)
@@ -518,6 +522,80 @@ fn native_part_clipboard_is_portable() {
     target.apply("edit.undo", &Json::Null).unwrap();
     assert!(target.project().unwrap().components().next().is_none());
     assert!(before.components().next().is_none());
+}
+
+/// A native destination can insert a `.pcblock` without its source catalog. Save and reopen
+/// retain the existing schematic and all new pins, fields, and package choices.
+#[test]
+fn offline_reusable_block_survives_native_save_and_reopen() {
+    use crate::{
+        clipboard::blocks::{CAPTURE, INSERT},
+        persistence::{MAX_DOCUMENT_BYTES, MAX_DOCUMENTS, MAX_DOCUMENTS_BYTES},
+    };
+
+    let mut source = fixture(false);
+    for x in [0, 25_400_000] {
+        let mut params = placement(&source, true);
+        params["x_nm"] = json!(x);
+        apply(&mut source, PLACE_PART, params);
+    }
+    let first = source.project().unwrap().symbols()[0].id();
+    let second = source.project().unwrap().symbols()[1].id();
+    apply(&mut source, crate::CONNECT_PINS, json!({"from":{"symbol":first,"terminal":"1"},"to":{"symbol":second,"terminal":"1"}}));
+    let request = json!({"name":"Native resistor pair","expected_revision":source.revision()});
+    let result = source.execute(CAPTURE, &request).unwrap();
+    let text = result["block"].as_str().unwrap();
+    assert!(text.len() <= crate::clipboard::MAX_BYTES);
+    let original = source.snapshot().unwrap();
+    let original_part = original.components().next().unwrap();
+    let original_assignment = original.package_assignments().get(&original_part.ordinal).unwrap();
+    drop(source);
+
+    let mut destination = Session::default();
+    destination.apply("project.new", &json!({"create_board":false})).unwrap();
+    for x in [0, 25_400_000] {
+        apply(&mut destination, crate::PLACE_RESISTOR, json!({"x_nm":x,"y_nm":0}));
+    }
+    let first = destination.project().unwrap().symbols()[0].id();
+    let second = destination.project().unwrap().symbols()[1].id();
+    apply(&mut destination, crate::CONNECT_PINS, json!({"from":{"symbol":first,"terminal":"1"},"to":{"symbol":second,"terminal":"1"}}));
+    let destination_docs = encode_documents(destination.snapshot().unwrap()).unwrap();
+    let mut offline = Session { libraries: Arc::new(sources::Catalog::default()), ..Session::default() };
+    offline.open_snapshot(decode_documents(&destination_docs).unwrap());
+    let before = offline.snapshot().unwrap();
+    let highest = before.allocation_high_water();
+    let old_symbols: Vec<_> = before.symbols().iter().map(|sym| (sym.id(), before.reference(sym), before.value(sym))).collect();
+    let old_wires: Vec<_> = before.wires().iter().map(|wire| wire.id()).collect();
+    apply(&mut offline, INSERT, json!({"text":text,"x_nm":0,"y_nm":25_400_000}));
+    let saved = encode_documents(offline.snapshot().unwrap()).unwrap();
+    assert!(saved.len() <= MAX_DOCUMENTS);
+    assert!(saved.values().all(|document| document.len() <= MAX_DOCUMENT_BYTES));
+    assert!(saved.values().map(Vec::len).sum::<usize>() <= MAX_DOCUMENTS_BYTES);
+    offline.open_snapshot(decode_documents(&saved).unwrap());
+    let reopened = offline.snapshot().unwrap();
+    assert_eq!(encode_documents(reopened.clone()).unwrap(), saved);
+    assert_eq!(reopened.symbols().iter().map(|sym| (sym.id(), reopened.reference(sym), reopened.value(sym))).collect::<Vec<_>>(), old_symbols);
+    assert_eq!(reopened.wires().iter().map(|wire| wire.id()).collect::<Vec<_>>(), old_wires);
+    let placed: Vec<_> = reopened.all_symbols().filter(|symbol| symbol.definition.library == "parts-demo").collect();
+    assert_eq!(placed.len(), 2);
+    let mut references = std::collections::BTreeSet::new();
+    for symbol in &placed {
+        let component = reopened.component(symbol).unwrap();
+        assert!(component.ordinal > highest);
+        assert!(references.insert(component.reference()));
+        assert!(!old_symbols.iter().any(|(_, reference, _)| reference == component.reference()));
+        assert_eq!(component.value(), original_part.value());
+        assert_eq!(component.definition, original_part.definition);
+        let part = component.part.as_ref().unwrap();
+        assert_eq!(part.package, original_part.part.as_ref().unwrap().package);
+        assert_eq!(part.manufacturer.as_ref().unwrap().mpn, "TEST-R100M-0603");
+        let assignment = &reopened.package_assignments()[&component.ordinal];
+        assert_eq!(assignment.key(), original_assignment.key());
+        assert_eq!(assignment.mapping, original_assignment.mapping);
+        assert!(reopened.assignment_definition(&assignment.key()).is_some());
+    }
+    let connectivity = reopened.electrical_connectivity();
+    assert_eq!(connectivity.net_index_for(placed[0].terminals()[0]).unwrap(), connectivity.net_index_for(placed[1].terminals()[0]).unwrap());
 }
 
 /// Native selections preserve a legacy flat layout until first-save migration, then retain every pinned record.

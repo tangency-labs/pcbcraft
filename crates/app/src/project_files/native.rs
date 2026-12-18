@@ -36,13 +36,15 @@ pub(super) struct Target {
     shown: PathBuf,
     added_manifest: bool,
     archive_cleanup: Option<Result<PathBuf, String>>,
+    // A temporary second name, not an open handle to the user's archive.
+    published_archive: Option<Arc<tempfile::TempPath>>,
 }
 
 impl Target {
     /// A location just opened or published, with nothing to report yet.
     /// `shown` is the location as people chose it (see [`Self::shown_path`]).
     fn new(baseline: Baseline, shown: PathBuf) -> Self {
-        Self { baseline, shown, added_manifest: false, archive_cleanup: None }
+        Self { baseline, shown, added_manifest: false, archive_cleanup: None, published_archive: None }
     }
 
     /// Distinguish local copies without deriving project or document identity from the path.
@@ -84,6 +86,14 @@ impl Target {
         if self.baseline.encoding() == Encoding::Zip { "archive" } else { "folder" }
     }
 
+    /// Replace this location's baseline with `failed`'s, the target a failed save handed back
+    /// for its retry. A target for another location is ignored.
+    pub(super) fn adopt_retry(&mut self, failed: Target) {
+        if failed.path() == self.path() {
+            self.baseline = failed.baseline;
+        }
+    }
+
     /// Tell the editor whether this save added the archive's first manifest.
     pub(super) fn added_manifest(&self) -> bool {
         self.added_manifest
@@ -102,13 +112,16 @@ impl Target {
     }
 
     /// The documents last read from or written to this location.
-    #[cfg(test)]
     pub(super) fn documents(&self) -> Option<&Documents> {
         self.baseline.documents()
     }
 
+    /// The archive's exact bytes; empty for a folder.
+    pub(super) fn bytes(&self) -> &Arc<[u8]> {
+        self.baseline.bytes()
+    }
+
     /// Whether this location is a folder or an archive.
-    #[cfg(test)]
     pub(super) fn encoding(&self) -> Encoding {
         self.baseline.encoding()
     }
@@ -139,6 +152,17 @@ pub(super) fn pick_project_file(directory: Option<&Path>) -> Option<PathBuf> {
         None => dialog,
     };
     dialog.pick_file()
+}
+
+/// Open the native picker for the project a new one starts from.
+#[cfg(not(test))]
+pub(super) fn pick_template_file(directory: Option<&Path>) -> Option<PathBuf> {
+    let dialog = rfd::FileDialog::new().set_title("New from Template").add_filter("PCBCraft project", &["pc", "json", "zip"]);
+    match directory {
+        Some(path) => dialog.set_directory(path),
+        None => dialog,
+    }
+    .pick_file()
 }
 
 /// Choose one interchange entry point. The file type determines the import scope.
@@ -189,16 +213,16 @@ fn load_resolved(path: &Path, shown: &Path) -> Result<Saved, String> {
 /// Unchanged documents retain their bytes; dismissing the picker returns `Outcome::Cancelled`.
 /// A first save suggests the project's name; one still named Untitled is saved under its chosen
 /// folder or archive name (see [`name_for`]); success carries the original captured snapshot.
-pub(super) fn save(snapshot: Arc<Project>, previous: Option<(Arc<Project>, Target)>, format: Option<SaveFormat>) -> Result<Outcome, String> {
-    if let Some((old, target)) = previous.as_ref().filter(|_| format.is_none()) {
+pub(super) fn save(snapshot: Arc<Project>, previous: Option<&(Arc<Project>, Target)>, format: Option<SaveFormat>) -> Result<Outcome, String> {
+    if let Some((old, target)) = previous.filter(|_| format.is_none()) {
         return save_target(snapshot, Some(old), target.clone(), &mut |_| Ok(()));
     }
-    let suggestion = match previous.as_ref().and_then(|(_, target)| target.path().file_name()).and_then(|name| name.to_str()) {
+    let suggestion = match previous.and_then(|(_, target)| target.path().file_name()).and_then(|name| name.to_str()) {
         Some(file) => stem(file).to_owned(),
         None => file_name_for(&snapshot.name),
     };
     let mut dialog = rfd::FileDialog::new();
-    if let Some(parent) = previous.as_ref().and_then(|(_, target)| target.path().parent()) {
+    if let Some(parent) = previous.and_then(|(_, target)| target.path().parent()) {
         dialog = dialog.set_directory(parent);
     }
     let format = format.unwrap_or_default();
@@ -211,7 +235,7 @@ pub(super) fn save(snapshot: Arc<Project>, previous: Option<(Arc<Project>, Targe
     let Some(path) = path else {
         return Ok(Outcome::Cancelled);
     };
-    save_new(snapshot, previous.as_ref(), format, path)
+    save_new(snapshot, previous, format, path)
 }
 
 /// Publish to a destination the person chose, which must not exist yet, adding `.pc` to an
@@ -297,7 +321,10 @@ fn name_for(snapshot: &Project, saved_before: bool, path: &Path) -> Option<Proje
 /// unchanged documents keep their bytes, and a folder or archive changed on disk since
 /// `target` was read or saved is refused and left as it was. The first save prepares a
 /// board-folder migration even for an unchanged flat snapshot; the captured snapshot is
-/// returned for metadata adoption only after successful publication.
+/// returned for metadata adoption only after successful publication. A folder save that fails
+/// after publishing its recovery journal returns [`Outcome::SaveFailed`] with the target to
+/// keep, so the next Save accepts this session's own recovered write (#1046); other failures
+/// are errors and the editor keeps its target.
 fn save_target(
     snapshot: Arc<Project>,
     previous: Option<&Arc<Project>>,
@@ -307,8 +334,16 @@ fn save_target(
     let original = snapshot.clone();
     // Only archives can lack a manifest, and their save always adds it.
     let added_manifest = target.baseline.needs_manifest();
-    let (snapshot, baseline) = target.baseline.save(snapshot, previous, checkpoint)?;
-    let target = Target { baseline, shown: target.shown, added_manifest, archive_cleanup: target.archive_cleanup };
+    let (snapshot, baseline, witness) = match target.baseline.save_with_witness(snapshot, previous, checkpoint) {
+        Ok(saved) => saved,
+        Err(error) => {
+            let (error, retry) = error.into_parts();
+            let Some(baseline) = retry else { return Err(error) };
+            return Ok(Outcome::SaveFailed { error, target: Target { baseline, ..target } });
+        }
+    };
+    let target =
+        Target { baseline, shown: target.shown, added_manifest, archive_cleanup: target.archive_cleanup, published_archive: witness.map(Arc::new) };
     Ok(Outcome::Saved(Saved { snapshot, opened: None, upgrades: Upgrades::default(), target }, original))
 }
 
@@ -324,6 +359,9 @@ fn normalize(path: &Path) -> Result<(PathBuf, PathBuf), String> {
     pcbcraft_storage::canonical_target(parent, name).map_err(|error| error.to_string())
 }
 
+pub(super) mod history;
+#[cfg(test)]
+mod interruption_tests;
 #[cfg(test)]
 mod split_tests;
 #[cfg(test)]

@@ -104,7 +104,7 @@ impl Process {
         }
         let side = if mounting { CopperSelector::Mounting } else { CopperSelector::Opposite };
         let mut land = OffsetLand {
-            geometry: if mounting { pad.land() } else { pad.opposite_copper.clone().unwrap_or_else(|| pad.land()) },
+            geometry: if mounting { pad.land() } else { pad.opposite_copper.as_deref().cloned().unwrap_or_else(|| pad.land()) },
             offset: crate::schematic::Point { x_nm: 0, y_nm: 0 },
         };
         if let Some(stack) = &pad.pad_stack {

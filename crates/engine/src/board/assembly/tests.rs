@@ -12,7 +12,7 @@ const SIX_PAD: &str = include_str!("../../../../../examples/native-parts/footpri
 const MM: i64 = 1_000_000;
 
 /// Submit authored changes through the same revision-checked path as GUI and MCP.
-fn apply(s: &mut Session, command: &str, mut params: Value) {
+pub(super) fn apply(s: &mut Session, command: &str, mut params: Value) {
     params["expected_revision"] = json!(s.revision());
     s.apply(command, &params).unwrap();
 }
@@ -23,17 +23,17 @@ fn update(s: &mut Session) {
     s.apply(APPLY_UPDATE, &json!({"plan_token":preview["plan_token"],"expected_revision":s.revision()})).unwrap();
 }
 
-struct Fixture {
-    s: Session,
+pub(super) struct Fixture {
+    pub(super) s: Session,
     /// Symbol IDs: U1 unit a, U1 unit b, R1, R2, R3.
-    symbols: [String; 5],
+    pub(super) symbols: [String; 5],
 }
 
 fn last_symbol(s: &Session) -> String {
     s.project().unwrap().symbols().last().unwrap().id()
 }
 
-fn component_of(s: &Session, symbol: &str) -> String {
+pub(super) fn component_of(s: &Session, symbol: &str) -> String {
     s.project().unwrap().symbols().iter().find(|placed| placed.id() == symbol).unwrap().component_id()
 }
 
@@ -98,7 +98,7 @@ fn fixture() -> Fixture {
 }
 
 /// Replace a symbol's component metadata: named fields by ID and the given attributes set.
-fn metadata(s: &mut Session, symbol: &str, fields: Value, attributes: &[&str]) {
+pub(super) fn metadata(s: &mut Session, symbol: &str, fields: Value, attributes: &[&str]) {
     let mut flags = json!({"do_not_populate":false,"exclude_from_bom":false,"exclude_from_board":false,
         "exclude_from_simulation":false,"exclude_from_position_files":false});
     for attribute in attributes {
@@ -112,13 +112,13 @@ fn export(s: &mut Session) -> Result<Value, crate::CommandError> {
 }
 
 /// The named file's text from an export report.
-fn file(report: &Value, suffix: &str) -> String {
+pub(super) fn file(report: &Value, suffix: &str) -> String {
     let files = report["files"].as_array().unwrap();
     let found = files.iter().find(|file| file["name"].as_str().unwrap().ends_with(suffix)).unwrap_or_else(|| panic!("no {suffix} in {files:?}"));
     found["contents"].as_str().unwrap().to_owned()
 }
 
-fn lines(text: &str) -> Vec<&str> {
+pub(super) fn lines(text: &str) -> Vec<&str> {
     assert!(text.ends_with("\r\n"), "CSV must end with CRLF: {text:?}");
     assert!(!text.replace("\r\n", "").contains('\n'), "bare LF in {text:?}");
     text.strip_suffix("\r\n").unwrap().split("\r\n").collect()
@@ -130,7 +130,7 @@ fn value(s: &mut Session, symbol: &str, value: &str) {
 }
 
 /// The fixture with every resistor valued 10k.
-fn valued() -> Fixture {
+pub(super) fn valued() -> Fixture {
     let mut f = fixture();
     for symbol in f.symbols.clone().into_iter().skip(2) {
         value(&mut f.s, &symbol, "10k");
@@ -138,11 +138,11 @@ fn valued() -> Fixture {
     f
 }
 
-const BOM_HEADER: &str = "Reference,Value,Footprint,Manufacturer,MPN,Datasheet,Description,DNP,Component ID,Quantity";
-const GROUPED_HEADER: &str = "References,Value,Footprint,Manufacturer,MPN,Datasheet,Description,Quantity";
-const PLACEMENT_HEADER: &str = "Reference,Value,Footprint,X (mm),Y (mm),Rotation (deg),Side,Component ID";
-const SIX: &str = "Illustrative six-pad package";
-const R0402: &str = "Resistor 0402 (1005 metric)";
+pub(super) const BOM_HEADER: &str = "Reference,Value,Footprint,Manufacturer,MPN,Datasheet,Description,DNP,Component ID,Quantity";
+pub(super) const GROUPED_HEADER: &str = "References,Value,Footprint,Manufacturer,MPN,Datasheet,Description,Quantity";
+pub(super) const PLACEMENT_HEADER: &str = "Reference,Value,Footprint,X (mm),Y (mm),Rotation (deg),Side,Component ID";
+pub(super) const SIX: &str = "Illustrative six-pad package";
+pub(super) const R0402: &str = "Resistor 0402 (1005 metric)";
 
 /// One BOM row per physical part: the two-unit U1 once and the unplaced R3 included, each with
 /// explicit empty cells for metadata it does not have.
@@ -220,7 +220,8 @@ fn named_fields_get_columns_and_cells_are_escaped() {
 }
 
 /// A cell a spreadsheet would read as a formula (CWE-1236) starts with a single quote; plain
-/// numbers, such as negative placement coordinates, are left as numbers.
+/// numbers, such as negative placement coordinates, are left as numbers. Text that already has
+/// the quote gets another one, unless a number follows it.
 #[test]
 fn formula_like_cells_are_neutralized() {
     for (text, written) in [
@@ -237,6 +238,10 @@ fn formula_like_cells_are_neutralized() {
         ("-.", "'-."),
         ("-1.2.3", "'-1.2.3"),
         ("+3", "+3"),
+        ("'=1+1", "''=1+1"),
+        ("''@cmd", "'''@cmd"),
+        ("'-5", "'-5"),
+        ("'quoted'", "'quoted'"),
         ("10k", "10k"),
         ("", ""),
     ] {
@@ -262,7 +267,7 @@ fn custom_fields_named_like_fixed_columns_keep_distinct_headers() {
     let report = export(&mut f.s).unwrap();
     assert_eq!(
         lines(&file(&report, "-BOM.csv"))[0],
-        "Reference,Value,Footprint,Manufacturer,MPN,Datasheet,Description,'=1+1,'=1+1 (custom field),mpn (custom field),Quantity (custom field),\
+        "Reference,Value,Footprint,Manufacturer,MPN,Datasheet,Description,''=1+1,'=1+1,mpn (custom field),Quantity (custom field),\
          Quantity (custom field) (custom field),DNP,Component ID,Quantity"
     );
 }
@@ -463,5 +468,290 @@ fn archive_holds_the_reported_files() {
         assert_eq!(text, file["contents"].as_str().unwrap());
     }
     assert!(zip.by_name("manifest.json").is_ok());
-    assert!(super::archive_name("My board").ends_with("-assembly.zip"));
+    let project = f.s.project().unwrap();
+    assert_eq!(super::archive_name(project, None), format!("{}-assembly.zip", crate::board::fabrication::file_part(&project.name)));
+}
+
+/// Pin a profile that turns every 0402 resistor 90 degrees and moves its centroid +1 mm in X,
+/// then preview and adopt it on the board through the shared commands. Returns the preview.
+fn adopt_resistor_profile(s: &mut Session, profile: &str) -> Value {
+    let resistor = basic_components("resistor-0402").unwrap();
+    let content = json!({"revision":1,"name":"Assembler","provenance":{"kind":"authored"},
+        "corrections":[{"library":resistor.library,"definition":resistor.id,"rotation":90,"centroid":{"x_nm":MM,"y_nm":0}}]});
+    apply(s, crate::SET_ASSEMBLY_PROFILE, json!({"profile":profile,"content":content}));
+    let board = s.project().unwrap().board_target().unwrap().board;
+    let mut params = json!({"board":board,"expected_revision":s.revision(),"profile":profile,"revision":1});
+    let preview = s.execute(crate::PREVIEW_ASSEMBLY_PROFILE, &params).unwrap();
+    params["acceptance"] = preview["acceptance"].clone();
+    s.apply(crate::ADOPT_ASSEMBLY_PROFILE, &params).unwrap();
+    preview
+}
+
+/// Issue #1109: naming an adopted profile writes its corrected centroid and rotation, the exact
+/// values its preview reported, on both sides; without it the placement file is unchanged, and
+/// a profile the board has not adopted is refused.
+#[test]
+fn placement_file_applies_a_named_adopted_profile() {
+    let mut f = valued();
+    let [_, _, r1, r2, _] = f.symbols.clone().map(|symbol| component_of(&f.s, &symbol));
+    let footprints = f.s.project().unwrap().board.footprints().to_vec();
+    let r2_footprint = footprints.iter().find(|footprint| footprint.definition == "resistor-0402" && !footprint.bottom).unwrap().id;
+    let r1_footprint = footprints.iter().find(|footprint| footprint.bottom).unwrap().id;
+    apply(
+        &mut f.s,
+        SET_FOOTPRINT_TRANSFORM,
+        json!({"footprint":format!("footprint-{r2_footprint}"),"x_nm":15 * MM,"y_nm":5 * MM,"rotation":0,"side":"front"}),
+    );
+    let generic = export(&mut f.s).unwrap();
+    let profile = "00000000-0000-0000-0000-000000001109";
+    let preview = adopt_resistor_profile(&mut f.s, profile);
+
+    let after = export(&mut f.s).unwrap();
+    assert_eq!(after["files"], generic["files"], "without assembly_profile the files stay generic after adoption");
+    let report = f.s.execute(super::EXPORT_ASSEMBLY, &json!({"assembly_profile":profile})).unwrap()["assembly"].clone();
+    for suffix in ["-BOM.csv", "-BOM_Grouped.csv"] {
+        assert_eq!(file(&report, suffix), file(&generic, suffix), "the profile changes only the placement file");
+    }
+    let rows = lines(&file(&report, "-Placement.csv")).into_iter().map(str::to_owned).collect::<Vec<_>>();
+    let raw = lines(&file(&generic, "-Placement.csv")).into_iter().map(str::to_owned).collect::<Vec<_>>();
+    assert_eq!(raw[2], format!("R2,10k,{R0402},15.0000,-5.0000,0,top,{r2}"));
+    assert_eq!(rows[2], format!("R2,10k,{R0402},16.0000,-5.0000,90,top,{r2}"));
+    assert_eq!(rows[3], raw[3], "U1 has no correction");
+    let previewed = |footprint: u64| {
+        let row = preview["affected_rows"].as_array().unwrap().iter().find(|row| row["footprint"] == format!("footprint-{footprint}")).unwrap();
+        let after = &row["after"];
+        let mm = |axis: &str| crate::board::fabrication::mm(after["at"][axis].as_i64().unwrap(), 4);
+        (mm("x_nm"), mm("y_nm"), after["rotation"].as_u64().unwrap().to_string())
+    };
+    for (row, footprint, reference, side, component) in [(&rows[1], r1_footprint, "R1", "bottom", &r1), (&rows[2], r2_footprint, "R2", "top", &r2)] {
+        let (x, y, rotation) = previewed(footprint);
+        assert_eq!(*row, format!("{reference},10k,{R0402},{x},{y},{rotation},{side},{component}"), "the preview's corrected row");
+    }
+
+    let unadopted = "00000000-0000-0000-0000-000000001110";
+    let refused = f.s.execute(super::EXPORT_ASSEMBLY, &json!({"assembly_profile":unadopted})).unwrap_err();
+    assert!(matches!(&refused, crate::CommandError::InvalidParams(message) if message.contains(unadopted)), "{refused:?}");
+}
+
+/// Rewrite selected component references in native project documents and reopen them through the
+/// file reader, simulating an external merge that introduced duplicate references.
+pub(super) fn reopen_with_rewritten_references(s: &Session, rewrites: &[(usize, &str)]) -> Session {
+    let mut docs = crate::persistence::encode_documents(s.snapshot().unwrap()).unwrap();
+    let mut entry: Value = serde_json::from_slice(&docs[crate::persistence::ENTRY_POINT]).unwrap();
+    for &(index, reference) in rewrites {
+        entry["components"][index]["reference"] = json!(reference);
+    }
+    docs.insert(crate::persistence::ENTRY_POINT.into(), serde_json::to_vec(&entry).unwrap());
+    let loaded = crate::persistence::decode_documents(&docs).unwrap();
+    let mut reopened = Session::default();
+    reopened.open_snapshot(loaded);
+    reopened
+}
+
+/// A project with a closed board outline and two placed 10k 0402 resistors at distinct board
+/// positions, initially named R5 and R6 (indices 0 and 1).
+fn two_placed_resistors() -> Session {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    crate::board::drc::tests::outline(&mut s);
+    let resistor = basic_components("resistor-0402").unwrap();
+    for (index, (reference, board_x)) in [("R5", 2 * MM), ("R6", 8 * MM)].into_iter().enumerate() {
+        apply(&mut s, PLACE_RESISTOR, json!({"x_nm":index as i64 * 10 * MM,"y_nm":0}));
+        let symbol = last_symbol(&s);
+        apply(&mut s, SET_SYMBOL_FIELDS, json!({"symbol":symbol,"reference":reference,"value":"10k"}));
+        let component = component_of(&s, &symbol);
+        apply(
+            &mut s,
+            ASSIGN_FOOTPRINT,
+            json!({"component":component,"library":resistor.library,"definition":resistor.id,
+                "definition_revision":resistor.revision,"mapping":{"1":"1","2":"2"}}),
+        );
+        update(&mut s);
+        apply(&mut s, PLACE_ASSIGNED_FOOTPRINT, json!({"component":component,"x_nm":board_x,"y_nm":0}));
+    }
+    s
+}
+
+/// Deleting a symbol leaves its accepted label on the board until Update PCB. A lone
+/// pending removal is harmless; only an actual collision needs the update guidance.
+#[test]
+fn drawing_rechecks_duplicate_labels_until_pending_removal_is_applied() {
+    let draw = super::drawing::EXPORT_ASSEMBLY_DRAWING;
+    let base = two_placed_resistors();
+    let mut s = reopen_with_rewritten_references(&base, &[(1, "R5")]);
+    let symbol = last_symbol(&s);
+    let error = s.execute(draw, &json!({})).unwrap_err().to_string();
+    assert!(error.contains("R5") && error.contains("Annotate") && !error.contains("Update PCB"), "{error}");
+    apply(&mut s, crate::DELETE_SYMBOL, json!({"symbol":symbol}));
+    assert!(s.project().unwrap().duplicate_references().is_empty());
+    let error = s.execute(draw, &json!({})).unwrap_err().to_string();
+    assert!(error.contains("R5") && error.contains("Update PCB") && !error.contains("Annotate"), "{error}");
+    update(&mut s);
+    s.execute(draw, &json!({})).unwrap();
+
+    let mut unique = base;
+    let symbol = last_symbol(&unique);
+    apply(&mut unique, crate::DELETE_SYMBOL, json!({"symbol":symbol}));
+    unique.execute(draw, &json!({})).unwrap();
+}
+
+/// One placed claimant is enough for a live duplicate to make its drawing label ambiguous.
+#[test]
+fn drawing_refuses_a_live_duplicate_with_an_unplaced_claimant() {
+    let mut base = two_placed_resistors();
+    apply(&mut base, PLACE_RESISTOR, json!({"x_nm":20 * MM,"y_nm":0}));
+    let mut s = reopen_with_rewritten_references(&base, &[(2, "R5")]);
+    let error = s.execute(super::drawing::EXPORT_ASSEMBLY_DRAWING, &json!({})).unwrap_err().to_string();
+    assert!(error.contains("R5") && error.contains("Annotate") && !error.contains("Update PCB"), "{error}");
+}
+
+/// A project opened with two placed R5s keeps native save and duplicate repair available, while
+/// BOM, assembly and assembly-drawing exports refuse naming R5 before repair and succeed after.
+#[test]
+fn duplicate_references_refuse_assembly_exports_until_repaired() {
+    let base = two_placed_resistors();
+    let mut s = reopen_with_rewritten_references(&base, &[(1, "R5")]);
+
+    // Native save still works before repair and preserves the duplicate group.
+    let saved = crate::persistence::encode_documents(s.snapshot().unwrap()).unwrap();
+    let reopened = crate::persistence::decode_documents(&saved).unwrap();
+    assert_eq!(reopened.duplicate_references().len(), 1);
+    assert_eq!(reopened.duplicate_references()[0].reference, "R5");
+
+    // Every assembly and BOM export path refuses and names R5.
+    let check_refused = |err: crate::CommandError, expected: &str| {
+        assert!(matches!(&err, crate::CommandError::Unavailable(message) if message.contains(expected)), "{err:?}");
+    };
+    check_refused(export(&mut s).unwrap_err(), "R5");
+    check_refused(s.export_assembly(&json!({})).unwrap_err(), "R5");
+    check_refused(s.export_assembly_archive(&json!({})).unwrap_err(), "R5");
+    check_refused(s.execute(crate::BOM, &json!({})).unwrap_err(), "R5");
+    check_refused(s.execute(crate::BOM, &json!({"grouped":true})).unwrap_err(), "R5");
+    check_refused(s.execute(crate::EXPORT_BOM, &json!({"format":"csv"})).unwrap_err(), "R5");
+    check_refused(s.execute(crate::EXPORT_BOM, &json!({"format":"csv","grouped":true})).unwrap_err(), "R5");
+    check_refused(s.execute(super::drawing::EXPORT_ASSEMBLY_DRAWING, &json!({})).unwrap_err(), "R5");
+
+    // Repair via Reset duplicates only unblocks every export with distinct references.
+    let preview = s.execute(crate::annotation::PREVIEW, &json!({"options":{"reset_duplicates":true}})).unwrap();
+    assert_eq!(preview["annotation_preview"]["errors"], json!([]));
+    let token = preview["token"].as_str().unwrap().to_owned();
+    s.apply(crate::annotation::APPLY, &json!({"token":token})).unwrap();
+    assert!(s.project().unwrap().duplicate_references().is_empty());
+
+    let report = export(&mut s).unwrap();
+    let placement = lines(&file(&report, "-Placement.csv")).into_iter().map(str::to_owned).collect::<Vec<_>>();
+    assert_eq!(placement.len(), 3, "{placement:?}");
+    assert!(placement[1].starts_with("R1,10k,") && placement[1].contains(",8.0000,0.0000,0,top,"), "{placement:?}");
+    assert!(placement[2].starts_with("R5,10k,") && placement[2].contains(",2.0000,0.0000,0,top,"), "{placement:?}");
+    let grouped = lines(&file(&report, "-BOM_Grouped.csv")).into_iter().map(str::to_owned).collect::<Vec<_>>();
+    assert_eq!(grouped.len(), 2, "{grouped:?}");
+    assert!(grouped[1].starts_with("\"R1,R5\",10k,"), "{grouped:?}");
+    assert!(s.export_assembly_archive(&json!({})).is_ok());
+    assert!(s.execute(crate::BOM, &json!({"grouped":true})).is_ok());
+    assert!(s.execute(crate::EXPORT_BOM, &json!({"format":"csv","grouped":true})).is_ok());
+    assert!(s.execute(super::drawing::EXPORT_ASSEMBLY_DRAWING, &json!({})).is_ok());
+
+    // Multiple duplicate groups are named in natural reference order.
+    let multi = valued();
+    let mut multi = reopen_with_rewritten_references(&multi.s, &[(0, "R10"), (1, "R10"), (2, "R2"), (3, "R2")]);
+    check_refused(export(&mut multi).unwrap_err(), "R2, R10");
+}
+
+/// Duplicate-reference refusal applies to references that appear in the selected output:
+/// excluded-from-board duplicates do not block export, BOM-excluded duplicates only block
+/// exports that emit placement rows, and variant/DNP selection follows the selected output.
+#[test]
+fn duplicate_reference_refusal_follows_selected_output() {
+    let mut base = two_placed_resistors();
+    // Add a unique R1 on the board so exports remain non-empty when the R5 pair is excluded.
+    let resistor = basic_components("resistor-0402").unwrap();
+    apply(&mut base, PLACE_RESISTOR, json!({"x_nm":20 * MM,"y_nm":0}));
+    let r1_sym = last_symbol(&base);
+    apply(&mut base, SET_SYMBOL_FIELDS, json!({"symbol":r1_sym,"reference":"R1","value":"10k"}));
+    let r1_comp = component_of(&base, &r1_sym);
+    apply(
+        &mut base,
+        ASSIGN_FOOTPRINT,
+        json!({"component":r1_comp,"library":resistor.library,"definition":resistor.id,
+            "definition_revision":resistor.revision,"mapping":{"1":"1","2":"2"}}),
+    );
+    update(&mut base);
+    apply(&mut base, PLACE_ASSIGNED_FOOTPRINT, json!({"component":r1_comp,"x_nm":14 * MM,"y_nm":0}));
+
+    let base_snapshot = base.snapshot().unwrap();
+    let fork = || {
+        let mut s = Session::default();
+        s.open_snapshot(base_snapshot.clone());
+        s
+    };
+
+    // Both R5s excluded from BOM, still placed: BOM exports succeed while assembly export refuses.
+    let mut bom_excluded = fork();
+    let syms: Vec<_> = bom_excluded.project().unwrap().symbols().iter().take(2).map(|s| s.id()).collect();
+    for sym in &syms {
+        metadata(&mut bom_excluded, sym, json!({}), &["exclude_from_bom"]);
+    }
+    let lite = "00000000-0000-0000-0000-000000000091";
+    let dup_ids: Vec<_> = syms.iter().map(|sym| component_of(&bom_excluded, sym)).collect();
+    apply(&mut bom_excluded, super::variants::CREATE_VARIANT, json!({"variant":lite,"name":"Lite"}));
+    apply(
+        &mut bom_excluded,
+        super::variants::SET_VARIANT_POPULATION,
+        json!({"variant":lite,"population":{dup_ids[0].as_str():false, dup_ids[1].as_str():false}}),
+    );
+    let mut bom_excluded = reopen_with_rewritten_references(&bom_excluded, &[(1, "R5")]);
+    assert!(bom_excluded.execute(crate::BOM, &json!({})).is_ok());
+    assert!(bom_excluded.execute(crate::EXPORT_BOM, &json!({"format":"csv","grouped":true})).is_ok());
+    let err = export(&mut bom_excluded).unwrap_err().to_string();
+    assert!(err.contains("R5"), "{err}");
+    // In Lite both R5s are unfitted as well as excluded from BOM, so neither appears in any file.
+    assert!(bom_excluded.execute(super::EXPORT_ASSEMBLY, &json!({"variant":lite})).is_ok());
+
+    // One R5 fitted and one DNP: grouped BOM still emits ambiguous R5, so all exports refuse.
+    let mut one_dnp = fork();
+    let second_sym = one_dnp.project().unwrap().symbols()[1].id();
+    metadata(&mut one_dnp, &second_sym, json!({}), &["do_not_populate"]);
+    let mut one_dnp = reopen_with_rewritten_references(&one_dnp, &[(1, "R5")]);
+    assert!(one_dnp.execute(crate::BOM, &json!({"grouped":true})).unwrap_err().to_string().contains("R5"));
+    assert!(one_dnp.execute(crate::EXPORT_BOM, &json!({"format":"csv","grouped":true})).unwrap_err().to_string().contains("R5"));
+    assert!(export(&mut one_dnp).unwrap_err().to_string().contains("R5"));
+
+    // Both R5s DNP: grouped BOM omits both R5s and succeeds, while per-part BOM and assembly refuse.
+    let mut both_dnp = fork();
+    let syms: Vec<_> = both_dnp.project().unwrap().symbols().iter().take(2).map(|s| s.id()).collect();
+    for sym in &syms {
+        metadata(&mut both_dnp, sym, json!({}), &["do_not_populate"]);
+    }
+    let mut both_dnp = reopen_with_rewritten_references(&both_dnp, &[(1, "R5")]);
+    assert!(both_dnp.execute(crate::BOM, &json!({"grouped":true})).is_ok());
+    assert!(both_dnp.execute(crate::EXPORT_BOM, &json!({"format":"csv","grouped":true})).is_ok());
+    assert!(both_dnp.execute(crate::BOM, &json!({})).unwrap_err().to_string().contains("R5"));
+    assert!(export(&mut both_dnp).unwrap_err().to_string().contains("R5"));
+
+    // Both R5s excluded from the board (and removed by Update PCB): all exports succeed.
+    let mut off_board = fork();
+    let syms: Vec<_> = off_board.project().unwrap().symbols().iter().take(2).map(|s| s.id()).collect();
+    for sym in &syms {
+        metadata(&mut off_board, sym, json!({}), &["exclude_from_board"]);
+    }
+    update(&mut off_board);
+    let mut off_board = reopen_with_rewritten_references(&off_board, &[(1, "R5")]);
+    assert!(export(&mut off_board).is_ok());
+    assert!(off_board.execute(crate::BOM, &json!({})).is_ok());
+    assert!(off_board.execute(crate::EXPORT_BOM, &json!({"format":"csv"})).is_ok());
+    assert!(off_board.execute(super::drawing::EXPORT_ASSEMBLY_DRAWING, &json!({})).is_ok());
+}
+
+/// Only references that more than one part of the project carries are refused: a text the
+/// output repeats without a duplicated part behind it, such as two board-only `REF**` labels,
+/// passes as it did before.
+#[test]
+fn duplicate_reference_refusal_names_only_duplicated_part_references() {
+    let duplicated: std::collections::BTreeSet<&str> = ["R5", "R10"].into_iter().collect();
+    assert!(super::refuse_duplicate_references_with(&duplicated, ["REF**", "REF**", "R1"]).is_ok());
+    let refused = super::refuse_duplicate_references_with(&duplicated, ["R10", "R1", "R5", "R10"]).unwrap_err();
+    assert!(
+        matches!(&refused, crate::CommandError::Unavailable(message) if message.starts_with("Duplicate references in the selected output: R5, R10.")),
+        "{refused:?}"
+    );
 }

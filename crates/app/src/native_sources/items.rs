@@ -660,7 +660,13 @@ pub(crate) mod tests {
         let footprint = pcbcraft_engine::library::parts::Reference { library: key.library.clone(), id: key.id.clone(), revision: 1 };
         part.packages.insert(
             "default".into(),
-            pcbcraft_engine::library::parts::Package { name: "Default".into(), footprint, mapping: Default::default(), unconnected_pads: Vec::new() },
+            pcbcraft_engine::library::parts::Package {
+                name: "Default".into(),
+                footprint,
+                mapping: Default::default(),
+                unconnected_pads: Vec::new(),
+                model: None,
+            },
         );
         let draft = app.library_editors.open_part(record, false, None).unwrap();
         assert!(app.item_drafts_open(&key));

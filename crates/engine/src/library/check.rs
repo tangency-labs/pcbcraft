@@ -1,4 +1,5 @@
-//! Read-only library checks: typed findings over exactly authored pad occurrences and package maps.
+//! Read-only library checks: typed findings over exactly authored pad occurrences, package maps
+//! and the contacts of symbol units.
 //!
 //! Strict loaders, editors and publication keep refusing every structural defect reported here.
 //! The check only explains one: it decodes the transported documents structurally, keeps every
@@ -31,7 +32,7 @@ use crate::{
     library_graphics::{Fill, Geometry},
     part_authoring::Record,
     persistence::reject_duplicate_json_keys,
-    schematic::Point,
+    schematic::{ElectricalType, Point, SymbolDefinition},
 };
 pub use assignments::{PadLabels, TerminalMapping};
 use budget::{Budget, MAX_REPORT_BYTES, MAX_WORK};
@@ -134,6 +135,10 @@ pub struct FootprintCapture {
     /// Footprint-level process defaults inherited by pads without per-pad overrides.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub process: Option<Process>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub courtyard_required: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub has_courtyard: bool,
 }
 
 /// One package of a part with the terminals of its exact resolved symbol, kept as authored.
@@ -152,6 +157,49 @@ pub struct PackageCapture {
     pub terminals: Arc<[String]>,
 }
 
+/// One pin position in a unit of a transported symbol where terminals that do not belong
+/// together share a contact (`pcbcraft-symbol/7` and later join them electrically).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ContactCapture {
+    pub symbol: Reference,
+    pub unit: String,
+    /// The shared pin position, in nanometers from the symbol origin.
+    pub at_nm: [i64; 2],
+    /// Every terminal at the contact, in native terminal order.
+    pub terminals: Vec<ContactTerminal>,
+    /// How many groups the contact joins; see [`contact_groups`]. Always more than one.
+    pub groups: usize,
+    pub source: CaptureSource,
+}
+
+/// One terminal at a shared contact: its pin number, its name if it has one, and its type.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ContactTerminal {
+    pub terminal: String,
+    pub name: Option<String>,
+    pub electrical_type: ElectricalType,
+}
+
+impl ContactTerminal {
+    /// Order by the terminal's identity, then its declaration, so subjects sort without
+    /// giving electrical types an order of their own.
+    fn key(&self) -> (&str, Option<&str>, &'static str) {
+        (&self.terminal, self.name.as_deref(), self.electrical_type.as_str())
+    }
+}
+
+impl PartialOrd for ContactTerminal {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for ContactTerminal {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.key().cmp(&other.key())
+    }
+}
+
 /// An immutable capture of everything one check reads. Its digest binds a report to it.
 /// Construction also completes the raw findings: those that fit the report budget, in report
 /// order, and a count per rule of the rest. Reporting only selects and labels them.
@@ -159,6 +207,7 @@ pub struct PackageCapture {
 pub struct Capture {
     footprints: Vec<FootprintCapture>,
     packages: Vec<PackageCapture>,
+    contacts: Vec<ContactCapture>,
     digest: String,
     findings: Vec<Finding>,
     /// Findings past the listed ones in report order, per rule.
@@ -233,6 +282,10 @@ pub enum RuleId {
     /// A resolved paste aperture has too little opening area relative to its stencil wall area.
     #[serde(rename = "pad.paste.area_ratio")]
     PadPasteAreaRatio,
+    /// Terminals with different names or different electrical types share one contact of a
+    /// symbol unit, so every net that touches the contact joins them.
+    #[serde(rename = "symbol.contact.mixed")]
+    SymbolContactMixed,
     /// A footprint defines no courtyard outline.
     #[serde(rename = "footprint.courtyard.missing")]
     FootprintCourtyardMissing,
@@ -259,6 +312,7 @@ impl RuleId {
             Self::PadAnnularRingPlated => "pad.annular_ring.plated",
             Self::HoleAnnularRingNonPlated => "hole.annular_ring.non_plated",
             Self::PadPasteAreaRatio => "pad.paste.area_ratio",
+            Self::SymbolContactMixed => "symbol.contact.mixed",
             Self::FootprintCourtyardMissing => "footprint.courtyard.missing",
             Self::FootprintCourtyardEnclosure => "footprint.courtyard.enclosure",
             Self::PadSilkscreenOverlap => "pad.silkscreen.overlap",
@@ -270,7 +324,7 @@ impl RuleId {
     /// clearance limits are inclusive, and the paste ratio must exceed its limit.
     fn limit(self) -> Limit {
         let (value, unit, comparator) = match self {
-            Self::PadNumberRepeated | Self::PackagePadRepeated => (1, Unit::Count, Comparator::Max),
+            Self::PadNumberRepeated | Self::PackagePadRepeated | Self::SymbolContactMixed => (1, Unit::Count, Comparator::Max),
             Self::PackageTerminalUnmapped
             | Self::PackagePadUnaccounted
             | Self::PackagePadNotInFootprint
@@ -313,6 +367,7 @@ impl RuleId {
                 table: None,
                 condition: "resolved paste aperture on a 0.125 mm foil (Table 1 thickness range)",
             },
+            Self::SymbolContactMixed => Basis::ProjectRule { doc: "docs/libraries/symbol-schema.md", section: "Identity and ownership" },
             Self::FootprintCourtyardMissing => {
                 Basis::Standard { doc: "IPC-7351", edition: "2005", clause: "3.1.5.4", table: None, condition: "every land pattern has a courtyard" }
             }
@@ -415,6 +470,7 @@ pub const RULES: &[Rule] = &[
     Rule { id: RuleId::PadAnnularRingPlated, severity: Severity::Warning, stages: ALL_STAGES, required: false },
     Rule { id: RuleId::HoleAnnularRingNonPlated, severity: Severity::Warning, stages: ALL_STAGES, required: false },
     Rule { id: RuleId::PadPasteAreaRatio, severity: Severity::Warning, stages: ALL_STAGES, required: false },
+    Rule { id: RuleId::SymbolContactMixed, severity: Severity::Warning, stages: ALL_STAGES, required: false },
     Rule { id: RuleId::FootprintCourtyardMissing, severity: Severity::Warning, stages: ALL_STAGES, required: false },
     Rule { id: RuleId::FootprintCourtyardEnclosure, severity: Severity::Warning, stages: ALL_STAGES, required: false },
     Rule { id: RuleId::PadSilkscreenOverlap, severity: Severity::Warning, stages: ALL_STAGES, required: false },
@@ -481,11 +537,12 @@ pub struct Counts {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Subject {
+    Footprint { footprint: Reference, source: CaptureSource },
     Pad { footprint: Reference, number: String, source: CaptureSource },
     Terminal { part: Reference, package: String, terminal: String, source: CaptureSource },
     PackagePad { part: Reference, package: String, number: String, source: CaptureSource },
-    Hole { footprint: Reference, hole: u64, source: CaptureSource },
-    Footprint { footprint: Reference, source: CaptureSource },
+    Hole { footprint: Reference, hole: u64, number: String, source: CaptureSource },
+    Contact { symbol: Reference, unit: String, at_nm: [i64; 2], terminals: Vec<ContactTerminal>, source: CaptureSource },
 }
 
 /// One authored pad occurrence named by a finding.
@@ -657,6 +714,7 @@ struct Header {
 struct Transported {
     footprints: BTreeMap<Reference, FootprintCapture>,
     symbols: BTreeMap<Reference, Arc<[String]>>,
+    contacts: Vec<ContactCapture>,
     parts: Vec<CapturedPart>,
 }
 
@@ -705,6 +763,8 @@ impl Transported {
                 let reference = Reference { library: library.into(), id: symbol.id.clone(), revision: symbol.revision() };
                 work.reference(&reference)?;
                 let terminals = copy_terminals(symbol.pins().iter().map(|pin| &pin.number), work)?;
+                let source = CaptureSource::Document { path: path.clone() };
+                transported.contacts.extend(mixed_contacts(&reference, &symbol, &source, work)?);
                 if transported.symbols.insert(reference, terminals).is_some() {
                     return Err(malformed("Another document defines the same symbol revision"));
                 }
@@ -754,6 +814,54 @@ fn copy_terminals<'a>(terminals: impl IntoIterator<Item = &'a String>, work: &mu
     Ok(copy.into())
 }
 
+/// The contacts of `symbol` that join more than one group of terminals, in unit order and then
+/// by position. Charges every pin and keeps nothing for a contact with one group, such as
+/// several GND `passive` terminals stacked on purpose.
+fn mixed_contacts(
+    reference: &Reference,
+    symbol: &SymbolDefinition,
+    source: &CaptureSource,
+    work: &mut Budget,
+) -> Result<Vec<ContactCapture>, CheckError> {
+    let mut contacts = Vec::new();
+    for unit in symbol.units() {
+        work.text(unit.unit_id())?;
+        let mut positions: BTreeMap<[i64; 2], Vec<&crate::schematic::PinDefinition>> = BTreeMap::new();
+        for pin in unit.pins() {
+            work.charge(64)?;
+            work.text(&pin.number)?;
+            work.text(pin.name.as_deref().unwrap_or_default())?;
+            work.text(pin.electrical_type.as_str())?;
+            positions.entry([pin.offset.x_nm, pin.offset.y_nm]).or_default().push(pin);
+        }
+        for (at_nm, pins) in positions {
+            let groups = contact_groups(pins.iter().map(|pin| (pin.name.as_deref(), pin.electrical_type)));
+            if groups > 1 {
+                let terminals = pins
+                    .iter()
+                    .map(|pin| ContactTerminal { terminal: pin.number.clone(), name: pin.name.clone(), electrical_type: pin.electrical_type })
+                    .collect();
+                contacts.push(ContactCapture {
+                    symbol: reference.clone(),
+                    unit: unit.unit_id().into(),
+                    at_nm,
+                    terminals,
+                    groups,
+                    source: source.clone(),
+                });
+            }
+        }
+    }
+    Ok(contacts)
+}
+
+/// How many groups of terminals one contact joins. Terminals with the same name and the same
+/// electrical type form one group, so different pin numbers alone never make a contact mixed;
+/// unnamed terminals of one type form one group of their own.
+fn contact_groups<'a>(terminals: impl IntoIterator<Item = (Option<&'a str>, ElectricalType)>) -> usize {
+    terminals.into_iter().map(|(name, electrical_type)| (name, electrical_type.as_str())).collect::<BTreeSet<_>>().len()
+}
+
 /// Read the format first, then check identity and pad-number spelling without requiring
 /// unique pad numbers or publication readiness.
 fn decode_footprint(path: &str, text: &str) -> Result<FootprintDefinition, CheckError> {
@@ -762,8 +870,9 @@ fn decode_footprint(path: &str, text: &str) -> Result<FootprintDefinition, Check
     if !crate::board::definition::FORMATS.contains(&header.format.as_str()) {
         return Err(CheckError::UnsupportedFormat { file: path.into(), format: header.format });
     }
+    let scope = crate::board::definition::HeightKeyScope::enter();
     let definition: FootprintDefinition = serde_json::from_str(text).map_err(malformed)?;
-    if definition.validate_format().is_err() {
+    if definition.validate_format_with(scope.saw_null()).is_err() {
         return Err(CheckError::UnsupportedFormat { file: path.into(), format: definition.format });
     }
     if !definition.has_valid_identity() {
@@ -814,6 +923,8 @@ where
     graphics: R,
     artwork: A,
     silkscreen: S,
+    courtyard_required: bool,
+    has_courtyard: bool,
 }
 
 /// Keep every pad, non-plated hole and graphic in authored order and number same-number pads.
@@ -892,6 +1003,8 @@ fn capture_footprint<'a>(
         graphics: captured_graphics,
         artwork: captured_artwork,
         silkscreen: captured_silkscreen,
+        courtyard_required: graphic_input.courtyard_required,
+        has_courtyard: graphic_input.has_courtyard,
         process,
     })
 }
@@ -911,7 +1024,13 @@ fn capture_definition(
         source,
         pads,
         holes,
-        FootprintGraphics { graphics: definition.graphics.iter(), artwork: definition.artwork.iter(), silkscreen: definition.silkscreen.iter() },
+        FootprintGraphics {
+            graphics: definition.graphics.iter(),
+            artwork: definition.artwork.iter(),
+            silkscreen: definition.silkscreen.iter(),
+            courtyard_required: definition.courtyard_required,
+            has_courtyard: definition.has_courtyard(),
+        },
         definition.process,
         work,
     )
@@ -946,7 +1065,15 @@ fn draft_footprint(item: &Item, work: &mut Budget) -> Result<FootprintCapture, C
         _ => None,
     });
     let reference = Reference { library: item.library.clone(), id: item.id.clone(), revision: item.revision };
-    capture_footprint(reference, CaptureSource::Draft, pads, holes, FootprintGraphics { graphics, artwork, silkscreen }, item.process, work)
+    capture_footprint(
+        reference,
+        CaptureSource::Draft,
+        pads,
+        holes,
+        FootprintGraphics { graphics, artwork, silkscreen, courtyard_required: item.courtyard_required, has_courtyard: item.has_courtyard() },
+        item.process,
+        work,
+    )
 }
 
 /// Refuse an oversized package, and charge all map entries before copying the map. Repeated
@@ -1061,7 +1188,7 @@ impl Capture {
         work: &mut Budget,
         output: &mut Budget,
     ) -> Result<Self, CheckError> {
-        let Transported { mut footprints, mut symbols, mut parts } = Transported::read(documents, work)?;
+        let Transported { mut footprints, mut symbols, mut contacts, mut parts } = Transported::read(documents, work)?;
         let draft = item.map(|item| draft_footprint(item, work)).transpose()?;
         match record {
             Some(Record::Part(part)) => {
@@ -1103,7 +1230,8 @@ impl Capture {
         packages.sort_unstable_by(|a, b| (&a.part, &a.package, &a.source).cmp(&(&b.part, &b.package, &b.source)));
         // Evaluation charges each package's traversal of its symbol terminals. Share the
         // terminal list itself, including when it is serialized into the capture digest.
-        let (findings, omitted) = evaluate_with_symbols(&footprints, &packages, Some(&symbols), work, output)?;
+        contacts.sort_by(|a, b| (&a.symbol, &a.unit, a.at_nm, &a.source).cmp(&(&b.symbol, &b.unit, b.at_nm, &b.source)));
+        let (findings, omitted) = evaluate_with_symbols(&footprints, &packages, &contacts, Some(&symbols), work, output)?;
         for package in &mut packages {
             if let Some(symbol) = &package.symbol {
                 work.checkpoint()?;
@@ -1111,11 +1239,11 @@ impl Capture {
             }
         }
         let mut hash = CaptureHash { sha: Sha256::new(), work: &*work, until_checkpoint: 0 };
-        let encoded = serde_json::to_writer(&mut hash, &(&footprints, &packages));
+        let encoded = serde_json::to_writer(&mut hash, &(&footprints, &packages, &contacts));
         work.checkpoint()?;
         encoded.map_err(|error| CheckError::Malformed { file: "capture".into(), reason: error.to_string() })?;
         let digest = format!("{:x}", hash.sha.finalize());
-        Ok(Self { footprints, packages, digest, findings, omitted })
+        Ok(Self { footprints, packages, contacts, digest, findings, omitted })
     }
 
     /// Captured footprints sorted by exact reference and source.
@@ -1125,6 +1253,10 @@ impl Capture {
     /// Captured packages sorted by part, package and source.
     pub fn packages(&self) -> &[PackageCapture] {
         &self.packages
+    }
+    /// Mixed contacts of transported symbols, sorted by symbol, unit, position and source.
+    pub fn contacts(&self) -> &[ContactCapture] {
+        &self.contacts
     }
     /// SHA-256 of the canonical capture.
     pub fn digest(&self) -> &str {
@@ -1274,7 +1406,8 @@ fn paste_apertures(pad: &RectPad, footprint_process: Option<Process>) -> Vec<Lan
             let Some(land) = pad.mounting_land() else {
                 continue;
             };
-            if !(1..=MAX_OFFSET_NM).contains(&land.geometry.width_nm) || !(1..=MAX_OFFSET_NM).contains(&land.geometry.height_nm) {
+            // Transported drafts can contain invalid radii or strokes. Process offsets assume a valid source land.
+            if !land.valid(pad.center, None) {
                 continue;
             }
             if valid_process && (process.paste_margin_nm.unwrap_or(0) != 0 || process.paste_ratio_ppm.unwrap_or(0) != 0) {
@@ -1379,7 +1512,8 @@ fn geometry_findings(footprint: &FootprintCapture, work: &mut Budget, listing: &
         if bounded_lands.is_empty() {
             continue;
         }
-        let hole_bytes = Budget::hole_finding_bytes(&footprint.reference, &footprint.source, 1);
+        // Include the hole index in addition to the surrounding pad number.
+        let hole_bytes = pad_bytes.saturating_add(32);
         for hole in &valid_holes {
             work.checkpoint()?;
             let (hx, hy) = (hole.hole.center.x_nm as f64, hole.hole.center.y_nm as f64);
@@ -1390,9 +1524,15 @@ fn geometry_findings(footprint: &FootprintCapture, work: &mut Budget, listing: &
                 .filter_map(|(land, _)| undersized_ring_nm(land, hole.hole.center, hole.hole.diameter_nm, MIN_NON_PLATED_RING_NM))
                 .min();
             if let Some(ring) = ring {
-                let key = SubjectKey::Hole { footprint: &footprint.reference, hole: hole.index, source: &footprint.source };
+                let key =
+                    SubjectKey::Hole { footprint: &footprint.reference, hole: hole.index, number: &occurrence.number, source: &footprint.source };
                 listing.offer(RuleId::HoleAnnularRingNonPlated, key, Some(&occ_ref), hole_bytes, || {
-                    let subject = Subject::Hole { footprint: footprint.reference.clone(), hole: hole.index, source: footprint.source.clone() };
+                    let subject = Subject::Hole {
+                        footprint: footprint.reference.clone(),
+                        hole: hole.index,
+                        number: occurrence.number.clone(),
+                        source: footprint.source.clone(),
+                    };
                     Finding::measured(RuleId::HoleAnnularRingNonPlated, subject, ring, vec![occ_ref])
                 })?;
             }
@@ -2323,6 +2463,9 @@ fn offer_footprint_finding(
 fn courtyard_findings(footprint: &FootprintCapture, work: &mut Budget, listing: &mut Listing<'_>) -> Result<(), CheckError> {
     let shapes = courtyard_shapes(footprint, work)?;
     if shapes.is_empty() {
+        if footprint.pads.is_empty() {
+            return Ok(());
+        }
         return offer_footprint_finding(footprint, listing, RuleId::FootprintCourtyardMissing, 0, &[]);
     }
     let mut shape_edges = Vec::new();
@@ -2892,15 +3035,17 @@ fn evaluate(
     work: &mut Budget,
     output: &mut Budget,
 ) -> Result<Vec<Finding>, CheckError> {
-    evaluate_with_symbols(footprints, packages, None, work, output).map(|(findings, _)| findings)
+    evaluate_with_symbols(footprints, packages, &[], None, work, output).map(|(findings, _)| findings)
 }
 
 /// Evaluate every built-in rule. With `symbols`, read resolved symbol terminals from it and
-/// charge each package's traversal before checking those terminals. Return the findings that
-/// fit the report budget, in report order, and a count per rule of the rest.
+/// charge each package's traversal before checking those terminals. Each captured contact is one
+/// mixed-contact finding. Return the findings that fit the report budget, in report order, and a
+/// count per rule of the rest.
 fn evaluate_with_symbols(
     footprints: &[FootprintCapture],
     packages: &[PackageCapture],
+    contacts: &[ContactCapture],
     symbols: Option<&BTreeMap<Reference, Arc<[String]>>>,
     work: &mut Budget,
     output: &mut Budget,
@@ -3010,6 +3155,37 @@ fn evaluate_with_symbols(
                 })?;
             }
         }
+    }
+    for contact in contacts {
+        work.checkpoint()?;
+        let terminals = contact
+            .terminals
+            .iter()
+            .map(|terminal| {
+                let name = terminal.name.as_deref().map_or(0, budget::text_cost);
+                [budget::text_cost(&terminal.terminal), name, budget::text_cost(terminal.electrical_type.as_str()), 64]
+                    .into_iter()
+                    .fold(0, usize::saturating_add)
+            })
+            .fold(64, usize::saturating_add);
+        let bytes = Budget::finding_bytes(&contact.symbol, &contact.source, Some(&contact.unit), "", 0).saturating_add(terminals);
+        let key = SubjectKey::Contact {
+            symbol: &contact.symbol,
+            unit: &contact.unit,
+            at_nm: contact.at_nm,
+            terminals: &contact.terminals,
+            source: &contact.source,
+        };
+        listing.offer(RuleId::SymbolContactMixed, key, None, bytes, || {
+            let subject = Subject::Contact {
+                symbol: contact.symbol.clone(),
+                unit: contact.unit.clone(),
+                at_nm: contact.at_nm,
+                terminals: contact.terminals.clone(),
+                source: contact.source.clone(),
+            };
+            Finding::new(RuleId::SymbolContactMixed, subject, contact.groups, Vec::new())
+        })?;
     }
     Ok(listing.finish())
 }
