@@ -178,7 +178,10 @@ allocating IDs or modifying project state:
   keep their authored names.
 - Pass `dry_run: true` to run the same validation and preparation path without
   mutating the project, returning `block_preview` (`id`, `revision`, `name`,
-  `references`, `labels`, `ports`, `sheets`, `texts` and `counts`).
+  `references`, `labels`, `ports`, `sheets`, `texts` and `counts`). The preview
+  counts added wires but does not list wire paths, resulting nets or joins to
+  existing nets. Placement still checks for unintended shorts before both
+  preview and commit.
 - Committing (`dry_run: false` or omitted) applies the insertion as one undo
   step. Invalid envelopes, unsupported formats, stale `expected_revision`,
   project/sheet capacity limits or exhausted net-identity registries refuse the

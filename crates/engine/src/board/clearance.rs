@@ -1035,6 +1035,12 @@ impl BoardGeometry {
         self.tie_clearance.pads.values().any(|&(_, net)| net == Some(membership))
     }
 
+    /// Valid placed net-tie group and resolved intended net of one pad, when proven.
+    pub(super) fn net_tie_group(&self, item_name: &str) -> Option<(usize, usize)> {
+        let &(group, net) = self.tie_clearance.pads.get(item_name)?;
+        Some((group, net?))
+    }
+
     /// Enumerate exact unauthorized bridge contacts independently of requested spacing.
     /// Keys use authored object addresses, so a later snapshot can identify an existing pair.
     pub(super) fn unauthorized_tie_contacts(&self) -> BTreeSet<(&str, &str)> {
@@ -1477,7 +1483,7 @@ fn share_layers(a: &[Uuid], b: &[Uuid]) -> bool {
 }
 
 /// Inclusive expanded AABB comparison. False positives are allowed; final predicates decide.
-fn near_bounds(a: [f64; 4], b: [f64; 4], clearance: f64) -> bool {
+pub(super) fn near_bounds(a: [f64; 4], b: [f64; 4], clearance: f64) -> bool {
     a[0] <= b[2] + clearance && b[0] <= a[2] + clearance && a[1] <= b[3] + clearance && b[1] <= a[3] + clearance
 }
 
