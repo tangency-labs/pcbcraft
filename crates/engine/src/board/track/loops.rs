@@ -192,6 +192,8 @@ async fn remove_redundant_loops_async(
     let mut added_tracks = BTreeSet::new();
     let mut displaced_tracks = BTreeSet::new();
     let mut new_width_nm: Option<i64> = None;
+    let joint = |layer: Uuid, p: Point| (layer, p.x_nm, p.y_nm);
+    let mut fixed = Vec::new();
     for (step, track) in candidate.board.tracks.iter().enumerate() {
         if step > 0 && step.is_multiple_of(WORK_CHUNK) {
             yield_unit().await;
@@ -201,6 +203,18 @@ async fn remove_redundant_loops_async(
         } else if added.contains(&track.id) {
             new_width_nm = Some(new_width_nm.map_or(track.width_nm, |w| w.min(track.width_nm)));
             added_tracks.insert(track.id);
+            // Only reshapes change existing IDs. An unchanged end still leads back along
+            // the user's approach to the drag, not along the redundant old detour.
+            if let Ok(i) = source.board.tracks.binary_search_by_key(&track.id, |old| old.id) {
+                let old = &source.board.tracks[i];
+                if (old.start, old.end) != (track.start, track.end) {
+                    for p in [track.start, track.end] {
+                        if p == old.start || p == old.end {
+                            fixed.push((joint(track.layer, p), track.id));
+                        }
+                    }
+                }
+            }
         }
     }
     let mut added_vias = BTreeSet::new();
@@ -222,6 +236,43 @@ async fn remove_redundant_loops_async(
     };
     if added_tracks.is_empty() {
         return Ok((candidate, report));
+    }
+    // Protect unchanged approach legs up to a pad, via or branch. Otherwise a locked
+    // or via-protected detour can make the solver cut the approach instead. Keep these
+    // out of the report's added IDs: they were not themselves edited.
+    if !fixed.is_empty() {
+        let mut ends = BTreeMap::<_, Vec<_>>::new();
+        for (step, t) in candidate.board.tracks.iter().enumerate() {
+            if step.is_multiple_of(WORK_CHUNK) {
+                yield_unit().await;
+            }
+            let (a, b) = (joint(t.layer, t.start), joint(t.layer, t.end));
+            ends.entry(a).or_default().push((t.id, b));
+            ends.entry(b).or_default().push((t.id, a));
+        }
+        let mut pins = BTreeSet::new();
+        for (step, p) in lands.iter().map(|land| land.center).chain(candidate.board.vias.iter().map(|via| via.at)).enumerate() {
+            if step.is_multiple_of(WORK_CHUNK) {
+                yield_unit().await;
+            }
+            pins.insert((p.x_nm, p.y_nm));
+        }
+        let mut steps = 0usize;
+        while let Some((at, prev)) = fixed.pop() {
+            steps += 1;
+            if steps.is_multiple_of(WORK_CHUNK) {
+                yield_unit().await;
+            }
+            if pins.contains(&(at.1, at.2)) {
+                continue;
+            }
+            if let Some([a, b]) = ends.get(&at).map(Vec::as_slice) {
+                let &(id, next) = if a.0 == prev { b } else { a };
+                if !displaced_tracks.contains(&id) && added_tracks.insert(id) {
+                    fixed.push((next, id));
+                }
+            }
+        }
     }
     let new_width_nm = new_width_nm.unwrap_or(0);
     let direct_pad_ties =

@@ -50,10 +50,10 @@ fn click_route_with_modifiers(h: &mut Harness<'_, PcbApp>, point: Point, modifie
 fn right_click_route(h: &mut Harness<'_, PcbApp>, point: Point) {
     let pos = at(h, point);
     h.hover_at(pos);
-    h.run_steps(4);
+    h.run();
     for pressed in [true, false] {
         h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, modifiers: Modifiers::NONE });
-        h.run_steps(4);
+        h.run();
     }
 }
 
@@ -696,14 +696,16 @@ fn route_context_menu_and_router_settings_toggle_loop_removal() {
     // Route context menu quick toggles.
     h.key_press(Key::X);
     h.run();
-    right_click_route(&mut h, p(a1.x_nm + 2_540_000, -8_890_000));
-    click(&mut h, "Auto-clean up tracks");
+    let menu_point = p(7_620_000, 2_540_000);
+    click_route(&mut h, p(2_540_000, 2_540_000));
+    right_click_route(&mut h, menu_point);
+    click_menu_item(&mut h, "Auto-clean up tracks");
     assert!(!h.state().preferences.routing.auto_remove_loops);
-    right_click_route(&mut h, p(a1.x_nm + 2_540_000, -8_890_000));
-    click(&mut h, "Auto-clean up tracks");
+    right_click_route(&mut h, menu_point);
+    click_menu_item(&mut h, "Auto-clean up tracks");
     assert!(h.state().preferences.routing.auto_remove_loops);
-    right_click_route(&mut h, p(a1.x_nm + 2_540_000, -8_890_000));
-    click(&mut h, "Remove loops with vias");
+    right_click_route(&mut h, menu_point);
+    click_menu_item(&mut h, "Remove loops with vias");
     assert!(!h.state().preferences.routing.remove_loops_with_vias);
     h.key_press(Key::Escape);
     h.run();
