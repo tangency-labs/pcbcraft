@@ -121,7 +121,7 @@ const REVIEW_REFERENCE_BINDINGS: Param = Param {
 const REFERENCE_SIDES: Param = Param {
     name: "references",
     required: false,
-    summary: "Chosen above/below copper layer and net pairs for this check only; choose exactly one of profile or references",
+    summary: "Chosen above/below copper layer and net pairs for this check only; mutually exclusive with profile",
     kind: ParamKind::ReferenceSides,
 };
 
@@ -563,6 +563,8 @@ enum ParamKind {
     /// Per-model storage choices, each an exact model record and link, embed or null.
     ModelStorageChoices,
     ClassRules,
+    /// Sparse class-to-class minimum clearances keyed by another class UUID.
+    ClassClearances,
     /// Sparse class thermal settings: connection, thermal gap and spoke width.
     ClassThermal,
     ClassSet,
@@ -859,7 +861,7 @@ impl ParamKind {
                 let Some(route) = command(ADD_TRACKS) else { return json!({"not":{}}) };
                 let mut schema = route.parameter_schema(Some("expected_revision"));
                 if let Some(properties) = schema["properties"].as_object_mut() {
-                    for name in ["board", "expected_revision", "dry_run", "remove_loops"] {
+                    for name in ["board", "expected_revision", "dry_run", "remove_loops", "remove_vias"] {
                         properties.remove(name);
                     }
                 }
@@ -995,6 +997,7 @@ impl ParamKind {
             Self::AssemblyProfileRevision => json!({"type":["integer","null"],"minimum":1,"maximum":u32::MAX}),
             Self::AnnotationOptions => annotation::options::schema(),
             Self::ClassRules => net_classes::rules_schema(),
+            Self::ClassClearances => net_classes::clearances_schema(),
             Self::ClassThermal => net_classes::thermal_schema(),
             Self::ClassSet => net_classes::set_schema(),
             Self::ClassTarget => nets::class_target_schema(),
@@ -1065,7 +1068,8 @@ impl ParamKind {
             Self::SilkscreenSettings => json!({"type":"object","properties": {
                 "text_height_nm":{"type":"integer","minimum":1,"maximum":10_000_000},
                 "stroke_width_nm":{"type":"integer","minimum":1,"maximum":5_000_000},
-                "pad_clearance_nm":{"type":"integer","minimum":0,"maximum":10_000_000}
+                "pad_clearance_nm":{"type":"integer","minimum":0,"maximum":10_000_000},
+                "text_readability":{"type":"string","enum":["off","bottom_or_right","bottom_or_left"],"default":"off"}
             },"required":["text_height_nm","stroke_width_nm","pad_clearance_nm"],"additionalProperties":false}),
             Self::BoardId | Self::SheetId | Self::NetId => json!({"type":"string", "format":"uuid"}),
             Self::NetTarget => {
@@ -1714,6 +1718,9 @@ impl ParamKind {
             Self::ClassRules => serde_json::from_value::<net_classes::Rules>(value.clone())
                 .map_err(|_| "must contain supported integer-nanometre class rules")
                 .and_then(|rules| net_classes::validate_rules(&rules).map_err(|_| "class dimensions are invalid or contradictory")),
+            Self::ClassClearances => net_classes::parse_clearances(value)
+                .map(|_| ())
+                .map_err(|_| "must map unique non-nil class UUIDs to supported integer-nanometre clearances"),
             Self::ClassThermal => {
                 net_classes::parse_thermal(value).map(|_| ()).map_err(|_| "must contain a connection and thermal lengths a zone accepts")
             }
@@ -2020,7 +2027,7 @@ impl ParamKind {
             Self::OutlineCornerStyle if value.as_str().and_then(board::drawing::CornerStyle::parse).is_some() => Ok(()),
             Self::OutlineCornerStyle => Err("must be a supported corner style (chamfer, round or fillet)"),
             Self::CircularRoutePrefix => {
-                if !value.is_object() || ["board", "expected_revision", "dry_run", "remove_loops"].iter().any(|name| value.get(name).is_some()) {
+                if !value.is_object() || ["board", "expected_revision", "dry_run", "remove_loops", "remove_vias"].iter().any(|name| value.get(name).is_some()) {
                     return Err("must be an ordinary route prefix scoped by the outer board and revision");
                 }
                 {
@@ -2325,7 +2332,7 @@ impl Command {
     /// Describe the command and its required inputs for discovery by MCP clients. Sheet-scoped
     /// commands gain an optional `sheet`. Connected reshape flags describe which drag mode accepts them.
     /// `schematic.set_no_connect` and `pcb.check_reference_copper` publish a top-level `oneOf`
-    /// so exactly one of their exclusive inputs is given, the same rule their handlers enforce.
+    /// describing their mutually exclusive input forms.
     /// `library.review_package_map` publishes a top-level `oneOf` of its two input forms: `record`
     /// alone, or the full catalog reference alone.
     pub fn to_json(&self) -> Value {
@@ -2413,8 +2420,15 @@ impl Command {
             schema["oneOf"] = json!([{"required":["radius_nm"]}, {"required":["radius_widths"]}]);
         }
         if self.id == board::reference_check::CHECK {
-            // Exactly one selection source: a saved profile or explicit manual references.
-            schema["oneOf"] = json!([{"required":["profile"]}, {"required":["references"]}]);
+            // Only the handler can check that the board has no saved profiles for the third form.
+            schema["oneOf"] = json!([
+                {"required":["profile"]},
+                {"required":["references"]},
+                {
+                    "required":["maximum_return_via_distance_nm"],
+                    "not":{"anyOf":[{"required":["profile"]}, {"required":["references"]}]}
+                }
+            ]);
         }
         if self.id == board::fabrication::review::connectivity::CHECK_CONNECTIVITY {
             schema["oneOf"] = json!([{"required":["package"]}, {"required":["files"]}]);
@@ -2826,7 +2840,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: erc::RUN,
         title: "Run ERC",
-        summary: "Run every registered electrical rule on the current revision and keep the result as the session's ERC report. Read-only: no project edit or undo step. The first rule is the no-connect check, with its existing finding keys.",
+        summary: "Run all electrical rules on the current revision. Keep the result as the session's ERC report. Read-only: no project edit or undo step. The first rule is the no-connect check, with its existing finding keys.",
         params: &[],
     },
     Command {
@@ -2956,6 +2970,34 @@ const CATALOG: &[Command] = &[
                 required: false,
                 kind: ParamKind::Text,
                 summary: "Suffix for new counterparts' named nets; unavailable with reuse",
+            },
+        ],
+    },
+    Command {
+        id: clipboard::blocks::CAPTURE,
+        title: "Capture Reusable Block",
+        summary: "Capture a sheet or selection as a .pcblock document. The standalone document is returned without changing the project.",
+        params: &[
+            Param { name: "name", required: true, kind: ParamKind::Text, summary: "Reusable block display name" },
+            Param { required: false, ..ITEMS },
+            CLIPBOARD_OBJECTS,
+            EXPECTED_REVISION,
+        ],
+    },
+    Command {
+        id: clipboard::blocks::INSERT,
+        title: "Insert Reusable Block",
+        summary: "Preview or insert a saved .pcblock document. Inserted parts get fresh references and isolated local nets, retaining the block's interfaces.",
+        params: &[
+            Param { name: "text", required: true, kind: ParamKind::ClipboardText, summary: "Reusable-block .pcblock (pcbcraft-block/1) UTF-8 text" },
+            SYMBOL_X,
+            SYMBOL_Y,
+            EXPECTED_REVISION,
+            Param {
+                name: "dry_run",
+                required: false,
+                kind: ParamKind::Flag,
+                summary: "Return the proposed references, nets, ports, sheets, texts and counts without editing",
             },
         ],
     },
@@ -5123,13 +5165,19 @@ evaluates one width or gap trial; returns one status, the method block, the cove
             Param {
                 name: "remove_loops",
                 required: false,
-                summary: "Remove redundant old loop segments in the same undo step; keep wider paths, locked copper, copper touching a pour that may carry the island's net, and paths with internal vias that have an explicit net assignment (including board-local nets) or a test-point mark; omit `replacements` and `via_moves` (including empty arrays) when true",
+                summary: "Remove redundant old loop spans (splitting straight segments at interior contact points when needed) in the same undo step; keep wider paths, locked copper, displaced copper, copper touching a pour that may carry the island's net, and paths with internal vias that have an explicit net assignment (including board-local nets) or a test-point mark",
+                kind: ParamKind::Flag,
+            },
+            Param {
+                name: "remove_vias",
+                required: false,
+                summary: "When remove_loops is true, also remove redundant internal old vias along replaced loop spans (default true); when false, preserve loop chains that contain an internal old via",
                 kind: ParamKind::Flag,
             },
             Param {
                 name: "dry_run",
                 required: false,
-                summary: "Preview `pcb.add_tracks` without changing revision or history; set both `dry_run` and `remove_loops` to true to preview loop removals (`dry_run: true` alone reports only added copper); when either flag is true, omit `replacements` and `via_moves` entirely, including empty arrays",
+                summary: "Preview `pcb.add_tracks` without changing revision or history; set both `dry_run` and `remove_loops` to true to preview loop removals (`dry_run: true` alone skips loop removal and reports added copper plus any teardrops dropped by regeneration)",
                 kind: ParamKind::Flag,
             },
         ],
@@ -6312,7 +6360,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: board::reference_check::CHECK,
         title: "Check Reference Copper",
-        summary: "Compare retained zone copper under one straight track against explicit above/below layer-net references, optionally checking a minimum edge margin. Does not refill or certify terminal continuity.",
+        summary: "Check retained reference copper under one straight track. Optionally checks minimum edge margin and return-via distance without refilling or certifying terminal continuity.",
         params: &[
             Param { required: true, summary: "Physical board UUID from inspection", ..BOARD },
             Param { name: "track", required: true, summary: "Straight track UUID on the addressed board", kind: ParamKind::TrackId },
@@ -6326,7 +6374,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
             Param {
                 name: "profile",
                 required: false,
-                summary: "Board-local reference profile UUID; choose exactly one of profile or references",
+                summary: "Board-local reference profile UUID; mutually exclusive with references",
                 kind: ParamKind::ReferenceProfileId,
             },
             Param {
@@ -6339,6 +6387,12 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 name: "minimum_edge_margin_nm",
                 required: false,
                 summary: "Request-local minimum separation from the conductor edge to the united expected-net reference copper boundary",
+                kind: ParamKind::RuleLength,
+            },
+            Param {
+                name: "maximum_return_via_distance_nm",
+                required: false,
+                summary: "Request-local maximum center distance to a through return via joining the reference planes at a straight-route layer change",
                 kind: ParamKind::RuleLength,
             },
         ],
@@ -6387,6 +6441,12 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 kind: ParamKind::ZoneOptions,
             },
         ],
+    },
+    Command {
+        id: board::census::CENSUS,
+        title: "Board Census",
+        summary: "Count board objects without editing. Reports SHA-256 digests of footprints, tracks, vias, drawings and zones, plus pad counts. Layer counts exclude footprints, net counts exclude footprints and drawings, and lock counts cover footprints, tracks and vias.",
+        params: &[BOARD],
     },
     Command {
         id: CHECK_DESIGN,
@@ -6664,7 +6724,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: EXPORT_FABRICATION,
         title: "Generate Fabrication Outputs",
-        summary: "Generate Gerber and drill files. Uses the supplied configuration, a saved output recipe, or defaults for Gerber X2 and Excellon, and includes any selected Gerber X3 assembly layers. Returns each file's name and text without editing the project. In a read-only session, a copper zone fill not yet calculated is poured in memory first, as pcb.check_design does.",
+        summary: "Generate Gerber and drill files. Uses the supplied configuration, a saved output recipe, or defaults for Gerber X2 and Excellon, and includes any selected Gerber X3 assembly layers. A named variant selects fitted parts only for X3 and is recorded in the manifest; silkscreen and paste stay unchanged. Returns each file's name and text without editing the project. In a read-only session, a copper zone fill not yet calculated is poured in memory first, as pcb.check_design does.",
         params: &[
             BOARD,
             Param {
@@ -6672,6 +6732,12 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 required: false,
                 summary: "Optional output recipe content selecting Gerber layers, drill, assembly layers, filename stem and origin for this run",
                 kind: ParamKind::OutputRecipeContent,
+            },
+            Param {
+                name: "variant",
+                required: false,
+                summary: "Assembly variant UUID from project.inspect_variants; absent or null exports Base",
+                kind: ParamKind::VariantSelection,
             },
             Param {
                 name: "recipe",
@@ -6948,6 +7014,12 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 summary: "Sparse dimensional requirements/preferences in integer nanometres",
             },
             Param {
+                name: "clearance_to",
+                kind: ParamKind::ClassClearances,
+                required: false,
+                summary: "Minimum clearance in integer nanometres from this class to each named other class; only tightens",
+            },
+            Param {
                 name: "thermal",
                 kind: ParamKind::ClassThermal,
                 required: false,
@@ -6958,7 +7030,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: net_classes::UPDATE,
         title: "Update Net Class",
-        summary: "Replace a class name and complete sparse rule set, keeping its UUID; its definition revision rises only on change.",
+        summary: "Replace a class name and complete sparse rule set. Optional clearance_to replaces the current entries; omit it to keep them. Preserves the UUID and increments the definition revision only on change.",
         params: &[
             EXPECTED_REVISION,
             Param { name: "class", kind: ParamKind::ClassId, required: true, summary: "Stable class UUID from inspection" },
@@ -6968,6 +7040,12 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 kind: ParamKind::ClassRules,
                 required: true,
                 summary: "Complete replacement sparse dimensions; omitted properties have no class opinion",
+            },
+            Param {
+                name: "clearance_to",
+                kind: ParamKind::ClassClearances,
+                required: false,
+                summary: "Complete replacement class-to-class clearances; omitted keeps the current entries",
             },
             Param {
                 name: "thermal",
@@ -6980,7 +7058,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: net_classes::REMOVE,
         title: "Remove Net Class",
-        summary: "Remove an unbound project class, or rebind every current/historical assignment atomically.",
+        summary: "Remove a project class, rebinding its assignments if requested. Refuses a class named by another class's clearance_to, even with rebind.",
         params: &[
             EXPECTED_REVISION,
             Param { name: "class", kind: ParamKind::ClassId, required: true, summary: "Stable class UUID from inspection" },
@@ -6988,7 +7066,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 name: "rebind",
                 kind: ParamKind::ClassId,
                 required: false,
-                summary: "Existing replacement class for all current and retained references",
+                summary: "Existing replacement class for net assignments and parallel run limits; does not rewrite clearance_to entries",
             },
         ],
     },
@@ -7309,9 +7387,18 @@ pub fn replaces_project(id: &str) -> bool {
 /// Whether the synchronous command must stay out of live editor automation. Live hosts leave
 /// these commands out of discovery and refuse them before work. A dedicated desktop worker can
 /// still run a library check on an immutable capture; a model import reads STEP, so the desktop
-/// runs it on a worker through `app.library_import_model`.
+/// runs it on a worker through `app.library_import_model`, while whole-project imports and
+/// reusable schematic block codecs need off-thread preparation before an interactive editor
+/// exposes them.
 pub fn headless_only(id: &str) -> bool {
-    matches!(id, kicad_import::IMPORT | library::check::CHECK | library::sources::PREPARE_MODEL_IMPORT)
+    matches!(
+        id,
+        kicad_import::IMPORT
+            | library::check::CHECK
+            | library::sources::PREPARE_MODEL_IMPORT
+            | clipboard::blocks::CAPTURE
+            | clipboard::blocks::INSERT
+    )
 }
 
 /// Whether a board relation command uses the typed relation reply, independent of session scope.
@@ -8467,6 +8554,7 @@ impl Session {
             | REFILL_ZONES
             | UNFILL_ZONES
             | board::fill::INSPECT_FILL
+            | board::census::CENSUS
             | board::plane_zone::PREVIEW_PLANE_ZONE
             | board::plane_zone::APPLY_PLANE_ZONE
             | board::replication::MATCH_BLOCK_TARGETS
@@ -8537,6 +8625,8 @@ impl Session {
             | HEAL_WIRES
             | MOVE_ITEMS
             | MIRROR_ITEMS
+            | clipboard::blocks::CAPTURE
+            | clipboard::blocks::INSERT
             | schematic::align::ALIGN_SYMBOLS
             | schematic::align::DISTRIBUTE_SYMBOLS
             | clipboard::COPY
@@ -8857,6 +8947,14 @@ impl Session {
             }
             return Ok(json!({"clipboard":text,"revision":self.revision}));
         }
+        if id == clipboard::blocks::CAPTURE {
+            self.validate_project_command(id, params)?;
+            return self.capture_block(params);
+        }
+        if id == clipboard::blocks::INSERT && params["dry_run"].as_bool() == Some(true) {
+            self.validate_project_command(id, params)?;
+            return self.block_candidate(params, true).map(|(_, preview)| preview);
+        }
         if id.starts_with("library.") {
             let before = self.revision;
             let result = self.library_command(id, params)?;
@@ -9079,6 +9177,10 @@ impl Session {
         if id == board::fill::INSPECT_FILL {
             self.validate_project_command(id, params)?;
             return self.inspect_zone_fill(params);
+        }
+        if id == board::census::CENSUS {
+            self.validate_project_command(id, params)?;
+            return Ok(json!({"revision":self.revision,"census":self.board_census(params)?}));
         }
         if matches!(id, net_classes::INSPECT | net_classes::RESOLVE) {
             self.validate_project_command(id, params)?;
@@ -9521,6 +9623,11 @@ impl Session {
             self.join_wires(params)?;
             return Ok(self.revision);
         }
+        if id == clipboard::blocks::INSERT && params["dry_run"].as_bool() == Some(true) {
+            self.validate_project_command(id, params)?;
+            self.block_candidate(params, false)?;
+            return Ok(self.revision);
+        }
         if id == schematic::place_fields::PLACE_FIELDS {
             self.place_fields(params)?;
             return Ok(self.revision);
@@ -9635,13 +9742,14 @@ impl Session {
         Ok(imported.report)
     }
 
-    /// Tell the edit observer that `command` with `params` produced the current project. An
-    /// import's source text (KiCad or artwork) is reported as its SHA-256 and length: the resulting project already
-    /// carries everything a journal needs, and the file itself stays out of recovery records.
+    /// Tell the edit observer that `command` with `params` produced the current project. Large
+    /// payloads (KiCad, artwork and `.pcblock` imports) are reported as their SHA-256
+    /// and length: the resulting project already carries everything a journal needs, and the file
+    /// itself stays out of recovery records.
     pub(crate) fn report_committed(&self, command: &str, params: &Value) {
         if let (Some(observer), Some(project)) = (&self.observer, &self.project) {
             let mut params = params.clone();
-            if matches!(command, kicad_import::IMPORT | board::artwork_import::IMPORT_ARTWORK)
+            if matches!(command, kicad_import::IMPORT | board::artwork_import::IMPORT_ARTWORK | clipboard::blocks::INSERT)
                 && let Some(text) = params.get("text").and_then(Value::as_str).map(str::to_owned)
             {
                 params["text"] = json!({"sha256": format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(text.as_bytes())), "bytes": text.len()});
@@ -9827,6 +9935,7 @@ impl Session {
                 | REFILL_ZONES
                 | UNFILL_ZONES
                 | board::fill::INSPECT_FILL
+                | board::census::CENSUS
                 | board::plane_zone::PREVIEW_PLANE_ZONE
                 | board::plane_zone::APPLY_PLANE_ZONE
                 | board::replication::MATCH_BLOCK_TARGETS
@@ -9984,6 +10093,8 @@ impl Session {
                 | SET_SYMBOL_FIELDS
                 | annotation::PREVIEW
                 | annotation::APPLY
+                | clipboard::blocks::CAPTURE
+                | clipboard::blocks::INSERT
                 | sheet_split::PREVIEW
                 | sheet_split::SPLIT
                 | sheet_split::PREVIEW_MERGE
@@ -10277,6 +10388,15 @@ impl Session {
             }
             clipboard::CUT => self.cut_schematic(params)?,
             clipboard::PASTE => self.paste_schematic(params)?,
+            clipboard::blocks::CAPTURE => {
+                self.capture_block(params)?;
+            }
+            clipboard::blocks::INSERT => {
+                let (prepared, _) = self.block_candidate(params, false)?;
+                if params["dry_run"].as_bool() != Some(true) {
+                    self.publish(prepared);
+                }
+            }
             MOVE_ITEMS => self.move_items(params)?,
             MIRROR_ITEMS => self.mirror_items(params)?,
             schematic::align::ALIGN_SYMBOLS | schematic::align::DISTRIBUTE_SYMBOLS => self.arrange_symbols(id, params)?,
@@ -10412,6 +10532,9 @@ impl Session {
             }
             board::circular_guide::INSPECT_GUIDES => {
                 self.circular_guides(params)?;
+            }
+            board::census::CENSUS => {
+                self.board_census(params)?;
             }
             board::class_rules::ROUTE_RULES => {
                 self.route_rule_query(params)?;
