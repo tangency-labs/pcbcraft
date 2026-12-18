@@ -1072,7 +1072,16 @@ them at even angles around a point ([details](pcb/arrange-on-circle.md)). Each i
 undo step. With exactly two selected, **Swap Parts** exchanges their positions, rotations
 and sides in one undo step: each part's origin lands where the other's was. Attached track
 ends follow their pads as in a move, so a swap that would join two nets is refused, and so
-is one with a locked part. With one footprint selected, Properties edits its **X**, **Y** and
+is one with a locked part. **Copy Layout to Matching Blocks…** finds parts elsewhere on the
+board that are connected like the selected ones, and places and routes them the same way.
+Select the laid-out parts with their tracks and vias, choose the blocks in the form and press
+**Copy Layout**. In each block, the part with the most pads stays in place, so put that part
+where you want the block first. Parts that only shared supplies connect, such as
+decoupling capacitors, are matched by their place in the schematic; clear the checkbox if the
+drawing misleads. The form lists parts without a match, which stay where they are, parts outside the
+chosen blocks that driving dimensions move along, and any clearance errors the copy would make. The whole copy is one undo step. See
+[Match repeated blocks](pcb/match-repeated-blocks.md#copy-the-layout). With one footprint
+selected, Properties edits its **X**, **Y** and
 **Rotation** exactly (in the display units and whole degrees) and switches its **Side**
 between Top and Bottom; each change is one undo step through the same transform command
 as M, R and F, keeping the other values. **F** (or **Layout → Modify → Flip**) moves the hovered or selected
