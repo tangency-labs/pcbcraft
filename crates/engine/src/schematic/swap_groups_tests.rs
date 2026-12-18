@@ -276,6 +276,23 @@ fn native_source_rejects_duplicate_swap_group_keys() -> Result<(), String> {
     Ok(())
 }
 
+#[test]
+fn local_library_rejects_duplicate_swap_group_keys() -> Result<(), String> {
+    use library::sources::inventory::LocalLibrary;
+
+    let mut symbol = quad_symbol();
+    symbol["library"] = json!("kicad-import");
+    let key = json!({"library":"kicad-import","kind":"symbol","id":"quad-amp","revision":1});
+    let local = json!({"format":"pcbcraft-project-library/1","items":[{"key":key,"body":symbol}]}).to_string();
+    LocalLibrary::decode(local.as_bytes())?;
+    for field in ["swap_groups", "pins", "gates", "unit", "terminals"] {
+        let invalid = duplicate_swap_key(&local, field)?;
+        let error = LocalLibrary::decode(invalid.as_bytes()).unwrap_err();
+        assert!(error.contains(&format!("duplicate field `{field}`")), "{error}");
+    }
+    Ok(())
+}
+
 /// The split and historical inline project readers use the same raw checks on pinned symbols.
 #[test]
 fn pinned_symbol_rejects_duplicate_swap_group_keys() -> Result<(), Box<dyn std::error::Error>> {
