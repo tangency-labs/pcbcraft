@@ -1,6 +1,7 @@
 //! Read-only counts and SHA-256 digests of footprint, track, via, drawing and zone records.
 //! These compare authored records, not poured copper or the entire board. Pour keepouts, board
-//! setup and stackup, rules, outline, local nets and via-protection defaults are not hashed.
+//! setup and stackup, rules, local nets and via-protection defaults are not hashed. Boards without
+//! a drawings record include the legacy outline as a drawing in the drawing digest.
 
 use super::{
     Footprint,
@@ -135,7 +136,30 @@ impl BoardView<'_> {
     /// Refuses boards with circular arc tracks or via teardrops rather than silently omitting them.
     pub fn census(self, revision: u64) -> Result<Census, CommandError> {
         self.require_linear_copper().map_err(CommandError::Unavailable)?;
-        let copper_nets = self.routed_copper_presentation().map_err(CommandError::Unavailable)?.names;
+        // Resolve by membership, never by comparing display text with status strings. A real
+        // label can spell either status, and accepted names must not follow pending edits.
+        let project = self.project();
+        let mut names: BTreeMap<_, _> = project.board.local_nets.names().collect();
+        if let Some(baseline) = &project.board.baseline {
+            for member in 0..baseline.nets.len() {
+                if let Some(name) = baseline.resolved_net_name(member) {
+                    names.insert(member, name);
+                }
+            }
+        } else {
+            let graph = project.borrowed_electrical_connectivity();
+            for member in 0..graph.nets.len() {
+                if let Some(name) = graph.borrowed_net_name(member) {
+                    names.insert(member, name.to_owned());
+                }
+            }
+        }
+        let intent = project.accepted_net_memberships_with_aliases(|_, member, name, _| {
+            if let Some(name) = name {
+                names.insert(member, name.to_owned());
+            }
+        });
+        let copper = self.copper_query_memberships(&intent).map_err(CommandError::Unavailable)?;
         let copper_layers: Vec<Uuid> = self
             .setup()
             .map(|setup| setup.layers().iter().filter(|layer| layer.purpose == LayerPurpose::Copper).map(|layer| layer.id).collect())
@@ -159,7 +183,7 @@ impl BoardView<'_> {
                         by_layer.entry(layer.to_string()).or_default().pads += 1;
                     }
                 }
-                net_counts(&mut by_net, &mut unresolved, pad.net.as_ref()).pads += 1;
+                net_counts(&mut by_net, &mut unresolved, pad.net_membership.and_then(|member| names.get(&member))).pads += 1;
             }
         }
 
@@ -170,7 +194,7 @@ impl BoardView<'_> {
                 locked.tracks += 1;
             }
             by_layer.entry(track.layer.to_string()).or_default().tracks += 1;
-            net_counts(&mut by_net, &mut unresolved, copper_nets.get(&track.id)).tracks += 1;
+            net_counts(&mut by_net, &mut unresolved, copper.get(&track.id).and_then(|member| names.get(member))).tracks += 1;
         }
 
         let vias = self.vias();
@@ -182,7 +206,7 @@ impl BoardView<'_> {
             for layer in &copper_layers {
                 by_layer.entry(layer.to_string()).or_default().vias += 1;
             }
-            net_counts(&mut by_net, &mut unresolved, copper_nets.get(&via.id)).vias += 1;
+            net_counts(&mut by_net, &mut unresolved, copper.get(&via.id).and_then(|member| names.get(member))).vias += 1;
         }
 
         let drawings = self.drawings();
@@ -192,17 +216,12 @@ impl BoardView<'_> {
         }
 
         let zones = self.zones();
-        let zone_intent = (!zones.is_empty()).then(|| self.project().accepted_net_memberships());
         for zone in zones {
             by_kind.zones += 1;
             for layer in &zone.layers {
                 by_layer.entry(layer.to_string()).or_default().zones += 1;
             }
-            let net_key = if self.zone_net_state(zone.net) == "active" {
-                zone_intent.as_ref().and_then(|intent| intent.ids.get(&zone.net).and_then(|member| intent.names.get(member)))
-            } else {
-                None
-            };
+            let net_key = intent.ids.get(&zone.net).and_then(|member| names.get(member));
             net_counts(&mut by_net, &mut unresolved, net_key).zones += 1;
         }
 
