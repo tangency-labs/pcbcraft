@@ -112,11 +112,13 @@ fn left_out(findings: &mut Vec<Value>, kind: &str, count: usize, what: &str) {
 impl BoardView<'_> {
     /// Write this board as an EasyEDA Pro row database.
     ///
-    /// Fails without a board setup or a closed straight-edged Board Outline, for a footprint
-    /// placed on the bottom side, and for a pad this slice cannot express exactly (non-round
-    /// holes, slots, polygon or compound lands, per-layer pad stacks, bottom-only or partial
-    /// copper). Silkscreen, mask and paste artwork, copper arcs, zones, text and stackup
-    /// thicknesses are left out and reported in the findings. The output depends only on the
+    /// Fails without a board setup or a single closed straight-edged Board Outline (further
+    /// closed contours such as cut-outs refuse), for a footprint placed on the bottom side, for a
+    /// footprint with non-plated holes or mechanical slots, for any board-local pad override, for
+    /// routed circular arcs, and for a pad this slice cannot express exactly (non-round holes,
+    /// slots, polygon or compound lands, per-layer pad stacks, bottom-only or partial copper).
+    /// Silkscreen, mask and paste artwork, zones, text and stackup thicknesses are left out and
+    /// reported in the findings. The output depends only on the
     /// board, so the same board gives the same bytes.
     pub fn easyeda_pro(self) -> Result<Export, String> {
         let project = self.project();
@@ -163,7 +165,12 @@ impl BoardView<'_> {
             .max_by_key(|(index, drawing)| (doubled_area(&drawing.points).abs(), std::cmp::Reverse(*index)))
             .map(|(_, drawing)| *drawing)
             .ok_or("Draw a closed Board Outline before exporting an EasyEDA Pro board.")?;
-        left_out(&mut findings, "outline_contour", closed.len() - 1, "further closed Board Outline contours (cut-outs or separate pieces)");
+        if closed.len() > 1 {
+            return Err(format!(
+                "EasyEDA export cannot yet write the {} further closed Board Outline contours (cut-outs or separate pieces); remove them or export a board with one outline.",
+                closed.len() - 1
+            ));
+        }
         left_out(&mut findings, "open_outline", profile.len() - closed.len(), "open Board Outline paths");
 
         let nets = self.copper_nets()?;
@@ -196,7 +203,6 @@ impl BoardView<'_> {
         let mut footprint_ids: BTreeMap<String, String> = BTreeMap::new();
         let mut used_ids: BTreeSet<String> = BTreeSet::new();
         let (mut components, mut skipped_pads) = (0usize, 0usize);
-        let (mut holes, mut slots) = (0usize, 0usize);
         let mut refused = Vec::new();
         for (index, footprint) in self.footprints().enumerate() {
             let id = format!("comp{}", index + 1);
@@ -211,8 +217,12 @@ impl BoardView<'_> {
             // The pinned identity includes the revision: placements of different revisions of one
             // library footprint must not share a document.
             let key = format!("{}:{}:{}", definition.library, definition.id, definition.revision);
-            holes += definition.non_plated_holes.len();
-            slots += definition.mechanical_slots.len();
+            if !definition.non_plated_holes.is_empty() || !definition.mechanical_slots.is_empty() {
+                refused.push(format!(
+                    "{} uses footprint {}, whose non-plated holes or mechanical slots this export cannot write yet",
+                    footprint.reference, definition.name
+                ));
+            }
             let uuid = match footprint_ids.get(&key) {
                 Some(uuid) => uuid.clone(),
                 None => {
@@ -262,8 +272,18 @@ impl BoardView<'_> {
             if footprint.pads.len() == definition.pads.len() {
                 for (pad_index, (view, pad)) in footprint.pads.iter().zip(&definition.pads).enumerate() {
                     // A board-local override changes the placed pad but not its library definition,
-                    // which is what the footprint document holds.
-                    if view.number != pad.number || view.size_nm != (pad.width_nm, pad.height_nm) || view.drill_nm != pad.drill_nm {
+                    // which is what the footprint document holds. Overrides may change the shape,
+                    // rotation, corner radius or pad stack as well as size and drill, so any
+                    // override on the placement refuses; unchanged placements stay exportable.
+                    let overridden = self.placement(&footprint.id).is_some_and(|placed| placed.pad_overrides.contains_key(&pad.number));
+                    if overridden
+                        || view.number != pad.number
+                        || view.size_nm != (pad.width_nm, pad.height_nm)
+                        || view.drill_nm != pad.drill_nm
+                        || view.shape != pad.shape
+                        || view.corner_radius_nm != pad.corner_radius_nm
+                        || view.stack.is_some()
+                    {
                         refused.push(format!(
                             "{} pad {} differs from its library footprint (a board-local pad override), which this export cannot write yet",
                             footprint.reference, pad.number
@@ -289,6 +309,12 @@ impl BoardView<'_> {
             return Err(format!("This board can't be exported to EasyEDA Pro exactly: {}{suffix}.", shown.join("; ")));
         }
 
+        if !self.arc_tracks().is_empty() {
+            return Err(format!(
+                "This board can't be exported to EasyEDA Pro exactly: it has {} circular tracks, which this export cannot write yet and would leave as open connections.",
+                self.arc_tracks().len()
+            ));
+        }
         let mut tracks = 0usize;
         for track in self.tracks() {
             let Some(&code) = codes.get(&track.layer) else {
@@ -316,9 +342,6 @@ impl BoardView<'_> {
             vias += 1;
         }
 
-        left_out(&mut findings, "non_plated_hole", holes, "non-plated footprint holes");
-        left_out(&mut findings, "mechanical_slot", slots, "mechanical footprint slots");
-        left_out(&mut findings, "arc", self.arc_tracks().len(), "circular tracks");
         left_out(&mut findings, "zone", self.zones().len(), "copper zones");
         left_out(&mut findings, "pour_keepout", self.pour_keepouts().len(), "copper pour keepouts");
         left_out(&mut findings, "teardrop", self.teardrops().len(), "teardrops");

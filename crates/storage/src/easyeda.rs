@@ -1,5 +1,6 @@
 //! Native source loading shared by desktop and command-line EasyEDA Pro import.
 
+use crate::{ExternalOutput, PreviewFolder};
 use pcbcraft_engine::{Project, easyeda_export, easyeda_import::Imported};
 use std::{fs::File, io::Read, io::Write, path::Path};
 
@@ -58,13 +59,27 @@ pub fn import_project(source: &Path) -> Result<Imported, String> {
 /// Export every schematic sheet of `project` to a new EasyEDA Pro file at `destination`: an
 /// `.epro2` archive, or a bare `.epru` row database. The project name is the file stem.
 ///
+/// This variant has no split project folder to protect; callers that read `project` from a
+/// folder project should use [`export_schematic_outside`] so the output cannot land inside it.
+pub fn export_schematic(project: &Project, destination: &Path) -> Result<easyeda_export::Report, String> {
+    export_schematic_outside(project, destination, None)
+}
+
+/// Export like [`export_schematic`], refusing a `destination` inside `folder`, the split project
+/// folder `project` was read from (as returned by `preview_with_folder_root`). A file written
+/// into a folder project's owned directories would make the project unreadable.
+///
 /// An existing destination is never overwritten. The file appears only once it is complete, so
 /// a refused or failed export leaves nothing behind. Returns what was left out or changed.
-pub fn export_schematic(project: &Project, destination: &Path) -> Result<easyeda_export::Report, String> {
+pub fn export_schematic_outside(project: &Project, destination: &Path, folder: Option<&PreviewFolder>) -> Result<easyeda_export::Report, String> {
     let archive = destination.extension().is_some_and(|suffix| suffix.eq_ignore_ascii_case("epro2"));
     if !archive && !destination.extension().is_some_and(|suffix| suffix.eq_ignore_ascii_case("epru")) {
         return Err(format!("{}: choose a .epro2 or .epru destination", destination.display()));
     }
+    // Bind before the slow export work so a destination inside the project folder is refused
+    // up front, by directory identity rather than by spelling.
+    let bound =
+        folder.map(|folder| ExternalOutput::bind(destination, folder)).transpose().map_err(|error| format!("{}: {error}", destination.display()))?;
     if destination.exists() {
         return Err(format!("{}: already exists", destination.display()));
     }
@@ -72,6 +87,13 @@ pub fn export_schematic(project: &Project, destination: &Path) -> Result<easyeda
     let exported = easyeda_export::export_schematic(project, &title).map_err(|error| error.to_string())?;
     let bytes =
         if archive { easyeda_export::archive(&title, &exported.epru).map_err(|error| error.to_string())? } else { exported.epru.into_bytes() };
+    if let Some(bound) = bound {
+        bound.write_new(&bytes).map_err(|error| match error.kind() {
+            std::io::ErrorKind::AlreadyExists => format!("{}: already exists", destination.display()),
+            _ => format!("{}: {error}", destination.display()),
+        })?;
+        return Ok(exported.report);
+    }
     let parent = destination.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     let mut file = tempfile::NamedTempFile::new_in(parent).map_err(|error| format!("{}: {error}", destination.display()))?;
     file.write_all(&bytes).map_err(|error| format!("{}: {error}", destination.display()))?;

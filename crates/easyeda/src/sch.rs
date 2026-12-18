@@ -147,10 +147,13 @@ fn filled(map: &Map<String, Value>) -> bool {
 pub fn symbol_document(document: &Document) -> Result<SymbolDocument, Error> {
     let title = meta(document).and_then(|map| map.get("title")).and_then(Value::as_str).unwrap_or_default().to_owned();
     let mut parts: Vec<SymbolPart> = Vec::new();
-    let part_index = |parts: &mut Vec<SymbolPart>, id: &str| -> usize {
-        if let Some(index) = parts.iter().position(|part| part.id == id) {
+    // Part ids map to their first-seen position, so lookups stay constant-time.
+    let mut part_ids: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut part_index = |parts: &mut Vec<SymbolPart>, id: &str| -> usize {
+        if let Some(&index) = part_ids.get(id) {
             return index;
         }
+        part_ids.insert(id.to_owned(), parts.len());
         parts.push(SymbolPart { id: id.to_owned(), pins: Vec::new(), graphics: Vec::new(), attrs: BTreeMap::new(), unsupported: BTreeMap::new() });
         parts.len() - 1
     };
@@ -269,10 +272,15 @@ pub fn page_document(document: &Document) -> Result<PageDocument, Error> {
     let mut pieces: BTreeMap<&str, Vec<Piece>> = BTreeMap::new();
     for row in document.rows.iter().filter(|row| row.kind == "LINE") {
         let map = object(&row.body)?;
-        if let Some(group) = map.get("lineGroup").and_then(Value::as_str).filter(|group| !group.is_empty()) {
-            pieces.entry(group).or_default().push((pair(map, "startX", "startY")?, pair(map, "endX", "endY")?));
-        } else {
-            *page.unsupported.entry("LINE".into()).or_default() += 1;
+        // An absent, null or empty group is free artwork; a group of the wrong type would
+        // silently drop a wire segment, so it is refused.
+        match map.get("lineGroup") {
+            None | Some(Value::Null) => *page.unsupported.entry("LINE".into()).or_default() += 1,
+            Some(Value::String(group)) if group.is_empty() => *page.unsupported.entry("LINE".into()).or_default() += 1,
+            Some(Value::String(group)) => {
+                pieces.entry(group.as_str()).or_default().push((pair(map, "startX", "startY")?, pair(map, "endX", "endY")?));
+            }
+            Some(_) => return Err(Error::InvalidRecord(format!("LINE {} lineGroup must be a string", row.id))),
         }
     }
     for row in &document.rows {
@@ -357,6 +365,29 @@ mod tests {
         assert!(matches!(part.graphics[0], SymbolGraphic::Rect { filled: false, .. }));
         assert!(matches!(part.graphics[1], SymbolGraphic::Poly { closed: false, .. }));
         assert_eq!(part.unsupported.get("IMAGE"), Some(&1));
+    }
+
+    /// Many distinct part ids keep first-seen order, and a mistyped wire group is refused.
+    #[test]
+    fn part_ids_keep_first_seen_order_and_mistyped_wire_groups_are_refused() {
+        let mut text = String::from(concat!(r#"{"type":"DOCHEAD","ticket":1}||{"docType":"SYMBOL","uuid":"s"}|"#, "\n"));
+        for (n, part) in ["B.1", "A.1", "B.1"].iter().enumerate() {
+            text.push_str(&format!("{{\"type\":\"POLY\",\"ticket\":{},\"id\":\"p{n}\"}}||{{\"partId\":\"{part}\",\"points\":[]}}|\n", n + 2));
+        }
+        let project = read_epru(&text).unwrap();
+        let symbol = symbol_document(&project.documents[0]).unwrap();
+        assert_eq!(symbol.parts.iter().map(|part| part.id.as_str()).collect::<Vec<_>>(), ["B.1", "A.1"]);
+
+        let page = concat!(
+            r#"{"type":"DOCHEAD","ticket":1}||{"docType":"SCH_PAGE","uuid":"page"}|"#,
+            "\n",
+            r#"{"type":"WIRE","ticket":2,"id":"w1"}||{}|"#,
+            "\n",
+            r#"{"type":"LINE","ticket":3,"id":"l1"}||{"lineGroup":true,"startX":0,"startY":0,"endX":10,"endY":0}|"#,
+            "\n",
+        );
+        let project = read_epru(page).unwrap();
+        assert!(matches!(page_document(&project.documents[0]), Err(Error::InvalidRecord(_))));
     }
 
     #[test]

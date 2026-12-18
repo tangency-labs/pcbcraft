@@ -121,6 +121,10 @@ fn reference_prefix(designator: &str) -> String {
 }
 
 /// Convert one symbol part into a native symbol document, or say why it can't be.
+///
+/// A part with more pins than the native loader's terminal limit is refused before any pin is
+/// numbered, and numbers authored on pins are indexed once, so numbering unnumbered pins in
+/// file order stays linear however large the part is.
 fn convert_part(
     document: &SymbolDocument,
     part: &SymbolPart,
@@ -132,6 +136,9 @@ fn convert_part(
     let reach = crate::library::MAX_DRAWING_NM;
     let within =
         |points: &[(i64, i64)]| points.iter().all(|(x, y)| x.unsigned_abs() <= reach.unsigned_abs() && y.unsigned_abs() <= reach.unsigned_abs());
+    if part.pins.len() > crate::library::MAX_TERMINALS {
+        return Err(format!("it has {} pins; a native symbol holds at most {}", part.pins.len(), crate::library::MAX_TERMINALS));
+    }
     let single = part.pins.len() == 1;
     let mut terminals = Vec::new();
     let mut pins_json = Vec::new();
@@ -141,7 +148,8 @@ fn convert_part(
     let mut exact = false;
     let mut shared = false;
     let mut positions = BTreeSet::new();
-    let mut spare = (1..).map(|n: u32| n.to_string()).filter(|n| !part.pins.iter().any(|pin| &pin.number == n));
+    let authored: BTreeSet<&str> = part.pins.iter().map(|pin| pin.number.as_str()).collect();
+    let mut spare = (1..).map(|n: u32| n.to_string()).filter(|n| !authored.contains(n.as_str()));
     for pin in &part.pins {
         let number = if pin.number.is_empty() {
             if !single {
@@ -416,7 +424,10 @@ pub(super) fn import(name: &str, source: &EasyedaProject) -> Result<Imported, Co
         match document.doc_type.as_str() {
             "SYMBOL" => match sch::symbol_document(document) {
                 Ok(symbol) => {
-                    symbols.insert(symbol.uuid.clone(), symbol);
+                    let uuid = symbol.uuid.clone();
+                    if symbols.insert(uuid.clone(), symbol).is_some() {
+                        refusals.add(format!("symbol {uuid} appears in two SYMBOL documents; which one a component uses is unknown"));
+                    }
                 }
                 Err(error) => refusals.add(format!("symbol {}: {error}", document.uuid)),
             },
@@ -494,6 +505,25 @@ pub(super) fn import(name: &str, source: &EasyedaProject) -> Result<Imported, Co
     }
     refusals.check(super::SCHEMATIC_REFUSED, &report)?;
 
+    let ports = port_names(&pages, &converted, &by_part, &symbols);
+    for page in &pages {
+        for wire in &page.wires {
+            if let Some(net) = wire.net.as_deref().map(str::trim)
+                && !net.is_empty()
+                && !net.starts_with('$')
+                && !ports.contains(net)
+            {
+                refusals.add(format!(
+                    "page {:?}: wire {} is named {:?}, but no power or net port carries that name; the name would be lost",
+                    page.title,
+                    wire.id,
+                    net.chars().take(64).collect::<String>()
+                ));
+            }
+        }
+    }
+    refusals.check(super::SCHEMATIC_REFUSED, &report)?;
+
     let mut builder = start(name, &converted)?;
     let mut references = BTreeSet::new();
     let mut targets = Vec::new();
@@ -529,6 +559,26 @@ pub(super) fn import(name: &str, source: &EasyedaProject) -> Result<Imported, Co
     refusals.check(super::SCHEMATIC_REFUSED, &report)?;
     let project = builder.session.snapshot().ok_or_else(|| CommandError::NotFound("imported project is missing".into()))?;
     Ok(Imported { project, report })
+}
+
+/// The net names carried by the power and net ports on any page, as placed values.
+fn port_names(
+    pages: &[PageDocument],
+    converted: &BTreeMap<VariantKey, Converted>,
+    by_part: &BTreeMap<String, Vec<String>>,
+    symbols: &BTreeMap<String, SymbolDocument>,
+) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    for component in pages.iter().flat_map(|page| &page.components) {
+        let Some(uuid) = symbol_uuid(component, by_part) else { continue };
+        let part = part_of(symbols, &uuid, component);
+        if converted.get(&variant_key(&uuid, component, part)).is_some_and(|symbol| symbol.power)
+            && let Some(name) = net_name(component, part)
+        {
+            names.insert(name.trim().to_owned());
+        }
+    }
+    names
 }
 
 /// The symbol document a component uses: the one its `Symbol` attribute names, else the one
@@ -904,6 +954,23 @@ fn wire_page(
     }
     // A pin joins a wire only at a wire end; a pin under a wire's interior stays apart.
     let ends: BTreeSet<Point> = segments.iter().flat_map(|(a, b)| [*a, *b]).collect();
+    // A native power terminal joins every route through its point, which would connect a wire
+    // the source keeps apart, so a power pin under a wire's interior is refused.
+    for (at, here) in &pins_at {
+        let inside = |(a, b): &(Point, Point)| {
+            let between = |v: i64, p: i64, q: i64| v > p.min(q) && v < p.max(q);
+            (a.x_nm == b.x_nm && a.x_nm == at.x_nm && between(at.y_nm, a.y_nm, b.y_nm))
+                || (a.y_nm == b.y_nm && a.y_nm == at.y_nm && between(at.x_nm, a.x_nm, b.x_nm))
+        };
+        if !ends.contains(at) && here.iter().any(|(_, _, power)| *power) && segments.iter().any(inside) {
+            refusals.add(format!(
+                "page {:?}: a power or net port at ({:.2}, {:.2}) mm sits on the middle of a wire, which would join it to that wire",
+                page.title,
+                at.x_nm as f64 / 1e6,
+                at.y_nm as f64 / 1e6
+            ));
+        }
+    }
     let cuts: BTreeSet<Point> = pins_at.keys().filter(|point| ends.contains(point)).copied().collect();
     let pieces = wiring::split(&segments, &cuts);
     let routes = wiring::plan(&pieces, &cuts);
@@ -1214,6 +1281,75 @@ mod tests {
         }
         let error = import_standalone("Demo", &page(&extra)).unwrap_err().to_string();
         assert!(error.contains("wire pieces") || error.contains("lines"), "{error}");
+    }
+
+    #[test]
+    fn a_duplicate_symbol_uuid_is_refused() {
+        let text = page("").replacen(
+            r#"{"type":"DOCHEAD","ticket":20}||{"docType":"SYMBOL","uuid":"sym-frame"}|"#,
+            r#"{"type":"DOCHEAD","ticket":20}||{"docType":"SYMBOL","uuid":"sym-gnd"}|"#,
+            1,
+        );
+        let error = import_standalone("Demo", &text).unwrap_err().to_string();
+        assert!(error.contains("sym-gnd") && error.contains("two SYMBOL documents"), "{error}");
+    }
+
+    #[test]
+    fn a_symbol_over_the_terminal_limit_is_refused_before_numbering() {
+        let mut symbol = String::from(concat!(
+            r#"{"type":"DOCHEAD","ticket":60}||{"docType":"SYMBOL","uuid":"sym-big"}|"#,
+            "\n",
+            r#"{"type":"PART","ticket":61,"id":"BIG.1"}||{"title":"BIG.1"}|"#,
+            "\n",
+        ));
+        for i in 0..1100 {
+            symbol.push_str(&format!(
+                r#"{{"type":"PIN","ticket":{},"id":"bp{i}"}}||{{"partId":"BIG.1","x":{i},"y":0,"length":10,"rotation":0}}|"#,
+                100 + i
+            ));
+            symbol.push('\n');
+        }
+        let extra = concat!(
+            r#"{"type":"COMPONENT","ticket":9000,"id":"cb"}||{"partId":"BIG.1","x":300,"y":300,"rotation":0,"isMirror":false}|"#,
+            "\n",
+            r#"{"type":"ATTR","ticket":9001,"id":"cbs"}||{"parentId":"cb","key":"Symbol","value":"sym-big"}|"#,
+            "\n",
+        );
+        let error = import_standalone("Demo", &(symbol + &page(extra))).unwrap_err().to_string();
+        assert!(error.contains("1100 pins"), "{error}");
+    }
+
+    #[test]
+    fn a_wire_name_no_port_carries_is_refused_and_a_port_name_is_kept() {
+        let named = |net: &str| {
+            page("").replace(
+                r#"{"type":"LINE","ticket":42"#,
+                &format!(
+                    r#"{{"type":"ATTR","ticket":99,"id":"w1n"}}||{{"parentId":"w1","key":"NET","value":"{net}"}}|{}{{"type":"LINE","ticket":42"#,
+                    "\n"
+                ),
+            )
+        };
+        let error = import_standalone("Demo", &named("SIG")).unwrap_err().to_string();
+        assert!(error.contains("wire w1") && error.contains("SIG"), "{error}");
+        import_standalone("Demo", &named("GND")).unwrap();
+        import_standalone("Demo", &named("$1N5")).unwrap();
+    }
+
+    #[test]
+    fn a_power_port_on_the_middle_of_a_wire_is_refused() {
+        let text = page(concat!(
+            r#"{"type":"COMPONENT","ticket":70,"id":"g2"}||{"partId":"GND.1","x":300,"y":300,"rotation":0,"isMirror":false}|"#,
+            "\n",
+            r#"{"type":"ATTR","ticket":71,"id":"g2s"}||{"parentId":"g2","key":"Symbol","value":"sym-gnd"}|"#,
+            "\n",
+            r#"{"type":"WIRE","ticket":72,"id":"w7"}||{}|"#,
+            "\n",
+            r#"{"type":"LINE","ticket":73,"id":"l7"}||{"lineGroup":"w7","startX":280,"startY":300,"endX":320,"endY":300}|"#,
+            "\n",
+        ));
+        let error = import_standalone("Demo", &text).unwrap_err().to_string();
+        assert!(error.contains("middle of a wire"), "{error}");
     }
 
     #[test]

@@ -260,7 +260,12 @@ fn convert(mut imported: Imported, source: &EasyedaProject) -> Result<Imported, 
     for document in source.documents.iter().filter(|document| document.doc_type == "FOOTPRINT") {
         match pcb::footprint_document(document) {
             Ok(footprint) => {
-                footprints.insert(footprint.uuid.clone(), footprint);
+                // A repeated UUID would silently keep the later land geometry.
+                if footprints.contains_key(&footprint.uuid) {
+                    refusals.add(format!("footprint document {}: duplicate footprint UUID {:?}", document.uuid, footprint.uuid));
+                } else {
+                    footprints.insert(footprint.uuid.clone(), footprint);
+                }
             }
             Err(error) => refusals.add(format!("footprint document {}: {}", document.uuid, error)),
         }
@@ -416,9 +421,11 @@ fn convert(mut imported: Imported, source: &EasyedaProject) -> Result<Imported, 
         }
     }
     let pad_net_rows = collect_pad_nets(&board_doc.pad_nets);
-    let mut definitions = BTreeMap::<String, FootprintDefinition>::new();
-    let mut definition_pad_ids = BTreeMap::<String, BTreeMap<String, String>>::new();
-    let mut definition_layer4: BTreeMap<String, FootprintLayer4> = BTreeMap::new();
+    // Keyed by (source footprint UUID, built for a bottom placement with swapped side rules) so a
+    // generated variant can never alias another source footprint's own key.
+    let mut definitions = BTreeMap::<DefinitionKey, FootprintDefinition>::new();
+    let mut definition_pad_ids = BTreeMap::<DefinitionKey, BTreeMap<String, String>>::new();
+    let mut definition_layer4: BTreeMap<DefinitionKey, FootprintLayer4> = BTreeMap::new();
     // Build each referenced footprint definition once.
     let mut referenced_footprints = BTreeSet::new();
     for component in &board_doc.components {
@@ -432,7 +439,7 @@ fn convert(mut imported: Imported, source: &EasyedaProject) -> Result<Imported, 
         let Some(source_fp) = footprints.get(&uuid) else {
             continue;
         };
-        let definition_key = format!("footprint:{uuid}");
+        let definition_key: DefinitionKey = (uuid.clone(), false);
         match build_footprint_definition(source_fp, &uuid, &board_doc, &board_doc.rules, &mut imported.report, &mut record_ids) {
             Ok(built) => {
                 // Distinct source UUIDs can sanitize to one native id (`abc.def` and `abc_def`);
@@ -442,8 +449,8 @@ fn convert(mut imported: Imported, source: &EasyedaProject) -> Result<Imported, 
                     continue;
                 }
                 definition_pad_ids.insert(definition_key.clone(), built.pad_ids);
-                definition_layer4.insert(definition_key, built.layer4);
-                definitions.insert(uuid.clone(), built.definition);
+                definition_layer4.insert(definition_key.clone(), built.layer4);
+                definitions.insert(definition_key.clone(), built.definition);
             }
             Err(reasons) => {
                 for reason in reasons {
@@ -459,7 +466,7 @@ fn convert(mut imported: Imported, source: &EasyedaProject) -> Result<Imported, 
         let Some((designator, _, fp_uuid, _)) = component_identity(component, &attrs_by_parent, &devices) else {
             continue;
         };
-        let Some(definition) = definitions.get(&fp_uuid) else { continue };
+        let Some(definition) = definitions.get(&(fp_uuid.clone(), false)) else { continue };
         let attrs = attrs_by_parent.get(&component.id).cloned().unwrap_or_default();
         let Some(attr) = attrs.get("Designator") else { continue };
         let Some(appearance) = reference_appearance(attr, component, definition, &mut imported.report) else {
@@ -492,7 +499,6 @@ fn convert(mut imported: Imported, source: &EasyedaProject) -> Result<Imported, 
     }
 
     // Place components in document order.
-    let mut built_variants = BTreeSet::<String>::new();
     for component in &board_doc.components {
         let Some((designator, _, fp_uuid, _)) = component_identity(component, &attrs_by_parent, &devices) else {
             refusals.add(format!("component {}: missing designator or footprint", component.id));
@@ -502,7 +508,7 @@ fn convert(mut imported: Imported, source: &EasyedaProject) -> Result<Imported, 
             refusals.add(format!("component {:?}: {why}", designator));
             continue;
         }
-        if !definitions.contains_key(&fp_uuid) {
+        if !definitions.contains_key(&(fp_uuid.clone(), false)) {
             refusals.add(format!("component {designator:?}: footprint {fp_uuid} is missing or was refused"));
             continue;
         }
@@ -526,13 +532,12 @@ fn convert(mut imported: Imported, source: &EasyedaProject) -> Result<Imported, 
                 .any(|pad| pad.top_solder_expansion != pad.bottom_solder_expansion || pad.top_paste_expansion != pad.bottom_paste_expansion)
         });
         let sides_differ = pads_differ || rules.solder_mask_top != rules.solder_mask_bottom || rules.paste_top != rules.paste_bottom;
-        let variant = if bottom && sides_differ { format!("{fp_uuid}\u{1}bottom") } else { fp_uuid.clone() };
-        // A generated variant key must never alias a source footprint's own key.
-        if variant != fp_uuid && definitions.contains_key(&variant) && !built_variants.contains(&variant) {
-            refusals.add(format!("component {designator:?}: footprint id {fp_uuid:?} collides with another footprint's generated bottom variant"));
-            continue;
-        }
-        if variant != fp_uuid && !built_variants.contains(&variant) {
+        let use_variant = bottom && sides_differ;
+        let variant: DefinitionKey = (fp_uuid.clone(), use_variant);
+        // The native definition name of a generated variant; its native id is still checked for
+        // collisions against every other definition below.
+        let variant_name = if use_variant { format!("{fp_uuid}\u{1}bottom") } else { fp_uuid.clone() };
+        if use_variant && !definitions.contains_key(&variant) {
             let Some(source_fp) = footprints.get(&fp_uuid) else { continue };
             // Mirror the pad overrides as well, so the mounting face reads the bottom values.
             let mut source_fp = source_fp.clone();
@@ -547,16 +552,16 @@ fn convert(mut imported: Imported, source: &EasyedaProject) -> Result<Imported, 
                 paste_top: rules.paste_bottom,
                 paste_bottom: rules.paste_top,
             };
-            match build_footprint_definition(source_fp, &variant, &board_doc, &swapped, &mut imported.report, &mut record_ids) {
+            match build_footprint_definition(source_fp, &variant_name, &board_doc, &swapped, &mut imported.report, &mut record_ids) {
                 Ok(built) => {
-                    if let Some(other) = definition_owners.insert(built.definition.id.clone(), variant.clone()) {
-                        refusals.add(format!("footprints {other:?} and {variant:?} map to the same native definition id {:?}", built.definition.id));
+                    if let Some(other) = definition_owners.insert(built.definition.id.clone(), variant_name.clone()) {
+                        refusals
+                            .add(format!("footprints {other:?} and {variant_name:?} map to the same native definition id {:?}", built.definition.id));
                         continue;
                     }
-                    definition_pad_ids.insert(format!("footprint:{variant}"), built.pad_ids);
-                    definition_layer4.insert(format!("footprint:{variant}"), built.layer4);
+                    definition_pad_ids.insert(variant.clone(), built.pad_ids);
+                    definition_layer4.insert(variant.clone(), built.layer4);
                     definitions.insert(variant.clone(), built.definition);
-                    built_variants.insert(variant.clone());
                 }
                 Err(reasons) => {
                     for reason in reasons {
@@ -566,8 +571,7 @@ fn convert(mut imported: Imported, source: &EasyedaProject) -> Result<Imported, 
                 }
             }
         }
-        let file_key = format!("footprint:{variant}");
-        let Some(pad_ids) = definition_pad_ids.get(&file_key) else { continue };
+        let Some(pad_ids) = definition_pad_ids.get(&variant) else { continue };
         insert_shared_definition(&mut board, &definitions, &variant);
         let Some(definition) = definitions.get(&variant) else { continue };
         let origin = match geometry::point(SourcePoint { x: component.x, y: component.y }) {
@@ -630,7 +634,7 @@ fn convert(mut imported: Imported, source: &EasyedaProject) -> Result<Imported, 
             }
         }
         // Convert opposite-side footprint silkscreen (EasyEDA layer 4) to board drawings.
-        if let Some(layer4) = definition_layer4.get(&file_key) {
+        if let Some(layer4) = definition_layer4.get(&variant) {
             emit_layer4_drawings(layer4, origin, rotation, bottom, &layer_map, &mut drawing_items, &mut record_ids, &mut imported.report)?;
         }
         // Visible non-designator attribute text (for example value expressions) is printed as
@@ -2323,9 +2327,13 @@ fn component_identity(
     Some((designator, attrs.get("Footprint").map(|attr| attr.value.clone()).unwrap_or_default(), footprint, device_id))
 }
 
-/// Insert a definition into the board exactly once, keyed by source footprint UUID.
-fn insert_shared_definition(board: &mut board::Board, definitions: &BTreeMap<String, FootprintDefinition>, uuid: &str) {
-    let Some(definition) = definitions.get(uuid) else { return };
+/// Source footprint UUID plus whether the definition is the bottom-placement variant built with
+/// swapped side rules. Keeping the side in the key means generated variants never alias a source UUID.
+type DefinitionKey = (String, bool);
+
+/// Insert a definition into the board exactly once, keyed by source footprint UUID and variant side.
+fn insert_shared_definition(board: &mut board::Board, definitions: &BTreeMap<DefinitionKey, FootprintDefinition>, key: &DefinitionKey) {
+    let Some(definition) = definitions.get(key) else { return };
     let key = definition.key();
     board.definitions.entry(key).or_insert_with(|| Arc::new(definition.clone()));
 }
@@ -2341,15 +2349,17 @@ fn next_identity(next: &mut u64) -> Result<u64, CommandError> {
 }
 
 /// Collect active `PAD_NET` rows by component ID as `(pad id, pad number, net name)`.
+///
+/// Exact repeated rows are dropped in constant time per row through a set of complete tuples;
+/// distinct rows keep file order, including rows that name different nets for one pad so the
+/// converter's conflict check refuses them instead of silently taking the last one.
 fn collect_pad_nets(rows: &[PadNet]) -> BTreeMap<String, Vec<(String, String, String)>> {
     let mut result: BTreeMap<String, Vec<(String, String, String)>> = BTreeMap::new();
+    let mut seen: BTreeSet<(&str, &str, &str, &str)> = BTreeSet::new();
     for row in rows {
-        let entry = result.entry(row.component_id.clone()).or_default();
-        // Drop only exact repeats. Rows for one pad that name different nets are all kept so the
-        // converter's conflict check refuses them instead of silently taking the last one.
-        let repeat = entry.iter().any(|(pad_id, pad_number, net)| *pad_id == row.pad_id && *pad_number == row.pad_number && *net == row.net_name);
-        if !repeat {
-            entry.push((row.pad_id.clone(), row.pad_number.clone(), row.net_name.clone()));
+        let key = (row.component_id.as_str(), row.pad_id.as_str(), row.pad_number.as_str(), row.net_name.as_str());
+        if seen.insert(key) {
+            result.entry(row.component_id.clone()).or_default().push((row.pad_id.clone(), row.pad_number.clone(), row.net_name.clone()));
         }
     }
     result
@@ -2707,6 +2717,56 @@ mod tests {
         let error = session.execute(IMPORT, &serde_json::json!({"name":"Broken","text":text})).unwrap_err();
         assert!(error.to_string().contains("copper fill"), "{error}");
         assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    }
+
+    #[test]
+    fn duplicate_footprint_uuids_are_refused() {
+        let text = format!(
+            "{PLACED_FOOTPRINT}{}\n{}\n",
+            r#"{"type":"DOCHEAD","ticket":20}||{"docType":"FOOTPRINT","uuid":"fp1234567890abcdef"}|"#,
+            r#"{"type":"PAD","ticket":21,"id":"pad-a"}||{"layerId":1,"num":"1","centerX":0,"centerY":0,"padAngle":0,"defaultPad":{"padType":"RECT","width":80,"height":80},"specialPad":[],"padOffsetX":0,"padOffsetY":0,"relativeAngle":0,"padType":"NORMAL","unusedInnerLayers":[]}|"#
+        );
+        let error = import_standalone("Dup", &text).unwrap_err().to_string();
+        assert!(error.contains("duplicate footprint UUID"), "{error}");
+    }
+
+    #[test]
+    fn repeated_pad_net_rows_collapse_and_conflicts_survive() {
+        let row = |pad: &str, net: &str| PadNet {
+            id: String::new(),
+            component_id: "c".into(),
+            pad_id: pad.into(),
+            pad_number: "1".into(),
+            net_name: net.into(),
+        };
+        let rows = [row("a", "N1"), row("a", "N1"), row("a", "N2"), row("b", "N1"), row("a", "N2")];
+        let collected = collect_pad_nets(&rows);
+        assert_eq!(
+            collected["c"],
+            vec![
+                ("a".to_owned(), "1".to_owned(), "N1".to_owned()),
+                ("a".to_owned(), "1".to_owned(), "N2".to_owned()),
+                ("b".to_owned(), "1".to_owned(), "N1".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn bottom_variant_does_not_alias_a_source_footprint_uuid() {
+        // A second source footprint named like the generated bottom variant of the first one.
+        let text = PLACED_FOOTPRINT.replace(r#""layerId":1,"x":50"#, r#""layerId":2,"x":50"#);
+        let text = format!(
+            "{text}{}\n{}\n{}\n",
+            r#"{"type":"RULE","ticket":30,"id":"[\"RULE\",\"SOLDER\",\"solderMaskExpansion\"]"}||{"ruleState":"DEFAULT","ruleContext":{"unit":"mm","padTopExpan":2,"padBotExpan":4}}|"#,
+            r#"{"type":"DOCHEAD","ticket":31}||{"docType":"FOOTPRINT","uuid":"fp1234567890abcdef\u0001bottom"}|"#,
+            r#"{"type":"PAD","ticket":32,"id":"pad-z"}||{"layerId":1,"num":"1","centerX":0,"centerY":0,"padAngle":0,"defaultPad":{"padType":"RECT","width":80,"height":80},"specialPad":[],"padOffsetX":0,"padOffsetY":0,"relativeAngle":0,"padType":"NORMAL","unusedInnerLayers":[]}|"#
+        );
+        // The decoy is referenced by no component, so the placement must use its own geometry.
+        let imported = import_standalone("Alias", &text).unwrap();
+        let view = imported.project.boards().next().unwrap();
+        let placed = view.footprints().next().unwrap();
+        assert_eq!(placed.pads.len(), 1);
+        assert!(placed.bottom);
     }
 
     /// Append one record line to the minimal board.

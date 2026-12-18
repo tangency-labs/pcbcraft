@@ -20,7 +20,7 @@ mod tests;
 use crate::{
     Project, SheetTarget,
     library_graphics::{Fill, Geometry},
-    schematic::{ElectricalType, PinOrientation, Point, Shape, SymbolPlacement, TextAlign, place},
+    schematic::{ElectricalType, PinOrientation, Point, Shape, SymbolPlacement, TextAlign, WireEndpoint, place},
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -89,6 +89,77 @@ fn units(nm: i64) -> f64 {
     (nm as f64 / UNIT_NM * 100.0).round() / 100.0
 }
 
+/// The nanometre length as a whole count of 0.01 EasyEDA units, rounded as [`units`] rounds it.
+fn unit_steps(nm: i64) -> i64 {
+    (nm as f64 / UNIT_NM * 100.0).round() as i64
+}
+
+/// Refuse a sheet whose pin contacts would move when converted to EasyEDA units.
+///
+/// A symbol is exported as a placement plus a symbol document whose pins sit at rounded offsets,
+/// while a wire end or net port at that pin is rounded as one absolute point. When
+/// `round(position) + round(offset)` differs from `round(position + offset)`, the exported wire
+/// end lands 0.01 unit away from its pin and the contact is lost, so a pin that a wire end,
+/// net label or power terminal touches is refused with its address. Pins nothing touches are
+/// not checked.
+fn contact_refusals(sheet: &Project, name: &str) -> Vec<String> {
+    let Some([top_left, bottom_right]) = sheet.page().map(|page| page.corners()) else { return Vec::new() };
+    let origin = [top_left.x_nm, bottom_right.y_nm];
+    let mut touched: std::collections::BTreeSet<(i64, i64)> = std::collections::BTreeSet::new();
+    for wire in sheet.wires() {
+        touched.extend(sheet.wire_path(wire).iter().map(|at| (at.x_nm, at.y_nm)));
+    }
+    touched.extend(sheet.net_labels().iter().map(|label| (label.at.x_nm, label.at.y_nm)));
+    let mut out = Vec::new();
+    for symbol in sheet.symbols() {
+        let power = symbol.definition.power_terminal().and_then(|terminal| symbol.unit_definition().pin_index(terminal));
+        for (index, (pin, at)) in symbol.unit_definition().pins().iter().zip(symbol.pins()).enumerate() {
+            if power != Some(index) && !touched.contains(&(at.x_nm, at.y_nm)) {
+                continue;
+            }
+            let offset = posed(symbol, pin.offset);
+            let sum = |position: i64, offset: i64, origin: i64| unit_steps(position - origin) + unit_steps(offset);
+            if sum(symbol.position.x_nm, offset.x_nm, origin[0]) != unit_steps(at.x_nm - origin[0])
+                || sum(symbol.position.y_nm, offset.y_nm, origin[1]) != unit_steps(at.y_nm - origin[1])
+            {
+                out.push(format!(
+                    "sheet `{name}`: pin {} of a `{}` symbol is at coordinates that cannot keep its wire contact when converted to 0.01 EasyEDA units",
+                    pin.number, symbol.definition.name
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// Refuse a sheet with separate wire endpoints at one exported position.
+///
+/// Native wires join only by sharing an endpoint, but the exported `WIRE`/`LINE` records carry
+/// geometry alone, so a free endpoint that merely coincides with another endpoint (or rounds to
+/// its position) would read back as connected. Each such position is refused with its address;
+/// explicitly shared endpoints and wires that only cross stay exportable.
+fn endpoint_refusals(sheet: &Project, name: &str) -> Vec<String> {
+    let mut at: BTreeMap<(i64, i64), Vec<WireEndpoint>> = BTreeMap::new();
+    for wire in sheet.wires() {
+        for endpoint in wire.endpoints {
+            let Some(point) = sheet.endpoint_position(endpoint) else { continue };
+            let ends = at.entry((unit_steps(point.x_nm), unit_steps(point.y_nm))).or_default();
+            if !ends.contains(&endpoint) {
+                ends.push(endpoint);
+            }
+        }
+    }
+    at.into_iter()
+        .filter(|(_, ends)| ends.len() > 1 && ends.iter().any(|end| matches!(end, WireEndpoint::Junction(_))))
+        .map(|((x, y), ends)| {
+            format!(
+                "sheet `{name}`: {} wire endpoints coincide at ({x}, {y}) in 0.01 EasyEDA units without being joined, which the export cannot tell apart from a connection",
+                ends.len()
+            )
+        })
+        .collect()
+}
+
 /// Derive a stable 16-hex-character document or row identifier from a seed.
 fn uid(seed: &str) -> String {
     let digest = Sha256::digest(seed.as_bytes());
@@ -150,8 +221,9 @@ struct SymbolDoc<'a> {
 /// Convert every sheet of `project` to EasyEDA Pro rows.
 ///
 /// Refuses the whole export, listing each reason, when a sheet has no paper or contains buses,
-/// bus entries, bus-style net labels or hierarchy, or when a local label shares its name with
-/// a label or power symbol on another sheet. The active sheet has no effect.
+/// bus entries, bus-style net labels or hierarchy, when a touched pin's contact would move by
+/// rounding to EasyEDA units, when a wire has coincident but unjoined endpoints, or when a local
+/// label shares its name with a label or power symbol on another sheet. The active sheet has no effect.
 pub fn export_schematic(project: &Project, title: &str) -> Result<Exported, ExportError> {
     let targets: Vec<(SheetTarget, String)> = project.sheets().map(|sheet| (sheet.target, sheet.name.to_owned())).collect();
     let sheets: Vec<(Project, String)> = targets.into_iter().filter_map(|(target, name)| Some((project.for_sheet(target)?, name))).collect();
@@ -160,6 +232,8 @@ pub fn export_schematic(project: &Project, title: &str) -> Result<Exported, Expo
         if sheet.page().is_none() {
             refusals.push(format!("sheet `{name}` has no paper"));
         }
+        refusals.extend(contact_refusals(sheet, name));
+        refusals.extend(endpoint_refusals(sheet, name));
         if !sheet.buses().is_empty() || !sheet.bus_entries().is_empty() {
             refusals.push(format!("sheet `{name}` has buses"));
         }

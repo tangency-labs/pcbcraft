@@ -103,9 +103,15 @@ hands over only the finished project.
   `DEVICE` (`U?` and other unannotated designators are numbered automatically). Quarter
   turns and a left-right mirror are imported; a mirror combined with a quarter turn is
   refused because the order of the two is not known.
-- **Power and net ports**: a one-pin component that names a net, through its own
-  `Global Net Name`, its `Name` or its symbol's `Global Net Name`, becomes a power symbol
-  whose value is the net name, so equal names join across sheets.
+- **Power and net ports**: a one-pin component that carries a `Global Net Name`, on itself or
+  on its symbol, becomes a power symbol whose value is the net name, so equal names join
+  across sheets. A `Name` attribute only supplies the name when `Global Net Name` is empty;
+  a one-pin component with `Name` alone is indistinguishable from an ordinary part and is
+  placed as one. A power or net port whose pin lies on the middle of a wire is refused,
+  because the native graph would join the port to that wire; a port at a wire end is kept.
+- **Named wires**: a wire group's `NET` name is kept only through a power or net port that
+  carries the same name; a name no port carries (other than automatic names starting with
+  `$`) would be lost, so the import is refused naming the wire.
 - **Wires**: horizontal and vertical wires, split where another wire ends on them and
   joined at pins that meet a wire end. A pin under the middle of a wire does not connect,
   as in EasyEDA. Pins of two parts at one point connect without a wire.
@@ -114,7 +120,9 @@ Left out and reported: sheet frames and title blocks (symbols with no pins), pag
 graphics, images and other page records, symbol primitives with no counterpart, and text
 that is multi-line or longer than 128 characters. Refused: diagonal wires, other than
 quarter-turn rotations, a mirror with a quarter turn, a component with no or an unknown
-symbol, pin numbers the native format cannot hold, and anything the symbol loader refuses.
+symbol, two `SYMBOL` documents with one UUID, a symbol with more pins than the native
+limit (1024), pin numbers the native format cannot hold, a power or net port on the middle
+of a wire, a wire name no port carries, and anything the symbol loader refuses.
 
 The connectivity was compared with the file's own geometry on two private multi-page
 projects (72 and 66 nets): every net matched. Those projects are not committed; the tests

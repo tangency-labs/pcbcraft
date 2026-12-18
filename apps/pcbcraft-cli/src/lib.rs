@@ -592,8 +592,9 @@ fn import_easyeda(source: &Path, destination: &Path) -> Result<(), String> {
 /// Export a saved project's schematic sheets to a new EasyEDA Pro file; the project is read
 /// without a lock and never changed. What was left out is printed.
 fn export_easyeda_schematic(project: &Path, destination: &Path) -> Result<(), String> {
-    let project = pcbcraft_storage::preview(project)?;
-    let report = pcbcraft_storage::easyeda::export_schematic(&project, destination)?;
+    // The folder root lets the export refuse a destination inside the project's own folder.
+    let (project, folder) = pcbcraft_storage::preview_with_folder_root(project)?;
+    let report = pcbcraft_storage::easyeda::export_schematic_outside(&project, destination, folder.as_ref())?;
     report_import("EasyEDA Pro schematic", destination, report.notes())
 }
 

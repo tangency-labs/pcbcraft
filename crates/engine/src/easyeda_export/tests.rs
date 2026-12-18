@@ -203,3 +203,36 @@ fn refuses_bus_style_net_labels() {
     let ExportError::Refused(reasons) = export_schematic(&project, "Demo").unwrap_err() else { panic!("refused") };
     assert!(reasons.iter().any(|reason| reason.contains("bus labels")), "{reasons:?}");
 }
+
+/// Draw a wire between two anchors on a fresh project and return the session and the first wire's
+/// `to` endpoint, so a test can reuse it.
+fn two_free_wires(reuse_end: bool) -> Session {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    let id = session.project().unwrap().sheet_target().id();
+    apply(&mut session, crate::sheets::page::SET_PAGE, json!({"sheet":id,"paper":"a4","orientation":"landscape","at":{"x_nm":0,"y_nm":0}}));
+    let point = |x: i64, y: i64| json!({"x_nm":x * GRID_NM,"y_nm":y * GRID_NM});
+    let first = session
+        .execute(crate::DRAW_WIRE, &json!({"sheet":id,"from":point(10, 10),"to":point(20, 10),"bends":[],"expected_revision":session.revision()}))
+        .unwrap();
+    let start = if reuse_end { first["project"]["schematic"]["wires"][0]["to"].clone() } else { point(20, 10) };
+    session
+        .execute(crate::DRAW_WIRE, &json!({"sheet":id,"from":start,"to":point(20, 20),"bends":[],"expected_revision":session.revision()}))
+        .unwrap();
+    session
+}
+
+/// Two free endpoints that merely coincide are refused, since the file cannot tell them from a join.
+#[test]
+fn coincident_unjoined_wire_endpoints_are_refused() {
+    let session = two_free_wires(false);
+    let error = export_schematic(&session.project().unwrap(), "Demo").unwrap_err();
+    assert!(matches!(&error, ExportError::Refused(reasons) if reasons.iter().any(|r| r.contains("coincide"))), "{error}");
+}
+
+/// Branches that explicitly share an endpoint still export.
+#[test]
+fn explicitly_joined_wire_endpoints_export() {
+    let session = two_free_wires(true);
+    export_schematic(&session.project().unwrap(), "Demo").unwrap();
+}

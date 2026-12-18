@@ -61,3 +61,59 @@ fn an_imported_board_round_trips_through_the_export() {
 fn file_part_of(name: &str) -> String {
     crate::board::fabrication::file_part(name)
 }
+
+/// Import the round-trip board, let `change` edit its native board, and return the export error.
+fn refused_after(change: impl FnOnce(&mut crate::board::Board)) -> String {
+    let mut imported = import_standalone("Round Trip", SOURCE).unwrap();
+    let project = std::sync::Arc::make_mut(&mut imported.project);
+    change(std::sync::Arc::make_mut(&mut project.board));
+    project.boards().next().unwrap().easyeda_pro().unwrap_err()
+}
+
+/// A board-local pad override that changes only the pad shape would be exported as the library
+/// pad, so the export refuses it by pad address.
+#[test]
+fn a_pad_shape_override_is_refused() {
+    let error = refused_after(|board| {
+        let definition = board.definition_for(&board.footprints[0]).unwrap().clone();
+        let mut pad = definition.pads[0].clone();
+        pad.shape = crate::board::definition::PadShape::Oval;
+        board.footprints[0].pad_overrides.insert(pad.number.clone(), pad);
+    });
+    assert!(error.contains("R1 pad 1") && error.contains("override"), "{error}");
+}
+
+/// Non-plated holes would silently disappear from the file, so the export refuses them.
+#[test]
+fn non_plated_holes_are_refused() {
+    let error = refused_after(|board| {
+        let key = board.footprints[0].key().unwrap();
+        let definition = std::sync::Arc::make_mut(board.definitions.get_mut(&key).unwrap());
+        definition.non_plated_holes.push(crate::board::definition::CircularNpth {
+            center: crate::schematic::Point { x_nm: 0, y_nm: 0 },
+            diameter_nm: 1_000_000,
+            machining: Vec::new(),
+            finished_hole: None,
+        });
+    });
+    assert!(error.contains("non-plated holes"), "{error}");
+}
+
+/// A routed arc would leave an open connection in the file, so the export refuses it.
+#[test]
+fn routed_arcs_are_refused() {
+    let error = refused_after(|board| {
+        let layer = board.tracks[0].layer;
+        let at = |x_nm, y_nm| crate::schematic::Point { x_nm, y_nm };
+        board.arcs.push(crate::board::arc::ArcTrack {
+            id: uuid::Uuid::from_u128(7),
+            layer,
+            width_nm: 254_000,
+            center: at(0, 0),
+            start: at(1_000_000, 0),
+            end: at(0, 1_000_000),
+            direction: crate::board::arc::Direction::Clockwise,
+        });
+    });
+    assert!(error.contains("circular tracks"), "{error}");
+}

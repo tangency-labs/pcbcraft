@@ -9,8 +9,10 @@ pcbcraft-cli export-easyeda PROJECT OUTPUT.epru
 ```
 
 The CLI reads the project without a lock, refuses to overwrite an existing file (the file is
-staged beside the destination and published only when complete, so a failed write leaves nothing
-behind), and prints the findings below. There is no menu entry yet.
+staged beside the destination and published only when complete, so a failed write of a
+single-file project leaves nothing behind; for a split project, whose output goes through the
+bound-output writer, a failed write can leave the partial destination in place and a retry then
+finds an existing file), and prints the findings below. There is no menu entry yet.
 
 The file is written from the public EasyEDA Pro format reference and the record shapes the
 importer accepts. No EasyEDA or other EDA source was read.
@@ -51,12 +53,14 @@ Copper layers are numbered as EasyEDA does: top 1, bottom 2, inner layer *n* as 
 ## What is refused
 
 The export fails, and writes nothing, for a board without setup or a closed Board Outline,
-a curved Board Outline, a footprint placed on the bottom side, a track on a layer that is not
+a curved Board Outline, further closed Board Outline contours (cut-outs or separate pieces),
+a footprint placed on the bottom side, a footprint with non-plated holes or mechanical slots,
+routed circular arcs, any board-local pad override, a track on a layer that is not
 copper, and a pad it cannot express exactly: plated slots, polygon or compound lands,
 per-layer pad stacks, machining, or copper other than a top surface land or a round plated
-through-hole. It also refuses a placed pad whose size or drill differs from its library
-footprint (a board-local pad override), because the footprint document holds the library
-definition, and a footprint with pad-owned copper artwork or net ties. The error names up to
+through-hole. Any board-local pad override on a placement is refused, whatever it changes
+(size, drill, shape, corner radius, rotation or pad stack), because the footprint document
+holds the library definition; unchanged placements stay exportable. It also refuses a footprint with pad-owned copper artwork or net ties. The error names up to
 20 reasons.
 
 ## What is reported, not written
@@ -64,7 +68,7 @@ definition, and a footprint with pad-owned copper artwork or net ties. The error
 Footprint documents are keyed by library, definition and revision, so placements pinned to
 different revisions get separate documents.
 
-Findings list non-plated footprint holes and mechanical slots, further outline contours and open outline paths, circular tracks, copper
+Findings list open outline paths, copper
 zones and pour keepouts, and teardrops, each with a count, a `too_large_to_reimport` finding when the file exceeds
 the 8 MiB the standalone EasyEDA import reads, and a `too_many_documents_to_reimport` finding when the file holds more than
 4096 documents (the board plus one per footprint), the most the standalone reader accepts. Two findings are always present:

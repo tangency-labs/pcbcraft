@@ -59,13 +59,50 @@ pub fn read_epru(text: &str) -> Result<Project, Error> {
     raw::parse(text)
 }
 
+/// Entry count declared by the end-of-central-directory record (or its ZIP64 counterpart), read
+/// before the ZIP library indexes the central directory.
+///
+/// Returns `None` when no record is found or it is truncated; the ZIP library then reports the
+/// damage itself. The result is advisory only and is used to refuse oversized directories early.
+fn declared_entry_count(bytes: &[u8]) -> Option<u64> {
+    const EOCD: [u8; 4] = [0x50, 0x4b, 0x05, 0x06];
+    const LOCATOR: [u8; 4] = [0x50, 0x4b, 0x06, 0x07];
+    const ZIP64_EOCD: [u8; 4] = [0x50, 0x4b, 0x06, 0x06];
+    let u16_at = |at: usize| bytes.get(at..at + 2).map(|b| u64::from(u16::from_le_bytes([b[0], b[1]])));
+    let u64_at = |at: usize| bytes.get(at..at + 8).map(|b| u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]));
+    // The record is at least 22 bytes and may be followed by a comment of up to 65535 bytes.
+    let last = bytes.len().checked_sub(22)?;
+    let first = last.saturating_sub(usize::from(u16::MAX));
+    let eocd = (first..=last).rev().find(|&at| bytes[at..].starts_with(&EOCD))?;
+    let total = u16_at(eocd + 10)?;
+    if total != u64::from(u16::MAX) {
+        return Some(total);
+    }
+    // A saturated count means the real one is in the ZIP64 record named by the locator.
+    let locator = eocd.checked_sub(20)?;
+    if !bytes[locator..].starts_with(&LOCATOR) {
+        return Some(total);
+    }
+    let zip64 = usize::try_from(u64_at(locator + 8)?).ok()?;
+    if !bytes.get(zip64..)?.starts_with(&ZIP64_EOCD) {
+        return Some(total);
+    }
+    u64_at(zip64 + 32)
+}
+
 /// Read a `.epro2` ZIP archive from its bytes without extracting files.
+///
+/// The declared entry count is checked against [`MAX_ARCHIVE_ENTRIES`] before the central
+/// directory is indexed.
 ///
 /// The archive must contain `project2.json` metadata and one `.epru` row database; image and
 /// other auxiliary members are ignored.
 pub fn read_epro2(bytes: &[u8]) -> Result<Project, Error> {
     if bytes.len() > MAX_EPRU_BYTES {
         return Err(Error::TooLarge(format!("EasyEDA project archive exceeds {} MiB", MAX_EPRU_BYTES >> 20)));
+    }
+    if declared_entry_count(bytes).is_some_and(|count| count > MAX_ARCHIVE_ENTRIES as u64) {
+        return Err(Error::TooLarge(format!("EasyEDA project archive has more than {MAX_ARCHIVE_ENTRIES} entries")));
     }
     let cursor = Cursor::new(bytes);
     let mut archive = zip::ZipArchive::new(cursor).map_err(|error| Error::Archive(format!("invalid EasyEDA `.epro2` archive: {error}")))?;
@@ -75,13 +112,13 @@ pub fn read_epro2(bytes: &[u8]) -> Result<Project, Error> {
     let mut metadata = None;
     let mut rows = None;
     for index in 0..archive.len() {
-        // Read the entry's name from the central directory without building a decompressor, so
-        // an unrelated member (such as a preview image) with an unsupported compression method
-        // cannot fail the import.
+        // Read the entry's name from the central directory only: neither a decompressor nor the
+        // local header is touched, so an unrelated member (such as a preview image) with an
+        // unsupported compression method or an unreadable local header cannot fail the import.
         let (name, wanted) = {
-            let raw = archive.by_index_raw(index).map_err(|error| Error::Archive(format!("cannot read archive entry {index}: {error}")))?;
-            let name: String = raw.name().map_err(|error| Error::Archive(format!("invalid archive entry name: {error}")))?.into_owned();
-            let wanted = !raw.is_dir() && (name == "project2.json" || name.to_ascii_lowercase().ends_with(".epru"));
+            let entry = archive.by_index_data(index).map_err(|error| Error::Archive(format!("cannot read archive entry {index}: {error}")))?;
+            let name: String = entry.name().map_err(|error| Error::Archive(format!("invalid archive entry name: {error}")))?.into_owned();
+            let wanted = !entry.is_dir() && (name == "project2.json" || name.to_ascii_lowercase().ends_with(".epru"));
             (name, wanted)
         };
         if !wanted {
@@ -143,6 +180,40 @@ mod tests {
         assert!(read_epru(&format!("{head}\n{delete}\n")).unwrap().documents.is_empty());
         assert_eq!(read_epru(&format!("{head}\n{delete}\n{clear}\n")).unwrap().documents.len(), 1);
         assert!(read_epru(&format!("{head}\n{delete}\n{clear}\n{again}\n")).unwrap().documents.is_empty());
+    }
+
+    /// A malformed `isDelete` is an error, not a restore.
+    #[test]
+    fn a_malformed_delete_doc_flag_is_an_error() {
+        let head = r#"{"type":"DOCHEAD","ticket":1}||{"docType":"PCB","uuid":"p"}|"#;
+        let delete = r#"{"type":"DELETE_DOC","ticket":3,"id":"d"}||{"isDelete":true}|"#;
+        for bad in [r#"{"isDelete":"true"}"#, r#"{"isDelete":1}"#, "[1]"] {
+            let clear = format!(r#"{{"type":"DELETE_DOC","ticket":4,"id":"d"}}||{bad}|"#);
+            assert!(matches!(read_epru(&format!("{head}\n{delete}\n{clear}\n")), Err(Error::Syntax { line: 3, .. })), "{bad}");
+        }
+    }
+
+    /// A tombstone written while the document is deleted still applies after a restore.
+    #[test]
+    fn a_deleted_document_keeps_its_atom_history() {
+        let text = concat!(
+            r#"{"type":"DOCHEAD","ticket":1}||{"docType":"PCB","uuid":"p"}|"#,
+            "\n",
+            r#"{"type":"LINE","ticket":2,"id":"a"}||{"width":1}|"#,
+            "\n",
+            r#"{"type":"LINE","ticket":2,"id":"b"}||{"width":2}|"#,
+            "\n",
+            r#"{"type":"DELETE_DOC","ticket":3,"id":"d"}||{"isDelete":true}|"#,
+            "\n",
+            r#"{"type":"LINE","ticket":4,"id":"a"}|||"#,
+            "\n",
+            r#"{"type":"DELETE_DOC","ticket":5,"id":"d"}||{}|"#,
+            "\n",
+        );
+        let project = read_epru(text).unwrap();
+        let rows = &project.documents[0].rows;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "b");
     }
 
     /// A present boolean field with a non-boolean value is refused, not read as false.
@@ -280,6 +351,18 @@ mod tests {
         assert!(matches!(read_epro2(&bad_metadata), Err(Error::Archive(_))));
         let not_utf8 = archive(&[("A.epru", &[0xff, 0xfe])]);
         assert!(matches!(read_epro2(&not_utf8), Err(Error::InvalidRecord(_))));
+    }
+
+    /// A central directory that declares too many entries is refused before it is indexed.
+    #[test]
+    fn epro2_refuses_a_declared_entry_count_over_the_cap() {
+        let head = concat!(r#"{"type":"DOCHEAD","ticket":1}||{"docType":"PCB","uuid":"0123456789abcdef"}|"#, "\n").as_bytes();
+        let mut bytes = archive(&[("A.epru", head)]);
+        assert_eq!(declared_entry_count(&bytes), Some(1));
+        let eocd = bytes.len() - 22;
+        // Claim 2000 entries in the end record; the library would report a damaged archive.
+        bytes[eocd + 10..eocd + 12].copy_from_slice(&2000u16.to_le_bytes());
+        assert!(matches!(read_epro2(&bytes), Err(Error::TooLarge(_))));
     }
 
     #[test]

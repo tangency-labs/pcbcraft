@@ -114,6 +114,13 @@ DESTINATION` (`.epro2` or `.epru`; an existing file is never overwritten).
 - Refused whole: a sheet with no paper, buses, bus entries or bus-style net labels, hierarchical
   sheets or ports, and a local label whose name is also used on another sheet by a label or a
   power symbol (net ports join by name across the project).
+- Also refused, because the exported geometry would change the circuit: a pin touched by a
+  wire end, net label or power terminal whose rounded position plus rounded pin offset differs
+  from the rounded absolute point (the wire end would land 0.01 unit away from its pin), and
+  separate wire endpoints, at least one a free point, that coincide in 0.01 unit coordinates
+  without being joined. Native wires join only by sharing an endpoint, while the file carries
+  geometry alone, so a merely coincident endpoint could not be told from a connection. Branches
+  that share an endpoint and wires that only cross still export.
 - Reported and left out: visible pin names and numbers, inversion bubbles and clock marks of
   integrated pin appearances, sheet frame and title block, sheet drawings, junction dots, no-connect
   markers, custom field layouts.

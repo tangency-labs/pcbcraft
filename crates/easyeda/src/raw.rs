@@ -108,6 +108,11 @@ fn split_line(line: &str, number: usize) -> Result<(Value, Option<Value>), Error
 }
 
 /// Parse an `.epru` text, resolving duplicate identifiers by ticket and dropping deleted atoms.
+///
+/// Atom updates and tombstones are replayed for every document, including currently deleted
+/// ones; deletion is applied only when the documents are emitted. A `DELETE_DOC` record whose
+/// payload is not an object, or whose `isDelete` is present but not a boolean, is a syntax
+/// error rather than a restore.
 pub(crate) fn parse(text: &str) -> Result<Project, Error> {
     let mut documents: Vec<PendingDocument> = Vec::new();
     // Per document: whether it is deleted, and the ticket of the newest deletion-status record.
@@ -146,21 +151,32 @@ pub(crate) fn parse(text: &str) -> Result<Project, Error> {
         let Some(document) = documents.last_mut() else {
             return Err(Error::Syntax { line: number, message: "record appears before any DOCHEAD".into() });
         };
-        let (is_deleted, status_ticket) = *deleted.last().unwrap_or(&(false, 0));
+        let status_ticket = deleted.last().map_or(0, |status| status.1);
         if kind == "DELETE_DOC" {
-            // An empty payload clears a deletion; a newer record always wins, so a clearing
-            // record restores a deleted document and a later deletion removes it again.
+            // An empty payload or object clears a deletion; a newer record always wins, so a
+            // clearing record restores a deleted document and a later deletion removes it
+            // again. A malformed payload is refused even when the record is outdated, so it can
+            // never be read as a restore.
+            let is_delete = match body.as_ref() {
+                None => false,
+                Some(Value::Object(map)) => match map.get("isDelete") {
+                    None | Some(Value::Null) => false,
+                    Some(Value::Bool(flag)) => *flag,
+                    Some(_) => {
+                        return Err(Error::Syntax { line: number, message: "DELETE_DOC isDelete must be a boolean".into() });
+                    }
+                },
+                Some(_) => return Err(Error::Syntax { line: number, message: "DELETE_DOC payload must be an object".into() }),
+            };
             if ticket >= status_ticket
                 && let Some(flag) = deleted.last_mut()
             {
-                let is_delete = body.as_ref().and_then(|value| value.get("isDelete")).and_then(Value::as_bool) == Some(true);
                 *flag = (is_delete, ticket);
             }
             continue;
         }
-        if is_deleted {
-            continue;
-        }
+        // Atom history is replayed whether or not the document is currently deleted, so a
+        // later clearing record restores exactly the rows that were live when it arrived.
         let Some(id_value) = header.get("id") else {
             return Err(Error::Syntax { line: number, message: format!("{kind} record has no id") });
         };
