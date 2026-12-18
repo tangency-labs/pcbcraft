@@ -467,7 +467,7 @@ fn named_layout_voltage_drop_shows_via_current_table_and_sorts() {
     assert_eq!(report.status, Status::Calculated);
     assert!(report.uniform_plating_scenarios_only);
     assert_eq!(report.vias.len(), 2);
-    assert!(report.vias.iter().all(|v| v.status == ViaStatus::Exceeded));
+    assert!(report.vias.iter().all(|v| v.status == ViaStatus::OverBothScenarios));
     assert_eq!(card.via_sort, ViaSort::Utilization);
     let sort_handle = format!("{scope}:vias:sort");
     click(&mut h, &sort_handle);
