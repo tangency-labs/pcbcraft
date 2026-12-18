@@ -180,7 +180,10 @@ minimum; the effective size is reported in the header). Each probe-access findin
 `probe_too_close_to_part`, `probes_too_close`, `density_exceeded`) carries `x_mm`
 and `y_mm` coordinates for navigation. A probe on the bottom under a top part
 does not trigger a finding. With `allow_under_part: true`, `under_part` remains
-populated while `probe_under_part` findings are omitted. At most 1,000
+populated and `nearest_part_gap_mm` stays zero for a probe under a part.
+The report omits `probe_under_part` but still checks the nearest same-side part
+that does not contain the probe and reports its gap in `probe_too_close_to_part`.
+At most 1,000
 `probes_too_close` pairs are emitted per report in deterministic row-pair order;
 when additional violating pairs exist, `header.probes_too_close_truncated` is
 `true` while every row still reports `nearest_probe_gap_mm`. Spacing and part

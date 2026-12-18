@@ -911,6 +911,49 @@ fn diagonal_probe_spacing_is_checked_before_rounding() {
 }
 
 #[test]
+fn allowing_under_part_preserves_clearance_to_other_parts() {
+    let strict = ProbeOptions::default();
+    let allowed = strict.with_allow_under_part(true);
+    let at_limit = allowed.with_min_part_gap_mm(0.25).unwrap();
+    for bottom in [false, true] {
+        for options in [strict, allowed] {
+            let (mut rows, mut parts) = synthetic_probe_scene(2);
+            rows.truncate(1);
+            let via = &mut rows[0];
+            via.owner_footprint = None;
+            via.board_at = Point { x_nm: 0, y_nm: 0 };
+            via.at = via.board_at;
+            parts[0].bounds = [-100_000, -100_000, 100_000, 100_000];
+            parts[1].bounds = [250_000, -100_000, 500_000, 100_000];
+            parts[1].bottom = bottom;
+            for part in &mut parts {
+                part.shapes = vec![Shape::Bounds(part.bounds)];
+            }
+            let mut findings = Vec::new();
+            evaluate_part_clearance(&mut rows, &parts, &options, &mut findings, &mut WorkBudget::new(MAX_PROBE_ACCESS_WORK)).unwrap();
+            let via = &rows[0];
+            assert_eq!(via.under_part.as_deref(), Some("U1"));
+            assert_eq!(via.nearest_part_gap_nm, Some(0));
+            assert!(!via.is_accessible(&strict));
+            assert_eq!(via.is_accessible(&allowed), bottom);
+            assert!(via.is_accessible(&at_limit));
+            if !options.allow_under_part() {
+                assert_eq!(findings.len(), 1);
+                assert_eq!(findings[0]["kind"], "probe_under_part");
+            } else if bottom {
+                assert!(findings.is_empty());
+            } else {
+                assert_eq!(findings.len(), 1);
+                assert_eq!(findings[0]["kind"], "probe_too_close_to_part");
+                assert_eq!(findings[0]["part"], "U2");
+                assert_eq!(findings[0]["gap_mm"], "0.250000");
+                assert_eq!(findings[0]["min_part_gap_mm"], "0.500000");
+            }
+        }
+    }
+}
+
+#[test]
 fn part_clearance_is_checked_before_rounding() {
     let origin = Point { x_nm: 0, y_nm: 0 };
     let options = ProbeOptions::default();

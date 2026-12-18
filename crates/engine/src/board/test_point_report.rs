@@ -332,6 +332,7 @@ pub struct ProbePoint {
     /// Rounded distance in nanometres to the nearest other marked probe sharing a board side.
     pub nearest_probe_gap_nm: Option<i64>,
     // Floor, unlike rounding, preserves strict comparisons with any integral nm limit.
+    // Nearest non-containing part, even when a containing part sets the displayed gap to zero.
     part_floor_nm: Option<i64>,
     probe_floor_nm: Option<i64>,
 }
@@ -344,7 +345,7 @@ impl ProbePoint {
 
     /// True when this probe violates the same-side part obstruction or clearance limits in `options`.
     pub fn is_part_obstructed(&self, options: &ProbeOptions) -> bool {
-        if self.under_part.is_some() { !options.allow_under_part } else { self.part_floor_nm.is_some_and(|gap| gap < options.min_part_gap_nm) }
+        (self.is_under_part() && !options.allow_under_part) || self.part_floor_nm.is_some_and(|gap| gap < options.min_part_gap_nm)
     }
 
     /// True when another marked probe sharing a board side is closer than `options.min_probe_spacing_nm`.
@@ -923,13 +924,10 @@ impl Bvh {
             BVH_NODE_VISITS.with(|count| count.set(count.get() + 1));
             let node = &self.nodes[node_idx];
             let node_dist_sq = aabb_dist_sq(p, node.bounds);
-            if let Some((best_dist, best_idx)) = *best {
-                if node_dist_sq > max_dist_sq_for_rounded(best_dist.rounded) {
-                    continue;
-                }
-                if !best_dist.positive && node.min_item_index >= best_idx {
-                    continue;
-                }
+            if let Some((best_dist, _)) = *best
+                && node_dist_sq > max_dist_sq_for_rounded(best_dist.rounded)
+            {
+                continue;
             }
             match node.kind {
                 BvhNodeKind::Leaf { start, len } => {
@@ -937,12 +935,6 @@ impl Bvh {
                         budget.consume(1)?;
                         #[cfg(test)]
                         BVH_ITEM_EVALS.with(|count| count.set(count.get() + 1));
-                        if let Some((best_dist, best_idx)) = *best
-                            && !best_dist.positive
-                            && item >= best_idx
-                        {
-                            continue;
-                        }
                         if let Some(dist) = eval(item, *best, budget)?
                             && best.is_none_or(|(best_dist, best_idx)| (dist, item) < (best_dist, best_idx))
                         {
@@ -1359,7 +1351,9 @@ fn evaluate_part_clearance(
         let mut best: Option<(Gap, usize)> = None;
         let owner = row.owner_footprint.as_deref();
         let point = row.board_at;
-        let eval_part = |part_idx: usize, current_best: Option<(Gap, usize)>, budget: &mut WorkBudget| -> Result<Option<Gap>, String> {
+        // A containing part must not prune the search for a different part's clearance.
+        let mut containing: Option<usize> = None;
+        let mut eval_part = |part_idx: usize, current_best: Option<(Gap, usize)>, budget: &mut WorkBudget| -> Result<Option<Gap>, String> {
             let part = &parts[part_idx];
             if owner == Some(part.id.as_str()) {
                 return Ok(None);
@@ -1370,24 +1364,27 @@ fn evaluate_part_clearance(
             {
                 return Ok(None);
             }
-            Ok(Some(distance_to_part_nm(point, part, limit_nm, budget)?))
+            let gap = distance_to_part_nm(point, part, limit_nm, budget)?;
+            if gap.positive {
+                Ok(Some(gap))
+            } else {
+                containing = Some(containing.map_or(part_idx, |idx| idx.min(part_idx)));
+                Ok(None)
+            }
         };
         if probe_on_top(row.sides) {
-            top_bvh.nearest(point, &mut best, &mut stack, budget, eval_part)?;
+            top_bvh.nearest(point, &mut best, &mut stack, budget, &mut eval_part)?;
         }
         if probe_on_bottom(row.sides) {
-            bottom_bvh.nearest(point, &mut best, &mut stack, budget, eval_part)?;
+            bottom_bvh.nearest(point, &mut best, &mut stack, budget, &mut eval_part)?;
         }
-        let Some((gap, part_idx)) = best else {
-            continue;
-        };
-        let part = &parts[part_idx];
-        let part_outline = match part.kind {
+        row.part_floor_nm = best.map(|(gap, _)| gap.floor);
+        let outline_name = |part: &PartOutline| match part.kind {
             OutlineKind::Courtyard => "courtyard",
             OutlineKind::Body => "body",
         };
-        row.part_floor_nm = Some(gap.floor);
-        if !gap.positive {
+        if let Some(idx) = containing {
+            let part = &parts[idx];
             row.under_part = Some(part.reference.clone());
             row.nearest_part_gap_nm = Some(0);
             if !options.allow_under_part {
@@ -1396,21 +1393,24 @@ fn evaluate_part_clearance(
                     "object": row.object,
                     "pad": row.pad,
                     "part": part.reference,
-                    "part_outline": part_outline,
+                    "part_outline": outline_name(part),
                     "side": side_name(row.sides),
                     "x_mm": mm(row.at.x_nm),
                     "y_mm": mm(row.at.y_nm),
                 }));
+                continue;
             }
-        } else {
-            row.nearest_part_gap_nm = Some(gap.rounded);
+        }
+        if let Some((gap, idx)) = best {
+            let part = &parts[idx];
+            row.nearest_part_gap_nm.get_or_insert(gap.rounded);
             if row.is_part_obstructed(options) {
                 findings.push(json!({
                     "kind": "probe_too_close_to_part",
                     "object": row.object,
                     "pad": row.pad,
                     "part": part.reference,
-                    "part_outline": part_outline,
+                    "part_outline": outline_name(part),
                     "side": side_name(row.sides),
                     "x_mm": mm(row.at.x_nm),
                     "y_mm": mm(row.at.y_nm),
