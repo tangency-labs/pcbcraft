@@ -283,6 +283,13 @@ fn authored_electrical_intent_native_lazy_round_trip_and_refusals() {
         refused(&old_header, INTENT_REFUSAL);
         refused(&older_headers(&net_only, board.then_some(path.as_str()), PRE_INTENT_PROJECT, PRE_INTENT_INSTANCES), INTENT_REFUSAL);
         if board {
+            let mut catalogued = Session::default();
+            catalogued.open_snapshot(session.snapshot().unwrap());
+            crate::board::fabrication_profile::install_test_profile(&mut catalogued);
+            let with_profile = encode_documents(catalogued.snapshot().unwrap()).unwrap();
+            assert_eq!(document(&with_profile, ENTRY_POINT)["format"], crate::persistence::FABRICATION_PROFILE_PROJECT_FORMAT);
+            assert_eq!(with_profile[&path], net_only[&path]);
+            assert_eq!(encode_documents(decode_documents(&with_profile).unwrap()).unwrap(), with_profile);
             assert_eq!(document(&net_only, &path)["format"], CURRENT_INSTANCES);
             for wrong_header in [PRE_INTENT_INSTANCES, "pcbcraft-instances/9"] {
                 refused(&altered(&net_only, &path, |v| v["format"] = json!(wrong_header)), "requires pcbcraft-instances/12");

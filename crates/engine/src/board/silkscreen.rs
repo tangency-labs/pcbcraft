@@ -42,7 +42,7 @@ impl TryFrom<RawSettings> for Settings {
         Ok(Self { text_height_nm: raw.text_height_nm, stroke_width_nm: raw.stroke_width_nm, pad_clearance_nm: raw.pad_clearance_nm })
     }
 }
-/// Original sample geometry uses the same physical lettering and pad-clipping path as boards.
+/// Sample geometry shows full lettering and the pad envelopes for the clearance overlay.
 #[derive(Debug)]
 pub struct Preview {
     pub paths: Vec<Vec<Point>>,
@@ -72,6 +72,11 @@ pub fn preview(settings: Settings) -> Result<Preview, String> {
             corner_radius_nm: 0,
             drill_nm: None,
             plated_slot: None,
+            machining: Vec::new(),
+            opposite_copper: None,
+            pad_stack: None,
+            process: None,
+            finished_hole: None,
         })
         .collect::<Vec<_>>();
     let mut paths = lettering("R1", -2_000_000, settings);
@@ -82,7 +87,7 @@ pub fn preview(settings: Settings) -> Result<Preview, String> {
         Point { x_nm: -1_400_000, y_nm: 800_000 },
         Point { x_nm: -1_400_000, y_nm: -800_000 },
     ]);
-    Ok(Preview { paths: clipped(paths, &pads, settings), pads })
+    Ok(Preview { paths, pads })
 }
 
 impl Session {
@@ -151,8 +156,53 @@ fn glyph(c: char) -> &'static str {
 }
 
 /// Lay out centered lettering with exact overall ink height and stroke width. Letter spacing
-/// is 0.2 times height; all paths remain physical geometry before any viewport projection.
+/// scales with the run height. Scripts shift from the common baseline, and overbars add
+/// physical strokes. Malformed or over-budget markup retains literal glyphs.
 pub(super) fn legacy_lettering(text: &str, top: i64, style: Settings) -> Vec<Vec<Point>> {
+    if pcbcraft_text::has_markup(text) {
+        let runs = pcbcraft_text::runs(text);
+        if !matches!(runs.as_slice(), [run] if run.text == text && run.format == pcbcraft_text::Format::default()) {
+            let h = style.text_height_nm as f64;
+            let total: f64 = runs.iter().map(|run| run.text.chars().count() as f64 * h * f64::from(run.format.scale)).sum();
+            let mut cursor = -total / 2.;
+            let mut paths = Vec::new();
+            for run in runs {
+                let scale = f64::from(run.format.scale);
+                let width = run.text.chars().count() as f64 * h * scale;
+                let inner = Settings {
+                    text_height_nm: (h * scale).round() as i64,
+                    stroke_width_nm: (style.stroke_width_nm as f64 * scale).round().max(1.) as i64,
+                    ..style
+                };
+                // Runs contain literal text only; call the unchanged primitive directly.
+                paths.extend(
+                    legacy_plain(
+                        run.text,
+                        top + style.text_height_nm - inner.text_height_nm - (f64::from(run.format.rise) * h).round() as i64,
+                        inner,
+                    )
+                    .into_iter()
+                    .map(|mut path| {
+                        for point in &mut path {
+                            point.x_nm += (cursor + width / 2.).round() as i64;
+                        }
+                        path
+                    }),
+                );
+                if let Some(rise) = run.format.overbar {
+                    let y_nm = top + style.text_height_nm - (f64::from(rise) * h).round() as i64;
+                    paths.push(vec![Point { x_nm: cursor.round() as i64, y_nm }, Point { x_nm: (cursor + width).round() as i64, y_nm }]);
+                }
+                cursor += width;
+            }
+            return paths;
+        }
+    }
+    legacy_plain(text, top, style)
+}
+
+/// Preserve the versioned legacy glyph geometry for ordinary literal runs.
+fn legacy_plain(text: &str, top: i64, style: Settings) -> Vec<Vec<Point>> {
     let h = style.text_height_nm;
     let s = style.stroke_width_nm;
     let advance = h;
@@ -176,67 +226,92 @@ pub(super) fn legacy_lettering(text: &str, top: i64, style: Settings) -> Vec<Vec
         .collect()
 }
 
-/// Clip centerline segments outside conservative copper bounds expanded by clearance plus half
+/// Clip centerline paths outside conservative copper bounds expanded by clearance plus half
 /// the ink width. Rounded/circular and locally rotated lands use enclosing bounds, never less
-/// clearance than requested. Paths are derived; pinned library geometry is never rewritten.
-pub(super) fn clipped(paths: Vec<Vec<Point>>, pads: &[super::definition::RectPad], style: Settings) -> Vec<Vec<Point>> {
+/// clearance than requested. Each visible run stays one polyline; a path is split only where
+/// a bound cuts it. Paths are derived; pinned library geometry is never rewritten.
+pub(super) fn clipped<'a>(
+    paths: Vec<Vec<Point>>,
+    pads: impl IntoIterator<Item = &'a super::definition::RectPad>,
+    style: Settings,
+) -> Vec<Vec<Point>> {
     let margin = style.pad_clearance_nm as f64 + style.stroke_width_nm as f64 / 2.;
     let boxes: Vec<_> = pads
-        .iter()
-        .map(|pad| {
-            let half_w = pad.width_nm as f64 / 2.;
-            let half_h = pad.height_nm as f64 / 2.;
-            let circular = matches!(pad.shape, super::definition::PadShape::Circle)
-                || (matches!(pad.shape, super::definition::PadShape::Oval) && pad.width_nm == pad.height_nm);
+        .into_iter()
+        .filter_map(|pad| {
+            use super::definition::PadShape;
+            let land = pad.mounting_land()?;
+            let center = land.center(pad.center)?;
+            let geometry = land.geometry;
+            let half_w = geometry.width_nm as f64 / 2.;
+            let half_h = geometry.height_nm as f64 / 2.;
+            let circular = geometry.shape == PadShape::Circle || (geometry.shape == PadShape::Oval && geometry.width_nm == geometry.height_nm);
             let (dx, dy) = if circular {
                 (half_w + margin, half_h + margin)
             } else {
-                let angle = f64::from(pad.rotation).to_radians();
+                let angle = f64::from(geometry.rotation).to_radians();
                 (half_w * angle.cos().abs() + half_h * angle.sin().abs() + margin, half_h * angle.cos().abs() + half_w * angle.sin().abs() + margin)
             };
-            [pad.center.x_nm as f64 - dx, pad.center.y_nm as f64 - dy, pad.center.x_nm as f64 + dx, pad.center.y_nm as f64 + dy]
+            Some([center.x_nm as f64 - dx, center.y_nm as f64 - dy, center.x_nm as f64 + dx, center.y_nm as f64 + dy])
         })
         .collect();
-    paths
-        .into_iter()
-        .flat_map(|path| {
-            path.windows(2)
-                .flat_map(|pair| {
-                    let a = pair[0];
-                    let b = pair[1];
-                    let mut visible = vec![(0., 1.)];
-                    for bounds in &boxes {
-                        if let Some((enter, leave)) = intersection(a, b, *bounds) {
-                            visible = visible
-                                .into_iter()
-                                .flat_map(|(start, end)| {
-                                    let mut ranges = Vec::new();
-                                    if start < enter.min(end) {
-                                        ranges.push((start, enter.min(end)));
-                                    }
-                                    if leave.max(start) < end {
-                                        ranges.push((leave.max(start), end));
-                                    }
-                                    ranges
-                                })
-                                .collect();
+    paths.into_iter().flat_map(|path| clip_path(&path, &boxes)).collect()
+}
+
+/// Clip one centerline path against exclusion boxes and return its visible runs. Consecutive
+/// visible segments stay one polyline, so unclipped strokes keep their joins; a path is split
+/// only where a box removes part of it. Zero-length pieces are dropped.
+fn clip_path(path: &[Point], boxes: &[[f64; 4]]) -> Vec<Vec<Point>> {
+    let mut runs = Vec::new();
+    let mut run: Vec<Point> = Vec::new();
+    // Whether the previous segment stayed visible up to its end, so the next one can continue the run.
+    let mut open = false;
+    for pair in path.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        let mut visible = vec![(0., 1.)];
+        for bounds in boxes {
+            if let Some((enter, leave)) = intersection(a, b, *bounds) {
+                visible = visible
+                    .into_iter()
+                    .flat_map(|(start, end)| {
+                        let mut ranges = Vec::new();
+                        if start < enter.min(end) {
+                            ranges.push((start, enter.min(end)));
                         }
-                    }
-                    visible
-                        .into_iter()
-                        .filter_map(|(start, end)| {
-                            let at = |t: f64| Point {
-                                x_nm: (a.x_nm as f64 + (b.x_nm - a.x_nm) as f64 * t).round() as i64,
-                                y_nm: (a.y_nm as f64 + (b.y_nm - a.y_nm) as f64 * t).round() as i64,
-                            };
-                            let (a, b) = (at(start), at(end));
-                            (a != b).then_some(vec![a, b])
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .collect::<Vec<_>>()
-        })
-        .collect()
+                        if leave.max(start) < end {
+                            ranges.push((leave.max(start), end));
+                        }
+                        ranges
+                    })
+                    .collect();
+            }
+        }
+        let at = |t: f64| Point {
+            x_nm: (a.x_nm as f64 + (b.x_nm - a.x_nm) as f64 * t).round() as i64,
+            y_nm: (a.y_nm as f64 + (b.y_nm - a.y_nm) as f64 * t).round() as i64,
+        };
+        let mut reached_end = false;
+        for (start, end) in visible {
+            let (from, to) = (at(start), at(end));
+            if from == to {
+                continue;
+            }
+            if !(open && start == 0. && run.last() == Some(&from)) {
+                if run.len() >= 2 {
+                    runs.push(std::mem::take(&mut run));
+                }
+                run = vec![from];
+            }
+            run.push(to);
+            reached_end = end == 1.;
+        }
+        // A zero-length input segment neither breaks nor extends the current run.
+        open = reached_end || (a == b && open);
+    }
+    if run.len() >= 2 {
+        runs.push(run);
+    }
+    runs
 }
 
 /// Return the parametric portion of one segment inside a closed axis-aligned exclusion box.

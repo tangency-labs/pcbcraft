@@ -1,0 +1,54 @@
+{
+  "format": "pcbcraft-part/7",
+  "library": "pcbcraft-demos",
+  "id": "header-4",
+  "revision": 1,
+  "name": "Qwiic I²C",
+  "license": "MIT OR Apache-2.0",
+  "source": {
+    "kind": "original",
+    "reference": "PCBcraft examples",
+    "locator": "Demo assembly"
+  },
+  "symbol": {
+    "library": "basic-components",
+    "id": "header-4",
+    "revision": 3
+  },
+  "packages": {
+    "default": {
+      "name": "sm04b-srss-tb",
+      "footprint": {
+        "library": "sensor-demo",
+        "id": "sm04b-srss-tb",
+        "revision": 1
+      },
+      "mapping": {
+        "1": [
+          "1"
+        ],
+        "2": [
+          "2"
+        ],
+        "3": [
+          "3"
+        ],
+        "4": [
+          "4"
+        ]
+      },
+      "unconnected_pads": [
+        "MP1",
+        "MP2"
+      ],
+      "model": {
+        "kind": "library",
+        "definition": {
+          "library": "pcbcraft-demos",
+          "id": "sm04b-srss-tb",
+          "revision": 1
+        }
+      }
+    }
+  }
+}

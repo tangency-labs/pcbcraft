@@ -1,6 +1,6 @@
 //! Revision-bound package selection works in either editor; assignment never creates geometry.
 use crate::{Dialog, PcbApp, ViewInput, Workspace};
-use pcbcraft_chrome::{shell, units};
+use pcbcraft_chrome::{automation, controls, shell, units};
 use pcbcraft_engine::{
     ASSIGN_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINT,
     board::definition::{CopperBinding, FootprintDefinition},
@@ -202,6 +202,7 @@ impl PcbApp {
                         && assigned.as_ref().is_some_and(|assignment| assignment["pending_update"] != true && assignment["pending_removal"] != true)
                 });
         let action = pcbcraft_chrome::catalog::footprint_form(ctx, editable && edit.definition.is_some(), placement, |ui| {
+            let root = format!("footprint_assignment:{}", edit.source.view().0);
             let wide = ui.available_width() >= 900.;
             pcbcraft_chrome::catalog::footprint_panes(ui, |ui, region| {
                 use pcbcraft_chrome::{catalog::Region, properties as form};
@@ -210,8 +211,10 @@ impl PcbApp {
                         if edit.component_browser {
                             form::section(ui, "Components");
                             let label = ui.label(pcbcraft_chrome::shell::dim("Find component"));
-                            ui.add(form::input(&mut edit.component_query).desired_width(ui.available_width()).hint_text("Reference or value"))
+                            let response = ui
+                                .add(form::input(&mut edit.component_query).desired_width(ui.available_width()).hint_text("Reference or value"))
                                 .labelled_by(label.id);
+                            automation::publish(ui, &response, format!("{root}:component_search"));
                             let query = edit.component_query.to_lowercase();
                             let components: Vec<_> = project
                                 .components()
@@ -230,14 +233,12 @@ impl PcbApp {
                                     for component in &components[rows] {
                                         let id = component.id();
                                         let name = format!("{} · {}", component.reference(), component.display_value());
-                                        if ui
-                                            .add_sized(
-                                                egui::vec2(ui.available_width(), row_height),
-                                                egui::Button::selectable(edit.component == id, name).right_text(()).truncate(),
-                                            )
-                                            .clicked()
-                                            && edit.component != id
-                                        {
+                                        let response = ui.add_sized(
+                                            egui::vec2(ui.available_width(), row_height),
+                                            egui::Button::selectable(edit.component == id, name).right_text(()).truncate(),
+                                        );
+                                        automation::publish(ui, &response, format!("{root}:component:{id}"));
+                                        if response.clicked() && edit.component != id {
                                             edit.component = id;
                                             edit.select_component(&project);
                                         }
@@ -249,17 +250,21 @@ impl PcbApp {
                         form::section(ui, "Libraries");
                         if ui.available_width() < 190. {
                             egui::ScrollArea::vertical().id_salt("assignment_libraries").show(ui, |ui| {
-                                if ui.selectable_label(edit.library.is_empty(), "All libraries").clicked() {
+                                let response = ui.selectable_label(edit.library.is_empty(), "All libraries");
+                                automation::publish(ui, &response, format!("{root}:library:"));
+                                if response.clicked() {
                                     edit.library.clear();
                                 }
                                 for library in catalog.iter().map(|d| d.library.as_str()).collect::<std::collections::BTreeSet<_>>() {
-                                    if ui.selectable_label(edit.library == library, library).clicked() {
+                                    let response = ui.selectable_label(edit.library == library, library);
+                                    automation::publish(ui, &response, format!("{root}:library:{library}"));
+                                    if response.clicked() {
                                         edit.library = library.into();
                                     }
                                 }
                             });
                         } else {
-                            form::choice(
+                            form::named_choice(
                                 ui,
                                 "Library",
                                 ui.scope_id().with("footprint_library"),
@@ -274,10 +279,12 @@ impl PcbApp {
                                             .map(|id| (id, id.into())),
                                     )
                                     .collect::<Vec<_>>(),
+                                &format!("{root}:library"),
                             );
                         }
                     }
                     Region::Results => {
+                        let scope = format!("{root}:{}", edit.component);
                         if let Some(component) = project.components().find(|c| c.id() == edit.component) {
                             form::identity(ui, component.reference(), &component.display_value());
                         }
@@ -295,23 +302,31 @@ impl PcbApp {
                         ui.add_space(pcbcraft_chrome::Tokens::get().space_8);
                         ui.add_enabled_ui(editable, |ui| {
                             let label = ui.label(pcbcraft_chrome::shell::dim("Search footprints"));
-                            ui.add(form::input(&mut edit.query).desired_width(ui.available_width()).hint_text("Name or package"))
+                            let response = ui
+                                .add(form::input(&mut edit.query).desired_width(ui.available_width()).hint_text("Name or package"))
                                 .labelled_by(label.id);
+                            automation::publish(ui, &response, format!("{scope}:search"));
                             ui.horizontal_wrapped(|ui| {
-                                pcbcraft_chrome::controls::checkbox(ui, &mut edit.compatible, "Match pin count");
-                                pcbcraft_chrome::controls::Choice::from_id_salt("mounting_filter")
+                                controls::named_checkbox(ui, &mut edit.compatible, "Match pin count", format!("{scope}:compatible"));
+                                let response = controls::Choice::from_id_salt("mounting_filter")
                                     .selected_text(match edit.mounting {
                                         Mounting::All => "All mounting types",
                                         Mounting::Surface => "Surface mount",
                                         Mounting::Through => "Through hole",
                                     })
                                     .show_ui(ui, |ui| {
-                                        ui.selectable_value(&mut edit.mounting, Mounting::All, "All mounting types");
-                                        ui.selectable_value(&mut edit.mounting, Mounting::Surface, "Surface mount");
-                                        ui.selectable_value(&mut edit.mounting, Mounting::Through, "Through hole");
+                                        for (mounting, key, label) in [
+                                            (Mounting::All, "all", "All mounting types"),
+                                            (Mounting::Surface, "surface", "Surface mount"),
+                                            (Mounting::Through, "through", "Through hole"),
+                                        ] {
+                                            let response = ui.selectable_value(&mut edit.mounting, mounting, label);
+                                            automation::publish(ui, &response, format!("{scope}:mounting:{key}"));
+                                        }
                                     })
-                                    .response
-                                    .widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, "Mounting type"));
+                                    .response;
+                                response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, "Mounting type"));
+                                automation::publish(ui, &response, format!("{scope}:mounting"));
                             });
                             let pin_count = project.components().find(|c| c.id() == edit.component).map(|c| c.definition.pins().len());
                             let matches: Vec<_> = catalog.iter().filter(|d| edit.matches(d, pin_count)).cloned().collect();
@@ -320,7 +335,7 @@ impl PcbApp {
                             egui::ScrollArea::vertical().id_salt("package_results").max_height(height).show(ui, |ui| {
                                 if matches.is_empty() {
                                     ui.label("No footprints match");
-                                    if pcbcraft_chrome::controls::button(ui, "Clear filters").clicked() {
+                                    if controls::named_button(ui, true, "Clear filters", format!("{scope}:clear_filters")).clicked() {
                                         edit.query.clear();
                                         edit.library.clear();
                                         edit.compatible = false;
@@ -337,9 +352,13 @@ impl PcbApp {
                                         definition.revision
                                     );
                                     let selected = edit.definition.as_ref().is_some_and(|d| d == &definition);
-                                    if pcbcraft_chrome::catalog::footprint_result(ui, &label, &definition.name, &detail, selected).clicked()
-                                        && !selected
-                                    {
+                                    let response = pcbcraft_chrome::catalog::footprint_result(ui, &label, &definition.name, &detail, selected);
+                                    automation::publish(
+                                        ui,
+                                        &response,
+                                        format!("{scope}:footprint:{}", json!([definition.library, definition.id, definition.revision])),
+                                    );
+                                    if response.clicked() && !selected {
                                         edit.mapping = project.default_footprint_mapping(&edit.component, &definition).unwrap_or_default();
                                         edit.unconnected_pads = project
                                             .footprint_assignments()
@@ -362,6 +381,7 @@ impl PcbApp {
                         });
                     }
                     Region::Preview => {
+                        let scope = format!("{root}:{}", edit.component);
                         let mut details = |ui: &mut egui::Ui| {
                             let Some(definition) = &edit.definition else {
                                 form::section(ui, "Preview");
@@ -395,9 +415,10 @@ impl PcbApp {
                                                 |name| format!("Terminal {} · {name}", pin.number),
                                             );
                                             let id = ui.scope_id().with((&edit.component, &pin.number));
+                                            let handle = format!("{scope}:terminal:{}", pin.number);
                                             if multiple {
                                                 let mut values = mapped.pads().to_vec();
-                                                form::mapping_multi_choice(ui, &label, id, &mut values, &options);
+                                                form::mapping_multi_choice(ui, &label, id, &mut values, &options, &handle);
                                                 if values != mapped.pads() {
                                                     *mapped = values.into();
                                                 }
@@ -406,7 +427,7 @@ impl PcbApp {
                                                 let previous = value.clone();
                                                 let options: Vec<_> =
                                                     std::iter::once(("", "Choose pad".into())).chain(options.iter().cloned()).collect();
-                                                form::mapping_choice(ui, &label, id, &mut value, &options);
+                                                form::mapping_choice(ui, &label, id, &mut value, &options, &handle);
                                                 if value != previous {
                                                     *mapped = if value.is_empty() { PadIds::Many(Vec::new()) } else { value.into() };
                                                 }
@@ -419,17 +440,18 @@ impl PcbApp {
                                                 ui.scope_id().with("unconnected_pads"),
                                                 &mut edit.unconnected_pads,
                                                 &options,
+                                                &format!("{scope}:unconnected_pads"),
                                             );
                                         }
                                         ui.allocate_ui_with_layout(
                                             egui::vec2(ui.available_width(), pcbcraft_chrome::Tokens::get().control_height),
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
-                                                if ui
+                                                let response = ui
                                                     .add_enabled(numbers == pads, pcbcraft_chrome::settings::action_button("Match numbers", false))
-                                                    .on_hover_text("Replace all connections with matching terminal and pad numbers")
-                                                    .clicked()
-                                                {
+                                                    .on_hover_text("Replace all connections with matching terminal and pad numbers");
+                                                automation::publish(ui, &response, format!("{scope}:match_numbers"));
+                                                if response.clicked() {
                                                     edit.mapping = numbers.into_iter().map(|id| (id.into(), PadIds::from(id))).collect();
                                                     edit.unconnected_pads.clear();
                                                 }
@@ -438,10 +460,11 @@ impl PcbApp {
                                     });
                                 }
                             });
-                            ui.collapsing("Source and license", |ui| {
+                            let section = ui.collapsing("Source and license", |ui| {
                                 ui.label(&definition.license);
                                 ui.add(egui::Label::new(&definition.source.reference).wrap());
                             });
+                            automation::publish(ui, &section.header_response, format!("{scope}:source"));
                             if placed {
                                 ui.label(if editable {
                                     "Assign records the proposed footprint choice. Update PCB from schematic applies it to the placed footprint."
@@ -451,8 +474,8 @@ impl PcbApp {
                             }
                             if placement.is_some() {
                                 form::card(ui, "Board position", |ui| {
-                                    form::text(ui, &format!("X ({})", edit.units.symbol()), &mut edit.x);
-                                    form::text(ui, &format!("Y ({})", edit.units.symbol()), &mut edit.y);
+                                    form::named_text(ui, &format!("X ({})", edit.units.symbol()), &mut edit.x, format!("{scope}:x"));
+                                    form::named_text(ui, &format!("Y ({})", edit.units.symbol()), &mut edit.y, format!("{scope}:y"));
                                 });
                             }
                             if let Some(error) = &edit.error {

@@ -18,7 +18,7 @@ fn apply(session: &mut Session, command: &str, mut params: Value) {
 }
 
 /// Five resistors and one two-unit amplifier with both units placed, without a board.
-fn fixture() -> Session {
+pub(super) fn fixture() -> Session {
     let mut s = Session::default();
     s.apply("project.new", &json!({})).unwrap();
     for i in 0..5 {
@@ -45,7 +45,7 @@ fn fixture() -> Session {
 }
 
 /// Submit one bulk edit against the current revision.
-fn run(s: &mut Session, edits: Value, dry_run: bool) -> Result<Value, CommandError> {
+pub(super) fn run(s: &mut Session, edits: Value, dry_run: bool) -> Result<Value, CommandError> {
     let params = json!({"edits":edits,"dry_run":dry_run,"expected_revision":s.revision()});
     s.execute(SET_FIELDS, &params)
 }
@@ -56,7 +56,7 @@ fn rows(s: &Session) -> Vec<Value> {
 }
 
 /// A complete two-pad footprint choice for a basic resistor.
-fn footprint(mapping: Value) -> Value {
+pub(super) fn footprint(mapping: Value) -> Value {
     json!({"library":"basic-components","definition":"resistor-0402","definition_revision":4,"mapping":mapping})
 }
 
@@ -125,6 +125,53 @@ fn a_multi_unit_part_is_one_row_and_every_unit_follows() {
     let error = run(&mut s, json!([{"component":units[0],"value":"10k"}]), false).unwrap_err();
     assert!(matches!(error, CommandError::InvalidParams(_)), "{error:?}");
     assert_eq!(s.revision(), revision);
+}
+
+/// Removing an optional field drops its saved layouts on each sheet in one undo step.
+#[test]
+fn removing_a_field_clears_its_appearance_on_all_units() {
+    use crate::schematic::fields::Layout;
+
+    let mut s = fixture();
+    let amplifier = rows(&s).last().unwrap()["id"].as_str().unwrap().to_owned();
+    let main = s.project().unwrap().sheet_target();
+    let unit_b = s.project().unwrap().symbols().last().unwrap().id();
+    apply(&mut s, crate::DELETE_SYMBOL, json!({"symbol":unit_b}));
+    apply(&mut s, crate::sheets::CREATE_SHEET, json!({"name":"Power"}));
+    let power = s.project().unwrap().sheets().last().unwrap().target;
+    apply(&mut s, PLACE_UNIT, json!({"sheet":power.id(),"component":amplifier,"unit":"b","x_nm":0,"y_nm":0}));
+
+    let edits = json!([{"component":amplifier,"fields":{CUSTOM:{"name":"Gain trim","value":"2%"}}}]);
+    run(&mut s, edits, false).unwrap();
+    let reference_layout = Layout { show_name: true, ..Layout::default() };
+    for sheet in [main, power] {
+        let project = s.project().unwrap().for_sheet(sheet).unwrap();
+        let unit = project.symbols().iter().find(|unit| unit.component_id() == amplifier).unwrap();
+        let part = project.component(unit).unwrap();
+        let params = json!({"sheet":sheet.id(),"symbol":unit.id(),"reference":part.reference(),"value":part.value(),
+            "field_layout":{CUSTOM:Layout { visible: true, ..Layout::default() },"reference":reference_layout}});
+        apply(&mut s, SET_SYMBOL_FIELDS, params);
+    }
+
+    let before = s.snapshot().unwrap();
+    let edits = json!([{"component":amplifier,"fields":{CUSTOM:null}}]);
+    let preview = run(&mut s, edits.clone(), true).unwrap();
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    assert_eq!(preview["changes"].as_array().unwrap().len(), 1);
+    assert!(preview["changes"][0]["new"].is_null());
+    let applied = run(&mut s, edits, false).unwrap();
+    assert_eq!(preview["changes"], applied["changes"]);
+    let after = s.snapshot().unwrap();
+    let units: Vec<_> = after.all_symbols().filter(|unit| unit.component_id() == amplifier).collect();
+    assert_eq!(units.len(), 2);
+    for unit in units {
+        assert!(!after.component(unit).unwrap().metadata.fields.contains_key(CUSTOM));
+        assert_eq!(unit.field_layout, [("reference".into(), reference_layout.clone())].into());
+    }
+    s.apply("edit.undo", &json!({})).unwrap();
+    crate::assert_same_content(&before, &s.snapshot().unwrap());
+    s.apply("edit.redo", &json!({})).unwrap();
+    crate::assert_same_content(&after, &s.snapshot().unwrap());
 }
 
 /// Any invalid row refuses every row, in a dry run too, leaving revision, snapshot and saved

@@ -15,7 +15,10 @@
 - [class-aware routing, queries and DRC](../formats/net-class-consumers.md) use effective dimensions with
   per-object provenance. The [shared editor form](../pcb/net-class-editor.md) creates/edits classes,
   assigns supported current nets and inspects effective values and conflicts without requiring a
-  board.
+  board. [Net-name pattern candidates](../formats/net-class-assignments.md#pattern-candidates)
+  preview matches for an explicit bulk assignment.
+- [Class thermal settings](../formats/net-classes.md#class-thermal-settings) set the zone connection,
+  thermal gap and spoke width for pads of a class's nets; pad and footprint overrides still win.
 ### Remaining scope
 
 - Advanced electrical and manufacturing analyses remain under #77.
@@ -25,12 +28,15 @@
 ### Available
 
 - The desktop [3D render workspace](../pcb-layout-workflow.md#preview-the-board-in-3d)
-  shows the board substrate, cutouts and round through holes with a navigable camera.
+  shows the board substrate, cutouts, round through holes, copper, solder mask, silkscreen and
+  placed parts from their pinned STEP models with a navigable camera and GPU ray tracing.
 
 - [Single-layer zone outlines](../pcb/copper-zone-outlines.md) with net selection/promotion,
   polygon/rectangle creation, edge resizing, vertex insertion/removal, axis alignment, boundary
   hatching, modifier/box/mixed selection and atomic Delete, Properties, layer/filter visibility,
   shared commands and undo/save/reopen.
+- [Split, subtract from, merge and copy zones](../pcb/copper-zone-outlines.md#splitting-merging-and-copying)
+  from the canvas menu or shared commands, keeping net and settings.
 - Cancellable derived copper pours and personal net colors shared by zones, connected tracks and SMD
   pads across layers.
 - Closer initial empty-board drawing scale with independent saved navigation.
@@ -39,6 +45,8 @@
 - Core-resolved physical pad-layer membership with per-layer copper rendering, editable
   copper/technical layer swatches, ribbon color patches, keyboard layer navigation and a local
   palette shared across views.
+- Built-in and personal [view presets](../pcb/view-presets.md) that set a view's layer visibility,
+  overlays, selection filters and active layer on any board.
 - Layer-addressed Board Outline lines and rectangles with canvas creation, selection,
   vertex/whole-graphic movement and deletion, shared GUI/live/headless MCP transactions, undo,
   stable folder/archive persistence, layer visibility and Fit.
@@ -49,48 +57,229 @@
   protects branch and free-end contacts, and can move ordinary bends in uniform traces.
   It can displace through vias, preserves spacing by default and can merge same-net copper.
 - A route retains its starting net through vertices and vias and refuses foreign-net adoption
-  from unconnected pads. Layer-colored previews remain stable during background preparation and
+  from unconnected pads. Routes, `pcb.add_tracks` and `pcb.add_via` refuse new tracks and vias
+  inside a footprint rule area that forbids them on that layer. An area can
+  [allow the nets of some pads](../libraries/footprint-schema-v14.md#allow-the-nets-of-some-pads). Layer-colored previews remain stable during background preparation and
   show a clearance halo and pointer-following crosshair. Held Ctrl overrides proximity-based grid
   snapping, which also recognizes pads, track ends and vias.
 - V places a through via with an explicit diameter and drill and switches the routing layer.
   Place › Via (Ctrl+Shift+X, or Command+Shift+X on macOS) places a standalone via, with a native
   physical-X fallback for non-Latin keyboards.
+- MCP can place [linear and circular arrays of standalone plated vias](../pcb-layout-workflow.md#place-a-via-array)
+  in one edit. Footprint arrays are not supported.
 - [Explicit via net assignments](../pcb/via-net-assignments.md) use searchable placement and
-  Properties choosers with bounded result pages, automatic contact inheritance, unresolved-target
-  diagnostics and same-board clipboard preservation.
+  Properties choosers with bounded result pages, automatic contact inheritance, a net menu at the
+  click point when zones of several nets overlap, unresolved-target diagnostics and same-board
+  clipboard preservation.
+- [Via protection](../pcb/via-protection.md) marks vias open, tented on one or both faces,
+  plugged, filled, or filled and capped (IPC-4761 types), per via in Properties or as a board
+  default through `pcb.set_via_protection`. Mask openings and a fabrication schedule follow it.
+  A via-in-pad design check and a board-default control are not included yet.
 - Box, U and click select tracks and vias in lighter copper colors matching pads. Picking favors
   active-layer tracks, and Shift+Space cycles through overlapping visible objects.
+- With top or bottom copper active, clicks on overlapping footprints favor the active side.
+  Fixed silkscreen and courtyard outlines on the opposite side appear beneath active copper.
+  A thin centerline keeps selected and dragged tracks visible where they cross pads.
 - [Arrow nudges](../pcb/board-keyboard-shortcuts.md#selection-and-editing-keys) use the
   board grid, support fine/coarse steps and undo a held key as one action. They carry track
   neighbors where possible and refuse to break direct pad, track or via contacts or move locked
   objects. Connections made only through zone fills are left to refill and DRC.
-- M and group drags move the selected copper rigidly. The
+- M and group drags move the selected copper rigidly. When an unselected track ends exactly at
+  a moved via's centre, the move keeps that end on the via, as an arrow nudge does
+  (`pcb.move_items` with `preserve_contacts`), and refuses a move that would detach direct pad,
+  track or via contacts or join nets. Connections made only through zone fills are not
+  checked; refill and inspect them after moving copper. In such a move, a selected track whose end meets the middle of an unselected
+  track keeps that end there and pivots, so it does not move rigidly, unless an end of that
+  unselected track also touches the selected one; then that unselected end follows instead. The
   [dockable Router Settings](../pcb/route-planning.md#track-shove) apply Walkaround, Shove and
   Highlight collisions to new routes, D and held drags on a single track with its neighbors
   attached (`pcb.reshape_tracks`). Properties edits track width and via size. Footprint moves,
   rotations, flips and alignments carry attached track ends and refuse new shorts.
+- On a board with placement dimensions, footprint moves, turns and alignments keep the driving
+  and edge-to-edge dimensions: the [connected parts follow](../pcb/placement-dimensions.md#turn-and-move-that-keep-dimensions),
+  and a part held to the board origin refuses the edit with that dimension named. Dragging a
+  part on the canvas [moves its whole dimension-connected group](../pcb/placement-dimensions.md#drag-that-moves-the-whole-group).
+  With [Keep layout](../pcb/placement-dimensions.md#keep-layout) (Place › Keep layout or
+  `pcb.set_dimension_follow`), a quarter turn turns the whole dimension-connected group rigidly
+  with its driving dimensions; board format 90 stores the setting.
+- Select matching… in the canvas menu and `pcb.find_matching_objects` find the tracks, arcs, vias
+  or footprints that [share chosen properties](../pcb/select-matching.md) with one object.
 - Modify › Merge Tracks and `pcb.merge_tracks` merge collinear and stacked duplicate segments with
   free shared ends in one undo step.
+- Modify › Straighten Tracks… and `pcb.straighten_tracks` remove detours and needless corners from
+  selected tracks, or from a whole net through the command, between the points a route must keep.
+  The change of each net is shown first. See [Straighten tracks](../pcb/straighten-tracks.md).
+- `pcb.replace_track_path` replaces one connected run of segments with a new path between the
+  same two ends, such as a meander, in one undo step, with the short, lock and rule-area checks
+  of `pcb.add_tracks`. It has no canvas tool yet.
+- Properties › Corner radius and `pcb.round_track_corners` replace corners between selected
+  segments with tangent arcs in one undo step; differential pairs bend concentrically with a
+  constant gap and the report gives each bend's skew. See [Round track corners](../pcb/round-corners.md).
+- Loop removal after re-route in the same undo step: `pcb.add_tracks` with `remove_loops` and
+  optional `dry_run` removes the old path, arcs included, and keeps and reports wider old paths, paths with locked copper, paths that
+  touch a copper pour that may carry the same net, and paths with internal vias that have an explicit net assignment or a test-point mark. The flags
+  cannot be used with `replacements` or `via_moves`.
 - Inspect › DRC and `pcb.check_design` check shorts (including direct pad and via-mediated contact),
-  clearance to resolved pad contours, width, annular ring, unrouted connections, board edges and
-  courtyard overlap. Findings appear in the results card, canvas and status.
+  clearance to resolved pad contours, width, annular ring, optional hole-to-hole and
+  hole-to-copper spacing (see [Board rules](../pcb/board-rules.md#drill-spacing)), an optional
+  minimum [solder mask sliver](../pcb/board-rules.md#solder-mask-sliver) between same-side mask
+  openings, optional limits on [parallel runs](../pcb/board-rules.md#parallel-runs) of two nets,
+  unrouted connections, board edges and courtyard overlap. Findings appear in the results card, canvas and status.
+- `pcb.calculate_impedance` is read-only. To resolve Dk from the board stackup, supply
+  `selector.report_index` or conditions such as `selector.frequency_hz` to select one pinned report,
+  even when only one report contains Dk. An empty `selector` object selects nothing. Omit unused
+  criteria rather than setting them to `null`. Frequency must be a positive integer in Hz and
+  `report_index` is a 0-based `u32` index. When supplied, `width_nm`
+  and `gap_nm` must be positive integer nanometers within the board coordinate range; `forward` requires
+  `width_nm` (plus `gap_nm` for differential topologies), `inverse_width` requires `target_z0_milliohm` for
+  single-ended topologies or `gap_nm` and `target_zdiff_milliohm` for differential topologies, and
+  `inverse_gap` requires a differential topology with `width_nm` and `target_zdiff_milliohm`. A missing
+  or invalid request parameter, such as `width_nm` in `forward` mode, an inverse target, or an
+  unknown copper layer UUID, is refused with an invalid-parameters error. Missing or
+  ambiguous stackup, material or cover inputs return `missing_input` with `reasons`, structured
+  `missing_inputs` and no `estimate`. A request gives either `cross_section` or `signal_layer`,
+  `reference_layers` and `topology`, never both. The
+  [published command contract](../schemas/command-contracts.json) describes both forms.
+  The command also checks relationships the schema cannot express. For a stackup request,
+  `signal_layer` must not occur in `reference_layers`. For a confirmed `symmetric_stripline`
+  section, the front and back spans must have equal `dielectric_thickness_nm`. Violating either
+  requirement is an invalid-parameters error. When present, `selector`, each `reference_spans`
+  entry and the `cover.coated` payload must be objects, not positional arrays. A bare surface uses
+  `cover: "uncoated"` in a confirmed section.
+  Surface microstrip requires an outer signal layer; stripline references must bracket the signal. Each
+  reference must be separated from the signal by exactly one dielectric gap and no copper. Stripline
+  provenance identifies each reference and gap by physical side, with separate heights; symmetric
+  stripline requires equal heights. Stack geometries that break those rules, crossed spans and
+  embedded microstrip (which needs the other side's dielectric model) return `unsupported` with
+  `reasons`, no `estimate` or `cross_section`, and never reach a solver. Even with complete supported
+  inputs, the command currently returns `unsupported`: this interface does not yet ship a numeric
+  solver. A complete result returns the typed `cross_section` it used: signal copper thickness, Dk, one
+  dielectric span per reference side, and for surface topologies the cover. Pass that `cross_section`
+  back with a new `width_nm` or `gap_nm` to try another trial without resolving the stackup again; it
+  replaces `signal_layer`, `reference_layers`, `topology`, `selector` and the cover inputs.
+  The error names a missing required field in `cross_section`, but a value of the wrong type
+  can produce an error without the field name. For a coated surface in a stackup request, the cover
+  height and Dk come from `cover_height_nm` and `cover_dk_millionths` when given (source `request`),
+  otherwise from that side's
+  solder mask recorded in the [stackup](../pcb/board-materials.md) (source `stackup_mask`, rule
+  `recorded_mask_thickness_as_cover_over_copper`); an unrecorded mask is `missing_input`, never zero.
+  A cover value that is known keeps its value and source in `inputs.cover` (with `source: "unknown"`)
+  even while the other is missing. Set `uncoated` to declare a bare surface (`inputs.cover.source: "none"`).
+  Both commands return `{revision, impedance}` with `version`, `board`, `status`, `reasons` and
+  `method`. An unsupported inner-layer estimate omits `inputs`. Report-level `width_nm` and `band`
+  belong to `pcb.estimate_impedance` only. For `pcb.calculate_impedance`, `status` is `estimated` (a
+  built-in closed-form estimate), `qualified` (field-solved for this cross-section), `external` (an
+  imported value), `missing_input` or `unsupported`; only the first three carry an `estimate`. Its
+  `method` block lists the method's name, sources, assumptions, scope/validity, numeric error limits,
+  supported structures, accuracy and the laminate-to-cover rule; a structure the method does not list
+  is `unsupported` without running it, and a section the method reports outside its validity range is
+  `unsupported` with no `estimate`. An optional `model` input is returned separately as
+  `requested_model`; it does not select a method.
+- `pcb.placement_report` reports total airwire length, crossings between airwires and
+  per-net and per-footprint airwire lengths, and capacitor-to-IC distances on supply
+  nets, from the accepted ratsnest, read-only, so
+  agents can compare placements before routing; see
+  [Placement report](../pcb/board-ratsnest.md#placement-report).
+- `pcb.analyze_track_capacity` checks every routed track of one addressed net, straight or arc,
+  against a requested current and allowed temperature rise with the published IPC-2221
+  relationship. Vias, pads and zones are named as not checked, unknown copper thickness stays
+  unknown, and the read-only report is identical headless and live; see
+  [Track current capacity](../pcb/track-capacity.md).
+- `pcb.inspect_region` lists the footprints, pads, tracks, arcs, vias and zones of one board that
+  meet a rectangle, optionally on one copper layer, in pages bounded by records and bytes whose
+  continuations are tied to one revision; see
+  [region inspection](../automation/board-commands.md#region-inspection).
+- One command accumulates the DC voltage drop of one addressed net from a source
+  pad to load pads over the routed tree: straight and arc tracks at true lengths,
+  via barrels bounded by the published plating range with both bounds reported,
+  zones as ideal nodes, and branch currents resolved. Parallel copper, zone
+  crossings and unspecified thickness are explicit statuses with reasons, never
+  guesses; see [DC voltage drop](../pcb/voltage-drop.md).
+- `pcb.measure_routes` reports one addressed net's routed length per copper layer with via barrels
+  per layer pair, and the routed path between two of its pads with stubs listed separately.
+  Parallel routes and pour-joined pads are `ambiguous`, never guessed; track inspection
+  carries `length_nm`. See [Route length](../pcb/route-length.md).
+- `pcb.measure_signal_path` measures one path from a pad to a pad across nets through two-pad
+  series parts: each segment, each part's pad-centre span and the total. Two candidate chains of any length,
+  a branching `through` list or a part with more than two pads are statuses with reasons. See
+  [Signal paths](../pcb/route-length.md#signal-paths-through-series-parts).
+- `pcb.estimate_impedance` estimates one outer-layer trace's impedance, effective Dk and delay per
+  millimetre, bare or under solder mask, with Hammerstad–Jensen and a stated mask-to-cover rule.
+  Inputs come from a track or a width and the stackup, each with its source. Inner layers and
+  sections outside the validated scope are `unsupported`, never extrapolated. A band decision
+  needs an explicit error bound. See [Impedance estimate](../pcb/impedance.md).
+- `pcb.tune_track_length` replaces one straight segment with a 45° meander that adds a length
+  or reaches a net, pad-to-pad or matching-group target, in one undo step, refusing bumps that would break
+  clearance. No canvas tool yet. See [Length tuning](../pcb/length-tuning.md).
+- `pcb.tune_pair_length` meanders both tracks of a straight differential-pair run together,
+  keeping the gap and adding no skew, to add a length or reach a mean-length or matching-group
+  target, in one undo step. See [Length tuning](../pcb/length-tuning.md#differential-pairs).
+- `pcb.route_pair` routes both tracks of a saved differential pair along a 45° centerline at a
+  constant gap, with fan-in from the start pads and optional fan-out to end pads, in one undo
+  step, with bends as arcs about one centre when a corner radius is given, changing layers through symmetric through-via pairs at `layer_changes` vertices with
+  lengths and skew that count the via barrels when the stackup gives their thickness. Pads off the pair's nets, a gap below the nets'
+  clearance, too-tight bends, via pairs without room for their pitch and copper within clearance
+  are refused. **Route › Pair** (6) drives it from the canvas: start on a pair pad, click
+  where the pair joins (/ chooses where the tracks converge), click centerline vertices, press V for a via pair, and finish on the far pads, with a live dry-run
+  preview. No blind or buried via pairs or automatic path search yet. See
+  [Differential pairs](../pcb/route-planning.md#differential-pairs) and
+  [Interactive pair routing](../pcb/route-planning.md#interactive-pair-routing).
+- `pcb.route_bundle` routes 2 to 32 nets side by side along a 45° centerline at a constant gap,
+  from pads, vias or track ends and optionally out to matching ends, in one undo step. Orders
+  that would cross, too-tight bends and copper within clearance are refused. Bends can be
+  arcs about one centre, and a segment can step sideways. **Route › Track group** (Shift+X) drives it
+  from the canvas: pick the pads, click centerline vertices and finish on the far pads. No layer
+  changes yet. See [Several nets side by side](../pcb/route-planning.md#several-nets-side-by-side).
+- `pcb.route_quality_report` lists, per net, routed length against the pads' minimum spanning
+  distance, closed loops, acute and non-45° corners, dangling ends, vias whose tracks stay on one
+  layer and via pairs that hop to another layer and back, each with object IDs and a location.
+  It is read-only and bounded by `limit`. A net filter limits the report to one net; a region
+  filter keeps only findings located inside it, while net rows and their per-net finding counts
+  still cover the whole net. See [Route quality report](../pcb/route-quality.md).
+- `pcb.export_specctra_dsn` writes the board as a Specctra `.dsn` design for an external
+  autorouter, with net-class rules as `(class ...)` blocks; content it cannot write is listed in
+  its findings. Reading routes back from `.ses` and a GUI entry are not available yet. See
+  [Specctra DSN export](../formats/specctra-dsn-export.md).
 - Closed outlines use even-odd nesting for cutouts. Meeting outlines form one union component and
   report `ambiguous_outline`, while disjoint cutouts stay cutouts.
 - Native background and browser incremental DRC support cancellation, stage progress, coalesced
   reruns, stale-completion rejection and deferred live MCP checks.
 - Backtick highlights nets in the layer color. Starting a route from a trace emphasizes its copper
-  automatically. Copper edits that would short nets are refused.
+  automatically. Copper edits that would short nets are refused. The desktop shows a message
+  naming both nets; the [command API](../automation/command-api.md#error-codes) error also gives
+  the edited object, the copper it touches and, where found, the layer and a contact point. A join
+  that cannot be traced to one touch, or lies in a very large copper island, keeps only the two
+  net names.
 - Footprint reference text can be selected and moved with owner highlighting and airwires.
   Properties can set board-local text appearance or rename the shared designator. The changes
-  appear in silkscreen output.
+  appear in silkscreen output. Footprints without silkscreen reference lettering show an
+  editor-only label that grows with zoom up to a fixed size. Modify › Tidy Reference Text and
+  `pcb.tidy_footprint_references` move default references clear of pads, other references and
+  the board edge ([Tidy reference text](../pcb/tidy-reference-text.md)).
+- [Preview one proposed shared reference from a placed footprint](../pcb/single-board-update.md#preview-a-reference-rename-from-the-board)
+  in PCB Properties or live/headless MCP, without changing the schematic or printed text.
+  Selectable Apply, positional renumbering, other fields and board-driven pin or gate swapping
+  remain outside this preview's scope ([#148](https://github.com/tangency-labs/pcbcraft/issues/148)).
 - Properties accepts exact footprint X, Y, rotation and side. The Modify menu and
   `pcb.align_footprints` align or distribute footprints, with
   [exact origin pitch](../pcb/set-pitch-distribution.md) and
   [fixed-reference alignment](../pcb/align-to-reference-footprint.md) available through MCP.
+  **Swap Parts** and `pcb.swap_footprints` exchange the position, rotation and side of two.
+- **Arrange on Circle…** and `pcb.arrange_on_circle` place footprints at even angles around a
+  point and can turn them to face it ([details](../pcb/arrange-on-circle.md)).
+- `pcb.place_near_pad` places a footprint next to a named pad of another footprint, with a
+  courtyard gap and orientation, and refuses a spot that is blocked or off the board
+  ([placing next to a pad](../automation/board-commands.md#placing-a-footprint-next-to-a-pad)).
+- Read-only [matching of repeated blocks](../pcb/match-repeated-blocks.md) by accepted parts and
+  connectivity (`pcb.match_block_targets`), and `pcb.copy_block_layout` to
+  [place and route them like the source](../pcb/match-repeated-blocks.md#copy-the-layout).
 - F, Modify › Flip or `pcb.set_footprint_transform` flips footprints onto back copper and technical
   layers. Board format 14 stores the side.
 - The view-only ruler (Inspect › Measure, Ctrl+Shift+M) snaps to pads, track ends and vias.
   Design › Flip view and `view.set_board_flipped` give a mirrored bottom view.
+- Place › Dimension picks the board origin or a feature of a part, then a feature of another part,
+  and adds a [placement dimension](../pcb/placement-dimensions.md#dimension-tool) through
+  `pcb.add_relation`, as a driving one when Driving is on.
 - Copper supports click selection and deletion. Completing a connection clears its airwire.
   A route is one Undo step. Board formats 12 and 13 added track and via persistence.
 - PCB workspace with the shared project Browser, grouped Layers, placement Properties and Board
@@ -111,6 +300,9 @@
   core/prepreg construction and sourced Tg/Dk/Df material revisions.
 - Copper-layer roles, base copper and finished copper tolerance/basis, and declared finished board
   thickness with tolerance and minimum through `pcb.set_board_setup` (at least board format 23).
+- Front and back [solder mask entries](../pcb/board-materials.md#solder-mask-entries) with
+  thickness, Dk, optional loss tangent, material label and source, edited on the Physical stackup
+  page or through `pcb.set_board_setup` (board format 59 or later, setup profile 6).
 - Sourced thermal conductivity, thermal expansion, dielectric strength and CTI material reports with
   read-only technical details and at least board format 25/setup profile 3 persistence.
 - Validated layer catalog and uniform rigid stackup, custom materials, sourced Tg/Dk/Df reports,
@@ -123,7 +315,7 @@
 
 ### Remaining scope
 
-- Manufacturing-profile editors, impedance calculations and general layer bindings
+- Manufacturing-profile editors, stripline and differential-pair impedance and general layer bindings
   [#76](https://github.com/tangency-labs/pcbcraft/issues/76), shared nets/rules
   [#77](https://github.com/tangency-labs/pcbcraft/issues/77), editable board canvas
   [#54](https://github.com/tangency-labs/pcbcraft/issues/54) and the rest of basic track/via editing
@@ -162,10 +354,12 @@
 - [Shared command](../automation/board-commands.md#test-point-marks) to mark placed pads and vias
   for assembly or bare-board testing, independently by board face, with undo/redo and native
   save/reopen.
+- [Choose test points](../pcb/test-points.md) for many nets at once from existing pads and vias,
+  with limits for probe spacing, land size, parts and the board edge. MCP only.
 
 ### Remaining scope
 
-- No fixture report, probe-access validation, variant filtering or editor controls yet.
+- No fixture report, check of hand-marked points, variant filtering or editor controls yet.
 
 ## Footprint locks
 
@@ -198,7 +392,34 @@
   neighbors across layers.
 - Further propagation and zone integration remain in #248.
 
+## 3D board snapshots
+
+### Available
+
+- The desktop 3D render workspace supports named-view and fit keyboard shortcuts (`1`–`6` for
+  `top`, `bottom`, `front`, `back`, `left`, `right`; `0` for `isometric`; `F` for `fit`) matching
+  `StandardView`.
+- `pcbcraft-cli snapshot` and headless MCP `pcb.render_snapshot` reuse the shared 3D render
+  workspace scene and CPU software rasterizer to produce deterministic PNG snapshots of named views
+  without a window, with copper pours filled as in the desktop 3D view; undeclared board thickness
+  is labelled nominal. `pcbcraft-cli snapshot` and `pcbcraft-cli mcp --read-only` open the project
+  without taking a writer lock or recovering an interrupted save (editable
+  `pcbcraft-cli mcp --project` startup still opens through the in-place reader, which can acquire
+  the writer lock and run recovery).
+
+### Remaining scope
+
+- Part bodies, picking, measuring and sectioning, and CLI STEP export
+  (`pcbcraft-board-solid` already provides library STEP assembly export)
+  ([#86](https://github.com/tangency-labs/pcbcraft/issues/86)).
+
 ## Implementation notes
+
+**Analyze → Reports → Compare** and headless MCP [compare the board with an earlier copy of the project](../pcb/board-object-diff.md).
+The card marks the changes on the canvas and lists them. `file.compare_board` lists added, removed and changed tracks, arcs, vias, teardrops,
+drawings, zone outlines and placements, and names other board data that differs.
+A Git commit cannot be chosen yet
+([#1457](https://github.com/tangency-labs/pcbcraft/issues/1457)).
 
 The physical stack also exposes [derived and named layer groups](../pcb/board-materials.md#layer-groups).
 Physical stackup stages copper roles and named memberships; `pcb.inspect_layer_groups`
@@ -212,24 +433,41 @@ project or add history. See [setup review](../pcb/board-materials.md#review-a-se
 The detailed review is available to native command clients and live/headless MCP;
 the Board setup form does not yet present it.
 
-DRC and the engine's [snapshot copper query](../pcb/copper-clearance-query.md) share
-supported pad/track/via contours, contact and clearance predicates. Queries retain
-board, snapshot, revision and effective-clearance authority, with conservative
-candidates and an exhaustive reference. Circular clearance and DRC contours remain separate
-work. [Exact circular copper records](../pcb/circular-copper-records.md) support shared
-revision-checked replacement, dry-run diffs, native save/reopen and exact
-arc contact geometry for copper connectivity, ratsnest, via inspection and
-engine short detection; clearance queries, DRC, copper preparation,
-PCB rendering/editing, transforms, clipboard and fabrication still explicitly
-refuse boards containing arcs rather than returning incomplete straight-only
-results.
+DRC and the engine's [snapshot copper query](../pcb/copper-clearance-query.md)
+share contact and clearance predicates for pads, straight and circular tracks,
+and vias. Queries retain board, snapshot, revision and rule authority, with
+conservative candidates and an exhaustive reference.
+[Exact circular copper records](../pcb/circular-copper-records.md) support
+revision-checked replacement, dry-run diffs, native save and reopen, exact
+integer transforms (`pcb.transform_arc_tracks`, `pcb.move_items`) and board
+clipboard (`pcbcraft-clipboard/14`). Their geometry contributes to
+connectivity, ratsnest, via inspection, clearance, DRC, zone refill and
+[native Gerber fabrication export](../pcb/circular-copper-records.md#gerber-export).
+PCB Layout offers [circular guide routing](../pcb/radius-routing.md) through
+Layout → Route → Follow circle and `pcb.route_circular_guide`. Select a native round
+footprint hole, circular graphic or complete circular Board Outline, then connect
+endpoints with tangent leads and a concentric arc at a copper-edge clearance.
+Alt following is enabled by default and preserves the current route offset.
+The optional Radius track tool and `pcb.route_radius`
+construct an arc at an explicit centerline radius. Both use validated previews
+and one-step Undo.
+The Track tool can also route on boards with circular copper.
+Walkaround and Shove treat arcs as fixed obstacles through the same route
+planner and validated track edit available to MCP. Ordinary straight-track and via
+selection and editing, including Drag Track, remain enabled beside arcs, and the canvas
+[selects and edits existing arcs](../pcb/circular-copper-records.md#editing-circular-tracks-in-pcb-layout):
+click and box selection, move, rotate, delete, clipboard, snapping and
+width/layer in Properties. Other board edits work beside arcs too, including
+footprint moves, zones, graphics, rules, board setup and Update PCB. A footprint cannot move
+while an arc ends on one of its pads. Track merging, unrouting, the voltage-drop context and teardrops still refuse boards containing arcs.
 [Straight via teardrop intents](../pcb/teardrop-records.md) use a shared
 revision-checked add/remove command with dry-run, per-site rule reports, one
-undo step and native save/reopen. Geometry consumers refuse boards with these
-records until teardrop support is integrated; there is no drawing tool or
-fabrication output for them yet.
+undo step and native save/reopen. Shared native track and via edits regenerate or
+remove these intents in the same undo step; browser copper edits refuse active
+intents. PCB rendering, routing queries,
+connectivity, board DRC and fabrication still refuse boards with active intents.
 [Walkaround route planning](../pcb/route-planning.md) (`pcb.plan_route`) uses the same query
-on arc-free boards to plan single-layer H/V/45° routes round existing copper with
+to plan single-layer H/V/45° routes round existing copper, including circular arcs, with
 class-aware widths, clearances and board-edge clearance without editing. The route
 tool uses resumable searches, magnetic target hysteresis and full-path validation
 before adopting clicked vertices or vias; final publication still uses one shared
@@ -244,8 +482,18 @@ UUIDs and neutral numbers for meaningful nets, with bounded anchors, split/merge
 lineage and explicit ambiguity resolution through shared headless/live MCP
 commands. It survives undo, save/reopen and first-board creation without storing
 a second connectivity graph. [Differential pair records](../formats/net-registry-storage.md#differential-pair-records)
-retain explicit positive and negative net UUIDs and stored review intent. This
-is storage and inspection only, not pair authoring or routing.
+retain explicit positive and negative net UUIDs and stored review intent.
+[Rules](../pcb/net-class-editor.md#differential-pairs) and shared MCP commands can create,
+edit and remove them, with one Undo per change. Route › Pair and `pcb.route_pair` route both nets of a saved pair along the path you give; they do not search for one.
+[Length-matching groups](../formats/matching-groups.md) record board-scoped sets of
+persistent nets, signal paths through series parts or differential pairs, with an optional reference member and an absolute or reference-relative
+tolerance, authored through shared headless/live MCP commands with Undo, dry runs and
+named refusals. They are saved in `board.json`. Groups of nets leave the format unchanged;
+a group with a signal path needs `pcbcraft-board/89`, and one with a pair or a pair skew
+limit `pcbcraft-board/93`, which earlier versions refuse to open.
+`pcb.matching_group_report` evaluates them read-only against routed lengths: each
+member's length, the target, the deviation and pass/fail, with unmeasurable members
+named. DRC and the router do not use them yet.
 [Net-class assignments](../formats/net-class-assignments.md)
 can be authored through shared commands, with retained origins, split inheritance,
 merge conflicts and protected class removal. [Class-aware routing, clearance
@@ -272,14 +520,15 @@ commands and headless/live MCP. Desired assignments and accepted geometry remain
 distinct across offline reopen; package choices can be assigned and saved before
 any board exists, then adopted by explicit first-board creation. Deleted schematic parts retain their footprints
 until acceptance. The [PCB ratsnest](../pcb/board-ratsnest.md) displays only accepted
-logical connections, with per-view visibility, live MCP control and explicit
-unavailable endpoints. The Update PCB dialog reviews those typed changes from
+logical connections, with per-view visibility, per-net hiding keyed by persistent
+net ID, live MCP control and explicit unavailable endpoints. The Update PCB dialog reviews those typed changes from
 either workspace in a scrollable change report, with category filters, unfiltered
 warning/error totals and clipboard export. Activating a review message highlights
 its affected symbols and existing footprints without approving the update or
-selecting objects for editing. Current DRC rows highlight the owners of reported
-pads and footprints; findings without linked parts still center the PCB on the
-marker. The review resolves missing choices through the package chooser and, by
+selecting objects for editing. Current DRC rows select and frame their reported
+footprints, tracks, vias, zones and board graphics in the owning view and highlight
+linked schematic parts; findings without bounded objects center the PCB on the
+marker, and out-of-date rows do not navigate. The review resolves missing choices through the package chooser and, by
 default, hands accepted unplaced parts to a spaced cursor group for one-click
 placement, with quarter-turn rotation and cancellation. Package assignment refreshes the review
 directly; compatible pad numbers are preselected for named and unnamed terminals, with

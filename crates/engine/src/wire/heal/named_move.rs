@@ -190,7 +190,8 @@ impl Project {
             for ((terminal, at), from) in symbol.terminals().into_iter().zip(symbol.pins()).zip(old.pins()) {
                 let net = nets.net_index_for_endpoint(WireEndpoint::Terminal(terminal));
                 let landed = self.net_labels().iter().find(|label| {
-                    label.at == at
+                    label.style.contact()
+                        && label.at == at
                         && at != from
                         && !moved.contains(&label.object_id())
                         && nets.net_index_for_endpoint(WireEndpoint::NetLabel(label.id)).is_none_or(|label| Some(label) != net)
@@ -240,6 +241,9 @@ impl Project {
     /// or wire limits reject the entire candidate; rotation alone never rewrites contacts.
     pub fn dragged_net_label(&self, id: u64, to: Point, rotation: u16, revision: u64, auto_heal: bool) -> Result<Self, CommandError> {
         let preview = self.preview_net_label(id, to, rotation)?;
+        if self.net_labels().iter().any(|label| label.id == id && !label.style.contact()) {
+            return Ok(preview);
+        }
         let end = WireEndpoint::NetLabel(id);
         let from = self.endpoint_position(end).ok_or_else(|| CommandError::NotFound("unknown net label on this sheet".into()))?;
         if from == to {
