@@ -237,6 +237,70 @@ fn fill_and_replace_keep_optional_field_whitespace() {
     assert_eq!(field_of(&h, "R2", "manufacturer").as_deref(), Some(" ACME2 "));
 }
 
+/// Named clicks select an idle cell, then focus the two replacement inputs independently.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn named_cell_and_replacement_targets_edit_the_chosen_column() {
+    use super::assembly_export::{command, live_click};
+
+    let mut h = editor();
+    let ctx = h.ctx.clone();
+    h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    open(&mut h);
+    let rows = h.state().session.project().unwrap().component_rows();
+    let part = rows.iter().find(|row| row.reference == "R2").unwrap();
+    let cell = format!("component_table/{}/field:manufacturer", part.component);
+    let find = "dialog:component_table:find";
+    let replace = "dialog:component_table:replace";
+    for name in [cell.as_str(), find, replace] {
+        let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":name})).unwrap();
+        assert!(handles["handles"].as_array().unwrap().iter().any(|item| item["name"] == name && item["enabled"] == true), "{handles}");
+    }
+    live_click(&mut h, &cell);
+    h.get_by_label("5 components · 5 shown · 1 selected");
+    h.key_press(Key::Enter);
+    h.run();
+    h.event(egui::Event::Text("First Maker".into()));
+    h.run();
+    h.key_press(Key::Enter);
+    h.run();
+    assert_eq!(field_of(&h, "R2", "manufacturer").as_deref(), Some("First Maker"));
+    for (handle, text) in [(find, "Maker"), (replace, "Supplier")] {
+        live_click(&mut h, handle);
+        h.event(egui::Event::Text(text.into()));
+        h.run();
+    }
+    live_click(&mut h, "button:Preview replacements in shown rows");
+    h.get_by_label("2 field changes on 2 components");
+    live_click(&mut h, "button:Apply");
+    assert_eq!(field_of(&h, "R2", "manufacturer").as_deref(), Some("First Supplier"));
+    assert_eq!(field_of(&h, "R3", "manufacturer").as_deref(), Some("Old Supplier"));
+}
+
+/// Even with no selection, the filter's input frame must already show the replacement scope.
+#[test]
+fn replacement_scope_updates_on_the_filter_input_frame() {
+    let mut h = editor();
+    open(&mut h);
+    field(&mut h, "Manufacturer");
+    for (label, text) in [("Find", "Old"), ("Replace with", "New")] {
+        h.get_by_label(label).click();
+        h.run();
+        h.get_by_label(label).type_text(text);
+        h.run();
+    }
+    h.get_by_label("Filter components").click();
+    h.run();
+    h.event(egui::Event::Text("R2".into()));
+    h.step();
+    h.get_by_label("5 components · 1 shown · 0 selected");
+    click(&mut h, "Preview replacements in shown rows");
+    h.get_by_label("1 field changes on 1 components");
+    click(&mut h, "Apply");
+    assert_eq!(field_of(&h, "R2", "manufacturer").as_deref(), Some("New Maker"));
+    assert_eq!(field_of(&h, "R3", "manufacturer").as_deref(), Some("Old Maker"));
+}
+
 #[test]
 fn replacements_preview_each_distinct_result_and_apply_together() {
     let mut h = editor();

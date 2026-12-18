@@ -3,7 +3,7 @@
 //! through the shared `part.set_fields` command as one undo step.
 use crate::{Dialog, PcbApp};
 use pcbcraft_chrome::{
-    controls,
+    automation, controls,
     library_workspace::{self as tables, ColumnSort, TableEntry},
     properties, shell,
 };
@@ -368,25 +368,10 @@ impl PcbApp {
         let Some(project) = self.session.snapshot() else { return };
         let rows = project.component_rows();
         let columns = columns(&rows);
-        let mut shown: Vec<&ComponentRow> = rows.iter().filter(|row| matches(row, &columns, &table.filter)).collect();
-        table.sort.apply(&mut shown, |row, column| columns.get(column).map_or("", |c| c.cell(row)));
-        let targets: Vec<&ComponentRow> = shown.iter().copied().filter(|row| table.selected.contains(&row.component)).collect();
-        // A filter, selection or field change since the preview drops it: Apply only sends what was shown.
-        if table.preview.as_ref().is_some_and(|review| review.inputs != table.inputs(&targets)) {
-            table.preview = None;
-        }
+        let mut shown: Vec<&ComponentRow> = Vec::new();
+        let mut targets: Vec<&ComponentRow> = Vec::new();
         let headers: Vec<String> = columns.iter().map(Column::label).collect();
         let header_refs: Vec<_> = headers.iter().map(|s| (s.as_str(), 1.)).collect();
-        let entries: Vec<TableEntry> = shown
-            .iter()
-            .map(|row| TableEntry {
-                key: row.component.clone(),
-                cells: columns.iter().map(|column| column.cell(row).to_owned()).collect(),
-                selected: table.selected.contains(&row.component),
-                branch: None,
-                nested: false,
-            })
-            .collect();
         let keys: Vec<String> = columns.iter().map(Column::key).collect();
         if !keys.contains(&table.field) {
             table.field = Column::Value.key();
@@ -402,6 +387,23 @@ impl PcbApp {
         }
         let closing = shell::dialog_width(ctx, "component_table", "Component fields", 1040., |ui| {
             controls::search(ui, ui.make_persistent_id("component_table_filter"), &mut table.filter, "Filter components", "Filter components");
+            // Use the post-search filter for both the proposed edits and the preview's input snapshot.
+            shown = rows.iter().filter(|row| matches(row, &columns, &table.filter)).collect();
+            table.sort.apply(&mut shown, |row, column| columns.get(column).map_or("", |c| c.cell(row)));
+            targets = shown.iter().copied().filter(|row| table.selected.contains(&row.component)).collect();
+            if table.preview.as_ref().is_some_and(|review| review.inputs != table.inputs(&targets)) {
+                table.preview = None;
+            }
+            let entries: Vec<TableEntry> = shown
+                .iter()
+                .map(|row| TableEntry {
+                    key: row.component.clone(),
+                    cells: columns.iter().map(|column| column.cell(row).to_owned()).collect(),
+                    selected: table.selected.contains(&row.component),
+                    branch: None,
+                    nested: false,
+                })
+                .collect();
             ui.label(format!("{} components · {} shown · {} selected", rows.len(), shown.len(), targets.len()));
             let active_row = table.draft.as_ref().and_then(|draft| shown.iter().position(|row| row.component == draft.component));
             let row_click = tables::sortable_table_with_cells(
@@ -432,6 +434,7 @@ impl PcbApp {
                         return true;
                     }
                     let response = ui.interact(ui.max_rect(), ui.make_persistent_id((&handle, "select")), egui::Sense::click());
+                    automation::publish(ui, &response, handle);
                     let enter = response.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     // egui counts rapid clicks even when they land on different cells. A fast
                     // Shift/Ctrl selection must not start an editor on the second row.
@@ -497,9 +500,15 @@ impl PcbApp {
             if table.field != Column::Footprint.key() {
                 ui.horizontal(|ui| {
                     let label = ui.label("Find");
-                    ui.allocate_ui(egui::vec2(200., 0.), |ui| controls::text(ui, &mut table.find).labelled_by(label.id));
+                    ui.allocate_ui(egui::vec2(200., 0.), |ui| {
+                        let response = controls::text(ui, &mut table.find).labelled_by(label.id);
+                        automation::publish(ui, &response, crate::dialog_target!("component_table", "find"));
+                    });
                     let label = ui.label("Replace with");
-                    ui.allocate_ui(egui::vec2(200., 0.), |ui| controls::text(ui, &mut table.replacement).labelled_by(label.id));
+                    ui.allocate_ui(egui::vec2(200., 0.), |ui| {
+                        let response = controls::text(ui, &mut table.replacement).labelled_by(label.id);
+                        automation::publish(ui, &response, crate::dialog_target!("component_table", "replace"));
+                    });
                     if controls::enabled_button(ui, !table.find.is_empty() && !shown.is_empty(), "Preview replacements in shown rows").clicked() {
                         preview = Some(Operation::Replace);
                     }
