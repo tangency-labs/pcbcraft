@@ -85,9 +85,9 @@ fn raw_decoding_visits_duplicates_and_non_utf8_names() {
     assert_eq!(record.length("width").unwrap().unwrap().internal_units(), 10_000);
 }
 
-/// Every cut and byte change of the seeds satisfies the fuzz property.
+/// Every cut of the seeds, and each listed replacement byte at every position, satisfies the fuzz property.
 #[test]
-fn every_cut_and_byte_change_of_the_seeds_satisfies_the_fuzz_property() {
+fn every_cut_and_listed_byte_change_of_the_seeds_satisfies_the_fuzz_property() {
     // Bytes that move the framer between states: separators, line breaks, a digit and an exponent.
     const REPLACEMENTS: &[u8] = b"|=\r\n0E.-\xff";
     for (_, seed) in inputs("seeds") {
