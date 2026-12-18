@@ -851,7 +851,8 @@ fn full_report_lists_nets_only_some_inputs_have() {
 
     // When two peers add the same persistent net N6, group them into one row instead of reporting
     // false absences for each other.
-    let shared = run_inputs(&mut s, json!({"inputs":[{"netlist":reference},{"netlist":added.to_string()},{"netlist":added.to_string()}],"report":"full"}));
+    let shared =
+        run_inputs(&mut s, json!({"inputs":[{"netlist":reference},{"netlist":added.to_string()},{"netlist":added.to_string()}],"report":"full"}));
     let shared_nets = shared["nets"].as_array().unwrap();
     assert_eq!(shared_nets.len(), 6);
     assert_eq!(shared_nets[5]["name"], "N6");
@@ -862,7 +863,8 @@ fn full_report_lists_nets_only_some_inputs_have() {
     // Unmatched peer nets without a persistent ID stay separate so ambiguous names are not conflated.
     let mut null_id = added.clone();
     null_id["nets"][5]["id"] = Value::Null;
-    let separate = run_inputs(&mut s, json!({"inputs":[{"netlist":reference},{"netlist":null_id.to_string()},{"netlist":null_id.to_string()}],"report":"full"}));
+    let separate =
+        run_inputs(&mut s, json!({"inputs":[{"netlist":reference},{"netlist":null_id.to_string()},{"netlist":null_id.to_string()}],"report":"full"}));
     let separate_nets = separate["nets"].as_array().unwrap();
     assert_eq!(separate_nets.len(), 7);
     assert_eq!(separate_nets[5]["indices"], json!([null, 5, null]));

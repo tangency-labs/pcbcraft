@@ -715,7 +715,8 @@ fn read_only_sessions_compare_inputs_and_full_without_changing_the_project() {
     let doc: Value = serde_json::from_str(text.as_str().unwrap()).unwrap();
     let part = doc["components"][0]["id"].as_str().unwrap();
     let term = doc["components"][0]["terminals"][0]["terminal"].as_str().unwrap();
-    let twin_params = json!({"inputs":["open",{"netlist":text}],"pin_map":[{"reference":{"part":part,"terminal":term},"twin":{"part":part,"terminal":term}}]});
+    let twin_params =
+        json!({"inputs":["open",{"netlist":text}],"pin_map":[{"reference":{"part":part,"terminal":term},"twin":{"part":part,"terminal":term}}]});
     let twin = reader.execute(netlist::COMPARE_NETLIST, &twin_params).unwrap_or_else(|error| panic!("{error}"));
     assert_eq!(twin["comparison"]["matches"], true);
     assert_eq!(reader.apply(netlist::COMPARE_NETLIST, &twin_params).unwrap(), revision);

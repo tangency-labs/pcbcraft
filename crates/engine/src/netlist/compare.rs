@@ -339,8 +339,7 @@ pub struct TwinPin {
 /// Refuse ambiguous names and unknown or repeated endpoints rather than silently matching them.
 /// A terminal without a net has a null name, whether explicitly unconnected or unlisted.
 pub fn compare_twins(reference: &Netlist, twin: &Netlist, mapping: &[TwinPin]) -> Result<Value, CommandError> {
-    compare_twins_cancellable(reference, twin, mapping, None)?
-        .ok_or_else(|| CommandError::Unavailable("netlist comparison canceled".into()))
+    compare_twins_cancellable(reference, twin, mapping, None)?.ok_or_else(|| CommandError::Unavailable("netlist comparison canceled".into()))
 }
 
 fn compare_twins_cancellable(
