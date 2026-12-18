@@ -703,7 +703,7 @@ fn contour_mesh(outer: &[Pos2], holes: &[Vec<Pos2>], fill: Color32) -> Mesh {
             }
         }
         sides.sort_unstable_by(|a, b| (a.0 + a.1).total_cmp(&(b.0 + b.1)));
-        for pair in sides.chunks_exact(2) {
+        for pair in sides.as_chunks::<2>().0 {
             let base = mesh.vertices.len() as u32;
             for (x0, x1) in pair {
                 mesh.colored_vertex(pos2(*x0, top), fill);
