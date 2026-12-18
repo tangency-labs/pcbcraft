@@ -610,6 +610,11 @@ impl<'a> BoardView<'a> {
     pub(crate) fn project(self) -> &'a Project {
         self.project
     }
+
+    /// Read-only view of the project's defined net classes.
+    pub fn net_classes(self) -> &'a crate::net_classes::Catalog {
+        self.project.net_classes()
+    }
     /// Display name of the addressed board; identity never depends on this label.
     pub fn name(self) -> &'a str {
         match &self.project.board.ownership {
@@ -993,8 +998,28 @@ impl<'a> BoardView<'a> {
         let placements = self.project.board.footprints();
         let Ok(index) = placements.binary_search_by_key(&id, |footprint| footprint.id) else { return Vec::new() };
         let mut placement = placements[index].clone();
+        placement.x_nm = view.position.x_nm;
+        placement.y_nm = view.position.y_nm;
+        placement.rotation = view.rotation;
+        placement.bottom = view.bottom;
         placement.reference_text = view.reference_text.clone();
         reference_graphics(self.project, &placement, &view.reference, offset)
+    }
+
+    /// Project disposable user and technical artwork for a footprint at a preview pose, applying
+    /// the board's text readability setting to live reference designators. The view must belong to
+    /// this board.
+    pub fn user_graphics_preview(self, view: &FootprintView<'_>) -> Vec<UserGraphicView> {
+        let Some(id) = crate::schematic::wiring::parse_id(&view.id, "footprint-").filter(|_| view.board == self.target) else { return Vec::new() };
+        let placements = self.project.board.footprints();
+        let Ok(index) = placements.binary_search_by_key(&id, |footprint| footprint.id) else { return Vec::new() };
+        let mut placement = placements[index].clone();
+        placement.x_nm = view.position.x_nm;
+        placement.y_nm = view.position.y_nm;
+        placement.rotation = view.rotation;
+        placement.bottom = view.bottom;
+        let definition = self.project.board.definition_for(&placement);
+        user_graphics(self.project, &placement, definition, &view.reference, &view.value, ProjectionArtwork::All)
     }
 
     /// Project schematic component selection into this board's placement IDs. Wires and missing
@@ -1174,21 +1199,27 @@ fn user_graphics(
     }
     let (artwork, fields) = resolved_user_text(project, footprint, definition);
     let value = resolved_artwork_value(project, footprint, value);
-    let mut graphics: Vec<_> = super::user_artwork::paths(&artwork, &fields, Some((reference, &value)), |layer| resolve(layer).is_some())
-        .filter_map(|(local_layer, path)| {
-            Some(UserGraphicView {
-                layer: resolve(local_layer)?,
-                copper_owner: match local_layer {
-                    super::user_artwork::LayerRef::Copper { owner, .. } => Some(owner.clone()),
-                    _ => None,
-                },
-                points: path.points.into_iter().map(|point| footprint.point(point)).collect(),
-                closed: path.closed,
-                stroke_nm: path.stroke_nm,
-                triangles: path.triangles,
+    let readability = super::user_artwork::PlacedReadability {
+        footprint_rotation: footprint.rotation,
+        bottom: footprint.bottom,
+        policy: project.board.silkscreen.unwrap_or_default().text_readability,
+    };
+    let mut graphics: Vec<_> =
+        super::user_artwork::placed_paths(&artwork, &fields, (reference, &value), readability, |layer| resolve(layer).is_some())
+            .filter_map(|(local_layer, path)| {
+                Some(UserGraphicView {
+                    layer: resolve(local_layer)?,
+                    copper_owner: match local_layer {
+                        super::user_artwork::LayerRef::Copper { owner, .. } => Some(owner.clone()),
+                        _ => None,
+                    },
+                    points: path.points.into_iter().map(|point| footprint.point(point)).collect(),
+                    closed: path.closed,
+                    stroke_nm: path.stroke_nm,
+                    triangles: path.triangles,
+                })
             })
-        })
-        .collect();
+            .collect();
     if (!definition.outline_cutouts.is_empty() || !definition.outline_segments.is_empty())
         && let Some(layer) =
             project.boards().next().and_then(|board| board.layers().into_iter().find(|layer| layer.purpose == super::setup::LayerPurpose::Outline))
@@ -1324,12 +1355,14 @@ fn reference_graphics(project: &Project, footprint: &super::Footprint, reference
     let stroke_nm = super::reference::Resolved::new(Some(definition), reference, style, appearance.as_ref()).size.stroke_width_nm;
     let side = if footprint.bottom { super::setup::Side::Back } else { super::setup::Side::Front };
     definition
-        .reference_paths_with(
+        .reference_paths_placed(
             reference,
             style,
             offset,
             appearance.as_ref(),
             definition.pads.iter().map(|pad| footprint.pad_overrides.get(&pad.number).unwrap_or(pad)),
+            footprint.rotation,
+            footprint.bottom,
         )
         .into_iter()
         .map(|path| GraphicView {
