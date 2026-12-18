@@ -3,8 +3,12 @@
 //! component, never in the netlist/board/placement, and persisted under `pcbcraft-project/79`.
 use super::fields::{fixture, run};
 use crate::{
-    APPLY_UPDATE, CHECK_BOM, COMPARE_BOM, CREATE_VARIANT, CommandError, DELETE_SYMBOL, EXPORT_ASSEMBLY, EXPORT_BOM, PLACE_FOOTPRINT, PLACE_SYMBOL,
-    PREVIEW_UPDATE, SET_SYMBOL_FIELDS, SET_VARIANT_POPULATION, Session,
+    APPLY_UPDATE, CHECK_BOM, COMPARE_BOM, CREATE_VARIANT, CommandError, DELETE_SYMBOL, EXPORT_ASSEMBLY, EXPORT_BOM, PLACE_SYMBOL, PREVIEW_UPDATE,
+    SET_SYMBOL_FIELDS, SET_VARIANT_POPULATION, Session,
+    board::{
+        assignment::{ASSIGN_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINT},
+        definition::basic_components,
+    },
     persistence::{
         BOM_PARTS_PROJECT_FORMAT, CURRENT_PROJECT_FORMAT, Documents, ENTRY_POINT, PAGE_REFERENCE_PROJECT_FORMAT, decode_documents, encode_documents,
     },
@@ -72,12 +76,19 @@ fn four_m3_screws_on_j1_give_one_row_of_quantity_four_and_disappear_when_j1_is_d
     let symbol = s.project().unwrap().symbols()[0].id();
     let j1 = components(&s)[0].clone();
     run(&mut s, json!([{"component":j1,"reference":"J1","value":"Conn_01x04"}]), false).unwrap();
-    apply(&mut s, PLACE_FOOTPRINT, json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":0,"y_nm":0}));
+    let resistor = basic_components("resistor-0402").unwrap();
+    apply(
+        &mut s,
+        ASSIGN_FOOTPRINT,
+        json!({"component":j1,"library":resistor.library,"definition":resistor.id,"definition_revision":resistor.revision,"mapping":{"1":"1","2":"2"}}),
+    );
     let preview = s.execute(PREVIEW_UPDATE, &json!({"expected_revision":s.revision()})).unwrap()["board_update_preview"].clone();
     apply(&mut s, APPLY_UPDATE, json!({"plan_token":preview["plan_token"]}));
+    apply(&mut s, PLACE_ASSIGNED_FOOTPRINT, json!({"component":j1,"x_nm":0,"y_nm":0}));
 
     let netlist_before = s.execute("project.export_netlist", &json!({})).unwrap();
     let board_netlist_before = s.execute("pcb.export_netlist", &json!({})).unwrap();
+    let erc_before = s.execute("schematic.run_erc", &json!({})).unwrap();
 
     // Attach 4 M3 screws to J1 via part.set_fields.
     let attached = run(&mut s, json!([{"component":j1,"bom_parts":[m3_screw(4)]}]), false).unwrap();
@@ -125,6 +136,10 @@ fn four_m3_screws_on_j1_give_one_row_of_quantity_four_and_disappear_when_j1_is_d
     assert_eq!(export.netlist.components[0].reference, "J1");
     let board_netlist_after = s.execute("pcb.export_netlist", &json!({})).unwrap();
     assert_eq!(board_netlist_after, board_netlist_before);
+    let erc_after = s.execute("schematic.run_erc", &json!({})).unwrap();
+    assert!(erc_after["rules"].is_array());
+    assert_eq!(erc_after["total_findings"], erc_before["total_findings"]);
+    assert_eq!(erc_after["rules"], erc_before["rules"]);
 
     // Assembly export succeeds without Update PCB: BOM files include the 4 screws, Placement file NEVER does.
     let assembly = s.execute(EXPORT_ASSEMBLY, &json!({})).unwrap();
@@ -387,7 +402,7 @@ fn check_bom_and_compare_bom_handle_bom_only_parts_and_quantities() {
 
     let per_part_csv = s.execute(EXPORT_BOM, &json!({"format":"csv","grouped":false})).unwrap()["file"]["contents"].as_str().unwrap().to_owned();
     let grouped_csv = s.execute(EXPORT_BOM, &json!({"format":"csv","grouped":true})).unwrap()["file"]["contents"].as_str().unwrap().to_owned();
-    assert_eq!(s.execute(COMPARE_BOM, &json!({"before_bom":per_part_csv})) .unwrap()["same"], json!(true));
+    assert_eq!(s.execute(COMPARE_BOM, &json!({"before_bom":per_part_csv})).unwrap()["same"], json!(true));
     assert_eq!(s.execute(COMPARE_BOM, &json!({"before_bom":grouped_csv})).unwrap()["same"], json!(true));
 
     // Increase J1's M3 screws from 4 to 6 -> Quantity change (4 -> 6, diff +2).
