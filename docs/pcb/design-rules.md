@@ -62,6 +62,37 @@ additional terms. Within a level, the highest priority wins, then the lowest
 rule UUID. The result contains `revision`, the complete `winner` rule and its
 `level`. With no match, `winner` and `level` are both null.
 
+## Current-based minimum width
+
+```json
+{"command":"rules.inspect","params":{"resolve":{"board":"<board UUID>",
+ "net":"<active net UUID>","layer":"<copper layer UUID>","kind":"min_track_width_nm","mode":"full"}}}
+```
+
+`winner` and `level` still describe the saved rule. Use `value_nm` for the
+resolved minimum: the larger of that winner and the calculated floor, or the
+only available bound. The `derived` report is null without a current or rise
+target. A [net declaration](../formats/electrical-intent.md) of either input
+takes precedence over class targets. Otherwise, classes that declare either
+input must agree on both. Values from different owners are never combined.
+
+For example, `derived.current_a` and `derived.rise_k` are exact decimal strings.
+`source` names the net or classes. `layer`, `copper_class`, `thickness_nm`,
+`thickness_basis` and `thickness_source` identify the stack inputs. Prefer
+finished copper (including plating); if absent, use only explicitly stated
+base foil thickness (`stated_base`), not weight or assumed plating. Nominal
+values are estimates, not guaranteed minima. `method` and `constants` identify
+IPC-2221A Figure 6-4: solve `A = (I / (k × ΔT^0.44))^(1/0.725)` in square
+mils with `k` = 0.048 for outer or 0.024 for inner copper. Divide by thickness
+in mils and round up to whole nanometres for `derived.value_nm`.
+
+A computed estimate has `status: unverified`; it does not prove ampacity,
+thermal performance, IPC-2152 compliance or isolation. `needs_review` (a split),
+`conflicting_classes`, `incomplete_intent`, `layer_required`, `unknown_thickness`
+or `out_of_range` leaves the resolved value null even with a saved winner.
+A supplied layer must be copper on this board and is valid only for minimum
+track width on an active net. The calculation does not edit the saved rules.
+
 ## Commands
 
 Edits name boards only in a scope. Each edit

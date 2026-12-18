@@ -96,7 +96,7 @@ enum Reference {
     Net { net: Uuid },
 }
 
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Target {
     Net {
@@ -619,7 +619,7 @@ impl Project {
     /// Share one read path between the command adapter and in-process editors.
     fn electrical_intent(&self, target: Target) -> Result<Value, CommandError> {
         let intent = target.existing(self, false)?;
-        Ok(json!({"intent": intent.inspect(self), "requirement": intent.requirement(self, target)}))
+        Ok(json!({"target":target, "intent": intent.inspect(self), "requirement": intent.requirement(self, target)}))
     }
 }
 

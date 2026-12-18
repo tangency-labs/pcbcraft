@@ -789,7 +789,7 @@ fn split_review(report: &Value) -> bool {
     reasons.is_some_and(|reasons| !reasons.is_empty() && reasons.iter().all(|reason| reason.as_str().is_some_and(|r| r.ends_with("_split"))))
 }
 
-/// Author and inspect one working-voltage requirement through `electrical_intent`. The
+/// Author and inspect voltage, current and rise through `electrical_intent`. The
 /// status rows repeat the shared inspection report: where the value came from, that nothing
 /// verifies it yet, and whether its owner or reference needs review. A retained reference
 /// that is no longer current stays selectable so editing the value does not silently drop it.
@@ -893,10 +893,19 @@ fn voltage_page(ui: &mut egui::Ui, edit: &mut Edit, dirty: bool, pick_owner: &mu
             [("Continuous current", &mut draft.fields.current, "A", "current"), ("Allowed rise", &mut draft.fields.rise, "K", "rise")]
         {
             properties::field(ui, label, |ui| {
-                let value = controls::text(ui, field).accessible_name(label);
+                let value = ui.add_enabled_ui(!historical, |ui| controls::text(ui, field).accessible_name(label)).inner;
                 automation::publish(ui, &value, format!("{scope}:{id}"));
                 ui.label(unit);
             });
+        }
+        if historical && (!draft.fields.current.is_empty() || !draft.fields.rise.is_empty()) {
+            let clear = controls::button(ui, "Clear all electrical targets");
+            automation::publish(ui, &clear, format!("{scope}:clear_targets"));
+            if clear.clicked() {
+                draft.fields.declared = false;
+                draft.fields.current.clear();
+                draft.fields.rise.clear();
+            }
         }
     });
     form::section(ui, "Status", |ui| {

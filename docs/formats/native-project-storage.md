@@ -270,7 +270,9 @@ only while a class has them, with a nested `pcbcraft-net-classes/2` header unles
 class-to-class clearance entries select `pcbcraft-net-classes/6`. There is no
 extra file, and physical board, sheet and archive container versions are unchanged.
 
-The payload contains one field, `voltage`, with `magnitude_volts`, `basis` and
+The payload may contain `current_a` and `rise_k`, positive canonical decimal strings in amperes and kelvin. Without voltage, the owner split count lives directly on the payload; with voltage it stays inside `voltage` for compatibility. Existing voltage-only records are unchanged. Older readers reject unknown fields rather than discarding them.
+
+Optional `voltage` contains `magnitude_volts`, `basis` and
 `reference`. The magnitude is an exact canonical decimal string, including `"0"`.
 `net_splits_seen` and `reference_splits_seen` are present only when nonzero: the
 number of registry records whose lineage named the owning or reference net when
@@ -283,8 +285,7 @@ reference keeps a valid `reference_splits_seen`, up to that net's lineage count.
 `{"kind":"earth"}` or `{"kind":"net","net":UUID}` in the same persistent net
 registry. An existing historical reference is retained, not resolved to a new
 net. The payload, its `voltage` and its `reference` are objects with named
-fields; positional arrays, unknown or duplicate fields (including a `net` on an Earth reference
-and any field other than `voltage`),
+fields; positional arrays, unknown or duplicate fields (including a `net` on an Earth reference),
 null, empty objects and dangling references are refused. A file whose project
 header is older than the current format and that carries `authored_intent` is
 refused. Earlier builds that do not support the new envelopes refuse them rather

@@ -120,6 +120,9 @@ fn current_width_uses_one_owner_and_prefers_finished_copper() {
     let class_target = |class: Uuid| json!({"kind":"net_class","project":id,"class":class});
     let inputs = json!({"maximum_continuous_current":{"value":"1","unit":"A"},"allowed_temperature_rise":{"value":"10","unit":"K"}});
     set(&mut s, class_target(power), inputs.clone());
+    let mut no_layer = query.clone();
+    no_layer["resolve"].as_object_mut().unwrap().remove("layer");
+    assert_eq!(s.execute(INSPECT, &no_layer).unwrap()["derived"]["status"], "layer_required");
     let unknown = s.execute(INSPECT, &query).unwrap();
     assert_eq!(unknown["derived"]["status"], "unknown_thickness");
     assert!(unknown["value_nm"].is_null());
@@ -128,6 +131,10 @@ fn current_width_uses_one_owner_and_prefers_finished_copper() {
     apply(&mut s, crate::SET_BOARD_SETUP, json!({"board":board,"setup":setup}));
     let base = s.execute(INSPECT, &query).unwrap();
     assert_eq!(base["derived"]["thickness_source"], "stated_base");
+    assert_eq!(base["derived"]["method"], "IPC-2221A Figure 6-4");
+    assert_eq!(base["derived"]["status"], "unverified");
+    assert_eq!(base["derived"]["copper_class"], "outer");
+    assert_eq!(base["derived"]["thickness_nm"], 20_000);
     assert_eq!(base["derived"]["source"]["net_classes"], json!([power]));
     setup["stackup"]["strata"][0]["thickness_nm"] = json!(40_000);
     apply(&mut s, crate::SET_BOARD_SETUP, json!({"board":board,"setup":setup}));

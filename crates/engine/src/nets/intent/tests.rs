@@ -197,7 +197,7 @@ fn authored_electrical_intent_reference_survives_first_board_adoption() {
     let (source, _) = named_net(&mut session, "TEST_SOURCE", 0);
     let (reference, _) = named_net(&mut session, "TEST_REF", 25_400_000);
     let target = json!({"kind":"net","address":source});
-    let requested = json!({"working_voltage":{
+    let requested = json!({"maximum_continuous_current":{"value":"1.25","unit":"A"},"allowed_temperature_rise":{"value":"10","unit":"K"},"working_voltage":{
         "magnitude":{"value":"5","unit":"V"},"basis":"dc","reference":{"kind":"net","address":reference}
     }});
     let args = request(&session, &target, &requested);
@@ -207,6 +207,8 @@ fn authored_electrical_intent_reference_survives_first_board_adoption() {
     assert_ne!(scope, source.scope);
     let moved = json!({"kind":"net","address":NetAddress { scope, ..source }});
     let values = inspect(&mut session, &moved);
+    assert_eq!(values["maximum_continuous_current"], requested["maximum_continuous_current"]);
+    assert_eq!(values["allowed_temperature_rise"], requested["allowed_temperature_rise"]);
     assert_eq!(values["working_voltage"]["reference"]["address"], json!(NetAddress { scope, ..reference }));
     let stale_scope = request(&session, &target, &requested);
     assert!(matches!(session.apply(SET, &stale_scope), Err(CommandError::InvalidParams(_))));
@@ -1007,4 +1009,30 @@ fn saved_split_baselines_cannot_exceed_registry_lineage() {
     for field in ["net_splits_seen", "reference_splits_seen"] {
         refused(&saved_intent(&saved, |intent| intent["voltage"][field] = json!(1)), reason);
     }
+}
+
+#[test]
+fn current_only_declaration_tracks_split_review_without_a_voltage() {
+    let (mut session, pins) = pin_circuit(4);
+    wire(&mut session, &pins[0], &pins[1]);
+    let middle = wire(&mut session, &pins[1], &pins[2]);
+    wire(&mut session, &pins[2], &pins[3]);
+    let target = promoted(&mut session, &pins[0]);
+    let intent = json!({"maximum_continuous_current":{"value":"2","unit":"A"},"allowed_temperature_rise":{"value":"12","unit":"K"}});
+    let args = request(&session, &target, &intent);
+    session.apply(SET, &args).unwrap();
+    apply(&mut session, crate::DELETE_WIRE, json!({"wire":middle}));
+    let query = json!({"version":1,"target":target});
+    let report = session.execute(INSPECT, &query).unwrap();
+    assert_eq!(report["target"], target);
+    assert_eq!(report["requirement"]["reasons"], json!(["net_split"]));
+    let args = request(&session, &target, &intent);
+    session.apply(SET, &args).unwrap();
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    session.open_snapshot(decode_documents(&saved).unwrap());
+    assert_eq!(session.execute(INSPECT, &query).unwrap()["requirement"]["review"], "current");
+    wire(&mut session, &pins[1], &pins[2]);
+    let merged = session.execute(INSPECT, &query).unwrap();
+    assert_eq!(merged["requirement"]["reasons"], json!(["net_merged"]));
+    assert_eq!(merged["intent"]["maximum_continuous_current"], intent["maximum_continuous_current"]);
 }

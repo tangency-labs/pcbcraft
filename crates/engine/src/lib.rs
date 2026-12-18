@@ -5975,7 +5975,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: design_rules::INSPECT,
         title: "Inspect Scoped Rules",
-        summary: "List or resolve project design rules. Returns the revision and either all rules or the winning rule and level without changing history.",
+        summary: "List or resolve project design rules. Supply a copper layer for current-based minimum width; value_nm includes the derived floor.",
         params: &[Param {
             name: "resolve",
             kind: ParamKind::DesignRuleQuery,
