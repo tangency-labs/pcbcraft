@@ -175,6 +175,7 @@ pub(super) struct Interaction {
 /// includes the authored revision, current document, and project-opening epoch.
 #[derive(Default)]
 pub(super) struct FootprintCache {
+    active_side: Option<Side>,
     source: Option<ViewInput>,
     items: std::sync::Arc<[FootprintView<'static>]>,
 }
@@ -186,10 +187,17 @@ impl std::fmt::Debug for FootprintCache {
 }
 
 impl FootprintCache {
-    fn resolve(&mut self, project: BoardView<'_>, source: Option<ViewInput>) -> std::sync::Arc<[FootprintView<'static>]> {
-        if source.is_none() || self.source != source {
+    /// Reuse geometry until the input or active face changes. Preserve placement order
+    /// within a face and across all footprints when no outer copper layer is active.
+    fn resolve(&mut self, project: BoardView<'_>, source: Option<ViewInput>, active_side: Option<Side>) -> std::sync::Arc<[FootprintView<'static>]> {
+        if source.is_none() || self.source != source || self.active_side != active_side {
+            self.active_side = active_side;
             self.source = source;
             self.items = project.footprints().map(FootprintView::into_owned).collect();
+            // Paint back to front. Body, reference and pad hits walk this same list in reverse.
+            if let Some(side) = active_side {
+                std::sync::Arc::make_mut(&mut self.items).sort_by_key(|f| f.bottom == (side == Side::Back));
+            }
         }
         self.items.clone()
     }
@@ -203,6 +211,8 @@ pub(super) struct Overlays<'a> {
     pub(super) counterparts: &'a [pcbcraft_engine::board::correspondence::Source],
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) reference: Option<crate::board_reference_check::Location>,
+    /// The new routes of an open Straighten Tracks review.
+    pub(super) straighten: Option<&'a crate::board_straighten::Edit>,
     /// Changes since an earlier version of the board.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) compare: Option<crate::board_compare::Overlay>,
@@ -283,6 +293,9 @@ fn paint_reference_location(
 /// selects them and hands the group to the group move; when a tied part is not visible it stays
 /// the ordinary drag, whose native move keeps the dimensions where it can. A tied part that the
 /// selection filters leave out as locked refuses the drag with that part named.
+/// A choice in the zone menu that edits the board is returned in [`Interaction::zone_edit`] for the
+/// owner to run. One that draws a shape first starts in `state` at once, held to the board
+/// revision the menu was opened on and the layer active then; it returns no command until drawn.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn show(
     ui: &mut Ui,
@@ -348,7 +361,9 @@ pub(super) fn show(
     });
     let visible = copper.is_none_or(|layer| layer.is_some());
     let color = board::copper_color(copper.flatten().and_then(|layer| layer.side.map(|side| side == Side::Front)));
-    let footprints = state.footprints.resolve(project, source);
+    let active_copper = state.active_layer.as_deref().and_then(|id| uuid::Uuid::try_parse(id).ok());
+    let active_side = copper.flatten().filter(|layer| Some(layer.id) == active_copper).and_then(|layer| layer.side);
+    let footprints = state.footprints.resolve(project, source, active_side);
     let footprints = footprints.as_ref();
     let colors = FootprintColors::new(appearance, project, state.active_layer.as_deref(), &state.hidden_layers);
     // Picking and painting use the same projected geometry. Only a footprint
@@ -465,6 +480,14 @@ pub(super) fn show(
         && !modifiers.shift
         && !modifiers.ctrl
         && !modifiers.command;
+    // Shift+Space may have selected a footprint below the first hit. M keeps
+    // that choice inside its bounds, even over another part's reference.
+    let selected_move = response.hover_pos().filter(|_| state.move_requested && state.selection.len() == 1).and_then(|pointer| {
+        footprints.iter().zip(&hit_bounds).find_map(|(footprint, bounds)| {
+            (bounds.contains(pointer) && selectable(footprint) && interactive(footprint) && state.selection.contains(&footprint.id))
+                .then_some(footprint)
+        })
+    });
     let reference_enabled = (state.reference_drag.is_some() || pad_hover.is_none())
         && enabled
         && !lost_focus
@@ -480,7 +503,7 @@ pub(super) fn show(
         let pointer = if reference_press || drag_start {
             ui.input(|i| i.pointer.press_origin())
         } else {
-            response.hover_pos().filter(|_| state.move_requested)
+            response.hover_pos().filter(|_| state.move_requested && selected_move.is_none())
         };
         pointer.and_then(|pointer| {
             let hovered = footprints
@@ -714,7 +737,7 @@ pub(super) fn show(
             let picked = if footprint_drag {
                 drag_origin.and_then(hit)
             } else if moving || rotating || flipping {
-                hovered.or_else(|| {
+                selected_move.or(hovered).or_else(|| {
                     (state.selection.len() == 1).then(|| footprints.iter().find(|f| state.selection.contains(&f.id) && interactive(f))).flatten()
                 })
             } else {
@@ -895,7 +918,6 @@ pub(super) fn show(
     let context = board::context_painter(&p, copper_focused);
     // Copper off the active layer is painted first: inactive fills, tracks and single-layer lands,
     // then the active fill, active tracks and the remaining pads.
-    let active_copper = state.active_layer.as_deref().and_then(|id| uuid::Uuid::try_parse(id).ok());
     let dim_inactive = state.dim_inactive_layers();
     let fill_pass = |on_active| crate::board_fills::Pass { active: active_copper, on_active, dim_inactive };
     crate::board_fills::paint(&context, rect, camera, project, &state.hidden_layers, appearance, palette, fill_pass(false));
@@ -912,7 +934,8 @@ pub(super) fn show(
         }
     };
     let names = connectivity.as_ref().filter(|_| !state.hidden_layers.contains(crate::editor_view::NET_NAMES_KEY)).map(|data| &data.nets);
-    let paint_tracks = |pass: crate::board_tracks::Pass, labels: &mut board::TrackLabels| {
+    let mut edit_guides = Vec::new();
+    let mut paint_tracks = |pass: crate::board_tracks::Pass, labels: &mut board::TrackLabels| {
         crate::board_tracks::paint(
             ui,
             rect,
@@ -930,6 +953,7 @@ pub(super) fn show(
             dim_inactive,
             pass,
             labels,
+            &mut edit_guides,
         );
     };
     let mut track_labels = board::TrackLabels::new(p.clone());
@@ -954,13 +978,14 @@ pub(super) fn show(
         net_names: !state.hidden_layers.contains(crate::editor_view::NET_NAMES_KEY),
     };
     if active_copper.is_some() {
-        lower_inactive_lands(
+        lower_inactive_geometry(
             &p,
             rect,
             footprints,
             &mut projections,
             &colors,
             active_copper,
+            active_side,
             |footprint| {
                 shown.is_some_and(|draft| draft.footprint == footprint.id)
                     || state.reference_drag.as_ref().or(out.reference_edit.as_ref()).is_some_and(|draft| draft.footprint == footprint.id)
@@ -1034,7 +1059,9 @@ pub(super) fn show(
         let reference = state.reference_drag.as_ref().or(out.reference_edit.as_ref()).filter(|draft| draft.footprint == footprint.id);
         let mut footprint = std::borrow::Cow::Borrowed(footprint);
         if let Some(draft) = pose {
-            preview(footprint.to_mut(), draft, project.setup());
+            let footprint = footprint.to_mut();
+            preview(footprint, draft, project.setup());
+            refresh_preview_readability(footprint, project, reference.is_none());
         }
         if let Some(draft) = reference {
             let footprint = footprint.to_mut();
@@ -1054,7 +1081,7 @@ pub(super) fn show(
         } else {
             (projected_pads, projected_graphics, projected_bounds)
         };
-        let editor_label = editor_reference(&footprint, camera, rect);
+        let editor_label = editor_reference(&footprint, camera, rect, project.silkscreen().text_readability);
         let label_visible = rect.intersects(bounds)
             || if footprint.physical_reference {
                 graphics.iter().any(|graphic| graphic.reference && rect.intersects(graphic.bounds()))
@@ -1086,7 +1113,7 @@ pub(super) fn show(
             }
         }
         let reference_overview = if pose.is_none() && reference.is_none() {
-            overview_reference(&p, &footprint, &graphics, camera, selected_footprint || emphasized)
+            overview_reference(&p, &footprint, &graphics, camera, selected_footprint || emphasized, project.silkscreen().text_readability)
         } else {
             None
         };
@@ -1109,6 +1136,7 @@ pub(super) fn show(
             board::reference_outline(&p, reference_bounds, selected, reference_color);
         }
     }
+    p.extend(edit_guides);
     let mechanical_context = if drag_ends.is_some() { &context } else { &p };
     paint_openings(&p, mechanical_context, openings);
     for (at, focused) in overlays.drc {
@@ -1120,6 +1148,9 @@ pub(super) fn show(
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(location) = overlays.reference {
         paint_reference_location(&p, camera, rect, project, location);
+    }
+    if let Some(review) = overlays.straighten {
+        review.paint_canvas(&p, rect, camera, &state.hidden_layers);
     }
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(compare) = &overlays.compare {
@@ -1264,6 +1295,21 @@ pub(super) fn show(
                 }
                 pcbcraft_chrome::menu::separator(ui);
             }
+            if filters.zones
+                && let Some(action) = crate::board_zones::menu(ui, project, &state.zones, &state.hidden_layers, source, unit)
+            {
+                match action {
+                    crate::board_zones::MenuAction::Run(command) => {
+                        out.zone_edit = Some(*command);
+                        out.vertex_menu_edit = true;
+                    }
+                    crate::board_zones::MenuAction::Draw(zone, reshape) => {
+                        let layer = state.active_layer.clone();
+                        state.zones.start_reshape(zone, reshape, source, layer);
+                    }
+                }
+                return;
+            }
             let matching = state.matching_menu.as_ref().is_some_and(|(owner, _)| *owner == source);
             let zones = !state.zones.selection().is_empty();
             let portable = !zones && (!state.selection.is_empty() || !state.tracks.selected.is_empty() || !state.drawing.selection().is_empty());
@@ -1324,6 +1370,7 @@ fn overview_reference(
     graphics: &[board::GraphicDrawing],
     camera: &Camera,
     emphasized: bool,
+    readability: pcbcraft_engine::board::silkscreen::TextReadability,
 ) -> Option<egui::Shape> {
     let appearance = &footprint.reference_appearance;
     let height = camera.unit_step() * appearance.size.height_nm as f32 / pcbcraft_engine::schematic::GRID_NM as f32;
@@ -1343,12 +1390,26 @@ fn overview_reference(
     let bounds = lettering.fold(first.bounds(), |bounds, graphic| bounds.union(graphic.bounds()));
     let base = first.color.unwrap_or_else(|| board::graphic_color(first.style));
     let color = base;
-    let view_rotation = f32::from(footprint.rotation) * if camera.mirrored() { 1. } else { -1. };
-    let angle = (view_rotation - f32::from(appearance.rotation)).to_radians();
+    let angle = overview_reference_angle(footprint.rotation, camera.mirrored(), appearance.rotation, footprint.bottom, readability);
     let font = egui::FontId::monospace(height.round().max(5.));
     let galley = pcbcraft_chrome::canvas_text::layout_no_wrap(painter, appearance.text.clone(), font, color);
     let at = bounds.center() - galley.rect.center().to_vec2();
     Some(egui::epaint::TextShape::new(at, galley, color).with_angle_and_anchor(angle, egui::Align2::CENTER_CENTER).into())
+}
+
+/// Screen angle (radians, egui clockwise) of overview reference text: the part's turn as seen
+/// through the camera, less the text's local turn, plus a half turn when the board's text
+/// readability setting flips this designator, exactly as Gerber and assembly drawings do.
+fn overview_reference_angle(
+    footprint_rotation: u16,
+    mirrored: bool,
+    local_rotation: u16,
+    bottom: bool,
+    readability: pcbcraft_engine::board::silkscreen::TextReadability,
+) -> f32 {
+    let view_rotation = f32::from(footprint_rotation) * if mirrored { 1. } else { -1. };
+    let flip = if readability.flips_footprint_text(footprint_rotation, bottom, local_rotation) { 180. } else { 0. };
+    (view_rotation - f32::from(local_rotation) + flip).to_radians()
 }
 
 /// Preview a new group using engine-resolved geometry. Until a click commits, cancellation,
@@ -1428,6 +1489,7 @@ fn place_group(
             }
             footprint.position = transform(footprint.position);
             footprint.rotation = placement.rotation;
+            refresh_preview_readability(&mut footprint, board, true);
             let (mut pads, graphics) = drawing(&footprint, camera, response.rect, visible, &colors);
             if state.hidden_layers.contains(crate::editor_view::NET_NAMES_KEY) {
                 for pad in &mut pads {
@@ -1442,7 +1504,7 @@ fn place_group(
                 ui.painter(),
                 &pads,
                 &graphics,
-                editor_reference(&footprint, camera, response.rect),
+                editor_reference(&footprint, camera, response.rect, board.silkscreen().text_readability),
                 camera.screen(footprint.position, response.rect),
                 color,
                 true,
@@ -1607,9 +1669,11 @@ fn net_under(
     connectivity: &crate::board_appearance::Connectivity,
 ) -> Option<usize> {
     let at = camera.unsnapped(pointer, rect);
+    // Match pad picking, starting with the last painted footprint and land.
     footprints
         .iter()
-        .flat_map(|footprint| &footprint.pads)
+        .rev()
+        .flat_map(|footprint| footprint.pads.iter().rev())
         .find(|pad| pad.net_membership.is_some() && visible_pad_land(pad, colors).is_some_and(|(land, _)| land.contains_point(at)))
         .and_then(|pad| pad.net_membership)
         .or_else(|| {
@@ -1819,7 +1883,7 @@ fn reference_bounds(
 ) -> Rect {
     if !footprint.physical_reference {
         return if bounds.is_finite() {
-            board::footprint_reference_bounds(painter, bounds, editor_reference(footprint, camera, rect))
+            board::footprint_reference_bounds(painter, bounds, editor_reference(footprint, camera, rect, project.silkscreen().text_readability))
         } else {
             Rect::NOTHING
         };
@@ -1869,12 +1933,24 @@ fn reference_shift(footprint: &FootprintView<'_>, camera: &Camera, rect: Rect) -
 /// Its painter, hit bounds and visibility cull all take this value, so they agree at every zoom.
 /// Footprints with generated silkscreen lettering get empty text: their physical lettering is
 /// the visible reference and the editor label is not painted.
-fn editor_reference<'a>(footprint: &'a FootprintView<'_>, camera: &Camera, rect: Rect) -> board::EditorReference<'a> {
+fn editor_reference<'a>(
+    footprint: &'a FootprintView<'_>,
+    camera: &Camera,
+    rect: Rect,
+    readability: pcbcraft_engine::board::silkscreen::TextReadability,
+) -> board::EditorReference<'a> {
     let px_per_mm = camera.unit_step() * 1_000_000.0 / pcbcraft_engine::schematic::GRID_NM as f32;
     board::EditorReference {
         text: if footprint.physical_reference { "" } else { &footprint.reference },
         shift: reference_shift(footprint, camera, rect),
         size: board::editor_reference_size(px_per_mm),
+        // Editor labels are never mirrored ink: read them as on the part's assembly page,
+        // even when the camera is looking through the board from the opposite face.
+        angle: if readability.is_default() || footprint.physical_reference {
+            0.
+        } else {
+            overview_reference_angle(footprint.rotation, footprint.bottom, 0, footprint.bottom, readability)
+        },
     }
 }
 
@@ -1928,11 +2004,24 @@ fn move_reference(
     (true, None)
 }
 
+/// Refresh previewed reference lettering and placed layer artwork when readability is active.
+fn refresh_preview_readability(footprint: &mut FootprintView<'_>, board: BoardView<'_>, refresh_reference: bool) {
+    if board.silkscreen().text_readability.is_default() {
+        return;
+    }
+    if refresh_reference && footprint.physical_reference {
+        let reference = board.reference_preview(footprint, footprint.reference_offset);
+        footprint.graphics.retain(|graphic| !graphic.reference);
+        footprint.graphics.extend(reference);
+    }
+    footprint.user_graphics = board.user_graphics_preview(footprint);
+}
+
 /// Project a footprint form draft through the same geometry transform as a canvas move.
 pub(super) fn preview_footprint(
     footprint: &mut FootprintView<'_>,
     source: ViewInput,
-    setup: Option<&pcbcraft_engine::board::setup::BoardSetup>,
+    board: BoardView<'_>,
     position: Point,
     rotation: u16,
     bottom: bool,
@@ -1947,7 +2036,8 @@ pub(super) fn preview_footprint(
         anchor: footprint.position,
         drag: false,
     };
-    preview(footprint, &draft, setup);
+    preview(footprint, &draft, board.setup());
+    refresh_preview_readability(footprint, board, true);
 }
 
 /// Transform resolved pads and openings only for painting; authored snapshots stay intact.
@@ -2252,7 +2342,7 @@ fn land_layer(pad: &PadView, colors: &FootprintColors) -> Option<uuid::Uuid> {
     colors.copper(pad.copper_layers.as_ref()?)?.0
 }
 
-/// Paint single-layer lands that are not on the `active` copper layer between the inactive and
+/// Paint opposite-side silk and courtyard paths and inactive single-layer lands between the inactive and
 /// active track passes, so they never cover active-layer copper. Like footprint pads, they hide
 /// earlier track names they overlap in `labels`. Each painted land is removed from its footprint's
 /// projection, whose last field is then set, and the footprint pass paints the remainder.
@@ -2260,13 +2350,14 @@ fn land_layer(pad: &PadView, colors: &FootprintColors) -> Option<uuid::Uuid> {
 /// the footprint pass. `emphasized` selects the footprint selection tint and `faded` applies
 /// Dim inactive layers. Picking uses separate bounds, so lowered lands stay selectable.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-fn lower_inactive_lands(
+fn lower_inactive_geometry(
     p: &egui::Painter,
     rect: Rect,
     footprints: &[FootprintView<'_>],
     projections: &mut [(Vec<board::PadDrawing>, Vec<board::GraphicDrawing>, Rect, bool)],
     colors: &FootprintColors,
     active: Option<uuid::Uuid>,
+    active_side: Option<Side>,
     previewed: impl Fn(&FootprintView<'_>) -> bool,
     emphasized: impl Fn(&FootprintView<'_>) -> bool,
     ink: &PadInk<'_>,
@@ -2276,9 +2367,23 @@ fn lower_inactive_lands(
 ) {
     // One buffer for the frame; it grows to the largest footprint's lowered lands.
     let mut lowered = Vec::new();
-    for (footprint, (pads, _, bounds, any)) in footprints.iter().zip(projections.iter_mut()) {
+    let context = board::context_painter(p, ink.copper_focused);
+    for (footprint, (pads, graphics, bounds, any)) in footprints.iter().zip(projections.iter_mut()) {
         if !rect.intersects(*bounds) || previewed(footprint) {
             continue;
+        }
+        // Opposite-side silk and courtyards share the land pass. Keep reference paths
+        // for the zoom-dependent text pass, and user artwork on its own layer.
+        if active_side.is_some_and(|side| footprint.bottom != (side == Side::Back)) {
+            let selected = emphasized(footprint);
+            graphics.retain(|graphic| {
+                if graphic.reference || matches!(graphic.style, board::GraphicStyle::Fabrication) {
+                    return true;
+                }
+                graphic.paint(&context, selected);
+                *any = true;
+                false
+            });
         }
         // Advance through physical pads for every drawn pad, so repeated numbers stay aligned.
         let mut physical = footprint.pads.iter();
@@ -2629,6 +2734,49 @@ fn combine_box(
 }
 
 #[cfg(test)]
+mod overview_reference_tests {
+    use pcbcraft_engine::board::silkscreen::TextReadability;
+
+    /// Screen direction (egui, Y down) the overview designator's baseline runs along.
+    fn direction(rotation: u16, bottom: bool, local: u16, readability: TextReadability) -> (i32, i32) {
+        // The overview label is drawn only when the camera looks at the part's own side.
+        let angle = super::overview_reference_angle(rotation, bottom, local, bottom, readability);
+        let (sin, cos) = angle.sin_cos();
+        (cos.round() as i32, sin.round() as i32)
+    }
+
+    const RIGHT: (i32, i32) = (1, 0);
+    const LEFT: (i32, i32) = (-1, 0);
+    const UP: (i32, i32) = (0, -1);
+    const DOWN: (i32, i32) = (0, 1);
+
+    /// At overview zoom the atlas label follows the board's readability setting like the
+    /// physical strokes, Gerber silkscreen and assembly drawing: 180 degree parts read from
+    /// the bottom, 90 degree parts from the right (or the left with the option), on both faces.
+    #[test]
+    fn overview_label_obeys_text_readability_on_both_faces() {
+        for bottom in [false, true] {
+            // Off keeps today's drawing: the label follows the part's turn.
+            assert_eq!(direction(0, bottom, 0, TextReadability::Off), RIGHT);
+            assert_eq!(direction(180, bottom, 0, TextReadability::Off), LEFT);
+            for readability in [TextReadability::BottomOrRight, TextReadability::BottomOrLeft] {
+                assert_eq!(direction(0, bottom, 0, readability), RIGHT, "{readability:?} bottom={bottom}");
+                assert_eq!(direction(180, bottom, 0, readability), RIGHT, "{readability:?} bottom={bottom}");
+                // A stored 180 degree text turn on a 0 degree part is also kept readable.
+                assert_eq!(direction(0, bottom, 180, readability), RIGHT, "{readability:?} bottom={bottom}");
+            }
+            for rotation in [90, 270] {
+                assert_eq!(direction(rotation, bottom, 0, TextReadability::BottomOrRight), UP, "right rotation={rotation} bottom={bottom}");
+                assert_eq!(direction(rotation, bottom, 0, TextReadability::BottomOrLeft), DOWN, "left rotation={rotation} bottom={bottom}");
+            }
+        }
+        // Off on the front: 90 degrees counterclockwise runs up the screen, 270 runs down.
+        assert_eq!(direction(90, false, 0, TextReadability::Off), UP);
+        assert_eq!(direction(270, false, 0, TextReadability::Off), DOWN);
+    }
+}
+
+#[cfg(test)]
 mod clipboard_geometry_tests {
     use super::*;
     /// A diagonal crossing is a stroke hit only where the segment actually enters the window.
@@ -2784,7 +2932,7 @@ mod tests {
     }
 
     const OFFSET_HOLE: CircularNpth =
-        CircularNpth { center: Point { x_nm: 8_000_000, y_nm: -9_000_000 }, diameter_nm: 3_000_000, machining: Vec::new() };
+        CircularNpth { center: Point { x_nm: 8_000_000, y_nm: -9_000_000 }, diameter_nm: 3_000_000, machining: Vec::new(), finished_hole: None };
 
     /// Publish and place a footprint with a hole; optionally center a later footprint's pad over it.
     fn offset_hole_fixture(overlap: bool) -> pcbcraft_engine::Session {
@@ -3127,7 +3275,7 @@ mod tests {
         let width = user.stroke_nm;
         assert_eq!(user.points, GUIDE_POINTS);
         let destination = Point { x_nm: 3_000_000, y_nm: -2_000_000 };
-        preview_footprint(&mut preview, source, board.setup(), destination, 90, true);
+        preview_footprint(&mut preview, source, board, destination, 90, true);
         assert_eq!(session.project().unwrap().boards().next().unwrap().footprints().next().unwrap().user_graphics[0].points, GUIDE_POINTS);
 
         session
@@ -3144,6 +3292,67 @@ mod tests {
         assert_eq!(actual.points, committed.user_graphics[0].points);
         assert_ne!(actual.points, GUIDE_POINTS);
         assert_eq!((actual.layer, actual.stroke_nm, actual.closed), (layer, width, false));
+    }
+
+    /// A pose preview with text readability enabled matches the committed live Fabrication
+    /// Reference strokes across 180° and 90° turns on both front and back faces.
+    #[test]
+    fn footprint_live_reference_artwork_pose_preview_matches_commit() {
+        use crate::editor_view::{EditorView, ViewId};
+        use pcbcraft_engine::board::silkscreen::{Settings, TextReadability};
+        use serde_json::json;
+
+        let schematic = r#"(kicad_sch (version 20231120)
+            (lib_symbols (symbol "Test:Guide" (property "Reference" "U")
+                (symbol "Guide_1_1"
+                    (pin passive line (at -2.54 0 0) (length 1.27) (name "~") (number "1")))))
+            (symbol (lib_id "Test:Guide") (at 20 20 0) (unit 1) (property "Reference" "U1")))"#;
+        let board_sexpr = r#"(kicad_pcb (version 20260206)
+            (footprint "Test:Guide" (layer "F.Cu") (at 0 0)
+                (property "Reference" "U1" (at 0 1.5 0) (layer "F.Fab") (effects (font (size 1 1) (thickness 0.15))))
+                (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu" "F.Mask"))))"#;
+        let imported = pcbcraft_engine::kicad_import::import(schematic, "Fab ref preview").unwrap();
+        let imported = pcbcraft_engine::kicad_import::board::import(imported, board_sexpr).unwrap();
+        let mut session = pcbcraft_engine::Session::default();
+        session.open_snapshot(imported.project);
+        assert!(
+            !session.project().unwrap().boards().next().unwrap().footprints().next().unwrap().user_graphics.is_empty(),
+            "visible F.Fab Reference property should project into user_graphics"
+        );
+
+        let destination = Point { x_nm: 3_000_000, y_nm: -2_000_000 };
+        for mode in [TextReadability::BottomOrRight, TextReadability::BottomOrLeft] {
+            let settings = Settings { text_readability: mode, ..Settings::default() };
+            session.apply(pcbcraft_engine::SET_SILKSCREEN, &json!({"settings": settings, "expected_revision": session.revision()})).unwrap();
+            for (rotation, bottom) in [(180, false), (90, false), (180, true), (90, true)] {
+                let mut editor = EditorView::new(ViewId(1));
+                editor.sync(&session);
+                let source = editor.input(&session).unwrap();
+                let board = session.project().unwrap().boards().next().unwrap();
+                let mut preview = board.footprints().next().unwrap().into_owned();
+                preview_footprint(&mut preview, source, board, destination, rotation, bottom);
+
+                let side = if bottom { "back" } else { "front" };
+                session
+                    .apply(
+                        pcbcraft_engine::SET_FOOTPRINT_TRANSFORM,
+                        &json!({
+                            "footprint": preview.id,
+                            "x_nm": destination.x_nm,
+                            "y_nm": destination.y_nm,
+                            "rotation": rotation,
+                            "side": side,
+                            "expected_revision": session.revision()
+                        }),
+                    )
+                    .unwrap();
+                let committed = session.project().unwrap().boards().next().unwrap().footprints().next().unwrap();
+                let preview_points: Vec<_> = preview.user_graphics.iter().map(|g| (g.layer, g.points.as_slice())).collect();
+                let committed_points: Vec<_> = committed.user_graphics.iter().map(|g| (g.layer, g.points.as_slice())).collect();
+                assert_eq!(preview_points, committed_points, "pose preview mismatch for {mode:?} rot={rotation} bottom={bottom}");
+                assert!(!preview_points.is_empty());
+            }
+        }
     }
 
     /// The placement painter draws the imported guide at its rotated group destination.

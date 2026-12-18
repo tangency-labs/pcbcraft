@@ -7,8 +7,10 @@ the clock as the reference and ±1 mm allowed. This covers the first two slices 
 storage and inspection, and a read-only
 [evaluation against routed lengths](#evaluating-groups).
 [Length tuning](../pcb/length-tuning.md#tuning-to-a-matching-group) can bring a
-member to its group's target. DRC and the router do not read groups. There is no editor panel; groups are authored through
-the shared commands below, from headless or live MCP.
+net or path member to its group's target, and a
+[pair member](../pcb/length-tuning.md#differential-pairs) with both tracks together. DRC and the router do not read groups.
+There is no editor panel; groups are authored through the shared commands below,
+from headless or live MCP.
 
 ## The record
 
@@ -163,7 +165,7 @@ A refused edit changes nothing. Validation refusals use the code
 A malformed parameter shape is `invalid_params` without a reason. An unknown
 `group` or `board` is `not_found`, a 257th group on a board is `cap_exceeded`,
 and a stale `expected_revision` is `stale_revision`. An edit whose saved board
-document would exceed the 16 MiB native limit is `invalid_params`; a dry run
+document would exceed the 18 MiB native limit is `invalid_params`; a dry run
 runs the same exact size check and reports the same refusal.
 
 ### Live editor
@@ -205,8 +207,10 @@ net correspondence across groups. It measures each distinct member net once,
 including a scan for zones on that net.
 
 To bring a short member to the target, give the group and member to
-[`pcb.tune_track_length`](../pcb/length-tuning.md#tuning-to-a-matching-group); it
-reads the target from this same evaluation.
+[`pcb.tune_track_length`](../pcb/length-tuning.md#tuning-to-a-matching-group), or
+for a pair member to
+[`pcb.tune_pair_length`](../pcb/length-tuning.md#differential-pairs); both read
+the target from this same evaluation.
 
 The reply carries `revision` and `matching_group_report` with `version`,
 `board`, `groups` and `conventions`. Reports use version 2 when any requested

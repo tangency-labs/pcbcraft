@@ -905,14 +905,14 @@ fn tied_plane_move_resolves_the_profile_after_dimension_followers() {
     }
 }
 
-/// Outline-tied planes persist under board format 94 (`TIED_PLANE_BOARD_FORMAT`), keeping untied
-/// boards byte-identical on earlier formats, refusing `outline_tie` in formats < 94, refusing
-/// format 94 without any tied zone, refusing format 95 as newer, coexisting with format-88 solder
-/// mask rules, and reverting format when broken.
+/// Outline-tied planes persist under board format 95 (`TIED_PLANE_BOARD_FORMAT`), keeping untied
+/// boards byte-identical on earlier formats, refusing `outline_tie` in formats < 95, refusing
+/// format 95 without any tied zone, refusing format 96 as newer, coexisting with format-94
+/// readable text and format-88 solder mask rules, and reverting format when broken.
 #[test]
-fn tied_plane_persists_in_board_format_94_and_reverts_when_broken() {
+fn tied_plane_persists_in_board_format_95_and_reverts_when_broken() {
     use crate::board::zones::SET_ZONE;
-    use crate::persistence::{TIED_PLANE_BOARD_FORMAT, test_board_path};
+    use crate::persistence::{READABLE_TEXT_BOARD_FORMAT, TIED_PLANE_BOARD_FORMAT, test_board_path};
 
     let (mut s, layer, _, _) = fixture();
     let board = view(&s).target.board;
@@ -925,7 +925,7 @@ fn tied_plane_persists_in_board_format_94_and_reverts_when_broken() {
     let baseline_format = format_of(&untied_docs);
     assert_ne!(baseline_format, TIED_PLANE_BOARD_FORMAT);
 
-    // Create a tied plane -> saves as pcbcraft-board/94.
+    // Create a tied plane -> saves as pcbcraft-board/95.
     let mut args = params(&s, layer, Options { connection: Connection::Solid, ..Options::default() });
     args["pullback_nm"] = json!(500_000);
     args["tie_to_outline"] = json!(true);
@@ -937,27 +937,44 @@ fn tied_plane_persists_in_board_format_94_and_reverts_when_broken() {
     let reopened = decode_documents(&tied_docs).unwrap();
     assert_eq!(encode_documents(reopened).unwrap(), tied_docs);
 
-    // Earlier formats refuse outline_tie; format 94 without a tied zone is refused; format 95 is newer.
+    // Earlier formats refuse outline_tie; format 95 without a tied zone is refused; format 96 is newer.
     let relabel = |docs: &crate::persistence::Documents, from: &str, to: &str| {
         let mut copy = docs.clone();
         let text = String::from_utf8(copy[&path].clone()).unwrap().replacen(from, to, 1);
         copy.insert(path.clone(), text.into_bytes());
         decode_documents(&copy).map(drop).unwrap_err()
     };
-    assert!(relabel(&tied_docs, TIED_PLANE_BOARD_FORMAT, &baseline_format).contains("outline_tie requires board format pcbcraft-board/94"));
+    assert!(relabel(&tied_docs, TIED_PLANE_BOARD_FORMAT, &baseline_format).contains("outline_tie requires board format pcbcraft-board/95"));
     assert!(relabel(&tied_docs, TIED_PLANE_BOARD_FORMAT, "pcbcraft-board/87").contains("relation witnesses on slanted edges"));
     assert!(relabel(&tied_docs, TIED_PLANE_BOARD_FORMAT, "pcbcraft-board/88").contains("solder mask rules require board format pcbcraft-board/88"));
-    assert!(relabel(&untied_docs, &baseline_format, TIED_PLANE_BOARD_FORMAT).contains("format 94 requires a zone tied to the Board Outline"));
-    let newer = relabel(&tied_docs, TIED_PLANE_BOARD_FORMAT, "pcbcraft-board/95");
-    assert!(newer.contains("saved by a newer PCBCraft in format pcbcraft-board/95; this version reads formats up to pcbcraft-board/94"));
+    assert!(relabel(&tied_docs, TIED_PLANE_BOARD_FORMAT, READABLE_TEXT_BOARD_FORMAT).contains("requires a non-default silkscreen text_readability"));
+    assert!(relabel(&untied_docs, &baseline_format, TIED_PLANE_BOARD_FORMAT).contains("format 95 requires a zone tied to the Board Outline"));
+    let newer = relabel(&tied_docs, TIED_PLANE_BOARD_FORMAT, "pcbcraft-board/96");
+    assert!(newer.contains("saved by a newer PCBCraft in format pcbcraft-board/96; this version reads formats up to pcbcraft-board/95"));
 
-    // Coexists with a format-88 solder mask rule under format 94, and reverts to 88 when the tie breaks.
+    // Coexists with format-94 readable text under format 95, and reverts to 94 when the tie breaks.
+    let mut readable_tied = (*s.snapshot().unwrap()).clone();
+    std::sync::Arc::make_mut(&mut readable_tied.board).silkscreen = Some(crate::board::silkscreen::Settings {
+        text_readability: crate::board::silkscreen::TextReadability::BottomOrRight,
+        ..Default::default()
+    });
+    let readable_tied_docs = encode_documents(std::sync::Arc::new(readable_tied)).unwrap();
+    assert_eq!(format_of(&readable_tied_docs), TIED_PLANE_BOARD_FORMAT);
+    assert!(relabel(&readable_tied_docs, TIED_PLANE_BOARD_FORMAT, READABLE_TEXT_BOARD_FORMAT).contains("outline_tie requires board format pcbcraft-board/95"));
+    let mut reopened_readable = decode_documents(&readable_tied_docs).unwrap();
+    assert_eq!(encode_documents(reopened_readable.clone()).unwrap(), readable_tied_docs);
+    std::sync::Arc::make_mut(&mut std::sync::Arc::make_mut(&mut reopened_readable).board).zones[0].outline_tie = None;
+    let readable_only_docs = encode_documents(reopened_readable).unwrap();
+    assert_eq!(format_of(&readable_only_docs), READABLE_TEXT_BOARD_FORMAT);
+    assert_eq!(encode_documents(decode_documents(&readable_only_docs).unwrap()).unwrap(), readable_only_docs);
+
+    // Coexists with a format-88 solder mask rule under format 95, and reverts to 88 when the tie breaks.
     let values = json!(crate::board::rules::Values::default());
     s.apply(crate::SET_RULES, &json!({"board":board,"expected_revision":s.revision(),"rules":values,"solder_mask":{"min_mask_sliver_nm":100_000}}))
         .unwrap();
     let masked_tied_docs = encode_documents(s.snapshot().unwrap()).unwrap();
     assert_eq!(format_of(&masked_tied_docs), TIED_PLANE_BOARD_FORMAT);
-    assert!(relabel(&masked_tied_docs, TIED_PLANE_BOARD_FORMAT, "pcbcraft-board/88").contains("outline_tie requires board format pcbcraft-board/94"));
+    assert!(relabel(&masked_tied_docs, TIED_PLANE_BOARD_FORMAT, "pcbcraft-board/88").contains("outline_tie requires board format pcbcraft-board/95"));
     let reopened = decode_documents(&masked_tied_docs).unwrap();
     assert_eq!(encode_documents(reopened).unwrap(), masked_tied_docs);
 
@@ -1392,4 +1409,215 @@ fn tied_plane_syncs_and_refuses_on_outline_dimension_edits() {
     );
     s.apply("edit.undo", &Value::Null).unwrap();
     assert_eq!(view(&s).zones()[0].points, before_points);
+}
+
+/// Reshaping an outline-tied plane's geometry (`pcb.split_zone` by line, `pcb.subtract_from_zone`,
+/// `pcb.merge_zones`) is refused until the tie is broken, while layer-preserving operations
+/// (`pcb.copy_zone` and `pcb.split_zone` with `by_layer: true`) keep the valid outline tie.
+#[test]
+fn tied_plane_refuses_outline_reshaping_and_keeps_tie_on_layer_copies() {
+    use crate::board::zones::{
+        ADD_ZONE, OutlineTie, SET_ZONE,
+        reshape::{COPY_ZONE, MERGE_ZONES, SPLIT_ZONE, SUBTRACT_FROM_ZONE},
+    };
+
+    let (mut s, front, back, net) = fixture();
+    let board = view(&s).target.board;
+    drawing(&mut s, &STOCK, true);
+
+    let mut args = params(&s, front, Options::default());
+    args["pullback_nm"] = json!(500_000);
+    args["tie_to_outline"] = json!(true);
+    let review = preview(&mut s, &args);
+    let tied_id = accept(&mut s, args, &review).zone;
+
+    // Split by line is refused while tied.
+    let split_err = refuses(
+        &mut s,
+        SPLIT_ZONE,
+        &json!({
+            "board": board,
+            "expected_revision": s.revision(),
+            "zone": tied_id,
+            "line": [{"x_nm": 10_000_000, "y_nm": -10_000_000}, {"x_nm": 10_000_000, "y_nm": 40_000_000}],
+        }),
+    )
+    .to_string();
+    assert!(split_err.contains("tied to the Board Outline"), "{split_err}");
+
+    // Subtract shape is refused while tied.
+    let sub_err = refuses(
+        &mut s,
+        SUBTRACT_FROM_ZONE,
+        &json!({
+            "board": board,
+            "expected_revision": s.revision(),
+            "zone": tied_id,
+            "points": [
+                {"x_nm": 5_000_000, "y_nm": 5_000_000},
+                {"x_nm": 10_000_000, "y_nm": 5_000_000},
+                {"x_nm": 10_000_000, "y_nm": 10_000_000},
+                {"x_nm": 5_000_000, "y_nm": 10_000_000},
+            ],
+        }),
+    )
+    .to_string();
+    assert!(sub_err.contains("tied to the Board Outline"), "{sub_err}");
+
+    // Merging a tied zone with an overlapping untied zone on the same net and layer is refused.
+    let untied_res = s
+        .apply(
+            ADD_ZONE,
+            &json!({
+                "board": board,
+                "expected_revision": s.revision(),
+                "layer": front,
+                "net": net,
+                "points": [
+                    {"x_nm": 0, "y_nm": 0},
+                    {"x_nm": 10_000_000, "y_nm": 0},
+                    {"x_nm": 10_000_000, "y_nm": 10_000_000},
+                    {"x_nm": 0, "y_nm": 10_000_000},
+                ],
+                "options": Options::default(),
+            }),
+        )
+        .unwrap();
+    let untied_id: Uuid = serde_json::from_value(untied_res["zone_id"].clone()).unwrap();
+    let merge_err = refuses(
+        &mut s,
+        MERGE_ZONES,
+        &json!({
+            "board": board,
+            "expected_revision": s.revision(),
+            "zones": [tied_id, untied_id],
+        }),
+    )
+    .to_string();
+    assert!(merge_err.contains("tied to the Board Outline"), "{merge_err}");
+
+    // Copy zone to another layer keeps the valid outline tie and round-trips in format 95.
+    let copied = s
+        .apply(
+            COPY_ZONE,
+            &json!({
+                "board": board,
+                "expected_revision": s.revision(),
+                "zone": tied_id,
+                "layers": [back],
+            }),
+        )
+        .unwrap();
+    assert_eq!(copied["zones"]["created"].as_array().unwrap().len(), 1);
+    let tied_zones: Vec<_> = view(&s).zones().iter().filter(|z| z.outline_tie == Some(OutlineTie { pullback_nm: 500_000 })).collect();
+    assert_eq!(tied_zones.len(), 2);
+    let docs = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(encode_documents(decode_documents(&docs).unwrap()).unwrap(), docs);
+
+    // Put a tied zone on both layers, then split by layer: both resulting zones keep the tie.
+    let multi_layers = if front < back { vec![front, back] } else { vec![back, front] };
+    s.apply(
+        SET_ZONE,
+        &json!({
+            "board": board,
+            "expected_revision": s.revision(),
+            "zone": tied_id,
+            "layers": multi_layers,
+        }),
+    )
+    .unwrap();
+    s.apply(
+        SPLIT_ZONE,
+        &json!({
+            "board": board,
+            "expected_revision": s.revision(),
+            "zone": tied_id,
+            "by_layer": true,
+        }),
+    )
+    .unwrap();
+    assert_eq!(view(&s).zones().iter().filter(|z| z.outline_tie == Some(OutlineTie { pullback_nm: 500_000 })).count(), 3);
+    let docs = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(encode_documents(decode_documents(&docs).unwrap()).unwrap(), docs);
+}
+
+/// Rounding corners on a Board Outline with an outline-tied plane is refused in both `dry_run`
+/// and commit (because tied planes require a straight-edge Board Outline), while chamfering stays
+/// straight and regenerates the tied plane atomically.
+#[test]
+fn tied_plane_refuses_rounded_board_outline_corners() {
+    use crate::board::drawing::EDIT_OUTLINE_CORNERS;
+
+    let (mut s, layer, _, _) = fixture();
+    let board = view(&s).target.board;
+    let outline_id = drawing(&mut s, &STOCK, true);
+
+    let mut args = params(&s, layer, Options::default());
+    args["pullback_nm"] = json!(500_000);
+    args["tie_to_outline"] = json!(true);
+    let review = preview(&mut s, &args);
+    accept(&mut s, args, &review);
+    let before_points = view(&s).zones()[0].points.clone();
+
+    for dry_run in [true, false] {
+        let err = refuses(
+            &mut s,
+            EDIT_OUTLINE_CORNERS,
+            &json!({
+                "board": board,
+                "expected_revision": s.revision(),
+                "drawing": outline_id,
+                "style": "round",
+                "size_nm": 2_000_000,
+                "corners": [0],
+                "dry_run": dry_run,
+            }),
+        )
+        .to_string();
+        assert!(err.contains("curved"), "dry_run={dry_run}: {err}");
+        assert_eq!(view(&s).zones()[0].points, before_points);
+    }
+
+    // Chamfering produces straight edges and regenerates the tied plane in one undo step.
+    s.apply(
+        EDIT_OUTLINE_CORNERS,
+        &json!({
+            "board": board,
+            "expected_revision": s.revision(),
+            "drawing": outline_id,
+            "style": "chamfer",
+            "size_nm": 2_000_000,
+            "corners": [0],
+        }),
+    )
+    .unwrap();
+    assert_eq!(view(&s).zones()[0].points.len(), 5);
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(view(&s).zones()[0].points, before_points);
+}
+
+/// Breaking an outline tie changes the `pcb.census` zones digest even though the zone polygon is
+/// unchanged.
+#[test]
+fn tied_plane_changes_census_zone_digest_when_tie_breaks() {
+    use crate::board::census::CENSUS;
+    use crate::board::zones::SET_ZONE;
+
+    let (mut s, layer, _, _) = fixture();
+    let board = view(&s).target.board;
+    drawing(&mut s, &STOCK, true);
+
+    let mut args = params(&s, layer, Options::default());
+    args["pullback_nm"] = json!(500_000);
+    args["tie_to_outline"] = json!(true);
+    let review = preview(&mut s, &args);
+    let zone_id = accept(&mut s, args, &review).zone;
+
+    let before_points = view(&s).zones()[0].points.clone();
+    let tied_digest = s.apply(CENSUS, &json!({"board": board})).unwrap()["digests"]["zones"].clone();
+
+    s.apply(SET_ZONE, &json!({"board": board, "expected_revision": s.revision(), "zone": zone_id, "outline_tie": null})).unwrap();
+    assert_eq!(view(&s).zones()[0].points, before_points);
+    let broken_digest = s.apply(CENSUS, &json!({"board": board})).unwrap()["digests"]["zones"].clone();
+    assert_ne!(tied_digest, broken_digest);
 }

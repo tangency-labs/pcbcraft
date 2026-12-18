@@ -49,6 +49,7 @@ pub(super) struct PreviewCache {
     revision: u64,
     pub(super) thickness: Thickness,
     stock: BoardMesh,
+    pub(super) meshes: Option<super::components::MeshCache>,
     bodies: Option<(u64, Arc<super::components::Bodies>)>,
     base: Option<(u128, Visibility, Bounds, GpuScene)>,
     artwork: [Option<(ArtworkKey, Vec<u8>)>; 4],
@@ -78,6 +79,7 @@ impl PreviewCache {
             revision,
             thickness,
             stock,
+            meshes: super::components::MeshCache::open(),
             bodies: None,
             base: None,
             artwork: Default::default(),
@@ -96,13 +98,22 @@ impl PreviewCache {
         project: &Project,
         catalog: &pcbcraft_engine::library::sources::Catalog,
         previous: Option<&super::components::Bodies>,
+        progress: impl FnMut(&super::components::Bodies),
     ) -> Arc<super::components::Bodies> {
         if let Some((generation, bodies)) = &self.bodies
             && *generation == catalog.generation()
         {
             return Arc::clone(bodies);
         }
-        let bodies = Arc::new(super::components::Bodies::build(project, catalog, &self.stock, self.thickness.nm(), previous));
+        let bodies = Arc::new(super::components::Bodies::build(
+            project,
+            Some(catalog),
+            &self.stock,
+            self.thickness.nm(),
+            previous,
+            self.meshes.as_ref(),
+            progress,
+        ));
         if bodies.skipped > 0 {
             crate::diagnostics::skipped_models(self.revision, bodies.skipped);
         }

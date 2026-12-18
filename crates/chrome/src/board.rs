@@ -736,6 +736,28 @@ pub struct GraphicDrawing {
 }
 
 impl GraphicDrawing {
+    /// Draw a footprint path in its layer pass, preserving the selection tint.
+    pub fn paint(&self, context: &Painter, emphasized: bool) {
+        let width = match self.style {
+            GraphicStyle::Fabrication => 0.8,
+            GraphicStyle::Silkscreen => 1.2,
+            GraphicStyle::Courtyard => 0.7,
+        };
+        let base = self.color.unwrap_or_else(|| graphic_color(self.style));
+        let color = copper_emphasis(base, emphasized.then_some(true));
+        match self.stroke_width {
+            Some(width) => GraphicDrawing::paint_physical(context, &self.points, &self.triangles, self.closed, width, color),
+            None => {
+                let stroke = Stroke::new(width, color);
+                context.add(if self.closed {
+                    egui::Shape::closed_line(self.points.clone(), stroke)
+                } else {
+                    egui::Shape::line(self.points.clone(), stroke)
+                });
+            }
+        }
+    }
+
     /// Paint a triangulated fill followed by its optional physical outline.
     pub fn paint_physical(p: &Painter, points: &[Pos2], triangles: &[[u32; 3]], closed: bool, width: f32, color: Color32) {
         if !triangles.is_empty() {
@@ -799,13 +821,15 @@ pub struct EditorReference<'a> {
     pub shift: egui::Vec2,
     /// Font size in points, normally from [`editor_reference_size`].
     pub size: f32,
+    /// Clockwise screen angle in radians.
+    pub angle: f32,
 }
 
 impl<'a> EditorReference<'a> {
     /// A label at the default anchor and the zoom-independent body font size, for previews
     /// that have no board camera.
     pub fn fixed(text: &'a str) -> Self {
-        Self { text, shift: egui::Vec2::ZERO, size: Tokens::plain().font_body }
+        Self { text, shift: egui::Vec2::ZERO, size: Tokens::plain().font_body, angle: 0. }
     }
 }
 
@@ -832,7 +856,13 @@ fn reference_anchor(bounds: Rect, shift: egui::Vec2) -> Pos2 {
 /// Hit bounds for the editor-only reference, using the same font and anchor as its painter.
 pub fn footprint_reference_bounds(p: &Painter, bounds: Rect, reference: EditorReference<'_>) -> Rect {
     let size = p.layout_no_wrap(reference.text.to_owned(), FontId::proportional(reference.size), canvas_scheme::active().text).size();
-    Align2::CENTER_BOTTOM.anchor_size(reference_anchor(bounds, reference.shift), size)
+    editor_label_rect(reference_anchor(bounds, reference.shift), size, reference.angle)
+}
+
+fn editor_label_rect(anchor: Pos2, size: egui::Vec2, angle: f32) -> Rect {
+    let (sin, cos) = angle.sin_cos();
+    let rotated = size * cos.abs() + vec2(size.y, size.x) * sin.abs();
+    Align2::CENTER_BOTTOM.anchor_size(anchor, rotated)
 }
 
 /// Paint physical land contours and plated drills at their projected dimensions, with separate
@@ -918,24 +948,7 @@ pub fn footprint_in_bounds(
     let ink = copper_emphasis(pads.first().and_then(|pad| pad.color).unwrap_or(copper), (selected || highlighted).then_some(true));
     let context = context_painter(p, copper_focused);
     for graphic in graphics.iter().filter(|graphic| !graphic.reference || reference_overview.is_none()) {
-        let width = match graphic.style {
-            GraphicStyle::Fabrication => 0.8,
-            GraphicStyle::Silkscreen => 1.2,
-            GraphicStyle::Courtyard => 0.7,
-        };
-        let base = graphic.color.unwrap_or_else(|| graphic_color(graphic.style));
-        let color = copper_emphasis(base, (selected || highlighted).then_some(true));
-        match graphic.stroke_width {
-            Some(width) => GraphicDrawing::paint_physical(&context, &graphic.points, &graphic.triangles, graphic.closed, width, color),
-            None => {
-                let stroke = Stroke::new(width, color);
-                context.add(if graphic.closed {
-                    egui::Shape::closed_line(graphic.points.clone(), stroke)
-                } else {
-                    egui::Shape::line(graphic.points.clone(), stroke)
-                });
-            }
-        }
+        graphic.paint(&context, selected || highlighted);
     }
     if let Some(label) = reference_overview {
         context.add(label);
@@ -958,13 +971,17 @@ pub fn footprint_in_bounds(
             context.text(pad.center + offset, align, &pad.number, FontId::proportional(t.font_small), s.text);
         }
     }
-    context.text(
-        reference_anchor(bounds, reference.shift),
-        Align2::CENTER_BOTTOM,
-        reference.text,
-        FontId::proportional(reference.size),
-        copper_emphasis(s.text, (selected || highlighted).then_some(true)),
-    );
+    let anchor = reference_anchor(bounds, reference.shift);
+    let font = FontId::proportional(reference.size);
+    let color = copper_emphasis(s.text, (selected || highlighted).then_some(true));
+    if reference.angle == 0. {
+        context.text(anchor, Align2::CENTER_BOTTOM, reference.text, font, color);
+    } else {
+        let galley = context.layout_no_wrap(reference.text.to_owned(), font, color);
+        let center = editor_label_rect(anchor, galley.size(), reference.angle).center();
+        let at = center - galley.rect.center().to_vec2();
+        context.add(egui::epaint::TextShape::new(at, galley, color).with_angle_and_anchor(reference.angle, Align2::CENTER_CENTER));
+    }
 }
 
 /// Paint footprint pads that carry copper lands in an earlier pass than their footprint, such

@@ -559,6 +559,32 @@ fn journal_with(dir: &Path, edits: usize) -> (EditJournal, Vec<Documents>) {
     (journal, states)
 }
 
+/// Packing and matching checksums alone do not prove a project will open on restart.
+#[test]
+fn only_loadable_matching_snapshots_replace_the_recorded_pair() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut journal, states) = journal_with(dir.path(), 1);
+    let snapshot = entry_file(dir.path(), "entry", "pc");
+    let log = entry_file(dir.path(), "entry", "journal");
+    let original = (fs::read(&snapshot).unwrap(), fs::read(&log).unwrap());
+    let mut invalid = states[1].clone();
+    invalid.insert(pcbcraft_engine::persistence::ENTRY_POINT.to_owned(), b"{}".to_vec());
+    let packed = encode_packed_documents(invalid.clone()).unwrap();
+    assert!(journal.rebase_packed(invalid, &packed).is_err());
+    let valid = encode_packed_documents(states[1].clone()).unwrap();
+    assert!(journal.rebase_packed(states[0].clone(), &valid).is_err());
+    assert!(journal.rebase_packed(states[1].clone(), &valid[..valid.len() / 2]).is_err());
+    assert_eq!((fs::read(&snapshot).unwrap(), fs::read(&log).unwrap()), original);
+    let recovered = recover(dir.path(), "entry").unwrap();
+    assert_eq!(recovered.documents, states[1]);
+    assert_eq!(recovered.commands.len(), 1);
+
+    journal.rebase_packed(states[1].clone(), &valid).unwrap();
+    let recovered = recover(dir.path(), "entry").unwrap();
+    assert_eq!(recovered.documents, states[1]);
+    assert!(recovered.commands.is_empty());
+}
+
 /// A record cut short by a crash is dropped and the edits before it are kept.
 #[test]
 fn a_torn_last_record_is_dropped() {
@@ -598,8 +624,12 @@ fn a_record_from_another_state_stops_replay() {
     let (mut journal, states) = journal_with(dir.path(), 2);
     let edit =
         CommittedEdit { command: "project.rename".to_owned(), params: json!({}), revision: 99, project: decode_documents(&states[0]).unwrap() };
-    let foreign =
-        frame(&encode_record(&edit, &states[0], &documents_sha256(&states[0]), &states[1], &documents_sha256(&states[1])).unwrap()).unwrap();
+    let foreign = frame(
+        &encode_record(&edit, &states[0], &documents_sha256(&states[0]), &states[1], &documents_sha256(&states[1]), MAX_FRAME_BYTES)
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
     let file = journal.file.as_mut().unwrap();
     file.seek(SeekFrom::End(0)).unwrap();
     file.write_all(&foreign).unwrap();
@@ -814,6 +844,81 @@ fn limited_journal(dir: &Path, limit: u64) -> (Session, EditJournal) {
 /// The size of the entry's journal file.
 fn journal_len(dir: &Path) -> u64 {
     fs::metadata(entry_file(dir, "entry", "journal")).unwrap().len()
+}
+
+/// At the exact frame limit an edit stays in the journal. One byte less must snapshot
+/// the edit immediately, including when only the metadata pushes it over the limit.
+#[test]
+fn a_single_oversized_edit_is_recoverable_before_and_after_the_next_edit() {
+    for fits in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut journal, states) = journal_with(dir.path(), 2);
+        let undo = CommittedEdit { command: "edit.undo".into(), params: json!({}), revision: 4, project: decode_documents(&states[1]).unwrap() };
+        let payload = encode_record(&undo, &states[2], &journal.sha256, &states[1], &documents_sha256(&states[1]), MAX_FRAME_BYTES).unwrap().unwrap();
+        let limit = if fits { payload.len() } else { payload.len() - 1 };
+        journal.append_with_frame_limit(&undo, states[1].clone(), limit).unwrap();
+        let recovered = recover(dir.path(), "entry").unwrap();
+        assert_eq!(recovered.documents, states[1]);
+        assert_eq!(recovered.commands.len(), if fits { 3 } else { 0 });
+        assert_eq!(recovered.stop, None);
+
+        let redo = CommittedEdit { command: "edit.redo".into(), params: json!({}), revision: 5, project: decode_documents(&states[2]).unwrap() };
+        journal.append(&redo, states[2].clone()).unwrap();
+        let recovered = recover(dir.path(), "entry").unwrap();
+        assert_eq!(recovered.documents, states[2]);
+        assert_eq!(recovered.commands.len(), if fits { 4 } else { 1 });
+        assert_eq!(recovered.stop, None);
+    }
+}
+
+/// A failed staging attempt leaves the last flushed pair available for a smaller delta.
+#[test]
+fn failed_oversized_snapshot_keeps_the_append_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut journal, states) = journal_with(dir.path(), 2);
+    let undo = CommittedEdit { command: "edit.undo".into(), params: json!({}), revision: 4, project: decode_documents(&states[0]).unwrap() };
+    faults::arm(dir.path(), Fault::Publish, 1);
+    assert_eq!(journal.append_with_frame_limit(&undo, states[0].clone(), 4).unwrap_err(), "The recovery file could not be staged.");
+    assert_eq!(recover(dir.path(), "entry").unwrap().documents, states[2]);
+
+    let redo = CommittedEdit { command: "edit.redo".into(), params: json!({}), revision: 5, project: decode_documents(&states[1]).unwrap() };
+    journal.append(&redo, states[1].clone()).unwrap();
+    let recovered = recover(dir.path(), "entry").unwrap();
+    assert_eq!(recovered.documents, states[1]);
+    assert_eq!(recovered.commands.len(), 3);
+    assert_eq!(recovered.stop, None);
+}
+
+/// A no-op cannot repair the warning. A successful oversized retry clears the live
+/// fault while sync still reports the earlier failed publication once.
+#[test]
+fn committed_snapshot_repairs_the_live_fault() {
+    let dir = tempfile::tempdir().unwrap();
+    let recorder = JournalRecorder::start(dir.path().to_path_buf(), "entry".to_owned()).unwrap();
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"name":"Before"})).unwrap();
+    let base = session.snapshot().unwrap();
+    recorder.opened(base.clone());
+    recorder.sync().unwrap();
+    session.apply("project.rename", &json!({"name":"After"})).unwrap();
+    let edit =
+        || CommittedEdit { command: "project.rename".into(), params: json!({"name":"After"}), revision: 2, project: session.snapshot().unwrap() };
+    faults::arm(dir.path(), Fault::Oversize, 1);
+    faults::arm(dir.path(), Fault::Publish, 1);
+    recorder.committed(edit());
+    assert!(recorder.sync().is_err());
+    assert!(recorder.fault().is_some());
+    recorder.committed(CommittedEdit { command: "edit.undo".into(), params: json!({}), revision: 3, project: base });
+    recorder.sync().unwrap();
+    assert!(recorder.fault().is_some());
+    faults::arm(dir.path(), Fault::Oversize, 1);
+    recorder.committed(edit());
+    recorder.sync().unwrap();
+    assert!(recorder.fault().is_none());
+    recorder.finish().unwrap();
+    let recovered = recover(dir.path(), "entry").unwrap();
+    assert_eq!(recovered.project.name, "After");
+    assert!(recovered.commands.is_empty());
 }
 
 /// The journal has a size limit: the edit that takes it past the limit becomes a new snapshot
@@ -1558,6 +1663,8 @@ fn a_failed_first_flush_is_reported_and_later_edits_are_recovered() {
         let second = EditJournal::create(dir.path(), "entry", Documents::new()).unwrap_err();
         assert_eq!(second, "Recovery entry `entry` is in use by another session.", "flush {nth}");
         session.apply("project.rename", &json!({"name":"Recreated"})).unwrap();
+        recorder.sync().unwrap();
+        assert!(recorder.fault().is_none(), "the closed journal was successfully replaced");
         session.apply("project.rename", &json!({"name":"After"})).unwrap();
         session.observe_edits(None);
         Arc::into_inner(recorder).unwrap().finish().unwrap();

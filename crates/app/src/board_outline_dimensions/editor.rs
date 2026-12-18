@@ -49,6 +49,7 @@ enum Field {
     Diameter,
     Length,
     Radius,
+    Fillet(usize),
     Width,
     Height,
     Edge(usize),
@@ -60,6 +61,7 @@ impl Field {
     fn names(self) -> (String, String) {
         match self {
             Self::Length => ("Outline length".into(), "length".into()),
+            Self::Fillet(i) => ("Outline corner radius".into(), format!("fillet:{i}")),
             Self::Radius => ("Outline radius".into(), "radius".into()),
             Self::Diameter => ("Outline diameter".into(), "diameter".into()),
             Self::Width => ("Outline width".into(), "width".into()),
@@ -105,7 +107,8 @@ impl Editor {
         self.picked = self.picked.filter(|(s, _)| Some(*s) == source);
         let handle = dragging.or_else(|| self.picked.map(|(_, h)| h));
         let edge = if let Some(Handle::Edge(i)) = handle { Some(i) } else { None };
-        let placed = if drawing.closed { layout(&drawing.points, edge, unit, screen, measure) } else { Default::default() };
+        let placed =
+            if drawing.closed && drawing.arcs.is_empty() { layout(&drawing.points, edge, unit, screen, measure) } else { Default::default() };
         let mut targets = Vec::new();
         let mut add = |field, a, b, chip: Rect, text: String| {
             let frame = sketch::linear(a, b);
@@ -153,11 +156,13 @@ impl Editor {
             );
             targets.push((Field::Diameter, bounds, text, Some((id, frame))));
         }
-        if let Some(arc) = drawing.single_arc() {
-            let center = screen(drawing.arcs[0].center);
+        let bend = edge.filter(|&i| super::solver::tangent_corner(drawing, i)).and_then(|i| drawing.arcs.iter().find(|a| a.edge == i));
+        if let Some(arc) = drawing.single_arc().or_else(|| bend.and_then(|a| drawing.arc_geometry(a).ok())) {
+            let field = bend.map_or(Field::Radius, |a| Field::Fillet(a.edge));
+            let center = screen(bend.unwrap_or(&drawing.arcs[0]).center);
             let text = units::edit_label(arc.radius().round() as i64, unit);
             let label = format!("R {text}");
-            let id = ui.scope_id().with(("outline-radius", drawing.id));
+            let id = ui.scope_id().with(("outline-radius", drawing.id, field));
             let start = screen(arc.start_point()) - center;
             let clockwise = (arc.direction() == pcbcraft_engine::board::arc::Direction::Clockwise) != camera.mirrored();
             let angle = if clockwise { start.angle() } else { (screen(arc.end_point()) - center).angle() };
@@ -171,7 +176,7 @@ impl Editor {
             let initial =
                 Rect::from_center_size(center + (screen(arc.midpoint()) - center).normalized() * (start.length() + size.x * 0.6 + 18.), size);
             let bounds = sketch::show(ui, &p, id, radial, initial, &label, source.is_some() && self.draft.is_none());
-            targets.push((Field::Radius, bounds, text, Some((id, radial))));
+            targets.push((field, bounds, text, Some((id, radial))));
         }
         if drawing.closed
             && let Some(Handle::Vertex(n)) = handle
@@ -183,7 +188,16 @@ impl Editor {
                 && canvas.double_clicked()
                 && canvas.interact_pointer_pos().is_some_and(|pos| pos.distance(at) <= 8.)
             {
-                out.outline_corners = Some(crate::board_outline_corners::OpenRequest { source, drawing: drawing.id, corners: Some(vec![n]) });
+                out.outline_corners = Some(crate::board_outline_corners::OpenRequest {
+                    style: pcbcraft_engine::board::drawing::CornerStyle::Chamfer,
+                    source,
+                    drawing: drawing.id,
+                    corners: Some(vec![n]),
+                });
+                return;
+            }
+            if !drawing.arcs.is_empty() {
+                self.draft = None;
                 return;
             }
             let room = measure("Y  0").y + 4.;
@@ -225,7 +239,7 @@ impl Editor {
                 .accessible_name(format!("Edit {name}"));
             let prefix = match field {
                 Field::Width | Field::Height => "outline_label",
-                Field::Length | Field::Radius | Field::Diameter | Field::Edge(_) | Field::Coordinate(..) => "outline_dimension",
+                Field::Fillet(_) | Field::Length | Field::Radius | Field::Diameter | Field::Edge(_) | Field::Coordinate(..) => "outline_dimension",
             };
             automation::publish(ui, &hit, format!("{prefix}:{}:{}:{key}", source.view().0, drawing.id));
             if let Some((id, frame)) = placement {
@@ -252,6 +266,7 @@ impl Draft {
         let value = units::parse_length(&self.text, self.unit).map_err(|e| e.to_string())?;
         let anchor = Anchor::Start;
         let (edit, mut params) = match self.field {
+            Field::Fillet(i) => return super::solver::fillet(view, drawing, i, value).map(Preview::Shape),
             Field::Length | Field::Radius => return super::solver::resize(drawing, 0, value).map(Preview::Shape),
             Field::Edge(i) if !drawing.closed => return super::solver::resize(drawing, i, value).map(Preview::Shape),
             Field::Diameter => return super::solver::circle(view, drawing, value).map(Preview::Shape),
@@ -340,6 +355,11 @@ impl Draft {
                     let c = camera.screen(center, rect);
                     let r = c.distance(camera.screen(next.points[0], rect));
                     painter.circle_stroke(c, r, stroke);
+                } else if next.closed && !next.arcs.is_empty() {
+                    painter.add(egui::Shape::closed_line(
+                        crate::board_outline_corners::render_points(next).into_iter().map(|pt| camera.screen(pt, rect)).collect(),
+                        stroke,
+                    ));
                 } else {
                     painter.add(egui::Shape::line(next.points.iter().map(|&pt| camera.screen(pt, rect)).collect(), stroke));
                 }

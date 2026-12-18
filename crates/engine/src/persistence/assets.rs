@@ -89,10 +89,49 @@ pub(super) fn model_bytes<'a>(entries: impl Iterator<Item = (&'a str, usize)>) -
     entries.filter(|(path, _)| is_model_asset_path(path)).map(|(_, size)| size).sum()
 }
 
+/// Only STEP payloads referenced by a footprint body participate in model recovery.
+pub(crate) fn footprint_steps(definition: &crate::board::definition::FootprintDefinition) -> impl Iterator<Item = &String> {
+    footprint_models(definition).map(|asset| &asset.path)
+}
+
+pub(crate) fn footprint_models(
+    definition: &crate::board::definition::FootprintDefinition,
+) -> impl Iterator<Item = &crate::board::footprint_assets::Asset> {
+    use crate::board::footprint_assets::{MediaType, Storage};
+    definition.assets.iter().filter(|a| {
+        a.storage == Storage::Packaged
+            && a.media_type == MediaType::Step
+            && a.path == model_asset_path(&a.sha256)
+            && definition.imported_body_models.iter().any(|body| body.asset.as_ref() == Some(&a.id))
+    })
+}
+
+/// Keep imported bodies independent of changes to the library's Link/Embed preferences.
+pub(crate) fn packaged_steps(project: &crate::Project) -> std::collections::BTreeSet<String> {
+    let parts = project
+        .components
+        .values()
+        .filter_map(|component| component.part.as_ref())
+        .chain(project.assembly_variants.iter().flat_map(|variant| variant.substitutions.values()));
+    project
+        .board
+        .definitions
+        .values()
+        .chain(project.schematic_packages.definitions.values())
+        .chain(parts.flat_map(|selection| selection.resolved.footprints.values()))
+        .flat_map(|definition| footprint_steps(definition).cloned())
+        .chain(project.local_library.footprints().flatten().flat_map(|fp| footprint_steps(&fp).cloned().collect::<Vec<_>>()))
+        .collect()
+}
+
 /// Require the declared content address and a project payload for every packaged asset.
 /// Library-relative files need not be available offline; payload bytes are checked separately.
 pub(crate) fn check_references(definition: &crate::board::definition::FootprintDefinition, payloads: &Payloads) -> Result<(), String> {
     for asset in &definition.assets {
+        if asset.media_type == crate::board::footprint_assets::MediaType::Step && asset.path == model_asset_path(&asset.sha256) {
+            // Like pinned STEP records, the footprint can outlive missing geometry.
+            continue;
+        }
         if asset.storage == crate::board::footprint_assets::Storage::Packaged
             && (asset.path.strip_prefix("assets/") != Some(asset.sha256.as_str()) || !payloads.contains_key(&asset.path))
         {

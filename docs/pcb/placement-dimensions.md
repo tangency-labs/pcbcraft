@@ -257,8 +257,9 @@ reference intent or exact lineage. A board whose rules set a minimum solder mask
 sliver saves as `pcbcraft-board/88` instead, which accepts all of these. A board set to
 [Keep layout](#keep-layout) saves as `pcbcraft-board/90`, which accepts all of these too; a
 board with Least movement does not store the setting and keeps its format and bytes.
-An outline-tied plane takes precedence in `pcbcraft-board/94`, which also accepts all
-these records. Without the newer features or a slanted edge, via stitch groups save
+An outline-tied plane takes precedence in `pcbcraft-board/95` (and readable reference text in
+`pcbcraft-board/94`), both of which also accept all these records. Without the newer features
+or a slanted edge, via stitch groups save
 as `pcbcraft-board/86`, then drawing arcs as `pcbcraft-board/85`, then
 reference intent as `pcbcraft-board/83` (or `pcbcraft-board/84` with exact
 lineage), ahead of the driving formats. Otherwise a board with a driving dimension
