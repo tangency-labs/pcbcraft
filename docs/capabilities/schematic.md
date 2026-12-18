@@ -6,7 +6,7 @@
 
 - Up to 64 flat or hierarchical sheets with create/rename/delete and A4–A0 landscape/portrait paper
   (sheet Properties, Browser **Paper** menu or `sheet.set_page`), drawn on a uniform theme-following
-  canvas by default with a frame (sheet Properties, Browser **Frame** menu or `sheet.set_template`):
+  canvas by default (under a shared Craft theme, an opaque sheet with a shadow over the theme's backdrop) with a frame (sheet Properties, Browser **Frame** menu or `sheet.set_template`):
   the Default border, zone markers and parameter-filled title block, or a plain border.
 - Appearance preferences offer optional paper shading and per-theme sheet/canvas colours, while the
   canvas around it stays editable and keeps its grid unless **Show grid outside paper** is off.
@@ -43,6 +43,12 @@
   quarter-turn rotation and alignment, edited in Properties, moved, rotated, mirrored, deleted,
   copied across sheets and exported to PDF through shared GUI/MCP commands and a Text selection
   filter. See [text notes](../schematic/sheet-text.md).
+- Standalone lines and rectangles on sheets (Capture → Line and Rectangle) with no electrical
+  meaning: solid, dashed or dotted at 0.01–2 mm, picked below electrical objects, dragged by their
+  line or handles, edited in Properties, moved, mirrored, deleted, copied across sheets, imported
+  from KiCad sheet polylines and rectangles and exported to PDF through shared GUI/MCP commands
+  and a Graphics selection filter. Circles, arcs and fills are not available. See
+  [lines and rectangles](../schematic/sheet-graphics.md).
 - M/Disconnect and Move picks a selected or hovered symbol and preserves old wiring for replacement.
 - M moves a selected whole wire or mixed group while disconnecting contacts to unselected objects
   and preserving internal connections/no-connect markers.
@@ -50,6 +56,13 @@
 - Modify menu and canvas context menu Align and Distribute line up or space selected symbols on the grid in one undo step,
   moving ground stubs with their symbols, sliding T-junctions along rails and refusing connectivity
   changes unless MCP allows them. See [align and distribute symbols](../schematic/align-distribute.md).
+- **Label Pins…** in the Modify menu and the symbol's context menu, and `schematic.label_pins`, add a
+  short wire and a local, global or hierarchical label to many pins of one symbol in one undo step.
+  Connected, no-connect and blocked pins are left alone and names that join nets are listed. See
+  [label pins](../schematic/label-pins.md).
+- `schematic.place_fields` (MCP) moves reference and value text that covers parts, pins, wires,
+  labels or other text to a clear spot around its symbol in one undo step, and reports text with no
+  clear spot; `dry_run` previews it. See [place symbol fields](../schematic/place-fields.md).
 - Drawing-bound overlap warnings with compact amber counts, reference tooltips and a right-click
   chooser for hidden symbols; agents read the same groups with
   [`schematic.check_overlaps`](../automation/board-commands.md#overlapping-symbols).
@@ -62,6 +75,8 @@
   cut relocation, stable cached previews and pan/zoom.
 - A read-only list of nets that cross sheets, with pages and how each arrives (Net Inspector
   **Across sheets**, `nets.sheet_overview`).
+- Optional [page references](../schematic/page-references.md) beside global labels, hierarchical
+  labels and sheet pins, on the canvas and as links in the project PDF.
 - A read-only, paged list of one sheet's items, optionally only those in a rectangle and of chosen
   kinds, each as project inspection reports it (`schematic.inspect_sheet`; see
   [sheet inspection](../automation/board-commands.md#sheet-inspection)).
@@ -89,6 +104,9 @@
 - Slice, Heal and Delete in the ribbon.
 - Contextual Break releases one or both attached ends, with free movement of detached straight
   pieces, guarded departure and reconnection on return.
+- `schematic.route_wire` (MCP) joins two pins with a wire routed around symbol bodies, labels,
+  other pins and wires, reports each crossing it makes and whether it joins two named nets, and
+  refuses when no clear route exists near the pins; `dry_run` previews the report.
 - **Join at Crossing** on two selected wires connects them at one ordinary crossing with a
   junction, after a preview of the nets that join (`schematic.join_wires`, with `dry_run`).
 - A selected wire’s **Net appearance** in Properties sets the color and width for all wires on
@@ -178,11 +196,12 @@
 
 ## Implementation notes
 
-The engine can produce a [vector schematic PDF](../manufacturing/schematic-pdf.md) of one sheet
+**File → Export Schematic PDF…** and `schematic.export_pdf` produce a
+[vector schematic PDF](../manufacturing/schematic-pdf.md) of one sheet
 or all project sheets in hierarchy order, with searchable text at each sheet's
 saved paper size. A project PDF includes hierarchy bookmarks and internal
 sheet and net navigation links. Monochrome and colour print styles are
-independent of the editor theme. There is no export action in the UI or MCP yet.
+independent of the editor theme.
 
 [Intentional no-connect markers](../schematic/no-connect-markers.md) attach to logical part
 terminals and open wire ends through Q, Capture and context actions. They follow
@@ -194,10 +213,14 @@ findings, including unmarked dangling wire ends. Marker edits preserve the actua
 netlist and physical DRC findings. Marked targets block new wires and endpoint
 attachments through both GUI and MCP until the mark is removed; automatic wire
 hover/start is suppressed throughout their magnetic target area. The on-demand ERC report
-(**Analyze → ERC**, `schematic.run_erc`/`schematic.erc_report`) runs a shared rule registry whose
-only rule so far is this no-connect check; the symmetric default [pin-type conflict table](../schematic/erc-pin-conflict-table.md)
-is defined as engine data, while per-net type-conflict/power-driver evaluation, project storage, GUI grid editing and incremental scheduling remain
-with #47/#245/#243.
+(**Analyze → ERC**, `schematic.run_erc`/`schematic.erc_report`) runs the no-connect check, the
+[bus name and entry check](../schematic/net-labels.md#bus-wires-and-entries) and an
+[unmatched hierarchical label check](../schematic/hierarchical-sheets.md) for labels on sheets
+without a parent placement. The symmetric default
+[pin-type conflict table](../schematic/erc-pin-conflict-table.md) is engine data only.
+Independent parent sheet-pin mismatch checks, per-net type-conflict and power-driver evaluation,
+boundary direction checks, duplicate child sheet-name checks, project storage, GUI grid editing
+and incremental scheduling remain follow-up work (#47/#245/#243).
 
 [Shared readable net names](../schematic/net-labels.md#generated-names-and-copper-labels)
 cover schematic browsing, Rules, PCB inspection and fitted pad/via/track overlays.

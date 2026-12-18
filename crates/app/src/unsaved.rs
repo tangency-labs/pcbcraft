@@ -23,6 +23,9 @@ pub(crate) enum Then {
     OpenExample(&'static str),
     #[cfg(not(target_arch = "wasm32"))]
     ImportKiCad,
+    /// Pick a project to start a new one from.
+    #[cfg(not(target_arch = "wasm32"))]
+    NewFromTemplate,
     /// Capture the chosen path so a save can reorder history without changing the destination.
     #[cfg(not(target_arch = "wasm32"))]
     OpenRecent(std::path::PathBuf),
@@ -68,6 +71,7 @@ impl PcbApp {
     pub(crate) fn unless_unsaved(&mut self, then: Then, ctx: &egui::Context) {
         self.dismiss_library_pin_remap();
         if self.files.dirty(&self.session) {
+            self.dismiss_unapplied_preferences();
             self.dialog = Dialog::SaveChanges(then);
         } else {
             self.carry_on(then, ctx);
@@ -97,6 +101,7 @@ impl PcbApp {
     pub(super) fn begin_project_close(&mut self, ctx: &egui::Context) {
         self.dismiss_library_pin_remap();
         if self.library_editors.unsaved() || self.library_editors.busy() {
+            self.dismiss_unapplied_preferences();
             self.dialog = Dialog::LibraryClose(None);
             ctx.send_viewport_cmd_to(crate::editor_windows::viewport(self.views.main), ViewportCommand::Focus);
             return;
@@ -109,6 +114,7 @@ impl PcbApp {
             self.waiting = Some(Waiting::ToDecide(Then::Close));
             self.file_notice = Some("PCBCraft will close when the file operation finishes".to_owned());
         } else if self.files.dirty(&self.session) {
+            self.dismiss_unapplied_preferences();
             ctx.send_viewport_cmd_to(crate::editor_windows::viewport(self.views.main), ViewportCommand::Focus);
             self.dialog = Dialog::SaveChanges(Then::Close);
         } else {
@@ -120,8 +126,9 @@ impl PcbApp {
     /// unsaved. A close that was waiting to decide asks now when there is. After a Save answer,
     /// unsaved work left behind (a cancelled or failed save, or edits made while it ran) keeps the
     /// project open; the save's own status explains why. After Don't Save, carry on regardless.
-    /// If the delayed prompt displaces a remap form, retire its captured review. An open report
-    /// draft holds the action until its own Close or Escape, so the action never discards it.
+    /// If the delayed prompt displaces Preferences, roll back unapplied shortcuts. If it displaces
+    /// a remap form, retire its captured review. An open report draft holds the action until its
+    /// own Close or Escape, so the action never discards it.
     pub(crate) fn finish_waiting(&mut self, ctx: &egui::Context) {
         if self.files.busy() || matches!(self.dialog, Dialog::Report(_)) {
             return;
@@ -138,6 +145,7 @@ impl PcbApp {
         if !self.files.dirty(&self.session) {
             self.carry_on(then, ctx);
         } else if ask {
+            self.dismiss_unapplied_preferences();
             self.dismiss_library_pin_remap();
             self.dialog = Dialog::SaveChanges(then);
         }
@@ -191,7 +199,9 @@ impl PcbApp {
             Then::Open => self.pick_project_file(ctx),
             Then::OpenExample(id) => self.begin_example_open(id, ctx),
             #[cfg(not(target_arch = "wasm32"))]
-            Then::ImportKiCad => self.pick_kicad_source(ctx),
+            Then::ImportKiCad => self.pick_kicad_source(),
+            #[cfg(not(target_arch = "wasm32"))]
+            Then::NewFromTemplate => self.pick_template(ctx),
             #[cfg(not(target_arch = "wasm32"))]
             Then::OpenRecent(path) => {
                 self.file_notice = None;

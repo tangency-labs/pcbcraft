@@ -14,15 +14,19 @@
 //! body style than the normal one. Buses, bus entries and bus labels join no net and are drawn
 //! after the wiring. The finished project
 //! is checked against KiCad's nets, worked out from the file alone. Sheet text and text boxes
-//! become text notes, one per KiCad text. Drawings and other appearance the native model doesn't hold
-//! are left out and listed in the [`Report`].
+//! become text notes, one per KiCad text, and graphic lines and rectangles become drawings (see
+//! [`drawings`]). Other drawings and appearance the native model doesn't hold are left out and
+//! listed in the [`Report`].
 
 pub mod board;
 mod buses;
+mod drawings;
 pub mod hierarchy;
 mod notes;
 pub mod project_settings;
+pub mod symbol_library;
 mod symbols;
+mod text_variables;
 mod wiring;
 
 #[cfg(test)]
@@ -309,6 +313,21 @@ fn kicad_pin_position(symbol: &PlacedSymbol, at: Point) -> Option<Point> {
     Some(Point { x_nm: symbol.at.x_nm.checked_add(x)?, y_nm: symbol.at.y_nm.checked_sub(y)? })
 }
 
+/// Work completed in the current conversion pass, independent of elapsed time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Progress {
+    Sheet(usize, usize),
+    Symbols(usize, usize),
+    Wires(usize, usize),
+    Labels(usize, usize),
+    CheckSchematic,
+    Models(usize, usize),
+    Footprints(usize, usize),
+    Routes(usize, usize),
+    CheckCopper,
+    Zones,
+}
+
 /// A sheet point as a command parameter.
 fn at(p: Point) -> Value {
     json!({"x_nm": p.x_nm, "y_nm": p.y_nm})
@@ -318,13 +337,22 @@ fn at(p: Point) -> Value {
 /// can't be read or imported exactly; nothing outside the returned value changes either way.
 /// New IDs are seeded by `name` and `text`, so the same input gives the same project.
 pub fn import(text: &str, name: &str) -> Result<Imported, CommandError> {
+    import_with_settings(text, name, None)
+}
+
+/// Import a flat schematic with optional project settings. Electrical variables must be
+/// verifiable from explicitly declared project variables; unsupported contexts are refused.
+pub fn import_with_settings(text: &str, name: &str, settings: Option<&Value>) -> Result<Imported, CommandError> {
     if text.len() > MAX_TEXT_BYTES {
         return Err(CommandError::CapExceeded(format!("A KiCad schematic may be at most {} MiB.", MAX_TEXT_BYTES >> 20)));
     }
     let _ids = crate::id_entropy::SeededScope::new(&[b"kicad-schematic", name.as_bytes(), text.as_bytes()]);
     let schematic =
         pcbcraft_kicad::read_schematic(text).map_err(|e| CommandError::InvalidParams(format!("The KiCad schematic can't be read: {e}")))?;
-    import_sheet(schematic, name, None, &[], &mut PlacementState::default()).map(|(imported, _)| imported).map_err(Blocked::into_error)
+    text_variables::validate_source(&schematic, settings, true)?;
+    let (mut imported, _) = import_sheet(schematic, name, None, &[], &mut PlacementState::default(), &mut |_| {}).map_err(Blocked::into_error)?;
+    text_variables::finish(&mut imported, settings)?;
+    Ok(imported)
 }
 
 type SheetNets = BTreeSet<BTreeSet<hierarchy::Contact>>;
@@ -342,6 +370,7 @@ fn import_sheet(
     scope: Option<(Arc<Project>, SheetTarget)>,
     moved: &[hierarchy::MovedPin],
     placement: &mut PlacementState,
+    progress: &mut dyn FnMut(Progress),
 ) -> Result<(Imported, SheetNets), Blocked> {
     let mut interface_labels = Vec::new();
     let mut interface_pins = Vec::new();
@@ -399,7 +428,6 @@ fn import_sheet(
     // check, none of which they take part in.
     let bus_plan = buses::plan(&mut schematic, &interface_labels, &sheet_pins, &mut refusals);
     refuse_unsupported(&schematic, &mut refusals);
-    report.add("sheet drawings left out", schematic.graphics.len());
 
     // Convert each library symbol a placed symbol uses, under a distinct native ID.
     let mut converted: BTreeMap<&str, symbols::Converted> = BTreeMap::new();
@@ -514,11 +542,14 @@ fn import_sheet(
     }
 
     let mut builder = Builder::new(name, &converted, scope)?;
-    let placed = builder.place(&schematic, &converted, &pins, &poses, placement, &mut report)?;
+    let placed = builder.place(&schematic, &converted, &pins, &poses, placement, &mut report, progress)?;
     hierarchy::check_stubs(&schematic, moved, &placed, &interface_pins, &interface_labels)?;
-    builder.wire(&schematic, &segments, &placed, &converted, &pins, &bus_plan.entry_wire_ends(), &mut report)?;
+    builder.wire(&schematic, &segments, &placed, &converted, &pins, &bus_plan.entry_wire_ends(), &mut report, progress)?;
+    progress(Progress::CheckSchematic);
     let room = crate::sheet_text::MAX_TEXTS.saturating_sub(builder.project()?.texts().len());
     builder.notes(&notes::notes(&schematic.texts, &schematic.text_boxes, room, &mut report))?;
+    let room = crate::sheet_graphics::MAX_GRAPHICS.saturating_sub(builder.project()?.graphics().len());
+    builder.drawings(&drawings::drawings(&schematic.graphics, room, &mut report))?;
     builder.buses(&bus_plan, &mut report)?;
     builder.page(schematic.paper.as_ref(), &mut report)?;
     let project = builder.session.snapshot().ok_or_else(|| CommandError::InvalidParams("the imported project is missing".into()))?;
@@ -953,6 +984,16 @@ impl Builder {
         self.session.apply(id, &params).map(|_| ()).map_err(step(what))
     }
 
+    /// Draw each line and rectangle, in order. [`drawings::drawings`] already left out what the
+    /// sheet can't take.
+    fn drawings(&mut self, drawings: &[crate::sheet_graphics::SheetGraphic]) -> Result<(), CommandError> {
+        for drawing in drawings {
+            let params = json!({"shape": drawing.shape, "stroke_width_nm": drawing.stroke_width_nm, "style": drawing.style});
+            self.apply(crate::sheet_graphics::ADD, params, "drawing a line or rectangle")?;
+        }
+        Ok(())
+    }
+
     /// Place each note, in order. [`notes::notes`] already left out what the sheet can't take.
     fn notes(&mut self, notes: &[crate::sheet_text::Text]) -> Result<(), CommandError> {
         for text in notes {
@@ -1014,6 +1055,7 @@ impl Builder {
     }
 
     /// Place every symbol, each component's further units, and set references, values and fields.
+    #[allow(clippy::too_many_arguments)]
     fn place(
         &mut self,
         schematic: &Schematic,
@@ -1022,6 +1064,7 @@ impl Builder {
         poses: &[Option<(u8, bool)>],
         placement: &mut PlacementState,
         report: &mut Report,
+        progress: &mut dyn FnMut(Progress),
     ) -> Result<Vec<Placed>, CommandError> {
         let mut incoming_units = BTreeMap::<_, BTreeSet<_>>::new();
         for symbol in &schematic.symbols {
@@ -1032,7 +1075,8 @@ impl Builder {
         let mut unit_copies = BTreeMap::new();
         let mut local_parts = BTreeMap::new();
         let mut placed = Vec::new();
-        for source in placement_order(schematic) {
+        for (done, source) in placement_order(schematic).into_iter().enumerate() {
+            progress(Progress::Symbols(done, schematic.symbols.len()));
             let (Some(symbol), Some(pose)) = (schematic.symbols.get(source), poses.get(source)) else { continue };
             let (Some(c), Some((turns, mirrored))) = (converted.get(symbol.lib_symbol.as_str()), *pose) else { continue };
             let unit = c.units.get(&symbol.unit).cloned().unwrap_or_else(|| "main".into());
@@ -1176,6 +1220,7 @@ impl Builder {
         pins: &LibraryPins,
         entry_ends: &BTreeSet<Point>,
         report: &mut Report,
+        progress: &mut dyn FnMut(Progress),
     ) -> Result<(), Blocked> {
         // Where each pin connects, and the pins that share a point.
         let mut pins_at: BTreeMap<Point, Vec<(u64, u64, String)>> = BTreeMap::new();
@@ -1283,7 +1328,9 @@ impl Builder {
             .into());
         }
         let mut junctions: BTreeMap<Point, u64> = BTreeMap::new();
-        for route in routes {
+        let routed = routes.len();
+        for (done, route) in routes.into_iter().enumerate() {
+            progress(Progress::Wires(done, edge_count));
             let ends = [route.from, route.to];
             let anchors: Vec<Value> = ends
                 .iter()
@@ -1306,12 +1353,14 @@ impl Builder {
             }
         }
 
-        for [from, to] in touching {
+        for (done, [from, to]) in touching.into_iter().enumerate() {
+            progress(Progress::Wires(routed + done, edge_count));
             let endpoint = |(symbol, number)| json!({"symbol": crate::schematic::symbol_id(symbol), "terminal": number});
             self.apply(crate::CONNECT_PINS, json!({"from": endpoint(from), "to": endpoint(to)}), "connecting touching pins")?;
         }
 
-        for label in &schematic.labels {
+        for (done, label) in schematic.labels.iter().enumerate() {
+            progress(Progress::Labels(done, schematic.labels.len()));
             let rotation = label_rotation(label, report);
             let global = label.kind == LabelKind::Global;
             let style = if global { "global" } else { "local" };

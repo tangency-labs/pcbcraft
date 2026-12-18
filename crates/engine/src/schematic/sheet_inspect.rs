@@ -10,8 +10,9 @@
 //! sheet, built by the same function, beside its `kind` and, when a rectangle is given, its
 //! `relation` to it. Selection is
 //! a linear scan of the sheet: a symbol meets the rectangle by the box of its drawn body and pin
-//! ends, a sheet symbol by its box, a wire or bus by its drawn path, and a junction, label, bus
-//! entry or text by its anchor point. All tests are exact in integer nanometres.
+//! ends, a sheet symbol by its box, a wire or bus by its drawn path, a standalone line or
+//! rectangle by its outline without the line width, and a junction, label, bus entry or text by
+//! its anchor point. All tests are exact in integer nanometres.
 
 use super::{Point, overlaps::symbol_extent};
 use crate::{CommandError, Project, Session, board::region};
@@ -25,10 +26,12 @@ pub const INSPECT_SHEET: &str = "schematic.inspect_sheet";
 pub(crate) const REPORT_VERSION: u8 = 1;
 
 /// Item kinds in reply order, as named by `kinds` and by project inspection's lists.
-pub const KINDS: [&str; 9] = ["symbols", "wires", "junctions", "net_labels", "hierarchical_labels", "sheet_symbols", "buses", "bus_entries", "texts"];
+pub const KINDS: [&str; 10] =
+    ["symbols", "wires", "junctions", "net_labels", "hierarchical_labels", "sheet_symbols", "buses", "bus_entries", "texts", "graphics"];
 
 /// Each record's `kind`: the singular of the matching entry of [`KINDS`].
-const RECORD_KINDS: [&str; 9] = ["symbol", "wire", "junction", "net_label", "hierarchical_label", "sheet_symbol", "bus", "bus_entry", "text"];
+const RECORD_KINDS: [&str; 10] =
+    ["symbol", "wire", "junction", "net_label", "hierarchical_label", "sheet_symbol", "bus", "bus_entry", "text", "graphic"];
 
 /// Axis-aligned rectangle in sheet nanometres, inclusive on every edge.
 #[derive(Clone, Copy, Debug)]
@@ -100,7 +103,7 @@ fn symbol_box(symbol: &super::SymbolPlacement) -> [Point; 2] {
 /// Parsed and validated request.
 struct Request {
     rect: Option<Rect>,
-    kinds: [bool; 9],
+    kinds: [bool; 10],
     offset: usize,
     limit: usize,
     max_bytes: usize,
@@ -124,9 +127,9 @@ impl Request {
                 Some(Rect { min, max })
             }
         };
-        let mut kinds = [true; 9];
+        let mut kinds = [true; 10];
         if let Some(list) = params.get("kinds").and_then(Value::as_array) {
-            kinds = [false; 9];
+            kinds = [false; 10];
             for kind in list.iter().filter_map(Value::as_str) {
                 let index = KINDS.iter().position(|k| *k == kind).ok_or_else(|| CommandError::InvalidParams(format!("unknown kind {kind}")))?;
                 kinds[index] = true;
@@ -205,7 +208,12 @@ fn select<'v>(sheet: &'v Project, request: &Request, bus_entries: &'v [Value]) -
             7 => sheet.bus_entries.iter().zip(bus_entries).for_each(|(entry, record)| {
                 push(kind, point(entry.at), Box::new(move || record.clone()));
             }),
-            _ => sheet.texts.iter().for_each(|text| push(kind, point(text.at), Box::new(move || text.inspect()))),
+            8 => sheet.texts.iter().for_each(|text| push(kind, point(text.at), Box::new(move || text.inspect()))),
+            _ => sheet.graphics.iter().for_each(|graphic| {
+                let outline = graphic.shape.outline();
+                let b = path_box(&outline);
+                push(kind, request.select(b, |rect| rect.meets_path(&outline)), Box::new(move || graphic.inspect()));
+            }),
         }
     }
     out

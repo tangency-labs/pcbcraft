@@ -18,6 +18,7 @@ use crate::{
 mod archive;
 pub(crate) mod assets;
 pub use archive::ArchiveEncoder;
+pub use assets::{MAX_MODEL_ASSET_BYTES, MAX_MODEL_ASSETS_BYTES, is_model_asset_path};
 mod documents;
 #[cfg(test)]
 pub(crate) use documents::{
@@ -31,9 +32,10 @@ pub mod layout;
 mod part_group_storage;
 pub use documents::{
     CURRENT_BOARD_FORMAT, CURRENT_INSTANCES_FORMAT, CURRENT_PROJECT_FORMAT, CURRENT_SHEET_FORMAT, Documents, DocumentsEncoder, ENTRY_POINT,
-    MAX_DOCUMENT_BYTES, MAX_DOCUMENTS, MAX_DOCUMENTS_BYTES, MODEL_PROJECT_FORMAT, OLDEST_READABLE_PROJECT_FORMAT, VARIANT_PROJECT_FORMAT,
-    convert_legacy_documents, decode_documents, document_format, encode_documents, has_current_write_formats, is_document_path, migrate_board_layout,
-    project_board_path, project_instances_path, project_layout_root, project_owns_variants, project_registered_board_id,
+    MAX_DOCUMENT_BYTES, MAX_DOCUMENTS, MAX_DOCUMENTS_BYTES, MAX_STORED_BYTES, MODEL_PROJECT_FORMAT, OLDEST_READABLE_PROJECT_FORMAT,
+    SIMULATION_PROJECT_FORMAT, SIMULATION_SETUP_PATH, STORAGE_PROJECT_FORMAT, VARIANT_PROJECT_FORMAT, convert_legacy_documents, decode_documents,
+    document_format, document_limit, encode_documents, has_current_write_formats, is_document_path, migrate_board_layout, project_board_path,
+    project_instances_path, project_layout_root, project_owns_simulation_setup, project_owns_variants, project_registered_board_id,
 };
 mod packed;
 mod power_migration;
@@ -42,8 +44,10 @@ pub use packed::{
 };
 pub use power_migration::migrate_power_markers;
 mod retention;
+mod template;
 pub(crate) use power_migration::reject_duplicate_json_keys;
 pub use retention::retain_unchanged_documents;
+pub use template::start_from_template;
 
 /// Prepare an opened native project for current bundled addresses without touching source bytes.
 /// Raw codecs remain byte-preserving for journal validation and other migrations. Hosts retain
@@ -74,7 +78,7 @@ mod split_tests;
 pub const UNSUPPORTED_PROJECT_LAYOUT: &str = "Unsupported project layout. Open a split project folder, its project.json or project.pc entry point, or a packed project ZIP. Legacy standalone JSON and container-v1 projects remain unsupported.";
 
 /// Maximum number of bytes in a supported project ZIP.
-pub const MAX_ARCHIVE_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_ARCHIVE_BYTES: usize = 512 * 1024 * 1024;
 
 /// JSON document or ZIP package encoding, detected independently of the filename.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -229,6 +233,8 @@ struct ComponentRecord<'a> {
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
     metadata: Option<crate::schematic::fields::Metadata>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    simulation_source: Option<crate::schematic::source::SourceSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
     part: Option<crate::part_instances::Record>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
     no_connects: Option<Vec<crate::no_connect::Intent>>,
@@ -236,6 +242,8 @@ struct ComponentRecord<'a> {
     pin_functions: Option<Vec<crate::pin_functions::Choice>>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
     designator_locked: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    alternates: Option<Vec<crate::part_instances::alternates::Alternate>>,
 }
 
 /// A schematic unit stores only its identity, owner and geometry.
@@ -424,10 +432,12 @@ fn migrate_to_4(document: Document2) -> Result<Document, String> {
             reference: record.reference.into(),
             value: record.value.into(),
             metadata: None,
+            simulation_source: None,
             part: None,
             no_connects: None,
             pin_functions: None,
             designator_locked: None,
+            alternates: None,
         });
         used.insert((definition.id.clone(), definition.revision()), definition);
     }
@@ -458,7 +468,7 @@ struct Connection<'a> {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     bends: Option<Vec<Point>>,
     /// Written only when true, so unlocked wires keep their earlier bytes. Valid only in
-    /// sheet/12, sheet/16 and sheet/17, which the writer selects while a sheet has a locked wire; other sheet formats
+    /// sheet/12, sheet/16, sheet/17 and sheet/20, which the writer selects while a sheet has a locked wire; other sheet formats
     /// and the legacy single document refuse it. An explicit `false` is refused in every format,
     /// so the member's presence alone marks a lock.
     #[serde(default, deserialize_with = "only_true", skip_serializing_if = "std::ops::Not::not")]
@@ -498,7 +508,7 @@ impl From<WireEndpoint> for Endpoint<'static> {
 
 /// Encode deterministic single-document JSON for migration fixtures and diagnostic tools.
 /// Legacy snapshots retain format 4; adopted allocation metadata requires format 8.
-/// Configured boards, adopted occurrence IDs and sheet paper are refused. Normal saves use
+/// Configured boards, adopted occurrence IDs, sheet paper and sheet drawings are refused. Normal saves use
 /// [`encode_documents`] or [`encode_packed`].
 pub fn encode(project: Arc<Project>) -> Result<Vec<u8>, String> {
     let mut encoder = Encoder::new(project)?;
@@ -533,11 +543,17 @@ impl Encoder {
     /// Begin incremental single-document encoding after rejecting unsupported document features.
     /// Metadata, text appearance, setup, physical definitions, silkscreen, outlines, layer
     /// drawings, rotation, active footprint and designator locks, test-point marks, board relations,
-    /// occurrence IDs, sheet paper, net classes, part groups, buses and bus entries require split
-    /// documents or an archive; refuse loss.
+    /// occurrence IDs, sheet paper, sheet drawings, net classes, part groups, buses and bus
+    /// entries require split documents or an archive; refuse loss.
     pub fn new(project: Arc<Project>) -> Result<Self, String> {
         if project.sheets.iter().any(|sheet| !sheet.buses.is_empty() || !sheet.bus_entries.is_empty()) {
             return Err("legacy single-file encoding cannot represent buses or bus entries; use split documents or a packed archive".into());
+        }
+        if !project.simulation_setups.is_empty() {
+            return Err("Simulation setups require split documents or a packed archive.".into());
+        }
+        if project.page_reference_settings.is_some() {
+            return Err("Page references require split documents or a packed archive.".into());
         }
         if !project.asset_payloads.is_empty() {
             return Err("Binary project assets require split documents or a packed archive.".into());
@@ -550,6 +566,9 @@ impl Encoder {
         }
         if project.components.values().any(|part| part.designator_locked) {
             return Err("Designator locks require split project format 51 or a packed archive.".into());
+        }
+        if project.components.values().any(|part| !part.alternates.is_empty()) {
+            return Err("Alternate parts require split documents or a packed archive.".into());
         }
         if !project.net_classes.definitions.is_empty() {
             return Err("Net classes require split documents or a packed archive.".into());
@@ -574,6 +593,9 @@ impl Encoder {
         }
         if project.sheets.iter().any(|sheet| sheet.wires.iter().any(|wire| wire.locked)) {
             return Err("wire locks require the split project format".into());
+        }
+        if project.components.values().any(|c| c.simulation_source.is_some()) {
+            return Err("Simulation source settings require split documents or a packed archive.".into());
         }
         if project.components.values().any(|c| !c.metadata.is_empty())
             || project.sheets.iter().any(|s| s.symbols.iter().any(|s| !s.field_layout.is_empty() || s.mirrored))
@@ -636,6 +658,9 @@ impl Encoder {
         }
         if project.sheets.iter().any(|sheet| sheet.page.is_some()) {
             return Err("legacy diagnostic encoding cannot represent sheet paper; use split documents or a packed archive".into());
+        }
+        if project.sheets.iter().any(|sheet| !sheet.graphics.is_empty()) {
+            return Err("legacy diagnostic encoding cannot represent sheet drawings; use split documents or a packed archive".into());
         }
         let mut bytes = Vec::new();
         let registrations = project.board.ownership.records();
@@ -706,10 +731,12 @@ impl Encoder {
                     reference: component.reference.as_str().into(),
                     value: component.value.as_str().into(),
                     metadata: None,
+                    simulation_source: None,
                     part: None,
                     no_connects: None,
                     pin_functions: None,
                     designator_locked: None,
+                    alternates: None,
                 };
                 let more = self.project.components.last_key_value().is_some_and(|(&last, _)| last != id);
                 write_record(&mut self.bytes, &record, more)?;
@@ -838,6 +865,9 @@ pub fn decode(bytes: &[u8]) -> Result<Arc<Project>, String> {
     if document.components.iter().any(|part| part.designator_locked.is_some()) {
         return Err("Designator locks require split project format 51.".into());
     }
+    if document.components.iter().any(|c| c.simulation_source.is_some()) {
+        return Err("Simulation source settings require split documents or a packed archive.".into());
+    }
     if document.components.iter().any(|c| c.metadata.is_some()) || document.sheet.symbols.iter().any(|s| s.field_layout.is_some()) {
         return Err("component fields and text appearance require split project/sheet formats 11/4".into());
     }
@@ -845,7 +875,7 @@ pub fn decode(bytes: &[u8]) -> Result<Arc<Project>, String> {
         return Err("mirrored symbol placements require split sheet format 6".into());
     }
     if document.sheet.wires.iter().any(|wire| wire.locked) {
-        return Err("wire locks require split sheet format 12 or 16".into());
+        return Err("wire locks require split sheet format 12, 16, 17 or 20".into());
     }
     if document.board.as_ref().is_some_and(|b| b.footprints.iter().any(|f| f.locked)) {
         return Err("footprint locks require split board format 34".into());
@@ -926,6 +956,9 @@ fn validate_with_hierarchy(
         if record.designator_locked.is_some() {
             return Err("Designator locks require split project format 51 or 56.".into());
         }
+        if record.alternates.is_some() {
+            return Err("Alternate parts require split project format 76.".into());
+        }
         if record.no_connects.is_some() {
             return Err("No-connect intent requires the split marker format.".into());
         }
@@ -954,6 +987,9 @@ fn validate_with_hierarchy(
         }
         let metadata = record.metadata.unwrap_or_default();
         metadata.validate()?;
+        if record.simulation_source.is_some() && !definition.simulation.as_ref().is_some_and(|binding| binding.model.is_source()) {
+            return Err(format!("{} has settings without a simulation source model.", record.reference));
+        }
         components.insert(
             record.id,
             PartInstance {
@@ -964,8 +1000,10 @@ fn validate_with_hierarchy(
                 value: record.value.into_owned(),
                 designator_locked: false,
                 metadata,
+                simulation_source: record.simulation_source,
                 part: None,
                 no_connects: BTreeMap::new(),
+                alternates: Vec::new(),
             },
         );
     }
@@ -1142,6 +1180,7 @@ fn validate_with_hierarchy(
             page: None,
             parameters: Arc::default(),
             texts: Arc::default(),
+            graphics: Arc::default(),
             buses: Arc::default(),
             bus_entries: Arc::default(),
         }]),
@@ -1150,10 +1189,15 @@ fn validate_with_hierarchy(
         components: Arc::new(components),
         pin_functions: Arc::default(),
         units: Arc::new(units),
+        page_reference_settings: None,
+        page_references: Arc::default(),
         schematic_packages: Arc::default(),
         board: Arc::new(layout),
         named_graph: Arc::default(),
         asset_payloads: Arc::default(),
+        linked_steps: Arc::default(),
+        model_storage: Arc::default(),
+        rejected_model_assets: Arc::default(),
         board_graphics: Arc::default(),
         board_fill: Arc::default(),
         via_contacts: Arc::default(),
@@ -1165,8 +1209,10 @@ fn validate_with_hierarchy(
         net_classes: Arc::default(),
         parameters: Arc::default(),
         assembly_profiles: Arc::default(),
+        local_library: Arc::default(),
         lifecycle: Arc::default(),
         output_recipes: Arc::default(),
+        simulation_setups: Arc::default(),
         assembly_variants: Arc::default(),
         part_groups: Arc::default(),
         part_group_memberships: Arc::default(),

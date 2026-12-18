@@ -21,7 +21,7 @@ pub(crate) struct Snap {
 
 /// Segment projection in screen coordinates. Calls with coincident pixels treat the segment
 /// as one point, which can happen when the canvas is zoomed out.
-fn projection(pointer: Pos2, a: Pos2, b: Pos2) -> (f32, f32) {
+pub(crate) fn projection(pointer: Pos2, a: Pos2, b: Pos2) -> (f32, f32) {
     let delta = b - a;
     let t = if delta.length_sq() > 0. { ((pointer - a).dot(delta) / delta.length_sq()).clamp(0., 1.) } else { 0. };
     (t, pointer.distance(a + t * delta))
@@ -315,8 +315,15 @@ impl VertexAction {
         }
     }
 
-    /// Use the same full-width menu row in any canvas.
+    /// Use the same full-width menu row in any canvas. Remove vertex is a destructive row with the
+    /// Delete glyph; Add vertex shows the shared add master.
     pub(crate) fn show(&self, ui: &mut egui::Ui) -> Option<Vec<Point>> {
-        if pcbcraft_chrome::menu::MenuItem::new(self.label).enabled(self.points.is_some()).show(ui) { self.points.clone() } else { None }
+        use pcbcraft_chrome::{menu::MenuItem, workspace::ToolIcon};
+        let row = MenuItem::new(self.label).enabled(self.points.is_some());
+        let row = match self.handle {
+            Handle::Vertex(_) => row.tool_icon(ToolIcon::Delete).danger(),
+            Handle::Edge(_) => row.tool_icon(ToolIcon::Shared("plus")),
+        };
+        if row.show(ui) { self.points.clone() } else { None }
     }
 }
