@@ -614,6 +614,70 @@ fn a_simulation_setup_and_class_thermal_settings_are_merged() {
     assert!(project.net_classes().has_thermal());
 }
 
+/// The merged net-class catalog takes the format its classes need, not the newer of the two
+/// copies' formats. From a base whose Mains class keeps 6 mm to SELV, one copy clears that
+/// class-to-class clearance and the other adds a class with thermal settings: no clearance
+/// survives, so the merged catalog drops to the thermal format. From a base without clearances,
+/// one copy adds the clearance and the other the thermal class: the clearance survives, so the
+/// merged catalog keeps the class-to-class format. Both merged projects decode.
+#[test]
+fn the_merged_class_catalog_takes_the_format_its_content_needs() {
+    use crate::net_classes::{self, CREATE, PAIR_FORMAT, THERMAL_FORMAT, UPDATE};
+    let class =
+        |session: &Session, name: &str| session.project().unwrap().net_classes().definitions.iter().find(|class| class.name == name).unwrap().id;
+    let classes = |clearance: bool| {
+        let mut session = Session::default();
+        session.apply("project.new", &json!({})).unwrap();
+        apply(&mut session, CREATE, json!({"name":"Mains","rules":{"clearance_nm":1_500_000}}));
+        apply(&mut session, CREATE, json!({"name":"SELV","rules":{"clearance_nm":200_000}}));
+        let (mains, selv) = (class(&session, "Mains"), class(&session, "SELV"));
+        if clearance {
+            apply(
+                &mut session,
+                UPDATE,
+                json!({"class":mains,"name":"Mains","rules":{"clearance_nm":1_500_000},"clearance_to":{selv.to_string():6_000_000}}),
+            );
+        }
+        (save(&session), mains, selv)
+    };
+    let set_clearance = |base: &Documents, mains: uuid::Uuid, clearance_to: Value| {
+        edited(base, |session| {
+            apply(session, UPDATE, json!({"class":mains,"name":"Mains","rules":{"clearance_nm":1_500_000},"clearance_to":clearance_to}));
+        })
+    };
+    let add_thermal = |base: &Documents| {
+        edited(base, |session| {
+            apply(session, CREATE, json!({"name":"Relief","rules":{},"thermal":{"connection":"thermal","thermal_gap_nm":400_000}}));
+        })
+    };
+    let catalog_format = |documents: &Documents| parse(documents).unwrap()[ENTRY_POINT]["net_classes"]["format"].clone();
+
+    // A clearance removed on one side and thermal settings added on the other.
+    let (base, mains, _) = classes(true);
+    assert_eq!(catalog_format(&base), json!(PAIR_FORMAT));
+    let (ours, theirs) = (set_clearance(&base, mains, json!({})), add_thermal(&base));
+    assert_eq!(catalog_format(&ours), json!(net_classes::FORMAT));
+    assert_eq!(catalog_format(&theirs), json!(PAIR_FORMAT));
+    let merged = merge(&base, &ours, &theirs, None).unwrap();
+    assert_eq!(catalog_format(&merged.documents), json!(THERMAL_FORMAT));
+    let project = decode_documents(&merged.documents).unwrap();
+    let catalog = project.net_classes();
+    assert!(catalog.definitions.iter().all(|class| class.clearance_to.is_empty()) && catalog.has_thermal());
+    assert_eq!(catalog.format, catalog.content_format());
+
+    // A clearance added on one side and thermal settings added on the other.
+    let (base, mains, selv) = classes(false);
+    assert_eq!(catalog_format(&base), json!(net_classes::FORMAT));
+    let (ours, theirs) = (set_clearance(&base, mains, json!({selv.to_string():6_000_000})), add_thermal(&base));
+    assert_eq!((catalog_format(&ours), catalog_format(&theirs)), (json!(PAIR_FORMAT), json!(THERMAL_FORMAT)));
+    let merged = merge(&base, &ours, &theirs, None).unwrap();
+    assert_eq!(catalog_format(&merged.documents), json!(PAIR_FORMAT));
+    let project = decode_documents(&merged.documents).unwrap();
+    let catalog = project.net_classes();
+    assert!(catalog.get(mains).unwrap().clearance_to.contains_key(&selv) && catalog.has_thermal());
+    assert_eq!(catalog.format, catalog.content_format());
+}
+
 /// The base has Simulation setups on two sheets, and each copy resets a different one. No setup
 /// survives, so the merged project has no setup document and a header that does not claim one,
 /// instead of an empty document that would refuse the merge.
