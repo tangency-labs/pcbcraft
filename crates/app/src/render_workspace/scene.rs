@@ -21,6 +21,7 @@ pub(super) enum Material {
     Mask,
     MaskOverCopper,
     Silkscreen,
+    Component,
 }
 
 /// Copper is listed in stack order, followed by the board's authored exterior artwork layers.
@@ -38,13 +39,14 @@ pub(super) fn layer_bit(index: usize) -> u128 {
 }
 
 impl Material {
-    pub(super) const ALL: [Self; 5] = [Self::Substrate, Self::Copper, Self::Mask, Self::MaskOverCopper, Self::Silkscreen];
+    pub(super) const ALL: [Self; 6] = [Self::Substrate, Self::Copper, Self::Mask, Self::MaskOverCopper, Self::Silkscreen, Self::Component];
     /// Preview colors in sRGB, shared with the material's base color in the ray tracer.
     pub(super) fn rgba(self) -> [u8; 4] {
         match self {
             Self::Substrate => [152, 117, 75, 255],
             Self::Mask => pcbcraft_chrome::board::SOLDER_MASK_GREEN.to_array(),
             Self::MaskOverCopper => mask_copper_tint(Self::Mask.rgba()),
+            Self::Component => [93, 101, 115, 255],
             Self::Silkscreen => [234, 235, 224, 255],
             Self::Copper => [226, 159, 78, 255],
         }

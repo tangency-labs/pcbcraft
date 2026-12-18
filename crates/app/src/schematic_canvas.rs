@@ -263,7 +263,7 @@ pub(crate) struct PartDrag {
 /// is drawn unrotated and without labels. A shared minimum preview extent keeps small symbols
 /// from growing disproportionately large across the catalog.
 pub(crate) fn paint_preview(painter: &Painter, definition: &SymbolDefinition, rect: Rect, color: egui::Color32) {
-    paint_preview_transformed(painter, definition, rect, color, 1.0, egui::Vec2::ZERO);
+    paint_preview_transformed(painter, definition, rect, color, 1.0, egui::Vec2::ZERO, None);
 }
 
 /// The same fitted native symbol can be inspected through a view-only zoom and pan.
@@ -275,11 +275,21 @@ pub(crate) fn paint_preview_transformed(
     color: egui::Color32,
     zoom: f32,
     pan: egui::Vec2,
+    reference: Option<&str>,
 ) {
     let bounds = grid_bounds(definition.default_unit(), 0, false);
-    let extent = bounds.size().max(theme::SCHEMATIC_PREVIEW_EXTENT);
+    // Include the example label in Fit so it follows the symbol through pan and zoom.
+    let mut fitted = bounds;
+    if reference.is_some() {
+        fitted.min.y -= 2.0;
+    }
+    let extent = fitted.size().max(theme::SCHEMATIC_PREVIEW_EXTENT);
     let step = (rect.width() / extent.x).min(rect.height() / extent.y).min(theme::SCHEMATIC_PREVIEW_MAX_STEP) * zoom;
-    let center = rect.center() + pan - bounds.center().to_vec2() * step;
+    let center = rect.center() + pan - fitted.center().to_vec2() * step;
+    if let Some(reference) = reference {
+        let at = center + egui::vec2(bounds.center().x, bounds.min.y - 1.0) * step;
+        painter.text(at, egui::Align2::CENTER_CENTER, reference, egui::FontId::proportional(step * 1.25), color);
+    }
     paint_symbol(
         painter,
         definition.default_unit().graphics(),
@@ -303,6 +313,8 @@ pub(crate) enum WireAction {
     Slice,
     /// Detach the leg under the click from neighboring legs, pins and shared junctions.
     Break,
+    /// Open the junction inspector at the junction the clicked leg ends at, to detach one branch.
+    DetachBranch,
     /// Remove the leg under the click, leaving free ends.
     DeleteSegment,
     /// Remove the whole wire.
@@ -1442,7 +1454,8 @@ pub(crate) fn show(
 }
 
 /// The wire context menu offers Slice (when the leg
-/// has a grid point to split at), Break (when the leg has any attachment), Delete Segment
+/// has a grid point to split at), Break (when the leg has any attachment), Detach Branch (when
+/// the leg ends at a junction where two or more wire ends meet), Delete Segment
 /// and Delete Wire, plus Select Wire for whole-route selection. The hovered row previews
 /// its effect on the canvas.
 fn wire_menu(
@@ -1461,6 +1474,7 @@ fn wire_menu(
     let rows = [
         (MenuItem::new("Slice").tool_icon(ToolIcon::Slice).enabled(leg.split.is_some()), WireAction::Slice),
         (MenuItem::new("Break").tool_icon(ToolIcon::Break).enabled(leg.breakable), WireAction::Break),
+        (MenuItem::new("Detach Branch…").tool_icon(ToolIcon::Break).enabled(leg.junction.is_some()), WireAction::DetachBranch),
         (MenuItem::new("Heal Wire").tool_icon(ToolIcon::Heal), WireAction::Heal),
         (MenuItem::new("Clean Up Wire…").tool_icon(ToolIcon::Heal), WireAction::CleanUp),
         (MenuItem::new("Delete Segment").tool_icon(ToolIcon::Delete).shortcut("Del").danger(), WireAction::DeleteSegment),

@@ -7,9 +7,31 @@ pub fn open_button(ui: &mut Ui, enabled: bool) -> egui::Response {
     ui.add_enabled(enabled, crate::catalog::button("Board setup…", false))
 }
 
-/// Reserve the board setup and visibility controls before the layer list starts scrolling.
-pub fn layer_actions_height() -> f32 {
-    Tokens::get().control_height * 2.
+// Leave space for “Dim inactive layers” on the left and “Isolate active” on the right.
+const SECOND_COLUMN: f32 = 132.0;
+const LAYER_COLUMNS_WIDTH: f32 = SECOND_COLUMN + 92.0;
+
+/// Keep the two columns aligned, stacking controls in narrow split views.
+pub fn layer_controls(ui: &mut Ui, first: impl FnOnce(&mut Ui), second: impl FnOnce(&mut Ui)) {
+    if ui.available_width() < LAYER_COLUMNS_WIDTH {
+        first(ui);
+        second(ui);
+    } else {
+        ui.horizontal(|ui| {
+            let column = ui.next_widget_position().x + SECOND_COLUMN;
+            first(ui);
+            ui.add_space((column - ui.next_widget_position().x).max(0.0));
+            second(ui);
+        });
+    }
+}
+
+/// Reserve two action rows, or four if the panel is too narrow for paired controls.
+pub fn layer_actions_height(ctx: &egui::Context, width: f32, position: crate::workspace::panels::Position) -> f32 {
+    let floating = position == crate::workspace::panels::Position::Floating;
+    let margins = crate::workspace::panel_frame(ctx, floating).total_margin().sum();
+    let stacked = width - margins.x < LAYER_COLUMNS_WIDTH;
+    Tokens::get().control_height * if stacked { 4. } else { 2. }
 }
 
 /// Setup pages carry labels only; drafts, authority and command actions stay in the app.

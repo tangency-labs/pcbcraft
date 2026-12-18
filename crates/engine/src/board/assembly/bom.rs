@@ -37,14 +37,14 @@ const VARIANT: Param = Param {
 pub(crate) const BOM_COMMAND: Command = Command {
     id: BOM,
     title: "List BOM",
-    summary: "List the project BOM. It is read from the schematic; no board is needed. Per part (default): one row per physical part not excluded from the BOM or the board, in natural reference order, with Value, Footprint (the package choice), Manufacturer, MPN, Datasheet, Description, Tolerance (only when a part states pcbcraft:tolerance), a column per custom field, DNP, Component ID and Quantity. Grouped: fitted parts with equal cells share a row with their references and quantity. A variant's fitted choices replace Base do-not-populate, and its field overrides and substituted parts replace the Base cells of those parts; a variant with substituted parts adds Substitution (mapping-compatible) and Electrical suitability (not verified) columns before DNP. Returns the column headers and rows of cell text without editing.",
+    summary: "List the project BOM. It is read from the schematic; no board is needed. Per part (default): one row per physical part not excluded from the BOM or the board, in natural reference order, with Value, Footprint (the package choice), Manufacturer, MPN, Datasheet, Description, Tolerance (only when a part states pcbcraft:tolerance), a column per custom field, DNP, Component ID and Quantity. Grouped: fitted parts with equal cells share a row with their references and quantity. A variant's fitted choices replace Base do-not-populate, and its field overrides and substituted parts replace the Base cells of those parts; a variant with substituted parts adds Substitution (mapping-compatible) and Electrical suitability (not verified) columns before DNP. Refused when the selected rows contain duplicate references. Returns the column headers and rows of cell text without editing.",
     params: &[GROUPED, VARIANT],
 };
 
 pub(crate) const EXPORT_COMMAND: Command = Command {
     id: EXPORT_BOM,
     title: "Export BOM",
-    summary: "Return the BOM table as one file. It edits nothing. Formats: csv (RFC 4180, CRLF, the same bytes as the board assembly export's BOM file), tsv, xlsx or html. Formula-like cells get a leading single quote in csv and tsv. Returns the suggested file name, its encoding (utf-8 text, or base64 for xlsx) and its contents; the caller writes the file.",
+    summary: "Return the BOM table as one file. It edits nothing. Formats: csv (RFC 4180, CRLF, the same bytes as the board assembly export's BOM file), tsv, xlsx or html. Formula-like cells get a leading single quote in csv and tsv. Refused when the selected output contains duplicate references. Returns the suggested file name, its encoding (utf-8 text, or base64 for xlsx) and its contents; the caller writes the file.",
     params: &[Param { name: "format", required: true, summary: "csv, tsv, xlsx or html", kind: ParamKind::BomFormat }, GROUPED, VARIANT],
 };
 
@@ -91,9 +91,9 @@ impl Session {
         let project = self.open_project()?;
         let variant = project.selected_variant(params)?;
         let grouped = params["grouped"].as_bool().unwrap_or(false);
-        let name = stem(&project.name, variant.map(|variant| variant.name.as_str()));
+        let name = stem(project, variant);
         let selected = variant.map_or(Value::Null, |variant| json!({"id": variant.id, "name": variant.name}));
-        Ok((Tables::new(project, variant)?.grid(grouped), grouped, name, selected))
+        Ok((Tables::new(project, variant)?.grid(grouped)?, grouped, name, selected))
     }
 }
 

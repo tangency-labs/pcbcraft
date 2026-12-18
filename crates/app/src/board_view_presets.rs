@@ -223,7 +223,7 @@ pub(super) struct Applied {
 
 impl Applied {
     /// The preset's name while `board` and `filters` still show what it set.
-    fn current(&self, board: &BoardState, filters: Filters) -> Option<&str> {
+    pub(super) fn current(&self, board: &BoardState, filters: Filters) -> Option<&str> {
         (self.hidden == board.hidden_layers
             && self.active.as_ref().is_none_or(|active| board.active_layer.as_ref() == Some(active))
             && self.filters.is_none_or(|saved| saved == filters))
@@ -404,15 +404,13 @@ pub(super) fn menu_button(
     ui: &mut egui::Ui,
     view: ViewId,
     presets: &Presets,
-    board: &BoardState,
-    filters: Filters,
+    current: Option<&str>,
     layers: &[Layer],
     keymap: &keymap::Keymap,
 ) -> Option<Action> {
     let handle = format!("board_layers:{}:view_presets", view.0);
     let mut action = None;
     menu::named_button(ui, !layers.is_empty(), "View presets", &handle, |ui| {
-        let current = board.view_preset.as_ref().and_then(|applied| applied.current(board, filters));
         for preset in BuiltIn::ALL {
             let enabled = preset != BuiltIn::Inner || preset.active(layers).is_some();
             let row = menu::MenuItem::new(preset.name())

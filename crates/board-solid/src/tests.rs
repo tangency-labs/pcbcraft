@@ -255,7 +255,8 @@ fn board_solid_uses_finished_thickness_and_rotated_pad_drill_centres() {
 #[test]
 fn cuts_footprint_non_plated_holes_at_their_finished_diameter() {
     let mut editor = pcbcraft_engine::authoring::Session::new(Item::new(Kind::Footprint).unwrap(), false).unwrap();
-    let hole = CircularNpth { center: Point { x_nm: 3_000_000, y_nm: 5_000_000 }, diameter_nm: 3_200_000, machining: Vec::new() };
+    let hole =
+        CircularNpth { center: Point { x_nm: 3_000_000, y_nm: 5_000_000 }, diameter_nm: 3_200_000, machining: Vec::new(), finished_hole: None };
     editor.execute(editor.revision(), Action::Insert { primitive: Primitive::NonPlatedHole { hole } }).unwrap();
     let item = editor.snapshot();
     let definition = item.footprint().unwrap();
@@ -657,10 +658,11 @@ fn component_pose_composes_in_the_documented_order() {
     assert_eq!(quarter.translation_nm, [5_000_000, -2_000_000, 0]);
 }
 
-/// Proves that board-solid refuses curved board outlines explicitly instead of chording arcs.
+/// Display preserves the round void on both caps and in the artwork clipping region.
 #[test]
-fn curved_board_outline_is_refused_without_chording() {
+fn circular_cutout_is_displayed_but_not_exported_as_a_faceted_solid() {
     let mut session = board(Some(1_600_000));
+    add_rectangle(&mut session);
     let layer = view(&session).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
     apply(
         &mut session,
@@ -677,11 +679,15 @@ fn curved_board_outline_is_refused_without_chording() {
     );
     let before = pcbcraft_engine::persistence::encode_documents(session.snapshot().unwrap()).unwrap();
     let exact = BoardSolid::build(view(&session)).err().unwrap();
-    let display = display_board(view(&session), 50_000).err().unwrap();
-    let outline = display_outline(view(&session)).err().unwrap();
-    for error in [exact, display, outline] {
-        assert_eq!(error.code(), ErrorCode::InvalidParams);
-        assert!(error.message().contains("curved Board Outline"), "{error}");
+    assert_eq!(exact.code(), ErrorCode::InvalidParams);
+    assert!(exact.message().contains("curved Board Outline"));
+    let (mesh, _) = display_board(view(&session), 50_000).unwrap();
+    let stock = display_outline(view(&session)).unwrap();
+    for (point, inside) in
+        [([20_000_101, 15_000_203], false), ([20_000_101, 19_990_000], false), ([20_000_101, 20_010_000], true), ([23_800_000, 18_800_000], true)]
+    {
+        assert_eq!(vertical_hits(&mesh, point), [inside; 2]);
+        assert_eq!(stock.contains([point[0], -point[1]]).unwrap(), Some(inside));
     }
     assert_eq!(pcbcraft_engine::persistence::encode_documents(session.snapshot().unwrap()).unwrap(), before);
 }
@@ -706,5 +712,115 @@ fn curved_non_outline_artwork_does_not_block_substrate_display() {
     assert_eq!(after.triangles, before.triangles);
     if cfg!(not(all(target_arch = "wasm32", not(feature = "wasm-kernel")))) {
         assert_eq!(BoardSolid::build(view(&session)).unwrap().thickness, before_thickness);
+    }
+}
+
+/// Open straight and arc drawings meet at the exact authored endpoints. Changing the
+/// sweep must change the side on which the viewer shows board material.
+#[test]
+fn display_joins_arc_to_separate_line() {
+    for (direction, upper) in [("clockwise", true), ("counterclockwise", false)] {
+        let mut session = board(Some(1_600_000));
+        let layer = view(&session).layers().into_iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
+        draw(&mut session, &[[0, 0], [10_000_000, 0]], false);
+        apply(
+            &mut session,
+            ADD_DRAWING,
+            json!({"layer":layer,"points":[{"x_nm":0,"y_nm":0},{"x_nm":10_000_000,"y_nm":0}],"closed":false,"arcs":[{"edge":0,"center":{"x_nm":5_000_000,"y_nm":0},"direction":direction}]}),
+        );
+        let (mesh, _) = display_board(view(&session), 500).unwrap();
+        assert_eq!(vertical_hits(&mesh, [5_000_121, -3_000_203]), [upper; 2]);
+        assert_eq!(vertical_hits(&mesh, [5_000_121, 3_000_203]), [!upper; 2]);
+    }
+}
+
+/// Many small holes share the display budget without losing authored joins.
+#[test]
+fn display_keeps_all_cutouts_within_the_substrate_limit() {
+    let mut session = board(None);
+    add_rectangle(&mut session);
+    let layer = view(&session).layers().into_iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
+    for i in 0..42 {
+        let x = 10_000_000 + (i % 7) * 6_000_000;
+        let y = (i / 7) * 4_000_000;
+        let arcs = [0, 1].map(|edge| json!({"edge":edge,"center":{"x_nm":x,"y_nm":y},"direction":"clockwise"}));
+        apply(
+            &mut session,
+            ADD_DRAWING,
+            json!({"layer":layer,"points":[{"x_nm":x-1_000_000,"y_nm":y},{"x_nm":x+1_000_000,"y_nm":y}],"arcs":arcs,"closed":true}),
+        );
+    }
+    let paths = outline_paths(view(&session), Profile::Display).unwrap();
+    assert_eq!(paths.len(), 43);
+    assert!(paths.iter().map(|p| p.points.len()).sum::<usize>() <= substrate::MAX_OUTLINE_POINTS);
+    let stock = display_outline(view(&session)).unwrap();
+    assert_eq!(stock.contains([10_000_000, 0]).unwrap(), Some(false));
+    assert_eq!(stock.contains([46_000_000, -20_000_000]).unwrap(), Some(false));
+}
+
+/// Quantization at a one-nanometer radius must not introduce zero-length edges.
+#[test]
+fn tiny_circle_has_distinct_neighbors_including_closure() {
+    let mut session = board(None);
+    let layer = view(&session).layers().into_iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
+    let arcs = [0, 1].map(|edge| json!({"edge":edge,"center":{"x_nm":0,"y_nm":0},"direction":"clockwise"}));
+    apply(&mut session, ADD_DRAWING, json!({"layer":layer,"points":[{"x_nm":-1,"y_nm":0},{"x_nm":1,"y_nm":0}],"arcs":arcs,"closed":true}));
+    let paths = outline_paths(view(&session), Profile::Display).unwrap();
+    let points = &paths[0].points;
+    assert!(points.len() >= 3);
+    assert!(points.windows(2).all(|w| w[0] != w[1]));
+    assert_ne!(points.first(), points.last());
+}
+
+/// At 500 nm the top chord of this circle cuts through a slot 200 nm inside the arc.
+/// Both the surface artwork and the mesh must retain the narrow strip of material.
+#[test]
+fn refine_chords_that_cross_a_valid_cutout() {
+    let mut session = board(None);
+    let layer = view(&session).layers().into_iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
+    let arcs = [0, 1].map(|edge| json!({"edge":edge,"center":{"x_nm":0,"y_nm":0},"direction":"clockwise"}));
+    apply(
+        &mut session,
+        ADD_DRAWING,
+        json!({"layer":layer,"points":[{"x_nm":-4_400_000,"y_nm":0},{"x_nm":4_400_000,"y_nm":0}],"arcs":arcs,"closed":true}),
+    );
+    draw(&mut session, &[[-10_000, -4_399_800], [10_000, -4_399_800], [10_000, -4_000_000], [-10_000, -4_000_000]], true);
+    let board = view(&session);
+    let (coarse, _) = sample_paths(&board.profile_drawings().unwrap(), Profile::Display, 500.).unwrap();
+    assert!(substrate::validate_outline_cutouts(&coarse, &[]).is_err());
+    let stock = display_outline(board).unwrap();
+    let (mesh, _) = display_board(board, 50_000).unwrap();
+    for (y, inside) in [(4_399_900, true), (4_200_000, false)] {
+        assert_eq!(stock.contains([101, y]).unwrap(), Some(inside));
+        assert_eq!(frame_hits(&mesh, [101, y]), [inside; 2]);
+    }
+    assert!(BoardSolid::build(board).is_err());
+}
+
+/// The coarse polygon is valid but puts an entire opening outside the circular board.
+/// Keep that opening empty and preserve a separate island on the other side of the rim.
+#[test]
+fn refine_chords_that_skip_a_cutout_without_crossing_it() {
+    for direction in ["clockwise", "counterclockwise"] {
+        let mut session = board(None);
+        let layer = view(&session).layers().into_iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
+        let arcs = [0, 1].map(|edge| json!({"edge":edge,"center":{"x_nm":0,"y_nm":0},"direction":direction}));
+        apply(
+            &mut session,
+            ADD_DRAWING,
+            json!({"layer":layer,"points":[{"x_nm":-4_400_000,"y_nm":0},{"x_nm":4_400_000,"y_nm":0}],"arcs":arcs,"closed":true}),
+        );
+        draw(&mut session, &[[-10, -4_399_980], [10, -4_399_980], [10, -4_399_970], [-10, -4_399_970]], true);
+        draw(&mut session, &[[-100, -4_401_000], [100, -4_401_000], [100, -4_400_100], [-100, -4_400_100]], true);
+        let board = view(&session);
+        let (coarse, displaced) = sample_paths(&board.profile_drawings().unwrap(), Profile::Display, 500.).unwrap();
+        assert!(displaced);
+        substrate::validate_outline_cutouts(&coarse, &[]).unwrap();
+        let stock = display_outline(board).unwrap();
+        let (mesh, _) = display_board(board, 50_000).unwrap();
+        for (y, inside) in [(4_399_975, false), (4_399_950, true), (4_400_500, true)] {
+            assert_eq!(stock.contains([1, y]).unwrap(), Some(inside));
+            assert_eq!(frame_hits(&mesh, [1, y]), [inside; 2]);
+        }
     }
 }
