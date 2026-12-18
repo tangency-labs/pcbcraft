@@ -18,6 +18,18 @@ the board-wide profile. A configured `origin` always takes precedence for that r
 Pass the same `configuration` to [`pcb.export_assembly`](bom-and-placement.md)
 to measure `Placement.csv` from the same corner or configured origin. Without it,
 assembly uses the board-wide placement origin.
+
+**Upgrading an existing output set:** Regenerate fabrication files and
+`Placement.csv` together. Earlier versions counted open Board Outline paths
+when resolving `outline_lower_left`, even when Gerber omitted those paths.
+On a straight board without footprint outlines, an open path extending left
+of or below the closed profile could therefore shift the old origin. This
+can affect an unchanged board with a saved lower-left origin and no recipe.
+Matching configurations on new exports cannot realign a retained older file.
+If you must replace just one output, verify the old resolved `origin.at` and
+set `configuration.origin` to a `point` with those exact board coordinates
+in nanometres, for example `{"kind":"point","x_nm":-20000000,"y_nm":43000000}`.
+Check the replacement's reported `origin.at` against the old one before use.
 The default set contains Gerber X2 copper per layer, mask, paste and silkscreen for both sides, and the
 outline, plus one Excellon plated drill file. Boards with placed circular non-plated
 holes also get a separate non-plated drill file. When drill files are selected and a
