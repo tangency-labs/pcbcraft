@@ -1591,6 +1591,21 @@ fn downstream_drc_closure_edge_clearance_and_exports_accept_fillet() {
 }
 
 #[test]
+fn fillet_rotated_square_names_corner_on_native_radius_mismatch() {
+    let mut s = configured_session();
+    let layer = outline_layer(&s);
+    let id = add_drawing(&mut s, layer, &mm(&[(0, 0), (-2, 1), (-1, 3), (1, 2)]), true, None);
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let rev = s.revision();
+    for dry_run in [true, false] {
+        let err = fillet(&mut s, id, 1_000_000, &[0], dry_run).unwrap_err().to_string();
+        assert!(err.contains("corner 0") && err.contains("more than 1 nm off its circle"), "{err}");
+        assert_eq!(s.revision(), rev);
+        assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+    }
+}
+
+#[test]
 fn fillet_rotated_near_fit_checks_final_line_tangency() {
     let mut s = configured_session();
     let layer = outline_layer(&s);

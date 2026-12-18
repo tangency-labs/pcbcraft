@@ -2,7 +2,7 @@
 //! so adjacent trims are checked together before an edit enters history.
 use super::*;
 use crate::board::{
-    arc::Direction,
+    arc::{Direction, validate_arc_geometry},
     drc::{ContourEdge, contour_edge_crossings, contour_edges_meet},
     geometry::{ArcEdge, point_on_segment},
 };
@@ -128,6 +128,8 @@ fn trim(p: Point, corner: Point, q: Point, size: i64, style: CornerStyle, index:
 fn validate_joins(points: &[Point], arc: DrawingArc, size: i64, corner: usize) -> Result<(), CommandError> {
     let n = points.len();
     let i = arc.edge;
+    validate_arc_geometry(arc.center, points[i], points[(i + 1) % n])
+        .map_err(|err| CommandError::InvalidParams(format!("Cannot fit a tangent arc at corner {corner}: {err}.")))?;
     for (join, other) in [(i, (i + n - 1) % n), ((i + 1) % n, (i + 2) % n)] {
         let p = points[join];
         let (dx, dy) = (points[other].x_nm - p.x_nm, points[other].y_nm - p.y_nm);
@@ -197,10 +199,11 @@ pub(super) fn plan(
             )));
         }
     }
-    next.validate().map_err(CommandError::InvalidParams)?;
+    // Report generated arc failures with the original corner before validating the whole drawing.
     for (corner, arc) in joins {
         validate_joins(&next.points, arc, size_nm, corner)?;
     }
+    next.validate().map_err(CommandError::InvalidParams)?;
     check(view, &data.items, old, &next, style)?;
     let plan = OutlineCornerPlan {
         drawing: old.id,
