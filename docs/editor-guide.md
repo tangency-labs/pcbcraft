@@ -502,9 +502,14 @@ The check is a snapshot of one revision: after a project edit, or an Undo or Red
 dialog hides its rows and says the schematic changed until you choose **Run again**.
 MCP reads the same report. ERC checks no-connect markers and open endpoints,
 [bus names and entries](schematic/net-labels.md#bus-wires-and-entries),
-and [hierarchical labels on sheets without a parent placement](schematic/hierarchical-sheets.md).
-Choose **Show** to navigate to an unmatched label finding. Parent sheet-pin mismatch,
-boundary direction, type-conflict and power-driver checks are not part of this report.
+[hierarchical labels on sheets without a parent placement](schematic/hierarchical-sheets.md),
+undriven inputs, conflicting drivers and [pin-type and interface conflicts](schematic/erc-pin-conflict-table.md).
+Choose **Show** to navigate to a no-connect, unmatched label or pin-conflict finding.
+**Show pin conflict** opens the sheet and centers on the first participating pin, sheet pin
+or hierarchical label. For a component pin it also selects the symbol. The row summarizes
+the severity, conflicting types, net, endpoint count and reason; hover over it for the full text.
+The report also includes the participating pins or interfaces. Parent sheet-pin
+mismatch, boundary direction and power-driver checks are not part of this report.
 See the [identity and storage contract](schematic/no-connect-markers.md).
 
 ### Wires
