@@ -169,7 +169,7 @@ impl PcbApp {
         Ok(())
     }
 
-    /// Open a ZIP for the requested review pane, leaving its existing package visible until success.
+    /// Starting a manual open supersedes deferred review. Keep the existing package visible until success.
     pub(super) fn open_fabrication_package(&mut self, ctx: &egui::Context, id: ViewId, path: Option<std::path::PathBuf>) -> Result<(), String> {
         if self.home || self.project_action_pending() || !matches!(self.dialog, Dialog::None) {
             return Err("Finish the current project operation before opening a fabrication ZIP.".into());
@@ -177,6 +177,7 @@ impl PcbApp {
         let state = self.views.view_mut(id).and_then(|view| view.manufacturing.as_mut()).ok_or("Choose a Manufacturing pane.")?;
         let directory = self.files.project_directory(&self.session).map(std::path::Path::to_owned);
         self.manufacturing_files.open(ctx, id, &state.binding, path, directory)?;
+        self.fabrication_exports.cancel_auto_open();
         state.failure = None;
         Ok(())
     }
@@ -229,6 +230,7 @@ impl PcbApp {
             || !matches!(self.dialog, Dialog::None)
             || self.fabrication_exports.busy()
             || self.manufacturing_files.busy()
+            || self.manufacturing_checks.busy()
             // Review may focus another viewport, not just the host being rendered.
             || self.views.hosts.keys().any(|&host| self.host_catalog_is_modal(host) || self.host_catalog_is_dragging(host))
     }

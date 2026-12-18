@@ -1051,6 +1051,39 @@ fn closing_preferences_opens_the_saved_fabrication_once() {
     assert_eq!(h.state().views.active.id(), board, "later frames must not refocus Manufacturing");
 }
 
+/// Last export takes precedence even when the theme picker outlives Preferences.
+#[test]
+fn manual_last_export_prevents_deferred_reload_and_refocus() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = PreferencesStorage::default();
+    let mut h = board_with_storage(&storage);
+    let board = h.state().views.active.id();
+    save_during_preferences(&mut h, &dir.path().join("manual.zip"));
+    let sender = h.state_mut().theme_import.stand_in(1);
+    click(&mut h, "Cancel");
+    click(&mut h, "Choose workspace");
+    click(&mut h, "Open Manufacturing beside current view");
+    let view = h.state().views.active.id();
+    assert!(h.state().fabrication_exports.auto_open_pending());
+    click(&mut h, "Open the last saved fabrication ZIP");
+    let state = wait_for_pane(&mut h, view, |state| state["reading"] == false);
+    assert_eq!(state["package"]["filename"], "manual.zip");
+    let layer = &state["package"]["layers"][0];
+    let visible = !layer["visible"].as_bool().unwrap();
+    let ctx = h.ctx.clone();
+    h.state_mut()
+        .run_window_command(&ctx, "app.set_fabrication_layer", &json!({"view":view.0,"filename":layer["filename"],"visible":visible}))
+        .unwrap();
+    h.state_mut().activate_editor(&ctx, board);
+    sender.send(Ok(None)).unwrap();
+    h.run_steps(3);
+    assert_eq!(h.state().views.active.id(), board);
+    assert!(!h.state().fabrication_exports.auto_open_pending());
+    let state = inspect_pane(h.state(), view);
+    assert_eq!(state["reading"], false);
+    assert_eq!(state["package"]["layers"][0]["visible"], visible);
+}
+
 #[test]
 fn replacing_the_project_while_preferences_is_open_discards_the_saved_request() {
     let dir = tempfile::tempdir().unwrap();

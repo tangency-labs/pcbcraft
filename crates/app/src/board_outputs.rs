@@ -215,6 +215,13 @@ impl Exports {
         self.latest.as_ref().is_some_and(|saved| saved.open_in_viewer)
     }
 
+    /// A manual review supersedes the queued open without losing Last export.
+    pub(super) fn cancel_auto_open(&mut self) {
+        if let Some(saved) = &mut self.latest {
+            saved.open_in_viewer = false;
+        }
+    }
+
     /// Wait out temporary blockers, but discard stale intent even while blocked. Consume
     /// before trying the reader so a real failure never retries or clears Last export.
     pub(super) fn take_auto_open(&mut self, session: &Session, blocked: bool) -> Option<(PathBuf, AutoReview)> {
