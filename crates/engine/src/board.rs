@@ -34,6 +34,7 @@ pub mod footprint_assets;
 pub(crate) mod footprint_delta;
 pub mod footprint_rule_area;
 pub mod geometry;
+pub mod height;
 pub mod identity;
 pub mod impedance;
 pub mod land_pattern;

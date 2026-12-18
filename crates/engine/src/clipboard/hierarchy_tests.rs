@@ -21,8 +21,13 @@ fn connect(s: &mut Session, sheet: SheetTarget, from: WireEndpoint, to: WireEndp
 /// Root → Power → Sense has two explicit inter-sheet nets and pinned package intent; Other is
 /// an unrelated root with a part that must never enter the selection's portable subtree.
 fn fixture() -> Session {
+    hierarchy_fixture(false)
+}
+
+/// Optionally include a board for board-scoped project metadata.
+fn hierarchy_fixture(create_board: bool) -> Session {
     let mut s = Session::default();
-    s.apply("project.new", &json!({"name":"Hierarchy clipboard"})).unwrap();
+    s.apply("project.new", &json!({"name":"Hierarchy clipboard","create_board":create_board})).unwrap();
     let root = s.project().unwrap().sheet_target();
     apply(&mut s, model::CREATE_CHILD, json!({"sheet":root.id(),"name":"Power","x_nm":0,"y_nm":0}));
     let child = s.project().unwrap().sheets().find(|p| p.name == "Power").unwrap().target;
@@ -67,7 +72,8 @@ fn paste(s: &Session, text: &str, sheet: SheetTarget) -> Value {
 #[test]
 fn hierarchy_copy_and_cut_keep_part_groups_project_owned() {
     for command in [COPY, CUT] {
-        let mut s = fixture();
+        let mut s = hierarchy_fixture(true);
+        crate::design_rules::tests::add_scoped_rules(&mut s);
         apply(&mut s, crate::part_groups::CREATE, json!({"name":"Source group"}));
         let group = s.project().unwrap().part_groups().groups[0].id;
         let grouped: Vec<_> = s
@@ -84,6 +90,7 @@ fn hierarchy_copy_and_cut_keep_part_groups_project_owned() {
         let text = s.execute(command, &selection(&s, false)).unwrap()["clipboard"].as_str().unwrap().to_owned();
         let fragment = Fragment::from_text(&text).unwrap();
         assert!(fragment.has_hierarchy());
+        assert!(fragment.project.design_rules().is_empty());
         assert!(fragment.project.part_groups().groups.is_empty());
         assert!(fragment.project.part_group_memberships().is_empty());
         let after_copy_or_cut = s.snapshot().unwrap();

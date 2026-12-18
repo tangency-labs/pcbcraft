@@ -35,6 +35,19 @@ uses GitHub's API to match the open PR to the source branch and exact revision.
 It reads PR metadata without checking out contributor code or using CI
 artifacts. New and reopened issues trigger triage directly.
 
+The **Clear follow-up label** workflow handles `pull_request_target` only on
+`ready_for_review`. GitHub supplies the PR number directly, including for forks.
+The trusted workflow has only `pull-requests: write` and must never check out
+or run contributor code, consume PR artifacts or interpolate PR data into shell
+commands. It runs independently of CI and leaves formal reviews unchanged.
+
+Before each deletion, including one retry after a transient error, it checks
+that the PR is open, out of Draft and still carries `review: needs follow-up`.
+The latest relevant event among the last 100 label additions and readiness
+events must be a readiness event. A later follow-up label takes precedence.
+GitHub deletes by label name, so a manual reapplication between the last read
+and deletion can still race. If that happens, reapply the label after the run.
+
 Windows and macOS tests, browser packaging, WASI, doctests and the opt-in performance harness do
 not run on ordinary PR events, even after approval. Removing `approved-for-ci`
 returns later pushes to quick feedback. Adding it enables affected native tests;

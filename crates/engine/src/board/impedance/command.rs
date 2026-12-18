@@ -312,7 +312,8 @@ fn method(covered: Option<bool>) -> Value {
         "sources": [
             "E. Hammerstad and O. Jensen, Accurate Models for Microstrip Computer-Aided Design, IEEE MTT-S International Microwave Symposium Digest, 1980, pp. 407-409, doi:10.1109/MWSYM.1980.1124303",
             "IPC-2141 embedded-microstrip permittivity factor 1 - exp(-1.55 b/h), the cover decay rate",
-            "Coated-microstrip interpolation and 2-D FEM comparison grid, tangency-labs/pcbcraft#257 (Warmbird/pcbcraft data branch, commit 878bb70f)"
+            "Coated-microstrip interpolation and 2-D FEM comparison grid, tangency-labs/pcbcraft#257 (Warmbird/pcbcraft data branch, commit 878bb70f)",
+            "Thick-copper 2-D FEM comparison grid at t/h 0.2 to 0.4, tangency-labs/pcbcraft#1657 (ed1pl1/pcbcraft data branch, commit 823ef5a9)"
         ],
         "scope": {
             "width_to_height": ratio(SCOPE.width_to_height),
@@ -321,7 +322,7 @@ fn method(covered: Option<bool>) -> Value {
             "substrate_dk": dk(SCOPE.substrate_dk_millionths),
             "cover_dk": dk(SCOPE.cover_dk_millionths)
         },
-        "sampled_deviation": "Over the 324 in-scope points of the #257 grid, the largest deviation from the 2-D FEM reference was +2.0% coated and 0.14% uncoated. This is a sample, not a bound; no error bound is applied by default.",
+        "sampled_deviation": "Over the 648 in-scope points of the #257 and #1657 grids, the largest deviation from the 2-D FEM reference was +2.45% coated and 0.22% uncoated. This is a sample, not a bound; no error bound is applied by default.",
         "assumptions": [
             "quasi-static: frequency-independent, without dispersion or loss",
             "a single rectangular trace of the drawn width over an unbroken reference plane, without nearby copper",

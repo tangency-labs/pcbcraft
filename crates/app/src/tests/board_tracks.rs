@@ -3366,10 +3366,34 @@ fn finish_drc(h: &mut Harness<'_, PcbApp>) {
     panic!("checker did not complete");
 }
 
-/// Inspect › DRC checks the board without editing it and lists its findings; clicking one
-/// frames its objects. An edit marks the result out of date until it is run again.
 #[test]
-fn drc_lists_findings_focuses_them_and_goes_stale_after_edits() {
+fn drc_unfill_revokes_footprint_probe_without_a_revision_change() {
+    let mut h = routable();
+    poured_drag_board(&mut h);
+    click(&mut h, "Analyze");
+    click(&mut h, "Run design rules check");
+    finish_drc(&mut h);
+    h.get_all_by_label_contains("Unconnected · Unrouted connection").next().unwrap().click();
+    h.run();
+    let ctx = h.ctx.clone();
+    let app = h.state_mut();
+    let pcb = app.views.active.id();
+    let board = app.views.active.board.target.unwrap();
+    let revision = app.session.revision();
+    assert!(!app.views.board_highlight_for(pcb, &app.session).is_empty());
+    app.queue_zone_unfill(&ctx, &json!({"board":board.board})).unwrap();
+    assert_eq!(app.session.revision(), revision);
+    assert!(app.views.board_highlight_for(pcb, &app.session).is_empty(), "before polling");
+    h.run();
+    let app = h.state();
+    assert!(app.views.active.board.drc.report().is_none());
+    assert!(app.views.board_highlight_for(pcb, &app.session).is_empty(), "after polling");
+}
+
+/// Inspect › DRC checks the board without editing it and lists its findings; clicking one
+/// frames its objects. An edit removes the result until it is run again.
+#[test]
+fn drc_drops_displayed_and_pending_findings_after_edits() {
     let mut h = routable();
     let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
     let revision = h.state().session.revision();
@@ -3394,22 +3418,28 @@ fn drc_lists_findings_focuses_them_and_goes_stale_after_edits() {
     h.run();
     assert_ne!(h.state().views.active.camera.screen(finding, rect), camera_before, "the view moved to the finding");
 
+    h.state_mut().run_drc();
+    assert!(h.state().views.active.board.drc.pending());
     add_track(&mut h, Point { x_nm: 2_540_000, y_nm: 2_540_000 }, Point { x_nm: 7_620_000, y_nm: 2_540_000 });
-    assert!(h.query_by_label_contains("out of date").is_some());
-    let stale = h.get_all_by_label_contains("Unconnected · Unrouted connection").next().unwrap();
-    assert!(stale.accesskit_node().is_disabled());
-    let centered = h.state().views.active.camera.screen(finding, rect);
-    stale.click();
-    h.run();
-    assert_eq!(h.state().views.active.camera.screen(finding, rect), centered);
+    let edited = h.state().session.revision();
+    assert_ne!(edited, revision);
+    let view = &h.state().views.active.board;
+    assert!(!view.drc.pending());
+    assert!(view.drc.report().is_none());
+    assert!(view.drc.markers(view.target, &h.state().session).is_empty());
+    assert!(h.query_by_label_contains("Unconnected · Unrouted connection").is_none());
+    assert!(h.query_by_label_contains("DRC 2 issues").is_none());
+    // Poll runs at frame end; render the resulting notice before interacting with the card.
+    h.step();
+    assert!(h.get_all_by_label_contains("Board changed; check discarded").next().is_some());
     click(&mut h, "Run again");
     finish_drc(&mut h);
-    assert!(h.query_by_label_contains("out of date").is_none());
+    assert!(h.get_all_by_label_contains(&format!("Revision {edited}")).next().is_some());
     let board = h.state().views.active.board.target;
-    assert!(!h.state().views.active.board.drc.markers(board).is_empty(), "open findings mark the canvas");
+    assert!(!h.state().views.active.board.drc.markers(board, &h.state().session).is_empty(), "open findings mark the canvas");
     click(&mut h, "Close");
     assert!(h.query_by_label_contains("Unrouted connection").is_none());
-    assert!(h.state().views.active.board.drc.markers(board).is_empty(), "closing the card clears its markers");
+    assert!(h.state().views.active.board.drc.markers(board, &h.state().session).is_empty(), "closing the card clears its markers");
 }
 
 /// The model point at each placed footprint's origin, by footprint ID.
@@ -3478,13 +3508,12 @@ fn drc_finding_selects_and_frames_its_objects_in_the_owning_view_only() {
     assert_eq!(state(&h), before, "selecting a finding edits nothing");
 
     add_track(&mut h, Point { x_nm: 2_540_000, y_nm: 2_540_000 }, Point { x_nm: 7_620_000, y_nm: 2_540_000 });
-    assert!(h.query_by_label_contains("out of date").is_some());
+    assert!(h.state().views.active.board.drc.report().is_none());
     h.state_mut().views.active.camera.center_on(far);
     h.run();
     let camera = |h: &Harness<'_, PcbApp>| (h.state().views.active.camera.center(), h.state().views.active.camera.zoom());
     let (stale_camera, selection, stale_state) = (camera(&h), h.state().views.active.board.selection.clone(), state(&h));
-    h.get_all_by_label_contains("Unconnected · Unrouted connection").next().unwrap().click();
-    h.run();
+    assert!(h.query_by_label_contains("Unconnected · Unrouted connection").is_none());
     let board = h.state().views.active.board.target.unwrap();
     h.state_mut().focus_drc_finding(footprints[0].1, board, 0);
     h.run();
@@ -3559,7 +3588,7 @@ fn drc_shows_and_focuses_an_existing_short() {
     h.get_by_label(&label).click();
     h.run();
     let app = h.state();
-    assert!(app.views.active.board.drc.markers(Some(board)).iter().any(|(_, focused)| *focused));
+    assert!(app.views.active.board.drc.markers(Some(board), &app.session).iter().any(|(_, focused)| *focused));
     assert_eq!(app.views.active.id(), pcb);
     let project = app.session.project().unwrap();
     assert_eq!(app.views.board_highlight_for(pcb, &app.session), project.board_view(board).unwrap().footprint_ids().collect());
@@ -4582,14 +4611,14 @@ fn drc_escape_cancel_clears_focus_cue_and_cancels_deferred_frame() {
     assert!(h.state().views.active.board.drc.pending());
     assert!(h.state().views.active.camera.has_pending_frame());
     assert!(h.state().views.active.board.drc.has_deferred_frame_hint());
-    assert!(h.state().views.active.board.drc.markers(Some(board)).iter().any(|(_, focused)| *focused));
+    assert!(h.state().views.active.board.drc.markers(Some(board), &h.state().session).iter().any(|(_, focused)| *focused));
 
     h.key_press(Key::Escape);
     h.step();
     assert!(!h.state().views.active.board.drc.pending());
     assert!(!h.state().views.active.camera.has_pending_frame(), "Escape cancel drops the DRC-owned deferred frame");
     assert!(!h.state().views.active.board.drc.has_deferred_frame_hint());
-    assert!(h.state().views.active.board.drc.markers(Some(board)).iter().all(|(_, focused)| !focused));
+    assert!(h.state().views.active.board.drc.markers(Some(board), &h.state().session).iter().all(|(_, focused)| !focused));
 
     // Widening and syncing afterwards must neither move the camera nor recreate the Bottom cue.
     h.set_size(egui::vec2(1400., 900.));

@@ -142,7 +142,8 @@ sheets described under [current sheet records](#current-sheet-records)). A regis
 Project version 68 adds optional authored electrical intent to version 63, and
 instances version 12 adds optional board-owned net intent to version 10. Version
 63 added optional net wire appearance to version 62. Version 62 added optional
-output recipes to version 61, which made designator locks optional. Earlier
+output recipes to version 61, which made designator locks optional. The current
+project format also accepts optional [design rules](#design-rule-records). Earlier
 formats remain readable. The first save adopts the existing folder and occurrence
 migrations if needed. If a document already uses the format the current writer would
 select for its authored records, Save preserves its exact bytes when that document is
@@ -1506,6 +1507,21 @@ refuses choices rather than omitting them.
 Project/61 and /62 accept either field independently, subject to the same validation.
 Readable project/60 stores pin functions with or without a lock, alongside output
 recipes; project/47 and /57 refuse pin functions.
+
+### Design rule records
+
+`pcbcraft-project/68` and its supported extensions (including `/69` for assembly
+variants) may carry an optional `design_rules` record in `project.json`, after
+the net-class catalog, with format
+`pcbcraft-design-rules/1` and at least one rule. It adds no project format
+number. Each rule stores its UUID, revision, name, kind, scope,
+integer-nanometre value, priority and live/full enabling, one rule per line in
+ascending UUID order. Decoding refuses unknown fields, repeated or unsorted
+identities, out-of-range values, and scopes that name boards or classes missing
+from the project. Earlier project headers refuse the record, and builds that do
+not know it refuse it as an unknown field. A project without rules writes no
+record, so its bytes do not change. The legacy single-document encoder refuses
+to discard rules. See [design rules](../pcb/design-rules.md).
 
 ### Intentional no-connect records
 

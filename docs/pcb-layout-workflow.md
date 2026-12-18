@@ -64,8 +64,8 @@ corners or the whole outline. Enter the **Fillet** radius or **Chamfer** distanc
 Click a rounded corner on the canvas and edit its [**R** measurement](book/images/outline-round-radius.png) to move
 both tangent points along the adjoining straight edges. Leave some straight
 length between neighboring rounds. A round that crosses another edge or
-cuts away an opening is refused. Curved edges currently prevent fabrication
-export and whole-board pours. The [zone editing guide](pcb/copper-zone-outlines.md#drawing-and-editing)
+cuts away an opening is refused. Curved edges export as native Gerber arcs
+but still prevent whole-board pours. The [zone editing guide](pcb/copper-zone-outlines.md#drawing-and-editing)
 describes the shared axis alignment and vertex controls.
 
 With **Board Outline** active, choose a tool on **Draw**. For a single

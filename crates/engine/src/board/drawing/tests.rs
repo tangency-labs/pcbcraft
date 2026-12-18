@@ -281,9 +281,9 @@ fn curved_board_format_preserves_pad_and_via_marks_across_clear_and_undo() {
 
 /// Circular-arc drawing edges enforce the shared 1 nm circle contract, step board storage lazily
 /// to pcbcraft-board/85 and board clipboard to pcbcraft-clipboard/14, translate and rotate arc
-/// centers on move and paste, include arc extrema in outline bounds, and refuse chorded Gerber.
+/// centers on move and paste, include arc extrema in outline bounds, and export native Gerber arcs.
 #[test]
-fn curved_drawing_validation_format_clipboard_move_and_fabrication_refusal() {
+fn curved_drawing_validation_format_clipboard_move_and_fabrication() {
     let mut s = session(true, false);
     let layer = edge(&s);
     let p = |x: i64, y: i64| json!({"x_nm":x,"y_nm":y});
@@ -363,9 +363,11 @@ fn curved_drawing_validation_format_clipboard_move_and_fabrication_refusal() {
     // Outline bounds include the vertical cardinal extrema of the circle.
     assert_eq!(view.outline_bounds(), Some((Point { x_nm: 15_000_000, y_nm: 10_000_000 }, Point { x_nm: 25_000_000, y_nm: 20_000_000 })));
 
-    // Fabrication refuses curved drawings instead of emitting chorded Gerber.
-    let fab_err = view.fabrication_outputs().unwrap_err();
-    assert!(fab_err.contains("curved drawings"), "{fab_err}");
+    // Fabrication exports the closed curved outline as native Gerber arcs with G75.
+    let outputs = view.fabrication_outputs().unwrap();
+    let profile = outputs.iter().find(|file| file.name.ends_with("-Outline.gbr")).unwrap();
+    assert!(profile.contents.contains("G75*\n"));
+    assert_eq!(profile.contents.lines().filter(|line| *line == "G02*").count(), 2);
 
     // Board storage steps lazily to pcbcraft-board/85 and round-trips byte-identically.
     let after = encode_documents(s.snapshot().unwrap()).unwrap();
