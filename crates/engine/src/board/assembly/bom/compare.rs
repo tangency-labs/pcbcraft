@@ -288,10 +288,7 @@ impl Side {
             return Err(missing("Value"));
         }
         let (dnp, component) = (index.get("dnp").copied(), index.get("component id").copied());
-        let bom_only_col = index
-            .get(&BOM_ONLY_HEADER.to_lowercase())
-            .copied()
-            .filter(|&col| matches!(contents.get(col), Some(Contents::Generated)));
+        let bom_only_col = index.get(&BOM_ONLY_HEADER.to_lowercase()).copied().filter(|&col| matches!(contents.get(col), Some(Contents::Generated)));
         let (kept, columns): (Vec<_>, Vec<_>) = contents
             .into_iter()
             .enumerate()
@@ -311,8 +308,7 @@ impl Side {
             if dnp.and_then(|column| row.get(column)).is_some_and(|mark| !mark.trim().is_empty()) {
                 continue;
             }
-            let is_bom_only =
-                bom_only_col.and_then(|column| row.get(column)).is_some_and(|mark| mark.trim().eq_ignore_ascii_case(BOM_ONLY_VALUE));
+            let is_bom_only = bom_only_col.and_then(|column| row.get(column)).is_some_and(|mark| mark.trim().eq_ignore_ascii_case(BOM_ONLY_VALUE));
             // Counted before a cell is copied, from the row as written.
             // One part may have a comma in its designator; the grouped BOM gives it a row of its own.
             let count = row.get(quantity).and_then(|count| count.trim().parse::<usize>().ok());
@@ -335,13 +331,7 @@ impl Side {
                     return Err(format!("{} has {} designators but a quantity of {:?}.", row[reference], references.len(), row[quantity].trim()));
                 }
                 if !grouped || references.len() == 1 {
-                    parts.push(Part {
-                        reference: references[0].to_owned(),
-                        component,
-                        quantity: total,
-                        bom_only: true,
-                        cells,
-                    });
+                    parts.push(Part { reference: references[0].to_owned(), component, quantity: total, bom_only: true, cells });
                 } else {
                     let extra = total - references.len();
                     parts.extend(references.into_iter().enumerate().map(|(i, reference)| Part {
@@ -556,7 +546,8 @@ fn partners(before: &Side, after: &Side) -> Vec<Option<usize>> {
         }
     }
     let mut bom_comp = BTreeMap::<(&str, &str), VecDeque<usize>>::new();
-    for (position, part) in before.parts.iter().enumerate().filter(|(position, part)| part.bom_only && !taken[*position] && !part.component.is_empty())
+    for (position, part) in
+        before.parts.iter().enumerate().filter(|(position, part)| part.bom_only && !taken[*position] && !part.component.is_empty())
     {
         bom_comp.entry((part.component.as_str(), prefix(&part.reference))).or_default().push_back(position);
     }

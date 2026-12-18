@@ -1078,9 +1078,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         bom_parts_format || page_reference_format || alternates_format || class_thermal_format || project.format == VARIABLE_NET_PROJECT_FORMAT;
     let setup_format = match (project.format.as_str(), project.simulation_setup) {
         (SIMULATION_SETUP_PROJECT_FORMAT, None)
-        | (CLASS_THERMAL_PROJECT_FORMAT | ALTERNATES_PROJECT_FORMAT | PAGE_REFERENCE_PROJECT_FORMAT | BOM_PARTS_PROJECT_FORMAT, Some(true)) => {
-            true
-        }
+        | (CLASS_THERMAL_PROJECT_FORMAT | ALTERNATES_PROJECT_FORMAT | PAGE_REFERENCE_PROJECT_FORMAT | BOM_PARTS_PROJECT_FORMAT, Some(true)) => true,
         (CLASS_THERMAL_PROJECT_FORMAT | ALTERNATES_PROJECT_FORMAT | PAGE_REFERENCE_PROJECT_FORMAT | BOM_PARTS_PROJECT_FORMAT, Some(false)) => {
             return Err(format!("{ENTRY_POINT}: simulation_setup is true or omitted."));
         }
@@ -3905,10 +3903,7 @@ impl DocumentsEncoder {
                         writeln!(self.bytes, "  \"page_references\": {},", json(&settings)?).map_err(|e| e.to_string())?;
                     }
                     // /75, /76, /78 and /79 own the setup document only through this flag; /74 owns it implicitly.
-                    if (p.net_classes.has_thermal()
-                        || self.header.has_alternates
-                        || p.page_reference_settings.is_some()
-                        || self.header.has_bom_parts)
+                    if (p.net_classes.has_thermal() || self.header.has_alternates || p.page_reference_settings.is_some() || self.header.has_bom_parts)
                         && !p.simulation_setups.is_empty()
                     {
                         self.bytes.extend_from_slice(b"  \"simulation_setup\": true,\n");

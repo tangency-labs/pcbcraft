@@ -487,12 +487,8 @@ impl<'a> Tables<'a> {
         for (name, value) in &attached.fields {
             named.entry(name.to_lowercase()).or_insert(value.as_str());
         }
-        let mut cells = vec![
-            attached.value.clone(),
-            String::new(),
-            attached.manufacturer.clone().unwrap_or_default(),
-            attached.mpn.clone().unwrap_or_default(),
-        ];
+        let mut cells =
+            vec![attached.value.clone(), String::new(), attached.manufacturer.clone().unwrap_or_default(), attached.mpn.clone().unwrap_or_default()];
         cells.extend(std::iter::repeat_with(String::new).take(self.alternates.len()));
         cells.push(attached.datasheet.clone().unwrap_or_default());
         cells.push(attached.description.clone().unwrap_or_default());
@@ -540,7 +536,8 @@ impl<'a> Tables<'a> {
     /// What each column of the per-part BOM holds, in order: for a custom field its name without
     /// the marks its header may carry.
     fn contents(&self) -> Vec<Contents> {
-        let generated = 4 + self.alternates.len() + NAMED.len() + usize::from(self.tolerance) + usize::from(self.required) + usize::from(self.bom_only);
+        let generated =
+            4 + self.alternates.len() + NAMED.len() + usize::from(self.tolerance) + usize::from(self.required) + usize::from(self.bom_only);
         let custom = self.custom.iter().map(|(key, header)| {
             let mut name = header.as_str();
             while name.to_lowercase() != *key {

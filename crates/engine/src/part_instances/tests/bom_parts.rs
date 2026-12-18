@@ -327,7 +327,13 @@ fn bom_parts_validation_and_persistence_format_79() {
     for earlier in ["pcbcraft-project/1", "pcbcraft-project/76", "pcbcraft-project/78"] {
         refused(&saved, |v| v["format"] = json!(earlier), "BOM-only parts require pcbcraft-project/79");
     }
-    refused(&saved, |v| { v["components"][0].as_object_mut().unwrap().remove("bom_parts"); }, "that format requires them");
+    refused(
+        &saved,
+        |v| {
+            v["components"][0].as_object_mut().unwrap().remove("bom_parts");
+        },
+        "that format requires them",
+    );
     refused(&saved, |v| v["components"][0]["bom_parts"] = json!([]), "BOM-only parts are a nonempty list");
     refused(&saved, |v| v["components"][0]["bom_parts"][0]["quantity"] = json!(0), "between 1 and 10000");
     refused(&saved, |v| v["components"][0]["bom_parts"][0]["value"] = json!(" padded "), "value");
