@@ -855,7 +855,7 @@ fn symbol_properties_attaches_bom_only_parts_shown_in_live_bom_and_removed_with_
     assert_eq!(saved[0].value, "M3 screw");
     assert_eq!(saved[0].quantity, 4);
     assert_eq!(saved[0].mpn.as_deref(), Some("91292A113"));
-    live_click(&mut h, "dialog:edit_fields:cancel");
+    live_click(&mut h, "edit_fields:cancel");
 
     // Live BOM view shows M3 screw with quantity 4 (3 schematic parts + 4 screws = 7 parts, 4 rows).
     click_tab(&mut h, "Analyze");
