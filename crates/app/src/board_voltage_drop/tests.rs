@@ -277,6 +277,9 @@ fn object_contributions_and_optional_budget_are_not_pass_claims() {
     let rows = object_rows(vec![edge(id, 0.01, 0.02), edge(id, 0.02, 0.04)], false).unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].total, Some(Range { low: 0.03, high: 0.06 }));
+    // Summing sorted edge endpoints would invent a 3–12 V interval.
+    let rows = object_rows(vec![edge(id, 8., 2.), edge(id, 1., 4.)], false).unwrap();
+    assert_eq!(rows[0].total, Some(Range { low: 6., high: 9. }));
     let rows = object_rows(vec![edge(id, 0.01, 0.02)], true).unwrap();
     assert_eq!(rows[0].total, None);
     let range = Range { low: 0.019, high: 0.021 };
@@ -299,6 +302,7 @@ fn via_table_parses_and_sorts_by_utilization_and_current() {
         object,
         drill_nm,
         parallel_vias: 2,
+        optimistic_transition: None,
         current_a: CurrentBounds {
             optimistic: Amps { value: cur.into(), unit: "A".into() },
             pessimistic: Amps { value: cur.into(), unit: "A".into() },
@@ -311,6 +315,10 @@ fn via_table_parses_and_sorts_by_utilization_and_current() {
         utilization: FloatBounds { optimistic: util_low, pessimistic: util_high },
         status,
     };
+    let mut switched = wire(small_id, 300_000, "1.6", "1.452", "2.094", 0.76, 1.10, ViaStatus::Straddles);
+    switched.optimistic_transition = Some(PeakTransition { parallel_vias: 4 });
+    switched.share = Some(FloatBounds { pessimistic: 0.5, optimistic: 0.25 });
+    assert_eq!(ViaRow::parse(switched).unwrap().share_label, " · thin 50% of 2 · thick 25% of 4");
     // Small drill carries less current (1.6 A) but higher utilization (110%) than
     // large drill (2.4 A, 78%).
     let rows = vec![

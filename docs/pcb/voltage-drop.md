@@ -65,7 +65,15 @@ against the IPC-2221 external-layer ampacity relationship
 `A = π · t · (d − t)` across the same 20–35 µm plating range, reporting
 `within`, `straddles`, or `exceeded` status and emitting a `via_current` finding
 when either plating run's current exceeds its own barrel capacity. One run over
-its limit means `straddles`; both over means `exceeded`. Drills at or
+its limit means `straddles`; both over means `exceeded`. For a via with
+intermediate contacts, each run uses its own highest-current segment and that
+segment's share of its transition. `from_layer`, `to_layer` and `parallel_vias`
+describe the thin-wall peak. If the thick-wall peak moves, `optimistic_transition`
+gives its corresponding layers and count, and the table labels the shares separately.
+On individual edges, `optimistic` (thick) and `pessimistic` (thin) identify runs,
+not magnitude order: a branch can carry more current and drop more voltage with
+thicker plating. The card sums segment drops by run before ordering object totals.
+Drills at or
 below twice the plating ceiling cannot carry the published range without
 plugging and report an unsupported barrel instead of a guessed one; the plating
 range follows published fabrication norms such as the

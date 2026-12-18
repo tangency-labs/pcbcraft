@@ -229,10 +229,15 @@ struct DropBounds {
 }
 
 impl DropBounds {
-    /// Both engineering endpoints must be valid before comparing to a voltage limit.
+    fn runs(self) -> Result<(f64, f64), String> {
+        let thick = self.optimistic.value().ok_or("Invalid optimistic voltage drop.")?;
+        let thin = self.pessimistic.value().ok_or("Invalid pessimistic voltage drop.")?;
+        Ok((thick, thin))
+    }
+
+    /// Load endpoints, unlike branch contributions, arrive in ascending order.
     fn range(self) -> Result<Range, String> {
-        let low = self.optimistic.value().ok_or("Invalid optimistic voltage drop.")?;
-        let high = self.pessimistic.value().ok_or("Invalid pessimistic voltage drop.")?;
+        let (low, high) = self.runs()?;
         if high < low {
             return Err("The analysis returned reversed voltage bounds.".into());
         }
@@ -364,10 +369,16 @@ enum ViaSort {
 }
 
 #[derive(Debug, Deserialize)]
+struct PeakTransition {
+    parallel_vias: usize,
+}
+
+#[derive(Debug, Deserialize)]
 struct ViaWire {
     object: Uuid,
     drill_nm: i64,
     parallel_vias: usize,
+    optimistic_transition: Option<PeakTransition>,
     current_a: CurrentBounds,
     share: Option<FloatBounds>,
     capacity_a: CapacityBounds,
@@ -379,11 +390,9 @@ struct ViaWire {
 struct ViaRow {
     object: Uuid,
     drill_nm: i64,
-    parallel_vias: usize,
     current_low_a: f64,
     current_high_a: f64,
-    share_low: Option<f64>,
-    share_high: Option<f64>,
+    share_label: String,
     capacity_a: Range,
     util_low: f64,
     util_high: f64,
@@ -399,23 +408,34 @@ impl ViaRow {
             return Err("Invalid via utilization bounds.".into());
         }
         let (util_low, util_high) = (optimistic.min(pessimistic), optimistic.max(pessimistic));
-        let (share_low, share_high) = match wire.share {
+        let share_label = match wire.share {
             Some(share) => {
                 if !share.optimistic.is_finite() || !share.pessimistic.is_finite() || share.optimistic < 0. || share.pessimistic < 0. {
                     return Err("Invalid via share bounds.".into());
                 }
-                (Some(share.optimistic.min(share.pessimistic)), Some(share.optimistic.max(share.pessimistic)))
+                let FloatBounds { optimistic, pessimistic } = share;
+                if let Some(other) = wire.optimistic_transition {
+                    format!(
+                        " · thin {:.0}% of {} · thick {:.0}% of {}",
+                        pessimistic * 100.,
+                        wire.parallel_vias,
+                        optimistic * 100.,
+                        other.parallel_vias
+                    )
+                } else if wire.parallel_vias > 1 {
+                    format!(" · {} of {}", percent_range_label(optimistic.min(pessimistic), optimistic.max(pessimistic)), wire.parallel_vias)
+                } else {
+                    String::new()
+                }
             }
-            None => (None, None),
+            None => String::new(),
         };
         Ok(Self {
             object: wire.object,
             drill_nm: wire.drill_nm,
-            parallel_vias: wire.parallel_vias,
             current_low_a,
             current_high_a,
-            share_low,
-            share_high,
+            share_label,
             capacity_a,
             util_low,
             util_high,
@@ -554,15 +574,20 @@ impl Report {
 /// A physical object may appear on several graph edges. Sum only complete reports, and never
 /// claim that the sum predicts improvement for any one load. Incomplete reports are not ranked.
 fn object_rows(edges: Vec<EdgeWire>, truncated: bool) -> Result<Vec<ObjectRow>, String> {
-    let mut groups = BTreeMap::<_, Range>::new();
+    let mut groups = BTreeMap::new();
     for edge in edges {
-        let range = edge.drop_v.range()?;
-        let total = groups.entry((edge.kind, edge.object)).or_insert(Range { low: 0., high: 0. });
-        total.low += range.low;
-        total.high += range.high;
+        let (thick, thin) = edge.drop_v.runs()?;
+        let (total_thick, total_thin) = groups.entry((edge.kind, edge.object)).or_insert((0., 0.));
+        *total_thick += thick;
+        *total_thin += thin;
     }
-    let mut rows: Vec<_> =
-        groups.into_iter().map(|((kind, object), total)| ObjectRow { kind, object, total: (!truncated).then_some(total) }).collect();
+    let mut rows: Vec<_> = groups
+        .into_iter()
+        .map(|((kind, object), (thick, thin))| {
+            let range = Range { low: thick.min(thin), high: thick.max(thin) };
+            ObjectRow { kind, object, total: (!truncated).then_some(range) }
+        })
+        .collect();
     if !truncated {
         rows.sort_by(|left, right| {
             let pessimistic = |row: &ObjectRow| row.total.map_or(0., |total| total.high);
@@ -983,11 +1008,7 @@ fn results(
             let identity = row.object.simple().to_string();
             let drill = format!("{:.2} mm", row.drill_nm as f64 / 1_000_000.);
             let cur = current_range_label(row.current_low_a, row.current_high_a);
-            let share = match (row.parallel_vias > 1, row.share_low, row.share_high) {
-                (true, Some(low), Some(high)) => format!(" · {} of {}", percent_range_label(low, high), row.parallel_vias),
-                _ => String::new(),
-            };
-            ui.label(format!("Via {} ({drill}) · {cur}{share}", &identity[..8]));
+            ui.label(format!("Via {} ({drill}) · {cur}{}", &identity[..8], row.share_label));
             let limit = current_range_label(row.capacity_a.low, row.capacity_a.high);
             let util = percent_range_label(row.util_low, row.util_high);
             let detail = format!("Limit {limit} · {util}");

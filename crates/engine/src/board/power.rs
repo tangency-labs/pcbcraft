@@ -596,31 +596,7 @@ impl Session {
                         .iter()
                         .zip(&pessimistic.edge_currents_a)
                         .zip(&optimistic.edge_currents_a)
-                        .map(|((edge, high), low)| {
-                            let drop_pess = high * edge.pessimistic_ohm;
-                            let drop_opt = low * edge.optimistic_ohm;
-                            let drop_low = drop_opt.min(drop_pess);
-                            let drop_high = drop_opt.max(drop_pess);
-                            // Each edge's own voltage contribution under the matching
-                            // plating bound, so the biggest drop segment is directly
-                            // readable without re-deriving resistances.
-                            json!({
-                                "object": edge.object,
-                                "kind": match edge.kind {
-                                    voltage_drop::graph::EdgeKind::Track => "track",
-                                    voltage_drop::graph::EdgeKind::Arc => "arc",
-                                    voltage_drop::graph::EdgeKind::ViaBarrel => "via_barrel",
-                                },
-                                "current_a": {
-                                    "pessimistic": {"value": format!("{high}"), "unit": "A"},
-                                    "optimistic": {"value": format!("{low}"), "unit": "A"}
-                                },
-                                "drop_v": {
-                                    "pessimistic": {"value": format!("{drop_high}"), "unit": "V"},
-                                    "optimistic": {"value": format!("{drop_low}"), "unit": "V"}
-                                }
-                            })
-                        })
+                        .map(|((edge, thin), thick)| edge_row(edge, *thin, *thick))
                         .collect();
                     let (via_rows, via_findings) = build_via_current_table(&graph, &pessimistic, &optimistic, rise_k);
                     findings.extend(via_findings);
@@ -725,6 +701,27 @@ impl Session {
     }
 }
 
+/// Branch current can increase with thicker plating. Keep voltage and current
+/// paired by run, even when the optimistic drop is larger.
+fn edge_row(edge: &voltage_drop::graph::GraphEdge, thin: f64, thick: f64) -> Value {
+    json!({
+        "object": edge.object,
+        "kind": match edge.kind {
+            voltage_drop::graph::EdgeKind::Track => "track",
+            voltage_drop::graph::EdgeKind::Arc => "arc",
+            voltage_drop::graph::EdgeKind::ViaBarrel => "via_barrel",
+        },
+        "current_a": {
+            "pessimistic": {"value": thin.to_string(), "unit": "A"},
+            "optimistic": {"value": thick.to_string(), "unit": "A"}
+        },
+        "drop_v": {
+            "pessimistic": {"value": (thin * edge.pessimistic_ohm).to_string(), "unit": "V"},
+            "optimistic": {"value": (thick * edge.optimistic_ohm).to_string(), "unit": "V"}
+        }
+    })
+}
+
 /// Group parallel via barrels by their layer transition between non-via copper
 /// components, compute each via's solved current, transition share, barrel
 /// ampacity bounds and utilization, sort worst-utilization-first, and emit
@@ -762,12 +759,16 @@ fn build_via_current_table(
         pessimistic_a: f64,
         optimistic_a: f64,
     }
-    struct ViaBest {
+    #[derive(Clone, Copy)]
+    struct Peak {
         group: TransitionKey,
         from_layer: Uuid,
         to_layer: Uuid,
-        pessimistic_a: f64,
-        optimistic_a: f64,
+        amps: f64,
+    }
+    struct ViaBest {
+        thin: Peak,
+        thick: Peak,
     }
 
     let mut groups: BTreeMap<TransitionKey, GroupTotals> = BTreeMap::new();
@@ -787,14 +788,16 @@ fn build_via_current_table(
         totals.pessimistic_a += i_pess;
         totals.optimistic_a += i_opt;
 
-        per_via
-            .entry(edge.object)
-            .and_modify(|best| {
-                if i_pess > best.pessimistic_a || (i_pess == best.pessimistic_a && i_opt > best.optimistic_a) {
-                    *best = ViaBest { group: key, from_layer: edge.layer, to_layer, pessimistic_a: i_pess, optimistic_a: i_opt };
-                }
-            })
-            .or_insert(ViaBest { group: key, from_layer: edge.layer, to_layer, pessimistic_a: i_pess, optimistic_a: i_opt });
+        // Contacts on intermediate layers can move the peak to another segment.
+        let thin = Peak { group: key, from_layer: edge.layer, to_layer, amps: i_pess };
+        let thick = Peak { amps: i_opt, ..thin };
+        let best = per_via.entry(edge.object).or_insert(ViaBest { thin, thick });
+        if i_pess > best.thin.amps {
+            best.thin = thin;
+        }
+        if i_opt > best.thick.amps {
+            best.thick = thick;
+        }
     }
 
     struct ViaRecord {
@@ -803,6 +806,7 @@ fn build_via_current_table(
         from_layer: Uuid,
         to_layer: Uuid,
         parallel_vias: usize,
+        optimistic_transition: Option<Value>,
         i_opt: f64,
         i_pess: f64,
         share: Option<(f64, f64)>,
@@ -822,16 +826,17 @@ fn build_via_current_table(
         else {
             continue;
         };
-        let group = &groups[&best.group];
-        let share = if group.pessimistic_a > 0.0 || group.optimistic_a > 0.0 {
-            let s_opt = if group.optimistic_a > 0.0 { best.optimistic_a / group.optimistic_a } else { 0.0 };
-            let s_pess = if group.pessimistic_a > 0.0 { best.pessimistic_a / group.pessimistic_a } else { 0.0 };
+        let thin = &groups[&best.thin.group];
+        let thick = &groups[&best.thick.group];
+        let share = if thin.pessimistic_a > 0.0 || thick.optimistic_a > 0.0 {
+            let s_opt = if thick.optimistic_a > 0.0 { best.thick.amps / thick.optimistic_a } else { 0.0 };
+            let s_pess = if thin.pessimistic_a > 0.0 { best.thin.amps / thin.pessimistic_a } else { 0.0 };
             Some((s_opt, s_pess))
         } else {
             None
         };
-        let u_opt = best.optimistic_a / cap_opt;
-        let u_pess = best.pessimistic_a / cap_pess;
+        let u_opt = best.thick.amps / cap_opt;
+        let u_pess = best.thin.amps / cap_pess;
         let util_low = u_opt.min(u_pess);
         let util_high = u_opt.max(u_pess);
         let status = if util_low > 1.0 {
@@ -844,11 +849,18 @@ fn build_via_current_table(
         records.push(ViaRecord {
             id,
             drill_nm,
-            from_layer: best.from_layer,
-            to_layer: best.to_layer,
-            parallel_vias: group.vias.len(),
-            i_opt: best.optimistic_a,
-            i_pess: best.pessimistic_a,
+            from_layer: best.thin.from_layer,
+            to_layer: best.thin.to_layer,
+            parallel_vias: thin.vias.len(),
+            optimistic_transition: (best.thick.group != best.thin.group).then(|| {
+                json!({
+                    "from_layer": best.thick.from_layer,
+                    "to_layer": best.thick.to_layer,
+                    "parallel_vias": thick.vias.len()
+                })
+            }),
+            i_opt: best.thick.amps,
+            i_pess: best.thin.amps,
             share,
             cap_pess,
             cap_opt,
@@ -889,7 +901,10 @@ fn build_via_current_table(
                 "detail": {
                     "status": rec.status,
                     "drill_nm": rec.drill_nm,
+                    "from_layer": rec.from_layer,
+                    "to_layer": rec.to_layer,
                     "parallel_vias": rec.parallel_vias,
+                    "optimistic_transition": rec.optimistic_transition,
                     "current_a": {"optimistic": rec.i_opt, "pessimistic": rec.i_pess},
                     "capacity_a": {"pessimistic": rec.cap_pess, "optimistic": rec.cap_opt},
                     "utilization": {"optimistic": rec.u_opt, "pessimistic": rec.u_pess},
@@ -903,6 +918,7 @@ fn build_via_current_table(
             "from_layer": rec.from_layer,
             "to_layer": rec.to_layer,
             "parallel_vias": rec.parallel_vias,
+            "optimistic_transition": rec.optimistic_transition,
             "current_a": {
                 "optimistic": {"value": format!("{}", rec.i_opt), "unit": "A"},
                 "pessimistic": {"value": format!("{}", rec.i_pess), "unit": "A"}
