@@ -83,6 +83,14 @@ impl Default for Page {
 pub struct Cursor(Key);
 
 impl Cursor {
+    /// The root ordinal is only a lookup hint. Bind it to the full finding (including
+    /// the face and sorted items) without putting an unbounded item list on the wire.
+    fn bridge_tag(violation: &Violation) -> Vec<String> {
+        let mut digest = Fingerprint::default();
+        digest.add(violation);
+        vec![digest.to_string()]
+    }
+
     /// Read a cursor as [`Self`] serializes it; text longer than [`MAX_CURSOR_LEN`], invalid
     /// base64, or a payload that is not a canonical key is `None`.
     pub fn parse(text: &str) -> Option<Self> {
@@ -345,7 +353,8 @@ pub struct Report {
     pub fingerprint: Fingerprint,
     /// Present when the request named a `fingerprint`: true when this check's findings differ
     /// from that report's (after removing or refilling pours, say), so this page does not
-    /// continue it and the caller should read again from the first page.
+    /// continue it and the caller should read again from the first page. Also true, even
+    /// without a requested fingerprint, when a compact bridge cursor cannot be recovered.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stale: Option<bool>,
     /// Read-only results from the same checked snapshot. Never included in native counts.
@@ -368,6 +377,8 @@ struct Findings {
     total: usize,
     /// Findings at or before the page's `after` cursor; zero in offset mode.
     before: usize,
+    /// Fail closed until replay verifies the compact bridge cursor's identity.
+    stale_bridge: bool,
     fingerprint: Fingerprint,
     page: Page,
 }
@@ -375,7 +386,8 @@ struct Findings {
 impl Findings {
     /// Collect findings for one page of the canonical order.
     fn new(page: Page) -> Self {
-        Self { page, ..Self::default() }
+        let stale_bridge = page.after.as_ref().is_some_and(|after| after.0.0 == Kind::SolderMaskBridge);
+        Self { page, stale_bridge, ..Self::default() }
     }
 
     /// Retain bounded detail without losing totals; board-level outline findings are reported
@@ -390,7 +402,7 @@ impl Findings {
         self.push_ordered(violation, self.total);
     }
 
-    /// Bridges use the component's stable index so a compact cursor can recover the
+    /// Bridges use the component's snapshot-local index so a compact cursor can recover the
     /// item tie-breaker from that component before streaming the rest of the board.
     fn push_ordered(&mut self, violation: Violation, ordinal: usize) {
         let key = (violation.kind, violation.at.x_nm, violation.at.y_nm, violation.items.clone(), ordinal);
@@ -423,12 +435,12 @@ impl Findings {
         let listed: Vec<_> = self.listed.into_iter().skip(skip).take(limit).collect();
         let end = offset.saturating_add(listed.len());
         let more = end < self.total;
-        let next = listed.last().filter(|_| more).map(|(key, _)| {
-            let mut key = key.clone();
+        let next = listed.last().filter(|_| more).map(|(key, violation)| {
             if key.0 == Kind::SolderMaskBridge {
-                key.3.clear();
+                Cursor((key.0, key.1, key.2, Cursor::bridge_tag(violation), key.4))
+            } else {
+                Cursor(key.clone())
             }
-            Cursor(key)
         });
         Report {
             rules: effective.values,
@@ -445,7 +457,7 @@ impl Findings {
             next_offset: more.then_some(end),
             next,
             fingerprint: self.fingerprint,
-            stale: requested.map(|requested| requested != self.fingerprint),
+            stale: if self.stale_bridge { Some(true) } else { requested.map(|requested| requested != self.fingerprint) },
             relations: RelationAdvisory::capture(view.project()),
         }
     }

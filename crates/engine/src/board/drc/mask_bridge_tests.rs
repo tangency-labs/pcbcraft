@@ -275,6 +275,21 @@ fn dense_bridge_query_visits_one_box_per_unit_and_pages_past_large_item_sets() {
 }
 
 #[test]
+fn bridge_cursor_rejects_a_different_bridge_at_the_same_root() {
+    let s = resistors_board(4, 2, 4 * MM, false);
+    let [a, b, c, d] = [0, 1, 2, 3].map(|i| pad_info(&s, i, 0).2);
+    let shapes = || vec![strip(0, a, b, 100_000.0), strip(1, c, d, 100_000.0)];
+    let first = check_openings(&s, shapes(), Page { limit: 1, ..Page::default() }, 1);
+    assert_eq!(first.total, 2);
+    let mut reordered = shapes();
+    reordered.reverse();
+    let page = Page { after: Some(first.next.unwrap()), limit: 1, ..Page::default() };
+    let second = check_openings(&s, reordered, page, 1);
+    assert_eq!(second.fingerprint, first.fingerprint);
+    assert_eq!(second.stale, Some(true));
+}
+
+#[test]
 fn streams_disjoint_strips_and_resumes_equal_markers_across_faces() {
     let mut s = resistors_board(2, 2, 4 * MM, false);
     let front = copper_layers(&s)[0];
@@ -286,13 +301,17 @@ fn streams_disjoint_strips_and_resumes_equal_markers_across_faces() {
     }
     let board = view(&s);
     let geometry = BoardGeometry::new(board);
-    let run = |page: Page| {
+    let run = |page: Page, extra_side: Option<usize>| {
         let mut strips = vec![strip(100, left, right, 10_000.0)];
         for i in 1..=32 {
             let y_nm = (i as i64 + 10) * 100_000;
             strips.push(strip(i, Point { y_nm, ..left }, Point { y_nm, ..right }, 10_000.0));
         }
-        let openings = silkscreen::Openings { faces: [strips, vec![strip(0, left, right, 10_000.0)]], incomplete: Vec::new() };
+        let mut openings = silkscreen::Openings { faces: [strips, vec![strip(0, left, right, 10_000.0)]], incomplete: Vec::new() };
+        if let Some(side) = extra_side {
+            let at = Point { y_nm: 20 * MM, ..left };
+            openings.faces[side].insert(0, strip(101, at, at, 10_000.0));
+        }
         let mut found = Findings::new(page);
         let mut check = mask_bridge::Check::new(board, openings, &geometry, None, &mut found);
         let mut streamed = false;
@@ -303,15 +322,22 @@ fn streams_disjoint_strips_and_resumes_equal_markers_across_faces() {
         assert!(streamed);
         found.finish(board, board.effective_rules(), None)
     };
-    let full = run(Page::default());
+    let full = run(Page::default(), None);
     assert_eq!(full.total, 34);
     let pair = &full.violations[32..];
     assert_eq!(pair[0].at, pair[1].at);
     assert!(pair[0].items < pair[1].items);
     assert!(pair[0].message.starts_with("Back"));
-    let first = run(Page { offset: 32, limit: 1, ..Page::default() });
+    let first = run(Page { offset: 32, limit: 1, ..Page::default() }, None);
     assert_eq!(first.violations, pair[..1]);
-    let second = run(Page { after: first.next, limit: 1, ..Page::default() });
+    let page = Page { after: first.next, limit: 1, fingerprint: Some(first.fingerprint), ..Page::default() };
+    for side in [0, 1] {
+        let shifted = run(page.clone(), Some(side));
+        assert_eq!(shifted.fingerprint, full.fingerprint);
+        assert_eq!(shifted.stale, Some(true));
+    }
+    let second = run(page, None);
+    assert_eq!(second.stale, Some(false));
     assert_eq!(second.violations, pair[1..]);
     assert_eq!(second.offset, 33);
     assert_eq!(second.fingerprint, full.fingerprint);

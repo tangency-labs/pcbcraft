@@ -606,17 +606,25 @@ impl Check {
                     remaining -= 1;
                     let component = std::mem::take(&mut face.component);
                     face.stage = Stage::Next;
-                    if self.resume.take().is_some() {
-                        if let Some(after) = &mut found.page.after {
-                            after.0.3 = component.items.into_iter().map(|item| item.to_string()).collect();
-                        }
-                        continue;
+                    let replay = self.resume.take().is_some();
+                    if !replay {
+                        face.groups.remove(&face.root);
                     }
-                    face.groups.remove(&face.root);
                     if component.nets.len() >= 2 && !component.is_authorized_net_tie() {
-                        let ordinal = face.side * front_len + face.root;
                         let intent = self.intent.get_or_insert_with(|| view.project().board_intent_memberships());
-                        found.push_ordered(bridge_violation(view, intent, face.side, component), ordinal);
+                        let violation = bridge_violation(view, intent, face.side, component);
+                        if replay {
+                            // An unrelated opening can move the ordinal to a different bridge
+                            // without changing the report fingerprint, even on the same face.
+                            if let Some(after) = &mut found.page.after
+                                && after.0.3 == super::Cursor::bridge_tag(&violation)
+                            {
+                                after.0.3 = violation.items;
+                                found.stale_bridge = false;
+                            }
+                        } else {
+                            found.push_ordered(violation, face.side * front_len + face.root);
+                        }
                     }
                 }
                 Stage::Done => {

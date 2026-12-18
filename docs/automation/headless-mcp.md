@@ -115,7 +115,9 @@ report also gives `fingerprint`, 32 hex digits that digest every finding, listed
 so all pages of one finding set share it. `pcb.unfill_zones` and `pcb.refill_zones` keep
 the revision but can change the findings: pass the first page's `fingerprint` with each
 later page request, and the report adds `stale`, which is `true` when this check's
-findings differ from that page's. Read again from the first page then. A `fingerprint`
+findings differ from that page's. A solder-mask bridge cursor also returns `stale: true`
+if its opening index no longer identifies the same finding, even without a requested
+fingerprint. Discard a stale page and read again from the first page. A `fingerprint`
 that is not 32 lowercase hex digits, or an `after` that is not an earlier report's
 `next`, is refused as `invalid_params`. A page at or past `total` is empty. A
 non-integer, negative or out-of-range `offset` or `limit` is
