@@ -111,7 +111,12 @@ cannot be reached by changing the radius implicitly.
 The tool constructs native circular copper, not a chain of straight segments.
 The entered radius is represented within 1 nm because native center and endpoint
 coordinates are integer nanometres. Axis-aligned quarter and half circles have
-an exact integer radius. Full circles and zero-length sweeps are refused.
+an exact integer radius. Full circles and zero-length sweeps are refused. A
+requested centerline radius smaller than half the track width (where the arc's
+copper would overlap itself) is blocked, naming the track width, requested
+radius and minimum centerline radius, and reporting `invalid_params` with
+`details.reason` `radius_too_small` (`width_nm`, `radius_nm`, `min_radius_nm`)
+through `pcb.route_radius` and `pcb.route_circular_guide`.
 
 The routing worker checks the entire sweep against copper, applicable class
 width/clearance, footprint track keepouts and the board edge. A refused sweep

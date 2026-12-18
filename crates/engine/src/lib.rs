@@ -7533,6 +7533,13 @@ pub enum CommandError {
         message: String,
         choices: Vec<board::via_nets::ZoneNetChoice>,
     },
+    /// A requested circular route centerline radius is below half the track width, where the
+    /// arc's copper would overlap itself. Reported as `invalid_params` with `reason =
+    /// "radius_too_small"` and the width, radius and minimum radius in [`Self::details`].
+    RadiusTooSmall {
+        message: String,
+        details: Value,
+    },
 }
 
 impl CommandError {
@@ -7545,7 +7552,8 @@ impl CommandError {
             | Self::CopperCollision { .. }
             | Self::InvalidValue { .. }
             | Self::JoinsNets { .. }
-            | Self::ChooseViaNet { .. } => ErrorCode::InvalidParams,
+            | Self::ChooseViaNet { .. }
+            | Self::RadiusTooSmall { .. } => ErrorCode::InvalidParams,
             Self::Unavailable(_) | Self::RelationRefused { .. } => ErrorCode::Unavailable,
             Self::StaleRevision { .. } | Self::StaleAnnotation { .. } => ErrorCode::StaleRevision,
             Self::NotFound(_) => ErrorCode::NotFound,
@@ -7566,7 +7574,7 @@ impl CommandError {
             Self::StaleAnnotation { current, part_instances } => json!({"current_revision":current,"part_instances":part_instances}),
             Self::CopperCollision { blockers } => json!({"blockers": blockers}),
             Self::InvalidValue { reason, .. } => json!({"reason": reason}),
-            Self::JoinsNets { details, .. } => details.clone(),
+            Self::JoinsNets { details, .. } | Self::RadiusTooSmall { details, .. } => details.clone(),
             Self::ChooseViaNet { choices, .. } => json!({"reason": "choose_via_net", "choices": choices}),
             _ => json!({}),
         }
@@ -7584,7 +7592,8 @@ impl std::fmt::Display for CommandError {
             | Self::CapExceeded(m)
             | Self::InvalidValue { message: m, .. }
             | Self::JoinsNets { message: m, .. }
-            | Self::ChooseViaNet { message: m, .. } => f.write_str(m),
+            | Self::ChooseViaNet { message: m, .. }
+            | Self::RadiusTooSmall { message: m, .. } => f.write_str(m),
             Self::CopperCollision { .. } => f.write_str("The compound route violates copper clearance or intended net membership."),
             Self::StaleRevision { current } => write!(f, "project changed, inspect the current revision ({current}) and retry"),
             Self::RelationRefused { message, .. } => f.write_str(message),

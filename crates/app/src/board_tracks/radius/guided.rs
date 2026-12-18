@@ -129,6 +129,7 @@ impl Guide {
         if !(1. ..=pcbcraft_engine::schematic::MAX_CENTER_NM as f64).contains(&radius) {
             return Err("The route head needs a supported nonzero guide radius.".into());
         }
+        pcbcraft_engine::board::radius_route::check_centerline_radius(width, radius).map_err(|error| error.to_string())?;
         let inside = circle.material_inside.unwrap_or(radius < circle.radius_nm);
         let gap = if inside { circle.radius_nm - radius } else { radius - circle.radius_nm };
         let clearance = gap - width as f64 / 2.;
@@ -139,6 +140,7 @@ impl Guide {
         if !(1. ..=pcbcraft_engine::schematic::MAX_CENTER_NM as f64).contains(&reconstructed) {
             return Err("The preserved radius cannot be represented at this width.".into());
         }
+        pcbcraft_engine::board::radius_route::check_centerline_radius(width, reconstructed).map_err(|error| error.to_string())?;
         Ok((inside, radius))
     }
     /// Only this view's successful publication advances the captured revision. Other edits
@@ -503,5 +505,12 @@ mod tests {
         let pointer = camera.screen(Point { x_nm: 2_000_000, y_nm: 0 }, rect);
         assert_eq!(guide.candidate(input, &camera, rect, pointer, Some((head, 250_000))).unwrap().address, feasible.address);
         assert_eq!(guide.candidate(input, &camera, rect, pointer, None).unwrap().address, zero.address);
+        // A route head closer to a guide center than half the track width is filtered out too.
+        let tight = circle(4, head.x_nm - 100_000, 1_000_000.);
+        guide.catalog = Some((source, vec![tight.clone(), feasible.clone()]));
+        let pointer = camera.screen(head, rect);
+        assert_eq!(guide.candidate(input, &camera, rect, pointer, Some((head, 250_000))).unwrap().address, feasible.address);
+        let err = Guide::offset_for(&tight, head, 250_000).unwrap_err();
+        assert!(err.contains("blocked") && err.contains("250000") && err.contains("100000"), "{err}");
     }
 }

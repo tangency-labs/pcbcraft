@@ -564,3 +564,97 @@ fn circular_prefix_does_not_authorize_mid_sweep_rejoins() {
         }
     }
 }
+
+/// An inside guide offset whose centerline radius drops below half the track width returns
+/// a blocked refusal naming width, radius and minimum radius across command and pointer paths.
+#[test]
+fn circular_guide_blocks_radius_smaller_than_half_width() {
+    let mut s = fixture::session().unwrap();
+    let view = s.project().unwrap().boards().next().unwrap();
+    let graphic = circles(view).into_iter().find(|c| !c.physical_hole).unwrap();
+    let layer = view
+        .layers()
+        .into_iter()
+        .find(|l| l.purpose == super::super::setup::LayerPurpose::Copper && l.side == Some(super::super::setup::Side::Front))
+        .unwrap()
+        .id;
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let revision = s.revision();
+    // Graphic radius is 3_000_000 nm: inside with width=400_000 and clearance=2_650_000 gives radius=150_000 (< 200_000).
+    let tight_clearance = (graphic.radius_nm as i64) - 200_000 - 150_000;
+    for dry_run in [true, false] {
+        for clockwise in [None, Some(true), Some(false)] {
+            let mut req = json!({
+                "board": view.target.board,
+                "expected_revision": revision,
+                "guide": graphic.address,
+                "layer": layer,
+                "from": point(30 * MM, 20 * MM),
+                "to": point(40 * MM, 20 * MM),
+                "clearance_nm": tight_clearance,
+                "width_nm": 400_000,
+                "inside": true,
+                "dry_run": dry_run,
+            });
+            if let Some(cw) = clockwise {
+                req["clockwise"] = json!(cw);
+            }
+            let error = s.execute(ROUTE_GUIDE, &req).unwrap_err();
+            assert_eq!(error.code(), crate::error_codes::ErrorCode::InvalidParams);
+            assert!(matches!(error, CommandError::RadiusTooSmall { .. }), "{error:?}");
+            let message = error.to_string();
+            assert!(message.contains("blocked"), "{message}");
+            assert!(message.contains("400000"), "{message}");
+            assert!(message.contains("150000"), "{message}");
+            assert!(message.contains("200000"), "{message}");
+            assert_eq!(
+                error.details(),
+                json!({
+                    "reason": "radius_too_small",
+                    "width_nm": 400_000,
+                    "radius_nm": 150_000,
+                    "min_radius_nm": 200_000,
+                })
+            );
+            assert_eq!(s.revision(), revision);
+            assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+        }
+    }
+    // Pointer pickup, pointer endpoint and plan_pointer enforce the exact same refusal.
+    let tight_spec = Spec {
+        from: point(30 * MM, 20 * MM),
+        to: point(40 * MM, 20 * MM),
+        clearance_nm: tight_clearance,
+        inside: true,
+        clockwise: true,
+        layer,
+        width_nm: 400_000,
+    };
+    for error in [
+        pointer_pickup(&graphic, &tight_spec, point(40 * MM, 20 * MM)).unwrap_err(),
+        pointer_endpoint(&graphic, &tight_spec, point(40 * MM, 20 * MM)).unwrap_err(),
+        plan_pointer(&graphic, &tight_spec, point(40 * MM, 20 * MM), true).unwrap_err(),
+    ] {
+        assert!(matches!(error, CommandError::RadiusTooSmall { .. }), "{error:?}");
+        assert_eq!(error.details()["reason"], json!("radius_too_small"));
+    }
+    // Odd width (250_001 nm): centerline radius 124_999.5 nm is blocked; 125_000.5 nm succeeds.
+    let odd_blocked = Spec {
+        from: point(30 * MM, 20 * MM),
+        to: point(40 * MM, 20 * MM),
+        clearance_nm: (graphic.radius_nm as i64) - 250_000,
+        inside: true,
+        clockwise: true,
+        layer,
+        width_nm: 250_001,
+    };
+    let odd_error = plan(&graphic, &odd_blocked).unwrap_err();
+    assert!(matches!(odd_error, CommandError::RadiusTooSmall { .. }), "{odd_error:?}");
+    assert_eq!(odd_error.details()["width_nm"], json!(250_001));
+    assert_eq!(odd_error.details()["radius_nm"], json!(124_999.5));
+    assert_eq!(odd_error.details()["min_radius_nm"], json!(125_000.5));
+    let exact_boundary = Spec { clearance_nm: (graphic.radius_nm as i64) - 400_000, ..tight_spec };
+    assert!(plan(&graphic, &exact_boundary).is_ok());
+    let odd_boundary = Spec { clearance_nm: (graphic.radius_nm as i64) - 250_001, ..odd_blocked };
+    assert!(plan(&graphic, &odd_boundary).is_ok());
+}
