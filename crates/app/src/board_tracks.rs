@@ -1672,16 +1672,11 @@ fn route_params(draft: &Draft, sizes: (i64, i64, i64), corner_radius_nm: Option<
 }
 
 /// Present the route's existing commands. Escape cancels the same step as the canvas shortcut.
-fn route_menu(
-    ui: &mut Ui,
-    draft: Option<&Draft>,
-    via: bool,
-    mode: Mode,
-    (corners, corners_key, radius_keys): (Posture, &str, &[String; 2]),
-    merge_same_net: bool,
-    next_section_hovered: &mut bool,
-    routing: RoutingPreferences,
-) -> Option<RouteAction> {
+fn route_menu(ui: &mut Ui, state: &mut State, via: bool, routing: RoutingPreferences) -> Option<RouteAction> {
+    let draft = state.draft.as_ref();
+    let (mode, merge_same_net) = (state.mode, state.merge_same_net);
+    let (corners, corners_key, radius_keys) = (state.corners, state.corners_key.as_str(), &state.radius_keys);
+    let next_section_hovered = &mut state.next_section_menu_hovered;
     let keys = egui::Modifiers { ctrl: ui.input(|input| input.modifiers.ctrl), ..egui::Modifiers::NONE };
     if ui.input_mut(|input| input.consume_key(keys, egui::Key::Escape)) {
         ui.close();
@@ -2012,16 +2007,7 @@ pub(super) fn interact(
         let anchor = menu_anchor(response);
         state.next_section_menu_hovered = false;
         let action = menu::named_context(response, format!("canvas_menu:{}:route", source.view().0), |ui| {
-            route_menu(
-                ui,
-                state.draft.as_ref(),
-                paired_layer(view, layer, hidden).is_some(),
-                state.mode,
-                (state.corners, &state.corners_key, &state.radius_keys),
-                state.merge_same_net,
-                &mut state.next_section_menu_hovered,
-                routing,
-            )
+            route_menu(ui, state, paired_layer(view, layer, hidden).is_some(), routing)
         })
         .and_then(|menu| menu.inner);
         if let Some(mode) = match action {
