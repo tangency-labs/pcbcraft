@@ -52,8 +52,13 @@ The Library workspace and Parts Catalog read the same verified native records.
 On placement, the project records each definition's origin, exact commit, folder,
 file and fingerprints. **Refresh** fetches a new offer, not a project edit. Review
 project updates separately. The last snapshot reopens from the personal OS cache
-without contacting the remote. Cached sources that need another registration are
-retried after a provider loads. Each registration remembers up to 8,192 distinct
+without contacting the remote. Cached sources that do not load on their own are
+first tried together, without any that would break a part that already resolves.
+Each one still left is then tried alone and loads when no other cached source that
+also loads alone disputes it. Two such sources that dispute each other both stay
+unavailable; neither is chosen. This repeats while sources load, so a provider lets
+its dependents load. A source that stays unavailable keeps its cache and shows why.
+Refresh or remove it, or remove the source that disputes it. Each registration remembers up to 8,192 distinct
 revision fingerprints, including records omitted by later commits. A full history
 refuses new revisions rather than forgetting old ones. A moved tag, unverifiable branch advance, changed
 revision, local cache edit or failed fetch does not replace a working library.

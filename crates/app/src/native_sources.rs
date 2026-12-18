@@ -73,7 +73,8 @@ type LoadResult = Result<Option<(Arc<NativeSource>, Option<String>, bool)>, Stri
 pub(super) struct Sources {
     pub(super) registered: Vec<Registration>,
     pending: Vec<Registration>,
-    // Verified offline snapshots whose dependencies were not available individually.
+    // Verified offline snapshots that did not load on their own. Each stays here with its status
+    // until the offline restore installs it, a refresh replaces it or it is removed.
     #[cfg(not(target_arch = "wasm32"))]
     deferred: std::collections::BTreeMap<String, Arc<NativeSource>>,
     job: Option<Job>,
@@ -532,6 +533,8 @@ impl Sources {
             && self.git.retry_generation != Some(session.libraries().generation())
         {
             let ids: Vec<_> = self.deferred.keys().cloned().collect();
+            // The restore repeats its own passes while one installs anything. Record the generation
+            // only after the whole call; a later catalog change or a removal runs it again.
             let mut errors = session.restore_git_sources(&mut self.deferred);
             self.git.retry_generation = Some(session.libraries().generation());
             for id in ids {
