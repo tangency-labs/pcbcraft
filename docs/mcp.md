@@ -812,8 +812,10 @@ worker has released its slot. Tickets expire after 60 seconds without polling,
 and a finished report can be collected only once. An edit or reopen invalidates
 the captured check; polling its ticket returns `stale_revision` rather than an
 old report. Revoking the desktop endpoint or stopping the Assistant turn also
-discards its ticket. The blocking `execute` call is unchanged. Copper pours
-and exports do not use this tool.
+discards its ticket. Blocking `execute` checks keep their request format and
+deferred wait. In the desktop editor, a running or uncollected ticketed check
+makes blocking board checks return `busy` until it is collected, cancelled or
+expires. Copper pours and exports do not use this tool.
 
 ## Sheet inspection
 
