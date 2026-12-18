@@ -9777,7 +9777,7 @@ impl Session {
                     .libraries
                     .latest_symbol("basic-components", "resistor")
                     .ok_or_else(|| CommandError::Unavailable("Basic components has no resistor symbol".to_owned()))?;
-                self.place_symbol(resistor, params)?;
+                self.place_symbol_from(resistor, params, true)?;
             }
             part_instances::PLACE_PART => self.place_library_part(params)?,
             part_instances::SET_PART => self.edit_library_part(params)?,
