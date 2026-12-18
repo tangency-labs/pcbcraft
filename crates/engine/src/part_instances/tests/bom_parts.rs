@@ -146,9 +146,9 @@ fn four_m3_screws_on_j1_give_one_row_of_quantity_four_and_disappear_when_j1_is_d
     let board_netlist_after = s.execute("pcb.export_netlist", &json!({})).unwrap();
     assert_eq!(board_netlist_after["netlist"], board_netlist_before["netlist"]);
     let erc_after = s.execute("schematic.run_erc", &json!({})).unwrap();
-    assert!(erc_after["rules"].is_array());
-    assert_eq!(erc_after["total_findings"], erc_before["total_findings"]);
-    assert_eq!(erc_after["rules"], erc_before["rules"]);
+    assert!(erc_after["erc_report"]["rules"].is_array());
+    assert_eq!(erc_after["erc_report"]["total_findings"], erc_before["erc_report"]["total_findings"]);
+    assert_eq!(erc_after["erc_report"]["rules"], erc_before["erc_report"]["rules"]);
 
     // Assembly export succeeds without Update PCB: BOM files include the 4 screws, Placement file NEVER does.
     let assembly = s.execute(EXPORT_ASSEMBLY, &json!({})).unwrap();
@@ -431,12 +431,14 @@ fn check_bom_and_compare_bom_handle_bom_only_parts_and_quantities() {
     let renumbered = s.execute(COMPARE_BOM, &json!({"before_bom":per_part_csv})).unwrap();
     assert_eq!(renumbered["counts"]["renumbered"], json!(2), "{renumbered:?}");
 
-    // Delete J9 -> Removed connector (qty 1) and Removed M3 screw (qty 4).
+    // Delete J9 -> Conn_4P drops from qty 2 to qty 1 (J2 remains) and M3 screw is removed (qty 4 -> 0).
     let sym0 = s.project().unwrap().symbols()[0].id();
     apply(&mut s, DELETE_SYMBOL, json!({"symbol":sym0}));
     let removed = s.execute(COMPARE_BOM, &json!({"before_bom":per_part_csv})).unwrap();
-    assert_eq!(removed["counts"]["removed"], json!(2), "{removed:?}");
+    assert_eq!(removed["counts"]["quantity"], json!(1), "{removed:?}");
+    assert_eq!(removed["counts"]["removed"], json!(1), "{removed:?}");
     let screw_removed = removed["changes"].as_array().unwrap().iter().find(|c| c["cells"]["Value"] == "M3 screw").unwrap();
+    assert_eq!(screw_removed["kind"], "removed");
     assert_eq!(screw_removed["before"], json!({"references":["J1"],"quantity":4}));
     assert_eq!(screw_removed["after"], json!({"references":[],"quantity":0}));
 }
