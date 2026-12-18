@@ -524,7 +524,10 @@ fn a_eco_subset_preview_for_blocked_or_altered_relations() {
     unchanged(&mut s, |s| run(s, update::APPLY_UPDATE, json!({"plan_token":blocked["plan_token"],"exclude_changes":[]})));
 
     let subset = preview(&mut s, json!({"exclude_changes":[]}), &CHECKED);
-    assert_eq!(subset["relation_detail"], blocked["relation_detail"]);
+    // Confirmation IDs belong to one preview, not to the underlying effect.
+    let mut expected = blocked["relation_detail"].clone();
+    expected["remaps"][0]["id"] = subset["relation_detail"]["remaps"][0]["id"].clone();
+    assert_eq!(subset["relation_detail"], expected);
     assert_eq!(subset["intent_digest"], blocked["intent_digest"]);
     assert_eq!(subset["changes"], blocked["changes"]);
     assert_eq!(subset["change_choices"], blocked["change_choices"]);
