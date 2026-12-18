@@ -168,7 +168,7 @@ impl Planner<'_> {
                     return refuse("geometry", format!("cannot measure the copper boundary of {name}"));
                 };
                 let array_extent = ray_exit(fp_bounds, center, unit);
-                let required = array_extent - pad_extent;
+                let required = surface_reach_nm(array_extent, pad_extent);
                 minimum_reach = minimum_reach.min(required);
                 if required > request.reach_nm as f64 {
                     continue;
@@ -211,7 +211,7 @@ impl Planner<'_> {
                     "beyond_reach",
                     format!(
                         "{name} needs at least {} nm to leave the pad array (max_reach_nm: {}); no other routing layer is available for a via",
-                        minimum_reach.ceil(),
+                        minimum_reach,
                         request.reach_nm
                     ),
                 );
@@ -361,6 +361,30 @@ fn segment(start: Point, end: Point, width_nm: i64, first_block: &mut Option<Blo
 fn channel_end(endpoint: Point, direction: [i64; 2], width_nm: i64) -> Point {
     let step = unit(direction).map(|component| (component.abs() * width_nm as f64).ceil().copysign(component) as i64);
     Point { x_nm: endpoint.x_nm + step[0], y_nm: endpoint.y_nm + step[1] }
+}
+
+/// Smallest whole-nanometer limit that includes this exit. Allow for roundoff
+/// when reconstructing the contact distance from a fraction of the probe ray.
+fn surface_reach_nm(array_extent: f64, pad_extent: f64) -> f64 {
+    let roundoff = 8. * f64::EPSILON * array_extent.max(pad_extent);
+    (array_extent - pad_extent - roundoff).max(0.).ceil()
+}
+
+/// A flush edge needs zero reach, but even a quarter nanometer beyond it needs one.
+#[test]
+fn escape_pads_includes_exact_rectangular_surface_contacts() {
+    let origin = Point { x_nm: 0, y_nm: 0 };
+    let right = [1, 0];
+    // The second height makes the reconstructed contact just shy of 250000 nm.
+    for half_height in [350_000, 350_007] {
+        let corners = [(-1, -1), (1, -1), (1, 1), (-1, 1)].map(|(x, y)| Point { x_nm: x * 250_000, y_nm: y * half_height });
+        let land = Contour::quadrilateral(corners);
+        let contact = copper_exit(&land, origin, right).unwrap();
+        let edge = ray_exit(land.bounds(), origin, unit(right));
+        assert_eq!(surface_reach_nm(edge, contact), 0.);
+        assert_eq!(surface_reach_nm(edge + 0.25, contact), 1.);
+        assert_eq!(surface_reach_nm(edge + 1., contact), 1.);
+    }
 }
 
 /// Compare the actual snapped via center with the inclusive radial limit.
