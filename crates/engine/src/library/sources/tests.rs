@@ -74,6 +74,45 @@ fn offline_restore_rechecks_deferred_conflicts_after_provider_loads() {
 }
 
 #[test]
+fn offline_restore_rechecks_rivals_after_pruning_a_broken_provider() {
+    let mut good = resistor_documents();
+    let provider = git(Documents::from([
+        ("library.json".into(), good["library.json"].clone()),
+        ("symbols/resistor.json".into(), good.remove("symbols/resistor.json").unwrap()),
+    ]));
+    let mut bad = good.clone();
+    let mut part: Value = serde_json::from_str(&bad["parts/resistor.json"]).unwrap();
+    part["packages"]["0603"]["footprint"]["id"] = json!("alt");
+    bad.insert("parts/resistor.json".into(), part.to_string());
+    let mut footprint: Value = serde_json::from_str(&bad.remove("footprints/resistor-0603.json").unwrap()).unwrap();
+    footprint["id"] = json!("alt");
+    let mut alt = Documents::from([("library.json".into(), good["library.json"].clone()), ("footprints/alt.json".into(), footprint.to_string())]);
+    // The rival really would work if its footprint provider were admissible.
+    let mut control = Session::default();
+    control.install_library_source("provider", provider.clone()).unwrap();
+    control.install_library_source("alt", git(alt.clone())).unwrap();
+    control.install_library_source("bad", git(bad.clone())).unwrap();
+
+    part["id"] = json!("broken");
+    part["symbol"]["id"] = json!("missing");
+    alt.insert("parts/broken.json".into(), part.to_string());
+    let mut deferred: BTreeMap<String, _> = BTreeMap::from([("alt".into(), git(alt)), ("bad".into(), git(bad)), ("good".into(), git(good))]);
+    let mut session = Session::default();
+    assert_eq!(session.restore_git_sources(&mut deferred).len(), 3);
+    assert_eq!(deferred.len(), 3);
+    session.install_library_source("provider", provider).unwrap();
+    let errors = session.restore_git_sources(&mut deferred);
+    assert_eq!(errors.len(), 2, "{errors:?}");
+    for id in ["alt", "bad"] {
+        assert!(errors.contains_key(id));
+        assert!(session.libraries().source_items(id).is_empty());
+    }
+    assert!(!deferred.contains_key("good"));
+    assert!(!session.libraries().source_items("good").is_empty());
+    session.execute("library.resolve_part", &json!({"library":"parts-demo","definition":"resistor","definition_revision":1})).unwrap();
+}
+
+#[test]
 fn offline_restore_rechecks_dependent_peers_without_an_inadmissible_revision() {
     let mut left = resistor_documents();
     let mut part: Value = serde_json::from_str(&left["parts/resistor.json"]).unwrap();
