@@ -764,6 +764,13 @@ fn bom_dialog_placement_columns_and_live_preview_match_written_zip() {
         other => panic!("expected BOM dialog, got {other:?}"),
     };
     assert!(reordered_preview.starts_with("Designator,Mid X,Mid Y,Rotation,Layer\r\n"), "{reordered_preview:?}");
+    // Changing the BOM grouping must not reset an unsaved placement layout to the recipe.
+    live_click(&mut h, "dialog:bom:categories");
+    live_click(&mut h, "dialog:bom:categories:flat");
+    match &h.state().dialog {
+        Dialog::Bom(table) => assert_eq!(table.placement_preview_csv, reordered_preview),
+        other => panic!("expected BOM dialog, got {other:?}"),
+    }
     live_click(&mut h, "dialog:bom:columns:save");
     assert_eq!(h.state().message, None);
     let saved_columns = h.state().session.project().unwrap().output_recipes()[0].content.placement_columns.as_ref().unwrap();
