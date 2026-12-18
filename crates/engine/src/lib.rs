@@ -6662,6 +6662,12 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 kind: ParamKind::VariantSelection,
             },
             Param {
+                name: "configuration",
+                required: false,
+                summary: "Pass the same fabrication configuration to use its board, selected outline layers and origin for placement coordinates",
+                kind: ParamKind::OutputRecipeContent,
+            },
+            Param {
                 name: "assembly_profile",
                 required: false,
                 summary: "UUID of a profile the board adopts; the placement file uses its adopted revision's corrections, as pcb.preview_assembly_profile shows them; absent writes generic rows",
