@@ -627,6 +627,41 @@ fn class_pair_spacing_survives_track_preparation_without_unary_rules() {
     assert_eq!(context.max_clearance(200_000), 6_000_000);
 }
 
+/// The broad-phase radius includes A–B, but a bent B track returns alongside B.
+#[test]
+fn class_pair_spacing_does_not_widen_drag_returns() {
+    use crate::board::route::{Mode, Search};
+    use crate::board::track::Ends;
+    let mut s = routed_fixture();
+    let a = class(&mut s, "A", json!({"clearance_nm":1_500_000}));
+    let b = class(&mut s, "B", json!({"clearance_nm":200_000}));
+    assign(&mut s, 0, "1", &[a]);
+    assign(&mut s, 1, "2", &[b]);
+    let target = view(&s).net_class_target_for_copper(&pad(&s, 1, "2").0).unwrap().unwrap();
+    let start = Point { x_nm: 3_000_000, y_nm: 30_000_000 };
+    let far = Point { x_nm: start.x_nm + 10_000_000, ..start };
+    apply(&mut s, crate::ADD_VIA, json!({"target":target,"at":start,"via_diameter_nm":600_000,"via_drill_nm":300_000}));
+    let layer = copper_layers(&s)[0];
+    apply(&mut s, crate::ADD_TRACKS, json!({"layer":layer,"width_nm":250_000,"points":[start,far]}));
+    let track = view(&s).tracks()[0].id;
+    let drag = |s: &Session, distance| {
+        let query = s.clearance_query(view(s).target, 200_000).unwrap();
+        let end = Point { y_nm: start.y_nm + distance, ..start };
+        let bends = vec![far, Point { y_nm: end.y_nm, ..far }];
+        let mut search = Search::drag(Arc::new(query), vec![Ends { track, start, end, bends }], Mode::Highlight, false);
+        search.step(10_000).unwrap()
+    };
+    drag(&s, 2_000_000).unwrap();
+    apply(
+        &mut s,
+        net_classes::UPDATE,
+        json!({"class":a,"name":"A","rules":{"clearance_nm":1_500_000},"clearance_to":{(b.to_string()):6_000_000}}),
+    );
+    drag(&s, 2_000_000).unwrap();
+    drag(&s, 450_000).unwrap();
+    assert!(matches!(drag(&s, 449_999), Err(crate::CommandError::InvalidParams(message)) if message.contains("fold back")));
+}
+
 /// Two isolated, explicitly assigned vias give exact integer gaps independently of pad shapes.
 #[test]
 fn class_pair_spacing_agrees_for_routes_queries_and_checks() {
