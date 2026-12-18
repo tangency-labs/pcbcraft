@@ -474,9 +474,10 @@ fn compare_design_descriptor() -> Value {
     descriptor["summary"] = json!(
         "Compare the open board's accepted baseline with a saved schematic and exact embedded footprint revisions. Reports numbered components, uncertain matches and logical terminal groups. Reads another project copy in edit scope only; changes nothing."
     );
-    let properties = descriptor["params"]["properties"].as_object_mut().unwrap();
-    properties.remove("limit");
-    properties["path"]["description"] = json!("Absolute path of the selected project folder or archive");
+    if let Some(properties) = descriptor["params"]["properties"].as_object_mut() {
+        properties.remove("limit");
+        properties["path"]["description"] = json!("Absolute path of the selected project folder or archive");
+    }
     descriptor
 }
 
@@ -489,7 +490,7 @@ fn compare_copy(command: &'static str, session: &Session, read: &ReadCopy, param
     }
     let invalid = |message: String| Failure::new(ErrorCode::InvalidParams, message);
     let fields = params.as_object().ok_or_else(|| invalid(format!("`{command}` params must be an object")))?;
-    if let Some(key) = fields.keys().find(|key| !matches!(key.as_str(), "path" | "board") && !(command == COMPARE_BOARD && *key == "limit")) {
+    if let Some(key) = fields.keys().find(|key| !matches!((command, key.as_str()), (_, "path" | "board") | (COMPARE_BOARD, "limit"))) {
         return Err(invalid(format!("`{command}` has no parameter `{key}`")));
     }
     let path = absolute_path(fields)?;

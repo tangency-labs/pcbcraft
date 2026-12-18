@@ -196,7 +196,7 @@ pub fn compare(board_revision: &Project, schematic: &Project, board: BoardTarget
                 }
                 row(Vec::new(), hints)
             }),
-            (None, None) => unreachable!(),
+            (None, None) => continue,
         }
     }
 

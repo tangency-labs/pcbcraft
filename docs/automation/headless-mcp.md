@@ -580,10 +580,23 @@ which lists added, removed and changed objects with their old and new values
 default, and `counts` is complete either way. A copy that cannot be opened returns
 `unavailable`; a project without this board returns `invalid_params`.
 
+To compare the open board's **accepted schematic baseline** with the schematic
+and embedded footprints in a saved copy of this project, use:
+
+```json
+{"command":"file.compare_design","params":{"path":"/absolute/path/selected.pc"}}
+```
+
+`path` names a folder or archive. Both comparisons take an optional `board` ID
+and read without locking, recovering or changing the copy. `file.compare_design`
+returns `path`, session `revision` and a [design report](../pcb/board-object-diff.md#accepted-design)
+under `comparison`, with fixed row limits instead of a `limit` parameter.
+A missing baseline, unrelated project or conflicting board returns `unavailable`.
+
 Every other `file.` command still returns `needs_live_editor`. `list_commands`,
-`describe_command` and `describe_commands` list `file.save`, `file.save_as` and
-`file.compare_board` with the session's scope; a `--read-only` session refuses all
-three with `out_of_scope`.
+`describe_command` and `describe_commands` list `file.save`, `file.save_as`,
+`file.compare_board` and `file.compare_design` with the session's scope; a
+`--read-only` session refuses all four with `out_of_scope`.
 
 To give a reviewer only command-level read access, start a separate headless process:
 
@@ -612,8 +625,8 @@ Queries, data exports and transient previews remain available, including
 session, `pcb.export_fabrication` pours a missing zone fill in memory, as
 `pcb.check_design` does, so an unpoured board exports without `pcb.refill_zones`
 ([zone output](../pcb/copper-zone-outlines.md#fabrication-output)). Project edits,
-Undo/Redo, Cut, library-source changes, `file.save`, `file.save_as` and
-`file.compare_board` return `out_of_scope` without changing the snapshot or writing a file. Startup does
+Undo/Redo, Cut, library-source changes, `file.save`, `file.save_as`,
+`file.compare_board` and `file.compare_design` return `out_of_scope` without changing the snapshot or writing a file. Startup does
 not recover an interrupted folder save;
 if recovery is needed, have the owner open the project normally first. A command
 added to the catalog must be explicitly classified as a read before a read-only

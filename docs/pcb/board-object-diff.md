@@ -75,3 +75,36 @@ The comparison does not resolve geometry or connectivity, so it does not say
 which net a track belongs to. It does not compute copper fill or routed length, or
 compare the schematic. It cannot open a Git commit yet
 ([#1457](https://github.com/tangency-labs/pcbcraft/issues/1457)).
+
+## Accepted design
+
+The separate headless command [`file.compare_design`](../automation/headless-mcp.md)
+compares what the open board last accepted (`before`) with board-eligible parts
+and package intent in a selected save of the same project (`after`). The save
+may have no board, but not a different board. Neither copy is updated.
+
+`matching` gives the component-number basis, both saved number watermarks,
+the divergence signal (null if either watermark is missing) and whether typed
+quantities can be compared. A part, symbol or wire present only on one side at
+or below the other save's watermark, **in both directions** across the two live
+schematics, suggests separate edits. Undo can also trigger this; identical
+allocations can hide divergence. Numbers are not permanent identities.
+
+- `components` lists additions, removals and edits. Designators never pair parts.
+  Removed and added numbers with the same reference and versioned symbol give
+  reciprocal `possible_matches` only. An absent accepted number above the
+  selected watermark, or without one, goes in `unresolved_board_part_instances`.
+- `uncertain` shows both candidates and their groups if symbol and reference
+  both changed, or if the divergence signal accompanies any compared difference.
+  These groups are not counted as ordinary connection changes.
+- The baseline supports reference, text value, primary quantity in newer formats,
+  symbol library/ID/revision, terminal numbers, footprint and mapping. It does
+  not capture unit locations, part kind or arbitrary component metadata.
+- `connections` compares whole sets of two or more logical terminals, not names,
+  single pins, copper or overlap-based net guesses. Groups containing unresolved
+  numbers are omitted. `library` checks each accepted footprint at its exact
+  library, ID and revision. Missing or changed content is reported; a newer
+  embedded revision is information only, never a replacement.
+
+Each `rows` list shows up to 64 entries with a full `total`; groups show up to
+16 terminals with a full `terminal_count`. Limits apply after comparison.

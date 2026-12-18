@@ -287,6 +287,47 @@ fn independently_created_part_instances_are_not_matched_by_counter_or_reference(
     assert_eq!(report.components.rows.iter().filter(|row| row.after.is_none()).count(), 1);
 }
 
+/// Preserve both candidates and the shared group even if only identity evidence changed.
+#[test]
+fn symbol_and_reference_change_is_uncertain_without_divergence() {
+    let mut session = schematic();
+    local_label(&mut session, 0, "Signal");
+    local_label(&mut session, 1, "Signal");
+    place(&mut session, "resistor-0402");
+    edit(&mut session, INITIALIZE_UPDATE_BASELINE, json!({}));
+    let selected = session.snapshot().unwrap();
+    let mut before = (*selected).clone();
+    let baseline = Arc::make_mut(Arc::make_mut(&mut before.board).baseline.as_mut().unwrap());
+    let part = baseline.components.values_mut().next().unwrap();
+    part.reference = "R9".into();
+    part.revision += 1;
+    let report = compare(&before, &selected, before.board_target().unwrap()).unwrap();
+    assert_eq!((report.components.total, report.uncertain.total), (0, 1));
+    let pair = &report.uncertain.rows[0];
+    assert_eq!(pair.reason, "symbol_and_reference");
+    assert_eq!(pair.candidates.before.as_ref().unwrap().reference, "R9");
+    assert_eq!(pair.candidates.after.as_ref().unwrap().reference, "R1");
+    assert_eq!((pair.accepted_groups.total, pair.selected_groups.total), (1, 1));
+}
+
+/// A reused designator is only a hint, never a pairing key.
+#[test]
+fn replacement_keeps_two_rows_with_reciprocal_hints() {
+    let mut session = accepted_board();
+    let before = session.snapshot().unwrap();
+    let old = *before.components.keys().next().unwrap();
+    edit(&mut session, DELETE_SYMBOL, json!({"symbol":symbol_id(&before, 0)}));
+    edit(&mut session, PLACE_RESISTOR, json!({"x_nm":0,"y_nm":0}));
+    let symbol = symbol_id(session.project().unwrap(), 1);
+    edit(&mut session, SET_SYMBOL_FIELDS, json!({"symbol":symbol,"reference":"R1","value":"1k"}));
+    let selected = session.snapshot().unwrap();
+    let new = *selected.components.keys().next_back().unwrap();
+    let report = compare(&before, &selected, before.board_target().unwrap()).unwrap();
+    assert_eq!(report.components.total, 2);
+    assert_eq!(report.components.rows[0].possible_matches.rows, [new]);
+    assert_eq!(report.components.rows[1].possible_matches.rows, [old]);
+}
+
 /// Check the last complete and first truncated result without long or timing-sensitive fixtures.
 #[test]
 fn connection_detail_limits_keep_full_group_and_terminal_counts() {
