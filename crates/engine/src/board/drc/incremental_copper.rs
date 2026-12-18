@@ -54,13 +54,13 @@ impl CopperCheck {
         &self.report
     }
 
-    /// Whether `query` can update this check through the incremental reuse path rather than
-    /// falling back to a full copper scan.
+    /// Preview reuse before updating, preserving discovery order before report pagination.
     #[cfg(test)]
-    pub(super) fn can_recheck(&self, query: &ClearanceQuery) -> bool {
-        self.authority().same_open_board(query.authority())
-            && query.authority().revision() >= self.authority().revision()
-            && supported_view(query).ok().is_some_and(|view| recheck(self, query, view).is_some())
+    pub(super) fn preview_recheck(&self, query: &ClearanceQuery) -> Option<Findings> {
+        if !self.authority().same_open_board(query.authority()) || query.authority().revision() < self.authority().revision() {
+            return None;
+        }
+        recheck(self, query, supported_view(query).ok()?)
     }
 }
 

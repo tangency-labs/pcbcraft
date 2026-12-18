@@ -169,6 +169,15 @@ fn expected_subset(
     (report, filtered)
 }
 
+/// Replaying sorted full findings gives the right boundary but assigns a new discovery
+/// ordinal. Take only that tie-breaker from a separate check of the same family, never
+/// from the report under test. Kind, position and items still come from full DRC.
+fn restore_discovery_order(expected: &mut Report, boundary: &super::Cursor) {
+    let super::Cursor((_, _, _, _, ordinal)) = expected.next.as_mut().unwrap();
+    let super::Cursor((_, _, _, _, original)) = boundary;
+    *ordinal = *original;
+}
+
 /// Compare two ordered violation slices and return a detailed diagnostic on the first difference.
 fn compare_violations(label: &str, live: &[Violation], expected: &[Violation]) -> Result<(), String> {
     for (index, (actual, want)) in live.iter().zip(expected).enumerate() {
@@ -280,7 +289,7 @@ impl LiveHarness {
             steps: 0,
             prev_authorities: None,
         };
-        harness.verify("initial", true);
+        harness.verify("initial", true, None);
         harness
     }
 
@@ -333,18 +342,23 @@ impl LiveHarness {
         }
 
         // Update copper checker (or verify refusal preserves prior report on zones/arcs).
+        let mut reuse_boundary = None;
         match &mut self.copper {
             Some(copper) => {
                 let supported = supports_live_copper(&self.session);
                 let copper_query = capture(&self.session, &self.rules);
-                let will_reuse = copper.can_recheck(&copper_query);
+                let preview = copper.preview_recheck(&copper_query);
                 let prior_report = copper.report().clone();
                 let prior_auth = copper.authority().clone();
                 match copper.update(copper_query) {
                     Ok(()) => {
                         assert!(supported, "step {} ({label}): copper update accepted unsupported copper", self.steps);
-                        if will_reuse {
+                        if let Some(found) = preview {
                             self.copper_reused_steps += 1;
+                            // Reuse emits retained findings before newly checked pairs, unlike a full scan.
+                            if found.total > MAX_LISTED {
+                                reuse_boundary = Some(super::Cursor(found.listed.last_key_value().unwrap().0.clone()));
+                            }
                         }
                     }
                     Err(CommandError::Unavailable(_)) if !supported => {
@@ -367,12 +381,12 @@ impl LiveHarness {
             holes: self.placement_reused.holes + reused.holes,
         };
 
-        self.verify(label, check_job);
+        self.verify(label, check_job, reuse_boundary);
     }
 
     /// Compare live incremental results against synchronous full DRC (and optionally `CheckJob`),
     /// asserting read-only session invariance across all checks.
-    fn verify(&mut self, label: &str, check_job: bool) {
+    fn verify(&mut self, label: &str, check_job: bool, reuse_boundary: Option<super::Cursor>) {
         let step_tag = format!("step {} ({label})", self.steps);
         let rev_before = self.session.revision();
         let history_before = (self.session.undo.len(), self.session.redo.len());
@@ -385,7 +399,12 @@ impl LiveHarness {
         let (full_first, full_all) = full_all_findings(&self.session, &effective);
 
         // 1. Placement live check vs full DRC (default page + all cursor pages).
-        let (expected_placement_page, expected_placement_all) = expected_subset(&self.session, &effective, &full_first, &full_all, &PLACEMENT_KINDS);
+        let (mut expected_placement_page, expected_placement_all) =
+            expected_subset(&self.session, &effective, &full_first, &full_all, &PLACEMENT_KINDS);
+        if expected_placement_page.next.is_some() {
+            let fresh = PlacementCheck::new(capture(&self.session, &self.rules)).unwrap();
+            restore_discovery_order(&mut expected_placement_page, fresh.report().next.as_ref().unwrap());
+        }
         compare_reports(&format!("{step_tag} placement"), self.placement.report(), &expected_placement_page).unwrap();
         let placement_all = placement_all_findings(&self.placement);
         compare_violations(&format!("{step_tag} placement all pages"), &placement_all, &expected_placement_all).unwrap();
@@ -395,7 +414,14 @@ impl LiveHarness {
         assert_eq!(copper_current.is_some(), supports_live_copper(&self.session), "{step_tag}: unexpected copper availability");
         if let Some(copper) = copper_current {
             assert_eq!(copper.authority().revision(), rev_before, "{step_tag}: copper revision mismatch");
-            let (expected_copper_page, _) = expected_subset(&self.session, &effective, &full_first, &full_all, &COPPER_KINDS);
+            let (mut expected_copper_page, _) = expected_subset(&self.session, &effective, &full_first, &full_all, &COPPER_KINDS);
+            if expected_copper_page.next.is_some() {
+                let boundary = reuse_boundary.unwrap_or_else(|| {
+                    let fresh = CopperCheck::new(capture(&self.session, &self.rules)).unwrap();
+                    fresh.report().next.clone().unwrap()
+                });
+                restore_discovery_order(&mut expected_copper_page, &boundary);
+            }
             compare_reports(&format!("{step_tag} copper"), copper.report(), &expected_copper_page).unwrap();
 
             // 3. Combined live findings across all 7 live kinds vs full DRC.
