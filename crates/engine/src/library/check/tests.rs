@@ -3160,6 +3160,9 @@ fn filled_silkscreen_artwork_covering_pad_is_flagged() {
     let circle_with_fill = |fill: &str| {
         edited(&fixture, |text| {
             let mut value: Value = serde_json::from_str(text).unwrap();
+            if fill == "solid" {
+                value["format"] = json!(crate::board::definition::FILLED_SILK_FORMAT);
+            }
             value["artwork"] = json!([{
                 "purpose": "silkscreen",
                 "graphic": {
