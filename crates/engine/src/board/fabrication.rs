@@ -297,14 +297,15 @@ struct Gerber {
 impl Gerber {
     /// Start a linear plot with no selected aperture in the supplied output frame.
     fn new(frame: Frame) -> Self {
-        Self { copies: vec![Default::default()], apertures: BTreeMap::new(), body: String::new(), current: None, frame, has_arcs: false, record: None }
+        let copies = vec![Default::default()];
+        Self { copies, apertures: BTreeMap::new(), body: String::new(), current: None, frame, has_arcs: false, record: None }
     }
 
     fn for_layout(frame: Frame, layout: &super::panel::Layout, record: bool) -> Self {
         Self { copies: layout.copies.clone(), record: record.then(plot::Record::default), ..Self::new(frame) }
     }
 
-    fn rail_marks(&mut self, layout: &super::panel::Layout, record: bool) {
+    fn rail_marks(&mut self, layout: &super::panel::Layout) {
         self.copies = vec![Default::default()];
         for &(at, diameter) in &layout.marks {
             self.stroke(&[at], diameter, Some(ApertureFunction::Material));
@@ -1463,6 +1464,9 @@ impl BoardView<'_> {
             // back registered; a refusal here discards the whole set.
             files.extend(self.part_layers_in(origin, base, Some(&frame_id), true, snapshot_header)?.files);
         }
+        if panel.is_some() {
+            mark_panel_copies(&mut files, frame, &layout.copies);
+        }
         unique_file_names(&mut files, copper_count);
         Ok(Fabrication { origin, files, drill_chart, outline: outline_view, panel_findings: layout.findings })
     }
@@ -1512,6 +1516,27 @@ impl BoardView<'_> {
             }
         }
         Ok(holes)
+    }
+}
+
+/// Put the same row-major placement key in every layer, including empty ones.
+/// The image of board (0, 0) and the rotation identify the whole transform even
+/// when drills are sorted by tool rather than grouped by copy.
+fn mark_panel_copies(files: &mut [Output], frame: Frame, copies: &[super::panel::Placement]) {
+    let mut gerber = String::new();
+    let mut drill = String::new();
+    for (i, copy) in copies.iter().enumerate() {
+        let origin = frame.to_output(copy.point(Point { x_nm: 0, y_nm: 0 }));
+        let label = format!("Panel copy {} origin X{} Y{} nm clockwise {} deg", i + 1, origin.x_nm, origin.y_nm, copy.rotation);
+        let _ = writeln!(gerber, "G04 {label}*");
+        let _ = writeln!(drill, "; {label}");
+    }
+    for file in files {
+        if file.name.ends_with(".gbr") {
+            file.contents.insert_str(0, &gerber);
+        } else if file.name.ends_with(".drl") {
+            file.contents.insert_str("M48\n".len(), &drill);
+        }
     }
 }
 

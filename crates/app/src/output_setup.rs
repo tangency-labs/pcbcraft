@@ -246,6 +246,9 @@ fn panel_form(ui: &mut Ui, panel: &mut Panel, scope: &str) {
         ui.add(egui::DragValue::new(&mut panel.columns).range(1..=256)).labelled_by(columns.id);
         distance(ui, "Gap", &mut panel.spacing_nm);
     });
+    ui.horizontal(|ui| {
+        distance(ui, "Required routing or scoring gap", &mut panel.min_gap_nm);
+    });
     let count = usize::from(panel.rows) * usize::from(panel.columns);
     if count <= 256 {
         panel.rotations.truncate(count);

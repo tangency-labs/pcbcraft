@@ -13950,6 +13950,11 @@
                         "maxItems": 256,
                         "type": "array"
                       },
+                      "min_gap_nm": {
+                        "maximum": 1000000000,
+                        "minimum": 0,
+                        "type": "integer"
+                      },
                       "rails_nm": {
                         "items": {
                           "maximum": 1000000000,
@@ -27786,6 +27791,11 @@
                         },
                         "maxItems": 256,
                         "type": "array"
+                      },
+                      "min_gap_nm": {
+                        "maximum": 1000000000,
+                        "minimum": 0,
+                        "type": "integer"
                       },
                       "rails_nm": {
                         "items": {

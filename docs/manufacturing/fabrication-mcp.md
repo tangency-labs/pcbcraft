@@ -70,7 +70,7 @@ For a panel, add this `panel` object to `configuration` or to the `content` of
 
 ```json
 {
-  "rows": 2, "columns": 3, "spacing_nm": 2000000,
+  "rows": 2, "columns": 3, "spacing_nm": 2000000, "min_gap_nm": 1000000,
   "rotations": [0, 90], "rails_nm": [4000000, 0, 0, 0],
   "fiducials": [[2000000, 2000000, 1000000]],
   "tooling_holes": [[6000000, 2000000, 2000000]]
@@ -87,7 +87,12 @@ that corner, X right and Y down, and must fit on one rail. Fiducials appear in
 top copper and mask, tooling holes in NPTH. Export keeps the selected output
 origin and requires a closed outline even for drill only. `fabrication.panel_findings`
 reports the minimum gap between profile bounding boxes for multiple copies.
-Overlaps refuse export with one message per overlapping pair. Omit X3 assembly
+Set `min_gap_nm` to the fabricator's required routing or scoring clearance
+(default zero). The layout reserves that much space next to each rail. Export
+rejects smaller gaps and reports overlaps once per overlapping pair. Each
+Gerber and drill header identifies every copy by its one-based row-major
+number, the transformed board (0, 0) in output nanometres and clockwise
+rotation. These comments do not add artwork. Omit X3 assembly
 layers and the IPC-D-356A test netlist for panel recipes.
 
 With `assembly_layers: true`, the package also carries one Gerber X3 component

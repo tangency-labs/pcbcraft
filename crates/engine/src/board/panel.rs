@@ -16,6 +16,9 @@ pub struct Panel {
     pub rows: u16,
     pub columns: u16,
     pub spacing_nm: i64,
+    /// Required routing or scoring clearance between envelopes and to rails.
+    #[serde(default)]
+    pub min_gap_nm: i64,
     #[serde(default)]
     pub rotations: Vec<u16>,
     #[serde(default)]
@@ -32,7 +35,7 @@ pub(super) fn schema() -> Value {
     let features = json!({"type":"array","maxItems":COPIES,"items":{"type":"array","minItems":3,"maxItems":3,"items":dimension}});
     json!({"type":"object","additionalProperties":false,"required":["rows","columns","spacing_nm"],"properties":{
         "rows":count,"columns":count,"spacing_nm":{"type":"integer","minimum":-LIMIT,"maximum":LIMIT},
-        "rotations":{"type":"array","maxItems":COPIES,"items":{"enum":[0,90,180,270]}},
+        "min_gap_nm":dimension,"rotations":{"type":"array","maxItems":COPIES,"items":{"enum":[0,90,180,270]}},
         "rails_nm":{"type":"array","minItems":4,"maxItems":4,"items":dimension},
         "fiducials":features,"tooling_holes":features
     }})
@@ -78,6 +81,10 @@ impl Rect {
         ((self.0 - b.2).max(b.0 - self.2), (self.1 - b.3).max(b.1 - self.3))
     }
 
+    fn too_close(dx: i64, dy: i64, required: i64) -> bool {
+        i128::from(dx.max(0)).pow(2) + i128::from(dy.max(0)).pow(2) < i128::from(required).pow(2)
+    }
+
     fn contains(self, x: i64, y: i64, r: i64) -> bool {
         x - r >= self.0 && x + r <= self.2 && y - r >= self.1 && y + r <= self.3
     }
@@ -96,6 +103,7 @@ impl Panel {
             return Err("Choose 1–256 panel copies with rotations of 0, 90, 180 or 270 degrees.".into());
         }
         if !(-LIMIT..=LIMIT).contains(&self.spacing_nm)
+            || !(0..=LIMIT).contains(&self.min_gap_nm)
             || self.rails_nm.iter().any(|v| !(0..=LIMIT).contains(v))
             || [&self.fiducials, &self.tooling_holes].iter().any(|features| {
                 features.len() > COPIES
@@ -134,9 +142,11 @@ impl Panel {
         let mut layout = Layout::default();
         let mut boxes = Vec::<Rect>::new();
         let mut min_gap = f64::INFINITY;
-        let mut top = t;
+        let required = self.min_gap_nm;
+        let setback = |rail| if rail > 0 { required } else { 0 };
+        let mut top = t + setback(t);
         for (row, height) in heights.into_iter().enumerate() {
-            let mut left = l;
+            let mut left = l + setback(l);
             for (col, width) in widths.iter().enumerate() {
                 let i = row * cols + col;
                 let (rotation, cw, ch) = dimensions(i);
@@ -145,6 +155,8 @@ impl Panel {
                     let (dx, dy) = rect.gap(*prior);
                     if dx < 0 && dy < 0 {
                         layout.findings.push(format!("Copies {} and {} overlap.", j + 1, i + 1));
+                    } else if Rect::too_close(dx, dy, required) {
+                        layout.findings.push(format!("Copies {} and {} are closer than the required {required} nm gap.", j + 1, i + 1));
                     }
                     min_gap = min_gap.min((dx.max(0) as f64).hypot(dy.max(0) as f64));
                 }
@@ -160,8 +172,8 @@ impl Panel {
             }
             top += height + self.spacing_nm;
         }
-        let end_x = boxes.iter().map(|v| v.2).max().ok_or("Panel needs at least one copy.")? + r;
-        let end_y = boxes.iter().map(|v| v.3).max().ok_or("Panel needs at least one copy.")? + b;
+        let end_x = boxes.iter().map(|v| v.2).max().ok_or("Panel needs at least one copy.")? + r + setback(r);
+        let end_y = boxes.iter().map(|v| v.3).max().ok_or("Panel needs at least one copy.")? + b + setback(b);
         let at = |dx, dy| Point { x_nm: x + dx, y_nm: y + dy };
         let rails = [Rect(0, 0, end_x, t), Rect(end_x - r, t, end_x, end_y - b), Rect(0, end_y - b, end_x, end_y), Rect(0, t, l, end_y - b)];
         for rail in rails {
@@ -173,6 +185,8 @@ impl Panel {
                 let (dx, dy) = copy.gap(rail);
                 if dx < 0 && dy < 0 {
                     layout.findings.push(format!("Copy {} overlaps a rail.", i + 1));
+                } else if Rect::too_close(dx, dy, required) {
+                    layout.findings.push(format!("Copy {} is closer to a rail than the required {required} nm gap.", i + 1));
                 }
             }
             layout.rails.push(vec![at(a, b), at(c, b), at(c, d), at(a, d)]);

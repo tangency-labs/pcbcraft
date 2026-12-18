@@ -47,7 +47,15 @@ fn repeated_recipe_rebuilds_profile_drills_and_copper_after_an_edit() {
         }
         let outputs = s.export_fabrication(&params).unwrap();
         let hits: Vec<_> = file(&outputs, "-PTH.drl").lines().filter(|l| l.starts_with('X')).map(xnc_nm).collect();
+        for suffix in ["-PTH.drl", "-Top.gbr", "-Mask_Top.gbr", "-Silkscreen_Top.gbr", "-Outline.gbr"] {
+            let text = file(&outputs, suffix);
+            for i in 1..=6 {
+                assert_eq!(text.matches(&format!("Panel copy {i} origin ")).count(), 1);
+            }
+            assert!(text.contains("Panel copy 2 origin X16000000 Y0 nm clockwise 90 deg"));
+        }
         let single = s.export_fabrication(&json!({})).unwrap();
+        assert!(!file(&single, "-PTH.drl").contains("Panel copy"));
         assert_eq!(hits.len(), 6 * file(&single, "-PTH.drl").lines().filter(|l| l.starts_with('X')).count());
         for point in first.into_iter().chain(second.into_iter().filter(|_| edited)) {
             assert!(hits.contains(&point), "{hits:?} missing {point:?}");
@@ -56,6 +64,20 @@ fn repeated_recipe_rebuilds_profile_drills_and_copper_after_an_edit() {
         assert!(file(&outputs, "-Silkscreen_Top.gbr").contains("X15000000Y-2000000D02*\nX15000000Y-3000000D01*"));
         assert_eq!(file(&outputs, "-Outline.gbr").matches("D02*").count(), 6);
     }
+}
+
+#[test]
+fn routing_gap_allows_equality_and_reserves_clearance_to_rails() {
+    let (s, mut config) = fixture();
+    config["panel"] = json!({"rows":1,"columns":2,"spacing_nm":1_000_000,"min_gap_nm":1_000_000,"rails_nm":[1000000,1000000,1000000,1000000]});
+    let outputs = s.export_fabrication(&json!({"configuration":config})).unwrap();
+    assert!(file(&outputs, "-PTH.drl").contains("X4.000000Y-3.000000"));
+    config["panel"]["spacing_nm"] = json!(999_999);
+    let error = s.export_fabrication(&json!({"configuration":config})).unwrap_err().to_string();
+    assert!(error.contains("Copies 1 and 2 are closer than the required 1000000 nm gap"), "{error}");
+    assert!(error.contains("Minimum copy gap: 999999 nm"), "{error}");
+    config["panel"]["min_gap_nm"] = json!(-1);
+    assert!(s.export_fabrication(&json!({"configuration":config})).is_err());
 }
 
 #[test]
