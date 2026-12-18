@@ -1997,8 +1997,8 @@ mod tests {
         camera.set_mirrored(true);
         let mirrored = camera.visible_bounds_nm().expect("mirrored camera reports visible bounds");
         assert!(mirrored[0].x_nm < mirrored[1].x_nm && mirrored[0].y_nm < mirrored[1].y_nm);
-        let a = camera.unsnapped(uncovered.min, Rect::ZERO);
-        let b = camera.unsnapped(uncovered.max, Rect::ZERO);
+        let a = camera.unsnapped(uncovered.min, canvas);
+        let b = camera.unsnapped(uncovered.max, canvas);
         assert_eq!(mirrored[0].x_nm, a.x_nm.min(b.x_nm));
         assert_eq!(mirrored[1].x_nm, a.x_nm.max(b.x_nm));
         assert_eq!(mirrored[0].y_nm, a.y_nm.min(b.y_nm));
