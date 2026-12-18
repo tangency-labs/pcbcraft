@@ -19,8 +19,16 @@ fn diagonal_margin(distance: f64) -> f64 {
 impl Bounds {
     /// Enclose the integer core and its round expansion in all four directions.
     pub(super) fn from_contour(contour: &Contour) -> Self {
+        if let Some(arc) = contour.arc_geometry() {
+            return Self::from_arc(arc);
+        }
         let xy = contour.bounds();
-        let [first, rest @ ..] = contour.core;
+        if contour.resolved_regions().is_some() {
+            let [left, top, right, bottom] = xy;
+            return Self { min: [left, top, left + top, left - bottom], max: [right, bottom, right + bottom, right - top] };
+        }
+        let vertices = contour.vertices();
+        let (first, rest) = (&vertices[0], &vertices[1..]);
         let plus = first.x_nm + first.y_nm;
         let minus = first.x_nm - first.y_nm;
         let [mut low_plus, mut high_plus, mut low_minus, mut high_minus] = [plus, plus, minus, minus];
@@ -109,6 +117,84 @@ impl PairIndex {
         Self { bounds, order, nodes, root }
     }
 
+    /// Build the same hierarchy shape as [`Self::new`] in resumable units for cooperative callers:
+    /// at most `chunk` constant-time steps (one bounds record, one envelope update, one merge
+    /// move or copy) run between suspensions, so no single poll walks a whole large snapshot.
+    /// Each split holds the same item sets as `new` (the median of the same total order); only
+    /// the order inside a leaf can differ. A full merge sort per split makes the total work
+    /// O(n log^2 n) instead of O(n log n), in exchange for a fixed per-poll bound.
+    pub(super) async fn new_async(contours: &[Contour], chunk: usize) -> Self {
+        let chunk = chunk.max(1);
+        let n = contours.len();
+        let mut ticks = 0usize;
+        let mut bounds = Vec::with_capacity(n);
+        let mut order = Vec::with_capacity(n);
+        let mut scratch = Vec::with_capacity(n);
+        for (item, contour) in contours.iter().enumerate() {
+            tick(&mut ticks, chunk).await;
+            bounds.push(Bounds::from_contour(contour));
+            order.push(item);
+            scratch.push(item);
+        }
+        // Post-order build with an explicit stack: left subtree, right subtree, then parent,
+        // matching the recursion in `build`. The stack holds O(log n) tasks.
+        enum Task {
+            Enter(usize, usize),
+            Exit(Bounds, usize),
+        }
+        // Reserve up front so no push reallocates (and copies) inside one unit: leaves hold at
+        // least four items, so there are fewer than `n` nodes, and both stacks hold O(log n).
+        let mut nodes = Vec::with_capacity(n);
+        let mut tasks = Vec::with_capacity(2 * usize::BITS as usize + 1);
+        let mut built = Vec::with_capacity(usize::BITS as usize + 1);
+        if n > 0 {
+            tasks.push(Task::Enter(0, n));
+        }
+        while let Some(task) = tasks.pop() {
+            match task {
+                Task::Enter(offset, len) => {
+                    let first = order[offset];
+                    let mut envelope = bounds[first];
+                    let mut min_item = first;
+                    let mut lo = std::array::from_fn::<_, 4, _>(|axis| envelope.center(axis));
+                    let mut hi = lo;
+                    for &item in &order[offset + 1..offset + len] {
+                        tick(&mut ticks, chunk).await;
+                        let b = bounds[item];
+                        envelope = envelope.union(b);
+                        min_item = min_item.min(item);
+                        for axis in 0..4 {
+                            let center = b.center(axis);
+                            lo[axis] = lo[axis].min(center);
+                            hi[axis] = hi[axis].max(center);
+                        }
+                    }
+                    if len <= 8 {
+                        built.push(nodes.len());
+                        nodes.push(Node { bounds: envelope, min_item, contents: Contents::Leaf(offset..offset + len) });
+                        continue;
+                    }
+                    let spread = |axis: usize| (hi[axis] - lo[axis]) * if axis < 2 { 1. } else { std::f64::consts::FRAC_1_SQRT_2 };
+                    let axis = (1..4).fold(0, |best, axis| if spread(axis) >= spread(best) { axis } else { best });
+                    let less = |a: usize, b: usize| bounds[a].center(axis).total_cmp(&bounds[b].center(axis)).then(a.cmp(&b)).is_lt();
+                    let range = offset..offset + len;
+                    merge_sort(&mut order[range.clone()], &mut scratch[range], less, &mut ticks, chunk).await;
+                    let pivot = len / 2;
+                    tasks.push(Task::Exit(envelope, min_item));
+                    tasks.push(Task::Enter(offset + pivot, len - pivot));
+                    tasks.push(Task::Enter(offset, pivot));
+                }
+                Task::Exit(envelope, min_item) => {
+                    let (Some(right), Some(left)) = (built.pop(), built.pop()) else { continue };
+                    built.push(nodes.len());
+                    nodes.push(Node { bounds: envelope, min_item, contents: Contents::Children(left, right) });
+                }
+            }
+        }
+        let root = built.pop();
+        Self { bounds, order, nodes, root }
+    }
+
     /// Split on the widest physical center spread. Normalize the diagonal spread when comparing
     /// axes; the source ID is a deterministic tiebreaker for coincident centers.
     fn build(bounds: &[Bounds], order: &mut [usize], offset: usize, nodes: &mut Vec<Node>) -> usize {
@@ -153,13 +239,31 @@ impl PairIndex {
     /// Visit one branch or one leaf entry. Only lower-numbered neighbors are emitted, so even
     /// though spatial order differs from source order every unordered pair is considered once.
     pub(super) fn next(&self, source: usize, search: &mut Search) -> Hit {
-        let target = self.bounds[source];
+        self.next_in(self.bounds[source], source, search)
+    }
+
+    /// Query the same broad phase for an external contour. Visit only overlapping bounds,
+    /// stopping on the first exact match from the caller's native contact predicate.
+    pub(super) fn any_overlapping(&self, contour: &Contour, search: &mut Search, mut matches: impl FnMut(usize) -> bool) -> bool {
+        let target = Bounds::from_contour(contour);
+        self.begin(search, 0.);
+        loop {
+            match self.next_in(target, self.len(), search) {
+                Hit::Candidate(item) if matches(item) => return true,
+                Hit::Done => return false,
+                _ => {}
+            }
+        }
+    }
+
+    /// Step a single source or external query with an exclusive index cutoff.
+    fn next_in(&self, target: Bounds, cutoff: usize, search: &mut Search) -> Hit {
         if let Some(position) = search.leaf.next() {
             let candidate = self.order[position];
-            return if candidate < source && target.near(self.bounds[candidate], search.margin) { Hit::Candidate(candidate) } else { Hit::Pending };
+            return if candidate < cutoff && target.near(self.bounds[candidate], search.margin) { Hit::Candidate(candidate) } else { Hit::Pending };
         }
         let Some(node) = search.stack.pop().map(|id| &self.nodes[id]) else { return Hit::Done };
-        if node.min_item < source && target.near(node.bounds, search.margin) {
+        if node.min_item < cutoff && target.near(node.bounds, search.margin) {
             match &node.contents {
                 Contents::Children(left, right) => search.stack.extend([*right, *left]),
                 Contents::Leaf(range) => search.leaf = range.clone(),
@@ -171,6 +275,50 @@ impl PairIndex {
     /// Number of source items; empty indexes do not start a lookup.
     fn len(&self) -> usize {
         self.bounds.len()
+    }
+}
+
+/// Count one constant-time build step and suspend after every `chunk` steps.
+async fn tick(ticks: &mut usize, chunk: usize) {
+    *ticks = (*ticks).wrapping_add(1);
+    if (*ticks).is_multiple_of(chunk) {
+        super::work::yield_unit().await;
+    }
+}
+
+/// Stable bottom-up merge sort of `data` (with `scratch` of the same length), one element move
+/// per step, so a large split never runs unbroken between suspensions.
+async fn merge_sort(data: &mut [usize], scratch: &mut [usize], less: impl Fn(usize, usize) -> bool, ticks: &mut usize, chunk: usize) {
+    let n = data.len().min(scratch.len());
+    let mut width = 1usize;
+    let mut in_data = true;
+    while width < n {
+        let (src, dst): (&[usize], &mut [usize]) = if in_data { (&*data, &mut *scratch) } else { (&*scratch, &mut *data) };
+        let mut start = 0;
+        while start < n {
+            let mid = start.saturating_add(width).min(n);
+            let end = start.saturating_add(width.saturating_mul(2)).min(n);
+            let (mut i, mut j) = (start, mid);
+            for slot in &mut dst[start..end] {
+                tick(ticks, chunk).await;
+                if j >= end || (i < mid && !less(src[j], src[i])) {
+                    *slot = src[i];
+                    i += 1;
+                } else {
+                    *slot = src[j];
+                    j += 1;
+                }
+            }
+            start = end;
+        }
+        in_data = !in_data;
+        width = width.saturating_mul(2);
+    }
+    if !in_data {
+        for (slot, &item) in data[..n].iter_mut().zip(&scratch[..n]) {
+            tick(ticks, chunk).await;
+            *slot = item;
+        }
     }
 }
 
