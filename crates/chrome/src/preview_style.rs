@@ -1117,9 +1117,10 @@ mod tests {
         let ctx = egui::Context::default();
         let points = [pos2(20., 50.), pos2(50., 50.), pos2(80., 50.), pos2(80., 80.), pos2(20., 80.)];
         for closed in [false, true] {
-            let output = ctx.run_ui(Default::default(), |ui| {
+            let mut output = ctx.run_ui(Default::default(), |ui| {
                 hatched_polyline(ui.painter(), if closed { &points } else { &points[..3] }, closed, 10., Color32::WHITE);
             });
+            output.textures_delta.clear();
             let count = |test: fn(&Shape) -> bool| output.shapes.iter().filter(|s| test(&s.shape)).count();
             assert_eq!(count(|s| matches!(s, Shape::Mesh(_))), 1);
             assert_eq!(count(|s| matches!(s, Shape::Path(path) if path.closed)), if closed { 2 } else { 1 });

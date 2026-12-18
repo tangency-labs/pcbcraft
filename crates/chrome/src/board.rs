@@ -1644,9 +1644,10 @@ mod slot_tests {
                 net: None,
             };
             for state in [PreviewState::Solid, PreviewState::DeferredDimmed, PreviewState::CommitHatched] {
-                let output = ctx.run_ui(Default::default(), |ui| {
+                let mut output = ctx.run_ui(Default::default(), |ui| {
                     assert!(plated_opening(ui.painter(), ui.painter(), &pad, state));
                 });
+                output.textures_delta.clear();
                 let stripes = output.shapes.iter().filter(|s| matches!(s.shape, Shape::LineSegment { .. })).count();
                 assert_eq!(stripes > 0, state == PreviewState::CommitHatched);
                 assert!(stripes <= crate::preview_style::MAX_HATCH_STROKES_PER_PRIMITIVE);

@@ -137,7 +137,7 @@ mod tests {
         for fill in [Fill::Solid, Fill::Background] {
             let graphic =
                 Graphic { geometry: Geometry::Polyline { points: vec![p(10, 10), p(90, 10), p(90, 90)], closed: true }, stroke_nm: 8, fill };
-            let output = ctx.run_ui(Default::default(), |ui| {
+            let mut output = ctx.run_ui(Default::default(), |ui| {
                 paint_with_state(
                     ui.painter(),
                     &graphic,
@@ -148,6 +148,7 @@ mod tests {
                     PreviewState::CommitHatched,
                 );
             });
+            output.textures_delta.clear();
             assert!(output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Path(path) if path.closed && path.stroke.width == 8.)));
         }
     }
