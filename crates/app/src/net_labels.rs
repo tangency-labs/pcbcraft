@@ -8,7 +8,7 @@ use pcbcraft_chrome::{MenuItem, Tokens, net_label as chrome, shell};
 use pcbcraft_engine::{
     Project, SheetTarget,
     net_labels::{self as engine, Label, Style},
-    schematic::Point,
+    schematic::{Point, TextAlign, WireEndpoint},
 };
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -221,7 +221,19 @@ pub(super) fn paint(
         Some(Tool::NetLabel { label, .. }) => Some(label),
         _ => None,
     };
+    let step = camera.unit_step();
+    let references = crate::page_references::Shown::of(project, step);
+    let refer = |label: &Label, at: Pos2, rotation: u16| {
+        if let Some(references) = references.as_ref().filter(|_| label.style.global()) {
+            let end = chrome::tag_end(painter, at, &project.resolved_net_name(&label.name), rotation, step);
+            // Text stays upright, so it runs back towards the tag on the far sides.
+            let align = if matches!(rotation, 180 | 270) { TextAlign::End } else { TextAlign::Start };
+            let end = end + (end - at).normalized() * (step / 2.);
+            references.paint(painter, WireEndpoint::NetLabel(label.id), end, align, rotation % 180 == 90, Tokens::drawing().text);
+        }
+    };
     for label in project.net_labels().iter().filter(|label| moving.is_none_or(|m| m.id != label.id)) {
+        refer(label, camera.screen(label.at, rect), label.rotation);
         let mut appearance = visual_text(label, camera.unit_step());
         if matches!(editing,Some(crate::inline_text::Target::NetName(id)) if *id==label.id) {
             let hidden = label.text.clone().unwrap_or_default();
@@ -249,6 +261,7 @@ pub(super) fn paint(
     if let Some(label) = moving
         && let Some(Placement { at, rotation }) = placement
     {
+        refer(label, camera.screen(at, rect), rotation);
         chrome::paint_with_text(
             painter,
             camera.screen(at, rect),

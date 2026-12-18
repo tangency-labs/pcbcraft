@@ -9,7 +9,9 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
+import threading
 import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -30,8 +32,8 @@ REPO_NOTICES = (
 )
 
 
-def command(*args, capture=False, env=None):
-    return subprocess.run(args, cwd=ROOT, check=True, text=True, capture_output=capture, env=env).stdout
+def command(*args, capture=False, env=None, timeout=None):
+    return subprocess.run(args, cwd=ROOT, check=True, text=True, capture_output=capture, env=env, timeout=timeout).stdout
 
 
 def native_dependencies(target, programs=PROGRAMS):
@@ -51,7 +53,7 @@ def native_dependencies(target, programs=PROGRAMS):
     return sorted((packages[key] for key in seen - workspace), key=lambda p: (p["name"], p["version"], p["id"]))
 
 
-def dependency_notices(target, programs=PROGRAMS):
+def dependency_notices(target, programs=(*PROGRAMS, "pcbcraft-cli-bundle")):
     """Collect license texts and notices as shipped by the resolved dependency packages."""
     inventory = []
     notices = {}
@@ -99,15 +101,85 @@ def stage_resources(destination, target):
     (destination / "BUILD.txt").write_text(f"Revision: {revision}\nTarget: {target}\nCompiler: {compiler}\n", encoding="utf-8")
 
 
-def package_macos(work, artifacts, resources, desktop, cli):
+def smoke_cli(cli, version, work):
+    """Check argument forwarding, exit codes and both directions of MCP without opening a window."""
+    def run(*args, data=b""):
+        return subprocess.run([cli, *args], cwd=work, input=data, capture_output=True, timeout=30)
+
+    actual = run("--version")
+    actual.check_returncode()
+    if actual.stdout.decode().strip() != f"pcbcraft-cli {version}":
+        raise ValueError(f"Unexpected version from {cli}: {actual.stdout!r}")
+    invalid = run("--invalid-option")
+    if invalid.returncode != 2 or invalid.stdout or b"Usage: pcbcraft-cli" not in invalid.stderr:
+        raise ValueError(f"CLI usage error was not forwarded by {cli}: {invalid}")
+    request = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}}
+    rpc = run("mcp", "--read-only", "--project", ROOT / "examples/sensor-node.pc",
+              data=(json.dumps(request) + "\n").encode())
+    rpc.check_returncode()
+    reply = json.loads(rpc.stdout)
+    if reply.get("id") != 1 or "serverInfo" not in reply.get("result", {}):
+        raise ValueError(f"Unexpected MCP reply from {cli}: {reply}")
+
+
+def smoke_cancellation(cli, work):
+    """Kill only the launcher while MCP is active. An orphan would keep stdout open."""
+    with subprocess.Popen([cli, "mcp"], cwd=work, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as process:
+        ready = threading.Event()
+        closed = threading.Event()
+
+        def read_session():
+            line = process.stdout.readline()
+            if b'"serverInfo"' in line:
+                ready.set()
+            if not process.stdout.read():
+                closed.set()
+
+        reader = threading.Thread(target=read_session, daemon=True)
+        reader.start()
+        try:
+            process.stdin.write(b'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}\n')
+            process.stdin.flush()
+            if not ready.wait(30) or process.poll() is not None:
+                raise ValueError(f"Could not start an interactive MCP session through {cli}")
+            process.kill()
+            process.wait(timeout=10)
+            if not closed.wait(10):
+                raise ValueError("MCP output stayed open after terminating the launcher")
+        finally:
+            # Keep stdin open through the assertion. EOF would otherwise stop an orphan too.
+            process.kill()
+            process.stdin.close()
+            reader.join(timeout=10)
+
+
+def package_macos(work, artifacts, resources, desktop, launcher):
     """Use the existing signed bundle and DMG pipeline with the generated preview resources."""
     target_dir = work / "macos"
     binaries = target_dir / TARGETS["macos-aarch64"] / "release"
     binaries.mkdir(parents=True)
-    for binary in (desktop, cli):
+    for binary in (desktop, launcher):
         (binaries / binary.name).symlink_to(binary)
     env = dict(os.environ, CARGO_TARGET_DIR=str(target_dir), DIST=str(artifacts), PCBCRAFT_PACKAGE_RESOURCES=str(resources))
     command("bash", "packaging/macos/package.sh", "--arch", "aarch64", "--skip-build", env=env)
+    return target_dir / "macos-package/dmg/PCBCraft.app/Contents/MacOS/pcbcraft-cli"
+
+
+def optional_macos_cli(work, artifacts, resources, cli, standalone, version):
+    """Publish only the accepted standalone ZIP. Its failure must leave the verified DMG intact."""
+    if os.environ.get("MACOS_SIGN_IDENTITY", "-") in ("", "-") or not all(
+        os.environ.get(key) for key in ("APPLE_ID", "APPLE_PASSWORD", "APPLE_TEAM_ID")
+    ):
+        return
+    try:
+        shutil.copytree(resources, standalone)
+        shutil.copy2(cli, standalone / cli.name)
+        archive = work / (standalone.name + ".zip")
+        command("bash", "packaging/macos/package-cli.sh", standalone, archive, timeout=360)
+        smoke_cli(standalone / cli.name, version, work)
+        archive.rename(artifacts / archive.name)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        print(f"Warning: omitting optional macOS CLI archive. {error}", file=sys.stderr)
 
 
 def package_linux(artifacts, resources, portable, version):
@@ -188,26 +260,28 @@ def package(platform, bin_dir, output):
         artifacts.mkdir()
         resources = work / "resources"
         stage_resources(resources, target)
-        portable = work / stem
-        shutil.copytree(resources, portable)
-        staged_cli = portable / cli.name
-        shutil.copy2(cli, staged_cli)
-        actual = command(staged_cli, "--version", capture=True).strip()
-        if actual != f"pcbcraft-cli {version}":
-            raise ValueError(f"Expected CLI version {version}, got {actual}")
-        subprocess.run(
-            [staged_cli, "mcp", "--read-only", "--project", ROOT / "examples/sensor-node.pc"],
-            cwd=work,
-            input=b"",
-            timeout=30,
-            check=True,
-        )
-
+        launcher = bin_dir / ("pcbcraft-cli-bundle" + suffix)
+        standalone = work / (stem + "-cli")
+        archive_format = "zip" if suffix else "gztar"
         if platform.startswith("macos-"):
-            package_macos(work, artifacts, resources, desktop, cli)
+            signed_cli = package_macos(work, artifacts, resources, desktop, launcher)
+            smoke_cli(signed_cli, version, work)
+            optional_macos_cli(work, artifacts, resources, cli, standalone, version)
         else:
+            shutil.copytree(resources, standalone)
+            shutil.copy2(cli, standalone / cli.name)
+            if platform.startswith("linux-"):
+                command("strip", "--strip-all", standalone / cli.name)
+            smoke_cli(standalone / cli.name, version, work)
+            shutil.make_archive(str(artifacts / standalone.name), archive_format, work, standalone.name)
+            portable = work / stem
+            shutil.copytree(resources, portable)
             shutil.copy2(desktop, portable / desktop.name)
-            archive_format = "zip" if suffix else "gztar"
+            shutil.copy2(launcher, portable / cli.name)
+            if platform.startswith("linux-"):
+                command("strip", "--strip-all", portable / desktop.name, portable / cli.name)
+            smoke_cli(portable / cli.name, version, work)
+            smoke_cancellation(portable / cli.name, work)
             shutil.make_archive(str(artifacts / stem), archive_format, work, stem)
             if platform == "linux-x86_64":
                 package_linux(artifacts, resources, portable, version)
@@ -225,12 +299,12 @@ def package(platform, bin_dir, output):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("platform", choices=TARGETS)
-    parser.add_argument("--bin-dir", type=Path, required=True, help="directory containing both native release binaries")
+    parser.add_argument("--bin-dir", type=Path, required=True, help="directory containing the editor, CLI and bundle launcher")
     parser.add_argument("--output", type=Path, required=True, help="new directory for the completed packages")
     args = parser.parse_args()
     try:
         package(args.platform, args.bin_dir.resolve(), args.output.resolve())
-    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
         parser.exit(1, f"Desktop packaging failed: {error}\n")
 
 

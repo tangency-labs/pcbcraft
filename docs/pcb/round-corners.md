@@ -2,8 +2,10 @@
 
 Part of [#910](https://github.com/tangency-labs/pcbcraft/issues/910). Rounding
 turns the sharp corners of routed tracks into tangent
-[native arcs](circular-copper-records.md). Arc mode while routing is not
-available yet.
+[native arcs](circular-copper-records.md). A
+[differential pair](route-planning.md#differential-pairs) can also be routed with
+rounded corners from the start, and so can
+[single tracks](route-planning.md#rounded-corners).
 
 ## In PCB Layout
 
@@ -14,11 +16,10 @@ segments meet becomes an arc of that radius, in one undo step. If any
 selected track or via is locked, the field is read-only. A refused radius
 leaves the board unchanged, and the status names the corner.
 
-Rounding adds arcs to the board. Straight tracks and vias beside them can
-still be edited, but footprints can't be moved on a board with arcs yet.
-Selecting and editing the arcs themselves on the canvas is
-[#779](https://github.com/tangency-labs/pcbcraft/issues/779). Undo removes
-the arcs again.
+Rounding adds arcs to the board. The rest of the board can still be edited, and
+footprints can still be moved, unless an arc ends on one of their pads. See
+[editing circular tracks](circular-copper-records.md#editing-circular-tracks-in-pcb-layout)
+for the few edits a board with arcs refuses. Undo removes the arcs again.
 
 ## Command
 

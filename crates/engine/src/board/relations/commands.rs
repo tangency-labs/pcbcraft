@@ -166,6 +166,8 @@ enum Source {
     Transform,
     #[serde(rename = "pcb.align_footprints")]
     Align,
+    #[serde(rename = "pcb.arrange_on_circle")]
+    ArrangeOnCircle,
     #[serde(rename = "pcb.swap_footprints")]
     Swap,
     #[serde(rename = "pcb.add_drawing")]
@@ -205,14 +207,10 @@ const SOURCES: &[Source] = &[
     Source::Part,
     Source::SetPadProperties,
     Source::Swap,
+    Source::ArrangeOnCircle,
 ];
 
 impl Source {
-    /// Whether this preview intent supports boards containing circular copper arcs.
-    fn supports_arcs(self) -> bool {
-        matches!(self, Self::BoardCut | Self::BoardDelete | Self::Move)
-    }
-
     /// Map only enumerated commands to their native handlers; never execute arbitrary requests.
     fn id(self) -> &'static str {
         match self {
@@ -226,6 +224,7 @@ impl Source {
             Self::Move => crate::board::movement::MOVE_ITEMS,
             Self::Transform => crate::SET_FOOTPRINT_TRANSFORM,
             Self::Align => crate::ALIGN_FOOTPRINTS,
+            Self::ArrangeOnCircle => crate::ARRANGE_ON_CIRCLE,
             Self::Swap => crate::SWAP_FOOTPRINTS,
             Self::AddDrawing => crate::ADD_DRAWING,
             Self::SetDrawing => crate::SET_DRAWING,
@@ -471,7 +470,7 @@ impl Session {
             p.board_target().is_some()
                 && match command {
                     LIST | FEATURES | FOLLOW => true,
-                    ADD | EDIT | DELETE => p.board.arcs.is_empty() && p.board.teardrops.is_empty(),
+                    ADD | EDIT | DELETE => p.board.teardrops.is_empty(),
                     PREVIEW => true,
                     APPLY => self.current_relation_preview().is_some(),
                     _ => false,
@@ -562,9 +561,6 @@ impl Session {
         args.remove("expected_revision");
         let snapshot = self.snapshot().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
         let target = snapshot.resolve_board(args.get("board").and_then(Value::as_str))?;
-        if !snapshot.board.arcs.is_empty() && !source.supports_arcs() {
-            return Err(transaction::reason("arc_board", crate::board::arc::UNSUPPORTED, Value::Null));
-        }
         if native.params.iter().any(|p| p.name == "board") && args.get("board").is_none_or(Value::is_string) {
             args.insert("board".into(), json!(target.board));
         }
@@ -643,9 +639,6 @@ impl Session {
         self.check_revision(params)?;
         let project = self.open_project()?;
         project.resolve_board(params.get("board").and_then(Value::as_str))?;
-        if !project.board.arcs.is_empty() {
-            return Err(transaction::reason("arc_board", crate::board::arc::UNSUPPORTED, Value::Null));
-        }
         if !project.board.teardrops.is_empty() {
             return Err(CommandError::Unavailable(crate::board::teardrop::UNSUPPORTED.into()));
         }

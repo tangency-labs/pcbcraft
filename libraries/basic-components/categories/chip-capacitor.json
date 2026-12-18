@@ -1,0 +1,18 @@
+{
+  "format": "pcbcraft-category/1",
+  "library": "basic-components",
+  "id": "chip-capacitor",
+  "revision": 1,
+  "name": "Capacitor",
+  "license": "MIT OR Apache-2.0",
+  "fields": {
+    "pcbcraft:capacitance": {
+      "name": "Capacitance",
+      "value_type": {
+        "type": "quantity",
+        "quantity": "capacitance",
+        "unit": "F"
+      }
+    }
+  }
+}

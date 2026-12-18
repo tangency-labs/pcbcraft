@@ -255,7 +255,7 @@ fn power_tree_dialog_displays_required_fixture_and_matches_engine_json() {
     h.get_by_label("Power Tree");
     h.get_by_label("Rails: 3 · Converters: 2 · Loads: 3 · Sources: 1 · Reference nets: 1 · Unresolved: 0");
     h.get_by_label("Rail +24V (24 V DC vs GND)");
-    h.get_by_label("Source J1 (24V_IN)");
+    h.get_by_label("Source J1 (24V_IN) — pin 1");
     h.get_by_label("Converter U1 (BUCK_5V) — pin 1: 6 V..36 V");
     h.get_by_label("Rail +5V (5 V DC vs GND)");
     h.get_by_label("Load U3 (LOAD_5V) — pin 1: 4.5 V..5.5 V");

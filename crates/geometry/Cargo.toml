@@ -11,6 +11,8 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+cad-geom = { workspace = true }
+cad-values = { workspace = true }
 cavalier_contours = "=0.9.0"
 log = { workspace = true }
 serde = { workspace = true }

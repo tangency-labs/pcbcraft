@@ -6,11 +6,14 @@
 
 - Compact Home cards start a New Schematic or New PCB in the chosen workspace.
 - New Project opens Untitled at once and a desktop first save names it after its folder/archive.
+- [New from Template…](../editor-guide.md#new-project-from-a-template) starts an independent project from any
+  saved one on desktop.
 - rename, open, save/save-as folders or `.pc`.
 - Desktop `pcbcraft <path>` opens a project folder, `project.json` or `.pc` at startup and a failed
   open keeps Home usable.
-- Home's Example projects cards open fresh, unsaved copies of the bundled sensor-node and
-  dual-LED demos on desktop and in the browser; the first Save asks for a destination.
+- Home shows populated board previews for Sensor node, Dual LED flasher and STM32 LED Controller.
+  Each [example](../../examples/README.md) opens as a fresh, unsaved copy on desktop and in the
+  browser. The first Save asks for a destination.
 - Desktop Home remembers 12 recent projects with compact project cards with previews
   sized to the card width and reopen/remove/clear actions across restarts.
 - Save/Don't Save/Cancel before closing, New or Open replaces unsaved work.
@@ -126,7 +129,7 @@
 ### Available
 
 - Native folder/archive storage.
-- a routed ATtiny402/TMP102 sensor-node fixture and a secondary transistor flasher, with
+- a routed USB-C STM32G0/BME280 sensor-node fixture and a secondary transistor flasher, with
   command-built generators and offline dependencies.
 - Source builds for desktop/web.
 

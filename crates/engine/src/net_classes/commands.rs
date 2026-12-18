@@ -59,6 +59,7 @@ impl Session {
         let original = self.open_project()?;
         let mut catalog = (*original.net_classes).clone();
         let mut registry = (*original.net_registry).clone();
+        let mut board_rules = None;
         let id = if command == CREATE {
             if catalog.definitions.len() >= MAX_CLASSES {
                 return Err(CommandError::Unavailable("Net-class catalog is full.".into()));
@@ -86,9 +87,14 @@ impl Session {
                     record.class_bindings.sort();
                     record.class_bindings.dedup();
                 }
+                board_rules = original.board.rules.as_ref().and_then(|rules| rules.with_class_replaced(id, replacement));
             } else if referenced {
                 return Err(CommandError::InvalidParams(
                     "The class has current or retained net assignments; explicitly rebind it before removal.".into(),
+                ));
+            } else if original.board.rules.as_ref().is_some_and(|rules| rules.names_class(id)) {
+                return Err(CommandError::InvalidParams(
+                    "A parallel run limit of the board names this class; rebind the class or change the limit before removal.".into(),
                 ));
             }
             catalog.definitions.retain(|class| class.id != id);
@@ -126,6 +132,9 @@ impl Session {
             candidate = candidate.with_sheet_occurrences().map_err(CommandError::InvalidParams)?;
         }
         candidate.net_classes = Arc::new(catalog);
+        if board_rules.is_some() {
+            Arc::make_mut(&mut candidate.board).rules = board_rules;
+        }
         if registry != *original.net_registry {
             candidate.net_registry = Arc::new(registry);
         }

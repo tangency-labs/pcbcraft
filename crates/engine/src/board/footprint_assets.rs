@@ -153,3 +153,82 @@ pub fn is_portable_path(path: &str) -> bool {
             !part.is_empty() && !part.ends_with('.') && part.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
         })
 }
+
+/// A linked native default is a content-addressed library asset. Its locator identifies
+/// the immutable catalog revision and is never opened as a file or URL.
+pub mod default_step {
+    use super::*;
+    use crate::library::{
+        parts::{Alignment, ModelRecord, Reference, RotationMdeg},
+        sources::{Catalog, Key, Kind},
+    };
+    use std::sync::Arc;
+
+    const ID: &str = "pcbcraft-default-step";
+
+    pub struct Link<'a> {
+        pub model: Reference,
+        pub alignment: Option<Alignment>,
+        pub digest: &'a str,
+    }
+
+    impl Link<'_> {
+        pub fn resolve(&self, catalog: &Catalog) -> Result<Arc<ModelRecord>, String> {
+            let key = Key { kind: Kind::Model, library: self.model.library.clone(), id: self.model.id.clone(), revision: self.model.revision };
+            catalog
+                .item(&key)?
+                .model()
+                .filter(|m| m.geometry.sha256 == self.digest)
+                .ok_or_else(|| "Footprint model digest differs from the linked revision.".into())
+        }
+    }
+
+    pub fn read<'a>(assets: &'a [Asset], models: &[BodyModel]) -> Option<Link<'a>> {
+        let asset = assets.iter().find(|a| a.id == ID && a.media_type == MediaType::Step && a.storage == Storage::LibraryRelative)?;
+        if asset.path != format!("models/assets/{}.step", asset.sha256) {
+            return None;
+        }
+        let mut matches = models.iter().filter(|m| m.asset.as_deref() == Some(ID));
+        let body = matches.next()?;
+        if matches.next().is_some() || body.scale_ppm.is_some() || body.opacity_ppm.is_some() || body.visible.is_some() {
+            return None;
+        }
+        let mut fields = body.source_path.as_ref()?.strip_prefix("pcbcraft:model/")?.split('/');
+        let model = Reference { library: fields.next()?.into(), id: fields.next()?.into(), revision: fields.next()?.parse().ok()? };
+        if fields.next().is_some() {
+            return None;
+        }
+        model.validate().ok()?;
+        let alignment = Alignment { offset: body.offset, rotation_mdeg: body.rotation_mdeg.map(|r| RotationMdeg { x: r.x, y: r.y, z: r.z }) };
+        let alignment = (alignment.offset.is_some() || alignment.rotation_mdeg.is_some()).then_some(alignment);
+        Some(Link { model, alignment, digest: &asset.sha256 })
+    }
+
+    pub fn replace(assets: &mut Vec<Asset>, models: &mut Vec<BodyModel>, binding: Option<(&ModelRecord, Option<Alignment>)>) -> Result<(), String> {
+        if assets.iter().any(|a| a.id == ID) && read(assets, models).is_none() {
+            return Err("An imported asset already uses the default STEP identifier.".into());
+        }
+        assets.retain(|a| a.id != ID);
+        models.retain(|m| m.asset.as_deref() != Some(ID));
+        if let Some((record, alignment)) = binding {
+            let hash = &record.geometry.sha256;
+            assets.push(Asset {
+                id: ID.into(),
+                sha256: hash.clone(),
+                media_type: MediaType::Step,
+                storage: Storage::LibraryRelative,
+                path: format!("models/assets/{hash}.step"),
+            });
+            models.push(BodyModel {
+                asset: Some(ID.into()),
+                source_path: Some(format!("pcbcraft:model/{}/{}/{}", record.library, record.id, record.revision)),
+                offset: alignment.and_then(|a| a.offset),
+                rotation_mdeg: alignment.and_then(|a| a.rotation_mdeg).map(|r| Axes { x: r.x, y: r.y, z: r.z }),
+                scale_ppm: None,
+                opacity_ppm: None,
+                visible: None,
+            });
+        }
+        Ok(())
+    }
+}

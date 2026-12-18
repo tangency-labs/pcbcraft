@@ -1596,15 +1596,52 @@ mod substitution {
         assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
     }
 
-    /// A saved variant substitute whose unselected package footprint carries a packaged asset
-    /// reference opens when its payload is present, and is refused on open when the payload is
-    /// missing or its path does not match its SHA-256 digest.
+    /// Exercise both stored formats with each key omitted, null, empty or populated.
     #[test]
-    fn a_saved_substitute_footprint_with_a_missing_or_mismatched_packaged_asset_is_refused() {
-        use crate::board::footprint_assets::{Asset, MediaType, Storage};
+    fn stored_variant_arrays_require_exact_presence() {
+        let (mut s, component) = fixture();
+        let other = request(&s, "resistor-alt", None);
+        substitute(&mut s, &component, other).unwrap();
+        set_overrides(&mut s, LITE, json!({component: {"value":"1k"}}));
+        let docs = encode_documents(s.snapshot().unwrap()).unwrap();
+        let (_, bytes) = docs.iter().find(|(path, _)| path.starts_with("variants/")).unwrap();
+        let original: Value = serde_json::from_slice(bytes).unwrap();
+        for version in [1, 2] {
+            for overrides in 0..4 {
+                for substitutions in 0..4 {
+                    let mut doc = original.clone();
+                    doc["format"] = json!(format!("pcbcraft-variant/{version}"));
+                    for (key, state) in [("overrides", overrides), ("substitutions", substitutions)] {
+                        match state {
+                            0 => {
+                                doc.as_object_mut().unwrap().remove(key);
+                            }
+                            1 => doc[key] = Value::Null,
+                            2 => doc[key] = json!([]),
+                            _ => assert_eq!(doc[key].as_array().unwrap().len(), 1),
+                        }
+                    }
+                    let expected = match version {
+                        1 => overrides == 0 && substitutions == 0,
+                        _ => overrides >= 2 && substitutions >= 2 && (overrides == 3 || substitutions == 3),
+                    };
+                    let result = super::super::Variant::decode(&serde_json::to_vec(&doc).unwrap());
+                    assert_eq!(result.is_ok(), expected, "{doc}: {:?}", result.err());
+                }
+            }
+        }
+    }
+
+    /// Offer two compatible packages. Only the unselected package needs packaged artwork.
+    fn artwork_candidate(path: &str, digest: &str, payloads: crate::persistence::assets::Payloads) -> (Session, String, Value) {
         let mut docs = documents();
         let mut extra_fp: Value = serde_json::from_str(FOOTPRINT).unwrap();
         extra_fp["id"] = json!("resistor-0603-altpkg");
+        extra_fp["format"] = json!(crate::board::definition::USER_ARTWORK_FORMAT);
+        extra_fp["assets"] = json!([
+            {"id":"drawing","sha256":digest,"media_type":"image/png","storage":"packaged","path":path},
+            {"id":"body","sha256":"0".repeat(64),"media_type":"model/step","storage":"library_relative","path":"models/not-installed.step"}
+        ]);
         docs.insert("footprints/resistor-0603-altpkg.json".into(), extra_fp.to_string());
         let mut two_pkg: Value = serde_json::from_str(PARTS).unwrap();
         two_pkg["id"] = json!("resistor-alt-two-pkg");
@@ -1616,6 +1653,9 @@ mod substitution {
 
         let mut s = Session::default();
         s.apply("project.new", &json!({"create_board":true})).unwrap();
+        let mut seed = encode_documents(s.snapshot().unwrap()).unwrap();
+        seed.extend(payloads.into_iter().map(|(path, bytes)| (path, bytes.to_vec())));
+        s.open_snapshot(decode_documents(&seed).unwrap());
         let loaded = s.execute(sources::LOAD, &json!({"source":"native-parts","documents":docs})).unwrap();
         let loaded = loaded.as_array().unwrap().iter().find(|source| source["source"] == "native-parts").unwrap();
         assert_eq!(loaded["problems"], json!([]), "{loaded}");
@@ -1628,26 +1668,43 @@ mod substitution {
         create(&mut s, LITE, "Lite");
         let mut sub = request(&s, "resistor-alt-two-pkg", None);
         sub["package"] = json!("0603");
+        (s, component, sub)
+    }
+
+    /// Preview and apply must reject the same missing or mismatched packaged artwork as open,
+    /// without publishing any edit. Both payloads exist in the mismatch case.
+    #[test]
+    fn substitute_artwork_is_checked_before_publication_and_on_open() {
+        use crate::persistence::assets::{Payloads, store};
+        let mut payloads = Payloads::new();
+        let (asset_path, digest) = store(&mut payloads, b"substitute-footprint-png".to_vec()).unwrap();
+        let (wrong_path, _) = store(&mut payloads, b"different-footprint-png".to_vec()).unwrap();
+        assert_ne!(asset_path, wrong_path);
+        for (path, available) in [(&asset_path, Payloads::new()), (&wrong_path, payloads.clone())] {
+            let (mut s, component, sub) = artwork_candidate(path, &digest, available);
+            let before = encode_documents(s.snapshot().unwrap()).unwrap();
+            let history = (s.revision(), s.undo.len(), s.redo.len());
+            let dry = json!({"variant":LITE,"component":component,"substitute":sub,"dry_run":true,"expected_revision":s.revision()});
+            let message = s.execute(SET_VARIANT_SUBSTITUTION, &dry).unwrap_err().to_string();
+            assert!(message.contains(path) && message.contains("missing or mismatched packaged footprint asset"), "{message}");
+            assert_eq!((s.revision(), s.undo.len(), s.redo.len()), history);
+            assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+            assert_eq!(substitute(&mut s, &component, sub).unwrap_err().to_string(), message);
+            assert_eq!((s.revision(), s.undo.len(), s.redo.len()), history);
+            assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+        }
+        let (mut s, component, sub) = artwork_candidate(&asset_path, &digest, payloads);
+        let dry = json!({"variant":LITE,"component":component,"substitute":sub,"dry_run":true,"expected_revision":s.revision()});
+        assert_eq!(s.execute(SET_VARIANT_SUBSTITUTION, &dry).unwrap()["dry_run"], true);
         substitute(&mut s, &component, sub).unwrap();
-
-        let saved = encode_documents(s.snapshot().unwrap()).unwrap();
-        let unselected = "library/footprints/parts-demo/resistor-0603-altpkg.r1.json";
-        assert!(saved.contains_key(unselected), "{:?}", saved.keys().collect::<Vec<_>>());
-        let mut payloads = crate::persistence::assets::Payloads::new();
-        let (asset_path, digest) = crate::persistence::assets::store(&mut payloads, b"substitute-footprint-png".to_vec()).unwrap();
-
-        let with_packaged = |path: String| {
-            let mut footprint = crate::board::definition::read_saved(&saved[unselected]).unwrap();
-            let mutable = std::sync::Arc::make_mut(&mut footprint);
-            mutable.format = crate::board::definition::USER_ARTWORK_FORMAT.into();
-            mutable.assets.push(Asset { id: "drawing".into(), sha256: digest.clone(), media_type: MediaType::Png, storage: Storage::Packaged, path });
-            crate::board::definition::write_saved(&footprint).unwrap()
-        };
-
-        let mut valid = saved.clone();
-        valid.insert(unselected.into(), with_packaged(asset_path.clone()));
-        valid.insert(asset_path.clone(), b"substitute-footprint-png".to_vec());
-        assert!(decode_documents(&valid).is_ok(), "valid packaged asset on a substitute footprint opens");
+        let valid = encode_documents(s.snapshot().unwrap()).unwrap();
+        let packed = encode_packed(s.snapshot().unwrap()).unwrap();
+        for project in [decode_documents(&valid).unwrap(), decode_packed(&packed).unwrap().project] {
+            let mut offline = Session::default();
+            offline.open_snapshot(project);
+            assert_eq!(inspect(&mut offline), inspect(&mut s));
+            assert_eq!(encode_documents(offline.snapshot().unwrap()).unwrap(), valid);
+        }
 
         let mut missing = valid.clone();
         missing.remove(&asset_path);
@@ -1655,9 +1712,54 @@ mod substitution {
         assert!(error.contains(&asset_path) && error.contains("missing or mismatched packaged footprint asset"), "{error}");
 
         let mut mismatched = valid;
-        let wrong_path = format!("assets/{}", "0".repeat(64));
-        mismatched.insert(unselected.into(), with_packaged(wrong_path.clone()));
+        let unselected = "library/footprints/parts-demo/resistor-0603-altpkg.r1.json";
+        let mut footprint: Value = serde_json::from_slice(&mismatched[unselected]).unwrap();
+        assert_eq!(footprint["assets"][0]["sha256"], digest);
+        assert!(mismatched.contains_key(&asset_path) && mismatched.contains_key(&wrong_path));
+        footprint["assets"][0]["path"] = json!(wrong_path);
+        mismatched.insert(unselected.into(), serde_json::to_vec(&footprint).unwrap());
         let error = decode_documents(&mismatched).unwrap_err();
         assert!(error.contains(&wrong_path) && error.contains("missing or mismatched packaged footprint asset"), "{error}");
     }
+}
+
+#[test]
+fn colliding_variant_exports_use_distinct_consistent_names() {
+    let mut s = valued().s;
+    create(&mut s, LITE, "Rev A");
+    create(&mut s, FULL, "Rev.A");
+    let mut seen = std::collections::BTreeSet::new();
+    for id in [LITE, FULL] {
+        let files = names(&export(&mut s, json!(id)).unwrap());
+        let stem = files[0].strip_suffix("-BOM.csv").unwrap();
+        assert!(seen.insert(stem.to_ascii_lowercase()), "duplicate export stem {stem}");
+        let project = s.project().unwrap();
+        let variant = project.assembly_variants().iter().find(|v| v.id == id).unwrap();
+        assert_eq!(super::super::archive_name(project, Some(variant)), format!("{stem}-assembly.zip"));
+        let archive = s.export_assembly_archive(&json!({"variant":id})).unwrap();
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(archive.bytes())).unwrap();
+        for name in &files {
+            assert!(zip.by_name(name).is_ok(), "{name}");
+        }
+        assert_eq!(files[1], format!("{stem}-BOM_Grouped.csv"));
+        assert_eq!(files[2], format!("{stem}-Placement.csv"));
+        let params = json!({"variant":id,"format":"csv"});
+        assert_eq!(s.execute(crate::EXPORT_BOM, &params).unwrap()["file"]["name"], files[0]);
+        assert_eq!(s.execute(crate::COMPARE_BOM, &params).unwrap()["file"]["name"], format!("{stem}-BOM_Changes.csv"));
+    }
+}
+
+#[test]
+fn fallback_names_and_shared_short_ids_remain_distinct() {
+    let mut s = valued().s;
+    let other = Uuid::from_u128(LITE.as_u128() + (1 << 96));
+    create(&mut s, LITE, "日本語");
+    create(&mut s, other, "BOARD");
+    create(&mut s, FULL, "Lite build");
+    let first = names(&export(&mut s, json!(LITE)).unwrap());
+    let second = names(&export(&mut s, json!(other)).unwrap());
+    assert_ne!(first[0].to_ascii_lowercase(), second[0].to_ascii_lowercase());
+    assert!(names(&export(&mut s, json!(FULL)).unwrap())[0].ends_with("-Lite_build-BOM.csv"));
+    apply(&mut s, DELETE_VARIANT, json!({"variant":other}));
+    assert!(names(&export(&mut s, json!(LITE)).unwrap())[0].ends_with("-board-BOM.csv"));
 }

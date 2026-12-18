@@ -22,6 +22,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     libraries.sort();
     let mut code = String::from("pub(crate) const LIBRARIES: &[(&str, &[(&str, &str)])] = &[\n");
+    let mut assets = Vec::new();
     for library in libraries {
         let id = library.file_name().ok_or("missing library folder name")?.to_string_lossy();
         code.push_str(&format!("({id:?}, &[\n"));
@@ -43,6 +44,16 @@ fn main() -> Result<(), Box<dyn Error>> {
                 }
             }
         }
+        let folder = library.join("models/assets");
+        if folder.is_dir() {
+            for entry in fs::read_dir(folder)? {
+                let path = entry?.path();
+                if path.extension().is_some_and(|ext| ext == "step") {
+                    let hash = path.file_stem().ok_or("missing model digest")?.to_string_lossy();
+                    assets.push(format!("({id:?}, {hash:?}, include_bytes!({:?})),\n", path.display().to_string()));
+                }
+            }
+        }
         files.sort();
         for (name, path) in files {
             println!("cargo:rerun-if-changed={}", path.display());
@@ -50,6 +61,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         code.push_str("]),\n");
     }
+    code.push_str("];\n");
+    assets.sort();
+    code.push_str("pub(crate) const MODELS: &[(&str, &str, &[u8])] = &[\n");
+    code.push_str(&assets.concat());
     code.push_str("];\n");
     fs::write(Path::new(&env::var("OUT_DIR")?).join("bundled_libraries.rs"), code)?;
     Ok(())

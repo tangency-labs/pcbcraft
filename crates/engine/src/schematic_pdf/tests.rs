@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Value, json};
 
@@ -800,6 +800,71 @@ fn connects_sheet_symbols_and_cycles_net_pages_without_name_matching() {
     assert!((mm(t) - mm(b) - coordinate_nm(size.y_nm)).abs() < 0.001);
     let single = export(&project, root).unwrap();
     assert!(annotations(&self::objects(&single), 3).is_empty());
+}
+
+/// Page references print beside labels once the project shows them, each place linking to its page.
+#[test]
+fn page_references_print_and_link_to_their_pages() {
+    let (mut session, root) = navigation_fixture();
+    apply(&mut session, crate::page_references::SET, json!({"show":true}));
+    let bytes = export_project(session.project().unwrap()).unwrap();
+    let objects = objects(&bytes);
+    let pages = kids(&objects);
+    let project = session.project().unwrap();
+    let main = project.for_sheet(root).unwrap();
+    let shown = project.page_references();
+    let shown = shown.at(WireEndpoint::NetLabel(main.net_labels()[0].id), 5).unwrap();
+    assert_eq!(shown.places.iter().map(|place| place.page).collect::<Vec<_>>(), [2, 4]);
+    let runs = runs(&objects, pages[0]);
+    let (_, [x, _]) = runs.iter().find(|(text, _)| *text == shown.text()).unwrap();
+    // The net link of BUS, its two places, the sheet symbol and the place of its pin.
+    let links = annotations(&objects, pages[0]);
+    assert_eq!(links.iter().map(|(page, _)| *page).collect::<Vec<_>>(), [pages[1], pages[1], pages[3], pages[1], pages[1]]);
+    assert!(links[0].1[2] <= *x && links[1].1[0] > *x && links[1].1[2] < links[2].1[0], "{links:?} {x}");
+    let single = export(project, root).unwrap();
+    assert!(self::runs(&self::objects(&single), 3).iter().any(|(text, _)| *text == shown.text()));
+}
+
+/// A project PDF may order sheets differently from the Browser. Its references then name and link
+/// to its own pages, while a single sheet and the editor keep the Browser's numbers.
+#[test]
+fn page_references_number_the_exported_pages() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    let main = session.project().unwrap().sheet_target();
+    let [a, b] = ["A", "B"].map(|name| {
+        apply(&mut session, crate::sheets::CREATE_SHEET, json!({"name":name}));
+        session.project().unwrap().sheets().last().unwrap().target
+    });
+    for (child, x) in [(b, 20 * GRID_NM), (a, 60 * GRID_NM)] {
+        apply(&mut session, crate::hierarchy::PLACE_SHEET, json!({"sheet":main.id(),"child":child.id(),"x_nm":x,"y_nm":20*GRID_NM}));
+    }
+    for (sheet, name) in [(main, "TO_B"), (b, "TO_B"), (main, "BOTH"), (b, "BOTH"), (a, "BOTH")] {
+        let y = if name == "BOTH" { 40 } else { 50 } * GRID_NM;
+        apply(&mut session, crate::net_labels::ADD, json!({"sheet":sheet.id(),"name":name,"style":"global","x_nm":40 * GRID_NM,"y_nm":y}));
+    }
+    apply(&mut session, crate::page_references::SET, json!({"show":true}));
+    let project = session.project().unwrap();
+    assert_eq!(project.page_order(), [main, a, b]);
+    let texts = |bytes: &[u8], page: usize| {
+        let objects = objects(bytes);
+        let pages = kids(&objects);
+        let mut found: Vec<_> = runs(&objects, pages[page]).into_iter().map(|(text, _)| text).filter(|text| text.starts_with('[')).collect();
+        found.sort();
+        found
+    };
+    let page = |text: &str| text[1..].split(&['/', ']']).next().unwrap().to_owned();
+    let exported = export_project(project).unwrap();
+    let on_main = texts(&exported, 0);
+    assert_eq!(on_main.len(), 2, "{on_main:?}");
+    assert!(on_main.iter().all(|text| page(text) == "2"), "B is page 2 of the PDF: {on_main:?}");
+    let on_main = texts(&export(project, main).unwrap(), 0);
+    assert_eq!(on_main.iter().map(|text| page(text)).collect::<BTreeSet<_>>(), BTreeSet::from(["2".to_owned(), "3".to_owned()]), "{on_main:?}");
+    // The links of TO_B's place and of BOTH's first place go where the number says.
+    let objects = objects(&exported);
+    let pages = kids(&objects);
+    let links = annotations(&objects, pages[0]);
+    assert!(links.iter().filter(|(page, _)| *page == pages[1]).count() >= 3 && links.iter().any(|(page, _)| *page == pages[2]), "{links:?}");
 }
 
 /// A partly visible annotation is clipped to the media box; a wholly invisible one is omitted.

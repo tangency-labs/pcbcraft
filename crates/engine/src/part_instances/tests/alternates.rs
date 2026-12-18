@@ -133,10 +133,10 @@ fn saved_alternates_need_their_project_format() {
     refused(&saved, |v| v["components"][0]["alternates"][0]["price"] = json!(1), "unknown field");
     // How this version reports a later file that adds a member to an alternate.
     let later = |v: &mut Value| {
-        v["format"] = json!("pcbcraft-project/77");
+        v["format"] = json!("pcbcraft-project/79");
         v["components"][0]["alternates"][0]["stock"] = json!(3);
     };
-    refused(&saved, later, "saved by a newer PCBCraft in format pcbcraft-project/77; this version reads formats up to pcbcraft-project/76");
+    refused(&saved, later, "saved by a newer PCBCraft in format pcbcraft-project/79; this version reads formats up to pcbcraft-project/78");
 }
 
 /// Alternates on a project with a saved Simulation setup and no class thermal settings select
@@ -157,4 +157,37 @@ fn alternates_keep_a_saved_simulation_setup() {
     reopened.open_snapshot(decode_documents(&saved).unwrap());
     assert_eq!(listed(&mut reopened, &r1), json!([vishay()]));
     assert_eq!(encode_documents(reopened.snapshot().unwrap()).unwrap(), saved, "a save after reopening changes nothing");
+}
+
+/// Alternates, page references and both at once each reopen with what they hold and save the same
+/// bytes. Turning one off returns to the format of the other.
+#[test]
+fn alternates_and_page_references_reopen_alone_and_together() {
+    let page_references = "pcbcraft-project/78";
+    for (alternates, shown, format) in [(true, false, FORMAT), (false, true, page_references), (true, true, page_references)] {
+        let mut s = fixture();
+        let [r1, _] = resistors(&s);
+        let show = |s: &mut Session, show: bool| {
+            let revision = s.revision();
+            s.apply(crate::page_references::SET, &json!({"show":show,"expected_revision":revision})).unwrap();
+        };
+        if alternates {
+            run(&mut s, json!([{"component":r1,"alternates":[vishay(),panasonic()]}]), false).unwrap();
+        }
+        if shown {
+            show(&mut s, true);
+        }
+        let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+        assert_eq!(entry(&saved)["format"], format, "alternates {alternates}, page references {shown}");
+        let mut reopened = Session::default();
+        reopened.open_snapshot(decode_documents(&saved).unwrap());
+        assert_eq!(listed(&mut reopened, &r1), if alternates { json!([vishay(), panasonic()]) } else { Value::Null });
+        assert_eq!(reopened.project().unwrap().page_reference_settings().is_some(), shown);
+        assert_eq!(encode_documents(reopened.snapshot().unwrap()).unwrap(), saved);
+        if alternates && shown {
+            show(&mut reopened, false);
+            assert_eq!(entry(&encode_documents(reopened.snapshot().unwrap()).unwrap())["format"], FORMAT);
+            assert_eq!(listed(&mut reopened, &r1), json!([vishay(), panasonic()]));
+        }
+    }
 }

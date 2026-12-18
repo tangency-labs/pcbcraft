@@ -1,6 +1,9 @@
 # Working project documents are text. Portable archives are binary exports.
 *.json text eol=lf
 *.pc binary
+# Model filenames are SHA-256 digests of the original bytes, including line endings.
+examples/*/assets/*.step binary
+libraries/*/models/assets/*.step binary
 
 # Import regression identities include source bytes. Preserve original KiCad fixtures
 # and their packed-output digest baseline under Windows core.autocrlf checkouts.

@@ -3,18 +3,19 @@
 
 use std::{ffi::OsString, path::PathBuf};
 
-use pcbcraft_app::{PcbApp, desktop_window_chrome};
+use pcbcraft_app::{PcbApp, desktop_window_chrome, diagnostics::Level};
 
-const USAGE: &str = "Usage: pcbcraft [--live-mcp-connection-file FILE] [PROJECT]";
+const USAGE: &str = "Usage: pcbcraft [--log-level LEVEL] [--log-file LEVEL] [--live-mcp-connection-file FILE] [PROJECT]";
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Startup {
     project: Option<PathBuf>,
     connection_file: Option<PathBuf>,
+    stderr: Option<Level>,
+    file: Option<Level>,
 }
 
-/// Keep native paths as OS strings. The explicit connection option applies to
-/// this launch only and may appear before or after the single project path.
+/// Preserve native paths and accept each launch option once, on either side of the project.
 fn startup_options<I: IntoIterator<Item = OsString>>(args: I) -> Result<Startup, &'static str> {
     let mut args = args.into_iter().skip(1);
     let mut startup = Startup::default();
@@ -22,6 +23,12 @@ fn startup_options<I: IntoIterator<Item = OsString>>(args: I) -> Result<Startup,
         if arg == "--live-mcp-connection-file" && startup.connection_file.is_none() {
             let path = args.next().filter(|path| !path.is_empty() && !path.to_string_lossy().starts_with('-')).ok_or(USAGE)?;
             startup.connection_file = Some(path.into());
+        } else if arg == "--log-level" || arg == "--log-file" {
+            let dest = if arg == "--log-level" { &mut startup.stderr } else { &mut startup.file };
+            if dest.is_some() {
+                return Err(USAGE);
+            }
+            *dest = Some(Level::parse(args.next().as_deref().and_then(|s| s.to_str()).ok_or(USAGE)?).ok_or(USAGE)?);
         } else if arg.to_string_lossy().starts_with('-') || startup.project.is_some() {
             return Err(USAGE);
         } else {
@@ -70,23 +77,52 @@ fn native_options() -> eframe::NativeOptions {
     }
 }
 
-/// Read the command line and open the desktop window. A usage error prints to stderr and exits
+/// Dispatch the bundled CLI before diagnostics, window setup or project parsing.
+fn main() -> std::process::ExitCode {
+    use std::process::Termination;
+    let mut args = std::env::args_os().skip(1);
+    if args.next().as_deref() == Some(std::ffi::OsStr::new("--cli")) {
+        return pcbcraft_cli::run(args.collect());
+    }
+    desktop().report()
+}
+
+/// With only `--help` or `-h`, print usage to stdout and return success before logging or opening a window.
+/// Otherwise read the command line and open the desktop window. A usage error prints to stderr and exits
 /// with status 2 before any window opens. Otherwise the app starts with the integrated title bar
 /// and the animated launch splash, then opens a project named on the command line. A launch with
 /// a live MCP connection file skips the splash and starts that connection.
-fn main() -> eframe::Result {
+fn desktop() -> eframe::Result {
     // Usage errors exit before the window is created, so a mistyped command line never opens one.
-    let mut startup = match startup_options(std::env::args_os()) {
+    let args = std::env::args_os().collect::<Vec<_>>();
+    if args.len() == 2 && (args[1] == "--help" || args[1] == "-h") {
+        println!(
+            "{USAGE}\n  --log-level LEVEL  stderr (default warn)\n  --log-file LEVEL   Local rotating log (default off)\nLevels: off, error, warn, info, debug, trace"
+        );
+        return Ok(());
+    }
+    let mut startup = match startup_options(args) {
         Ok(project) => project,
         Err(usage) => {
             eprintln!("{usage}");
             std::process::exit(2);
         }
     };
+    let _diagnostics = pcbcraft_app::diagnostics::start(eframe::storage_dir(STORAGE_NAME), startup.stderr, startup.file);
     eframe::run_native(
         STORAGE_NAME,
         native_options(),
         Box::new(move |cc| {
+            use winit::raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
+
+            let backend = match cc.display_handle().map(|h| h.as_raw()) {
+                Ok(RawDisplayHandle::Wayland(_)) => "wayland",
+                Ok(RawDisplayHandle::Xlib(_) | RawDisplayHandle::Xcb(_)) => "x11",
+                Ok(RawDisplayHandle::Windows(_)) => "windows",
+                Ok(RawDisplayHandle::AppKit(_)) => "appkit",
+                _ => "unknown",
+            };
+            pcbcraft_app::diagnostics::display(backend);
             // Configure the heap-owned app in place: by-value builder chains retain
             // additional full-sized temporaries on Windows' 1 MiB debug startup stack.
             let mut app = Box::new(PcbApp::new(cc));
@@ -160,10 +196,29 @@ mod cli_tests {
         assert_eq!(error, Err(USAGE));
     }
 
+    /// Independent stderr and file thresholds preserve both project and connection paths.
+    #[test]
+    fn logging_options_are_independent_and_preserve_paths() -> Result<(), &'static str> {
+        for name in ["off", "error", "warn", "info", "debug", "trace"] {
+            let parsed =
+                startup_options(args(&["pcbcraft", "--log-file", name, "test.pc", "--log-level", "WARN", "--live-mcp-connection-file", "conn"]))?;
+            assert_eq!(parsed.file, Level::parse(name));
+            assert_eq!(parsed.stderr, Level::parse("warn"));
+            assert_eq!(parsed.project, Some("test.pc".into()));
+            assert_eq!(parsed.connection_file, Some("conn".into()));
+        }
+        for flag in ["--log-file", "--log-level"] {
+            for invalid in [&["pcbcraft", flag][..], &["pcbcraft", flag, "bad"], &["pcbcraft", flag, "info", flag, "trace"]] {
+                assert_eq!(startup_options(args(invalid)), Err(USAGE));
+            }
+        }
+        Ok(())
+    }
+
     /// Unrecognized flags still fail before opening a window.
     #[test]
     fn options_are_usage_errors() {
-        for option in ["--help", "-h", "-"] {
+        for option in ["--unknown", "-"] {
             let error = startup_options(args(&["pcbcraft", option]));
             assert_eq!(error, Err(USAGE), "option {option:?}");
         }
@@ -173,9 +228,15 @@ mod cli_tests {
         let flag = "--live-mcp-connection-file";
         let file = "temporary folder/connection.json";
         for flags in [["pcbcraft", flag, file, "project.pc"], ["pcbcraft", "project.pc", flag, file]] {
-            assert_eq!(startup_options(args(&flags)), Ok(Startup { project: Some("project.pc".into()), connection_file: Some(file.into()) }));
+            assert_eq!(
+                startup_options(args(&flags)),
+                Ok(Startup { project: Some("project.pc".into()), connection_file: Some(file.into()), ..Startup::default() })
+            );
         }
-        assert_eq!(startup_options(args(&["pcbcraft", flag, file])), Ok(Startup { project: None, connection_file: Some(file.into()) }));
+        assert_eq!(
+            startup_options(args(&["pcbcraft", flag, file])),
+            Ok(Startup { project: None, connection_file: Some(file.into()), ..Startup::default() })
+        );
         for invalid in [&["pcbcraft", flag][..], &["pcbcraft", flag, ""], &["pcbcraft", flag, "--help"], &["pcbcraft", flag, file, flag, file]] {
             assert_eq!(startup_options(args(invalid)), Err(USAGE));
         }

@@ -498,3 +498,105 @@ fn board_is_resolved_by_uuid_value_not_spelling() {
     params["board"] = json!(uuid::Uuid::from_u128(0x1149));
     assert!(matches!(s.execute(CHECK, &params), Err(CommandError::NotFound(_))));
 }
+
+/// Request-local `minimum_edge_margin_nm` extends `pcb.check_reference_copper` for both manual
+/// references and saved `ReferenceProfile`s without editing authored bytes or masking gaps.
+#[test]
+fn edge_margin_reports_below_minimum_passes_exact_and_supports_saved_profiles() {
+    use crate::{REFILL_ZONES, SET_BOARD_SETUP, board::zones::DELETE_ZONES};
+    let (mut s, layers, nets) = fixture();
+    add_stock(&mut s);
+    let zone_rect = |s: &mut Session, layer: Uuid, net: Uuid, [x0, y0, x1, y1]: [i64; 4]| {
+        let project = s.project().unwrap();
+        let target = json!({"kind":"persistent","project":project.id,"scope":project.net_scope(),"net":net});
+        let options = Options { connection: Connection::Solid, ..Options::default() };
+        let points = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]].map(|[x_nm, y_nm]| json!({"x_nm":x_nm,"y_nm":y_nm}));
+        edit(s, ADD_ZONE, json!({"layer":layer,"target":target,"points":points,"options":options}));
+    };
+    // Fixture track is on layers[1], y=0, width=250_000 (radius=125_000), x in [0, 4_000_000].
+    // Zone top edge at y = 225_000 leaves 100_000 nm from the track edge.
+    zone_rect(&mut s, layers[3], nets[0], [-1_000_000, -1_000_000, 5_000_000, 225_000]);
+    let setup = json!(view(&s).setup().unwrap());
+    edit(
+        &mut s,
+        SET_BOARD_SETUP,
+        json!({
+            "setup": setup,
+            "reference_intent": {
+                "profiles": [{
+                    "id": PROFILE,
+                    "name": "Edge margin profile",
+                    "signals": [{"signal_layer": layers[1], "below": {"layer": layers[3], "net": nets[0]}}]
+                }]
+            }
+        }),
+    );
+    let target = view(&s).target;
+    // Unfilled layer still reports pending even when minimum_edge_margin_nm is supplied.
+    let mut params = request(&s);
+    params["profile"] = json!(PROFILE);
+    params["minimum_edge_margin_nm"] = json!(200_000);
+    let pending = s.execute(CHECK, &params).unwrap();
+    assert_eq!(pending["reference_copper"]["references"][0]["status"], "pending");
+
+    s.execute(REFILL_ZONES, &json!({"board":target.board})).unwrap();
+    let snapshot = s.snapshot().unwrap();
+    let before = encode_documents(snapshot.clone()).unwrap();
+    let revision = s.revision();
+
+    // Omitting minimum_edge_margin_nm keeps the existing coverage-only shape.
+    let mut without_margin = request(&s);
+    without_margin["profile"] = json!(PROFILE);
+    let base = s.execute(CHECK, &without_margin).unwrap();
+    assert!(base["reference_copper"]["references"][0]["geometry"].get("edge_margin").is_none());
+
+    // Requesting 200 µm flags the 100 µm margin in both `edge_margin` and `findings`.
+    let below = s.execute(CHECK, &params).unwrap();
+    assert_eq!(below["reference_copper"]["profile"], json!(PROFILE));
+    let geometry = &below["reference_copper"]["references"][0]["geometry"];
+    assert_eq!(geometry["state"], "covered");
+    assert_eq!(geometry["edge_margin"]["status"], "below_minimum");
+    assert_eq!(geometry["edge_margin"]["minimum_nm"], 200_000);
+    assert_eq!(geometry["edge_margin"]["measured_nm"], 100_000);
+    assert_eq!(geometry["edge_margin"]["centerline_point"]["y_nm"], 0);
+    assert_eq!(geometry["edge_margin"]["boundary_point"]["y_nm"], 225_000);
+    assert_eq!(geometry["findings"][0]["kind"], "insufficient_edge_margin");
+    assert_eq!(geometry["findings"][0]["measured_nm"], 100_000);
+
+    // Requesting exactly 100 µm passes with no finding.
+    params["minimum_edge_margin_nm"] = json!(100_000);
+    let exact = s.execute(CHECK, &params).unwrap();
+    assert_eq!(exact["reference_copper"]["references"][0]["geometry"]["edge_margin"], json!({"status":"pass","minimum_nm":100_000}));
+    assert_eq!(exact["reference_copper"]["references"][0]["geometry"]["findings"], json!([]));
+
+    // Negative or out-of-range margins are rejected as InvalidParams without mutating state.
+    for bad in [json!(-1), json!(crate::schematic::MAX_CENTER_NM + 1), json!("0.2 mm")] {
+        params["minimum_edge_margin_nm"] = bad;
+        assert!(matches!(s.execute(CHECK, &params), Err(CommandError::InvalidParams(_))));
+    }
+    assert_eq!(s.revision(), revision);
+    assert!(Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()));
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+
+    // Same-net touching zones unite cleanly; a true gap reports coverage_gap.
+    let existing: Vec<_> = view(&s).zones().iter().map(|z| z.id).collect();
+    edit(&mut s, DELETE_ZONES, json!({"zones":existing}));
+    zone_rect(&mut s, layers[3], nets[0], [-1_000_000, -1_000_000, 2_000_000, 3_000_000]);
+    zone_rect(&mut s, layers[3], nets[0], [2_000_000, -1_000_000, 5_000_000, 3_000_000]);
+    s.execute(REFILL_ZONES, &json!({"board":target.board})).unwrap();
+    let mut manual_params = manual(&s, json!({"below":{"layer":layers[3],"net":nets[0]}}));
+    manual_params["minimum_edge_margin_nm"] = json!(200_000);
+    let joined = s.execute(CHECK, &manual_params).unwrap();
+    assert_eq!(joined["reference_copper"]["references"][0]["geometry"]["edge_margin"], json!({"status":"pass","minimum_nm":200_000}));
+
+    let existing: Vec<_> = view(&s).zones().iter().map(|z| z.id).collect();
+    edit(&mut s, DELETE_ZONES, json!({"zones":existing}));
+    zone_rect(&mut s, layers[3], nets[0], [-1_000_000, -1_000_000, 1_500_000, 3_000_000]);
+    zone_rect(&mut s, layers[3], nets[0], [2_500_000, -1_000_000, 5_000_000, 3_000_000]);
+    s.execute(REFILL_ZONES, &json!({"board":target.board})).unwrap();
+    let mut gapped_params = manual(&s, json!({"below":{"layer":layers[3],"net":nets[0]}}));
+    gapped_params["minimum_edge_margin_nm"] = json!(200_000);
+    let gapped = s.execute(CHECK, &gapped_params).unwrap();
+    assert_eq!(gapped["reference_copper"]["references"][0]["geometry"]["state"], "uncovered");
+    assert_eq!(gapped["reference_copper"]["references"][0]["geometry"]["edge_margin"], json!({"status":"coverage_gap","minimum_nm":200_000}));
+}

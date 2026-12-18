@@ -1,4 +1,4 @@
-//! Revision discovery, footprint previews and reviewed non-geometric adoption for existing project instances.
+//! Revision discovery, footprint previews and reviewed adoption for existing project instances.
 use super::{Catalog, Definition, Key, Kind, PartDefinition, Reference, inventory::Inventory, matches_pinned};
 use crate::{CommandError, Project, board::footprint_delta, part_groups::part_instance_key};
 use serde_json::{Value, json};

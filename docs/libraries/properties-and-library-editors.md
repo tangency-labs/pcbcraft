@@ -307,6 +307,34 @@ the same window is reused instead of opening another, and then shows the selecte
 in place of what it showed before. The document keeps its pane, history and unsaved
 edits. Live clients use `app.library_document_browse` with the editor pane's `view`.
 
+**Edit Library Symbol…** and **Edit Library Footprint…** start from a placed part
+(#1310). They are in the context menu of a symbol or footprint and in its Properties, and
+open the library item beside the schematic or PCB, which stays visible. The editor opens
+the revision the project pins, even when the library has a newer one; publishing then asks
+for the usual [older-base confirmation](native-library-sources.md#edit-and-publish-native-items).
+If the item is already open, its document is shown with its edits kept. One editor pane
+serves every part: the next item replaces the one shown there, and an unchanged document
+then closes. If the one shown has unpublished changes, the app asks first: **Keep open**
+leaves it under **Documents**, **Discard changes** closes it, and **Cancel** stays on it.
+Opening and publishing leave the project unchanged. A highlighted strip above the editor
+canvas names the destination library and the part, for example *Library symbol · Publish writes to
+Workshop, not to J1 in this project*. The Publish dialog adds that projects loading that
+library can use the new revision while the part keeps the revision it pins. Placed
+footprints take a new revision after you review **Libraries → Updates**; placed symbols take
+only a new drawing, name or default value that way, and their pins must keep their connection
+points and names. Any other change is refused, and so is a redrawn symbol of a generic part; see
+[adopt compatible revisions](native-library-sources.md#adopt-compatible-revisions).
+Both cues disappear once the document is published as a copy under a new identity, and
+live clients read them from `opened_from` (reference, library, item ID and the revision
+pinned when the document was opened)
+in the document's `inspect_editor` entry. The action needs one selected part whose exact pinned
+revision is in a loaded writable library. Otherwise it is disabled, and its hover text gives
+the reason: a read-only library, a library that is not loaded, a conflicting revision, a
+library revision whose content differs from the project's, or an item that exists only in the project. For read-only and project-only items, use **Edit copy**.
+Publishing needs the desktop app, so the action stays disabled in the browser build.
+Live clients select the part and call `app.library_edit_selected` with the `view` and `kind`.
+The command does not ask: a changed document it replaces always stays open.
+
 Export Native Definition writes a new standalone file. Exports and new
 published revisions use [`pcbcraft-symbol/5`](symbol-schema.md) for symbols, or
 the wider format the draft has moved to or was opened in, and
@@ -325,7 +353,7 @@ separate draft-file meaning. See [native publication](native-library-sources.md#
 for identity, older-base warnings and write/recovery behavior.
 
 Live MCP switches the five available workspace types through `app.set_workspace`
-and discovers `app.library_new`, `app.library_fork_selected`,
+and discovers `app.library_new`, `app.library_fork_selected`, `app.library_edit_selected`,
 `app.library_edit`, `app.library_view`, `app.library_focus`, `app.library_open`, `app.library_save`
 and `app.library_close`. Forking addresses an explicit source view ID.
 `inspect_editor.workspace` identifies the visible workspace, while

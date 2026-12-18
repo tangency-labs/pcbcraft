@@ -106,6 +106,9 @@ impl PcbApp {
                                 render_rail_node(ui, root, 0);
                             }
                         }
+                        for converter in tree.converters.iter().filter(|c| c.input_rails.is_empty()) {
+                            ui.label(format!("Converter {} ({}) — no connected input", converter.reference, converter.value));
+                        }
                         if !tree.reference_nets.is_empty() {
                             ui.add_space(6.);
                             ui.label(egui::RichText::new("Reference nets").strong());
@@ -204,7 +207,7 @@ fn render_rail_node(ui: &mut Ui, node: &PowerTreeNode, depth: usize) {
 fn format_rail_line(node: &PowerTreeNode) -> String {
     let voltage = match (&node.voltage, node.voltage_status) {
         (Some(info), _) => format_voltage(info),
-        (None, VoltageStatus::ConflictingClasses) => "conflicting class voltages".into(),
+        (None, VoltageStatus::ConflictingClasses) => "unresolved voltage declarations".into(),
         (None, _) => "voltage missing".into(),
     };
     let mut tags = Vec::new();
@@ -240,7 +243,8 @@ fn format_component_line(role: &str, component: &NodeComponent) -> String {
 fn format_converter_line(converter: &ConverterBranch) -> String {
     let pins = format_pins(&converter.input_terminals);
     let dnp = if converter.do_not_populate { " [DNP]" } else { "" };
-    format!("Converter {} ({}){dnp}{pins}", converter.reference, converter.value)
+    let link = if converter.shared_reference { " [shared converter]" } else { "" };
+    format!("Converter {} ({}){dnp}{pins}{link}", converter.reference, converter.value)
 }
 
 fn format_pins(pins: &[TerminalPin]) -> String {
@@ -248,6 +252,8 @@ fn format_pins(pins: &[TerminalPin]) -> String {
     for pin in pins {
         if let Some(range) = &pin.supply_range {
             parts.push(format!("pin {}: {}", pin.terminal, format_supply_range(range)));
+        } else {
+            parts.push(format!("pin {}", pin.terminal));
         }
     }
     if parts.is_empty() { String::new() } else { format!(" — {}", parts.join(", ")) }

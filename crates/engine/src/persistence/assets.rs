@@ -89,7 +89,9 @@ pub(super) fn model_bytes<'a>(entries: impl Iterator<Item = (&'a str, usize)>) -
     entries.filter(|(path, _)| is_model_asset_path(path)).map(|(_, size)| size).sum()
 }
 
-pub(super) fn check_references(definition: &crate::board::definition::FootprintDefinition, payloads: &Payloads) -> Result<(), String> {
+/// Require the declared content address and a project payload for every packaged asset.
+/// Library-relative files need not be available offline; payload bytes are checked separately.
+pub(crate) fn check_references(definition: &crate::board::definition::FootprintDefinition, payloads: &Payloads) -> Result<(), String> {
     for asset in &definition.assets {
         if asset.storage == crate::board::footprint_assets::Storage::Packaged
             && (asset.path.strip_prefix("assets/") != Some(asset.sha256.as_str()) || !payloads.contains_key(&asset.path))

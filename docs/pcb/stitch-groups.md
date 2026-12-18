@@ -18,5 +18,5 @@ need, such as 85 for a drawing with circular-arc edges, 83 for reference intent,
 80 for a driving dimension, 72 for solder mask entries or 70 for a copper zone on
 several layers. Copies and pastes leave it behind. **Cut** refuses a selection with a grouped via, because the cut would
 lose its group; use **Move** to relocate grouped vias. Locked vias refuse group
-changes. While the board stores circular copper or teardrops, both commands are unavailable, as other via edits are. There
+changes. While the board stores teardrops, both commands are unavailable. There
 is no editor control for stitch groups yet; use the commands.

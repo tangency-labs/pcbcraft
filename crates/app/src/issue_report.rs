@@ -34,6 +34,8 @@ pub(crate) struct Draft {
     generated: String,
     /// The outcome of the latest handoff, shown under the actions.
     pub notice: Option<String>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) diagnostics: crate::diagnostics::Panel,
     saving: Option<Receiver<Result<&'static str, String>>>,
     /// Captures the exact file text without opening an OS picker during a UI test.
     #[cfg(test)]
@@ -106,26 +108,32 @@ impl Draft {
 
     /// Capture the current Markdown for an explicit save, independent of the clipboard.
     fn save(&mut self, ctx: &egui::Context) {
-        let report = self.text();
+        self.save_text(ctx, self.text(), false);
+    }
+
+    /// Use the same no-clobber picker for separate report and diagnostic exports.
+    fn save_text(&mut self, ctx: &egui::Context, report: String, log: bool) {
+        #[cfg(any(test, not(target_arch = "wasm32")))]
+        let success = if log { "Log exported." } else { "Report saved as Markdown." };
         let (send, receive) = mpsc::sync_channel(1);
         #[cfg(test)]
         {
             self.saved_text = Some(report);
-            let _ = send.send(Ok("Report saved as Markdown."));
+            let _ = send.send(Ok(success));
         }
         #[cfg(all(not(test), not(target_arch = "wasm32")))]
         {
             let viewport = ctx.viewport_id();
             let ctx = ctx.clone();
             if let Err(error) = std::thread::Builder::new().name("issue-report-save".into()).spawn(move || {
-                let result = match rfd::FileDialog::new()
-                    .set_title("Save issue report")
-                    .set_file_name("PCBcraft-report.md")
-                    .add_filter("Markdown", &["md"])
-                    .save_file()
-                {
-                    Some(path) => save_report_to(&path, &report).map(|()| "Report saved as Markdown."),
-                    None => Ok("Report save canceled."),
+                let picker = if log {
+                    rfd::FileDialog::new().set_title("Export diagnostic log").set_file_name("PCBcraft.log").add_filter("Log", &["log"])
+                } else {
+                    rfd::FileDialog::new().set_title("Save issue report").set_file_name("PCBcraft-report.md").add_filter("Markdown", &["md"])
+                };
+                let result = match picker.save_file() {
+                    Some(path) => save_report_to(&path, &report).map(|()| success),
+                    None => Ok("Save canceled."),
                 };
                 let _ = send.send(result);
                 ctx.request_repaint_of(viewport);
@@ -142,7 +150,7 @@ impl Draft {
             let _ = send.send(result);
         }
         self.saving = Some(receive);
-        self.notice = Some("Preparing to save the report.".into());
+        self.notice = Some(if log { "Exporting log." } else { "Preparing to save the report." }.into());
         ctx.request_repaint();
     }
 
@@ -223,6 +231,10 @@ pub(crate) fn show(ctx: &egui::Context, draft: &mut Draft) -> Outcome {
         520.0,
         draft,
         |ui, draft| {
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(text) = draft.diagnostics.show(ui, draft.saving.is_none()) {
+                draft.save_text(ui.ctx(), text, true);
+            }
             form(ui, draft);
             if draft.notice.is_some() {
                 // Read-only: the copy is rebuilt from the answers every frame, so edits here are dropped.

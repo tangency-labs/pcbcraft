@@ -22,7 +22,12 @@ deleted goes back to Base, and a profile the board no longer adopts goes back to
 when grouped, with `-<variant>` after the project name for a variant). In file names
 and ZIP members every character other than an ASCII letter, digit or hyphen becomes
 `_`, so the project `My board` and the variant `Lite build` give
-`My_board-Lite_build-BOM.csv`, and a name with nothing else left becomes `board`. The CSV is
+`My_board-Lite_build-BOM.csv`, and a name with nothing else left becomes `board`.
+If two variants would have the same filename even when ignoring case, as with
+`Rev A` and `Rev.A`, each gets a suffix such as `~a12b34cd` from its variant ID.
+If those last eight digits also match, the export uses the full ID.
+
+The CSV is
 byte for byte the BOM file of the assembly ZIP. The TSV uses the same cells and
 formula guard, separated by tabs. The XLSX has one sheet named `BOM` with a bold,
 frozen header row, text cells and the quantities as numbers; its creation time is
@@ -92,8 +97,9 @@ custom field named like a fixed column, such as `Manufacturer` (or `Tolerance`,
 
 The grouped BOM has `References`, the same columns from `Value` through the custom
 fields, and `Quantity`. Parts share a row only when all those cells are equal, so
-two parts with the same value but different MPNs, or different alternates, are two rows. `References` lists
-the parts of the row separated by commas.
+parts with the same value get separate rows if their MPNs or alternates differ.
+`References` lists the parts of the row separated by commas. A part whose own reference
+has a comma gets a row of its own.
 
 The placement file has `Reference`, `Value`, `Footprint`, `X (mm)`, `Y (mm)`,
 `Rotation (deg)`, `Side` (`top` or `bottom`) and `Component ID`. Coordinates use the
@@ -135,7 +141,8 @@ comes before `R1A10`. Each format writes its cells this way:
 
 The formula guard gives a cell that starts with `=`, `+`, `-`, `@`, a tab or a
 carriage return a leading single quote, so a spreadsheet shows it as text instead of
-running it as a formula (CWE-1236): an authored value `=1+1` is written `'=1+1`. A
+running it as a formula (CWE-1236): an authored value `=1+1` is written `'=1+1`. Text that
+already looks guarded gets one more quote, so an authored `'=1+1` is written `''=1+1`. A
 plain decimal number, such as the coordinate `-5.0000` or `-.5`, keeps its sign and is not
 prefixed.
 
@@ -238,6 +245,62 @@ manufacturer record and any pinned 3D model record) in the project, as it does f
 the parts placed in the design. A reopened project lists and exports the variant
 without the source library. Desktop recovery keeps them the same way.
 
+## Compare two BOMs
+
+**Compare** in the BOM table lists what changed instead of the BOM itself, so a buyer sees
+what a new build needs that the last one did not. Choose the new build as the **Build**,
+then compare it with:
+
+- **Base** or another variant of the project; or
+- **Saved BOM file**: a CSV or TSV file saved from the BOM table or the assembly ZIP earlier,
+  per part or grouped, read with **Choose file**. Save a BOM with each order and it can be
+  compared with any later state of the project. A file that a spreadsheet saved again, with
+  semicolons or a byte order mark, is read too. Choosing a file needs the desktop app.
+
+Both sides are read as the grouped BOM lists them: only fitted parts, with equal parts on
+one line. Each row is one difference:
+
+| Change | Meaning |
+| --- | --- |
+| **Added**, **Removed** | A line only one side has |
+| **Part changed** | The parts of a line now have other values; **What changed** names each field with its old and new text. The quantity may differ as well |
+| **Quantity changed** | The same part, another count, with the designators added and removed |
+| **Designators changed** | The same part and count, used in other places of the design |
+| **Renumbered** | The same parts of the design under new designators; nothing else about them changed |
+
+When the parts of one line went to several new lines, the line that took most of them is the
+changed one and the others are added. Parts are matched by their component ID and then by
+designator. A grouped file has no component IDs, so compare with a per-part file to have
+renumbered designators told apart.
+
+The columns after that are the part's cells and the two quantities with their difference.
+Substitution notes are not compared; a substitute shows through its value, package and part
+number. **Export file** saves the shown list in the chosen format as
+`<project>[-<variant>]-BOM_Changes`.
+
+## Check the BOM
+
+The BOM table says next to its row count when the BOM has problems. Set **Rows** to **Problems**
+to list them, most serious first, and click one to select its parts in the schematic. Only
+fitted parts of the chosen build count: do-not-populate parts and parts excluded from the BOM
+or the board are left out.
+
+| Check | Level | Finds |
+| --- | --- | --- |
+| **No part number** | Warning | Parts without a manufacturer part number |
+| **Conflicting data** | Error | One part number used with different values, footprints or manufacturers. An empty cell is unknown, not different |
+| **Wrong footprint** | Error | A part whose footprint on the board is not the one assigned to it, because the choice changed and **Update PCB** has not run since. Another revision of the same footprint is accepted |
+| **Empty field** | Error | Parts that leave one of the **Required fields** empty |
+
+Each check can be **Error**, **Warning** or **Off**. **Required fields** takes BOM column names
+separated by commas, such as `Datasheet, LCSC`, in upper or lower case. Put a name that has a
+comma in double quotes: `"Value, tolerance"`. A name that no part has is reported for every part. The levels and names last until the editor closes; they are not
+saved in the project yet.
+
+Parts that share a line of the grouped BOM share their problems. Parts without an
+assigned footprint or not yet placed on the board cannot be compared, and the table says how
+many there are. The checks don't stop an export.
+
 ## When the export is refused
 
 The BOM table and its file exports never need the board. For the assembly ZIP, the
@@ -259,6 +322,23 @@ optional `variant`. `project.export_bom` takes a required `format` (`csv`, `tsv`
 suggested `name`, its `encoding` (`utf-8`, or `base64` for `xlsx`) and its
 `contents`. The caller writes the file. Neither needs a board; both are read
 commands, so read-only sessions may run them and `inspect: false` keeps the result.
+
+`project.check_bom` returns [the problems](#check-the-bom) of Base or a `variant`.
+`required_fields` lists column names, and `severity` maps `part_number.missing`,
+`part_number.conflict`, `package.mismatch` or `field.required` to `error`, `warning` or `off`.
+The reply has `findings`, each with its `rule`, `severity`, `message`, `references` and
+`components`, the `counts` per severity, and `unknown`, the number of parts whose footprints
+could not be compared. It is a read command too.
+
+`project.compare_bom` returns [the changes](#compare-two-boms) between an earlier build and
+`variant`. The earlier build is `before_variant` (absent or `null` is Base) or, with
+`before_bom`, the text of a saved CSV or TSV BOM of at most 8 MiB whose parts need at most
+256 MiB of cells. The reply has `same`,
+`counts` per kind and `changes`, each with its `kind` (`added`, `removed`, `changed`,
+`quantity`, `designators` or `renumbered`), `before` and `after` (`references` and
+`quantity`) and the line's `cells`; a changed line also lists `fields` with `column`,
+`before` and `after`, and a renumbered one `renamed`. An optional `format` adds the list as a
+`file`, as `project.export_bom` returns it. It is a read command too.
 
 `pcb.export_assembly` takes an optional `board` and an optional `variant`, the
 variant ID; absent or `null` exports Base. An unknown variant is refused as

@@ -2,7 +2,7 @@
 
 use egui::{Align, Align2, Area, Context, FontId, Frame, Layout, Margin, Order, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui, vec2};
 
-use crate::Tokens;
+use crate::{Tokens, titlebar};
 
 const ENTRY_WIDTH: f32 = 260.0;
 const ENTRY_HEIGHT: f32 = 40.0;
@@ -30,9 +30,40 @@ pub struct Dock {
     pub width: Option<f32>,
 }
 
+/// A single status for the panel, detached window and collapsed launcher.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Status {
+    Disconnected,
+    Connecting,
+    Ready,
+    Working,
+    Waiting,
+    Stopping,
+    SignIn,
+    Failed,
+}
+
+impl Status {
+    /// Use the same label and tone in expanded and minimized views.
+    fn badge(self, ui: &mut Ui) {
+        use solidcraft_ui_kit::AssistantTone as Tone;
+        let (label, tone) = match self {
+            Self::Disconnected => ("Not connected", Tone::Neutral),
+            Self::Connecting => ("Connecting…", Tone::Working),
+            Self::Ready => ("Ready", Tone::Success),
+            Self::Working => ("Working…", Tone::Working),
+            Self::Waiting => ("Needs approval", Tone::Warning),
+            Self::Stopping => ("Stopping…", Tone::Neutral),
+            Self::SignIn => ("Sign-in required", Tone::Warning),
+            Self::Failed => ("Connection failed", Tone::Error),
+        };
+        solidcraft_ui_kit::assistant_badge(ui, label, tone);
+    }
+}
+
 /// Paint the title bar launcher next to Preferences, including its active state and shortcut.
 /// On a themed app bar the glyph, ready dot and fills use the bar's inks ([`Tokens::for_ui`]).
-pub fn toolbar(ui: &mut Ui, active: bool, ready: bool, shortcut: &str) -> bool {
+pub fn toolbar(ui: &mut Ui, active: bool, status: Status, shortcut: &str) -> bool {
     let t = Tokens::for_ui(ui);
     let (rect, response) = icon_target(ui, "Assistant", &format!("Assistant ({shortcut})"), active);
     let cutout = match crate::shell::app_bar_ink(ui) {
@@ -40,14 +71,21 @@ pub fn toolbar(ui: &mut Ui, active: bool, ready: bool, shortcut: &str) -> bool {
         None => icon_fill(&response, t, active),
     };
     paint_glyph(ui.painter(), rect.center(), t.text, cutout);
-    if ready {
-        ui.painter().circle_filled(rect.right_top() + vec2(-t.space_4, t.space_4), t.space_3, t.accent);
+    let mark = rect.right_top() + vec2(-t.space_4, t.space_4);
+    match status {
+        Status::Working | Status::Connecting => {
+            egui::Spinner::new().color(t.accent).paint_at(ui, Rect::from_center_size(mark, vec2(t.space_12, t.space_12)));
+        }
+        Status::Ready | Status::Waiting => {
+            ui.painter().circle_filled(mark, t.space_3, if status == Status::Waiting { solidcraft_theme::Tokens::get().warning } else { t.accent });
+        }
+        _ => {}
     }
     response.clicked()
 }
 
 /// Draw the bottom-right strip. Clicking it restores the Assistant.
-pub fn minimized(ctx: &Context, workspace: Rect) -> bool {
+pub fn minimized(ctx: &Context, workspace: Rect, status: Status) -> bool {
     let t = Tokens::get();
     let rect = entry_bounds(workspace);
     let width = rect.width();
@@ -56,7 +94,7 @@ pub fn minimized(ctx: &Context, workspace: Rect) -> bool {
         .constrain_to(workspace)
         .default_size(vec2(width, ENTRY_HEIGHT))
         .order(Order::Foreground)
-        .show(ctx, |ui| launcher(ui, width, t))
+        .show(ctx, |ui| launcher(ui, width, t, status))
         .inner
 }
 
@@ -73,7 +111,7 @@ pub fn drawer_bounds(workspace: Rect, dock: Dock) -> Rect {
 }
 
 /// Show the full-height workspace panel, with a drag handle for docking and an inner resize edge.
-pub fn drawer(ctx: &Context, workspace: Rect, dock: &mut Dock, status: &str, ready: bool, add: impl FnOnce(&mut Ui)) -> (Option<Action>, Rect) {
+pub fn drawer(ctx: &Context, workspace: Rect, dock: &mut Dock, status: Status, add: impl FnOnce(&mut Ui)) -> (Option<Action>, Rect) {
     let t = Tokens::get();
     let bounds = workspace.shrink(t.space_12);
     let rect = drawer_bounds(workspace, *dock);
@@ -91,7 +129,7 @@ pub fn drawer(ctx: &Context, workspace: Rect, dock: &mut Dock, status: &str, rea
                     let inset = 2.0 * (t.space_12 + 1.0);
                     ui.set_width(rect.width() - inset);
                     ui.set_height(rect.height() - inset);
-                    let action = header(ui, status, ready, Some((dock, bounds)));
+                    let action = header(ui, status, Some((dock, bounds)), false);
                     ui.separator();
                     add(ui);
                     action
@@ -127,24 +165,28 @@ fn dock_bounds(bounds: Rect, dock: Dock) -> Rect {
     Rect::from_min_size(egui::pos2(x, bounds.top()), vec2(width, bounds.height()))
 }
 
-/// Draw the detached window's content with the same conversation controls.
-pub fn window(ui: &mut Ui, status: &str, ready: bool, add: impl FnOnce(&mut Ui)) -> Option<Action> {
+/// Use the conversation header as the native title bar only in an undecorated viewport.
+pub fn window(ui: &mut Ui, status: Status, integrated: bool, add: impl FnOnce(&mut Ui)) -> Option<Action> {
     let t = Tokens::get();
-    Frame::new()
+    let action = Frame::new()
         .fill(t.panel)
         .inner_margin(Margin::same(t.space_12 as i8))
         .show(ui, |ui| {
             ui.set_min_size(ui.available_size().max(vec2(0.0, 0.0)));
-            let action = header(ui, status, ready, None);
+            let action = header(ui, status, None, integrated);
             ui.separator();
             add(ui);
             action
         })
-        .inner
+        .inner;
+    if integrated {
+        titlebar::resize_window_edges(ui);
+    }
+    action
 }
 
-/// Lay out SolidCraft's header actions. The title doubles as a docking grip in the workspace.
-fn header(ui: &mut Ui, status: &str, ready: bool, dock: Option<(&mut Dock, Rect)>) -> Option<Action> {
+/// Drag the docked panel by its grip or move the native window by the free header space.
+fn header(ui: &mut Ui, status: Status, dock: Option<(&mut Dock, Rect)>, integrated: bool) -> Option<Action> {
     let t = Tokens::get();
     let size = vec2(ui.available_width(), t.control_height);
     ui.allocate_ui_with_layout(size, Layout::left_to_right(Align::Center), |ui| {
@@ -162,12 +204,19 @@ fn header(ui: &mut Ui, status: &str, ready: bool, dock: Option<(&mut Dock, Rect)
             let drag = ui.interact(grip.union(title.rect), ui.scope_id().with("assistant_dock"), Sense::drag());
             dock_drag(ui, &drag, dock, bounds);
         }
-        if size.x >= 275.0 {
-            badge(ui, status, ready);
+        if size.x >= if integrated { 340.0 } else { 275.0 } {
+            status.badge(ui);
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let mut actions = [None; 4];
-            actions[0] = action_button(ui, Action::Close, "Close Assistant", "Hide the Assistant");
+            if integrated {
+                ui.scope_builder(egui::UiBuilder::new().layer_id(titlebar::interaction_layer()), |ui| {
+                    titlebar::window_controls(ui, t, true);
+                });
+                ui.add_space(t.space_6);
+            } else {
+                actions[0] = action_button(ui, Action::Close, "Close Assistant", "Hide the Assistant");
+            }
             if attached {
                 actions[1] = action_button(ui, Action::Minimize, "Minimize Assistant", "Fold the Assistant into a strip");
             }
@@ -177,6 +226,11 @@ fn header(ui: &mut Ui, status: &str, ready: bool, dock: Option<(&mut Dock, Rect)
             } else {
                 action_button(ui, Action::Dock, "Dock Assistant", "Return to the workspace")
             };
+            if integrated {
+                let mut caption = ui.available_rect_before_wrap();
+                caption.set_left(grip.left());
+                titlebar::drag_area(ui, caption, "assistant");
+            }
             actions.into_iter().flatten().next()
         })
         .inner
@@ -275,17 +329,8 @@ fn app_bar_icon_fill(response: &egui::Response, t: Tokens, active: bool, ink: cr
     }
 }
 
-/// Render the shared Assistant status pill using its ready or neutral semantic tone.
-fn badge(ui: &mut Ui, label: &str, ready: bool) {
-    solidcraft_ui_kit::assistant_badge(
-        ui,
-        label,
-        if ready { solidcraft_ui_kit::AssistantTone::Success } else { solidcraft_ui_kit::AssistantTone::Neutral },
-    );
-}
-
 /// Render the launcher icon, title and up chevron inside one accessible hit target.
-fn launcher(ui: &mut Ui, width: f32, t: Tokens) -> bool {
+fn launcher(ui: &mut Ui, width: f32, t: Tokens, status: Status) -> bool {
     let (rect, response) = ui.allocate_exact_size(vec2(width, ENTRY_HEIGHT), Sense::click());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Expand Assistant"));
     let painter = ui.painter();
@@ -293,9 +338,15 @@ fn launcher(ui: &mut Ui, width: f32, t: Tokens) -> bool {
     painter.rect(rect, t.radius_lg, fill, Stroke::new(1.0, t.border), StrokeKind::Inside);
     let icon = rect.left_center() + vec2(22.0, 0.0);
     paint_glyph(painter, icon, t.text, fill);
-    painter.text(icon + vec2(22.0, 0.0), Align2::LEFT_CENTER, "Assistant", FontId::proportional(t.font_body), t.text);
+    let title = painter.text(icon + vec2(22.0, 0.0), Align2::LEFT_CENTER, "Assistant", FontId::proportional(t.font_body), t.text);
     let arrow = rect.right_center() - vec2(20.0, 0.0);
     chevron(painter, arrow, -1.0, t.text_dim);
+    let area = Rect::from_x_y_ranges(title.right() + t.space_8..=arrow.x - t.space_12, rect.y_range());
+    if area.width() > 0.0 {
+        let mut row = ui.new_child(egui::UiBuilder::new().max_rect(area).layout(Layout::right_to_left(Align::Center)));
+        row.shrink_clip_rect(area);
+        status.badge(&mut row);
+    }
     response.clicked()
 }
 
@@ -345,5 +396,32 @@ pub fn composer(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
 pub fn user_bubble(ui: &mut Ui, message: &str) {
     solidcraft_ui_kit::assistant_bubble(ui, |ui| {
         ui.add(egui::Label::new(message).wrap());
+    });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub use solidcraft_ui_kit::{AssistantToolState as ToolState, assistant_prose as prose};
+
+/// Use the shared status mark and frame around the same disclosure as other panels.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn tool_card(ui: &mut Ui, id: impl egui::AsIdSalt, title: &str, state: ToolState, summary: Option<&str>, details: impl FnOnce(&mut Ui)) {
+    solidcraft_ui_kit::assistant_tool_frame(ui, matches!(state, ToolState::Failed), |ui| {
+        ui.horizontal_top(|ui| {
+            let t = Tokens::get();
+            ui.allocate_ui_with_layout(vec2(t.space_12 + t.space_3, t.control_height), Layout::left_to_right(Align::Center), |ui| {
+                solidcraft_ui_kit::assistant_tool_status(ui, state);
+            });
+            ui.vertical(|ui| {
+                crate::controls::collapsing(ui, id, title, false, None, |ui| {
+                    solidcraft_ui_kit::assistant_tool_detail(ui, details);
+                });
+                if let Some(summary) = summary {
+                    ui.horizontal_top(|ui| {
+                        ui.add_space(t.control_height + t.space_3);
+                        ui.add(egui::Label::new(summary).wrap());
+                    });
+                }
+            });
+        });
     });
 }

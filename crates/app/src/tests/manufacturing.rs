@@ -464,7 +464,7 @@ fn a_disabled_status_message_still_shows_its_full_text_on_hover() {
 
 /// A two-layer board with the harness part placed, an added "Assembly notes" User layer with
 /// one note line on it and, when `outline` is set, a closed Board Outline. Returns the notes layer.
-fn assembly_drawing_board(h: &mut Harness<'_, PcbApp>, outline: bool) -> uuid::Uuid {
+pub(super) fn assembly_drawing_board(h: &mut Harness<'_, PcbApp>, outline: bool) -> uuid::Uuid {
     let at = |x_nm: i64, y_nm: i64| json!({"x_nm": x_nm, "y_nm": y_nm});
     let session = &mut h.state_mut().session;
     let revision = session.revision();

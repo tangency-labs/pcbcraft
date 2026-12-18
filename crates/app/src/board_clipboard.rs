@@ -126,6 +126,11 @@ fn classify(state: &BoardState, via: impl Fn(&Uuid) -> bool, arc: impl Fn(&Uuid)
 pub(super) fn any_selected(state: &BoardState) -> bool {
     !state.selection.is_empty() || !state.tracks.selected.is_empty() || state.drawing.any_selected() || state.zones.any_selected()
 }
+/// The selected footprint when nothing else on the board is selected with it.
+pub(super) fn single_footprint(state: &BoardState) -> Option<&String> {
+    let alone = state.selection.len() == 1 && state.tracks.selected.is_empty() && !state.drawing.any_selected() && !state.zones.any_selected();
+    state.selection.iter().next().filter(|_| alone)
+}
 /// A single actionable straight track for width editing. Its lock is not a read-only constraint.
 pub(super) fn selected_straight_track(view: &EditorView, board: BoardView<'_>) -> Option<Uuid> {
     selected_visible_track(view, board).filter(|track| !track.locked).map(|track| track.id)
@@ -173,6 +178,23 @@ pub(super) fn editable_straight_track<'a>(
 
 /// A canvas tool or preview retains exclusive ownership of input and its source selection.
 pub(super) fn busy(state: &BoardState) -> bool {
+    shows_earlier(state) || editing(state)
+}
+/// Whether the canvas shows an earlier version instead of this board. Edits of the selection
+/// wait for that view to end, because their result would not be visible.
+pub(super) fn shows_earlier(state: &BoardState) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        state.compare.shows_earlier()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = state;
+        false
+    }
+}
+/// Whether a tool, a gesture or a clipboard preview is under way on this board.
+pub(super) fn editing(state: &BoardState) -> bool {
     state.clipboard.active() || authored_tool(state)
 }
 /// Tools, including the view-only ruler, supersede a clipboard preview before canvas input runs.
@@ -534,6 +556,7 @@ impl PcbApp {
             Default::default(),
             self.preferences.units,
             &self.keymap,
+            None,
             None,
         );
         if pointer.is_some() {

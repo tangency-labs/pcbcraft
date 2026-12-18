@@ -349,6 +349,14 @@ fn circular_offset_prefix_is_atomic_and_rejects_crossings() {
         assert_eq!(view.tracks().len(), 5);
         s.apply("edit.undo", &json!({})).unwrap();
         assert_eq!(before, encode_documents(s.snapshot().unwrap()).unwrap());
+        // The fixed bend preceding automatic follow uses the selected radius in the same edit.
+        req["expected_revision"] = json!(s.revision());
+        req["prefix"]["points"] = json!([point(0, 6 * MM), point(0, 8 * MM), head]);
+        req["prefix"]["corner_radius_nm"] = json!(MM / 2);
+        s.execute(ROUTE_GUIDE, &req).unwrap();
+        assert_eq!(s.project().unwrap().boards().next().unwrap().arc_tracks().len(), 2);
+        s.apply("edit.undo", &json!({})).unwrap();
+        assert_eq!(before, encode_documents(s.snapshot().unwrap()).unwrap());
     }
 }
 

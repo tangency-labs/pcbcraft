@@ -223,8 +223,9 @@ impl PcbApp {
     /// Start Move or a held drag for an explicit group before category-specific handlers can consume it.
     /// Cancel if input expires or the selection changes before pickup or while moving. A group whose
     /// via holds an unselected track end is captured for the contact-preserving move on a board
-    /// without circular arcs; on an arc board the group moves rigidly, and a group with footprints
-    /// or with such a via is refused with a notice. Saved teardrops refuse every group move.
+    /// without circular arcs; on an arc board the group moves rigidly, and a group with such a via,
+    /// or with a footprint that holds an arc end on a pad, is refused with a notice. Saved
+    /// teardrops refuse every group move.
     pub(super) fn board_move_ready(&mut self, ctx: &Context, id: ViewId, enabled: bool) -> bool {
         let Some(project) = self.session.snapshot() else { return false };
         let Some(view) = self.views.view_mut(id) else { return false };
@@ -286,10 +287,6 @@ impl PcbApp {
         }
         let (Some(source), Some(target)) = (input, view.board.target) else { return false };
         let Some(board) = project.board_view(target) else { return false };
-        if !board.arc_tracks().is_empty() && !items.footprints.is_empty() {
-            self.message = Some(crate::board_canvas::ARC_FOOTPRINT_NOTICE.into());
-            return false;
-        }
         if crate::board_tracks::detaches_via_track(board, &crate::board_clipboard::copper(&items), None) {
             self.message = Some(crate::board_canvas::ARC_VIA_NOTICE.into());
             return false;
@@ -424,6 +421,7 @@ impl PcbApp {
             Default::default(),
             self.preferences.units,
             &self.keymap,
+            None,
             None,
         );
         view.board.rotate_requested = 0;
