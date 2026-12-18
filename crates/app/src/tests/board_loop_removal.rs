@@ -22,6 +22,20 @@ fn tracks(h: &Harness<'_, PcbApp>) -> Vec<Track> {
     h.state().session.project().unwrap().boards().next().unwrap().tracks().to_vec()
 }
 
+fn assert_trunk_replaced(before: &[Track], after: &[Track], a: Point, b: Point) {
+    assert!(a.x_nm < b.x_nm && a.y_nm == b.y_nm);
+    let horizontal = |t: &Track| t.start.y_nm == a.y_nm && t.end.y_nm == a.y_nm;
+    let left = |t: &Track| t.start.x_nm.min(t.end.x_nm);
+    let right = |t: &Track| t.start.x_nm.max(t.end.x_nm);
+    let trunk = before.iter().find(|t| horizontal(t) && left(t) < a.x_nm && right(t) > b.x_nm).expect("unsplit trunk");
+    let on_trunk = |t: &Track| t.layer == trunk.layer && horizontal(t);
+    let overlaps = |t: &Track| on_trunk(t) && left(t).max(a.x_nm) < right(t).min(b.x_nm);
+    assert!(before.iter().any(overlaps));
+    assert!(!after.iter().any(overlaps), "old copper overlaps the replacement: {after:?}");
+    assert!(after.iter().any(|t| on_trunk(t) && left(t) == left(trunk) && right(t) == a.x_nm), "missing left tail: {after:?}");
+    assert!(after.iter().any(|t| on_trunk(t) && left(t) == b.x_nm && right(t) == right(trunk)), "missing right tail: {after:?}");
+}
+
 fn vias(h: &Harness<'_, PcbApp>) -> Vec<pcbcraft_engine::board::track::Via> {
     h.state().session.project().unwrap().boards().next().unwrap().vias().to_vec()
 }
@@ -323,6 +337,7 @@ fn automatic_loop_removal_works_across_all_routing_modes_in_one_undo_step() {
 
         let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
         let rev0 = h.state().session.revision();
+        let original = tracks(&h);
         let pt_a = p(2_540_000, -5_080_000);
         let pt_b = p(12_700_000, -5_080_000);
 
@@ -337,30 +352,9 @@ fn automatic_loop_removal_works_across_all_routing_modes_in_one_undo_step() {
         assert_eq!(h.state().session.revision(), rev0 + 1, "mode={mode:?} must commit as 1 undo step");
         let after_tracks = tracks(&h);
         // Old middle span between pt_a and pt_b along y=-5_080_000 must be gone, while outer tails survive.
-        let middle_present = after_tracks.iter().any(|t| {
-            t.start.y_nm == -5_080_000
-                && t.end.y_nm == -5_080_000
-                && t.start.x_nm.min(t.end.x_nm) >= pt_a.x_nm
-                && t.start.x_nm.max(t.end.x_nm) <= pt_b.x_nm
-                && t.start.x_nm != t.end.x_nm
-        });
-        assert!(!middle_present, "mode={mode:?}: old middle span should be removed; tracks={after_tracks:?}");
+        assert_trunk_replaced(&original, &after_tracks, pt_a, pt_b);
         let has_detour = after_tracks.iter().any(|t| t.start.y_nm == -8_890_000 && t.end.y_nm == -8_890_000);
         assert!(has_detour, "mode={mode:?}: new detour track should exist");
-        let has_left_tail = after_tracks.iter().any(|t| {
-            t.start.y_nm == -5_080_000
-                && t.end.y_nm == -5_080_000
-                && t.start.x_nm.min(t.end.x_nm) == a1.x_nm
-                && t.start.x_nm.max(t.end.x_nm) < a2.x_nm
-        });
-        let has_right_tail = after_tracks.iter().any(|t| {
-            t.start.y_nm == -5_080_000
-                && t.end.y_nm == -5_080_000
-                && t.start.x_nm.max(t.end.x_nm) == a2.x_nm
-                && t.start.x_nm.min(t.end.x_nm) > a1.x_nm
-        });
-        assert!(has_left_tail && has_right_tail, "mode={mode:?}: outer tails should survive mid-segment split; tracks={after_tracks:?}");
-
         // Single Undo restores the exact original board.
         h.state_mut().run("edit.undo", &json!({}));
         assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before, "mode={mode:?}: single undo must restore original");
@@ -488,6 +482,50 @@ fn rounded_replacement_previews_and_commits_in_one_undo() {
     }
 }
 
+#[test]
+fn modifier_finish_at_fixed_contact_only_cleans_the_terminal_span() {
+    for menu in [false, true] {
+        let TwoNetBoard { mut h, a: (a1, a2), .. } = two_net_board();
+        add_horizontal_trunk(&mut h, a1, a2, -5_080_000, 250_000);
+        let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+        let original = tracks(&h);
+        let revision = h.state().session.revision();
+        let routing = &mut h.state_mut().preferences.routing;
+        routing.auto_finish_on_contact = false;
+        routing.auto_remove_loops = false;
+        routing.modifier_loop_removal = true;
+        routing.remove_loops_modifier = RouteClickModifier::AltShift;
+        let modifiers = Modifiers::ALT | Modifiers::SHIFT;
+        h.key_press(Key::X);
+        h.run();
+        let a = p(2_540_000, -5_080_000);
+        let b = p(7_620_000, a.y_nm);
+        let c = p(12_700_000, a.y_nm);
+        for point in [a, p(a.x_nm, -8_890_000), p(b.x_nm, -8_890_000), b, p(b.x_nm, -2_540_000), p(c.x_nm, -2_540_000), c] {
+            click_route(&mut h, point);
+        }
+        assert_eq!(h.state().views.active.board.tracks.fixed_route_points().unwrap().last(), Some(&c));
+        assert_eq!(h.state().session.revision(), revision);
+        if menu {
+            right_click_route(&mut h, c);
+            let pos = h.get_by_label("Finish track").rect().center();
+            h.hover_at(pos);
+            h.run();
+            for pressed in [true, false] {
+                h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers });
+                h.step();
+            }
+        } else {
+            h.key_press_modifiers(modifiers, Key::Enter);
+        }
+        h.run_steps(40);
+        assert_eq!(h.state().session.revision(), revision + 1, "menu={menu}: {:?}", h.state().message);
+        assert_trunk_replaced(&original, &tracks(&h), b, c);
+        h.state_mut().run("edit.undo", &json!({}));
+        assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+    }
+}
+
 /// Modifier-during-placement removes a loop ONLY when held, working when Automatic is off globally,
 /// toggled off via Shift+D, or disabled by per-net AllowLoops override.
 #[test]
@@ -514,8 +552,9 @@ fn modifier_during_placement_removes_loop_only_when_held() {
             }
         }
 
-        let pt_a = p(a1.x_nm + 2_540_000, -5_080_000);
-        let pt_b = p(a1.x_nm + 10_160_000, -5_080_000);
+        let original = tracks(&h);
+        let pt_a = p(2_540_000, -5_080_000);
+        let pt_b = p(12_700_000, -5_080_000);
         let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
 
         h.key_press(Key::X);
@@ -546,16 +585,7 @@ fn modifier_during_placement_removes_loop_only_when_held() {
         click_route_with_modifiers(&mut h, pt_b, Modifiers::ALT | Modifiers::SHIFT);
         assert_eq!(h.state().session.revision(), rev0 + 1, "{reason:?}: modifier loop removal must be 1 undo step");
         let after = tracks(&h);
-        assert!(
-            !after.iter().any(|t| {
-                t.start.y_nm == -5_080_000
-                    && t.end.y_nm == -5_080_000
-                    && t.start.x_nm.min(t.end.x_nm) >= pt_a.x_nm
-                    && t.start.x_nm.max(t.end.x_nm) <= pt_b.x_nm
-                    && t.start.x_nm != t.end.x_nm
-            }),
-            "{reason:?}: modifier held must remove old middle span; tracks={after:?}"
-        );
+        assert_trunk_replaced(&original, &after, pt_a, pt_b);
         h.state_mut().run("edit.undo", &json!({}));
         assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
     }
@@ -573,8 +603,9 @@ fn post_placement_shortcut_separate_undo_step_and_invalidation() {
     h.state_mut().preferences.routing.post_placement_shortcut = CustomShortcut { ctrl_or_cmd: false, shift: false, alt: true, key: ShortcutKey::L };
 
     let before_route = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
-    let pt_a = p(a1.x_nm + 2_540_000, -5_080_000);
-    let pt_b = p(a1.x_nm + 10_160_000, -5_080_000);
+    let original = tracks(&h);
+    let pt_a = p(2_540_000, -5_080_000);
+    let pt_b = p(12_700_000, -5_080_000);
 
     h.key_press(Key::X);
     h.run();
@@ -593,14 +624,7 @@ fn post_placement_shortcut_separate_undo_step_and_invalidation() {
     assert_eq!(h.state().session.revision(), rev_after_route + 1);
     assert!(h.state().views.active.board.tracks.last_route.is_none());
     let cleaned = tracks(&h);
-    assert!(!cleaned.iter().any(|t| {
-        t.start.y_nm == -5_080_000
-            && t.end.y_nm == -5_080_000
-            && t.start.x_nm.min(t.end.x_nm) >= pt_a.x_nm
-            && t.start.x_nm.max(t.end.x_nm) <= pt_b.x_nm
-            && t.start.x_nm != t.end.x_nm
-    }));
-
+    assert_trunk_replaced(&original, &cleaned, pt_a, pt_b);
     // 1st Undo restores old span while keeping the new route; 2nd Undo removes the new route.
     h.state_mut().run("edit.undo", &json!({}));
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), after_route);
@@ -710,8 +734,9 @@ fn per_net_override_controls_loop_removal_and_persists() {
     let restored = crate::board_appearance::Appearance::from_storage(saved);
     assert_eq!(restored.net_loop_override(board_target, net_a), NetLoopOverride::AllowLoops);
 
-    let pt_a = p(a1.x_nm + 2_540_000, -5_080_000);
-    let pt_b = p(a1.x_nm + 10_160_000, -5_080_000);
+    let original = tracks(&h);
+    let pt_a = p(2_540_000, -5_080_000);
+    let pt_b = p(12_700_000, -5_080_000);
 
     // 1. Automatic ON + AllowLoops override -> loop kept (e.g. power/ground ring), both mid-segment
     //    and when starting/ending on hovered pads (latched pad snap preserves net identity).
@@ -752,16 +777,7 @@ fn per_net_override_controls_loop_removal_and_persists() {
     click_route(&mut h, p(pt_a.x_nm, -8_890_000));
     click_route(&mut h, p(pt_b.x_nm, -8_890_000));
     click_route(&mut h, pt_b);
-    assert!(
-        !tracks(&h).iter().any(|t| {
-            t.start.y_nm == -5_080_000
-                && t.end.y_nm == -5_080_000
-                && t.start.x_nm.min(t.end.x_nm) >= pt_a.x_nm
-                && t.start.x_nm.max(t.end.x_nm) <= pt_b.x_nm
-                && t.start.x_nm != t.end.x_nm
-        }),
-        "RemoveLoops override must remove old span even when Automatic is OFF"
-    );
+    assert_trunk_replaced(&original, &tracks(&h), pt_a, pt_b);
 }
 
 /// Non-blocking status notice appears when `kept_narrower` or `kept_locked` preserves an old loop.
@@ -877,6 +893,7 @@ fn shove_mode_displaces_neighbor_while_removing_loop_in_one_undo_step() {
     assert!(h.state_mut().views.active.board.tracks.select_mode(Mode::Shove));
     let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
     let rev0 = h.state().session.revision();
+    let original = tracks(&h);
     let pt_a = p(2_540_000, -5_080_000);
     let corner_left = p(2_540_000, obs_y);
     let corner_right = p(12_700_000, obs_y);
@@ -902,13 +919,7 @@ fn shove_mode_displaces_neighbor_while_removing_loop_in_one_undo_step() {
     assert_eq!(h.state().session.revision(), rev0 + 1);
     let after = tracks(&h);
     // Old middle span on y = -5_080_000 between pt_a and pt_b is removed.
-    assert!(!after.iter().any(|t| {
-        t.start.y_nm == -5_080_000
-            && t.end.y_nm == -5_080_000
-            && t.start.x_nm.min(t.end.x_nm) >= pt_a.x_nm
-            && t.start.x_nm.max(t.end.x_nm) <= pt_b.x_nm
-            && t.start.x_nm != t.end.x_nm
-    }));
+    assert_trunk_replaced(&original, &after, pt_a, pt_b);
     // Displaced obstacle track still exists and was shoved away from its original position.
     let shoved = after.iter().find(|t| t.id == original_obs.id);
     assert!(shoved.is_some() && shoved != Some(&original_obs), "obstacle track should survive and be displaced; tracks={after:?}");

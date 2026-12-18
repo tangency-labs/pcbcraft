@@ -769,7 +769,7 @@ mod tests {
         assert!(!state.select_same_net_merge(false));
         assert!(state.draft.as_ref().unwrap().merge_same_net);
         let draft = state.draft.take().unwrap();
-        let command = add(&mut state, draft, false, true).unwrap();
+        let command = add(&mut state, draft, false, true, false).unwrap();
         assert_eq!(command.params["merge_same_net"], true);
     }
 
@@ -784,7 +784,7 @@ mod tests {
         let mut state = State { width_nm: 350_000, ..Default::default() };
         let widths = [300_000, 200_000, 300_000];
         assert_eq!(state.planning.preview(&draft, state.width_nm), (points.clone(), Some(widths.to_vec())));
-        let command = add(&mut state, draft.clone(), false, false).unwrap();
+        let command = add(&mut state, draft.clone(), false, false, false).unwrap();
         assert_eq!(command.params["points"], json!(points));
         assert_eq!(command.params["segment_widths_nm"], json!(widths));
         assert_eq!(command.params["expected_revision"], json!(draft.source.revision));
@@ -792,6 +792,38 @@ mod tests {
         draft.back_vertex();
         assert_eq!(draft.points, points[..1]);
         assert!(draft.segment_widths.is_none());
+    }
+
+    #[test]
+    fn modifier_finish_while_contact_is_pending_releases_only_its_incoming_span() {
+        let (s, view, mut draft) = fixture();
+        let sizes = (250_000, 600_000, 300_000);
+        draft.points.push(Point { x_nm: 2_000_000, y_nm: 0 });
+        draft.contacts.push((1, true));
+        let goal = Point { x_nm: 2_000_000, y_nm: 5_000_000 };
+        draft.pending_contact = Some((goal, true));
+        let mut p = Planning::default();
+        p.request(
+            &draft,
+            view.board.target.unwrap(),
+            goal,
+            Bend::default(),
+            sizes,
+            Some(Action::Vertex { finish: false, remove_loops_modifier: false }),
+        );
+        p.finish_pending_vertex(true);
+        let adopted = (0..100)
+            .find_map(|_| {
+                p.mark_preparation_requested();
+                p.poll(&s, view.input(&s), Some(&draft.layer), sizes, Some(Ok(())))
+            })
+            .unwrap()
+            .unwrap();
+        let Action::Vertex { finish: true, remove_loops_modifier } = adopted.action else { panic!("expected finish") };
+        draft.adopt_path(adopted.points, sizes.0, adopted.narrowed);
+        assert_eq!(draft.contacts, [(1, true), (2, true)]);
+        let command = draft.route_command(json!({}), remove_loops_modifier);
+        assert_eq!(command.preserved_segments, [0]);
     }
 
     /// Replacements keep only the latest target; a click freezes it even before preparation.

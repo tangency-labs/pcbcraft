@@ -281,11 +281,13 @@ impl Draft {
         self.points = points;
     }
 
-    fn route_command(&self, params: serde_json::Value) -> Command {
+    fn route_command(&self, params: serde_json::Value, explicit_finish: bool) -> Command {
         let mut edit = Command::new(self.source, pcbcraft_engine::ADD_TRACKS, params);
         let mut start = 0;
         for &(end, preserve) in &self.contacts {
-            if preserve {
+            // An explicit modifier finish can revise the final contact's choice, not
+            // an earlier closure. Simply switching Automatic back on revises neither.
+            if preserve && !(explicit_finish && end + 1 == self.points.len()) {
                 edit.preserved_segments.extend(start..end);
             }
             start = end;
@@ -1708,7 +1710,7 @@ fn apply_loop_params(params: &mut serde_json::Value, remove_loops: bool, remove_
 
 /// Build the one route transaction for a finished path, with its vias and the current sizes.
 /// A path without a single segment produces nothing.
-fn add(state: &mut State, draft: Draft, remove_loops: bool, remove_vias: bool) -> Option<Command> {
+fn add(state: &mut State, draft: Draft, remove_loops: bool, remove_vias: bool, explicit_finish: bool) -> Option<Command> {
     state.planning.cancel();
     if draft.points.len() < 2 {
         return None;
@@ -1742,7 +1744,7 @@ fn add(state: &mut State, draft: Draft, remove_loops: bool, remove_vias: bool) -
     });
     let mut params = route_params(&draft, (state.width_nm, state.via_diameter_nm, state.via_drill_nm), state.corner_radius.requested());
     apply_loop_params(&mut params, remove_loops, remove_vias);
-    Some(draft.route_command(params))
+    Some(draft.route_command(params, explicit_finish))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2016,8 +2018,8 @@ pub(super) fn interact(
         drag_segment,
     } = state.take_key_requests();
     if state.preparation.committing() || state.planning.committing() {
-        let shift_held = ui.input(|input| {
-            let modifiers = input
+        let modifiers = ui.input(|input| {
+            input
                 .events
                 .iter()
                 .rev()
@@ -2025,11 +2027,10 @@ pub(super) fn interact(
                     egui::Event::PointerButton { button: PointerButton::Primary, pressed: false, modifiers, .. } => Some(*modifiers),
                     _ => None,
                 })
-                .unwrap_or(input.modifiers);
-            places_next_section(modifiers, routing)
+                .unwrap_or(input.modifiers)
         });
-        if finish || (response.double_clicked() && !shift_held) {
-            let held = finish_remove_loops_modifier || ui.input(|input| routing.remove_loops_modifier.matches(input.modifiers));
+        if finish || (response.double_clicked() && !places_next_section(modifiers, routing)) {
+            let held = finish_remove_loops_modifier || routing.remove_loops_modifier.matches(modifiers);
             state.planning.finish_pending_vertex(routing.modifier_loop_removal && held);
         }
         if crate::board_canvas::secondary_pressed_here(response) {
@@ -2172,7 +2173,7 @@ pub(super) fn interact(
         // Routing owns this gesture, so a release that exceeded the generic click tolerance
         // still fixes a vertex. Other canvas tools retain their ordinary drag behavior.
         let place = response.clicked() || response.drag_stopped_by(PointerButton::Primary);
-        let released = (place && action.is_none())
+        let released = ((place && action.is_none()) || action == Some(RouteAction::Finish))
             .then(|| {
                 ui.input(|input| {
                     input.events.iter().rev().find_map(|event| match event {
@@ -2360,7 +2361,7 @@ pub(super) fn interact(
                 } else {
                     let net_override = draft.route_net.net_id.map_or(NetLoopOverride::Default, |net| appearance.net_loop_override(view.target, net));
                     let (remove_loops, remove_vias) = effective_loop_removal(routing, net_override, remove_loops_modifier);
-                    out.command = add(state, draft, remove_loops, remove_vias);
+                    out.command = add(state, draft, remove_loops, remove_vias, remove_loops_modifier);
                 }
             }
             return out;
@@ -2415,7 +2416,7 @@ pub(super) fn interact(
                         at,
                         state.bend(),
                         (state.width_nm, state.via_diameter_nm, state.via_drill_nm),
-                        Some(planning::Action::Vertex { finish: finish_route, remove_loops_modifier }),
+                        Some(planning::Action::Vertex { finish: finish_route, remove_loops_modifier: finish_route && remove_loops_modifier }),
                     );
                     if response.double_clicked() {
                         state.planning.finish_pending_vertex(remove_loops_modifier);
@@ -3450,7 +3451,12 @@ pub(super) fn prepare_preview(
             apply_loop_params(&mut params, remove_loops, remove_vias);
             if state
                 .preparation
-                .request(draft.route_command(params), active.map(str::to_owned), (state.width_nm, state.via_diameter_nm, state.via_drill_nm), false)
+                .request(
+                    draft.route_command(params, remove_loops_modifier && path.len() == draft.points.len()),
+                    active.map(str::to_owned),
+                    (state.width_nm, state.via_diameter_nm, state.via_drill_nm),
+                    false,
+                )
                 .is_ok()
             {
                 state.planning.mark_preparation_requested();

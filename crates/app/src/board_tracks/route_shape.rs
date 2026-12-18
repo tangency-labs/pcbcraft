@@ -139,7 +139,7 @@ impl State {
             self.radius.entry_prepared(point);
         }
         self.draft = Some(original.clone());
-        let edit = add(self, adopted, false, false);
+        let edit = add(self, adopted, false, false, false);
         if edit.is_some() {
             self.retry_route = Some(original);
         }

@@ -525,7 +525,7 @@ impl PcbApp {
                                             .map_or(NetLoopOverride::Default, |(board, net)| self.board_appearance.net_loop_override(board, net));
                                         let (remove_loops, remove_vias) =
                                             effective_loop_removal(self.preferences.routing, net_override, remove_loops_modifier);
-                                        add(tracks, draft, remove_loops, remove_vias)
+                                        add(tracks, draft, remove_loops, remove_vias, remove_loops_modifier)
                                     };
                                     if let Some(mut edit) = edit {
                                         if let Some(target) = target {
