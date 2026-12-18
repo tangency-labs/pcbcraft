@@ -85,6 +85,7 @@ mod project_template;
 #[cfg(not(target_arch = "wasm32"))]
 mod recent_projects;
 mod redo_shortcut;
+mod replace_text;
 mod ribbon;
 mod save_changes;
 mod selection_filters;

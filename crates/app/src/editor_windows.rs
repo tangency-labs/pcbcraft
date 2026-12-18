@@ -577,6 +577,9 @@ impl PcbApp {
                     self.views.bind(view);
                 }
             }
+            Dialog::ReplaceText(edit) => {
+                self.views.bind(edit.source.view());
+            }
             Dialog::LabelPins(edit) => {
                 self.views.bind(edit.source.view());
             }
