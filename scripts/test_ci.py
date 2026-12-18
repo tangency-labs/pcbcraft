@@ -99,9 +99,16 @@ class ReleaseDraftTests(unittest.TestCase):
     """Run the draft stage with GitHub reads and writes recorded locally."""
 
     def stage(self, *, version="0.1.0", branch_sha="built-sha", tagged_sha="", release=None,
-              selected_sha="built-sha", workflow_sha="built-sha"):
+              selected_sha="built-sha", workflow_sha="built-sha", changelog=None):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
+            if changelog is None:
+                changelog = (
+                    "## Unreleased\n### " + version.partition("-rc.")[0] + " highlights\n"
+                    "- Try [simulation](docs/sim.md).\n\n**Compatibility.** Keep a backup.\n"
+                    "## Previous release\n- Older notes.\n"
+                )
+            (root / "CHANGELOG.md").write_text(changelog, encoding="utf-8")
             (root / "release").mkdir()
             (root / "release" / "SHA256SUMS.txt").touch()
             gh = root / "gh"
@@ -143,6 +150,22 @@ class ReleaseDraftTests(unittest.TestCase):
                 self.assertIn("--draft", args)
                 self.assertEqual("--prerelease" in args, "-rc." in version)
 
+                self.assertNotIn("--generate-notes", args)
+                self.assertEqual(args[args.index("--notes") + 1], (
+                    f"- Try [simulation](https://github.com/tangency-labs/pcbcraft/blob/v{version}/docs/sim.md)."
+                    "\n\n**Compatibility.** Keep a backup."
+                ))
+
+    def test_missing_empty_or_duplicate_highlights_stop_draft_creation(self):
+        heading = "### 0.1.0 highlights\n"
+        for notes in ("### 0.1.1 highlights\n- Wrong version", heading + "## Older\n- Old",
+                      (heading + "- Entry\n") * 2):
+            with self.subTest(notes=notes):
+                result = self.stage(changelog=notes)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("CHANGELOG.md", result.stderr)
+                self.assertEqual(result.stdout, "")
+
     def test_release_commit_can_differ_from_dispatch_workflow_commit(self):
         result = self.stage(workflow_sha="newer-main-sha")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -151,7 +174,7 @@ class ReleaseDraftTests(unittest.TestCase):
 
     def test_retries_replace_only_matching_draft_assets(self):
         release = {"tag_name": "v0.1.0", "draft": True, "target_commitish": "built-sha"}
-        result = self.stage(release=release)
+        result = self.stage(release=release, changelog="")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout)[:3], ["release", "upload", "v0.1.0"])
 
