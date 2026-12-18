@@ -174,11 +174,11 @@ fn via_names_keep_contrast_and_avoid_viewport_clipping() {
         let foreground: Vec<_> = labels.iter().filter(|text| text.override_text_color.is_none()).collect();
         assert_eq!(foreground.len(), 1);
         let foreground = foreground[0];
-        assert_eq!(foreground.fallback_color, copper_label_ink(Tokens::get().board_canvas));
+        assert_eq!(foreground.fallback_color, copper_label_ink(crate::canvas_scheme::active().background));
         let outline: Vec<_> = labels.iter().filter(|text| text.override_text_color.is_some()).collect();
         assert!(!outline.is_empty());
         for text in outline {
-            assert_eq!(text.override_text_color, Some(Tokens::get().board_canvas));
+            assert_eq!(text.override_text_color, Some(crate::canvas_scheme::active().background));
             assert!(text.pos.distance(foreground.pos) <= 1., "the halo must stay fine");
         }
     }
@@ -235,8 +235,12 @@ fn plated_pad_labels_keep_contrast_across_openings() {
                 assert_eq!(labels.len(), 5);
                 let (foreground, halo) = labels.split_last().unwrap();
                 assert_eq!(foreground.galley.job.text, "1\nUART_RTS_N");
-                assert_eq!(foreground.fallback_color, Color32::WHITE);
-                assert!(halo.iter().all(|text| text.override_text_color == Some(Tokens::get().board_canvas)));
+                // The opening shows the scheme's plated-hole colour: a dark one gets white text, a
+                // light one (the light scheme) dark text, each ringed by the opening colour.
+                let opening = crate::canvas_scheme::active().plated_hole;
+                assert_eq!(foreground.fallback_color, if dark { Color32::WHITE } else { copper_label_ink(opening) });
+                assert_ne!(foreground.fallback_color, opening);
+                assert!(halo.iter().all(|text| text.override_text_color == Some(opening)));
                 assert!(halo.iter().all(|text| text.pos.distance(foreground.pos) <= 1.));
             }
         }

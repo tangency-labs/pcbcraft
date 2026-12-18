@@ -29,6 +29,40 @@ fn compare<P: AsRef<OsStr>>(args: &[P]) -> std::io::Result<Output> {
     Command::new(env!("CARGO_BIN_EXE_pcbcraft-cli")).arg("compare").args(args).output()
 }
 
+/// On the mirror, U1 has a different ID and pins 1 and 2 trade places. Only pin 3 changes net.
+#[test]
+fn cli_compare_mapped_twins() -> Result<(), Box<dyn std::error::Error>> {
+    use serde_json::{Value, json};
+    let dir = tempfile::tempdir()?;
+    let reference = dir.path().join("reference.json");
+    let twin = dir.path().join("twin.json");
+    let map = dir.path().join("map.json");
+    fs::write(&reference, netlist(false))?;
+    let pair = |a: &str, b: &str| json!({"reference":{"part":"component-1","terminal":a},"twin":{"part":"component-9","terminal":b}});
+    fs::write(&map, json!([pair("1", "2"), pair("2", "1"), pair("3", "3")]).to_string())?;
+    let run = || compare(&[OsStr::new("--pin-map"), map.as_os_str(), reference.as_os_str(), twin.as_os_str()]);
+    for moved in [false, true] {
+        let mut mirror: Value = serde_json::from_str(&netlist(moved).replace("component-1", "component-9"))?;
+        mirror["nets"][0]["terminals"][0]["terminal"] = json!("2");
+        mirror["nets"][1]["terminals"][0]["terminal"] = json!("1");
+        fs::write(&twin, mirror.to_string())?;
+        let result = run()?;
+        assert_eq!(result.status.code(), Some(i32::from(moved)), "{}", String::from_utf8_lossy(&result.stderr));
+        let report: Value = serde_json::from_slice(&result.stdout)?;
+        let mut row = pair("3", "3");
+        row["reference_net"] = json!("N1");
+        row["twin_net"] = json!("N2");
+        assert_eq!(report["differences"], if moved { json!([row]) } else { json!([]) });
+    }
+    for invalid in [json!([]), json!([pair("1", "2"), pair("2", "2")]), json!([pair("1", "2"), pair("1", "1")]), json!([pair("9", "1")])] {
+        fs::write(&map, invalid.to_string())?;
+        let result = run()?;
+        assert_eq!(result.status.code(), Some(2));
+        assert!(result.stdout.is_empty());
+    }
+    Ok(())
+}
+
 /// The byte limit is inclusive; one extra byte is refused without printing a report.
 #[test]
 fn cli_compare_enforces_netlist_byte_limit() -> Result<(), Box<dyn std::error::Error>> {

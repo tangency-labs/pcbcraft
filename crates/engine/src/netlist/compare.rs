@@ -3,6 +3,8 @@
 //! change without any change in connectivity. Nets are paired by persistent ID first, then by
 //! an identical terminal set, then by the largest number of shared terminals. Without
 //! persistent IDs, ambiguous edits need not identify which net or terminal originally moved.
+//! Paired nets whose terminal sets differ are also summarized as the terminals each gained
+//! or lost, so nets joined or left by an added or removed part are visible.
 
 use super::{Basis, Component, ComponentKind, DefinitionRef, Net, Netlist, PackageRef, TerminalInfo, Unit};
 use crate::{CommandError, Project, Session};
@@ -54,6 +56,30 @@ pub struct Comparison<'a> {
     pub differences: Vec<Difference<'a>>,
     /// Differences that leave connectivity unchanged, such as a renamed net or a new value.
     pub notes: Vec<Difference<'a>>,
+    /// Membership changes of nets present on both sides, in design net order: every paired
+    /// net whose terminal set differs, including terminals of added or removed parts. Each one
+    /// summarizes rows already in `differences`, so it never changes `matches`.
+    pub net_changes: Vec<NetChange<'a>>,
+}
+
+/// How one paired net's terminals differ, read from the file to the design: `gained` are the
+/// terminals only the design's net lists and `lost` those only the file's net lists. Both are
+/// sorted by part ID, then terminal number. The net's display name is not repeated.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct NetChange<'a> {
+    /// The net's index in the design export's `nets`.
+    pub expected_net: usize,
+    /// The paired net's index in the file's `nets`.
+    pub found_net: usize,
+    pub gained: Vec<Address<'a>>,
+    pub lost: Vec<Address<'a>>,
+}
+
+/// A logical terminal address, as the netlist lists it in a net.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct Address<'a> {
+    pub part: &'a str,
+    pub terminal: &'a str,
 }
 
 /// What one document lists.
@@ -256,6 +282,7 @@ struct Report<'a, 'b> {
     budget: &'b mut Budget,
     differences: Vec<Difference<'a>>,
     notes: Vec<Difference<'a>>,
+    net_changes: Vec<NetChange<'a>>,
 }
 
 impl<'a> Report<'a, '_> {
@@ -279,6 +306,13 @@ impl<'a> Report<'a, '_> {
     fn note(&mut self, row: Difference<'a>) -> Result<(), CommandError> {
         self.push(row, true)
     }
+
+    /// Add a paired net's membership change to the bounded report, as one entry.
+    fn net_change(&mut self, row: NetChange<'a>) -> Result<(), CommandError> {
+        self.budget.entry(&row)?;
+        self.net_changes.push(row);
+        Ok(())
+    }
 }
 
 /// Where a terminal is in one document.
@@ -290,6 +324,58 @@ enum Place {
 }
 
 type Key<'a> = (&'a str, &'a str);
+
+/// A declared correspondence between two logical pins, not necessarily numbered alike.
+#[derive(Debug, serde::Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TwinPin {
+    pub reference: super::TerminalRef,
+    pub twin: super::TerminalRef,
+}
+
+/// Compare only the mapped pins of two independent boards by exact net display name.
+/// Refuse ambiguous names and unknown or repeated endpoints rather than silently matching them.
+/// A terminal without a net has a null name, whether explicitly unconnected or unlisted.
+pub fn compare_twins(reference: &Netlist, twin: &Netlist, mapping: &[TwinPin]) -> Result<Value, CommandError> {
+    fn pin_nets(document: &Netlist) -> Result<BTreeMap<Key<'_>, Option<&str>>, CommandError> {
+        let mut pins = BTreeMap::new();
+        for part in &document.components {
+            for pin in &part.terminals {
+                pins.insert((part.id.as_str(), pin.terminal.as_str()), None);
+            }
+        }
+        let mut names = BTreeSet::new();
+        for net in &document.nets {
+            if net.name.is_empty() || !names.insert(&net.name) {
+                return Err(CommandError::InvalidParams("twin comparison needs nonempty, unique net names on each board".into()));
+            }
+            for pin in &net.terminals {
+                pins.insert((pin.part.as_str(), pin.terminal.as_str()), Some(net.name.as_str()));
+            }
+        }
+        Ok(pins)
+    }
+    if mapping.is_empty() {
+        return Err(CommandError::InvalidParams("provide at least one pin pair".into()));
+    }
+    let mut left = pin_nets(reference)?;
+    let mut right = pin_nets(twin)?;
+    let mut differences = Vec::new();
+    let mut budget = Budget { bytes: ByteBudget(MAX_REPORT_BYTES - REPORT_HEADER_BYTES), rows_left: MAX_REPORT_ROWS };
+    for pair in mapping {
+        let lookup = |pin: &super::TerminalRef| CommandError::InvalidParams(format!("unknown or repeated pin {}.{}", pin.part, pin.terminal));
+        let a = &pair.reference;
+        let b = &pair.twin;
+        let expected = left.remove(&(a.part.as_str(), a.terminal.as_str())).ok_or_else(|| lookup(a))?;
+        let found = right.remove(&(b.part.as_str(), b.terminal.as_str())).ok_or_else(|| lookup(b))?;
+        if expected != found {
+            let row = json!({"reference":a,"twin":b,"reference_net":expected,"twin_net":found});
+            budget.entry(&row)?;
+            differences.push(row);
+        }
+    }
+    Ok(json!({"matches": differences.is_empty(), "differences": differences}))
+}
 
 /// Each listed terminal's place; a terminal listed twice keeps its first place, although
 /// [`Netlist::parse`] refuses such documents.
@@ -490,7 +576,7 @@ fn compare_within_indexed<'a>(
     if is_cancelled(cancelled) {
         return Ok(None);
     }
-    let mut report = Report { budget, differences: Vec::new(), notes: Vec::new() };
+    let mut report = Report { budget, differences: Vec::new(), notes: Vec::new(), net_changes: Vec::new() };
     if expected.project.id != found.project.id {
         report
             .difference(Difference::new(Kind::Project, "Project IDs differ.").values(Datum::Id(expected.project.id), Datum::Id(found.project.id)))?;
@@ -581,6 +667,22 @@ fn compare_within_indexed<'a>(
         }
         report.difference(Difference::new(Kind::NetExtra, "File net has no counterpart.").nets(None, Some(index)))?;
     }
+    for (index, (net, pair)) in expected.nets.iter().zip(pairs).enumerate() {
+        if is_cancelled(cancelled) {
+            return Ok(None);
+        }
+        if let Some(other_index) = *pair
+            && let Some(other) = found.nets.get(other_index)
+        {
+            let (own, theirs) = (members(net), members(other));
+            let address = |&(part, terminal): &Key<'a>| Address { part, terminal };
+            let gained: Vec<_> = own.difference(&theirs).map(address).collect();
+            let lost: Vec<_> = theirs.difference(&own).map(address).collect();
+            if !gained.is_empty() || !lost.is_empty() {
+                report.net_change(NetChange { expected_net: index, found_net: other_index, gained, lost })?;
+            }
+        }
+    }
     Ok(Some(Comparison {
         matches: report.differences.is_empty(),
         identical: expected == found,
@@ -588,6 +690,7 @@ fn compare_within_indexed<'a>(
         found: Counts::of(found),
         differences: report.differences,
         notes: report.notes,
+        net_changes: report.net_changes,
     }))
 }
 
@@ -875,6 +978,7 @@ fn assemble_refs<'a>(
                 found: expected_counts,
                 differences: Vec::new(),
                 notes: Vec::new(),
+                net_changes: Vec::new(),
             });
             if detail == Detail::Full {
                 all_pairs.push((0..reference.nets.len()).map(Some).collect());
@@ -885,6 +989,9 @@ fn assemble_refs<'a>(
         if let Some(&(_, first)) = compared.iter().find(|(ptr, _)| *ptr == key) {
             let comparison = comparisons[first].clone();
             for row in comparison.differences.iter().chain(&comparison.notes) {
+                budget.entry(row)?;
+            }
+            for row in &comparison.net_changes {
                 budget.entry(row)?;
             }
             comparisons.push(comparison);

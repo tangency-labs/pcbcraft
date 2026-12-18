@@ -1,4 +1,4 @@
-use super::{gpu, raytrace};
+use super::{components::Bodies, gpu, raytrace};
 use crate::{Dialog, PcbApp, ViewId, editor_layout::HostId, editor_windows};
 use eframe::egui_wgpu::RenderState;
 use egui::{Context, Rect, Ui, emath::GuiRounding};
@@ -28,6 +28,7 @@ pub(super) struct Request {
     pub(super) target: BoardTarget,
     pub(super) revision: u64,
     pub(super) fill_generation: Option<u64>,
+    pub(super) library_generation: u64,
     pub(super) color_generation: u64,
     pub(super) visible_layers: u128,
     pub(super) visibility: Visibility,
@@ -37,6 +38,7 @@ impl Request {
     /// A pour can finish or be removed without changing the authored revision.
     fn source_is_current(self, session: &Session) -> bool {
         self.revision == session.revision()
+            && self.library_generation == session.libraries().generation()
             && self.fill_generation
                 == (self
                     .visibility
@@ -49,6 +51,8 @@ impl Request {
 #[derive(Clone)]
 pub(super) struct SceneInput {
     pub(super) project: Arc<Project>,
+    catalog: Arc<pcbcraft_engine::library::sources::Catalog>,
+    pub(super) bodies: Option<Arc<Bodies>>,
     pub(super) fill: Option<Arc<Fill>>,
     pub(super) colors: Arc<super::scene::Colors>,
 }
@@ -84,6 +88,7 @@ impl Progress {
 }
 
 struct Mesh {
+    bodies: Option<Arc<Bodies>>,
     bounds: Bounds,
     thickness: Thickness,
     scene: GpuScene,
@@ -91,6 +96,7 @@ struct Mesh {
 
 #[derive(Default)]
 pub(crate) struct State {
+    bodies: Option<Arc<Bodies>>,
     target: Option<BoardTarget>,
     layers: Option<BTreeSet<Uuid>>,
     surface_layers: BTreeSet<Uuid>,
@@ -110,6 +116,7 @@ pub(crate) struct State {
     key: u64,
     camera: Camera,
     fit: bool,
+    partial_fit: Option<Camera>,
     compass_drag: Drag,
     trace: LiveTrace,
 }
@@ -197,6 +204,7 @@ impl State {
             self.request = None;
             self.displayed = None;
             self.mesh = None;
+            self.partial_fit = None;
             self.error = None;
             if previous.is_some() {
                 self.visibility = Visibility::default();
@@ -271,6 +279,7 @@ impl State {
             "smd" => &mut self.visibility.smd,
             "through_hole" => &mut self.visibility.through_hole,
             "vias" => &mut self.visibility.vias,
+            "components" => &mut self.visibility.components,
             "plating" => &mut self.visibility.plating,
             "layout_copper_colors" => &mut self.use_layout_copper,
             _ => return Err("Unknown 3D visibility filter.".into()),
@@ -315,7 +324,7 @@ impl State {
             "layout_copper_colors": self.use_layout_copper,
             "orientation": self.orientation(),
             "cards_collapsed": {"browser":self.browser_collapsed,"layers":self.layers_collapsed,"visibility_filters":self.filters_collapsed},
-            "status": if self.error.is_some() {"error"} else if self.mesh.is_some() && self.displayed == self.request {"ready"} else if self.target.is_some() {"building"} else {"empty"},
+            "status": if self.error.is_some() {"error"} else if self.mesh.is_some() && self.request.is_some() && self.displayed == self.request {"ready"} else if self.target.is_some() {"building"} else {"empty"},
             "error": self.error,
             "thickness_nm": self.mesh.as_ref().map(|(_, thickness, _)| thickness.nm()),
             "ray_tracing": if !self.trace.enabled {"off"} else if self.trace.error.is_some() {"error"} else if self.trace.pending {"rendering"} else if self.trace.texture.is_none() {"settling"} else {"ready"},
@@ -338,6 +347,7 @@ type Built = Result<(Mesh, Option<gpu::Pipeline>), String>;
 struct PreviewJob {
     request: Request,
     receiver: mpsc::Receiver<(Built, Option<gpu::PreviewCache>)>,
+    partial: mpsc::Receiver<(Mesh, Option<gpu::Pipeline>)>,
     progress: Progress,
 }
 
@@ -365,12 +375,21 @@ impl Worker {
     }
 
     /// Start one job if the worker is idle. A busy pane retries against the latest snapshot.
-    fn start(&mut self, ctx: &Context, host: HostId, request: Request, input: SceneInput, needs_pipeline: bool) -> Result<bool, String> {
+    fn start(
+        &mut self,
+        ctx: &Context,
+        host: HostId,
+        request: Request,
+        input: SceneInput,
+        needs_pipeline: bool,
+        first_frame: bool,
+    ) -> Result<bool, String> {
         if self.pending.is_some() {
             ctx.request_repaint_after(Duration::from_millis(80));
             return Ok(false);
         }
         let (tx, rx) = mpsc::channel();
+        let (frames, partial) = mpsc::sync_channel(1);
         let render = self.render.clone().filter(|_| needs_pipeline);
         let progress = Progress::new(ctx, host, "Building board preview…");
         let background = progress.clone();
@@ -379,11 +398,17 @@ impl Worker {
             .name("pcbcraft-board-preview".into())
             .spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let mesh = build(&input, request, &mut cache)?;
                     let pipeline = render.as_ref().map(|render| {
                         background.report("Preparing 3D preview shaders…");
                         gpu::pipeline(render)
                     });
+                    background.report("Building board preview…");
+                    let mut publish = |mesh| {
+                        if frames.try_send((mesh, pipeline.clone())).is_ok() {
+                            background.report("Loading 3D components…");
+                        }
+                    };
+                    let mesh = build_progressive(&input, request, &mut cache, first_frame.then_some(&mut publish))?;
                     Ok((mesh, pipeline))
                 }))
                 .unwrap_or_else(|_| Err("The board render stopped before it completed.".into()));
@@ -391,7 +416,7 @@ impl Worker {
                 background.repaint();
             })
             .map_err(|error| format!("Could not start 3D rendering. {error}"))?;
-        self.pending = Some(PreviewJob { request, receiver: rx, progress });
+        self.pending = Some(PreviewJob { request, receiver: rx, partial, progress });
         Ok(true)
     }
 
@@ -401,24 +426,36 @@ impl Worker {
     }
 
     /// Release the worker after success, failure, or a job that exited before returning a result.
-    fn poll(&mut self) -> Option<(Request, Built)> {
+    fn poll(&mut self) -> Option<(Request, Built, bool)> {
         let pending = self.pending.as_ref()?;
         let result = match pending.receiver.try_recv() {
             Ok((result, cache)) => {
                 self.cache = cache;
                 result
             }
-            Err(mpsc::TryRecvError::Empty) => return None,
+            // A finished scene always wins over a queued intermediate frame.
+            Err(mpsc::TryRecvError::Empty) => return pending.partial.try_recv().ok().map(|frame| (pending.request, Ok(frame), false)),
             Err(mpsc::TryRecvError::Disconnected) => Err("The board render stopped before it completed.".into()),
         };
         let request = pending.request;
         self.pending = None;
-        Some((request, result))
+        Some((request, result, true))
     }
 }
 
-/// Resolve the captured board and keep SolidCore errors local to this preview.
+#[cfg(test)]
 fn build(input: &SceneInput, request: Request, cache: &mut Option<gpu::PreviewCache>) -> Result<Mesh, String> {
+    build_progressive(input, request, cache, None)
+}
+
+/// Keep the complete scene in the worker. Partial frames own their upload buffers and
+/// never enter the geometry cache or become eligible for ray tracing.
+fn build_progressive(
+    input: &SceneInput,
+    request: Request,
+    cache: &mut Option<gpu::PreviewCache>,
+    mut publish: Option<&mut dyn FnMut(Mesh)>,
+) -> Result<Mesh, String> {
     let project = &input.project;
     let board = project.board_view(request.target).ok_or("This board is no longer available.")?;
     if cache.as_ref().is_none_or(|cache| !cache.matches(project, request)) {
@@ -426,7 +463,36 @@ fn build(input: &SceneInput, request: Request, cache: &mut Option<gpu::PreviewCa
     }
     let cache = cache.as_mut().ok_or("Board geometry is unavailable.")?;
     let (bounds, scene) = cache.scene(board, request, input.fill.as_deref(), &input.colors)?;
-    Ok(Mesh { bounds, thickness: cache.thickness, scene })
+    let thickness = cache.thickness;
+    let mut last: Option<Instant> = None;
+    let bodies = request.visibility.components.then(|| {
+        cache.components(project, &input.catalog, input.bodies.as_deref(), |partial| {
+            let Some(send) = publish.as_mut() else { return };
+            if last.is_some_and(|time| time.elapsed() < Duration::from_millis(150)) {
+                return;
+            }
+            send(pack_scene(bounds, thickness, scene.clone(), Some(partial)));
+            last = Some(Instant::now());
+        })
+    });
+    let mut mesh = pack_scene(bounds, thickness, scene, bodies.as_deref());
+    mesh.bodies = bodies;
+    Ok(mesh)
+}
+
+/// Append component geometry in the same order for intermediate and complete frames.
+fn pack_scene(mut bounds: Bounds, thickness: Thickness, mut scene: GpuScene, bodies: Option<&Bodies>) -> Mesh {
+    if let Some(bodies) = &bodies {
+        let slot = solidcraft_viewport_gpu::view::PaletteIndex(super::scene::Material::Component as u32);
+        bodies.visit(|points, normal, color| {
+            let slot = color.map_or(slot, |rgba| scene.color(rgba));
+            for p in points {
+                bounds.add(p);
+                scene.tri(gpu::vector(p), gpu::vector(normal), slot);
+            }
+        });
+    }
+    Mesh { bodies: None, bounds, thickness, scene }
 }
 
 impl PcbApp {
@@ -531,7 +597,7 @@ impl PcbApp {
     /// Adopt only geometry that still matches the viewer and session. Retain camera on edits and undo.
     pub(crate) fn poll_render(&mut self, ctx: &Context) {
         self.poll_board_image(ctx);
-        let Some((request, result)) = self.render_worker.poll() else { return };
+        let Some((request, result, complete)) = self.render_worker.poll() else { return };
         if let Some(state) = self.views.view_mut(request.view).and_then(|view| view.render.as_mut())
             && state.request == Some(request)
         {
@@ -540,7 +606,12 @@ impl PcbApp {
                 _ if !request.source_is_current(&self.session) => state.request = None,
                 Ok((mesh, pipeline)) => {
                     state.key = state.key.wrapping_add(1);
-                    state.displayed = Some(request);
+                    state.displayed = complete.then_some(request);
+                    if complete {
+                        // Refit the final bounds only if the user kept the automatic framing.
+                        state.fit |= state.partial_fit.take() == Some(state.camera);
+                        state.bodies = mesh.bodies;
+                    }
                     state.empty = mesh.scene.tris.is_empty();
                     state.mesh = Some((mesh.bounds, mesh.thickness, Arc::new(Mutex::new(Some(mesh.scene)))));
                     state.error = None;
@@ -638,33 +709,34 @@ impl PcbApp {
     }
 
     /// Paint the standard shell in a read-only host, with no PCB edit shortcuts.
-    pub(crate) fn render_frame(&mut self, ui: &mut Ui, integrated: bool) {
+    pub(crate) fn render_frame(&mut self, ui: &mut Ui, integrated: bool) -> egui::Rect {
         let ctx = ui.ctx().clone();
         let enabled = matches!(self.dialog, Dialog::None) && !self.files.busy() && !self.project_action_pending();
         let previous = std::mem::replace(&mut self.integrated_titlebar, integrated);
         self.app_bar(ui, enabled);
         self.integrated_titlebar = previous;
         let main = self.views.host == self.views.main;
-        if main {
-            self.assistant_shortcuts(&ctx);
+        // Editor actions cannot run here, so their bindings never block the Assistant chords.
+        let assistant_keys = main && self.assistant_shortcuts(&ctx, &crate::keymap::inactive_outside_editors());
+        if enabled && !assistant_keys {
+            self.render_shortcuts(&ctx);
         }
-        ui.add_enabled_ui(enabled, |ui| {
-            self.render_ribbon(ui);
-            let area = ui.available_rect_before_wrap();
-            self.editor_workspace(ui, area);
-            if main {
-                self.host_assistant(&ctx, Some(area), false, self.session.project().is_some());
-            }
-        });
-        let dialog_host = self
-            .arrangement_dialog_host()
-            .or_else(|| self.rule_dialog_host())
-            .or_else(|| self.render_browse_host())
-            .or_else(|| self.window_dialog_host())
-            .unwrap_or(self.views.main);
+        let area = ui
+            .add_enabled_ui(enabled, |ui| {
+                self.render_ribbon(ui);
+                let area = ui.available_rect_before_wrap();
+                self.editor_workspace(ui, area);
+                if main {
+                    self.host_assistant(&ctx, Some(area), enabled, self.session.project().is_some());
+                }
+                area
+            })
+            .inner;
+        let dialog_host = self.dialog_host();
         if self.views.host == dialog_host {
             self.project_dialogs(&ctx);
         }
+        area
     }
 
     /// Offer board selection and Fit through the standard workspace ribbon.
@@ -687,14 +759,20 @@ impl PcbApp {
         };
         let tools = [
             tool(ToolIcon::Shared("folder"), "Browse…", "Choose a board in this project", self.session.project().is_some()),
-            tool(ToolIcon::Fit, "Fit", "Fit the board", state.mesh.is_some()),
+            RibbonTool { shortcut: "F", ..tool(ToolIcon::Fit, "Fit", "Fit the board", state.mesh.is_some()) },
             toggle,
         ];
+        let search = self.command_search_shortcut();
         let mut action = None;
-        let response =
-            workspace::ribbon(ui, "3D render", &["View"], &mut 0, workspace::Workspaces { entries: &entries, ..crate::WORKSPACES }, &[], |ui, _| {
-                action = workspace::ribbon_group(ui, "Board", &tools)
-            });
+        let response = workspace::ribbon(
+            ui,
+            "3D render",
+            &["View"],
+            &mut 0,
+            workspace::Workspaces { entries: &entries, search: Some(&search), ..crate::WORKSPACES },
+            &[],
+            |ui, _| action = workspace::ribbon_group(ui, "Board", &tools),
+        );
         if response.search {
             self.open_command_search(ui.ctx());
         }
@@ -829,11 +907,14 @@ impl PcbApp {
             target,
             revision: self.session.revision(),
             fill_generation: completed_fill.as_ref().map(|(generation, _)| *generation),
+            library_generation: self.session.libraries().generation(),
             color_generation: state.color_generation,
             visible_layers,
             visibility: state.visibility,
         });
         let input = snapshot.as_ref().map(|project| SceneInput {
+            catalog: self.session.model_catalog(),
+            bodies: state.bodies.clone(),
             project: Arc::clone(project),
             fill: completed_fill.map(|(_, fill)| fill),
             colors: Arc::clone(&state.colors),
@@ -846,7 +927,7 @@ impl PcbApp {
             if state.displayed == current {
                 state.request = current;
             } else {
-                match self.render_worker.start(ui.ctx(), host, request, input.clone(), state.pipeline.is_none()) {
+                match self.render_worker.start(ui.ctx(), host, request, input.clone(), state.pipeline.is_none(), state.mesh.is_none()) {
                     Ok(true) => state.request = current,
                     Ok(false) => {}
                     Err(error) => {
@@ -859,7 +940,13 @@ impl PcbApp {
         let updating = current.is_some() && current != state.displayed;
         let tokens = Tokens::get();
         let painter = ui.painter().with_clip_rect(canvas);
-        solidcraft_viewport_egui::paint_background(&painter, canvas, tokens.canvas, tokens.board_canvas.lerp_to_gamma(tokens.canvas, 0.6));
+        solidcraft_viewport_egui::paint_background(
+            &painter,
+            canvas,
+            tokens.backdrop,
+            None,
+            pcbcraft_chrome::canvas_scheme::classic().background.lerp_to_gamma(tokens.backdrop, 0.6),
+        );
         // The bar sits clear of the cards, the compass and what the window floats over the pane;
         // the view has no selection to frame. Fit and the notices keep above it.
         let cards = [browser, layers_panel, filters_panel, navigator].into_iter().chain(covered.iter().copied()).collect::<Vec<_>>();
@@ -879,6 +966,7 @@ impl PcbApp {
             let pixels = image_rect.size() * pixels_per_point;
             if std::mem::take(&mut state.fit) {
                 fit_clear(&mut state.camera, bounds, canvas, clear);
+                state.partial_fit = (state.displayed.is_none() && updating).then_some(state.camera);
             }
             let pose = raytrace::Pose::for_viewport(state.camera, pixels);
             if !navigating
@@ -893,7 +981,7 @@ impl PcbApp {
             let (right, up, back) = state.camera.basis();
             let (view, orbit) = chrome::compass(ui, navigator, [array(right), array(up), array(back)], &mut state.compass_drag);
             if let Some(step) = orbit {
-                state.camera.orbit(step.dx, step.dy);
+                state.camera.orbit_unlimited(step.dx, step.dy);
                 ui.ctx().request_repaint();
             }
             if let Some(view) = view {
@@ -903,8 +991,10 @@ impl PcbApp {
                         state.fit();
                     }
                     ViewAction::Snap { axis, .. } => snap_view(state, axis),
-                    // The compass offers Turn Around only with a hover label, and chrome passes none.
-                    ViewAction::TurnAround => {}
+                    ViewAction::TurnAround => {
+                        flip_board_view(&mut state.camera);
+                        state.trace.clear_frames();
+                    }
                 }
                 ui.ctx().request_repaint();
             }
@@ -926,6 +1016,7 @@ impl PcbApp {
                     board.name(),
                     "",
                     [tokens.text, tokens.text_dim],
+                    None,
                 );
             }
             if nominal_thickness {
@@ -965,6 +1056,8 @@ impl PcbApp {
                 && let Some(message) = current.and_then(|request| self.render_worker.raytrace.progress(request))
             {
                 chrome::render_notice(ui, notices, message, true);
+            } else if state.bodies.as_ref().is_some_and(|bodies| bodies.skipped > 0) {
+                chrome::render_notice(ui, notices, "Some component models could not be displayed.", false);
             }
         } else {
             match (&state.error, state.target, &state.mesh) {
@@ -988,6 +1081,74 @@ impl PcbApp {
             self.begin_layer_color(id, layer.to_string());
         }
         self.note_navigation_bar(bar_rect);
+    }
+}
+
+/// Unmodified keyboard shortcuts for the focused 3D render pane, matching [`StandardView`].
+const VIEW_SHORTCUTS: [(egui::Key, StandardView); 7] = [
+    (egui::Key::Num1, StandardView::Top),
+    (egui::Key::Num2, StandardView::Bottom),
+    (egui::Key::Num3, StandardView::Front),
+    (egui::Key::Num4, StandardView::Back),
+    (egui::Key::Num5, StandardView::Left),
+    (egui::Key::Num6, StandardView::Right),
+    (egui::Key::Num0, StandardView::Iso),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RenderShortcut {
+    Orient(StandardView),
+    Fit,
+}
+
+/// Consume one key press only when no modifier key is held (unlike `InputState::consume_key`,
+/// which ignores Shift on non-letter keys such as digits).
+fn consume_unmodified_key(input: &mut egui::InputState, key: egui::Key) -> bool {
+    let mut consumed = false;
+    input.events.retain(|event| {
+        if !consumed
+            && let egui::Event::Key { key: event_key, pressed: true, modifiers, .. } = event
+            && *event_key == key
+            && modifiers.matches_exact(egui::Modifiers::NONE)
+        {
+            consumed = true;
+            return false;
+        }
+        true
+    });
+    consumed
+}
+
+impl PcbApp {
+    /// Named-view and fit keyboard shortcuts for the focused 3D render pane.
+    fn render_shortcuts(&mut self, ctx: &Context) {
+        if !ctx.input(|input| input.focused) || self.navigation_blocked() || egui::Popup::is_any_open(ctx) || ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        let id = self.views.active.id();
+        let Some(state) = self.views.view_mut(id).and_then(|view| view.render.as_mut()) else { return };
+        let action = ctx.input_mut(|input| {
+            if !input.modifiers.is_none() {
+                return None;
+            }
+            for (key, view) in VIEW_SHORTCUTS {
+                if consume_unmodified_key(input, key) {
+                    return Some(RenderShortcut::Orient(view));
+                }
+            }
+            consume_unmodified_key(input, egui::Key::F).then_some(RenderShortcut::Fit)
+        });
+        match action {
+            Some(RenderShortcut::Orient(view)) => {
+                state.orient(view);
+                self.repaint_editors(ctx);
+            }
+            Some(RenderShortcut::Fit) => {
+                state.fit();
+                self.repaint_editors(ctx);
+            }
+            None => {}
+        }
     }
 }
 
@@ -1075,7 +1236,7 @@ fn navigate(ui: &Ui, canvas: Rect, controls: [Rect; 4], camera: &mut Camera) -> 
     if canvas_gesture {
         let d = response.drag_delta();
         if response.dragged_by(egui::PointerButton::Primary) {
-            camera.orbit(f64::from(d.x), f64::from(d.y));
+            camera.orbit_unlimited(f64::from(d.x), f64::from(d.y));
         } else if response.dragged_by(egui::PointerButton::Middle) {
             camera.pan(f64::from(d.x), f64::from(d.y), f64::from(canvas.height()));
         }
@@ -1084,6 +1245,11 @@ fn navigate(ui: &Ui, canvas: Rect, controls: [Rect; 4], camera: &mut Camera) -> 
         camera.zoom_at((-f64::from(scroll) * 0.003).exp(), None);
     }
     button_held && response.is_pointer_button_down_on() && canvas_gesture
+}
+
+/// Look from the opposite side without changing the pivot, magnification or screen up.
+fn flip_board_view(camera: &mut Camera) {
+    camera.rotate_in_view(solidcore_record::Vec3::new(0., std::f64::consts::PI, 0.));
 }
 
 /// Match the shared compass gesture by reversing when the selected axis already faces the camera.
@@ -1112,9 +1278,12 @@ pub(crate) fn wait_for_preview(h: &mut egui_kittest::Harness<'_, PcbApp>) {
 }
 
 /// Wait for the requested presentation when an older result is already on screen.
+///
+/// Panics after 30 s. The deadline only guards against a hung worker; fill previews take
+/// several seconds while the full app suite runs in parallel.
 #[cfg(test)]
 fn wait_for_preview_matching(h: &mut egui_kittest::Harness<'_, PcbApp>, matches: impl Fn(Request) -> bool) {
-    let until = Instant::now() + Duration::from_secs(5);
+    let until = Instant::now() + Duration::from_secs(30);
     loop {
         h.step();
         let app = h.state();
@@ -1135,6 +1304,7 @@ fn wait_for_preview_matching(h: &mut egui_kittest::Harness<'_, PcbApp>, matches:
 
 #[cfg(test)]
 mod tests {
+    mod populated;
     use super::super::copper;
     use super::*;
     use crate::tests::{click, click_canvas_at, harness, queue_click, resistor_at_origin, resistor_with_board_at_origin};
@@ -1149,6 +1319,21 @@ mod tests {
     };
     use serde_json::json;
     use solidcore_record::Vec3;
+
+    #[test]
+    fn flip_view_reverses_the_camera_and_preserves_screen_up() {
+        use solidcraft_viewport::vec::Vec3Ops;
+        for view in [StandardView::Top, StandardView::Iso, StandardView::Bottom] {
+            let mut camera = Camera::default();
+            camera.set_view(view);
+            let (_, up, back) = camera.basis();
+            flip_board_view(&mut camera);
+            let (_, flipped_up, flipped_back) = camera.basis();
+            assert!(up.dot(flipped_up) > 0.99999 && back.dot(flipped_back) < -0.99999);
+            flip_board_view(&mut camera);
+            assert!(back.dot(camera.basis().2) > 0.99999);
+        }
+    }
 
     /// The bar's zoom steps move the orbit camera by the editors' step and back; Fit is left to
     /// the pane, which knows the displayed bounds.
@@ -1242,7 +1427,7 @@ mod tests {
             run(app, "view.set_render_card", json!({"view":view,"card":card,"collapsed":true})).unwrap();
         }
         run(app, "view.set_render_card", json!({"view":view,"card":"layers","collapsed":false})).unwrap();
-        for filter in ["substrate", "tracks", "pours", "smd", "through_hole", "vias", "plating"] {
+        for filter in ["substrate", "tracks", "pours", "smd", "through_hole", "vias", "components", "plating"] {
             run(app, "view.set_render_visibility", json!({"view":view,"filter":filter,"visible":false})).unwrap();
         }
         run(app, "view.set_render_visibility", json!({"view":view,"filter":"layout_copper_colors","visible":true})).unwrap();
@@ -1262,7 +1447,7 @@ mod tests {
         assert_eq!(inspected["cards_collapsed"], json!({"browser":true,"layers":false,"visibility_filters":true}));
         assert_eq!(
             inspected["visibility"],
-            json!({"substrate":false,"tracks":false,"pours":false,"smd":false,"through_hole":false,"vias":false,"plating":false})
+            json!({"substrate":false,"tracks":false,"pours":false,"smd":false,"through_hole":false,"vias":false,"plating":false,"components":false})
         );
         assert_eq!(inspected["layout_copper_colors"], true);
         assert_eq!(inspected["orientation"], "right");
@@ -1272,6 +1457,7 @@ mod tests {
             target,
             revision: app.session.revision(),
             fill_generation: None,
+            library_generation: 0,
             color_generation: 0,
             visible_layers: 0,
             visibility: Visibility::default(),
@@ -1432,6 +1618,40 @@ mod tests {
         assert_eq!(state.empty, expected_empty);
     }
 
+    /// Intermediate uploads keep the worker busy and never signal readiness to live clients.
+    #[test]
+    fn progressive_preview_prefers_the_complete_frame() {
+        let mut h = crate::tests::fill_harness();
+        let ctx = h.ctx.clone();
+        h.state_mut().place_render(&ctx, Placement::Here).unwrap();
+        wait_for_preview_matching(&mut h, |request| request.fill_generation.is_some());
+        let app = h.state_mut();
+        let request = app.views.active.render.as_ref().unwrap().request.unwrap();
+        let (sender, receiver) = mpsc::channel();
+        let (frames, partial) = mpsc::sync_channel(1);
+        app.render_worker.pending =
+            Some(PreviewJob { request, receiver, partial, progress: Progress::new(&ctx, app.views.host, "Loading 3D components…") });
+        let frame = || (Mesh { bodies: None, bounds: Bounds::EMPTY, thickness: Thickness::NominalFallback, scene: GpuScene::default() }, None);
+        frames.send(frame()).unwrap();
+        app.poll_render(&ctx);
+        let state = app.views.active.render.as_ref().unwrap();
+        assert_eq!(state.inspect(None)["status"], "building");
+        assert!(app.render_worker.pending.is_some());
+        let key = state.key;
+        let state = app.views.active.render.as_mut().unwrap();
+        state.fit = false;
+        state.partial_fit = Some(state.camera);
+        frames.send(frame()).unwrap();
+        sender.send((Ok(frame()), None)).unwrap();
+        app.poll_render(&ctx);
+        let state = app.views.active.render.as_ref().unwrap();
+        assert_eq!(state.inspect(None)["status"], "ready");
+        assert_eq!(state.key, key + 1);
+        assert!(state.fit);
+        assert!(state.partial_fit.is_none());
+        assert!(app.render_worker.pending.is_none());
+    }
+
     /// A stale result must release its request even when fill state returns to that request before the pane draws.
     #[test]
     fn rejected_fill_preview_can_be_requested_again() {
@@ -1446,8 +1666,12 @@ mod tests {
         state.request = Some(request);
         let (sender, receiver) = mpsc::channel();
         sender.send((Err("superseded preview".into()), None)).unwrap();
-        app.render_worker.pending =
-            Some(PreviewJob { request, receiver, progress: Progress::new(&ctx, app.views.host, "Building board preview…") });
+        app.render_worker.pending = Some(PreviewJob {
+            request,
+            receiver,
+            partial: mpsc::channel().1,
+            progress: Progress::new(&ctx, app.views.host, "Building board preview…"),
+        });
         app.poll_render(&ctx);
         app.queue_zone_unfill(&ctx, &json!({"board":request.target.board})).unwrap();
         assert!(request.source_is_current(&app.session));
@@ -1481,7 +1705,16 @@ mod tests {
         app.place_render(&ctx, Placement::Here).unwrap();
         let state = app.views.active.render.as_mut().unwrap();
         state.layers = Some(BTreeSet::from([layer]));
-        state.visibility = Visibility { substrate: false, tracks: false, pours: true, smd: false, through_hole: false, vias: false, plating: false };
+        state.visibility = Visibility {
+            substrate: false,
+            tracks: false,
+            pours: true,
+            smd: false,
+            through_hole: false,
+            vias: false,
+            plating: false,
+            components: false,
+        };
         wait_for_preview_matching(&mut h, |request| request.fill_generation == Some(generation));
         assert_preview_empty(&h, false);
 
@@ -1997,5 +2230,109 @@ mod tests {
         let state = h.state().views.active.render.as_ref().unwrap();
         assert!(state.mesh.is_some());
         assert_eq!(state.camera, camera);
+    }
+
+    /// Named-view and fit keyboard shortcuts orient or fit only the focused 3D render pane
+    /// matching `StandardView`, ignore modified chords, dialogs, text fields and unfocused panes,
+    /// and never edit the project.
+    #[test]
+    fn named_view_and_fit_shortcuts_match_standard_views_and_respect_focus_gates() {
+        let mut h = harness();
+        h.set_size(egui::vec2(1280., 850.));
+        resistor_with_board_at_origin(&mut h);
+        let ctx = h.ctx.clone();
+        let app = h.state_mut();
+        app.session.apply("pcb.initialize_board_setup", &json!({"copper_layers": 2, "expected_revision": app.session.revision()})).unwrap();
+        outline(&mut app.session, [[-7_000_000, -5_000_000], [7_000_000, -5_000_000], [7_000_000, 5_000_000], [-7_000_000, 5_000_000]]);
+        let pcb = app.views.active.id();
+        app.views.switch_workspace(pcb, crate::editor_view::Workspace::Board, &app.session);
+        app.place_render(&ctx, Placement::Beside).unwrap();
+        let render = app.views.active.id();
+        assert_ne!(render, pcb);
+        wait_for_preview(&mut h);
+        let project_before = h.state().session.inspect();
+
+        let cases = [
+            (egui::Key::Num1, StandardView::Top, "top"),
+            (egui::Key::Num2, StandardView::Bottom, "bottom"),
+            (egui::Key::Num3, StandardView::Front, "front"),
+            (egui::Key::Num4, StandardView::Back, "back"),
+            (egui::Key::Num5, StandardView::Left, "left"),
+            (egui::Key::Num6, StandardView::Right, "right"),
+            (egui::Key::Num0, StandardView::Iso, "isometric"),
+        ];
+        for (key, view, label) in cases {
+            h.key_press(key);
+            h.run();
+            let state = h.state().views.view(render).unwrap().render.as_ref().unwrap();
+            let mut expected = state.camera;
+            expected.set_view(view);
+            assert_eq!(state.camera, expected, "{label} camera should match StandardView::{view:?}");
+            assert_eq!(state.orientation(), Some(label));
+        }
+
+        // Fit shortcut requests a fit without changing the current orientation.
+        h.key_press(egui::Key::Num3);
+        h.run();
+        let before_fit = {
+            let state = h.state_mut().views.view_mut(render).unwrap().render.as_mut().unwrap();
+            state.fit = false;
+            state.camera
+        };
+        h.key_press(egui::Key::F);
+        h.run();
+        let state = h.state().views.view(render).unwrap().render.as_ref().unwrap();
+        assert!(state.fit, "F should request a 3D view fit");
+        assert_eq!(state.camera, before_fit, "Fit should preserve orientation");
+        assert_eq!(state.orientation(), Some("front"));
+
+        // Modified chords must not trigger named-view or fit shortcuts.
+        h.state_mut().views.view_mut(render).unwrap().render.as_mut().unwrap().fit = false;
+        for (modifiers, key) in [
+            (egui::Modifiers::COMMAND, egui::Key::Num1),
+            (egui::Modifiers::SHIFT, egui::Key::Num2),
+            (egui::Modifiers::ALT, egui::Key::Num0),
+            (egui::Modifiers::COMMAND, egui::Key::F),
+            (egui::Modifiers::SHIFT, egui::Key::F),
+        ] {
+            h.key_press_modifiers(modifiers, key);
+            h.run();
+            let state = h.state().views.view(render).unwrap().render.as_ref().unwrap();
+            assert_eq!(state.orientation(), Some("front"), "{modifiers:?}+{key:?} must not change orientation");
+            assert!(!state.fit, "{modifiers:?}+{key:?} must not trigger fit");
+        }
+
+        // Open dialogs and focused text inputs must block 3D view shortcuts.
+        click(&mut h, "Choose a board in this project");
+        assert!(matches!(h.state().dialog, Dialog::BrowseRenderBoard(_)));
+        h.key_press(egui::Key::Num1);
+        h.key_press(egui::Key::F);
+        h.run();
+        let state = h.state().views.view(render).unwrap().render.as_ref().unwrap();
+        assert_eq!(state.orientation(), Some("front"));
+        assert!(!state.fit);
+        click(&mut h, "Cancel");
+
+        click(&mut h, "Assistant");
+        h.get_by_role(egui::accesskit::Role::MultilineTextInput).click();
+        h.run();
+        h.key_press(egui::Key::Num2);
+        h.key_press(egui::Key::F);
+        h.run();
+        let state = h.state().views.view(render).unwrap().render.as_ref().unwrap();
+        assert_eq!(state.orientation(), Some("front"));
+        assert!(!state.fit);
+        click(&mut h, "Close Assistant");
+
+        // Focusing the sibling PCB pane leaves the 3D render pane untouched by 3D view keys.
+        h.state_mut().activate_editor(&ctx, pcb);
+        h.run();
+        h.key_press(egui::Key::Num1);
+        h.run();
+        let state = h.state().views.view(render).unwrap().render.as_ref().unwrap();
+        assert_eq!(state.orientation(), Some("front"));
+        assert!(!state.fit);
+
+        assert_eq!(h.state().session.inspect(), project_before);
     }
 }

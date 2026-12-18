@@ -29,6 +29,7 @@ to collect matched evidence for a change.
 | Memory/allocations | Raw Linux process RSS/VmHWM samples and separate Valgrind whole-process allocation totals | Isolated index/query allocations need instrumentation in #244; profiler timings are not baselines |
 | Comparisons | CPU and rendered comparators reject changed fixture, trace, environment, sample boundaries, renderer, viewport or window-state sequence | Keep native/browser and software/hardware series separate |
 | Jobs/queues | #243 adds shared bounded native/browser checker and copper jobs, separate `checks`/`routes` CPU diagnostics, replacement/cancellation counters and publication timings; regression tests cover stale source/view/request authority | Physical cancellation-to-visible latency and isolated allocation attribution remain unmeasured; later index metrics belong with #244 |
+| Schematic wire commits | `wire_commit_perf` times a successful, unobstructed `schematic.connect_pins` on a command-generated 4,032-symbol / 4,000-wire sheet, warm, after a previous edit and as the first edit, with nested engine phases under the opt-in `command-phase-timing` feature | Measures engine service time only; MCP transport, the journal observer and rendering remain **unmeasured**. #646 owns the measurement and any optimization it identifies |
 | Later feature evidence | Reusable fixtures, raw distributions, query oracle, trace driver, resource collector and documented commands | ERC progress/cancel #47; the #246 engine solver has a separate `walkaround` CPU diagnostic, while its preview/commit traces and shove #247 remain; BGA and curves as above |
 
 GPU readback proves that pixels were produced after a checked app pass. Its transfer,
@@ -251,6 +252,13 @@ Optimized calculation median falls from 428.011 to 105.841 ms on that one board;
 the initial development build took about 5.9 seconds. This isolates headless fill
 calculation and does not qualify physical presentation, large-board throughput,
 retained-topology memory growth or a vendor comparison.
+
+The [#873 measurements](../../tools/performance/baselines/issue873/README.md)
+compare a zone crossed by a 32 × 32 and a 33 × 33 track grid, built by the
+`zone_fill_grid_fixture` example, with 12 `ci`-profile calculation samples per
+build. The fill past 1,024 result loops fell from a 53.7 s median to 565 ms, with
+matching islands and areas. The via and segment limits named in the issue
+remain unmeasured.
 
 The [#248 measurements](../../tools/performance/baselines/issue248/README.md) record
 matched native replay of four track-only shove cases and three candidate samples
