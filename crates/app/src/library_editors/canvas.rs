@@ -802,7 +802,7 @@ impl Document {
         hatch_unconfirmed_previews: bool,
     ) {
         let highlight = self.pin_highlight.clone();
-        let item = highlight.as_ref().and_then(|highlight| highlight.other_unit.clone()).unwrap_or_else(|| self.session.snapshot());
+        let mut item = highlight.as_ref().and_then(|highlight| highlight.other_unit.clone()).unwrap_or_else(|| self.session.snapshot());
         let reference = self.reference_preview(&item).map(|(paths, _)| paths);
         let revision = self.session.revision();
         if self.user_artwork_paths.as_ref().is_none_or(|(cached, _)| *cached != revision) {
@@ -1207,6 +1207,11 @@ impl Document {
                         if closed || response.double_clicked() {
                             match self.finish_polyline(kind, points.clone(), closed, revision) {
                                 Ok(()) => {
+                                    if hatch_unconfirmed_previews {
+                                        preview.clear();
+                                        fixed_polyline_preview = None;
+                                        item = self.session.snapshot();
+                                    }
                                     self.tool = Tool::Draw { kind, start: None, revision: self.session.revision() };
                                     Ok(())
                                 }
@@ -1218,6 +1223,17 @@ impl Document {
                                 Err(error) => Err(error),
                             }
                         } else {
+                            if hatch_unconfirmed_previews && points.len() >= 2 {
+                                preview.clear();
+                                fixed_polyline_preview = Some(graphic_object(
+                                    points.clone(),
+                                    false,
+                                    item.kind,
+                                    self.drawing_purpose,
+                                    self.drawing_stroke_nm,
+                                    self.drawing_fill,
+                                ));
+                            }
                             self.tool = Tool::Polyline { kind, points, revision };
                             Ok(())
                         }
@@ -1871,11 +1887,7 @@ fn paint(
                             board::GraphicDrawing::paint_physical(painter, &points, &triangles, true, width, ink);
                         }
                         PreviewState::CommitHatched => {
-                            let outline = if width > 0.0 { 0.0 } else { preview_style::HATCH_OUTLINE_WIDTH };
-                            preview_style::hatched_polygon_with_stroke(painter, &points, &[], Some(&triangles), egui::Stroke::new(outline, ink));
-                            if width > 0.0 {
-                                board::physical_stroke(painter, &points, true, width, ink);
-                            }
+                            preview_style::hatched_artwork(painter, &points, &triangles, width, ink);
                         }
                         PreviewState::DeferredDimmed => {
                             let dimmed = preview_style::deferred_painter(painter);
@@ -3361,16 +3373,19 @@ mod tests {
             paint(&ui.painter().with_clip_rect(area), &thick_artwork, &camera, area, false, &fills, true, PreviewState::CommitHatched);
         });
         output.textures_delta.clear();
-        let physical_edges = output
+        let outline = output
             .shapes
             .iter()
-            .filter(|s| matches!(&s.shape, egui::Shape::LineSegment { stroke, .. } if (stroke.width - expected_width).abs() < 0.05))
-            .count();
-        let physical_joins = output
-            .shapes
-            .iter()
-            .filter(|s| matches!(&s.shape, egui::Shape::Circle(circle) if (circle.radius - expected_width * 0.5).abs() < 0.05))
-            .count();
+            .find_map(|s| match &s.shape {
+                egui::Shape::Path(path) if path.closed => Some(path),
+                _ => None,
+            })
+            .expect("combined perimeter");
+        let bounds = Rect::from_points(&outline.points);
+        assert!((bounds.width() - (4_000_000.0 * scale + expected_width)).abs() < 0.1);
+        assert!((bounds.height() - (2_000_000.0 * scale + expected_width)).abs() < 0.1);
+        assert!(outline.points.len() > 4, "physical round joins");
+        assert_eq!(outline.stroke.width, preview_style::HATCH_OUTLINE_WIDTH);
         let hatches = output
             .shapes
             .iter()
@@ -3378,8 +3393,11 @@ mod tests {
                 |s| matches!(&s.shape, egui::Shape::LineSegment { stroke, .. } if (stroke.width - preview_style::HATCH_STROKE_WIDTH).abs() < 0.05),
             )
             .count();
-        assert_eq!(physical_edges, 4, "hatched filled artwork must keep all physical perimeter segments");
-        assert_eq!(physical_joins, 4, "hatched filled artwork must keep physical round corner joins");
+        assert!(!output.shapes.iter().any(|s| match &s.shape {
+            egui::Shape::Circle(_) => true,
+            egui::Shape::LineSegment { stroke, .. } => stroke.width > preview_style::HATCH_STROKE_WIDTH,
+            _ => false,
+        }));
         assert!((1..=preview_style::MAX_HATCH_STROKES_PER_PRIMITIVE).contains(&hatches));
 
         // Zero-stroke filled artwork still gets the crisp preview outline instead of disappearing.

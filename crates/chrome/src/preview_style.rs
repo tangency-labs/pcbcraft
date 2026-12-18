@@ -516,7 +516,7 @@ fn paint_stroke_paths(p: &Painter, paths: &[Vec<Pos2>], width: f32, color: Color
 const CAP_STEPS: usize = 8;
 
 /// Built constant-width band geometry for one open or closed polyline: a single fill mesh,
-/// one continuous exterior outline, and zero or one genuine inner hole contour.
+/// one continuous exterior outline, and any surviving inner contours.
 struct StrokeBand {
     mesh: Mesh,
     outer: Vec<Pos2>,
@@ -653,26 +653,67 @@ fn is_valid_inner_hole(inner: &[Pos2], inner_spans: &[(usize, usize)], legs: &[(
     false
 }
 
-/// True when `ring` is star-shaped with respect to `center` (all edges turn monotonically around it).
-fn is_star_shaped_from(ring: &[Pos2], center: Pos2) -> bool {
-    if ring.len() < 3 {
-        return false;
+/// Positive distance erodes the interior; negative distance expands filled ink.
+/// Trim offset intersections before flattening arcs so a vanished tab or neck can
+/// leave one or more separate openings, regardless of the source winding.
+fn offset_loops(points: &[Pos2], distance: f32) -> Vec<Vec<Pos2>> {
+    use cavalier_contours::polyline::{PlineSource, PlineSourceMut, Polyline, seg_arc_radius_and_center};
+    let mut path = Polyline::new_closed();
+    for &p in points {
+        path.add(f64::from(p.x), f64::from(p.y), 0.0);
     }
-    let mut sign = 0.0_f32;
-    for i in 0..ring.len() {
-        let a = ring[i] - center;
-        let b = ring[(i + 1) % ring.len()] - center;
-        let cross = a.x * b.y - a.y * b.x;
-        if cross.abs() <= 1e-5 {
-            continue;
+    let signed = if ring_signed_area2(points) > 0.0 { distance } else { -distance };
+    path.parallel_offset(f64::from(signed))
+        .into_iter()
+        .filter(|line| line.is_closed())
+        .map(|line| {
+            let mut ring = Vec::new();
+            for (a, b) in line.iter_segments() {
+                ring.push(pos2(a.x as f32, a.y as f32));
+                if a.bulge != 0.0 {
+                    let (radius, center) = seg_arc_radius_and_center(a, b);
+                    let start = (a.y - center.y).atan2(a.x - center.x);
+                    push_arc(&mut ring, pos2(center.x as f32, center.y as f32), start as f32, (4.0 * a.bulge.atan()) as f32, radius as f32);
+                }
+            }
+            ring
+        })
+        .filter(|ring| ring.len() >= 3 && ring_signed_area2(ring).abs() > 1e-5)
+        .collect()
+}
+
+/// Tessellate disjoint contours by horizontal slabs. Between consecutive vertex
+/// heights, paired boundary edges enclose trapezoids without overlap or fans
+/// spanning a hole. Use exactly the contours supplied to the hatch scan.
+fn contour_mesh(outer: &[Pos2], holes: &[Vec<Pos2>], fill: Color32) -> Mesh {
+    let rings = std::iter::once(outer).chain(holes.iter().map(Vec::as_slice));
+    let mut levels: Vec<_> = rings.clone().flatten().map(|p| p.y).collect();
+    levels.sort_unstable_by(f32::total_cmp);
+    levels.dedup();
+    let edges = rings.flat_map(|ring| ring.iter().zip(ring.iter().cycle().skip(1)));
+    let mut mesh = Mesh::default();
+    let mut sides = Vec::new();
+    for slab in levels.windows(2) {
+        let (top, bottom) = (slab[0], slab[1]);
+        sides.clear();
+        for (&a, &b) in edges.clone() {
+            if a.y.min(b.y) <= top && a.y.max(b.y) >= bottom {
+                let x = |y| a.x + (b.x - a.x) * ((y - a.y) / (b.y - a.y));
+                sides.push((x(top), x(bottom)));
+            }
         }
-        if sign == 0.0 {
-            sign = cross.signum();
-        } else if cross * sign < 0.0 {
-            return false;
+        sides.sort_unstable_by(|a, b| (a.0 + a.1).total_cmp(&(b.0 + b.1)));
+        for pair in sides.chunks_exact(2) {
+            let base = mesh.vertices.len() as u32;
+            for (x0, x1) in pair {
+                mesh.colored_vertex(pos2(*x0, top), fill);
+                mesh.colored_vertex(pos2(*x1, bottom), fill);
+            }
+            mesh.add_triangle(base, base + 1, base + 2);
+            mesh.add_triangle(base + 2, base + 1, base + 3);
         }
     }
-    sign != 0.0
+    mesh
 }
 
 /// Push an arc of radius `r` around `center` from angle `from` through signed sweep `sweep`
@@ -876,6 +917,23 @@ fn stroke_cap(points: &[Pos2], r: f32, start: bool, minus: &mut [Pos2], plus: &m
 fn build_stroke_band(points: &[Pos2], r: f32, closed: bool, fill: Color32) -> StrokeBand {
     // A sample on a straight run must not shorten the leg available to a miter.
     // Keep the original samples for stripe allocation; simplify only the offset geometry.
+    // A retrace along one axis sweeps exactly the interval between its extrema.
+    // Normalize before constructing either cap or triangulating the band.
+    if points.len() > 2 {
+        let axis = (points[1] - points[0]).normalized();
+        let along = |p: Pos2| (p - points[0]).dot(axis);
+        let (mut lo, mut hi) = (points[0], points[1]);
+        for &p in &points[2..] {
+            if along(p) < along(lo) {
+                lo = p;
+            } else if along(p) > along(hi) {
+                hi = p;
+            }
+        }
+        if points.iter().all(|&p| point_segment_distance_sq(p, lo, hi) <= 1e-8) {
+            return build_stroke_band(&[lo, hi], r, false, fill);
+        }
+    }
     let mut corners: Vec<Pos2>;
     let points = if closed {
         points
@@ -1027,27 +1085,10 @@ fn build_stroke_band(points: &[Pos2], r: f32, closed: bool, fill: Color32) -> St
             }
             vec![inner]
         } else {
-            // The inner contour collapsed or inverted: the swept stroke covers the entire interior.
-            // Fill the outer ring directly so the translucent preview covers the center seamlessly.
-            if outer.len() >= 3 {
-                let centroid = outer.iter().fold(Vec2::ZERO, |acc, p| acc + p.to_vec2()) / outer.len() as f32;
-                let center = centroid.to_pos2();
-                if is_star_shaped_from(&outer, center) {
-                    let mut filled = Mesh::default();
-                    add_fan(&mut filled, center, &outer);
-                    filled.add_triangle(0, outer.len() as u32, 1);
-                    mesh = filled;
-                } else {
-                    // Fallback for non-star-shaped collapsed loops: keep the leg quads and fill the inner region.
-                    let inner_center = inner.iter().fold(Vec2::ZERO, |acc, p| acc + p.to_vec2()) / inner.len().max(1) as f32;
-                    add_fan(&mut mesh, inner_center.to_pos2(), &inner);
-                    if inner.len() >= 3 {
-                        let base = mesh.vertices.len() as u32 - inner.len() as u32;
-                        mesh.add_triangle(base - 1, base + inner.len() as u32 - 1, base);
-                    }
-                }
-            }
-            Vec::new()
+            // A failed local join says nothing about the rest of the opening.
+            let remaining = offset_loops(loop_pts, r);
+            mesh = contour_mesh(&outer, &remaining, fill);
+            remaining
         };
         StrokeBand { mesh, outer, holes }
     }
@@ -1371,6 +1412,28 @@ pub fn hatched_polygon(p: &Painter, points: &[Pos2], holes: &[Vec<Pos2>], triang
     hatched_polygon_with_stroke(p, points, holes, triangles, Stroke::new(HATCH_OUTLINE_WIDTH, color));
 }
 
+/// Hatch the union of a solid silkscreen polygon and its round physical stroke.
+/// A full-width opaque outline would obscure stripes on narrow artwork.
+pub fn hatched_artwork(p: &Painter, points: &[Pos2], triangles: &[[u32; 3]], width: f32, color: Color32) {
+    let outline = Stroke::new(HATCH_OUTLINE_WIDTH, color);
+    if width > 0.0 && points.len() >= 3 {
+        let mut ring = points.to_vec();
+        ring.dedup();
+        if ring.first() == ring.last() {
+            ring.pop();
+        }
+        if ring.len() >= 3
+            && let Some(outer) =
+                offset_loops(&ring, -width * 0.5).into_iter().max_by(|a, b| ring_signed_area2(a).abs().total_cmp(&ring_signed_area2(b).abs()))
+        {
+            p.add(Shape::mesh(contour_mesh(&outer, &[], color.gamma_multiply(HATCH_FILL_OPACITY))));
+            hatched_polygon_with_stroke(p, &outer, &[], None, outline);
+            return;
+        }
+    }
+    hatched_polygon_with_stroke(p, points, &[], Some(triangles), outline);
+}
+
 /// Hatch the interior once while keeping the projected perimeter stroke.
 pub fn hatched_polygon_with_stroke(p: &Painter, points: &[Pos2], holes: &[Vec<Pos2>], triangles: Option<&[[u32; 3]]>, outline: Stroke) {
     let color = outline.color;
@@ -1662,6 +1725,73 @@ mod tests {
                 }
             }
             assert!((1..=MAX_HATCH_STROKES_PER_PRIMITIVE).contains(&hatches));
+        }
+    }
+
+    #[test]
+    fn retraced_band_has_only_the_two_exterior_caps() {
+        let (a, b, c) = (pos2(20., 50.), pos2(80., 50.), pos2(40., 50.));
+        let straight = build_stroke_band(&[a, b], 10., false, Color32::WHITE);
+        assert!(straight.outer.contains(&pos2(10., 50.)) && straight.outer.contains(&pos2(90., 50.)));
+        for path in [vec![a, b, c], vec![a, c, b, a], vec![c, b, a, c]] {
+            let band = build_stroke_band(&path, 10., false, Color32::WHITE);
+            assert_eq!(band.outer, straight.outer);
+            assert_eq!(band.mesh.vertices, straight.mesh.vertices);
+            assert_eq!(band.mesh.indices, straight.mesh.indices);
+        }
+    }
+
+    #[test]
+    fn thick_filled_artwork_keeps_visible_stripes_across_the_stroke() {
+        let points = [pos2(20., 40.), pos2(100., 40.), pos2(100., 48.), pos2(20., 48.)];
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            hatched_artwork(ui.painter(), &points, &[[0, 1, 2], [0, 2, 3]], 20., Color32::WHITE);
+        });
+        out.textures_delta.clear();
+        let mut crossing = false;
+        for s in out.shapes {
+            match s.shape {
+                Shape::LineSegment { points: [a, b], stroke } => {
+                    assert_eq!(stroke.width, HATCH_STROKE_WIDTH);
+                    crossing |= a.y.min(b.y) < 31. && a.y.max(b.y) > 57.;
+                }
+                Shape::Path(path) => {
+                    assert!(path.closed && path.stroke.width == HATCH_OUTLINE_WIDTH);
+                    assert_eq!(Rect::from_points(&path.points), Rect::from_points(&points).expand(10.));
+                }
+                Shape::Mesh(mesh) => assert!(mesh.vertices.iter().all(|v| v.color.a() < 255)),
+                Shape::Noop => (),
+                _ => panic!("unexpected overlay on hatched artwork"),
+            }
+        }
+        assert!(crossing);
+    }
+
+    #[test]
+    fn collapsed_tab_preserves_the_opening_in_both_windings() {
+        let mut points = [
+            pos2(20., 40.),
+            pos2(60., 40.),
+            pos2(60., 36.),
+            pos2(64., 36.),
+            pos2(64., 40.),
+            pos2(120., 40.),
+            pos2(120., 140.),
+            pos2(20., 140.),
+            pos2(20., 40.),
+        ];
+        for _ in 0..2 {
+            let band = build_stroke_band(&points, 10., true, Color32::WHITE);
+            let center = pos2(70., 92.);
+            assert_eq!(band.holes.len(), 1);
+            assert!(point_in_ring(center, &band.holes[0]));
+            assert!(!point_in_ring(pos2(62., 38.), &band.holes[0]));
+            let count = polygon_hatch_strokes(&band.outer, &band.holes, Rect::from_points(&band.outer), |[a, b]| {
+                assert!(point_segment_distance_sq(center, a, b) > 35_f32.powi(2));
+            });
+            assert!((1..=MAX_HATCH_STROKES_PER_PRIMITIVE).contains(&count));
+            points.reverse();
         }
     }
 

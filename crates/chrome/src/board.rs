@@ -1203,18 +1203,7 @@ pub fn footprint_in_bounds_with_reference_state(
         let color = copper_emphasis(base, (!graphic_hatched && (selected || highlighted)).then_some(true));
         if graphic_hatched {
             if !graphic.triangles.is_empty() {
-                let physical = graphic.stroke_width.filter(|width| *width > 0.0);
-                let outline = if physical.is_some() { 0.0 } else { crate::preview_style::HATCH_OUTLINE_WIDTH };
-                crate::preview_style::hatched_polygon_with_stroke(
-                    context,
-                    &graphic.points,
-                    &[],
-                    Some(&graphic.triangles),
-                    Stroke::new(outline, color),
-                );
-                if let Some(width) = physical {
-                    physical_stroke(context, &graphic.points, graphic.closed, width, color);
-                }
+                crate::preview_style::hatched_artwork(context, &graphic.points, &graphic.triangles, graphic.stroke_width.unwrap_or_default(), color);
             } else {
                 crate::preview_style::hatched_polyline(context, &graphic.points, graphic.closed, graphic.stroke_width.unwrap_or(width), color);
             }

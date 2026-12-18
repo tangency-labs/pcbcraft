@@ -3994,6 +3994,7 @@ dependencies = [
 name = "pcbcraft-chrome"
 version = "0.3.0"
 dependencies = [
+ "cavalier_contours",
  "egui",
  "egui_extras",
  "pcbcraft-text",
