@@ -4,7 +4,7 @@ const SHEET: &str = include_str!("../../tests/fixtures/altium-synthetic.SchDoc")
 const READER_SHEET: &str = include_str!("../../../altium-ascii/tests/fixtures/reader-connectivity.SchDoc");
 
 #[test]
-fn converts_the_p1_reader_fixture_without_changing_membership() -> Result<(), Box<dyn std::error::Error>> {
+fn converts_the_reader_sheet_with_distinct_contacts_without_changing_membership() -> Result<(), Box<dyn std::error::Error>> {
     use pcbcraft_altium_ascii::schematic_nets::{PinRef, read_schematic_nets};
 
     let expected: BTreeSet<_> = read_schematic_nets(READER_SHEET.as_bytes())?.into_values().collect();
@@ -94,8 +94,7 @@ fn bounded_input_and_single_undoable_import() -> Result<(), Box<dyn std::error::
     session.apply("project.new", &json!({"name":"Previous"}))?;
     let reply = session.execute(IMPORT, &json!({"name":"Synthetic", "text":SHEET}))?;
     assert!(reply["report"].is_array());
-    let revision = session.revision();
-    session.apply("edit.undo", &json!({"expected_revision":revision}))?;
+    session.apply("edit.undo", &Value::Null)?;
     assert!(snapshot(&session)?.symbols().is_empty());
     Ok(())
 }
