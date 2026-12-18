@@ -36,7 +36,7 @@ impl Planner<'_> {
                 if !object.layers.contains(&layer) {
                     continue;
                 }
-                let b = object.contour.bounds();
+                let b = surface_bounds(&object.contour);
                 bounds = Some(match bounds {
                     None => b,
                     Some(acc) => [acc[0].min(b[0]), acc[1].min(b[1]), acc[2].max(b[2]), acc[3].max(b[3])],
@@ -151,7 +151,7 @@ impl Planner<'_> {
         }
         let gap = hard.clearance_nm.max(self.values.clearance_nm);
         let footprint_at = source.position;
-        let fp_bounds = self.footprint_pad_bounds(footprint, pad_layer).unwrap_or(bounds);
+        let fp_bounds = self.footprint_pad_bounds(footprint, pad_layer).unwrap_or_else(|| surface_bounds(&pad_contour));
         let candidate_dirs = directions(request.direction, center, footprint_at);
         if candidate_dirs.is_empty() {
             return refuse("no_direction", format!("{name} is at the footprint origin; choose a direction"));
@@ -168,7 +168,7 @@ impl Planner<'_> {
                     return refuse("geometry", format!("cannot measure the copper boundary of {name}"));
                 };
                 let array_extent = ray_exit(fp_bounds, center, unit);
-                let required = surface_reach_nm(array_extent, pad_extent);
+                let required = surface_reach_nm(center, array_extent, pad_extent);
                 minimum_reach = minimum_reach.min(required);
                 if required > request.reach_nm as f64 {
                     continue;
@@ -362,10 +362,18 @@ fn channel_end(endpoint: Point, direction: [i64; 2], width_nm: i64) -> Point {
     Point { x_nm: endpoint.x_nm + step[0], y_nm: endpoint.y_nm + step[1] }
 }
 
-/// Smallest whole-nanometer limit that includes this exit. Allow for roundoff
-/// when reconstructing the contact distance from a fraction of the probe ray.
-fn surface_reach_nm(array_extent: f64, pad_extent: f64) -> f64 {
-    let roundoff = 8. * f64::EPSILON * array_extent.max(pad_extent);
+/// Measure the array box before spatial-index rounding can add a nanometer
+/// to a placed profile's edge. Primitive contours already use fractional bounds.
+fn surface_bounds(contour: &Contour) -> [f64; 4] {
+    contour.resolved_regions().and_then(|material| material.unrounded_bounds_nm()).unwrap_or_else(|| contour.bounds())
+}
+
+/// Smallest whole-nanometer limit that includes this exit. Placed profiles
+/// subtract board coordinates in mm, so include their scale as well as the
+/// local probe distance when allowing for floating-point roundoff.
+fn surface_reach_nm(center: Point, array_extent: f64, pad_extent: f64) -> f64 {
+    let position = (center.x_nm as f64).abs().max((center.y_nm as f64).abs());
+    let roundoff = 8. * f64::EPSILON * (position + array_extent.max(pad_extent));
     (array_extent - pad_extent - roundoff).max(0.).ceil()
 }
 
@@ -380,9 +388,26 @@ fn escape_pads_includes_exact_rectangular_surface_contacts() {
         let land = Contour::quadrilateral(corners);
         let contact = copper_exit(&land, origin, right).unwrap();
         let edge = ray_exit(land.bounds(), origin, unit(right));
-        assert_eq!(surface_reach_nm(edge, contact), 0.);
-        assert_eq!(surface_reach_nm(edge + 0.25, contact), 1.);
-        assert_eq!(surface_reach_nm(edge + 1., contact), 1.);
+        assert_eq!(surface_reach_nm(origin, edge, contact), 0.);
+        assert_eq!(surface_reach_nm(origin, edge + 0.25, contact), 1.);
+        assert_eq!(surface_reach_nm(origin, edge + 1., contact), 1.);
+    }
+}
+
+/// Cover both a short reconstructed contact and an outward-rounded index envelope.
+#[test]
+fn escape_pads_measures_translated_chamfers_before_envelope_rounding() {
+    use pcbcraft_geometry::planar::Regions;
+    for (x_nm, size) in [(50_000_000, 300_000), (100_000_021, 600_000), (10_000_021, 600_000)] {
+        let center = Point { x_nm, y_nm: 50_000_000 };
+        let local = Regions::chamfered_rectangle([size; 2], 0, 200_000, [true; 4]).unwrap();
+        let placed = local.transform_profile([x_nm, center.y_nm], 0, false).unwrap();
+        let land = Contour::from_regions(placed.into(), center);
+        let edge = ray_exit(surface_bounds(&land), center, unit([1, 0]));
+        let contact = copper_exit(&land, center, [1, 0]).unwrap();
+        assert_eq!(surface_reach_nm(center, edge, contact), 0.);
+        assert_eq!(surface_reach_nm(center, edge + 0.25, contact), 1.);
+        assert_eq!(surface_reach_nm(center, edge + 100_000., contact), 100_000.);
     }
 }
 

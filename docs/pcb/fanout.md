@@ -147,7 +147,9 @@ tries a via. Picks exceeding track, via or board document capacity are refused
 in order.
 `direction`, `max_reach_nm`,
 `width_nm` and via sizes work as above; reach limits the extra distance to
-leave the array or place the via, not the exit track. There is no package-wide
+leave the array or place the via, not the exit track. Surface reach is measured
+along the chosen direction from the last copper contact to the pad array’s
+bounding box. A flush exit needs zero reach. There is no package-wide
 optimization or guarantee of a complete route to the destination.
 
 Review `escape.escaped` and `escape.refused`. For each success, `exit_layer`

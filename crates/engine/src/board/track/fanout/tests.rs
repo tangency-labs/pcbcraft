@@ -414,7 +414,7 @@ fn a_stub_that_misses_an_offset_land_is_refused() {
     let b = board(&s);
     let corner = |x_nm, y_nm| Point { x_nm, y_nm };
     let square = [corner(-250_000, -1_200_000), corner(250_000, -1_200_000), corner(250_000, -700_000), corner(-250_000, -700_000)];
-    set_mounting_land(&mut s, &footprints[0], PadShape::Polygon { points: square.into(), stroke_nm: 0 });
+    set_mounting_land(&mut s, &footprints[0], 500_000, PadShape::Polygon { points: square.into(), stroke_nm: 0 });
     let pads = json!([{"footprint":footprints[0],"pad":"2"}]);
     let reply = run(&mut s, FANOUT_PADS, json!({"board":b,"pads":pads,"direction":"down","dry_run":true}));
     let report = &reply["fanout"];
@@ -424,10 +424,10 @@ fn a_stub_that_misses_an_offset_land_is_refused() {
 }
 
 /// Override the right pad's mounting copper without changing the assigned net.
-fn set_mounting_land(s: &mut Session, footprint: &str, shape: crate::board::definition::PadShape) {
+fn set_mounting_land(s: &mut Session, footprint: &str, size: i64, shape: crate::board::definition::PadShape) {
     use crate::board::padstack::{CopperOverride, CopperSelector, LandGeometry, LayerFeature, OffsetLand, PadStack, SET_PAD_PROPERTIES};
     let mut properties = view(s).pad_properties(footprint, "2").unwrap().effective.clone();
-    let geometry = LandGeometry { width_nm: 500_000, height_nm: 500_000, rotation: 0, shape, corner_radius_nm: 0 };
+    let geometry = LandGeometry { width_nm: size, height_nm: size, rotation: 0, shape, corner_radius_nm: 0 };
     let land = OffsetLand { geometry, offset: Point { x_nm: 0, y_nm: 0 } };
     properties.pad_stack = Some(Box::new(PadStack {
         copper: vec![CopperOverride { layer: CopperSelector::Mounting, feature: LayerFeature::Shape { land } }],
@@ -438,13 +438,13 @@ fn set_mounting_land(s: &mut Session, footprint: &str, shape: crate::board::defi
 
 /// The cardinal ray leaves both copper and the array at the same edge.
 #[test]
-fn escape_pads_keeps_a_short_surface_escape_on_a_chamfered_land() {
+fn escape_pads_keeps_a_zero_reach_surface_escape_on_a_translated_chamfered_land() {
     use crate::board::definition::PadShape;
-    let (mut s, footprints) = decoupling_board();
+    let (mut s, footprints) = decoupling_board_at(100_000_021, 110_000_000);
     let shape = PadShape::ChamferedRectangle { rounding_ppm: 0, chamfer_ppm: 200_000, chamfered: [true; 4], offset_nm: 0 };
-    set_mounting_land(&mut s, &footprints[0], shape);
+    set_mounting_land(&mut s, &footprints[0], 600_000, shape);
     let pads = json!([{"footprint":footprints[0],"pad":"2"}]);
-    let params = json!({"board":board(&s),"pads":pads,"direction":"right","max_reach_nm":100000,"dry_run":true});
+    let params = json!({"board":board(&s),"pads":pads,"direction":"right","max_reach_nm":0,"dry_run":true});
     let reply = run(&mut s, ESCAPE_PADS, params);
     assert_eq!(reply["escape"]["refused"], json!([]), "{reply}");
     assert_eq!(reply["escape"]["escaped"].as_array().unwrap().len(), 1);
