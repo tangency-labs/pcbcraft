@@ -2,8 +2,8 @@
 //! separate enabling for live and full checks. Each rule keeps a stable UUID across edits. Rules
 //! live beside the net-class catalog, so class rules can be authored before a board exists.
 //!
-//! This module stores and edits rules only. Choosing a winner among matching rules, explaining the
-//! choice and reporting rule ids on check results are separate resolver and checker concerns.
+//! Unary resolution ranks enabled matches by scope, priority and finally stable identity.
+//! Applying the result to routing and checks is separate from inspecting the winner.
 use crate::{CommandError, Project, Session, net_classes::Property};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -66,7 +66,7 @@ impl<'de> Deserialize<'de> for Enabled {
 pub const MAX_SCOPE_IDS: usize = 256;
 
 /// The objects a rule applies to: the AND of its present terms; each term is an OR of its ids. An
-/// empty scope is the whole project. Later terms (layers, nets, part groups, regions) are added
+/// empty scope is the whole project. Later terms (layers, part groups, regions) are added
 /// as further optional fields.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Scope {
@@ -76,6 +76,9 @@ pub struct Scope {
     /// Objects whose net belongs to any of these net classes, as ascending class UUIDs.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub net_classes: Option<Vec<Uuid>>,
+    /// Objects on any of these persistent project nets, as ascending UUIDs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nets: Option<Vec<Uuid>>,
 }
 
 impl<'de> Deserialize<'de> for Scope {
@@ -87,9 +90,11 @@ impl<'de> Deserialize<'de> for Scope {
             boards: Option<Vec<Uuid>>,
             #[serde(default, deserialize_with = "crate::persistence::present")]
             net_classes: Option<Vec<Uuid>>,
+            #[serde(default, deserialize_with = "crate::persistence::present")]
+            nets: Option<Vec<Uuid>>,
         }
-        let Raw { boards, net_classes } = object(deserializer)?;
-        Ok(Self { boards, net_classes })
+        let Raw { boards, net_classes, nets } = object(deserializer)?;
+        Ok(Self { boards, net_classes, nets })
     }
 }
 
@@ -103,12 +108,16 @@ pub enum Level {
     Board,
     /// Objects selected through a class set.
     Class,
+    /// Objects selected by persistent net identity.
+    Net,
 }
 
 impl Scope {
     /// The specificity level of this scope; a resolver compares levels before priorities.
     pub fn level(&self) -> Level {
-        if self.net_classes.is_some() {
+        if self.nets.is_some() {
+            Level::Net
+        } else if self.net_classes.is_some() {
             Level::Class
         } else if self.boards.is_some() {
             Level::Board
@@ -124,7 +133,7 @@ impl Scope {
 
     /// Put set terms in canonical order; repeated ids are left for validation to refuse.
     fn normalize(&mut self) {
-        for ids in [&mut self.boards, &mut self.net_classes].into_iter().flatten() {
+        for ids in [&mut self.boards, &mut self.net_classes, &mut self.nets].into_iter().flatten() {
             ids.sort();
         }
     }
@@ -137,12 +146,20 @@ impl Scope {
         if let Some(classes) = &self.net_classes {
             check_ids("net-class", classes)?;
         }
+        if let Some(nets) = &self.nets {
+            check_ids("net", nets)?;
+        }
         Ok(())
     }
 
     /// A present term is nonempty, bounded, ascending without repeats and names existing objects.
     fn validate(&self, project: &Project) -> Result<(), String> {
         self.validate_shape()?;
+        if let Some(nets) = &self.nets
+            && let Some(missing) = nets.iter().find(|net| project.net_registry.canonical_record(**net).is_none())
+        {
+            return Err(format!("Rule scope names an unknown net {missing}."));
+        }
         if let Some(boards) = &self.boards
             && let Some(missing) = boards.iter().find(|board| !project.boards().any(|view| view.target.board == **board))
         {
@@ -386,7 +403,7 @@ pub(crate) fn draft_schema() -> Value {
         "properties":{
             "name":{"type":"string","minLength":1,"maxLength":200},
             "kind":{"type":"string","enum":kinds},
-            "scope":{"type":"object","properties":{"boards":scope_set_schema(),"net_classes":scope_set_schema()},"additionalProperties":false},
+            "scope":{"type":"object","properties":{"boards":scope_set_schema(),"net_classes":scope_set_schema(),"nets":scope_set_schema()},"additionalProperties":false},
             "value_nm":{"type":"integer","minimum":min_value,"maximum":max_value},
             "priority":{"type":"integer","minimum":0,"maximum":u32::MAX},
             "enabled":{"type":"object","properties":{"live":{"type":"boolean"},"full":{"type":"boolean"}},"required":["live","full"],"additionalProperties":false}
@@ -404,6 +421,10 @@ pub(crate) fn parse_draft(value: &Value) -> Result<Draft, String> {
     draft.validate_fields()?;
     Ok(draft)
 }
+
+mod resolve;
+pub use resolve::Mode;
+pub(crate) use resolve::{parse_query, query_schema};
 
 impl Project {
     /// The project's rules in ascending identity order.
@@ -464,8 +485,13 @@ impl Session {
     }
 
     /// Return the project's rules and the current revision, without changing history.
-    pub(crate) fn design_rule_query(&self) -> Result<Value, CommandError> {
+    pub(crate) fn design_rule_query(&self, params: &Value) -> Result<Value, CommandError> {
         let project = self.open_project()?;
+        if let Some(value) = params.get("resolve") {
+            let query = parse_query(value).map_err(CommandError::InvalidParams)?;
+            let winner = project.resolve_design_rule(query.board, query.net, query.kind, query.mode)?;
+            return Ok(json!({"revision":self.revision(),"winner":winner,"level":winner.map(|rule| rule.scope.level())}));
+        }
         Ok(json!({"revision":self.revision(),"rules":project.design_rules()}))
     }
 }

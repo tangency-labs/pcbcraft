@@ -406,6 +406,8 @@ fn explicit_null_selectors_and_positional_arrays_are_refused() {
         assert!(!decode_documents(&changed).unwrap_err().is_empty());
     };
     for bad_scope in [
+        json!({"nets":null}),
+        json!({"nets":[Uuid::from_u128(9)]}),
         json!({"boards":null}),
         json!({"net_classes":null}),
         json!({"boards":[board],"net_classes":null}),
@@ -444,13 +446,14 @@ fn discovery_schema_and_param_checks_match_every_kind_and_scope_bound() {
     let update_cmd = crate::command(UPDATE).unwrap();
     let snapshot: Value = serde_json::from_str(include_str!("../../../../docs/schemas/command-contracts.json")).unwrap();
 
+    assert_eq!(snapshot["commands"][INSPECT]["params"]["properties"]["resolve"], query_schema());
     for (cmd_id, cmd) in [(CREATE, create_cmd), (UPDATE, update_cmd)] {
         let contract = crate::command_api::contract_of(&cmd.to_json());
         let published = &contract["params"]["properties"]["definition"];
         let committed = &snapshot["commands"][cmd_id]["params"]["properties"]["definition"];
         assert_eq!(published, &draft_schema());
         assert_eq!(published, committed);
-        for term in ["boards", "net_classes"] {
+        for term in ["boards", "net_classes", "nets"] {
             for schema in [&published["properties"]["scope"]["properties"][term], &committed["properties"]["scope"]["properties"][term]] {
                 assert_eq!(schema["minItems"], json!(1));
                 assert_eq!(schema["maxItems"], json!(MAX_SCOPE_IDS));
@@ -494,7 +497,7 @@ fn discovery_schema_and_param_checks_match_every_kind_and_scope_bound() {
     let at_limit: Vec<Uuid> = (1..=MAX_SCOPE_IDS as u128).map(Uuid::from_u128).collect();
     let over_limit: Vec<Uuid> = (1..=(MAX_SCOPE_IDS as u128 + 1)).map(Uuid::from_u128).collect();
     let duplicate = vec![Uuid::from_u128(1), Uuid::from_u128(1)];
-    for term in ["boards", "net_classes"] {
+    for term in ["boards", "net_classes", "nets"] {
         for accepted in [&one, &at_limit] {
             let params = json!({"expected_revision":session.revision(),"definition":definition("Scope", "clearance_nm", json!({term:accepted}), 0)});
             assert!(crate::check_params(create_cmd, &params).is_ok(), "{term} len={}", accepted.len());

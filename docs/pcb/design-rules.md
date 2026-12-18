@@ -10,10 +10,10 @@ Copy and Cut leave design rules in the source project. Schematic fragments,
 board circuits and reusable blocks do not carry them. A project created from
 a template keeps its rules, with board selectors pointing to the copied boards.
 
-This page describes the rule record, its commands and its storage. Choosing a
-winner among rules that match the same object, explaining that choice, and
-reporting rule ids on check results are separate work. Until that
-work lands, routing and checks do not read these rules.
+Use `rules.inspect` to find the winning rule for one dimension on one board
+object. This lookup does not combine rules for pairs of objects or change
+routing and design checks; those consumers still use their existing defaults
+and class resolution.
 
 ## The rule record
 
@@ -37,17 +37,34 @@ A scope is the AND of its present terms. Each set term is an OR of its ids.
 | (none: `{}`) | Every object in the project | project |
 | `boards` | Objects on any listed board | board |
 | `net_classes` | Objects whose net belongs to any listed class | class |
+| `nets` | Objects on any listed persistent net | net |
 
-A `boards` list holds 1–256 board UUIDs of the project, and a `net_classes`
-list 1–256 existing class UUIDs, each once. Commands sort them; saved files
-keep them in ascending order. A scope with both terms selects objects on the
-listed boards whose net is in a listed class. Later terms (layers and layer
-groups, nets and other objects, part groups, regions) are added as further
-optional fields, so a saved rule keeps its meaning when they arrive.
+Each list holds 1–256 distinct UUIDs from the corresponding project catalog.
+Commands sort them; saved files keep them in ascending order. A scope with
+all three terms selects objects on a listed board whose persistent net is
+listed and belongs to a listed class. A retired net's saved UUID stays in
+the scope; the rule does not silently transfer to its successors.
+
+## Finding the winner
+
+```json
+{"command":"rules.inspect","params":{"resolve":{"board":"<board UUID>",
+ "net":"<persistent net UUID>","kind":"clearance_nm","mode":"live"}}}
+```
+
+Use `live` or `full` to choose the enable flag. The board must exist. If you
+supply a net it must be active; the lookup reads its current class bindings.
+Omit `net` for an object without a persistent net: only project and board
+rules can match. Of the enabled matches of the requested kind, the highest
+level wins: net beats class, class beats board, and board beats project.
+The most specific term determines the level, regardless of list length or
+additional terms. Within a level, the highest priority wins, then the lowest
+rule UUID. The result contains `revision`, the complete `winner` rule and its
+`level`. With no match, `winner` and `level` are both null.
 
 ## Commands
 
-The commands take no `board`; a board is named only in a scope. Each edit
+Edits name boards only in a scope. Each edit
 takes `expected_revision` and is one undo step. A refused edit changes nothing.
 
 - `rules.create` takes `definition`: an object with `name`, `kind`, `scope`,
@@ -57,8 +74,8 @@ takes `expected_revision` and is one undo step. A refused edit changes nothing.
 - `rules.update` takes the `rule` UUID and a complete replacement
   `definition`. An update that changes nothing adds no history.
 - `rules.remove` takes the `rule` UUID.
-- `rules.inspect` takes no parameters and returns `revision` and `rules`, in
-  ascending UUID order. Read-only sessions can run it. Project inspection also
+- `rules.inspect` without `resolve` returns `revision` and `rules`, in
+  ascending UUID order. Both forms work in read-only sessions. Project inspection also
   lists the project's `design_rules`.
 
 ```json

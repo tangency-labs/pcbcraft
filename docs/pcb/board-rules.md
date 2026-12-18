@@ -225,7 +225,7 @@ the same intent. The legacy diagnostic single-document encoder refuses to discar
 rules. This slice does not change the project, board-folder or archive layout.
 
 Scoped [design rules](design-rules.md), with a stable id, a kind, a project,
-board or net-class scope, a priority and live/full enabling, are saved in the
+board, net-class or persistent-net scope, a priority and live/full enabling, are saved in the
 project beside the net classes; they do not change these defaults.
 
 The [net-class catalog and explicit-set resolver](../formats/net-classes.md) are available
