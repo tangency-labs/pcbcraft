@@ -1932,7 +1932,7 @@ impl PcbApp {
             drc_area.min.y = drc_area.min.y.max(panels[2].bottom().max(router.bottom()) + if compact { 0. } else { 8. });
             // In Compact it also follows a right-docked Selection filters card instead of overlapping it.
             let drc_area = follow(drc_area, [on_side(&self.views.active.panels, FILTERS, Position::Right, filters_rect)], compact);
-            let revision = self.session.revision();
+            let target = self.views.active.board.target;
             let view = self.views.active.id();
             if self.views.active.board.drc.refresh_hidden_layers_hint(
                 &self.session,
@@ -1941,7 +1941,7 @@ impl PcbApp {
             ) {
                 ui.ctx().request_repaint();
             }
-            match self.views.active.board.drc.show(ui, drc_area, revision, self.preferences.units, view) {
+            match self.views.active.board.drc.show(ui, drc_area, &self.session, target, self.preferences.units, view) {
                 crate::board_drc::Action::Focus { at, board, index } => {
                     self.focus_drc_finding(at, board, index);
                     self.repaint_editors(ui.ctx());
