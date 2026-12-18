@@ -35,6 +35,12 @@ uses GitHub's API to match the open PR to the source branch and exact revision.
 It reads PR metadata without checking out contributor code or using CI
 artifacts. New and reopened issues trigger triage directly.
 
+When PR CI is requested for a non-label event, the **Clear follow-up label**
+workflow uses the same API lookup to remove `review: needs follow-up` from open,
+non-draft PRs whose timeline shows a `ReadyForReviewEvent` after the last time
+that label was applied. It never checks out contributor code or uses CI
+artifacts.
+
 Windows and macOS tests, browser packaging, WASI, doctests and the opt-in performance harness do
 not run on ordinary PR events, even after approval. Removing `approved-for-ci`
 returns later pushes to quick feedback. Adding it enables affected native tests;

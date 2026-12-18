@@ -1,0 +1,146 @@
+name: Clear follow-up label
+
+on:
+  # Run this trusted workflow when PR CI is requested, including from public forks.
+  workflow_run:
+    workflows: [CI]
+    types: [requested]
+
+permissions: {}
+
+jobs:
+  clear-label:
+    if: github.event.workflow_run.event == 'pull_request' && !endsWith(github.event.workflow_run.display_title, ' (labels)')
+    concurrency:
+      group: ${{ github.event.workflow_run.head_repository.id && format('clear-followup-label-{0}-{1}', github.event.workflow_run.head_repository.id, github.event.workflow_run.head_branch) || format('clear-followup-label-skip-{0}', github.run_id) }}
+      cancel-in-progress: false
+    permissions:
+      pull-requests: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Remove review follow-up label
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import time
+          from urllib.parse import quote
+
+          LABEL = "review: needs follow-up"
+          TRANSIENT_STATUSES = {"429", "500", "502", "503", "504"}
+          QUERY = """
+            query($owner: String!, $name: String!, $number: Int!) {
+              repository(owner: $owner, name: $name) {
+                pullRequest(number: $number) {
+                  state isDraft
+                  labels(first: 100) { nodes { name } }
+                  timelineItems(last: 100, itemTypes: [LABELED_EVENT, READY_FOR_REVIEW_EVENT]) {
+                    nodes { __typename ... on LabeledEvent { label { name } } ... on ReadyForReviewEvent { __typename } }
+                  }
+                }
+              }
+            }
+          """
+
+          def pull_request_for_run(event, repository):
+              """Resolve a unique, still-open PR for this CI run's exact source."""
+              run = event["workflow_run"]
+              if run["event"] != "pull_request" or run["path"] != ".github/workflows/ci.yml":
+                  return None
+              source = run.get("head_repository")
+              branch = run.get("head_branch")
+              owner_login = ((source or {}).get("owner") or {}).get("login")
+              if not source or not branch or not owner_login:
+                  return None
+              # Fork runs can have an empty pull_requests list. Query the base repo by head.
+              # Treat the branch as an API parameter; never check out or use PR artifacts.
+              head = f"{owner_login}:{branch}"
+              result = subprocess.run(
+                  ["gh", "api", "-X", "GET", f"repos/{repository}/pulls",
+                   "-f", "state=open", "-f", f"head={head}", "-F", "per_page=100"],
+                  stdout=subprocess.PIPE, text=True, check=True,
+              )
+              candidates = json.loads(result.stdout)
+              if len(candidates) >= 100:
+                  return None
+              associated = {pr["number"] for pr in (run.get("pull_requests") or [])}
+              matches = [
+                  pr for pr in candidates
+                  if pr["state"] == "open"
+                  and pr["base"]["repo"]["id"] == event["repository"]["id"]
+                  and (pr["head"].get("repo") or {}).get("id") == source["id"]
+                  and pr["head"]["ref"] == branch
+                  and pr["head"]["sha"] == run["head_sha"]
+                  and (not associated or pr["number"] in associated)
+              ]
+              return matches[0] if len(matches) == 1 else None
+
+          def label_to_clear(pr):
+              """Return the matched label name only when ReadyForReviewEvent follows the last add."""
+              if pr.get("state") != "OPEN" or pr.get("isDraft") is not False:
+                  return None
+              labels = (pr.get("labels") or {}).get("nodes") or []
+              matched = next((n["name"] for n in labels if n and (n.get("name") or "").lower() == LABEL.lower()), None)
+              if matched is None:
+                  return None
+              clear = False
+              for node in (pr.get("timelineItems") or {}).get("nodes") or []:
+                  if not node:
+                      continue
+                  if node.get("__typename") == "LabeledEvent":
+                      if ((node.get("label") or {}).get("name") or "").lower() == LABEL.lower():
+                          clear = False
+                  elif node.get("__typename") == "ReadyForReviewEvent":
+                      clear = True
+              return matched if clear else None
+
+          def remove_label(repository, number, label_name):
+              endpoint = f"repos/{repository}/issues/{number}/labels/{quote(label_name, safe='')}"
+              for attempt in range(2):
+                  result = subprocess.run(["gh", "api", "--method", "DELETE", endpoint], capture_output=True, text=True)
+                  if result.returncode == 0:
+                      print(f"Removed label {label_name!r} from PR #{number}.")
+                      return True
+                  statuses = re.findall(r"(?:^gh: |\()HTTP (\d{3})(?:\)|$)", result.stderr, flags=re.MULTILINE)
+                  status = statuses[-1] if statuses else ""
+                  if status == "404":
+                      print(f"Label {label_name!r} was already absent on PR #{number} (HTTP 404).")
+                      return False
+                  if attempt == 0 and status in TRANSIENT_STATUSES:
+                      time.sleep(2)
+                      continue
+                  raise SystemExit(result.stderr.strip() or f"Failed to remove label from PR #{number} (exit {result.returncode}).")
+
+          def main():
+              repository = os.environ.get("GITHUB_REPOSITORY", "")
+              if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository) or ".." in repository:
+                  raise SystemExit(f"Invalid GITHUB_REPOSITORY: {repository!r}")
+              with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as source:
+                  event = json.load(source)
+              pr = pull_request_for_run(event, repository) if "workflow_run" in event else None
+              if pr is None:
+                  print("No unique open pull request matched the CI run.")
+                  return
+              number = int(pr["number"])
+              owner, name = repository.split("/", 1)
+              raw = subprocess.check_output(
+                  ["gh", "api", "graphql", "-f", f"query={QUERY}",
+                   "-f", f"owner={owner}", "-f", f"name={name}", "-F", f"number={number}"],
+                  text=True,
+              )
+              payload = json.loads(raw)
+              pr_data = ((payload.get("data") or {}).get("repository") or {}).get("pullRequest")
+              if payload.get("errors") or not pr_data:
+                  raise SystemExit(f"Failed to read PR #{number} metadata from GraphQL.")
+              matched = label_to_clear(pr_data)
+              if matched is not None:
+                  remove_label(repository, number, matched)
+
+          if __name__ == "__main__":
+              main()
+          PY
