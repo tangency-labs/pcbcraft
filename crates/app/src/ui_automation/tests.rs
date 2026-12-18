@@ -1342,7 +1342,8 @@ fn named_input_moves_a_sheet_pin_by_its_menu_and_by_a_drag() {
 /// Wait for a named click's accepted UI pass before inspecting or sending more input.
 fn click_handle(h: &mut Harness<'_, PcbApp>, handle: &str) {
     command(h, "ui.click", json!({"window":0,"target":{"handle":handle}})).unwrap();
-    assert_eq!(finish(h)["state"], "completed");
+    let result = finish(h);
+    assert_eq!(result["state"], "completed", "clicking {handle}: {result}");
     h.run();
 }
 
@@ -1772,6 +1773,8 @@ fn named_reference_copper_check_locates_and_rejects_a_stale_fill() {
     let deadline = Instant::now() + Duration::from_secs(5);
     while command(&mut h, "ui.at", json!({"window":0,"handle":witness})).is_err() {
         assert!(Instant::now() < deadline, "Matching witness did not appear");
+        // The unfolded group can open below the card's visible body; scroll it into view.
+        let _ = command(&mut h, "ui.scroll", json!({"window":0,"target":{"handle":section},"delta_x":0,"delta_y":-60}));
         tick(&mut h);
     }
     h.get_by_label("Copper groups include modeled pad, track, via or arc copper.");
@@ -1973,7 +1976,7 @@ fn named_board_actions_refill_zones() {
             click_handle(&mut h, "tab:Layout");
             if from_menu {
                 click_handle(&mut h, "toolbar:Route:menu");
-                assert!(command(&mut h, "ui.at", json!({"window":0,"handle":"toolbar:Route:menu:Pair"})).unwrap_err().contains("disabled"));
+                assert!(command(&mut h, "ui.at", json!({"window":0,"handle":"toolbar:Route:menu:Tune"})).unwrap_err().contains("disabled"));
                 command(&mut h, "ui.key", json!({"window":0,"key":"Escape"})).unwrap();
                 assert_eq!(finish(&mut h)["state"], "completed");
                 h.run();
@@ -4108,7 +4111,7 @@ fn named_model_binding_is_chosen_aligned_and_cleared_through_ui_handles() {
 
     click_handle(&mut h, &format!("{model}:browse"));
     let choice = "part_reference_picker:choice:bodies/header-body/r1";
-    assert_eq!(names(&mut h, "part_reference_picker:choice:"), [choice]);
+    assert_eq!(names(&mut h, "part_reference_picker:choice:bodies/"), [choice]);
     click_handle(&mut h, choice);
     click_handle(&mut h, "part_reference_picker:primary");
     let body: Reference = serde_json::from_value(json!({"library":"bodies","id":"header-body","revision":1})).unwrap();
@@ -4129,6 +4132,49 @@ fn named_model_binding_is_chosen_aligned_and_cleared_through_ui_handles() {
     assert!(!names(&mut h, &format!("{model}:")).contains(&format!("{model}:rotation_z")));
     click_handle(&mut h, &format!("{model}:clear"));
     assert_eq!(binding(&h), None);
+}
+
+/// Route › Pair is a live target: the Route menu row arms the tool, its width and gap are named
+/// ribbon fields that take typed values, the pair canvas menu names its Finish and Switch layer
+/// rows, and its Cancel disarms the tool without editing the project.
+#[test]
+fn named_route_pair_tool_and_its_size_fields() {
+    let mut h = crate::tests::fill_harness();
+    h.set_size(egui::vec2(1600., 850.));
+    let ctx = h.ctx.clone();
+    h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    h.state_mut().automation.observing = true;
+    h.run();
+    click_handle(&mut h, "tab:Layout");
+    let view = h.state().views.active.id().0;
+    let revision = h.state().session.revision();
+    click_handle(&mut h, "toolbar:Route:menu");
+    click_handle(&mut h, "toolbar:Route:menu:Pair");
+    assert!(h.state().views.active.board.tracks.pair.tool);
+
+    let prefix = format!("routing_size:{view}:pair_");
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":prefix})).unwrap();
+    let names: Vec<_> = handles["handles"].as_array().unwrap().iter().filter_map(|target| target["name"].as_str()).collect();
+    for field in ["width", "gap", "radius"] {
+        assert!(names.contains(&format!("{prefix}{field}").as_str()), "{handles}");
+    }
+    replace_named_text(&mut h, &format!("{prefix}gap"), "0.3 mm");
+    command(&mut h, "ui.key", json!({"window":0,"key":"Enter"})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    h.run();
+    assert_eq!(h.state().views.active.board.tracks.pair.size(crate::board_tracks::pair::Size::Gap), 300_000);
+
+    command(&mut h, "ui.click", json!({"window":0,"button":"right","target":{"handle":format!("canvas:{view}")}})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    h.run();
+    let finish_pair = format!("canvas_menu:{view}:route_pair:Finish pair");
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":finish_pair})).unwrap_err().contains("disabled"));
+    // Switch layer is a named row too, enabled only while a pair route is in progress.
+    let switch_layer = format!("canvas_menu:{view}:route_pair:Switch layer");
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":switch_layer})).unwrap_err().contains("disabled"));
+    click_handle(&mut h, &format!("canvas_menu:{view}:route_pair:Cancel"));
+    assert!(!h.state().views.active.board.tracks.pair.tool);
+    assert_eq!(h.state().session.revision(), revision);
 }
 
 /// The board Net Inspector's ratsnest eyes and the board context menu's ratsnest rows are live
@@ -4184,4 +4230,33 @@ fn named_ratsnest_net_controls_reach_the_view_filter() {
     assert!(!h.state().views.active.board.ratsnest_nets.hides(Some(net)));
     assert!(h.state().views.active.board.ratsnest_nets.hides(Some(nets[1].0)));
     assert_eq!(h.state().session.inspect(), before);
+}
+
+/// Run inside the isolated desktop logger test so UI input cannot affect other tests.
+pub(crate) fn exercise_diagnostic_controls(h: &mut Harness<'_, PcbApp>) {
+    h.state_mut().automation.observing = true;
+    h.run();
+    const PREFIX: &str = "dialog:report_issue:diagnostics";
+    click_handle(h, PREFIX);
+    let listed = command(h, "ui.handles", json!({"window":0,"prefix":PREFIX})).unwrap();
+    for action in ["file", "stderr", "review", "copy", "export", "clear"] {
+        assert!(listed["handles"].as_array().unwrap().iter().any(|t| t["name"] == format!("{PREFIX}:{action}")), "{listed}");
+    }
+    click_handle(h, &format!("{PREFIX}:stderr"));
+    click_handle(h, &format!("{PREFIX}:stderr:warn"));
+    // The settings worker temporarily disables the level controls and shows a
+    // status row above Review. Wait for the final layout before aiming the click.
+    let deadline = Instant::now() + std::time::Duration::from_secs(3);
+    let stderr = format!("{PREFIX}:stderr");
+    loop {
+        h.step();
+        let controls = command(h, "ui.handles", json!({"window":0,"prefix":stderr})).unwrap();
+        if controls["handles"].as_array().unwrap().iter().any(|t| t["name"] == stderr && t["enabled"] == true) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "logging settings did not settle: {controls}");
+    }
+    h.run();
+    assert!(listed["handles"].as_array().unwrap().iter().any(|t| t["name"] == format!("{PREFIX}:clear") && t["enabled"] == false));
+    click_handle(h, &format!("{PREFIX}:review"));
 }

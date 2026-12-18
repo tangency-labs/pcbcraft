@@ -10,6 +10,8 @@ use serde_json::{Value, json};
 use std::{collections::BTreeSet, sync::Arc};
 use uuid::Uuid;
 
+pub mod reshape;
+
 /// Create zone intent and promote an eligible net in one transaction.
 pub const ADD_ZONE: &str = "pcb.add_zone";
 /// Replace the addressed zone properties while retaining its UUID.
@@ -165,7 +167,7 @@ impl SettingWarning {
     pub fn message(self) -> &'static str {
         match self {
             Self::MinWidthExceedsSpokeWidth => {
-                "Minimum width is larger than the zone's spoke width, so the fill can remove thermal spokes that no wider pad or footprint override covers. A spoke up to 6 µm narrower than the minimum width can survive when the fill retries an island."
+                "Minimum copper width is larger than the zone's spoke width, so the fill can remove thermal spokes that no wider pad or footprint override covers. A spoke up to 6 µm narrower than the minimum width can survive when the fill retries an island."
             }
         }
     }

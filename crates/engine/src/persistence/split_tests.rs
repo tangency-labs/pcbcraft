@@ -97,6 +97,26 @@ fn bare_board_migrates_to_current_folder_and_archive_bytes() {
     assert_eq!(encode_documents(decode_documents(&first_save).unwrap()).unwrap(), first_save);
 }
 
+/// The split and packed readers accept exactly the byte limit and refuse the first extra
+/// byte. Padding a valid document with whitespace does not change its canonical encoding.
+#[test]
+fn split_document_byte_boundary_is_inclusive() {
+    let canonical = documents(&session());
+    let mut documents = canonical.clone();
+    documents.get_mut(ENTRY_POINT).unwrap().resize(MAX_DOCUMENT_BYTES, b' ');
+    assert_eq!(encode_documents(decode_documents(&documents).unwrap()).unwrap(), canonical);
+    for prefix in ["", "wrapped/"] {
+        let archive = zip_files(&documents, prefix, false);
+        assert_eq!(encode_documents(decode_packed(&archive).unwrap().project).unwrap(), canonical);
+    }
+    documents.get_mut(ENTRY_POINT).unwrap().push(b' ');
+    assert_eq!(decode_documents(&documents).unwrap_err(), "project.json: document exceeds its size limit");
+    for prefix in ["", "wrapped/"] {
+        let archive = zip_files(&documents, prefix, false);
+        assert_eq!(decode_packed(&archive).err().unwrap(), format!("{prefix}project.json: ZIP payload exceeds its size limit"));
+    }
+}
+
 /// Split and legacy forms retain identities, pin mappings, wire geometry and sheet names.
 /// The oldest split fixture opens; its entry point with the preceding format is refused.
 #[test]
@@ -663,7 +683,7 @@ fn newer_document_formats_are_refused_as_newer() {
     let newest = |path: &str| match path {
         ENTRY_POINT => super::documents::PAGE_REFERENCE_PROJECT_FORMAT,
         path if path.ends_with("/instances.json") => CURRENT_INSTANCES_FORMAT,
-        path if path.ends_with("/board.json") => super::documents::PARALLEL_RUN_BOARD_FORMAT,
+        path if path.ends_with("/board.json") => super::documents::PAIR_MEMBER_BOARD_FORMAT,
         path if path.starts_with("sheets/") => super::documents::DRAWING_LOCK_SHEET_FORMAT,
         path if path.starts_with("library/symbols/") => crate::library::SYMBOL_FORMAT_V11,
         path if path.starts_with("library/footprints/") => *crate::board::definition::FORMATS.last().unwrap(),
@@ -698,7 +718,7 @@ fn newer_document_formats_are_refused_as_newer() {
         value["format"] = json!("pcbcraft-board/99");
         value["field_from_the_future"] = json!(true);
     });
-    assert_eq!(decode_documents(&extended).unwrap_err(), newer(&board, "pcbcraft-board/99", super::documents::PARALLEL_RUN_BOARD_FORMAT));
+    assert_eq!(decode_documents(&extended).unwrap_err(), newer(&board, "pcbcraft-board/99", super::documents::PAIR_MEMBER_BOARD_FORMAT));
 
     // Retired or skipped older numbers keep their own refusal.
     let mut skipped = saved.clone();
@@ -1473,6 +1493,7 @@ fn shared_definition_padstack_scan_runs_once_per_board_pass() {
             opposite_copper: None,
             pad_stack: None,
             process: None,
+            finished_hole: None,
         })
         .collect();
     let ordinary_def = Arc::new(FootprintDefinition {
@@ -1550,6 +1571,7 @@ fn shared_definition_padstack_scan_runs_once_per_board_pass() {
                     ..PadStack::default()
                 })),
                 process: None,
+                finished_hole: None,
             },
             RectPad {
                 number: "2".into(),
@@ -1566,6 +1588,7 @@ fn shared_definition_padstack_scan_runs_once_per_board_pass() {
                 opposite_copper: None,
                 pad_stack: None,
                 process: None,
+                finished_hole: None,
             },
         ],
         non_plated_holes: Vec::new(),

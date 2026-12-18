@@ -7,6 +7,7 @@ use crate::board::{
 use std::io::Read as _;
 
 mod circular;
+mod hole_tolerance;
 
 /// Two identical lands exercise aperture reuse as their placement rotates and flips.
 fn aperture_fixture(shape: PadShape, width: i64, height: i64, pad_rotation: u16, rotation: u16, bottom: bool) -> Session {
@@ -106,7 +107,7 @@ fn aperture_fixture_with_radii_and_pitch(
 
 /// Build a physical package with an explicit corner radius per pad and optional non-plated
 /// holes through normal editor transactions.
-fn footprint_fixture(
+pub(super) fn footprint_fixture(
     pads: &[(PadShape, i64, i64, u16, i64)],
     (rotation, bottom): (u16, bool),
     (offset, pitch): (Point, Point),
@@ -120,7 +121,7 @@ fn footprint_fixture(
 
 /// Shared footprint-fixture builder supporting explicit pad radii, non-plated holes and
 /// optional authored graphics or pad labels before pinning and placing the library item.
-fn build_footprint_fixture(
+pub(super) fn build_footprint_fixture(
     pads: &[(PadShape, i64, i64, u16, i64)],
     (rotation, bottom): (u16, bool),
     (offset, pitch): (Point, Point),
@@ -543,7 +544,7 @@ fn gerber_x3_omits_dnp_and_uses_generic_placement_rows() {
 /// Author the read-back fixture through shared commands: a rotated bottom part with its own
 /// lands and circular courtyard, a fitted top 0402, and a placed 0402 marked do not populate.
 /// The authored origin is offset from every placement, exercising both axes of the Y-up frame.
-fn round_trip_fixture() -> Result<Session, Box<dyn std::error::Error>> {
+pub(super) fn round_trip_fixture() -> Result<Session, Box<dyn std::error::Error>> {
     use crate::{
         authoring::{Action, Primitive},
         board::definition::Artwork,
@@ -1792,6 +1793,61 @@ fn rounded_pad_macros_handle_point_and_line_cores() {
             assert_eq!(aperture.strips, [(2, start, end)]);
         }
     }
+}
+
+/// A chamfered rectangle with rounded corners is analytic pad material: the writer gives each
+/// land one SMD pad region whose rounded corners are multi-quadrant arcs (§4.10.2 allows G02
+/// and G03 in a region). Manufacturing reads that package back, draws both pads' area within
+/// the arc flattening and credits each pad's copper to its pin; the connectivity check of the
+/// package matches the board, and an export with assembly layers is accepted.
+#[test]
+fn rounded_chamfered_pad_regions_read_back_through_manufacturing() {
+    let (size_nm, rounding_ppm, chamfer_ppm, chamfered) = ([1_200_000, 800_000], 200_000, 250_000, [true, false, false, false]);
+    let shape = PadShape::ChamferedRectangle { rounding_ppm, chamfer_ppm, chamfered, offset_nm: 0 };
+    // Two such pads on a resistor, placed inside the test outline so no copper is clipped away.
+    let (origin, inside) = (Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 10_000_000, y_nm: 10_000_000 });
+    let pads = std::array::from_fn::<_, 2, _>(|_| (shape.clone(), size_nm[0], size_nm[1], 0));
+    let mut s = aperture_fixture_at(&pads, 0, false, origin, inside, None, None);
+    s.apply(crate::board::update::INITIALIZE_BASELINE, &json!({"expected_revision":s.revision()})).unwrap();
+    let outputs = s.export_fabrication(&json!({})).unwrap();
+    let copper = &outputs.iter().find(|file| file.name.ends_with(TOP_COPPER.0)).unwrap().contents;
+    let pad_region = copper.split("%TA.AperFunction,SMDPad,CuDef*%\nG36*\n").nth(1).and_then(|rest| rest.split("G37*").next()).unwrap();
+    assert!(pad_region.contains("G02*") || pad_region.contains("G03*"), "the fixture writes arcs in a pad region:\n{copper}");
+
+    let package = review::Package::read(&zip(&outputs).unwrap()).unwrap();
+    let top = package.layers.iter().find(|layer| layer.role == review::LayerRole::TopCopper).unwrap();
+    let area: f64 = top
+        .marks
+        .iter()
+        .map(|mark| match mark {
+            review::Mark::Polygon(v) => {
+                v.iter()
+                    .zip(v.iter().cycle().skip(1))
+                    .map(|(a, b)| (a.x_nm as f64) * (b.y_nm as f64) - (a.y_nm as f64) * (b.x_nm as f64))
+                    .sum::<f64>()
+                    .abs()
+                    / 2.
+            }
+            other => panic!("pad regions read back as polygons: {other:?}"),
+        })
+        .sum();
+    let land = pcbcraft_geometry::planar::Regions::chamfered_rectangle(size_nm, rounding_ppm, chamfer_ppm, chamfered).unwrap();
+    let exact = 2. * land.area().unwrap().value_nm2;
+    // Chords within 1 µm of each rounded corner remove at most the land's perimeter times 1 µm.
+    let flattening = 2. * 2. * (size_nm[0] + size_nm[1]) as f64 * 1e3;
+    assert!((area - exact).abs() < flattening, "{area} against {exact}");
+    let pins: Vec<_> = top.pads.iter().map(|pad| (pad.reference.as_str(), pad.pin.as_str(), pad.marks.len())).collect();
+    assert!(matches!(pins[..], [("R1", "1", 1..), ("R1", "2", 1..)]), "{pins:?}");
+
+    let report = view(&s).check_fabrication_connectivity(&zip(&outputs).unwrap());
+    assert_eq!(report.verdict, review::connectivity::Verdict::Match, "{report:#?}");
+    assert!(report.missing_pads.is_empty() && report.incomplete.is_empty(), "{report:#?}");
+    assert_eq!(report.checked.pads, 2);
+
+    let mut configuration = full_recipe(&s, "kit");
+    configuration["assembly_layers"] = json!(true);
+    let files = s.export_fabrication(&json!({"configuration": configuration})).unwrap();
+    assert!(files.iter().any(|file| file.name == "kit-Assembly_Top.gbr"));
 }
 
 /// Assert exact refusal reasons for wrong X2 metadata, unsupported modes, noncanonical
@@ -3099,7 +3155,7 @@ fn xnc_nm(pair: &str) -> Point {
 #[test]
 fn drill_hits_follow_any_origin_exactly() {
     use crate::board::definition::CircularNpth;
-    let hole = CircularNpth { center: Point { x_nm: 3_000_437, y_nm: 5_000_250 }, diameter_nm: 800_000, machining: Vec::new() };
+    let hole = CircularNpth { center: Point { x_nm: 3_000_437, y_nm: 5_000_250 }, diameter_nm: 800_000, machining: Vec::new(), finished_hole: None };
     let mut s = drill_fixture(&[hole]);
     let via = Point { x_nm: 14_000_437, y_nm: 18_000_500 };
     s.apply(crate::ADD_VIA, &json!({"at":via,"via_diameter_nm":600_000,"via_drill_nm":300_000,"expected_revision":s.revision()})).unwrap();
@@ -3134,8 +3190,8 @@ fn drill_hits_follow_any_origin_exactly() {
 fn mechanical_holes_use_their_own_drill_file() {
     use crate::board::definition::CircularNpth;
     let holes = [
-        CircularNpth { center: Point { x_nm: 3_000_000, y_nm: 5_000_000 }, diameter_nm: 3_200_000, machining: Vec::new() },
-        CircularNpth { center: Point { x_nm: -4_000_000, y_nm: 6_000_000 }, diameter_nm: 3_200_000, machining: Vec::new() },
+        CircularNpth { center: Point { x_nm: 3_000_000, y_nm: 5_000_000 }, diameter_nm: 3_200_000, machining: Vec::new(), finished_hole: None },
+        CircularNpth { center: Point { x_nm: -4_000_000, y_nm: 6_000_000 }, diameter_nm: 3_200_000, machining: Vec::new(), finished_hole: None },
     ];
     let mut with = drill_fixture(&holes);
     let without = drill_fixture(&[]);
@@ -3280,7 +3336,8 @@ fn read_xnc(text: &str) -> Result<ReadXnc, String> {
 #[test]
 fn plated_drill_file_parses_as_xnc_with_plated_pth_attributes() {
     use crate::board::definition::CircularNpth;
-    let holes = [CircularNpth { center: Point { x_nm: 3_000_000, y_nm: 5_000_000 }, diameter_nm: 3_200_000, machining: Vec::new() }];
+    let holes =
+        [CircularNpth { center: Point { x_nm: 3_000_000, y_nm: 5_000_000 }, diameter_nm: 3_200_000, machining: Vec::new(), finished_hole: None }];
     let s = drill_fixture(&holes);
     let copper = view(&s).setup().unwrap().copper_stack().count();
     assert_eq!(copper, 4, "the plated fixture spans inner copper");
@@ -3326,7 +3383,8 @@ fn plated_drill_file_parses_as_xnc_with_plated_pth_attributes() {
 #[test]
 fn fabrication_same_coordinates_tracks_resolved_export_frame() {
     use crate::board::definition::CircularNpth;
-    let holes = [CircularNpth { center: Point { x_nm: 3_000_000, y_nm: 5_000_000 }, diameter_nm: 3_200_000, machining: Vec::new() }];
+    let holes =
+        [CircularNpth { center: Point { x_nm: 3_000_000, y_nm: 5_000_000 }, diameter_nm: 3_200_000, machining: Vec::new(), finished_hole: None }];
     let mut s = drill_fixture(&holes);
     let extract_ids = |outputs: &[Output]| -> Vec<(String, String)> {
         outputs
@@ -3386,11 +3444,11 @@ fn fabrication_same_coordinates_tracks_resolved_export_frame() {
 fn non_plated_drill_rejects_a_diameter_that_rounds_to_zero() {
     use crate::board::definition::CircularNpth;
     let at = Point { x_nm: 3_000_000, y_nm: 5_000_000 };
-    let minimum = drill_fixture(&[CircularNpth { center: at, diameter_nm: 500, machining: Vec::new() }]);
+    let minimum = drill_fixture(&[CircularNpth { center: at, diameter_nm: 500, machining: Vec::new(), finished_hole: None }]);
     let params = json!({});
     let outputs = minimum.export_fabrication(&params).unwrap();
     assert!(file(&outputs, "-NPTH.drl").contains("T1C0.001\n"));
-    let too_small = drill_fixture(&[CircularNpth { center: at, diameter_nm: 499, machining: Vec::new() }]);
+    let too_small = drill_fixture(&[CircularNpth { center: at, diameter_nm: 499, machining: Vec::new(), finished_hole: None }]);
     assert!(matches!(too_small.export_fabrication_archive(&params), Err(CommandError::Unavailable(message))
         if message.contains("499 nm") && message.contains("rounds to zero")));
 }
@@ -3425,9 +3483,9 @@ fn plated_drill_rejects_a_diameter_that_rounds_to_zero() {
 fn drill_chart_counts_equal_the_drill_file_census() {
     use crate::board::definition::CircularNpth;
     let holes = [
-        CircularNpth { center: Point { x_nm: 3_000_000, y_nm: 5_000_000 }, diameter_nm: 3_200_000, machining: Vec::new() },
-        CircularNpth { center: Point { x_nm: -4_000_000, y_nm: 6_000_000 }, diameter_nm: 3_200_000, machining: Vec::new() },
-        CircularNpth { center: Point { x_nm: 6_000_000, y_nm: -5_000_000 }, diameter_nm: 2_000_000, machining: Vec::new() },
+        CircularNpth { center: Point { x_nm: 3_000_000, y_nm: 5_000_000 }, diameter_nm: 3_200_000, machining: Vec::new(), finished_hole: None },
+        CircularNpth { center: Point { x_nm: -4_000_000, y_nm: 6_000_000 }, diameter_nm: 3_200_000, machining: Vec::new(), finished_hole: None },
+        CircularNpth { center: Point { x_nm: 6_000_000, y_nm: -5_000_000 }, diameter_nm: 2_000_000, machining: Vec::new(), finished_hole: None },
     ];
     let plated = [(DrillPlating::Plated, 1, 300_000, "0.300", 1), (DrillPlating::Plated, 2, 1_000_000, "1.000", 2)];
     let non_plated = [(DrillPlating::NonPlated, 1, 2_000_000, "2.000", 1), (DrillPlating::NonPlated, 2, 3_200_000, "3.200", 2)];
@@ -3450,7 +3508,14 @@ fn drill_chart_counts_equal_the_drill_file_census() {
         assert_eq!(chart, census, "chart rows equal each drill file's tools and hit counts");
         let expected_rows: Vec<_> = expected
             .iter()
-            .map(|&(plating, tool, diameter_nm, size, count)| DrillChartRow { plating, tool, diameter_nm, size_mm: size.into(), count })
+            .map(|&(plating, tool, diameter_nm, size, count)| DrillChartRow {
+                plating,
+                tool,
+                diameter_nm,
+                size_mm: size.into(),
+                finished_hole: None,
+                count,
+            })
             .collect();
         assert_eq!(rows, &expected_rows);
         let revision = s.revision();
@@ -3462,6 +3527,45 @@ fn drill_chart_counts_equal_the_drill_file_census() {
     assert_eq!(
         reported["fabrication"]["drill_chart"]["rows"][2],
         json!({"plating":"non_plated","tool":1,"diameter_nm":2_000_000,"size_mm":"2.000","count":1})
+    );
+}
+
+/// Hole diameters that differ by less than the 0.001 mm tool resolution, such as a 3.2 mm hole
+/// beside one authored in inches or imported with a few nanometres of conversion error, are
+/// drilled with one tool. Each drill file declares every written size once, and the drill chart
+/// reports one row for it with the size written and every hole it drills.
+#[test]
+fn diameters_that_round_to_one_tool_size_share_one_tool() {
+    use crate::board::definition::CircularNpth;
+    let hole = |x_nm, diameter_nm| CircularNpth { center: Point { x_nm, y_nm: 5_000_000 }, diameter_nm, machining: Vec::new(), finished_hole: None };
+    // 3_199_500 rounds up to 3.200 like 3_200_499; 3_200_500 is the next tool, 3.201.
+    let holes = [hole(-6_000_000, 3_200_000), hole(-2_000_000, 3_199_500), hole(2_000_000, 3_200_499), hole(6_000_000, 3_200_500)];
+    let fabrication = view(&drill_fixture(&holes)).fabrication().unwrap();
+    let npth = fabrication.files.iter().find(|output| output.name.ends_with("-NPTH.drl")).unwrap();
+    let read = read_xnc(&npth.contents).unwrap();
+    let declared: Vec<_> = read.tools.iter().map(|(tool, size)| (*tool, size.as_str(), read.hits.get(tool).copied().unwrap_or_default())).collect();
+    assert_eq!(declared, [(1, "3.200", 3), (2, "3.201", 1)], "{}", npth.contents);
+    let rows: Vec<_> = fabrication.drill_chart.rows.iter().filter(|row| row.plating == DrillPlating::NonPlated).cloned().collect();
+    assert_eq!(
+        rows,
+        [
+            DrillChartRow {
+                plating: DrillPlating::NonPlated,
+                tool: 1,
+                diameter_nm: 3_200_000,
+                size_mm: "3.200".into(),
+                count: 3,
+                finished_hole: None
+            },
+            DrillChartRow {
+                plating: DrillPlating::NonPlated,
+                tool: 2,
+                diameter_nm: 3_201_000,
+                size_mm: "3.201".into(),
+                count: 1,
+                finished_hole: None
+            },
+        ]
     );
 }
 
@@ -3734,7 +3838,7 @@ fn fabrication_apply_and_execute_share_validation() {
 
 mod connectivity;
 mod test_netlist;
-mod zone_pours;
+pub(super) mod zone_pours;
 
 /// The GUI ZIP, MCP reply and review pane agree about which files a recipe generated.
 #[test]
@@ -4262,7 +4366,8 @@ fn gerber_snapshot_attributes_refuse_invalid_capture_metadata() {
 fn recipe_drill_setting_covers_the_non_plated_drill_file() {
     use crate::board::definition::CircularNpth;
     const RECIPE: Uuid = Uuid::from_u128(0x5256);
-    let holes = [CircularNpth { center: Point { x_nm: 3_000_000, y_nm: 5_000_000 }, diameter_nm: 3_200_000, machining: Vec::new() }];
+    let holes =
+        [CircularNpth { center: Point { x_nm: 3_000_000, y_nm: 5_000_000 }, diameter_nm: 3_200_000, machining: Vec::new(), finished_hole: None }];
     let mut session = drill_fixture(&holes);
     let board = view(&session);
     let copper = board.layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Copper).unwrap().id;
@@ -4344,6 +4449,7 @@ fn captured_recipe_selects_both_drill_kinds_in_its_output_frame() {
         center: Point { x_nm: 3_000_000, y_nm: 5_000_000 },
         diameter_nm: 3_200_000,
         machining: Vec::new(),
+        finished_hole: None,
     }]);
     let board = view(&session);
     let outline = board.layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;

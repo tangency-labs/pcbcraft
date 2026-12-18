@@ -560,8 +560,8 @@ impl Session {
         // Keep Remove pours shared across undo/redo. The live cache keys completed fills by
         // board source, so the new board cannot reuse a result from before the additions.
         candidate.board_fill = Arc::clone(&source.authority().snapshot().board_fill);
-        // The add-only candidate passed arc-aware connectivity and DRC checks above.
-        let prepared = self.prepare_with_arc_policy(candidate, &super::relations::RelationInput::default(), true)?;
+        // After arc-aware connectivity and DRC checks, use ordinary lock and relation validation.
+        let prepared = self.prepare_with(candidate, &super::relations::RelationInput::default())?;
         prepared.disclosure.require_no_decisions()?;
         before_publish();
         // Another session sharing the source can change pour policy during DRC or preparation.

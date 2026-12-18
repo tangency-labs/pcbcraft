@@ -24,6 +24,9 @@ undo step as creation; inspection reports authored zone records and current net
 identity state. These commands do not create conductive fill. `pcb.add_zone`
 adds the new zone's UUID to its result as `zone_id`; `pcb.set_zone` and
 `pcb.delete_zones` take that ID.
+`pcb.split_zone`, `pcb.subtract_from_zone`, `pcb.merge_zones` and `pcb.copy_zone`
+change whole outlines and list the `changed`, `created` and `removed` zone UUIDs
+under `zones` in their result.
 
 `pcb.inspect_zone_fill` reports the current fill without starting a pour. With
 `geometry: true` it also returns each zone's filled copper as outer loops and
@@ -258,6 +261,15 @@ that holds a relation's footprint is shorted, the merge is refused with
 lost reference would be refused with `remap_required` or `would_lose` and
 `details.rows`.
 
+`pcb.straighten_tracks` takes an explicit `board`, `expected_revision` and either
+`tracks` (unique UUIDs) or `target` (a net class target, for every track of that net),
+and removes detours and needless corners in one undo step. With `dry_run` true it only
+reports. The result is `revision` plus `straighten_tracks`: `nets`, one entry per net
+(nets that share a name are listed apart), with `name` and `before` and `after` objects of `length_nm`, `corners` and `segments`, the `removed`, `reshaped` and
+`added` UUIDs, `after` track records, `skipped` tracks with a `reason`, `changed` and
+`dry_run`. A dry run leaves `added` empty and gives new tracks no `id`. See
+[Straighten tracks](../pcb/straighten-tracks.md).
+
 `pcb.set_via_stitch_group` requires an explicit `board` UUID, `expected_revision`
 and `vias` (unique UUIDs of existing vias), plus exactly one of `group` (a non-nil
 UUID the caller chooses) or `clear: true`. It puts the vias into that stitch group,
@@ -268,7 +280,7 @@ footprints unchanged. A group no via carries is `not_found`. Locked vias refuse 
 group change and a removal that would delete them. `project.boards[].vias[]` reports
 `stitch_group` when a via has one. Copies and pastes leave the group behind, and
 `pcb.cut` refuses a selection with a grouped via; use `pcb.move_items`. Both
-commands return `unavailable` while the board stores arcs or teardrops.
+commands return `unavailable` while the board stores teardrops.
 Through live MCP the whole request travels in the editor's first 64 KiB frame,
 which holds about 1,600 via UUIDs; a longer `vias` list fails with
 `connection_failed` before the editor receives it, and no via changes. To group a
@@ -277,7 +289,7 @@ splitting the list into several live requests makes each one its own undo step.
 
 `pcb.add_tracks` also accepts optional `remove_loops` and `dry_run` booleans.
 When `remove_loops` is true, routing a new path that closes a cycle with existing
-copper on the same island removes the redundant old segments (and redundant
+copper on the same island removes the redundant old segments, straight and circular (and redundant
 internal vias, plus any authored teardrops attached to removed copper) in the
 same undo step while keeping pad connectivity and copper outside the cycle
 unchanged. A ring that already had two old paths before the route keeps both and
@@ -298,7 +310,7 @@ island keeps all its old copper and still lists the reasons above. Overly dense 
 the loop-removal contact or expansion bound are refused with `cap_exceeded`
 without mutating the board.
 When `remove_loops` or `dry_run` is true, the response is `revision` plus
-`loop_removal` (`board`, `added_tracks`, `added_vias`, `removed_tracks`,
+`loop_removal` (`board`, `added_tracks`, `added_vias`, `removed_tracks`, `removed_arcs`,
 `removed_vias`, `removed_teardrops`, `kept_narrower`, `kept_locked`, `changed`,
 `dry_run`), plus `track_ids`, `via_ids` and `replacement_track_ids` when
 published. Previewing loop removals requires both `dry_run: true` and
@@ -306,7 +318,9 @@ published. Previewing loop removals requires both `dry_run: true` and
 planning removals); with `dry_run` true, revision and history stay unchanged and
 nothing is published. When either `remove_loops` or `dry_run` is true, callers
 must omit `replacements` and `via_moves` completely, including empty arrays,
-because loop removal would treat displaced copper as old copper.
+because loop removal would treat displaced copper as old copper. `remove_loops: true`
+cannot be combined with `corner_radius_nm` either, because loop removal does not
+follow arcs.
 
 `pcb.replace_track_path` replaces one connected run of track segments with a new
 path between the same two ends in one undo step, so a straight run can become a
@@ -321,8 +335,8 @@ and `width_nm` default to the run's own; a run of mixed widths needs `width_nm`.
 candidate removes the run first and then checks the new path as `pcb.add_tracks`
 does: copper that would join two different nets, or enter a footprint rule area that
 forbids tracks on that layer, is refused, and so is a locked segment in the run. Each
-refusal names the problem and leaves the board, revision and history unchanged. A
-board with arc tracks is refused with `unavailable`, as for other copper edits. The
+refusal names the problem and leaves the board, revision and history unchanged. On a
+board with arc tracks the new path is checked against the arcs too. The
 new path must also keep every contact the run had: each pad, other track or via
 that the run's copper touches must still touch the new path, on its layer and at
 its width, by the same contact test the connectivity uses. A narrower `width_nm` or
@@ -667,6 +681,29 @@ their `route` points, so the next join can target the piece that covers its
 point without reading the project back. The first piece of a split wire usually
 keeps its ID, but healing can merge it into a neighbouring wire and drop that
 ID, so use the IDs the reply returns.
+`schematic.inspect_junction` is read-only. Given a `junction`, it returns the
+`revision`, the `junction` ID, its point `at`, and `branches`: one entry per wire
+end there with its `wire`, which `end` (`from` or `to`), the `heading` from the
+junction (`left`, `right`, `up`, `down`, or null), the wire's `far_end` reference,
+its point `far_at` and a readable `far_label`. If you also supply `wire` and
+another net identity is needed but the net registry is full, inspection returns
+an error without `branches`. Retry without `wire` to list the branches.
+A successful inspection with `wire` adds
+`detach_preview` with that `wire`, the `new_end` junction ID that
+`schematic.detach_junction_branch` will create, `still_connected` when another
+route still joins the branch to the junction (including authored contact markers,
+symbol-declared shared contacts, multi-unit terminal aliases and named or
+cross-sheet links), and two sides, `stays` (what remains connected at the
+junction) and `separates` (what the branch takes with it). Each side lists this
+sheet's `wires`, part-pin `terminals`, `interfaces` (net labels, hierarchical
+labels and sheet pins), junction and free-end IDs in `junctions`, and short
+`names` of the pins and labels reached.
+The edit takes `junction`, `wire` and `expected_revision`, needs two or more wire
+ends at the junction, moves nothing and is one undo step. In multi-sheet projects,
+pass the junction's `sheet` ID to both commands. Use the inspection's `revision_exact`
+decimal string as `expected_revision` to avoid rounding in JSON clients. Both commands
+also accept the exact integer `revision`; the check is optional on inspection.
+If a save changes resolved electrical names, inspect again before detaching.
 `schematic.place_symbol` also accepts an optional `rotation` of 0, 90, 180 or 270
 counterclockwise degrees, defaulting to 0.
 
@@ -781,7 +818,12 @@ Other commands that take `items` still require `symbols` and `wires`.
 `board` and the current `expected_revision`. Packages use pinned definitions and
 mappings; initial spacing follows their resolved geometry. Existing placements
 stay fixed, and the entire group is one undo step. Duplicate/unknown, already
-placed, excluded or pending assignments refuse the whole command. The native
+placed, excluded or pending assignments refuse the whole command, as does a group
+whose new pads would join two nets through existing copper or each other (the
+rule `pcb.set_footprint_transform` applies to moves). To place one part in its
+final pose, `pcb.place_assigned_footprint` takes `component`, `x_nm`/`y_nm`,
+optional whole-degree `rotation` and `side` (`front` or `back`) with the same
+short check, in one undo step. The native
 Update PCB cursor handoff commits through this same command. Inspect and describe
 the command before supplying IDs or coordinates; spacing is not a DRC result.
 

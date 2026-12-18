@@ -22,6 +22,7 @@ use crate::{
 };
 use base64::Engine as _;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use uuid::Uuid;
 
 /// Generate a board's assembly drawing as one PDF, without editing it.
@@ -30,7 +31,7 @@ pub const EXPORT_ASSEMBLY_DRAWING: &str = "pcb.export_assembly_drawing";
 pub(crate) const COMMAND: Command = Command {
     id: EXPORT_ASSEMBLY_DRAWING,
     title: "Generate Assembly Drawing",
-    summary: "Draw a board's assembly drawing as one vector PDF without editing the project. It has one page per side with placed parts, top first: the closed Board Outline, that side's footprint fabrication outlines, each part's reference designator at its footprint's assembly label position as searchable text (at the origin, along the part's rotation, for a placement without a pinned definition), and the paths of an optional User layer as notes. The bottom page is the view from below, mirrored left to right, and its title says so. Refused without a closed Board Outline or without placed parts. Returns the suggested file name, its base64 contents and the sides drawn; the caller writes the file.",
+    summary: "Draw a board's assembly drawing as one vector PDF without editing the project. It has one page per side with placed parts, top first: the closed Board Outline, that side's footprint fabrication outlines, each part's reference designator at its footprint's assembly label position as searchable text (at the origin, along the part's rotation, for a placement without a pinned definition), and the paths of an optional User layer as notes. The bottom page is the view from below, mirrored left to right, and its title says so. Refused without a closed Board Outline, without placed parts, or when placed parts have duplicate references. Returns the suggested file name, its base64 contents and the sides drawn; the caller writes the file.",
     params: &[
         crate::BOARD,
         Param {
@@ -164,11 +165,53 @@ impl Frame {
     }
 }
 
+/// Check the same nonempty labels as the drawing. A live duplicate is ambiguous even if
+/// only one claimant is placed. A retired claimant survives only on the board, so also
+/// count schematic placements by their resolved label, including accepted history.
+/// Board-only text is not a schematic designator and cannot be repaired in Annotate.
+fn check_labels(project: &crate::Project) -> Result<(), CommandError> {
+    let live = super::duplicated_references(project);
+    let mut labels = BTreeMap::new();
+    for footprint in project.board.footprints() {
+        if footprint.schematic_owner().is_none() {
+            continue;
+        }
+        if let Some(reference) = footprint.reference_on(project).filter(|text| !text.is_empty()) {
+            let (count, pending) = labels.entry(reference).or_insert((0usize, false));
+            *count += 1;
+            *pending |= footprint.pending_removal(project);
+        }
+    }
+    let mut ambiguous = Vec::new();
+    let mut update = false;
+    let mut repair = false;
+    for (reference, (count, pending)) in labels {
+        let duplicate = live.contains(reference);
+        if duplicate || count > 1 {
+            ambiguous.push(reference);
+            update |= count > 1 && pending;
+            repair |= duplicate;
+        }
+    }
+    if ambiguous.is_empty() {
+        return Ok(());
+    }
+    let references = super::natural_list(ambiguous);
+    let mut message = format!("Duplicate references in the selected output: {references}.");
+    if update {
+        message.push_str(" Apply Update PCB to remove pending footprints.");
+    }
+    if repair {
+        message.push_str(" Repair duplicate references in Annotate (Reset duplicates only) before exporting.");
+    }
+    Err(CommandError::Unavailable(message))
+}
+
 impl BoardView<'_> {
     /// Draw this board's assembly drawing as one PDF, as [`EXPORT_ASSEMBLY_DRAWING`] describes.
     /// `notes_layer` must be a User layer of this board; its drawings print on every page.
-    /// Refuses a board without a closed Board Outline or without placed parts, and returns
-    /// nothing else on refusal.
+    /// Refuses a board without a closed Board Outline, without placed parts, or with
+    /// ambiguous schematic labels, including footprints pending removal.
     pub fn assembly_drawing(self, notes_layer: Option<Uuid>) -> Result<AssemblyDrawing, CommandError> {
         let notes: Vec<_> = match notes_layer {
             Some(id) if self.layers().iter().any(|layer| layer.id == id && layer.purpose == LayerPurpose::User) => {
@@ -188,6 +231,7 @@ impl BoardView<'_> {
         if parts.is_empty() {
             return Err(CommandError::Unavailable("Place a part on the board before generating an assembly drawing.".into()));
         }
+        check_labels(self.project())?;
         let pdf = |error: PdfError| CommandError::Unavailable(error.to_string());
         let fixed: Vec<Point> = outline
             .iter()
