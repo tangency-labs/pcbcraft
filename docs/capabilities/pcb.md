@@ -424,10 +424,15 @@
   `pcbcraft-cli mcp --project` startup still opens through the in-place reader, which can acquire
   the writer lock and run recovery).
 
+- **File → Export STEP…**, `pcbcraft-cli export-step` and headless MCP `pcb.export_step` write
+  the [board assembly as STEP](../pcb/step-export.md): the board solid, each placed footprint's
+  bound model named by reference designator and, optionally, the outer copper. Do-not-populate
+  parts can be left out; parts without a readable model are listed. A board without an outline
+  is refused, and the same project gives the same bytes.
+
 ### Remaining scope
 
-- Part bodies, picking, measuring and sectioning, and CLI STEP export
-  (`pcbcraft-board-solid` already provides library STEP assembly export)
+- Part bodies, picking, measuring and sectioning, and variant-aware STEP export
   ([#86](https://github.com/tangency-labs/pcbcraft/issues/86)).
 
 ## Implementation notes

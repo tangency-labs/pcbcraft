@@ -39,6 +39,10 @@ each model to 500,000 triangles and all placed models to 1,000,000 triangles.
 If a placement exceeds the remaining budget, the viewer skips that whole
 occurrence. Headless snapshots still show the bare board.
 
+To take the board and its parts to a mechanical CAD program, use
+[**File → Export STEP…**](step-export.md), which poses each model as this view
+does and names it by reference designator.
+
 On desktop, **Recent projects** includes the primary board’s embedded STEP
 models in the thumbnail. Home skips linked models so that browsing recent files
 doesn’t open external libraries. If the board exceeds 32 distinct embedded

@@ -971,3 +971,22 @@ edge of the image is `region.max.x_nm`.
 Personal settings, such as a custom paper colour or layer colours, are not used.
 For a board picture in 3D see [`pcb.render_snapshot`](../pcb/board-3d-view.md), and for the
 live editor window [`ui.screenshot`](ui-automation.md).
+
+### Board assembly STEP
+
+An edit-scope headless session writes the board and its placed parts as one
+STEP assembly with `pcb.export_step`, as **File → Export STEP…** does:
+
+```json
+{"command":"pcb.export_step","params":{"path":"/absolute/path/board.step","include_copper":true}}
+```
+
+`path` must be absolute and unused, and outside the opened project folder.
+`include_components` (default `true`), `include_copper` (default `false`) and
+`exclude_dnp` (default `false`) choose what the file holds, and `board` names a
+board when the project has several. Parts are named by reference designator. The
+result lists `components`, `excluded` and `unbound` parts, `copper_layers`,
+`thickness_nm`, `bytes` and `path`. A board without an outline or a declared
+finished thickness is refused with `unavailable` and the reason; a read-only
+session refuses the command with `out_of_scope`. See
+[Board assembly STEP export](../pcb/step-export.md).

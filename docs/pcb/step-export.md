@@ -1,0 +1,88 @@
+# Board assembly STEP export
+
+**File → Export STEP…**, `pcbcraft-cli export-step` and headless MCP
+`pcb.export_step` write the board and its placed parts as one AP242 STEP
+assembly for a mechanical CAD program: the board solid, each placed
+footprint's bound 3D model at its place on the board, and optionally the outer
+copper. All three run the same export
+(`crates/app/src/render_workspace/step_export.rs`) on one project snapshot and
+never change the project.
+
+## What the file holds
+
+- **The board**, from its Board Outline, cutouts, supported drills and slots
+  and the declared finished thickness, as in the
+  [geometry kernel](../design/geometry-kernel.md#board-assembly). Its occurrence
+  is named `board`.
+- **One occurrence per placed footprint with a readable model**, named by its
+  reference designator (`R1`, `U3`). A reference that is empty or that another
+  placement also has is followed by the placement ID, as in
+  `R? (footprint-12)`, so each name still means one part. Each model is
+  written once however often it is placed at the same scale, and is posed as
+  the [3D board view](board-3d-view.md#component-models) shows it: the record's
+  source frame, the binding's scale, alignment and KiCad angle convention,
+  then the footprint's place, rotation and side. Models are read with the exact
+  STEP reader, so their faces stay exact surfaces rather than display triangles.
+- **Optionally, the outer copper**: one solid per outer copper layer, named
+  `Copper <layer>`, holding its tracks, arcs, pads, copper artwork, via lands
+  and current zone fill, less every drill and slot. Each is as thick as the
+  stackup's foil, or 35 µm when the stackup states none, and stands on the
+  board face, so parts still sit on the board surface. Inner layers lie inside
+  the board solid and are not written.
+
+## Options
+
+| Option | Default | CLI | MCP |
+| --- | --- | --- | --- |
+| Component models | on | `--no-components` turns them off | `include_components` |
+| Outer copper | off | `--copper` | `include_copper` |
+| Leave out do-not-populate parts and placements waiting for removal | off | `--exclude-dnp` | `exclude_dnp` |
+
+## What is reported
+
+Every route reports the parts written, the parts left out by the
+do-not-populate option (with `do_not_populate` or `pending_removal`), and the
+placed footprints that got no body (`unbound`) with the reason: no model is
+bound, the model bytes are missing or differ from the record, or the STEP
+reader refused one of its solids. An unbound part never fails the export; a
+model with a refused solid is left out whole rather than written in part.
+
+## Refusals
+
+- A board without a Board Outline: *the board has no outline; draw a closed
+  Board Outline before exporting the assembly*.
+- A board whose Board Setup declares no finished thickness; bottom parts sit on
+  the bottom surface, so no nominal value stands in for it.
+- An existing output file is never replaced. The CLI and MCP also refuse a
+  destination inside the opened split project folder.
+- `pcb.export_step` runs only in edit-scope sessions; a `--read-only` session
+  refuses it with `out_of_scope`.
+
+## Deterministic output
+
+The same project and options always give the same bytes: the file header
+carries no time stamp, and the board, copper and parts are written in board
+order.
+
+## Examples
+
+```text
+pcbcraft-cli export-step board.pc board.step
+pcbcraft-cli export-step board.pc board-with-copper.step --copper --exclude-dnp
+```
+
+```json
+{"command":"pcb.export_step","params":{"path":"/absolute/path/board.step","exclude_dnp":true}}
+```
+
+The MCP result lists `components`, `excluded` and `unbound` (each with
+`reference`, `footprint` and, where it applies, `reason`), `copper_layers`,
+`thickness_nm`, `bytes` and the written `path`.
+
+## Not covered yet
+
+Variant-aware export, importing or linking a STEP solid back into the board
+scene, collision and clearance checks, and qualifying the file in an
+independent mechanical viewer are separate pieces of
+[#86](https://github.com/tangency-labs/pcbcraft/issues/86). Silkscreen, solder
+mask and inner copper are not written.
