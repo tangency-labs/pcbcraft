@@ -6,6 +6,10 @@ belong to the project and are saved in `project.json` beside the
 exists. A `boards` scope term limits a rule to chosen boards. Rules do not
 change the [board defaults](board-rules.md) or the classes.
 
+Copy and Cut leave design rules in the source project. Schematic fragments,
+board circuits and reusable blocks do not carry them. A project created from
+a template keeps its rules, with board selectors pointing to the copied boards.
+
 This page describes the rule record, its commands and its storage. Choosing a
 winner among rules that match the same object, explaining that choice, and
 reporting rule ids on check results are separate work. Until that
