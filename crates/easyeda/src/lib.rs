@@ -75,11 +75,19 @@ pub fn read_epro2(bytes: &[u8]) -> Result<Project, Error> {
     let mut metadata = None;
     let mut rows = None;
     for index in 0..archive.len() {
-        let mut file = archive.by_index(index).map_err(|error| Error::Archive(format!("cannot read archive entry {index}: {error}")))?;
-        if file.is_dir() {
+        // Read the entry's name from the central directory without building a decompressor, so
+        // an unrelated member (such as a preview image) with an unsupported compression method
+        // cannot fail the import.
+        let (name, wanted) = {
+            let raw = archive.by_index_raw(index).map_err(|error| Error::Archive(format!("cannot read archive entry {index}: {error}")))?;
+            let name: String = raw.name().map_err(|error| Error::Archive(format!("invalid archive entry name: {error}")))?.into_owned();
+            let wanted = !raw.is_dir() && (name == "project2.json" || name.to_ascii_lowercase().ends_with(".epru"));
+            (name, wanted)
+        };
+        if !wanted {
             continue;
         }
-        let name: String = file.name().map_err(|error| Error::Archive(format!("invalid archive entry name: {error}")))?.into_owned();
+        let mut file = archive.by_index(index).map_err(|error| Error::Archive(format!("cannot read archive entry {index}: {error}")))?;
         if name == "project2.json" {
             let mut data = Vec::new();
             file.by_ref()
@@ -114,7 +122,8 @@ pub fn read_epro2(bytes: &[u8]) -> Result<Project, Error> {
     if let Some(info) = metadata {
         project.info = info;
     } else if project.info.title.is_empty() {
-        project.info.title = name.trim_end_matches(".epru").to_owned();
+        let stem = name.len().checked_sub(".epru".len()).filter(|&at| name.is_char_boundary(at)).map_or(name.as_str(), |at| &name[..at]);
+        project.info.title = stem.to_owned();
     }
     Ok(project)
 }
@@ -123,6 +132,27 @@ pub fn read_epro2(bytes: &[u8]) -> Result<Project, Error> {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
     use super::*;
+
+    /// A newer empty `DELETE_DOC` restores a deleted document; a later deletion removes it again.
+    #[test]
+    fn a_clearing_delete_doc_record_restores_the_document() {
+        let head = r#"{"type":"DOCHEAD","ticket":1}||{"docType":"PCB","uuid":"p"}|"#;
+        let delete = r#"{"type":"DELETE_DOC","ticket":3,"id":"d"}||{"isDelete":true}|"#;
+        let clear = r#"{"type":"DELETE_DOC","ticket":4,"id":"d"}||{}|"#;
+        let again = r#"{"type":"DELETE_DOC","ticket":5,"id":"d"}||{"isDelete":true}|"#;
+        assert!(read_epru(&format!("{head}\n{delete}\n")).unwrap().documents.is_empty());
+        assert_eq!(read_epru(&format!("{head}\n{delete}\n{clear}\n")).unwrap().documents.len(), 1);
+        assert!(read_epru(&format!("{head}\n{delete}\n{clear}\n{again}\n")).unwrap().documents.is_empty());
+    }
+
+    /// A present boolean field with a non-boolean value is refused, not read as false.
+    #[test]
+    fn mistyped_boolean_fields_are_errors() {
+        let map: serde_json::Map<String, Value> = serde_json::from_str(r#"{"plated":"true","locked":null}"#).unwrap();
+        assert!(pcb::optional_bool(&map, "plated").is_err());
+        assert_eq!(pcb::optional_bool(&map, "locked").unwrap(), false);
+        assert_eq!(pcb::optional_bool(&map, "absent").unwrap(), false);
+    }
 
     /// A line with an empty inner payload removes an earlier atom; a larger ticket wins.
     #[test]

@@ -386,9 +386,13 @@ pub(crate) fn string(map: &Map<String, Value>, key: &str) -> Result<String, Erro
     map.get(key).and_then(Value::as_str).map(str::to_owned).ok_or_else(|| Error::InvalidRecord(format!("`{key}` must be a string")))
 }
 
-/// The boolean under `key`; absent or non-boolean values read as false.
-pub(crate) fn optional_bool(map: &Map<String, Value>, key: &str) -> bool {
-    map.get(key).and_then(Value::as_bool).unwrap_or(false)
+/// The boolean under `key`; absent or null reads as false, a non-boolean value is an error.
+pub(crate) fn optional_bool(map: &Map<String, Value>, key: &str) -> Result<bool, Error> {
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(value)) => Ok(*value),
+        _ => Err(Error::InvalidRecord(format!("`{key}` must be a boolean or null"))),
+    }
 }
 
 /// An integral number from `value`; fractional values are an error.
@@ -641,7 +645,7 @@ fn parse_pad(row: &Row) -> Result<Pad, Error> {
         special_pad: special,
         offset: point(optional_number(map, "padOffsetX")?.unwrap_or(0.0), optional_number(map, "padOffsetY")?.unwrap_or(0.0)),
         relative_angle: optional_number(map, "relativeAngle")?.unwrap_or(0.0),
-        plated: optional_bool(map, "plated"),
+        plated: optional_bool(map, "plated")?,
         pad_type: optional_string(map, "padType")?.unwrap_or_else(|| "NORMAL".into()),
         top_solder_expansion: optional_number(map, "topSolderExpansion")?,
         bottom_solder_expansion: optional_number(map, "bottomSolderExpansion")?,
@@ -652,7 +656,7 @@ fn parse_pad(row: &Row) -> Result<Pad, Error> {
         spoke_width: optional_number(map, "spokeWidth")?,
         spoke_angle: optional_number(map, "spokeAngle")?,
         unused_inner_layers,
-        locked: optional_bool(map, "locked"),
+        locked: optional_bool(map, "locked")?,
     };
     Ok(pad)
 }
@@ -667,7 +671,7 @@ fn parse_line(row: &Row) -> Result<Line, Error> {
         start: point(field_number(map, "startX")?, field_number(map, "startY")?),
         end: point(field_number(map, "endX")?, field_number(map, "endY")?),
         width: field_number(map, "width")?,
-        locked: optional_bool(map, "locked"),
+        locked: optional_bool(map, "locked")?,
     })
 }
 
@@ -683,7 +687,7 @@ fn parse_arc(row: &Row) -> Result<Arc, Error> {
         angle: field_number(map, "angle")?,
         width: field_number(map, "width")?,
         arc_type: optional_string(map, "arcType")?.unwrap_or_else(|| "DOT".into()),
-        locked: optional_bool(map, "locked"),
+        locked: optional_bool(map, "locked")?,
     })
 }
 
@@ -697,7 +701,7 @@ fn parse_poly(row: &Row) -> Result<Poly, Error> {
         width: field_number(map, "width")?,
         path: parse_single_path(map.get("path").ok_or_else(|| Error::InvalidRecord("POLY is missing path".into()))?)?,
         poly_type: optional_string(map, "polyType")?.unwrap_or_else(|| "NORMAL".into()),
-        locked: optional_bool(map, "locked"),
+        locked: optional_bool(map, "locked")?,
     })
 }
 
@@ -711,7 +715,7 @@ fn parse_fill(row: &Row) -> Result<Fill, Error> {
         width: optional_number(map, "width")?.unwrap_or(0.0),
         fill_style: optional_string(map, "fillStyle")?.unwrap_or_else(|| "SOLID".into()),
         path: parse_complex_path(map.get("path").ok_or_else(|| Error::InvalidRecord("FILL is missing path".into()))?)?,
-        locked: optional_bool(map, "locked"),
+        locked: optional_bool(map, "locked")?,
     })
 }
 
@@ -729,10 +733,10 @@ fn parse_text(row: &Row) -> Result<Text, Error> {
         stroke_width: field_number(map, "strokeWidth")?,
         origin: optional_string(map, "origin")?.unwrap_or_else(|| "LEFT_BOTTOM".into()),
         angle: optional_number(map, "angle")?.unwrap_or(0.0),
-        reverse: optional_bool(map, "reverse"),
+        reverse: optional_bool(map, "reverse")?,
         expansion: optional_number(map, "expansion")?.unwrap_or(0.0),
-        mirror: optional_bool(map, "mirror"),
-        locked: optional_bool(map, "locked"),
+        mirror: optional_bool(map, "mirror")?,
+        locked: optional_bool(map, "locked")?,
     })
 }
 
@@ -797,7 +801,7 @@ fn parse_via(row: &Row) -> Result<Via, Error> {
         via_type: optional_string(map, "viaType")?.unwrap_or_else(|| "NORMAL".into()),
         top_solder_expansion: optional_number(map, "topSolderExpansion")?,
         bottom_solder_expansion: optional_number(map, "bottomSolderExpansion")?,
-        locked: optional_bool(map, "locked"),
+        locked: optional_bool(map, "locked")?,
     })
 }
 
@@ -817,7 +821,7 @@ fn parse_pour(row: &Row) -> Result<Pour, Error> {
         order: optional_integer(map, "order")?.unwrap_or(0),
         path: parse_complex_path(map.get("path").ok_or_else(|| Error::InvalidRecord("POUR is missing path".into()))?)?,
         pour_type,
-        keep_island: optional_bool(map, "keepIsland"),
+        keep_island: optional_bool(map, "keepIsland")?,
     })
 }
 
@@ -841,7 +845,7 @@ fn parse_component(row: &Row) -> Result<Component, Error> {
         x: field_number(map, "x")?,
         y: field_number(map, "y")?,
         angle: optional_number(map, "angle")?.unwrap_or(0.0),
-        locked: optional_bool(map, "locked"),
+        locked: optional_bool(map, "locked")?,
     })
 }
 
@@ -857,13 +861,13 @@ fn parse_attr(row: &Row) -> Result<Attr, Error> {
         x: optional_number(map, "x")?,
         y: optional_number(map, "y")?,
         layer: map.get("layerId").map(|_| field_u32(map, "layerId")).transpose()?.unwrap_or(0),
-        value_visible: optional_bool(map, "valueVisible"),
+        value_visible: optional_bool(map, "valueVisible")?,
         font_family: optional_string(map, "fontFamily")?.unwrap_or_else(|| "default".into()),
         font_size: optional_number(map, "fontSize")?,
         stroke_width: optional_number(map, "strokeWidth")?,
         origin: optional_string(map, "origin")?.unwrap_or_else(|| "LEFT_BOTTOM".into()),
         angle: optional_number(map, "angle")?.unwrap_or(0.0),
-        mirror: optional_bool(map, "mirror"),
+        mirror: optional_bool(map, "mirror")?,
     })
 }
 
@@ -899,7 +903,7 @@ fn parse_layer(row: &Row) -> Result<Option<Layer>, Error> {
         code,
         layer_type: optional_string(map, "layerType")?.unwrap_or_default(),
         name: optional_string(map, "layerName")?.unwrap_or_default(),
-        used: optional_bool(map, "use"),
+        used: optional_bool(map, "use")?,
     }))
 }
 
@@ -913,7 +917,7 @@ fn parse_layer_phys(row: &Row) -> Result<LayerPhys, Error> {
         thickness: optional_number(map, "thickness")?.unwrap_or(0.0),
         permittivity: optional_number(map, "permittivity")?,
         loss_tangent: optional_number(map, "lossTangent")?,
-        keep_island: optional_bool(map, "isKeepIsland"),
+        keep_island: optional_bool(map, "isKeepIsland")?,
         z_index: optional_integer(map, "zIndex")?.unwrap_or(0),
     })
 }

@@ -110,11 +110,17 @@ fn split_line(line: &str, number: usize) -> Result<(Value, Option<Value>), Error
 /// Parse an `.epru` text, resolving duplicate identifiers by ticket and dropping deleted atoms.
 pub(crate) fn parse(text: &str) -> Result<Project, Error> {
     let mut documents: Vec<PendingDocument> = Vec::new();
-    let mut deleted: Vec<bool> = Vec::new();
+    // Per document: whether it is deleted, and the ticket of the newest deletion-status record.
+    let mut deleted: Vec<(bool, u64)> = Vec::new();
     let mut record_count = 0usize;
     for (index, raw_line) in text.split('\n').enumerate() {
         let number = index + 1;
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        // The physical-line limit applies to blank lines too, so an oversized padding line is
+        // refused rather than skipped.
+        if line.len() > MAX_LINE_BYTES {
+            return Err(Error::TooLarge(format!("line {number} exceeds {} MiB", MAX_LINE_BYTES >> 20)));
+        }
         if line.trim().is_empty() {
             continue;
         }
@@ -134,22 +140,25 @@ pub(crate) fn parse(text: &str) -> Result<Project, Error> {
                 return Err(Error::TooLarge(format!("EasyEDA row database has more than {MAX_DOCUMENTS} documents")));
             }
             documents.push(PendingDocument::new(&body)?);
-            deleted.push(false);
+            deleted.push((false, 0));
             continue;
         }
         let Some(document) = documents.last_mut() else {
             return Err(Error::Syntax { line: number, message: "record appears before any DOCHEAD".into() });
         };
-        let is_deleted = *deleted.last().unwrap_or(&false);
-        if is_deleted {
-            continue;
-        }
+        let (is_deleted, status_ticket) = *deleted.last().unwrap_or(&(false, 0));
         if kind == "DELETE_DOC" {
-            if body.as_ref().and_then(|value| value.get("isDelete")).and_then(Value::as_bool) == Some(true)
+            // An empty payload clears a deletion; a newer record always wins, so a clearing
+            // record restores a deleted document and a later deletion removes it again.
+            if ticket >= status_ticket
                 && let Some(flag) = deleted.last_mut()
             {
-                *flag = true;
+                let is_delete = body.as_ref().and_then(|value| value.get("isDelete")).and_then(Value::as_bool) == Some(true);
+                *flag = (is_delete, ticket);
             }
+            continue;
+        }
+        if is_deleted {
             continue;
         }
         let Some(id_value) = header.get("id") else {
@@ -191,7 +200,7 @@ pub(crate) fn parse(text: &str) -> Result<Project, Error> {
     }
     let mut out = Vec::with_capacity(documents.len());
     for (document, removed) in documents.into_iter().zip(deleted) {
-        if removed {
+        if removed.0 {
             continue;
         }
         let PendingDocument { doc_type, uuid, client, rows, active, .. } = document;

@@ -230,7 +230,7 @@ pub fn symbol_document(document: &Document) -> Result<SymbolDocument, Error> {
                         pair(point, "x", "y")
                     })
                     .collect::<Result<Vec<_>, _>>()?;
-                part.graphics.push(SymbolGraphic::Poly { points, closed: optional_bool(map, "closed"), filled: filled(map) });
+                part.graphics.push(SymbolGraphic::Poly { points, closed: optional_bool(map, "closed")?, filled: filled(map) });
             }
             "TEXT" => part.graphics.push(SymbolGraphic::Text {
                 x: field_number(map, "x")?,
@@ -288,7 +288,7 @@ pub fn page_document(document: &Document) -> Result<PageDocument, Error> {
                 x: field_number(map, "x")?,
                 y: field_number(map, "y")?,
                 rotation: optional_number(map, "rotation")?.unwrap_or(0.0),
-                mirror: optional_bool(map, "isMirror"),
+                mirror: optional_bool(map, "isMirror")?,
                 attrs: attrs.get(row.id.as_str()).cloned().unwrap_or_default(),
             }),
             "WIRE" => page.wires.push(PageWire {
@@ -305,6 +305,11 @@ pub fn page_document(document: &Document) -> Result<PageDocument, Error> {
             }),
             other => *page.unsupported.entry(other.to_owned()).or_default() += 1,
         }
+    }
+    // A live `LINE` whose `WIRE` row is gone would otherwise vanish without trace (and skip the
+    // geometry checks), so name the group and refuse.
+    if let Some(group) = pieces.keys().next() {
+        return Err(Error::InvalidRecord(format!("wire segment group {group:?} has no live WIRE row")));
     }
     Ok(page)
 }
