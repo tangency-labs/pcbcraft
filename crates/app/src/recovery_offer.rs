@@ -1,19 +1,73 @@
-//! Desktop startup offer. Only a worker lists, replays or removes recovery files.
+//! Startup offer to recover unsaved work. Only a worker lists, replays or removes recovery
+//! entries: recovery files on the desktop, browser storage in the browser.
 
-use std::{
-    path::PathBuf,
-    sync::mpsc::{self, Receiver, TryRecvError},
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Duration;
 
 use pcbcraft_chrome::{controls, shell};
 use pcbcraft_engine::PreparedOpen;
+#[cfg(target_arch = "wasm32")]
+use pcbcraft_engine::recovery_journal::Stop;
+#[cfg(not(target_arch = "wasm32"))]
 use pcbcraft_storage::recovery::{
     Stop,
     offer::{self, Claim, Entry},
 };
 
+#[cfg(target_arch = "wasm32")]
+use crate::browser_recovery::{Claim, Entry};
 use crate::{Dialog, PcbApp};
+
+/// Desktop entries are files in the recovery folder.
+#[cfg(not(target_arch = "wasm32"))]
+mod backend {
+    pub(super) use super::offer::{DISCARD, LIST, RECOVER, discard, list, recover};
+
+    pub(super) type Store = std::path::PathBuf;
+    pub(super) type StoreRef = std::path::Path;
+    pub(super) const UNAVAILABLE: &str = "No recovery folder is configured.";
+
+    pub(super) fn discard_claim(claim: super::Claim) -> Result<(), String> {
+        claim.discard()
+    }
+
+    pub(super) fn now_unix_seconds() -> Option<u64> {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok().map(|now| now.as_secs())
+    }
+}
+
+/// Browser entries are in the tab's local storage; other tabs' Web Locks say which are in use.
+#[cfg(target_arch = "wasm32")]
+mod backend {
+    use crate::browser_recovery::{self as browser, Claim, Entry, Recovered, Shared, web};
+
+    pub(super) use browser::UNAVAILABLE;
+
+    pub(super) const LIST: &str = "project.recovery_list";
+    pub(super) const RECOVER: &str = "project.recover";
+    pub(super) const DISCARD: &str = "project.recovery_discard";
+
+    pub(super) type Store = Shared;
+    pub(super) type StoreRef = Shared;
+
+    pub(super) fn list(store: &Shared, project_id: Option<&str>) -> Result<Vec<Entry>, String> {
+        browser::list(store, project_id, &web::held)
+    }
+
+    pub(super) fn recover(store: &Shared, id: &str) -> Result<(Claim, Recovered), String> {
+        browser::recover(store, id, &web::held)
+    }
+
+    pub(super) fn discard(store: &Shared, id: &str) -> Result<(), String> {
+        browser::discard(store, id, &web::held)
+    }
+
+    pub(super) fn now_unix_seconds() -> Option<u64> {
+        // Whole seconds since 1970 fit a `u64`; a clock before 1970 reads as 0.
+        Some((js_sys::Date::now() / 1000.0).max(0.0) as u64)
+    }
+}
 
 type Reply<T> = Receiver<Result<T, String>>;
 
@@ -34,8 +88,8 @@ struct Opening {
 }
 
 /// Replay and drop the encoded document buffers on the worker, not during adoption.
-fn prepare_open(dir: &std::path::Path, id: &str) -> Result<Opening, String> {
-    let (claim, recovered) = offer::recover(dir, id)?;
+fn prepare_open(store: &backend::StoreRef, id: &str) -> Result<Opening, String> {
+    let (claim, recovered) = backend::recover(store, id)?;
     Ok(Opening {
         claim,
         project_id: recovered.project.id(),
@@ -59,7 +113,7 @@ enum AutoOffer {
 /// tied to a particular editor opening; an unrelated save never removes it.
 #[derive(Debug, Default)]
 pub(super) struct Startup {
-    dir: Option<PathBuf>,
+    dir: Option<backend::Store>,
     job: Option<Job>,
     cleanup: Option<Reply<()>>,
     entries: Vec<Entry>,
@@ -72,7 +126,7 @@ pub(super) struct Startup {
 
 impl Startup {
     /// Start the initial scan without delaying Home or touching the project's normal file jobs.
-    pub(super) fn start(dir: Option<PathBuf>, ctx: &egui::Context) -> Self {
+    pub(super) fn start(dir: Option<backend::Store>, ctx: &egui::Context) -> Self {
         let mut startup = Self { dir, ..Self::default() };
         if startup.dir.is_some() {
             startup.auto_offer = AutoOffer::Scanning;
@@ -84,32 +138,32 @@ impl Startup {
         startup
     }
 
-    /// Dispatch the shared recovery IDs from the native desktop only. List takes an optional
-    /// project UUID; recover and discard take an entry ID. No live command catalog calls here.
+    /// Dispatch the shared recovery IDs. List takes an optional project UUID; recover and
+    /// discard take an entry ID. No live command catalog calls here.
     fn dispatch(&mut self, ctx: &egui::Context, command: &str, argument: Option<&str>, revision: u64) -> Result<(), String> {
         if self.job.is_some() {
             return Err("A recovery operation is already running.".into());
         }
-        let dir = self.dir.clone().ok_or("No recovery folder is configured.")?;
+        let dir = self.dir.clone().ok_or(backend::UNAVAILABLE)?;
         let id = || argument.filter(|id| !id.is_empty()).map(str::to_owned).ok_or("Missing recovery id.");
         let job = match command {
-            offer::LIST => {
+            backend::LIST => {
                 let project_id = argument.map(str::to_owned);
-                Job::List(worker(ctx, move || offer::list(&dir, project_id.as_deref()))?)
+                Job::List(worker(ctx, None, move || backend::list(&dir, project_id.as_deref()))?)
             }
-            offer::RECOVER => {
+            backend::RECOVER => {
                 let id = id()?;
-                Job::Recover { reply: worker(ctx, move || prepare_open(&dir, &id))?, revision, cancelled: false }
+                Job::Recover { reply: worker(ctx, Some(id.clone()), move || prepare_open(&dir, &id))?, revision, cancelled: false }
             }
-            offer::DISCARD => {
+            backend::DISCARD => {
                 let id = id()?;
                 if self.confirm.as_deref() != Some(id.as_str()) {
                     return Err("Confirm this recovery entry before discarding it.".into());
                 }
                 self.confirm = None;
-                Job::Discard(worker(ctx, move || offer::discard(&dir, &id))?)
+                Job::Discard(worker(ctx, Some(id.clone()), move || backend::discard(&dir, &id))?)
             }
-            _ => return Err(format!("Unknown desktop recovery command `{command}`.")),
+            _ => return Err(format!("Unknown recovery command `{command}`.")),
         };
         self.job = Some(job);
         Ok(())
@@ -117,7 +171,7 @@ impl Startup {
 
     /// Refresh metadata after a decision without clearing the decision's failure notice.
     fn refresh(&mut self, ctx: &egui::Context) {
-        if let Err(error) = self.dispatch(ctx, offer::LIST, None, 0) {
+        if let Err(error) = self.dispatch(ctx, backend::LIST, None, 0) {
             self.report_list_failure(error);
         }
     }
@@ -128,11 +182,12 @@ impl Startup {
     }
 
     /// Release an abandoned opening without deleting its source. A successful save of the
-    /// current recovered state is the only automatic trigger for deletion.
+    /// current recovered state is the only automatic trigger for deletion on the desktop.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn saved(&mut self, session: &pcbcraft_engine::Session, ctx: &egui::Context) {
         self.keep_only_current(session);
         if let Some((_, _, claim)) = self.source.take() {
-            match worker(ctx, move || claim.discard()) {
+            match worker(ctx, None, move || backend::discard_claim(claim)) {
                 Ok(reply) => self.cleanup = Some(reply),
                 Err(error) => log::warn!("Could not start removing the saved recovery entry: {error}"),
             }
@@ -153,8 +208,22 @@ impl Startup {
         self.confirm.is_some()
     }
 
+    /// In the browser, the source of recovered work is removed as soon as this tab's own entry
+    /// holds the recovered project, so a later start offers the work once, not twice. Saving
+    /// in the browser is a download, which never removes it otherwise.
+    #[cfg(target_arch = "wasm32")]
+    pub(super) fn kept_elsewhere(&mut self, stored: Option<(uuid::Uuid, u64)>) {
+        if stored.is_some()
+            && let Some((_, _, claim)) = self.source.take_if(|(root, id, _)| stored == Some((*id, *root)))
+            && let Err(error) = claim.discard()
+        {
+            log::warn!("Could not remove the recovered entry: {error}");
+        }
+    }
+
     /// Quit gives an already-started cleanup a brief opportunity to finish, but cannot be
     /// held open by a slow filesystem. A future startup may still offer that entry.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn finish_cleanup(&mut self) {
         if let Some(cleanup) = self.cleanup.take() {
             match cleanup.recv_timeout(Duration::from_millis(100)) {
@@ -166,7 +235,7 @@ impl Startup {
     }
 
     #[cfg(test)]
-    pub(crate) fn set_test_dir(&mut self, dir: PathBuf) {
+    pub(crate) fn set_test_dir(&mut self, dir: backend::Store) {
         self.dir = Some(dir);
     }
 
@@ -193,7 +262,13 @@ impl Startup {
 
 /// Run only a single supplied operation and wake the UI on completion. If the editor closes,
 /// dropping the receiver also drops a successful but unadopted claim, preserving the entry.
-fn worker<T: Send + 'static>(ctx: &egui::Context, operation: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<Reply<T>, String> {
+/// The desktop operation takes its own entry lock; `_claim` matters only in the browser.
+#[cfg(not(target_arch = "wasm32"))]
+fn worker<T: Send + 'static>(
+    ctx: &egui::Context,
+    _claim: Option<String>,
+    operation: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<Reply<T>, String> {
     let (send, reply) = mpsc::channel();
     let wake = ctx.clone();
     std::thread::Builder::new()
@@ -203,6 +278,27 @@ fn worker<T: Send + 'static>(ctx: &egui::Context, operation: impl FnOnce() -> Re
             wake.request_repaint();
         })
         .map_err(|error| format!("Could not start recovery: {error}"))?;
+    Ok(reply)
+}
+
+/// The browser runs the operation on the page's own thread once it has taken the Web Lock for
+/// entry `claim`, when given, and read which entries other tabs hold.
+#[cfg(target_arch = "wasm32")]
+fn worker<T: 'static>(
+    ctx: &egui::Context,
+    claim: Option<String>,
+    operation: impl FnOnce() -> Result<T, String> + 'static,
+) -> Result<Reply<T>, String> {
+    let (send, reply) = mpsc::channel();
+    let wake = ctx.clone();
+    wasm_bindgen_futures::spawn_local(async move {
+        let result = match crate::browser_recovery::web::prepare(claim.as_deref()).await {
+            Ok(()) => operation(),
+            Err(error) => Err(error),
+        };
+        let _ = send.send(result);
+        wake.request_repaint();
+    });
     Ok(reply)
 }
 
@@ -291,7 +387,7 @@ impl PcbApp {
             self.recovery.error = None;
             self.recovery.confirm = None;
             if self.recovery.dir.is_none() {
-                self.recovery.error = Some("No recovery folder is configured.".into());
+                self.recovery.error = Some(backend::UNAVAILABLE.into());
             } else if self.recovery.job.is_none() {
                 self.recovery.refresh(ctx);
             }
@@ -362,7 +458,7 @@ impl PcbApp {
                 ui.label(shell::error(error.as_str()));
             }
             if busy {
-                ui.label("Reading recovery folder…");
+                ui.label(if crate::IN_BROWSER { "Reading browser storage…" } else { "Reading recovery folder…" });
             } else {
                 if self.recovery.entries.is_empty() {
                     ui.label("No available recovery entries.");
@@ -410,10 +506,10 @@ impl PcbApp {
         }
         self.dialog = Dialog::Recovery;
         match choice {
-            Some(Choice::Recover(id)) => self.dispatch_recovery(ctx, offer::RECOVER, &id),
+            Some(Choice::Recover(id)) => self.dispatch_recovery(ctx, backend::RECOVER, &id),
             Some(Choice::Discard) => {
                 if let Some(id) = self.recovery.confirm.clone() {
-                    self.dispatch_recovery(ctx, offer::DISCARD, &id);
+                    self.dispatch_recovery(ctx, backend::DISCARD, &id);
                 }
             }
             Some(Choice::Confirm(id)) => self.recovery.confirm = Some(id),
@@ -449,8 +545,7 @@ fn paint_page(ui: &mut egui::Ui, entries: &[Entry], page: usize, mut paint: impl
 
 /// Label a candidate from scan metadata without decoding a recovery snapshot.
 fn entry_label(entry: &Entry) -> String {
-    let age =
-        SystemTime::now().duration_since(UNIX_EPOCH).ok().zip(entry.modified_unix_seconds).map(|(now, then)| now.as_secs().saturating_sub(then));
+    let age = backend::now_unix_seconds().zip(entry.modified_unix_seconds).map(|(now, then)| now.saturating_sub(then));
     let when = match age {
         Some(0..60) => "less than a minute ago".to_owned(),
         Some(seconds @ 60..3600) => format!("{} min ago", seconds / 60),

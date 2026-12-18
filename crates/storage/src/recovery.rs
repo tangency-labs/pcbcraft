@@ -29,6 +29,8 @@
 use crate::{LockedFile, open_lock_file};
 pub mod offer;
 
+/// The format is shared with the browser build, which keeps the same bytes in browser storage.
+pub use pcbcraft_engine::recovery_journal::{FORMAT, Stop, documents_sha256};
 use pcbcraft_engine::{
     Project,
     edits::{CommittedEdit, EditObserver},
@@ -38,8 +40,6 @@ use pcbcraft_engine::{
         read_header as read_recovery_header_from, replay,
     },
 };
-/// The format is shared with the browser build, which keeps the same bytes in browser storage.
-pub use pcbcraft_engine::recovery_journal::{FORMAT, Stop, documents_sha256};
 #[cfg(test)]
 use pcbcraft_engine::{
     persistence::decode_packed,
