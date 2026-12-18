@@ -216,6 +216,10 @@ pub(crate) mod command {
         let reply = session.execute(TRACK_CAPACITY, &params).unwrap();
         assert_eq!(reply["track_capacity"]["segments"][0]["status"], "exceeded");
         assert_eq!(reply["track_capacity"]["finding_total"], 1);
+        assert_eq!(
+            reply["track_capacity"]["findings"][0]["message"],
+            "Requested 1.000000000000000001 A exceeds the 1 A user-supplied IPC-2152 chart capacity of a routed track."
+        );
         for (key, value) in [("layer_class", json!("inner")), ("thickness_nm", json!(12345)), ("width_nm", json!(199999))] {
             let mut uncovered = params.clone();
             uncovered["method"]["chart_file"]["rows"][0][key] = value;
@@ -247,6 +251,9 @@ pub(crate) mod command {
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0]["kind"], json!("track_capacity"));
         assert_eq!(findings[0]["items"][0], segment["id"]);
+        // The default method keeps its original wording: the requested current and a four-decimal capacity.
+        let capacity: f64 = segment["capacity"]["value"].as_str().unwrap().parse().unwrap();
+        assert_eq!(findings[0]["message"], format!("Requested 1 A exceeds the {capacity:.4} A IPC-2221 capacity of a routed track."));
         let detail = &findings[0]["detail"];
         assert_eq!(detail["capacity"]["unit"], json!("A"));
         assert_eq!(detail["layer_class"], json!("outer"));
@@ -392,6 +399,7 @@ pub(crate) mod command {
         let finding_text = finding["detail"]["capacity"]["value"].as_str().unwrap();
         let finding_parsed: f64 = finding_text.parse().unwrap();
         assert!((finding_parsed - 0.7446092505049391).abs() < 1e-9, "finding capacity was {finding_parsed}");
+        assert_eq!(finding["message"], "Requested 0.7447 A exceeds the 0.7446 A IPC-2221 capacity of a routed track.");
     }
 
     /// A board with active teardrops refuses the analysis: the copper presentation

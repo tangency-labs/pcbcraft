@@ -360,7 +360,10 @@ impl BoardView<'_> {
             }
             let (thickness, basis) = facts.thickness.get(&layer).copied().unzip();
             let class = facts.class(layer);
-            let (status, capacity, method) = if let Some((table, requested)) = chart {
+            // The default IPC-2221 branch keeps its original output exactly: the
+            // finding message prints the requested current and a four-decimal
+            // capacity. Only the opt-in chart branch has its own wording.
+            let (status, capacity, thickness_nm, message) = if let Some((table, requested)) = chart {
                 let capacity = thickness.and_then(|nm| table.lookup(class, nm, width_nm));
                 let status = match capacity {
                     None if thickness.is_none() => SegmentStatus::UnknownThickness,
@@ -368,15 +371,20 @@ impl BoardView<'_> {
                     Some(limit) if chart::greater(requested, limit) => SegmentStatus::Exceeded,
                     Some(_) => SegmentStatus::Within,
                 };
-                (status, capacity.map(str::to_owned), "user-supplied IPC-2152 chart")
+                let message = capacity
+                    .map(|limit| format!("Requested {requested} A exceeds the {limit} A user-supplied IPC-2152 chart capacity of a routed track."));
+                (status, capacity.map(str::to_owned), thickness, message)
             } else {
                 let evaluated = evaluate(width_nm, thickness, rise_k, class, current_a);
-                (evaluated.status, evaluated.capacity_a.map(|a| a.to_string()), "IPC-2221")
+                let message = evaluated
+                    .capacity_a
+                    .map(|capacity| format!("Requested {} A exceeds the {:.4} A IPC-2221 capacity of a routed track.", current_a, capacity));
+                (evaluated.status, evaluated.capacity_a.map(|capacity| format!("{capacity}")), evaluated.thickness_nm, message)
             };
-            if let (SegmentStatus::Exceeded, Some(limit)) = (status, &capacity) {
+            if let (SegmentStatus::Exceeded, Some(limit), Some(message)) = (status, &capacity, message) {
                 rows.findings.push(json!({
                     "kind": "track_capacity",
-                    "message": format!("Requested current exceeds the {limit} A {method} capacity of a routed track."),
+                    "message": message,
                     "items": [id.to_string()],
                     "detail": {"capacity": {"value": limit, "unit": "A"}, "layer_class": class.as_str()},
                 }));
@@ -386,7 +394,7 @@ impl BoardView<'_> {
                 "layer": layer,
                 "layer_class": class.as_str(),
                 "width_nm": width_nm,
-                "thickness_nm": thickness,
+                "thickness_nm": thickness_nm,
                 "thickness_basis": basis,
                 "capacity": capacity.map(|value| json!({"value": value, "unit": "A"})),
                 "status": status.as_str(),
