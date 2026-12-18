@@ -54,9 +54,12 @@ fn hole_limits_version_only_the_affected_catalog_and_project() {
         assert_eq!(custom["net_classes"]["format"], HOLE_FORMAT);
         assert_eq!(custom["net_classes"]["definitions"][0]["rules"], rules);
         round_trip(&session);
-        for (path, old) in
-            [("/format", plain["format"].clone()), ("/net_classes/format", json!(FORMAT)), ("/net_classes/format", json!(THERMAL_FORMAT))]
-        {
+        for (path, old) in [
+            ("/format", plain["format"].clone()),
+            ("/net_classes/format", json!(FORMAT)),
+            ("/net_classes/format", json!(THERMAL_FORMAT)),
+            ("/net_classes/format", json!(PAIR_FORMAT)),
+        ] {
             let mut invalid = saved.clone();
             let mut mislabeled = custom.clone();
             *mislabeled.pointer_mut(path).unwrap() = old;
@@ -64,10 +67,20 @@ fn hole_limits_version_only_the_affected_catalog_and_project() {
             assert!(decode_documents(&invalid).is_err(), "{property}: {path}");
         }
     }
-    edit(&mut session, UPDATE, json!({"class":id,"name":"Power","rules":{"min_plated_drill_nm":0},"thermal":{"connection":"solid"}})).unwrap();
+    let other = create(&mut session, "Signal", json!({}));
+    let pair = json!({(other.to_string()):500_000});
+    edit(
+        &mut session,
+        UPDATE,
+        json!({"class":id,"name":"Power","rules":{"min_plated_drill_nm":0},"thermal":{"connection":"solid"},"clearance_to":pair}),
+    )
+    .unwrap();
     assert_eq!(entry(&session)["net_classes"]["format"], HOLE_FORMAT);
     round_trip(&session);
     edit(&mut session, UPDATE, json!({"class":id,"name":"Power","rules":{}})).unwrap();
+    assert_eq!(entry(&session)["net_classes"]["format"], PAIR_FORMAT);
+    round_trip(&session);
+    edit(&mut session, UPDATE, json!({"class":id,"name":"Power","rules":{},"clearance_to":{}})).unwrap();
     assert_eq!(entry(&session)["net_classes"]["format"], THERMAL_FORMAT);
     assert_eq!(entry(&session)["format"], "pcbcraft-project/75");
     round_trip(&session);

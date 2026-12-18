@@ -1202,6 +1202,19 @@ fn all_of_guards_on_equivalent_composite_values_are_breaking() {
     }
 }
 
+#[test]
+fn appended_distance_form_must_exclude_both_existing_selectors() {
+    let forms = json!([{"required":["profile"]}, {"required":["references"]}]);
+    let old = json!({"oneOf":forms});
+    let mut new = old.clone();
+    new["oneOf"].as_array_mut().unwrap().push(json!({"required":["maximum_return_via_distance_nm"],"not":{"anyOf":forms}}));
+    let changes = differences(old.clone(), new.clone());
+    assert!(changes.iter().any(|change| change.starts_with("compatible:") && change.contains("params.oneOf")), "{changes:?}");
+    new["oneOf"][2]["not"]["anyOf"].as_array_mut().unwrap().pop();
+    let changes = differences(old, new);
+    assert!(changes.iter().any(|change| change.starts_with("breaking:") && change.contains("params.oneOf")), "{changes:?}");
+}
+
 /// A top-level `oneOf` of exclusive `required` forms joins a closed schema compatibly when the
 /// old required parameters select one form and every other form needs a parameter the old
 /// schema refused, as the bulk no-connect `target`/`targets` rule does. Other shapes stay breaking.
