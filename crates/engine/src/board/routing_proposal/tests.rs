@@ -1445,14 +1445,16 @@ fn census_gate_preserves_and_guards_existing_circular_arcs_across_apply() {
     let proposal = build_five_track_proposal(&fixture, &query);
 
     // Mutating or dropping an existing circular arc during publication must roll back cleanly.
-    for tamper in [
-        Box::new(|project: &mut Project| {
+    type Tamper = Box<dyn FnOnce(&mut Project)>;
+    let arc_tampers: [Tamper; 2] = [
+        Box::new(|project| {
             Arc::make_mut(&mut project.board).arcs[0].direction = Direction::Counterclockwise;
-        }) as Box<dyn FnOnce(&mut Project)>,
-        Box::new(|project: &mut Project| {
+        }),
+        Box::new(|project| {
             Arc::make_mut(&mut project.board).arcs.clear();
         }),
-    ] {
+    ];
+    for tamper in arc_tampers {
         let err = fixture.session.apply_routing_proposal_with_prepared_transform(&proposal, tamper).unwrap_err();
         assert!(matches!(err, CommandError::Unavailable(ref msg) if msg.contains("circular arc")), "unexpected error: {err:?}");
         assert_eq!(fixture.session.revision(), before_rev);
@@ -1498,7 +1500,8 @@ fn census_gate_catches_and_rolls_back_tampering_without_partial_edits() {
     let proposed_via_id = proposal.vias().next().unwrap().id;
     let front = fixture.front;
 
-    let cases: Vec<(&str, Box<dyn FnOnce(&mut Project)>)> = vec![
+    type Tamper = Box<dyn FnOnce(&mut Project)>;
+    let cases: Vec<(&str, Tamper)> = vec![
         (
             "mutate existing track geometry",
             Box::new(move |project| {
