@@ -2435,7 +2435,13 @@ fn analytic_ring_limits_are_independent_of_translation() {
             let hole = npth(surface.center, 800_000 + extra);
             let item = drawn(&[plated, surface], &[hole]).snapshot();
             let report = check(&Capture::from_item(&item).unwrap());
-            let rings: Vec<_> = report.findings().iter().map(|finding| (finding.rule, finding.measured.value)).collect();
+            // Moving lands relative to the fixture's fixed graphics can change unrelated marker findings.
+            let rings: Vec<_> = report
+                .findings()
+                .iter()
+                .filter(|finding| matches!(finding.rule, RuleId::PadAnnularRingPlated | RuleId::HoleAnnularRingNonPlated))
+                .map(|finding| (finding.rule, finding.measured.value))
+                .collect();
             let expected = match extra {
                 0 => vec![],
                 _ => vec![(RuleId::PadAnnularRingPlated, 49_999), (RuleId::HoleAnnularRingNonPlated, 149_999)],
