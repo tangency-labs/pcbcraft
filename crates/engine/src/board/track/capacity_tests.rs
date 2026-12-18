@@ -806,6 +806,7 @@ pub(crate) fn add_unrouted_board_padding(project: &mut Project, footprints: usiz
             opposite_copper: None,
             pad_stack: None,
             process: None,
+            finished_hole: None,
         })
         .collect();
     let definition = Arc::new(FootprintDefinition {
