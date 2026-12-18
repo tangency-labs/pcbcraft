@@ -241,11 +241,7 @@ fn form(ui: &mut Ui, draft: &mut Draft, idle: bool) -> Option<Document> {
         ui.label(shell::dim("One vector PDF page per saved page"));
         clicked
     });
-    if drawing.inner {
-        Some(Document::AssemblyDrawing)
-    } else {
-        print.inner.then_some(Document::PrintSet)
-    }
+    if drawing.inner { Some(Document::AssemblyDrawing) } else { print.inner.then_some(Document::PrintSet) }
 }
 
 /// Group the physical board and surface films, keeping both groups reachable in narrow windows.

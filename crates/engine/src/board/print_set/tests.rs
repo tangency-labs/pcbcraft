@@ -161,7 +161,10 @@ fn two_page_set_draws_chosen_layers_at_their_scale_and_mirrors_the_bottom() {
     assert_eq!(reply["file"]["name"], "Print-Review_set.pdf");
     let fit = AREA[1] / (40. * POINTS_PER_MM);
     assert_eq!(reply["pages"][0], json!({"title":"Top copper and silkscreen","side":"top","mirrored":false,"scale":"1:1","paper_per_board":1.0}));
-    assert_eq!((&reply["pages"][1]["side"], &reply["pages"][1]["mirrored"], &reply["pages"][1]["scale"]), (&json!("bottom"), &json!(true), &json!("fit")));
+    assert_eq!(
+        (&reply["pages"][1]["side"], &reply["pages"][1]["mirrored"], &reply["pages"][1]["scale"]),
+        (&json!("bottom"), &json!(true), &json!("fit"))
+    );
     close(reply["pages"][1]["paper_per_board"].as_f64().unwrap(), fit, "fitted scale");
 
     let objects = objects(&bytes);

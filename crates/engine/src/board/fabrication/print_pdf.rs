@@ -285,7 +285,8 @@ impl BoardView<'_> {
             assembly_profile: None,
         };
         let mut plots: Vec<Plot> = Vec::new();
-        let fabrication = self.plotted_fabrication(Selection::output_setup(Some(&recipe)), None, Some(&mut plots)).map_err(CommandError::Unavailable)?;
+        let fabrication =
+            self.plotted_fabrication(Selection::output_setup(Some(&recipe)), None, Some(&mut plots)).map_err(CommandError::Unavailable)?;
         let outline = fabrication.outline.ok_or_else(|| CommandError::Unavailable(super::OUTLINE_REQUIRED.into()))?;
         let copper_faces = self.setup().map_or([None, None], aperture_copper_faces);
         let pdf = |error: PdfError| CommandError::Unavailable(error.to_string());
