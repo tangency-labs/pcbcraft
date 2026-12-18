@@ -648,7 +648,7 @@ fn proposal_applies_and_undoes_beside_an_unchanged_arc() {
     assert!(proposal.check_overlay(&query).unwrap().is_clean());
     assert!(proposal.check_drc().unwrap().introduces_no_new_findings());
     fixture.session.apply_routing_proposal(&proposal).unwrap();
-    assert_eq!(fixture.session.project().unwrap().board.arcs, [arc.clone()]);
+    assert_eq!(fixture.session.project().unwrap().board.arcs, std::slice::from_ref(&arc));
     assert_eq!(fixture.session.project().unwrap().board.tracks.len(), 5);
     fixture.session.apply("edit.undo", &json!({})).unwrap();
     assert_eq!(fixture.session.project().unwrap().board.arcs, [arc]);
