@@ -411,6 +411,24 @@ fn escape_pads_measures_translated_chamfers_before_envelope_rounding() {
     }
 }
 
+/// After leaving the anchor, the diagonal just touches the far vertex unless it moves 1 nm right.
+#[test]
+fn escape_pads_keeps_a_translated_polygon_vertex_as_the_last_contact() {
+    use pcbcraft_geometry::planar::Regions;
+    let center = Point { x_nm: 50_000_000, y_nm: 20_000_000 };
+    for (x, last, reach) in [(200_000, 200_000., 0.), (200_001, 50_000., 212_133.)] {
+        let anchor = Regions::polygon(&[[-20_000, -20_000], [20_000, -20_000], [20_000, 20_000], [-20_000, 20_000]]).unwrap();
+        let points = [[-100_000, -100_000], [400_000, -100_000], [400_000, 200_000], [x, 200_000], [x, 50_000], [-100_000, 50_000]];
+        let local = Regions::union_all(&[anchor, Regions::polygon(&points).unwrap()]).unwrap();
+        let placed = local.transform_profile([center.x_nm, center.y_nm], 0, false).unwrap();
+        let land = Contour::from_regions(placed.into(), center);
+        let edge = ray_exit(surface_bounds(&land), center, unit([1, 1]));
+        let contact = copper_exit(&land, center, [1, 1]).unwrap();
+        assert!((contact - last * std::f64::consts::SQRT_2).abs() < 1e-6);
+        assert_eq!(surface_reach_nm(center, edge, contact), reach);
+    }
+}
+
 /// Compare the actual snapped via center with the inclusive radial limit.
 fn within_reach(center: Point, via: Point, limit: f64) -> bool {
     ((via.x_nm - center.x_nm) as f64).hypot((via.y_nm - center.y_nm) as f64) <= limit

@@ -460,15 +460,24 @@ fn edge_gap(left: BoundaryEdge, right: BoundaryEdge, tolerance: f64) -> f64 {
 }
 
 /// Append signed distances along a supporting line to each boundary intersection.
-/// Only ray queries allow rounding near arc tangencies; penetration needs distinct cuts.
+/// Only ray queries allow rounding near tangencies; penetration needs distinct cuts.
 fn line_contacts(edges: &[BoundaryEdge], a: Vec2, unit: Vec2, tangent_tolerance: f64, cuts: &mut Vec<f64>) {
     for &edge in edges {
         match edge {
             BoundaryEdge::Line(c, d) => {
                 if let Some(t) = line_intersection_distance(a, unit, c, d) {
                     cuts.push(t);
-                } else if cross(unit, c - a) == 0.0 && cross(unit, d - a) == 0.0 {
+                } else if tangent_tolerance == 0.0 && cross(unit, c - a) == 0.0 && cross(unit, d - a) == 0.0 {
                     cuts.extend([dot(unit, c - a), dot(unit, d - a)]);
+                }
+                // Translation can put a shared vertex just outside both incident
+                // segments' intersection parameters. Test each endpoint in distance units.
+                if tangent_tolerance > 0.0 {
+                    for offset in [c - a, d - a] {
+                        if cross(unit, offset).abs() <= tangent_tolerance {
+                            cuts.push(dot(unit, offset));
+                        }
+                    }
                 }
             }
             BoundaryEdge::Arc(arc) => {
