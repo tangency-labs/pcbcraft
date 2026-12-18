@@ -147,6 +147,28 @@ regenerate the goldens after an intended change to the renderer.
 
 ## Measuring and sectioning meshes
 
+In `pcbcraft-cli mcp --read-only --project PROJECT`, use `execute` with either
+command below. Both accept an optional `board` UUID and use board/1 coordinates
+(+Y opposite layout Y, finished top at Z = 0). Neither edits the project.
+
+- `pcb.measure_drills` with `{}` lists sorted `centres_nm`. Pass, for example,
+  `{"indices":[0,1,2]}` to measure from the first centre through the second to
+  the third. Indices are zero-based in this snapshot; list them again after
+  edits. The result includes the chosen points, leg lengths and total in nm
+  and six-decimal mm labels. Paths accept 2–4096 indices; the listing limit
+  is 100,000 centres.
+- `pcb.section_board` with `{"axis":"z","offset_nm":-800000,"keep":"negative","tilt_deg":0}`
+  cuts halfway through a 1.6 mm board. Axis is `x`, `y` or `z`; tilt defaults
+  to zero. `bodies[0]` is the substrate; subsequent bodies are available model
+  occurrences numbered within this reply, rounded to nm after placement.
+  Each reports unordered `segments_nm` and `has_kept_vertices`: whether any
+  vertex is on the plane or on the chosen `positive` or `negative` side.
+  Changing sides does not change the intersection. The reply includes thickness
+  and whether it is nominal. More than 32,768 segments or 8,192 bodies is refused.
+  Headless inspection uses the model bytes available in the snapshot, not
+  external libraries. Missing or unbound models may be absent; `skipped_models`
+  counts attempted placements skipped by the renderer, not all missing bindings.
+
 The read-only `pcbcraft_board_solid` library exposes `round_drills` for via,
 circular pad and non-plated hole centres before tessellation. Use the returned
 board/1 XY coordinates with Z = 0 for the top face. `measure::Distance` reports
@@ -158,4 +180,4 @@ same frame to `section::segments`. A `section::Plane` crosses X, Y or Z at a
 specified offset in nanometres. Tilt it up to ±89° about the next axis (X about
 Y, Y about Z, Z about X). `Plane::keeps` tests the selected half-space. The cut
 segments approximate the mesh intersection, not exact solid edges. These are
-library operations, not viewport controls or collision or clearance checks.
+inspection commands, not viewport controls or collision or clearance checks.
