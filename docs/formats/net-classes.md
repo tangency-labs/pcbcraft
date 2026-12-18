@@ -14,7 +14,7 @@ The dimensional catalog has `format: "pcbcraft-net-classes/1"` and a `definition
 A definition may also carry optional [authored electrical intent](electrical-intent.md),
 which remains separate from `rules` and does not change the catalog format, and
 optional [thermal settings](#class-thermal-settings), which select
-`pcbcraft-net-classes/2`.
+`pcbcraft-net-classes/2` unless a plated drill or slot override selects `pcbcraft-net-classes/3`.
 Each definition has a non-nil UUID `id`, positive `revision`, editable `name` and
 sparse `rules` object. A class ID also identifies its dimensional rule set;
 individual contributions are qualified by that ID, definition revision and
@@ -199,13 +199,15 @@ Older project headers reject class records; formats 20/21 reject missing, null,
 empty or invalid catalogs. The historical single-document encoder refuses to
 discard classes.
 
-Thermal settings are versioned by the project header and the catalog's own. While at
-least one class has them, the project is written as `pcbcraft-project/75` and its
-catalog as `pcbcraft-net-classes/2`; otherwise the project keeps its earlier header and
-`pcbcraft-net-classes/1`, so projects without them keep their bytes. Format 2 requires a class with thermal settings and format 1 refuses them,
-so each catalog has one encoding. Project/75 likewise requires the settings and other
-project formats refuse them. An older build reports that the project was saved by a
-newer version.
+A plated drill or slot width override on any class selects `pcbcraft-project/79`
+and `pcbcraft-net-classes/3`, even in a schematic-only project. Both versions require
+at least one such override, and earlier versions reject these properties. Removing
+the last override restores the formats required by the remaining data.
+
+Thermal settings require at least `pcbcraft-project/75` and `pcbcraft-net-classes/2`.
+Catalog format 3 can also carry them. Without drill or slot overrides, the catalog
+uses format 2 for thermal settings and format 1 otherwise. An older build reports
+that the project was saved by a newer version.
 
 Inspection does not migrate a legacy snapshot. A successful authored class edit
 adopts current folder/occurrence metadata atomically when needed; Undo restores

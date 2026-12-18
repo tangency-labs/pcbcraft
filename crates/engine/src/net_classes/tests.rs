@@ -37,6 +37,46 @@ fn round_trip(session: &Session) {
     assert_eq!(archive, encode_packed(decode_packed(&archive).unwrap().project).unwrap());
 }
 
+#[test]
+fn hole_limits_version_only_the_affected_catalog_and_project() {
+    let mut session = schematic();
+    let id = create(&mut session, "Power", json!({}));
+    let entry = |s: &Session| -> Value { serde_json::from_slice(&encode_documents(s.snapshot().unwrap()).unwrap()[ENTRY_POINT]).unwrap() };
+    let plain = entry(&session);
+    assert_eq!(plain["net_classes"]["format"], FORMAT);
+    round_trip(&session);
+    for property in ["min_plated_drill_nm", "max_plated_drill_nm", "min_plated_slot_width_nm", "max_plated_slot_width_nm"] {
+        let rules = json!({(property):500_000});
+        edit(&mut session, UPDATE, json!({"class":id,"name":"Power","rules":rules})).unwrap();
+        let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+        let custom = entry(&session);
+        assert_eq!(custom["format"], "pcbcraft-project/79");
+        assert_eq!(custom["net_classes"]["format"], HOLE_FORMAT);
+        assert_eq!(custom["net_classes"]["definitions"][0]["rules"], rules);
+        round_trip(&session);
+        for (path, old) in
+            [("/format", plain["format"].clone()), ("/net_classes/format", json!(FORMAT)), ("/net_classes/format", json!(THERMAL_FORMAT))]
+        {
+            let mut invalid = saved.clone();
+            let mut mislabeled = custom.clone();
+            *mislabeled.pointer_mut(path).unwrap() = old;
+            invalid.insert(ENTRY_POINT.into(), serde_json::to_vec_pretty(&mislabeled).unwrap());
+            assert!(decode_documents(&invalid).is_err(), "{property}: {path}");
+        }
+    }
+    edit(&mut session, UPDATE, json!({"class":id,"name":"Power","rules":{"min_plated_drill_nm":0},"thermal":{"connection":"solid"}})).unwrap();
+    assert_eq!(entry(&session)["net_classes"]["format"], HOLE_FORMAT);
+    round_trip(&session);
+    edit(&mut session, UPDATE, json!({"class":id,"name":"Power","rules":{}})).unwrap();
+    assert_eq!(entry(&session)["net_classes"]["format"], THERMAL_FORMAT);
+    assert_eq!(entry(&session)["format"], "pcbcraft-project/75");
+    round_trip(&session);
+    edit(&mut session, UPDATE, json!({"class":id,"name":"Power","rules":{},"thermal":{}})).unwrap();
+    assert_eq!(entry(&session)["net_classes"]["format"], FORMAT);
+    assert_eq!(entry(&session)["format"], plain["format"]);
+    round_trip(&session);
+}
+
 /// Definition edits preserve stable identities and reversible revisions without allocating a board.
 #[test]
 fn catalog_authoring_rename_remove_and_history_survive_reopen() {

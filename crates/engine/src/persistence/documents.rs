@@ -81,6 +81,8 @@ pub(crate) const ALTERNATES_PROJECT_FORMAT: &str = "pcbcraft-project/76";
 /// Project/76 with every one of its records optional, alternate parts included, plus the required
 /// `page_references` setting. Written only while page references are shown, so other projects keep their header.
 pub const PAGE_REFERENCE_PROJECT_FORMAT: &str = "pcbcraft-project/78";
+/// Project/78 with optional page references and at least one plated drill or slot override.
+pub(crate) const CLASS_HOLE_PROJECT_FORMAT: &str = "pcbcraft-project/79";
 /// Project-relative file owned by an entry point with authored Simulation settings.
 pub const SIMULATION_SETUP_PATH: &str = "simulation.json";
 const SIMULATION_SETUP_FORMAT: &str = "pcbcraft-project-simulation/1";
@@ -342,6 +344,8 @@ pub(crate) const PARALLEL_RUN_BOARD_FORMAT: &str = "pcbcraft-board/92";
 /// newer instead of refusing an unknown member kind or field. Removing the last one returns the
 /// board to the format its other records need.
 pub(crate) const PAIR_MEMBER_BOARD_FORMAT: &str = "pcbcraft-board/93";
+/// Pair members are optional; non-default drill or slot limits are required. /94 is reserved for readable text.
+pub(crate) const HOLE_LIMIT_BOARD_FORMAT: &str = "pcbcraft-board/95";
 const PROFILE_BOARD_FORMAT: &str = "pcbcraft-board/22";
 const STACK_BOARD_FORMAT: &str = "pcbcraft-board/23";
 const REPORT_BOARD_FORMAT: &str = "pcbcraft-board/25";
@@ -423,12 +427,13 @@ pub fn project_owns_variants(entry: &[u8]) -> bool {
                     | CLASS_THERMAL_PROJECT_FORMAT
                     | ALTERNATES_PROJECT_FORMAT
                     | PAGE_REFERENCE_PROJECT_FORMAT
+                    | CLASS_HOLE_PROJECT_FORMAT
             ) && header.assembly_variants.is_some())
     })
 }
 
 /// Whether this entry point claims the Simulation setup member of its folder or archive:
-/// `pcbcraft-project/74` always does, and `/75`, `/76` and `/78` do when their `simulation_setup`
+/// `pcbcraft-project/74` always does, and `/75`, `/76`, `/78` and `/79` do when their `simulation_setup`
 /// field is true.
 pub fn project_owns_simulation_setup(entry: &[u8]) -> bool {
     #[derive(Deserialize)]
@@ -439,8 +444,10 @@ pub fn project_owns_simulation_setup(entry: &[u8]) -> bool {
     }
     serde_json::from_slice::<Header>(entry).is_ok_and(|header| {
         header.format == SIMULATION_SETUP_PROJECT_FORMAT
-            || (matches!(header.format.as_str(), CLASS_THERMAL_PROJECT_FORMAT | ALTERNATES_PROJECT_FORMAT | PAGE_REFERENCE_PROJECT_FORMAT)
-                && header.simulation_setup == Some(true))
+            || (matches!(
+                header.format.as_str(),
+                CLASS_THERMAL_PROJECT_FORMAT | ALTERNATES_PROJECT_FORMAT | PAGE_REFERENCE_PROJECT_FORMAT | CLASS_HOLE_PROJECT_FORMAT
+            ) && header.simulation_setup == Some(true))
     })
 }
 
@@ -464,13 +471,16 @@ struct EnvelopeNeeds {
     variable_names: bool,
     simulation_setup: bool,
     class_thermal: bool,
+    class_hole_limits: bool,
     alternates: bool,
     page_references: bool,
 }
 
 /// Select the oldest current envelope that represents all authored data.
 fn project_write_format_for(needs: &EnvelopeNeeds) -> &'static str {
-    if needs.page_references {
+    if needs.class_hole_limits {
+        CLASS_HOLE_PROJECT_FORMAT
+    } else if needs.page_references {
         PAGE_REFERENCE_PROJECT_FORMAT
     } else if needs.alternates {
         ALTERNATES_PROJECT_FORMAT
@@ -513,6 +523,7 @@ fn project_write_format(project: &Project) -> &'static str {
         variable_names: has_variable_net_names(project),
         simulation_setup: !project.simulation_setups.is_empty(),
         class_thermal: project.net_classes.has_thermal(),
+        class_hole_limits: project.net_classes.has_hole_limits(),
         alternates: project.components.values().any(|part| !part.alternates.is_empty()),
         page_references: project.page_reference_settings.is_some(),
     })
@@ -609,7 +620,7 @@ struct ProjectDocument {
     assembly_variants: Option<Vec<Uuid>>,
     #[serde(default, deserialize_with = "present")]
     model_storage: Option<crate::part_instances::model_storage::Stored>,
-    /// Project/78 only, which requires it: how page references are shown.
+    /// How page references are shown. Required in project/78 and optional in /79.
     #[serde(default, deserialize_with = "present")]
     page_references: Option<crate::page_references::Settings>,
     /// Project/75 and later: true when the Simulation setup document exists, otherwise omitted.
@@ -715,7 +726,8 @@ impl ProjectDocument {
             | SIMULATION_SETUP_PROJECT_FORMAT
             | CLASS_THERMAL_PROJECT_FORMAT
             | ALTERNATES_PROJECT_FORMAT
-            | PAGE_REFERENCE_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
+            | PAGE_REFERENCE_PROJECT_FORMAT
+            | CLASS_HOLE_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
             OUTPUT_RECIPE_PROJECT_FORMAT => ASSEMBLY_PROFILE_PROJECT_FORMAT,
             RECIPE_LOCK_PROJECT_FORMAT => DESIGNATOR_LOCK_PROJECT_FORMAT,
             RECIPE_PIN_FUNCTION_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
@@ -1045,9 +1057,11 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     // with thermal settings; its `simulation_setup` field says whether the setup document exists.
     // Project/76 accepts every project/75 record, class thermal settings optional too, and requires
     // a component with alternate parts. Project/78 makes those optional as well and requires
-    // `page_references`.
-    let page_reference_format = project.format == PAGE_REFERENCE_PROJECT_FORMAT;
+    // `page_references`. Project/79 allows them alongside class drill or slot limits.
+    let class_hole_format = project.format == CLASS_HOLE_PROJECT_FORMAT;
+    let page_reference_format = project.format == PAGE_REFERENCE_PROJECT_FORMAT || class_hole_format;
     let page_references = match (page_reference_format, project.page_references.take()) {
+        (true, None) if class_hole_format => None,
         (true, Some(settings)) => Some(settings.validate().map_err(|error| format!("{ENTRY_POINT}: {error}."))?),
         (false, None) => None,
         (required, _) => check_project_field(&project.format, "page_references", required, !required).map(|()| None)?,
@@ -1057,8 +1071,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let variable_format = page_reference_format || alternates_format || class_thermal_format || project.format == VARIABLE_NET_PROJECT_FORMAT;
     let setup_format = match (project.format.as_str(), project.simulation_setup) {
         (SIMULATION_SETUP_PROJECT_FORMAT, None)
-        | (CLASS_THERMAL_PROJECT_FORMAT | ALTERNATES_PROJECT_FORMAT | PAGE_REFERENCE_PROJECT_FORMAT, Some(true)) => true,
-        (CLASS_THERMAL_PROJECT_FORMAT | ALTERNATES_PROJECT_FORMAT | PAGE_REFERENCE_PROJECT_FORMAT, Some(false)) => {
+        | (CLASS_THERMAL_PROJECT_FORMAT | ALTERNATES_PROJECT_FORMAT | PAGE_REFERENCE_PROJECT_FORMAT | CLASS_HOLE_PROJECT_FORMAT, Some(true)) => true,
+        (CLASS_THERMAL_PROJECT_FORMAT | ALTERNATES_PROJECT_FORMAT | PAGE_REFERENCE_PROJECT_FORMAT | CLASS_HOLE_PROJECT_FORMAT, Some(false)) => {
             return Err(format!("{ENTRY_POINT}: simulation_setup is true or omitted."));
         }
         (format, Some(_)) => return Err(format!("{ENTRY_POINT}: simulation_setup not allowed in {format}.")),
@@ -1517,6 +1531,9 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     if !current_format && (net_intent || class_intent) {
         return Err(format!("Authored electrical intent requires {CURRENT_PROJECT_FORMAT}."));
     }
+    if class_hole_format != net_classes.as_ref().is_some_and(crate::net_classes::Catalog::has_hole_limits) {
+        return Err(format!("Class drill and slot limits require {CLASS_HOLE_PROJECT_FORMAT}, and that format requires at least one limit."));
+    }
     let has_thermal = net_classes.as_ref().is_some_and(crate::net_classes::Catalog::has_thermal);
     if has_thermal && !class_thermal_format && !alternates_format && !page_reference_format {
         return Err(format!(
@@ -1926,7 +1943,11 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let follow_format = board.format == DIMENSION_FOLLOW_BOARD_FORMAT;
     let code_format = board.format == CODE_DRAWING_BOARD_FORMAT;
     let parallel_run_format = board.format == PARALLEL_RUN_BOARD_FORMAT;
-    let pair_member_format = board.format == PAIR_MEMBER_BOARD_FORMAT;
+    let hole_limit_format = board.format == HOLE_LIMIT_BOARD_FORMAT;
+    if hole_limit_format != board.rules.as_ref().is_some_and(|rules| rules.values.has_hole_limits()) {
+        return Err(format!("board.json: drill and slot limits require {HOLE_LIMIT_BOARD_FORMAT}, and that format requires at least one limit."));
+    }
+    let pair_member_format = board.format == PAIR_MEMBER_BOARD_FORMAT || hole_limit_format;
     let path_member_vocabulary = path_member_format || follow_format || code_format || parallel_run_format || pair_member_format;
     let curved_vocabulary = curved_drawings || stitch_group_format || slanted_format || mask_rule_format || path_member_vocabulary;
     let has_code = board.graphics.as_ref().is_some_and(|data| data.items.iter().any(|item| item.code.is_some()));
@@ -1980,7 +2001,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             "board.json: dimension_follow is saved only as keep_layout and requires board format {DIMENSION_FOLLOW_BOARD_FORMAT}, {CODE_DRAWING_BOARD_FORMAT}, {PARALLEL_RUN_BOARD_FORMAT} or {PAIR_MEMBER_BOARD_FORMAT}, and {DIMENSION_FOLLOW_BOARD_FORMAT} requires it."
         ));
     }
-    if pair_member_format != board.matching_groups.as_deref().is_some_and(crate::board::matching_groups::has_pair_matching) {
+    if !hole_limit_format && pair_member_format != board.matching_groups.as_deref().is_some_and(crate::board::matching_groups::has_pair_matching) {
         return Err(format!(
             "board.json: matching-group pair members and pair skew limits require board format {PAIR_MEMBER_BOARD_FORMAT}, and that format requires one."
         ));
@@ -2443,7 +2464,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     }
     let setup = match (board.format.as_str(), board.setup) {
         (
-            DIMENSION_FOLLOW_BOARD_FORMAT
+            HOLE_LIMIT_BOARD_FORMAT
+            | DIMENSION_FOLLOW_BOARD_FORMAT
             | PARALLEL_RUN_BOARD_FORMAT
             | PAIR_MEMBER_BOARD_FORMAT
             | CODE_DRAWING_BOARD_FORMAT
@@ -2480,7 +2502,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             Some(value),
         ) => Some(decode_setup(&value, false)?),
         (
-            DIMENSION_FOLLOW_BOARD_FORMAT
+            HOLE_LIMIT_BOARD_FORMAT
+            | DIMENSION_FOLLOW_BOARD_FORMAT
             | PARALLEL_RUN_BOARD_FORMAT
             | PAIR_MEMBER_BOARD_FORMAT
             | CODE_DRAWING_BOARD_FORMAT
@@ -3208,7 +3231,7 @@ trait Versioned {
 }
 
 impl Versioned for ProjectDocument {
-    const NEWEST: &'static str = PAGE_REFERENCE_PROJECT_FORMAT;
+    const NEWEST: &'static str = CLASS_HOLE_PROJECT_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -3230,7 +3253,7 @@ impl Versioned for SheetDocument {
 
 impl Versioned for BoardDocument {
     // The highest board format number this reader knows; the newer-format refusal compares numbers.
-    const NEWEST: &'static str = PAIR_MEMBER_BOARD_FORMAT;
+    const NEWEST: &'static str = HOLE_LIMIT_BOARD_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -3790,6 +3813,7 @@ impl DocumentsEncoder {
                         variable_names: self.header.has_variable_names,
                         simulation_setup: !p.simulation_setups.is_empty(),
                         class_thermal: p.net_classes.has_thermal(),
+                        class_hole_limits: p.net_classes.has_hole_limits(),
                         alternates: self.header.has_alternates,
                         page_references: p.page_reference_settings.is_some(),
                     });
@@ -3801,8 +3825,7 @@ impl DocumentsEncoder {
                     writeln!(self.bytes, "  \"boards\": {},", json(&records)?).map_err(|e| e.to_string())?;
                     if has_classes {
                         // At most 256 bounded definitions, each on its own line for Git diffs.
-                        // The oldest catalog format that expresses the classes: format 2 only
-                        // when a class carries thermal settings.
+                        // Select the oldest catalog format that expresses the saved properties.
                         let format = p.net_classes.content_format();
                         writeln!(self.bytes, "  \"net_classes\": {{\n    \"format\": \"{format}\",\n    \"definitions\": [")
                             .map_err(|e| e.to_string())?;
@@ -3865,8 +3888,11 @@ impl DocumentsEncoder {
                     if let Some(settings) = p.page_reference_settings {
                         writeln!(self.bytes, "  \"page_references\": {},", json(&settings)?).map_err(|e| e.to_string())?;
                     }
-                    // /75, /76 and /78 own the setup document only through this flag; /74 owns it implicitly.
-                    if (p.net_classes.has_thermal() || self.header.has_alternates || p.page_reference_settings.is_some())
+                    // /75, /76, /78 and /79 own the setup document only through this flag; /74 owns it implicitly.
+                    if (p.net_classes.has_hole_limits()
+                        || p.net_classes.has_thermal()
+                        || self.header.has_alternates
+                        || p.page_reference_settings.is_some())
                         && !p.simulation_setups.is_empty()
                     {
                         self.bytes.extend_from_slice(b"  \"simulation_setup\": true,\n");
@@ -5196,6 +5222,7 @@ fn board_metadata_tail(bytes: &mut impl Write, project: &Project, checks: &Board
             || board.dimension_follow == crate::board::relations::Follow::KeepLayout
             || checks.drawing_format.has_code
             || board.rules.as_ref().is_some_and(|rules| !rules.parallel_runs.is_empty())
+            || board.rules.as_ref().is_some_and(|rules| rules.values.has_hole_limits())
             || crate::board::matching_groups::has_pair_matching(&board.matching_groups))
         && !checks.placement_format.has_pad_overrides
     {
@@ -5381,7 +5408,9 @@ fn board_write_format(
     let has_solder_mask = board.setup.as_ref().is_some_and(crate::board::setup::BoardSetup::has_solder_mask);
     let has_groups = !board.matching_groups.is_empty();
     let has_driving = board.relations.as_deref().is_some_and(crate::board::relations::Relations::has_driving);
-    if crate::board::matching_groups::has_pair_matching(&board.matching_groups) {
+    if board.rules.as_ref().is_some_and(|rules| rules.values.has_hole_limits()) {
+        HOLE_LIMIT_BOARD_FORMAT
+    } else if crate::board::matching_groups::has_pair_matching(&board.matching_groups) {
         PAIR_MEMBER_BOARD_FORMAT
     } else if board.rules.as_ref().is_some_and(|rules| !rules.parallel_runs.is_empty()) {
         PARALLEL_RUN_BOARD_FORMAT

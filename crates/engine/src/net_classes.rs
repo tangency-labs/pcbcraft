@@ -190,6 +190,8 @@ pub const FORMAT: &str = "pcbcraft-net-classes/1";
 /// [`FORMAT`] plus the optional `thermal` object on a definition, so builds that know only
 /// format 1 refuse the settings by version instead of dropping them.
 pub const THERMAL_FORMAT: &str = "pcbcraft-net-classes/2";
+/// Plated drill and slot overrides, optionally alongside thermal settings.
+pub const HOLE_FORMAT: &str = "pcbcraft-net-classes/3";
 
 /// Sparse class thermal intent for pads that join a zone of a net in the class. It mirrors the
 /// zone's own `connection`, `thermal_gap_nm` and `spoke_width_nm` settings, which it replaces for
@@ -237,7 +239,7 @@ pub struct Definition {
     /// Electrical values authored on this class, independent of dimensional routing rules.
     #[serde(default, skip_serializing_if = "crate::nets::intent::IntentV1::is_empty", deserialize_with = "crate::nets::intent::stored")]
     pub(crate) authored_intent: crate::nets::intent::IntentV1,
-    /// Zone connection intent for pads of this class's nets; stored only in [`THERMAL_FORMAT`].
+    /// Zone connection intent for pads of this class's nets; stored from [`THERMAL_FORMAT`] onward.
     #[serde(default, skip_serializing_if = "Thermal::is_empty")]
     pub thermal: Thermal,
 }
@@ -329,16 +331,35 @@ impl Catalog {
         self.definitions.iter().any(|class| !class.thermal.is_empty())
     }
 
-    /// The oldest catalog format that expresses the content: [`THERMAL_FORMAT`] when any class
-    /// carries thermal settings, otherwise [`FORMAT`], so catalogs without them keep their bytes.
+    pub(crate) fn has_hole_limits(&self) -> bool {
+        self.definitions.iter().any(|class| {
+            class.rules.keys().any(|property| {
+                matches!(
+                    property,
+                    Property::MinPlatedDrillNm | Property::MaxPlatedDrillNm | Property::MinPlatedSlotWidthNm | Property::MaxPlatedSlotWidthNm
+                )
+            })
+        })
+    }
+
+    /// The oldest catalog format that expresses the saved properties.
     pub fn content_format(&self) -> &'static str {
-        if self.has_thermal() { THERMAL_FORMAT } else { FORMAT }
+        if self.has_hole_limits() {
+            HOLE_FORMAT
+        } else if self.has_thermal() {
+            THERMAL_FORMAT
+        } else {
+            FORMAT
+        }
     }
 
     /// Validate the complete bounded catalog before adoption. Duplicate IDs never overwrite
     /// records. The stored format must be the one its content selects: format 2 requires a class
     /// with thermal settings and format 1 refuses them, so each catalog has one encoding.
     pub fn validate(&self) -> Result<(), String> {
+        if self.format != HOLE_FORMAT && self.has_hole_limits() {
+            return Err(format!("Class drill and slot limits require {HOLE_FORMAT}."));
+        }
         if self.format == FORMAT && self.has_thermal() {
             return Err(format!("Class thermal settings require {THERMAL_FORMAT}."));
         }

@@ -320,11 +320,30 @@ fn hole_drill_rules_validate_persist_override_and_decode_legacy_rules() {
     let mut legacy_docs = saved.clone();
     let (board_path, bytes) = legacy_docs.iter().find(|(path, _)| path.ends_with("board.json")).map(|(p, b)| (p.clone(), b.clone())).unwrap();
     let mut board_json: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(board_json["format"], "pcbcraft-board/95");
+    assert_eq!(board_json["rules"]["format"], "pcbcraft-rules/2");
+    let original: Value = serde_json::from_slice(&initial[&board_path]).unwrap();
+    for path in ["/format", "/rules/format"] {
+        let mut mislabeled = board_json.clone();
+        *mislabeled.pointer_mut(path).unwrap() = if path == "/format" { original["format"].clone() } else { json!("pcbcraft-rules/1") };
+        legacy_docs.insert(board_path.clone(), serde_json::to_vec_pretty(&mislabeled).unwrap());
+        assert!(decode_documents(&legacy_docs).is_err(), "{path}");
+    }
+    let mut legacy = original;
+    legacy["rules"] = board_json["rules"].take();
+    let mut board_json = legacy;
+    board_json["rules"]["format"] = json!("pcbcraft-rules/1");
     let values_obj = board_json["rules"]["values"].as_object_mut().unwrap();
     for field in HOLE_DRILL_LIMIT_FIELDS {
         values_obj.remove(*field);
     }
-    legacy_docs.insert(board_path, serde_json::to_vec_pretty(&board_json).unwrap());
+    for field in HOLE_DRILL_LIMIT_FIELDS {
+        let mut explicit = board_json.clone();
+        explicit["rules"]["values"][*field] = if field.starts_with("min_") { json!(0) } else { json!(MAX_HOLE_DRILL_NM) };
+        legacy_docs.insert(board_path.clone(), serde_json::to_vec_pretty(&explicit).unwrap());
+        assert!(decode_documents(&legacy_docs).is_err(), "{field}");
+    }
+    legacy_docs.insert(board_path.clone(), serde_json::to_vec_pretty(&board_json).unwrap());
     let decoded_legacy = decode_documents(&legacy_docs).unwrap();
     let legacy_values = decoded_legacy.board.rules.as_ref().unwrap().values;
     assert_eq!(legacy_values.min_plated_drill_nm, 0);
@@ -408,7 +427,13 @@ fn hole_drill_rules_validate_persist_override_and_decode_legacy_rules() {
         assert!(view.resolve_rules(&weakening).is_err(), "weakening should fail: {weakening}");
     }
 
-    // Undo restores original bytes.
+    // Resetting just the limits restores the legacy vocabulary and keeps the rule identity.
+    session.apply(SET_RULES, &set_rules_params(board, session.revision(), Some(Values::default()))).unwrap();
+    let reset = encode_documents(session.snapshot().unwrap()).unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&reset[&board_path]).unwrap(), board_json);
+    assert_eq!(encode_documents(decode_documents(&reset).unwrap()).unwrap(), reset);
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), saved);
     session.apply("edit.undo", &Value::Null).unwrap();
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), initial);
 }

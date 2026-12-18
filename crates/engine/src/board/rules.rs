@@ -518,11 +518,12 @@ pub fn validate_parallel_runs(runs: &[ParallelRun]) -> Result<(), String> {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
-    /// Supported vocabulary, currently pcbcraft-rules/1.
+    /// Format 2 is used only for non-default drill or slot limits.
     pub format: String,
     /// Stable identity retained while changing this board-default record.
     pub id: Uuid,
     /// Resolved or authored dimensions; preferences never substitute for hard bounds.
+    #[serde(deserialize_with = "saved_values")]
     pub values: Values,
     /// Optional drill-spacing minimums, absent unless at least one is set.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present_spacing")]
@@ -533,6 +534,29 @@ pub struct Settings {
     /// Limits on how long nets may run side by side, absent unless there is one.
     #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "present_runs")]
     pub parallel_runs: Vec<ParallelRun>,
+}
+
+impl Values {
+    pub(crate) fn has_hole_limits(&self) -> bool {
+        let defaults = Self::default();
+        Field::ALL.iter().any(|field| HOLE_DRILL_LIMIT_FIELDS.contains(&field.as_str()) && field.value(self) != field.value(&defaults))
+    }
+
+    fn saved_format(&self) -> &'static str {
+        if self.has_hole_limits() { "pcbcraft-rules/2" } else { "pcbcraft-rules/1" }
+    }
+}
+
+// Check presence before serde defaults erase the difference between an absent key and
+// an explicit default. Even a default-valued extension would break a format-1 reader.
+fn saved_values<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Values, D::Error> {
+    let fields: BTreeMap<String, i64> = crate::library::parts::unique_map(deserializer)?;
+    let extended = HOLE_DRILL_LIMIT_FIELDS.iter().any(|name| fields.contains_key(*name));
+    let values = Values::deserialize(serde::de::value::MapDeserializer::<_, D::Error>::new(fields.into_iter()))?;
+    if extended && !values.has_hole_limits() {
+        return Err(serde::de::Error::custom("Omit drill and slot limits when all are at their defaults."));
+    }
+    Ok(values)
 }
 
 /// A saved `parallel_runs` is either omitted or a nonempty list.
@@ -571,7 +595,7 @@ impl Settings {
     /// Unsupported versions, nil identities, contradictory dimensions and an empty or invalid
     /// `hole_spacing` or `solder_mask` object are refused on load.
     pub fn validate(&self) -> Result<(), String> {
-        if self.format != "pcbcraft-rules/1" || self.id.is_nil() {
+        if self.format != self.values.saved_format() || self.id.is_nil() {
             return Err("Unsupported board rule format or invalid rule identity.".into());
         }
         if let Some(spacing) = &self.hole_spacing {
@@ -883,7 +907,7 @@ impl Session {
             let solder_mask = mask.map_or(saved_mask, |mask| (!mask.is_empty()).then_some(mask));
             let parallel_runs = runs.unwrap_or_else(|| project.board.rules.as_ref().map_or_else(Vec::new, |settings| settings.parallel_runs.clone()));
             Some(Settings {
-                format: "pcbcraft-rules/1".into(),
+                format: values.saved_format().into(),
                 id: match &project.board.rules {
                     Some(s) => s.id,
                     None => crate::fresh_id()?,

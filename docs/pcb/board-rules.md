@@ -191,7 +191,7 @@ existing session revision. They do not claim to implement background checking.
 
 ## Storage
 
-An authored board-default record has `format: "pcbcraft-rules/1"`, an independent
+An authored board-default record normally has `format: "pcbcraft-rules/1"`, an independent
 UUID `id`, and the typed `values` object. It lives in `board.json` under board
 format 19 or later. Zone outlines require at least 20, a placement origin 21,
 assembly profile adoptions 22, and copper roles, base copper, copper thickness
@@ -204,8 +204,14 @@ headers reject it, and higher compatible formats permit omission. An explicitly
 null or invalid rule record is refused before adoption. Removing the record
 returns to the format required by the board's remaining data.
 
+A non-default plated or non-plated drill diameter or slot width limit selects
+`pcbcraft-rules/2` inside `pcbcraft-board/95`. Only non-default bounds are written.
+Older rule records reject these keys, even when set to their default values. Resetting
+all eight bounds restores `pcbcraft-rules/1` and the board format required by the
+remaining data. Via limits alone do not change the format.
+
 The drill-spacing minimums are written as an optional `hole_spacing` object beside
-`values`, only when at least one is set, under the same `pcbcraft-rules/1` record and
+`values`, only when at least one is set, under the same rule record and
 board format; they add no format number. An empty, null or out-of-range
 `hole_spacing` is refused on load. A board whose rules leave them unset keeps its
 exact bytes. Builds older than this field refuse a record that sets them as an
