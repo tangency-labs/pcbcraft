@@ -13,7 +13,7 @@ its parent resolves to UNC, the project is reported unreadable without opening
 it; if resolution fails, the report gives the resolution error. Use a local
 disk for saved-project searches. The in-app Assistant cannot use that
 filesystem mode. See
-[the saved-project result and limits](libraries/native-library-sources.md#search-explicitly-selected-saved-projects).
+[the saved-project result and limits](libraries/native-library-sources.md#search-saved-projects).
 
 `pcb.preview_board_setup` returns the [setup change review](pcb/board-materials.md#review-a-setup-edit)
 with affected object IDs, consent/refusal and a session-local token, even with

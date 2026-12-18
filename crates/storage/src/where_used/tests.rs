@@ -73,6 +73,29 @@ fn registered_where_used_counts_shared_footprint_in_both_saved_projects() {
     assert_eq!(counts, [("Alpha", 2), ("Unrelated", 0), ("Beta", 1)]);
 }
 
+#[test]
+fn registered_where_used_counts_the_selected_package_model_at_its_exact_revision() {
+    let tmp = tempfile::tempdir().unwrap();
+    let library = tmp.path().join("lib");
+    let mut session = crate::model_storage_tests::embedded_project(&library, b"ISO-10303-21;\nEND-ISO-10303-21;\n");
+    let component = session.project().unwrap().components().next().unwrap().id();
+    session
+        .apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":component,"x_nm":0,"y_nm":0,"expected_revision":session.revision()}))
+        .unwrap();
+    let file = tmp.path().join("placed.pc");
+    fs::write(&file, encode_packed(session.snapshot().unwrap()).unwrap()).unwrap();
+    fs::remove_dir_all(library).unwrap();
+    let count = |revision| {
+        let model = Key { kind: Kind::Model, library: "parts-demo".into(), id: "resistor-body".into(), revision };
+        let query = Query::registered(model, vec![file.to_str().unwrap().to_owned()]).unwrap();
+        let report = search(query, || false).unwrap();
+        assert!(matches!(report.inputs[0].outcome, Outcome::Searched { .. }));
+        report.instance_count
+    };
+    assert_eq!(count(1), 1);
+    assert_eq!(count(2), 0);
+}
+
 /// The two explicitly selected projects contribute 2 + 1 instances. Extra unrelated content,
 /// a non-project parent, aliases, and pending recovery do not expand that set or mutate files.
 #[test]

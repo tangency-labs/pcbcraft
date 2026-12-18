@@ -1,6 +1,9 @@
 //! Exact, on-demand reverse lookup over the current project's authored records.
 use super::{Catalog, Key, Kind, inventory::Inventory, updates};
-use crate::{CommandError, Project, Session, library::parts::Reference};
+use crate::{
+    CommandError, Project, Session,
+    library::parts::{ModelBinding, Reference},
+};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -152,8 +155,13 @@ pub fn instances(project: &Project, key: &Key) -> Vec<Instance> {
             Kind::ManufacturerPart => {
                 selection.and_then(|part| part.manufacturer.as_ref()).is_some_and(|item| matches(&item.library, &item.id, item.revision))
             }
-            // Projects do not pin or bind model records yet.
-            Kind::Model => false,
+            Kind::Model => {
+                let package = selection.and_then(|part| part.resolved.definition.packages.get(part.package.as_ref()?));
+                match package.and_then(|package| package.model.as_ref()) {
+                    Some(ModelBinding::Library { definition, .. }) => matches(&definition.library, &definition.id, definition.revision),
+                    Some(ModelBinding::NoBody {}) | None => false,
+                }
+            }
         };
         if used {
             let mut row = instance(project, ordinal);

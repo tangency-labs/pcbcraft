@@ -428,8 +428,8 @@ saved dependency inventory; it can include unselected package options and
 accepted history that no longer has a placement.
 
 `library.where_used` takes `library`, `kind`, `definition` and
-`definition_revision`; `kind` is `symbol`, `footprint`, `part`, `category` or
-`manufacturer_part`. This is the same read-only query in live or headless MCP,
+`definition_revision`; `kind` is `symbol`, `footprint`, `part`, `category`,
+`manufacturer_part` or `model`. This is the same read-only query in live or headless MCP,
 including with `inspect: false` and in read-only headless sessions. The item
 address includes its exact revision; a later revision is not substituted. An unused or unknown address has no
 instances. The query does not refresh sources or change project state or Undo.
@@ -445,7 +445,9 @@ for a component excluded from the board. It has `board: null` unless a real
 placement of that revision is still pending removal. A retained placement keeps
 its former instance ID and reference; a boardless assignment also has
 `board: null`. Unselected package options and history with no placement do not
-count as uses.
+count as uses. For `model`, both open and saved searches count a part when its
+selected package binds the exact library model revision, even before board
+placement. An unbound package or one marked **No body** does not count.
 
 The report also returns `project`, runtime `revision`, `catalog_generation` and
 the requested `item`. `revision_info` follows [the loaded-source comparison
@@ -453,7 +455,6 @@ above](#query-available-revisions) for a project pin or exact loaded item; it is
 null when neither can be inspected. `newest_revision` is true for `Matches
 source`, false for `Update available`, and null when the loaded catalog cannot
 establish either status. This is not a compatibility or adoption decision.
-The open-project query does not address future model and reusable module records.
 
 ### Search saved projects
 
