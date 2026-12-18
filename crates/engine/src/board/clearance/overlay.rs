@@ -219,7 +219,7 @@ impl Overlay<'_> {
         let mut remaining = 65_536;
         ids.map(|id| {
             let route = *routes.get(&id).ok_or_else(|| CommandError::NotFound("missing candidate route".into()))?;
-            let completed = Some((&geometry.tie_clearance, route));
+            let completed = Some((geometry.tie_clearance.as_ref(), route));
             let probe = self.probe_inner(&route.contour, &route.layers, Some(ObstacleId::Added(id)), completed, remaining)?;
             remaining -= probe.decisions.len();
             Ok((id, probe))
