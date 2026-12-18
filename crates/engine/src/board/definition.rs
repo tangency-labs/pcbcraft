@@ -1081,7 +1081,7 @@ impl RectPad {
         let opposite = if self.copper != CopperBinding::AllCopper {
             None
         } else if let Some(opposite) = &self.opposite_copper {
-            Some(centered(opposite.clone()))
+            Some(centered(opposite.as_ref().clone()))
         } else if let Some(entry) =
             self.pad_stack.as_ref().and_then(|stack| stack.copper.iter().find(|entry| entry.layer == CopperSelector::Opposite))
         {
