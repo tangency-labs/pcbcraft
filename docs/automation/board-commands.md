@@ -173,8 +173,9 @@ and a structured JSON file with the same header, rows, and findings. `dry_run: t
 returns the same header, file names, and findings without file text. Neither mode
 writes files or advances project history, so a read-only session can run both.
 File names start with the sanitized project name, board name and purpose. When
-these names are long, the prefix is shortened and ends with an eight-digit hash of
-the full names, so every returned name fits in 255 bytes.
+these names are long, the project and board names are shortened and followed by an
+eight-character hexadecimal hash of the full names, before the purpose
+(`<project>-<board>-<hash>-<purpose>`), so every returned name fits in 255 bytes.
 
 The CSV holds only the probe rows and their per-row gaps. The board revision,
 origin metadata and finding records, including optional density findings, are only
