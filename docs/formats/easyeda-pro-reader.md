@@ -19,7 +19,9 @@ not committed.
   an optional inner JSON body separated by `||`, with an optional trailing `|`.
   Records are resolved per document and identifier: a larger `ticket` replaces an
   earlier record, and an empty body deletes it. `DOCHEAD` starts each document;
-  `DELETE_DOC` with `isDelete: true` removes its document.
+  `DELETE_DOC` with `isDelete: true` removes its document, and a newer `DELETE_DOC`
+  without it (an empty payload) restores the document. A deletion keeps its ticket,
+  so a delayed older update of the same record stays rejected.
 - `.epro2` is a ZIP container. The reader accepts `project2.json` metadata and one
   `.epru` row database, ignores auxiliary members such as images, and bounds the
   archive entry count, metadata size and row-database size before allocating.
@@ -30,6 +32,12 @@ not committed.
   The headless command and the CLI/desktop file entry points cap direct `.epru`
   text at 8 MiB; an `.epro2` archive may be up to 64 MiB. Malformed JSON, unknown
   path commands and malformed record fields return typed errors instead of panicking.
+  The line limit also applies to blank lines. Archive members are selected from the
+  central directory before any data is opened, so an unrelated member (such as a
+  preview image) with an unsupported compression method does not fail the import.
+- Optional boolean fields (`plated`, `locked`, `isMirror`, `closed` and the like) read
+  as false when absent or `null`; a present value that is not a JSON boolean is an
+  error, so `"plated":"true"` is refused instead of becoming an unplated hole.
 
 ## Supported conversion
 
@@ -133,6 +141,28 @@ polylines/arcs/fills/slots/cutouts, plated holes without an annular ring, board
 outline lines that cannot be represented, fractional/unsupported stack
 configurations, and invalid native validation results. A refused import publishes
 no partial project.
+
+Also refused, because the native format cannot hold them exactly:
+
+- a fractional pad or placement rotation (whole degrees only; slot axes keep
+  millidegree precision);
+- layer-12 (slot/cutout) lines, arcs and polylines, as for fills;
+- a cubic curve in the board outline (circular arcs stay exact; cubic edges on
+  decorative layers become chords within 10 µm and are reported);
+- a `PAD_NET` row with a net for a component that does not exist;
+- a schematic `LINE` segment group whose `WIRE` row is gone.
+
+Where a value cannot be shared safely it is kept apart rather than merged: dielectric
+materials with the same name but different permittivity or loss tangent become
+separate native materials, standalone pads never reuse the native id of a placed
+footprint's definition, and the mounting-face mask and paste expansions of a bottom
+placement are taken from the pad's bottom overrides as well as the board's bottom
+rules.
+
+Known limit: re-importing the source of a native project that was edited and saved
+produces a project with the same identities, so saving it targets the original
+project's storage baseline. Open the import under a new name or location before
+saving.
 
 Unknown record types and documentation-layer graphics that cannot be represented are
 not refused; the import reports them as omissions.

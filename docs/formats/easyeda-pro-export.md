@@ -8,8 +8,9 @@ nothing and works headless and live. From a shell:
 pcbcraft-cli export-easyeda PROJECT OUTPUT.epru
 ```
 
-The CLI reads the project without a lock, refuses to overwrite an existing file, and
-prints the findings below. There is no menu entry yet.
+The CLI reads the project without a lock, refuses to overwrite an existing file (the file is
+staged beside the destination and published only when complete, so a failed write leaves nothing
+behind), and prints the findings below. There is no menu entry yet.
 
 The file is written from the public EasyEDA Pro format reference and the record shapes the
 importer accepts. No EasyEDA or other EDA source was read.
@@ -64,8 +65,9 @@ Footprint documents are keyed by library, definition and revision, so placements
 different revisions get separate documents.
 
 Findings list non-plated footprint holes and mechanical slots, further outline contours and open outline paths, circular tracks, copper
-zones and pour keepouts, and teardrops, each with a count, and a `too_large_to_reimport` finding when the file exceeds
-the 8 MiB the standalone EasyEDA import reads. Two findings are always present:
+zones and pour keepouts, and teardrops, each with a count, a `too_large_to_reimport` finding when the file exceeds
+the 8 MiB the standalone EasyEDA import reads, and a `too_many_documents_to_reimport` finding when the file holds more than
+4096 documents (the board plus one per footprint), the most the standalone reader accepts. Two findings are always present:
 copper and dielectric thicknesses and materials are not exported, and silkscreen, mask,
 paste and fabrication artwork, reference text and design rules are not exported.
 

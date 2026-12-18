@@ -39,6 +39,10 @@ const INNER_BASE: u32 = 14;
 /// EasyEDA's layer code of a pad that spans every copper layer.
 const MULTI_LAYER: u32 = 12;
 
+/// Most documents (the `PCB` plus one per footprint) the standalone EasyEDA reader accepts in one
+/// row database; mirrors `pcbcraft_easyeda`'s own limit.
+const MAX_REIMPORT_DOCUMENTS: usize = 4096;
+
 /// One generated database, the findings for content it leaves out, and its counts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Export {
@@ -330,6 +334,11 @@ impl BoardView<'_> {
             findings.push(json!({"kind": "too_large_to_reimport", "bytes": contents.len(),
                 "message": format!("The file is {} bytes; PCBcraft's standalone EasyEDA import reads at most {} bytes of .epru text, so it cannot read this file back.",
                     contents.len(), crate::easyeda_import::MAX_TEXT_BYTES)}));
+        }
+        if definitions.len() + 1 > MAX_REIMPORT_DOCUMENTS {
+            findings.push(json!({"kind": "too_many_documents_to_reimport", "documents": definitions.len() + 1,
+                "message": format!("The file holds {} documents; PCBcraft's standalone EasyEDA import reads at most {MAX_REIMPORT_DOCUMENTS}, so it cannot read this file back.",
+                    definitions.len() + 1)}));
         }
         let counts = json!({"layers": copper.len(), "components": components, "footprints": definitions.len(), "tracks": tracks, "vias": vias});
         Ok(Export { file: Output { name: format!("{stem}.epru"), contents }, findings, counts })

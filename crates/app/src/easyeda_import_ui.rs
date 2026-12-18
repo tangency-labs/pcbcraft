@@ -36,17 +36,14 @@ impl PcbApp {
         Ok(())
     }
 
-    /// Bind views to the newly adopted board project and show the conversion report.
+    /// Bind views to the newly adopted project, open the Board workspace when it has a board and
+    /// the Schematic workspace otherwise, and show the conversion report.
     pub(super) fn finish_easyeda_import(&mut self, report: Report) {
         self.views.bind_opened_project(&self.session);
-        // A schematic import stays in the schematic workspace; a board opens in the board one.
-        let has_symbols = self
-            .session
-            .snapshot()
-            .is_some_and(|project| project.sheets().any(|sheet| project.for_sheet(sheet.target).is_some_and(|view| !view.symbols().is_empty())));
-        if !has_symbols {
-            self.views.switch_workspace(self.views.active.id(), crate::Workspace::Board, &self.session);
-        }
+        // A project with a board opens in the board workspace; one without opens in the schematic.
+        let has_board = self.session.snapshot().is_some_and(|project| project.board_target().is_some());
+        let workspace = if has_board { crate::Workspace::Board } else { crate::Workspace::Schematic };
+        self.views.switch_workspace(self.views.active.id(), workspace, &self.session);
         for view in self.views.all_mut() {
             view.fit_opened_project();
         }

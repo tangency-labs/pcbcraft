@@ -354,7 +354,7 @@ fn convert(mut imported: Imported, source: &EasyedaProject) -> Result<Imported, 
         .chain(board_doc.primitives.fills.iter().map(|fill| fill.layer))
         .chain(board_doc.primitives.texts.iter().map(|text| text.layer))
         .chain(board_doc.primitives.arcs.iter().map(|arc| arc.layer))
-        .filter(|code| !layer_map.contains_key(code))
+        .filter(|code| !layer_map.contains_key(code) && *code != 12)
         .collect();
     for code in extra_codes {
         if copper_codes.contains(&code) {
@@ -374,11 +374,17 @@ fn convert(mut imported: Imported, source: &EasyedaProject) -> Result<Imported, 
             imported.report.add(&format!("board artwork on EasyEDA layer {code} left out"), 1);
             continue;
         }
+        let previous_ids: BTreeSet<Uuid> = setup.layers().iter().map(|layer| layer.id).collect();
         match setup.with_added_technical_layer(name, purpose, None) {
             Ok(next) => {
                 setup = next;
-                if let Some(layer) = setup.layers().iter().rev().find(|layer| !layer_map.values().any(|id| *id == layer.id)) {
+                // The new layer is the one id the previous setup did not have; other unmapped
+                // layers (such as the preset courtyards) must not receive this artwork.
+                let mut added = setup.layers().iter().filter(|layer| !previous_ids.contains(&layer.id));
+                if let (Some(layer), None) = (added.next(), added.next()) {
                     layer_map.insert(code, layer.id);
+                } else {
+                    imported.report.add(&format!("board artwork on EasyEDA layer {code} left out"), 1);
                 }
             }
             Err(_) => imported.report.add(&format!("board artwork on EasyEDA layer {code} left out"), 1),
@@ -400,6 +406,8 @@ fn convert(mut imported: Imported, source: &EasyedaProject) -> Result<Imported, 
     let mut track_nets: Vec<(Uuid, String)> = Vec::new();
     let mut via_nets: Vec<(Uuid, String)> = Vec::new();
     let mut local_pad_nets: Vec<(u64, String, String)> = Vec::new();
+    // Net already assigned to a placed footprint's pad, for conflict checks without rescanning.
+    let mut assigned_pad_nets: BTreeMap<(u64, String), String> = BTreeMap::new();
     // Resolve component attributes and referenced footprint documents.
     let mut attrs_by_parent = BTreeMap::<String, BTreeMap<String, Attr>>::new();
     for attr in &board_doc.attrs {
@@ -510,7 +518,14 @@ fn convert(mut imported: Imported, source: &EasyedaProject) -> Result<Imported, 
         // rules, so a bottom placement uses a second definition built with the sides swapped
         // (its mounting side is the board bottom). Pad-level overrides stay as authored.
         let rules = &board_doc.rules;
-        let sides_differ = rules.solder_mask_top != rules.solder_mask_bottom || rules.paste_top != rules.paste_bottom;
+        // A pad whose own top and bottom expansions differ also needs the swapped build.
+        let pads_differ = footprints.get(&fp_uuid).is_some_and(|fp| {
+            fp.primitives
+                .pads
+                .iter()
+                .any(|pad| pad.top_solder_expansion != pad.bottom_solder_expansion || pad.top_paste_expansion != pad.bottom_paste_expansion)
+        });
+        let sides_differ = pads_differ || rules.solder_mask_top != rules.solder_mask_bottom || rules.paste_top != rules.paste_bottom;
         let variant = if bottom && sides_differ { format!("{fp_uuid}\u{1}bottom") } else { fp_uuid.clone() };
         // A generated variant key must never alias a source footprint's own key.
         if variant != fp_uuid && definitions.contains_key(&variant) && !built_variants.contains(&variant) {
@@ -519,6 +534,13 @@ fn convert(mut imported: Imported, source: &EasyedaProject) -> Result<Imported, 
         }
         if variant != fp_uuid && !built_variants.contains(&variant) {
             let Some(source_fp) = footprints.get(&fp_uuid) else { continue };
+            // Mirror the pad overrides as well, so the mounting face reads the bottom values.
+            let mut source_fp = source_fp.clone();
+            for pad in &mut source_fp.primitives.pads {
+                std::mem::swap(&mut pad.top_solder_expansion, &mut pad.bottom_solder_expansion);
+                std::mem::swap(&mut pad.top_paste_expansion, &mut pad.bottom_paste_expansion);
+            }
+            let source_fp = &source_fp;
             let swapped = Rules {
                 solder_mask_top: rules.solder_mask_bottom,
                 solder_mask_bottom: rules.solder_mask_top,
@@ -555,7 +577,7 @@ fn convert(mut imported: Imported, source: &EasyedaProject) -> Result<Imported, 
                 continue;
             }
         };
-        let rotation = match geometry::angle_degrees(component.angle) {
+        let rotation = match geometry::angle_whole_degrees(component.angle) {
             Ok(angle) => angle,
             Err(why) => {
                 refusals.add(format!("component {designator:?}: {why}"));
@@ -592,17 +614,18 @@ fn convert(mut imported: Imported, source: &EasyedaProject) -> Result<Imported, 
                 if net_name.is_empty() {
                     continue;
                 }
-                let native_number = pad_ids.get(pad_id).or_else(|| pad_ids.get(&format!("num:{pad_number}"))).cloned();
+                let native_number = pad_ids.get(pad_id).or_else(|| pad_ids.get(&format!("\u{1}num:{pad_number}"))).cloned();
                 let Some(native_number) = native_number else {
                     refusals.add(format!("component {designator:?}: PAD_NET references unknown pad {pad_number:?} ({pad_id})"));
                     continue;
                 };
-                if let Some((_, _, previous)) = local_pad_nets.iter().find(|(footprint, pad, _)| *footprint == next_id && *pad == native_number) {
+                if let Some(previous) = assigned_pad_nets.get(&(next_id, native_number.clone())) {
                     if previous != net_name {
                         refusals.add(format!("component {designator:?}: pad {native_number} has conflicting nets {previous:?} and {net_name:?}"));
                     }
                     continue;
                 }
+                assigned_pad_nets.insert((next_id, native_number.clone()), net_name.clone());
                 local_pad_nets.push((next_id, native_number, net_name.clone()));
             }
         }
@@ -648,10 +671,26 @@ fn convert(mut imported: Imported, source: &EasyedaProject) -> Result<Imported, 
         }
     }
 
+    // A net assignment for a component that does not exist would otherwise vanish silently.
+    let placed_components: BTreeSet<&str> = board_doc.components.iter().map(|component| component.id.as_str()).collect();
+    for (component_id, rows) in &pad_net_rows {
+        if !placed_components.contains(component_id.as_str()) && rows.iter().any(|(_, _, net)| !net.is_empty()) {
+            refusals.add(format!("PAD_NET assigns a net to unknown component {component_id:?}"));
+        }
+    }
+
     // Standalone board pads become board-only single-pad footprints.
     let rules = board_doc.rules.clone();
     for (index, pad) in board_doc.primitives.pads.iter().enumerate() {
-        let definition_id = format!("board-pad-{:04}", index + 1);
+        // A referenced footprint can sanitize to the same native id; skip past any taken key so
+        // a standalone pad never replaces a placed footprint's definition.
+        let mut definition_id = format!("board-pad-{:04}", index + 1);
+        let mut attempt = 1usize;
+        while definition_owners.contains_key(&definition_id) {
+            attempt += 1;
+            definition_id = format!("board-pad-{:04}-{attempt}", index + 1);
+        }
+        definition_owners.insert(definition_id.clone(), format!("standalone pad {}", index + 1));
         let pad_label: String = pad.number.trim().chars().filter(|character| !character.is_control()).take(120).collect();
         let pad_label = if pad_label.is_empty() { sanitize_locator(&pad.id) } else { pad_label };
         let mut definition = FootprintDefinition {
@@ -779,6 +818,10 @@ fn convert(mut imported: Imported, source: &EasyedaProject) -> Result<Imported, 
 
     // Board lines: copper becomes tracks, other layers become board drawings.
     for line in &board_doc.primitives.lines {
+        if line.layer == 12 {
+            refusals.add(format!("board slot/cutout line {} is unsupported", line.id));
+            continue;
+        }
         if copper_codes.contains(&line.layer) {
             let Some(&layer) = copper_ids.get(&line.layer) else { continue };
             let converted = (|| -> Result<(), String> {
@@ -810,6 +853,10 @@ fn convert(mut imported: Imported, source: &EasyedaProject) -> Result<Imported, 
     }
     // Standalone arcs: support two-point circular arcs on copper or supported drawing layers.
     for arc in &board_doc.primitives.arcs {
+        if arc.layer == 12 {
+            refusals.add(format!("board slot/cutout arc {} is unsupported", arc.id));
+            continue;
+        }
         let converted = convert_standalone_arc(arc, &copper_codes, &copper_ids, &layer_map, &mut record_ids);
         match converted {
             Ok(ArcConversion::Arc) => {
@@ -821,6 +868,10 @@ fn convert(mut imported: Imported, source: &EasyedaProject) -> Result<Imported, 
     }
     // Board polylines: outline, technical artwork or copper refusal.
     for poly in &board_doc.primitives.polys {
+        if poly.layer == 12 {
+            refusals.add(format!("board slot/cutout polyline {} is unsupported", poly.id));
+            continue;
+        }
         let is_outline = poly.poly_type == "BOARD_OUTLINE" || poly.layer == 11;
         if copper_codes.contains(&poly.layer) {
             refusals.add(format!("board copper polyline {} is unsupported; use tracks or vias", poly.id));
@@ -1158,13 +1209,7 @@ fn apply_stackup(setup: BoardSetup, board: &BoardDocument, copper_codes: &[u32],
         if clean.is_empty() {
             return Ok(None);
         }
-        if let Some(existing) = materials.iter().find(|material| material.name == clean) {
-            return Ok(Some(existing.reference()));
-        }
-        let mut material = board::materials::Material::new(clean).map_err(|error| error.to_string())?;
-        let source = board::materials::Source { document: "EasyEDA Pro LAYER_PHYS".into(), revision: None, locator: None };
-        material.source = Some(source.clone());
-        if let Some(phys) = phys {
+        let (dk, df) = phys.map_or((None, None), |phys| {
             let dk = phys
                 .permittivity
                 .filter(|value| value.is_finite() && *value >= 1.0 && *value <= 1000.0)
@@ -1173,6 +1218,27 @@ fn apply_stackup(setup: BoardSetup, board: &BoardDocument, copper_codes: &[u32],
                 .loss_tangent
                 .filter(|value| value.is_finite() && *value >= 0.0 && *value <= 1.0)
                 .map(|value| (value * 1_000_000.0).round() as u32);
+            (dk, df)
+        });
+        // Reuse a material only when its authored properties match; one name with different
+        // permittivity or loss gets a distinct native material so neither value is lost.
+        let properties = |material: &board::materials::Material| {
+            material.dielectric.first().map_or((None, None), |report| (report.dk_millionths, report.df_millionths))
+        };
+        let mut unique = clean.clone();
+        let mut suffix = 1usize;
+        while let Some(existing) = materials.iter().find(|material| material.name == unique) {
+            if properties(existing) == (dk, df) {
+                return Ok(Some(existing.reference()));
+            }
+            suffix += 1;
+            let tag = format!(" ({suffix})");
+            unique = format!("{}{tag}", clean.chars().take(80usize.saturating_sub(tag.chars().count())).collect::<String>());
+        }
+        let mut material = board::materials::Material::new(unique).map_err(|error| error.to_string())?;
+        let source = board::materials::Source { document: "EasyEDA Pro LAYER_PHYS".into(), revision: None, locator: None };
+        material.source = Some(source.clone());
+        {
             if dk.is_some() || df.is_some() {
                 material.dielectric.push(board::materials::DielectricReport {
                     dk_millionths: dk,
@@ -1339,7 +1405,19 @@ fn emit_layer4_drawings(
     for item in &layer4.items {
         match item {
             Layer4Item::Path { path, width, filled } => {
-                let exact_path = match geometry::exact(path, *filled) {
+                // A filled contour cannot hold circular edges, so it is flattened within the
+                // chord tolerance; strokes keep their exact arcs.
+                let exact_result = if *filled {
+                    geometry::flatten(path, true).map(|flat| geometry::ExactPath {
+                        points: flat.points,
+                        arcs: Vec::new(),
+                        closed: true,
+                        curved_approximated: flat.curved,
+                    })
+                } else {
+                    geometry::exact(path, false)
+                };
+                let exact_path = match exact_result {
                     Ok(path) => path,
                     Err(why) => {
                         report.note(&format!("footprint opposite-side silkscreen path left out: {why}"));
@@ -1402,11 +1480,17 @@ fn emit_layer4_drawings(
                     },
                     width_nm: match geometry::length_nm(text.font_size) {
                         Ok(width) => width,
-                        Err(_) => continue,
+                        Err(why) => {
+                            report.note(&format!("footprint opposite-side text {:?} left out: {why}", text.text));
+                            continue;
+                        }
                     },
                     rotation_mdeg: match geometry::angle_mdeg(absolute_angle) {
                         Ok(angle) => angle,
-                        Err(_) => continue,
+                        Err(why) => {
+                            report.note(&format!("footprint opposite-side text {:?} left out: {why}", text.text));
+                            continue;
+                        }
                     },
                     horizontal: horizontal_align(&text.origin),
                     vertical: vertical_align(&text.origin),
@@ -1414,7 +1498,10 @@ fn emit_layer4_drawings(
                 };
                 let stroke = match geometry::length_nm(text.stroke_width) {
                     Ok(stroke) => stroke,
-                    Err(_) => continue,
+                    Err(why) => {
+                        report.note(&format!("footprint opposite-side text {:?} left out: {why}", text.text));
+                        continue;
+                    }
                 };
                 let mut drawing = Drawing {
                     id: Uuid::nil(),
@@ -1455,7 +1542,7 @@ fn convert_pad(pad: &Pad, rules: &Rules, report: &mut Report) -> Result<Converte
         return Err(format!("pad function {} is unsupported", pad.pad_type));
     }
     let center = geometry::point(pad.center)?;
-    let rotation = geometry::angle_degrees(pad.angle)?;
+    let rotation = geometry::angle_whole_degrees(pad.angle)?;
     let (width_nm, height_nm, mut shape, corner_radius_nm) = pad_geometry(&pad.default_pad)?;
     let mut extra_non_plated = Vec::new();
     let mut extra_slots = Vec::new();
@@ -1493,12 +1580,12 @@ fn convert_pad(pad: &Pad, rules: &Rules, report: &mut Report) -> Result<Converte
                     if !pad.plated {
                         let length = geometry::length_nm(hole.width.max(hole.height))?;
                         let width = geometry::length_nm(hole.width.min(hole.height))?;
-                        let angle = (rotation as i64 + geometry::angle_degrees(pad.relative_angle)? as i64).rem_euclid(360) as u16;
+                        let angle = geometry::angle_mdeg(pad.angle + pad.relative_angle)?;
                         extra_slots.push(board::slot::MechanicalSlot {
                             center,
                             width_nm: width,
                             length_nm: length,
-                            rotation_mdeg: u32::from(angle) * 1000,
+                            rotation_mdeg: angle,
                             mounting_mask: true,
                             opposite_mask: true,
                         });
@@ -1507,7 +1594,7 @@ fn convert_pad(pad: &Pad, rules: &Rules, report: &mut Report) -> Result<Converte
                     } else {
                         let length = geometry::length_nm(hole.width.max(hole.height))?;
                         let width = geometry::length_nm(hole.width.min(hole.height))?;
-                        let angle = u32::from(geometry::angle_degrees(pad.angle + pad.relative_angle)?) * 1000;
+                        let angle = geometry::angle_mdeg(pad.angle + pad.relative_angle)?;
                         plated_slot = Some(PlatedSlot::new(width, length, angle).map_err(|error| error.to_string())?);
                         copper = CopperBinding::AllCopper;
                     }
@@ -1762,10 +1849,12 @@ fn build_footprint_definition(
                 }
                 if let Some(mut rect) = converted.pad {
                     rect.number = number.clone();
+                    // Source ids and number aliases share one map; the alias prefix starts with a
+                    // control character so a printable source id cannot overwrite an alias.
                     pad_ids.insert(pad.id.clone(), number.clone());
                     // The number fallback is only safe when the source number names exactly one land.
                     if !duplicate {
-                        pad_ids.entry(format!("num:{}", pad.number)).or_insert(number);
+                        pad_ids.entry(format!("\u{1}num:{}", pad.number)).or_insert(number);
                     }
                     definition.pads.push(rect);
                 }
@@ -2159,9 +2248,13 @@ fn reference_appearance(
         align: Some(horizontal_align(&attr.origin)),
         visible: Some(visible),
     };
-    if visible && appearance.validate().is_err() {
-        report.note("EasyEDA printed reference text with unsupported dimensions or rotation left out");
-        return Some(board::reference::Text { visible: Some(false), ..appearance });
+    if appearance.validate().is_err() {
+        // Keep only the visibility: an invalid size or rotation would fail placement validation
+        // even when the text is hidden.
+        if visible {
+            report.note("EasyEDA printed reference text with unsupported dimensions or rotation left out");
+        }
+        return Some(board::reference::Text { text: None, font: None, size: None, rotation: None, align: None, visible: Some(false) });
     }
     Some(appearance)
 }
@@ -2368,6 +2461,9 @@ fn exact_drawings_for_path(
 ) -> Result<Vec<Drawing>, String> {
     let Some(layer) = layer else { return Err("no native layer maps to this EasyEDA layer".into()) };
     let exact = geometry::exact(path, force_closed)?;
+    if outline && exact.curved_approximated {
+        return Err("a cubic curve in the board outline cannot be represented exactly".into());
+    }
     if exact.points.len() > 256 {
         return Err("path exceeds the native 256-point drawing limit".into());
     }
@@ -2625,6 +2721,23 @@ mod tests {
         );
         let error = import_standalone("Bad", &text).unwrap_err().to_string();
         assert!(error.contains("board via via-bad: unsupported via type BLIND"), "{error}");
+    }
+
+    #[test]
+    fn fractional_pad_rotation_slot_layers_and_orphan_pad_nets_are_refused() {
+        let rotated = MINIMAL_BOARD.replace(r#""padAngle":0"#, r#""padAngle":22.5"#);
+        let error = import_standalone("Bad", &rotated).unwrap_err().to_string();
+        assert!(error.contains("not a whole number of degrees"), "{error}");
+
+        let slot_line = with_record(
+            r#"{"type":"LINE","ticket":13,"id":"slot-line"}||{"layerId":12,"netName":"","startX":0,"startY":0,"endX":10,"endY":0,"width":4}|"#,
+        );
+        let error = import_standalone("Bad", &slot_line).unwrap_err().to_string();
+        assert!(error.contains("slot/cutout line slot-line"), "{error}");
+
+        let orphan = with_record(r#"{"type":"PAD_NET","ticket":13,"id":"[\"PAD_NET\",\"ghost\",\"1\",\"p\"]"}||{"padNet":"SIG"}|"#);
+        let error = import_standalone("Bad", &orphan).unwrap_err().to_string();
+        assert!(error.contains("unknown component \"ghost\""), "{error}");
     }
 
     #[test]

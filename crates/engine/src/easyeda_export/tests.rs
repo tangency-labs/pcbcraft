@@ -191,3 +191,15 @@ fn rows_stop_at_the_size_cap() {
     rows.head("SYMBOL", "c");
     assert_eq!(rows.text.len(), length);
 }
+
+/// A bus-style label has no electrical contact in the native schematic, so exporting it as an
+/// ordinary net port would add one: the export refuses it.
+#[test]
+fn refuses_bus_style_net_labels() {
+    let mut session = fixture();
+    let id = session.project().unwrap().sheet_target().id();
+    apply(&mut session, crate::net_labels::ADD, json!({"sheet":id,"name":"D[0..3]","style":"bus","x_nm":30*GRID_NM,"y_nm":30*GRID_NM}));
+    let project = session.project().unwrap();
+    let ExportError::Refused(reasons) = export_schematic(&project, "Demo").unwrap_err() else { panic!("refused") };
+    assert!(reasons.iter().any(|reason| reason.contains("bus labels")), "{reasons:?}");
+}

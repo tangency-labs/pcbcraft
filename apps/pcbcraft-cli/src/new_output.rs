@@ -1,7 +1,6 @@
 //! A file this program creates from a project it only reads.
 
 use std::{
-    fs,
     io::{ErrorKind, Write},
     path::Path,
 };
@@ -42,11 +41,18 @@ impl<'a> NewOutput<'a> {
                 _ => format!("could not write {}: {error}", path.display()),
             }),
             None => {
-                let mut file = fs::File::create_new(path).map_err(|error| match error.kind() {
+                if path.exists() {
+                    return Err(exists());
+                }
+                // Stage the bytes beside the destination and publish the finished file without
+                // replacing anything, so a failed write leaves no partial file to block a retry.
+                let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+                let mut staged = tempfile::NamedTempFile::new_in(parent).map_err(|error| format!("could not create {}: {error}", path.display()))?;
+                staged.write_all(bytes).and_then(|()| staged.flush()).map_err(|error| format!("could not write {}: {error}", path.display()))?;
+                staged.persist_noclobber(path).map(drop).map_err(|error| match error.error.kind() {
                     ErrorKind::AlreadyExists => exists(),
-                    _ => format!("could not create {}: {error}", path.display()),
-                })?;
-                file.write_all(bytes).map_err(|error| format!("could not write {}: {error}", path.display()))
+                    _ => format!("could not write {}: {}", path.display(), error.error),
+                })
             }
         }
     }

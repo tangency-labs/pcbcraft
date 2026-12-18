@@ -14,7 +14,7 @@
 
 use super::{Imported, Refusals, Report, clean_label};
 use crate::kicad_import::symbols::{arc, clip, native_id, valid_number};
-use crate::kicad_import::wiring;
+use crate::kicad_import::{MAX_WIRE_PIECES, wiring};
 use crate::library::sources::{Kind, LOAD};
 use crate::schematic::legacy_pin_offset;
 use crate::{CONNECT_PINS, CommandError, DRAW_WIRE, MIRROR_SYMBOL, PLACE_SYMBOL, Project, SET_SYMBOL_FIELDS, Session, SheetTarget};
@@ -49,6 +49,9 @@ struct Converted {
     text: String,
     /// `(terminal, symbol-local position in nm)` in the native frame.
     pins: Vec<(String, (i64, i64))>,
+    /// Each pin's symbol-local position in EasyEDA units, parallel to `pins`, so a placed pin is
+    /// rounded once from its absolute position, the same way a wire end is.
+    units: Vec<(f64, f64)>,
     /// Whether it is a power symbol, whose placed value names the net.
     power: bool,
 }
@@ -58,14 +61,31 @@ fn nm(units: f64) -> i64 {
     (units * UNIT_NM).round() as i64
 }
 
+/// Convert EasyEDA units to nanometres, or `None` when the value isn't finite or doesn't fit
+/// comfortably in an `i64`, so later sums can't overflow.
+fn checked_nm(units: f64) -> Option<i64> {
+    let value = (units * UNIT_NM).round();
+    (value.is_finite() && value.abs() < 4.0e18).then_some(value as i64)
+}
+
+/// The refusal for a coordinate a native schematic can't hold.
+fn out_of_range() -> CommandError {
+    CommandError::InvalidParams("An EasyEDA schematic coordinate is too large to import.".into())
+}
+
 /// A native point from EasyEDA units.
 fn native_point(x: f64, y: f64) -> (i64, i64) {
     (nm(x), nm(y))
 }
 
-/// The pin's body-facing orientation name, or `None` for a rotation off the quarter turns.
+/// The pin's body-facing orientation name, or `None` for a rotation that isn't exactly a
+/// quarter turn (a fractional or non-finite angle is never rounded to one).
 fn orientation(rotation: f64) -> Option<&'static str> {
-    match rotation.rem_euclid(360.0) as i64 {
+    let turn = rotation.rem_euclid(360.0);
+    if turn.fract() != 0.0 {
+        return None;
+    }
+    match turn as i64 {
         0 => Some("right"),
         90 => Some("up"),
         180 => Some("left"),
@@ -116,6 +136,7 @@ fn convert_part(
     let mut terminals = Vec::new();
     let mut pins_json = Vec::new();
     let mut pins = Vec::new();
+    let mut units = Vec::new();
     let mut numbers = BTreeSet::new();
     let mut exact = false;
     let mut shared = false;
@@ -153,6 +174,7 @@ fn convert_part(
         }
         terminals.push(terminal);
         pins.push((number, at));
+        units.push((pin.x, pin.y));
     }
     let mut drawing = Vec::new();
     for graphic in &part.graphics {
@@ -186,7 +208,7 @@ fn convert_part(
         let Some((terminal, _)) = pins.first() else { return Err("a power symbol needs a pin".into()) };
         doc["behavior"] = json!({"type": "power", "terminal": terminal});
     }
-    Ok(Converted { id, text: doc.to_string(), pins, power })
+    Ok(Converted { id, text: doc.to_string(), pins, units, power })
 }
 
 /// How a pin's lead is drawn, from the connection point toward the body.
@@ -235,7 +257,8 @@ fn graphic_entry(graphic: &SymbolGraphic, within: Within<'_>, report: &mut Repor
         }
         SymbolGraphic::Circle { x, y, radius, filled } => {
             let (c, r) = (native_point(*x, *y), nm(*radius));
-            if r <= 0 || !within(&[(c.0 - r, c.1 - r), (c.0 + r, c.1 + r)]) {
+            let extrema = (|| Some([(c.0.checked_sub(r)?, c.1.checked_sub(r)?), (c.0.checked_add(r)?, c.1.checked_add(r)?)]))();
+            if r <= 0 || !extrema.is_some_and(|extrema| within(&extrema)) {
                 report.note("symbol drawings that are empty or beyond 100 mm left out");
                 return None;
             }
@@ -268,7 +291,10 @@ fn graphic_entry(graphic: &SymbolGraphic, within: Within<'_>, report: &mut Repor
             let (a, m, b) = (native_point(start.0, start.1), native_point(through.0, through.1), native_point(end.0, end.1));
             match arc(a, m, b, crate::library::MAX_DRAWING_NM) {
                 Some((center, radius, start_degrees, sweep_degrees))
-                    if within(&[(center.0 - radius, center.1 - radius), (center.0 + radius, center.1 + radius)]) =>
+                    if within(&[
+                        (center.0.saturating_sub(radius), center.1.saturating_sub(radius)),
+                        (center.0.saturating_add(radius), center.1.saturating_add(radius)),
+                    ]) =>
                 {
                     entry(
                         json!({"type": "arc", "center": point(center), "radius_nm": radius, "start_degrees": start_degrees, "sweep_degrees": sweep_degrees}),
@@ -315,14 +341,17 @@ fn convex(points: &[(i64, i64)]) -> bool {
 }
 
 /// A wire polyline end or pin position, in native nanometres.
-fn point_of(x: f64, y: f64, shift: (i64, i64)) -> Point {
-    let (x, y) = native_point(x, y);
-    Point { x_nm: x + shift.0, y_nm: y + shift.1 }
+///
+/// # Errors
+/// Fails when the position or its shifted result can't be held in nanometres.
+fn point_of(x: f64, y: f64, shift: (i64, i64)) -> Result<Point, CommandError> {
+    let (x, y) = (checked_nm(x).ok_or_else(out_of_range)?, checked_nm(y).ok_or_else(out_of_range)?);
+    Ok(Point { x_nm: x.checked_add(shift.0).ok_or_else(out_of_range)?, y_nm: y.checked_add(shift.1).ok_or_else(out_of_range)? })
 }
 
-/// A turned and mirrored pin position, as EasyEDA places it: mirrored left to right first,
-/// then turned counter-clockwise on screen by `rotation` degrees.
-fn pose(at: (i64, i64), rotation: i64, mirror: bool) -> (i64, i64) {
+/// A turned and mirrored pin offset in EasyEDA units, as EasyEDA places it: mirrored left to
+/// right first, then turned counter-clockwise on screen by `rotation` degrees.
+fn pose(at: (f64, f64), rotation: i64, mirror: bool) -> (f64, f64) {
     let (x, y) = if mirror { (-at.0, at.1) } else { at };
     match rotation {
         90 => (y, -x),
@@ -423,7 +452,7 @@ pub(super) fn import(name: &str, source: &EasyedaProject) -> Result<Imported, Co
         }
     }
     // Convert each distinct symbol part that a placed component uses.
-    let mut converted = BTreeMap::<(String, String), Converted>::new();
+    let mut converted = BTreeMap::<VariantKey, Converted>::new();
     for page in &pages {
         for component in &page.components {
             let Some(symbol_uuid) = symbol_uuid(component, &by_part) else {
@@ -472,14 +501,23 @@ pub(super) fn import(name: &str, source: &EasyedaProject) -> Result<Imported, Co
         builder.open_sheet(index, &clean_label(&page.title, &format!("Page {}", index + 1)))?;
         targets.push(builder.sheet);
     }
-    let shifts: Vec<(i64, i64)> = pages.iter().map(page_shift).collect();
+    let shifts = pages.iter().map(page_shift).collect::<Result<Vec<_>, _>>()?;
+    let owners = reference_owners(&pages, &converted, &by_part, &symbols, &devices);
     // Annotated components go first on every sheet, each given its designator at once, so an
     // automatic reference given to a later one can never hold a designator another still wants.
     let mut placed: Vec<Vec<Placed>> = pages.iter().map(|_| Vec::new()).collect();
     for annotated_pass in [true, false] {
         for (index, page) in pages.iter().enumerate() {
             builder.sheet = targets[index];
-            let context = Context { converted: &converted, by_part: &by_part, devices: &devices, symbols: &symbols, shift: shifts[index] };
+            let context = Context {
+                converted: &converted,
+                by_part: &by_part,
+                devices: &devices,
+                symbols: &symbols,
+                shift: shifts[index],
+                page: index,
+                owners: &owners,
+            };
             let more = place_components(&mut builder, page, &context, annotated_pass, &mut references, &mut refusals, &mut report)?;
             placed[index].extend(more);
         }
@@ -505,10 +543,14 @@ fn symbol_uuid(component: &PageComponent, by_part: &BTreeMap<String, Vec<String>
     }
 }
 
+/// What a converted symbol part is kept under: the symbol ID, the part ID and whether it is used
+/// as a power symbol, so no source ID can collide with the role.
+type VariantKey = (String, String, bool);
+
 /// The key a converted symbol part is kept under: a component naming a net uses the part as a
 /// power symbol, so the same part used without a net name converts separately.
-fn variant_key(symbol_uuid: &str, component: &PageComponent, part: Option<&SymbolPart>) -> (String, String) {
-    (symbol_uuid.to_owned(), format!("{}{}", component.part_id, if names_net(component, part) { "#net" } else { "" }))
+fn variant_key(symbol_uuid: &str, component: &PageComponent, part: Option<&SymbolPart>) -> VariantKey {
+    (symbol_uuid.to_owned(), component.part_id.clone(), names_net(component, part))
 }
 
 /// The part of a symbol document a component uses.
@@ -551,7 +593,7 @@ fn designator_of(component: &PageComponent, devices: &BTreeMap<String, DeviceDoc
 }
 
 /// A scratch session holding a new project and the converted symbols as one library source.
-fn start(name: &str, converted: &BTreeMap<(String, String), Converted>) -> Result<Builder, CommandError> {
+fn start(name: &str, converted: &BTreeMap<VariantKey, Converted>) -> Result<Builder, CommandError> {
     let mut session = Session::default();
     let title = clip(name, 64).unwrap_or_else(|| "Imported".to_owned());
     session.apply("project.new", &json!({"name": title})).map_err(step("creating the project"))?;
@@ -609,15 +651,22 @@ impl Builder {
 
 /// What placing components needs besides the builder and the page.
 struct Context<'a> {
-    converted: &'a BTreeMap<(String, String), Converted>,
+    converted: &'a BTreeMap<VariantKey, Converted>,
     by_part: &'a BTreeMap<String, Vec<String>>,
     devices: &'a BTreeMap<String, DeviceDocument>,
     symbols: &'a BTreeMap<String, SymbolDocument>,
     shift: (i64, i64),
+    /// The index of the page being placed.
+    page: usize,
+    /// The `(page, component)` positions that own their authored reference.
+    owners: &'a BTreeSet<(usize, usize)>,
 }
 
 /// How far a page moves so its top-left content lands at the margin inside the paper.
-fn page_shift(page: &PageDocument) -> (i64, i64) {
+///
+/// # Errors
+/// Fails when a coordinate or the shift can't be held in nanometres.
+fn page_shift(page: &PageDocument) -> Result<(i64, i64), CommandError> {
     let mut min = (f64::MAX, f64::MAX);
     let mut include = |x: f64, y: f64| {
         min = (min.0.min(x), min.1.min(y));
@@ -634,7 +683,11 @@ fn page_shift(page: &PageDocument) -> (i64, i64) {
     for text in &page.texts {
         include(text.x, text.y);
     }
-    if min.0 == f64::MAX { (0, 0) } else { (MARGIN_NM - nm(min.0), MARGIN_NM - nm(min.1)) }
+    if min.0 == f64::MAX {
+        return Ok((0, 0));
+    }
+    let shift = |units: f64| MARGIN_NM.checked_sub(checked_nm(units)?);
+    shift(min.0).zip(shift(min.1)).ok_or_else(out_of_range)
 }
 
 /// The net a power or net-port component names: its `Global Net Name`, else its `Name`.
@@ -650,11 +703,41 @@ fn names_net(component: &PageComponent, part: Option<&SymbolPart>) -> bool {
     component.attrs.contains_key("Global Net Name") || part.is_some_and(|part| part.attrs.contains_key("Global Net Name"))
 }
 
-/// Whether a component carries a usable designator of its own.
-fn is_annotated(component: &PageComponent, devices: &BTreeMap<String, DeviceDocument>) -> bool {
+/// The valid authored reference a component asks for, if it carries one of its own.
+fn authored_reference(component: &PageComponent, devices: &BTreeMap<String, DeviceDocument>) -> Option<String> {
     let designator = designator_of(component, devices);
     let designator = designator.trim();
-    !designator.is_empty() && !designator.ends_with('?') && !component.attrs.contains_key("Global Net Name")
+    let usable = !designator.is_empty() && !designator.ends_with('?') && !component.attrs.contains_key("Global Net Name");
+    (usable && crate::schematic::check_reference(designator).is_ok()).then(|| designator.to_owned())
+}
+
+/// The component that owns each valid authored reference, first in file order across all pages.
+/// Only owners are placed in the annotated pass; duplicates are numbered automatically after
+/// every owner holds its reference, so an automatic number can't take one an owner still wants.
+fn reference_owners(
+    pages: &[PageDocument],
+    converted: &BTreeMap<VariantKey, Converted>,
+    by_part: &BTreeMap<String, Vec<String>>,
+    symbols: &BTreeMap<String, SymbolDocument>,
+    devices: &BTreeMap<String, DeviceDocument>,
+) -> BTreeSet<(usize, usize)> {
+    let mut taken = BTreeSet::new();
+    let mut owners = BTreeSet::new();
+    for (page_index, page) in pages.iter().enumerate() {
+        for (index, component) in page.components.iter().enumerate() {
+            let Some(uuid) = symbol_uuid(component, by_part) else { continue };
+            let Some(symbol) = converted.get(&variant_key(&uuid, component, part_of(symbols, &uuid, component))) else { continue };
+            if symbol.power {
+                continue;
+            }
+            if let Some(reference) = authored_reference(component, devices)
+                && taken.insert(reference)
+            {
+                owners.insert((page_index, index));
+            }
+        }
+    }
+    owners
 }
 
 /// Place the page's annotated components (first pass) or all the others (second pass).
@@ -667,7 +750,7 @@ fn place_components(
     refusals: &mut Refusals,
     report: &mut Report,
 ) -> Result<Vec<Placed>, CommandError> {
-    let Context { converted, by_part, devices, symbols, shift } = *context;
+    let Context { converted, by_part, devices, symbols, shift, page: page_index, owners } = *context;
     if !annotated_pass {
         for (kind, count) in &page.unsupported {
             report.add(&format!("EasyEDA page records of type {kind:?} left out"), *count);
@@ -675,7 +758,7 @@ fn place_components(
     }
     let mut placed: Vec<Placed> = Vec::new();
     let mut frames = 0usize;
-    for component in &page.components {
+    for (component_index, component) in page.components.iter().enumerate() {
         let Some(symbol_uuid) = symbol_uuid(component, by_part) else { continue };
         let Some(symbol) = converted.get(&variant_key(&symbol_uuid, component, part_of(symbols, &symbol_uuid, component))) else {
             if !annotated_pass {
@@ -683,7 +766,7 @@ fn place_components(
             }
             continue;
         };
-        if is_annotated(component, devices) != annotated_pass {
+        if owners.contains(&(page_index, component_index)) != annotated_pass {
             continue;
         }
         let rotation = component.rotation.rem_euclid(360.0);
@@ -696,15 +779,26 @@ fn place_components(
             refusals.add(format!("component {} is mirrored and turned a quarter; the order of the two isn't known", component.id));
             continue;
         }
-        let at = point_of(component.x, component.y, shift);
+        let at = point_of(component.x, component.y, shift)?;
         let place_rotation = if component.mirror { (360 - turns) % 360 } else { turns };
         let digest = builder.digests.get(&symbol.id).cloned().unwrap_or(Value::Null);
         let mut params = json!({"library": builder.library, "definition": symbol.id, "definition_revision": 1, "definition_digest": digest,
             "unit": "a", "rotation": place_rotation, "x_nm": at.x_nm, "y_nm": at.y_nm, "auto_heal": false});
-        if symbol.power
-            && let Some(net) = net_name(component, part_of(symbols, &symbol_uuid, component)).and_then(|net| clip(&net, 64))
-        {
-            params["value"] = json!(net);
+        if symbol.power {
+            // The net name is the placed value, so it must pass the native value contract
+            // unchanged; a clipped or replaced name could join two different nets.
+            match net_name(component, part_of(symbols, &symbol_uuid, component)) {
+                Some(net) if crate::schematic::check_value(&net).is_ok() => params["value"] = json!(net),
+                _ => {
+                    refusals.add(format!(
+                        "component {} on page {:?}: its net name is missing, or isn't 1 to {} characters on one line without surrounding spaces",
+                        component.id,
+                        page.title,
+                        crate::schematic::MAX_VALUE
+                    ));
+                    continue;
+                }
+            }
         }
         builder.apply(PLACE_SYMBOL, params, &format!("placing component {}", component.id))?;
         let project = builder.project()?;
@@ -715,11 +809,13 @@ fn place_components(
             builder.apply(MIRROR_SYMBOL, json!({"symbol": crate::schematic::symbol_id(ordinal), "axis": "horizontal"}), "mirroring a symbol")?;
         }
         set_reference(builder, component, ordinal, symbol, devices, references, report)?;
-        let pins = symbol.pins.iter().map(|(terminal, local)| {
+        // Round each pin once from its absolute position, as a wire end is, so they agree.
+        let mut pins = Vec::with_capacity(symbol.pins.len());
+        for ((terminal, _), local) in symbol.pins.iter().zip(&symbol.units) {
             let (dx, dy) = pose(*local, turns, component.mirror);
-            (terminal.clone(), Point { x_nm: at.x_nm + dx, y_nm: at.y_nm + dy })
-        });
-        placed.push(Placed { symbol: ordinal, power: symbol.power, pins: pins.collect() });
+            pins.push((terminal.clone(), point_of(component.x + dx, component.y + dy, shift)?));
+        }
+        placed.push(Placed { symbol: ordinal, power: symbol.power, pins });
     }
     if !annotated_pass {
         report.add("EasyEDA sheet frames and title blocks (symbols without pins) left out", frames);
@@ -771,10 +867,17 @@ fn wire_page(
     refusals: &mut Refusals,
     report: &mut Report,
 ) -> Result<(), CommandError> {
+    let pieces: usize = page.wires.iter().map(|wire| wire.pieces.len()).sum();
+    if pieces > MAX_WIRE_PIECES {
+        return Err(CommandError::CapExceeded(format!(
+            "Page {:?} of this EasyEDA schematic has {pieces} wire pieces; an import takes at most {MAX_WIRE_PIECES} for now.",
+            page.title
+        )));
+    }
     let mut polylines: Vec<Vec<Point>> = Vec::new();
     for wire in &page.wires {
         for (a, b) in &wire.pieces {
-            polylines.push(vec![point_of(a.0, a.1, shift), point_of(b.0, b.1, shift)]);
+            polylines.push(vec![point_of(a.0, a.1, shift)?, point_of(b.0, b.1, shift)?]);
         }
     }
     let segments = match wiring::segments(&polylines) {
@@ -1022,6 +1125,95 @@ mod tests {
         let imported = import_standalone("Demo", &text).unwrap();
         let nets = nets(&imported);
         assert!(!nets.iter().any(|set| set.contains("R1.2") && set.contains("R2.1")), "{nets:?}");
+    }
+
+    #[test]
+    fn only_exact_quarter_turns_name_a_pin_orientation() {
+        assert_eq!(super::orientation(90.0), Some("up"));
+        assert_eq!(super::orientation(-90.0), Some("down"));
+        assert_eq!(super::orientation(90.5), None);
+        assert_eq!(super::orientation(f64::NAN), None);
+    }
+
+    #[test]
+    fn huge_circles_and_coordinates_are_omitted_or_refused_without_overflow() {
+        let mut report = super::Report::default();
+        let within = |points: &[(i64, i64)]| points.iter().all(|(x, y)| x.abs() < 1_000_000 && y.abs() < 1_000_000);
+        let circle = super::SymbolGraphic::Circle { x: 1.0, y: 1.0, radius: 1e20, filled: false };
+        assert!(super::graphic_entry(&circle, &within, &mut report).is_none());
+        assert!(super::point_of(1e20, 0.0, (0, 0)).is_err());
+        assert!(super::point_of(4.0e12, 0.0, (i64::MAX, 0)).is_err());
+    }
+
+    #[test]
+    fn a_page_with_huge_coordinates_is_refused() {
+        let text = page(concat!(
+            r#"{"type":"WIRE","ticket":50,"id":"w9"}||{}|"#,
+            "\n",
+            r#"{"type":"LINE","ticket":51,"id":"l9"}||{"lineGroup":"w9","startX":-1e20,"startY":0,"endX":0,"endY":0}|"#,
+            "\n",
+        ));
+        assert!(import_standalone("Demo", &text).is_err());
+    }
+
+    #[test]
+    fn a_power_part_and_an_ordinary_part_with_a_marked_id_keep_separate_keys() {
+        let component = |net: bool| {
+            let mut component = pcbcraft_easyeda::sch::PageComponent {
+                id: "c".into(),
+                part_id: "A#net".into(),
+                x: 0.0,
+                y: 0.0,
+                rotation: 0.0,
+                mirror: false,
+                attrs: Default::default(),
+            };
+            if net {
+                component.attrs.insert("Global Net Name".into(), "X".into());
+            }
+            component
+        };
+        assert_ne!(super::variant_key("s", &component(false), None), super::variant_key("s", &component(true), None));
+    }
+
+    #[test]
+    fn a_duplicate_designator_is_numbered_without_taking_a_later_owners_reference() {
+        let text = page(concat!(
+            r#"{"type":"COMPONENT","ticket":50,"id":"c3"}||{"partId":"R.1","x":220,"y":100,"rotation":0,"isMirror":false}|"#,
+            "\n",
+            r#"{"type":"ATTR","ticket":51,"id":"c3s"}||{"parentId":"c3","key":"Symbol","value":"sym-res"}|"#,
+            "\n",
+            r#"{"type":"ATTR","ticket":52,"id":"c3d"}||{"parentId":"c3","key":"Designator","value":"R2"}|"#,
+            "\n",
+        ))
+        .replace(r#""parentId":"c2","key":"Designator","value":"R2""#, r#""parentId":"c2","key":"Designator","value":"R1""#);
+        let references: BTreeSet<String> = project_references(&text).into_iter().collect();
+        assert_eq!(references.len(), 4, "{references:?}");
+        assert!(references.contains("R1") && references.contains("R2"), "{references:?}");
+    }
+
+    #[test]
+    fn a_power_net_name_the_native_value_would_change_is_refused() {
+        let long = "N".repeat(70);
+        let text = page("").replace(r#""key":"Global Net Name","value":"GND""#, &format!(r#""key":"Global Net Name","value":"{long}""#));
+        let error = import_standalone("Demo", &text).unwrap_err().to_string();
+        assert!(error.contains("net name"), "{error}");
+    }
+
+    #[test]
+    fn too_many_wire_pieces_are_refused_before_planning() {
+        let mut extra = String::from(r#"{"type":"WIRE","ticket":50,"id":"w9"}||{}|"#);
+        extra.push('\n');
+        for i in 0..4100 {
+            extra.push_str(&format!(
+                r#"{{"type":"LINE","ticket":{},"id":"l{i}"}}||{{"lineGroup":"w9","startX":{i},"startY":500,"endX":{},"endY":500}}|"#,
+                100 + i,
+                i + 1
+            ));
+            extra.push('\n');
+        }
+        let error = import_standalone("Demo", &page(&extra)).unwrap_err().to_string();
+        assert!(error.contains("wire pieces") || error.contains("lines"), "{error}");
     }
 
     #[test]

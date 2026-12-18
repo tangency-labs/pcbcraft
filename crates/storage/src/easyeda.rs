@@ -13,35 +13,45 @@ pub fn is_easyeda_file(path: &Path) -> bool {
     path.extension().is_some_and(|suffix| suffix.eq_ignore_ascii_case("epru") || suffix.eq_ignore_ascii_case("epro2"))
 }
 
+/// Read at most `limit` + 1 bytes from `path`, which must be a regular file. The file is opened
+/// without blocking on Unix, so a pipe nothing writes to is refused instead of waited on.
+fn read_regular(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, rustix::fs::OFlags::NONBLOCK.bits() as i32);
+    let file = options.open(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    if !file.metadata().map_err(|error| format!("{}: {error}", path.display()))?.is_file() {
+        return Err(format!("{}: choose an EasyEDA Pro file, not a folder or pipe", path.display()));
+    }
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes).map_err(|error| format!("{}: {error}", path.display()))?;
+    Ok(bytes)
+}
+
 /// Import an EasyEDA Pro `.epru` row database or `.epro2` archive without writing anything.
-/// The project name comes from the file stem.
+/// The format and project name come from the name the user supplied, before any link is
+/// resolved; the resolved path is used only to read the file, which must be a regular file.
 pub fn import_project(source: &Path) -> Result<Imported, String> {
-    let source = source.canonicalize().map_err(|error| format!("{}: {error}", source.display()))?;
+    let archive = source.extension().is_some_and(|suffix| suffix.eq_ignore_ascii_case("epro2"));
+    if !archive && !source.extension().is_some_and(|suffix| suffix.eq_ignore_ascii_case("epru")) {
+        return Err(format!("{}: select an EasyEDA Pro .epru or .epro2 file", source.display()));
+    }
     let name = source.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_else(|| "Imported".into());
-    if source.extension().is_some_and(|suffix| suffix.eq_ignore_ascii_case("epro2")) {
-        let mut bytes = Vec::new();
-        File::open(&source)
-            .map_err(|error| format!("{}: {error}", source.display()))?
-            .take(MAX_EPRO2_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|error| format!("{}: {error}", source.display()))?;
+    let resolved = source.canonicalize().map_err(|error| format!("{}: {error}", source.display()))?;
+    if archive {
+        let bytes = read_regular(&resolved, MAX_EPRO2_BYTES)?;
         if bytes.len() as u64 > MAX_EPRO2_BYTES {
             return Err(format!("{}: EasyEDA archive exceeds {} MiB", source.display(), MAX_EPRO2_BYTES >> 20));
         }
         pcbcraft_engine::easyeda_import::import_archive(&name, &bytes).map_err(|error| error.to_string())
-    } else if source.extension().is_some_and(|suffix| suffix.eq_ignore_ascii_case("epru")) {
-        let mut text = String::new();
-        File::open(&source)
-            .map_err(|error| format!("{}: {error}", source.display()))?
-            .take(MAX_EPRU_BYTES + 1)
-            .read_to_string(&mut text)
-            .map_err(|error| format!("{}: {error}", source.display()))?;
-        if text.len() as u64 > MAX_EPRU_BYTES {
+    } else {
+        let bytes = read_regular(&resolved, MAX_EPRU_BYTES)?;
+        if bytes.len() as u64 > MAX_EPRU_BYTES {
             return Err(format!("{}: EasyEDA row database exceeds {} MiB", source.display(), MAX_EPRU_BYTES >> 20));
         }
+        let text = String::from_utf8(bytes).map_err(|_| format!("{}: EasyEDA row database is not UTF-8 text", source.display()))?;
         pcbcraft_engine::easyeda_import::import_standalone(&name, &text).map_err(|error| error.to_string())
-    } else {
-        Err(format!("{}: select an EasyEDA Pro .epru or .epro2 file", source.display()))
     }
 }
 

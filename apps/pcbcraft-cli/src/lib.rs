@@ -564,11 +564,21 @@ impl Backend for CliHeadless {
 fn import_kicad(source: &Path, board: Option<&Path>, destination: &Path) -> Result<(), String> {
     let imported = pcbcraft_storage::kicad::import_project(source, board)?;
     pcbcraft_storage::conversion::create(imported.project, destination, pcbcraft_storage::conversion::encoding_for(destination))?;
-    println!("Imported project written to {}", destination.display());
-    for (note, count) in imported.report.notes() {
-        println!("  left out or changed: {note} ({count}×)");
+    report_import("Imported project", destination, imported.report.notes())
+}
+
+/// Print a "written" confirmation and the notes through fallible writes. A closed pipe is an
+/// error, not a panic, and its message says the file or project was already written.
+fn report_import(what: &str, destination: &Path, notes: impl Iterator<Item = (&str, usize)>) -> Result<(), String> {
+    use std::io::Write;
+    let mut text = format!("{what} written to {}\n", destination.display());
+    for (note, count) in notes {
+        text.push_str(&format!("  left out or changed: {note} ({count}×)\n"));
     }
-    Ok(())
+    let mut out = std::io::stdout().lock();
+    out.write_all(text.as_bytes())
+        .and_then(|()| out.flush())
+        .map_err(|error| format!("{what} was already written to {}, but the report could not be printed: {error}", destination.display()))
 }
 
 /// Import an EasyEDA Pro `.epru` or `.epro2` board through the shared conformance path and write
@@ -576,11 +586,7 @@ fn import_kicad(source: &Path, board: Option<&Path>, destination: &Path) -> Resu
 fn import_easyeda(source: &Path, destination: &Path) -> Result<(), String> {
     let imported = pcbcraft_storage::easyeda::import_project(source)?;
     pcbcraft_storage::conversion::create(imported.project, destination, pcbcraft_storage::conversion::encoding_for(destination))?;
-    println!("Imported project written to {}", destination.display());
-    for (note, count) in imported.report.notes() {
-        println!("  left out or changed: {note} ({count}×)");
-    }
-    Ok(())
+    report_import("Imported project", destination, imported.report.notes())
 }
 
 /// Export a saved project's schematic sheets to a new EasyEDA Pro file; the project is read
@@ -588,11 +594,7 @@ fn import_easyeda(source: &Path, destination: &Path) -> Result<(), String> {
 fn export_easyeda_schematic(project: &Path, destination: &Path) -> Result<(), String> {
     let project = pcbcraft_storage::preview(project)?;
     let report = pcbcraft_storage::easyeda::export_schematic(&project, destination)?;
-    println!("EasyEDA Pro schematic written to {}", destination.display());
-    for (note, count) in report.notes() {
-        println!("  left out or changed: {note} ({count}×)");
-    }
-    Ok(())
+    report_import("EasyEDA Pro schematic", destination, report.notes())
 }
 
 enum RecoveryAction<'a> {

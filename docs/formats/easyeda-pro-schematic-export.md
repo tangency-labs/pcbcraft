@@ -111,8 +111,11 @@ DESTINATION` (`.epro2` or `.epru`; an existing file is never overwritten).
 - `COMPONENT` rows with `Symbol`, `Device`, `Designator`, `Name` attributes; wires as a `WIRE`
   group of `LINE` segments with an empty `NET` attribute (nets come from connectivity); net labels
   as one shared net-port symbol with `Global Net Name`; free text as `TEXT`.
-- Refused whole: a sheet with no paper, buses or bus entries, hierarchical sheets or ports.
-- Reported and left out: sheet frame and title block, sheet drawings, junction dots, no-connect
+- Refused whole: a sheet with no paper, buses, bus entries or bus-style net labels, hierarchical
+  sheets or ports, and a local label whose name is also used on another sheet by a label or a
+  power symbol (net ports join by name across the project).
+- Reported and left out: visible pin names and numbers, inversion bubbles and clock marks of
+  integrated pin appearances, sheet frame and title block, sheet drawings, junction dots, no-connect
   markers, custom field layouts.
 
 ## Not yet verified

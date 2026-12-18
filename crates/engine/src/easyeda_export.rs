@@ -150,7 +150,8 @@ struct SymbolDoc<'a> {
 /// Convert every sheet of `project` to EasyEDA Pro rows.
 ///
 /// Refuses the whole export, listing each reason, when a sheet has no paper or contains buses,
-/// bus entries or hierarchy. The active sheet has no effect.
+/// bus entries, bus-style net labels or hierarchy, or when a local label shares its name with
+/// a label or power symbol on another sheet. The active sheet has no effect.
 pub fn export_schematic(project: &Project, title: &str) -> Result<Exported, ExportError> {
     let targets: Vec<(SheetTarget, String)> = project.sheets().map(|sheet| (sheet.target, sheet.name.to_owned())).collect();
     let sheets: Vec<(Project, String)> = targets.into_iter().filter_map(|(target, name)| Some((project.for_sheet(target)?, name))).collect();
@@ -161,6 +162,9 @@ pub fn export_schematic(project: &Project, title: &str) -> Result<Exported, Expo
         }
         if !sheet.buses().is_empty() || !sheet.bus_entries().is_empty() {
             refusals.push(format!("sheet `{name}` has buses"));
+        }
+        if sheet.net_labels().iter().any(|label| !label.style.contact()) {
+            refusals.push(format!("sheet `{name}` has bus labels"));
         }
         if !sheet.sheet_symbols().is_empty() || !sheet.hierarchical_labels().is_empty() {
             refusals.push(format!("sheet `{name}` has hierarchical sheets or ports"));
@@ -192,7 +196,7 @@ pub fn export_schematic(project: &Project, title: &str) -> Result<Exported, Expo
         write_page(&mut rows, &mut report, sheet, name, index, &schematic, &symbols, (&net_port, &net_device));
     }
     for doc in symbols.values() {
-        write_symbol(&mut rows, doc);
+        write_symbol(&mut rows, &mut report, doc);
     }
     write_net_port(&mut rows, &net_port, &net_device);
     if rows.full {
@@ -385,13 +389,20 @@ fn write_net_port_component(rows: &mut Rows, seed: &str, at: (f64, f64), rotatio
     }
 }
 
-/// Refuse a local label whose name is also used on another sheet: EasyEDA net ports join by name
-/// across the whole project, so exporting it would silently merge nets that are separate here.
+/// Refuse a local label whose name is also used on another sheet, by a label or by a power
+/// symbol (which joins its net by name everywhere): EasyEDA net ports join by name across the
+/// whole project, so exporting it would silently merge nets that are separate here. Names shared
+/// only by global labels and power symbols stay valid.
 fn label_scope_refusals(sheets: &[(Project, String)]) -> Vec<String> {
     let mut by_name: BTreeMap<String, Vec<(usize, bool)>> = BTreeMap::new();
     for (index, (sheet, _)) in sheets.iter().enumerate() {
         for label in sheet.net_labels() {
             by_name.entry(sheet.resolved_net_name(&label.name).into_owned()).or_default().push((index, !label.style.global()));
+        }
+        for symbol in sheet.symbols() {
+            let Some(terminal) = symbol.definition.power_terminal() else { continue };
+            let (Some(part), Some(_)) = (sheet.component(symbol), symbol.unit_definition().pin_index(terminal)) else { continue };
+            by_name.entry(sheet.resolved_net_name(&part.display_value()).into_owned()).or_default().push((index, false));
         }
     }
     let mut out = Vec::new();
@@ -437,7 +448,10 @@ fn pin_rotation(orientation: PinOrientation, turns: u8, mirrored: bool) -> u16 {
 }
 
 /// Write one library symbol and its device, drawn in the pose it was placed in.
-fn write_symbol(rows: &mut Rows, doc: &SymbolDoc<'_>) {
+///
+/// Pin names, numbers, inversion bubbles and clock marks of an integrated pin appearance are not
+/// drawn: each loss is counted in `report`.
+fn write_symbol(rows: &mut Rows, report: &mut Report, doc: &SymbolDoc<'_>) {
     let symbol = doc.placement;
     let title = &symbol.definition.name;
     let part = format!("{title}.{}", symbol.unit_index + 1);
@@ -496,12 +510,17 @@ fn write_symbol(rows: &mut Rows, doc: &SymbolDoc<'_>) {
                 ));
             }
             Shape::Graphic(graphic) => {
-                if let Geometry::Text { at, text, height_nm, align: anchor, .. } = &graphic.geometry {
-                    let at = posed(symbol, *at);
+                if let Geometry::Text { at, text, height_nm, rotation, align: anchor } =
+                    &graphic.in_pose(symbol.turns(), symbol.is_mirrored()).geometry
+                {
+                    // The native pose already turned the anchor, angle and alignment together. Native
+                    // angles run clockwise on screen, EasyEDA's counterclockwise.
+                    let at = *at;
+                    let rotation = (360 - u32::from(*rotation) % 360) % 360;
                     points.push(at);
                     shapes.push((
                         "TEXT",
-                        json!({"partId":part,"groupId":"","locked":false,"zIndex":n + 1,"x":units(at.x_nm),"y":units(at.y_nm),"rotation":0,"value":text,"color":null,
+                        json!({"partId":part,"groupId":"","locked":false,"zIndex":n + 1,"x":units(at.x_nm),"y":units(at.y_nm),"rotation":rotation,"value":text,"color":null,
                             "fillColor":null,"fontFamily":null,"fontSize":units(*height_nm),"strikeout":null,"underline":null,"italic":null,"fontWeight":null,
                             "align":align(*anchor),"version":"2.0"}),
                     ));
@@ -540,6 +559,14 @@ fn write_symbol(rows: &mut Rows, doc: &SymbolDoc<'_>) {
         rows.row(kind, &e(&mut n), body);
     }
     for pin in unit.pins() {
+        if let Some(look) = &pin.appearance {
+            if look.show_name || look.show_number {
+                report.note("visible pin names and numbers of integrated pin appearances (pin text is written hidden)");
+            }
+            if look.style != crate::schematic::PinStyle::Line {
+                report.note("pin inversion bubbles and clock marks");
+            }
+        }
         let at = posed(symbol, pin.offset);
         let (rotation, length) = pin
             .appearance

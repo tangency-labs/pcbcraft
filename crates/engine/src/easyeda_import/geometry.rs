@@ -46,6 +46,17 @@ pub(super) fn angle_degrees(value: f64) -> Result<u16, String> {
     Ok(rounded.rem_euclid(360) as u16)
 }
 
+/// Normalize an electrical angle (pad or placement) in degrees to whole degrees, refusing a
+/// fractional angle instead of silently moving copper by up to half a degree.
+pub(super) fn angle_whole_degrees(value: f64) -> Result<u16, String> {
+    let whole = angle_degrees(value)?;
+    let drift = (value.rem_euclid(360.0) - f64::from(whole)).abs();
+    if drift > 1e-6 && (360.0 - drift) > 1e-6 {
+        return Err(format!("angle {value} is not a whole number of degrees, which the native format needs here"));
+    }
+    Ok(whole)
+}
+
 /// Normalize an angle in degrees to whole millidegrees from 0 through 359,999.
 pub(super) fn angle_mdeg(value: f64) -> Result<u32, String> {
     if !value.is_finite() {
