@@ -458,10 +458,10 @@ fn driving_rows_with_an_island_area_limit_select_format_82() {
     let mut board: Value = serde_json::from_slice(&legacy[&path]).unwrap();
     board["format"] = json!("pcbcraft-board/82");
     legacy.insert(path.clone(), serde_json::to_vec(&board).unwrap());
-    let upgraded = decode_documents_with_relation_policy(&legacy, true).unwrap();
-    assert_eq!(encode_documents(upgraded).unwrap(), current);
-    let error = decode_documents_with_relation_policy(&legacy, false).unwrap_err();
-    assert!(error.contains("reference-only relations require board format 94"), "{error}");
+    for read_early in [true, false] {
+        let upgraded = decode_documents_with_relation_policy(&legacy, read_early).unwrap();
+        assert_eq!(encode_documents(upgraded).unwrap(), current);
+    }
     s.execute("edit.undo", &Value::Null).unwrap();
     s.execute("edit.undo", &Value::Null).unwrap();
     assert_eq!(bytes(&s), both);

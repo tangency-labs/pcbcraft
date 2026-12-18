@@ -2622,8 +2622,8 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
                 .into(),
         );
     }
-    // Format 82 still carries driving rows, but reference-only records there predate format 94.
-    let supports_reference_only = relations_format || reference_format || curved_vocabulary || (read_early_relations && has_island_policy);
+    // Format 80 already required a driving row above. Formats 82–94 define reference rows independently of the early-header policy.
+    let supports_reference_only = supports_relations || (read_early_relations && has_island_policy);
     if relations.is_some() && !has_driving && !supports_reference_only {
         return Err(format!("{path}: reference-only relations require board format 94; {} cannot carry a reference-only record", board.format));
     }
