@@ -77,7 +77,9 @@ its limit means `straddles`; both over means `exceeded`. For a via with
 intermediate contacts, each run uses its own highest-current segment and that
 segment's share of its transition. For shares, consecutive segments count as
 one transition if the intervening copper connects only those two ends and has
-no source or requested load. An unloaded stub therefore preserves the share. `from_layer`, `to_layer` and `parallel_vias`
+no source or positive-current load. A 0 A probe on an unloaded stub still
+reports voltage drop without splitting the transition.
+`from_layer`, `to_layer` and `parallel_vias`
 describe the thin-wall peak. If the thick-wall peak moves, `optimistic_transition`
 gives its corresponding layers and count, and the table labels the shares separately.
 On individual edges, `optimistic` (thick) and `pessimistic` (thin) identify runs,

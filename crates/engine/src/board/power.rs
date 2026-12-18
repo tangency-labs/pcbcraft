@@ -602,7 +602,7 @@ impl Session {
                         .zip(&optimistic.edge_currents_a)
                         .map(|((edge, thin), thick)| edge_row(edge, *thin, *thick))
                         .collect();
-                    let terminals = std::iter::once(source_node).chain(load_nodes);
+                    let terminals = share_terminals(source_node, &solve_loads);
                     let (via_rows, via_findings) = build_via_current_table(&graph, &pessimistic, &optimistic, rise_k, terminals);
                     findings.extend(via_findings);
                     ("calculated", None, drop_rows, edge_rows, via_rows, findings)
@@ -728,6 +728,11 @@ fn edge_row(edge: &voltage_drop::graph::GraphEdge, thin: f64, thick: f64) -> Val
     })
 }
 
+/// Zero-current probes need a voltage result but cannot divert barrel current.
+fn share_terminals(source: usize, loads: &[voltage_drop::Load]) -> impl Iterator<Item = usize> + '_ {
+    std::iter::once(source).chain(loads.iter().filter(|load| load.current_a > 0.0).map(|load| load.node))
+}
+
 /// Group parallel via barrels by their layer transition between non-via copper
 /// components, compute each via's solved current, transition share, barrel
 /// ampacity bounds and utilization, sort worst-utilization-first, and emit
@@ -761,7 +766,7 @@ fn build_via_current_table(
     }
 
     // A planar component with only the two consecutive barrel ends and no
-    // source or load cannot take current, even if it contains stub tracks.
+    // source or positive load cannot take current, even if it contains stub tracks.
     let mut ports = vec![0usize; graph.node_count];
     for node in terminals {
         ports[find(&mut comp_parent, node)] += 1;
