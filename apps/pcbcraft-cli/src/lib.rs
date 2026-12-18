@@ -20,7 +20,7 @@ use pcbcraft_engine::{
     board::{diff::design::SavedDesign, view::BoardTarget},
     command_api::{self, COMMAND_API_VERSION},
     error_codes::ErrorCode,
-    persistence::{ENTRY_POINT, Encoding, OLDEST_READABLE_PROJECT_FORMAT, prepare_opened},
+    persistence::{ENTRY_POINT, Encoding, OLDEST_READABLE_PROJECT_FORMAT, adopt_paper, migrate_bundled_libraries},
     schematic::Point,
 };
 use pcbcraft_mcp::{
@@ -673,9 +673,10 @@ fn load_project(path: &Path, scope: SessionScope) -> Result<Opened, String> {
 fn open_for_edit(path: &Path) -> Result<Opened, String> {
     let path = std::path::absolute(path).map_err(|error| error.to_string())?;
     let (read, baseline) = pcbcraft_storage::in_place::open(&path)?;
-    let project = prepare_opened(read.clone())?;
+    let migrated = migrate_bundled_libraries(read.clone())?;
+    let project = adopt_paper(migrated.clone());
     let original = SavedDesign::before_upgrade(&read, &project);
-    let disk = if original.is_some() { read } else { project.clone() };
+    let disk = if Arc::ptr_eq(&migrated, &read) { project.clone() } else { read };
     let saved = SaveState { opened: project.clone(), disk, baseline };
     Ok(Opened { project, saved: Some(saved), original })
 }
@@ -742,10 +743,11 @@ fn save_in_place(saved: &mut Option<SaveState>, project: Arc<Project>) -> Result
             "The open project is not the one this session opened; use file.save_as to write it as a new project.",
         ));
     }
-    // Preserve no-op saves, but compare edited documents with their actual disk inputs.
+    // Preserve no-op saves, but compare edited or format-upgraded documents with their actual disk inputs.
     // Otherwise an unchanged upgraded board can retain old references to rekeyed assets.
     let unchanged = Arc::ptr_eq(opened, &project);
-    let previous = if unchanged { &*opened } else { &*disk };
+    let upgraded = baseline.needs_upgrade();
+    let previous = if unchanged && !upgraded { &*opened } else { &*disk };
     let (written, next) = match baseline.save(project, Some(previous), &mut |_| Ok(())) {
         Ok(written) => written,
         Err(error) => {
@@ -758,7 +760,7 @@ fn save_in_place(saved: &mut Option<SaveState>, project: Arc<Project>) -> Result
         }
     };
     let result = SavedProject { snapshot: Arc::clone(&written), path: next.path().to_owned(), encoding: next.encoding() };
-    if !unchanged {
+    if !unchanged || upgraded {
         *disk = written.clone();
     }
     *opened = written;
@@ -1180,6 +1182,7 @@ mod tests {
         )
         .unwrap();
         base.apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":id,"x_nm":0,"y_nm":0,"expected_revision":base.revision()})).unwrap();
+        let without_baseline = base.snapshot().unwrap();
         base.apply(INITIALIZE_UPDATE_BASELINE, &json!({"expected_revision":base.revision()})).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let path = std::fs::canonicalize(dir.path()).unwrap().join("legacy.pc");
@@ -1231,6 +1234,17 @@ mod tests {
         assert_eq!(renamed["library"]["total"], 0, "{renamed}");
         assert_eq!(renamed["components"]["total"], 1, "{renamed}");
         assert_eq!(renamed["components"]["rows"][0]["fields"], json!(["reference"]));
+
+        let no_baseline = path.with_file_name("no-baseline.pc");
+        std::fs::write(&no_baseline, pcbcraft_engine::persistence::encode_packed(without_baseline).unwrap()).unwrap();
+        let opened = load_project(&no_baseline, SessionScope::Edit).unwrap();
+        assert!(opened.original.is_none());
+        let mut session = headless(SessionScope::Edit, Some(&no_baseline), Some(opened));
+        let request = json!({"command":pcbcraft_engine::SET_SYMBOL_FIELDS,"params":{
+            "symbol":symbol,"reference":"D99","value":value,"expected_revision":session.revision()}});
+        assert_ne!(pcbcraft_mcp::call_tool(&mut session, "execute", &request, None)["isError"], true);
+        assert_ne!(save(&mut session)["isError"], true);
+        pcbcraft_storage::preview_saved(&no_baseline).unwrap();
     }
 
     /// The board is compared with an earlier copy on disk, including edits that are not saved yet.
@@ -1459,7 +1473,8 @@ mod tests {
         let path = root.join("project");
         pcbcraft_storage::conversion::create(Arc::clone(&unprepared), &path, Encoding::Json).unwrap();
         let (read, _) = pcbcraft_storage::in_place::open(&path).unwrap();
-        assert!(!Arc::ptr_eq(&prepare_opened(Arc::clone(&read)).unwrap(), &read), "the project should need an opening upgrade");
+        let prepared = pcbcraft_engine::persistence::prepare_opened(Arc::clone(&read)).unwrap();
+        assert!(!Arc::ptr_eq(&prepared, &read), "the project should need an opening upgrade");
         let before = files(&path);
         let mut session = headless(SessionScope::Edit, Some(path.as_path()), Some(load_project(&path, SessionScope::Edit).unwrap()));
         let written = save(&mut session);
