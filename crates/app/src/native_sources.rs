@@ -35,7 +35,10 @@ pub(crate) const PATH_LIMIT_MESSAGE: &str = "Choose a UTF-8 folder path of at mo
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn folder_locator(path: &std::path::Path) -> Result<String, String> {
     if kicad_locator(path) {
-        return Err("A native library folder can't end in .kicad_sym or .kicad_symdir, which mark KiCad libraries. Rename the folder and choose it again.".into());
+        return Err(
+            "A native library folder can't end in .kicad_sym or .kicad_symdir, which mark KiCad libraries. Rename the folder and choose it again."
+                .into(),
+        );
     }
     path_locator(path)
 }

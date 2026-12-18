@@ -1704,6 +1704,13 @@ impl Catalog {
             .find_map(|(_, source)| source.placement_refusal())
     }
 
+    /// Why the items of registration `source` can't be placed, if it is a loaded browse-only
+    /// source. A direct lookup, cheap enough for per-frame interface state, unlike
+    /// [`Self::inspect`], which copies every source's listing.
+    pub fn source_placement_refusal(&self, source: &str) -> Option<&str> {
+        self.sources.get(source).and_then(|source| source.placement_refusal())
+    }
+
     /// Exact symbol lookup for the checker, without rescanning the catalog for each part.
     pub(super) fn indexed_symbol(&self, reference: &Reference) -> Option<Arc<SymbolDefinition>> {
         self.exact(reference, Kind::Symbol).ok()?.symbol()
