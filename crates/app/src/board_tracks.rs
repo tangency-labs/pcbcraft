@@ -338,6 +338,7 @@ pub(super) struct State {
     /// Ribbon field text of the corner radius and whether the field is being edited.
     pub(super) corner_radius_text: String,
     pub(super) corner_radius_editing: bool,
+    pub(super) corner_radius_dirty: bool,
     /// The corners that the latest answer gave less than the requested radius, with that radius.
     reduced_corners: (Option<u64>, Vec<(usize, i64)>),
     /// What a key or the wheel just changed while routing a track.
@@ -408,6 +409,7 @@ impl Default for State {
             corner_radius: Default::default(),
             corner_radius_text: String::new(),
             corner_radius_editing: false,
+            corner_radius_dirty: false,
             reduced_corners: Default::default(),
             note: Default::default(),
             radius_keys: Default::default(),
@@ -928,6 +930,7 @@ impl State {
     /// Unlike an idle tool, unfinished gestures and typed pair or bundle sizes lose work if focus moves away.
     pub(super) fn has_pending_edit(&self) -> bool {
         self.radius.has_pending_input()
+            || (self.corner_radius_editing && self.corner_radius_dirty)
             || self.draft.is_some()
             || self.pair.has_pending_edit()
             || self.bundle.routing()

@@ -8,6 +8,7 @@ use pcbcraft_chrome::{
 use pcbcraft_engine::{
     SET_SYMBOL_FIELDS,
     schematic::{Point, SymbolDefinition},
+    selection::Selection,
 };
 use serde_json::json;
 use std::sync::Arc;
@@ -17,7 +18,7 @@ pub(crate) mod fields;
 pub(super) struct State {
     draft: Option<Edit>,
     /// The active label, note or drawing inspector compares its fields with the model each pass.
-    pub(super) changed_inspector: Option<ViewInput>,
+    pub(super) changed_inspector: Option<(ViewInput, Selection)>,
     pub(super) collapsed: bool,
     pub(super) net_draft: Option<crate::net_labels::Edit>,
     pub(super) text_draft: Option<crate::sheet_text::Edit>,
@@ -29,11 +30,14 @@ pub(super) struct State {
 }
 
 impl State {
-    /// Unapplied Properties edits are bound to the view's input epoch, unlike a pristine inspection.
-    pub(super) fn has_pending_edit(&self, source: ViewInput) -> bool {
-        self.changed_inspector == Some(source)
-            || self.draft.as_ref().is_some_and(|edit| edit.source == source && edit.changed())
-            || self.wire_appearance.as_ref().is_some_and(|edit| edit.has_pending_edit(source))
+    /// Selection can change without advancing the input epoch or repainting a hidden panel.
+    pub(super) fn has_pending_edit(&self, source: ViewInput, selection: &Selection) -> bool {
+        self.changed_inspector.as_ref().is_some_and(|(input, owner)| *input == source && owner == selection)
+            || self
+                .draft
+                .as_ref()
+                .is_some_and(|edit| edit.source == source && selection.single_symbol() == Some(edit.symbol.as_str()) && edit.changed())
+            || self.wire_appearance.as_ref().is_some_and(|edit| edit.has_pending_edit(source, selection))
     }
 }
 
@@ -272,6 +276,9 @@ impl PcbApp {
         let properties = &mut self.views.active.schematic.properties;
         if properties.graphic_draft.as_ref().is_some_and(|draft| Some(draft.graphic_id()) != selected) {
             properties.graphic_draft = None;
+            if properties.changed_inspector.as_ref().is_some_and(|(_, owner)| owner.single_graphic().is_some()) {
+                properties.changed_inspector = None;
+            }
         }
     }
 

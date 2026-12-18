@@ -1381,6 +1381,45 @@ fn automatic_review_ignores_expired_properties_in_a_hidden_tab() {
     assert_canvas_review(&mut h, board);
 }
 
+/// Focus alone is idle, but review must wait for changed radius text to commit before cancelling Track.
+#[test]
+fn automatic_review_waits_for_changed_track_radius() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = pending_canvas_export();
+    let editor = h.state().views.active.id();
+    click(&mut h, "Layout");
+    click(&mut h, "Route tracks on the active copper layer");
+    h.get_by_label("Track corner radius").focus();
+    h.run();
+    assert!(!h.state().views.active.board.tracks.has_pending_edit());
+    clear_name(&mut h);
+    h.get_by_label("Track corner radius").type_text("0.425 mm");
+    h.run();
+    finish_canvas_export(&mut h, dir.path());
+    h.key_press(Key::Enter);
+    assert_canvas_review(&mut h, editor);
+    assert_eq!(h.state().views.active.board.tracks.corner_radius.requested(), Some(425_000));
+}
+
+/// Turning Split off remembers the review pane; a save should restore that exact pane.
+#[test]
+fn automatic_review_reuses_parked_manufacturing() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = pending_canvas_export();
+    let ctx = h.ctx.clone();
+    let editor = h.state().views.active.id();
+    h.state_mut().place_manufacturing(&ctx, pcbcraft_chrome::workspace::Placement::Beside).unwrap();
+    let pane = h.state().views.active.id();
+    h.state_mut().activate_editor(&ctx, editor);
+    h.state_mut().split_editors(&ctx, false);
+    assert!(h.state().views.owner(pane).is_none());
+    deliver_canvas_export(&mut h, dir.path());
+    h.run_steps(3);
+    assert_eq!(h.state().views.active.id(), pane);
+    assert_eq!(h.state().views.hosts[&h.state().views.host].layout.views().len(), 2);
+    assert_canvas_review(&mut h, editor);
+}
+
 /// Pair can own uncommitted ribbon text before the first pad. Enter must apply it
 /// before review disarms the tool; explicit cancellation must not resurrect it.
 #[test]

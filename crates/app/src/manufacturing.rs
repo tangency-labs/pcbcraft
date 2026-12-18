@@ -190,28 +190,31 @@ impl PcbApp {
         let choosing_file = crate::native_picker::NativePicker::busy(ctx);
         #[cfg(target_arch = "wasm32")]
         let choosing_file = false;
-        let arriving = before_frame
-            && ctx.input(|input| {
-                use egui::Event;
-                input.pointer.any_released()
-                    || input.events.iter().any(|event| {
-                        matches!(
-                            event,
-                            Event::Key { pressed: true, .. }
-                                | Event::Text(_)
-                                | Event::Ime(_)
-                                | Event::Copy
-                                | Event::Cut
-                                | Event::Paste(_)
-                                | Event::PasteImage(_)
-                        )
-                    })
-            });
-        let pointer_busy = self.views.hosts.keys().any(|&host| ctx.input_for(editor_windows::viewport(host), |input| input.pointer.any_down()));
+        let typed = |input: &egui::InputState| {
+            use egui::Event;
+            input.events.iter().any(|event| {
+                matches!(
+                    event,
+                    Event::Key { pressed: true, .. }
+                        | Event::Text(_)
+                        | Event::Ime(_)
+                        | Event::Copy
+                        | Event::Cut
+                        | Event::Paste(_)
+                        | Event::PasteImage(_)
+                )
+            })
+        };
+        let arriving = before_frame && ctx.input(|input| input.pointer.any_released());
+        let host_input = self
+            .views
+            .hosts
+            .keys()
+            .any(|&host| ctx.input_for(editor_windows::viewport(host), |input| input.pointer.any_down() || (before_frame && typed(input))));
         self.home
             || self.windows.has_active_drag()
             || arriving
-            || pointer_busy
+            || host_input
             || self.clipboard_request.is_some()
             || self.views.has_pending_input(&self.session)
             || egui::DragAndDrop::payload::<crate::PartDrag>(ctx).is_some()
@@ -258,7 +261,7 @@ impl PcbApp {
     }
 
     /// Open or focus a Manufacturing pane and load a saved fabrication ZIP in it.
-    /// Reuses an existing visible Manufacturing pane when one is open; otherwise opens one beside
+    /// Prefer a visible Manufacturing pane, then a retained tab or collapsed split, before opening one beside
     /// the active view. Preconditions are checked and the review worker is started before the
     /// layout or focus changes, so a refusal or a worker that cannot start leaves the workspace
     /// unchanged. Once the pane exists, the started worker is bound to it.
@@ -268,14 +271,28 @@ impl PcbApp {
         let existing = if self.views.active.manufacturing.is_some() {
             Some((self.views.host, self.views.active.id()))
         } else {
-            std::iter::once(self.views.host).chain(self.views.host_order().into_iter().filter(|&host| host != self.views.host)).find_map(|host_id| {
-                let host = self.views.hosts.get(&host_id)?;
-                let id = host.layout.visible_views().into_iter().find(|&id| self.views.view(id).is_some_and(|view| view.manufacturing.is_some()))?;
-                Some((host_id, id))
+            let hosts = std::iter::once(self.views.host).chain(self.views.host_order().into_iter().filter(|&host| host != self.views.host));
+            [false, true].into_iter().find_map(|retained| {
+                hosts.clone().find_map(|host_id| {
+                    let host = self.views.hosts.get(&host_id)?;
+                    let ids = if retained { host.collapsed.as_ref().unwrap_or(&host.layout).views() } else { host.layout.visible_views() };
+                    let id = ids.into_iter().find(|&id| self.views.view(id).is_some_and(|view| view.manufacturing.is_some()))?;
+                    Some((host_id, id))
+                })
             })
         };
         let id = if let Some((host, id)) = existing {
             self.library_editors.focus(None)?;
+            // Restore the remembered groups before activation: parked views have no visible owner.
+            if let Some(entry) = self.views.hosts.get_mut(&host)
+                && entry.parked.contains(&id)
+                && let Some(layout) = entry.collapsed.take()
+            {
+                entry.layout = layout;
+                entry.parked.clear();
+                entry.keep_copied_cameras_on_reopen = false;
+                entry.rects.clear();
+            }
             if host == self.views.host {
                 self.activate_editor(ctx, id);
             } else if let Some(entry) = self.views.hosts.get_mut(&host) {
@@ -524,6 +541,25 @@ fn tool<'a>(icon: ToolIcon, label: &'a str, description: &'static str, enabled: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A detached field can receive its first input before the root sees a retained draft.
+    #[test]
+    fn detached_editor_input_blocks_automatic_review() {
+        let mut app = PcbApp::default();
+        app.home = false;
+        let host = app.views.open_window(app.views.active.id()).unwrap();
+        let viewport_id = editor_windows::viewport(host);
+        let ctx = egui::Context::default();
+        let key = egui::Event::Key { key: egui::Key::A, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+        for events in [vec![key], vec![egui::Event::Text("a".into())], vec![]] {
+            let busy = !events.is_empty();
+            let mut raw = egui::RawInput { viewport_id, events, ..Default::default() };
+            raw.viewports.entry(viewport_id).or_default();
+            let _ = ctx.run_ui(raw, |_| {});
+            assert_eq!(app.automatic_review_blocked(&ctx, true), busy);
+            assert!(!app.automatic_review_blocked(&ctx, false));
+        }
+    }
 
     /// The browser disables Check connectivity with its reason, whatever is open; the desktop
     /// enables it when a package and board are ready and no check runs.
