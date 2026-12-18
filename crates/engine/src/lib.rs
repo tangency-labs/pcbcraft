@@ -320,6 +320,8 @@ enum ParamKind {
     Text,
     /// Whole-name `*`/`?` glob pattern: 1–200 characters without control characters.
     GlobPattern,
+    /// Optional part-field name: 1–64 trimmed characters without control characters.
+    PartFieldName,
     SymbolDefinition,
     SymbolId,
     FootprintDefinition,
@@ -1145,6 +1147,19 @@ impl ParamKind {
                 "maxLength": glob::MAX_PATTERN_CHARS,
                 "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]+(?![\\s\\S])",
             }),
+            Self::PartFieldName => {
+                // Rust trim uses Unicode White_Space; ECMAScript \s also includes U+FEFF.
+                // Use an absolute end check in both ECMAScript and Python's JSON Schema validator.
+                let controls = r"\u0000-\u001f\u007f-\u009f";
+                let spaces = r"\u0020\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000";
+                let edge = format!("[^{controls}{spaces}]");
+                json!({
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": part_groups::MAX_FIELD_NAME_CHARS,
+                    "pattern": format!("^{edge}(?:[^{controls}]*{edge})?(?![\\s\\S])"),
+                })
+            }
             Self::BoardRotation => json!({"type":"integer", "minimum":0, "maximum":359}),
             Self::FootprintId => json!({"type":"string", "pattern":"^footprint-[1-9][0-9]*$"}),
             Self::PartIds => {
@@ -2224,6 +2239,7 @@ impl ParamKind {
             Self::LineStyle if serde_json::from_value::<sheet_graphics::LineStyle>(value.clone()).is_ok() => Ok(()),
             Self::Name | Self::Text if value.is_string() => Ok(()),
             Self::GlobPattern if value.as_str().is_some_and(|s| glob::validate_pattern(s).is_ok()) => Ok(()),
+            Self::PartFieldName if value.as_str().is_some_and(|s| part_groups::validate_field(s).is_ok()) => Ok(()),
             Self::SymbolId if value.as_str().and_then(schematic::parse_symbol_id).is_some() => Ok(()),
             Self::SymbolDefinition if value.as_str().is_some_and(board::definition::valid_id) => Ok(()),
             Self::Coordinate if value.as_i64().is_some_and(|n| (-MAX_CENTER_NM..=MAX_CENTER_NM).contains(&n)) => Ok(()),
@@ -2297,6 +2313,7 @@ impl ParamKind {
             Self::LineStyle => Err("must be solid, dashed or dotted"),
             Self::Name | Self::Text => Err("must be a string"),
             Self::GlobPattern => Err("must contain 1–200 characters without control characters"),
+            Self::PartFieldName => Err("must contain 1–64 trimmed characters without control characters"),
             Self::SymbolId => Err("must identify a placed symbol"),
             Self::SymbolDefinition => Err("must identify a native symbol"),
             Self::Coordinate => Err("must be a whole number of nanometers within the schematic bounds"),
@@ -7469,6 +7486,25 @@ evaluates one width or gap trial; returns one status, the method block, the cove
         }],
     },
     Command {
+        id: part_groups::FIND_GROUP_CANDIDATES,
+        title: "Find Part-Group Candidates",
+        summary: "Preview part-group candidates by field value. Match a named optional part field with a case-sensitive `*`/`?` pattern and return addresses and complete group sets for part_instances.set_groups. Saves nothing.",
+        params: &[
+            Param {
+                name: "field",
+                kind: ParamKind::PartFieldName,
+                required: true,
+                summary: "Exact, case-sensitive part-field name of 1–64 trimmed characters",
+            },
+            Param {
+                name: "pattern",
+                kind: ParamKind::GlobPattern,
+                required: true,
+                summary: "Whole-value pattern of 1–200 characters; `*` matches any run and `?` one character",
+            },
+        ],
+    },
+    Command {
         id: board::matching_groups::CREATE,
         title: "Create Matching Group",
         summary: "Create a board length-matching group. Uses persistent nets, signal paths or differential pairs, an optional reference member, and a tolerance. Apply is one undo step, and dry run validates without editing.",
@@ -8629,6 +8665,7 @@ impl Session {
             | part_groups::INSPECT
             | part_groups::SET_GROUPS
             | part_groups::INSPECT_GROUPS
+            | part_groups::FIND_GROUP_CANDIDATES
             | nets::PROMOTE
             | nets::RESOLVE_AMBIGUITY
             | PLACE_RESISTOR
@@ -9378,6 +9415,10 @@ impl Session {
         if matches!(id, part_groups::INSPECT | part_groups::INSPECT_GROUPS) {
             self.validate_project_command(id, params)?;
             return self.part_group_query(id, params);
+        }
+        if id == part_groups::FIND_GROUP_CANDIDATES {
+            self.validate_project_command(id, params)?;
+            return self.find_part_group_candidates(params);
         }
         if id == board::matching_groups::INSPECT {
             self.validate_project_command(id, params)?;
@@ -10272,6 +10313,7 @@ impl Session {
                 | part_groups::INSPECT
                 | part_groups::SET_GROUPS
                 | part_groups::INSPECT_GROUPS
+                | part_groups::FIND_GROUP_CANDIDATES
                 | board::matching_groups::CREATE
                 | board::matching_groups::UPDATE
                 | board::matching_groups::REMOVE
@@ -10478,6 +10520,9 @@ impl Session {
             }
             part_instances::INSPECT_FIELDS => {
                 self.inspect_part_fields()?;
+            }
+            part_groups::FIND_GROUP_CANDIDATES => {
+                self.find_part_group_candidates(params)?;
             }
             nets::PROMOTE => self.promote_net(params)?,
             nets::RESOLVE_AMBIGUITY => self.resolve_net_ambiguity(params)?,
