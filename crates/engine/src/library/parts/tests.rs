@@ -609,7 +609,7 @@ fn banked_bga_project_preserves_identity_and_maps_across_consumers_and_round_tri
     verify_all_1024_counterparts(session.project().unwrap(), &expected_r3_map);
 
     // 9. Clipboard copy/paste, Undo/Redo, and folder/archive save/reopen preserve identity and all 1,024 mappings.
-    let pre_paste_docs = encode_documents(session.snapshot().unwrap()).unwrap();
+    let pre_paste = session.snapshot().unwrap();
     let copied = session
         .execute(
             crate::clipboard::COPY,
@@ -634,7 +634,8 @@ fn banked_bga_project_preserves_identity_and_maps_across_consumers_and_round_tri
     assert_eq!(session.project().unwrap().components().count(), 2);
     check_paste(session.project().unwrap());
     session.apply("edit.undo", &json!({})).unwrap();
-    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), pre_paste_docs);
+    // Undo restores authored data but must not recycle numeric IDs allocated by paste.
+    crate::assert_same_content(&pre_paste, &session.snapshot().unwrap());
 
     let saved_docs = encode_documents(session.snapshot().unwrap()).unwrap();
     let reopened_folder = decode_documents(&saved_docs).unwrap();
