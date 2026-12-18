@@ -966,6 +966,10 @@ pub(super) fn paint_arc(
     paint_arc_ink(p, arc, camera, rect, stroke, false);
 }
 
+fn arc_color(layer: egui::Color32, selected: bool, hatched: bool) -> egui::Color32 {
+    if selected && !hatched { pcbcraft_chrome::canvas_scheme::active().selection } else { layer }
+}
+
 fn paint_arc_ink(
     p: &egui::Painter,
     arc: &pcbcraft_engine::board::arc::geometry::ArcGeometry,
@@ -1088,7 +1092,7 @@ pub(super) fn paint(
         }
         if let Some(arc) = drawing.single_arc() {
             let scale = camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32;
-            let color = if selected { pcbcraft_chrome::canvas_scheme::active().selection } else { color };
+            let color = arc_color(color, selected, drawing_preview);
             paint_arc_ink(
                 painter,
                 &arc,
@@ -1101,7 +1105,7 @@ pub(super) fn paint(
         }
         if !drawing.arcs.is_empty() {
             let scale = camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32;
-            let color = if selected { pcbcraft_chrome::canvas_scheme::active().selection } else { color };
+            let color = arc_color(color, selected, drawing_preview);
             let stroke = egui::Stroke::new(drawing.stroke_nm.map_or(1.5, |w| w as f32 * scale).max(1.), color);
             for i in 0..drawing.points.len() - usize::from(!drawing.closed) {
                 if let Ok(j) = drawing.arcs.binary_search_by_key(&i, |a| a.edge) {
@@ -1121,7 +1125,7 @@ pub(super) fn paint(
                 pcbcraft_chrome::board::vertex_handles(
                     painter,
                     pcbcraft_engine::board::drawing::eligible_corners(&drawing).iter().map(|&i| camera.screen(drawing.points[i], rect)),
-                    color,
+                    pcbcraft_chrome::canvas_scheme::active().selection,
                 );
             }
             continue;
@@ -1213,7 +1217,7 @@ pub(super) fn paint(
             .map_or(pcbcraft_chrome::canvas_scheme::active().text, |layer| appearance.color(view, layer));
         if state.tool == Some(Tool::Arc) {
             let center = draft.points[0];
-            let stroke = egui::Stroke::new(1.5, pcbcraft_chrome::canvas_scheme::active().selection);
+            let stroke = egui::Stroke::new(1.5, arc_color(color, true, hatch_unconfirmed_previews && draft.points.len() >= 2));
             if let Some(&start) = draft.points.get(1) {
                 if let Some((end, direction)) = crate::board_outline_dimensions::solver::arc(center, start, at)
                     && let Ok(arc) = pcbcraft_engine::board::arc::geometry::ArcGeometry::from_stroke(center, start, end, direction, 100_000)
@@ -1290,6 +1294,16 @@ mod tests {
     use super::*;
     use crate::tests::{click, click_canvas_at, harness};
     use egui_kittest::kittest::Queryable;
+
+    #[test]
+    fn arc_preview_uses_outline_ink_without_recoloring_solid_selection() {
+        let outline = egui::Color32::from_rgb(23, 167, 96);
+        let selection = pcbcraft_chrome::canvas_scheme::active().selection;
+        assert_ne!(outline, selection);
+        assert_eq!(arc_color(outline, true, true), outline, "draft or selected move/paste");
+        assert_eq!(arc_color(outline, true, false), selection, "OFF or selected placed arc");
+        assert_eq!(arc_color(outline, false, false), outline, "unselected placed arc");
+    }
 
     #[test]
     fn closure_uses_the_first_vertex_even_at_capacity() {

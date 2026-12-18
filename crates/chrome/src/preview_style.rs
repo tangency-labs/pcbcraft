@@ -267,6 +267,13 @@ pub fn segment_hatch_strokes(a: Pos2, b: Pos2, width: f32, clip: Rect, budget: u
         return emit_thin_ticks(clipped, HATCH_SPACING, budget, emit);
     }
     let r = width * 0.5;
+    // Reflect descending spines and the viewport together so x + y = d crosses the
+    // capsule at ≥45°. The same reflection maps the clipped chords back to screen space.
+    let reflect = (b.x - a.x) * (b.y - a.y) < 0.0;
+    let transform = |p: Pos2| if reflect { pos2(p.x, -p.y) } else { p };
+    let (a, b) = (transform(a), transform(b));
+    let clip = Rect::from_two_pos(transform(clip.min), transform(clip.max));
+    let mut emit = |seg: [Pos2; 2]| emit(seg.map(transform));
     let expanded = clip.expand(r + 1.0);
     let Some(clipped_spine) = clip_segment_to_rect(a, b, expanded) else {
         return 0;
@@ -279,8 +286,9 @@ pub fn segment_hatch_strokes(a: Pos2, b: Pos2, width: f32, clip: Rect, budget: u
     let d_max = bounds.right() + bounds.bottom();
     let span = (d_max - d_min).max(0.0);
     let step = HATCH_SPACING.max(span / budget as f32);
-    let first = (d_min / step).floor() * step;
-    let count = (((d_max - first) / step).ceil() as usize + 1).min(budget);
+    // Center small shares too: a one-stripe leg should cross its middle, not graze a cap.
+    let count = ((span / step).round() as usize).clamp(1, budget);
+    let first = d_min + (span - (count - 1) as f32 * step) * 0.5;
     let mut emitted = 0;
     for i in 0..count {
         if emitted >= budget {
@@ -360,59 +368,63 @@ pub fn hatched_polyline(p: &Painter, points: &[Pos2], closed: bool, width: f32, 
     let seg_count = if closed && points.len() > 2 { points.len() } else { points.len() - 1 };
     let expand = if width < THIN_LINE_THRESHOLD { THIN_TICK_HALF_LEN + width } else { width * 0.5 + 2.0 };
     let visible_clip = clip.expand(expand);
-    let mut visible_segments: Vec<([Pos2; 2], f32)> = Vec::new();
+    let mut visible_segments = Vec::new();
     let mut total_visible_len = 0.0_f32;
     for i in 0..seg_count {
         let a = points[i];
         let b = points[(i + 1) % points.len()];
         if let Some(clipped) = clip_segment_to_rect(a, b, visible_clip) {
-            let len = clipped[0].distance(clipped[1]).max(1.0);
-            visible_segments.push(([a, b], len));
-            total_visible_len += len;
+            total_visible_len += clipped[0].distance(clipped[1]);
+            visible_segments.push(([a, b], clipped, total_visible_len));
         }
     }
     if visible_segments.is_empty() {
         return;
     }
-    let mut remaining = MAX_HATCH_STROKES_PER_PRIMITIVE;
-    let total_len = total_visible_len.max(1.0);
-    if width < THIN_LINE_THRESHOLD {
+    if total_visible_len <= f32::EPSILON {
+        hatched_segment(p, visible_segments[0].0, width, color);
+    } else if width < THIN_LINE_THRESHOLD {
         let line_stroke = Stroke::new(width.max(1.25), color.gamma_multiply(0.8));
-        let tick_stroke = Stroke::new(HATCH_STROKE_WIDTH, color);
-        let step = HATCH_SPACING.max(total_len / MAX_HATCH_STROKES_PER_PRIMITIVE as f32);
-        for (idx, &([a, b], len)) in visible_segments.iter().enumerate() {
-            if let Some(clipped) = clip_segment_to_rect(a, b, visible_clip) {
-                p.line_segment(clipped, line_stroke);
-                if remaining > 0 {
-                    let left_segs = visible_segments.len() - idx;
-                    let share = if left_segs == 1 {
-                        remaining
-                    } else {
-                        ((len / total_len) * MAX_HATCH_STROKES_PER_PRIMITIVE as f32).ceil().max(1.0) as usize
-                    }
-                    .min(remaining);
-                    let used = emit_thin_ticks(clipped, step, share, |seg| {
-                        p.line_segment(seg, tick_stroke);
-                    });
-                    remaining = remaining.saturating_sub(used);
-                }
-            }
+        for &(_, clipped, _) in &visible_segments {
+            p.line_segment(clipped, line_stroke);
         }
+        paint_path_ticks(p, visible_segments.into_iter().map(|(_, clipped, _)| clipped), total_visible_len, color);
     } else {
-        for (idx, &(ends, len)) in visible_segments.iter().enumerate() {
-            let left_segs = visible_segments.len() - idx;
-            let share = if remaining == 0 {
-                0
-            } else if left_segs == 1 {
-                remaining
-            } else {
-                ((len / total_len) * MAX_HATCH_STROKES_PER_PRIMITIVE as f32).ceil().max(1.0) as usize
-            }
-            .min(remaining);
-            let used = hatched_segment_with_budget(p, ends, width, color, share);
-            remaining = remaining.saturating_sub(used);
+        // Round cumulative boundaries rather than rounding each leg up. Short samples can
+        // receive zero stripes without taking the budget from the rest of the path.
+        let mut allocated = 0;
+        for (ends, _, distance) in visible_segments {
+            let through = (distance / total_visible_len * MAX_HATCH_STROKES_PER_PRIMITIVE as f32).round() as usize;
+            hatched_segment_with_budget(p, ends, width, color, through - allocated);
+            allocated = through;
         }
     }
+}
+
+/// Space ticks by visible distance, carrying the next tick across sample boundaries.
+fn paint_path_ticks(p: &Painter, segments: impl IntoIterator<Item = [Pos2; 2]>, total: f32, color: Color32) -> usize {
+    let count = ((total / HATCH_SPACING).round() as usize).clamp(1, MAX_HATCH_STROKES_PER_PRIMITIVE);
+    let step = total / count as f32;
+    let mut next = step * 0.5;
+    let mut emitted = 0;
+    let tick_stroke = Stroke::new(HATCH_STROKE_WIDTH, color);
+    let s = std::f32::consts::FRAC_1_SQRT_2;
+    for [a, b] in segments {
+        let len = a.distance(b);
+        if len <= f32::EPSILON {
+            continue;
+        }
+        let dir = (b - a) / len;
+        let tick = if dir.dot(vec2(s, -s)).abs() > 0.85 { vec2(s, s) } else { vec2(s, -s) } * THIN_TICK_HALF_LEN;
+        while next <= len && emitted < count {
+            let center = a + dir * next;
+            p.line_segment([center - tick, center + tick], tick_stroke);
+            emitted += 1;
+            next += step;
+        }
+        next -= len;
+    }
+    emitted
 }
 
 /// Paint click-to-commit hatched round-capped stroked paths that share one hatch budget, such as
@@ -447,33 +459,11 @@ pub fn hatched_stroke_paths(p: &Painter, paths: &[Vec<Pos2>], width: f32, color:
         let segments: Vec<[Pos2; 2]> =
             paths.iter().flat_map(|path| path.windows(2).filter_map(|leg| clip_segment_to_rect(leg[0], leg[1], visible_clip))).collect();
         let total: f32 = segments.iter().map(|[a, b]| a.distance(*b)).sum();
-        let step = HATCH_SPACING.max(total / MAX_HATCH_STROKES_PER_PRIMITIVE as f32);
         let line_stroke = Stroke::new(width.max(1.25), color.gamma_multiply(0.8));
         for path in &paths {
             p.add(Shape::line(path.clone(), line_stroke));
         }
-        let tick_stroke = Stroke::new(HATCH_STROKE_WIDTH, color);
-        let d1 = vec2(std::f32::consts::FRAC_1_SQRT_2, -std::f32::consts::FRAC_1_SQRT_2);
-        let d2 = vec2(std::f32::consts::FRAC_1_SQRT_2, std::f32::consts::FRAC_1_SQRT_2);
-        // Walk the visible length once and drop a tick every `step`, so short samples of a curve
-        // never crowd the ticks together.
-        let mut next = step * 0.5;
-        for [a, b] in segments {
-            let len = a.distance(b);
-            if len <= f32::EPSILON {
-                continue;
-            }
-            let dir = (b - a) / len;
-            let tick = if dir.dot(d1).abs() > 0.85 { d2 } else { d1 } * THIN_TICK_HALF_LEN;
-            while next <= len && remaining > 0 {
-                let center = a + dir * next;
-                p.line_segment([center - tick, center + tick], tick_stroke);
-                remaining -= 1;
-                next += step;
-            }
-            next -= len;
-        }
-        return MAX_HATCH_STROKES_PER_PRIMITIVE - remaining;
+        return paint_path_ticks(p, segments, total, color);
     }
     let fill = color.gamma_multiply(HATCH_FILL_OPACITY);
     let hatch_stroke = Stroke::new(HATCH_STROKE_WIDTH, color);
@@ -1006,6 +996,44 @@ mod tests {
         assert!(circle_hatch_strokes(pos2(2.0, 2.0), 1.5, 0.0, clip, |_| {}) >= 1);
         assert!(segment_hatch_strokes(pos2(1.5, 1.5), pos2(2.5, 1.5), 5.0, clip, MAX_HATCH_STROKES_PER_PRIMITIVE, |_| {}) >= 1);
         assert!(segment_hatch_strokes(pos2(1.5, 1.5), pos2(2.5, 1.5), 1.5, clip, MAX_HATCH_STROKES_PER_PRIMITIVE, |_| {}) >= 1);
+    }
+
+    #[test]
+    fn wide_diagonal_capsules_have_multiple_transverse_clipped_stripes() {
+        let clip = Rect::from_min_max(pos2(120.0, 100.0), pos2(180.0, 200.0));
+        for (a, b) in [(pos2(100.0, 200.0), pos2(200.0, 100.0)), (pos2(100.0, 100.0), pos2(200.0, 200.0))] {
+            for width in [4.0, 12.0] {
+                let count = segment_hatch_strokes(a, b, width, clip, MAX_HATCH_STROKES_PER_PRIMITIVE, |[u, v]| {
+                    assert!(clip.expand(0.01).contains(u) && clip.expand(0.01).contains(v));
+                    assert!((v - u).dot((b - a).normalized()).abs() < 0.01);
+                });
+                assert!((10..=MAX_HATCH_STROKES_PER_PRIMITIVE).contains(&count));
+            }
+        }
+    }
+
+    #[test]
+    fn dense_polyline_distributes_its_budget_over_the_visible_length() {
+        let ctx = egui::Context::default();
+        let ink = Color32::from_rgb(220, 80, 60);
+        let pts: Vec<_> = (0..256).map(|i| pos2(10.0 + i as f32 * 4.0, 100.0)).collect();
+        for width in [1.5, 10.0] {
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                hatched_polyline(ui.painter(), &pts, false, width, ink);
+            });
+            output.textures_delta.clear();
+            let mut bins = [0; 5];
+            for shape in output.shapes {
+                if let Shape::LineSegment { points: [a, b], stroke } = shape.shape
+                    && stroke.color == ink
+                {
+                    let x = a.lerp(b, 0.5).x;
+                    bins[((x - 10.0) / 204.0) as usize] += 1;
+                }
+            }
+            assert!(bins.iter().sum::<usize>() <= MAX_HATCH_STROKES_PER_PRIMITIVE);
+            assert!(bins.iter().all(|&n| n > 0), "width={width}: {bins:?}");
+        }
     }
 
     #[test]
