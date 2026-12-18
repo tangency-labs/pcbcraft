@@ -175,11 +175,17 @@ fn offline_restore_rechecks_incompatible_fields_before_missing_footprints() {
         for text in bad.values_mut() {
             *text = text.replace("parts-demo", library);
         }
-        let good = git(resistor_documents());
+        // Keep the dispute between the deferred peers, not the bundled resistor.
+        let mut good = resistor_documents();
+        for text in good.values_mut().chain(bad.values_mut()) {
+            *text = text.replace("pcbcraft:resistance", "probe:resistance");
+        }
+        let good = git(good);
         let bad = git(bad);
         assert!(good.git_rivals()(&bad));
         let mut session = Session::default();
-        assert!(session.install_library_source("bad", bad.clone()).unwrap_err().to_string().contains("Unavailable Footprint"));
+        let error = session.install_library_source("bad", bad.clone()).unwrap_err().to_string();
+        assert!(error.contains("Unavailable Footprint"), "{error}");
         let mut deferred = BTreeMap::from([("good".into(), good), ("bad".into(), bad)]);
         let errors = session.restore_git_sources(&mut deferred);
         assert_eq!(errors.len(), 1, "{errors:?}");
