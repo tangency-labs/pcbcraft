@@ -146,9 +146,9 @@ pub fn diff_pins(item: &Item, pins: &[PlannedPin]) -> Result<SymbolDiff, String>
     if item.kind != Kind::Symbol {
         return Err("Pin-table re-import diff requires a symbol document.".into());
     }
-    let mut seen_incoming = BTreeSet::new();
+    let mut incoming_unit_by_number = BTreeMap::new();
     for pin in pins {
-        if !seen_incoming.insert(pin.number.as_str()) {
+        if incoming_unit_by_number.insert(pin.number.as_str(), pin.unit.as_str()).is_some() {
             return Err(format!("Pin number '{}' appears more than once.", pin.number));
         }
     }
@@ -184,7 +184,12 @@ pub fn diff_pins(item: &Item, pins: &[PlannedPin]) -> Result<SymbolDiff, String>
                 let reference = ExistingPinRef { unit: unit.to_owned(), object: object_id.to_string() };
                 if let Some(entry) = existing_by_number.get_mut(number.as_str()) {
                     entry.objects.push(reference);
-                    entry.distinct_units.insert(unit.to_owned());
+                    // Shared terminals may face different sides. Keep the surviving unit's
+                    // appearance for both the comparison and the reported before state.
+                    if entry.distinct_units.insert(unit.to_owned()) && incoming_unit_by_number.get(number.as_str()) == Some(&unit) {
+                        unit.clone_into(&mut entry.unit);
+                        entry.side = side;
+                    }
                 } else {
                     existing_order.push(number.as_str());
                     let mut distinct_units = BTreeSet::new();
@@ -208,7 +213,6 @@ pub fn diff_pins(item: &Item, pins: &[PlannedPin]) -> Result<SymbolDiff, String>
 
     let mut incoming_units: Vec<String> = Vec::new();
     let mut incoming_unit_set: BTreeSet<&str> = BTreeSet::new();
-    let mut matched_numbers: BTreeSet<&str> = BTreeSet::new();
     let mut changes: Vec<PinChange> = Vec::new();
     let mut added_count = 0usize;
     let mut modified_count = 0usize;
@@ -238,7 +242,6 @@ pub fn diff_pins(item: &Item, pins: &[PlannedPin]) -> Result<SymbolDiff, String>
                 });
             }
             Some(existing) => {
-                matched_numbers.insert(pin.number.as_str());
                 let mut changed_fields = Vec::new();
                 if existing.name != pin.name {
                     changed_fields.push(PinFieldChange::Name);
@@ -271,7 +274,7 @@ pub fn diff_pins(item: &Item, pins: &[PlannedPin]) -> Result<SymbolDiff, String>
 
     let mut removed_count = 0usize;
     for number in existing_order {
-        if !matched_numbers.contains(number)
+        if !incoming_unit_by_number.contains_key(number)
             && let Some(existing) = existing_by_number.get(number)
         {
             removed_count += 1;

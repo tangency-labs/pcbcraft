@@ -6,7 +6,7 @@ use crate::{
         pin_table::{Delimiter, preview},
     },
     library::sources,
-    schematic::Point,
+    schematic::{PinAppearance, Point},
 };
 use serde_json::json;
 
@@ -274,6 +274,39 @@ fn diff_handles_legacy_appearance_and_shared_multi_unit_pins() {
         diff.changes[0].existing_objects,
         vec![ExistingPinRef { unit: "main".into(), object: "10".into() }, ExistingPinRef { unit: "aux".into(), object: "20".into() }]
     );
+}
+
+#[test]
+fn shared_pin_side_is_compared_in_the_surviving_unit_in_either_order() {
+    let mut item = Item::new(Kind::Symbol).unwrap();
+    let pin = |side: PinSide| Primitive::Pin {
+        number: "1".into(),
+        name: Some("VCC".into()),
+        electrical_type: ElectricalType::PowerIn,
+        alternates: Vec::new(),
+        at: Point { x_nm: 0, y_nm: 0 },
+        appearance: Some(PinAppearance { orientation: side.lead_orientation(), ..PinAppearance::default() }),
+    };
+    item.unit = "a".into();
+    item.objects = BTreeMap::from([(10, pin(PinSide::Left))]);
+    item.other_units.insert("b".into(), BTreeMap::from([(20, pin(PinSide::Right))]));
+    let a = ExistingPinRef { unit: "a".into(), object: "10".into() };
+    let b = ExistingPinRef { unit: "b".into(), object: "20".into() };
+    for refs in [[a.clone(), b.clone()], [b, a]] {
+        item.unit_order = refs.iter().map(|reference| reference.unit.clone()).collect();
+        for (side, fields) in [("left", vec![PinFieldChange::Unit, PinFieldChange::Side]), ("right", vec![PinFieldChange::Unit])] {
+            let csv = format!("Number,Name,Type,Unit,Side\n1,VCC,power_in,B,{side}\n");
+            let diff = preview(&csv, Delimiter::Comma, true, None).diff_against(&item).unwrap().unwrap();
+            assert_eq!(diff.modified_count, 1);
+            assert_eq!(diff.removed_units, ["a"]);
+            let change = &diff.changes[0];
+            assert_eq!(change.changed_fields, fields);
+            assert_eq!(change.existing_objects, refs);
+            let before = change.before.as_ref().unwrap();
+            assert_eq!(before.unit, "b");
+            assert_eq!(before.side, Some(PinSide::Right));
+        }
+    }
 }
 
 /// A draft symbol with an extra zero-pin unit reports that unit in `removed_units` and marks
