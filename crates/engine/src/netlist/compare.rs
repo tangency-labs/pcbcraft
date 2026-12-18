@@ -32,6 +32,8 @@ pub const MIN_INPUTS: usize = 2;
 pub const MAX_INPUTS: usize = 8;
 const MAX_REPORT_BYTES: usize = 16 << 20;
 const MAX_REPORT_ROWS: usize = 16_384;
+/// The most pin pairs a mapped twin comparison accepts in one call.
+pub const MAX_PIN_MAP: usize = MAX_REPORT_ROWS;
 // The fixed header includes the two count tuples, booleans and field/list delimiters.
 const REPORT_HEADER_BYTES: usize = 512;
 
@@ -326,7 +328,7 @@ enum Place {
 type Key<'a> = (&'a str, &'a str);
 
 /// A declared correspondence between two logical pins, not necessarily numbered alike.
-#[derive(Debug, serde::Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TwinPin {
     pub reference: super::TerminalRef,
@@ -337,15 +339,31 @@ pub struct TwinPin {
 /// Refuse ambiguous names and unknown or repeated endpoints rather than silently matching them.
 /// A terminal without a net has a null name, whether explicitly unconnected or unlisted.
 pub fn compare_twins(reference: &Netlist, twin: &Netlist, mapping: &[TwinPin]) -> Result<Value, CommandError> {
-    fn pin_nets(document: &Netlist) -> Result<BTreeMap<Key<'_>, Option<&str>>, CommandError> {
+    compare_twins_cancellable(reference, twin, mapping, None)?
+        .ok_or_else(|| CommandError::Unavailable("netlist comparison canceled".into()))
+}
+
+fn compare_twins_cancellable(
+    reference: &Netlist,
+    twin: &Netlist,
+    mapping: &[TwinPin],
+    cancelled: Option<&AtomicBool>,
+) -> Result<Option<Value>, CommandError> {
+    fn pin_nets<'a>(document: &'a Netlist, cancelled: Option<&AtomicBool>) -> Result<Option<BTreeMap<Key<'a>, Option<&'a str>>>, CommandError> {
         let mut pins = BTreeMap::new();
         for part in &document.components {
+            if is_cancelled(cancelled) {
+                return Ok(None);
+            }
             for pin in &part.terminals {
                 pins.insert((part.id.as_str(), pin.terminal.as_str()), None);
             }
         }
         let mut names = BTreeSet::new();
         for net in &document.nets {
+            if is_cancelled(cancelled) {
+                return Ok(None);
+            }
             if net.name.is_empty() || !names.insert(&net.name) {
                 return Err(CommandError::InvalidParams("twin comparison needs nonempty, unique net names on each board".into()));
             }
@@ -353,16 +371,26 @@ pub fn compare_twins(reference: &Netlist, twin: &Netlist, mapping: &[TwinPin]) -
                 pins.insert((pin.part.as_str(), pin.terminal.as_str()), Some(net.name.as_str()));
             }
         }
-        Ok(pins)
+        Ok(Some(pins))
     }
-    if mapping.is_empty() {
-        return Err(CommandError::InvalidParams("provide at least one pin pair".into()));
+    if is_cancelled(cancelled) {
+        return Ok(None);
     }
-    let mut left = pin_nets(reference)?;
-    let mut right = pin_nets(twin)?;
+    if mapping.is_empty() || mapping.len() > MAX_PIN_MAP {
+        return Err(CommandError::InvalidParams(format!("`pin_map` must list 1 to {MAX_PIN_MAP} pin pairs")));
+    }
+    let Some(mut left) = pin_nets(reference, cancelled)? else {
+        return Ok(None);
+    };
+    let Some(mut right) = pin_nets(twin, cancelled)? else {
+        return Ok(None);
+    };
     let mut differences = Vec::new();
     let mut budget = Budget { bytes: ByteBudget(MAX_REPORT_BYTES - REPORT_HEADER_BYTES), rows_left: MAX_REPORT_ROWS };
     for pair in mapping {
+        if is_cancelled(cancelled) {
+            return Ok(None);
+        }
         let lookup = |pin: &super::TerminalRef| CommandError::InvalidParams(format!("unknown or repeated pin {}.{}", pin.part, pin.terminal));
         let a = &pair.reference;
         let b = &pair.twin;
@@ -374,7 +402,7 @@ pub fn compare_twins(reference: &Netlist, twin: &Netlist, mapping: &[TwinPin]) -
             differences.push(row);
         }
     }
-    Ok(json!({"matches": differences.is_empty(), "differences": differences}))
+    Ok(Some(json!({"matches": differences.is_empty(), "differences": differences})))
 }
 
 /// Each listed terminal's place; a terminal listed twice keeps its first place, although
@@ -1052,6 +1080,10 @@ fn net_tree_refs<'a>(
         budget.entry(&row)?;
         rows.push(row);
     }
+    // Group unmatched peer nets that share a persistent ID into one row, preserving first-seen
+    // order. Nets without a persistent ID stay separate so ambiguous names are never conflated.
+    let mut extra: Vec<(&'a str, Vec<Option<usize>>)> = Vec::new();
+    let mut by_id: BTreeMap<Uuid, usize> = BTreeMap::new();
     for (position, (&other, pairs)) in others.iter().zip(pairs).enumerate() {
         if is_cancelled(cancelled) {
             return Ok(None);
@@ -1066,12 +1098,28 @@ fn net_tree_refs<'a>(
             if is_cancelled(cancelled) {
                 return Ok(None);
             }
+            if let Some(id) = net.id
+                && let Some(&group) = by_id.get(&id)
+                && extra[group].1[position + 1].is_none()
+            {
+                extra[group].1[position + 1] = Some(index);
+                continue;
+            }
             let mut indices = vec![None; netlists.len()];
             indices[position + 1] = Some(index);
-            let row = net_row(netlists, &net.name, indices);
-            budget.entry(&row)?;
-            rows.push(row);
+            if let Some(id) = net.id {
+                by_id.entry(id).or_insert(extra.len());
+            }
+            extra.push((&net.name, indices));
         }
+    }
+    for (name, indices) in extra {
+        if is_cancelled(cancelled) {
+            return Ok(None);
+        }
+        let row = net_row(netlists, name, indices);
+        budget.entry(&row)?;
+        rows.push(row);
     }
     Ok(Some(rows))
 }
@@ -1246,6 +1294,7 @@ enum RawComparisonRef<'a> {
 pub struct NetlistComparisonJob {
     source: NetlistComparisonSource,
     detail: Detail,
+    pin_map: Option<Vec<TwinPin>>,
     comparison: RawComparison,
 }
 
@@ -1283,7 +1332,7 @@ impl NetlistComparisonJob {
                     .collect(),
             ),
         };
-        run_raw_comparison(self.source.snapshot.as_deref(), self.detail, raw, cancelled, stats)
+        run_raw_comparison(self.source.snapshot.as_deref(), self.detail, self.pin_map.as_deref(), raw, cancelled, stats)
     }
 
     #[cfg(test)]
@@ -1295,9 +1344,27 @@ impl NetlistComparisonJob {
     }
 }
 
+fn parse_pin_map(value: Option<Value>, detail: Detail, input_count: usize) -> Result<Option<Vec<TwinPin>>, CommandError> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    if detail == Detail::Full {
+        return Err(CommandError::InvalidParams("`report: \"full\"` is not supported with `pin_map`".into()));
+    }
+    if input_count != 2 {
+        return Err(CommandError::InvalidParams("`pin_map` compares exactly two inputs".into()));
+    }
+    let pins: Vec<TwinPin> = serde_json::from_value(value).map_err(|error| CommandError::InvalidParams(format!("invalid `pin_map`: {error}")))?;
+    if pins.is_empty() || pins.len() > MAX_PIN_MAP {
+        return Err(CommandError::InvalidParams(format!("`pin_map` must list 1 to {MAX_PIN_MAP} pin pairs")));
+    }
+    Ok(Some(pins))
+}
+
 fn run_raw_comparison(
     snapshot: Option<&Project>,
     detail: Detail,
+    pin_map: Option<&[TwinPin]>,
     raw: RawComparisonRef<'_>,
     cancelled: Option<&AtomicBool>,
     stats: &mut WorkStats,
@@ -1312,6 +1379,9 @@ fn run_raw_comparison(
             let Some(netlists) = resolve_cancellable(vec![open_input(project), Input::Document(Box::new(found))], cancelled, stats)? else {
                 return Ok(None);
             };
+            if let Some(mapping) = pin_map {
+                return compare_twins_cancellable(&netlists[0], &netlists[1], mapping, cancelled);
+            }
             let refs: Vec<&Netlist> = netlists.iter().map(Arc::as_ref).collect();
             let Some((comparisons, nets)) = assemble_cancellable(&refs, detail, detail == Detail::Full, cancelled, stats)? else {
                 return Ok(None);
@@ -1340,6 +1410,15 @@ fn run_raw_comparison(
                     }
                 }
             }
+            if let Some(mapping) = pin_map {
+                if inputs.len() != 2 {
+                    return Err(CommandError::InvalidParams("`pin_map` compares exactly two inputs".into()));
+                }
+                let Some(netlists) = resolve_cancellable(inputs, cancelled, stats)? else {
+                    return Ok(None);
+                };
+                return compare_twins_cancellable(&netlists[0], &netlists[1], mapping, cancelled);
+            }
             compare_inputs_inner(inputs, detail, cancelled, stats)
         }
     }
@@ -1365,11 +1444,11 @@ impl Session {
     fn prepare_netlist_comparison_validated(&self, mut params: Value) -> Result<NetlistComparisonJob, CommandError> {
         let detail = Detail::parse(&params["report"])?;
         let object = params.as_object_mut().ok_or_else(|| CommandError::InvalidParams("parameters must be an object".into()))?;
-        let (netlist, inputs) = (object.remove("netlist"), object.remove("inputs"));
-        let (snapshot, comparison) = match (netlist, inputs) {
+        let (netlist, inputs, pin_map) = (object.remove("netlist"), object.remove("inputs"), object.remove("pin_map"));
+        let (snapshot, comparison, input_count) = match (netlist, inputs) {
             (Some(Value::String(text)), None) => {
                 let snapshot = self.snapshot().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
-                (Some(snapshot), RawComparison::Single(text))
+                (Some(snapshot), RawComparison::Single(text), 2)
             }
             (Some(_), None) => return Err(CommandError::InvalidParams("`netlist` must be netlist text".into())),
             (None, Some(Value::Array(list))) => {
@@ -1392,11 +1471,13 @@ impl Session {
                         _ => return Err(input_error(index)("must be \"open\" or {\"netlist\": text}".into())),
                     }
                 }
-                (snapshot, RawComparison::Many(items))
+                let count = items.len();
+                (snapshot, RawComparison::Many(items), count)
             }
             (None, Some(_)) => return Err(CommandError::InvalidParams("`inputs` must be a list".into())),
             _ => return Err(CommandError::InvalidParams(format!("`{COMPARE_NETLIST}` needs `netlist` or `inputs`, not both"))),
         };
+        let pin_map = parse_pin_map(pin_map, detail, input_count)?;
         Ok(NetlistComparisonJob {
             source: NetlistComparisonSource {
                 snapshot,
@@ -1405,6 +1486,7 @@ impl Session {
                 revision: self.revision(),
             },
             detail,
+            pin_map,
             comparison,
         })
     }
@@ -1414,16 +1496,19 @@ impl Session {
     /// or the accepted netlist of the board it names for an `accepted` one; the file is the found
     /// side and the design the expected side. With `params["inputs"]`, compare each listed input,
     /// `"open"` or `{"netlist": text}`, with the first ([`compare_inputs`]). `report: "full"` adds
-    /// every net and terminal with a status per input. Fails when neither or both are given, an
-    /// open project is needed and none is open, a text is not a valid netlist, its board is not
-    /// in the project, the export fails, or the report exceeds its budget.
+    /// every net and terminal with a status per input. With `params["pin_map"]` and two inputs,
+    /// compare only the declared pin pairs by exact net display name ([`compare_twins`]). Fails
+    /// when neither or both of `netlist`/`inputs` are given, an open project is needed and none is
+    /// open, a text is not a valid netlist, its board is not in the project, the export fails,
+    /// `pin_map` is invalid or paired with more than two inputs or `report: "full"`, or the report
+    /// exceeds its budget.
     pub(crate) fn compare_netlist(&self, params: &Value) -> Result<Value, CommandError> {
         let detail = Detail::parse(&params["report"])?;
-        let (snapshot, raw) = match (params.get("netlist"), params.get("inputs")) {
+        let (snapshot, raw, input_count) = match (params.get("netlist"), params.get("inputs")) {
             (Some(text), None) => {
                 let project = self.open_project()?;
                 let text = text.as_str().ok_or_else(|| CommandError::InvalidParams("`netlist` must be netlist text".into()))?;
-                (Some(project), RawComparisonRef::Single(text))
+                (Some(project), RawComparisonRef::Single(text), 2)
             }
             (None, Some(list)) => {
                 let list = list.as_array().ok_or_else(|| CommandError::InvalidParams("`inputs` must be a list".into()))?;
@@ -1444,11 +1529,13 @@ impl Session {
                         }
                     }
                 }
-                (snapshot, RawComparisonRef::Many(items))
+                let count = items.len();
+                (snapshot, RawComparisonRef::Many(items), count)
             }
             _ => return Err(CommandError::InvalidParams(format!("`{COMPARE_NETLIST}` needs `netlist` or `inputs`, not both"))),
         };
-        run_raw_comparison(snapshot, detail, raw, None, &mut WorkStats::default())?
+        let pin_map = parse_pin_map(params.get("pin_map").cloned(), detail, input_count)?;
+        run_raw_comparison(snapshot, detail, pin_map.as_deref(), raw, None, &mut WorkStats::default())?
             .ok_or_else(|| CommandError::Unavailable("netlist comparison canceled".into()))
     }
 }

@@ -1922,6 +1922,7 @@ fn a_eco_compat_exact_base_command_contracts() {
             }
             crate::netlist::COMPARE_NETLIST => {
                 assert!(props.remove("inputs").is_some());
+                assert!(props.remove("pin_map").is_some());
                 assert!(props.remove("report").is_some());
                 assert_eq!(now["params"].as_object_mut().unwrap().remove("oneOf"), Some(json!([{"required":["netlist"]}, {"required":["inputs"]}])));
                 assert_eq!(now["params"]["required"], json!([]));

@@ -219,8 +219,11 @@ position; see [comparing a file with the design](../formats/netlist-format.md#co
 With `inputs` instead of `netlist`, compare 2 to 8 inputs, each `"open"` or
 `{"netlist": text}`, against the first. No project need be open if all inputs
 are netlist documents. `report: "full"` adds every net and terminal, with a
-`same`, `differs` or `missing` status per input. See
-[comparing several netlists](../formats/netlist-format.md#comparing-several-netlists).
+`same`, `differs` or `missing` status per input. Pass `pin_map` with two inputs
+(or `netlist`) to compare mirrored twin boards by declared `{reference, twin}`
+pin pairs and exact net display name. See
+[comparing several netlists](../formats/netlist-format.md#comparing-several-netlists)
+and [mirrored boards with different pin numbers](../formats/netlist-format.md#mirrored-boards-with-different-pin-numbers).
 `pcbcraft-cli compare` runs the same comparison on files and saved projects
 without an editor.
 

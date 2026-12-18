@@ -300,8 +300,10 @@ when an input is refused.
 ### Mirrored boards with different pin numbers
 
 Use `pcbcraft-cli compare --pin-map pins.json left.json right.json` with two
-netlist exports. For example, if the second board reverses a connector, list
-its corresponding pins in `pins.json` using component IDs, not designators:
+netlist exports, or pass `pin_map` to `project.compare_netlist` with either
+`netlist` (comparing the open project against that export) or two `inputs`.
+For example, if the second board reverses a connector, list its corresponding
+pins using component IDs, not designators:
 
 ```json
 [
@@ -313,11 +315,12 @@ its corresponding pins in `pins.json` using component IDs, not designators:
 This mode checks only the declared pairs, in order, ignoring board IDs and
 placement. It compares exact net display names across boards; an unlisted or
 unconnected pin has no net (`null`). Each board must have unique, nonempty
-net names. List at least one pair and use each pin at most once per side.
-Unknown pins are refused. The map and each export have an 8 MiB limit.
-The JSON result has `matches` and `differences`: only mismatched pairs appear,
-with `reference_net` and `twin_net` added. Exit codes are 0 for agreement,
-1 for differences and 2 for refused input.
+net names. List 1 to 16,384 pairs and use each pin at most once per side.
+Unknown pins, more than two inputs, and `report: "full"` are refused. The map
+and each export have an 8 MiB limit, and the report shares the 16 MiB and
+16,384-entry limits. The JSON result has `matches` and `differences`: only
+mismatched pairs appear, with `reference_net` and `twin_net` added. Over the
+CLI, exit codes are 0 for agreement, 1 for differences and 2 for refused input.
 
 ### Net membership changes
 

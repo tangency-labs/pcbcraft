@@ -848,6 +848,25 @@ fn full_report_lists_nets_only_some_inputs_have() {
     assert_eq!(statuses(&nets[5]), vec!["missing", "missing", "differs"]);
     assert_eq!(nets[5]["terminals"].as_array().unwrap().len(), 1);
     assert_eq!(statuses(terminal_row(&nets[5], "component-1", "7")), vec!["missing", "same", "differs"]);
+
+    // When two peers add the same persistent net N6, group them into one row instead of reporting
+    // false absences for each other.
+    let shared = run_inputs(&mut s, json!({"inputs":[{"netlist":reference},{"netlist":added.to_string()},{"netlist":added.to_string()}],"report":"full"}));
+    let shared_nets = shared["nets"].as_array().unwrap();
+    assert_eq!(shared_nets.len(), 6);
+    assert_eq!(shared_nets[5]["name"], "N6");
+    assert_eq!(shared_nets[5]["indices"], json!([null, 5, 5]));
+    assert_eq!(statuses(&shared_nets[5]), vec!["missing", "differs", "differs"]);
+    assert_eq!(statuses(terminal_row(&shared_nets[5], "component-1", "7")), vec!["missing", "differs", "differs"]);
+
+    // Unmatched peer nets without a persistent ID stay separate so ambiguous names are not conflated.
+    let mut null_id = added.clone();
+    null_id["nets"][5]["id"] = Value::Null;
+    let separate = run_inputs(&mut s, json!({"inputs":[{"netlist":reference},{"netlist":null_id.to_string()},{"netlist":null_id.to_string()}],"report":"full"}));
+    let separate_nets = separate["nets"].as_array().unwrap();
+    assert_eq!(separate_nets.len(), 7);
+    assert_eq!(separate_nets[5]["indices"], json!([null, 5, null]));
+    assert_eq!(separate_nets[6]["indices"], json!([null, null, 5]));
 }
 
 /// Absence from the reference is not the same as a reference net with no terminals.
@@ -1044,6 +1063,28 @@ fn schema_accepts_compare_params(schema: &Value, candidate: &Value) -> bool {
             return false;
         }
     }
+    if let Some(pin_map) = object.get("pin_map") {
+        let Some(items) = pin_map.as_array() else {
+            return false;
+        };
+        let min_items = usize::try_from(props["pin_map"]["minItems"].as_u64().unwrap()).unwrap();
+        let max_items = usize::try_from(props["pin_map"]["maxItems"].as_u64().unwrap()).unwrap();
+        if !(min_items..=max_items).contains(&items.len()) {
+            return false;
+        }
+        let valid_pin = |value: &Value| {
+            value.as_object().is_some_and(|fields| {
+                fields.len() == 2 && fields.get("part").is_some_and(Value::is_string) && fields.get("terminal").is_some_and(Value::is_string)
+            })
+        };
+        if !items.iter().all(|item| {
+            item.as_object().is_some_and(|fields| {
+                fields.len() == 2 && fields.get("reference").is_some_and(valid_pin) && fields.get("twin").is_some_and(valid_pin)
+            })
+        }) {
+            return false;
+        }
+    }
     if let Some(inputs) = object.get("inputs") {
         let Some(items) = inputs.as_array() else {
             return false;
@@ -1081,8 +1122,9 @@ fn compare_netlist_schema_and_runtime_agree_on_input_forms() {
         assert_eq!(schema["additionalProperties"], json!(false));
     }
 
-    let Fixture { mut session, .. } = fixture();
+    let Fixture { mut session, u1, .. } = fixture();
     let text = exported(&mut session);
+    let pin_map = json!([{"reference":{"part":u1,"terminal":"1"},"twin":{"part":u1,"terminal":"1"}}]);
     let nine: Vec<Value> = vec![json!("open"); MAX_INPUTS + 1];
     for (params, should_accept) in [
         (json!({}), false),
@@ -1095,15 +1137,60 @@ fn compare_netlist_schema_and_runtime_agree_on_input_forms() {
         (json!({"inputs":["closed",{"netlist":text}]}), false),
         (json!({"inputs":["open",{"netlist":text,"extra":1}]}), false),
         (json!({"inputs":["open",{"netlist":text}],"report":"tree"}), false),
+        (json!({"inputs":["open",{"netlist":text}],"pin_map":[]}), false),
+        (json!({"inputs":["open",{"netlist":text}],"pin_map":[{"reference":{"part":u1},"twin":{"part":u1,"terminal":"1"}}]}), false),
         (json!({"netlist":text}), true),
         (json!({"netlist":text,"report":"full"}), true),
+        (json!({"netlist":text,"pin_map":pin_map}), true),
         (json!({"inputs":["open",{"netlist":text}]}), true),
         (json!({"inputs":["open",{"netlist":text}],"report":"full"}), true),
+        (json!({"inputs":["open",{"netlist":text}],"pin_map":pin_map}), true),
     ] {
         assert_eq!(schema_accepts_compare_params(&described, &params), should_accept, "described schema mismatch for {params}");
         assert_eq!(schema_accepts_compare_params(&snapshot, &params), should_accept, "snapshot schema mismatch for {params}");
         assert_eq!(session.execute(COMPARE_NETLIST, &params).is_ok(), should_accept, "execute mismatch for {params}");
         assert_eq!(session.apply(COMPARE_NETLIST, &params).is_ok(), should_accept, "apply mismatch for {params}");
+    }
+
+    // Semantic restrictions on `pin_map`: requires exactly two inputs and cannot combine with report: "full".
+    for bad in [
+        json!({"inputs":["open","open","open"],"pin_map":pin_map}),
+        json!({"inputs":["open",{"netlist":text}],"pin_map":pin_map,"report":"full"}),
+        json!({"netlist":text,"pin_map":pin_map,"report":"full"}),
+    ] {
+        assert!(matches!(session.execute(COMPARE_NETLIST, &bad), Err(CommandError::InvalidParams(_))), "{bad}");
+        assert!(matches!(session.apply(COMPARE_NETLIST, &bad), Err(CommandError::InvalidParams(_))), "{bad}");
+    }
+}
+
+/// `project.compare_netlist` with `pin_map` runs the bounded twin comparison for two mirrored
+/// fixtures (both synchronous and prepared), listing only the differing pin and refusing malformed maps.
+#[test]
+fn compare_netlist_pin_map_checks_mirrored_twins() {
+    let mut s = Session::default();
+    let reference = five_nets(false);
+    let pair = |a: &str, b: &str| json!({"reference":{"part":"component-1","terminal":a},"twin":{"part":"component-9","terminal":b}});
+    let map = json!([pair("1", "2"), pair("2", "1"), pair("3", "3")]);
+
+    for moved in [false, true] {
+        let mut mirror: Value = serde_json::from_str(&five_nets(moved).replace("component-1", "component-9")).unwrap();
+        mirror["nets"][0]["terminals"][0]["terminal"] = json!("2");
+        mirror["nets"][1]["terminals"][0]["terminal"] = json!("1");
+        let params = json!({"inputs":[{"netlist":reference},{"netlist":mirror.to_string()}],"pin_map":map});
+        let report = run_inputs(&mut s, params.clone());
+        assert_eq!(report["matches"], !moved, "{report}");
+        let mut row = pair("3", "3");
+        row["reference_net"] = json!("N1");
+        row["twin_net"] = json!("N2");
+        assert_eq!(report["differences"], if moved { json!([row]) } else { json!([]) });
+
+        let prepared = s.prepare_netlist_comparison_owned(params).unwrap().finish().unwrap();
+        assert_eq!(prepared["comparison"], report);
+    }
+
+    for invalid_map in [json!([]), json!([pair("1", "2"), pair("2", "2")]), json!([pair("1", "2"), pair("1", "1")]), json!([pair("99", "1")])] {
+        let params = json!({"inputs":[{"netlist":reference},{"netlist":reference.replace("component-1", "component-9")}],"pin_map":invalid_map});
+        assert!(matches!(s.execute(COMPARE_NETLIST, &params), Err(CommandError::InvalidParams(_))), "{invalid_map}");
     }
 }
 

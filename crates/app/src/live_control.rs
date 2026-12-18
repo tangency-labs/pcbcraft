@@ -4949,7 +4949,7 @@ mod netlist_comparison_tests {
             assert!(!app.remote_netlist_comparison.busy());
         }
 
-        // File-only `inputs` runs off the editor thread even when no project is open.
+        // File-only `inputs` (both batch and `pin_map`) run off the editor thread even when no project is open.
         let ctx = egui::Context::default();
         let mut empty_app = PcbApp { live_control: Some(LiveControl::start(&ctx).unwrap()), ..Default::default() };
         let file_only = json!({"method":"engine.execute","params":{"command":COMPARE_NETLIST,"inspect":false,"params":{
@@ -4961,6 +4961,21 @@ mod netlist_comparison_tests {
         assert_eq!(answer["result"]["revision"], 0, "{answer}");
         assert_eq!(answer["result"]["comparison"]["matches"], true);
         assert_eq!(answer["result"]["comparison"]["identical"], true);
+        assert!(!empty_app.remote_netlist_comparison.busy());
+
+        let doc: Value = serde_json::from_str(exported.as_str().unwrap()).unwrap();
+        let part = doc["components"][0]["id"].as_str().unwrap();
+        let term = doc["components"][0]["terminals"][0]["terminal"].as_str().unwrap();
+        let twin_only = json!({"method":"engine.execute","params":{"command":COMPARE_NETLIST,"inspect":false,"params":{
+            "inputs":[{"netlist":exported},{"netlist":exported}],
+            "pin_map":[{"reference":{"part":part,"terminal":term},"twin":{"part":part,"terminal":term}}]}}});
+        let (req, reply, _) = request(&empty_app, twin_only);
+        empty_app.start_remote_netlist_comparison(&ctx, req, false);
+        assert!(empty_app.remote_netlist_comparison.busy());
+        let answer = poll_until_reply(&mut empty_app, &ctx, &reply);
+        assert_eq!(answer["result"]["revision"], 0, "{answer}");
+        assert_eq!(answer["result"]["comparison"]["matches"], true);
+        assert_eq!(answer["result"]["comparison"]["differences"], json!([]));
         assert!(!empty_app.remote_netlist_comparison.busy());
     }
 }

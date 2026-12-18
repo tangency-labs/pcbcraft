@@ -233,6 +233,8 @@ enum ParamKind {
     NetlistInputs,
     /// `summary` or `full`.
     NetlistReport,
+    /// Declared `{reference, twin}` pin pairs for a two-input mirrored-twin comparison.
+    NetlistPinMap,
     /// The text of a BOM file saved earlier.
     BomText,
     /// BOM columns that every part must fill.
@@ -719,6 +721,12 @@ impl ParamKind {
                 ]}})
             }
             Self::NetlistReport => json!({"type":"string","enum":["summary","full"]}),
+            Self::NetlistPinMap => {
+                let pin = json!({"type":"object","properties":{"part":{"type":"string"},"terminal":{"type":"string"}},"required":["part","terminal"],"additionalProperties":false});
+                json!({"type":"array","minItems":1,"maxItems":netlist::compare::MAX_PIN_MAP,"items":{
+                    "type":"object","properties":{"reference":pin,"twin":pin},"required":["reference","twin"],"additionalProperties":false
+                }})
+            }
             Self::ClipboardUnits => json!({"type":"string","enum":["mm","mil"]}),
             Self::BoardSelection => json!({"type":"object","properties":{
                 "footprints":{"type":"array","maxItems":4096,"uniqueItems":true,"items":ParamKind::FootprintId.schema()},
@@ -1305,6 +1313,28 @@ impl ParamKind {
             Self::NetlistInputs => Err("must list 2 to 8 inputs, each \"open\" or {\"netlist\": UTF-8 text of at most 8 MiB}"),
             Self::NetlistReport if matches!(value.as_str(), Some("summary" | "full")) => Ok(()),
             Self::NetlistReport => Err("must be summary or full"),
+            Self::NetlistPinMap
+                if value.as_array().is_some_and(|items| {
+                    (1..=netlist::compare::MAX_PIN_MAP).contains(&items.len())
+                        && items.iter().all(|item| {
+                            let pin = |value: &Value| {
+                                value.as_object().is_some_and(|fields| {
+                                    fields.len() == 2
+                                        && fields.get("part").is_some_and(Value::is_string)
+                                        && fields.get("terminal").is_some_and(Value::is_string)
+                                })
+                            };
+                            item.as_object().is_some_and(|fields| {
+                                fields.len() == 2
+                                    && fields.get("reference").is_some_and(pin)
+                                    && fields.get("twin").is_some_and(pin)
+                            })
+                        })
+                }) =>
+            {
+                Ok(())
+            }
+            Self::NetlistPinMap => Err("must list 1 to 16384 {reference, twin} pin pairs with string part and terminal"),
             Self::ClipboardUnits => Err("must be mm or mil"),
             Self::BoardSelection if board::clipboard::BoardSelection::parse(value).is_some() => Ok(()),
             Self::SchematicPasteTargets
@@ -3480,7 +3510,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: netlist::COMPARE_NETLIST,
         title: "Compare Netlist",
-        summary: "Read a netlist file back and compare it with what the open project exports now: the project netlist, or the named board's accepted netlist for a board file. Or pass `inputs` instead: 2 to 8 netlist files or the open project, each compared with the first. Terminals are matched by part and terminal, never by net name or position; execute returns whether they match, the counts on both sides, connectivity differences (such as a terminal on another net), notes for annotation or net-metadata changes and net_changes for paired nets. A full report also lists every net and terminal with a status per input. Edits nothing.",
+        summary: "Read a netlist file back and compare it with what the open project exports now: the project netlist, or the named board's accepted netlist for a board file. Or pass `inputs` instead: 2 to 8 netlist files or the open project, each compared with the first. Terminals are matched by part and terminal, never by net name or position; execute returns whether they match, the counts on both sides, connectivity differences (such as a terminal on another net), notes for annotation or net-metadata changes and net_changes for paired nets. A full report also lists every net and terminal with a status per input. With `pin_map` and two inputs, compare only the declared pin pairs by exact net display name. Edits nothing.",
         params: &[
             Param {
                 name: "netlist",
@@ -3499,6 +3529,12 @@ const CATALOG: &[Command] = &[
                 required: false,
                 summary: "summary (the default) or full, which adds every net with its terminals and a same, differs or missing status per input",
                 kind: ParamKind::NetlistReport,
+            },
+            Param {
+                name: "pin_map",
+                required: false,
+                summary: "1 to 16384 {reference, twin} pin pairs for a two-input mirrored-twin comparison by exact net display name; not combinable with report: \"full\" or more than two inputs",
+                kind: ParamKind::NetlistPinMap,
             },
         ],
     },

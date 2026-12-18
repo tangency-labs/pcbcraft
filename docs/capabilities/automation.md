@@ -21,7 +21,8 @@
   `pcb.export_netlist` writes one board's accepted components, pads and nets as JSON format 2.
 - Read-only [`project.compare_netlist`](../formats/netlist-format.md#comparing-several-netlists)
   compares 2 to 8 PCBCraft netlists against the first, optionally including the open project.
-  A full report lists every net and terminal with `same`, `differs` or `missing` per input.
+  A full report lists every net and terminal with `same`, `differs` or `missing` per input,
+  and `pin_map` compares two mirrored twin boards by declared pin pairs and exact net names.
   `pcbcraft-cli compare` compares files and saved projects without an editor. It exits 0 for
   identical inputs, 1 for differences (including notes), and 2 for refused inputs.
 
