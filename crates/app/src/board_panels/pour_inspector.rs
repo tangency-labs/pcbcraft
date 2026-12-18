@@ -474,6 +474,15 @@ pub(crate) mod tests {
         h.run();
         assert_eq!(h.state().active_highlight(), Some(dummy_row(30).key));
         assert!(h.state().rect.contains(h.get_by_label_contains(last).rect().center()));
+        // Wrapping back to the first row must also move the viewport.
+        h.key_press(Key::ArrowDown);
+        h.run();
+        assert_eq!(h.state().active_highlight(), Some(dummy_row(1).key));
+        assert!(h.state().rect.contains(h.get_by_label_contains("Pour NET_1 on").rect().center()));
+        h.key_press(Key::ArrowUp);
+        h.run();
+        assert!(h.state().rect.contains(h.get_by_label_contains(last).rect().center()));
+
         h.get_by_label_contains("Pour NET_1 on").scroll_to_me();
         h.run();
         assert!(h.get_by_label_contains(last).rect().top() > h.state().rect.bottom());
