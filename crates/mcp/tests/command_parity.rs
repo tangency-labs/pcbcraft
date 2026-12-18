@@ -664,6 +664,7 @@ fn design_rule_cases(coverage: &mut Coverage) {
         &s,
         &[
             ("rules.inspect", Payload("rules"), json!({})),
+            ("rules.kinds", Payload("kinds"), json!({})),
             ("rules.update", Edit, json!({"rule":rule,"definition":definition,"expected_revision":null})),
             ("rules.remove", Edit, json!({"rule":rule,"expected_revision":null})),
         ],

@@ -198,6 +198,7 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             | CHECK_DESIGN
             | net_classes::INSPECT
             | design_rules::INSPECT
+            | design_rules::KINDS
             | nets::INSPECT_CLASSES
             | nets::SHEET_OVERVIEW
             | part_groups::INSPECT
