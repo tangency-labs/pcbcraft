@@ -826,6 +826,7 @@ fn board_cases(coverage: &mut Coverage) {
     coverage.run(
         &s,
         &[
+            ("pcb.census", Payload("census"), json!({"board":board})),
             ("pcb.copy", Payload("clipboard"), json!({"items":items,"expected_revision":null})),
             ("pcb.cut", Cut, json!({"items":items,"expected_revision":null})),
             ("pcb.delete_drawing", Edit, json!({"drawing":drawing,"expected_revision":null})),

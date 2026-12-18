@@ -6389,6 +6389,12 @@ evaluates one width or gap trial; returns one status, the method block, the cove
         ],
     },
     Command {
+        id: board::census::CENSUS,
+        title: "Board Census",
+        summary: "Count board objects without editing. Reports SHA-256 digests of footprints, tracks, vias, drawings and zones, plus pad counts. Layer counts exclude footprints, net counts exclude footprints and drawings, and lock counts cover footprints, tracks and vias.",
+        params: &[BOARD],
+    },
+    Command {
         id: CHECK_DESIGN,
         title: "Check Design Rules",
         summary: "Check PCB design rules. Checks include clearance, track width, annular ring, optional hole spacing, solder mask slivers and parallel run limits, unrouted connections, outline, and courtyards. Edits nothing; execute returns the report, counting every finding and listing one page of the canonical finding order.",
@@ -8473,6 +8479,7 @@ impl Session {
             | REFILL_ZONES
             | UNFILL_ZONES
             | board::fill::INSPECT_FILL
+            | board::census::CENSUS
             | board::plane_zone::PREVIEW_PLANE_ZONE
             | board::plane_zone::APPLY_PLANE_ZONE
             | board::replication::MATCH_BLOCK_TARGETS
@@ -9085,6 +9092,10 @@ impl Session {
         if id == board::fill::INSPECT_FILL {
             self.validate_project_command(id, params)?;
             return self.inspect_zone_fill(params);
+        }
+        if id == board::census::CENSUS {
+            self.validate_project_command(id, params)?;
+            return Ok(json!({"revision":self.revision,"census":self.board_census(params)?}));
         }
         if matches!(id, net_classes::INSPECT | net_classes::RESOLVE) {
             self.validate_project_command(id, params)?;
@@ -9833,6 +9844,7 @@ impl Session {
                 | REFILL_ZONES
                 | UNFILL_ZONES
                 | board::fill::INSPECT_FILL
+                | board::census::CENSUS
                 | board::plane_zone::PREVIEW_PLANE_ZONE
                 | board::plane_zone::APPLY_PLANE_ZONE
                 | board::replication::MATCH_BLOCK_TARGETS
@@ -10418,6 +10430,9 @@ impl Session {
             }
             board::circular_guide::INSPECT_GUIDES => {
                 self.circular_guides(params)?;
+            }
+            board::census::CENSUS => {
+                self.board_census(params)?;
             }
             board::class_rules::ROUTE_RULES => {
                 self.route_rule_query(params)?;
