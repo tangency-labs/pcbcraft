@@ -212,3 +212,75 @@ pub fn render_notice(ui: &mut Ui, canvas: Rect, message: &str, busy: bool) {
             });
         });
 }
+
+/// What the 3D workspace's Models card knows about the board's model states.
+pub enum ModelCoverage<'a> {
+    /// No check has run for the shown board yet.
+    Unchecked,
+    /// A check is running: models read so far, out of the distinct models to read.
+    Checking { completed: usize, total: usize },
+    /// The latest completed check. `stale` when the project changed since it ran.
+    Checked { counts: &'a [(&'a str, usize)], rows: &'a [ModelRow<'a>], stale: bool },
+    /// The check could not run or did not finish.
+    Failed(&'a str),
+}
+
+/// One placed footprint whose model is not `bound`, as the Models card lists it.
+pub struct ModelRow<'a> {
+    pub reference: &'a str,
+    pub state: &'a str,
+    pub reason: Option<&'a str>,
+}
+
+/// Live target of the Models card's check button.
+pub const CHECK_MODELS_HANDLE: &str = "render_models:check";
+
+/// Show the board's 3D model coverage in a left-anchored workspace card: a count per state, each
+/// footprint without a usable body with its state and reason, and a check button published as
+/// [`CHECK_MODELS_HANDLE`]. Returns the bounds, the collapse toggle and whether a check was asked
+/// for. The button is disabled while a check runs.
+pub fn models_card(ui: &Ui, id: Id, area: Rect, collapsed: bool, coverage: &ModelCoverage<'_>) -> (Rect, bool, bool) {
+    let mut check = false;
+    let (rect, toggle) = workspace::floating_card_with_id(ui, id, "Models", area, collapsed, |ui| {
+        let dim = crate::Tokens::get().text_dim;
+        let label = match coverage {
+            ModelCoverage::Unchecked | ModelCoverage::Failed(_) => "Check models",
+            ModelCoverage::Checking { .. } => "Checking…",
+            ModelCoverage::Checked { .. } => "Check again",
+        };
+        let running = matches!(coverage, ModelCoverage::Checking { .. });
+        check = crate::controls::named_button(ui, !running, label, CHECK_MODELS_HANDLE).clicked();
+        match coverage {
+            ModelCoverage::Unchecked => {
+                ui.label(egui::RichText::new("Reads each bound model and its STEP file.").color(dim));
+            }
+            ModelCoverage::Checking { completed, total } => {
+                ui.label(egui::RichText::new(format!("{completed} of {total} models read")).color(dim));
+            }
+            ModelCoverage::Failed(message) => {
+                ui.label(egui::RichText::new(*message).color(crate::Tokens::get().error));
+            }
+            ModelCoverage::Checked { counts, rows, stale } => {
+                if *stale {
+                    ui.label(egui::RichText::new("The board changed since this check.").color(dim));
+                }
+                for (state, count) in *counts {
+                    ui.horizontal(|ui| {
+                        ui.label(state.replace('_', " "));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.label(count.to_string()));
+                    });
+                }
+                if !rows.is_empty() {
+                    ui.separator();
+                }
+                for row in *rows {
+                    let response = ui.label(format!("{}  {}", row.reference, row.state.replace('_', " ")));
+                    if let Some(reason) = row.reason {
+                        response.on_hover_text(reason);
+                    }
+                }
+            }
+        }
+    });
+    (rect, toggle, check)
+}

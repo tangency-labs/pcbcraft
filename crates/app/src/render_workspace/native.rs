@@ -107,6 +107,7 @@ pub(crate) struct State {
     filters_collapsed: bool,
     layers_collapsed: bool,
     browser_collapsed: bool,
+    models_collapsed: bool,
     request: Option<Request>,
     displayed: Option<Request>,
     mesh: Option<(Bounds, Thickness, SceneSlot)>,
@@ -188,6 +189,7 @@ impl State {
             filters_collapsed: self.filters_collapsed,
             layers_collapsed: self.layers_collapsed,
             browser_collapsed: self.browser_collapsed,
+            models_collapsed: self.models_collapsed,
             camera: self.camera,
             fit: self.fit,
             ..Self::default()
@@ -289,11 +291,14 @@ impl State {
         Ok(())
     }
 
+    /// Collapse or expand one card: `browser`, `layers`, `visibility_filters` or `models`.
+    /// Any other name is refused without changing a card.
     fn set_card(&mut self, card: &str, collapsed: bool) -> Result<(), String> {
         let value = match card {
             "browser" => &mut self.browser_collapsed,
             "layers" => &mut self.layers_collapsed,
             "visibility_filters" => &mut self.filters_collapsed,
+            "models" => &mut self.models_collapsed,
             _ => return Err("Unknown 3D Render card.".into()),
         };
         *value = collapsed;
@@ -323,7 +328,7 @@ impl State {
             "visibility": self.visibility,
             "layout_copper_colors": self.use_layout_copper,
             "orientation": self.orientation(),
-            "cards_collapsed": {"browser":self.browser_collapsed,"layers":self.layers_collapsed,"visibility_filters":self.filters_collapsed},
+            "cards_collapsed": {"browser":self.browser_collapsed,"layers":self.layers_collapsed,"visibility_filters":self.filters_collapsed,"models":self.models_collapsed},
             "status": if self.error.is_some() {"error"} else if self.mesh.is_some() && self.request.is_some() && self.displayed == self.request {"ready"} else if self.target.is_some() {"building"} else {"empty"},
             "error": self.error,
             "thickness_nm": self.mesh.as_ref().map(|(_, thickness, _)| thickness.nm()),
@@ -597,6 +602,7 @@ impl PcbApp {
     /// Adopt only geometry that still matches the viewer and session. Retain camera on edits and undo.
     pub(crate) fn poll_render(&mut self, ctx: &Context) {
         self.poll_board_image(ctx);
+        self.poll_render_models(ctx);
         let Some((request, result, complete)) = self.render_worker.poll() else { return };
         if let Some(state) = self.views.view_mut(request.view).and_then(|view| view.render.as_mut())
             && state.request == Some(request)
@@ -833,6 +839,17 @@ impl PcbApp {
                 ui.ctx().request_repaint();
             }
         }
+        // Model coverage sits under the Browser, on the same edge.
+        let mut models = Rect::NOTHING;
+        if focused && let Some(target) = state.target {
+            let mut area = card_area;
+            if browser.is_positive() {
+                area.min.y = browser.bottom().min(area.bottom());
+            }
+            let (rect, toggle) = self.render_models.card(&self.session, ui, panel_id.with("models"), area, state.models_collapsed, target);
+            models = rect;
+            state.models_collapsed ^= toggle;
+        }
         let board = snapshot.as_ref().and_then(|project| state.target.and_then(|target| project.board_view(target)));
         let catalog = board.map_or_else(Vec::new, super::scene::layers);
         let layers = board.map_or_else(Vec::new, |board| {
@@ -842,8 +859,10 @@ impl PcbApp {
             state.sync_layers(&catalog);
         }
         let mut navigation_area = canvas;
-        if browser.intersects(canvas) {
-            navigation_area.min.x = browser.right().max(canvas.left());
+        for card in [browser, models] {
+            if card.intersects(canvas) {
+                navigation_area.min.x = navigation_area.min.x.max(card.right());
+            }
         }
         let navigator = chrome::compass_rect(navigation_area);
         let mut layers_panel = Rect::NOTHING;
@@ -949,7 +968,7 @@ impl PcbApp {
         );
         // The bar sits clear of the cards, the compass and what the window floats over the pane;
         // the view has no selection to frame. Fit and the notices keep above it.
-        let cards = [browser, layers_panel, filters_panel, navigator].into_iter().chain(covered.iter().copied()).collect::<Vec<_>>();
+        let cards = [browser, models, layers_panel, filters_panel, navigator].into_iter().chain(covered.iter().copied()).collect::<Vec<_>>();
         let bar = canvas_navigation::layout(workspace::catalog::uncovered(canvas, &cards), false);
         let clear = workspace::catalog::uncovered(canvas, &[bar.rect]);
         if let Some((bounds, thickness, scene)) = state.mesh.as_ref()
@@ -957,7 +976,7 @@ impl PcbApp {
         {
             let nominal_thickness = *thickness == Thickness::NominalFallback;
             let notices = if bar.rect.is_positive() { Rect::from_min_max(canvas.min, egui::pos2(canvas.right(), bar.rect.top())) } else { canvas };
-            let dragging = navigate(ui, canvas, [browser, layers_panel, filters_panel, navigator], &mut state.camera);
+            let dragging = navigate(ui, canvas, [browser, models, layers_panel, filters_panel, navigator], &mut state.camera);
             let compass_held = ui.is_enabled()
                 && ui.input(|input| input.pointer.primary_down() && input.pointer.press_origin().is_some_and(|origin| navigator.contains(origin)));
             let navigating = dragging || compass_held;
@@ -1071,7 +1090,7 @@ impl PcbApp {
             }
         }
         if focused && let Some(host) = self.views.hosts.get_mut(&host) {
-            let cards = [browser, layers_panel, filters_panel];
+            let cards = [browser, models, layers_panel, filters_panel];
             host.workspace_cards.extend(cards.into_iter().filter(Rect::is_positive));
             if window_area.is_some() {
                 host.render_window_cards = Some((id, cards));
@@ -1218,7 +1237,7 @@ fn navigate_bar(camera: &mut Camera, command: canvas_navigation::Command) -> boo
 }
 
 /// Read pointer motion from this canvas only. Left drag orbits, middle drag pans.
-fn navigate(ui: &Ui, canvas: Rect, controls: [Rect; 4], camera: &mut Camera) -> bool {
+fn navigate(ui: &Ui, canvas: Rect, controls: [Rect; 5], camera: &mut Camera) -> bool {
     if !ui.is_enabled() {
         return false;
     }
@@ -1389,6 +1408,9 @@ mod tests {
             .unwrap();
     }
 
+    /// Live orientation, fit, card, visibility and layer commands change only the addressed
+    /// render pane, refuse other workspaces, leave the project untouched, and are reported
+    /// back through the editor inspection.
     #[test]
     fn live_render_controls_address_only_the_render_pane() {
         let mut h = harness();
@@ -1423,7 +1445,7 @@ mod tests {
             assert!(run(app, id, params).is_err(), "{id} should refuse the addressed workspace");
         }
         assert_eq!(app.views.view(render).unwrap().render.as_ref().unwrap().camera, camera);
-        for card in ["browser", "layers", "visibility_filters"] {
+        for card in ["browser", "layers", "visibility_filters", "models"] {
             run(app, "view.set_render_card", json!({"view":view,"card":card,"collapsed":true})).unwrap();
         }
         run(app, "view.set_render_card", json!({"view":view,"card":"layers","collapsed":false})).unwrap();
@@ -1444,7 +1466,7 @@ mod tests {
         }
         let inspection = crate::window_commands::inspect_editor(app);
         let inspected = &inspection["views"].as_array().unwrap().iter().find(|entry| entry["id"] == view).unwrap()["render"];
-        assert_eq!(inspected["cards_collapsed"], json!({"browser":true,"layers":false,"visibility_filters":true}));
+        assert_eq!(inspected["cards_collapsed"], json!({"browser":true,"layers":false,"visibility_filters":true,"models":true}));
         assert_eq!(
             inspected["visibility"],
             json!({"substrate":false,"tracks":false,"pours":false,"smd":false,"through_hole":false,"vias":false,"plating":false,"components":false})

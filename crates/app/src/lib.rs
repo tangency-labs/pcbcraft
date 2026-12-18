@@ -537,6 +537,9 @@ pub struct PcbApp {
     manufacturing_checks: manufacturing::Checks,
     #[cfg(not(target_arch = "wasm32"))]
     render_worker: render_workspace::Worker,
+    /// The 3D workspace's latest model state check, shared by its views.
+    #[cfg(not(target_arch = "wasm32"))]
+    render_models: render_workspace::Models,
     #[cfg(not(target_arch = "wasm32"))]
     model_preview_worker: model_preview::Worker,
     arrangements: arrangements::Arrangements,
@@ -816,6 +819,8 @@ impl PcbApp {
             renderer_label,
             #[cfg(not(target_arch = "wasm32"))]
             render_worker: render_workspace::Worker::new(cc.wgpu_render_state.clone()),
+            #[cfg(not(target_arch = "wasm32"))]
+            render_models: render_workspace::Models::default(),
             #[cfg(not(target_arch = "wasm32"))]
             model_preview_worker: model_preview::Worker::new(cc.wgpu_render_state.clone()),
             #[cfg(not(target_arch = "wasm32"))]

@@ -66,6 +66,19 @@ Live MCP clients control the same 3D render pane through
 `view.set_render_orientation`, `view.fit`, `view.set_render_card`,
 `view.set_render_visibility` and `view.set_layer`.
 
+## Model coverage
+
+The **Models** card, under the Browser, reports the
+[3D model state](../design/3d-model-records.md#model-states) of each placed
+footprint on the shown board. **Check models** runs `pcb.inspect_model_states`
+on a background worker, so reading library bytes and STEP files never blocks the
+editor. The card counts footprints by state and lists each one without a usable
+body. When the check knows why, the reason appears on hover; `no_body` and
+`unbound` need none. An edit marks the result as changed since the
+check until **Check again**. Live MCP clients press the button through the
+`render_models:check` target and collapse the card with `view.set_render_card`
+and `models`; headless clients call `pcb.inspect_model_states` directly.
+
 ## Headless CLI and MCP snapshots
 
 Headless snapshots reuse `crates/app/src/render_workspace/scene.rs` and the CPU
