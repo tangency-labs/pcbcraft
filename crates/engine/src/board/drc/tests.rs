@@ -286,7 +286,7 @@ fn fabrication_profile_raises_only_weaker_design_minimums_for_one_check() {
     let report = &s.execute(CHECK_DESIGN, &params).unwrap()["design_check"];
     assert_eq!(report["counts"]["clearance"], 1);
     let gap = report["violations"].as_array().unwrap().iter().find(|v| v["kind"] == "clearance").unwrap();
-    assert!(gap["message"].as_str().unwrap().contains("0.12 mm"), "{gap}");
+    assert!(gap["message"].as_str().unwrap().contains("0.120 mm"), "{gap}");
     for (field, value, entry) in [
         ("clearance_nm", 150_000, "copper.min_copper_spacing_nm"),
         ("min_track_width_nm", 180_000, "copper.min_trace_width_nm"),
