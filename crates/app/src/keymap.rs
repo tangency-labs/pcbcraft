@@ -1816,10 +1816,15 @@ fn browser_owned(key: &str, web: bool) -> bool {
         .is_some_and(|name| ["[", "]", "{", "}"].into_iter().filter_map(egui::Key::from_name).any(|key| key.name() == name));
     let select_tab = matches!(key, "Ctrl+1" | "Ctrl+2" | "Ctrl+3" | "Ctrl+4" | "Ctrl+5" | "Ctrl+6" | "Ctrl+7" | "Ctrl+8" | "Ctrl+9");
     let windows = matches!(key, "Ctrl+N" | "Ctrl+Shift+N" | "Ctrl+Q" | "Ctrl+Shift+Q" | "Alt+F4" | "Ctrl+H" | "Ctrl+Alt+H" | "Ctrl+M");
+    // Source, bookmark, Mac history and profile switcher overlap editable PCB defaults.
+    // Only refuse new assignments; loading or restoring those defaults is still valid.
+    if matches!(key, "Ctrl+U" | "Ctrl+D" | "Ctrl+Y" | "Ctrl+Shift+M") {
+        return true;
+    }
     let full_screen = matches!(key, "Ctrl+Cmd+F" | "F11");
     let pages = matches!(key, "Ctrl+J" | "Ctrl+Shift+B" | "Ctrl+Shift+O" | "Ctrl+Alt+B" | "Ctrl+Shift+D" | "Ctrl+Shift+Delete" | "F1");
     let mac_pages = matches!(key, "Ctrl+Alt+U" | "Ctrl+Alt+P" | "Ctrl+Alt+N" | "Alt+Shift+N" | "Ctrl+Alt+Up" | "Ctrl+Alt+Down");
-    let menus = matches!(key, "F6" | "Ctrl+F6" | "F7" | "F10" | "Shift+Escape" | "Alt+F" | "Alt+E" | "Alt+Shift+T");
+    let menus = matches!(key, "F6" | "Shift+F6" | "Ctrl+F6" | "F7" | "F10" | "Shift+Escape" | "Alt+F" | "Alt+E" | "Alt+Shift+T" | "Ctrl+Shift+A");
     let dialogs = matches!(key, "Alt+Shift+I" | "Ctrl+Alt+Shift+I" | "Alt+Shift+A" | "Ctrl+Alt+Shift+A");
     let search = matches!(key, "Ctrl+K" | "Ctrl+E" | "Ctrl+L" | "Alt+D" | "Ctrl+F" | "Ctrl+Alt+F" | "Ctrl+G" | "Ctrl+Shift+G" | "F3" | "Shift+F3");
     let reload = matches!(key, "F5" | "Ctrl+F5" | "Shift+F5" | "Ctrl+Shift+F5" | "Ctrl+R" | "Ctrl+Shift+R");
@@ -2555,7 +2560,8 @@ mod tests {
         let shift = Modifiers { shift: true, ..command };
         let mut chords = [Key::C, Key::I, Key::J, Key::K, Key::H, Key::B, Key::F, Key::N, Key::U, Key::P].map(|key| key_name(key, option)).to_vec();
         chords.extend([Key::ArrowLeft, Key::ArrowRight, Key::ArrowUp, Key::ArrowDown].map(|key| key_name(key, option)));
-        chords.extend([Key::H, Key::J, Key::M, Key::OpenBracket, Key::CloseBracket].map(|key| key_name(key, command)));
+        chords.extend([Key::H, Key::J, Key::M, Key::D, Key::Y, Key::OpenBracket, Key::CloseBracket].map(|key| key_name(key, command)));
+        chords.push(key_name(Key::M, shift));
         chords.extend([Key::H, Key::B, Key::D, Key::PageUp, Key::PageDown, Key::OpenBracket, Key::CloseBracket].map(|key| key_name(key, shift)));
         chords.extend(["{", "}"].into_iter().filter_map(Key::from_name).map(|key| key_name(key, shift)));
         chords.push(key_name(Key::F, control_command));
@@ -2610,6 +2616,12 @@ mod tests {
             (Key::H, CTRL, "Ctrl+H"),
             (Key::J, CTRL, "Ctrl+J"),
             (Key::M, CTRL, "Ctrl+M"),
+            (Key::U, CTRL, "Ctrl+U"),
+            (Key::D, CTRL, "Ctrl+D"),
+            (Key::Y, CTRL, "Ctrl+Y"),
+            (Key::M, ctrl_shift, "Ctrl+Shift+M"),
+            (Key::A, ctrl_shift, "Ctrl+Shift+A"),
+            (Key::F6, Modifiers::SHIFT, "Shift+F6"),
             (Key::Home, Modifiers::ALT, "Alt+Home"),
             (Key::PageUp, ctrl_shift, "Ctrl+Shift+PageUp"),
             (Key::PageDown, ctrl_shift, "Ctrl+Shift+PageDown"),
@@ -2634,8 +2646,11 @@ mod tests {
             };
             assert_eq!(key, expected);
             let mut km = Keymap::default();
+            let owners = [VIEW_SWITCH_UNITS, EDIT_DUPLICATE, EDIT_REDO, BOARD_MEASURE, SCHEMATIC_DRAW_WIRE];
+            let before = owners.map(|id| km.keys(id));
             for replace in [false, true] {
                 assert_eq!(km.bind_at_on(SCHEMATIC_DRAW_WIRE, Some(0), &key, replace, true), Err(BindError::BrowserOwned(key.clone())));
+                assert_eq!(owners.map(|id| km.keys(id)), before);
                 assert!(km.custom.is_empty());
             }
             assert_eq!(km.bind_at_on(SCHEMATIC_DRAW_WIRE, Some(0), &key, true, false), Ok(()));
