@@ -2079,6 +2079,14 @@ fn a_eco_compat_exact_base_command_contracts() {
                 });
                 assert_eq!(props.remove("thermal"), Some(thermal), "{name}");
             }
+            // Optional removal reference preview and part-group rebind; nothing else changes.
+            crate::net_classes::REMOVE => {
+                assert_eq!(props.remove("dry_run"), Some(json!({"type": "boolean"})), "{name}");
+            }
+            crate::part_groups::REMOVE => {
+                assert_eq!(props.remove("dry_run"), Some(json!({"type": "boolean"})), "{name}");
+                assert_eq!(props.remove("rebind"), Some(json!({"type": "string", "format": "uuid"})), "{name}");
+            }
             // Optional percent text for the standard tolerance requirement (#889).
             crate::part_instances::SET_FIELDS => {
                 let row = props["edits"]["items"]["properties"].as_object_mut().unwrap();
