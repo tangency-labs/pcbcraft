@@ -383,7 +383,7 @@ fn part_group_removal_refusals_keep_structured_references_through_mcp() {
         );
         let references = addresses.iter().map(|part_instance| json!({"kind":"part_membership","part_instance":part_instance})).collect::<Vec<_>>();
         let payload = json!({"code":"invalid_params","message":live_error.message(),"details":{"references":references}});
-        let result = crate::tools::call_tool(&mut headless, "execute", &request);
+        let result = crate::tools::call_tool(&mut headless, "execute", &request, None);
         assert_eq!(result["isError"], true);
         assert_eq!(result["structuredContent"]["error"], payload);
         for address in &addresses {
@@ -441,7 +441,7 @@ fn remote_reply(request: &Value, dispatch: impl FnOnce(&Value) -> Value) -> Valu
     listener.set_nonblocking(true).unwrap();
     let mut remote = crate::live::Remote::new(listener.port().unwrap(), token.secret()).unwrap();
     thread::scope(|scope| {
-        let client = scope.spawn(|| crate::tools::call_tool(&mut remote, "execute", request));
+        let client = scope.spawn(|| crate::tools::call_tool(&mut remote, "execute", request, None));
         let timeout = Duration::from_secs(5);
         let deadline = Instant::now() + timeout;
         let mut peer = loop {
@@ -485,11 +485,11 @@ fn json_looking_plain_errors_do_not_become_class_refusals() {
         let mut backend = PlainError(message.clone());
         for command in [pcbcraft_engine::net_classes::REMOVE, pcbcraft_engine::part_groups::REMOVE, "not.a.command"] {
             let request = json!({"command":command,"params":{},"inspect":false});
-            assert_eq!(crate::tools::call_tool(&mut backend, "execute", &request), expected);
+            assert_eq!(crate::tools::call_tool(&mut backend, "execute", &request, None), expected);
             assert_eq!(remote_reply(&request, |_| json!({"error":message,"code":"unavailable","details":{}})), expected);
         }
         for tool in ["list_commands", "describe_command", "inspect_project", "inspect_editor", "cross_probe"] {
-            assert_eq!(crate::tools::call_tool(&mut backend, tool, &json!({"command":"not.a.command"})), expected);
+            assert_eq!(crate::tools::call_tool(&mut backend, tool, &json!({"command":"not.a.command"}), None), expected);
         }
     }
 }
@@ -585,7 +585,7 @@ fn removal_references_survive_remote_and_headless_final_tool_results() {
             let revision = editor.session.revision();
             let request = json!({"command":"project.rename","inspect":false,"params":{"name":name}});
             let live = remote_tool(&mut editor, &request);
-            let headless_result = crate::tools::call_tool(&mut headless, "execute", &request);
+            let headless_result = crate::tools::call_tool(&mut headless, "execute", &request, None);
             assert!(live.get("isError").is_none(), "{live}");
             assert!(headless_result.get("isError").is_none(), "{headless_result}");
             assert_eq!(live, headless_result);
@@ -598,7 +598,7 @@ fn removal_references_survive_remote_and_headless_final_tool_results() {
         let undo = json!({"command":"edit.undo","inspect":false,"params":{}});
         let undone = remote_tool(&mut editor, &undo);
         assert!(undone.get("isError").is_none(), "{undone}");
-        assert_eq!(undone, crate::tools::call_tool(&mut headless, "execute", &undo));
+        assert_eq!(undone, crate::tools::call_tool(&mut headless, "execute", &undo, None));
         assert_eq!(editor.session.inspect()["project"]["name"], "Before");
         assert_eq!(headless.call("project.inspect", json!({})).unwrap()["project"]["name"], "Before");
         assert!(editor.session.available("edit.undo") && editor.session.available("edit.redo"));
@@ -655,7 +655,7 @@ fn removal_references_survive_remote_and_headless_final_tool_results() {
             for inspect in [false, true] {
                 let request = json!({"command":command,"inspect":inspect,"params":{key:source,"expected_revision":revision}});
                 assert_eq!(remote_tool(&mut editor, &request), refusal);
-                assert_eq!(crate::tools::call_tool(&mut headless, "execute", &request), refusal);
+                assert_eq!(crate::tools::call_tool(&mut headless, "execute", &request, None), refusal);
                 unchanged(&editor, &mut headless);
                 for rebind in [None, Some(replacement)] {
                     let mut request = json!({"command":command,"inspect":inspect,"params":{key:source,"dry_run":true,"expected_revision":revision}});
@@ -663,7 +663,7 @@ fn removal_references_survive_remote_and_headless_final_tool_results() {
                         request["params"]["rebind"] = json!(rebind);
                     }
                     let live = remote_tool(&mut editor, &request);
-                    assert_eq!(live, crate::tools::call_tool(&mut headless, "execute", &request));
+                    assert_eq!(live, crate::tools::call_tool(&mut headless, "execute", &request, None));
                     assert!(live.get("isError").is_none());
                     let payload: Value = serde_json::from_str(live["content"][0]["text"].as_str().unwrap()).unwrap();
                     assert_eq!(payload, json!({"revision":revision,"references":references}));
@@ -685,7 +685,7 @@ fn removal_references_survive_remote_and_headless_final_tool_results() {
                 ] {
                     let request = json!({"command":command,"inspect":inspect,"params":params});
                     assert_eq!(remote_tool(&mut editor, &request), expected);
-                    assert_eq!(crate::tools::call_tool(&mut headless, "execute", &request), expected);
+                    assert_eq!(crate::tools::call_tool(&mut headless, "execute", &request, None), expected);
                     unchanged(&editor, &mut headless);
                 }
             }
@@ -694,19 +694,19 @@ fn removal_references_survive_remote_and_headless_final_tool_results() {
             let request = json!({"command":"not.a.command","inspect":inspect,"params":{}});
             let expected = tool_error("unknown_command", "unknown command `not.a.command`", json!({}));
             assert_eq!(remote_tool(&mut editor, &request), expected);
-            assert_eq!(crate::tools::call_tool(&mut headless, "execute", &request), expected);
+            assert_eq!(crate::tools::call_tool(&mut headless, "execute", &request, None), expected);
             unchanged(&editor, &mut headless);
         }
         // Actual Redo success proves the intervening reads did not silently clear it.
         let redo = json!({"command":"edit.redo","inspect":false,"params":{}});
         let redone = remote_tool(&mut editor, &redo);
         assert!(redone.get("isError").is_none(), "{redone}");
-        assert_eq!(redone, crate::tools::call_tool(&mut headless, "execute", &redo));
+        assert_eq!(redone, crate::tools::call_tool(&mut headless, "execute", &redo, None));
         assert_eq!(editor.session.inspect()["project"]["name"], "After");
         assert_eq!(headless.call("project.inspect", json!({})).unwrap()["project"]["name"], "After");
         let undone = remote_tool(&mut editor, &undo);
         assert!(undone.get("isError").is_none(), "{undone}");
-        assert_eq!(undone, crate::tools::call_tool(&mut headless, "execute", &undo));
+        assert_eq!(undone, crate::tools::call_tool(&mut headless, "execute", &undo, None));
         assert_eq!(editor.session.inspect()["project"]["name"], "Before");
         assert_eq!(encode_documents(editor.session.snapshot().unwrap()).unwrap(), docs);
         assert_eq!(headless.call("project.inspect", json!({})).unwrap()["project"], inspection["project"]);
