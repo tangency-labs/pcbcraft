@@ -1097,10 +1097,23 @@ records under formats 59–73, 75, 79 and 81. Format 82 already supports these
 records and requires an island area limit and a zone minimum width when no row
 is driving. These boards open with their dimensions intact and upgrade on the
 next save.
-Headers before 59 refuse `relations`; a reader supporting only formats through
-94 reports format 95 as saved by a newer release. The single-document diagnostic
-encoder still refuses relations. As with other non-teardrop board edits, relation
-edits are refused while teardrops exist.
+
+The earlier specification allowed reference dimensions under any supported
+header, but this reader refuses `relations` under headers before 59. To migrate
+such a project, open a copy in a release that supports reference dimensions
+but predates format 95 and save it there first. That writer selects a supported
+header starting at 59. Reopen the saved copy in the new release. Do not edit the
+header by hand: other fields depend on it.
+
+A reader supporting only formats through 94 reports format 95 as saved by a
+newer release. This also applies during [folder recovery](#folder-publication-and-recovery):
+if a save was interrupted after the journal was published, recovery validates
+the proposed project even when the visible board still has an older header.
+Leave the journal intact and reopen the folder with a format-95-capable build
+to finish the save. To return to an older build, use a separate pre-upgrade backup.
+
+The single-document diagnostic encoder still refuses relations. As with other
+non-teardrop board edits, relation edits are refused while teardrops exist.
 
 Board format `pcbcraft-board/80` accepts every format 75 and 79 record (zone
 minimum widths, multi-layer zones, matching groups and solder mask entries each

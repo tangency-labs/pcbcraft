@@ -519,7 +519,13 @@ fn a_format_early_relation_headers_follow_the_one_switch() {
         assert_eq!(encode_documents(decode(&plain).unwrap()).unwrap(), plain);
         assert_eq!(encode_documents(decode(&docs).unwrap()).unwrap(), docs);
         let marked = edited(&docs, &|board| board["format"] = json!("pcbcraft-board/43"));
-        assert_eq!(decode(&marked).unwrap_err(), refused("pcbcraft-board/43"));
+        let error = decode(&marked).unwrap_err();
+        if read_early {
+            assert!(error.contains("pcbcraft-board/43 predates format 59"), "{error}");
+            assert!(error.contains("save a copy with a pre-95 release"), "{error}");
+        } else {
+            assert_eq!(error, refused("pcbcraft-board/43"));
+        }
         let bare = edited(&plain, &|board| board["format"] = json!(RELATIONS_BOARD_FORMAT));
         assert_eq!(decode(&bare).unwrap_err(), format!("{path}: board format 95 requires a relations record"));
         for newer in [&docs, &plain] {
@@ -949,8 +955,8 @@ fn a_format_intact_f1_fixture_for_baseline_reader_qualification() {
     let fixture_board: Value = serde_json::from_slice(&docs["board.json"]).unwrap();
     assert_eq!(fixture_board["format"], "pcbcraft-board/1");
     assert_eq!(
-        decode_documents(&docs).unwrap_err(),
-        "board.json: reference-only relations require board format 82 or later (new saves use 95); pcbcraft-board/1 cannot carry a reference-only record"
+        decode_documents_with_relation_policy(&docs, true).unwrap_err(),
+        "board.json: pcbcraft-board/1 predates format 59 and cannot carry reference-only relations here; open and save a copy with a pre-95 release that supports reference dimensions, then reopen it"
     );
     let mut docs = docs;
     let raised = String::from_utf8(docs["board.json"].clone()).unwrap().replacen("pcbcraft-board/1", "pcbcraft-board/59", 1);

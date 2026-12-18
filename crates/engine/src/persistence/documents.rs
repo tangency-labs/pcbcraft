@@ -2678,6 +2678,12 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
     // Format 80 already required a driving row above. Formats 82–95 define reference rows independently of the early-header policy.
     let supports_reference_only = supports_relations || (read_early_relations && has_island_policy);
     if relations.is_some() && !has_driving && !supports_reference_only {
+        if read_early_relations {
+            return Err(format!(
+                "{path}: {} predates format 59 and cannot carry reference-only relations here; open and save a copy with a pre-95 release that supports reference dimensions, then reopen it",
+                board.format
+            ));
+        }
         return Err(format!(
             "{path}: reference-only relations require board format 82 or later (new saves use 95); {} cannot carry a reference-only record",
             board.format

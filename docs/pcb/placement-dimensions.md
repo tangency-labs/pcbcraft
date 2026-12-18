@@ -265,5 +265,10 @@ the board format:
 Otherwise, boards with only reference dimensions save as `pcbcraft-board/95`.
 Boards with a driving dimension save as `pcbcraft-board/80`, or
 `pcbcraft-board/82` when a zone also sets an unconnected-island area limit.
-Boards without dimensions keep their earlier format and bytes. See
+Boards without dimensions keep their earlier format and bytes.
+
+If a board with reference dimensions predates format 59, save a copy in a
+release with reference dimensions but without format 95 before upgrading.
+If a format 95 folder save was interrupted, keep the journal and reopen with
+a build that reads format 95, even if the board file still looks older. See
 [native project storage](../formats/native-project-storage.md#reference-only-board-relations).
