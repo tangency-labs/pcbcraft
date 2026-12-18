@@ -91,8 +91,9 @@ overrides or takes from a substituted part, and its name stands on every page.
 References to a part, such as `${VALUE}` or `${R1:VALUE}`, show the printed
 build's values too: in fields, text notes and the frame. Label and sheet pin
 names and power symbol fields are net names, so they print as the authored
-project resolves them in every build. The variant name in the note prints as typed, not as formatted
-text.
+project resolves them in every build. A variant override on a power symbol
+itself does not change the net name it prints. The variant name in the note
+prints as typed, not as formatted text.
 
 ## Print styles
 

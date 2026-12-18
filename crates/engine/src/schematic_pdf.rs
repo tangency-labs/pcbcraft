@@ -426,7 +426,8 @@ fn draw_shapes(page: &mut Drawing, symbol: &SymbolPlacement, shapes: Vec<Shape>,
 ///
 /// With a `variant` the fields show its values, and references in them resolve through
 /// `resolver`, the sheet with that build's part values. A power marker's fields name its net, so
-/// they resolve through the authored `sheet`, as net labels do. A part the build does not fit is
+/// it prints its authored fields, ignoring any variant override of the marker itself, and they
+/// resolve through the authored `sheet`, as net labels do. A part the build does not fit is
 /// crossed out; the result says whether this one was.
 fn draw_symbol(
     sheet: &Project,
@@ -438,14 +439,16 @@ fn draw_symbol(
     let mut bounds = [symbol.position.y_nm; 2];
     draw_shapes(page, symbol, sheet.symbol_graphics(symbol), &mut bounds)?;
     let Some(base) = sheet.component(symbol) else { return Ok(false) };
+    let power = symbol.definition.power_terminal().is_some();
     let part = match variant {
+        Some(_) if power => Cow::Borrowed(base),
         Some(variant) => variant.effective(base).map_err(|_| PdfError::UnusableVariant)?,
         None => Cow::Borrowed(base),
     };
     let reference = symbol.display_reference(part.reference());
     let value = part.display_value();
     let fields = [("reference", "Reference", reference.as_str()), ("value", "Value", value.as_ref())];
-    let names = if symbol.definition.power_terminal().is_some() { sheet } else { resolver };
+    let names = if power { sheet } else { resolver };
     for (i, (id, name, value)) in
         fields.into_iter().chain(part.metadata.fields.iter().map(|(id, f)| (id.as_str(), f.name.as_str(), f.value.as_str()))).enumerate()
     {

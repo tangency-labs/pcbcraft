@@ -218,6 +218,37 @@ fn a_power_symbol_keeps_its_authored_net_name_in_a_variant() {
     assert!(lite.iter().filter(|line| line.trim() == "4.7k").count() <= 1, "only the resistor prints the variant value: {lite:?}");
 }
 
+/// A variant that overrides a power marker's own literal Value does not rename its net: the
+/// marker still prints the authored GND.
+#[test]
+fn a_variant_override_on_a_power_marker_keeps_its_authored_net_name() {
+    use crate::{CREATE_VARIANT, PLACE_SYMBOL, SET_VARIANT_OVERRIDES, library::sources::symbol_digest, schematic_pdf::tests::text_runs};
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"name":"Power stage"})).unwrap();
+    let apply = |s: &mut Session, command: &str, mut params: Value| {
+        params["expected_revision"] = json!(s.revision());
+        s.apply(command, &params).unwrap();
+    };
+    let sheet = s.project().unwrap().sheet_target();
+    let gnd = s.libraries().latest_symbol("power", "gnd").unwrap();
+    let digest = symbol_digest(&gnd).unwrap();
+    apply(
+        &mut s,
+        PLACE_SYMBOL,
+        json!({"sheet":sheet.id(),"library":"power","definition":"gnd","definition_revision":gnd.revision(),
+            "definition_digest":digest,"value":"GND","x_nm":20_320_000,"y_nm":20_320_000}),
+    );
+    let marker = s.project().unwrap().components().next().map(|part| part.id()).unwrap();
+    let variant = uuid::Uuid::from_u128(0x1111_0000_0000_4000_8000_0000_0000_0006);
+    apply(&mut s, CREATE_VARIANT, json!({"variant":variant,"name":"Lite"}));
+    apply(&mut s, SET_VARIANT_OVERRIDES, json!({"variant":variant,"overrides":{marker:{"value":"VCC"}}}));
+    let bytes = pdf(&mut s, json!({"variant":variant})).1;
+    let objects = objects(&bytes);
+    let lite: Vec<String> = text_runs(&objects, kids(&objects)[0]).into_iter().map(|(text, _)| text).collect();
+    assert!(lite.iter().any(|line| line.trim() == "GND"), "the marker prints its authored net name: {lite:?}");
+    assert!(!lite.iter().any(|line| line.trim() == "VCC"), "the variant override does not rename the net: {lite:?}");
+}
+
 /// The build note prints a variant name as typed, even one that would read as text markup.
 #[test]
 fn the_build_note_prints_the_variant_name_as_typed() {
