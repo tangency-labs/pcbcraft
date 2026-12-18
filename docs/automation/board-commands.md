@@ -183,7 +183,10 @@ does not trigger a finding. With `allow_under_part: true`, `under_part` remains
 populated while `probe_under_part` findings are omitted. At most 1,000
 `probes_too_close` pairs are emitted per report in deterministic row-pair order;
 when additional violating pairs exist, `header.probes_too_close_truncated` is
-`true` while every row still reports its exact `nearest_probe_gap_mm`.
+`true` while every row still reports `nearest_probe_gap_mm`. Spacing and part
+clearance are checked against the configured whole-nanometre limits before
+rounding distances for display. A gap just below a limit can therefore display
+as equal to it and still trigger a finding; exact equality does not.
 
 The report header records `purpose`, `units` (`mm`), `origin`, `board_revision`
 (current session revision), and a canonical `board_digest` (SHA-256 of board

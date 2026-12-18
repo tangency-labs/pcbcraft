@@ -891,6 +891,68 @@ fn report_both_side_probes_and_boundary_thresholds() {
     assert_eq!(probe_close[0]["distance_mm"], "1.269999");
 }
 
+#[test]
+fn diagonal_probe_spacing_is_checked_before_rounding() {
+    let options = ProbeOptions::default();
+    let (mut session, board) = via_only_board([Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 1_269_999, y_nm: 1_200 }]);
+    let access = evaluate_probe_access(view(&session), Purpose::Assembly, Frame::BOARD_ZERO, options).unwrap();
+    let relaxed = options.with_min_probe_spacing_mm(1.269999).unwrap();
+    assert_eq!(access.points.len(), 2);
+    for point in &access.points {
+        assert_eq!(point.nearest_probe_gap_nm, Some(1_270_000));
+        assert!(point.is_probe_too_close(&options));
+        assert!(!point.is_probe_too_close(&relaxed));
+    }
+    assert_eq!(access.findings.len(), 1);
+    assert_eq!(access.findings[0]["kind"], "probes_too_close");
+    assert_eq!(access.findings[0]["distance_mm"], "1.270000");
+    let output = session.execute(EXPORT_TEST_POINTS, &json!({"board": board, "purpose":"assembly"})).unwrap();
+    assert_eq!(output["test_points"]["findings"], json!(access.findings));
+}
+
+#[test]
+fn part_clearance_is_checked_before_rounding() {
+    let origin = Point { x_nm: 0, y_nm: 0 };
+    let options = ProbeOptions::default();
+    let relaxed = options.with_min_part_gap_mm(0.499999).unwrap();
+    for (shape, at) in [
+        (
+            Shape::Polygon {
+                points: vec![origin, Point { x_nm: 1_000_000, y_nm: 2_000_000 }, Point { x_nm: 0, y_nm: 2_000_000 }],
+                bounds: [0, 0, 1_000_000, 2_000_000],
+            },
+            Point { x_nm: 1_118_033, y_nm: 1_118_033 },
+        ),
+        (Shape::Bounds([-100, -100, 0, 0]), Point { x_nm: 499_999, y_nm: 800 }),
+        (Shape::Circle { center: origin, radius_nm: 770_000 }, Point { x_nm: 1_269_999, y_nm: 1_200 }),
+    ] {
+        let (mut rows, mut parts) = synthetic_probe_scene(1);
+        rows[0].owner_footprint = None;
+        rows[0].board_at = at;
+        rows[0].at = at;
+        parts[0].bounds = shape.bounds();
+        parts[0].shapes = vec![shape];
+        let mut findings = Vec::new();
+        evaluate_part_clearance(&mut rows, &parts, &options, &mut findings, &mut WorkBudget::new(MAX_PROBE_ACCESS_WORK)).unwrap();
+        assert_eq!(rows[0].nearest_part_gap_nm, Some(500_000));
+        assert!(rows[0].is_part_obstructed(&options));
+        assert!(!rows[0].is_part_obstructed(&relaxed));
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0]["kind"], "probe_too_close_to_part");
+        assert_eq!(findings[0]["gap_mm"], "0.500000");
+    }
+}
+
+#[test]
+fn segment_distance_handles_large_products_and_sub_nm_noncontact() {
+    let origin = Point { x_nm: 0, y_nm: 0 };
+    let end = Point { x_nm: 10_000_000_000, y_nm: 0 };
+    let at = Point { x_nm: 1, y_nm: 9_000_000_000 };
+    assert_eq!(point_to_segment_nm(at, origin, end), Gap { floor: 9_000_000_000, rounded: 9_000_000_000, positive: true });
+    let tiny = point_to_segment_nm(Point { x_nm: 1, y_nm: 0 }, origin, Point { x_nm: 3, y_nm: 1 });
+    assert_eq!(tiny, Gap { floor: 0, rounded: 0, positive: true });
+}
+
 /// Build synthetic rows and parts for oracle and scale verification.
 fn synthetic_probe_scene(count: usize) -> (Vec<ProbePoint>, Vec<PartOutline>) {
     let mut rows = Vec::with_capacity(count);
@@ -922,6 +984,8 @@ fn synthetic_probe_scene(count: usize) -> (Vec<ProbePoint>, Vec<PartOutline>) {
             under_part: None,
             nearest_part_gap_nm: None,
             nearest_probe_gap_nm: None,
+            part_floor_nm: None,
+            probe_floor_nm: None,
         });
         let px = x + 1_200_000;
         let py = y;
@@ -991,6 +1055,8 @@ fn report_spatial_index_matches_linear_scan_across_sides_and_ties() {
         under_part: None,
         nearest_part_gap_nm: None,
         nearest_probe_gap_nm: None,
+        part_floor_nm: None,
+        probe_floor_nm: None,
     });
     indexed_rows.push(ProbePoint {
         target: ProbeTarget::Via(Uuid::from_u128(0x3000_0002)),
@@ -1007,6 +1073,8 @@ fn report_spatial_index_matches_linear_scan_across_sides_and_ties() {
         under_part: None,
         nearest_part_gap_nm: None,
         nearest_probe_gap_nm: None,
+        part_floor_nm: None,
+        probe_floor_nm: None,
     });
 
     let options = ProbeOptions::parse(&json!({"min_probe_spacing_mm": 1.27, "min_part_gap_mm": 1.0})).unwrap();
@@ -1027,6 +1095,8 @@ fn report_spatial_index_matches_linear_scan_across_sides_and_ties() {
             under_part: None,
             nearest_part_gap_nm: None,
             nearest_probe_gap_nm: None,
+            part_floor_nm: None,
+            probe_floor_nm: None,
         })
         .collect();
 
@@ -1039,7 +1109,7 @@ fn report_spatial_index_matches_linear_scan_across_sides_and_ties() {
     let mut linear_findings = Vec::new();
     let mut linear_budget = WorkBudget::new(MAX_PROBE_ACCESS_WORK);
     for row in &mut linear_rows {
-        let mut best: Option<(i64, usize)> = None;
+        let mut best: Option<(Gap, usize)> = None;
         for (idx, part) in parts.iter().enumerate() {
             let side_match = (!part.bottom && probe_on_top(row.sides)) || (part.bottom && probe_on_bottom(row.sides));
             if !side_match || row.owner_footprint.as_deref() == Some(part.id.as_str()) {
@@ -1050,13 +1120,14 @@ fn report_spatial_index_matches_linear_scan_across_sides_and_ties() {
                 best = Some((dist, idx));
             }
         }
-        if let Some((dist_nm, idx)) = best {
+        if let Some((gap, idx)) = best {
+            let dist_nm = gap.rounded;
             let part = &parts[idx];
             let part_outline = match part.kind {
                 OutlineKind::Courtyard => "courtyard",
                 OutlineKind::Body => "body",
             };
-            if dist_nm == 0 {
+            if !gap.positive {
                 row.under_part = Some(part.reference.clone());
                 row.nearest_part_gap_nm = Some(0);
                 linear_findings.push(json!({
@@ -1071,7 +1142,7 @@ fn report_spatial_index_matches_linear_scan_across_sides_and_ties() {
                 }));
             } else {
                 row.nearest_part_gap_nm = Some(dist_nm);
-                if dist_nm < options.min_part_gap_nm {
+                if gap.floor < options.min_part_gap_nm {
                     linear_findings.push(json!({
                         "kind": "probe_too_close_to_part",
                         "object": row.object,
@@ -1095,10 +1166,11 @@ fn report_spatial_index_matches_linear_scan_across_sides_and_ties() {
             if !overlap {
                 continue;
             }
-            let dist_nm = point_distance_nm(linear_rows[i].board_at, linear_rows[j].board_at);
+            let squared = point_distance_sq(linear_rows[i].board_at, linear_rows[j].board_at);
+            let dist_nm = Gap::radial(squared, 0).rounded;
             linear_rows[i].nearest_probe_gap_nm = Some(linear_rows[i].nearest_probe_gap_nm.map_or(dist_nm, |best| best.min(dist_nm)));
             linear_rows[j].nearest_probe_gap_nm = Some(linear_rows[j].nearest_probe_gap_nm.map_or(dist_nm, |best| best.min(dist_nm)));
-            if dist_nm < options.min_probe_spacing_nm {
+            if squared < i128::from(options.min_probe_spacing_nm).pow(2) {
                 let mid_x = ((i128::from(linear_rows[i].at.x_nm) + i128::from(linear_rows[j].at.x_nm)) / 2) as i64;
                 let mid_y = ((i128::from(linear_rows[i].at.y_nm) + i128::from(linear_rows[j].at.y_nm)) / 2) as i64;
                 linear_findings.push(json!({
@@ -1485,6 +1557,8 @@ fn report_enforces_synchronous_probe_access_work_budget() {
             under_part: None,
             nearest_part_gap_nm: None,
             nearest_probe_gap_nm: None,
+            part_floor_nm: None,
+            probe_floor_nm: None,
         }]
     };
     let options = ProbeOptions::parse(&json!({})).unwrap();

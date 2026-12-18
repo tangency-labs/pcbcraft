@@ -325,12 +325,15 @@ pub struct ProbePoint {
     pub net: Option<usize>,
     /// True when a marked via contacts multiple distinct accepted nets.
     pub ambiguous_via_net: bool,
-    /// Reference of the nearest same-side obstructing part when `nearest_part_gap_nm == Some(0)`.
+    /// Reference of a same-side part containing or touching the probe center.
     pub under_part: Option<String>,
-    /// Distance in nanometres to the nearest other same-side part outline (`0` when under a part).
+    /// Rounded distance in nanometres to the nearest other same-side part outline (`0` when under a part).
     pub nearest_part_gap_nm: Option<i64>,
-    /// Distance in nanometres to the nearest other marked probe sharing a board side.
+    /// Rounded distance in nanometres to the nearest other marked probe sharing a board side.
     pub nearest_probe_gap_nm: Option<i64>,
+    // Floor, unlike rounding, preserves strict comparisons with any integral nm limit.
+    part_floor_nm: Option<i64>,
+    probe_floor_nm: Option<i64>,
 }
 
 impl ProbePoint {
@@ -341,12 +344,12 @@ impl ProbePoint {
 
     /// True when this probe violates the same-side part obstruction or clearance limits in `options`.
     pub fn is_part_obstructed(&self, options: &ProbeOptions) -> bool {
-        if self.under_part.is_some() { !options.allow_under_part } else { self.nearest_part_gap_nm.is_some_and(|gap| gap < options.min_part_gap_nm) }
+        if self.under_part.is_some() { !options.allow_under_part } else { self.part_floor_nm.is_some_and(|gap| gap < options.min_part_gap_nm) }
     }
 
     /// True when another marked probe sharing a board side is closer than `options.min_probe_spacing_nm`.
     pub fn is_probe_too_close(&self, options: &ProbeOptions) -> bool {
-        self.nearest_probe_gap_nm.is_some_and(|gap| gap < options.min_probe_spacing_nm)
+        self.probe_floor_nm.is_some_and(|gap| gap < options.min_probe_spacing_nm)
     }
 
     /// True when this probe clears both same-side part obstruction/gap and probe-spacing checks.
@@ -672,17 +675,76 @@ fn point_in_polygon(p: Point, poly: &[Point]) -> bool {
     inside
 }
 
-/// Euclidean distance in nanometers from point `p` to segment `a..=b`.
-fn point_to_segment_nm(p: Point, a: Point, b: Point) -> i64 {
-    let abx = (i128::from(b.x_nm) - i128::from(a.x_nm)) as f64;
-    let aby = (i128::from(b.y_nm) - i128::from(a.y_nm)) as f64;
-    let apx = (i128::from(p.x_nm) - i128::from(a.x_nm)) as f64;
-    let apy = (i128::from(p.y_nm) - i128::from(a.y_nm)) as f64;
-    let len_sq = abx * abx + aby * aby;
-    let t = if len_sq == 0.0 { 0.0 } else { ((apx * abx + apy * aby) / len_sq).clamp(0.0, 1.0) };
-    let dx = apx - t * abx;
-    let dy = apy - t * aby;
-    dx.hypot(dy).round() as i64
+/// Order by the integer threshold bucket, then display value, distinguishing contact
+/// from positive gaps below half a nanometre. No decision uses the display value.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct Gap {
+    floor: i64,
+    rounded: i64,
+    positive: bool,
+}
+
+impl Gap {
+    const MAX: Self = Self { floor: i64::MAX, rounded: i64::MAX, positive: true };
+
+    fn radial(squared: i128, radius: i64) -> Self {
+        let root = squared.isqrt();
+        let radius = i128::from(radius);
+        if squared <= radius * radius {
+            return Self::default();
+        }
+        let floor = root - radius;
+        let rounded = floor + i128::from(squared > root * root + root);
+        Self { floor: floor.min(i128::from(i64::MAX)) as i64, rounded: rounded.min(i128::from(i64::MAX)) as i64, positive: true }
+    }
+}
+
+/// High and low halves of a product, for long segments whose squared cross
+/// product exceeds u128. Each partial product is at most (2^64 - 1)^2.
+fn wide_product(a: u128, b: u128) -> (u128, u128) {
+    let mask = u128::from(u64::MAX);
+    let (ah, al) = (a >> 64, a & mask);
+    let (bh, bl) = (b >> 64, b & mask);
+    let low = al * bl;
+    let middle = (low >> 64) + ((ah * bl) & mask) + ((al * bh) & mask);
+    let high = ah * bh + ((ah * bl) >> 64) + ((al * bh) >> 64) + (middle >> 64);
+    (high, (middle << 64) | (low & mask))
+}
+
+/// Floor of twice the perpendicular distance. The low bit selects rounding
+/// up for display, while shifting right gives the exact whole-nm floor.
+fn segment_half_nm(twice_cross: u128, length_sq: u128) -> u64 {
+    if let Some(square) = twice_cross.checked_mul(twice_cross) {
+        return (square / length_sq).isqrt() as u64;
+    }
+    let square = wide_product(twice_cross, twice_cross);
+    let mut result = 0_u64;
+    for bit in (0..64).rev() {
+        let candidate = result | (1 << bit);
+        if wide_product(u128::from(candidate).pow(2), length_sq) <= square {
+            result = candidate;
+        }
+    }
+    result
+}
+
+fn point_to_segment_nm(p: Point, a: Point, b: Point) -> Gap {
+    let abx = i128::from(b.x_nm) - i128::from(a.x_nm);
+    let aby = i128::from(b.y_nm) - i128::from(a.y_nm);
+    let apx = i128::from(p.x_nm) - i128::from(a.x_nm);
+    let apy = i128::from(p.y_nm) - i128::from(a.y_nm);
+    let length_sq = abx * abx + aby * aby;
+    let projection = apx * abx + apy * aby;
+    if projection <= 0 {
+        return Gap::radial(point_distance_sq(p, a), 0);
+    }
+    if projection >= length_sq {
+        return Gap::radial(point_distance_sq(p, b), 0);
+    }
+    let cross = (apx * aby - apy * abx).unsigned_abs();
+    let half_nm = segment_half_nm(2 * cross, length_sq as u128);
+    let floor = (half_nm / 2) as i64;
+    Gap { floor, rounded: floor.saturating_add((half_nm % 2) as i64), positive: cross != 0 }
 }
 
 /// Exact squared Euclidean distance in nanometers^2 from `p` to an axis-aligned box (`0` inside/on edge).
@@ -715,45 +777,31 @@ fn max_dist_sq_for_rounded(max_nm: i64) -> i128 {
 }
 
 /// Distance in nanometers from `p` to a shape; returns `0` when `p` lies inside or on the boundary.
-fn distance_to_shape_nm(p: Point, shape: &Shape, budget: &mut WorkBudget) -> Result<i64, String> {
+fn distance_to_shape_nm(p: Point, shape: &Shape, budget: &mut WorkBudget) -> Result<Gap, String> {
     match shape {
         Shape::Circle { center, radius_nm } => {
             budget.consume(1)?;
-            Ok((point_distance_nm(p, *center) - radius_nm).max(0))
+            Ok(Gap::radial(point_distance_sq(p, *center), *radius_nm))
         }
         Shape::Polygon { points, bounds } => {
             budget.consume(points.len().max(1))?;
             if aabb_dist_sq(p, *bounds) == 0 && point_in_polygon(p, points) {
-                return Ok(0);
+                return Ok(Gap::default());
             }
             let n = points.len();
-            Ok((0..n).map(|i| point_to_segment_nm(p, points[i], points[(i + 1) % n])).min().unwrap_or(i64::MAX))
+            Ok((0..n).map(|i| point_to_segment_nm(p, points[i], points[(i + 1) % n])).min().unwrap_or(Gap::MAX))
         }
-        Shape::Bounds([min_x, min_y, max_x, max_y]) => {
+        Shape::Bounds(bounds) => {
             budget.consume(1)?;
-            let dx = if p.x_nm < *min_x {
-                (i128::from(*min_x) - i128::from(p.x_nm)) as f64
-            } else if p.x_nm > *max_x {
-                (i128::from(p.x_nm) - i128::from(*max_x)) as f64
-            } else {
-                0.0
-            };
-            let dy = if p.y_nm < *min_y {
-                (i128::from(*min_y) - i128::from(p.y_nm)) as f64
-            } else if p.y_nm > *max_y {
-                (i128::from(p.y_nm) - i128::from(*max_y)) as f64
-            } else {
-                0.0
-            };
-            Ok(dx.hypot(dy).round() as i64)
+            Ok(Gap::radial(aabb_dist_sq(p, *bounds), 0))
         }
     }
 }
 
 /// Minimum distance in nanometers from `p` to any shape of `part` (`0` means under the part),
 /// pruning shapes whose bounding box cannot match or beat `max_dist_nm`.
-fn distance_to_part_nm(p: Point, part: &PartOutline, max_dist_nm: Option<i64>, budget: &mut WorkBudget) -> Result<i64, String> {
-    let mut best = i64::MAX;
+fn distance_to_part_nm(p: Point, part: &PartOutline, max_dist_nm: Option<i64>, budget: &mut WorkBudget) -> Result<Gap, String> {
+    let mut best = Gap::MAX;
     let mut limit_nm = max_dist_nm;
     for shape in &part.shapes {
         if let Some(limit) = limit_nm
@@ -765,8 +813,8 @@ fn distance_to_part_nm(p: Point, part: &PartOutline, max_dist_nm: Option<i64>, b
         let dist = distance_to_shape_nm(p, shape, budget)?;
         if dist < best {
             best = dist;
-            limit_nm = Some(limit_nm.map_or(dist, |current| current.min(dist)));
-            if best == 0 {
+            limit_nm = Some(limit_nm.map_or(dist.rounded, |current| current.min(dist.rounded)));
+            if !best.positive {
                 break;
             }
         }
@@ -774,11 +822,8 @@ fn distance_to_part_nm(p: Point, part: &PartOutline, max_dist_nm: Option<i64>, b
     Ok(best)
 }
 
-/// Euclidean distance in nanometers between two board points.
-fn point_distance_nm(a: Point, b: Point) -> i64 {
-    let dx = (i128::from(a.x_nm) - i128::from(b.x_nm)) as f64;
-    let dy = (i128::from(a.y_nm) - i128::from(b.y_nm)) as f64;
-    dx.hypot(dy).round() as i64
+fn point_distance_sq(a: Point, b: Point) -> i128 {
+    aabb_dist_sq(a, [b.x_nm, b.y_nm, b.x_nm, b.y_nm])
 }
 
 #[cfg(test)]
@@ -862,10 +907,10 @@ impl Bvh {
     fn nearest(
         &self,
         p: Point,
-        best: &mut Option<(i64, usize)>,
+        best: &mut Option<(Gap, usize)>,
         stack: &mut Vec<usize>,
         budget: &mut WorkBudget,
-        mut eval: impl FnMut(usize, Option<(i64, usize)>, &mut WorkBudget) -> Result<Option<i64>, String>,
+        mut eval: impl FnMut(usize, Option<(Gap, usize)>, &mut WorkBudget) -> Result<Option<Gap>, String>,
     ) -> Result<(), String> {
         if self.nodes.is_empty() {
             return Ok(());
@@ -879,10 +924,10 @@ impl Bvh {
             let node = &self.nodes[node_idx];
             let node_dist_sq = aabb_dist_sq(p, node.bounds);
             if let Some((best_dist, best_idx)) = *best {
-                if node_dist_sq > max_dist_sq_for_rounded(best_dist) {
+                if node_dist_sq > max_dist_sq_for_rounded(best_dist.rounded) {
                     continue;
                 }
-                if best_dist == 0 && node.min_item_index >= best_idx {
+                if !best_dist.positive && node.min_item_index >= best_idx {
                     continue;
                 }
             }
@@ -893,7 +938,7 @@ impl Bvh {
                         #[cfg(test)]
                         BVH_ITEM_EVALS.with(|count| count.set(count.get() + 1));
                         if let Some((best_dist, best_idx)) = *best
-                            && best_dist == 0
+                            && !best_dist.positive
                             && item >= best_idx
                         {
                             continue;
@@ -926,10 +971,10 @@ impl Bvh {
     fn nearest_distance(
         &self,
         p: Point,
-        best: &mut Option<i64>,
+        best: &mut Option<i128>,
         stack: &mut Vec<usize>,
         budget: &mut WorkBudget,
-        mut eval: impl FnMut(usize) -> Option<i64>,
+        mut eval: impl FnMut(usize) -> Option<i128>,
     ) -> Result<(), String> {
         if self.nodes.is_empty() || *best == Some(0) {
             return Ok(());
@@ -946,7 +991,7 @@ impl Bvh {
             let node = &self.nodes[node_idx];
             let node_dist_sq = aabb_dist_sq(p, node.bounds);
             if let Some(best_dist) = *best
-                && node_dist_sq > max_dist_sq_for_rounded(best_dist)
+                && node_dist_sq > best_dist
             {
                 continue;
             }
@@ -1137,6 +1182,8 @@ pub fn evaluate_probe_access(view: BoardView<'_>, purpose: Purpose, frame: Frame
                 under_part: None,
                 nearest_part_gap_nm: None,
                 nearest_probe_gap_nm: None,
+                part_floor_nm: None,
+                probe_floor_nm: None,
             });
         }
     }
@@ -1177,6 +1224,8 @@ pub fn evaluate_probe_access(view: BoardView<'_>, purpose: Purpose, frame: Frame
             under_part: None,
             nearest_part_gap_nm: None,
             nearest_probe_gap_nm: None,
+            part_floor_nm: None,
+            probe_floor_nm: None,
         });
     }
     let nets: Vec<_> = baseline
@@ -1307,15 +1356,15 @@ fn evaluate_part_clearance(
     let bottom_bvh = Bvh::build(bottom_indices, |i| parts[i].bounds, budget)?;
     let mut stack = Vec::new();
     for row in rows {
-        let mut best: Option<(i64, usize)> = None;
+        let mut best: Option<(Gap, usize)> = None;
         let owner = row.owner_footprint.as_deref();
         let point = row.board_at;
-        let eval_part = |part_idx: usize, current_best: Option<(i64, usize)>, budget: &mut WorkBudget| -> Result<Option<i64>, String> {
+        let eval_part = |part_idx: usize, current_best: Option<(Gap, usize)>, budget: &mut WorkBudget| -> Result<Option<Gap>, String> {
             let part = &parts[part_idx];
             if owner == Some(part.id.as_str()) {
                 return Ok(None);
             }
-            let limit_nm = current_best.map(|(best_dist, _)| best_dist);
+            let limit_nm = current_best.map(|(best_dist, _)| best_dist.rounded);
             if let Some(best_dist) = limit_nm
                 && aabb_dist_sq(point, part.bounds) > max_dist_sq_for_rounded(best_dist)
             {
@@ -1329,7 +1378,7 @@ fn evaluate_part_clearance(
         if probe_on_bottom(row.sides) {
             bottom_bvh.nearest(point, &mut best, &mut stack, budget, eval_part)?;
         }
-        let Some((dist_nm, part_idx)) = best else {
+        let Some((gap, part_idx)) = best else {
             continue;
         };
         let part = &parts[part_idx];
@@ -1337,7 +1386,8 @@ fn evaluate_part_clearance(
             OutlineKind::Courtyard => "courtyard",
             OutlineKind::Body => "body",
         };
-        if dist_nm == 0 {
+        row.part_floor_nm = Some(gap.floor);
+        if !gap.positive {
             row.under_part = Some(part.reference.clone());
             row.nearest_part_gap_nm = Some(0);
             if !options.allow_under_part {
@@ -1353,8 +1403,8 @@ fn evaluate_part_clearance(
                 }));
             }
         } else {
-            row.nearest_part_gap_nm = Some(dist_nm);
-            if dist_nm < options.min_part_gap_nm {
+            row.nearest_part_gap_nm = Some(gap.rounded);
+            if row.is_part_obstructed(options) {
                 findings.push(json!({
                     "kind": "probe_too_close_to_part",
                     "object": row.object,
@@ -1364,7 +1414,7 @@ fn evaluate_part_clearance(
                     "side": side_name(row.sides),
                     "x_mm": mm(row.at.x_nm),
                     "y_mm": mm(row.at.y_nm),
-                    "gap_mm": mm(dist_nm),
+                    "gap_mm": mm(gap.rounded),
                     "min_part_gap_mm": mm(options.min_part_gap_nm),
                 }));
             }
@@ -1395,8 +1445,8 @@ fn evaluate_probe_spacing(
     let bottom_bvh = Bvh::build(bottom_indices, point_bounds, budget)?;
 
     let mut stack = Vec::new();
-    let mut nearest_gaps: Vec<Option<i64>> = vec![None; rows.len()];
-    let close_limit_sq = if options.min_probe_spacing_nm > 0 { max_dist_sq_for_rounded(options.min_probe_spacing_nm - 1) } else { -1 };
+    let mut nearest_gaps: Vec<Option<i128>> = vec![None; rows.len()];
+    let close_limit_sq = i128::from(options.min_probe_spacing_nm).pow(2) - 1;
     let mut close_neighbors = Vec::new();
     let mut spacing_findings = 0usize;
     let mut truncated = false;
@@ -1408,10 +1458,10 @@ fn evaluate_probe_spacing(
 
         let mut best = None;
         if on_top {
-            top_bvh.nearest_distance(p, &mut best, &mut stack, budget, |j| (j != i).then(|| point_distance_nm(p, rows[j].board_at)))?;
+            top_bvh.nearest_distance(p, &mut best, &mut stack, budget, |j| (j != i).then(|| point_distance_sq(p, rows[j].board_at)))?;
         }
         if on_bottom {
-            bottom_bvh.nearest_distance(p, &mut best, &mut stack, budget, |j| (j != i).then(|| point_distance_nm(p, rows[j].board_at)))?;
+            bottom_bvh.nearest_distance(p, &mut best, &mut stack, budget, |j| (j != i).then(|| point_distance_sq(p, rows[j].board_at)))?;
         }
         nearest_gaps[i] = best;
 
@@ -1427,8 +1477,8 @@ fn evaluate_probe_spacing(
             close_neighbors.dedup();
             for &j in &close_neighbors {
                 budget.consume(1)?;
-                let dist_nm = point_distance_nm(p, rows[j].board_at);
-                if dist_nm < options.min_probe_spacing_nm {
+                let squared = point_distance_sq(p, rows[j].board_at);
+                if squared <= close_limit_sq {
                     if spacing_findings >= MAX_PROBE_SPACING_FINDINGS {
                         truncated = true;
                         break;
@@ -1454,7 +1504,7 @@ fn evaluate_probe_spacing(
                         },
                         "x_mm": mm(mid_x),
                         "y_mm": mm(mid_y),
-                        "distance_mm": mm(dist_nm),
+                        "distance_mm": mm(Gap::radial(squared, 0).rounded),
                         "min_probe_spacing_mm": mm(options.min_probe_spacing_nm),
                     }));
                 }
@@ -1463,7 +1513,9 @@ fn evaluate_probe_spacing(
     }
 
     for (row, gap) in rows.iter_mut().zip(nearest_gaps) {
-        row.nearest_probe_gap_nm = gap;
+        let gap = gap.map(|squared| Gap::radial(squared, 0));
+        row.nearest_probe_gap_nm = gap.map(|g| g.rounded);
+        row.probe_floor_nm = gap.map(|g| g.floor);
     }
     Ok(truncated)
 }
