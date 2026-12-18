@@ -1234,10 +1234,16 @@ and circles along their curves. Compound paths with arcs still use straight
 chords on the canvas. Moving a curved drawing translates its arc centers.
 The 3D viewer samples curved board outlines for the substrate and clips mask
 and silkscreen to the same profile. A circle inside a larger outline leaves
-a through cutout. Boards that combine footprint-owned outline paths and
-curved board outlines still require a straight profile. Exact STEP substrate
-generation refuses curved board outlines, and fabrication export refuses
-curved drawings on any layer.
+a through cutout. If a footprint contributes any outline path, even a closed
+cutout, all open and closed Board Outline drawings must be straight. Exact STEP substrate
+generation refuses curved board outlines. Fabrication export plots closed
+outlines, cut-outs, mask, paste, adhesive and silkscreen curves as native
+Gerber arcs (`G02`/`G03` with `G75*`). Export omits documentation layers.
+Without footprint outline paths, it also omits open Board Outline paths.
+With an open footprint outline segment, all open outline paths must join
+into closed loops. Gerber plots those loops, but export fails if even an
+unrelated outline path has an unmatched endpoint.
+Manufacturing ZIP review displays arcs as short strokes.
 Copper zone fill is unavailable with a curved closed **Board Outline**, including
 curved cut-outs; curved artwork on other layers does not block pouring.
 A closed Board Outline drawn inside another is a cut-out, a hole through the board,
@@ -1260,7 +1266,7 @@ one undo step. Leave some straight length between adjacent edits.
 
 Click a rounded corner and edit its radius on the canvas to move both tangent
 points along the adjoining edges. The board stores the resulting arc. Curved
-outlines currently prevent fabrication export and whole-board pours.
+outlines currently prevent whole-board pours, but export as Gerber arcs.
 
 To route copper, select a copper layer such as **Top** and press **X** or use
 **Layout → Route → Track**. Set **Track / line width** in the persistent controls in the display units
@@ -1394,10 +1400,12 @@ pads on the corresponding outer copper layer; paste includes only surface-mount 
 not through-hole pads. Neither adds process expansion. Vias receive no automatic mask
 opening, but authored mask artwork can open them. The shape approximations below also
 apply to these openings. Generation needs a board setup and a resolvable origin. Including Board Outline
-requires at least one closed loop. Each closed path, including a
-cutout, gets its own loop in the profile file. Export omits open Board Outline paths
-and leaves them in the design. Repeated generation from the same captured inputs and
-exporter build produces the same archive. The stem determines filenames, and exporter
+requires at least one closed loop. Each closed contour, including a cutout,
+gets its own loop in the profile file. Only closed contours are plotted.
+Footprint outline paths require straight Board Outline drawings, and an open
+footprint segment requires all open outline paths to form closed loops.
+Repeated generation from the same captured inputs and exporter build produces
+the same archive. The stem determines filenames, and exporter
 versions appear in the Gerber header. Saving can be cancelled, busy or fail at the
 destination; generation alone is not a successful save. Run DRC first: outputs do not
 check the design. **Generate assembly drawing** in the same form saves the board's
