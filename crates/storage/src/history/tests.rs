@@ -7,6 +7,50 @@ use pcbcraft_engine::{
 };
 use serde_json::json;
 
+/// One embedded model exceeds both the per-document and aggregate JSON budgets.
+#[test]
+fn folder_history_preserves_large_embedded_models() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut body = b"ISO-10303-21;\n/*".to_vec();
+    body.resize(pcbcraft_engine::persistence::MAX_DOCUMENTS_BYTES, b' ');
+    body.extend_from_slice(b"*/\nEND-ISO-10303-21;\n");
+    let asset = format!("assets/{}.step", digest(&body));
+    let project = crate::model_storage_tests::embedded_project(&dir.path().join("lib"), &body).snapshot().unwrap();
+    let store = Store::new(dir.path(), &project.id().to_string(), Retention::new(20, 30).unwrap()).unwrap();
+    let documents = encode_documents(project).unwrap();
+    assert!(documents[&asset] == body);
+    store.record(Previous::Folder(&documents), unix_millis(SystemTime::now())).unwrap();
+    drop(documents);
+    let id = store.list().unwrap().remove(0).id;
+    let restored = dir.path().join("restored");
+    let exported = dir.path().join("exported");
+    store.restore(&id, &restored).unwrap();
+    store.export(&id, &exported).unwrap();
+    for folder in [restored, exported] {
+        assert!(fs::read(folder.join(&asset)).unwrap() == body);
+    }
+}
+
+/// Reject overgrown objects before hashing or publishing either destination.
+#[test]
+fn folder_history_bounds_models_and_json_separately() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path(), "00000000-0000-0000-0000-000000000001", Retention::new(20, 30).unwrap()).unwrap();
+    for name in [ENTRY_POINT.to_owned(), format!("assets/{}.step", digest(b"model"))] {
+        let bytes = name.as_bytes().to_vec();
+        let object = store.root.join(&store.project).join("objects").join(digest(&bytes));
+        let documents = Documents::from([(name.clone(), bytes)]);
+        store.record(Previous::Folder(&documents), unix_millis(SystemTime::now())).unwrap();
+        let id = store.list().unwrap().remove(0).id;
+        File::create(object).unwrap().set_len(document_limit(&name) as u64 + 1).unwrap();
+        let destination = dir.path().join("copy");
+        let expected = "Local history: History file exceeds its size limit.";
+        assert_eq!(store.restore(&id, &destination).unwrap_err(), expected);
+        assert_eq!(store.export(&id, &destination).unwrap_err(), expected);
+        assert!(!destination.exists());
+    }
+}
+
 /// Consecutive saves share unchanged document objects; an expired version is unavailable
 /// and its unreferenced objects disappear on the next record.
 #[test]

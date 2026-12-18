@@ -10,7 +10,8 @@ use std::{
 };
 
 use pcbcraft_engine::persistence::{
-    Documents, ENTRY_POINT, Encoding, MAX_DOCUMENT_BYTES, MAX_DOCUMENTS, MAX_DOCUMENTS_BYTES, decode_documents, decode_packed, read_bytes,
+    Documents, ENTRY_POINT, Encoding, MAX_DOCUMENT_BYTES, MAX_DOCUMENTS, MAX_STORED_BYTES, decode_documents, decode_packed, document_limit,
+    read_bytes,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -223,9 +224,9 @@ impl Store {
                 let mut total = 0;
                 for (name, hash) in documents {
                     let path = objects.join(&hash);
-                    let bytes = checked_bytes(&hash, bounded(regular(&path).map_err(error)?, MAX_DOCUMENT_BYTES).map_err(error)?)?;
+                    let bytes = checked_bytes(&hash, bounded(regular(&path).map_err(error)?, document_limit(&name)).map_err(error)?)?;
                     total += bytes.len();
-                    if total > MAX_DOCUMENTS_BYTES {
+                    if total > MAX_STORED_BYTES {
                         return Err("History documents exceed the project limit.".to_owned());
                     }
                     raw.insert(name, bytes);
