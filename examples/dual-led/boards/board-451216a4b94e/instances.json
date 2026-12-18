@@ -1,0 +1,34 @@
+{
+  "format": "pcbcraft-instances/12",
+  "board": "451216a4-b94e-438c-af55-3e37e3e739e5",
+  "circuit_uses": [{"id":"e755262e-9fe1-4528-8578-ff81bd8f689e"}],
+  "sheet_occurrences": [
+    {"id":"5225abb7-074f-45c0-90da-07c789894df4","definition":"5c507134-d793-4300-a318-3d38e3926e86","circuit_use":"e755262e-9fe1-4528-8578-ff81bd8f689e","parent":null,"parent_slot":null}
+  ],
+  "net_registry": {
+    "records": [
+    {"id":"119a1fe5-d11f-4fea-8e56-c61f934bfb19","generated_number":7,"primary":{"kind":"terminal","project":"0591f6d0-f502-4cab-b8bc-a49b9c0c58ed","scope":{"kind":"board","id":"451216a4-b94e-438c-af55-3e37e3e739e5"},"occurrence":"00000000-0000-0000-0000-000000000000","object":12,"terminal":"1"},"fallbacks":[{"kind":"terminal","project":"0591f6d0-f502-4cab-b8bc-a49b9c0c58ed","scope":{"kind":"board","id":"451216a4-b94e-438c-af55-3e37e3e739e5"},"occurrence":"00000000-0000-0000-0000-000000000000","object":21,"terminal":"2"}],"lineage":[],"state":{"kind":"active"}}
+
+    ,
+    {"id":"1c986423-1973-424b-9acf-1d7ec2bad569","generated_number":4,"primary":{"kind":"terminal","project":"0591f6d0-f502-4cab-b8bc-a49b9c0c58ed","scope":{"kind":"board","id":"451216a4-b94e-438c-af55-3e37e3e739e5"},"occurrence":"00000000-0000-0000-0000-000000000000","object":10,"terminal":"2"},"fallbacks":[{"kind":"terminal","project":"0591f6d0-f502-4cab-b8bc-a49b9c0c58ed","scope":{"kind":"board","id":"451216a4-b94e-438c-af55-3e37e3e739e5"},"occurrence":"00000000-0000-0000-0000-000000000000","object":12,"terminal":"3"}],"lineage":[],"state":{"kind":"active"}}
+
+    ,
+    {"id":"68b2d6be-bec1-412d-8b14-57ab2c8f82a5","generated_number":8,"primary":{"kind":"terminal","project":"0591f6d0-f502-4cab-b8bc-a49b9c0c58ed","scope":{"kind":"board","id":"451216a4-b94e-438c-af55-3e37e3e739e5"},"occurrence":"00000000-0000-0000-0000-000000000000","object":19,"terminal":"1"},"fallbacks":[{"kind":"terminal","project":"0591f6d0-f502-4cab-b8bc-a49b9c0c58ed","scope":{"kind":"board","id":"451216a4-b94e-438c-af55-3e37e3e739e5"},"occurrence":"00000000-0000-0000-0000-000000000000","object":23,"terminal":"2"}],"lineage":[],"state":{"kind":"active"}}
+
+    ,
+    {"id":"81d4345a-9d1c-426f-9642-a9f3994ccedc","generated_number":5,"primary":{"kind":"terminal","project":"0591f6d0-f502-4cab-b8bc-a49b9c0c58ed","scope":{"kind":"board","id":"451216a4-b94e-438c-af55-3e37e3e739e5"},"occurrence":"00000000-0000-0000-0000-000000000000","object":15,"terminal":"2"},"fallbacks":[{"kind":"terminal","project":"0591f6d0-f502-4cab-b8bc-a49b9c0c58ed","scope":{"kind":"board","id":"451216a4-b94e-438c-af55-3e37e3e739e5"},"occurrence":"00000000-0000-0000-0000-000000000000","object":17,"terminal":"1"}],"lineage":[],"state":{"kind":"active"}}
+
+    ,
+    {"id":"9764a904-add7-458f-9ef4-c173b532cf86","generated_number":6,"primary":{"kind":"terminal","project":"0591f6d0-f502-4cab-b8bc-a49b9c0c58ed","scope":{"kind":"board","id":"451216a4-b94e-438c-af55-3e37e3e739e5"},"occurrence":"00000000-0000-0000-0000-000000000000","object":17,"terminal":"2"},"fallbacks":[{"kind":"terminal","project":"0591f6d0-f502-4cab-b8bc-a49b9c0c58ed","scope":{"kind":"board","id":"451216a4-b94e-438c-af55-3e37e3e739e5"},"occurrence":"00000000-0000-0000-0000-000000000000","object":19,"terminal":"3"}],"lineage":[],"state":{"kind":"active"}}
+
+    ,
+    {"id":"b1f0a0d3-a2d9-42bb-9e65-bc3d9b92bb55","generated_number":3,"primary":{"kind":"terminal","project":"0591f6d0-f502-4cab-b8bc-a49b9c0c58ed","scope":{"kind":"board","id":"451216a4-b94e-438c-af55-3e37e3e739e5"},"occurrence":"00000000-0000-0000-0000-000000000000","object":8,"terminal":"2"},"fallbacks":[{"kind":"terminal","project":"0591f6d0-f502-4cab-b8bc-a49b9c0c58ed","scope":{"kind":"board","id":"451216a4-b94e-438c-af55-3e37e3e739e5"},"occurrence":"00000000-0000-0000-0000-000000000000","object":10,"terminal":"1"}],"lineage":[],"state":{"kind":"active"}}
+
+    ,
+    {"id":"e32a2510-0ce4-4fbe-b2db-2829167ea4b5","generated_number":2,"primary":{"kind":"terminal","project":"0591f6d0-f502-4cab-b8bc-a49b9c0c58ed","scope":{"kind":"board","id":"451216a4-b94e-438c-af55-3e37e3e739e5"},"occurrence":"00000000-0000-0000-0000-000000000000","object":34,"terminal":"1"},"fallbacks":[],"lineage":[],"state":{"kind":"active"}}
+
+    ,
+    {"id":"f3bb9e09-96af-4698-9264-044b3e94ddb8","generated_number":1,"primary":{"kind":"terminal","project":"0591f6d0-f502-4cab-b8bc-a49b9c0c58ed","scope":{"kind":"board","id":"451216a4-b94e-438c-af55-3e37e3e739e5"},"occurrence":"00000000-0000-0000-0000-000000000000","object":33,"terminal":"1"},"fallbacks":[],"lineage":[],"state":{"kind":"active"}}
+    ]
+  }
+}
