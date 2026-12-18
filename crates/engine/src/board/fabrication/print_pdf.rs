@@ -1,0 +1,416 @@
+//! Print set pages: the shapes the Gerber writer plots for each chosen layer, drawn as vector
+//! PDF at an explicit or fitted scale, top view or mirrored bottom view, under a title block.
+//! Ink colours, line weights, paper and text are fixed, so the editor theme, selection and view
+//! never change the document; nothing in it depends on the time, so the same project gives the
+//! same bytes.
+
+use super::{
+    Aperture, RoundedCore, Selection, aperture_copper_faces, file_part,
+    plot::{Ink, Plot, Surface},
+    pours::{Segment, Shape},
+};
+use crate::{
+    CommandError,
+    board::{
+        arc::Direction,
+        output_recipe::{Content as Recipe, Units},
+        print_set::{Orientation, PageSide, PrintSet, PrintedPage, PrintedSet, Scale},
+        setup::{Layer, LayerPurpose, Side},
+        view::BoardView,
+    },
+    library_graphics::Fill,
+    schematic::{Point, TextAlign},
+    schematic_pdf::{
+        PdfError,
+        pdf::{Bookmark, Document, Page},
+    },
+};
+use std::f64::consts::{PI, TAU};
+use uuid::Uuid;
+
+const MARGIN: f64 = 36.;
+/// Height of the title block along the bottom edge of the paper.
+const TITLE_BAND: f64 = 84.;
+/// Space between the title block and the drawing area.
+const GAP: f64 = 12.;
+const TITLE_SIZE: f64 = 12.;
+const FIELD_SIZE: f64 = 8.;
+const PADDING: f64 = 8.;
+const FRAME_WIDTH: f64 = 0.75;
+const OUTLINE_WIDTH: f64 = 0.5;
+/// Points per board nanometre at 1:1.
+const POINTS_PER_NM: f64 = 72. / 25.4e6;
+/// Largest distance between a flattened arc and the true arc, in output nanometres.
+const ARC_TOLERANCE_NM: f64 = 2_000.;
+const MAX_ARC_STEPS: usize = 720;
+
+const BLACK: [u8; 3] = [0, 0, 0];
+
+/// What one chosen layer draws.
+#[derive(Clone, Copy, PartialEq)]
+enum Drawn {
+    Plot(Surface),
+    Outline,
+}
+
+/// Map output nanometres (Y up) to page points: one scale, the board box centred in the
+/// drawing area, X reversed on a mirrored page as seen from below.
+struct View {
+    min: [f64; 2],
+    max: [f64; 2],
+    scale: f64,
+    offset: [f64; 2],
+    mirrored: bool,
+}
+
+impl View {
+    fn map(&self, [x, y]: [f64; 2]) -> [f64; 2] {
+        let x = if self.mirrored { self.max[0] - x } else { x - self.min[0] };
+        [self.offset[0] + x * self.scale, self.offset[1] + (y - self.min[1]) * self.scale]
+    }
+
+    fn width(&self, nm: i64) -> f64 {
+        nm as f64 * self.scale
+    }
+}
+
+fn at(point: Point) -> [f64; 2] {
+    [point.x_nm as f64, point.y_nm as f64]
+}
+
+fn offset([x, y]: [f64; 2], (dx, dy): (i64, i64)) -> [f64; 2] {
+    [x + dx as f64, y + dy as f64]
+}
+
+/// The points after `start` along a circular arc to `end`, ending exactly at `end`. Clockwise is
+/// in the output frame (Y up). Ends that meet make a full circle.
+fn arc_points(start: [f64; 2], end: [f64; 2], center: [f64; 2], clockwise: bool) -> Vec<[f64; 2]> {
+    let radius = (start[0] - center[0]).hypot(start[1] - center[1]);
+    let from = (start[1] - center[1]).atan2(start[0] - center[0]);
+    let to = (end[1] - center[1]).atan2(end[0] - center[0]);
+    let full = (start[0] - end[0]).hypot(start[1] - end[1]) < 1.;
+    let sweep = if full { TAU } else { (if clockwise { from - to } else { to - from }).rem_euclid(TAU) };
+    let step = if radius > ARC_TOLERANCE_NM { 2. * (1. - ARC_TOLERANCE_NM / radius).acos() } else { PI / 2. };
+    let steps = ((sweep / step).ceil() as usize).clamp(1, MAX_ARC_STEPS);
+    let sign = if clockwise { -1. } else { 1. };
+    (1..=steps)
+        .map(|i| {
+            if i == steps {
+                return end;
+            }
+            let angle = from + sign * sweep * i as f64 / steps as f64;
+            [center[0] + radius * angle.cos(), center[1] + radius * angle.sin()]
+        })
+        .collect()
+}
+
+/// The vertices of one pour or pad loop, with arcs flattened.
+fn ring(segments: &[Segment]) -> Vec<[f64; 2]> {
+    let mut points = Vec::new();
+    for (i, segment) in segments.iter().enumerate() {
+        let start = [segment.start.0 as f64, segment.start.1 as f64];
+        points.push(start);
+        if let Shape::Arc { center, clockwise, .. } = segment.shape {
+            let next = segments[(i + 1) % segments.len()].start;
+            let mut arc = arc_points(start, [next.0 as f64, next.1 as f64], [center.0 as f64, center.1 as f64], clockwise);
+            arc.pop();
+            points.extend(arc);
+        }
+    }
+    points
+}
+
+/// A round-tool line; a single point is a dot.
+fn stroke(page: &mut Page, view: &View, points: &[[f64; 2]], width_nm: i64) {
+    let mut mapped: Vec<_> = points.iter().map(|&point| view.map(point)).collect();
+    if let [only] = mapped[..] {
+        mapped.push(only);
+    }
+    page.path(mapped, view.width(width_nm), false, Fill::None);
+}
+
+/// A filled polygon grown by half of `width_nm` with round corners.
+fn grown(page: &mut Page, view: &View, points: &[[f64; 2]], width_nm: i64) {
+    page.path(points.iter().map(|&point| view.map(point)), view.width(width_nm), true, Fill::Solid);
+}
+
+/// A filled polygon with nothing stroked.
+fn filled(page: &mut Page, view: &View, points: &[[f64; 2]]) {
+    page.area([points.iter().map(|&point| view.map(point)).collect::<Vec<_>>()]);
+}
+
+/// One aperture flashed at `center`.
+fn flash(page: &mut Page, view: &View, center: [f64; 2], aperture: &Aperture) {
+    match aperture {
+        Aperture::Circle(diameter) => stroke(page, view, &[center], *diameter),
+        Aperture::Rectangle(width, height) => {
+            let [w, h] = [*width as f64 / 2., *height as f64 / 2.];
+            let [x, y] = center;
+            filled(page, view, &[[x - w, y - h], [x + w, y - h], [x + w, y + h], [x - w, y + h]]);
+        }
+        Aperture::Obround(width, height) => {
+            let reach = (width - height).abs() as f64 / 2.;
+            let [x, y] = center;
+            let ends = if width >= height { [[x - reach, y], [x + reach, y]] } else { [[x, y - reach], [x, y + reach]] };
+            stroke(page, view, &ends, *width.min(height));
+        }
+        Aperture::Diamond(diameter) => {
+            let r = *diameter as f64 / 2.;
+            let [x, y] = center;
+            filled(page, view, &[[x + r, y], [x, y + r], [x - r, y], [x, y - r]]);
+        }
+        Aperture::Rounded { diameter, core, .. } => match core {
+            RoundedCore::Dot(point) => stroke(page, view, &[offset(center, *point)], *diameter),
+            RoundedCore::Line(points) => stroke(page, view, &points.map(|point| offset(center, point)), *diameter),
+            RoundedCore::Quad(points) => grown(page, view, &points.map(|point| offset(center, point)), *diameter),
+        },
+        Aperture::Polygon { vertices, stroke_nm, .. } => {
+            let points: Vec<_> = vertices.iter().map(|&point| offset(center, point)).collect();
+            grown(page, view, &points, *stroke_nm);
+        }
+    }
+}
+
+/// One plotted shape.
+fn draw(page: &mut Page, view: &View, ink: &Ink) {
+    match ink {
+        Ink::Stroke { points, width_nm } => {
+            let points: Vec<_> = points.iter().map(|&point| at(point)).collect();
+            if !points.is_empty() {
+                stroke(page, view, &points, *width_nm);
+            }
+        }
+        Ink::Arc { ends: [start, end], center, clockwise, width_nm } => {
+            let mut points = vec![at(*start)];
+            points.extend(arc_points(at(*start), at(*end), at(*center), *clockwise));
+            stroke(page, view, &points, *width_nm);
+        }
+        Ink::Flash { at: point, aperture } => flash(page, view, at(*point), aperture),
+        Ink::Area(area) => {
+            let rings = std::iter::once(&area.outer)
+                .chain(&area.holes)
+                .map(|segments| ring(segments).into_iter().map(|point| view.map(point)).collect::<Vec<_>>());
+            page.area(rings);
+        }
+    }
+}
+
+/// The fixed ink of a layer: copper by its place in the stack, other layers by purpose.
+fn colour(layer: &Layer, copper_faces: [Option<Uuid>; 2]) -> [u8; 3] {
+    let back = layer.side == Some(Side::Back);
+    match layer.purpose {
+        LayerPurpose::Copper if copper_faces[0] == Some(layer.id) => [200, 30, 30],
+        LayerPurpose::Copper if copper_faces[1] == Some(layer.id) => [30, 70, 200],
+        LayerPurpose::Copper => [0, 140, 70],
+        LayerPurpose::Silkscreen if back => [90, 90, 90],
+        LayerPurpose::Mask => [150, 60, 170],
+        LayerPurpose::Paste => [120, 120, 120],
+        LayerPurpose::Adhesive => [220, 130, 0],
+        _ => BLACK,
+    }
+}
+
+/// What a page layer draws, or `None` when the Gerber writer has no plot for it.
+fn drawn(layer: &Layer) -> Option<Drawn> {
+    let surface = |make: fn(Side) -> Surface| layer.side.map(|side| Drawn::Plot(make(side)));
+    match layer.purpose {
+        LayerPurpose::Copper => Some(Drawn::Plot(Surface::Copper(layer.id))),
+        LayerPurpose::Mask => surface(Surface::Mask),
+        LayerPurpose::Paste => surface(Surface::Paste),
+        LayerPurpose::Adhesive => surface(Surface::Adhesive),
+        LayerPurpose::Silkscreen => surface(Surface::Silkscreen),
+        LayerPurpose::Outline => Some(Drawn::Outline),
+        _ => None,
+    }
+}
+
+/// A ratio as `n:1` or `1:n` with at most three decimals.
+fn ratio_text(ratio: f64) -> String {
+    let trim = |value: f64| {
+        let text = format!("{value:.3}");
+        text.trim_end_matches('0').trim_end_matches('.').to_owned()
+    };
+    if ratio >= 1. { format!("{}:1", trim(ratio)) } else { format!("1:{}", trim(1. / ratio)) }
+}
+
+/// Write one line of title block text, shrunk to `width` when it is wider.
+fn field(page: &mut Page, at: [f64; 2], size: f64, width: f64, text: &str) -> Result<(), PdfError> {
+    let natural = page.text_width(size, text)?;
+    let size = if natural > width { size * width / natural } else { size };
+    page.text(at, size, 0., TextAlign::Start, text)
+}
+
+impl BoardView<'_> {
+    /// Draw `set` as one PDF, as [`crate::board::print_set::EXPORT_PRINT_SET`] describes. Every
+    /// layer a page names is resolved now; a missing one is refused with its ID.
+    pub fn print_set(self, set: &PrintSet) -> Result<PrintedSet, CommandError> {
+        let content = &set.content;
+        let layers = self.layers();
+        let mut pages = Vec::with_capacity(content.pages.len());
+        for (index, page) in content.pages.iter().enumerate() {
+            let number = index + 1;
+            let resolved = page
+                .layers
+                .iter()
+                .map(|id| {
+                    let layer = layers.iter().find(|layer| layer.id == *id).ok_or_else(|| {
+                        CommandError::Unavailable(format!("Print set page {number} names layer {id}, which this board does not have."))
+                    })?;
+                    let drawn = drawn(layer).ok_or_else(|| {
+                        CommandError::Unavailable(format!(
+                            "Print set page {number} names the {} layer ({id}), which has no Gerber plot. Print sets draw copper, solder mask, paste, adhesive, silkscreen and Board Outline layers.",
+                            layer.name
+                        ))
+                    })?;
+                    Ok((layer, drawn))
+                })
+                .collect::<Result<Vec<_>, CommandError>>()?;
+            pages.push(resolved);
+        }
+        // One ad-hoc selection plots every chosen layer and the outline in one frame.
+        let mut gerber_layers: Vec<Uuid> = pages.iter().flatten().map(|(layer, _)| layer.id).collect();
+        gerber_layers.extend(layers.iter().filter(|layer| layer.purpose == LayerPurpose::Outline).map(|layer| layer.id));
+        gerber_layers.sort_unstable();
+        gerber_layers.dedup();
+        let recipe = Recipe {
+            name: content.name.clone(),
+            board: content.board,
+            units: Units::Mm,
+            file_stem: "print".into(),
+            gerber_layers,
+            drill: false,
+            assembly_layers: false,
+            test_netlist: false,
+            origin: None,
+            assembly_profile: None,
+        };
+        let mut plots: Vec<Plot> = Vec::new();
+        let fabrication = self.plotted_fabrication(Selection::output_setup(Some(&recipe)), None, Some(&mut plots)).map_err(CommandError::Unavailable)?;
+        let outline = fabrication.outline.ok_or_else(|| CommandError::Unavailable(super::OUTLINE_REQUIRED.into()))?;
+        let copper_faces = self.setup().map_or([None, None], aperture_copper_faces);
+        let pdf = |error: PdfError| CommandError::Unavailable(error.to_string());
+
+        let paper = content.paper.points(content.orientation);
+        let area_min = [MARGIN, MARGIN + TITLE_BAND + GAP];
+        let area_max = [paper[0] - MARGIN, paper[1] - MARGIN];
+        let area = [area_max[0] - area_min[0], area_max[1] - area_min[1]];
+        let min = at(outline.min);
+        let max = at(outline.max);
+        let size = [(max[0] - min[0]).max(1.), (max[1] - min[1]).max(1.)];
+        let project = &self.project().name;
+        let one_line = |text: &str| -> String { text.replace(['\r', '\n'], " ") };
+        let total = content.pages.len();
+
+        let mut document = Document::new();
+        let mut printed = Vec::with_capacity(total);
+        for (index, (spec, resolved)) in content.pages.iter().zip(&pages).enumerate() {
+            let number = index + 1;
+            let scale = match spec.scale {
+                Scale::Fit => (area[0] / size[0]).min(area[1] / size[1]),
+                Scale::Ratio { drawing, board } => {
+                    let scale = f64::from(drawing) / f64::from(board) * POINTS_PER_NM;
+                    if size[0] * scale > area[0] + 1e-6 || size[1] * scale > area[1] + 1e-6 {
+                        let mm = |points: f64| format!("{:.1}", points * 25.4 / 72.);
+                        let turned = match content.orientation {
+                            Orientation::Landscape => "landscape",
+                            Orientation::Portrait => "portrait",
+                        };
+                        return Err(CommandError::Unavailable(format!(
+                            "Print set page {number} at {drawing}:{board} needs {} x {} mm, but the drawing area of {} {turned} paper is {} x {} mm. Choose a smaller scale, fit or larger paper.",
+                            mm(size[0] * scale),
+                            mm(size[1] * scale),
+                            content.paper.label(),
+                            mm(area[0]),
+                            mm(area[1])
+                        )));
+                    }
+                    scale
+                }
+            };
+            let mirrored = spec.side == PageSide::Bottom;
+            let view = View {
+                min,
+                max,
+                scale,
+                offset: [area_min[0] + (area[0] - size[0] * scale) / 2., area_min[1] + (area[1] - size[1] * scale) / 2.],
+                mirrored,
+            };
+            let ratio = scale / POINTS_PER_NM;
+            let mut page = Page::new(paper);
+            page.clip_rect(area_min, area_max);
+            for (layer, drawn) in resolved {
+                if let Drawn::Plot(surface) = drawn {
+                    page.set_ink(colour(layer, copper_faces));
+                    for plot in plots.iter().filter(|plot| plot.surface == *surface) {
+                        for item in &plot.items {
+                            draw(&mut page, &view, &item.ink);
+                        }
+                    }
+                }
+            }
+            // The closed Board Outline frames every page, on top of the layers.
+            page.set_ink(BLACK);
+            for (contour_index, contour) in outline.contours.iter().enumerate() {
+                let arcs = outline.arcs.get(&contour_index);
+                let mut points = Vec::new();
+                for (edge, &start) in contour.iter().enumerate() {
+                    points.push(at(start));
+                    if let Some(arc) = arcs.and_then(|arcs| arcs.iter().find(|arc| arc.edge == edge)) {
+                        let end = contour[(edge + 1) % contour.len()];
+                        let mut curve = arc_points(at(start), at(end), at(arc.center), arc.direction == Direction::Clockwise);
+                        curve.pop();
+                        points.extend(curve);
+                    }
+                }
+                page.path(points.into_iter().map(|point| view.map(point)), OUTLINE_WIDTH, true, Fill::None);
+            }
+            page.restore();
+
+            // Title block.
+            let [left, bottom] = [MARGIN, MARGIN];
+            let [right, top] = [paper[0] - MARGIN, MARGIN + TITLE_BAND];
+            page.path([[left, bottom], [right, bottom], [right, top], [left, top]], FRAME_WIDTH, true, Fill::None);
+            let block = &spec.title_block;
+            let side = match spec.side {
+                PageSide::Top => "Top side, viewed from above",
+                PageSide::Bottom => "Bottom side, viewed from below (mirrored)",
+            };
+            let scale_text = match spec.scale {
+                Scale::Fit => format!("Scale fit ({})", ratio_text(ratio)),
+                Scale::Ratio { drawing, board } => format!("Scale {drawing}:{board}"),
+            };
+            let mut identity = format!("Project: {}    Print set: {}", one_line(project.as_str()), content.name);
+            if let Some(revision) = &block.revision {
+                identity.push_str(&format!("    Revision: {revision}"));
+            }
+            let names: Vec<_> = resolved.iter().map(|(layer, _)| one_line(layer.name.as_str())).collect();
+            let mut lines = vec![
+                (TITLE_SIZE, block.title.clone()),
+                (FIELD_SIZE, identity),
+                (FIELD_SIZE, format!("Page {number} of {total}    {side}    {scale_text}")),
+                (FIELD_SIZE, format!("Layers: {}", names.join(", "))),
+            ];
+            if let Some(notes) = &block.notes {
+                lines.push((FIELD_SIZE, format!("Notes: {notes}")));
+            }
+            let width = right - left - 2. * PADDING;
+            let mut y = top - PADDING;
+            for (size, text) in &lines {
+                y -= size;
+                field(&mut page, [left + PADDING, y + size / 2.], *size, width, text).map_err(pdf)?;
+                y -= size / 2.;
+            }
+            document.add_page(page);
+            printed.push(PrintedPage {
+                title: block.title.clone(),
+                side: spec.side,
+                mirrored,
+                scale: spec.scale,
+                paper_per_board: (ratio * 1e6).round() / 1e6,
+            });
+        }
+        let bookmarks: Vec<_> = content.pages.iter().map(|page| Bookmark { title: &page.title_block.title, parent: None }).collect();
+        let bytes = document.finish(&bookmarks).map_err(pdf)?;
+        Ok(PrintedSet { name: format!("{}-{}.pdf", file_part(project), file_part(&content.name)), pages: printed, bytes })
+    }
+}

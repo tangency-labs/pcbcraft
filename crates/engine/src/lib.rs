@@ -75,6 +75,7 @@ pub use board::height::CHECK_HEIGHTS;
 pub use board::orientation::CHECK_ASSEMBLY;
 pub use board::origin::SET_PLACEMENT_ORIGIN;
 pub use board::output_recipe::SET_OUTPUT_RECIPE;
+pub use board::print_set::{EXPORT_PRINT_SET, SET_PRINT_SET};
 pub use board::rules::SET_RULES;
 pub use board::stitch::{REMOVE_STITCH_GROUP, SET_VIA_STITCH_GROUP};
 pub use board::test_points::{SET_TEST_POINT, choose::CHOOSE_TEST_POINTS};
@@ -558,6 +559,10 @@ enum ParamKind {
     OutputRecipeId,
     /// Complete authored output recipe content, or null to remove it.
     OutputRecipeContent,
+    /// Stable non-nil UUID of a saved print set; a new UUID when creating one.
+    PrintSetId,
+    /// Complete authored print set content, or null to remove it.
+    PrintSetContent,
     /// Stable non-nil UUID of an assembly variant; a new UUID when creating one.
     VariantId,
     /// An assembly variant UUID, or null for Base.
@@ -995,6 +1000,7 @@ impl ParamKind {
             Self::ViaProtection => board::via_protection::schema(),
             Self::AssemblyProfileId => json!({"type":"string","format":"uuid"}),
             Self::OutputRecipeId => non_nil_uuid_schema(),
+            Self::PrintSetId => non_nil_uuid_schema(),
             Self::VariantId => non_nil_uuid_schema(),
             Self::VariantSelection => json!({"oneOf":[{"type":"null"},non_nil_uuid_schema()]}),
             Self::BomFormat => json!({"type":"string","enum":board::assembly::bom::FORMATS}),
@@ -1017,6 +1023,7 @@ impl ParamKind {
                     "package":Self::LibrarySource.schema(),"manufacturer":Self::NativeReference.schema(),"manufacturer_digest":Self::LibraryDigest.schema()},
                 "if":{"required":["manufacturer"],"properties":{"manufacturer":{"type":"object"}}},"then":{"required":["manufacturer_digest"]}}]}),
             Self::OutputRecipeContent => board::output_recipe::schema(),
+            Self::PrintSetContent => board::print_set::schema(),
             Self::AssemblyProfile => board::assembly_profile::schema(),
             Self::AssemblyProfileRevision => json!({"type":["integer","null"],"minimum":1,"maximum":u32::MAX}),
             Self::AnnotationOptions => annotation::options::schema(),
@@ -1877,6 +1884,8 @@ impl ParamKind {
             Self::ViaProtection => Err("must be open, tented_top, tented_bottom, tented, plugged, filled, filled_capped or null"),
             Self::OutputRecipeId if serde_json::from_value::<uuid::Uuid>(value.clone()).is_ok_and(|id| !id.is_nil()) => Ok(()),
             Self::OutputRecipeId => Err("must identify an output recipe by non-nil UUID"),
+            Self::PrintSetId if serde_json::from_value::<uuid::Uuid>(value.clone()).is_ok_and(|id| !id.is_nil()) => Ok(()),
+            Self::PrintSetId => Err("must identify a print set by non-nil UUID"),
             Self::VariantId if serde_json::from_value::<uuid::Uuid>(value.clone()).is_ok_and(|id| !id.is_nil()) => Ok(()),
             Self::VariantId => Err("must identify an assembly variant by non-nil UUID"),
             Self::VariantSelection if value.is_null() || serde_json::from_value::<uuid::Uuid>(value.clone()).is_ok_and(|id| !id.is_nil()) => Ok(()),
@@ -1948,6 +1957,8 @@ impl ParamKind {
             Self::ModelStorageChoices => Err("must list one or more exact model records, each with mode link, embed or null"),
             Self::OutputRecipeContent if board::output_recipe::valid_content(value) => Ok(()),
             Self::OutputRecipeContent => Err("must be valid output recipe content or null"),
+            Self::PrintSetContent if board::print_set::valid_content(value) => Ok(()),
+            Self::PrintSetContent => Err("must be valid print set content or null"),
             Self::AssemblyProfileId if serde_json::from_value::<uuid::Uuid>(value.clone()).is_ok_and(|id| !id.is_nil()) => Ok(()),
             Self::AssemblyProfileId => Err("must identify an assembly profile by non-nil UUID"),
             Self::AssemblyProfile if board::assembly_profile::valid_profile(value) => Ok(()),
@@ -6877,6 +6888,8 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     board::assembly::bom::check::COMMAND,
     board::assembly::bom::compare::COMMAND,
     board::assembly::drawing::COMMAND,
+    board::print_set::SET_COMMAND,
+    board::print_set::EXPORT_COMMAND,
     schematic_pdf::command::COMMAND,
     Command {
         id: EXPORT_FABRICATION,
@@ -7817,6 +7830,8 @@ pub struct Project {
     lifecycle: Arc<library::sources::lifecycle::Assessments>,
     /// Authored fabrication selections, sorted by stable recipe ID and shared by Undo.
     output_recipes: Arc<Vec<board::output_recipe::Recipe>>,
+    /// Saved print sets of the board, sorted by stable ID and shared by Undo.
+    print_sets: Arc<Vec<board::print_set::PrintSet>>,
     /// Sheet-owned analysis settings and probes. Solver output is transient.
     simulation_setups: Arc<simulation_setup::Configurations>,
     /// Authored assembly variants of the board, sorted by stable variant ID and shared by Undo.
@@ -8717,6 +8732,7 @@ impl Session {
             | board::teardrop::EDIT_TEARDROPS
             | SET_ASSEMBLY_PROFILE
             | SET_OUTPUT_RECIPE
+            | SET_PRINT_SET
             | CREATE_VARIANT
             | RENAME_VARIANT
             | SET_VARIANT_POPULATION
@@ -8779,6 +8795,7 @@ impl Session {
             | INSPECT_PAD_OPENINGS
             | EXPORT_ASSEMBLY
             | board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING
+            | EXPORT_PRINT_SET
             | netlist::EXPORT_BOARD_NETLIST
             | board::specctra::EXPORT_SPECCTRA_DSN
             | board::fabrication::ipc2581::EXPORT_IPC2581
@@ -8956,6 +8973,7 @@ impl Session {
             if let Some(settings) = p.page_reference_settings { inspected["page_references"] = json!(settings); }
             if !p.part_groups.groups.is_empty() { inspected["part_groups"] = json!(p.part_groups()); }
             if !p.output_recipes().is_empty() { inspected["output_recipes"] = json!(p.output_recipes()); }
+            if !p.print_sets().is_empty() { inspected["print_sets"] = json!(p.print_sets()); }
             if !p.simulation_setups.is_empty() { inspected["simulation_setups"] = json!(p.simulation_setups.as_ref()); }
             let duplicates = p.duplicate_references();
             if !duplicates.is_empty() { inspected["duplicate_references"] = json!(duplicates); }
@@ -9208,6 +9226,10 @@ impl Session {
         if id == board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING {
             self.validate_project_command(id, params)?;
             return self.assembly_drawing_report(params);
+        }
+        if id == EXPORT_PRINT_SET {
+            self.validate_project_command(id, params)?;
+            return self.print_set_report(params);
         }
         if id == INSPECT_VARIANTS {
             self.validate_project_command(id, params)?;
@@ -10071,6 +10093,7 @@ impl Session {
                 id,
                 INSPECT_LAYER_GROUPS
                     | SET_OUTPUT_RECIPE
+                    | SET_PRINT_SET
                     | CHECK_ASSEMBLY
                     | CHECK_HEIGHTS
                     | board::drc::capability::CHECK_CAPABILITY
@@ -10078,6 +10101,7 @@ impl Session {
                     | INSPECT_PAD_OPENINGS
                     | EXPORT_ASSEMBLY
                     | board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING
+                    | EXPORT_PRINT_SET
                     | board::specctra::EXPORT_SPECCTRA_DSN
                     | board::fabrication::ipc2581::EXPORT_IPC2581
                     | PREVIEW_REFERENCE_RENAME
@@ -10195,6 +10219,7 @@ impl Session {
                 | INSPECT_PAD_OPENINGS
                 | EXPORT_ASSEMBLY
                 | board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING
+                | EXPORT_PRINT_SET
                 | netlist::EXPORT_BOARD_NETLIST
                 | board::specctra::EXPORT_SPECCTRA_DSN
                 | board::fabrication::ipc2581::EXPORT_IPC2581
@@ -10447,6 +10472,7 @@ impl Session {
                     local_library: Arc::default(),
                     lifecycle: Arc::default(),
                     output_recipes: Arc::default(),
+                    print_sets: Arc::default(),
                     simulation_setups: Arc::default(),
                     assembly_variants: Arc::default(),
                     part_groups: Arc::default(),
@@ -10720,6 +10746,7 @@ impl Session {
             SET_PLACEMENT_ORIGIN => self.set_placement_origin(params)?,
             SET_ASSEMBLY_PROFILE => self.set_assembly_profile(params)?,
             SET_OUTPUT_RECIPE => self.set_output_recipe(params)?,
+            SET_PRINT_SET => self.set_print_set(params)?,
             CREATE_VARIANT | RENAME_VARIANT | SET_VARIANT_POPULATION | SET_VARIANT_OVERRIDES | SET_VARIANT_SUBSTITUTION | DELETE_VARIANT => {
                 self.edit_variant(id, params)?
             }
@@ -10860,6 +10887,9 @@ impl Session {
             }
             board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING => {
                 self.assembly_drawing_report(params)?;
+            }
+            EXPORT_PRINT_SET => {
+                self.print_set_report(params)?;
             }
             board::specctra::EXPORT_SPECCTRA_DSN => {
                 self.specctra_dsn_report(params)?;

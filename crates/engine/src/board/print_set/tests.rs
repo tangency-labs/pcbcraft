@@ -1,0 +1,422 @@
+use super::*;
+use base64::Engine as _;
+use crate::{
+    board::{
+        drc::tests::outline,
+        setup::{LayerPurpose, Side},
+        track::tests::{copper_layers, view},
+    },
+    persistence::{Documents, ENTRY_POINT, decode_documents, decode_packed, encode_documents, encode_packed},
+    schematic::Point,
+    schematic_pdf::tests::{kids, objects, text_runs, vector_ink},
+};
+
+const ID: Uuid = Uuid::from_u128(0x51);
+const FORMAT: &str = "pcbcraft-project/81";
+/// PDF points per board millimetre at 1:1.
+const POINTS_PER_MM: f64 = 72. / 25.4;
+/// The A4 landscape drawing area: the paper less 36 pt margins and the 84 pt title block with
+/// its 12 pt gap.
+const AREA: [f64; 2] = [841.89 - 72., 595.28 - 72. - 96.];
+
+/// Keep fixture edits subject to ordinary revision checks.
+fn apply(s: &mut Session, command: &str, mut params: Value) {
+    params["expected_revision"] = json!(s.revision());
+    s.apply(command, &params).unwrap();
+}
+
+/// Place a 0402 resistor through the schematic, assignment and placement commands, on `side`.
+fn add_resistor(s: &mut Session, schematic_x: i64, at: Point, side: &str) {
+    apply(s, crate::PLACE_RESISTOR, json!({"x_nm":schematic_x,"y_nm":0}));
+    let part = s.project().unwrap().components().last().unwrap().id();
+    let definition = crate::board::definition::basic_components("resistor-0402").unwrap();
+    apply(
+        s,
+        crate::ASSIGN_FOOTPRINT,
+        json!({"component":part,"library":definition.library,"definition":definition.id,"definition_revision":definition.revision,
+            "mapping":{"1":"1","2":"2"}}),
+    );
+    apply(s, crate::PLACE_ASSIGNED_FOOTPRINT, json!({"component":part,"x_nm":at.x_nm,"y_nm":at.y_nm}));
+    let footprint = view(s).footprint_ids().last().unwrap();
+    apply(s, crate::SET_FOOTPRINT_TRANSFORM, json!({"footprint":footprint,"x_nm":at.x_nm,"y_nm":at.y_nm,"rotation":0,"side":side}));
+}
+
+/// The layers the tests name.
+struct Layers {
+    front: Uuid,
+    back: Uuid,
+    silk: Uuid,
+    notes: Uuid,
+}
+
+/// The outlined 30 x 40 mm board (-5..25 x -5..35 mm) with R1 on top at x = 5 mm, R2 on the
+/// bottom at x = 15 mm, a 20 mm line of 0.15 mm top silkscreen at y = 30 mm and an added User
+/// layer, in a project named "Print".
+fn fixture() -> (Session, Layers) {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"name":"Print","create_board":true})).unwrap();
+    apply(&mut s, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
+    let setup = view(&s).setup().unwrap().with_added_technical_layer("Assembly notes".into(), LayerPurpose::User, None).unwrap();
+    apply(&mut s, crate::SET_BOARD_SETUP, json!({"setup":setup}));
+    outline(&mut s);
+    add_resistor(&mut s, 0, Point { x_nm: 5_000_000, y_nm: 10_000_000 }, "front");
+    add_resistor(&mut s, 10_000_000, Point { x_nm: 15_000_000, y_nm: 20_000_000 }, "back");
+    let [front, back] = copper_layers(&s)[..] else { panic!("two copper layers") };
+    let layers = view(&s).layers();
+    let silk = layers.iter().find(|layer| layer.purpose == LayerPurpose::Silkscreen && layer.side == Some(Side::Front)).unwrap().id;
+    let notes = layers.iter().find(|layer| layer.purpose == LayerPurpose::User).unwrap().id;
+    let p = |x: i64, y: i64| json!({"x_nm":x,"y_nm":y});
+    apply(&mut s, crate::ADD_DRAWING, json!({"layer":silk,"points":[p(0,30_000_000),p(20_000_000,30_000_000)],"closed":false,"stroke_nm":150_000}));
+    (s, Layers { front, back, silk, notes })
+}
+
+/// The proof set: top copper and top silkscreen at 1:1, then bottom copper fitted and mirrored.
+fn two_pages(s: &Session, layers: &Layers) -> Value {
+    let board = s.project().unwrap().board_target().unwrap().board;
+    json!({"name":"Review set","board":board,"paper":"a4","orientation":"landscape","pages":[
+        {"layers":[layers.front,layers.silk],"side":"top","scale":"1:1",
+            "title_block":{"title":"Top copper and silkscreen","revision":"B","notes":"Actual size"}},
+        {"layers":[layers.back],"side":"bottom","scale":"fit","title_block":{"title":"Bottom copper"}}
+    ]})
+}
+
+/// Edit a print set at the current revision.
+fn set(s: &mut Session, id: Uuid, content: &Value) -> Result<u64, CommandError> {
+    s.apply(SET_PRINT_SET, &json!({"print_set":id,"content":content,"expected_revision":s.revision()}))
+}
+
+/// Export through the public command and decode the returned file.
+fn export(s: &mut Session, id: Uuid) -> Result<(Value, Vec<u8>), CommandError> {
+    let reply = s.execute(EXPORT_PRINT_SET, &json!({"print_set":id}))?;
+    assert_eq!(reply["file"]["encoding"], "base64");
+    let bytes = base64::engine::general_purpose::STANDARD.decode(reply["file"]["contents"].as_str().unwrap()).unwrap();
+    Ok((reply, bytes))
+}
+
+/// The stroking colour operands `set_ink` writes for `rgb`.
+fn ink(rgb: [u8; 3]) -> String {
+    let [r, g, b] = rgb.map(|channel| f64::from(channel) / 255.);
+    format!("{r:.5} {g:.5} {b:.5}")
+}
+
+/// One painted path of a page's vector content, read from the content stream.
+#[derive(Debug)]
+struct Painted {
+    ink: String,
+    width: f64,
+    points: Vec<[f64; 2]>,
+    op: String,
+}
+
+/// Read each painted path with the stroking colour and line width in force when it is painted.
+fn painted(objects: &[&str], page: usize) -> Vec<Painted> {
+    let mut out = Vec::new();
+    let (mut colour, mut width, mut points) = (ink([0, 0, 0]), 0., Vec::new());
+    for line in vector_ink(objects, page).concat().lines() {
+        if let Some(rgb) = line.strip_suffix(" RG") {
+            colour = rgb.to_owned();
+        } else if let Some(w) = line.strip_suffix(" w") {
+            width = w.parse().unwrap();
+        } else if let Some(at) = line.strip_suffix(" m").or_else(|| line.strip_suffix(" l")) {
+            let [x, y] = at.split_whitespace().map(|n| n.parse::<f64>().unwrap()).collect::<Vec<_>>()[..] else { panic!("{line}") };
+            points.push([x, y]);
+        } else if matches!(line, "S" | "B" | "f*") {
+            out.push(Painted { ink: colour.clone(), width, points: std::mem::take(&mut points), op: line.to_owned() });
+        }
+    }
+    out
+}
+
+/// The width and height of the points' bounding box.
+fn extent(points: &[[f64; 2]]) -> [f64; 2] {
+    let span = |axis: usize| {
+        let values = points.iter().map(|point| point[axis]);
+        values.clone().fold(f64::MIN, f64::max) - values.fold(f64::MAX, f64::min)
+    };
+    [span(0), span(1)]
+}
+
+/// The mean X of every point painted in `colour`.
+fn mean_x(paths: &[Painted], colour: &str) -> f64 {
+    let xs: Vec<f64> = paths.iter().filter(|path| path.ink == colour).flat_map(|path| path.points.iter().map(|point| point[0])).collect();
+    assert!(!xs.is_empty(), "nothing painted in {colour}");
+    xs.iter().sum::<f64>() / xs.len() as f64
+}
+
+fn close(actual: f64, expected: f64, what: &str) {
+    assert!((actual - expected).abs() < 1e-3, "{what}: {actual} != {expected}");
+}
+
+/// The two-page proof set: page 1 draws top copper and top silkscreen at actual size, page 2
+/// bottom copper fitted to the paper and mirrored as seen from below; each page's title block
+/// states its side, scale and layers, and the Board Outline frames both.
+#[test]
+fn two_page_set_draws_chosen_layers_at_their_scale_and_mirrors_the_bottom() {
+    let (mut s, layers) = fixture();
+    let content = two_pages(&s, &layers);
+    set(&mut s, ID, &content).unwrap();
+    let revision = s.revision();
+    let (reply, bytes) = export(&mut s, ID).unwrap();
+    assert_eq!(s.revision(), revision, "export edits nothing");
+    assert_eq!(reply["revision"], json!(revision));
+    assert_eq!(reply["file"]["name"], "Print-Review_set.pdf");
+    let fit = AREA[1] / (40. * POINTS_PER_MM);
+    assert_eq!(reply["pages"][0], json!({"title":"Top copper and silkscreen","side":"top","mirrored":false,"scale":"1:1","paper_per_board":1.0}));
+    assert_eq!((&reply["pages"][1]["side"], &reply["pages"][1]["mirrored"], &reply["pages"][1]["scale"]), (&json!("bottom"), &json!(true), &json!("fit")));
+    close(reply["pages"][1]["paper_per_board"].as_f64().unwrap(), fit, "fitted scale");
+
+    let objects = objects(&bytes);
+    let pages = kids(&objects);
+    assert_eq!(pages.len(), 2);
+    assert!(bytes.windows(9).any(|window| window == b"/Outlines"), "page titles are bookmarks");
+    for page in &pages {
+        assert!(objects[page - 1].contains("/MediaBox [0 0 841.89000 595.28000]"), "A4 landscape");
+    }
+    let names: Vec<_> = view(&s).layers().into_iter().map(|layer| (layer.id, layer.name)).collect();
+    let name = |id: Uuid| names.iter().find(|(layer, _)| *layer == id).unwrap().1.clone();
+    let (red, blue, black) = (ink([200, 30, 30]), ink([30, 70, 200]), ink([0, 0, 0]));
+    let middle = 841.89 / 2.;
+
+    // Page 1: actual size. The 30 x 40 mm outline measures 85.039 x 113.386 pt, the 20 mm silk
+    // line 56.693 pt at 0.425 pt wide; top copper only, R1 (x = 5 mm) left of centre.
+    let top = painted(&objects, pages[0]);
+    let frame = &top[top.len() - 1];
+    let outline = &top[top.len() - 2];
+    assert_eq!((frame.width, outline.width, outline.ink.as_str(), outline.op.as_str()), (0.75, 0.5, black.as_str(), "S"));
+    let [width, height] = extent(&outline.points);
+    close(width, 30. * POINTS_PER_MM, "outline width at 1:1");
+    close(height, 40. * POINTS_PER_MM, "outline height at 1:1");
+    assert!(
+        top.iter().any(|path| path.ink == black
+            && (path.width - 0.15 * POINTS_PER_MM).abs() < 1e-4
+            && path.points.len() == 2
+            && (extent(&path.points)[0] - 20. * POINTS_PER_MM).abs() < 1e-3),
+        "the top silkscreen line at actual size: {top:?}"
+    );
+    assert!(top.iter().any(|path| path.ink == red) && !top.iter().any(|path| path.ink == blue));
+    assert!(mean_x(&top, &red) < middle);
+    let text = |page| text_runs(&objects, page).into_iter().map(|(text, _)| text).collect::<Vec<_>>();
+    let top_text = text(pages[0]);
+    for line in [
+        "Top copper and silkscreen".to_owned(),
+        "Project: Print    Print set: Review set    Revision: B".to_owned(),
+        "Page 1 of 2    Top side, viewed from above    Scale 1:1".to_owned(),
+        format!("Layers: {}, {}", name(layers.front), name(layers.silk)),
+        "Notes: Actual size".to_owned(),
+    ] {
+        assert!(top_text.contains(&line), "{line:?} in {top_text:?}");
+    }
+
+    // Page 2: fitted to the drawing area height and mirrored, so R2 (x = 15 mm, right of the
+    // board centre seen from above) is left of the page centre. Only bottom copper and the
+    // outline are drawn: no silkscreen.
+    let bottom = painted(&objects, pages[1]);
+    let outline = &bottom[bottom.len() - 2];
+    let [width, height] = extent(&outline.points);
+    close(height, AREA[1], "fitted outline height");
+    close(width, 30. * POINTS_PER_MM * fit, "fitted outline width");
+    assert!(bottom.iter().any(|path| path.ink == blue) && !bottom.iter().any(|path| path.ink == red));
+    assert_eq!(bottom.iter().filter(|path| path.ink == black).count(), 2, "outline and title frame only");
+    assert!(mean_x(&bottom, &blue) < middle, "mirrored bottom view");
+    let bottom_text = text(pages[1]);
+    for line in [
+        "Bottom copper".to_owned(),
+        format!("Page 2 of 2    Bottom side, viewed from below (mirrored)    Scale fit ({fit:.3}:1)"),
+        format!("Layers: {}", name(layers.back)),
+    ] {
+        assert!(bottom_text.contains(&line), "{line:?} in {bottom_text:?}");
+    }
+    assert!(!bottom_text.iter().any(|line| line.starts_with("Notes:") || line.contains("Revision:")), "{bottom_text:?}");
+}
+
+/// A page naming a layer the board does not have is refused with that layer's ID, and so is a
+/// layer with no Gerber plot; neither refusal edits the project.
+#[test]
+fn missing_or_unplotted_layer_is_refused_with_its_id() {
+    let (mut s, layers) = fixture();
+    let missing = Uuid::from_u128(0xdead_beef);
+    let mut content = two_pages(&s, &layers);
+    content["pages"][1]["layers"] = json!([layers.back, missing]);
+    set(&mut s, ID, &content).expect("layers resolve at export, not when saved");
+    let revision = s.revision();
+    let error = export(&mut s, ID).unwrap_err().to_string();
+    assert!(error.contains(&missing.to_string()) && error.contains("page 2"), "{error}");
+    assert_eq!(s.revision(), revision);
+
+    content["pages"][1]["layers"] = json!([layers.notes]);
+    set(&mut s, ID, &content).unwrap();
+    let error = export(&mut s, ID).unwrap_err().to_string();
+    assert!(error.contains(&layers.notes.to_string()) && error.contains("Assembly notes") && error.contains("no Gerber plot"), "{error}");
+
+    let unknown = export(&mut s, Uuid::from_u128(0x52)).unwrap_err().to_string();
+    assert!(unknown.contains("no print set"), "{unknown}");
+}
+
+/// Exports are reproducible: twice in a session, and in a fresh session after save and reopen,
+/// the bytes are identical and carry no dates.
+#[test]
+fn two_exports_are_byte_identical_across_reopen() {
+    let (mut s, layers) = fixture();
+    let content = two_pages(&s, &layers);
+    set(&mut s, ID, &content).unwrap();
+    let (_, first) = export(&mut s, ID).unwrap();
+    let (_, second) = export(&mut s, ID).unwrap();
+    assert_eq!(first, second);
+    for marker in ["CreationDate", "ModDate"] {
+        assert!(!first.windows(marker.len()).any(|window| window == marker.as_bytes()), "{marker}");
+    }
+    let reopened = decode_documents(&encode_documents(s.snapshot().unwrap()).unwrap()).unwrap();
+    let mut other = Session::default();
+    other.open_snapshot(reopened);
+    assert_eq!(export(&mut other, ID).unwrap().1, first);
+}
+
+/// Change the stored envelope for refusal cases; the normal fixture is command-generated.
+fn replace_entry(documents: &Documents, edit: impl FnOnce(&mut Value)) -> Documents {
+    let mut modified = documents.clone();
+    let mut entry: Value = serde_json::from_slice(&modified[ENTRY_POINT]).unwrap();
+    edit(&mut entry);
+    modified.insert(ENTRY_POINT.to_owned(), serde_json::to_vec(&entry).unwrap());
+    modified
+}
+
+/// A stored set round-trips through both codecs with identical bytes, appears in inspection,
+/// survives Undo and Redo, and removing it restores the set-free bytes and format.
+#[test]
+fn stored_set_round_trips_and_undo_restores_previous_bytes() {
+    let (mut s, layers) = fixture();
+    let empty = encode_documents(s.snapshot().unwrap()).unwrap();
+    let format = |documents: &Documents| serde_json::from_slice::<Value>(&documents[ENTRY_POINT]).unwrap()["format"].clone();
+    assert_ne!(format(&empty), FORMAT);
+    assert!(s.inspect()["project"].get("print_sets").is_none());
+
+    let content = two_pages(&s, &layers);
+    let revision = set(&mut s, ID, &content).unwrap();
+    assert_eq!(set(&mut s, ID, &content).unwrap(), revision, "an unchanged set is no edit");
+    let project = s.snapshot().unwrap();
+    let saved = encode_documents(project.clone()).unwrap();
+    assert_eq!(saved.len(), empty.len());
+    for (path, bytes) in &empty {
+        if path != ENTRY_POINT {
+            assert_eq!(&saved[path], bytes, "{path}");
+        }
+    }
+    let entry: Value = serde_json::from_slice(&saved[ENTRY_POINT]).unwrap();
+    assert_eq!(entry["format"], FORMAT);
+    assert_eq!(entry["print_sets"], json!([{"id":ID,"content":content}]));
+    assert_eq!(s.inspect()["project"]["print_sets"], entry["print_sets"]);
+    let reopened = decode_documents(&saved).unwrap();
+    assert_eq!(reopened.print_sets(), project.print_sets());
+    assert_eq!(encode_documents(reopened).unwrap(), saved);
+    let packed = decode_packed(&encode_packed(project.clone()).unwrap()).unwrap();
+    assert_eq!(packed.project.print_sets(), project.print_sets());
+    assert_eq!(packed.documents, saved);
+    assert!(crate::persistence::encode(project).is_err(), "the legacy single file cannot hold print sets");
+
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert!(s.project().unwrap().print_sets().is_empty());
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), empty);
+    s.apply("edit.redo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), saved);
+
+    let mut amended = content.clone();
+    amended["pages"][1]["scale"] = json!("1:2");
+    set(&mut s, ID, &amended).unwrap();
+    assert_eq!(s.project().unwrap().print_sets()[0].content.pages[1].scale, Scale::Ratio { drawing: 1, board: 2 });
+    let (reply, _) = export(&mut s, ID).unwrap();
+    assert_eq!(reply["pages"][1]["paper_per_board"], json!(0.5));
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), saved);
+    set(&mut s, ID, &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), empty);
+}
+
+/// Only project/81 stores print sets, and it requires a nonempty, valid list for the registered
+/// board; page references stay optional in it.
+#[test]
+fn print_set_envelope_is_required_and_checked() {
+    let (mut s, layers) = fixture();
+    let content = two_pages(&s, &layers);
+    set(&mut s, ID, &content).unwrap();
+    let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+    let refused = |documents: Documents, expected: &str| {
+        let error = decode_documents(&documents).unwrap_err();
+        assert!(error.contains(expected), "{expected:?} in {error}");
+    };
+    refused(
+        replace_entry(&saved, |entry| {
+            entry["format"] = json!("pcbcraft-project/78");
+            entry["page_references"] = json!({"limit":5});
+        }),
+        "print_sets require pcbcraft-project/81",
+    );
+    refused(replace_entry(&saved, |entry| drop(entry.as_object_mut().unwrap().remove("print_sets"))), "requires a nonempty print_sets list");
+    refused(replace_entry(&saved, |entry| entry["print_sets"] = json!([])), "requires a nonempty print_sets list");
+    refused(replace_entry(&saved, |entry| entry["print_sets"][0]["content"]["board"] = json!(Uuid::from_u128(9))), "registered board");
+    refused(replace_entry(&saved, |entry| entry["print_sets"][0]["content"]["pages"][0]["scale"] = json!("0:1")), "scale");
+    refused(replace_entry(&saved, |entry| entry["print_sets"][0]["content"]["extra"] = json!(1)), "unknown field");
+
+    let referenced = replace_entry(&saved, |entry| entry["page_references"] = json!({"limit":5}));
+    let reopened = decode_documents(&referenced).unwrap();
+    assert_eq!(json!(reopened.page_reference_settings()), json!({"limit":5}));
+    let saved_again = encode_documents(reopened).unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&saved_again[ENTRY_POINT]).unwrap()["format"], FORMAT);
+}
+
+/// Malformed print sets are refused without an edit; a ratio too large for the paper is refused
+/// at export with the ratio and paper named, and fit on other paper succeeds.
+#[test]
+fn invalid_sets_and_oversized_ratios_are_refused() {
+    let (mut s, layers) = fixture();
+    let content = two_pages(&s, &layers);
+    let revision = s.revision();
+    let first_layer = content["pages"][0]["layers"][0].clone();
+    let upper = first_layer.as_str().unwrap().to_uppercase();
+    let mut edits: Vec<Box<dyn Fn(&mut Value)>> = vec![
+        Box::new(|v: &mut Value| v["pages"] = json!([])),
+        Box::new(|v: &mut Value| v["name"] = json!("")),
+        Box::new(|v: &mut Value| v["name"] = json!(" Review")),
+        Box::new(|v: &mut Value| v["board"] = json!(Uuid::from_u128(9))),
+        Box::new(|v: &mut Value| v["board"] = json!(Uuid::nil())),
+        Box::new(|v: &mut Value| v["paper"] = json!("a5")),
+        Box::new(|v: &mut Value| v["orientation"] = json!("sideways")),
+        Box::new(|v: &mut Value| v["pages"][0]["side"] = json!("left")),
+        Box::new(|v: &mut Value| v["pages"][0]["layers"] = json!([])),
+        Box::new(move |v: &mut Value| v["pages"][0]["layers"] = json!([first_layer, first_layer])),
+        Box::new(|v: &mut Value| v["pages"][0]["layers"] = json!([Uuid::nil()])),
+        Box::new(move |v: &mut Value| v["pages"][0]["layers"] = json!([upper])),
+        Box::new(|v: &mut Value| v["pages"][0]["title_block"]["title"] = json!("")),
+        Box::new(|v: &mut Value| v["pages"][0]["title_block"]["title"] = json!("Top ")),
+        Box::new(|v: &mut Value| v["pages"][0]["title_block"]["revision"] = Value::Null),
+        Box::new(|v: &mut Value| v["pages"][0]["title_block"]["notes"] = json!("two\nlines")),
+        Box::new(|v: &mut Value| v["pages"][0]["title_block"]["extra"] = json!("x")),
+        Box::new(|v: &mut Value| v["pages"][0]["extra"] = json!(1)),
+    ];
+    for scale in ["0:1", "1:1000", "01:1", "1:1 ", "1", "1:1:1", "FIT", "", "1.5:1"] {
+        edits.push(Box::new(move |v: &mut Value| v["pages"][0]["scale"] = json!(scale)));
+    }
+    for (index, edit) in edits.iter().enumerate() {
+        let mut value = content.clone();
+        edit(&mut value);
+        assert!(set(&mut s, ID, &value).is_err(), "case {index}: {value}");
+        assert_eq!(s.revision(), revision, "case {index}");
+    }
+    assert!(s.apply(SET_PRINT_SET, &json!({"print_set":Uuid::nil(),"content":content,"expected_revision":revision})).is_err());
+    assert!(s.project().unwrap().print_sets().is_empty());
+
+    let mut large = content.clone();
+    large["pages"][0]["scale"] = json!("10:1");
+    set(&mut s, ID, &large).unwrap();
+    let revision = s.revision();
+    let error = export(&mut s, ID).unwrap_err().to_string();
+    assert!(error.contains("10:1") && error.contains("A4") && error.contains("landscape"), "{error}");
+    assert_eq!(s.revision(), revision);
+    let mut fitted = large;
+    fitted["pages"][0]["scale"] = json!("fit");
+    fitted["paper"] = json!("letter");
+    fitted["orientation"] = json!("portrait");
+    set(&mut s, ID, &fitted).unwrap();
+    let (_, bytes) = export(&mut s, ID).unwrap();
+    let objects = objects(&bytes);
+    assert!(objects[kids(&objects)[0] - 1].contains("/MediaBox [0 0 612.00000 792.00000]"), "Letter portrait");
+}

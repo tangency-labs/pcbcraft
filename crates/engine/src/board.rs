@@ -69,6 +69,7 @@ pub mod placement_report;
 pub mod plane_zone;
 pub mod post_machining;
 pub mod power;
+pub mod print_set;
 pub mod projection;
 pub mod query;
 pub mod ratsnest;

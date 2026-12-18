@@ -35,6 +35,7 @@ mod opening_report;
 mod outline_view;
 mod plot;
 mod pours;
+mod print_pdf;
 mod run;
 mod test_netlist;
 mod via_schedule;
