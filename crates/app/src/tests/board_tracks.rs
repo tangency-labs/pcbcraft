@@ -3366,6 +3366,30 @@ fn finish_drc(h: &mut Harness<'_, PcbApp>) {
     panic!("checker did not complete");
 }
 
+#[test]
+fn drc_unfill_revokes_footprint_probe_without_a_revision_change() {
+    let mut h = routable();
+    poured_drag_board(&mut h);
+    click(&mut h, "Analyze");
+    click(&mut h, "Run design rules check");
+    finish_drc(&mut h);
+    h.get_all_by_label_contains("Unconnected · Unrouted connection").next().unwrap().click();
+    h.run();
+    let ctx = h.ctx.clone();
+    let app = h.state_mut();
+    let pcb = app.views.active.id();
+    let board = app.views.active.board.target.unwrap();
+    let revision = app.session.revision();
+    assert!(!app.views.board_highlight_for(pcb, &app.session).is_empty());
+    app.queue_zone_unfill(&ctx, &json!({"board":board.board})).unwrap();
+    assert_eq!(app.session.revision(), revision);
+    assert!(app.views.board_highlight_for(pcb, &app.session).is_empty(), "before polling");
+    h.run();
+    let app = h.state();
+    assert!(app.views.active.board.drc.report().is_none());
+    assert!(app.views.board_highlight_for(pcb, &app.session).is_empty(), "after polling");
+}
+
 /// Inspect › DRC checks the board without editing it and lists its findings; clicking one
 /// frames its objects. An edit removes the result until it is run again.
 #[test]
