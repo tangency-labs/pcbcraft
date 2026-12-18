@@ -395,6 +395,9 @@ pub struct TestPointReport {
     pub purpose: Purpose,
     /// Resolved coordinate origin used for output coordinates.
     pub origin: Resolved,
+    /// Opaque identity of the session opening that collected the report. A later revision
+    /// invalidates the report only within this same opening.
+    pub opening: String,
     /// Session revision at the time the report was collected.
     pub board_revision: u64,
     /// Canonical SHA-256 digest of board inputs for cross-save staleness checks.
@@ -1131,7 +1134,15 @@ pub fn evaluate_probe_access(view: BoardView<'_>, purpose: Purpose, frame: Frame
         return Err("Initialize the board's accepted baseline before exporting test points; its accepted nets are unknown.".into());
     }
     let membership = baseline.map(Baseline::terminal_net_index).unwrap_or_default();
-    let pad_net = |pad| membership.get(&board.component_pin_for(pad)?).copied();
+    // Like the board projection, an unmapped pad inside an internal jumper takes the one accepted
+    // net proven for its connected jumper set. Both maps hold accepted baseline indices only;
+    // board-local net memberships never enter this lookup.
+    let jumpers = super::pad_groups::accepted_jumpers(view);
+    let pad_net = |pad: Pad| {
+        board.component_pin_for(pad).and_then(|pin| membership.get(&pin).copied()).or_else(|| {
+            jumpers.get(&pad.footprint)?.iter().find(|set| set.pads.contains(pad.number.as_str())).map(|set| set.net)
+        })
+    };
     let mut points = Vec::new();
     let mut findings = Vec::new();
     let mut budget = WorkBudget::new(MAX_PROBE_ACCESS_WORK);
@@ -1237,8 +1248,8 @@ pub fn evaluate_probe_access(view: BoardView<'_>, purpose: Purpose, frame: Frame
 }
 
 impl TestPointReport {
-    /// Collect the full read-only test-point report for one board, purpose, and session revision.
-    pub fn collect(view: BoardView<'_>, purpose: Purpose, board_revision: u64, options: ProbeOptions) -> Result<Self, String> {
+    /// Collect the full read-only test-point report for one board, purpose, session opening and revision.
+    pub fn collect(view: BoardView<'_>, purpose: Purpose, opening: String, board_revision: u64, options: ProbeOptions) -> Result<Self, String> {
         let board = &view.project().board;
         if board.baseline.is_none() && !board.footprints().is_empty() {
             return Err("Initialize the board's accepted baseline before exporting test points; its accepted nets are unknown.".into());
@@ -1246,7 +1257,7 @@ impl TestPointReport {
         let origin = view.placement_origin()?;
         let access = evaluate_probe_access(view, purpose, origin.frame(), options)?;
         let board_digest = board_content_digest(view, Some(origin)).map_err(digest_error)?;
-        Ok(Self { board: view.target.board, purpose, origin, board_revision, board_digest, access })
+        Ok(Self { board: view.target.board, purpose, origin, opening, board_revision, board_digest, access })
     }
 
     /// Build the structured report header carried in both the JSON output and command reply.
@@ -1256,6 +1267,7 @@ impl TestPointReport {
             "purpose": purpose_name(self.purpose),
             "units": "mm",
             "origin": self.origin,
+            "opening": self.opening,
             "board_revision": self.board_revision,
             "board_digest": self.board_digest,
             "part_outline": self.access.part_outline,
@@ -1608,7 +1620,52 @@ fn csv_row(output: &mut String, fields: &[&str]) {
     output.push_str("\r\n");
 }
 
+/// Most filesystems limit one path component to 255 bytes.
+const MAX_FILE_NAME_BYTES: usize = 255;
+/// The longest suffix of a returned file name; every prefix leaves room for it.
+const LONGEST_FILE_SUFFIX: &str = "-test-points-raw.csv";
+/// Hexadecimal digits of the full-name hash that a shortened prefix carries.
+const FILE_NAME_HASH_DIGITS: usize = 8;
+
+/// Build the `project-board-purpose` prefix shared by both returned files. Long names are
+/// shortened so even the longest suffix fits one 255-byte path component; a shortened prefix
+/// adds a hash of the full sanitized names so different long names keep different files.
+/// [`file_part`] output is ASCII, so byte lengths and slice boundaries are character boundaries.
+fn file_prefix(project: &str, board: &str, label: &str) -> String {
+    let (project, board) = (file_part(project), file_part(board));
+    let budget = MAX_FILE_NAME_BYTES - LONGEST_FILE_SUFFIX.len() - label.len() - 2;
+    if project.len() + board.len() <= budget {
+        return format!("{project}-{board}-{label}");
+    }
+    let hash = format!("{:x}", Sha256::digest(format!("{project}\0{board}")));
+    let budget = budget - FILE_NAME_HASH_DIGITS - 1;
+    let half = budget / 2;
+    let (keep_project, keep_board) = if project.len() <= half {
+        (project.len(), budget - project.len())
+    } else if board.len() <= budget - half {
+        (budget - board.len(), board.len())
+    } else {
+        (half, budget - half)
+    };
+    format!("{}-{}-{}-{label}", &project[..keep_project], &board[..keep_board], &hash[..FILE_NAME_HASH_DIGITS])
+}
+
+/// True for a lowercase or uppercase 64-digit hexadecimal SHA-256 rendering.
+fn is_sha256_hex(text: &&str) -> bool {
+    text.len() == 64 && text.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 impl Session {
+    /// Identify this session's current opening without exposing its salt. Numeric revisions
+    /// can coincide in sessions that opened the same file independently.
+    fn test_point_report_opening(&self, salt: &Uuid) -> String {
+        let mut digest = Sha256::new();
+        digest.update(b"pcbcraft:test-point-opening:1\0");
+        digest.update(salt.as_bytes());
+        digest.update(self.history_root_revision().to_le_bytes());
+        format!("{:x}", digest.finalize())
+    }
+
     /// Produce the board-scoped command result; a dry run computes the same findings, header
     /// and file names without encoding file contents. Neither mode writes to disk.
     pub(crate) fn test_point_report(&self, params: &Value, include_contents: bool) -> Result<Value, CommandError> {
@@ -1618,9 +1675,16 @@ impl Session {
         let purpose: Purpose = serde_json::from_value(params.get("purpose").cloned().unwrap_or_default())
             .map_err(|error| CommandError::InvalidParams(error.to_string()))?;
         let options = ProbeOptions::parse(params)?;
-        let report = TestPointReport::collect(view, purpose, self.revision, options).map_err(CommandError::Unavailable)?;
-        let label = purpose_name(purpose);
-        let prefix = format!("{}-{}-{label}", file_part(&project.name), file_part(view.name()));
+        let salt = match self.test_point_report_identity.get() {
+            Some(existing) => existing,
+            None => {
+                let fresh = crate::fresh_id()?;
+                self.test_point_report_identity.get_or_init(|| fresh)
+            }
+        };
+        let opening = self.test_point_report_opening(salt);
+        let report = TestPointReport::collect(view, purpose, opening, self.revision, options).map_err(CommandError::Unavailable)?;
+        let prefix = file_prefix(&project.name, view.name(), purpose_name(purpose));
         let raw_csv = params.get("raw_csv").and_then(Value::as_bool) == Some(true);
         let suffix = if raw_csv { "-raw.csv" } else { ".csv" };
         let points = format!("{prefix}-test-points{suffix}");
@@ -1640,8 +1704,11 @@ impl Session {
         }))
     }
 
-    /// Check a saved JSON report or command reply against the current revision and board digest.
-    /// Update its `header.stale` flag; reject reports without valid staleness metadata.
+    /// Check a saved JSON report or command reply and update its `header.stale` flag. Within
+    /// the opening that exported it, any later revision makes the report stale. Across openings,
+    /// including other sessions and reopenings of the same file, only a changed board digest does,
+    /// so revisions this session spent on other projects never stale an unchanged board.
+    /// Reject reports without valid staleness metadata.
     pub fn check_test_point_report_staleness(&self, board: Option<&str>, report: &mut Value) -> Result<bool, CommandError> {
         let project = self.open_project()?;
         let target = project.resolve_board(board)?;
@@ -1654,10 +1721,17 @@ impl Session {
         let recorded = header
             .get("board_digest")
             .and_then(Value::as_str)
-            .filter(|digest| digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .filter(is_sha256_hex)
             .ok_or_else(|| CommandError::InvalidParams("expected a test-point report SHA-256 board_digest".into()))?;
+        let opening = header
+            .get("opening")
+            .and_then(Value::as_str)
+            .filter(is_sha256_hex)
+            .ok_or_else(|| CommandError::InvalidParams("expected a test-point report opening".into()))?;
+        // A session that has not exported a report has no salt, so no report is from this opening.
+        let same_opening = self.test_point_report_identity.get().is_some_and(|salt| opening == self.test_point_report_opening(salt));
         // If the origin is no longer resolvable, None cannot match a previously exported report.
-        let stale = revision < self.revision
+        let stale = (same_opening && revision < self.revision)
             || recorded
                 != board_content_digest(view, view.placement_origin().ok()).map_err(|error| CommandError::Unavailable(digest_error(error)))?;
         header.insert("stale".into(), json!(stale));

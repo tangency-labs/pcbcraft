@@ -8354,6 +8354,9 @@ pub struct Session {
     relation_capture: Option<(board::relations::RelationInput, Option<board::relations::Prepared>)>,
     /// Session-local salt for plane reviews, initialized on demand and never persisted or included in history.
     plane_review_identity: std::sync::OnceLock<uuid::Uuid>,
+    /// Session-local salt for test-point report openings, initialized by the first report and
+    /// never persisted or included in history.
+    test_point_report_identity: std::sync::OnceLock<uuid::Uuid>,
     /// One runtime-only setup review, never retained by authored history snapshots.
     setup_preview: Option<board::setup::preview::CachedPreview>,
     /// One runtime-only annotation review, retained across edits to diagnose stale proposals.
@@ -8403,6 +8406,7 @@ impl Default for Session {
             relation_stage: board::relations::RelationStage::Outer,
             relation_capture: None,
             plane_review_identity: std::sync::OnceLock::new(),
+            test_point_report_identity: std::sync::OnceLock::new(),
             setup_preview: None,
             annotation_preview: None,
             erc: None,

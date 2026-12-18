@@ -565,10 +565,12 @@ counterpart highlight into view without changing zoom. Switching back restores
 the schematic camera. These actions do not modify project data or undo history.
 
 For fixture planning, use the [test-point CSV and JSON command](automation/board-commands.md#test-point-csv-and-json-report)
-on a board with marked pads or vias and an accepted board update. The CSV and
-JSON list the marked test points for the selected purpose with board revision,
-coordinate origin, units, same-side probe clearance and spacing findings, plus
-density findings when enabled. An editor export button is not yet available.
+on a board with marked pads or vias and an accepted board update. The CSV lists
+the marked test points for the selected purpose with their per-row probe gaps.
+The JSON file adds the board revision, coordinate origin, units and the finding
+records for same-side probe clearance and spacing, plus density findings when
+enabled. Save the JSON file when you need this metadata or the findings. An
+editor export button is not yet available.
 
 The **Selection filters** card below Properties limits which supported object
 types can be selected. **All items** toggles them together and **Reset** enables

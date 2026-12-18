@@ -148,12 +148,15 @@ fn test_point_report_runs_in_read_only_sessions() {
         let actual = reader.execute(EXPORT_TEST_POINTS, &request).unwrap();
         assert_eq!(actual["test_points"]["header"]["board_revision"], revision);
         assert_eq!(expected["test_points"]["header"]["board_revision"], session.revision());
-        // Even the generated JSON file repeats the live revision; compare the other content.
+        assert_ne!(actual["test_points"]["header"]["opening"], expected["test_points"]["header"]["opening"]);
+        // Even the generated JSON file repeats the live revision and opening; compare the other content.
         let without_revision = |mut report: Value| {
             report["header"].as_object_mut().unwrap().remove("board_revision");
+            report["header"].as_object_mut().unwrap().remove("opening");
             if let Some(contents) = report["files"][1]["contents"].as_str() {
                 let mut document: Value = serde_json::from_str(contents).unwrap();
                 document["header"].as_object_mut().unwrap().remove("board_revision");
+                document["header"].as_object_mut().unwrap().remove("opening");
                 report["files"][1]["contents"] = json!(document);
             }
             report
@@ -246,6 +249,101 @@ fn test_point_report_does_not_credit_a_via_on_a_short() {
     assert_eq!(points.lines().nth(1).unwrap().split(',').take(3).collect::<Vec<_>>(), ["", "", "via"]);
     let json_doc: Value = serde_json::from_str(files[1]["contents"].as_str().unwrap()).unwrap();
     assert!(json_doc["test_points"][0]["net"].is_null());
+}
+
+/// An unmapped pad inside an internal jumper takes the jumper's one accepted net, as the board
+/// projection does, and so does a marked via whose only pad contact is that pad. Without the
+/// jumper, the same pad and via stay unassigned.
+#[test]
+fn test_point_report_uses_accepted_jumper_membership_for_pads_and_vias() {
+    for jumper in [true, false] {
+        let original = five_nets(NET_NAMES);
+        let board_id = view(&original).target.board;
+        let mut snapshot = original.snapshot().unwrap();
+        let board = Arc::make_mut(&mut Arc::make_mut(&mut snapshot).board);
+        let key = board.footprints()[0].key().unwrap();
+        let definition = Arc::make_mut(board.definitions.get_mut(&key).unwrap());
+        let mut extra = definition.pads[0].clone();
+        extra.number = "3".into();
+        extra.center.y_nm += 10_000_000;
+        definition.pads.push(extra);
+        if jumper {
+            definition.jumper_groups = vec![crate::board::pad_groups::Group { id: "inside".into(), pads: vec!["2".into(), "3".into()] }];
+        }
+        let mut session = Session::default();
+        session.open_snapshot(snapshot);
+        let placement = view(&session).footprints().next().unwrap();
+        let at = placement.pads.iter().find(|pad| pad.number == "3").unwrap().center;
+        let footprint = placement.id.clone();
+        let end = Point { x_nm: at.x_nm, y_nm: at.y_nm + 3_000_000 };
+        let front = copper_layers(&session)[0];
+        route(&mut session, front, &[at, end]).unwrap();
+        apply(&mut session, ADD_VIA, json!({"at":end,"via_diameter_nm":600_000,"via_drill_nm":300_000}));
+        let via = view(&session).vias()[0].id;
+        mark(&mut session, json!({"kind":"pad","footprint":footprint,"pad":"3"}), "assembly", "top");
+        mark(&mut session, json!({"kind":"via","via":via}), "assembly", "top");
+
+        let output = session.execute(EXPORT_TEST_POINTS, &json!({"board":board_id,"purpose":"assembly"})).unwrap();
+        let report = &output["test_points"];
+        assert!(report["findings"].as_array().unwrap().iter().all(|finding| finding["kind"] != "ambiguous_via_net"), "jumper: {jumper}");
+        let csv = report["files"][0]["contents"].as_str().unwrap();
+        let rows: Vec<Vec<_>> = csv.lines().skip(1).map(|row| row.split(',').take(6).collect()).collect();
+        let (index, net) = if jumper { ("1", "ONE") } else { ("", "") };
+        let via = via.to_string();
+        assert_eq!(rows, [vec![index, net, "pad", footprint.as_str(), "R1", "3"], vec![index, net, "via", via.as_str(), "", ""]], "jumper: {jumper}");
+        let document: Value = serde_json::from_str(report["files"][1]["contents"].as_str().unwrap()).unwrap();
+        for row in document["test_points"].as_array().unwrap() {
+            assert_eq!(row["net"], if jumper { json!("ONE") } else { Value::Null }, "jumper: {jumper}");
+            assert_eq!(row["net_index"], if jumper { json!(1) } else { Value::Null }, "jumper: {jumper}");
+        }
+    }
+}
+
+/// Long project and board names are shortened so every returned name, including the raw CSV,
+/// fits one 255-byte path component. Export and dry run return the same names, names that
+/// just fit stay whole, and a hash keeps long names distinct past the shortened prefix.
+#[test]
+fn report_bounds_file_names_for_long_project_and_board_names() {
+    let names = |project: &str, board_name: &str| -> Vec<String> {
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"name":project})).unwrap();
+        apply(&mut session, crate::board::identity::CREATE_BOARD, json!({"name":board_name}));
+        apply(&mut session, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
+        let board = view(&session).target.board;
+        let mut all = Vec::new();
+        for raw_csv in [false, true] {
+            let request = json!({"board":board,"purpose":"fabrication","raw_csv":raw_csv});
+            let full = session.execute(EXPORT_TEST_POINTS, &request).unwrap();
+            let listed: Vec<_> = full["test_points"]["files"].as_array().unwrap().iter().map(|file| file["name"].as_str().unwrap().to_owned()).collect();
+            let mut dry_request = request;
+            dry_request["dry_run"] = json!(true);
+            let dry = session.execute(EXPORT_TEST_POINTS, &dry_request).unwrap();
+            assert_eq!(dry["test_points"]["files"], json!([{"name":listed[0]},{"name":listed[1]}]));
+            all.extend(listed);
+        }
+        all
+    };
+    let short = names("Probe fixture", "Main");
+    let stem = "Probe_fixture-Main-fabrication-test-points";
+    assert_eq!(short, [format!("{stem}.csv"), format!("{stem}.json"), format!("{stem}-raw.csv"), format!("{stem}.json")]);
+
+    let (project, board) = ("P".repeat(111), "B".repeat(111));
+    let exact = names(&project, &board);
+    assert_eq!(exact[2], format!("{project}-{board}-fabrication-test-points-raw.csv"));
+    assert_eq!(exact[2].len(), 255);
+
+    let project = "P".repeat(200);
+    let long = names(&project, &"B".repeat(200));
+    let other = names(&project, &format!("{}C", "B".repeat(199)));
+    for name in long.iter().chain(&other) {
+        assert!(name.len() <= 255, "{} bytes: {name}", name.len());
+    }
+    assert_eq!(long[2].len(), 255);
+    assert!(long[0].starts_with(&"P".repeat(100)) && long[0].ends_with("-fabrication-test-points.csv"));
+    assert!(long[2].ends_with("-fabrication-test-points-raw.csv"));
+    assert_eq!(long[0].strip_suffix(".csv"), long[1].strip_suffix(".json"));
+    assert_ne!(long[0], other[0]);
+    assert_ne!(long[1], other[1]);
 }
 
 /// The exact copper-walk budget is accepted; adding one track refuses both report modes only
@@ -799,6 +897,8 @@ fn report_staleness_rejects_malformed_input() {
         json!({"test_points":{"header":false}}),
         json!({"header":{"board_revision": "current"}}),
         json!({"test_points":{"header":{"board_revision": 0, "board_digest": "bad"}}}),
+        json!({"header":{"board_revision": 0, "board_digest": "0".repeat(64)}}),
+        json!({"header":{"board_revision": 0, "board_digest": "0".repeat(64), "opening": "current"}}),
     ] {
         let before = report.clone();
         assert!(matches!(session.check_test_point_report_staleness(Some(&board.to_string()), &mut report), Err(CommandError::InvalidParams(_))));
@@ -806,8 +906,59 @@ fn report_staleness_rejects_malformed_input() {
     }
 }
 
-/// Unchanged native round trips stay fresh; a changed courtyard or accepted membership is stale
-/// even when checking from a fresh session whose revision has not advanced past the export.
+/// Revision advances stale a report only within the opening that exported it. Reopening the
+/// unchanged board in the same session keeps an earlier report fresh, while edits that restore
+/// the same board inputs in the current opening still stale its own report.
+#[test]
+fn report_revision_staleness_is_limited_to_the_exporting_opening() {
+    let (mut session, board) = board_with_u1();
+    let board = board.to_string();
+    let request = json!({"board":board,"purpose":"assembly"});
+    let set_origin = |session: &mut Session, x_nm: i64| {
+        apply(session, SET_PLACEMENT_ORIGIN, json!({"board":board,"origin":{"kind":"point","x_nm":x_nm,"y_nm":0}}));
+    };
+    set_origin(&mut session, 1_000_000);
+    let mut earlier = session.execute(EXPORT_TEST_POINTS, &request).unwrap();
+    let opening = |report: &Value| report["test_points"]["header"]["opening"].as_str().unwrap().to_owned();
+    assert_eq!(opening(&earlier).len(), 64);
+    assert_eq!(opening(&earlier), opening(&session.execute(EXPORT_TEST_POINTS, &request).unwrap()));
+
+    let snapshot = session.snapshot().unwrap();
+    session.open_snapshot(snapshot);
+    assert!(session.revision() > earlier["test_points"]["header"]["board_revision"].as_u64().unwrap());
+    assert!(!session.check_test_point_report_staleness(Some(&board), &mut earlier).unwrap());
+    assert_eq!(earlier["test_points"]["header"]["stale"], false);
+
+    let mut current = session.execute(EXPORT_TEST_POINTS, &request).unwrap();
+    assert_ne!(opening(&current), opening(&earlier));
+    set_origin(&mut session, 2_000_000);
+    set_origin(&mut session, 1_000_000);
+    let again = session.execute(EXPORT_TEST_POINTS, &request).unwrap();
+    assert_eq!(again["test_points"]["header"]["board_digest"], current["test_points"]["header"]["board_digest"]);
+    assert!(session.check_test_point_report_staleness(Some(&board), &mut current).unwrap());
+    assert_eq!(current["test_points"]["header"]["stale"], true);
+    // The report from the earlier opening has the same board inputs and stays fresh.
+    assert!(!session.check_test_point_report_staleness(Some(&board), &mut earlier).unwrap());
+}
+
+/// A session that exported a report of another project and edited it past `revision`.
+fn session_past(revision: u64) -> Session {
+    let mut busy = Session::default();
+    busy.apply("project.new", &json!({"create_board":true})).unwrap();
+    apply(&mut busy, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
+    let board = view(&busy).target.board;
+    busy.execute(EXPORT_TEST_POINTS, &json!({"board":board,"purpose":"assembly"})).unwrap();
+    let mut x_nm = 0;
+    while busy.revision() <= revision {
+        x_nm += 1;
+        apply(&mut busy, SET_PLACEMENT_ORIGIN, json!({"board":board,"origin":{"kind":"point","x_nm":x_nm,"y_nm":0}}));
+    }
+    busy
+}
+
+/// Unchanged native round trips stay fresh; a changed courtyard or accepted membership is stale.
+/// Both hold in a fresh session whose revision has not advanced past the export and in a
+/// session whose revision has, after it edited another project.
 #[test]
 fn report_staleness_covers_geometry_and_membership_after_reopen() {
     let mut original = five_nets(NET_NAMES);
@@ -839,12 +990,20 @@ fn report_staleness_covers_geometry_and_membership_after_reopen() {
             }
             _ => {}
         }
-        let mut reopened = Session::default();
-        reopened.open_snapshot(decode_documents(&encode_documents(snapshot).unwrap()).unwrap());
-        let mut old = exported.clone();
-        assert!(old["test_points"]["header"]["board_revision"].as_u64().unwrap() >= reopened.revision());
-        assert_eq!(reopened.check_test_point_report_staleness(Some(&board_id.to_string()), &mut old).unwrap(), change != "none", "{change}");
-        assert_eq!(old["test_points"]["header"]["stale"], change != "none");
+        let documents = encode_documents(snapshot).unwrap();
+        let export_revision = exported["test_points"]["header"]["board_revision"].as_u64().unwrap();
+        let reopen = |busy: bool| {
+            let mut reopened = if busy { session_past(export_revision) } else { Session::default() };
+            reopened.open_snapshot(decode_documents(&documents).unwrap());
+            assert_eq!(reopened.revision() > export_revision, busy, "{change}");
+            let mut old = exported.clone();
+            let stale = reopened.check_test_point_report_staleness(Some(&board_id.to_string()), &mut old).unwrap();
+            assert_eq!(stale, change != "none", "{change} busy: {busy}");
+            assert_eq!(old["test_points"]["header"]["stale"], change != "none", "{change} busy: {busy}");
+            reopened
+        };
+        reopen(true);
+        let mut reopened = reopen(false);
         if change == "membership" {
             let current = reopened.execute(EXPORT_TEST_POINTS, &request).unwrap();
             let point_net = |report: &Value| -> Option<String> {
