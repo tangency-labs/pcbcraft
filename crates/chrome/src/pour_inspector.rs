@@ -257,20 +257,19 @@ fn paint_islands(painter: &egui::Painter, islands: &[FillMesh], projection: Over
             continue;
         }
         let len = island.vertices.len() as u32;
-        let mut mesh = egui::Mesh::default();
-        mesh.vertices = island
-            .vertices
-            .iter()
-            .map(|&pt| egui::epaint::Vertex { pos: projection.map(pt), uv: egui::epaint::WHITE_UV, color })
-            .collect();
-        mesh.indices.reserve(island.triangles.len() * 3);
+        let mut indices = Vec::with_capacity(island.triangles.len() * 3);
         for &[a, b, c] in &island.triangles {
             if a < len && b < len && c < len {
-                mesh.indices.extend_from_slice(&[a, b, c]);
+                indices.extend_from_slice(&[a, b, c]);
             }
         }
-        if !mesh.indices.is_empty() {
-            painter.add(egui::Shape::mesh(mesh));
+        if !indices.is_empty() {
+            let vertices = island
+                .vertices
+                .iter()
+                .map(|&pt| egui::epaint::Vertex { pos: projection.map(pt), uv: egui::epaint::WHITE_UV, color })
+                .collect();
+            painter.add(egui::Shape::mesh(egui::Mesh { indices, vertices, ..Default::default() }));
         }
     }
 }
