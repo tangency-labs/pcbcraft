@@ -1535,6 +1535,11 @@ pub(crate) mod command {
 
         /// A zone-fed net with its board outline, poured zone and pads resolved.
         pub(crate) fn zone_fed_net() -> (crate::Session, Value, Value, Value) {
+            zone_strips(&[(200_000, 17_000_000)])
+        }
+
+        /// Pour horizontal strips across the fixture's row of pads.
+        fn zone_strips(strips: &[(i64, i64)]) -> (crate::Session, Value, Value, Value) {
             let mut session = routed_fixture();
             let board = view(&session).target.board;
             let layer = copper_layers(&session)[0];
@@ -1552,17 +1557,42 @@ pub(crate) mod command {
                         "closed":true,"expected_revision":session.revision()}),
                 )
                 .unwrap();
-            session
-                .apply(
-                    crate::board::zones::ADD_ZONE,
-                    &json!({"board":board,"layer":layer,"points":[
-                        {"x_nm":200_000,"y_nm":1_000_000},{"x_nm":17_000_000,"y_nm":1_000_000},
-                        {"x_nm":17_000_000,"y_nm":3_000_000},{"x_nm":200_000,"y_nm":3_000_000}],
-                        "net":net_uuid,"expected_revision":session.revision()}),
-                )
-                .unwrap();
+            for &(left, right) in strips {
+                session
+                    .apply(
+                        crate::board::zones::ADD_ZONE,
+                        &json!({"board":board,"layer":layer,"points":[
+                            {"x_nm":left,"y_nm":1_000_000},{"x_nm":right,"y_nm":1_000_000},
+                            {"x_nm":right,"y_nm":3_000_000},{"x_nm":left,"y_nm":3_000_000}],
+                            "net":net_uuid,"expected_revision":session.revision()}),
+                    )
+                    .unwrap();
+            }
             session.apply(REFILL_ZONES, &json!({"board":board})).unwrap();
             (session, source, load, target)
+        }
+
+        /// The strips share only fill, not a pad or any routed object. The third pad is isolated.
+        #[test]
+        fn overlapping_fills_join_pins_before_reachability_and_island_reporting() {
+            let (mut session, left, isolated, target) = zone_strips(&[(200_000, 5_000_000), (4_000_000, 10_000_000)]);
+            let (_, pads, _) = net_pads(&session);
+            let middle = &pads[1].1;
+            let layer = copper_layers(&session)[0];
+            let mut zones: Vec<_> = view(&session).zones().iter().map(|zone| zone.id).collect();
+            zones.sort();
+            assert_eq!(zones.len(), 2);
+            let fills: Vec<_> = zones.iter().map(|id| (*id, layer, 0)).collect();
+            let pin = |pad: &Value| format!("{}:{}", pad["footprint"].as_str().unwrap(), pad["pad"].as_str().unwrap());
+            let mut pins = [pin(&left), pin(middle)];
+            pins.sort();
+
+            let reply = drop_query(&mut session, &target, &isolated, &[(left.clone(), "0.5")]).unwrap();
+            assert_eq!(reply["voltage_drop"]["islands"], json!([{"pins":pins,"objects":zones,"fills":fills}]));
+            let reply = drop_query(&mut session, &target, &left, &[(isolated.clone(), "0.5")]).unwrap();
+            assert_eq!(reply["voltage_drop"]["islands"], json!([{"pins":[pin(&isolated)],"objects":[],"fills":[]}]));
+            let reply = drop_query(&mut session, &target, &left, &[(middle.clone(), "0.5")]).unwrap();
+            assert_eq!(reply["voltage_drop"]["status"], "calculated");
         }
 
         /// A zone-fed path is one equipotential node: the drop is exactly zero and

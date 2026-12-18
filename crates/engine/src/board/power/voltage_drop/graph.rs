@@ -23,7 +23,7 @@ use crate::{
     },
     schematic::Point,
 };
-use pcbcraft_geometry::planar::Regions;
+use pcbcraft_geometry::planar::{Operation, Regions};
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
@@ -719,9 +719,23 @@ pub(crate) fn topology_in(
     // Zone islands join their contacted copper at zero resistance. A contacted
     // track with no endpoint inside the island crosses it, which the ideal-node
     // model cannot place, so it becomes a named reason.
+    let mut retained: Vec<(Uuid, Uuid, &Regions, usize)> = Vec::new();
     for (zone, island, contacts) in zone_joins {
         let zone_node = builder.node(NodeKey::Zone { zone: zone.id, layer: zone.layer, island });
         let Some(record) = zone.islands.get(island) else { continue };
+        // Match fill::join_contacts for direct overlaps on this net. Its final physical
+        // roots also include resistive routes, so using those roots here would short them.
+        for &(id, layer, region, node) in &retained {
+            if layer == zone.layer && id != zone.id {
+                let overlap = region
+                    .boolean(&record.region, Operation::Intersection)
+                    .map_err(|err| CommandError::Unavailable(format!("Join zones {id} and {}: {err}", zone.id)))?;
+                if !overlap.is_empty() {
+                    builder.join(node, zone_node);
+                }
+            }
+        }
+        retained.push((zone.id, zone.layer, &record.region, zone_node));
         for contact in contacts {
             let item = &geometry.items[contact];
             match item.kind {
