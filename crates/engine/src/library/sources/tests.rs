@@ -136,7 +136,98 @@ fn check_split_rival(distinct: bool) {
 }
 
 #[test]
+fn offline_restore_rejects_a_rival_that_also_conflicts_with_the_live_catalog() {
+    let mut good = resistor_documents();
+    let mut bad = good.clone();
+    let provider = git(Documents::from([
+        ("library.json".into(), good["library.json"].clone()),
+        ("symbols/resistor.json".into(), good.remove("symbols/resistor.json").unwrap()),
+    ]));
+    for path in ["symbols/resistor.json", "parts/resistor.json"] {
+        let mut record: Value = serde_json::from_str(&bad[path]).unwrap();
+        record["name"] = json!("Rival");
+        bad.insert(path.into(), record.to_string());
+    }
+    let mut session = Session::default();
+    session.install_library_source("provider", provider).unwrap();
+    let mut deferred = BTreeMap::from([("good".into(), git(good)), ("bad".into(), git(bad))]);
+    let errors = session.restore_git_sources(&mut deferred);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors["bad"].contains("Conflicting"));
+    assert!(!session.libraries().source_items("good").is_empty());
+    assert!(session.libraries().source_items("bad").is_empty());
+}
+
+#[test]
+fn offline_restore_rechecks_incompatible_fields_before_missing_footprints() {
+    for library in ["parts-demo", "other-demo"] {
+        let mut bad = resistor_documents();
+        bad.remove("footprints/resistor-0603.json");
+        let mut category: Value = serde_json::from_str(&bad["categories/resistor.json"]).unwrap();
+        category["id"] = json!("incompatible");
+        category["fields"]["pcbcraft:resistance"]["value_type"] = json!({"type":"quantity","quantity":"voltage","unit":"V"});
+        bad.insert("categories/resistor.json".into(), category.to_string());
+        let mut part: Value = serde_json::from_str(&bad["parts/resistor.json"]).unwrap();
+        part["id"] = json!("broken");
+        part["category"]["definition"]["id"] = json!("incompatible");
+        part["packages"]["0603"]["footprint"]["id"] = json!("missing");
+        bad.insert("parts/resistor.json".into(), part.to_string());
+        for text in bad.values_mut() {
+            *text = text.replace("parts-demo", library);
+        }
+        let good = git(resistor_documents());
+        let bad = git(bad);
+        assert!(good.git_rivals()(&bad));
+        let mut session = Session::default();
+        assert!(session.install_library_source("bad", bad.clone()).unwrap_err().to_string().contains("Unavailable Footprint"));
+        let mut deferred = BTreeMap::from([("good".into(), good), ("bad".into(), bad)]);
+        let errors = session.restore_git_sources(&mut deferred);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors["bad"].contains("Conflicting type definitions"));
+        assert!(!session.libraries().source_items("good").is_empty());
+    }
+}
+
+#[test]
+fn offline_restore_excludes_assertion_rivals_without_git_history() {
+    let mut good = resistor_documents();
+    let mut assertion = lifecycle::Assertion {
+        format: lifecycle::FORMAT.into(),
+        address: Reference { library: "parts-demo".into(), id: "drawing-assessment".into(), revision: 1 },
+        target: Key { library: "parts-demo".into(), kind: Kind::Symbol, id: "resistor".into(), revision: 1 },
+        scheme: lifecycle::Policy::standard().scheme,
+        state: "draft".into(),
+        reason: "Pending review".into(),
+        provenance: lifecycle::Provenance { publisher: "Parts demo".into() },
+    };
+    let path = "lifecycle-assertions/drawing-assessment.r1.json";
+    good.insert(path.into(), assertion.encode().unwrap());
+    let mut bad = good.clone();
+    assertion.reason = "Different review".into();
+    bad.insert(path.into(), assertion.encode().unwrap());
+    bad.remove("footprints/resistor-0603.json");
+    let good = git(good);
+    let bad = git(bad);
+    assert!(good.git_rivals()(&bad));
+    let mut deferred = BTreeMap::from([("good".into(), good), ("bad".into(), bad)]);
+    let mut session = Session::default();
+    let errors = session.restore_git_sources(&mut deferred);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors["bad"].contains("Conflicting Git lifecycle assertion"));
+    assert!(!session.libraries().source_items("good").is_empty());
+}
+
+#[test]
 fn offline_restore_rechecks_rivals_after_pruning_a_broken_provider() {
+    check_broken_provider(false);
+}
+
+#[test]
+fn offline_restore_prunes_a_broken_provider_despite_an_earlier_dispute() {
+    check_broken_provider(true);
+}
+
+fn check_broken_provider(dispute: bool) {
     let mut good = resistor_documents();
     let provider = git(Documents::from([
         ("library.json".into(), good["library.json"].clone()),
@@ -158,10 +249,21 @@ fn offline_restore_rechecks_rivals_after_pruning_a_broken_provider() {
     part["id"] = json!("broken");
     part["symbol"]["id"] = json!("missing");
     alt.insert("parts/broken.json".into(), part.to_string());
-    let mut deferred: BTreeMap<String, _> = BTreeMap::from([("alt".into(), git(alt)), ("bad".into(), git(bad)), ("good".into(), git(good))]);
+    let mut deferred: BTreeMap<String, _> = BTreeMap::from([("bad".into(), git(bad)), ("good".into(), git(good))]);
+    if dispute {
+        footprint["id"] = json!("disputed");
+        alt.insert("footprints/disputed.json".into(), footprint.to_string());
+        footprint["name"] = json!("Other footprint");
+        let other =
+            Documents::from([("library.json".into(), alt["library.json"].clone()), ("footprints/disputed.json".into(), footprint.to_string())]);
+        deferred.insert("other".into(), git(other));
+    }
+    deferred.insert("alt".into(), git(alt));
     let mut session = Session::default();
-    assert_eq!(session.restore_git_sources(&mut deferred).len(), 3);
-    assert_eq!(deferred.len(), 3);
+    if !dispute {
+        assert_eq!(session.restore_git_sources(&mut deferred).len(), 3);
+        assert_eq!(deferred.len(), 3);
+    }
     session.install_library_source("provider", provider).unwrap();
     let errors = session.restore_git_sources(&mut deferred);
     assert_eq!(errors.len(), 2, "{errors:?}");
