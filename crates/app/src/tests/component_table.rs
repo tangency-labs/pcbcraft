@@ -246,6 +246,8 @@ fn named_cell_and_replacement_targets_edit_the_chosen_column() {
     let mut h = editor();
     let ctx = h.ctx.clone();
     h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    h.state_mut().automation.observing = true;
+    h.run();
     open(&mut h);
     let rows = h.state().session.project().unwrap().component_rows();
     let part = rows.iter().find(|row| row.reference == "R2").unwrap();
