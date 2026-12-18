@@ -197,10 +197,11 @@ impl Capture {
 
     /// Append standalone legend and mask markings and the vias left open in the mask, then
     /// index only the opening envelopes.
+    /// Legend closer than `clearance_nm` to an opening, or touching it, is a finding.
     /// Unresolved openings are reported as silkscreen findings only when there is legend to
     /// check; they are retained for the solder mask sliver check either way.
-    pub(super) fn finish(self, view: BoardView<'_>, found: &mut Findings) -> Check {
-        let (errors, check) = self.resolve(view);
+    pub(super) fn finish(self, view: BoardView<'_>, clearance_nm: i64, found: &mut Findings) -> Check {
+        let (errors, check) = self.resolve(view, clearance_nm);
         for error in errors {
             found.push(error);
         }
@@ -209,7 +210,7 @@ impl Capture {
 
     /// [`Self::finish`], returning the findings it would push before any ink is compared: the
     /// unresolved setup and aperture errors, listed only when the board has legend ink.
-    pub(super) fn resolve(mut self, view: BoardView<'_>) -> (Vec<Violation>, Check) {
+    pub(super) fn resolve(mut self, view: BoardView<'_>, clearance_nm: i64) -> (Vec<Violation>, Check) {
         for drawing in view.drawings() {
             let Some(layer) = self.layers.iter().find(|layer| layer.id == drawing.layer) else { continue };
             let Some(side) = layer.side.map(face) else { continue };
@@ -252,14 +253,7 @@ impl Capture {
             Vec::new()
         };
         let trees = self.openings.each_ref().map(|openings| Tree::new(openings.iter().map(|shape| shape.contour.bounds()).collect()));
-        let check = Check {
-            ink: self.ink.into_iter(),
-            openings: self.openings,
-            trees,
-            current: None,
-            clearance: view.silkscreen().pad_clearance_nm as f64,
-            incomplete,
-        };
+        let check = Check { ink: self.ink.into_iter(), openings: self.openings, trees, current: None, clearance: clearance_nm as f64, incomplete };
         (errors, check)
     }
 }

@@ -1,0 +1,19 @@
+{
+  "format": "pcbcraft-model/1",
+  "library": "pcbcraft-demos",
+  "id": "bme280",
+  "revision": 1,
+  "name": "bme280",
+  "license": "MIT OR Apache-2.0",
+  "source": {
+    "kind": "original",
+    "reference": "PCBcraft Sensor Node",
+    "locator": "Simplified colored package for visualization"
+  },
+  "redistribution": "allowed",
+  "geometry": {
+    "kind": "step",
+    "sha256": "28324f82c80d6ea9228ae3ce7373c71ef2bc2ce0d1335c1f3a6a514dce0c7dda",
+    "size_bytes": 78469
+  }
+}

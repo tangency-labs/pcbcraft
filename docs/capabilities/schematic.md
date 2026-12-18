@@ -56,6 +56,10 @@
 - Modify menu and canvas context menu Align and Distribute line up or space selected symbols on the grid in one undo step,
   moving ground stubs with their symbols, sliding T-junctions along rails and refusing connectivity
   changes unless MCP allows them. See [align and distribute symbols](../schematic/align-distribute.md).
+- **Label Pins…** in the Modify menu and the symbol's context menu, and `schematic.label_pins`, add a
+  short wire and a local, global or hierarchical label to many pins of one symbol in one undo step.
+  Connected, no-connect and blocked pins are left alone and names that join nets are listed. See
+  [label pins](../schematic/label-pins.md).
 - `schematic.place_fields` (MCP) moves reference and value text that covers parts, pins, wires,
   labels or other text to a clear spot around its symbol in one undo step, and reports text with no
   clear spot; `dry_run` previews it. See [place symbol fields](../schematic/place-fields.md).
@@ -157,15 +161,19 @@
 
 - [`annotate.preview` and `annotate.apply`](../schematic/annotation.md) in the engine and live/headless MCP, with
   sheet, project or part-instance scope, Browser page order, selectable within-sheet traversal and part-center or
-  designator-anchor ordering, lock-aware gap filling or full renumbering of unlocked parts, per-sheet start numbers
+  designator-anchor ordering, lock-aware gap filling, full renumbering of unlocked parts or [duplicate-only
+  repair](../schematic/annotation.md#repair-duplicate-references) (`options.reset_duplicates`), per-sheet start numbers
   and literal suffixes, start-collision and duplicate diagnostics, stale-token refusal and one-step undo.
 - **Analyze → Annotate** [review](../schematic/annotation.md#review-in-the-editor) for the project, the current
-  sheet or the parts selected on the canvas, with ordering, reference point, renumbering and per-sheet numbering controls, listing proposed designators
-  and diagnostics and applying them as one undo step.
+  sheet or the parts selected on the canvas, with ordering, reference point, renumbering, duplicate-repair
+  (**Reset duplicates only**, also opened from the duplicate-reference notice) and per-sheet numbering controls,
+  listing proposed designators and diagnostics and applying them as one undo step.
+- [Placed footprints follow new designators](../schematic/annotation.md#what-changes-on-an-existing-pcb)
+  without an Update PCB step.
 
 ### Remaining scope
 
-- Sheet-set scope, duplicate repair, repeated block occurrences, ranges and board-position annotation
+- Sheet-set scope, repeated block occurrences, ranges and board-position annotation
   remain in [#45](https://github.com/tangency-labs/pcbcraft/issues/45).
 
 ## Sheet split and merge
@@ -192,11 +200,12 @@
 
 ## Implementation notes
 
-The engine can produce a [vector schematic PDF](../manufacturing/schematic-pdf.md) of one sheet
+**File → Export Schematic PDF…** and `schematic.export_pdf` produce a
+[vector schematic PDF](../manufacturing/schematic-pdf.md) of one sheet
 or all project sheets in hierarchy order, with searchable text at each sheet's
 saved paper size. A project PDF includes hierarchy bookmarks and internal
 sheet and net navigation links. Monochrome and colour print styles are
-independent of the editor theme. There is no export action in the UI or MCP yet.
+independent of the editor theme.
 
 [Intentional no-connect markers](../schematic/no-connect-markers.md) attach to logical part
 terminals and open wire ends through Q, Capture and context actions. They follow

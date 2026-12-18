@@ -60,11 +60,12 @@ impl ProjectFiles {
         let Some(StandInSave { snapshot, previous, format, send }) = self.stand_in.as_mut().and_then(|stand_in| stand_in.pending.take()) else {
             return;
         };
-        let result = match previous {
-            Some(previous) if format.is_none() => native::save(snapshot, Some(previous), None),
-            previous => native::save_new(snapshot, previous.as_ref(), format.unwrap_or_default(), path),
-        };
-        let _ = send.send(result);
+        if previous.is_some() && format.is_none() {
+            native::history::save_and_report(snapshot, previous, None, send, || {});
+        } else {
+            let result = native::save_new(snapshot, previous.as_ref(), format.unwrap_or_default(), path);
+            let _ = send.send(result);
+        }
     }
 
     /// End the waiting save as a dismissed picker (`None`) or a failure with that message.

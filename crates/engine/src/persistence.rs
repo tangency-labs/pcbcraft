@@ -45,8 +45,10 @@ pub use packed::{
 };
 pub use power_migration::migrate_power_markers;
 mod retention;
+mod template;
 pub(crate) use power_migration::reject_duplicate_json_keys;
 pub use retention::retain_unchanged_documents;
+pub use template::start_from_template;
 
 /// Prepare an opened native project for current bundled addresses without touching source bytes.
 /// Raw codecs remain byte-preserving for journal validation and other migrations. Hosts retain
@@ -949,7 +951,6 @@ fn validate_with_hierarchy(
     // Components have their own ID namespace. Placement/wire/footprint IDs retain the old namespace.
     let mut component_ids = BTreeSet::new();
     let mut references = BTreeSet::new();
-    let mut shown = BTreeSet::new();
     let mut components = BTreeMap::new();
     for record in records {
         if record.pin_functions.is_some() {
@@ -984,9 +985,6 @@ fn validate_with_hierarchy(
         }
         crate::schematic::check_reference(&record.reference)?;
         crate::schematic::check_value(&record.value)?;
-        if !shown.insert(record.reference.clone()) {
-            return Err("two components show the same reference".to_owned());
-        }
         let metadata = record.metadata.unwrap_or_default();
         metadata.validate()?;
         if record.simulation_source.is_some() && !definition.simulation.as_ref().is_some_and(|binding| binding.model.is_source()) {
@@ -1197,7 +1195,9 @@ fn validate_with_hierarchy(
         board: Arc::new(layout),
         named_graph: Arc::default(),
         asset_payloads: Arc::default(),
+        linked_steps: Arc::default(),
         model_storage: Arc::default(),
+        rejected_model_assets: Arc::default(),
         board_graphics: Arc::default(),
         board_fill: Arc::default(),
         via_contacts: Arc::default(),
@@ -1209,6 +1209,7 @@ fn validate_with_hierarchy(
         net_classes: Arc::default(),
         parameters: Arc::default(),
         assembly_profiles: Arc::default(),
+        local_library: Arc::default(),
         lifecycle: Arc::default(),
         output_recipes: Arc::default(),
         simulation_setups: Arc::default(),
@@ -1598,8 +1599,8 @@ mod tests {
         assert!(error(&|d| d["symbol_definitions"][0]["library"] = json!("Bad Library")).contains("library ID"));
     }
 
-    /// Part instance fields and unit rotation survive a save, while invalid rotations and
-    /// duplicate component references are refused.
+    /// Part instance fields and unit rotation survive a save, invalid rotations are refused,
+    /// and duplicate displayed component references open with the duplicate reported.
     #[test]
     fn rotation_and_edited_fields_round_trip() {
         let mut session = fixture();
@@ -1621,7 +1622,11 @@ mod tests {
         let bad_rotation = text.replace("\"rotation\":180", "\"rotation\":45");
         assert!(decode(bad_rotation.as_bytes()).unwrap_err().contains("rotation"));
         let duplicate = text.replace("\"reference\":\"D7\"", "\"reference\":\"R1\"");
-        assert!(decode(duplicate.as_bytes()).unwrap_err().contains("same reference"));
+        let loaded = decode(duplicate.as_bytes()).unwrap();
+        assert_eq!(
+            loaded.duplicate_references(),
+            vec![crate::annotation::DuplicateReference { reference: "R1".into(), part_instances: vec!["component-2".into(), "component-3".into()] }]
+        );
     }
 
     /// Reopen retains IDs and wiring. Moving a symbol edits exactly one record and shares connectivity.
@@ -1794,7 +1799,8 @@ mod tests {
         let valid: serde_json::Value = serde_json::from_slice(CURRENT_FIXTURE).unwrap();
         for (path, value) in [
             ("/components/1/id", json!(2)),
-            ("/components/1/reference", json!("R1")),
+            ("/components/1/reference", json!("R 1")),
+            ("/components/1/reference_number", json!(0)),
             ("/sheet/symbols/0/component", json!(999)),
             ("/sheet/symbols/1/component", json!(2)),
             ("/sheet/symbols/0/unit", json!("missing")),

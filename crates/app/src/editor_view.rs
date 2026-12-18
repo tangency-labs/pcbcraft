@@ -446,6 +446,9 @@ pub(super) struct BoardState {
     /// View-scoped, disposable geometry report and native worker.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) reference_check: crate::board_reference_check::State,
+    /// The comparison with an earlier copy of the project.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) compare: crate::board_compare::State,
     /// A request-local voltage-drop trial and result, tied to this board view.
     pub(super) voltage_drop: crate::board_voltage_drop::Card,
     /// The view-only ruler and whether its tool is armed.

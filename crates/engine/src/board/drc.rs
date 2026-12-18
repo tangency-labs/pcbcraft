@@ -262,6 +262,10 @@ pub enum Kind {
     /// The optional solder mask sliver rule could not resolve or measure an opening, so the
     /// check is incomplete.
     MaskSliverUnavailable,
+    /// Two nets run side by side, closer than a saved limit's gap, for longer than it allows.
+    ParallelRun,
+    /// A saved parallel run limit names a net class that no longer exists, so it was not checked.
+    ParallelRunUnavailable,
     RuleArea,
 }
 
@@ -290,8 +294,8 @@ pub struct Violation {
     pub message: String,
     pub at: Point,
     pub items: Vec<String>,
-    /// Conflicting memberships for short findings, or the one membership of an unconnected
-    /// finding when it resolves; absent from other kinds. Copper item references above and
+    /// Conflicting memberships for short findings, the one membership of an unconnected finding
+    /// when it resolves, or the two nets of a parallel run; absent from other kinds. Copper item references above and
     /// logical terminals here belong to the checked board snapshot.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub nets: Vec<ShortNet>,
@@ -308,6 +312,9 @@ pub struct Report {
     /// Solder-mask minimums used by this check; omitted when none is set.
     #[serde(skip_serializing_if = "super::rules::SolderMask::is_empty")]
     pub solder_mask: super::rules::SolderMask,
+    /// Saved limits on how long nets may run side by side; omitted when there are none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub parallel_runs: Vec<super::rules::ParallelRun>,
     /// Per-property built-in, saved board-rule or request-local provenance.
     pub sources: BTreeMap<String, super::rules::Source>,
     /// Snapshot-local copper addresses refer to deduplicated class/origin/conflict reports.
@@ -410,6 +417,7 @@ impl Findings {
             rules: effective.values,
             hole_spacing: effective.hole_spacing,
             solder_mask: effective.solder_mask,
+            parallel_runs: effective.parallel_runs,
             sources: effective.sources,
             class_rules,
             violations: listed.into_iter().map(|(_, violation)| violation).collect(),
@@ -507,7 +515,7 @@ fn ray_crosses(point: Point, a: Point, b: Point) -> bool {
 
 /// Horizontal ray crossings of one contour edge to the right of `point`, or `None` when
 /// `point` lies directly on a curved contour's boundary (excluded from the fill).
-fn contour_edge_crossings(point: Point, edge: ContourEdge, curved: bool) -> Option<usize> {
+pub(super) fn contour_edge_crossings(point: Point, edge: ContourEdge, curved: bool) -> Option<usize> {
     match edge {
         ContourEdge::Line(a, b) => {
             if curved {
@@ -733,7 +741,7 @@ impl BoardView<'_> {
 
     /// Check this board against `rules`, counting every finding and listing the first
     /// [`MAX_LISTED`] in canonical order (kind, position, items).
-    /// The board's saved hole-spacing and solder-mask rules, if any, still apply.
+    /// The board's saved hole-spacing, solder-mask and parallel-run rules, if any, still apply.
     pub fn check_design(self, rules: Rules) -> Report {
         let mut effective = self.effective_rules();
         let supplied = json!(rules);
@@ -745,6 +753,53 @@ impl BoardView<'_> {
         }
         effective.values = rules;
         self.check_design_resolved(effective, Page::default())
+    }
+
+    /// Clearance findings of routed copper, pads and openings that involve an object for which
+    /// `edited` holds, under the board's own rules and net classes. Returns how many there are and
+    /// the first `limit` of them, ordered by items, place and message; no more are kept in memory.
+    /// Zone fills and the other design rules are not checked. Objects listed in `names` go by the name given
+    /// there, in `edited` and in the findings. Names also decide the order of the two nets in the
+    /// text and which of two equally near places is marked, so findings do not depend on IDs that
+    /// are renamed.
+    pub(crate) fn clearance_findings(
+        self,
+        names: &BTreeMap<String, String>,
+        edited: impl Fn(&str) -> bool,
+        limit: usize,
+    ) -> Result<(usize, Vec<Violation>), String> {
+        self.require_post_machining_support()?;
+        self.require_pad_group_drc_support()?;
+        self.require_no_teardrops()?;
+        let mut geometry = BoardGeometry::try_with_arcs(self)?;
+        for item in &mut geometry.items {
+            if let Some(name) = names.get(&item.name) {
+                item.name.clone_from(name);
+            }
+        }
+        let effective = self.effective_rules();
+        let class_rules = capture_class_rules(self, &geometry, &effective, &mut Findings::default());
+        let findings = geometry
+            .clearance_pairs(effective.values.clearance_nm, class_rules.as_ref())
+            .filter(|decision| [decision.first, Some(decision.second)].into_iter().flatten().any(|index| edited(&geometry.items[index].name)))
+            .filter_map(|mut decision| {
+                if let Some(first) = decision.first.filter(|&first| geometry.items[first].name > geometry.items[decision.second].name) {
+                    (decision.first, decision.second) = (Some(decision.second), first);
+                }
+                clearance_finding(&geometry.items, decision)
+            });
+        let (mut total, mut first) = (0, BTreeMap::new());
+        for finding in findings {
+            let key = (finding.items.clone(), finding.at.x_nm, finding.at.y_nm, finding.message.clone(), total);
+            total += 1;
+            if first.len() < limit || first.last_key_value().is_some_and(|(last, _)| key < *last) {
+                first.insert(key, finding);
+                if first.len() > limit {
+                    first.pop_last();
+                }
+            }
+        }
+        Ok((total, first.into_values().collect()))
     }
 
     /// Report an unavailable check without publishing partial findings; its single finding is
@@ -811,12 +866,14 @@ impl BoardView<'_> {
         for footprint in self.footprints() {
             silk.footprint(self, &footprint);
         }
-        let mut silk = silk.finish(self, &mut found);
+        let mut silk = silk.finish(self, self.silkscreen().pad_clearance_nm, &mut found);
         while !silk.step(4096, &mut found) {}
         let mut slivers = mask::SliverCheck::new(silk.into_openings(), &effective.solder_mask);
         while !slivers.step(4096, &mut found) {}
         let mut drills = holes::HoleCheck::new(self, &geometry, holes, &effective.hole_spacing);
         while !drills.step(&geometry, 4096, &mut found) {}
+        let mut parallel = parallel::ParallelCheck::new(self, &geometry, class_rules.as_ref(), &effective.parallel_runs);
+        while !parallel.step(self, &geometry, 4096, &mut found) {}
 
         found.finish(self, effective, class_rules)
     }
@@ -1308,7 +1365,7 @@ impl CourtyardOverlaps {
 
 /// One edge of a closed Board Outline contour: either a straight segment or a true circular arc.
 #[derive(Clone, Copy)]
-enum ContourEdge {
+pub(super) enum ContourEdge {
     Line(Point, Point),
     Arc(ArcEdge),
 }
@@ -1420,7 +1477,7 @@ fn bounds_meet(a: [i64; 4], b: [i64; 4]) -> bool {
 }
 
 /// Whether two contour edges cross, touch or share any boundary point.
-fn contour_edges_meet(u: ContourEdge, v: ContourEdge) -> bool {
+pub(super) fn contour_edges_meet(u: ContourEdge, v: ContourEdge) -> bool {
     bounds_meet(u.bounds(), v.bounds())
         && match (u, v) {
             (ContourEdge::Line(p, q), ContourEdge::Line(r, s)) => courtyard::segments_meet(p, q, r, s),
@@ -1499,6 +1556,35 @@ impl Outline {
             components[component].push(polygon.edges.iter().map(|edge| edge.start()).collect());
         }
         Some(components)
+    }
+
+    /// The pieces of a board with a contour too long for [`Self::closed_material`], which takes up
+    /// to 256 vertices. Joined footprint outline paths can be longer. `None` when every contour is
+    /// short enough or one is curved; `closed_material` then gives the result or the reason.
+    ///
+    /// # Errors
+    /// Refuses an outline whose cut-outs do not fit it, and contours that cross or touch.
+    pub(super) fn long_boundaries(&self) -> Result<Option<Vec<pcbcraft_geometry::planar::Boundary>>, String> {
+        use pcbcraft_geometry::{
+            planar::{Boundary, Edge},
+            substrate::{self, BoardPoint, OutlinePath},
+        };
+        let contours: Vec<_> = self.closed_components().into_iter().flatten().flatten().collect();
+        if contours.iter().all(|points| points.len() <= 256) {
+            return Ok(None);
+        }
+        if let Some((_, _, error)) = &self.cutout_error {
+            return Err(error.clone());
+        }
+        let paths: Vec<_> = contours
+            .iter()
+            .map(|points| OutlinePath { points: points.iter().map(|point| BoardPoint([point.x_nm, point.y_nm])).collect(), closed: true })
+            .collect();
+        let edges = |points: &[BoardPoint]| points.iter().map(|BoardPoint(at)| Edge::Line { start_nm: at.map(|nm| nm as f64) }).collect::<Vec<_>>();
+        let pieces = substrate::outline_pieces(&paths).map_err(|error| error.to_string())?;
+        Ok(Some(
+            pieces.iter().map(|piece| Boundary { outer: edges(&piece.outer), holes: piece.holes.iter().map(|hole| edges(hole)).collect() }).collect(),
+        ))
     }
 
     /// Resolve closed material and enclosed voids using the same even-odd rule as copper checks.
@@ -1779,10 +1865,14 @@ mod hole_tests;
 
 #[cfg(test)]
 mod mask_tests;
+#[cfg(test)]
+mod parallel_tests;
 
 mod courtyard;
 mod holes;
+pub(in crate::board) use holes::drilled_holes;
 mod mask;
+mod parallel;
 pub(crate) mod placement;
 mod silkscreen;
 /// Crossings take precedence on the board; outside, attribute by distance, then drawing ID.
@@ -1802,6 +1892,8 @@ pub(super) use move_outline::{RELEASED as MOVE_OUTLINE_RELEASED, STEPS as MOVE_O
 
 mod job;
 pub use job::{CheckJob, CheckProgress, CheckSource, CompletedCheck};
+
+pub mod capability;
 
 pub mod dirty;
 pub use dirty::{ChangeKind, DirtyRegion, EditDelta, ObjectChange, RegionFootprint};

@@ -6,11 +6,14 @@
 
 - Compact Home cards start a New Schematic or New PCB in the chosen workspace.
 - New Project opens Untitled at once and a desktop first save names it after its folder/archive.
+- [New from Template…](../editor-guide.md#new-project-from-a-template) starts an independent project from any
+  saved one on desktop.
 - rename, open, save/save-as folders or `.pc`.
 - Desktop `pcbcraft <path>` opens a project folder, `project.json` or `.pc` at startup and a failed
   open keeps Home usable.
-- Home's Example projects cards open fresh, unsaved copies of the bundled sensor-node and
-  dual-LED demos on desktop and in the browser; the first Save asks for a destination.
+- Home shows populated board previews for Sensor node, Dual LED flasher and STM32 LED Controller.
+  Each [example](../../examples/README.md) opens as a fresh, unsaved copy on desktop and in the
+  browser. The first Save asks for a destination.
 - Desktop Home remembers 12 recent projects with compact project cards with previews
   sized to the card width and reopen/remove/clear actions across restarts.
 - Save/Don't Save/Cancel before closing, New or Open replaces unsaved work.
@@ -21,10 +24,14 @@
 - [Startup and headless recovery
   decisions](../formats/native-project-storage.md#opening-abandoned-work) open an unsaved copy or
   explicitly discard an abandoned entry.
+- Desktop [saved-version
+  history](../formats/native-project-storage.md#local-history-of-saved-versions) with headless list,
+  restore and export.
 - Opt-in timed Save for a dirty project with a destination (off by default).
 - Shared undo/redo.
 - Supported split document schemas remain readable under the [current project
-  layout](../formats/native-project-storage.md#compatibility-and-fixtures).
+  layout](../formats/native-project-storage.md#compatibility-and-fixtures). Each split JSON
+  document can be up to 18 MiB in a project folder or `.pc` archive.
 - Explicit CLI conversion copies the previous split layout to a new folder or package without
   changing the source.
 - [stable single-use sheet occurrences](../formats/sheet-occurrence-storage.md) survive hierarchy edits,
@@ -32,8 +39,8 @@
 
 ### Remaining scope
 
-- Browser recovery and local saved-version history; recovery tracking:
-  [#69](https://github.com/tangency-labs/pcbcraft/issues/69).
+- Browser recovery of unsaved work: [#69](https://github.com/tangency-labs/pcbcraft/issues/69).
+- Browsing saved versions in the desktop and over MCP.
 
 ## Navigation
 
@@ -126,7 +133,7 @@
 ### Available
 
 - Native folder/archive storage.
-- a routed ATtiny402/TMP102 sensor-node fixture and a secondary transistor flasher, with
+- a routed USB-C STM32G0/BME280 sensor-node fixture and a secondary transistor flasher, with
   command-built generators and offline dependencies.
 - Source builds for desktop/web.
 

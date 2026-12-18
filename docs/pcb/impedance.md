@@ -103,7 +103,16 @@ error bound by default.
 
 ## Report
 
-`impedance` carries:
+Both commands return `{revision, impedance}`. The report includes `version`,
+`board`, `status`, `reasons` and `method`, with `estimate` only for a numeric
+answer. An unsupported inner-layer `pcb.estimate_impedance` report omits `inputs`.
+The report-level `width_nm` and `band` below are estimate-specific.
+`pcb.calculate_impedance` puts trial dimensions in `trial`, adds `qualified`
+and `external` states and reports `missing_inputs` for missing data. Unsupported
+stack geometry yields no `cross_section`; an unsupported method for a complete
+section returns that section for reuse.
+
+For `pcb.estimate_impedance` specifically, `impedance` can carry:
 
 - `status`: `estimated`, `missing_input` or `unsupported`, with `reasons`.
 - `width_nm`: the trace width as `{value, source}`, where `source` is `track`
