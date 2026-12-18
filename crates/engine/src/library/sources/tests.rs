@@ -75,6 +75,15 @@ fn offline_restore_rechecks_deferred_conflicts_after_provider_loads() {
 
 #[test]
 fn offline_restore_does_not_outvote_a_split_rival_with_duplicate_registrations() {
+    check_split_rival(false);
+}
+
+#[test]
+fn offline_restore_defers_both_conflicts_across_a_split_rival() {
+    check_split_rival(true);
+}
+
+fn check_split_rival(distinct: bool) {
     let mut good = resistor_documents();
     let provider = git(Documents::from([
         ("library.json".into(), good["library.json"].clone()),
@@ -92,14 +101,24 @@ fn offline_restore_does_not_outvote_a_split_rival_with_duplicate_registrations()
         ("footprints/alt.json".into(), footprint.to_string()),
         ("parts/additional.json".into(), part.to_string()),
     ]);
-    let copies: BTreeMap<String, _> = BTreeMap::from([("a1".into(), git(good.clone())), ("a2".into(), git(good))]);
+    let mut second = good.clone();
+    if distinct {
+        let mut additional: Value = serde_json::from_str(&second.remove("parts/resistor.json").unwrap()).unwrap();
+        additional["id"] = json!("additional");
+        second.insert("parts/additional.json".into(), additional.to_string());
+    }
+    let copies: BTreeMap<String, _> = BTreeMap::from([("a1".into(), git(good)), ("a2".into(), git(second))]);
     let split = BTreeMap::from([("b".into(), git(rival)), ("c".into(), git(alt))]);
     let reference = json!({"library":"parts-demo","definition":"resistor","definition_revision":1});
+    let additional = json!({"library":"parts-demo","definition":"additional","definition_revision":1});
     for mut side in [copies.clone(), split.clone()] {
         let mut control = Session::default();
         control.install_library_source("provider", provider.clone()).unwrap();
         assert!(control.restore_git_sources(&mut side).is_empty());
         control.execute("library.resolve_part", &reference).unwrap();
+        if distinct {
+            control.execute("library.resolve_part", &additional).unwrap();
+        }
     }
 
     let mut deferred = copies;
@@ -113,6 +132,7 @@ fn offline_restore_does_not_outvote_a_split_rival_with_duplicate_registrations()
     assert_eq!(deferred.len(), 4);
     assert_eq!(session.libraries().generation(), generation);
     assert!(session.execute("library.resolve_part", &reference).is_err());
+    assert!(session.execute("library.resolve_part", &additional).is_err());
 }
 
 #[test]

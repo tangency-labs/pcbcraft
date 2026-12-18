@@ -1968,75 +1968,59 @@ impl Session {
     pub fn restore_git_sources(&mut self, deferred: &mut BTreeMap<String, Arc<NativeSource>>) -> BTreeMap<String, String> {
         let mut retry = BTreeSet::new();
         let mut errors = self.restore_git_batch(deferred.clone(), &mut retry);
-        // Two provisional registrations can poison each other's validation. Probe each
-        // against the surviving catalog, then stage the viable subset together so a tie
-        // between incompatible revisions is never decided by registration order.
+        deferred.retain(|id, _| retry.contains(id));
+        // Test each candidate with every potential provider except its direct rivals.
+        // A conflict elsewhere in that superset is not proof of a missing provider:
+        // different halves of a split library may each have their own rival. Keep
+        // uncertain alternatives in contention and publish only through full validation.
         if retry.len() > 1 {
-            let mut viable: BTreeMap<_, _> = retry
-                .iter()
-                .filter(|id| {
-                    let source = &deferred[*id];
-                    let mut probe = (*self.libraries).clone();
-                    probe.install_inner(id, source.clone()).and_then(|()| probe.validate_git(source)).is_ok()
-                })
-                .map(|id| (id.clone(), deferred[id].clone()))
-                .collect();
-            // A split library cannot pass a standalone probe. Try omitting each suspect
-            // from the provisional group, without publishing any probe. Union the results
-            // before normal batch validation so rival viable groups cannot win by order.
-            if retry.len() > 2 && viable.len() < retry.len() {
-                let mut group = (*self.libraries).clone();
-                if retry.iter().all(|id| group.install_inner(id, deferred[id].clone()).is_ok()) {
-                    // A revision can be advertised by several registrations. For each
-                    // candidate also try excluding all copies of incompatible content at
-                    // once, so duplicate sources cannot outvote a split alternative.
-                    let alternatives = retry.iter().filter_map(|id| {
-                        let source = &deferred[id];
-                        let keys: BTreeMap<_, _> = source.items.iter().filter(|i| group.conflicting(&i.key)).map(|i| (&i.key, i.digest)).collect();
-                        let rivals: Vec<_> = retry
-                            .iter()
-                            .filter(|peer| {
-                                let other = &deferred[*peer];
-                                other.library == source.library
-                                    && (source.git_history.conflicts(&other.git_history)
-                                        || other.items.iter().any(|i| keys.get(&i.key).is_some_and(|digest| *digest != i.digest)))
-                            })
-                            .collect();
-                        (rivals.len() > 1).then_some(rivals)
-                    });
-                    for omitted in retry.iter().map(|id| vec![id]).chain(alternatives) {
-                        let mut probe = group.clone();
-                        if omitted.iter().any(|id| probe.remove(id).is_err()) {
-                            continue;
+            let mut possible = BTreeMap::new();
+            for id in &retry {
+                let source = &deferred[id];
+                let keys: BTreeMap<_, _> = source.items.iter().map(|i| (&i.key, i.digest)).collect();
+                let mut remaining: BTreeSet<_> = retry
+                    .iter()
+                    .filter(|peer| {
+                        let other = &deferred[*peer];
+                        *peer == id
+                            || other.library != source.library
+                            || (!source.git_history.conflicts(&other.git_history)
+                                && !other.items.iter().any(|i| keys.get(&i.key).is_some_and(|digest| *digest != i.digest)))
+                    })
+                    .collect();
+                let mut probe = (*self.libraries).clone();
+                if remaining.iter().any(|peer| probe.install_inner(peer, deferred[*peer].clone()).is_err()) {
+                    // An incomplete probe cannot safely break a tie.
+                    return errors;
+                }
+                while remaining.contains(id) {
+                    let failed: Vec<_> = remaining
+                        .iter()
+                        .copied()
+                        .filter(|peer| match probe.validate_git(&deferred[*peer]) {
+                            Ok(()) => false,
+                            Err(CommandError::InvalidParams(reason)) => !reason.starts_with("Conflicting "),
+                            Err(_) => true,
+                        })
+                        .collect();
+                    if failed.is_empty() {
+                        possible.insert(id.clone(), source.clone());
+                        break;
+                    }
+                    // Recheck dependents after pruning a broken provider.
+                    for peer in failed {
+                        if probe.remove(peer).is_err() {
+                            return errors;
                         }
-                        // A rejected provider can make a rival look usable for one round.
-                        // Remove failures together, then recheck even standalone successes
-                        // until no remaining source depends on a discarded definition.
-                        let mut remaining = retry.clone();
-                        for id in omitted {
-                            remaining.remove(id);
-                        }
-                        while !remaining.is_empty() {
-                            let failed: Vec<_> = remaining.iter().filter(|id| probe.validate_git(&deferred[*id]).is_err()).cloned().collect();
-                            if failed.is_empty() {
-                                viable.extend(remaining.into_iter().map(|id| (id.clone(), deferred[&id].clone())));
-                                break;
-                            }
-                            if failed.iter().any(|id| probe.remove(id).is_err()) {
-                                break;
-                            }
-                            for id in failed {
-                                remaining.remove(&id);
-                            }
-                        }
+                        remaining.remove(peer);
                     }
                 }
             }
-            for id in viable.keys() {
+            for id in possible.keys() {
                 retry.remove(id);
                 errors.remove(id);
             }
-            errors.extend(self.restore_git_batch(viable, &mut retry));
+            errors.extend(self.restore_git_batch(possible, &mut retry));
         }
         deferred.retain(|id, _| retry.contains(id));
         errors
