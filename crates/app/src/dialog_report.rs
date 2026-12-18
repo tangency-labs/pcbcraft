@@ -165,6 +165,7 @@ fn describe(dialog: &Dialog) -> Option<Description> {
             use crate::kicad_import_ui::Status;
             match status {
                 // The worker holds UI input, so `file.abandon` stops it instead; see `dialog_report`.
+                Status::Options { .. } => ("kicad_import", Some("Import KiCad"), fixed("file:import:kicad:cancel")),
                 Status::Loading => ("kicad_import", Some("Import"), None),
                 Status::Failed(_) => ("kicad_import", Some("KiCad Import Failed"), fixed("file:import:kicad:close")),
                 _ => ("kicad_import", Some("KiCad Import Report"), fixed("file:import:kicad:close")),
@@ -214,6 +215,7 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::Zone(_) => ("zone", Some("New Zone"), fixed(dialog_target!("zone", "cancel"))),
         Dialog::CopperPour(_) => ("copper_pour", Some("Pouring copper"), fixed(dialog_target!("copper_pour", "cancel"))),
         Dialog::ViaNet(_) => ("via_net", Some("Choose via net"), fixed("via_net_picker:cancel")),
+        Dialog::DetachBranch(_) => ("detach_junction_branch", Some("Detach Branch"), fixed("detach_junction_branch:cancel")),
         Dialog::RoutingSize(edit) => ("routing_size", None, owned(edit.dismiss_target())),
         Dialog::ViewPreset(edit) => ("view_preset", None, owned(edit.dismiss_target())),
         #[cfg(not(target_arch = "wasm32"))]
@@ -222,6 +224,7 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         #[cfg(not(target_arch = "wasm32"))]
         Dialog::Versions(_) => ("versions", Some("Version History"), fixed(crate::project_versions::CLOSE)),
         Dialog::OutlineCorners(edit) => ("outline_corners", Some(edit.title()), owned(edit.dismiss_target())),
+        Dialog::StraightenTracks(edit) => ("straighten_tracks", Some("Straighten Tracks"), owned(edit.dismiss_target())),
         Dialog::ArrangeCircle(edit) => ("arrange_circle", Some("Arrange on Circle"), owned(edit.dismiss_target())),
         Dialog::SelectMatching(edit) => ("select_matching", Some("Select Matching"), owned(edit.dismiss_target())),
         Dialog::ArtworkImport(edit) => ("artwork_import", Some("Import Artwork"), owned(edit.dismiss_target())),
@@ -419,6 +422,7 @@ mod tests {
             | Dialog::SplitSheet(_)
             | Dialog::MergeSheet(_)
             | Dialog::WireCleanup(_)
+            | Dialog::DetachBranch(_)
             | Dialog::LabelPins(_)
             | Dialog::Footprint(_)
             | Dialog::BoardColor(_)
@@ -429,6 +433,7 @@ mod tests {
             | Dialog::ViewPreset(_)
             | Dialog::Versions(_)
             | Dialog::OutlineCorners(_)
+            | Dialog::StraightenTracks(_)
             | Dialog::SelectMatching(_)
             | Dialog::Code(_)
             | Dialog::ArtworkImport(_)

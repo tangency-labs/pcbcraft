@@ -32,6 +32,7 @@ impl PcbApp {
         let Some(mut doc) = self.library_editors.parts.remove(&id) else { return };
         let mut record = doc.session.record().clone();
         let revision = doc.session.revision();
+        let local_target = doc.local.clone();
         let draft = self.draft_catalog(doc.project);
         let catalog = draft.as_deref().unwrap_or_else(|| self.session.libraries());
         let busy = self.library_editors.busy() || self.library_sources.busy() || self.library_mutation_busy();
@@ -46,9 +47,12 @@ impl PcbApp {
         let scope = format!("part_document:{id}");
         pcbcraft_chrome::part_form::document(ui, |ui, footer| {
             if footer {
-                let valid = record.validate(self.session.libraries());
+                let local = doc.local.is_some();
+                let valid = record.validate(if local { catalog } else { self.session.libraries() });
                 let changed = doc.dirty() || &record != doc.session.record();
-                let status = if crate::IN_BROWSER {
+                let status = if local {
+                    valid.as_ref().err().cloned().unwrap_or_else(|| "Project library".into())
+                } else if crate::IN_BROWSER {
                     "Desktop required".into()
                 } else if busy {
                     "Library operation in progress".into()
@@ -65,7 +69,12 @@ impl PcbApp {
                 } else {
                     format!("Published r{} · {}", record.reference().revision, destination.as_deref().unwrap_or("Library unavailable"))
                 };
-                publish = pcbcraft_chrome::part_form::publication(ui, &status, !crate::IN_BROWSER && !busy && valid.is_ok() && !doc.has_unapplied());
+                publish = pcbcraft_chrome::part_form::publication(
+                    ui,
+                    &status,
+                    local,
+                    (!crate::IN_BROWSER || local) && !busy && valid.is_ok() && !doc.has_unapplied(),
+                );
                 return;
             }
             ui.push_id(("part_form", id), |ui| {
@@ -215,18 +224,33 @@ impl PcbApp {
         if let Some(field) = browse {
             self.message = self.begin_part_reference(ui.ctx(), id, field).err();
         }
-        if publish {
+        if publish && accepted {
             self.message = self.begin_library_publish(id).err();
         }
         let next = if let Some(part) = open_orderable {
-            Record::new_orderable(self.session.libraries(), part).and_then(|record| self.library_editors.open_part(record, false, None)).map(Some)
+            Record::new_orderable(draft.as_deref().filter(|_| local_target.is_some()).unwrap_or_else(|| self.session.libraries()), part)
+                .and_then(|record| self.library_editors.open_part(record, false, None))
+                .map(Some)
         } else if let Some(record) = edit_orderable {
             self.edit_orderable_document(record).map(Some)
         } else {
             Ok(None)
         };
         match next {
-            Ok(Some(next)) => self.pending_part_navigation = Some(next),
+            Ok(Some(next)) => {
+                if let Some(mut local) = local_target
+                    && let Ok(inventory) = self.project_library_inventory()
+                    && let Some(doc) = self.library_editors.parts.get_mut(&next)
+                {
+                    let r = doc.session.record().reference();
+                    local.base =
+                        (r.library != "user").then_some(Key { kind: Kind::ManufacturerPart, library: r.library, id: r.id, revision: r.revision });
+                    local.base_digest = local.base.as_ref().and_then(|k| inventory.item_digest(k));
+                    doc.project = Some(local.owner);
+                    doc.local = Some(local);
+                }
+                self.pending_part_navigation = Some(next);
+            }
             Err(error) => self.message = Some(error),
             _ => {}
         }

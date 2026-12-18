@@ -333,7 +333,9 @@ impl Sources {
     /// Shared desktop and live-editor exclusion. Adoption reads the catalog before editing
     /// the project, so even an ordinary refresh (not an install) must finish first.
     pub(super) fn command_refusal(&self, command: &str) -> Option<&'static str> {
-        if self.busy() && matches!(command, sources::AVAILABLE_REVISIONS | sources::PREVIEW_ADOPTION | sources::APPLY_ADOPTION) {
+        if self.busy()
+            && matches!(command, sources::AVAILABLE_REVISIONS | sources::PREVIEW_ADOPTION | sources::APPLY_ADOPTION | sources::SAVE_PROJECT_ITEM)
+        {
             return Some("Finish the current library folder operation before reviewing or adopting revisions");
         }
         if (self.mutating() || self.installing())

@@ -17,7 +17,12 @@ payload only when selected; endpoints whose owners are omitted become shared
 free endpoints. Copy/Cut return portable text through `Session::execute` and MCP,
 including with inspection suppressed.
 
-Without locks, pinned holes or rated parts, flat data stays
+If any retained STEP file contains non-UTF-8 bytes, both flat and hierarchical
+selections use `pcbcraft-clipboard/16`. Only this version accepts `binary_steps`,
+and it takes precedence even when the selection includes designator locks,
+pinned holes, plated slots or device supply ranges.
+
+For other selections without locks, pinned holes or rated parts, flat data stays
 `pcbcraft-clipboard/1`; a rooted hierarchy/interface payload uses
 `pcbcraft-clipboard/2`. Pinned circular non-plated holes use `/6` and plated
 slots use `/7` in either scope. A payload carrying a
@@ -32,7 +37,7 @@ owners, orphan sheets/components, empty roots and a hierarchy disguised as a
 legacy flat payload. The 8 MiB bound applies before JSON parsing. Older clients
 reject unsupported versions; source project paths and runtime providers are not required.
 A payload that needs an envelope solely for part-instance designator locks uses
-`pcbcraft-clipboard/3`. The envelopes for pinned holes and supply ranges also
+`pcbcraft-clipboard/3`. The envelopes for binary STEP files, pinned holes and supply ranges also
 carry locks in the native documents. These formats use flat scope when
 `root_sheet` is omitted or null. Hierarchy requires an explicit non-nil root
 UUID. Copy and Cut relocation preserve locks
