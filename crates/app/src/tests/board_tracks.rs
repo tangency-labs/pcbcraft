@@ -235,6 +235,10 @@ fn routable_two_nets<'a>() -> Harness<'a, PcbApp> {
 /// The routable board, connecting each listed terminal of the first resistor to the same
 /// terminal of the second before board setup and the accepted baseline.
 fn routable_connected<'a>(definition: &str, pitch_nm: i64, terminals: &[&str]) -> Harness<'a, PcbApp> {
+    routable_named(definition, pitch_nm, terminals, None)
+}
+
+fn routable_named<'a>(definition: &str, pitch_nm: i64, terminals: &[&str], name: Option<&str>) -> Harness<'a, PcbApp> {
     let mut h = harness();
     h.set_size(egui::vec2(1400., 900.));
     h.state_mut().run("project.new", &json!({"create_board":true}));
@@ -257,6 +261,13 @@ fn routable_connected<'a>(definition: &str, pitch_nm: i64, terminals: &[&str]) -
             &json!({"from":{"symbol":symbols[0],"terminal":terminal},"to":{"symbol":symbols[1],"terminal":terminal},"expected_revision":revision}),
         );
         assert_eq!(h.state().message, None, "connect terminal {terminal}");
+    }
+    if let Some(name) = name {
+        let terminal = engine::schematic::Terminal::parse(&json!({"symbol":symbols[0],"terminal":"1"})).unwrap();
+        let at = h.state().session.project().unwrap().terminal_position(terminal).unwrap();
+        let revision = h.state().session.revision();
+        h.state_mut().run(engine::net_labels::ADD, &json!({"name":name,"style":"global","x_nm":at.x_nm,"y_nm":at.y_nm,"expected_revision":revision}));
+        assert_eq!(h.state().message, None);
     }
     let revision = h.state().session.revision();
     h.state_mut().run(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":revision}));
@@ -3412,28 +3423,53 @@ fn drc_lists_findings_focuses_them_and_goes_stale_after_edits() {
     assert!(h.state().views.active.board.drc.markers(board).is_empty(), "closing the card clears its markers");
 }
 
-/// The card shows only the chosen kind and keyboard stepping focuses the matching marker.
+/// The same two clearances survive the command and card filters, in both directions.
 #[test]
 fn drc_kind_filter_and_keyboard_step_use_the_visible_rows() {
-    let mut h = routable();
+    use egui::accesskit::Role;
+    let mut h = routable_named("resistor-0402", 10_160_000, &["1", "2"], Some("N1"));
+    let layer = layer_named(&h, "Top");
+    for x_nm in [0, 10_160_000] {
+        let revision = h.state().session.revision();
+        let points = [-2_000_000, 2_000_000].map(|y_nm| Point { x_nm, y_nm });
+        h.state_mut().run(engine::ADD_TRACKS, &json!({"layer":layer,"width_nm":100_000,"points":points,"expected_revision":revision}));
+        assert_eq!(h.state().message, None);
+    }
     let revision = h.state().session.revision();
+    let expected = h.state().session.check_design(&json!({"kinds":["clearance"],"nets":["N1"]})).unwrap();
+    assert_eq!(expected["total"], 2);
+    h.run();
     click(&mut h, "Analyze");
     click(&mut h, "Run design rules check");
     finish_drc(&mut h);
-    click(&mut h, "All kinds");
-    click(&mut h, "Unconnected");
+    h.get_by_role_and_label(Role::ComboBox, "Kind").click();
+    h.run();
+    click(&mut h, "Clearance");
+    h.get_by_role_and_label(Role::TextInput, "Net").type_text("N1");
+    h.run();
     click(&mut h, "Apply filters");
     finish_drc(&mut h);
-    assert!(h.query_by_label_contains("No outline · The board has no closed Board Outline").is_none());
-    assert!(h.query_by_label_contains("DRC 1 matching (filtered)").is_some());
+    let report = |h: &Harness<'_, PcbApp>| json!(h.state().views.active.board.drc.report().unwrap());
+    assert_eq!(report(&h), expected);
+    assert_eq!(h.get_all_by_label_contains("Clearance · ").count(), 2);
     let board = h.state().views.active.board.target;
-    let focused = |h: &Harness<'_, PcbApp>| h.state().views.active.board.drc.markers(board).iter().any(|(_, focused)| *focused);
-    assert!(!focused(&h));
-    h.key_press(egui::Key::F3);
+    for (modifiers, index) in [(egui::Modifiers::NONE, 0), (egui::Modifiers::NONE, 1), (egui::Modifiers::SHIFT, 0), (egui::Modifiers::SHIFT, 1)] {
+        h.key_press_modifiers(modifiers, egui::Key::F3);
+        h.run();
+        assert_eq!(h.state().views.active.board.drc.markers(board).iter().position(|(_, focused)| *focused), Some(index));
+        assert_eq!(h.state().views.active.board.tracks.selected.len(), 1);
+        assert!(h.query_by_label_contains(&format!("{} of 2", index + 1)).is_some());
+    }
+    click(&mut h, "Run again");
+    finish_drc(&mut h);
+    assert_eq!(report(&h), expected);
+    h.get_by_role_and_label(Role::TextInput, "Net").type_text("missing");
     h.run();
-    assert!(focused(&h));
-    assert_eq!(h.state().views.active.board.selection.len(), 2);
-    assert!(h.query_by_label_contains("1 of 1").is_some());
+    click(&mut h, "Apply filters");
+    finish_drc(&mut h);
+    assert_eq!(report(&h)["total"], 0);
+    assert_eq!(report(&h)["violations"], json!([]));
+    assert!(h.query_by_label("0 matching (filtered)").is_some());
     assert_eq!(h.state().session.revision(), revision);
 }
 

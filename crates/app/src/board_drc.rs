@@ -156,6 +156,7 @@ fn step_index(focus: Option<usize>, offset: usize, listed: usize, total: usize, 
     }
     Some(match (focus, forward) {
         (None, true) => offset,
+        (None, false) if offset == 0 => total - 1,
         (None, false) => offset + listed - 1,
         (Some(index), true) => (index + 1) % total,
         (Some(0), false) => total - 1,
@@ -183,9 +184,16 @@ impl Drc {
             if ui.selectable_label(kinds.is_empty(), "All kinds").clicked() {
                 kinds.clear();
             }
-            for &kind in FINDING_KINDS {
-                if ui.selectable_label(kinds.contains(&kind), label(kind)).clicked() && !kinds.remove(&kind) {
-                    kinds.insert(kind);
+            // Put kinds present in the displayed report first, but keep every kind
+            // available so a filtered or empty report cannot hide a choice.
+            for present in [true, false] {
+                for &kind in FINDING_KINDS {
+                    if self.result.as_ref().is_some_and(|ran| ran.report.counts.contains_key(&kind)) != present {
+                        continue;
+                    }
+                    if ui.selectable_label(kinds.contains(&kind), label(kind)).clicked() && !kinds.remove(&kind) {
+                        kinds.insert(kind);
+                    }
                 }
             }
         });
@@ -628,7 +636,7 @@ impl Drc {
                 for (position, violation) in report.violations.iter().enumerate() {
                     let index = report.offset + position;
                     let text = format!("{} · {}", label(violation.kind), violation.message);
-                    let row = ui.add_enabled(current, egui::Button::selectable(self.focus == Some(index), text));
+                    let row = ui.add_enabled(current && !self.waiting, egui::Button::selectable(self.focus == Some(index), text));
                     automation::publish(ui, &row, format!("board_drc:{}:finding:{index}", view.0));
                     if scroll_to == Some(index) {
                         row.scroll_to_me(Some(egui::Align::Center));
