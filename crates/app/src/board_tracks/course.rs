@@ -404,8 +404,9 @@ fn stepped_to(
     let (mut points, mut steps) = (points.to_vec(), steps.to_vec());
     let end = if beside.abs() < settle || (free && !fits()) {
         // Straight on, exactly in the direction of the route, to the pointer's projection on it
-        // rounded back towards the last vertex.
-        let whole = (ahead / length).floor() as i64;
+        // rounded back towards the last vertex. The allowance keeps an exact projection on a 45°
+        // run, which the square root leaves a hair short, from losing a nanometre.
+        let whole = (ahead / length + 1e-6).floor() as i64;
         Point { x_nm: last.x_nm + unit.0 * whole, y_nm: last.y_nm + unit.1 * whole }
     } else {
         steps.push(SidewaysStep { at: points.len() - 1, early: style.bend.flipped });

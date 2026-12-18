@@ -401,31 +401,8 @@ impl OpenGroup {
 
     /// The fixed centerline vertices and steps extended to the ends; see [`course_into`].
     pub(super) fn course(&self, points: &[Point], steps: &[SidewaysStep], approach: Approach) -> (Vec<Point>, Vec<SidewaysStep>) {
-        // The group has no via anchors. Extend the last straight run to meet a
-        // nearby off-grid row instead of inserting a bend shorter than the span.
-        let (to, d) = (self.middle(), self.onward);
-        if let [.., before, last] = points {
-            let (ahead, beside) = along_and_beside(*last, to, d);
-            let delta = (last.x_nm - before.x_nm, last.y_nm - before.y_nm);
-            if ahead > 0
-                && beside.abs() <= approach.near_nm
-                && beside != 0
-                && !steps.iter().any(|s| s.at == points.len() - 2)
-                && let Some(p) = octilinear((delta.0 as f64, delta.1 as f64), 0.)
-            {
-                let cross = p.0 * d.1 - p.1 * d.0;
-                if cross != 0 && beside % cross == 0 {
-                    let t = beside / cross;
-                    let at = Point { x_nm: last.x_nm + p.0 * t, y_nm: last.y_nm + p.1 * t };
-                    if along_and_beside(*before, at, p).0 > 0 && along_and_beside(at, to, d).0 > 0 {
-                        let mut line = points[..points.len() - 1].to_vec();
-                        line.extend([at, to]);
-                        return (line, steps.to_vec());
-                    }
-                }
-            }
-        }
-        course_into((to, d), points, steps, approach)
+        // The group has no via anchors; see [`course_into`] for how it meets an off-grid row.
+        course_into((self.middle(), self.onward), points, steps, approach)
     }
 }
 
@@ -469,10 +446,38 @@ impl OpenPair {
     }
 }
 
+/// The fixed vertices with the last straight run extended until it meets the line of the open
+/// tracks, which arrive along `d` at `to`, and then `to`: for a row that lies at most `near_nm` off
+/// that run's line, so the route turns once onto it instead of bending twice over a few
+/// micrometres, which tracks side by side can not. `None` when the last run has a sideways step,
+/// runs along `d` already, does not reach the row line going forward, or would meet it at or past
+/// `to`.
+fn extended_onto(points: &[Point], steps: &[SidewaysStep], to: Point, d: (i64, i64), near_nm: i64) -> Option<Vec<Point>> {
+    let [.., before, last] = points else { return None };
+    let (ahead, beside) = along_and_beside(*last, to, d);
+    if ahead <= 0 || beside == 0 || beside.abs() > near_nm || steps.iter().any(|step| step.at == points.len() - 2) {
+        return None;
+    }
+    let p = octilinear(((last.x_nm - before.x_nm) as f64, (last.y_nm - before.y_nm) as f64), 0.)?;
+    let cross = p.0 * d.1 - p.1 * d.0;
+    if cross == 0 || beside % cross != 0 {
+        return None;
+    }
+    let t = beside / cross;
+    let at = Point { x_nm: last.x_nm + p.0 * t, y_nm: last.y_nm + p.1 * t };
+    if along_and_beside(*before, at, p).0 <= 0 || along_and_beside(at, to, d).0 <= 0 {
+        return None;
+    }
+    let mut line = points[..points.len() - 1].to_vec();
+    line.extend([at, to]);
+    Some(line)
+}
+
 /// The fixed centerline vertices and steps extended to `to`, arriving in the direction `d` in which
 /// the open tracks go on from there.
 ///
-/// A sideways step absorbs a small offset without moving a fixed vertex:
+/// A sideways step absorbs a small offset without moving a fixed vertex, and a last run across the
+/// tracks' line that ends just short of it or past it is extended onto it (see [`extended_onto`]):
 /// the grid of the new route seldom meets the one of the old. From elsewhere the route runs
 /// straight out of the pads or on from the vertex, turns by 45° and turns again in line with the
 /// tracks. Without room for that, or flipped, it bends once, or a second time `lead_nm` before the
@@ -497,6 +502,9 @@ fn course_into(
             steps.push(SidewaysStep { at, early: true });
         }
         line.push(to);
+        return (line, steps);
+    }
+    if let Some(line) = extended_onto(&line, &steps, to, d, near_nm) {
         return (line, steps);
     }
     let out = match at.checked_sub(1) {
