@@ -15,6 +15,7 @@ struct Key {
     source: ViewInput,
     command: &'static str,
     params: Value,
+    preserved_segments: Vec<usize>,
     layer: Option<String>,
     sizes: (i64, i64, i64),
     cursor: Option<RequestCursor>,
@@ -127,7 +128,8 @@ impl Preparation {
         commit: bool,
         cursor: Option<RequestCursor>,
     ) -> Result<(), &'static str> {
-        let key = Key { source: edit.source, command: edit.id, params: edit.params, layer, sizes, cursor };
+        let key =
+            Key { source: edit.source, command: edit.id, params: edit.params, preserved_segments: edit.preserved_segments, layer, sizes, cursor };
         if let Some(wanted) = &mut self.wanted
             && wanted.key == key
         {
@@ -395,7 +397,9 @@ impl Preparation {
                 let job = match &wanted.key.cursor {
                     Some(RequestCursor::Shove(cursor)) => session.prepare_shove_cursor_with(context, &wanted.key.params, cursor.clone()),
                     Some(RequestCursor::Stop(cursor)) => session.prepare_stop_cursor_with(context, cursor.clone()),
-                    None if wanted.key.command == pcbcraft_engine::ADD_TRACKS => session.prepare_interactive_route_with(context, &wanted.key.params),
+                    None if wanted.key.command == pcbcraft_engine::ADD_TRACKS => session
+                        .prepare_interactive_route_with(context, &wanted.key.params)
+                        .map(|job| job.with_preserved_segments(&wanted.key.preserved_segments)),
                     None => session.prepare_copper_edit_with(context, wanted.key.command, &wanted.key.params),
                 }
                 .map_err(|e| e.to_string())?;

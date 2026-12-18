@@ -782,8 +782,8 @@ pass every board check, which includes the limit of 4,096 arcs on a board:
 The reply has the new arcs in `arc_ids` and, in `reduced_corners`, each corner `vertex` (zero-based index into `points`) and position `at` where the radius
 is smaller than requested, with the `radius_nm` it got, 0 for a sharp one. `track_ids` leaves out a
 segment that the arcs at both its ends use up. `replacements` and `via_moves` work as without a
-radius and are checked against the arcs. A `dry_run` also lists `reduced_corners`. `remove_loops` is
-refused with a radius, because loop removal does not follow arcs. Omit `remove_loops` for a rounded route. A board with teardrops refuses a corner radius on a route with a corner
+radius and are checked against the arcs. A `dry_run` also lists `reduced_corners`. `remove_loops`
+uses the rounded path and keeps its new arcs. A board with teardrops refuses a corner radius on a route with a corner
 to round, as it does every arc edit; a straight route is added as drawn. A circular guide accepts `prefix.corner_radius_nm` for the tracks leading into its arc.
 
 In the editor the **Corner radius** field of the route tool gives the radius. The preview draws the

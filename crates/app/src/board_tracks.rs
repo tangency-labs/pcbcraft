@@ -112,6 +112,10 @@ impl RouteNet {
         }
     }
 
+    fn identified(&self) -> bool {
+        self.net_id.is_some() || self.membership.is_some() || self.name.is_some()
+    }
+
     fn matches_track(&self, track_id: Uuid, connectivity: Option<&Connectivity>) -> bool {
         let Some(conn) = connectivity else {
             return false;
@@ -120,7 +124,17 @@ impl RouteNet {
         let track_membership = conn.copper_membership(&track_id);
         let track_name = conn.nets.get(&track_id);
         let track_island = conn.copper.island_for(&track_id);
-        let self_has_net = self.net_id.is_some() || self.membership.is_some() || self.name.is_some();
+        self.matches_net(track_net_id, track_membership, track_name, track_island)
+    }
+
+    fn matches_net(
+        &self,
+        track_net_id: Option<Uuid>,
+        track_membership: Option<usize>,
+        track_name: Option<&String>,
+        track_island: Option<usize>,
+    ) -> bool {
+        let self_has_net = self.identified();
         let track_has_net = track_net_id.is_some() || track_membership.is_some() || track_name.is_some();
         if self_has_net || track_has_net {
             if let (Some(a), Some(b)) = (self.membership, track_membership) {
@@ -183,6 +197,10 @@ struct Draft {
     segment_widths: Option<Vec<i64>>,
     /// Final vertex of each auto-narrowed step, whose two generated splits are not clicks.
     narrowed_steps: Vec<usize>,
+    /// Click-time policy, adopted only if planning actually reaches this contact.
+    pending_contact: Option<(Point, bool)>,
+    /// Fixed contact vertices and whether their incoming span must keep its loop.
+    contacts: Vec<(usize, bool)>,
     /// Vias at vertex indices, in increasing order, each switching to the given layer.
     changes: Vec<(usize, String)>,
     /// Captured class spacing for the preview, invalidated with the originating revision.
@@ -213,7 +231,25 @@ impl Draft {
         if narrowed.is_some() {
             self.narrowed_steps.push(points.len() - 1);
         }
+        if let Some((at, preserve)) = self.pending_contact.take()
+            && points.len() > self.points.len()
+            && points.last() == Some(&at)
+        {
+            self.contacts.push((points.len() - 1, preserve));
+        }
         self.points = points;
+    }
+
+    fn route_command(&self, params: serde_json::Value) -> Command {
+        let mut edit = Command::new(self.source, pcbcraft_engine::ADD_TRACKS, params);
+        let mut start = 0;
+        for &(end, preserve) in &self.contacts {
+            if preserve {
+                edit.preserved_segments.extend(start..end);
+            }
+            start = end;
+        }
+        edit
     }
 
     /// Remove a clicked vertex and its automatic split vertices as a single routing step.
@@ -224,6 +260,8 @@ impl Draft {
         } else {
             self.points.pop();
         }
+        self.pending_contact = None;
+        self.contacts.retain(|&(end, _)| end < self.points.len());
         if let Some(widths) = &mut self.segment_widths {
             widths.truncate(self.points.len().saturating_sub(1));
         }
@@ -1395,7 +1433,13 @@ fn route_target(
             let distance = camera.screen(point, rect).distance(pointer);
             (distance <= SNAP_PX).then_some((distance, point, RouteContact::Copper(id), None))
         });
-    if let Some((_, point, contact, pad)) = pads.chain(ends).min_by(|a, b| a.0.total_cmp(&b.0)) {
+    // Filter before ranking or latching: an ineligible endpoint must not mask a body hit.
+    let eligible = pads.chain(ends).filter(|(_, _, contact, pad)| {
+        let Some(active) = active_net.filter(|net| !starting && net.identified()) else { return true };
+        let other = RouteNet::from_contact(Some(contact), pad.as_ref(), connectivity);
+        !other.identified() || active.matches_net(other.net_id, other.membership, other.name.as_ref(), other.island)
+    });
+    if let Some((_, point, contact, pad)) = eligible.min_by(|a, b| a.0.total_cmp(&b.0)) {
         return SnapResult { point, contact: Some(contact), pad, mid_segment: false };
     }
     let body_match = if starting {
@@ -1581,7 +1625,7 @@ fn places_next_section(modifiers: egui::Modifiers, routing: RoutingPreferences) 
 
 /// Apply loop-removal flags to a `pcb.add_tracks` parameter payload when loop removal is active.
 fn apply_loop_params(params: &mut serde_json::Value, remove_loops: bool, remove_vias: bool) {
-    if remove_loops && params.get("corner_radius_nm").is_none() {
+    if remove_loops {
         params["remove_loops"] = json!(true);
         params["remove_vias"] = json!(remove_vias);
     }
@@ -1623,7 +1667,7 @@ fn add(state: &mut State, draft: Draft, remove_loops: bool, remove_vias: bool) -
     });
     let mut params = route_params(&draft, (state.width_nm, state.via_diameter_nm, state.via_drill_nm), state.corner_radius.requested());
     apply_loop_params(&mut params, remove_loops, remove_vias);
-    Some(Command::new(draft.source, pcbcraft_engine::ADD_TRACKS, params))
+    Some(draft.route_command(params))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2114,12 +2158,15 @@ pub(super) fn interact(
                 let (at, contacted) = (snapped.point, snapped.contact.is_some());
                 state.preview_target = Some((at, contacted));
                 state.last_preview = Some((at, contacted));
-                if let Some(draft) = &state.draft {
+                let bend = state.bend();
+                if let Some(draft) = &mut state.draft {
+                    let net_override = draft.route_net.net_id.map_or(NetLoopOverride::Default, |net| appearance.net_loop_override(view.target, net));
+                    draft.pending_contact = contacted.then(|| (at, !effective_loop_removal(routing, net_override, false).0));
                     state.planning.request(
                         draft,
                         view.target,
                         at,
-                        state.bend(),
+                        bend,
                         sizes,
                         Some(planning::Action::NextSection { finish_if_single: contacted && routing.auto_finish_on_contact }),
                     );
@@ -2153,6 +2200,8 @@ pub(super) fn interact(
             state.preview_target = Some((at, snapped.contact.is_some()));
             let bend = state.bend();
             let Some(draft) = &mut state.draft else { return out };
+            let net_override = draft.route_net.net_id.map_or(NetLoopOverride::Default, |net| appearance.net_loop_override(view.target, net));
+            draft.pending_contact = snapped.contact.map(|_| (at, !effective_loop_removal(routing, net_override, false).0));
             if let Some(policy) = &draft.via_rules {
                 match policy.via_sizes(state.via_diameter_override, state.via_drill_override) {
                     Ok((diameter, drill)) => {
@@ -2257,6 +2306,8 @@ pub(super) fn interact(
                         draft.route_net = end_net;
                     }
                 }
+                let net_override = draft.route_net.net_id.map_or(NetLoopOverride::Default, |net| appearance.net_loop_override(view.target, net));
+                draft.pending_contact = contact.as_ref().map(|_| (at, !effective_loop_removal(routing, net_override, false).0));
                 if shift_place {
                     state.preview_target = Some((at, contact.is_some()));
                     state.last_preview = Some((at, contact.is_some()));
@@ -2273,6 +2324,9 @@ pub(super) fn interact(
                     let remove_loops_modifier = routing.modifier_loop_removal && routing.remove_loops_modifier.matches(click_modifiers);
                     let auto_finish = contact.is_some() && routing.auto_finish_on_contact && !continue_past_contact;
                     let finish_route = auto_finish || response.double_clicked();
+                    if finish_route {
+                        draft.pending_contact = None;
+                    }
                     state.planning.request(
                         &draft,
                         view.target,
@@ -3323,12 +3377,7 @@ pub(super) fn prepare_preview(
             apply_loop_params(&mut params, remove_loops, remove_vias);
             if state
                 .preparation
-                .request(
-                    Command::new(draft.source, pcbcraft_engine::ADD_TRACKS, params),
-                    active.map(str::to_owned),
-                    (state.width_nm, state.via_diameter_nm, state.via_drill_nm),
-                    false,
-                )
+                .request(draft.route_command(params), active.map(str::to_owned), (state.width_nm, state.via_diameter_nm, state.via_drill_nm), false)
                 .is_ok()
             {
                 state.planning.mark_preparation_requested();

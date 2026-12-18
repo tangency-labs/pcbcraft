@@ -341,8 +341,8 @@ When `remove_loops` is true without `dry_run`, the response is `revision`,
 fields (`track_ids`, `via_ids`, `replacement_track_ids`). A dry run returns
 `revision` and `loop_removal` without changing revision or history. It omits
 `track_ids`, `via_ids`, `replacement_track_ids`, and `arc_ids`. If you supply
-`corner_radius_nm`, the preview also returns `reduced_corners`. You cannot
-combine `corner_radius_nm` with `remove_loops: true`.
+`corner_radius_nm`, the preview also returns `reduced_corners`. Loop removal
+follows the realized route, including its rounded corners.
 Previewing loop removals requires both
 `dry_run: true` and `remove_loops: true` (`dry_run: true` alone skips loop
 removal and reports added copper plus any teardrops dropped by regeneration). `removed_tracks` includes the original UUID
@@ -360,7 +360,7 @@ so the split cannot reduce clearance to other copper or the board edge. The
 route and displacements still apply. Exact subsegments remain eligible.
 Circular tracks participate in cleanup but can only be removed whole;
 `removed_arcs` lists their UUIDs.
-Do not combine `remove_loops: true` with `corner_radius_nm` on the new route.
+New arcs are protected and included in `loop_removal.added_tracks`.
 
 `pcb.remove_loops` runs the same loop solver as a standalone post-placement
 cleanup step for an already-placed route, taking required non-empty `keep_tracks`

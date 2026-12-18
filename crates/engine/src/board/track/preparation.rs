@@ -433,6 +433,7 @@ pub struct CopperEditJob {
     class_islands: Option<(Copper, Vec<Vec<usize>>)>,
     remove_loops_setup: Option<RemoveLoopsSetup>,
     loop_keep: BTreeSet<Uuid>,
+    preserved_segments: BTreeSet<usize>,
     loop_members: Option<Vec<Vec<usize>>>,
     loop_planner: Option<loops::Planner>,
     loop_removal: Option<LoopRemovalReport>,
@@ -684,6 +685,7 @@ impl Session {
             class_islands: None,
             remove_loops_setup: None,
             loop_keep: BTreeSet::new(),
+            preserved_segments: BTreeSet::new(),
             loop_members: None,
             loop_planner: None,
             loop_removal: None,
@@ -870,6 +872,13 @@ impl CopperEditJob {
         }
         self.finish_prepared()?;
         Ok(true)
+    }
+
+    /// Keep loops closed along these zero-based interactive route segments. Resolve them
+    /// against the realized candidate, including any arcs substituted for sharp corners.
+    pub fn with_preserved_segments(mut self, segments: &[usize]) -> Self {
+        self.preserved_segments.extend(segments);
+        self
     }
 
     /// Retain routed inspection for an effectful copper edit (`PreparedCopperEdit::is_effectful`),
@@ -1184,7 +1193,13 @@ impl CopperEditJob {
         else {
             return (Vec::new(), Vec::new());
         };
-        let added_tracks = view.tracks().iter().filter(|t| self.added.contains(&t.id) && !self.displaced.contains(&t.id)).map(|t| t.id).collect();
+        let added_tracks = view
+            .tracks()
+            .iter()
+            .map(|t| t.id)
+            .chain(view.arc_tracks().iter().map(|arc| arc.id))
+            .filter(|id| self.added.contains(id) && !self.displaced.contains(id))
+            .collect();
         let added_vias = view.vias().iter().filter(|v| self.added.contains(&v.id) && !self.displaced.contains(&v.id)).map(|v| v.id).collect();
         (added_tracks, added_vias)
     }
@@ -1295,7 +1310,16 @@ impl CopperEditJob {
         // `replacements: []` also requests compound clearance, without displacing any IDs.
         let displaced = self.displacements.as_ref().map(|_| self.displaced.clone());
         let source = self.context.source.snapshot.clone();
-        self.loop_planner = Some(loops::Planner::new(source, candidate, lands, members, kept, displaced, remove_vias));
+        let mut preserved = BTreeSet::new();
+        if !self.preserved_segments.is_empty() {
+            for (&id, &(kind, index)) in &self.route {
+                let segment = if kind == "vertex" { index.saturating_sub(1) } else { index };
+                if self.preserved_segments.contains(&segment) {
+                    preserved.insert(id);
+                }
+            }
+        }
+        self.loop_planner = Some(loops::Planner::with_preserved(source, candidate, lands, members, kept, displaced, remove_vias, preserved));
         true
     }
     /// Advance loop removal in bounded units; dropping the job cancels unfinished work cleanly.
@@ -1404,7 +1428,7 @@ impl CopperEditJob {
                 .and_then(|s| Uuid::parse_str(s).ok())
                 .filter(|id| !id.is_nil())
                 .ok_or_else(|| CommandError::InvalidParams("`keep_tracks` must contain unique non-nil track UUIDs".into()))?;
-            if board.tracks.binary_search_by_key(&id, |track| track.id).is_err() {
+            if board.tracks.binary_search_by_key(&id, |track| track.id).is_err() && board.arcs.binary_search_by_key(&id, |arc| arc.id).is_err() {
                 return Err(CommandError::InvalidParams("keep_tracks must be unique IDs of existing board tracks".into()));
             }
             if !setup.keep.insert(id) {
@@ -1497,6 +1521,7 @@ impl CopperEditJob {
                 | SET_VIA_SIZE
                 | super::super::via_nets::SET_VIA_NET
                 | DELETE_TRACKS
+                | REMOVE_LOOPS
                 | super::straighten::STRAIGHTEN_TRACKS
                 | super::pair_route::ROUTE_PAIR
                 | super::bundle_route::ROUTE_BUNDLE
@@ -1827,11 +1852,6 @@ impl CopperEditJob {
                     (pending.0, Some(query))
                 } else {
                     if self.command == ADD_TRACKS {
-                        if loop_flags(self.command, &self.params).0 && self.params.get("corner_radius_nm").is_some() {
-                            return Err(CommandError::InvalidParams(
-                                "remove_loops cannot be combined with corner_radius_nm. Omit remove_loops to add the rounded route.".into(),
-                            ));
-                        }
                         self.displacements = replacements::Changes::from_params(&self.params)?;
                     }
                     // A pair or bundle route plans and builds its candidate here, on the worker, from the snapshot.

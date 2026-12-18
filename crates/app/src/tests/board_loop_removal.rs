@@ -200,6 +200,36 @@ fn same_net_mid_segment_snapping_ignores_other_net_tracks() {
     assert!(preview_other.is_some_and(|(_, contacted)| !contacted), "other-net track body must NOT snap mid-route, got {preview_other:?}");
 }
 
+/// A foreign endpoint inside the magnetic pickup radius must not shadow a direct body hit.
+#[test]
+fn foreign_endpoint_does_not_override_same_net_body() {
+    let TwoNetBoard { mut h, a: (a1, a2), b: (b1, _), .. } = two_net_board();
+    add_horizontal_trunk(&mut h, a1, a2, -5_080_000, 250_000);
+    let end = p(10_160_000, -5_080_000);
+    let foreign = p(end.x_nm, end.y_nm + 760_000);
+    let top = layer_named(&h, "Top");
+    let rev = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::ADD_TRACKS,
+        &json!({"layer": top, "points": [b1, p(end.x_nm, b1.y_nm), foreign], "width_nm": 250_000, "expected_revision": rev}),
+    );
+    assert_eq!(h.state().message, None);
+    h.state_mut().views.active.camera.set_zoom(1.);
+    h.run();
+    assert!(at(&h, end).distance(at(&h, foreign)) < 8.);
+    h.key_press(Key::X);
+    h.run();
+    click_route(&mut h, p(2_540_000, end.y_nm));
+    click_route(&mut h, p(2_540_000, -8_890_000));
+    click_route(&mut h, p(end.x_nm, -8_890_000));
+    h.hover_at(at(&h, end));
+    h.run_steps(10);
+    assert_eq!(h.state().views.active.board.tracks.preview_target_for_test(), Some((end, true)));
+    click_route(&mut h, end);
+    assert_eq!(h.state().session.revision(), rev + 2);
+    assert!(tracks(&h).iter().any(|t| t.end == end && t.start.y_nm == -8_890_000));
+}
+
 /// Automatically finish on contact ON finishes immediately on same-net contact; OFF drops the
 /// vertex and continues until explicit finish; Option/Alt + Left Click places all 3 previewed
 /// sections onto a same-net contact in one click and continues routing without ending early.
@@ -367,6 +397,95 @@ fn shift_d_toggles_automatic_loop_removal_live_and_preserves_closed_loops() {
     h.run();
     assert!(h.state().preferences.routing.auto_remove_loops);
     assert_eq!(tracks(&h), with_loop, "toggling Shift+D back on must leave previously closed loops intact");
+}
+
+/// Re-enabling cleanup must not reinterpret earlier contact clicks in the same draft.
+#[test]
+fn continued_off_contact_survives_reenable_and_later_cleanup() {
+    for (alt, later, back) in [(false, false, false), (true, true, false), (false, false, true)] {
+        let TwoNetBoard { mut h, a: (a1, a2), .. } = two_net_board();
+        add_horizontal_trunk(&mut h, a1, a2, -5_080_000, 250_000);
+        let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+        let revision = h.state().session.revision();
+        h.state_mut().preferences.routing.auto_finish_on_contact = alt;
+        h.key_press(Key::X);
+        h.run();
+        let a = p(2_540_000, -5_080_000);
+        let b = p(7_620_000, a.y_nm);
+        let c = p(12_700_000, a.y_nm);
+        click_route(&mut h, a);
+        h.key_press_modifiers(Modifiers::SHIFT, Key::D);
+        h.run();
+        click_route(&mut h, p(a.x_nm, -8_890_000));
+        click_route(&mut h, p(b.x_nm, -8_890_000));
+        click_route_with_modifiers(&mut h, b, if alt { Modifiers::ALT } else { Modifiers::NONE });
+        assert!(h.state().views.active.board.tracks.routing());
+        h.key_press_modifiers(Modifiers::SHIFT, Key::D);
+        h.run();
+        assert!(h.state().preferences.routing.auto_remove_loops);
+        if later {
+            click_route(&mut h, p(b.x_nm, -2_540_000));
+            click_route(&mut h, p(c.x_nm, -2_540_000));
+            h.hover_at(at(&h, c));
+            wait_for_loop_preview(&mut h);
+            let preview = h.state().views.active.board.tracks.loop_removal_preview_for_test().unwrap();
+            assert!(preview.removed_segments.iter().all(|s| s.start.x_nm.min(s.end.x_nm) >= b.x_nm));
+            click_route(&mut h, c);
+        } else {
+            if back {
+                h.key_press(Key::Backspace);
+                h.run();
+                click_route(&mut h, b);
+            }
+            h.key_press(Key::Enter);
+            h.run_steps(40);
+        }
+        assert_eq!(h.state().session.revision(), revision + 1, "{:?}", h.state().message);
+        let after = tracks(&h);
+        let covers = |x| {
+            after
+                .iter()
+                .any(|t| t.start.y_nm == a.y_nm && t.end.y_nm == a.y_nm && t.start.x_nm.min(t.end.x_nm) < x && t.start.x_nm.max(t.end.x_nm) > x)
+        };
+        assert_eq!(covers(5_080_000), !back, "{after:?}");
+        assert_eq!(covers(10_160_000), !later, "{after:?}");
+        h.state_mut().run("edit.undo", &json!({}));
+        assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+    }
+}
+
+#[test]
+fn rounded_replacement_previews_and_commits_in_one_undo() {
+    for automatic in [true, false] {
+        let TwoNetBoard { mut h, a: (a1, a2), .. } = two_net_board();
+        add_horizontal_trunk(&mut h, a1, a2, -5_080_000, 250_000);
+        let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+        let revision = h.state().session.revision();
+        h.state_mut().preferences.routing.auto_remove_loops = automatic;
+        h.state_mut().preferences.routing.modifier_loop_removal = true;
+        h.state_mut().preferences.routing.remove_loops_modifier = RouteClickModifier::AltShift;
+        h.key_press(Key::X);
+        h.run();
+        let a = p(2_540_000, -5_080_000);
+        let b = p(12_700_000, a.y_nm);
+        click_route(&mut h, a);
+        h.state_mut().views.active.board.tracks.corner_radius.select(500_000).unwrap();
+        click_route(&mut h, p(a.x_nm, -8_890_000));
+        click_route(&mut h, p(b.x_nm, -8_890_000));
+        if automatic {
+            h.hover_at(at(&h, b));
+            wait_for_loop_preview(&mut h);
+            assert!(!h.state().views.active.board.tracks.loop_removal_preview_for_test().unwrap().removed_segments.is_empty());
+            click_route(&mut h, b);
+        } else {
+            click_route_with_modifiers(&mut h, b, Modifiers::ALT | Modifiers::SHIFT);
+        }
+        assert_eq!(h.state().session.revision(), revision + 1, "{:?}", h.state().message);
+        assert_eq!(h.state().session.project().unwrap().boards().next().unwrap().arc_tracks().len(), 2);
+        assert!(!tracks(&h).iter().any(|t| t.start.y_nm == a.y_nm && t.end.y_nm == a.y_nm && t.start.x_nm < b.x_nm && t.end.x_nm > a.x_nm));
+        h.state_mut().run("edit.undo", &json!({}));
+        assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+    }
 }
 
 /// Modifier-during-placement removes a loop ONLY when held, working when Automatic is off globally,

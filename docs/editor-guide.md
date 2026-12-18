@@ -1630,7 +1630,8 @@ three modes is enabled):
   as **Toggle automatic loop removal while routing**) — or use the **Auto-clean up tracks**
   and **Remove loops with vias** toggles in **Router Settings** or in the right-click menu
   while routing or shaping a track — to change it without leaving the edit; loops closed while
-  toggled off stay intact when toggled back on.
+  toggled off stay intact when toggled back on, even if you continued past the contact.
+  Backspace past that contact to undo the closure. Cleanup follows rounded corners too.
 - **Remove loops when holding modifier during placement** (default **off**): when
   Automatic is off globally, toggled off with **Shift+D**, or overridden to **Allow loops**
   on the net, holding the chosen placement modifier (customizable in **Preferences → PCB

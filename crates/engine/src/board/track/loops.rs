@@ -132,8 +132,8 @@ pub(super) struct Planner {
 }
 
 impl Planner {
-    /// Keep the pre-edit snapshot for split-tail rule checks. The first planning unit runs when polled.
-    /// `Some(displaced)` indicates compound clearance validation, even for an empty set.
+    /// Test fixtures without interactive placement history.
+    #[cfg(test)]
     pub(super) fn new(
         source: Arc<Project>,
         candidate: Arc<Project>,
@@ -143,8 +143,24 @@ impl Planner {
         displaced: Option<BTreeSet<Uuid>>,
         remove_vias: bool,
     ) -> Self {
+        Self::with_preserved(source, candidate, lands, members, added, displaced, remove_vias, BTreeSet::new())
+    }
+
+    /// Keep the pre-edit snapshot for split-tail rule checks. The first planning unit runs when polled.
+    /// `Some(displaced)` indicates compound clearance validation, even for an empty set.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn with_preserved(
+        source: Arc<Project>,
+        candidate: Arc<Project>,
+        lands: Arc<Vec<Land>>,
+        members: Vec<Vec<usize>>,
+        added: BTreeSet<Uuid>,
+        displaced: Option<BTreeSet<Uuid>>,
+        remove_vias: bool,
+        preserved: BTreeSet<Uuid>,
+    ) -> Self {
         Self {
-            work: Box::pin(async move { remove_redundant_loops_async(source, candidate, lands, members, added, displaced, remove_vias).await }),
+            work: Box::pin(remove_redundant_loops_async(source, candidate, lands, members, added, displaced, remove_vias, preserved)),
             completed: 0,
         }
     }
@@ -170,7 +186,7 @@ impl Planner {
 /// Return the cleaned candidate and report without publishing either. Displaced tracks and
 /// vias are protected, not new route copper. With `remove_vias` off, keep chains that need
 /// an old internal via removed. Only straight tracks can split; remove arcs only whole.
-/// Without added straight tracks, return the candidate unchanged.
+/// Without added tracks or arcs, return the candidate unchanged.
 ///
 /// Keep the island's old copper if its tails would break connectivity, risk an external
 /// contact, escape the original copper after compound clearance validation, exhaust the
@@ -178,6 +194,7 @@ impl Planner {
 /// graph contact/expansion limits, ID allocation failures and forbidden split tails instead
 /// fail the edit. Yield cooperatively so dropping the planner cancels the work without
 /// changing the session.
+#[allow(clippy::too_many_arguments)]
 async fn remove_redundant_loops_async(
     source: Arc<Project>,
     candidate: Arc<Project>,
@@ -186,6 +203,7 @@ async fn remove_redundant_loops_async(
     added: BTreeSet<Uuid>,
     displaced: Option<BTreeSet<Uuid>>,
     remove_vias: bool,
+    preserved: BTreeSet<Uuid>,
 ) -> Result<(Arc<Project>, LoopRemovalReport), CommandError> {
     let compound = displaced.is_some();
     let displaced = displaced.unwrap_or_default();
@@ -215,6 +233,18 @@ async fn remove_redundant_loops_async(
                     }
                 }
             }
+        }
+    }
+    // Rounded corners are part of the replacement, not old copper eligible for removal.
+    for (step, arc) in candidate.board.arcs.iter().enumerate() {
+        if step > 0 && step.is_multiple_of(WORK_CHUNK) {
+            yield_unit().await;
+        }
+        if displaced.contains(&arc.id) {
+            displaced_tracks.insert(arc.id);
+        } else if added.contains(&arc.id) {
+            new_width_nm = Some(new_width_nm.map_or(arc.width_nm, |w| w.min(arc.width_nm)));
+            added_tracks.insert(arc.id);
         }
     }
     let mut added_vias = BTreeSet::new();
@@ -377,6 +407,7 @@ async fn remove_redundant_loops_async(
             island_vias: &island_vias,
             added_tracks: &added_tracks,
             added_vias: &added_vias,
+            preserved: &preserved,
             displaced_tracks: &displaced_tracks,
             displaced_vias: &displaced_vias,
             pour_items: &pour_items,
@@ -1205,6 +1236,7 @@ struct IslandContext<'a> {
     /// New route tracks only, excluding displaced legs.
     added_tracks: &'a BTreeSet<Uuid>,
     added_vias: &'a BTreeSet<Uuid>,
+    preserved: &'a BTreeSet<Uuid>,
     displaced_tracks: &'a BTreeSet<Uuid>,
     displaced_vias: &'a BTreeSet<Uuid>,
     /// Old island tracks and vias that touch an authored copper pour which may carry this
@@ -1627,9 +1659,19 @@ impl IslandContext<'_> {
                 if block_scan_steps.is_multiple_of(WORK_CHUNK) {
                     yield_unit().await;
                 }
-                if edges.get(ei).is_some_and(|e| e.is_added) {
+                if let Some(edge) = edges.get(ei).filter(|e| e.is_added) {
+                    // A continued route may close several independent loops on one old
+                    // track. Preserve the block closed with cleanup off, not the whole
+                    // island or trunk. Its new legs still stay out of the old bridge graph.
+                    if island_tracks.get(edge.track_local).and_then(|&ti| tracks.get(ti)).is_some_and(|strand| self.preserved.contains(&strand.id()))
+                    {
+                        has_added = false;
+                        break;
+                    }
                     has_added = true;
-                    break;
+                    if self.preserved.is_empty() {
+                        break;
+                    }
                 }
             }
             if !has_added {

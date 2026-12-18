@@ -675,6 +675,8 @@ mod tests {
             points: vec![Point { x_nm: 0, y_nm: 0 }],
             segment_widths: None,
             narrowed_steps: Vec::new(),
+            pending_contact: None,
+            contacts: Vec::new(),
             changes: Vec::new(),
             clearance_nm: 200_000,
             via_rules: None,

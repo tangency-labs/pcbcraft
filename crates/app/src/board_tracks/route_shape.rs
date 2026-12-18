@@ -101,6 +101,8 @@ impl State {
             points: vec![at],
             segment_widths: None,
             narrowed_steps: Vec::new(),
+            pending_contact: None,
+            contacts: Vec::new(),
             changes: Vec::new(),
             clearance_nm,
             via_rules,
