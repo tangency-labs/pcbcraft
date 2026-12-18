@@ -3,7 +3,10 @@
 use crate::{
     ASSIGN_FOOTPRINT, Command, CommandError, Param, ParamKind, Project, Session,
     library::parts::tolerance::TOLERANCE,
-    part_instances::alternates::{self, Alternate},
+    part_instances::{
+        alternates::{self, Alternate},
+        bom_parts::{self, BomPart},
+    },
     schematic::{self, fields::Field},
 };
 use serde::Deserialize;
@@ -23,12 +26,12 @@ const MAX_FIELDS: usize = 64;
 pub(crate) const COMMAND: Command = Command {
     id: SET_FIELDS,
     title: "Edit Component Fields",
-    summary: "Set reference, value, component fields and footprint assignments on several components in one undo step. Tolerance and ranked alternate manufacturer parts can be set the same way. The whole edit is validated first; unnamed fields keep their content. Returns every changed field; dry_run returns the same list without editing.",
+    summary: "Set reference, value, component fields and footprint assignments on several components in one undo step. Tolerance, ranked alternate manufacturer parts and attached BOM-only parts can be set the same way. The whole edit is validated first; unnamed fields keep their content. Returns every changed field; dry_run returns the same list without editing.",
     params: &[
         Param {
             name: "edits",
             required: true,
-            summary: "One row per component ID: optional reference, value, tolerance (percent text such as 1%; empty clears it), fields (a null field removes it), alternates (the whole ranked list of alternate manufacturer parts after the first choice, each a manufacturer, mpn and optional note; empty clears it) and footprint",
+            summary: "One row per component ID: optional reference, value, tolerance (percent text such as 1%; empty clears it), fields (a null field removes it), alternates (the whole ranked list of alternate manufacturer parts after the first choice, each a manufacturer, mpn and optional note; empty clears it), bom_parts (attached BOM-only parts such as screws or standoffs with value, quantity and optional metadata; empty clears it) and footprint",
             kind: ParamKind::PartFieldEdits,
         },
         Param {
@@ -54,6 +57,8 @@ struct Edit {
     fields: BTreeMap<String, Option<Field>>,
     /// The whole ranked list of alternate parts, replacing the stored one; empty clears it.
     alternates: Option<Vec<Alternate>>,
+    /// The whole list of BOM-only parts attached to this component, replacing the stored one; empty clears it.
+    bom_parts: Option<Vec<BomPart>>,
     footprint: Option<Footprint>,
 }
 
@@ -80,7 +85,7 @@ pub(crate) fn edits_schema() -> Value {
     json!({"type":"array","minItems":1,"maxItems":schematic::MAX_SYMBOLS,"items":{"type":"object","additionalProperties":false,"required":["component"],
         "properties":{"component":{"type":"string","pattern":"^component-[1-9][0-9]*$"},"reference":{"type":"string"},"value":{"type":"string"},
             "tolerance":{"type":"string","maxLength":2048},
-            "fields":{"type":"object","maxProperties":MAX_FIELDS,"additionalProperties":field},"alternates":alternates::schema(),"footprint":footprint}}})
+            "fields":{"type":"object","maxProperties":MAX_FIELDS,"additionalProperties":field},"alternates":alternates::schema(),"bom_parts":bom_parts::schema(),"footprint":footprint}}})
 }
 
 /// Parse the bounded row list. Explicit nulls are refused where the schema has no null,
@@ -90,12 +95,14 @@ fn parse_edits(value: &Value) -> Result<Vec<Edit>, &'static str> {
     items
         .iter()
         .map(|item| {
-            if ["reference", "value", "tolerance", "fields", "alternates", "footprint"].iter().any(|name| item.get(*name).is_some_and(Value::is_null))
+            if ["reference", "value", "tolerance", "fields", "alternates", "bom_parts", "footprint"]
+                .iter()
+                .any(|name| item.get(*name).is_some_and(Value::is_null))
             {
                 return Err("rows take no null members; omit a member to keep it");
             }
             let edit: Edit = serde_json::from_value(item.clone())
-                .map_err(|_| "rows take component, reference, value, tolerance, fields, alternates and footprint")?;
+                .map_err(|_| "rows take component, reference, value, tolerance, fields, alternates, bom_parts and footprint")?;
             if ordinal(&edit.component).is_none() {
                 return Err("rows name a component as component-N");
             }
@@ -253,6 +260,9 @@ impl Session {
                 part.alternates = list.iter().map(Alternate::trimmed).collect();
                 alternates::validate(&part.alternates).map_err(fail)?;
             }
+            if let Some(list) = &edit.bom_parts {
+                part.bom_parts = bom_parts::normalize(list).map_err(fail)?;
+            }
         }
         remove_field_layouts(&mut candidate, &removed_fields);
         for symbol in candidate.all_symbols().filter(|symbol| seen.contains(&symbol.component)) {
@@ -354,6 +364,7 @@ fn changes(before: &Project, after: &Project, edits: &[Edit]) -> Vec<Value> {
             push(key, json!(old.metadata.fields.get(key)), json!(new.metadata.fields.get(key)), false);
         }
         push("alternates", json!(old.alternates), json!(new.alternates), false);
+        push("bom_parts", json!(old.bom_parts), json!(new.bom_parts), false);
         let assignment = |project: &Project| {
             project.package_assignments().get(&id).map(|assignment| {
                 let mut value = serde_json::to_value(assignment).unwrap_or(Value::Null);

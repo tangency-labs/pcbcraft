@@ -12,7 +12,7 @@ pub const INSPECT_FIELDS: &str = "part.inspect_fields";
 pub(crate) const COMMAND: Command = Command {
     id: INSPECT_FIELDS,
     title: "Inspect Component Fields",
-    summary: "List each physical component in project order with reference, value, placed unit count, fields and footprint assignment. Rows also carry tolerance when stated and ranked alternate parts when listed. A multi-unit part is one row. Reading changes nothing; edit the rows with part.set_fields.",
+    summary: "List each physical component in project order with reference, value, placed unit count, fields and footprint assignment. Rows also carry tolerance when stated, ranked alternate parts when listed, and attached BOM-only parts when present. A multi-unit part is one row. Reading changes nothing; edit the rows with part.set_fields.",
     params: &[],
 };
 
@@ -35,6 +35,9 @@ pub struct ComponentRow {
     /// Ranked alternate manufacturer parts, in the shape `part.set_fields` writes; omitted when none.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub alternates: Vec<super::alternates::Alternate>,
+    /// BOM-only parts (screws, standoffs, mechanical hardware) attached to this component; omitted when none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub bom_parts: Vec<super::bom_parts::BomPart>,
     /// The package choice, or a physical legacy placement's package; None when unassigned.
     pub footprint: Option<FootprintRow>,
 }
@@ -68,6 +71,7 @@ impl Project {
                 units: units.get(&part.ordinal).copied().unwrap_or_default(),
                 fields: part.metadata.fields.clone(),
                 alternates: part.alternates.clone(),
+                bom_parts: part.bom_parts.clone(),
                 footprint: assignments.get(&part.ordinal).map(|assignment| FootprintRow {
                     name: self.assignment_definition(&assignment.key()).map_or_else(|| assignment.definition.clone(), |d| d.name.clone()),
                     library: assignment.library.clone(),

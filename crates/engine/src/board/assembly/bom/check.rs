@@ -154,6 +154,7 @@ pub(crate) fn is_names(value: &Value) -> bool {
 struct Line<'a> {
     cells: &'a [String],
     parts: Vec<&'a PartInstance>,
+    bom_only: bool,
 }
 
 /// How the footprint a part has on the board differs from the one assigned to it, if it does. It
@@ -176,16 +177,20 @@ fn package_mismatch(project: &Project, assigned: &BTreeMap<u64, Assignment>, par
 
 /// Check the fitted parts of `tables` at the given levels.
 fn check(project: &Project, tables: &Tables, required: &[&str], level: impl Fn(Rule) -> Level) -> Report {
-    let listed = tables.parts.iter().filter(|part| !part.metadata.attributes.exclude_from_bom && tables.fitted(part));
-    let listed: Vec<Part> = listed.map(|part| tables.bom_part(part)).collect();
+    let listed: Vec<Part> = tables.bom_rows(true);
     let mut lines: Vec<Line> = Vec::new();
     let mut index = BTreeMap::<&[String], usize>::new();
-    for Part { part, cells } in &listed {
+    for Part { part, cells, bom_only, .. } in &listed {
         match index.entry(cells) {
-            Entry::Occupied(entry) => lines[*entry.get()].parts.push(*part),
+            Entry::Occupied(entry) => {
+                let line = &mut lines[*entry.get()];
+                if line.parts.last().copied() != Some(*part) {
+                    line.parts.push(*part);
+                }
+            }
             Entry::Vacant(entry) => {
                 entry.insert(lines.len());
-                lines.push(Line { cells, parts: vec![*part] });
+                lines.push(Line { cells, parts: vec![*part], bom_only: *bom_only });
             }
         }
     }
@@ -235,7 +240,7 @@ fn check(project: &Project, tables: &Tables, required: &[&str], level: impl Fn(R
     let mut unknown_packages = 0;
     if runs(Rule::PackageMismatch) {
         let assigned = project.effective_package_assignments();
-        for line in &lines {
+        for line in lines.iter().filter(|line| !line.bom_only) {
             let mut groups = BTreeMap::<String, Vec<&PartInstance>>::new();
             for part in &line.parts {
                 match package_mismatch(project, &assigned, part) {

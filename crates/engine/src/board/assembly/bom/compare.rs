@@ -13,14 +13,15 @@
 //! designators have the same letters.
 use super::{
     super::{
-        CUSTOM_FIELD_MARK, Contents, FIXED, REQUIRED_TOLERANCE_HEADER, SUBSTITUTION_COLUMNS, TOLERANCE_HEADER, guard, reference_order,
+        BOM_ONLY_HEADER, BOM_ONLY_VALUE, CUSTOM_FIELD_MARK, Contents, FIXED, REQUIRED_TOLERANCE_HEADER, SUBSTITUTION_COLUMNS, TOLERANCE_HEADER,
+        guard, reference_order,
         variants::{MAPPING_COMPATIBLE, NOT_VERIFIED},
     },
     BomFile, Grid, Tables, VARIANT, stem,
 };
 use crate::{Command, CommandError, Param, ParamKind, Session, authoring::pin_table::parse_records};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
+use std::collections::{BTreeMap, BTreeSet, VecDeque, btree_map::Entry};
 
 /// Compare the BOM of one build with another build's, or with a saved BOM file.
 pub const COMPARE_BOM: &str = "project.compare_bom";
@@ -107,9 +108,13 @@ impl Kind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Change {
     kind: Kind,
-    /// Designators on each side in natural order; their counts are the quantities.
+    /// Designators on each side in natural order.
     before: Vec<String>,
     after: Vec<String>,
+    /// Total unit quantities on each side (equal to designator counts for schematic parts, or the
+    /// summed BOM-only quantities for BOM-only parts).
+    before_quantity: usize,
+    after_quantity: usize,
     /// Each differing column with its cell before and after, for a changed line.
     fields: Vec<(String, String, String)>,
     /// Designators that joined and left the line, for a quantity or designator change.
@@ -132,12 +137,19 @@ impl Change {
                 .map(|(column, before, after)| format!("{column}: {} -> {}", blank(before), blank(after)))
                 .collect::<Vec<_>>()
                 .join("; "),
-            Kind::Quantity | Kind::Designators => [("Added", &self.joined), ("Removed", &self.left)]
-                .into_iter()
-                .filter(|(_, references)| !references.is_empty())
-                .map(|(verb, references)| format!("{verb} {}", references.join(",")))
-                .collect::<Vec<_>>()
-                .join("; "),
+            Kind::Quantity | Kind::Designators => {
+                let text = [("Added", &self.joined), ("Removed", &self.left)]
+                    .into_iter()
+                    .filter(|(_, references)| !references.is_empty())
+                    .map(|(verb, references)| format!("{verb} {}", references.join(",")))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                if text.is_empty() && self.before_quantity != self.after_quantity {
+                    format!("{} -> {}", self.before_quantity, self.after_quantity)
+                } else {
+                    text
+                }
+            }
             Kind::Renumbered => self.renamed.iter().map(|(before, after)| format!("{before} -> {after}")).collect::<Vec<_>>().join("; "),
             Kind::Added | Kind::Removed => String::new(),
         }
@@ -163,7 +175,7 @@ impl Comparison {
         let header = ["Change", "References before", "References after", "What changed"].into_iter().chain(self.columns.iter().map(String::as_str));
         let header = header.chain(["Quantity before", "Quantity after", "Difference"]).map(str::to_owned).collect();
         let rows = self.changes.iter().map(|change| {
-            let (before, after) = (change.before.len(), change.after.len());
+            let (before, after) = (change.before_quantity, change.after_quantity);
             let difference = if after >= before { (after - before).to_string() } else { format!("-{}", before - after) };
             [change.kind.label().to_owned(), change.before.join(","), change.after.join(","), change.details()]
                 .into_iter()
@@ -181,7 +193,7 @@ impl Comparison {
     fn reply(&self) -> (Value, Value) {
         let counts: serde_json::Map<_, _> =
             Kind::ALL.iter().map(|kind| (kind.key().to_owned(), json!(self.changes.iter().filter(|change| change.kind == *kind).count()))).collect();
-        let side = |references: &[String]| json!({"references": references, "quantity": references.len()});
+        let side = |references: &[String], quantity: usize| json!({"references": references, "quantity": quantity});
         let changes: Vec<_> = self
             .changes
             .iter()
@@ -193,7 +205,12 @@ impl Comparison {
                     .filter(|(_, cell)| !cell.is_empty())
                     .map(|(column, cell)| (column.clone(), json!(cell)))
                     .collect();
-                let mut entry = json!({"kind": change.kind.key(), "before": side(&change.before), "after": side(&change.after), "cells": cells});
+                let mut entry = json!({
+                    "kind": change.kind.key(),
+                    "before": side(&change.before, change.before_quantity),
+                    "after": side(&change.after, change.after_quantity),
+                    "cells": cells,
+                });
                 if change.kind == Kind::Changed {
                     let field = |(column, before, after): &(String, String, String)| json!({"column": column, "before": before, "after": after});
                     entry["fields"] = change.fields.iter().map(field).collect();
@@ -214,6 +231,10 @@ struct Part {
     reference: String,
     /// Empty in a grouped file, which names no components.
     component: String,
+    /// Units represented by this entry (1 for schematic parts; >= 1 for BOM-only parts).
+    quantity: usize,
+    /// Whether this entry is an attached BOM-only part (`BOM Only == "Yes"`).
+    bom_only: bool,
     cells: Vec<String>,
 }
 
@@ -267,6 +288,10 @@ impl Side {
             return Err(missing("Value"));
         }
         let (dnp, component) = (index.get("dnp").copied(), index.get("component id").copied());
+        let bom_only_col = index
+            .get(&BOM_ONLY_HEADER.to_lowercase())
+            .copied()
+            .filter(|&col| matches!(contents.get(col), Some(Contents::Generated)));
         let (kept, columns): (Vec<_>, Vec<_>) = contents
             .into_iter()
             .enumerate()
@@ -286,6 +311,8 @@ impl Side {
             if dnp.and_then(|column| row.get(column)).is_some_and(|mark| !mark.trim().is_empty()) {
                 continue;
             }
+            let is_bom_only =
+                bom_only_col.and_then(|column| row.get(column)).is_some_and(|mark| mark.trim().eq_ignore_ascii_case(BOM_ONLY_VALUE));
             // Counted before a cell is copied, from the row as written.
             // One part may have a comma in its designator; the grouped BOM gives it a row of its own.
             let count = row.get(quantity).and_then(|count| count.trim().parse::<usize>().ok());
@@ -298,16 +325,45 @@ impl Side {
             }
             row.resize(grid.header.len(), String::new());
             let references: Vec<_> = if several { row[reference].split(',').map(str::trim).collect() } else { vec![row[reference].trim()] };
-            if count != Some(references.len()) {
-                return Err(format!("{} has {} designators but a quantity of {:?}.", row[reference], references.len(), row[quantity].trim()));
-            }
             let component = component.map(|column| row[column].trim().to_owned()).unwrap_or_default();
             let cells: Vec<_> = kept.iter().map(|column| row[*column].clone()).collect();
-            parts.extend(references.into_iter().map(|reference| Part {
-                reference: reference.to_owned(),
-                component: component.clone(),
-                cells: cells.clone(),
-            }));
+            if is_bom_only {
+                let Some(total) = count.filter(|&n| n >= 1) else {
+                    return Err(format!("{} has an invalid quantity of {:?}.", row[reference], row[quantity].trim()));
+                };
+                if grouped && total < references.len() {
+                    return Err(format!("{} has {} designators but a quantity of {:?}.", row[reference], references.len(), row[quantity].trim()));
+                }
+                if !grouped || references.len() == 1 {
+                    parts.push(Part {
+                        reference: references[0].to_owned(),
+                        component,
+                        quantity: total,
+                        bom_only: true,
+                        cells,
+                    });
+                } else {
+                    let extra = total - references.len();
+                    parts.extend(references.into_iter().enumerate().map(|(i, reference)| Part {
+                        reference: reference.to_owned(),
+                        component: component.clone(),
+                        quantity: 1 + usize::from(i == 0) * extra,
+                        bom_only: true,
+                        cells: cells.clone(),
+                    }));
+                }
+            } else {
+                if count != Some(references.len()) {
+                    return Err(format!("{} has {} designators but a quantity of {:?}.", row[reference], references.len(), row[quantity].trim()));
+                }
+                parts.extend(references.into_iter().map(|reference| Part {
+                    reference: reference.to_owned(),
+                    component: component.clone(),
+                    quantity: 1,
+                    bom_only: false,
+                    cells: cells.clone(),
+                }));
+            }
         }
         Ok(Self { columns, parts })
     }
@@ -348,6 +404,11 @@ impl Side {
         let mut references: Vec<_> = parts.into_iter().map(|part| self.parts[part].reference.clone()).collect();
         references.sort_by(|a, b| reference_order(a, b));
         references
+    }
+
+    /// Total unit quantity across `parts`.
+    fn quantity(&self, parts: impl IntoIterator<Item = usize>) -> usize {
+        parts.into_iter().fold(0usize, |sum, part| sum.saturating_add(self.parts[part].quantity))
     }
 }
 
@@ -399,7 +460,7 @@ fn file_contents(grid: &Grid, fields: &BTreeSet<&str>, substituted: bool) -> Res
     let authored = !substituted && notes.iter().all(|name| fields.contains(name.as_str()));
     let has_notes = if authored { notes.iter().all(|name| index.contains_key(*name) && beside(name)) } else { holds_notes(grid, &index) };
     let datasheet = index.get("datasheet").copied();
-    let optional = [TOLERANCE_HEADER, REQUIRED_TOLERANCE_HEADER].map(str::to_lowercase);
+    let optional = [TOLERANCE_HEADER, REQUIRED_TOLERANCE_HEADER, BOM_ONLY_HEADER].map(str::to_lowercase);
     let generated = |name: &str| {
         let Some(&position) = index.get(name) else { return false };
         FIXED.iter().any(|fixed| fixed.eq_ignore_ascii_case(name))
@@ -434,21 +495,82 @@ fn prefix(reference: &str) -> &str {
     reference.split(|character: char| character.is_ascii_digit()).next().unwrap_or_default()
 }
 
-/// Match each part of `after` to the part of `before` it was, if any: the same component ID with
-/// the same designator letters first, then the same designator. No part is matched twice.
+/// Match each part of `after` to the part of `before` it was, if any: schematic components match
+/// only schematic components, and BOM-only entries match only BOM-only entries (exact cells on the
+/// same component or designator first, then remaining entries on the same component or designator).
+/// No part is matched twice.
 fn partners(before: &Side, after: &Side) -> Vec<Option<usize>> {
+    let mut partners = vec![None; after.parts.len()];
+    let mut taken = vec![false; before.parts.len()];
+
+    // Schematic components: component ID + prefix, then reference.
     let mut components = BTreeMap::new();
-    for (position, part) in before.parts.iter().enumerate().filter(|(_, part)| !part.component.is_empty()) {
+    for (position, part) in before.parts.iter().enumerate().filter(|(_, part)| !part.bom_only && !part.component.is_empty()) {
         components.entry((part.component.as_str(), prefix(&part.reference))).or_insert(position);
     }
-    let mut partners: Vec<_> = after.parts.iter().map(|part| components.remove(&(part.component.as_str(), prefix(&part.reference)))).collect();
-    let taken: BTreeSet<_> = partners.iter().flatten().copied().collect();
+    for (index, part) in after.parts.iter().enumerate().filter(|(_, part)| !part.bom_only) {
+        if let Some(position) = components.remove(&(part.component.as_str(), prefix(&part.reference))) {
+            partners[index] = Some(position);
+            taken[position] = true;
+        }
+    }
     let mut references = BTreeMap::new();
-    for (position, part) in before.parts.iter().enumerate().filter(|(position, _)| !taken.contains(position)) {
+    for (position, part) in before.parts.iter().enumerate().filter(|(position, part)| !part.bom_only && !taken[*position]) {
         references.entry(part.reference.as_str()).or_insert(position);
     }
-    for (partner, part) in partners.iter_mut().zip(&after.parts).filter(|(partner, _)| partner.is_none()) {
-        *partner = references.remove(part.reference.as_str());
+    for (index, part) in after.parts.iter().enumerate().filter(|(index, part)| !part.bom_only && partners[*index].is_none()) {
+        if let Some(position) = references.remove(part.reference.as_str()) {
+            partners[index] = Some(position);
+            taken[position] = true;
+        }
+    }
+
+    // BOM-only parts: exact cells on same component/prefix, exact cells on same reference,
+    // then remaining entries on same component/prefix, then same reference.
+    let mut exact_comp = BTreeMap::<(&str, &str, &[String]), VecDeque<usize>>::new();
+    for (position, part) in before.parts.iter().enumerate().filter(|(_, part)| part.bom_only && !part.component.is_empty()) {
+        exact_comp.entry((part.component.as_str(), prefix(&part.reference), part.cells.as_slice())).or_default().push_back(position);
+    }
+    for (index, part) in after.parts.iter().enumerate().filter(|(_, part)| part.bom_only && !part.component.is_empty()) {
+        if let Some(position) =
+            exact_comp.get_mut(&(part.component.as_str(), prefix(&part.reference), part.cells.as_slice())).and_then(VecDeque::pop_front)
+        {
+            partners[index] = Some(position);
+            taken[position] = true;
+        }
+    }
+    let mut exact_ref = BTreeMap::<(&str, &[String]), VecDeque<usize>>::new();
+    for (position, part) in before.parts.iter().enumerate().filter(|(position, part)| part.bom_only && !taken[*position]) {
+        exact_ref.entry((part.reference.as_str(), part.cells.as_slice())).or_default().push_back(position);
+    }
+    for (index, part) in after.parts.iter().enumerate().filter(|(index, part)| part.bom_only && partners[*index].is_none()) {
+        if let Some(position) = exact_ref.get_mut(&(part.reference.as_str(), part.cells.as_slice())).and_then(VecDeque::pop_front) {
+            partners[index] = Some(position);
+            taken[position] = true;
+        }
+    }
+    let mut bom_comp = BTreeMap::<(&str, &str), VecDeque<usize>>::new();
+    for (position, part) in before.parts.iter().enumerate().filter(|(position, part)| part.bom_only && !taken[*position] && !part.component.is_empty())
+    {
+        bom_comp.entry((part.component.as_str(), prefix(&part.reference))).or_default().push_back(position);
+    }
+    for (index, part) in
+        after.parts.iter().enumerate().filter(|(index, part)| part.bom_only && partners[*index].is_none() && !part.component.is_empty())
+    {
+        if let Some(position) = bom_comp.get_mut(&(part.component.as_str(), prefix(&part.reference))).and_then(VecDeque::pop_front) {
+            partners[index] = Some(position);
+            taken[position] = true;
+        }
+    }
+    let mut bom_ref = BTreeMap::<&str, VecDeque<usize>>::new();
+    for (position, part) in before.parts.iter().enumerate().filter(|(position, part)| part.bom_only && !taken[*position]) {
+        bom_ref.entry(part.reference.as_str()).or_default().push_back(position);
+    }
+    for (index, part) in after.parts.iter().enumerate().filter(|(index, part)| part.bom_only && partners[*index].is_none()) {
+        if let Some(position) = bom_ref.get_mut(part.reference.as_str()).and_then(VecDeque::pop_front) {
+            partners[index] = Some(position);
+            taken[position] = true;
+        }
     }
     partners
 }
@@ -510,6 +632,8 @@ fn compare(mut before: Side, mut after: Side) -> Result<Comparison, String> {
         let left: Vec<_> = old_lines[old].iter().copied().filter(|part| !origins.contains(part)).collect();
         let change = |kind, old_parts: Vec<usize>, new_parts: Vec<usize>| Change {
             kind,
+            before_quantity: before.quantity(old_parts.iter().copied()),
+            after_quantity: after.quantity(new_parts.iter().copied()),
             before: before.references(old_parts),
             after: after.references(new_parts),
             fields: Vec::new(),
@@ -518,8 +642,9 @@ fn compare(mut before: Side, mut after: Side) -> Result<Comparison, String> {
             renamed: Vec::new(),
             cells: cells.clone(),
         };
-        if !joined.is_empty() || !left.is_empty() {
-            let kind = if parts.len() == old_lines[old].len() { Kind::Designators } else { Kind::Quantity };
+        let (before_qty, after_qty) = (before.quantity(old_lines[old].iter().copied()), after.quantity(parts.iter().copied()));
+        if !joined.is_empty() || !left.is_empty() || before_qty != after_qty {
+            let kind = if after_qty == before_qty { Kind::Designators } else { Kind::Quantity };
             changes.push(change(kind, old_lines[old].clone(), parts.clone()));
         }
         let mut moved: Vec<_> = stayed
@@ -539,11 +664,15 @@ fn compare(mut before: Side, mut after: Side) -> Result<Comparison, String> {
     let mut pairs: Vec<_> = flows.into_iter().filter(|((old, _), _)| !kept[*old]).collect();
     pairs.sort_by_key(|(pair, count)| (std::cmp::Reverse(*count), *pair));
     let (mut old_paired, mut new_paired) = (kept, vec![false; new_lines.len()]);
-    let whole = |side: &Side, parts: &[usize]| (side.references(parts.iter().copied()), side.parts[parts[0]].cells.clone());
-    let one_sided = |kind, before, after, cells| Change {
+    let whole = |side: &Side, parts: &[usize]| {
+        (side.references(parts.iter().copied()), side.quantity(parts.iter().copied()), side.parts[parts[0]].cells.clone())
+    };
+    let one_sided = |kind, before, before_quantity, after, after_quantity, cells| Change {
         kind,
         before,
         after,
+        before_quantity,
+        after_quantity,
         fields: Vec::new(),
         joined: Vec::new(),
         left: Vec::new(),
@@ -555,22 +684,23 @@ fn compare(mut before: Side, mut after: Side) -> Result<Comparison, String> {
             continue;
         }
         (old_paired[old], new_paired[new]) = (true, true);
-        let ((old_references, old_cells), (new_references, cells)) = (whole(&before, &old_lines[old]), whole(&after, &new_lines[new]));
+        let ((old_references, old_quantity, old_cells), (new_references, new_quantity, cells)) =
+            (whole(&before, &old_lines[old]), whole(&after, &new_lines[new]));
         let fields = columns
             .iter()
             .zip(old_cells.iter().zip(&cells))
             .filter(|(_, (old, new))| old != new)
             .map(|(column, (old, new))| (column.clone(), old.clone(), new.clone()))
             .collect();
-        changes.push(Change { fields, ..one_sided(Kind::Changed, old_references, new_references, cells) });
+        changes.push(Change { fields, ..one_sided(Kind::Changed, old_references, old_quantity, new_references, new_quantity, cells) });
     }
     for line in new_only.into_iter().filter(|line| !new_paired[*line]) {
-        let (references, cells) = whole(&after, &new_lines[line]);
-        changes.push(one_sided(Kind::Added, Vec::new(), references, cells));
+        let (references, quantity, cells) = whole(&after, &new_lines[line]);
+        changes.push(one_sided(Kind::Added, Vec::new(), 0, references, quantity, cells));
     }
     for line in (0..old_lines.len()).filter(|line| !old_paired[*line]) {
-        let (references, cells) = whole(&before, &old_lines[line]);
-        changes.push(one_sided(Kind::Removed, references, Vec::new(), cells));
+        let (references, quantity, cells) = whole(&before, &old_lines[line]);
+        changes.push(one_sided(Kind::Removed, references, quantity, Vec::new(), 0, cells));
     }
     fn first(change: &Change) -> &str {
         change.after.first().or(change.before.first()).map_or("", String::as_str)

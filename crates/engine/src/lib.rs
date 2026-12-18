@@ -10430,6 +10430,7 @@ impl Session {
                 part: None,
                 no_connects: BTreeMap::new(),
                 alternates: Vec::new(),
+                bom_parts: Vec::new(),
             }
         };
         let component_id = component.ordinal;

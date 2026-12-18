@@ -4385,6 +4385,53 @@
                   "maxItems": 16,
                   "type": "array"
                 },
+                "bom_parts": {
+                  "items": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "datasheet": {
+                        "maxLength": 2048,
+                        "type": "string"
+                      },
+                      "description": {
+                        "maxLength": 2048,
+                        "type": "string"
+                      },
+                      "fields": {
+                        "additionalProperties": {
+                          "maxLength": 2048,
+                          "type": "string"
+                        },
+                        "maxProperties": 64,
+                        "type": "object"
+                      },
+                      "manufacturer": {
+                        "maxLength": 2048,
+                        "type": "string"
+                      },
+                      "mpn": {
+                        "maxLength": 2048,
+                        "type": "string"
+                      },
+                      "quantity": {
+                        "maximum": 10000,
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      "value": {
+                        "maxLength": 2048,
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "value",
+                      "quantity"
+                    ],
+                    "type": "object"
+                  },
+                  "maxItems": 32,
+                  "type": "array"
+                },
                 "component": {
                   "pattern": "^component-[1-9][0-9]*$",
                   "type": "string"

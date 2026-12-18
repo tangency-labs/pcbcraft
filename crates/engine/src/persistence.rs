@@ -244,6 +244,8 @@ struct ComponentRecord<'a> {
     designator_locked: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
     alternates: Option<Vec<crate::part_instances::alternates::Alternate>>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    bom_parts: Option<Vec<crate::part_instances::bom_parts::BomPart>>,
 }
 
 /// A schematic unit stores only its identity, owner and geometry.
@@ -438,6 +440,7 @@ fn migrate_to_4(document: Document2) -> Result<Document, String> {
             pin_functions: None,
             designator_locked: None,
             alternates: None,
+            bom_parts: None,
         });
         used.insert((definition.id.clone(), definition.revision()), definition);
     }
@@ -569,6 +572,9 @@ impl Encoder {
         }
         if project.components.values().any(|part| !part.alternates.is_empty()) {
             return Err("Alternate parts require split documents or a packed archive.".into());
+        }
+        if project.components.values().any(|part| !part.bom_parts.is_empty()) {
+            return Err("BOM-only parts require split documents or a packed archive.".into());
         }
         if !project.net_classes.definitions.is_empty() {
             return Err("Net classes require split documents or a packed archive.".into());
@@ -737,6 +743,7 @@ impl Encoder {
                     pin_functions: None,
                     designator_locked: None,
                     alternates: None,
+                    bom_parts: None,
                 };
                 let more = self.project.components.last_key_value().is_some_and(|(&last, _)| last != id);
                 write_record(&mut self.bytes, &record, more)?;
@@ -958,6 +965,9 @@ fn validate_with_hierarchy(
         if record.alternates.is_some() {
             return Err("Alternate parts require split project format 76.".into());
         }
+        if record.bom_parts.is_some() {
+            return Err("BOM-only parts require split project format 79.".into());
+        }
         if record.no_connects.is_some() {
             return Err("No-connect intent requires the split marker format.".into());
         }
@@ -1000,6 +1010,7 @@ fn validate_with_hierarchy(
                 part: None,
                 no_connects: BTreeMap::new(),
                 alternates: Vec::new(),
+                bom_parts: Vec::new(),
             },
         );
     }

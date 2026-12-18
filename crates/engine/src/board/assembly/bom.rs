@@ -201,9 +201,10 @@ fn reference_prefix(reference: &str) -> Option<String> {
 
 /// Category key of a BOM row's Reference/References cell. A grouped row belongs to a prefix
 /// category only when every reference in it shares that prefix; otherwise it goes to `Other`.
-fn row_category(references: &str, quantity: usize) -> CategoryKey {
-    // Tables::grouped isolates references containing commas. Only multi-part rows use commas as separators.
-    if quantity == 1 {
+fn row_category(references: &str, quantity: usize, grouped: bool) -> CategoryKey {
+    // Per-part rows always carry one component's reference, even when a BOM-only part has quantity > 1.
+    // Tables::grouped isolates references containing commas.
+    if !grouped || quantity == 1 {
         return reference_prefix(references).map_or(CategoryKey::Other, CategoryKey::Prefix);
     }
     let mut shared: Option<String> = None;
@@ -323,7 +324,7 @@ impl BomView {
         let mut total_quantity = 0usize;
         for (index, row) in grid.rows.iter().enumerate() {
             let quantity = row.get(quantity_col).and_then(|q| q.parse::<usize>().ok()).unwrap_or(0);
-            let key = row_category(row.first().map_or("", String::as_str), quantity);
+            let key = row_category(row.first().map_or("", String::as_str), quantity, grouped);
             by_key.entry(key).or_default().push(index);
             total_quantity += quantity;
         }

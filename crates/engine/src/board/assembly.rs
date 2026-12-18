@@ -45,6 +45,9 @@ const NAMED: [(&str, &str); 2] = [("datasheet", "Datasheet"), ("description", "D
 /// The header of the column that shows each part's `pcbcraft:tolerance`.
 const TOLERANCE_HEADER: &str = "Tolerance";
 const REQUIRED_TOLERANCE_HEADER: &str = "Required Tolerance";
+/// The header and cell text of the column marking BOM-only parts (present only when any exist).
+const BOM_ONLY_HEADER: &str = "BOM Only";
+const BOM_ONLY_VALUE: &str = "Yes";
 /// Standard fields that are the Manufacturer and MPN columns.
 const ORDERING: [&str; 2] = ["manufacturer", "manufacturer_part_number"];
 
@@ -230,10 +233,13 @@ pub(super) fn refuse_duplicate_references_with<'a>(
     )))
 }
 
-/// One BOM part: its row cells after the reference, and how it is populated.
+/// One BOM row: its owning schematic component, its cells after the reference, its quantity, and
+/// whether it is an attached BOM-only part rather than the schematic component itself.
 struct Part<'s> {
     part: &'s PartInstance,
     cells: Vec<String>,
+    quantity: usize,
+    bom_only: bool,
 }
 
 /// A BOM as raw cell text: the header, then one row per part or group.
@@ -260,6 +266,8 @@ pub(crate) struct Tables<'a> {
     /// Whether a BOM part with a selected manufacturer part has a tolerance requirement, which
     /// adds the Required Tolerance column after Tolerance.
     required: bool,
+    /// Whether any listed component carries attached BOM-only parts, which adds the BOM Only column.
+    bom_only: bool,
     /// Custom field columns: lower-case name to its header, the spelling first seen.
     custom: BTreeMap<String, String>,
     /// Manufacturer, MPN and Note headers for each alternate rank any BOM part lists, after MPN.
@@ -298,15 +306,26 @@ impl<'a> Tables<'a> {
         let substituted = variant.is_some_and(|variant| {
             parts.iter().any(|part| !part.metadata.attributes.exclude_from_bom && variant.substitutions.contains_key(&part.ordinal))
         });
+        let bom_only = parts.iter().any(|part| !part.bom_parts.is_empty());
         let mut custom = BTreeMap::new();
-        for part in parts.iter().filter(|part| !part.metadata.attributes.exclude_from_bom) {
-            for (id, field) in &part.metadata.fields {
-                if is_custom(id) {
-                    custom.entry(field.name.to_lowercase()).or_insert_with(|| field.name.clone());
+        let mut bom_rows = 0usize;
+        for part in &parts {
+            if !part.metadata.attributes.exclude_from_bom {
+                bom_rows += 1;
+                for (id, field) in &part.metadata.fields {
+                    if is_custom(id) {
+                        custom.entry(field.name.to_lowercase()).or_insert_with(|| field.name.clone());
+                    }
+                }
+            }
+            for attached in &part.bom_parts {
+                bom_rows += 1;
+                for name in attached.fields.keys() {
+                    custom.entry(name.to_lowercase()).or_insert_with(|| name.clone());
                 }
             }
         }
-        custom_cell_budget(parts.iter().filter(|part| !part.metadata.attributes.exclude_from_bom).count(), custom.len())?;
+        custom_cell_budget(bom_rows, custom.len())?;
         let listed = || parts.iter().filter(|part| !part.metadata.attributes.exclude_from_bom);
         let tolerance = listed().any(|part| tolerance(part).is_some() || required_tolerance(part).is_some());
         let required =
@@ -323,6 +342,9 @@ impl<'a> Tables<'a> {
         }
         if required {
             headers.insert(REQUIRED_TOLERANCE_HEADER.to_lowercase());
+        }
+        if bom_only {
+            headers.insert(BOM_ONLY_HEADER.to_lowercase());
         }
         headers.extend(alternates.iter().map(|header| header.to_lowercase()));
         for header in custom.values_mut() {
@@ -347,7 +369,7 @@ impl<'a> Tables<'a> {
                 project.board.definition_for(footprint).map_or_else(|| footprint.definition.clone(), |definition| definition.name.clone())
             });
         }
-        Ok(Self { parts, tolerance, required, custom, alternates, placed, footprints, variant, duplicated, substituted })
+        Ok(Self { parts, tolerance, required, bom_only, custom, alternates, placed, footprints, variant, duplicated, substituted })
     }
 
     /// Whether the exported build fits `part`: the variant's choice, else Base DNP.
@@ -365,6 +387,7 @@ impl<'a> Tables<'a> {
     fn files(&self, stem: &str, origin: Resolved, profile: Option<&AssemblyProfile>) -> Result<Vec<Output>, CommandError> {
         self.refuse_duplicate_references(self.parts.iter().map(Cow::as_ref).filter(|part| {
             !part.metadata.attributes.exclude_from_bom
+                || !part.bom_parts.is_empty()
                 || (self.fitted(part) && !part.metadata.attributes.exclude_from_position_files && self.placed.contains_key(&part.ordinal))
         }))?;
         Ok(vec![
@@ -391,14 +414,33 @@ impl<'a> Tables<'a> {
     /// Refuse ambiguous references in BOM rows, ignoring unfitted parts for grouped output and
     /// comparisons but not for a per-part export.
     fn check_bom_references(&self, fitted_only: bool) -> Result<(), CommandError> {
-        let selected =
-            self.parts.iter().map(Cow::as_ref).filter(|part| !part.metadata.attributes.exclude_from_bom && (!fitted_only || self.fitted(part)));
+        let selected = self
+            .parts
+            .iter()
+            .map(Cow::as_ref)
+            .filter(|part| (!part.metadata.attributes.exclude_from_bom || !part.bom_parts.is_empty()) && (!fitted_only || self.fitted(part)));
         self.refuse_duplicate_references(selected)
+    }
+
+    /// Every BOM row in natural reference order: each listed schematic component followed by any
+    /// BOM-only parts attached to it. When `fitted_only` is true, not-fitted components and their
+    /// attached BOM-only parts are omitted.
+    fn bom_rows(&self, fitted_only: bool) -> Vec<Part<'_>> {
+        let mut rows = Vec::new();
+        for part in self.parts.iter().filter(|part| !fitted_only || self.fitted(part)) {
+            if !part.metadata.attributes.exclude_from_bom {
+                rows.push(self.bom_part(part));
+            }
+            for attached in &part.bom_parts {
+                rows.push(self.attached_bom_part(part, attached));
+            }
+        }
+        rows
     }
 
     /// Build the per-part or grouped BOM once references in the selected output have been checked.
     fn grid_unchecked(&self, grouped: bool) -> Grid {
-        let bom: Vec<_> = self.parts.iter().filter(|part| !part.metadata.attributes.exclude_from_bom).map(|part| self.bom_part(part)).collect();
+        let bom = self.bom_rows(false);
         if grouped { self.grouped(&bom) } else { self.bom(&bom) }
     }
 
@@ -426,12 +468,48 @@ impl<'a> Tables<'a> {
         if self.required {
             cells.push(required_tolerance(part).unwrap_or_default());
         }
+        if self.bom_only {
+            cells.push(String::new());
+        }
         cells.extend(self.custom.keys().map(|name| named.get(name).copied().unwrap_or_default().to_owned()));
         if self.substituted {
             let substitute = self.variant.is_some_and(|variant| variant.substitutions.contains_key(&part.ordinal));
             cells.extend(if substitute { [MAPPING_COMPATIBLE, NOT_VERIFIED] } else { ["", ""] }.map(str::to_owned));
         }
-        Part { part, cells }
+        Part { part, cells, quantity: 1, bom_only: false }
+    }
+
+    /// Cells for one BOM-only part attached to `part`: Value, empty Footprint, Manufacturer, MPN,
+    /// empty alternates, Datasheet, Description, empty tolerance columns, `BOM Only = Yes`, custom
+    /// fields from the BOM-only part, and empty substitution cells.
+    fn attached_bom_part<'s>(&self, part: &'s PartInstance, attached: &crate::part_instances::bom_parts::BomPart) -> Part<'s> {
+        let mut named = BTreeMap::new();
+        for (name, value) in &attached.fields {
+            named.entry(name.to_lowercase()).or_insert(value.as_str());
+        }
+        let mut cells = vec![
+            attached.value.clone(),
+            String::new(),
+            attached.manufacturer.clone().unwrap_or_default(),
+            attached.mpn.clone().unwrap_or_default(),
+        ];
+        cells.extend(std::iter::repeat_with(String::new).take(self.alternates.len()));
+        cells.push(attached.datasheet.clone().unwrap_or_default());
+        cells.push(attached.description.clone().unwrap_or_default());
+        if self.tolerance {
+            cells.push(String::new());
+        }
+        if self.required {
+            cells.push(String::new());
+        }
+        if self.bom_only {
+            cells.push(BOM_ONLY_VALUE.to_owned());
+        }
+        cells.extend(self.custom.keys().map(|name| named.get(name).copied().unwrap_or_default().to_owned()));
+        if self.substituted {
+            cells.extend([String::new(), String::new()]);
+        }
+        Part { part, cells, quantity: attached.quantity as usize, bom_only: true }
     }
 
     fn footprint(&self, part: &PartInstance) -> String {
@@ -449,6 +527,7 @@ impl<'a> Tables<'a> {
             .chain(NAMED.iter().map(|(_, header)| *header))
             .chain(self.tolerance.then_some(TOLERANCE_HEADER))
             .chain(self.required.then_some(REQUIRED_TOLERANCE_HEADER))
+            .chain(self.bom_only.then_some(BOM_ONLY_HEADER))
             .chain(self.custom.values().map(String::as_str))
             .chain(SUBSTITUTION_COLUMNS.into_iter().filter(|_| self.substituted))
     }
@@ -461,7 +540,7 @@ impl<'a> Tables<'a> {
     /// What each column of the per-part BOM holds, in order: for a custom field its name without
     /// the marks its header may carry.
     fn contents(&self) -> Vec<Contents> {
-        let generated = 4 + self.alternates.len() + NAMED.len() + usize::from(self.tolerance) + usize::from(self.required);
+        let generated = 4 + self.alternates.len() + NAMED.len() + usize::from(self.tolerance) + usize::from(self.required) + usize::from(self.bom_only);
         let custom = self.custom.iter().map(|(key, header)| {
             let mut name = header.as_str();
             while name.to_lowercase() != *key {
@@ -479,9 +558,12 @@ impl<'a> Tables<'a> {
         let header = std::iter::once("Reference").chain(self.columns()).chain(["DNP", "Component ID", "Quantity"]).map(str::to_owned).collect();
         let rows = parts
             .iter()
-            .map(|Part { part, cells }| {
+            .map(|Part { part, cells, quantity, .. }| {
                 let dnp = if self.fitted(part) { "" } else { "DNP" };
-                std::iter::once(part.reference().to_owned()).chain(cells.iter().cloned()).chain([dnp.to_owned(), part.id(), "1".to_owned()]).collect()
+                std::iter::once(part.reference().to_owned())
+                    .chain(cells.iter().cloned())
+                    .chain([dnp.to_owned(), part.id(), quantity.to_string()])
+                    .collect()
             })
             .collect();
         Grid { header, rows }
@@ -490,26 +572,32 @@ impl<'a> Tables<'a> {
     /// Populated parts with equal cells share a row; references keep their natural order. A
     /// reference with a comma has a row of its own, so that the references of a row can be told apart.
     fn grouped(&self, parts: &[Part]) -> Grid {
-        let mut groups: Vec<(&[String], Vec<&str>)> = Vec::new();
+        let mut groups: Vec<(&[String], Vec<&str>, usize)> = Vec::new();
         let mut index = BTreeMap::<&[String], usize>::new();
-        for Part { part, cells } in parts.iter().filter(|part| self.fitted(part.part)) {
+        for Part { part, cells, quantity, .. } in parts.iter().filter(|part| self.fitted(part.part)) {
             if part.reference().contains(',') {
-                groups.push((cells, vec![part.reference()]));
+                groups.push((cells, vec![part.reference()], *quantity));
                 continue;
             }
             match index.entry(cells.as_slice()) {
-                Entry::Occupied(entry) => groups[*entry.get()].1.push(part.reference()),
+                Entry::Occupied(entry) => {
+                    let group = &mut groups[*entry.get()];
+                    if group.1.last().copied() != Some(part.reference()) {
+                        group.1.push(part.reference());
+                    }
+                    group.2 = group.2.saturating_add(*quantity);
+                }
                 Entry::Vacant(entry) => {
                     entry.insert(groups.len());
-                    groups.push((cells, vec![part.reference()]));
+                    groups.push((cells, vec![part.reference()], *quantity));
                 }
             }
         }
         let header = std::iter::once("References").chain(self.columns()).chain(["Quantity"]).map(str::to_owned).collect();
         let rows = groups
             .iter()
-            .map(|(cells, references)| {
-                std::iter::once(references.join(",")).chain(cells.iter().cloned()).chain([references.len().to_string()]).collect()
+            .map(|(cells, references, quantity)| {
+                std::iter::once(references.join(",")).chain(cells.iter().cloned()).chain([quantity.to_string()]).collect()
             })
             .collect();
         Grid { header, rows }
