@@ -17,8 +17,8 @@ pub(super) struct Draft {
     source: ViewInput,
     /// The revision the check describes; the engine refuses the waiver after an edit.
     revision: u64,
-    /// The check result the finding was listed in. A save that renames nets drops it without a new
-    /// revision, and the next run at that revision is a different result nobody reviewed.
+    /// The check result the finding was listed in. A save that renames nets drops it, and a later
+    /// run is a result nobody reviewed, whatever its revision.
     report: Arc<Report>,
     finding: FindingId,
     summary: String,
@@ -40,9 +40,9 @@ impl Draft {
 impl PcbApp {
     /// Render the form. Waive stores the waiver in one Undo step and runs the check again. Cancel
     /// and closing go back to the ERC dialog without a change; a refusal stays in the form.
-    /// Waive is refused unless the session still holds a current check of the revision the finding
-    /// came from. A save can change resolved net names without a new revision and then drops that
-    /// check, so the reason is never bound to a circuit the person did not review.
+    /// Waive is refused unless the session still holds, as current, the very check result the
+    /// finding came from. A save can change resolved net names and then drops that check, so the
+    /// reason is never bound to a circuit the person did not review.
     pub(super) fn waive_erc_dialog(&mut self, ctx: &egui::Context, mut draft: Box<Draft>) {
         let (mut submit, mut cancel) = (false, false);
         let closing = shell::dialog_width(ctx, "waive_erc_finding", "Waive Finding", 440.0, |ui| {
@@ -66,8 +66,8 @@ impl PcbApp {
             self.dialog = Dialog::NoConnects(Box::new(Inspection::new(draft.source)));
             return;
         }
-        // Only the very result the finding was listed in counts: a rerun at the same revision after a
-        // renaming save is not one the person reviewed.
+        // Only the very result the finding was listed in counts: a rerun after a renaming save is
+        // not one the person reviewed.
         let reviewed = self.session.erc_report().is_some_and(|(report, status)| status == Status::Current && Arc::ptr_eq(&report, &draft.report));
         if submit && !reviewed {
             draft.error = Some("The check results changed since this finding was listed. Cancel and run the check again.".into());

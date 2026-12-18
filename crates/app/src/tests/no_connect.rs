@@ -1255,9 +1255,9 @@ fn an_erc_finding_is_waived_with_a_reason_and_restored() {
     h.get_by_label("Spare pin");
 }
 
-/// A save that renames the project changes the net name of a `${PROJECTNAME}` label without a new
-/// revision and drops the check. An open Waive form is then refused instead of binding its reason
-/// to a circuit that was not reviewed.
+/// A save that renames the project changes the net name of a `${PROJECTNAME}` label and drops the
+/// check. An open Waive form is then refused, without an edit, instead of binding its reason to a
+/// circuit that was not reviewed.
 #[test]
 fn a_waiver_is_refused_after_a_save_changes_net_names() {
     let mut h = marked_editor();
@@ -1276,11 +1276,11 @@ fn a_waiver_is_refused_after_a_save_changes_net_names() {
     h.event(egui::Event::Text("Spare pin".into()));
     h.run();
 
-    let revision = h.state().session.revision();
     let original = h.state().session.snapshot().unwrap();
     let saved = Arc::new(original.renamed("Saved copy").unwrap());
     assert!(h.state_mut().session.adopt_saved_name(&original, &saved));
     assert!(h.state().session.erc_report().is_none(), "the renamed label drops the check");
+    let revision = h.state().session.revision();
     // The dialog behind the form redraws without the report, so publish the new handles first.
     h.run();
     live_click(&mut h, "dialog:waive_erc_finding:waive");
