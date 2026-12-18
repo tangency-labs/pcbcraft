@@ -331,6 +331,10 @@ fn board_batch_refuses_resolved_net_split_with_or_without_baseline() {
         if accept {
             run(&mut session, INITIALIZE_UPDATE_BASELINE, json!({"board":board}));
         }
+        // Label commands populate the registry. Reopen as a project without stored net IDs.
+        let mut project = (*session.snapshot().unwrap()).clone();
+        project.net_registry = Arc::default();
+        session.open_snapshot(Arc::new(project));
         let before = session.snapshot().unwrap();
         assert_eq!(before.board.baseline.is_some(), accept);
         assert!(before.net_registry.records.is_empty());
