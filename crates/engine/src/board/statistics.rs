@@ -277,8 +277,9 @@ fn midpoint([a, b]: [Point; 2]) -> Point {
 
 impl BoardView<'_> {
     /// Derive the report from this snapshot. `query` supplies copper spacing, or the reason it
-    /// cannot be prepared; every other figure is independent of it.
-    pub fn statistics(self, query: Result<&ClearanceQuery, String>) -> Statistics {
+    /// cannot be prepared; every other figure is independent of it. The query must be prepared
+    /// from this same snapshot, so only [`Session::board_statistics`] calls this.
+    fn statistics(self, query: Result<&ClearanceQuery, String>) -> Statistics {
         let setup = self.setup();
         Statistics {
             size: Figure::from_result(
