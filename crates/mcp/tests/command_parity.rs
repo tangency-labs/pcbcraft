@@ -826,6 +826,7 @@ fn board_cases(coverage: &mut Coverage) {
     coverage.run(
         &s,
         &[
+            ("pcb.census", Payload("census"), json!({"board":board})),
             ("pcb.copy", Payload("clipboard"), json!({"items":items,"expected_revision":null})),
             ("pcb.cut", Cut, json!({"items":items,"expected_revision":null})),
             ("pcb.delete_drawing", Edit, json!({"drawing":drawing,"expected_revision":null})),
@@ -959,6 +960,7 @@ fn board_cases(coverage: &mut Coverage) {
     seed(&mut s, "schematic.connect_pins", json!({"from":terminal(0, "1"),"to":terminal(1, "1")}));
     seed(&mut s, "schematic.connect_pins", json!({"from":terminal(1, "2"),"to":terminal(2, "1")}));
     let pad = |index: usize| json!({"footprint":parts[index].1,"pad":"1"});
+    coverage.run(&s, &[("pcb.inspect_pad_openings", Payload("openings"), json!({"target":pad(0),"side":"front"}))]);
     let series = parts[1].1.clone();
     coverage.run(&s, &[("pcb.measure_signal_path", Payload("signal_path"), json!({"from":pad(0),"to":pad(2),"through":[series]}))]);
     // A board without matching groups still answers with the full report envelope.
@@ -1305,7 +1307,10 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
     ("no paired fixture with a net spanning sheets", &["nets.sheet_overview", "project.page_references"]),
     ("no paired multi-component field update with per-component readback", &["part.set_fields"]),
     ("no paired polarized footprint with an orientation finding", &["pcb.check_assembly"]),
-    ("headless-only commands: omitted from live discovery and refused by live editors", &["library.check", "project.import_kicad_schematic"]),
+    (
+        "headless-only commands: omitted from live discovery and refused by live editors",
+        &["library.check", "project.import_kicad_schematic", "schematic.capture_block", "schematic.insert_block"],
+    ),
     ("no paired group reflection with mirror-specific state assertions", &["schematic.mirror_items"]),
     (
         "added on main after this slice; not yet paired",
@@ -1435,6 +1440,62 @@ fn command_parity_stale_edit_preserves_state() {
     assert_eq!(headless.code(), ErrorCode::StaleRevision.as_str());
     assert_eq!(headless.details()["current_revision"], revision);
     assert_eq!(before, pair.inspect());
+}
+
+/// Headless and live dispatchers expose the same `pcb.export_fabrication` variant contract and
+/// return identical outputs and refusals for Base, named variants, and unknown variant IDs.
+#[test]
+fn command_parity_export_fabrication_variant() {
+    let mut s = Session::default();
+    s.execute("project.new", &json!({"create_board":true})).unwrap();
+    let state = seed(&mut s, "pcb.initialize_board_setup", json!({"copper_layers":2}));
+    let board = state["project"]["boards"][0]["id"].clone();
+    let layers = state["project"]["board"]["setup"]["layers"].as_array().unwrap();
+    let outline = layers.iter().find(|layer| layer["purpose"] == "outline").unwrap()["id"].clone();
+    let [a, b, c, d] = [
+        json!({"x_nm":0,"y_nm":0}),
+        json!({"x_nm":20_000_000,"y_nm":0}),
+        json!({"x_nm":20_000_000,"y_nm":15_000_000}),
+        json!({"x_nm":0,"y_nm":15_000_000}),
+    ];
+    seed(&mut s, "pcb.add_drawing", json!({"layer":outline,"points":[a,b,c,d],"closed":true}));
+    seed(&mut s, "pcb.set_placement_origin", json!({"board":board,"origin":{"kind":"point","x_nm":0,"y_nm":0}}));
+    let state = seed(&mut s, "schematic.place_resistor", json!({"x_nm":0,"y_nm":0}));
+    let component = state["project"]["components"][0]["id"].clone();
+    let symbol = state["project"]["schematic"]["symbols"][0]["id"].clone();
+    seed(
+        &mut s,
+        "pcb.place_footprint",
+        json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":6_000_000,"y_nm":8_000_000}),
+    );
+    let variant = "01234567-89ab-4cde-8fab-012345678901";
+    seed(&mut s, "project.create_variant", json!({"variant":variant,"name":"Unfitted"}));
+    seed(&mut s, "project.set_variant_population", json!({"variant":variant,"population":{component.as_str().unwrap():false}}));
+
+    let mut pair = Pair::open(&s);
+    let (headless_cmds, live_cmds) = pair.replies("engine.commands", &json!({}));
+    let find_fab = |list: &Value| list.as_array().unwrap().iter().find(|cmd| cmd["id"] == "pcb.export_fabrication").unwrap().clone();
+    let fab_descriptor = find_fab(&headless_cmds);
+    assert_eq!(fab_descriptor, find_fab(&live_cmds));
+    assert!(fab_descriptor["params"]["properties"]["variant"].is_object());
+
+    let base = pair.same_reply("engine.execute", json!({"command":"pcb.export_fabrication","params":{"board":board},"inspect":false}));
+    let base_null =
+        pair.same_reply("engine.execute", json!({"command":"pcb.export_fabrication","params":{"board":board,"variant":null},"inspect":false}));
+    assert_eq!(base["fabrication"], base_null["fabrication"]);
+
+    let unfitted =
+        pair.same_reply("engine.execute", json!({"command":"pcb.export_fabrication","params":{"board":board,"variant":variant},"inspect":false}));
+    assert_eq!(base["fabrication"]["files"], unfitted["fabrication"]["files"]);
+    assert!(base["fabrication"]["manifest"].get("variant").is_none());
+    assert_eq!(unfitted["fabrication"]["manifest"]["variant"], variant);
+
+    let unknown = "01234567-89ab-4cde-8fab-012345678999";
+    let (headless_err, live_err) =
+        pair.call("engine.execute", json!({"command":"pcb.export_fabrication","params":{"board":board,"variant":unknown},"inspect":false}));
+    let headless_err = headless_err.unwrap_err();
+    assert_eq!(headless_err, live_err.unwrap_err());
+    assert_eq!(headless_err.code(), ErrorCode::InvalidParams.as_str());
 }
 
 /// Guide discovery and validated compound previews agree with inspect:false on both hosts.

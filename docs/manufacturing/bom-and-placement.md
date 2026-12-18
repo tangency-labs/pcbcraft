@@ -1,22 +1,31 @@
 # BOM and placement files
 
 **Analyze → Reports → BOM**, in the schematic and in PCB Layout, opens the
-**Bill of materials** table. It is built from the schematic, so it works before
-the project has a board.
+**Bill of materials** table. It is built live from the schematic, so it works before
+the project has a board and reflects schematic edits immediately without reopening.
 
 | Control | Does |
 | --- | --- |
 | **Build** | Base, or one [assembly variant](#assembly-variants) |
 | **Rows** | **Per part** (one row per physical part) or **Grouped** (equal fitted parts share a row with their quantity) |
-| Column headers | Sort the rows, as in the component fields table; sorting never changes the files |
+| **Categories** | **By prefix** (rows grouped under designator-prefix headings such as `R`, `C`, `U` and a catch-all `Other` category, with counts and numeric sub-totals) or **Flat** |
+| Column headers | Sort the rows (within each category in **By prefix** mode), as in the component fields table; sorting never changes the files |
 | **Format** and **Export file** | Save the table as CSV, TSV, Excel (XLSX) or HTML |
 | **Profile** | **None (generic rows)**, or an [assembly profile](#assembly-profiles) the board adopts, for the placement file; shown when the project has a board |
 | **Export assembly ZIP** | Save the BOM and placement ZIP of the chosen build; needs a board |
 
 Every column keeps room for its heading, so the table fits the dialog by shortening
-long cells (hover shows the full text). Closed and opened again in the same session,
-the table keeps its build, rows, format, profile and sort; a build whose variant was
-deleted goes back to Base, and a profile the board no longer adopts goes back to None.
+long cells (hover shows the full text). In **By prefix** mode, each category heading
+shows its prefix, row count, quantity and per-category sub-totals for numeric custom
+fields (such as `Cost`, multiplied by quantity across fitted parts and keeping a
+shared currency symbol). Click a heading to collapse or expand its rows. When at
+least one custom field is numeric, the summary below the table shows grand totals
+in both layouts, and **By prefix** also includes a **Total** row. Categories apply
+only to **Per part** and **Grouped** rows, not to problems or comparisons.
+Closed and opened again in the same session, the table keeps its build, rows,
+categories, format, profile and sort; a
+build whose variant was deleted goes back to Base, and a profile the board no longer
+adopts goes back to None.
 
 **Export file** suggests `<project>-BOM.<format>` (`<project>-BOM_Grouped.<format>`
 when grouped, with `-<variant>` after the project name for a variant). In file names
@@ -320,13 +329,16 @@ is saved. Other pending changes, such as net changes, are not checked. Apply
 
 ## MCP
 
-`project.bom` returns the BOM table: `columns` (the headers) and `rows` (each a list
-of cell text, as described above), with `grouped` and `variant` (`{id, name}` or
-`null` for Base). It takes an optional `grouped` (`true` for the grouped BOM) and an
-optional `variant`. `project.export_bom` takes a required `format` (`csv`, `tsv`,
-`xlsx` or `html`) and the same `grouped` and `variant`, and returns `file`: the
-suggested `name`, its `encoding` (`utf-8`, or `base64` for `xlsx`) and its
-`contents`. The caller writes the file. Neither needs a board; both are read
+`project.bom` returns the BOM table: `columns` (the headers), `rows` (each a list
+of cell text, as described above), `categories` (designator-prefix groups and any
+catch-all `Other` group, each with `category`, `catch_all`, `row_count`, `quantity`,
+`rows` indices and numeric custom-field `subtotals`), and `totals` (`row_count`,
+`quantity` and numeric custom-field `fields`), with `grouped` and `variant`
+(`{id, name}` or `null` for Base). It takes an optional `grouped` (`true` for the
+grouped BOM) and an optional `variant`. `project.export_bom` takes a required `format`
+(`csv`, `tsv`, `xlsx` or `html`) and the same `grouped` and `variant`, and returns
+`file`: the suggested `name`, its `encoding` (`utf-8`, or `base64` for `xlsx`) and
+its `contents`. The caller writes the file. Neither needs a board; both are read
 commands, so read-only sessions may run them and `inspect: false` keeps the result.
 
 `project.check_bom` returns [the problems](#check-the-bom) of Base or a `variant`.
