@@ -367,6 +367,83 @@ fn proposal_refuses_invalid_source_index_and_mismatched_query_rules() {
     assert!(matches!(err, CommandError::InvalidParams(_)), "expected InvalidParams for mismatched rules, got {err:?}");
 }
 
+fn example_run(outcome: RoutingJobOutcome) -> RoutingRun {
+    RoutingRun {
+        outcome,
+        runtime_ms: 12,
+        peak_memory_bytes: Some(1024),
+        workload: Some(RoutingWorkload {
+            package: "synthetic pair".into(),
+            pad_count: 2,
+            ball_pitch_nm: 500_000,
+            stackup: "two copper layers".into(),
+            fabrication_profile: "test only".into(),
+            unmet_milestones: vec![],
+        }),
+        reference: Some(ReferenceLimits {
+            review: "unit test limits".into(),
+            max_through_vias: 2,
+            max_added_length_nm: 100_000_000,
+            max_runtime_ms: 12,
+            max_peak_memory_bytes: 1024,
+        }),
+    }
+}
+
+#[test]
+fn routing_job_report_measures_only_reviewed_additions_and_rechecks_authority() {
+    let mut fixture = routing_fixture();
+    let target = fixture.session.project().unwrap().board_target().unwrap();
+    let query = fixture.session.clearance_query(target, 200_000).unwrap();
+    let proposal = build_five_track_proposal(&fixture, &query);
+    let run = example_run(RoutingJobOutcome::Finished);
+    let report = fixture.session.routing_job_report(proposal.clone(), run.clone()).unwrap();
+    let value = json!(report);
+    assert_eq!(value["added_length_nm"], proposal.tracks().map(Track::length_nm).sum::<i64>());
+    assert_eq!(value["added_through_vias"], 2);
+    assert_eq!(value["via_technology"], "through");
+    assert_eq!(value["unrouted_before_after"], json!([1, 0]));
+    assert_eq!(value["within_reference"], true);
+    assert!(value["unsupported_checks"].as_array().unwrap().len() >= 2);
+    assert!(value.get("proposal").is_none());
+    assert!(report.drc().unwrap().introduces_no_new_findings());
+    let mut slow = run.clone();
+    slow.runtime_ms += 1;
+    let exceeded = fixture.session.routing_job_report(proposal.clone(), slow).unwrap();
+    assert_eq!(json!(exceeded)["within_reference"], false);
+    let mut unknown = run.clone();
+    unknown.peak_memory_bytes = None;
+    let unmeasured = fixture.session.routing_job_report(proposal.clone(), unknown).unwrap();
+    assert!(json!(unmeasured)["within_reference"].is_null());
+    let revision = fixture.session.revision();
+    assert_eq!(report.apply(&mut fixture.session).unwrap(), revision + 1);
+    let current = fixture.session.revision();
+    assert_eq!(report.apply(&mut fixture.session), Err(CommandError::StaleRevision { current }));
+    assert_eq!(fixture.session.routing_job_report(proposal, run).unwrap_err(), CommandError::StaleRevision { current });
+    assert_eq!(fixture.session.project().unwrap().board.tracks.len(), 5);
+}
+
+#[test]
+fn routing_job_report_refuses_diagnostic_rules_and_aborted_results() {
+    let mut fixture = routing_fixture();
+    let target = fixture.session.project().unwrap().board_target().unwrap();
+    let query = fixture.session.clearance_query(target, 200_000).unwrap();
+    let diagnostic = fixture.session.clearance_query(target, 300_000).unwrap();
+    let before = fixture.session.snapshot().unwrap();
+    let revision = fixture.session.revision();
+    let different = build_five_track_proposal(&fixture, &diagnostic);
+    assert!(matches!(fixture.session.routing_job_report(different, example_run(RoutingJobOutcome::Finished)), Err(CommandError::InvalidParams(_))));
+    for outcome in [RoutingJobOutcome::Canceled, RoutingJobOutcome::Failed("no path".into())] {
+        let proposal = build_five_track_proposal(&fixture, &query);
+        let report = fixture.session.routing_job_report(proposal, example_run(outcome)).unwrap();
+        assert!(report.drc().is_none());
+        assert!(json!(report)["within_reference"].is_null());
+        assert!(matches!(report.apply(&mut fixture.session), Err(CommandError::Unavailable(_))));
+        assert_eq!(fixture.session.revision(), revision);
+        assert!(Arc::ptr_eq(&before, &fixture.session.snapshot().unwrap()));
+    }
+}
+
 /// Editing the board after capture invalidates proposal authority and apply is refused with no
 /// silent rebase.
 #[test]

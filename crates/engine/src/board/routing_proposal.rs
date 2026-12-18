@@ -22,6 +22,9 @@ use super::{
 };
 use crate::{ADD_TRACKS, CommandError, Project, Session, schematic::Point};
 
+mod report;
+pub use report::{ReferenceLimits, RoutingJobOutcome, RoutingJobReport, RoutingRun, RoutingWorkload};
+
 #[cfg(test)]
 mod tests;
 
@@ -64,7 +67,7 @@ impl ProposalOverlayReport {
 }
 
 /// In-memory DRC comparison between the captured baseline snapshot and the proposed candidate.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize)]
 pub struct ProposalDrcReport {
     pub baseline: DrcReport,
     pub candidate: DrcReport,
@@ -511,20 +514,7 @@ impl Session {
     fn apply_routing_proposal_checked(&mut self, proposal: &RoutingProposal, before_publish: impl FnOnce()) -> Result<u64, CommandError> {
         self.authorize_command(ADD_TRACKS)?;
         proposal.check_capacity(0)?;
-        if !proposal.is_current(self) {
-            return Err(CommandError::StaleRevision { current: self.revision() });
-        }
-        let source = self.clearance_query_with_rules(proposal.authority.target(), &serde_json::json!({}))?;
-        let live = source.authority().rules();
-        let captured = proposal.authority.rules();
-        // An explicit request for the same value has different provenance but identical limits.
-        if captured.values != live.values
-            || captured.hole_spacing != live.hole_spacing
-            || captured.solder_mask != live.solder_mask
-            || captured.parallel_runs != live.parallel_runs
-        {
-            return Err(CommandError::InvalidParams("Proposal rules differ from the current board rules.".into()));
-        }
+        let source = self.routing_proposal_source(proposal)?;
         if proposal.is_empty() {
             return Ok(self.revision());
         }
@@ -536,26 +526,8 @@ impl Session {
         if !report.introduces_no_new_findings() {
             return Err(CommandError::InvalidParams("Routing proposal introduces design violations or exceeds the DRC page limit.".into()));
         }
-        for result in [&report.baseline, &report.candidate] {
-            if result.counts.keys().any(|kind| {
-                matches!(
-                    kind,
-                    Kind::NoOutline
-                        | Kind::AmbiguousOutline
-                        | Kind::UnsupportedGeometry
-                        | Kind::UnsupportedNetClasses
-                        | Kind::NetClassConflict
-                        | Kind::ZoneFillUnavailable
-                        | Kind::ZoneNetUnavailable
-                        | Kind::ViaNetUnresolved
-                        | Kind::UnconnectedUnavailable
-                        | Kind::SilkscreenUnavailable
-                        | Kind::MaskSliverUnavailable
-                        | Kind::ParallelRunUnavailable
-                )
-            }) {
-                return Err(CommandError::Unavailable("Routing proposal requires a complete design check.".into()));
-            }
+        if !report.checks_complete() {
+            return Err(CommandError::Unavailable("Routing proposal requires a complete design check.".into()));
         }
         // Keep Remove pours shared across undo/redo. The live cache keys completed fills by
         // board source, so the new board cannot reuse a result from before the additions.
