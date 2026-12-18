@@ -402,7 +402,7 @@ fn a_file_that_expands_too_far_is_refused() {
     assert_eq!(side_of(read(&format!("References,Value,Quantity\n\"{many}\",1k,20000\n")).unwrap()).unwrap().parts.len(), 20_000);
     let side = |header: &str, rows: usize| Side {
         columns: vec![Column { name: header.into(), custom: false }],
-        parts: vec![Part { reference: "R1".into(), component: String::new(), cells: vec![String::new()] }; rows],
+        parts: vec![Part { reference: "R1".into(), component: String::new(), quantity: 1, bom_only: false, cells: vec![String::new()] }; rows],
     };
     let wide = Side { columns: (0..200_000).map(|index| Column { name: format!("c{index}"), custom: true }).collect(), parts: Vec::new() };
     assert_eq!(compare(wide, side("Value", 1_000)).unwrap_err(), TOO_LARGE);
