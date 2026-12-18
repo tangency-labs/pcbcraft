@@ -2758,6 +2758,11 @@ fn signed_dist_segment_to_analytic(
     }
     if best < 0. {
         Ok(best)
+    } else if all_edges.iter().any(|edge| {
+        matches!(*edge, LandBoundaryEdge::Line(c, d) if point_to_segment_dist(a, c, d) <= 1e-6 && point_to_segment_dist(b, c, d) <= 1e-6)
+    }) {
+        // The planar mm-to-nm conversion can put a coincident line a few ulps into copper.
+        Ok(0.)
     } else if regions.segment_penetrates([a.0, a.1], [b.0, b.1]).unwrap_or(false) {
         Ok(-1.)
     } else {
@@ -2895,7 +2900,8 @@ fn silkscreen_findings(footprint: &FootprintCapture, work: &mut Budget, listing:
                 work.charge(region.scan_units().saturating_mul(sample_count).saturating_add(pad_units))?;
                 let inside_margin =
                     anchors.iter().copied().chain(points.iter().copied()).map(|pt| region.signed_margin(pt)).fold(f64::NEG_INFINITY, f64::max);
-                if inside_margin > 0. {
+                // Ignore sub-micro-nanometre drift on coincident planar boundary samples.
+                if inside_margin > 1e-6 {
                     let clearance = -inside_margin;
                     worst = Some(worst.map_or(clearance, |current| current.min(clearance)));
                 }
