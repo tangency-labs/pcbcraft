@@ -963,11 +963,17 @@ pub(crate) mod tests {
         h.state_mut().views.active.board.selection.insert(fp_id.clone());
         let canvas_rect = h.get_by_label("PCB canvas").rect();
         let main = h.state().views.main;
-        let covered_cards = h.state().views.hosts.get(&main).map(|host| host.workspace_cards.clone()).unwrap_or_default();
+        let covered_cards: Vec<Rect> = h
+            .state()
+            .views
+            .hosts
+            .get(&main)
+            .map(|host| host.workspace_cards.iter().chain(&host.navigation_bars).copied().collect())
+            .unwrap_or_default();
         let canvas_point = [
             canvas_rect.center(),
-            egui::pos2(canvas_rect.center().x, canvas_rect.bottom() - 24.0),
             egui::pos2(canvas_rect.left() + canvas_rect.width() * 0.35, canvas_rect.center().y),
+            egui::pos2(canvas_rect.center().x, canvas_rect.bottom() - 96.0),
         ]
         .into_iter()
         .find(|point| canvas_rect.contains(*point) && !covered_cards.iter().any(|card| card.contains(*point)))
