@@ -252,7 +252,11 @@ impl Report {
 
 /// Evaluate every registered rule on `project`, stamped with `revision`. Read-only.
 pub fn run(project: &Project, revision: u64) -> Report {
-    let rules = RULES
+    replay(project, revision, RULES.len())
+}
+
+fn replay(project: &Project, revision: u64, n: usize) -> Report {
+    let rules = RULES[..n]
         .iter()
         .map(|rule| {
             let result = rule.evaluate(project, revision);
