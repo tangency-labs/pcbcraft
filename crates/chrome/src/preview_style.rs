@@ -453,7 +453,6 @@ pub fn hatched_stroke_paths(p: &Painter, paths: &[Vec<Pos2>], width: f32, color:
         })
         .filter(|path| path.len() >= 2 && Rect::from_points(path).expand(r + THIN_TICK_HALF_LEN + 1.0).intersects(clip))
         .collect();
-    let mut remaining = MAX_HATCH_STROKES_PER_PRIMITIVE;
     if width < THIN_LINE_THRESHOLD {
         let visible_clip = clip.expand(THIN_TICK_HALF_LEN + width);
         let segments: Vec<[Pos2; 2]> =
@@ -468,7 +467,20 @@ pub fn hatched_stroke_paths(p: &Painter, paths: &[Vec<Pos2>], width: f32, color:
     let fill = color.gamma_multiply(HATCH_FILL_OPACITY);
     let hatch_stroke = Stroke::new(HATCH_STROKE_WIDTH, color);
     let outline_stroke = Stroke::new(HATCH_OUTLINE_WIDTH, color);
+    // Divide the budget before scanning: an earlier band must not starve later windows.
+    let mut total = 0.0;
+    let mut distances = Vec::with_capacity(paths.len());
     for path in &paths {
+        for leg in path.windows(2) {
+            if let Some([a, b]) = clip_segment_to_rect(leg[0], leg[1], clip.expand(r)) {
+                total += a.distance(b);
+            }
+        }
+        distances.push(total);
+    }
+    let mut allocated = 0;
+    let mut emitted = 0;
+    for (path, distance) in paths.iter().zip(distances) {
         let outline = stroke_band_outline(path, r);
         let mut mesh = Mesh::default();
         for &point in &outline {
@@ -496,15 +508,16 @@ pub fn hatched_stroke_paths(p: &Painter, paths: &[Vec<Pos2>], width: f32, color:
         fan(path[n - 1], right(n - 1), end_cap, left(n - 1));
         fan(path[0], left(0), start_cap, right(0));
         p.add(Shape::mesh(mesh));
-        polygon_hatch_strokes(&outline, &[], clip, |seg| {
-            if remaining > 0 {
+        if total > 0.0 {
+            let through = (distance / total * MAX_HATCH_STROKES_PER_PRIMITIVE as f32).round() as usize;
+            emitted += polygon_hatches_with_budget(&outline, &[], clip, through - allocated, |seg| {
                 p.line_segment(seg, hatch_stroke);
-                remaining -= 1;
-            }
-        });
+            });
+            allocated = through;
+        }
         p.add(Shape::closed_line(outline, outline_stroke));
     }
-    MAX_HATCH_STROKES_PER_PRIMITIVE - remaining
+    emitted
 }
 
 /// Segments per semicircular end cap of [`stroke_band_outline`].
@@ -734,32 +747,42 @@ pub fn hatched_ring(p: &Painter, center: Pos2, radius: f32, width: f32, color: C
 
 /// Collect clipped 45° diagonal hatch strokes filling the interior of `points` minus `holes`.
 /// Strictly bounded by [`MAX_HATCH_STROKES_PER_PRIMITIVE`].
-pub fn polygon_hatch_strokes(points: &[Pos2], holes: &[Vec<Pos2>], clip: Rect, mut emit: impl FnMut([Pos2; 2])) -> usize {
-    if points.len() < 3 || !clip.is_positive() {
+pub fn polygon_hatch_strokes(points: &[Pos2], holes: &[Vec<Pos2>], clip: Rect, emit: impl FnMut([Pos2; 2])) -> usize {
+    polygon_hatches_with_budget(points, holes, clip, MAX_HATCH_STROKES_PER_PRIMITIVE, emit)
+}
+
+fn polygon_hatches_with_budget(points: &[Pos2], holes: &[Vec<Pos2>], clip: Rect, budget: usize, emit: impl FnMut([Pos2; 2])) -> usize {
+    if points.len() < 3 || budget == 0 || !clip.is_positive() {
         return 0;
     }
     let bounds = Rect::from_points(points).intersect(clip);
     if !bounds.is_positive() {
         return 0;
     }
+    let edges = std::iter::once(points)
+        .chain(holes.iter().map(Vec::as_slice))
+        .flat_map(|ring| ring.iter().copied().zip(ring.iter().copied().cycle().skip(1)).take(ring.len()));
+    boundary_hatches(edges, bounds, clip, budget, emit)
+}
+
+fn boundary_hatches(
+    edges: impl Iterator<Item = (Pos2, Pos2)> + Clone,
+    bounds: Rect,
+    clip: Rect,
+    budget: usize,
+    mut emit: impl FnMut([Pos2; 2]),
+) -> usize {
     let d_min = bounds.left() + bounds.top();
     let d_max = bounds.right() + bounds.bottom();
     let span = (d_max - d_min).max(0.0);
     let step = HATCH_SPACING.max(span / MAX_HATCH_STROKES_PER_PRIMITIVE as f32);
     let first = (d_min / step).floor() * step;
     let count = (((d_max - first) / step).ceil() as usize + 1).min(MAX_HATCH_STROKES_PER_PRIMITIVE);
-    let mut intersections = Vec::with_capacity(points.len());
-    let mut emitted = 0;
-
-    let mut scan = |diagonal: f32, emitted: &mut usize| {
-        if *emitted >= MAX_HATCH_STROKES_PER_PRIMITIVE {
-            return;
-        }
+    let mut intersections = Vec::new();
+    let mut scan = |diagonal: f32, visit: &mut dyn FnMut([Pos2; 2])| {
+        let mut total = 0;
         intersections.clear();
-        let edges = std::iter::once(points)
-            .chain(holes.iter().map(Vec::as_slice))
-            .flat_map(|ring| ring.iter().zip(ring.iter().cycle().skip(1)).take(ring.len()));
-        for (a, b) in edges {
+        for (a, b) in edges.clone() {
             let (start, end) = (a.x + a.y, b.x + b.y);
             if (start <= diagonal && end > diagonal) || (end <= diagonal && start > diagonal) {
                 intersections.push(a.x + (diagonal - start) * (b.x - a.x) / (end - start));
@@ -767,29 +790,52 @@ pub fn polygon_hatch_strokes(points: &[Pos2], holes: &[Vec<Pos2>], clip: Rect, m
         }
         intersections.sort_by(f32::total_cmp);
         for pair in intersections.as_chunks::<2>().0 {
-            if *emitted >= MAX_HATCH_STROKES_PER_PRIMITIVE {
-                break;
-            }
             let a = pos2(pair[0], diagonal - pair[0]);
             let b = pos2(pair[1], diagonal - pair[1]);
             if let Some(clipped) = clip_segment_to_rect(a, b, clip) {
-                emit(clipped);
-                *emitted += 1;
+                visit(clipped);
+                total += 1;
             }
         }
+        total
     };
-
-    for i in 0..count {
-        if emitted >= MAX_HATCH_STROKES_PER_PRIMITIVE {
-            break;
+    let mut visit_all = |visit: &mut dyn FnMut([Pos2; 2])| {
+        let mut total = 0;
+        for i in 0..count {
+            total += scan(first + i as f32 * step, visit);
         }
-        scan(first + i as f32 * step, &mut emitted);
+        if total == 0 {
+            let center = bounds.center();
+            total = scan(center.x + center.y, visit);
+        }
+        total
+    };
+    // Cache only what can be drawn. If split diagonals overflow, rescan and take one
+    // interval per bin, rotating within bins to avoid always picking one side of a hole.
+    let mut cached = Vec::new();
+    let total = visit_all(&mut |seg| {
+        if cached.len() < budget {
+            cached.push(seg);
+        }
+    });
+    if total <= budget {
+        cached.into_iter().for_each(emit);
+        return total;
     }
-    if emitted == 0 {
-        let center = bounds.center();
-        scan(center.x + center.y, &mut emitted);
-    }
-    emitted
+    let mut index = 0;
+    let mut bin = 0;
+    visit_all(&mut |seg| {
+        if bin < budget {
+            let start = bin * total / budget;
+            let end = (bin + 1) * total / budget;
+            if index == start + bin % (end - start) {
+                emit(seg);
+                bin += 1;
+            }
+        }
+        index += 1;
+    });
+    bin
 }
 
 /// Paint a click-to-commit hatched convex polygon with translucent fill, clipped 45° hatch lines,
@@ -874,51 +920,11 @@ pub fn hatched_mesh(p: &Painter, points: &[Pos2], triangles: &[[u32; 3]], color:
             }
         }
     }
-    let edges: Vec<(Pos2, Pos2)> = boundary.iter().map(|&(i, j)| (points[i], points[j])).collect();
-    let d_min = bounds.left() + bounds.top();
-    let d_max = bounds.right() + bounds.bottom();
-    let span = (d_max - d_min).max(0.0);
-    let step = HATCH_SPACING.max(span / MAX_HATCH_STROKES_PER_PRIMITIVE as f32);
-    let first = (d_min / step).floor() * step;
-    let count = (((d_max - first) / step).ceil() as usize + 1).min(MAX_HATCH_STROKES_PER_PRIMITIVE);
+    let edges = boundary.iter().map(|&(i, j)| (points[i], points[j]));
     let hatch_stroke = Stroke::new(HATCH_STROKE_WIDTH, color);
-    let mut intersections = Vec::with_capacity(edges.len());
-    let mut emitted = 0;
-
-    let mut scan = |diagonal: f32, emitted: &mut usize| {
-        if *emitted >= MAX_HATCH_STROKES_PER_PRIMITIVE {
-            return;
-        }
-        intersections.clear();
-        for &(a, b) in &edges {
-            let (start, end) = (a.x + a.y, b.x + b.y);
-            if (start <= diagonal && end > diagonal) || (end <= diagonal && start > diagonal) {
-                intersections.push(a.x + (diagonal - start) * (b.x - a.x) / (end - start));
-            }
-        }
-        intersections.sort_by(f32::total_cmp);
-        for pair in intersections.as_chunks::<2>().0 {
-            if *emitted >= MAX_HATCH_STROKES_PER_PRIMITIVE {
-                break;
-            }
-            let a = pos2(pair[0], diagonal - pair[0]);
-            let b = pos2(pair[1], diagonal - pair[1]);
-            if let Some(clipped) = clip_segment_to_rect(a, b, clip) {
-                p.line_segment(clipped, hatch_stroke);
-                *emitted += 1;
-            }
-        }
-    };
-    for i in 0..count {
-        if emitted >= MAX_HATCH_STROKES_PER_PRIMITIVE {
-            break;
-        }
-        scan(first + i as f32 * step, &mut emitted);
-    }
-    if emitted == 0 {
-        let center = bounds.center();
-        scan(center.x + center.y, &mut emitted);
-    }
+    boundary_hatches(edges.clone(), bounds, clip, MAX_HATCH_STROKES_PER_PRIMITIVE, |seg| {
+        p.line_segment(seg, hatch_stroke);
+    });
     let outline = Stroke::new(HATCH_OUTLINE_WIDTH, color);
     for (a, b) in edges {
         if let Some(clipped) = clip_segment_to_rect(a, b, clip.expand(HATCH_OUTLINE_WIDTH)) {
@@ -985,6 +991,68 @@ mod tests {
             poly_count += 1;
         });
         assert!((1..=MAX_HATCH_STROKES_PER_PRIMITIVE).contains(&poly_count));
+    }
+
+    #[test]
+    fn split_diagonals_reach_all_three_arms_of_a_large_c() {
+        let clip = Rect::from_min_max(Pos2::ZERO, pos2(1024.0, 1024.0));
+        let points = [
+            Pos2::ZERO,
+            pos2(1024.0, 0.0),
+            pos2(1024.0, 64.0),
+            pos2(64.0, 64.0),
+            pos2(64.0, 960.0),
+            pos2(1024.0, 960.0),
+            pos2(1024.0, 1024.0),
+            pos2(0.0, 1024.0),
+        ];
+        let check = |strokes: Vec<Pos2>| {
+            assert!(strokes.len() <= MAX_HATCH_STROKES_PER_PRIMITIVE);
+            assert!(strokes.iter().any(|p| p.x > 800.0 && p.y < 64.0));
+            assert!(strokes.iter().any(|p| p.x < 64.0 && (400.0..600.0).contains(&p.y)));
+            assert!(strokes.iter().any(|p| p.x > 800.0 && p.y > 960.0));
+        };
+        let mut strokes = Vec::new();
+        polygon_hatch_strokes(&points, &[], clip, |[a, b]| strokes.push(a.lerp(b, 0.5)));
+        check(strokes);
+
+        let faces = [[0, 1, 2], [0, 2, 3], [0, 3, 4], [0, 4, 7], [4, 5, 6], [4, 6, 7]];
+        let mut output = egui::Context::default().run_ui(Default::default(), |ui| {
+            hatched_mesh(&ui.painter().with_clip_rect(clip), &points, &faces, Color32::RED);
+        });
+        output.textures_delta.clear();
+        let mut strokes = Vec::new();
+        for shape in output.shapes {
+            if let Shape::LineSegment { points: [a, b], .. } = shape.shape
+                && a.x != b.x
+                && a.y != b.y
+            {
+                strokes.push(a.lerp(b, 0.5));
+            }
+        }
+        check(strokes);
+    }
+
+    #[test]
+    fn clipped_wide_ring_hatches_both_ends_of_both_visible_sides() {
+        let clip = Rect::from_min_max(Pos2::ZERO, pos2(1600.0, 900.0));
+        let mut output = egui::Context::default().run_ui(Default::default(), |ui| {
+            hatched_ring(&ui.painter().with_clip_rect(clip), clip.center(), 700.0, 12.0, Color32::RED);
+        });
+        output.textures_delta.clear();
+        let mut ends = [[false; 2]; 2];
+        let mut count = 0;
+        for shape in output.shapes {
+            if let Shape::LineSegment { points: [a, b], .. } = shape.shape {
+                count += 1;
+                let mid = a.lerp(b, 0.5);
+                let side = usize::from(mid.x > clip.center().x);
+                ends[side][0] |= mid.y < 120.0;
+                ends[side][1] |= mid.y > 780.0;
+            }
+        }
+        assert_eq!(ends, [[true; 2]; 2]);
+        assert!(count <= MAX_HATCH_STROKES_PER_PRIMITIVE);
     }
 
     #[test]
