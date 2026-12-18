@@ -96,7 +96,12 @@ allocations can hide divergence. Numbers are not permanent identities.
   selected watermark, or without one, goes in `unresolved_board_part_instances`.
 - `uncertain` shows both candidates and their groups if symbol and reference
   both changed, or if the divergence signal accompanies any compared difference.
-  These groups are not counted as ordinary connection changes.
+  These groups are not counted as ordinary connection changes. For example,
+  two copies can independently allocate the same component number to an `R3`
+  with the same resistor symbol but different values. With evidence of separate
+  edits, the board report lists both candidates as `uncertain`, even if only
+  the value differs. Without that signal, the same value change is an edit in
+  `components`. This conservative check can flag genuine edits too.
 - The baseline supports reference, text value, primary quantity in newer formats,
   symbol library/ID/revision, terminal numbers, footprint and mapping. It does
   not capture unit locations, part kind or arbitrary component metadata.
