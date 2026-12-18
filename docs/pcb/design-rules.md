@@ -101,8 +101,8 @@ features, such as `/69` for assembly variants. They add no format number.
 Earlier project headers refuse the record, and builds that do
 not know it refuse it as an unknown field. The record uses
 `pcbcraft-design-rules/1` unless a rule has a `nets` term; then it uses
-`pcbcraft-design-rules/2`. Each label must match the content, so builds that
-read only `/1` refuse a `/2` record by its format:
+`pcbcraft-design-rules/2`. Each label must match the content. Builds that
+read only `/1` refuse a `/2` record, but still open projects without net-scoped rules:
 
 ```json
   "design_rules": {"format":"pcbcraft-design-rules/1","rules":[
