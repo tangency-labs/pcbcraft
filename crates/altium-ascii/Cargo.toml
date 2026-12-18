@@ -16,8 +16,3 @@ serde = { workspace = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }
-
-# Prints its size, rate and memory instead of using the test harness.
-[[test]]
-name = "ascii_board_size"
-harness = false

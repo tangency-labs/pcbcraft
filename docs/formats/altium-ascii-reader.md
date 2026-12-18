@@ -220,5 +220,5 @@ report, and at most 2 GB peak resident memory including the input. The latter
 requires Linux `/proc/self/status`. Run the full size in an optimised build:
 
 ```sh
-PCBCRAFT_ALTIUM_ASCII_BOARD_MB=200 cargo test --release -p pcbcraft-altium-ascii --test ascii_board_size
+PCBCRAFT_ALTIUM_ASCII_BOARD_MB=200 cargo test --release -p pcbcraft-altium-ascii --test ascii_board_size -- --nocapture
 ```

@@ -12,11 +12,10 @@
 //! runs on request in an optimised build:
 //!
 //! ```sh
-//! PCBCRAFT_ALTIUM_ASCII_BOARD_MB=200 cargo test --release -p pcbcraft-altium-ascii --test ascii_board_size
+//! PCBCRAFT_ALTIUM_ASCII_BOARD_MB=200 cargo test --release -p pcbcraft-altium-ascii --test ascii_board_size -- --nocapture
 //! ```
 
 use std::fmt::Write as _;
-use std::process::ExitCode;
 use std::time::Instant;
 
 use pcbcraft_altium_ascii::framing::{Dialect, Limits, Record, Records};
@@ -198,7 +197,8 @@ fn peak_bytes() -> Option<u64> {
 }
 
 /// Builds and reads the board, checks the counts and, when the size was requested, the ceilings.
-fn run() -> Result<(), String> {
+#[test]
+fn ascii_board_size() -> Result<(), String> {
     let requested = std::env::var_os(SIZE_VARIABLE);
     let megabytes = match &requested {
         None => DEFAULT_MB,
@@ -264,15 +264,4 @@ fn run() -> Result<(), String> {
         None => over.push("peak memory is unknown on this system".into()),
     }
     if over.is_empty() { Ok(()) } else { Err(over.join("; ")) }
-}
-
-/// Runs the measurement; a failure is printed and ends the process with a failure status.
-fn main() -> ExitCode {
-    match run() {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("ascii_board_size: {error}");
-            ExitCode::FAILURE
-        }
-    }
 }
