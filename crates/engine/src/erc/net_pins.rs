@@ -102,7 +102,8 @@ pub(super) fn findings<C, F>(
             ranked.pop_last();
         }
         let total = entries.count();
-        let selected = logical_pins.into_iter().filter(|(_, pin)| include(&class, pin.electrical_type)).take(MAX_PINS_PER_FINDING).collect::<Vec<_>>();
+        let selected =
+            logical_pins.into_iter().filter(|(_, pin)| include(&class, pin.electrical_type)).take(MAX_PINS_PER_FINDING).collect::<Vec<_>>();
         ranked.insert(rank, (class, total, selected));
     }
 
