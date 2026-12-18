@@ -571,6 +571,93 @@ fn bom_export_applies_the_chosen_assembly_profile() {
     assert_eq!(captured(&h).1, corrected);
 }
 
+/// The live BOM table groups rows by designator prefix with counts, computes per-category and
+/// grand totals for a numeric Cost field, updates at once when R99 is added in the schematic,
+/// collapses and switches between category and flat views, and exports the exact rows shown.
+#[test]
+fn live_bom_view_updates_categories_and_cost_totals_and_matches_export() {
+    let mut h = schematic_harness();
+    let cost_id = "0b6f6a0e-1c1d-4d55-9a51-5f7c2a0000c0";
+    let attrs = json!({"do_not_populate":false,"exclude_from_bom":false,"exclude_from_board":false,"exclude_from_simulation":false,"exclude_from_position_files":false});
+    let symbols: Vec<String> = h.state().session.project().unwrap().symbols().iter().map(|sym| sym.id()).collect();
+    for (sym, cost) in [(&symbols[0], "0.10"), (&symbols[1], "0.10"), (&symbols[2], "0.25")] {
+        edit(
+            &mut h,
+            pcbcraft_engine::SET_SYMBOL_FIELDS,
+            json!({"symbol":sym,"metadata":{"fields":{cost_id:{"name":"Cost","value":cost}},"attributes":attrs}}),
+        );
+    }
+    edit(&mut h, pcbcraft_engine::PLACE_SYMBOL, json!({"definition":"capacitor","x_nm":60_000_000,"y_nm":0}));
+    let cap = h.state().session.project().unwrap().symbols().last().unwrap().id();
+    edit(
+        &mut h,
+        pcbcraft_engine::SET_SYMBOL_FIELDS,
+        json!({"symbol":cap,"value":"100n","metadata":{"fields":{cost_id:{"name":"Cost","value":"0.55"}},"attributes":attrs}}),
+    );
+
+    click_tab(&mut h, "Analyze");
+    live_click(&mut h, "toolbar:Reports:BOM");
+    assert!(matches!(h.state().dialog, Dialog::Bom(_)));
+    assert!(h.query_by_label("C (1 row)").is_some());
+    assert!(h.query_by_label("R (3 rows)").is_some());
+    assert!(h.query_by_label("0.45").is_some(), "R category subtotal");
+    assert!(h.query_by_label("Totals · Cost: 1.00").is_some());
+
+    // Adding R99 in the schematic updates the open BOM view's R category count and totals at once.
+    edit(&mut h, pcbcraft_engine::PLACE_SYMBOL, json!({"definition":"resistor","x_nm":80_000_000,"y_nm":0}));
+    let r99 = h.state().session.project().unwrap().symbols().last().unwrap().id();
+    edit(
+        &mut h,
+        pcbcraft_engine::SET_SYMBOL_FIELDS,
+        json!({"symbol":r99,"reference":"R99","value":"1k","metadata":{"fields":{cost_id:{"name":"Cost","value":"0.05"}},"attributes":attrs}}),
+    );
+    assert!(matches!(h.state().dialog, Dialog::Bom(_)));
+    assert!(h.query_by_label("R (4 rows)").is_some(), "R category count updates at once");
+    assert!(h.query_by_label("R99").is_some(), "R99 appears immediately");
+    assert!(h.query_by_label("0.50").is_some(), "R category subtotal updates to 0.50");
+    assert!(h.query_by_label("Totals · Cost: 1.05").is_some(), "grand total updates to 1.05");
+
+    edit(
+        &mut h,
+        pcbcraft_engine::SET_SYMBOL_FIELDS,
+        json!({"symbol":r99,"metadata":{"fields":{cost_id:{"name":"Cost","value":"0.07"}},"attributes":attrs}}),
+    );
+    assert!(h.query_by_label("0.52").is_some());
+    assert!(h.query_by_label("Totals · Cost: 1.07").is_some());
+
+    // Collapsing a category hides its rows while keeping its header, count and subtotal.
+    click(&mut h, "R (4 rows)");
+    assert!(h.query_by_label("R99").is_none(), "collapsed category hides its child rows");
+    assert!(h.query_by_label("R (4 rows)").is_some());
+    click(&mut h, "R (4 rows)");
+    assert!(h.query_by_label("R99").is_some(), "expanding brings rows back");
+
+    // Export of this revision equals the view's rows byte for byte.
+    let view = h.state().session.bom_view(&json!({})).unwrap();
+    live_click(&mut h, "dialog:bom:export");
+    let (name, bytes) = h.state().fabrication_exports.captured_file.clone().expect("CSV exported");
+    assert!(name.ends_with("-BOM.csv"), "{name}");
+    assert_eq!(view.revision, h.state().session.revision());
+    let csv = String::from_utf8(bytes).unwrap();
+    let lines: Vec<&str> = csv.strip_suffix("\r\n").unwrap().split("\r\n").collect();
+    assert_eq!(lines[0], view.columns.join(","));
+    assert_eq!(lines.len() - 1, view.rows.len());
+    for (line, row) in lines[1..].iter().zip(&view.rows) {
+        assert_eq!(*line, row.join(","));
+    }
+    h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Cancelled)).unwrap();
+    h.run();
+
+    // Switching Categories to Flat removes category headers and is remembered across reopen.
+    live_click(&mut h, "dialog:bom:categories");
+    live_click(&mut h, "dialog:bom:categories:flat");
+    assert!(h.query_by_label("R (4 rows)").is_none());
+    assert!(h.query_by_label("R99").is_some());
+    live_click(&mut h, "dialog:bom:close");
+    live_click(&mut h, "toolbar:Reports:BOM");
+    assert_eq!(h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Categories").value().as_deref(), Some("Flat"));
+}
+
 /// Opening a project with two placed R5s keeps native save and duplicate repair available, while
 /// both the editor BOM/assembly export flow and live MCP refuse naming R5 before repair and
 /// succeed with distinct references afterward.
