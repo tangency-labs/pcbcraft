@@ -568,7 +568,7 @@ mark adapted its original `assets/original/pcbcraft.svg`. The current logo in
 `assets/branding/pcbcraft.svg` is original PCBcraft vector artwork selected by
 @travle1 on December 7, 2026, under MIT OR Apache-2.0. It depicts three rounded
 green/gold boards without traces. The title bar embeds that master; the desktop
-SVG, 256 px PNG and macOS ICNS are generated from it. No external artwork or
+SVG, 256 px PNG, macOS ICNS and Windows ICO are generated from it. No external artwork or
 SolidCraft brand mark is included. See [the asset guide](assets/branding/README.md).
 The right-side utilities follow SolidCraft's `toolbar.rs::app_bar`. The File
 popup follows PCBcraft Next's `src/desktop/controls.rs` and `src/desktop/mod.rs`.
@@ -768,6 +768,14 @@ The Parts collapse control uses the chevron and accessible naming of the
 collapsing card header in Next's `src/desktop/panels.rs` at the same revision.
 Applying that control to the Parts card, preserving its search/view/position,
 and expanding it on **A** are upstream additions.
+
+## Windows executable icon
+
+`apps/pcbcraft/build.rs` follows SolidCraft's `apps/solidcraft/build.rs` at revision
+`dd93d97dabb9425838c3523bcd2a2a827ea37c09` (MIT OR Apache-2.0, SolidCraft contributors):
+it writes a one-line `.rc` naming the icon and compiles it into the desktop executable
+with the `embed-resource` build dependency (MIT), only for Windows targets. The icon is
+PCBcraft's own logo; no SolidCraft artwork, stack size or version resource is included.
 
 ## Box selection and group editing
 
