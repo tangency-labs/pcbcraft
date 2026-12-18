@@ -10,6 +10,7 @@
 - [Schematic keyboard shortcuts](../schematic/keyboard-shortcuts.md)
   - [Named nets and power symbols](../schematic/net-labels.md)
   - [Hierarchical sheets](../schematic/hierarchical-sheets.md)
+  - [Reusable schematic blocks](../schematic/reusable-blocks.md)
   - [No-connect markers](../schematic/no-connect-markers.md)
   - [Text notes](../schematic/sheet-text.md)
   - [Lines and rectangles](../schematic/sheet-graphics.md)
