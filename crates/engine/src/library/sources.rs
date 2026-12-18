@@ -764,8 +764,11 @@ impl GitOrigin {
 }
 
 impl NativeSource {
-    // Index one candidate once per probe. Field identities are shared even across libraries.
-    fn git_rivals(&self) -> impl Fn(&Self) -> bool + '_ {
+    /// Name the first record on which `other` disputes this snapshot: the same record with
+    /// different content, a different field meaning, a different lifecycle assertion or a
+    /// conflicting revision history of the same library. This snapshot is indexed once, so one
+    /// closure can compare it with many others. Field identities are shared across libraries.
+    fn git_dispute(&self) -> impl Fn(&Self) -> Option<String> + '_ {
         let keys: BTreeMap<_, _> = self.items.iter().map(|item| (&item.key, item.digest)).collect();
         let assertions: BTreeMap<_, _> = self.assertions.iter().map(|(_, a)| (&a.address, a)).collect();
         let mut fields = BTreeMap::new();
@@ -775,15 +778,28 @@ impl NativeSource {
             }
         }
         move |other| {
-            (self.library == other.library && self.git_history.conflicts(&other.git_history))
-                || other.assertions.iter().any(|(_, a)| assertions.get(&a.address).is_some_and(|previous| *previous != a))
-                || other.items.iter().any(|item| {
-                    keys.get(&item.key).is_some_and(|digest| *digest != item.digest)
-                        || item.category().is_some_and(|category| {
-                            category.fields.iter().any(|(id, field)| fields.get(id).is_some_and(|ty| !ty.same_meaning(&field.value_type)))
-                        })
-                })
+            if self.library == other.library && self.git_history.conflicts(&other.git_history) {
+                return Some(format!("revision history of library {}", self.library));
+            }
+            if let Some((_, a)) = other.assertions.iter().find(|(_, a)| assertions.get(&a.address).is_some_and(|previous| *previous != a)) {
+                return Some(format!("lifecycle assertion {}/{} r{}", a.address.library, a.address.id, a.address.revision));
+            }
+            other.items.iter().find_map(|item| {
+                if keys.get(&item.key).is_some_and(|digest| *digest != item.digest) {
+                    return Some(format!("{:?} {}/{} r{}", item.key.kind, item.key.library, item.key.id, item.key.revision));
+                }
+                let category = item.category()?;
+                let (id, _) = category.fields.iter().find(|(id, field)| fields.get(*id).is_some_and(|ty| !ty.same_meaning(&field.value_type)))?;
+                Some(format!("category field {id}"))
+            })
         }
+    }
+
+    /// Whether `other` disputes this snapshot at all (see [`Self::git_dispute`]).
+    #[cfg(test)]
+    fn git_rivals(&self) -> impl Fn(&Self) -> bool + '_ {
+        let dispute = self.git_dispute();
+        move |other| dispute(other).is_some()
     }
 
     /// Attach verified acquisition coordinates without changing definition equality.
@@ -1648,14 +1664,6 @@ impl Catalog {
         Ok(())
     }
 
-    /// Whether this catalog disputes an identity, field meaning or lifecycle address that `base`
-    /// did not already dispute.
-    fn adds_conflicts(&self, base: &Self) -> bool {
-        !self.conflicts.is_subset(&base.conflicts)
-            || !self.field_conflicts.is_subset(&base.field_conflicts)
-            || !self.assertion_conflicts.is_subset(&base.assertion_conflicts)
-    }
-
     fn install_inner(&mut self, id: &str, source: Arc<NativeSource>) -> Result<(), CommandError> {
         self.check_writable(id).map_err(CommandError::InvalidParams)?;
         if !crate::board::definition::valid_id(id) {
@@ -1998,142 +2006,120 @@ impl Session {
         Arc::make_mut(&mut self.libraries).install(id, source)
     }
 
-    /// Resolve mutually dependent offline registrations against one staged index. Discard invalid
-    /// sources and rebuild until every remaining dependency resolves without the discarded ones.
+    /// Restore cached Git libraries that did not load on their own, with one fixed rule that never
+    /// chooses between libraries that dispute each other:
+    ///
+    /// 1. All of them are tried together as one batch on the live catalog. A library that breaks a
+    ///    part, symbol category or manufacturer record that already resolves is taken out. The rest
+    ///    is installed as a whole only if every member validates on it.
+    /// 2. Each library still left is tried alone on the resulting catalog. It is installed when it
+    ///    validates alone and no other library that validates alone in the same pass disputes it.
+    ///    Two such libraries that dispute each other both stay out.
+    /// 3. Passes repeat while one installs anything, so a provider restored in one pass lets its
+    ///    dependents restore in the next pass of the same call.
+    ///
+    /// Every library that is not installed stays in `deferred`, and the result says why. Only fully
+    /// validated catalogs are published. The project, its pins, the cached snapshots and any
+    /// checkout are never touched, and nothing is read from disk or the network.
     pub fn restore_git_sources(&mut self, deferred: &mut BTreeMap<String, Arc<NativeSource>>) -> BTreeMap<String, String> {
-        let mut retry = BTreeSet::new();
-        let mut errors = self.restore_git_batch(deferred.clone(), &mut retry);
-        deferred.retain(|id, _| retry.contains(id));
-        // Validate each provider in its own probe, not as a bystander in another
-        // source's dispute. Only a fully validated batch can go live.
-        if retry.len() > 1 {
-            let mut possible = deferred.clone();
-            loop {
-                let mut failed = BTreeSet::new();
-                for (id, source) in &possible {
-                    // An incomplete probe cannot safely break a tie.
-                    let Some(probe) = self.git_probe(id, source, &possible, |_| true) else { return errors };
-                    if !probe.is_some_and(|probe| probe.validate_git(source).is_ok()) {
-                        failed.insert(id.clone());
-                    }
-                }
-                if failed.is_empty() {
-                    break;
-                }
-                // A source can fail only because another failed source disputes a record it
-                // relies on. Check each failure again on the peers that passed, plus the failed
-                // peers that add no new dispute there. Prune only the failures that still do not
-                // validate, and check the others again once those are gone.
-                let mut pruned = BTreeSet::new();
-                for id in &failed {
-                    let source = &possible[id];
-                    let Some(probe) = self.git_probe(id, source, &possible, |peer| !failed.contains(peer)) else { return errors };
-                    let Some(mut probe) = probe else {
-                        pruned.insert(id.clone());
-                        continue;
-                    };
-                    let rivals = source.git_rivals();
-                    let mut quiet = Vec::new();
-                    for peer in &failed {
-                        let other = &possible[peer];
-                        if peer == id || rivals(other) {
-                            continue;
-                        }
-                        let mut staged = probe.clone();
-                        if staged.install_inner(peer, other.clone()).is_err() {
-                            return errors;
-                        }
-                        if !staged.adds_conflicts(&probe) {
-                            quiet.push((peer, other));
-                        }
-                    }
-                    for (peer, other) in quiet {
-                        if probe.install_inner(peer, other.clone()).is_err() {
-                            return errors;
-                        }
-                    }
-                    if probe.validate_git(source).is_err() {
-                        pruned.insert(id.clone());
-                    }
-                }
-                // When every failure passes without the others, they only dispute each other.
-                // Defer them all rather than choose one.
-                let pruned = if pruned.is_empty() { failed } else { pruned };
-                possible.retain(|id, _| !pruned.contains(id));
-            }
-            for id in possible.keys() {
-                retry.remove(id);
-                errors.remove(id);
-            }
-            errors.extend(self.restore_git_batch(possible, &mut retry));
-        }
-        deferred.retain(|id, _| retry.contains(id));
-        errors
+        self.restore_git_passes(deferred).0
     }
 
-    /// Stage one deferred source on the live catalog with the admitted peers that are not its
-    /// rivals. The outer `None` means a peer could not be staged, so the probe decides nothing.
-    /// The inner `None` means the source itself cannot be staged or breaks a live consumer.
-    fn git_probe(
-        &self,
-        id: &str,
-        source: &Arc<NativeSource>,
-        peers: &BTreeMap<String, Arc<NativeSource>>,
-        admit: impl Fn(&String) -> bool,
-    ) -> Option<Option<Catalog>> {
-        let mut probe = (*self.libraries).clone();
-        if probe.install_inner(id, source.clone()).is_err() || self.libraries.check_git_consumers("", &probe).is_err() {
-            return Some(None);
-        }
-        let rivals = source.git_rivals();
-        for (peer, other) in peers {
-            if peer != id && !rivals(other) && admit(peer) {
-                probe.install_inner(peer, other.clone()).ok()?;
-            }
-        }
-        Some(Some(probe))
-    }
-
-    fn restore_git_batch(&mut self, mut pending: BTreeMap<String, Arc<NativeSource>>, retry: &mut BTreeSet<String>) -> BTreeMap<String, String> {
+    /// The restore and the number of passes it ran. A pass that does not end the restore installs
+    /// at least one library, so `deferred.len()` passes always suffice; that is the cap.
+    fn restore_git_passes(&mut self, deferred: &mut BTreeMap<String, Arc<NativeSource>>) -> (BTreeMap<String, String>, usize) {
         let mut errors = BTreeMap::new();
-        while !pending.is_empty() {
-            let mut candidate = (*self.libraries).clone();
-            for (id, source) in &pending {
-                if source.git.is_none() {
-                    errors.insert(id.clone(), "Not a Git snapshot".into());
-                } else if let Err(error) = candidate.install_inner(id, source.clone()) {
-                    errors.insert(id.clone(), error.to_string());
-                } else if let Err(error) = self.libraries.check_git_consumers("", &candidate) {
-                    // Check only previously resolving consumers at each addition. The new
-                    // registrations may need each other, so validate them only as a full batch.
-                    errors.insert(id.clone(), error.to_string());
-                    break;
-                }
-            }
-            if pending.keys().any(|id| errors.contains_key(id)) {
-                pending.retain(|id, _| !errors.contains_key(id));
-                continue;
-            }
-            let mut failed = Vec::new();
-            for (id, source) in &pending {
-                if let Err(error) = candidate.validate_git(source) {
-                    failed.push(id.clone());
-                    if matches!(&error, CommandError::InvalidParams(reason) if reason.starts_with("Unavailable ")) {
-                        retry.insert(id.clone());
-                    }
-                    errors.insert(id.clone(), error.to_string());
-                }
-            }
-            if failed.is_empty() {
-                self.libraries = Arc::new(candidate);
+        let mut passes = 0;
+        for _ in 0..deferred.len() {
+            passes += 1;
+            let batch = self.restore_git_batch(deferred, &mut errors);
+            let alone = self.restore_git_alone(deferred, &mut errors);
+            if !(batch || alone) || deferred.is_empty() {
                 break;
             }
-            if failed.len() > 1 {
-                retry.extend(failed);
-            }
-            pending.retain(|id, _| !errors.contains_key(id));
         }
-        errors
+        errors.retain(|id, _| deferred.contains_key(id));
+        (errors, passes)
+    }
+
+    /// Stage one deferred library on `base`, refused when it cannot be installed or when it breaks
+    /// a consumer that resolves in the live catalog. `base` itself is never changed.
+    fn git_stage(&self, base: &Catalog, id: &str, source: &Arc<NativeSource>) -> Result<Catalog, String> {
+        if source.git.is_none() {
+            return Err("Not a Git snapshot".into());
+        }
+        let mut staged = base.clone();
+        staged.install_inner(id, source.clone()).map_err(|error| error.to_string())?;
+        self.libraries.check_git_consumers("", &staged).map_err(|error| error.to_string())?;
+        Ok(staged)
+    }
+
+    /// Stage `ids` one after another on the live catalog, then validate each staged library on
+    /// the result. Publishes that catalog only when every staged library validates on it.
+    fn restore_git_together(
+        &mut self,
+        ids: impl IntoIterator<Item = String>,
+        deferred: &mut BTreeMap<String, Arc<NativeSource>>,
+        errors: &mut BTreeMap<String, String>,
+    ) -> bool {
+        let mut candidate = (*self.libraries).clone();
+        let mut staged = BTreeSet::new();
+        for id in ids {
+            match self.git_stage(&candidate, &id, &deferred[&id]) {
+                Ok(next) => {
+                    candidate = next;
+                    staged.insert(id);
+                }
+                Err(error) => {
+                    errors.insert(id, error);
+                }
+            }
+        }
+        let failed: BTreeMap<_, _> =
+            staged.iter().filter_map(|id| candidate.validate_git(&deferred[id]).err().map(|error| (id.clone(), error.to_string()))).collect();
+        if staged.is_empty() || !failed.is_empty() {
+            for id in staged {
+                let error = failed.get(&id).cloned().unwrap_or_else(|| "Needs a cached library that did not validate beside it.".into());
+                errors.insert(id, error);
+            }
+            return false;
+        }
+        self.libraries = Arc::new(candidate);
+        deferred.retain(|id, _| !staged.contains(id));
+        true
+    }
+
+    /// Step 1: one batch of every deferred library, without the ones that break a live consumer.
+    fn restore_git_batch(&mut self, deferred: &mut BTreeMap<String, Arc<NativeSource>>, errors: &mut BTreeMap<String, String>) -> bool {
+        let ids: Vec<_> = deferred.keys().cloned().collect();
+        self.restore_git_together(ids, deferred, errors)
+    }
+
+    /// Step 2: each deferred library alone on the live catalog. Installs, together, the ones that
+    /// validate alone and that no other alone-valid library of this pass disputes.
+    fn restore_git_alone(&mut self, deferred: &mut BTreeMap<String, Arc<NativeSource>>, errors: &mut BTreeMap<String, String>) -> bool {
+        let mut alone = Vec::new();
+        for (id, source) in deferred.iter() {
+            match self.git_stage(&self.libraries, id, source).and_then(|staged| staged.validate_git(source).map_err(|error| error.to_string())) {
+                Ok(()) => alone.push(id.clone()),
+                Err(error) => {
+                    errors.insert(id.clone(), error);
+                }
+            }
+        }
+        let mut picks = Vec::new();
+        for id in &alone {
+            let dispute = deferred[id].git_dispute();
+            if let Some((peer, record)) =
+                alone.iter().filter(|peer| *peer != id).find_map(|peer| dispute(&deferred[peer]).map(|record| (peer, record)))
+            {
+                errors.insert(id.clone(), format!("Conflicting {record} in cached library {peer}. Refresh or remove one of them."));
+            } else {
+                picks.push(id.clone());
+            }
+        }
+        // Libraries that do not dispute each other validate together; publication checks that anyway.
+        !picks.is_empty() && self.restore_git_together(picks, deferred, errors)
     }
 
     /// Override the catalog's total-data budget, so host tests can reach it without loading a GiB.
