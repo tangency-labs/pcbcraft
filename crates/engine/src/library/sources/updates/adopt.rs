@@ -1,4 +1,4 @@
-//! Prepare revision discovery and one all-or-nothing edit for selected non-geometric library updates.
+//! Prepare one all-or-nothing edit for a selection of library updates that keep every connection.
 use super::{
     super::{WorkMeter, same_definition_cooperative, same_footprint_cooperative, same_part_cooperative, same_saved_symbol_cooperative},
     Catalog, Inventory, Key, Kind, RootReport, inspect_cooperative, inspect_revision_cooperative,
@@ -326,6 +326,7 @@ impl AdoptionJob {
 /// entire batch if a selection cannot be adopted, if its final project pins disagree, or if the
 /// post-edit project would exceed native save document-count or byte limits.
 async fn prepare_project(project: &Project, catalog: &Catalog, ids: &[u64], meter: &WorkMeter) -> Result<(Arc<Project>, Vec<Value>, String), String> {
+    let catalog = &*project.library_updates(catalog)?;
     let inventory = Inventory::collect_cooperative(project, meter).await?;
     let mut replacements = BTreeMap::new();
     let mut changes = Vec::with_capacity(ids.len());
@@ -387,7 +388,7 @@ async fn prepare_project(project: &Project, catalog: &Catalog, ids: &[u64], mete
                     }
                 }
             }
-            if !same_part || !same_symbol || !same_category || !same_footprints {
+            if !same_part || !same_symbol || !same_category || !same_footprints || resolved.models != old.models {
                 return Err(invalid("The update changes part semantics or exact dependencies; only a name change is supported."));
             }
             if selection.manufacturer.is_some() {
@@ -400,14 +401,19 @@ async fn prepare_project(project: &Project, catalog: &Catalog, ids: &[u64], mete
         } else {
             let next = loaded.symbol().ok_or("The candidate is not a symbol.")?;
             let old = &instance.definition;
-            if !same_symbol_structure_cooperative(old, &next, meter).await {
-                return Err(invalid("The update changes symbol structure or electrical semantics; only name and default value are supported."));
+            meter.charge(old.pins.len() + next.pins.len()).await;
+            if let Some(reason) = old.connection_change(&next) {
+                return Err(invalid(&format!("The update changes connections: {reason}.")));
+            }
+            if let Some(part) = metadata_change(old, &next) {
+                return Err(invalid(&format!("The update changes {part}; only the drawing, name and default value may change.")));
             }
             let fields = changed_text([("name", &old.name, &next.name), ("default_value", &old.value, &next.value)]);
             (Replacement::Symbol(next), fields)
         };
+        let drawing_changed = matches!(&replacement, Replacement::Symbol(next) if drawing_changed(&instance.definition, next));
         let change = json!({"part_instance":instance.id(),"reference":instance.reference(),"from":key,"to":target,
-            "digest":discovery.value["latest_digest"],"fields":fields});
+            "digest":discovery.value["latest_digest"],"fields":fields,"drawing_changed":drawing_changed});
         if !changes.is_empty() {
             digest.update(b",");
         }
@@ -480,63 +486,29 @@ async fn prepare_project(project: &Project, catalog: &Catalog, ids: &[u64], mete
     Ok((candidate, changes, content))
 }
 
-/// Require structural and semantic equality aside from the revision, name and default value.
-/// Attribution, including the symbol's own `source`, must also match.
-/// Even a default change leaves the instance's already-authored value alone.
-async fn same_symbol_structure_cooperative(old: &SymbolDefinition, next: &SymbolDefinition, meter: &WorkMeter) -> bool {
-    meter.charge(1).await;
-    if old.format_version != next.format_version
-        || old.provenance != next.provenance
-        || old.source != next.source
-        || old.behavior != next.behavior
-        || old.defaults != next.defaults
-        || old.category != next.category
-        || old.reference_prefix != next.reference_prefix
-        || old.pins.len() != next.pins.len()
-        || old.units.len() != next.units.len()
-    {
-        return false;
-    }
-    let mut pending = 0usize;
-    for (a, b) in old.pins.iter().zip(&next.pins) {
-        if a != b {
-            return false;
-        }
-        pending += 1;
-        if pending >= 32 {
-            meter.charge(pending).await;
-            pending = 0;
-        }
-    }
-    for (a, b) in old.units.iter().zip(&next.units) {
-        if a.unit != b.unit || a.pins.len() != b.pins.len() || a.drawing.len() != b.drawing.len() {
-            return false;
-        }
-        for (p1, p2) in a.pins.iter().zip(&b.pins) {
-            if p1 != p2 {
-                return false;
-            }
-            pending += 1;
-            if pending >= 32 {
-                meter.charge(pending).await;
-                pending = 0;
-            }
-        }
-        for (s1, s2) in a.drawing.iter().zip(&b.drawing) {
-            if s1 != s2 {
-                return false;
-            }
-            pending += 1;
-            if pending >= 32 {
-                meter.charge(pending).await;
-                pending = 0;
-            }
-        }
-    }
-    if pending > 0 {
-        meter.charge(pending).await;
-    }
-    true
+/// Which part of the definition outside its connections and drawing differs, or `None` when only
+/// the revision, format, name or default value does. Attribution includes the symbol's own
+/// `source`. Expects definitions that passed [`SymbolDefinition::connection_change`], so their
+/// pins pair up. Even a default change leaves the instance's already-authored value alone.
+fn metadata_change(old: &SymbolDefinition, next: &SymbolDefinition) -> Option<&'static str> {
+    let same_pin_names = old.pins.iter().map(|pin| &pin.name).eq(next.pins.iter().map(|pin| &pin.name));
+    let parts = [
+        (same_pin_names, "pin names"),
+        (old.reference_prefix == next.reference_prefix, "the reference prefix"),
+        (old.defaults == next.defaults, "the default fields"),
+        (old.category == next.category, "the category"),
+        (old.simulation == next.simulation, "the simulation model"),
+        (old.provenance == next.provenance && old.source == next.source, "the attribution"),
+    ];
+    parts.into_iter().find_map(|(same, part)| (!same).then_some(part))
+}
+
+/// Whether the symbol looks different on the sheet: its strokes, or a pin's lead and labels.
+fn drawing_changed(old: &SymbolDefinition, next: &SymbolDefinition) -> bool {
+    old.units
+        .iter()
+        .zip(&next.units)
+        .any(|(old, next)| old.drawing != next.drawing || !old.pins.iter().map(|pin| &pin.appearance).eq(next.pins.iter().map(|pin| &pin.appearance)))
 }
 
 /// Include only text that actually changes; exact from/to pins describe a revision-only update.

@@ -1,4 +1,4 @@
-//! Revision discovery, footprint previews and reviewed non-geometric adoption for existing project instances.
+//! Revision discovery, footprint previews and reviewed adoption for existing project instances.
 use super::{
     Catalog, Definition, Key, Kind, PartDefinition, Reference, ResolvedPart, WorkMeter, inventory::Inventory, matches_pinned,
     same_definition_cooperative,
@@ -26,6 +26,7 @@ pub(super) struct RootReport<'a> {
 /// owning part, not independently replaceable dependencies. Symbol-only instances also expose
 /// their standalone footprint choice. No project, history or source registration is changed.
 pub(super) async fn inspect_cooperative(project: &Project, catalog: &Catalog, revision: u64, meter: &WorkMeter) -> Result<Value, String> {
+    let catalog = &*project.library_updates(catalog)?;
     let inventory = Inventory::collect_cooperative(project, meter).await?;
     let mut reports: BTreeMap<Key, Value> = BTreeMap::new();
     let mut instances = Vec::new();
@@ -71,6 +72,7 @@ pub(super) async fn inspect_cooperative(project: &Project, catalog: &Catalog, re
 /// Compare a placed instance's pinned geometry against the same update root as discovery.
 /// Native parts retain their selected package ID; a missing package is not replaced with any other.
 pub(super) fn preview_footprint(project: &Project, catalog: &Catalog, revision: u64, params: &Value) -> Result<Value, CommandError> {
+    let catalog = &*project.library_updates(catalog).map_err(CommandError::InvalidParams)?;
     let update = footprint_update(project, catalog, params)?;
     let delta = footprint_delta::compare(&project.board, update.placement, update.pinned, &update.candidate, params["pad"].as_str())?;
     let acceptance = params.get("pad").is_none().then(|| update.acceptance(project, catalog, revision, &delta));
@@ -207,7 +209,7 @@ pub(super) async fn inspect_revision_cooperative<'a>(
 /// Conflicting or unresolved latest revisions do not fall back to an older candidate.
 fn revision_details<'a>(inventory: &Inventory, pinned: &super::Item, catalog: &'a Catalog) -> (&'static str, Option<&'a Key>, Value, Option<String>) {
     let mut status = inventory.status(pinned, catalog);
-    let latest = (status != "Project-only").then(|| latest_key(&pinned.key, catalog)).flatten();
+    let latest = (status != "Project-only").then(|| inventory.latest_key(&pinned.key, catalog)).flatten();
     let mut diagnostics = Vec::new();
     if status == "Conflict" {
         diagnostics.push("Pinned content conflicts with its loaded immutable address.".to_owned());
@@ -249,7 +251,7 @@ async fn revision_details_cooperative<'a>(
     meter: &WorkMeter,
 ) -> (&'static str, Option<&'a Key>, Value, Option<String>, Option<&'a ResolvedPart>) {
     let mut status = inventory.status_cooperative(pinned, catalog, meter).await;
-    let latest = (status != "Project-only").then(|| latest_key(&pinned.key, catalog)).flatten();
+    let latest = (status != "Project-only").then(|| inventory.latest_key(&pinned.key, catalog)).flatten();
     let mut diagnostics = Vec::new();
     if status == "Conflict" {
         diagnostics.push("Pinned content conflicts with its loaded immutable address.".to_owned());
@@ -294,13 +296,6 @@ async fn revision_details_cooperative<'a>(
     }
     let diagnostic = (!diagnostics.is_empty()).then(|| diagnostics.join(" "));
     (status, latest, digest, diagnostic, resolved_part)
-}
-
-/// Highest loaded address of exactly this item; conflicts never fall back to older revisions.
-fn latest_key<'a>(pinned: &Key, catalog: &'a Catalog) -> Option<&'a Key> {
-    let first = Key { revision: 0, ..pinned.clone() };
-    let last = Key { revision: u32::MAX, ..pinned.clone() };
-    catalog.index.range(first..=last).next_back().map(|(key, _)| key)
 }
 
 /// Identify changed content at an exact address shared by this candidate and the saved project.

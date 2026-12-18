@@ -120,6 +120,56 @@ impl Applied {
         }
         Ok((diameter, drill))
     }
+
+    /// One via size that every policy accepts, for vias placed side by side on several nets. The
+    /// omitted operands start from the largest preference among the policies, also where a policy's
+    /// own two preferences do not fit together, and are moved into the limits they share, a larger
+    /// diameter before a smaller drill. A given operand is never changed. Refused when the policies
+    /// have no size in common, when a given operand breaks a limit, or when classes of equal
+    /// precedence prefer different sizes. `None` without policies.
+    pub(crate) fn shared_via_sizes(policies: &[Self], diameter: Option<i64>, drill: Option<i64>) -> Result<Option<(i64, i64)>, CommandError> {
+        use Property::*;
+        if policies.is_empty() {
+            return Ok(None);
+        }
+        for policy in policies {
+            policy.require(&[MinViaDiameterNm, MaxViaDiameterNm, MinViaDrillNm, MaxViaDrillNm, MinAnnularRingNm])?;
+        }
+        let values = |property| policies.iter().map(|policy| policy.value(property)).collect::<Result<Vec<_>, _>>();
+        let largest = |property| values(property).map(|values| values.into_iter().max().unwrap_or_default());
+        let smallest = |property| values(property).map(|values| values.into_iter().min().unwrap_or_default());
+        let (diameters, drills) = ((largest(MinViaDiameterNm)?, smallest(MaxViaDiameterNm)?), (largest(MinViaDrillNm)?, smallest(MaxViaDrillNm)?));
+        // Without a ring the drill must still be smaller than the via.
+        let ring = (2 * largest(MinAnnularRingNm)?).max(1);
+        let unshared = |what: &str, (least, most): (i64, i64)| {
+            CommandError::InvalidParams(format!(
+                "the net classes of these nets share no via {what}: one needs at least {least} nm and another allows at most {most} nm"
+            ))
+        };
+        if diameters.0 > diameters.1 {
+            return Err(unshared("diameter", diameters));
+        }
+        if drills.0 > drills.1 {
+            return Err(unshared("drill", drills));
+        }
+        let preferred = |property: Property| {
+            let values = policies.iter().map(|policy| {
+                policy
+                    .resolution
+                    .unambiguous_preference(property)
+                    .ok_or_else(|| CommandError::Unavailable(format!("Net-class conflict leaves {} unresolved.", property.as_str())))
+            });
+            values.collect::<Result<Vec<_>, _>>().map(|values| values.into_iter().max().unwrap_or_default())
+        };
+        let chosen_diameter = diameter.map_or_else(|| preferred(PreferredViaDiameterNm).map(|value| value.clamp(diameters.0, diameters.1)), Ok)?;
+        let chosen_drill = drill.map_or_else(|| preferred(PreferredViaDrillNm).map(|value| value.clamp(drills.0, drills.1)), Ok)?;
+        let chosen_diameter = if diameter.is_none() { chosen_diameter.max(chosen_drill + ring).min(diameters.1) } else { chosen_diameter };
+        let chosen_drill = if drill.is_none() { chosen_drill.min(chosen_diameter - ring).max(drills.0) } else { chosen_drill };
+        for policy in policies {
+            policy.via_sizes(Some(chosen_diameter), Some(chosen_drill))?;
+        }
+        Ok(Some((chosen_diameter, chosen_drill)))
+    }
 }
 
 /// Deduplicated object policies explain each finding/query without copying complete rule
@@ -176,9 +226,10 @@ impl BoardView<'_> {
     /// Resolve an exact selected pad/track/via address to current class-assignment authority.
     /// Unknown objects fail, unknown membership returns None, and conflicting physical islands
     /// or pending splits refuse assignment. No class/net name or arbitrary first member is used.
+    /// Circular arcs join copper by their exact sweep. An invalid arc and stored teardrops are refused.
     pub fn net_class_target_for_copper(self, object: &str) -> Result<Option<crate::nets::ClassTarget>, CommandError> {
-        self.require_linear_copper().map_err(CommandError::Unavailable)?;
-        let geometry = BoardGeometry::new(self);
+        self.require_no_teardrops().map_err(CommandError::Unavailable)?;
+        let geometry = BoardGeometry::try_with_arcs(self).map_err(CommandError::Unavailable)?;
         let index = geometry
             .items
             .iter()
@@ -204,28 +255,46 @@ impl BoardView<'_> {
     /// Resolve classes of copper actually touching a point on an addressed copper layer. No
     /// assignments means no geometry preparation. Unknown free space has board defaults only;
     /// through-via queries omit the layer and combine contacts across all copper layers.
+    /// Circular arcs contribute their exact swept contact; an invalid arc or stored teardrop
+    /// intents refuse rather than omitting copper.
     pub fn route_rules_at(self, at: crate::schematic::Point, layer: Option<Uuid>) -> Result<Option<Applied>, CommandError> {
-        self.require_linear_copper().map_err(CommandError::Unavailable)?;
-        if !crate::wire::valid_point(&at) {
+        self.route_rules_for_points(&[at], layer).map(|mut results| results.pop().flatten())
+    }
+
+    /// Resolve a group of contacts in input order using one geometry snapshot and rule resolver.
+    /// Invalid points and query errors reject the batch. A successful batch can include
+    /// unresolved preferences in an Applied result. Check each requested dimension separately.
+    pub fn route_rules_for_points(self, points: &[crate::schematic::Point], layer: Option<Uuid>) -> Result<Vec<Option<Applied>>, CommandError> {
+        if points.iter().any(|at| !crate::wire::valid_point(at)) {
             return Err(CommandError::InvalidParams("Route contact is out of range.".into()));
         }
+        self.require_no_teardrops().map_err(CommandError::Unavailable)?;
         if let Some(layer) = layer
             && !self.layers().iter().any(|record| record.id == layer && record.purpose == super::setup::LayerPurpose::Copper)
         {
             return Err(CommandError::InvalidParams("Route rules require a copper layer of the addressed board.".into()));
         }
-        let Some(rules) = NetRules::new(self, self.effective_rules())? else { return Ok(None) };
-        let geometry = BoardGeometry::new(self);
-        let contact = super::geometry::Contour::capsule(at, at, 0.);
-        let members: Vec<_> = geometry
-            .items
+        let Some(rules) = NetRules::new(self, self.effective_rules())? else { return Ok(vec![None; points.len()]) };
+        let geometry = if self.arc_tracks().is_empty() {
+            BoardGeometry::new(self)
+        } else {
+            BoardGeometry::try_with_arcs(self).map_err(CommandError::Unavailable)?
+        };
+        points
             .iter()
-            .filter(|item| layer.is_none_or(|layer| item.layers.contains(&layer)) && item.contour.gap(&contact) <= 0.)
-            .flat_map(|item| item.intended_nets.iter().copied())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        rules.resolve(self.project(), &members)
+            .map(|&at| {
+                let contact = super::geometry::Contour::capsule(at, at, 0.);
+                let members: Vec<_> = geometry
+                    .items
+                    .iter()
+                    .filter(|item| layer.is_none_or(|layer| item.layers.contains(&layer)) && item.contour.gap(&contact) <= 0.)
+                    .flat_map(|item| item.intended_nets.iter().copied())
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                rules.resolve(self.project(), &members)
+            })
+            .collect()
     }
 }
 

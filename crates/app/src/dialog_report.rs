@@ -8,12 +8,14 @@ use std::borrow::Cow;
 
 use serde_json::{Map, Value, json};
 
-use crate::{Dialog, PcbApp, dialog_target, editor_layout::HostId, name_prompt};
+use crate::{Dialog, PcbApp, dialog_target, name_prompt};
 
 /// The Add library action menu's kind; it has no dismiss target, and Escape closes it.
 const ADD_LIBRARY: &str = "add_library";
 /// Command search, open over the ribbon; like the Add Library menu it has no target to click.
 const COMMAND_SEARCH: &str = "command_search";
+/// The via net menu at a Via tool click inside zones of several nets.
+const VIA_ZONE_NET: &str = "via_zone_net";
 
 /// The pin remap review's kind and title, shared by the open dialog and its preflight report.
 const PIN_REMAP: (&str, Option<&str>) = ("library_pin_remap", Some("Remap symbol pins"));
@@ -30,15 +32,19 @@ pub(crate) struct DialogReport {
     /// A named UI target the dialog publishes to cancel or close it without applying anything.
     /// Dialogs bound to a view, sheet or document name it from that identity, so the target is
     /// unique while the dialog is drawn. The Add library action menu has none, and neither has
-    /// a KiCad import while it loads; see `describe`.
+    /// a KiCad import while it loads or New from Template while it copies; see `describe`.
     pub(crate) dismiss: Option<Cow<'static, str>>,
-    /// While a KiCad import loads, the `file.operation.id` that `file.abandon` takes to stop
-    /// waiting for it; UI input is refused while the file job runs, so no click can close it.
+    /// While a KiCad import loads, or New from Template makes its copy, the `file.operation.id`
+    /// that `file.abandon` takes to stop waiting for it; no click can close the dialog meanwhile.
     pub(crate) abandon: Option<u64>,
+    /// A window command that closes the dialog without UI input, for a client whose editor
+    /// window lacks the focus `ui.click` needs: the finished KiCad import report has one.
+    pub(crate) close_command: Option<&'static str>,
 }
 
 impl DialogReport {
-    /// The `{kind, title?, window, dismiss?, abandon_operation?}` object; absent fields are omitted.
+    /// The `{kind, title?, window, dismiss?, abandon_operation?, close_command?}` object; absent
+    /// fields are omitted.
     pub(crate) fn to_json(&self) -> Value {
         let mut object = Map::new();
         object.insert("kind".into(), json!(self.kind));
@@ -51,6 +57,9 @@ impl DialogReport {
         }
         if let Some(operation) = self.abandon {
             object.insert("abandon_operation".into(), json!(operation));
+        }
+        if let Some(command) = self.close_command {
+            object.insert("close_command".into(), json!(command));
         }
         Value::Object(object)
     }
@@ -74,23 +83,37 @@ pub(crate) enum Blocker {
 
 impl Blocker {
     /// The refusal for `command`, naming the blocker and how to clear it: the dialog's dismiss
-    /// target, `file.abandon` with the operation ID for a loading import, or Escape for the Add
-    /// library menu and command search, which have no target to click.
+    /// target, `file.abandon` with the operation ID for a loading import or a template copy, or
+    /// Escape for the Add library menu, the via net menu and command search, which have no target
+    /// to click.
     pub(crate) fn message(&self, command: &str) -> String {
         match self {
             Self::Dialog(report) if report.kind == ADD_LIBRARY => format!(
                 "The Add Library menu is open in window {window}. Press Escape to close the Add Library menu (`ui.key` in window {window}) before running `{command}`",
                 window = report.window
             ),
+            Self::Dialog(report) if report.kind == VIA_ZONE_NET => format!(
+                "The via net menu is open in window {window}. Press Escape to close it (`ui.key` in window {window}) before running `{command}`",
+                window = report.window
+            ),
             Self::Dialog(report) if report.kind == COMMAND_SEARCH => format!(
                 "Command search is open in window {window}. Press Escape to close it (`ui.key` in window {window}) before running `{command}`",
                 window = report.window
             ),
-            Self::Dialog(DialogReport { dismiss: None, abandon: Some(operation), window, .. }) => format!(
+            Self::Dialog(DialogReport { kind: "kicad_import", dismiss: None, abandon: Some(operation), window, .. }) => format!(
                 "A KiCad import is loading in window {window}; stop waiting for it with `file.abandon` and `operation` {operation}, or let it finish, before running `{command}`"
             ),
+            Self::Dialog(report @ DialogReport { dismiss: None, abandon: Some(operation), .. }) => format!(
+                "The {} dialog in window {} is waiting for a file operation; stop waiting for it with `file.abandon` and `operation` {operation}, or let it finish, before running `{command}`",
+                report.name(),
+                report.window
+            ),
             Self::Dialog(report) => {
-                let close = report.dismiss.as_deref().map_or_else(|| "close it".to_owned(), |handle| format!("close it (`{handle}`)"));
+                let close = match (report.dismiss.as_deref(), report.close_command) {
+                    (Some(handle), Some(command)) => format!("close it (`{handle}`, or `{command}` without window focus)"),
+                    (Some(handle), None) => format!("close it (`{handle}`)"),
+                    (None, _) => "close it".to_owned(),
+                };
                 format!("The {} dialog is open in window {}; {close} or finish it before running `{command}`", report.name(), report.window)
             }
             Self::FileOperation => format!(
@@ -125,9 +148,9 @@ type Description = (&'static str, Option<&'static str>, Option<Cow<'static, str>
 /// Kind, title and dismiss target of an open dialog, or `None` when no dialog is open.
 /// The match is exhaustive so that a new dialog cannot ship without a stable kind.
 ///
-/// Every dialog reports a dismiss target except `add_library` and `command_search`: an anchored
-/// action menu with no Cancel row and the search expanded from the ribbon, which Escape
-/// (`ui.key`) or a click outside closes. A loading KiCad import
+/// Every dialog reports a dismiss target except `add_library`, `via_zone_net` and
+/// `command_search`: two anchored menus with no Cancel row and the search expanded from the
+/// ribbon, which Escape (`ui.key`) or a click outside closes. A loading KiCad import
 /// has none either: UI input waits for the file job, so its report carries the operation ID
 /// that `file.abandon` takes instead. Some targets do more
 /// than close: `copper_pour` cancels the running pour (derived fill only, no project edit),
@@ -142,19 +165,26 @@ fn describe(dialog: &Dialog) -> Option<Description> {
             use crate::kicad_import_ui::Status;
             match status {
                 // The worker holds UI input, so `file.abandon` stops it instead; see `dialog_report`.
+                Status::Options { .. } => ("kicad_import", Some("Import KiCad"), fixed("file:import:kicad:cancel")),
                 Status::Loading => ("kicad_import", Some("Import"), None),
                 Status::Failed(_) => ("kicad_import", Some("KiCad Import Failed"), fixed("file:import:kicad:close")),
                 _ => ("kicad_import", Some("KiCad Import Report"), fixed("file:import:kicad:close")),
             }
         }
         Dialog::ComponentTable(_) => ("component_table", Some("Component fields"), fixed(dialog_target!("component_table", "close"))),
+        Dialog::Variants(_) => ("variants", Some("Assembly variants"), fixed(dialog_target!("variants", "close"))),
+        Dialog::Bom(_) => ("bom", Some("Bill of materials"), fixed(dialog_target!("bom", "close"))),
         Dialog::AddLibrary(_) => (ADD_LIBRARY, None, None),
-        #[cfg(not(target_arch = "wasm32"))]
+        Dialog::ViaZoneNet(_) => (VIA_ZONE_NET, None, None),
         Dialog::CommandSearch(_) => (COMMAND_SEARCH, Some("Search commands"), None),
         Dialog::DeleteLibrary(_) => ("delete_library", Some("Delete library"), fixed(dialog_target!("delete_library", "cancel"))),
         #[cfg(not(target_arch = "wasm32"))]
         Dialog::DeleteLibraryItem(draft) if draft.command() == "app.library_delete_symbol" => {
             ("delete_library_item", Some("Delete symbol"), fixed("delete_library_symbol:cancel"))
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        Dialog::DeleteLibraryItem(draft) if draft.command() == "app.library_delete_footprint" => {
+            ("delete_library_item", Some("Delete footprint"), fixed("delete_library_footprint:cancel"))
         }
         #[cfg(not(target_arch = "wasm32"))]
         Dialog::DeleteLibraryItem(_) => ("delete_library_item", Some("Delete part"), fixed("delete_library_part:cancel")),
@@ -171,7 +201,9 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::Sheet(edit) => ("sheet", None, owned(edit.dismiss_target())),
         Dialog::Hierarchy(edit) => ("hierarchy", None, owned(edit.dismiss_target())),
         Dialog::SplitSheet(edit) => ("split_sheet", Some("Move to New Sheet"), owned(edit.dismiss_target())),
+        Dialog::MergeSheet(edit) => ("merge_sheet", Some("Merge into Parent Sheet"), owned(edit.dismiss_target())),
         Dialog::WireCleanup(edit) => ("wire_cleanup", Some("Clean Up Wires"), owned(edit.dismiss_target())),
+        Dialog::LabelPins(edit) => ("label_pins", Some("Label Pins"), owned(edit.dismiss_target())),
         Dialog::NetLabel(_) => ("net_label", None, fixed("net_label_properties:cancel")),
         Dialog::Text(_) => ("text", None, fixed("sheet_text_properties:cancel")),
         Dialog::Footprint(_) => ("footprint_assignment", Some("Assign Footprint"), fixed("footprint_assignment:close")),
@@ -183,8 +215,19 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::Zone(_) => ("zone", Some("New Zone"), fixed(dialog_target!("zone", "cancel"))),
         Dialog::CopperPour(_) => ("copper_pour", Some("Pouring copper"), fixed(dialog_target!("copper_pour", "cancel"))),
         Dialog::ViaNet(_) => ("via_net", Some("Choose via net"), fixed("via_net_picker:cancel")),
+        Dialog::DetachBranch(_) => ("detach_junction_branch", Some("Detach Branch"), fixed("detach_junction_branch:cancel")),
         Dialog::RoutingSize(edit) => ("routing_size", None, owned(edit.dismiss_target())),
+        Dialog::ViewPreset(edit) => ("view_preset", None, owned(edit.dismiss_target())),
+        #[cfg(not(target_arch = "wasm32"))]
+        Dialog::Template(_) => ("project_template", Some("New from Template"), fixed(crate::project_template::DISMISS)),
+        Dialog::Code(_) => ("board_code", Some("New QR Code"), fixed(dialog_target!("board_code", "cancel"))),
+        Dialog::OutlineCorners(edit) => ("outline_corners", Some(edit.title()), owned(edit.dismiss_target())),
+        Dialog::StraightenTracks(edit) => ("straighten_tracks", Some("Straighten Tracks"), owned(edit.dismiss_target())),
+        Dialog::ArrangeCircle(edit) => ("arrange_circle", Some("Arrange on Circle"), owned(edit.dismiss_target())),
+        Dialog::SelectMatching(edit) => ("select_matching", Some("Select Matching"), owned(edit.dismiss_target())),
+        Dialog::ArtworkImport(edit) => ("artwork_import", Some("Import Artwork"), owned(edit.dismiss_target())),
         Dialog::BoardSetup(_) => ("board_setup", Some("Board setup"), fixed(dialog_target!("board_setup", "cancel"))),
+        Dialog::SchematicPdf(_) => ("schematic_pdf", Some("Export Schematic PDF"), fixed(dialog_target!("schematic_pdf", "cancel"))),
         Dialog::OutputSetup(draft) => ("output_setup", Some("Output Setup"), owned(draft.dismiss_target())),
         Dialog::BoardProperties(edit) => ("board_properties", None, owned(edit.dismiss_target())),
         Dialog::BoardRules(_) => ("board_rules", Some("Board Rules"), fixed(dialog_target!("board_rules", "cancel"))),
@@ -196,6 +239,7 @@ fn describe(dialog: &Dialog) -> Option<Description> {
             Some(if id.is_some() { "Close library item?" } else { "Unsaved library items" }),
             fixed(dialog_target!("library_close", "cancel")),
         ),
+        Dialog::LibraryReplace(_) => ("library_replace", Some("Unpublished changes"), fixed(dialog_target!("library_replace", "cancel"))),
         Dialog::LibraryProperties(_, view) => {
             ("library_properties", Some("Library Properties"), owned(format!("definition_properties:{}:close", view.0)))
         }
@@ -204,10 +248,18 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::LibraryPinRemap(draft) => (PIN_REMAP.0, PIN_REMAP.1, owned(draft.dismiss_target())),
         Dialog::LibraryPinTable(draft) => ("library_pin_table", Some("Pin table preview"), owned(draft.dismiss_target())),
         Dialog::LibraryPinList(_) => ("library_pin_list", Some("Pin table"), fixed("library_pin_list:cancel")),
+        Dialog::LibrarySimulationModel(_) => ("library_simulation_model", Some("Simulation model"), fixed("library_simulation_model:cancel")),
+        #[cfg(not(target_arch = "wasm32"))]
+        Dialog::FootprintModel(_) => ("footprint_model", Some("Footprint 3D model"), owned("footprint_model:cancel".to_owned())),
+        Dialog::LibraryLandPattern(draft) => ("library_land_pattern", Some("Check land pattern deviation"), owned(draft.dismiss_target())),
         Dialog::LibraryPublish(_) => ("library_publish", None, fixed("library_publish:cancel")),
         Dialog::PartReference(_) => ("part_reference", None, fixed("part_reference_picker:cancel")),
         Dialog::NewLibrary(_) => ("new_library", Some("New library"), fixed("new_native_library:cancel")),
+        #[cfg(not(target_arch = "wasm32"))]
+        Dialog::ModelImport(_) => ("model_import", Some("Import 3D model"), fixed("model_import:cancel")),
         Dialog::SaveChanges(_) => ("save_changes", None, fixed("file:unsaved:cancel")),
+        #[cfg(not(target_arch = "wasm32"))]
+        Dialog::Recovery => ("recovery", Some("Recover unsaved work"), fixed("startup_recovery:keep")),
         Dialog::SaveEncoding => {
             ("save_as", Some(if crate::IN_BROWSER { "Download Project" } else { "Save Project As" }), fixed("file:save_as:cancel"))
         }
@@ -219,6 +271,7 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::Preferences(_) => ("preferences", Some("Preferences"), fixed("preferences:cancel")),
         #[cfg(not(target_arch = "wasm32"))]
         Dialog::Agent { .. } => ("agent", None, fixed(dialog_target!("agent", "cancel"))),
+        #[cfg(not(target_arch = "wasm32"))]
         Dialog::Updates => ("updates", Some(crate::desktop_update::TITLE), fixed(crate::desktop_update::CLOSE)),
         Dialog::About => ("about", Some("About PCBCraft"), fixed(dialog_target!("about", "close"))),
     })
@@ -246,19 +299,39 @@ impl PcbApp {
             dismiss = fixed("part_publish:cancel");
         }
         #[cfg(not(target_arch = "wasm32"))]
-        let abandon =
-            matches!(self.dialog, Dialog::KiCadImport(crate::kicad_import_ui::Status::Loading)).then(|| self.files.abandonable_operation()).flatten();
+        if matches!(self.dialog, Dialog::Recovery) && self.recovery.confirming_discard() {
+            dismiss = fixed("startup_recovery:confirm_back");
+        }
+        // While New from Template copies, its Cancel is disabled and closing is refused, so the
+        // running job is what a client can release instead.
+        #[cfg(not(target_arch = "wasm32"))]
+        let copying = matches!(&self.dialog, Dialog::Template(edit) if edit.creating()) && self.files.busy();
+        #[cfg(not(target_arch = "wasm32"))]
+        if copying {
+            dismiss = None;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let abandon = (copying || matches!(self.dialog, Dialog::KiCadImport(crate::kicad_import_ui::Status::Loading)))
+            .then(|| self.files.abandonable_operation())
+            .flatten();
         #[cfg(target_arch = "wasm32")]
         let abandon = None;
-        Some(DialogReport { kind, title, window: self.dialog_host().0, dismiss, abandon })
+        #[cfg(not(target_arch = "wasm32"))]
+        let close_command =
+            matches!(self.dialog, Dialog::KiCadImport(crate::kicad_import_ui::Status::Imported(_) | crate::kicad_import_ui::Status::Failed(_)))
+                .then_some(crate::kicad_import_ui::CLOSE_REPORT);
+        #[cfg(target_arch = "wasm32")]
+        let close_command = None;
+        Some(DialogReport { kind, title, window: self.dialog_host().0, dismiss, abandon, close_command })
     }
 
     /// Report the pin remap review that will open in the main window after preflight passes,
     /// with the same document-scoped Cancel target the open dialog publishes.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn pin_remap_dialog_report(&self, document: u64) -> DialogReport {
         let (kind, title) = PIN_REMAP;
         let dismiss = owned(crate::library_editors::remap::dismiss_target(document));
-        DialogReport { kind, title, window: self.views.main.0, dismiss, abandon: None }
+        DialogReport { kind, title, window: self.views.main.0, dismiss, abandon: None, close_command: None }
     }
 
     /// What holds live commands: an open dialog (unless `dialog_exempt`, for a command that acts
@@ -274,25 +347,6 @@ impl PcbApp {
         } else {
             None
         }
-    }
-
-    /// The window that draws the open dialog: its owning view's or initiating window when the
-    /// dialog has one, as the editor frames route it, otherwise the main window.
-    fn dialog_host(&self) -> HostId {
-        let owned = self
-            .arrangement_dialog_host()
-            .or_else(|| self.rule_dialog_host())
-            .or_else(|| match &self.dialog {
-                Dialog::BoardProperties(edit) => self.views.owner(edit.source.view()),
-                _ => None,
-            })
-            .or_else(|| self.copper_pour_host())
-            .or_else(|| self.paste_options_host())
-            .or_else(|| self.board_paste_options_host())
-            .or_else(|| self.external_paste_options_host());
-        #[cfg(not(target_arch = "wasm32"))]
-        let owned = owned.or_else(|| self.render_browse_host());
-        owned.or_else(|| self.window_dialog_host()).unwrap_or(self.views.main)
     }
 }
 
@@ -325,13 +379,13 @@ mod tests {
     fn checked(dialog: &Dialog) -> Checked {
         match dialog {
             Dialog::None => Checked::NotOpen,
-            Dialog::AddLibrary(_) => Checked::Menu,
-            #[cfg(not(target_arch = "wasm32"))]
+            Dialog::AddLibrary(_) | Dialog::ViaZoneNet(_) => Checked::Menu,
             Dialog::CommandSearch(_) => Checked::Menu,
             Dialog::About
             | Dialog::SaveEncoding
             | Dialog::Name { .. }
             | Dialog::LibraryClose(_)
+            | Dialog::LibraryReplace(_)
             | Dialog::LibraryProperties(..)
             | Dialog::SaveChanges(_)
             | Dialog::NewLibrary(_)
@@ -339,9 +393,13 @@ mod tests {
             #[cfg(not(target_arch = "wasm32"))]
             Dialog::KiCadImport(crate::kicad_import_ui::Status::Loading) => Checked::FileJob,
             #[cfg(not(target_arch = "wasm32"))]
-            Dialog::KiCadImport(_) | Dialog::ArchiveFolder { .. } | Dialog::LocalMcp { .. } | Dialog::Updates => Checked::Constructed,
+            Dialog::KiCadImport(_) | Dialog::Recovery | Dialog::ArchiveFolder { .. } | Dialog::LocalMcp { .. } | Dialog::Updates => {
+                Checked::Constructed
+            }
             Dialog::Preferences(_)
             | Dialog::ComponentTable(_)
+            | Dialog::Variants(_)
+            | Dialog::Bom(_)
             | Dialog::NoConnects(_)
             | Dialog::Sheet(_)
             | Dialog::Text(_)
@@ -360,14 +418,25 @@ mod tests {
             | Dialog::Arrangement(_)
             | Dialog::Hierarchy(_)
             | Dialog::SplitSheet(_)
+            | Dialog::MergeSheet(_)
             | Dialog::WireCleanup(_)
+            | Dialog::DetachBranch(_)
+            | Dialog::LabelPins(_)
             | Dialog::Footprint(_)
             | Dialog::BoardColor(_)
             | Dialog::Zone(_)
             | Dialog::CopperPour(_)
             | Dialog::ViaNet(_)
             | Dialog::RoutingSize(_)
+            | Dialog::ViewPreset(_)
+            | Dialog::OutlineCorners(_)
+            | Dialog::StraightenTracks(_)
+            | Dialog::SelectMatching(_)
+            | Dialog::Code(_)
+            | Dialog::ArtworkImport(_)
+            | Dialog::ArrangeCircle(_)
             | Dialog::OutputSetup(_)
+            | Dialog::SchematicPdf(_)
             | Dialog::BoardProperties(_)
             | Dialog::EditFields(_)
             | Dialog::LibraryArray(_)
@@ -375,10 +444,17 @@ mod tests {
             | Dialog::LibraryPinRemap(_)
             | Dialog::LibraryPinTable(_)
             | Dialog::LibraryPinList(_)
+            | Dialog::LibrarySimulationModel(_)
+            | Dialog::LibraryLandPattern(_)
             | Dialog::LibraryPublish(_)
             | Dialog::PartReference(_) => Checked::Source,
             #[cfg(not(target_arch = "wasm32"))]
-            Dialog::DeleteLibraryItem(_) | Dialog::BrowseRenderBoard(_) | Dialog::Agent { .. } => Checked::Source,
+            Dialog::DeleteLibraryItem(_)
+            | Dialog::Template(_)
+            | Dialog::BrowseRenderBoard(_)
+            | Dialog::Agent { .. }
+            | Dialog::FootprintModel(_)
+            | Dialog::ModelImport(_) => Checked::Source,
         }
     }
 
@@ -398,11 +474,13 @@ mod tests {
             Dialog::SaveChanges(crate::unsaved::Then::Close),
             Dialog::NewLibrary(Default::default()),
             Dialog::Report(Box::default()),
+            Dialog::LibraryReplace(crate::library_editors::placed::Replacement::for_test()),
         ];
         dialogs.push(Dialog::Updates);
         #[cfg(not(target_arch = "wasm32"))]
         dialogs.extend([
             Dialog::KiCadImport(crate::kicad_import_ui::Status::Failed("Unreadable file".into())),
+            Dialog::Recovery,
             Dialog::ArchiveFolder { trash_source: false },
             Dialog::LocalMcp { error: None, copied: false },
         ]);
@@ -420,8 +498,18 @@ mod tests {
                 kinds.push(kind);
             }
         }
-        let shared =
-            ["about", "save_as", "library_close", "rename_project", "name", "library_properties", "save_changes", "new_library", "report_issue"];
+        let shared = [
+            "about",
+            "save_as",
+            "library_close",
+            "rename_project",
+            "name",
+            "library_properties",
+            "save_changes",
+            "new_library",
+            "report_issue",
+            "library_replace",
+        ];
         assert_eq!(kinds[..shared.len()], shared);
         assert!(describe(&Dialog::None).is_none());
         assert_eq!(checked(&Dialog::None), Checked::NotOpen);
@@ -446,7 +534,8 @@ mod tests {
     /// Each blocker names itself in `details.blocker`; a dialog also carries its report.
     #[test]
     fn blockers_name_their_kind_in_details() {
-        let report = DialogReport { kind: "rename_project", title: Some("Rename Project"), window: 0, dismiss: None, abandon: None };
+        let report =
+            DialogReport { kind: "rename_project", title: Some("Rename Project"), window: 0, dismiss: None, abandon: None, close_command: None };
         let dialog = Blocker::Dialog(report.clone());
         assert_eq!(dialog.details()["blocker"], "dialog");
         assert_eq!(dialog.details()["dialog"], json!({"kind": "rename_project", "title": "Rename Project", "window": 0}));
@@ -456,11 +545,48 @@ mod tests {
         );
         let dismissable = Blocker::Dialog(DialogReport { dismiss: Some("preferences:cancel".into()), ..report });
         assert!(dismissable.message("view.fit").contains("close it (`preferences:cancel`)"));
-        let loading = Blocker::Dialog(DialogReport { kind: "kicad_import", title: Some("Import"), window: 2, dismiss: None, abandon: Some(7) });
+        let loading = Blocker::Dialog(DialogReport {
+            kind: "kicad_import",
+            title: Some("Import"),
+            window: 2,
+            dismiss: None,
+            abandon: Some(7),
+            close_command: None,
+        });
         assert_eq!(loading.details()["dialog"], json!({"kind": "kicad_import", "title": "Import", "window": 2, "abandon_operation": 7}));
         assert_eq!(
             loading.message("view.fit"),
             "A KiCad import is loading in window 2; stop waiting for it with `file.abandon` and `operation` 7, or let it finish, before running `view.fit`"
+        );
+        // A template copy names its own dialog, not a KiCad import.
+        let copying = Blocker::Dialog(DialogReport {
+            kind: "project_template",
+            title: Some("New from Template"),
+            window: 0,
+            dismiss: None,
+            abandon: Some(9),
+            close_command: None,
+        });
+        assert_eq!(
+            copying.details()["dialog"],
+            json!({"kind": "project_template", "title": "New from Template", "window": 0, "abandon_operation": 9})
+        );
+        assert_eq!(
+            copying.message("view.fit"),
+            "The New from Template dialog in window 0 is waiting for a file operation; stop waiting for it with `file.abandon` and `operation` 9, or let it finish, before running `view.fit`"
+        );
+        let report = Blocker::Dialog(DialogReport {
+            kind: "kicad_import",
+            title: Some("KiCad Import Report"),
+            window: 0,
+            dismiss: Some("file:import:kicad:close".into()),
+            abandon: None,
+            close_command: Some(crate::kicad_import_ui::CLOSE_REPORT),
+        });
+        assert_eq!(report.details()["dialog"]["close_command"], "file.close_import_report");
+        assert_eq!(
+            report.message("view.fit"),
+            "The KiCad Import Report dialog is open in window 0; close it (`file:import:kicad:close`, or `file.close_import_report` without window focus) or finish it before running `view.fit`"
         );
         assert_eq!(Blocker::FileOperation.details(), Map::from_iter([("blocker".to_owned(), json!("file_operation"))]));
         assert_eq!(Blocker::ProjectAction.details()["blocker"], "project_action");

@@ -192,6 +192,8 @@ async fn delete_candidate(project: &Project, tracks: &[Uuid], vias: &[Uuid]) -> 
     }
     let board = Board {
         relations: source.relations.clone(),
+        dimension_follow: source.dimension_follow,
+        reference_intent: source.reference_intent.clone(),
         local_nets: source.local_nets.clone(),
         zones: copy_items(&source.zones).await,
         pour_keepouts: copy_items(&source.pour_keepouts).await,
@@ -211,6 +213,7 @@ async fn delete_candidate(project: &Project, tracks: &[Uuid], vias: &[Uuid]) -> 
         via_protection: source.via_protection,
         arcs: copy_items(&source.arcs).await,
         teardrops: copy_items(&source.teardrops).await,
+        matching_groups: source.matching_groups.clone(),
         definitions: copy_map(&source.definitions).await,
         footprints: copy_items(&source.footprints).await,
         by_component: copy_map(&source.by_component).await,
@@ -240,7 +243,7 @@ async fn copy_map<K: Clone + Ord, V: Clone>(map: &BTreeMap<K, V>) -> BTreeMap<K,
     copy
 }
 
-/// Copy authored board drawings, their layers, and their vertices one item per unit.
+/// Copy authored board drawings, their layers, and their vertices and arcs one item per unit.
 async fn copy_drawings(drawings: Option<&crate::board::drawing::Drawings>) -> Option<crate::board::drawing::Drawings> {
     let drawings = drawings?;
     let layers = copy_items(&drawings.layers).await;
@@ -255,7 +258,9 @@ async fn copy_drawings(drawings: Option<&crate::board::drawing::Drawings>) -> Op
             closed: drawing.closed,
             filled: drawing.filled,
             stroke_nm: drawing.stroke_nm,
+            arcs: copy_items(&drawing.arcs).await,
             text: drawing.text.clone(),
+            code: drawing.code.clone(),
         });
     }
     Some(crate::board::drawing::Drawings { layers, items })
@@ -339,7 +344,7 @@ async fn plan(view: BoardView<'_>, from: &Value, to: &Value) -> Result<Cut, Comm
                 net: None,
                 role_membership: None,
                 group: 0,
-                asymmetric_drill: None,
+                round_drill: None,
                 plated_slot: pad.plated_slot.and_then(|slot| slot.resolve(center, footprint.rotation, footprint.bottom)),
                 center,
                 shape: pad.land().place_on(pad.center, footprint).shape,

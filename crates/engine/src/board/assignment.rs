@@ -409,6 +409,11 @@ impl Session {
     /// Create one placement from a pinned assignment in one undo step. Source availability is
     /// irrelevant; duplicate placement, stale revisions and out-of-range positions leave it intact.
     /// Pending desired choices must be accepted before they can create physical geometry.
+    /// Optional `rotation` (counterclockwise degrees, default 0) and `side` (`front`, the
+    /// default, or `back`) set the final pose, so a part need not be rotated afterward. The
+    /// placement is refused, leaving the project unchanged, when its pads would join two nets
+    /// through existing copper or other pads: the same rule `pcb.set_footprint_transform`
+    /// applies to a move, so placement cannot create a short that the next move is refused for.
     pub(crate) fn place_assigned_footprint(&mut self, params: &Value) -> Result<(), CommandError> {
         self.check_revision(params)?;
         let project = self.open_project()?;
@@ -425,11 +430,47 @@ impl Session {
             return Err(CommandError::Unavailable("Apply the reviewed package update before placing this component.".into()));
         }
         let position = Point { x_nm: params["x_nm"].as_i64().unwrap_or_default(), y_nm: params["y_nm"].as_i64().unwrap_or_default() };
-        let footprint = assignment.footprint(self.next_object_id()?, position);
+        let mut footprint = assignment.footprint(self.next_object_id()?, position);
+        footprint.rotation = match params.get("rotation").map(Value::as_u64) {
+            None => 0,
+            Some(Some(degrees)) if degrees < 360 => degrees as u16,
+            Some(_) => return Err(CommandError::InvalidParams("rotation must be a whole-degree orientation from 0 through 359".into())),
+        };
+        footprint.bottom = match params.get("side").map(Value::as_str) {
+            None | Some(Some("front")) => false,
+            Some(Some("back")) => true,
+            Some(_) => return Err(CommandError::InvalidParams("side must be front or back".into())),
+        };
+        let placed = std::collections::BTreeSet::from([format!("footprint-{}", footprint.id)]);
         let mut next = project.clone();
         Arc::make_mut(&mut next.board).append(footprint).map_err(|e| CommandError::InvalidParams(e.into()))?;
+        refuse_placement_short(&next, &placed)?;
         self.change(next)?;
         Ok(())
+    }
+
+    /// Commit a group placement built by [`Session::preview_footprint_placement`] in one undo
+    /// step. Unlike the disposable preview, the commit refuses a candidate whose new pads would
+    /// join two nets, with the same rule as a footprint move; the project is then unchanged.
+    pub(crate) fn place_assigned_footprints(&mut self, params: &Value) -> Result<(), CommandError> {
+        let candidate = self.preview_footprint_placement(params)?;
+        let existing = self.open_project()?.board.footprints.len();
+        // Placement IDs are allocated above every existing one, so the new footprints follow.
+        let placed = candidate.board.footprints.iter().skip(existing).map(|footprint| format!("footprint-{}", footprint.id)).collect();
+        refuse_placement_short(&candidate, &placed)?;
+        self.change((*candidate).clone())?;
+        Ok(())
+    }
+}
+
+/// Refuse a placement candidate when the islands touching the `placed` footprints (by
+/// footprint ID) join two nets, naming the first two. Islands without new pads are ignored, so
+/// shorts elsewhere on the board do not block placement. Fails closed if the copper geometry
+/// cannot be evaluated. Shared by every command that creates a footprint placement.
+pub(crate) fn refuse_placement_short(candidate: &Project, placed: &std::collections::BTreeSet<String>) -> Result<(), CommandError> {
+    match super::track::short_for_copper_edit(candidate, &std::collections::BTreeSet::new(), placed).map_err(CommandError::InvalidParams)? {
+        Some(join) => Err(join.refuse(|a, b| format!("this placement would connect nets {a} and {b}"), &super::track::RouteIndex::new())),
+        None => Ok(()),
     }
 }
 
@@ -455,7 +496,7 @@ pub(crate) fn parse_component_id(value: &Value) -> Option<u64> {
 }
 
 impl Session {
-    /// Build the same validated candidate used by group placement without changing the live
+    /// Build the group placement candidate without the commit-time short check or changes to the live
     /// snapshot, allocation watermark, approval capability or history. Only accepted, eligible,
     /// unplaced assignments are included. The preview is disposable and grants no commit authority.
     pub fn preview_footprint_placement(&self, params: &Value) -> Result<Arc<Project>, CommandError> {

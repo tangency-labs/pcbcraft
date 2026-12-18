@@ -285,7 +285,7 @@ impl Review {
         }
         let Some(list_revision) = self.list_revision else { return };
         ui.heading("Available library revisions");
-        ui.label("Choose instances to review their non-geometric updates.");
+        ui.label("Choose instances to review their updates. Connections always stay the same.");
         if self.candidates.is_empty() {
             ui.label("No supported updates from loaded sources.");
         } else {
@@ -365,6 +365,9 @@ fn change_view(report: &Value) -> ChangeView {
         for field in row["fields"].as_array().into_iter().flatten() {
             let text = |key: &str| field[key].as_str().unwrap_or_default();
             lines.push(format!("{}: {} → {}", text("field"), text("before"), text("after")));
+        }
+        if row["drawing_changed"] == true {
+            lines.push("Drawing changed; pins and connection points stay the same.".to_owned());
         }
     }
     ChangeView { revision: report["revision"].as_u64().unwrap_or(0), token: report["preview"].as_str().unwrap_or_default().to_owned(), lines }
