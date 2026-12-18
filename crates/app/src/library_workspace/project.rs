@@ -13,6 +13,7 @@ use std::sync::{Arc, Weak};
 #[derive(Debug, Default)]
 pub(crate) struct Cache {
     snapshot: Weak<Project>,
+    draft: Option<(Arc<()>, Arc<pcbcraft_engine::library::sources::Catalog>)>,
     inventory: Option<Result<Arc<Inventory>, String>>,
 }
 
@@ -24,6 +25,28 @@ pub(super) struct WhereUsedPreview {
 }
 
 impl PcbApp {
+    pub(super) fn project_source_status(&self, inventory: &Inventory, item: &Item) -> &'static str {
+        if let Some(model) = item.model()
+            && self.session.project().and_then(|p| p.embedded_model_bytes(&model)).is_some()
+        {
+            return "Embedded";
+        }
+        if let Some(model) = item.model()
+            && let Some(project) = self.session.project()
+            && project.linked_model_size(&model.geometry.sha256).is_some()
+        {
+            return if project.linked_step_bytes(&model).is_some() { "Linked" } else { "Linked file missing or changed" };
+        }
+        if item.model().is_some() && inventory.project_collection(&item.key.library) == "KiCad import" {
+            return "Embedded file unavailable";
+        }
+        if inventory.editable_import(&item.key)
+            && let Some(catalog) = self.draft_catalog(self.session.project().map(|p| p.id()))
+        {
+            return inventory.status(item, &catalog);
+        }
+        inventory.status(item, self.session.libraries())
+    }
     /// Run the shared query only on request; hide stale results after document or catalog changes.
     /// Draw only the visible rows so reopening a large result does not redraw the entire list.
     pub(super) fn where_used_preview(&self, ui: &mut egui::Ui, state: &mut State, key: &Key) {
@@ -78,10 +101,13 @@ impl PcbApp {
     }
 
     /// Expand/collapse changes navigation only and preserves the selected pinned/source record.
+    /// Collapse all also closes open kind rows; expand all opens sources but not their kind
+    /// rows, so a large library does not list every item name at once.
     pub(super) fn library_tree_action(&self, state: &mut State, action: chrome::TreeAction) {
         match action {
             chrome::TreeAction::CollapseAll => {
                 state.opened.clear();
+                state.opened_kinds.clear();
                 state.closed.extend(["Project".into(), "Built-in".into(), "Sources".into()]);
             }
             chrome::TreeAction::ExpandAll => {
@@ -98,7 +124,9 @@ impl PcbApp {
                 state.opened.extend(self.library_sources.registered.iter().map(|registration| registration.source.clone()));
                 state.opened.extend(self.library_sources.statuses.keys().cloned());
                 if let Ok(inventory) = self.project_library_inventory() {
-                    state.opened.extend(inventory.entries().map(|entry| format!("project/{}", project_group(&entry.item.key.library))));
+                    state
+                        .opened
+                        .extend(inventory.entries().map(|entry| format!("project/{}", inventory.project_collection(&entry.item.key.library))));
                 }
             }
         }
@@ -109,9 +137,11 @@ impl PcbApp {
         let mut value = state.inspect();
         if state.project.is_some() && state.project == self.session.project().map(|project| project.id()) {
             match self.project_library_inventory() {
-                Ok(inventory) => value["items"] = json!(project_rows(state, &inventory).into_iter().map(|entry| {
-                    json!({"item":entry.item.inspect(),"used_by":entry.used_by,"source_status":inventory.status(&entry.item,self.session.libraries())})
-                }).collect::<Vec<_>>()),
+                Ok(inventory) => {
+                    value["items"] = json!(project_rows(state, &inventory).into_iter().map(|entry| {
+                    json!({"item":entry.item.inspect(),"used_by":entry.used_by,"source_status":self.project_source_status(&inventory, &entry.item)})
+                }).collect::<Vec<_>>())
+                }
                 Err(error) => value["error"] = json!(error),
             }
         }
@@ -137,11 +167,14 @@ impl PcbApp {
                 state.project = Some(project);
                 state.source = None;
                 if let Some(library) = params["library"].as_str() {
-                    if !library.is_empty()
-                        && library != "project-only"
-                        && !self.project_library_inventory()?.entries().any(|entry| entry.item.key.library == library)
-                    {
-                        return Err("Library is not pinned in this project".into());
+                    if !library.is_empty() && library != "project-only" {
+                        let inventory = self.project_library_inventory()?;
+                        if !inventory
+                            .entries()
+                            .any(|entry| entry.item.key.library == library || inventory.project_collection(&entry.item.key.library) == library)
+                        {
+                            return Err("Library is not pinned in this project".into());
+                        }
                     }
                     state.project_library = (!library.is_empty()).then(|| library.into());
                 }
@@ -163,9 +196,13 @@ impl PcbApp {
             }
             _ => return Err("Choose project or sources scope".into()),
         }
+        // An implicit pane filter must not hide a command's explicit selection.
+        if params.get("type").is_none() && (params.get("item").is_some() || params.get("source").is_some()) {
+            state.kind = 0;
+        }
         if let Some(kind) = params["type"].as_u64() {
-            if kind > 4 {
-                return Err("Choose Type 0 through 4".into());
+            if kind > 5 {
+                return Err("Choose Type 0 through 5".into());
             }
             state.kind = kind as usize;
         }
@@ -184,7 +221,7 @@ impl PcbApp {
         if let Some(id) = params["item"].as_str() {
             let inventory = state.project.map(|_| self.project_library_inventory()).transpose()?;
             let items: Vec<_> = if let Some(inventory) = &inventory {
-                inventory.entries().map(|entry| &entry.item).filter(|item| state.includes_project(&item.key)).collect()
+                inventory.entries().map(|entry| &entry.item).filter(|item| state.includes_project(&item.key, inventory)).collect()
             } else {
                 self.session.libraries().source_items(state.source.as_deref().unwrap_or("")).iter().collect()
             };
@@ -205,6 +242,25 @@ impl PcbApp {
         Ok(state)
     }
 
+    /// Share the read-only overlay only between copies from this exact project.
+    pub(crate) fn draft_catalog(&self, project: Option<uuid::Uuid>) -> Option<Arc<pcbcraft_engine::library::sources::Catalog>> {
+        if project? != self.session.project()?.id() {
+            return None;
+        }
+        let inventory = self.project_library_inventory().ok()?;
+        let base = self.session.libraries();
+        let identity = base.cache_identity();
+        let mut cache = self.library_inventory.borrow_mut();
+        if let Some((previous, catalog)) = &cache.draft
+            && Arc::ptr_eq(previous, &identity)
+        {
+            return Some(catalog.clone());
+        }
+        let catalog = Arc::new(inventory.draft_catalog(base));
+        cache.draft = Some((identity, catalog.clone()));
+        Some(catalog)
+    }
+
     /// No project means no retained cache. An unchanged snapshot reuses the typed projection.
     pub(crate) fn project_library_inventory(&self) -> Result<Arc<Inventory>, String> {
         let mut cache = self.library_inventory.borrow_mut();
@@ -213,7 +269,8 @@ impl PcbApp {
             return Err("Open a project to browse its libraries".into());
         };
         if !cache.snapshot.upgrade().is_some_and(|previous| Arc::ptr_eq(&previous, &snapshot)) {
-            cache.inventory = Some(Inventory::from_project(&snapshot).map(Arc::new));
+            cache.draft = None;
+            cache.inventory = Some(Inventory::for_browser(&snapshot).map(Arc::new));
             cache.snapshot = Arc::downgrade(&snapshot);
         }
         cache.inventory.clone().ok_or_else(|| "Project inventory is unavailable".to_owned())?
@@ -239,6 +296,7 @@ impl PcbApp {
                 problem: None,
                 icon: ToolIcon::Shared("library"),
                 accessible: "Project libraries",
+                target: None,
             },
         );
         if fold {
@@ -258,10 +316,10 @@ impl PcbApp {
             );
             return;
         };
-        let libraries: BTreeSet<String> = inventory.entries().map(|entry| project_group(&entry.item.key.library).to_owned()).collect();
+        let libraries: BTreeSet<String> = inventory.entries().map(|entry| inventory.project_collection(&entry.item.key.library).to_owned()).collect();
         for library in libraries {
             let name = self.project_collection_name(&inventory, &library, loaded);
-            let entries: Vec<_> = inventory.entries().filter(|entry| project_group(&entry.item.key.library) == library).collect();
+            let entries: Vec<_> = inventory.entries().filter(|entry| inventory.project_collection(&entry.item.key.library) == library).collect();
             let id = format!("project/{library}");
             let open = state.opened.contains(&id);
             let (clicked, fold) = chrome::tree(
@@ -271,27 +329,25 @@ impl PcbApp {
                     label: &name,
                     depth: 1,
                     fold: (!entries.is_empty()).then_some(open),
-                    selected: state.project == Some(project) && state.project_library.as_ref() == Some(&library) && state.kind == 0,
+                    selected: state.project == Some(project) && state.project_library.as_ref() == Some(&library) && (state.kind == 0 || !open),
                     count: &entries.len().to_string(),
                     readonly: false,
                     problem: None,
                     icon: ToolIcon::Shared("folder"),
                     accessible: &format!("Project library {name}"),
+                    target: None,
                 },
             );
             if fold {
                 toggle(&mut state.opened, id.clone());
             }
             if clicked {
-                state.select_project(project, Some(library.clone()), 0);
+                let has_parts = entries.iter().any(|entry| entry.item.key.kind == Kind::Part);
+                state.select_project(project, Some(library.clone()), if has_parts { kind_index(Kind::Part) } else { 0 });
             }
             if open {
-                for (kind, label, icon) in [
-                    (1, "Symbols", ToolIcon::Symbol),
-                    (2, "Footprints", ToolIcon::Footprint),
-                    (3, "Generic parts", ToolIcon::Bom),
-                    (4, "Orderable parts", ToolIcon::Shared("library")),
-                ] {
+                for (kind, label) in TREE_KINDS {
+                    let (_, icon) = kind_slug(kind);
                     let count = entries.iter().filter(|entry| kind_index(entry.item.key.kind) == kind).count();
                     if count == 0 {
                         continue;
@@ -310,6 +366,7 @@ impl PcbApp {
                             problem: None,
                             icon,
                             accessible: &format!("Project {label} in {name}"),
+                            target: None,
                         },
                     )
                     .0
@@ -369,10 +426,15 @@ impl PcbApp {
                     cells: vec![
                         item.name.clone(),
                         kind_name(item.key.kind).into(),
-                        self.project_collection_name(&inventory, project_group(&item.key.library), loaded),
+                        self.project_collection_name(&inventory, inventory.project_collection(&item.key.library), loaded),
                         format!("r{}", item.key.revision),
                         entry.used_by.iter().cloned().collect::<Vec<_>>().join(", "),
-                        inventory.status(item, self.session.libraries()).into(),
+                        // The part definition is pinned even when its original source is offline.
+                        // Keep the exact source status in Preview and for live clients.
+                        match (item.key.kind, self.project_source_status(&inventory, item)) {
+                            (Kind::Part, "Source unavailable") => "Project copy".into(),
+                            (_, status) => status.into(),
+                        },
                     ],
                     selected: state.selected.as_ref() == Some(&item.key),
                     branch: None,
@@ -381,16 +443,16 @@ impl PcbApp {
             })
             .collect();
         ui.label(egui::RichText::new(format!("{} items", rows.len())).small().color(pcbcraft_chrome::Tokens::get().text_dim));
-        chrome::table(ui, &["Name", "Type", "Library", "Rev", "Used by", "Source status"], &rows, |action| {
-            if let chrome::ItemAction::Select(index) = action {
-                state.selected = Some(entries[index].item.key.clone());
-            }
-        });
+        let items: Vec<_> = entries.iter().map(|entry| &entry.item).collect();
+        self.item_table(ui, state, &["Name", "Type", "Library", "Rev", "Used by", "Source status"], &rows, &items);
     }
 }
 
 impl State {
     /// Project selection is bound to the currently open project, independently of source IDs.
+    pub(crate) fn import_owner(&self) -> Option<uuid::Uuid> {
+        self.project.filter(|_| self.project_library.as_deref() == Some("KiCad import"))
+    }
     pub(crate) fn project_id(&self) -> Option<uuid::Uuid> {
         self.project
     }
@@ -405,9 +467,9 @@ impl State {
         self.compact = 1;
         self.part_document = None;
     }
-    /// Exact project-local IDs remain addressable alongside the Project-only aggregate.
-    fn includes_project(&self, key: &Key) -> bool {
-        self.project_library.as_deref().is_none_or(|library| key.library == library || project_group(&key.library) == library)
+    /// Exact pinned IDs and their displayed collection both select the same records.
+    fn includes_project(&self, key: &Key, inventory: &Inventory) -> bool {
+        self.project_library.as_deref().is_none_or(|library| key.library == library || inventory.project_collection(&key.library) == library)
     }
 }
 
@@ -418,20 +480,16 @@ fn project_rows<'a>(state: &State, inventory: &'a Inventory) -> Vec<&'a Entry> {
         .entries()
         .filter(|entry| {
             let item = &entry.item;
-            state.includes_project(&item.key)
+            state.includes_project(&item.key, inventory)
                 && (state.kind == 0 || state.kind == kind_index(item.key.kind))
-                && format!("{} {} {} {}", item.name, item.key.library, item.key.id, entry.used_by.iter().cloned().collect::<Vec<_>>().join(" "))
-                    .to_lowercase()
-                    .contains(&query)
+                && (inventory.imported_part(&item.key).is_some_and(|p| p.fields.values().any(|v| v.to_lowercase().contains(&query)))
+                    || format!("{} {} {} {}", item.name, item.key.library, item.key.id, entry.used_by.iter().cloned().collect::<Vec<_>>().join(" "))
+                        .to_lowercase()
+                        .contains(&query))
         })
         .collect();
     entries.sort_by_key(|entry| (entry.item.name.to_lowercase(), entry.item.key.clone()));
     entries
-}
-
-/// The reserved native namespace, rather than source availability, identifies deliberate variants.
-fn project_group(library: &str) -> &str {
-    if library.starts_with("project-") { "project-only" } else { library }
 }
 
 #[cfg(test)]
@@ -440,13 +498,14 @@ mod filter_tests {
     /// Explicit native variant IDs select one namespace; the tree aggregate includes both.
     #[test]
     fn exact_project_local_filters_do_not_become_empty_aggregates() {
+        let inventory = Inventory::default();
         let key = |library: &str| Key { library: library.into(), kind: Kind::Symbol, id: "connector".into(), revision: 1 };
         let mut state = State { project_library: Some("project-abc".into()), ..Default::default() };
-        assert!(state.includes_project(&key("project-abc")));
-        assert!(!state.includes_project(&key("project-def")));
+        assert!(state.includes_project(&key("project-abc"), &inventory));
+        assert!(!state.includes_project(&key("project-def"), &inventory));
         state.project_library = Some("project-only".into());
-        assert!(state.includes_project(&key("project-abc")));
-        assert!(state.includes_project(&key("project-def")));
-        assert!(!state.includes_project(&key("workshop")));
+        assert!(state.includes_project(&key("project-abc"), &inventory));
+        assert!(state.includes_project(&key("project-def"), &inventory));
+        assert!(!state.includes_project(&key("workshop"), &inventory));
     }
 }

@@ -114,12 +114,20 @@ away. If someone has already claimed the work, coordinate with them in the issue
 before starting a separate implementation; agree on collaboration or a distinct
 scope instead.
 
-A claim does not waive review requirements or reserve an issue indefinitely.
-If the contribution has unresolved problems and its author is not responding to
-requests for fixes or a progress update, a maintainer may release the claim and
-accept another contribution. Maintainers should record that decision in the
-issue before someone else takes over. If you stop working on a claimed issue,
-leave a comment releasing it so someone else can pick it up.
+After **3 calendar days** without a concrete progress update, a maintainer may
+tag the claimant on the issue and ask for an update. Time spent waiting on
+maintainer review does not count toward those three days. If the claimant
+hasn't responded **2 calendar days** after that notice, a maintainer may release
+the claim by commenting on the issue. Someone else can claim the work once the
+release is recorded. If you stop working on a claimed issue, leave a comment
+releasing it so someone else can pick it up.
+
+Before claiming new work, [check your open PRs](AGENTS.md#re-review-flagged-prs)
+for outstanding feedback even if `review: needs follow-up` is absent. Convert
+your PR to Draft as you start fixes, then mark it Ready for review after
+verification. Automation clears the earlier label so you can request another
+look without label permissions. Maintainers still decide whether the feedback
+has been addressed.
 
 ### Keep the change focused
 
@@ -208,11 +216,12 @@ The `ci` profile keeps debug assertions and overflow checks, uses line-table deb
 information for workspace code and optimizes dependencies. It leaves ordinary
 development/debugger builds unchanged. [Continuous integration](docs/testing/continuous-integration.md)
 describes the PR stages, Windows coverage, cache ownership and optional runner
-labels. Draft PRs skip CI. Ordinary code PR pushes receive repository checks and
-a quick compile; after review, `approved-for-ci` enables affected native packages
+labels. Draft PRs skip CI. Ordinary code PRs run repository checks, formatting and
+Clippy across all native workspace targets with warnings treated as errors.
+After review, `approved-for-ci` enables tests for affected native packages
 and their dependents. Passing selected checks report success without an approval
 error. Windows, browser packaging, WASI, doctests and the opt-in harness are
-deferred to main, merge groups, nightly and manual runs. Manifest/lockfile changes
+deferred to main, merge groups and manual CI runs. Manifest/lockfile changes
 still select dependency checks on PRs. Because this repository has no merge queue,
 a green PR does not establish full platform qualification before merge.
 

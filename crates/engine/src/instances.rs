@@ -133,7 +133,7 @@ impl Project {
     }
 
     /// Return a sheet's stored ID or its deterministic compatibility ID before first Save.
-    fn occurrence_id(&self, sheet: &SchematicSheet) -> Uuid {
+    pub(crate) fn occurrence_id(&self, sheet: &SchematicSheet) -> Uuid {
         sheet.occurrence_id.unwrap_or_else(|| legacy_id(b"pcbcraft:legacy-sheet-occurrence:1\0", self.id, Some(sheet.sheet_id)))
     }
 

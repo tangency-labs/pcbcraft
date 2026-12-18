@@ -13,7 +13,7 @@ pub(super) fn stored_number<'de, D: serde::Deserializer<'de>>(de: D) -> Result<O
 }
 
 /// Reserve a new number beyond every live and historical number; overflow refuses publication.
-pub(super) fn allocate(last: &mut u32) -> Result<u32, String> {
+pub(crate) fn allocate(last: &mut u32) -> Result<u32, String> {
     *last = last.checked_add(1).ok_or("Generated net number space is exhausted.")?;
     Ok(*last)
 }
@@ -36,7 +36,7 @@ pub(super) fn plan(registry: &Registry, networks: &[Network]) -> Result<Plan, St
     }
     let mut last = used.last().copied().unwrap_or(0);
     let mut records = BTreeMap::new();
-    for record in &registry.records {
+    for record in registry.records.iter() {
         let number = match record.generated_number {
             Some(number) => number,
             None => allocate(&mut last)?,
@@ -58,6 +58,6 @@ pub(super) fn plan(registry: &Registry, networks: &[Network]) -> Result<Plan, St
 }
 
 /// A short neutral label whose identity never encodes component references or pin names.
-pub(super) fn name(number: u32) -> String {
+pub(crate) fn name(number: u32) -> String {
     format!("Net-{number:04}")
 }

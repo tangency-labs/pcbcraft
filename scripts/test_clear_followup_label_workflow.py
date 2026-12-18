@@ -1,0 +1,317 @@
+"""Exercise the follow-up label clearing workflow with recorded GitHub response shapes."""
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import textwrap
+import unittest
+from unittest.mock import mock_open, patch
+
+
+REPOSITORY = "tangency-labs/pcbcraft"
+REPOSITORY_ID = 1446206994
+FORK_ID = 1459662194
+LABEL = "review: needs follow-up"
+WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/clear-followup-label.yml"
+WORKFLOW_TEXT = WORKFLOW.read_text(encoding="utf-8")
+SCRIPT_SOURCE = textwrap.dedent(
+    WORKFLOW_TEXT.split("python3 - <<'PY'\n", 1)[1].rsplit("          PY", 1)[0]
+)
+SCRIPT = compile(SCRIPT_SOURCE, str(WORKFLOW), "exec")
+
+
+def load_module():
+    namespace = {"__name__": "clear_followup_label"}
+    exec(SCRIPT, namespace)
+    return namespace
+
+
+def labeled_event(name):
+    return {
+        "__typename": "LabeledEvent",
+        "label": None if name is None else {"name": name},
+    }
+
+
+def ready_event():
+    return {"__typename": "ReadyForReviewEvent"}
+
+
+def graphql_pr(*, state="OPEN", is_draft=False, labels=(LABEL,), timeline=()):
+    return {
+        "state": state,
+        "isDraft": is_draft,
+        "labels": {"nodes": [{"name": name} for name in labels]},
+        "timelineItems": {"nodes": list(timeline)},
+    }
+
+
+def make_event(fork=True):
+    return {
+        "action": "ready_for_review",
+        "number": 698,
+        "repository": {"id": REPOSITORY_ID, "full_name": REPOSITORY},
+        "pull_request": {
+            "number": 698,
+            "base": {"repo": {"id": REPOSITORY_ID}},
+            "head": {"repo": {"id": FORK_ID if fork else REPOSITORY_ID}},
+        },
+    }
+
+
+def response(pr):
+    return json.dumps({"data": {"repository": {"pullRequest": pr}}})
+
+
+class ClearFollowupLabelWorkflowTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.mod = load_module()
+
+    def run_workflow(
+        self,
+        *,
+        pr_data=None,
+        fork=True,
+        event=None,
+        retry_data=None,
+        delete_responses=None,
+        repository=REPOSITORY,
+        via_entrypoint=False,
+    ):
+        if event is None:
+            event = make_event(fork)
+        if pr_data is None:
+            pr_data = graphql_pr(timeline=(labeled_event(LABEL), ready_event()))
+        replies = [response(pr_data), response(pr_data if retry_data is None else retry_data)]
+        deleted = []
+        responses = list(delete_responses or [subprocess.CompletedProcess([], 0, "", "")])
+
+        def api(args, **kwargs):
+            self.assertNotIn("secret-token-value", " ".join(args))
+            if args[2:4] == ["--method", "DELETE"]:
+                deleted.append(args[4])
+                resp = responses.pop(0)
+                return subprocess.CompletedProcess(args, resp.returncode, resp.stdout, resp.stderr)
+            raise AssertionError(f"Unexpected subprocess.run args: {args!r}")
+
+        env = {
+            "GITHUB_EVENT_PATH": "/event.json",
+            "GITHUB_REPOSITORY": repository,
+            "GH_TOKEN": "secret-token-value",
+        }
+        with (
+            patch.dict(os.environ, env, clear=False),
+            patch("builtins.open", mock_open(read_data=json.dumps(event))),
+            patch.object(subprocess, "check_output", side_effect=replies) as graphql,
+            patch.object(subprocess, "run", side_effect=api),
+            patch("time.sleep") as sleep_mock,
+        ):
+            if via_entrypoint:
+                exec(SCRIPT, {"__name__": "__main__"})
+            else:
+                self.mod["main"]()
+        return deleted, graphql, sleep_mock
+
+    def test_happy_path_deletes_url_encoded_label(self):
+        for fork, via_entrypoint in ((True, False), (False, True)):
+            with self.subTest(fork=fork, via_entrypoint=via_entrypoint):
+                deleted, graphql, sleep_mock = self.run_workflow(
+                    fork=fork,
+                    via_entrypoint=via_entrypoint,
+                )
+                self.assertEqual(
+                    deleted,
+                    [f"repos/{REPOSITORY}/issues/698/labels/review%3A%20needs%20follow-up"],
+                )
+                self.assertEqual(graphql.call_count, 1)
+                gql_args = graphql.call_args.args[0]
+                self.assertEqual(gql_args[:3], ["gh", "api", "graphql"])
+                self.assertIn("-f", gql_args)
+                self.assertIn("owner=tangency-labs", gql_args)
+                self.assertIn("name=pcbcraft", gql_args)
+                self.assertIn("-F", gql_args)
+                self.assertIn("number=698", gql_args)
+                sleep_mock.assert_not_called()
+
+    def test_synchronize_push_without_ready_for_review_preserves_label(self):
+        pr_data = graphql_pr(timeline=(labeled_event(LABEL),))
+        self.assertIsNone(self.mod["label_to_clear"](pr_data))
+        deleted, graphql, _ = self.run_workflow(pr_data=pr_data)
+        self.assertEqual(deleted, [])
+        self.assertEqual(graphql.call_count, 1)
+
+    def test_readded_label_after_ready_for_review_is_preserved(self):
+        pr_data = graphql_pr(
+            timeline=(
+                labeled_event(LABEL),
+                ready_event(),
+                labeled_event(LABEL),
+            )
+        )
+        self.assertIsNone(self.mod["label_to_clear"](pr_data))
+        deleted, _, _ = self.run_workflow(pr_data=pr_data)
+        self.assertEqual(deleted, [])
+
+        # An unrelated label added after ReadyForReviewEvent must not block clearing.
+        unrelated_pr = graphql_pr(
+            labels=(LABEL, "approved-for-ci"),
+            timeline=(
+                labeled_event(LABEL),
+                ready_event(),
+                labeled_event("approved-for-ci"),
+            ),
+        )
+        self.assertEqual(self.mod["label_to_clear"](unrelated_pr), LABEL)
+
+    def test_draft_or_closed_pr_preserves_label(self):
+        timeline = (labeled_event(LABEL), ready_event())
+        for kwargs in (
+            {"is_draft": True},
+            {"state": "CLOSED"},
+            {"state": "MERGED"},
+        ):
+            with self.subTest(kwargs=kwargs):
+                pr_data = graphql_pr(timeline=timeline, **kwargs)
+                self.assertIsNone(self.mod["label_to_clear"](pr_data))
+                deleted, _, _ = self.run_workflow(pr_data=pr_data)
+                self.assertEqual(deleted, [])
+
+    def test_absent_label_makes_no_delete_call(self):
+        pr_data = graphql_pr(
+            labels=("bug", "area: checks"),
+            timeline=(labeled_event(LABEL), ready_event()),
+        )
+        self.assertIsNone(self.mod["label_to_clear"](pr_data))
+        deleted, graphql, _ = self.run_workflow(pr_data=pr_data)
+        self.assertEqual(deleted, [])
+        self.assertEqual(graphql.call_count, 1)
+
+    def test_case_insensitive_match_deletes_exact_matched_name(self):
+        mixed = "Review: Needs Follow-Up"
+        pr_data = graphql_pr(
+            labels=(mixed,),
+            timeline=(labeled_event(mixed), ready_event()),
+        )
+        self.assertEqual(self.mod["label_to_clear"](pr_data), mixed)
+        deleted, _, _ = self.run_workflow(pr_data=pr_data)
+        self.assertEqual(
+            deleted,
+            [f"repos/{REPOSITORY}/issues/698/labels/Review%3A%20Needs%20Follow-Up"],
+        )
+
+    def test_deleted_label_event_with_null_label_is_ignored(self):
+        pr_data = graphql_pr(
+            timeline=(
+                labeled_event(LABEL),
+                ready_event(),
+                labeled_event(None),
+                None,
+            )
+        )
+        self.assertEqual(self.mod["label_to_clear"](pr_data), LABEL)
+        deleted, _, _ = self.run_workflow(pr_data=pr_data)
+        self.assertEqual(
+            deleted,
+            [f"repos/{REPOSITORY}/issues/698/labels/review%3A%20needs%20follow-up"],
+        )
+
+    def test_delete_404_transient_retry_and_persistent_errors(self):
+        # HTTP 404 race -> clean exit 0, no retry.
+        deleted, _, sleep_mock = self.run_workflow(
+            delete_responses=[subprocess.CompletedProcess([], 1, "", "gh: Label does not exist (HTTP 404)\n")]
+        )
+        self.assertEqual(len(deleted), 1)
+        sleep_mock.assert_not_called()
+
+        # Transient 429/500/502/503/504 (both JSON parenthesized and bare non-JSON gh stderr) -> retries once.
+        for code, stderr in (
+            ("429", "gh: API rate limit exceeded (HTTP 429)\n"),
+            ("500", "gh: Internal Server Error (HTTP 500)\n"),
+            ("502", "gh: HTTP 502\n"),
+            ("503", "gh: HTTP 503\n"),
+            ("504", "gh: Gateway Timeout (HTTP 504)\n"),
+        ):
+            with self.subTest(transient_code=code, stderr=stderr):
+                deleted, _, sleep_mock = self.run_workflow(
+                    delete_responses=[
+                        subprocess.CompletedProcess([], 1, "", stderr),
+                        subprocess.CompletedProcess([], 0, "", ""),
+                    ]
+                )
+                self.assertEqual(len(deleted), 2)
+                sleep_mock.assert_called_once_with(2)
+
+        for code in ("401", "403", "422", "500"):
+            with self.subTest(code=code), self.assertRaisesRegex(SystemExit, f"HTTP {code}"):
+                failure = subprocess.CompletedProcess([], 1, "", f"gh: Refused (HTTP {code})")
+                self.run_workflow(delete_responses=[failure] * (2 if code == "500" else 1))
+
+    def test_retry_reads_live_state_after_backoff(self):
+        for changed in (
+            graphql_pr(timeline=(ready_event(), labeled_event(LABEL))),
+            graphql_pr(is_draft=True, timeline=(ready_event(),)),
+            graphql_pr(state="CLOSED", timeline=(ready_event(),)),
+            graphql_pr(labels=(), timeline=(ready_event(),)),
+        ):
+            with self.subTest(changed=changed):
+                deleted, graphql, sleep = self.run_workflow(
+                    retry_data=changed,
+                    delete_responses=[subprocess.CompletedProcess([], 1, "", "gh: HTTP 503")],
+                )
+                sleep.assert_called_once_with(2)
+                self.assertEqual(graphql.call_count, 2)
+                self.assertEqual(len(deleted), 1)
+
+    def test_query_failure_stops_before_delete(self):
+        # GraphQL errors or missing pullRequest fail visibly.
+        with (
+            patch.dict(
+                os.environ,
+                {"GITHUB_EVENT_PATH": "/event.json", "GITHUB_REPOSITORY": REPOSITORY},
+                clear=False,
+            ),
+            patch("builtins.open", mock_open(read_data=json.dumps(make_event()))),
+            patch.object(subprocess, "run", side_effect=AssertionError("unexpected mutation")),
+            patch.object(
+                subprocess,
+                "check_output",
+                return_value=json.dumps({"data": {"repository": None}, "errors": [{"message": "boom"}]}),
+            ),
+        ):
+            with self.assertRaises(SystemExit):
+                self.mod["main"]()
+
+    def test_only_the_originating_pr_can_be_targeted(self):
+        for changes in ({"action": "synchronize"}, {"number": 699}, {"number": None},
+                        {"repository": {"id": 99, "full_name": REPOSITORY}},
+                        {"repository": {"id": REPOSITORY_ID, "full_name": "other/repo"}}):
+            with self.subTest(changes=changes), self.assertRaises(SystemExit):
+                self.run_workflow(event={**make_event(), **changes})
+
+        # Invalid GITHUB_REPOSITORY fails closed before any API call.
+        for bad_repo in ("", "no-slash", "../escape/repo", "owner/repo/extra"):
+            with self.subTest(bad_repo=bad_repo):
+                with self.assertRaises(SystemExit):
+                    self.run_workflow(repository=bad_repo)
+
+    def test_static_workflow_security_and_structure(self):
+        self.assertIn("pull_request_target:", WORKFLOW_TEXT)
+        self.assertIn("types: [ready_for_review]", WORKFLOW_TEXT)
+        self.assertNotIn("workflow_run:", WORKFLOW_TEXT)
+        self.assertIn("group: clear-followup-label-${{ github.event.number }}", WORKFLOW_TEXT)
+        self.assertNotIn("pull_request.head", WORKFLOW_TEXT)
+        self.assertNotIn("secrets.", WORKFLOW_TEXT)
+        self.assertRegex(WORKFLOW_TEXT, r"(?m)^permissions:\s*\{\}\s*$")
+        self.assertRegex(WORKFLOW_TEXT, r"(?m)^    permissions:\n      pull-requests:\s*write\s*$")
+        self.assertNotIn("issues: write", WORKFLOW_TEXT)
+        self.assertNotIn("contents: write", WORKFLOW_TEXT)
+
+        self.assertNotIn("actions/checkout", WORKFLOW_TEXT)
+        self.assertNotRegex(WORKFLOW_TEXT, r"(?m)^\s+-?\s*uses:")
+        self.assertNotIn("${{", SCRIPT_SOURCE)
+
+
+if __name__ == "__main__":
+    unittest.main()
