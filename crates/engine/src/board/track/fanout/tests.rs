@@ -560,6 +560,24 @@ fn escape_pads_reports_blocker_and_preserves_atomicity() {
     assert_eq!(view(&s).tracks().len(), 1);
 }
 
+/// An intervening edit must survive completion of an already running escape job.
+#[test]
+fn escape_pads_rejects_a_result_after_an_edit_during_planning() {
+    let (mut s, footprints) = decoupling_board();
+    let params = json!({"board":board(&s),"expected_revision":s.revision(),"pads":[{"footprint":footprints[0],"pad":"2"}]});
+    let mut job = s.prepare_copper_edit(ESCAPE_PADS, &params).unwrap();
+    while job.progress().stage != "Planning signal escapes" {
+        assert!(!job.step(1));
+    }
+    let layer = copper(&s)[0];
+    run(&mut s, crate::ADD_TRACKS, json!({"layer":layer,"points":[{"x_nm":0,"y_nm":3000000},{"x_nm":1000000,"y_nm":3000000}],"width_nm":250000}));
+    let edited = encode_documents(s.snapshot().unwrap()).unwrap();
+    while !job.step(16) {}
+    let prepared = job.take_result().unwrap().unwrap();
+    assert!(s.commit_copper_edit_with_report(prepared).unwrap_err().to_string().contains("stale"));
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), edited);
+}
+
 /// A short on the opposite side of the source land is not a direct stub collision.
 #[test]
 fn escape_pads_skips_a_shorted_island_in_preview_and_apply() {
@@ -568,16 +586,15 @@ fn escape_pads_skips_a_shorted_island_in_preview_and_apply() {
     std::sync::Arc::make_mut(&mut project.board).tracks.push(Track {
         id: crate::fresh_id().unwrap(),
         layer: copper(&s)[0],
-        width_nm: 100_000,
+        width_nm: 150_000,
         locked: false,
         start: pad_center(&s, &footprints[0], "1"),
-        end: pad_center(&s, &footprints[0], "2"),
+        end: Point { x_nm: pad_center(&s, &footprints[0], "2").x_nm - 200_000, y_nm: 0 },
     });
     s.change(project).unwrap();
     let pads = json!([{"footprint":footprints[0],"pad":"2"},{"footprint":footprints[1],"pad":"2"}]);
     for dry_run in [true, false] {
-        let params =
-            json!({"board":board(&s),"expected_revision":s.revision(),"pads":pads,"direction":"right","dry_run":dry_run,"all_or_nothing":false});
+        let params = json!({"board":board(&s),"expected_revision":s.revision(),"pads":pads,"direction":"right","width_nm":150000,"dry_run":dry_run,"all_or_nothing":false});
         let mut job = s.prepare_copper_edit(ESCAPE_PADS, &params).unwrap();
         while !job.step(16) {}
         let prepared = job.take_result().unwrap().unwrap();
