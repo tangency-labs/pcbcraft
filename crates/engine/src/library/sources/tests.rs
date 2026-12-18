@@ -19,6 +19,63 @@ fn documents() -> Documents {
 }
 
 #[test]
+fn offline_restore_isolates_a_peer_conflict_from_a_dependent_pair() {
+    let mut session = Session::default();
+    let folder = Documents::from([
+        ("library.json".into(), include_str!("../../../../../examples/native-parts/library.json").into()),
+        ("symbols/resistor.json".into(), include_str!("../../../../../examples/native-parts/symbols/resistor.json").into()),
+        ("footprints/resistor-0603.json".into(), include_str!("../../../../../examples/native-parts/footprints/resistor-0603.json").into()),
+        ("categories/resistor.json".into(), include_str!("../../../../../examples/native-parts/categories/resistor.json").into()),
+        ("parts/resistor.json".into(), include_str!("../../../../../examples/native-parts/parts/resistor.json").into()),
+    ]);
+    session.install_library_source("folder", Arc::new(NativeSource::load(&folder).unwrap())).unwrap();
+    let reference = json!({"library":"parts-demo","definition":"resistor","definition_revision":1});
+    let before = session.execute("library.resolve_part", &reference).unwrap();
+    let git = |docs: Documents| {
+        let mut source = NativeSource::load(&docs).unwrap();
+        source.set_git_origin(GitOrigin {
+            origin: "https://example.invalid/resistors.git".into(),
+            commit: "a".repeat(40),
+            folder: "native".into(),
+            snapshot_sha256: "b".repeat(64),
+        });
+        Arc::new(source)
+    };
+    let mut category: Value = serde_json::from_str(&folder["categories/resistor.json"]).unwrap();
+    category["id"] = json!("incompatible-field");
+    category["fields"]["pcbcraft:resistance"]["value_type"] = json!({"type":"quantity","quantity":"voltage","unit":"V"});
+    let conflict =
+        git(Documents::from([("library.json".into(), folder["library.json"].clone()), ("categories/other.json".into(), category.to_string())]));
+    // The left part needs the right symbol; the right part needs the left category and footprint.
+    let mut left = Documents::new();
+    let mut right = Documents::new();
+    for (path, text) in folder {
+        let text = text.replace("parts-demo", "pair-demo").replace("pcbcraft:resistance", "pair:resistance");
+        if path == "symbols/resistor.json" {
+            right.insert(path, text);
+        } else {
+            left.insert(path, text);
+        }
+    }
+    right.insert("library.json".into(), left["library.json"].clone());
+    let mut part: Value = serde_json::from_str(&left["parts/resistor.json"]).unwrap();
+    part["id"] = json!("additional");
+    right.insert("parts/additional.json".into(), part.to_string());
+    let mut deferred: BTreeMap<String, _> = BTreeMap::from([("left".into(), git(left)), ("middle".into(), conflict), ("right".into(), git(right))]);
+    for (id, source) in &deferred {
+        assert!(session.install_library_source(id, source.clone()).is_err());
+    }
+    let errors = session.restore_git_sources(&mut deferred);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors["middle"].contains("Conflicting type definitions"));
+    assert!(deferred.is_empty());
+    assert_eq!(session.execute("library.resolve_part", &reference).unwrap(), before);
+    for id in ["resistor", "additional"] {
+        session.execute("library.resolve_part", &json!({"library":"pair-demo","definition":id,"definition_revision":1})).unwrap();
+    }
+}
+
+#[test]
 fn place_resistor_pins_the_latest_git_symbol_offline() {
     let mut session = Session::default();
     session.apply("project.new", &json!({})).unwrap();
