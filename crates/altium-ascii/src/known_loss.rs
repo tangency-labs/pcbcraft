@@ -131,7 +131,8 @@ pub trait ReplacementSource {
     fn name(&self) -> &str;
 
     /// The replacement for `object`, read from `record` where that helps to match it, or `None`
-    /// when this source does not hold it.
+    /// when this source does not hold it. For regions without vertices, the router skips
+    /// replacements that contain no points and tries the next source.
     fn replace(&self, object: &LostObject, record: &Record) -> Option<Replacement>;
 }
 
@@ -219,7 +220,14 @@ impl<'a> LossRouter<'a> {
         let outcome = self
             .sources
             .iter()
-            .find_map(|source| source.replace(&object, record).map(|replacement| Outcome::FromSource { source: source.name().into(), replacement }))
+            .find_map(|source| {
+                let replacement = source.replace(&object, record)?;
+                let Replacement::Outlines(outlines) = &replacement;
+                if loss == LossKind::RegionWithoutVertices && outlines.iter().all(Vec::is_empty) {
+                    return None;
+                }
+                Some(Outcome::FromSource { source: source.name().into(), replacement })
+            })
             .unwrap_or(Outcome::SourceLossy);
         self.report.objects.push(RoutedObject { object, outcome });
         Ok(true)

@@ -139,6 +139,39 @@ fn sources_are_asked_in_order() {
     assert!(matches!(&report.objects[0].outcome, Outcome::FromSource { source, .. } if source == "STEP export"));
 }
 
+struct EmptyGeometry(Vec<Vec<Point>>);
+
+impl ReplacementSource for EmptyGeometry {
+    fn name(&self) -> &str {
+        "empty geometry"
+    }
+
+    fn replace(&self, _object: &LostObject, _record: &Record) -> Option<Replacement> {
+        Some(Replacement::Outlines(self.0.clone()))
+    }
+}
+
+#[test]
+fn empty_region_geometry_falls_through_to_the_next_source() {
+    let records = records(b"|KIND=BoardRegion|STACK=Rigid\r\n");
+    let report = route(&records, &rules(), &[&EmptyGeometry(vec![]), &GERBER]).unwrap();
+    assert_eq!(
+        report.objects[0].outcome,
+        Outcome::FromSource { source: GERBER.name().into(), replacement: Replacement::Outlines(vec![square(1_000_000)]) }
+    );
+    assert!(report.can_sign_off());
+}
+
+#[test]
+fn empty_region_geometry_alone_cannot_clear_a_loss() {
+    let records = records(b"|KIND=BoardRegion|STACK=Rigid\r\n");
+    for source in [EmptyGeometry(vec![]), EmptyGeometry(vec![vec![]])] {
+        let report = route(&records, &rules(), &[&source]).unwrap();
+        assert_eq!(report.objects[0].outcome, Outcome::SourceLossy);
+        assert!(!report.can_sign_off());
+    }
+}
+
 /// A malformed flag is reported with its record and property, not guessed.
 #[test]
 fn a_malformed_flag_is_reported() {
