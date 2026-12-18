@@ -35,6 +35,7 @@ fn fixture(width: f32) -> Harness<'static, PcbApp> {
 #[allow(clippy::unwrap_used)]
 fn browser_tree_lists_item_names_under_kind_rows() {
     let mut h = fixture(1800.);
+    let initial_kind = h.state().views.active.library.as_ref().unwrap().kind;
     h.state_mut().views.active.library.as_mut().unwrap().opened.insert("example-parts".into());
     h.state_mut().automation.observing = true;
     h.run();
@@ -52,7 +53,7 @@ fn browser_tree_lists_item_names_under_kind_rows() {
         h.run();
     }
     let state = h.state().views.active.library.as_ref().unwrap();
-    assert_eq!(state.kind, 0, "the arrow folds without selecting the kind");
+    assert_eq!(state.kind, initial_kind, "the arrow folds without selecting the kind");
     assert_eq!(state.inspect()["tree_open_kinds"], json!([{"source":"example-parts","kind":"symbol"}]));
     let names: Vec<String> = h
         .get_all_by_role(egui::accesskit::Role::Button)
@@ -1623,7 +1624,7 @@ fn ribbon_new_and_item_tools_open_their_documents() {
     assert_eq!((message, kind), (None, Some(pcbcraft_engine::authoring::Kind::Footprint)));
     let (message, _, _, parts) = opened("New generic part");
     assert_eq!((message, parts), (None, 1));
-    let (message, kind, published, _) = opened("Edit published item");
+    let (message, kind, published, _) = opened("Edit library item");
     assert_eq!((message, kind), (None, Some(pcbcraft_engine::authoring::Kind::Symbol)));
     assert!(published.is_some(), "Edit keeps the published identity");
     let (message, kind, published, _) = opened("Edit a copy under a new identity");
@@ -1764,4 +1765,21 @@ fn library_source_path_creates_adds_and_relocates_without_a_picker() {
     app.dialog = Dialog::None;
     run(&mut app, json!({"view":view,"action":"add"})).unwrap();
     assert!(matches!(app.dialog, Dialog::AddLibrary(None)));
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn basic_components_starts_with_complete_chip_parts() {
+    let mut h = fixture(1800.);
+    assert_eq!(h.state().views.active.library.as_ref().unwrap().kind, kind_index(Kind::Part));
+    for family in ["resistor", "capacitor"] {
+        for size in ["0402", "0603", "0805", "1206"] {
+            h.get_by_label(&format!("Generic part basic-components/smd-{family}-{size} r1"));
+        }
+    }
+    click(&mut h, "Native Parts Demo");
+    assert_eq!(h.state().views.active.library.as_ref().unwrap().kind, 0);
+    click(&mut h, "Built-in");
+    click(&mut h, "Basic components");
+    assert_eq!(h.state().views.active.library.as_ref().unwrap().kind, kind_index(Kind::Part));
 }

@@ -14,6 +14,33 @@ fn project(items: &str) -> String {
 }
 
 #[test]
+fn sheet_and_hierarchy_read_limits_are_independent() {
+    let root = project(&block(A, "child.kicad_sch"));
+    let sheets = load("root.kicad_sch", |file, allowance| {
+        assert_eq!(allowance, MAX_TEXT_BYTES);
+        if file == "root.kicad_sch" { Ok(root.clone() + &" ".repeat(allowance - root.len())) } else { Ok("(kicad_sch)".into()) }
+    })
+    .unwrap();
+    assert_eq!(sheets.len(), 2);
+
+    let error = load("root.kicad_sch", |_, allowance| Ok(" ".repeat(allowance + 1))).unwrap_err();
+    assert!(matches!(error, CommandError::CapExceeded(message) if message.contains("sheet exceeds")));
+
+    let mut loader = Loader {
+        read: |_: &str, allowance| {
+            assert_eq!(allowance, 10);
+            Ok("(kicad_sch)".into())
+        },
+        files: BTreeMap::new(),
+        active: BTreeSet::new(),
+        paths: BTreeSet::new(),
+        occurrences: Vec::new(),
+        remaining: 10,
+    };
+    assert!(matches!(loader.source("last.kicad_sch"), Err(CommandError::CapExceeded(message)) if message.contains("hierarchy exceeds")));
+}
+
+#[test]
 fn repeated_source_is_read_once_and_each_occurrence_uses_its_own_record() {
     let root = project(&format!("{} {}", block(A, "child.kicad_sch"), block(B, "./child.kicad_sch")));
     let child = format!(
