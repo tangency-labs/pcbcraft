@@ -314,23 +314,65 @@ fn offline_restore_resolves_mutually_dependent_registrations() {
     let parts = remote.join("native/provider/parts");
     fs::create_dir_all(&parts).unwrap();
     fs::write(parts.join("additional.json"), part.to_string()).unwrap();
-    revision(&remote, Some(&one));
+    let two = revision(&remote, Some(&one));
     let refreshed = acquire("provider", Some(&provider));
     live.session.install_library_source("provider", Arc::new(refreshed.reopen(&cache).unwrap())).unwrap();
-    fs::remove_dir_all(remote).unwrap();
     let mut manager = Sources::default();
-    for (name, snapshot) in [("dependent", dependent), ("provider", refreshed)] {
+    for (name, snapshot) in [("dependent", &dependent), ("provider", &refreshed)] {
         manager.registered.push(Registration {
             source: name.into(),
-            path: format!("git-snapshot:{}", serde_json::to_string(&snapshot).unwrap()),
+            path: format!("git-snapshot:{}", serde_json::to_string(snapshot).unwrap()),
             name: name.into(),
             writable: false,
         });
     }
+    live.run("project.new", &json!({"create_board":true}));
+    let reference = json!({"library":"parts-demo","definition":"resistor","definition_revision":1});
+    let resolved = live.session.execute("library.resolve_part", &reference).unwrap();
+    live.session
+        .apply(
+            "schematic.place_part",
+            &json!({"library":"parts-demo","definition":"resistor","definition_revision":1,"definition_digest":resolved["digest"],
+                "x_nm":0,"y_nm":0,"expected_revision":live.session.revision()}),
+        )
+        .unwrap();
+    let saved = encode_documents(live.session.snapshot().unwrap()).unwrap();
+    let local: serde_json::Value = serde_json::from_slice(&saved["library/project-items.json"]).unwrap();
+    assert!(local["git_pins"].as_array().unwrap().len() >= 3);
+    let before = manager.storage_text();
+    let generation = live.session.libraries().generation();
+    // A manifest alone is valid, but publishing it would strand the dependent part.
+    fs::remove_file(parts.join("additional.json")).unwrap();
+    fs::remove_file(remote.join("native/provider/symbols/resistor.json")).unwrap();
+    revision(&remote, Some(&two));
+    let removed = acquire("provider", Some(&refreshed));
+    let path = format!("git-snapshot:{}", serde_json::to_string(&removed).unwrap());
+    let (send, receive) = mpsc::channel();
+    manager.git.active = Some(Arc::default());
+    manager.statuses.insert("provider".into(), "Fetching".into());
+    manager.job = Some(Job {
+        generation,
+        installing: false,
+        source: "provider".into(),
+        previous_status: Some("Available".into()),
+        receive,
+        picked: None,
+        empty: None,
+    });
+    send.send(Ok(Some((Arc::new(removed.reopen(&cache).unwrap()), Some(path), false)))).unwrap();
+    let ctx = egui::Context::default();
+    manager.poll(&mut live.session, &ctx);
+    assert!(manager.can_add());
+    assert_ne!(manager.statuses["provider"], "Available");
+    assert_eq!(manager.storage_text(), before);
+    assert_eq!(live.session.libraries().generation(), generation);
+    assert_eq!(live.session.execute("library.resolve_part", &reference).unwrap(), resolved);
+    let after = encode_documents(live.session.snapshot().unwrap()).unwrap();
+    assert_eq!(after["library/project-items.json"], saved["library/project-items.json"]);
+    fs::remove_dir_all(remote).unwrap();
     let mut manager = Sources::restore(Some(manager.storage_text()));
     manager.git.test_cache = Some(cache);
     let mut app = PcbApp::default();
-    let ctx = egui::Context::default();
     let start = std::time::Instant::now();
     while manager.job.is_some() || !manager.pending.is_empty() {
         assert!(start.elapsed().as_secs() < 10);
@@ -339,6 +381,7 @@ fn offline_restore_resolves_mutually_dependent_registrations() {
     }
     assert_eq!(manager.statuses["dependent"], "Available");
     assert_eq!(manager.statuses["provider"], "Available");
+    assert_eq!(app.session.execute("library.resolve_part", &reference).unwrap(), resolved);
     assert_eq!(app.session.libraries().search("Additional resistor", Some(Kind::Part)).len(), 1);
     assert_eq!(app.session.libraries().search("Generic resistor", Some(Kind::Part)).len(), 1);
 }

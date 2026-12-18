@@ -1551,10 +1551,34 @@ impl Catalog {
             let mut candidate = self.clone();
             candidate.install_inner(id, source.clone())?;
             candidate.validate_git(&source)?;
+            self.check_git_consumers(id, &candidate)?;
             *self = candidate;
             return Ok(());
         }
         self.install_inner(id, source)
+    }
+
+    // A valid provider can still drop a definition needed by another registration.
+    // Compare individual consumers so a pre-existing broken reference cannot block repairs.
+    fn check_git_consumers(&self, replaced: &str, candidate: &Self) -> Result<(), CommandError> {
+        for (id, peer) in &self.sources {
+            if id == replaced || peer.git.is_none() {
+                continue;
+            }
+            for item in &peer.items {
+                if let Some(part) = item.part()
+                    && self.resolve_part(&part.reference()).is_ok()
+                {
+                    candidate.resolve_part(&part.reference()).map_err(CommandError::InvalidParams)?;
+                }
+                if let Some(record) = item.manufacturer_part()
+                    && self.manufacturer_part(&record.reference()).is_ok()
+                {
+                    candidate.manufacturer_part(&record.reference()).map_err(CommandError::InvalidParams)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn validate_git(&self, source: &NativeSource) -> Result<(), CommandError> {
