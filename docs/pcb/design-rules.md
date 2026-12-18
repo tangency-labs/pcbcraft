@@ -25,7 +25,7 @@ work lands, routing and checks do not read these rules.
 | `kind` | The dimension the rule sets, from the net-class property list: `clearance_nm`, `min_track_width_nm`, `edge_clearance_nm`, `min_annular_ring_nm`, `min_via_diameter_nm`, `max_via_diameter_nm`, `min_via_drill_nm`, `max_via_drill_nm`, `preferred_track_width_nm`, `preferred_via_diameter_nm` or `preferred_via_drill_nm`. |
 | `scope` | The objects the rule applies to (below). |
 | `value_nm` | The value in integer nanometres, within the range command discovery lists for the kind. |
-| `priority` | A non-negative integer. Among rules of equal specificity a larger priority wins; priority never beats a more specific scope. |
+| `priority` | An integer from 0 to 4,294,967,295. Among rules of equal specificity a larger priority wins; priority never beats a more specific scope. |
 | `enabled` | `{"live": bool, "full": bool}`: whether the rule is checked while editing, and in a full design check. The two are independent. |
 
 ### Scope
@@ -52,7 +52,8 @@ takes `expected_revision` and is one undo step. A refused edit changes nothing.
 
 - `rules.create` takes `definition`: an object with `name`, `kind`, `scope`,
   `value_nm`, `priority` and `enabled`, all required. The rule gets a fresh
-  UUID and revision 1.
+  UUID and revision 1. A project can hold up to 1,024 rules, including disabled
+  rules. At the limit, update an existing rule or remove one before creating another.
 - `rules.update` takes the `rule` UUID and a complete replacement
   `definition`. An update that changes nothing adds no history.
 - `rules.remove` takes the `rule` UUID.
