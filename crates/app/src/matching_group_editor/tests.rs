@@ -162,8 +162,8 @@ fn in_list_column(control: &str) -> bool {
 }
 
 /// Scroll the window until `handle` is painted, as a person scrolls before clicking. Each
-/// column scrolls on its own, so it scrolls from a painted control in the handle's column,
-/// enabled when there is one; a control above or below the visible part has no handle until it
+/// column scrolls on its own, so it scrolls from a painted control in the handle's column, by
+/// name when one is enabled and over a disabled one's centre otherwise; a control above or below the visible part has no handle until it
 /// is in view. Handles outside the columns (footer, ribbon) are returned unchanged. Scrolls
 /// down first, then up; panics if the handle never appears.
 fn reveal(h: &mut Harness<'_, PcbApp>, handle: &str) {
@@ -177,15 +177,16 @@ fn reveal(h: &mut Harness<'_, PcbApp>, handle: &str) {
         }
         let same: Vec<&Value> =
             list.iter().filter(|item| item["name"].as_str().and_then(control).is_some_and(|name| in_list_column(name) == column)).collect();
-        let anchor = same
+        // A disabled control cannot be targeted by name, so scroll over its centre instead,
+        // as the wheel does over any painted control.
+        let target = same
             .iter()
             .find(|item| item["enabled"] == true)
-            .or_else(|| same.first())
-            .and_then(|item| item["name"].as_str())
-            .map(str::to_owned)
+            .map(|item| json!({"handle": item["name"]}))
+            .or_else(|| same.first().map(|item| json!({"x": item["x"], "y": item["y"]})))
             .unwrap_or_else(|| panic!("no painted control in the column of {handle} to scroll from: {handles}"));
         let delta = if step < 8 { -200 } else { 200 };
-        interact(h, "ui.scroll", json!({"window": 0, "target": {"handle": anchor}, "delta_x": 0, "delta_y": delta}));
+        interact(h, "ui.scroll", json!({"window": 0, "target": target, "delta_x": 0, "delta_y": delta}));
     }
     panic!("{handle} never scrolled into view");
 }
