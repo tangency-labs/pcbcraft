@@ -115,10 +115,15 @@
 - Properties › Corner radius and `pcb.round_track_corners` replace corners between selected
   segments with tangent arcs in one undo step; differential pairs bend concentrically with a
   constant gap and the report gives each bend's skew. See [Round track corners](../pcb/round-corners.md).
-- Loop removal after re-route in the same undo step: `pcb.add_tracks` with `remove_loops` and
-  optional `dry_run` removes the old path, arcs included, and keeps and reports wider old paths, paths with locked copper, paths that
-  touch a copper pour that may carry the same net, and paths with internal vias that have an explicit net assignment or a test-point mark. The flags
-  cannot be used with `replacements` or `via_moves`.
+- Loop removal after re-route in the same undo step: `pcb.add_tracks` with `remove_loops`,
+  optional `remove_vias` (default true) and optional `dry_run` splits straight segments at
+  interior loop contacts to keep outer tails, removes redundant arcs whole, works alongside
+  `replacements` and `via_moves` without removing displaced copper, and keeps and reports wider old
+  paths, paths with locked copper, paths that touch a copper pour that may carry the same net,
+  paths with internal vias that have an explicit net assignment
+  (including board-local net assignments) or a test-point mark, and (when `remove_vias` is false)
+  paths containing an internal old via; teardrops on removed copper are reported in
+  `removed_teardrops`.
 - Inspect › DRC and `pcb.check_design` check shorts (including direct pad and via-mediated contact),
   clearance to resolved pad contours, width, annular ring, optional hole-to-hole and
   hole-to-copper spacing (see [Board rules](../pcb/board-rules.md#drill-spacing)), an optional
