@@ -724,11 +724,22 @@ fn fill_escape_folder(s: &mut Session, headroom: usize) {
 fn escape_pads_checks_aggregate_bytes_before_publication() {
     use std::sync::Arc;
     let (mut s, footprints) = decoupling_board();
+    // Equal drill and diameter rule out the fallback, not a clear surface exit.
+    let mut params = json!({
+        "board":board(&s),"pads":[{"footprint":footprints[0],"pad":"1"},{"footprint":footprints[0],"pad":"2"}],
+        "direction":"right","dry_run":true,"via_diameter_nm":600_000,"via_drill_nm":600_000
+    });
+    let roomy = run(&mut s, ESCAPE_PADS, params.clone());
+    assert_eq!(roomy["escape"]["refused"][0]["reason"], "via_size", "{roomy}");
+    assert_eq!(roomy["escape"]["escaped"][0]["pad"], params["pads"][1], "{roomy}");
+    assert!(roomy["escape"]["escaped"][0]["via"].is_null());
+    params["pads"].as_array_mut().unwrap().remove(0);
     fill_escape_folder(&mut s, 0);
     let before = s.snapshot().unwrap();
     let revision = s.revision();
+    params["expected_revision"] = json!(revision);
     for dry_run in [true, false] {
-        let params = json!({"board":board(&s),"pads":[{"footprint":footprints[0],"pad":"2"}],"direction":"right","dry_run":dry_run,"expected_revision":revision});
+        params["dry_run"] = json!(dry_run);
         let report = s.execute(ESCAPE_PADS, &params).unwrap();
         let refused = &report["escape"]["refused"][0];
         assert_eq!(refused["reason"], "capacity", "{report}");

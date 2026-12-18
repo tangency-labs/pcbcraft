@@ -219,13 +219,18 @@ impl Planner<'_> {
         // Phase 2: Dogbone to a through via and exit on another usable signal routing layer.
         let exit_layers: Vec<Uuid> = routing_layers.iter().copied().filter(|&layer| layer != pad_layer).collect();
         if !exit_layers.is_empty() {
+            // Via-only constraints cannot explain why an otherwise clear surface route failed.
+            let refuse_via = |reason: &str, message: String| match &capacity {
+                Some(limit) => refuse("capacity", limit.clone()),
+                None => refuse(reason, message),
+            };
             if let Err(message) = validate_counts(tracks + 2, vias + 1) {
-                return refuse("capacity", message);
+                return refuse_via("capacity", message);
             }
             let (diameter_nm, drill_nm) = match &policy {
                 Some(rules) => match rules.via_sizes(request.diameter_nm, request.drill_nm) {
                     Ok(pair) => pair,
-                    Err(error) => return refuse("net_class", error.to_string()),
+                    Err(error) => return refuse_via("net_class", error.to_string()),
                 },
                 None => (
                     request.diameter_nm.unwrap_or(self.values.preferred_via_diameter_nm),
@@ -233,10 +238,10 @@ impl Planner<'_> {
                 ),
             };
             if drill_nm >= diameter_nm {
-                return refuse("via_size", "the via drill must be smaller than its diameter".into());
+                return refuse_via("via_size", "the via drill must be smaller than its diameter".into());
             }
             if let Err(message) = hard.validate_sizes(width_nm, diameter_nm, drill_nm) {
-                return refuse("dimensions", message);
+                return refuse_via("dimensions", message);
             }
             for &direction in &candidate_dirs {
                 let unit = unit(direction);
