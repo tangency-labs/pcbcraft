@@ -190,12 +190,19 @@ pub struct Draft {
     pub enabled: Enabled,
 }
 
+// The wire format is a string, not Serde's alternate externally tagged unit-variant object.
+fn rule_kind<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Property, D::Error> {
+    let name = String::deserialize(deserializer)?;
+    Property::ALL.into_iter().find(|kind| kind.as_str() == name).ok_or_else(|| serde::de::Error::custom("unknown design rule kind"))
+}
+
 impl<'de> Deserialize<'de> for Draft {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Raw {
             name: String,
+            #[serde(deserialize_with = "rule_kind")]
             kind: Property,
             scope: Scope,
             value_nm: i64,
@@ -248,6 +255,7 @@ impl<'de> Deserialize<'de> for Rule {
             id: Uuid,
             revision: u32,
             name: String,
+            #[serde(deserialize_with = "rule_kind")]
             kind: Property,
             scope: Scope,
             value_nm: i64,

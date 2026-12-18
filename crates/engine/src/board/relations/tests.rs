@@ -1966,12 +1966,19 @@ fn a_eco_compat_exact_base_command_contracts() {
                 let content = props["content"]["oneOf"][1]["properties"].as_object_mut().unwrap();
                 assert_eq!(content.remove("test_netlist"), Some(json!({"type": "boolean"})));
             }
-            // Optional solder mask entries added to the shared stackup schema (#907). Reference
+            // Optional solder mask entries added to the shared stackup schema (#907) and optional
+            // silkscreen text_readability added to the shared silkscreen schema (#1274). Reference
             // intent ships as optional ECO inputs on the two setup commands.
             board::identity::CREATE_BOARD | crate::INITIALIZE_BOARD_SETUP => {
                 let stackup = props["setup"]["properties"]["stackup"]["properties"].as_object_mut().unwrap();
                 assert!(stackup.remove("front_solder_mask").is_some());
                 assert!(stackup.remove("back_solder_mask").is_some());
+                let silkscreen = props["silkscreen"]["properties"].as_object_mut().unwrap();
+                assert_eq!(
+                    silkscreen.remove("text_readability"),
+                    Some(json!({"type": "string", "enum": ["off", "bottom_or_right", "bottom_or_left"], "default": "off"})),
+                    "{name}"
+                );
             }
             crate::PREVIEW_BOARD_SETUP | crate::SET_BOARD_SETUP => {
                 assert!(props.remove("reference_intent").is_some());
@@ -1979,6 +1986,20 @@ fn a_eco_compat_exact_base_command_contracts() {
                 let stackup = props["setup"]["properties"]["stackup"]["properties"].as_object_mut().unwrap();
                 assert!(stackup.remove("front_solder_mask").is_some());
                 assert!(stackup.remove("back_solder_mask").is_some());
+                let silkscreen = props["silkscreen"]["properties"].as_object_mut().unwrap();
+                assert_eq!(
+                    silkscreen.remove("text_readability"),
+                    Some(json!({"type": "string", "enum": ["off", "bottom_or_right", "bottom_or_left"], "default": "off"})),
+                    "{name}"
+                );
+            }
+            crate::SET_SILKSCREEN => {
+                let settings = props["settings"]["properties"].as_object_mut().unwrap();
+                assert_eq!(
+                    settings.remove("text_readability"),
+                    Some(json!({"type": "string", "enum": ["off", "bottom_or_right", "bottom_or_left"], "default": "off"})),
+                    "{name}"
+                );
             }
             board::arc::SET_ARCS => {
                 // Inspection-only arc fields are accepted and ignored on replacement (#925). The

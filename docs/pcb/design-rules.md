@@ -8,7 +8,7 @@ change the [board defaults](board-rules.md) or the classes.
 
 This page describes the rule record, its commands and its storage. Choosing a
 winner among rules that match the same object, explaining that choice, and
-reporting rule ids on check results are separate work under #77. Until that
+reporting rule ids on check results are separate work. Until that
 work lands, routing and checks do not read these rules.
 
 ## The rule record
