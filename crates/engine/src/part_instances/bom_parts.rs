@@ -97,13 +97,15 @@ pub fn validate(parts: &[BomPart]) -> Result<(), String> {
             text("description", description)?;
         }
         validate_fields(&part.fields)?;
+        // Missing and empty custom fields produce the same cell in a grouped BOM.
+        let fields = part.fields.iter().filter(|(_, v)| !v.is_empty()).map(|(k, v)| (k.to_lowercase(), v)).collect::<BTreeMap<_, _>>();
         let identity = (
             part.value.to_lowercase(),
             part.manufacturer.as_deref().unwrap_or("").to_lowercase(),
             part.mpn.as_deref().unwrap_or("").to_lowercase(),
             part.datasheet.as_deref().unwrap_or("").to_owned(),
             part.description.as_deref().unwrap_or("").to_owned(),
-            part.fields.iter().map(|(k, v)| (k.to_lowercase(), v.clone())).collect::<BTreeMap<_, _>>(),
+            fields,
         );
         if !seen.insert(identity) {
             return Err(format!("BOM-only part {} is listed more than once on this component; increase its quantity instead", part.value));

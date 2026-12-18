@@ -298,8 +298,11 @@ fn bom_parts_validation_and_persistence_format_79() {
 
     // Validation refusals leave state untouched.
     let before = listed(&mut s, &r1);
+    let revision = s.revision();
+    let duplicate = json!([{"value":"M3 screw","quantity":1},{"value":"M3 screw","quantity":1,"fields":{"Cost":""}}]);
     let too_many: Vec<_> = (0..=crate::part_instances::bom_parts::MAX_BOM_PARTS).map(|i| json!({"value":format!("S{i}"),"quantity":1})).collect();
     for (bad, reason) in [
+        (duplicate.clone(), "increase its quantity instead"),
         (json!([{"value":"M3 screw","quantity":0}]), "between 1 and 10000"),
         (json!([{"value":"M3 screw","quantity":10001}]), "between 1 and 10000"),
         (json!([{"value":"   ","quantity":1}]), "value"),
@@ -314,6 +317,7 @@ fn bom_parts_validation_and_persistence_format_79() {
         let error = run(&mut s, json!([{"component":r1,"bom_parts":bad}]), false).unwrap_err();
         assert!(matches!(error, CommandError::InvalidParams(ref msg) if msg.contains(reason)), "expected {reason:?}, got {error:?}");
     }
+    assert_eq!(s.revision(), revision);
     assert_eq!(listed(&mut s, &r1), before);
 
     // Save uses pcbcraft-project/79 and round-trips cleanly.
@@ -322,6 +326,8 @@ fn bom_parts_validation_and_persistence_format_79() {
     let mut reopened = Session::default();
     reopened.open_snapshot(decode_documents(&saved).unwrap());
     assert_eq!(reopened.project().unwrap().components().next().unwrap().bom_parts.len(), 1);
+
+    refused(&saved, |v| v["components"][0]["bom_parts"] = duplicate, "increase its quantity instead");
 
     // Format boundary refusals.
     for earlier in ["pcbcraft-project/1", "pcbcraft-project/76", "pcbcraft-project/78"] {
