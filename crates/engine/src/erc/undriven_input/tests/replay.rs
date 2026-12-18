@@ -10,7 +10,7 @@ fn many_nets(count: usize) -> Project {
         let id = (i + 1).to_string();
         let kind = if i % 2 == 0 { "input" } else { "output" };
         terminals.push(json!({"id": id, "electrical_type": kind}));
-        pins.push(json!({"terminal": id, "at_nm": [0, i * 1_270_000]}));
+        pins.push(json!({"terminal": id, "at_nm": [0, i * 90_000]}));
     }
     symbol["terminals"] = json!(terminals);
     symbol["units"][0]["pins"] = json!(pins);
@@ -49,9 +49,11 @@ fn many_nets_keep_exact_counts_and_the_first_rows() {
 #[test]
 fn matched_erc_replay() {
     use std::io::Write;
-    for count in [64, 1024] {
-        let project = many_nets(count);
-        for n in [3, 5] {
+    if let Ok(case) = std::env::var("ERC_REPLAY_CASE") {
+            let (size, rules) = case.split_once(':').unwrap();
+            let count = size.parse().unwrap();
+            let n = rules.parse().unwrap();
+            let project = many_nets(count);
             let mut times = Vec::new();
             let mut totals = Vec::new();
             for _ in 0..11 {
@@ -63,7 +65,14 @@ fn matched_erc_replay() {
             times.remove(0);
             times.sort();
             let status = std::fs::read_to_string("/proc/self/status").unwrap();
-            writeln!(std::io::stderr(), "replay {count} {n} {times:?} {totals:?} {:?}", status.lines().find(|l| l.starts_with("VmHWM"))).unwrap();
-        }
+            writeln!(std::io::stderr(), "{case} us={times:?} {totals:?} {:?}", status.lines().find(|l| l.starts_with("VmHWM"))).unwrap();
+            return;
     }
+    let mut data = String::new();
+    for case in ["1024:3", "1024:5", "64:3", "64:5"] {
+        let result = std::process::Command::new(std::env::current_exe().unwrap()).args(["matched_erc_replay", "--nocapture"]).env("ERC_REPLAY_CASE", case).output().unwrap();
+        data.push_str(&String::from_utf8_lossy(&result.stderr));
+    }
+    // The remote runner only returns the diagnostic channel, not test stdout.
+    panic!("{data}");
 }
