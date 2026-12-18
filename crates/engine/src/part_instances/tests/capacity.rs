@@ -702,7 +702,7 @@ fn escape_pads_explains_reach_when_the_only_other_layer_is_a_plane() {
 /// Cancel during the refusal pass, after all addresses have been checked.
 #[test]
 fn escape_pads_yields_for_unassigned_picks() {
-    let mut session = escape_bga(footprint(1024, 0));
+    let session = escape_bga(footprint(1024, 0));
     let project = session.project().unwrap();
     let target = project.board_target().unwrap();
     let placed = project.board_view(target).unwrap().footprints().next().unwrap();
