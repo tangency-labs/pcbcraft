@@ -1,9 +1,11 @@
-//! Corner treatments (chamfer, extensible to fillet) for closed board outline drawings.
+//! Corner treatments (chamfer and round) for closed board outline drawings.
 //!
 //! Every corner edit validates atomically before mutating the project, returns exact preview
-//! geometry under `dry_run: true`, and commits ordinary straight outline segments as one undo step.
+//! geometry under `dry_run: true`, and commits native lines and arcs as one undo step.
 
-use super::{Drawing, Drawings, MAX_FILLED_POINTS, MAX_POINTS};
+#[path = "fillets.rs"]
+mod fillets;
+use super::{Drawing, DrawingArc, Drawings, MAX_FILLED_POINTS, MAX_POINTS};
 use crate::{
     CommandError, Project, Session,
     board::{setup::LayerPurpose, view::BoardView},
@@ -22,13 +24,15 @@ const MAX_PROFILE_POINTS: usize = 4096;
 /// Edit corners of a closed outline drawing using a corner style and size.
 pub const EDIT_OUTLINE_CORNERS: &str = "pcb.edit_outline_corners";
 
-/// Corner treatment style accepted by [`EDIT_OUTLINE_CORNERS`]. Designed as an enum so future
-/// corner styles (such as fillet) extend the same command without adding parallel commands.
+/// Corner treatment style accepted by [`EDIT_OUTLINE_CORNERS`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CornerStyle {
     /// Replace each chosen corner with a straight diagonal cut at `size_nm` along both adjoining edges.
     Chamfer,
+    /// Trim the adjoining lines to an arc of radius `size_nm`.
+    #[serde(alias = "fillet")]
+    Round,
 }
 
 impl CornerStyle {
@@ -36,6 +40,7 @@ impl CornerStyle {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Chamfer => "chamfer",
+            Self::Round => "round",
         }
     }
 
@@ -43,6 +48,7 @@ impl CornerStyle {
     pub fn parse(value: &str) -> Option<Self> {
         match value {
             "chamfer" => Some(Self::Chamfer),
+            "round" | "fillet" => Some(Self::Round),
             _ => None,
         }
     }
@@ -66,7 +72,7 @@ pub struct OutlineCornerPlan {
     pub drawing: Uuid,
     /// Corner treatment style applied.
     pub style: CornerStyle,
-    /// Distance in integer nanometres along each adjoining edge.
+    /// Chamfer setback or fillet radius in nanometres.
     pub size_nm: i64,
     /// Canonical ascending 0-based corner indices edited on `before`.
     pub corners: Vec<usize>,
@@ -74,6 +80,8 @@ pub struct OutlineCornerPlan {
     pub before: Vec<Point>,
     /// Vertices after the edit.
     pub after: Vec<Point>,
+    /// Arc indices address the new vertices, including any pre-existing arcs.
+    pub arcs: Vec<DrawingArc>,
 }
 
 /// Classify vertex `index` on closed polygon `points`.
@@ -100,7 +108,9 @@ pub fn eligible_corners(drawing: &Drawing) -> Vec<usize> {
     if !drawing.closed || drawing.is_anchored() || drawing.points.len() < 3 {
         return Vec::new();
     }
-    (0..drawing.points.len()).filter(|&index| classify_corner(&drawing.points, index) == CornerKind::StraightCorner).collect()
+    let n = drawing.points.len();
+    let curved: BTreeSet<_> = drawing.arcs.iter().flat_map(|a| [a.edge, (a.edge + 1) % n]).collect();
+    (0..n).filter(|index| !curved.contains(index) && classify_corner(&drawing.points, *index) == CornerKind::StraightCorner).collect()
 }
 
 /// Format a non-empty sorted slice of corner indices for refusal messages.
@@ -184,7 +194,7 @@ pub(super) fn segments_intersect(a: BoardPoint, b: BoardPoint, c: BoardPoint, d:
 }
 
 /// Iterate all directed edges of closed contour `points`, including the closing edge.
-fn contour_edges(points: &[BoardPoint]) -> impl Iterator<Item = (BoardPoint, BoardPoint)> + '_ {
+fn contour_edges(points: &[BoardPoint]) -> impl Iterator<Item = (BoardPoint, BoardPoint)> + Clone + '_ {
     points.iter().copied().zip(points.iter().copied().cycle().skip(1))
 }
 
@@ -237,6 +247,20 @@ fn crossing_on_segment(s: BoardPoint, e: BoardPoint, c: BoardPoint, d: BoardPoin
 /// contour, such as an endpoint rounded off its diagonal original edge, get no exemption, and a
 /// collinear overlap longer than one point is always new.
 fn edge_makes_new_contact(s: BoardPoint, e: BoardPoint, s_on_old: bool, e_on_old: bool, old: &[BoardPoint], c: BoardPoint, d: BoardPoint) -> bool {
+    new_line_contact(s, e, s_on_old, e_on_old, contour_edges(old), c, d)
+}
+
+/// Compare a straight cut against the original straight segments. Mixed paths pass only
+/// actual segments here so an arc's chord can never excuse a new crossing.
+fn new_line_contact(
+    s: BoardPoint,
+    e: BoardPoint,
+    s_on_old: bool,
+    e_on_old: bool,
+    mut old: impl Iterator<Item = (BoardPoint, BoardPoint)> + Clone,
+    c: BoardPoint,
+    d: BoardPoint,
+) -> bool {
     if !segments_intersect(s, e, c, d) {
         return false;
     }
@@ -252,12 +276,12 @@ fn edge_makes_new_contact(s: BoardPoint, e: BoardPoint, s_on_old: bool, e_on_old
     // Not collinear: the segments share exactly one point. An endpoint of `(c, d)` strictly inside
     // the edge, or a proper crossing, is new unless that point lies on the original contour.
     let inside_edge = |p: BoardPoint| p != s && p != e && turn(s, e, p) == 0 && between(s, e, p);
-    if [c, d].into_iter().any(|p| inside_edge(p) && !on_contour(old, p)) {
+    if [c, d].into_iter().any(|p| inside_edge(p) && !old.clone().any(|(a, b)| on_segment(a, b, p))) {
         return true;
     }
     if se_c.signum() * se_d.signum() < 0
         && turn(c, d, s).signum() * turn(c, d, e).signum() < 0
-        && !contour_edges(old).any(|(a, b)| crossing_on_segment(s, e, c, d, a, b))
+        && !old.any(|(a, b)| crossing_on_segment(s, e, c, d, a, b))
     {
         return true;
     }
@@ -643,7 +667,7 @@ pub(crate) fn plan_outline_corners(
     corners: Option<&[usize]>,
 ) -> Result<(OutlineCornerPlan, Drawings), CommandError> {
     if !(1..=MAX_CENTER_NM).contains(&size_nm) {
-        return Err(CommandError::InvalidParams(format!("Chamfer distance must be between 1 and {MAX_CENTER_NM} nm.")));
+        return Err(CommandError::InvalidParams(format!("Corner size must be between 1 and {MAX_CENTER_NM} nm.")));
     }
     let mut data = Drawings::capture(view);
     let item_index = data
@@ -657,14 +681,15 @@ pub(crate) fn plan_outline_corners(
     }
     if !drawing.closed || drawing.points.len() < 3 {
         return Err(CommandError::InvalidParams(format!(
-            "Outline drawing {drawing_id} is not a closed chain; close the outline before chamfering corners."
+            "Outline drawing {drawing_id} is not a closed chain; close the outline before editing corners."
         )));
     }
     let before = drawing.points.clone();
+    if style == CornerStyle::Round || !drawing.arcs.is_empty() {
+        return fillets::plan(project, view, data, item_index, style, size_nm, corners);
+    }
     let selected = resolve_corners(drawing_id, &before, corners)?;
-    let after = match style {
-        CornerStyle::Chamfer => compute_chamfer_points(&before, &selected, size_nm)?,
-    };
+    let after = compute_chamfer_points(&before, &selected, size_nm)?;
     let max_points = if drawing.filled { MAX_FILLED_POINTS } else { MAX_POINTS };
     if after.len() > max_points {
         return Err(CommandError::CapExceeded(format!(
@@ -724,7 +749,7 @@ pub(crate) fn plan_outline_corners(
     }
     data.validate(project).map_err(CommandError::InvalidParams)?;
 
-    let plan = OutlineCornerPlan { drawing: drawing_id, style, size_nm, corners: selected, before, after };
+    let plan = OutlineCornerPlan { drawing: drawing_id, style, size_nm, corners: selected, before, after, arcs: Vec::new() };
     Ok((plan, data))
 }
 
@@ -760,7 +785,7 @@ impl Session {
         let style_str =
             params["style"].as_str().ok_or_else(|| CommandError::InvalidParams("`style` must be a supported corner style string.".into()))?;
         let style = CornerStyle::parse(style_str)
-            .ok_or_else(|| CommandError::InvalidParams(format!("Unsupported corner style `{style_str}`; supported: chamfer.")))?;
+            .ok_or_else(|| CommandError::InvalidParams(format!("Unsupported corner style `{style_str}`; supported: chamfer, round, fillet.")))?;
         let size_nm =
             params["size_nm"].as_i64().ok_or_else(|| CommandError::InvalidParams("`size_nm` must be a positive integer in nanometers.".into()))?;
         let corners = parse_corners_param(params)?;
@@ -781,13 +806,14 @@ impl Session {
             "revision": self.revision,
             "outline_corners": {
                 "drawing": plan.drawing,
-                "style": plan.style.as_str(),
+                "style": style_str,
                 "size_nm": plan.size_nm,
                 "corners": plan.corners,
                 "dry_run": dry_run,
                 "changed": changed,
                 "before": plan.before,
-                "after": plan.after
+                "after": plan.after,
+                "arcs": plan.arcs
             }
         }))
     }

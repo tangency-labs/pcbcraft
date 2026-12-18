@@ -319,7 +319,7 @@ fn a_cat_ref_ordered_measurement_and_refusal() {
     assert!(matches!(catalog::measure(&resolver, Kind::Gap, &[right,left]), Some(Measure::Projection {signed_nm,..}) if signed_nm == -gap));
 }
 
-/// F1 round-trips the original closed tags, adds no clipboard bytes, saves board/94 while a
+/// F1 round-trips the original closed tags, adds no clipboard bytes, saves board/95 while a
 /// relation exists, and drops the record and the header once the final row has gone. Known driving rows,
 /// unsupported headers and a null record are refused intact.
 #[test]
@@ -386,11 +386,11 @@ fn a_format_p1_clipboard_and_driving_row_reader() {
     assert!(board.get("relations").is_none());
 }
 
-/// A board with relations saves board/94 and reopens with the same relation and bytes. The
-/// pre-release board/39 and board/58 labels are unsupported, and deleting the last relation
-/// restores the plain header and bytes.
+/// A board with relations saves board/95 and reopens with the same relation and bytes. The
+/// pre-release board/39 and board/58 labels are unsupported, format 94 readable text takes
+/// precedence over format 95, and deleting the last relation restores the plain header and bytes.
 #[test]
-fn a_format_relations_select_board_94_and_reopen() {
+fn a_format_relations_select_board_95_and_reopen() {
     let mut s = fixture(false);
     let plain = bytes(&s);
     let a = pick(&mut s, 0, "fp.origin", None);
@@ -434,6 +434,26 @@ fn a_format_relations_select_board_94_and_reopen() {
     doc.insert(path.clone(), serde_json::to_vec(&empty).unwrap());
     assert!(decode_documents(&doc).unwrap_err().contains("board relations"));
 
+    // Non-default silkscreen text_readability selects format 94 ahead of format 95 and carries
+    // the reference dimension; format 95 refuses text_readability, and turning it off returns 95.
+    let readable = crate::board::silkscreen::Settings {
+        text_readability: crate::board::silkscreen::TextReadability::BottomOrRight,
+        ..Default::default()
+    };
+    run(&mut reopened, crate::SET_SILKSCREEN, json!({"settings":readable})).unwrap();
+    let with_readable = bytes(&reopened);
+    let readable_board: Value = serde_json::from_slice(&with_readable[&path]).unwrap();
+    assert_eq!(readable_board["format"], crate::persistence::READABLE_TEXT_BOARD_FORMAT);
+    assert_eq!(readable_board["relations"], board["relations"]);
+    assert_eq!(encode_documents(decode_documents(&with_readable).unwrap()).unwrap(), with_readable);
+    let mut readable_as_95 = with_readable.clone();
+    let mut as_95 = readable_board;
+    as_95["format"] = json!(crate::persistence::RELATIONS_BOARD_FORMAT);
+    readable_as_95.insert(path.clone(), serde_json::to_vec(&as_95).unwrap());
+    assert!(decode_documents(&readable_as_95).unwrap_err().contains("silkscreen text_readability requires board format pcbcraft-board/94"));
+    run(&mut reopened, "edit.undo", json!(null)).unwrap();
+    assert_eq!(bytes(&reopened), docs);
+
     run(&mut reopened, DELETE, json!({"ids":[id]})).unwrap();
     assert_eq!(bytes(&reopened), plain);
 }
@@ -460,7 +480,9 @@ fn a_format_early_relation_headers_follow_the_one_switch() {
         documents.insert(path.clone(), serde_json::to_vec_pretty(&value).unwrap());
         documents
     };
-    let refused = |format: &str| format!("{path}: reference-only relations require board format 94; {format} cannot carry a reference-only record");
+    let refused = |format: &str| {
+        format!("{path}: reference-only relations require board format 82 or later (new saves use 95); {format} cannot carry a reference-only record")
+    };
     let early_plain = edited(&docs, &|board| board["format"] = json!("pcbcraft-board/59"));
     let early_flagged = edited(&docs, &|board| board["format"] = json!("pcbcraft-board/60"));
     let early_protected = edited(&docs, &|board| {
@@ -501,15 +523,15 @@ fn a_format_early_relation_headers_follow_the_one_switch() {
         let marked = edited(&docs, &|board| board["format"] = json!("pcbcraft-board/43"));
         assert_eq!(decode(&marked).unwrap_err(), refused("pcbcraft-board/43"));
         let bare = edited(&plain, &|board| board["format"] = json!(RELATIONS_BOARD_FORMAT));
-        assert_eq!(decode(&bare).unwrap_err(), format!("{path}: board format 94 requires a relations record"));
+        assert_eq!(decode(&bare).unwrap_err(), format!("{path}: board format 95 requires a relations record"));
         for newer in [&docs, &plain] {
-            let raised = edited(newer, &|board| board["format"] = json!("pcbcraft-board/95"));
+            let raised = edited(newer, &|board| board["format"] = json!("pcbcraft-board/96"));
             assert!(decode(&raised).unwrap_err().contains("newer"));
         }
     }
 }
 
-/// Pad and via marks share format 94 with a dimension on the marked pad. Mark edits do
+/// Pad and via marks share format 95 with a dimension on the marked pad. Mark edits do
 /// not change the reference and invalidate an older Cut approval; new Cut previews refuse marks.
 #[test]
 fn a_format_board_43_marks_and_relations_round_trip_and_refuse_cut() {
@@ -916,7 +938,7 @@ fn sliced_track_ids(n: u128) -> Vec<Uuid> {
 
 /// This exact bundle is the source witness for the separate #443 reader. Its board/1 header
 /// cannot carry relations, so the bundle as stored is refused; with only the header raised to
-/// the board/59 used by #506 it is read. Saving adopts the current project format and board/94
+/// the board/59 used by #506 it is read. Saving adopts the current project format and board/95
 /// and preserves the original relation through another reopen.
 #[test]
 fn a_format_intact_f1_fixture_for_baseline_reader_qualification() {
@@ -930,7 +952,7 @@ fn a_format_intact_f1_fixture_for_baseline_reader_qualification() {
     assert_eq!(fixture_board["format"], "pcbcraft-board/1");
     assert_eq!(
         decode_documents(&docs).unwrap_err(),
-        "board.json: reference-only relations require board format 94; pcbcraft-board/1 cannot carry a reference-only record"
+        "board.json: reference-only relations require board format 82 or later (new saves use 95); pcbcraft-board/1 cannot carry a reference-only record"
     );
     let mut docs = docs;
     let raised = String::from_utf8(docs["board.json"].clone()).unwrap().replacen("pcbcraft-board/1", "pcbcraft-board/59", 1);
@@ -1924,8 +1946,9 @@ fn a_net_eco_local_split_short_and_disconnected_control() {
 }
 
 /// Check that existing contracts differ from the retained base only in the compatibility
-/// cases below, including the additive `segment_widths_nm` guard on `pcb.add_tracks`. The
-/// fixture starts at the `076617f63e8d` pre-relations snapshot and includes the API version 2
+/// cases below. For `pcb.add_tracks`, allow the `segment_widths_nm` guard and the optional
+/// `remove_loops`, `remove_vias` and `dry_run` booleans, but no other parameter drift.
+/// The fixture starts at the `076617f63e8d` pre-relations snapshot and includes the API version 2
 /// update and `annotate.preview.options`. The zone layer selectors (#1062) raise the version to 3.
 #[test]
 fn a_eco_compat_exact_base_command_contracts() {
@@ -1964,6 +1987,11 @@ fn a_eco_compat_exact_base_command_contracts() {
         }
         let props = now["params"]["properties"].as_object_mut().unwrap();
         match name.as_str() {
+            // Final pose is optional for single assigned placement (#841).
+            crate::PLACE_ASSIGNED_FOOTPRINT => {
+                assert_eq!(props.remove("rotation"), Some(json!({"type":"integer","minimum":0,"maximum":359})));
+                assert_eq!(props.remove("side"), Some(json!({"type":"string","enum":["front","back"]})));
+            }
             // Composed pin-number column list and optional separator (#916).
             crate::library::sources::PREVIEW_PIN_TABLE => {
                 let mapping = props["mapping"]["properties"].as_object_mut().unwrap();
@@ -1990,16 +2018,23 @@ fn a_eco_compat_exact_base_command_contracts() {
                 assert!(props.remove("confirm_remaps").is_some());
             }
             board::track::ADD_TRACKS => {
-                assert!(props.remove("remove_loops").is_some());
+                for flag in ["remove_loops", "remove_vias", "dry_run"] {
+                    assert_eq!(props.remove(flag), Some(json!({"type": "boolean"})), "{flag}");
+                }
                 // The optional corner radius of a new route (#910).
                 assert_eq!(props.remove("corner_radius_nm"), Some(json!({"type": "integer", "minimum": 1, "maximum": 100_000_000})));
-                assert!(props.remove("dry_run").is_some());
             }
             board::clipboard::COPY | board::clipboard::CUT | board::clipboard::DELETE | board::movement::MOVE_ITEMS => {
                 assert!(props["items"]["properties"].as_object_mut().unwrap().remove("arcs").is_some());
             }
             crate::board::transform::ALIGN_FOOTPRINTS | crate::SET_FOOTPRINT_TRANSFORM => {
                 assert!(props.remove("dry_run").is_some());
+            }
+            // The placement catalog now includes both larger bundled chip capacitors.
+            crate::PLACE_FOOTPRINT => {
+                let definitions = props["definition"]["enum"].as_array_mut().unwrap();
+                assert_eq!(definitions.pop(), Some(json!("capacitor-1206")));
+                assert_eq!(definitions.pop(), Some(json!("capacitor-0805")));
             }
             // Optional report paging (#276), drill-spacing (#906) and solder mask sliver (#1217)
             // inputs; every other check field is unchanged.
@@ -2014,6 +2049,7 @@ fn a_eco_compat_exact_base_command_contracts() {
                 assert!(props.remove("parallel_runs").is_some());
             }
             board::fabrication::EXPORT_FABRICATION => {
+                assert!(props.remove("variant").is_some());
                 assert!(props.remove("recipe").is_some());
                 // The optional bare-board test netlist (#1425) adds one switch to the export settings.
                 let configuration = props["configuration"]["oneOf"][1]["properties"].as_object_mut().unwrap();
@@ -2027,12 +2063,19 @@ fn a_eco_compat_exact_base_command_contracts() {
                 let content = props["content"]["oneOf"][1]["properties"].as_object_mut().unwrap();
                 assert_eq!(content.remove("test_netlist"), Some(json!({"type": "boolean"})));
             }
-            // Optional solder mask entries added to the shared stackup schema (#907). Reference
+            // Optional solder mask entries added to the shared stackup schema (#907) and optional
+            // silkscreen text_readability added to the shared silkscreen schema (#1274). Reference
             // intent ships as optional ECO inputs on the two setup commands.
             board::identity::CREATE_BOARD | crate::INITIALIZE_BOARD_SETUP => {
                 let stackup = props["setup"]["properties"]["stackup"]["properties"].as_object_mut().unwrap();
                 assert!(stackup.remove("front_solder_mask").is_some());
                 assert!(stackup.remove("back_solder_mask").is_some());
+                let silkscreen = props["silkscreen"]["properties"].as_object_mut().unwrap();
+                assert_eq!(
+                    silkscreen.remove("text_readability"),
+                    Some(json!({"type": "string", "enum": ["off", "bottom_or_right", "bottom_or_left"], "default": "off"})),
+                    "{name}"
+                );
             }
             crate::PREVIEW_BOARD_SETUP | crate::SET_BOARD_SETUP => {
                 assert!(props.remove("reference_intent").is_some());
@@ -2040,6 +2083,20 @@ fn a_eco_compat_exact_base_command_contracts() {
                 let stackup = props["setup"]["properties"]["stackup"]["properties"].as_object_mut().unwrap();
                 assert!(stackup.remove("front_solder_mask").is_some());
                 assert!(stackup.remove("back_solder_mask").is_some());
+                let silkscreen = props["silkscreen"]["properties"].as_object_mut().unwrap();
+                assert_eq!(
+                    silkscreen.remove("text_readability"),
+                    Some(json!({"type": "string", "enum": ["off", "bottom_or_right", "bottom_or_left"], "default": "off"})),
+                    "{name}"
+                );
+            }
+            crate::SET_SILKSCREEN => {
+                let settings = props["settings"]["properties"].as_object_mut().unwrap();
+                assert_eq!(
+                    settings.remove("text_readability"),
+                    Some(json!({"type": "string", "enum": ["off", "bottom_or_right", "bottom_or_left"], "default": "off"})),
+                    "{name}"
+                );
             }
             board::arc::SET_ARCS => {
                 // Inspection-only arc fields are accepted and ignored on replacement (#925). The
@@ -2092,10 +2149,12 @@ fn a_eco_compat_exact_base_command_contracts() {
                 let shape = json!({"enum": ["input", "output", "bidirectional", "tri_state", "passive", null]});
                 assert_eq!(props.remove("shape"), Some(shape), "{name}");
             }
-            // Optional part-instance scope (#45): a unique list of part IDs; nothing else changes.
+            // Optional part-instance scope and duplicate-repair mode (#45): nothing else changes.
             crate::annotation::PREVIEW => {
                 let parts = json!({"type":"array","minItems":1,"maxItems":4096,"uniqueItems":true,"items":{"type":"string","pattern":"^component-[1-9][0-9]*$"}});
                 assert_eq!(props.remove("part_instances"), Some(parts), "{name}");
+                let options = props["options"]["properties"].as_object_mut().unwrap();
+                assert_eq!(options.remove("reset_duplicates"), Some(json!({"type":"boolean","default":false})), "{name}");
             }
             // Independent Simulation source settings are optional (#1265). Compare every
             // pre-existing field and the original required list below.

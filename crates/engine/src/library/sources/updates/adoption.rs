@@ -214,9 +214,10 @@ impl FootprintRevisionJob {
 
     /// Resolve review, select the package and validate its candidate mapping against the captured project.
     fn candidate(&self, project: &Project, params: &Value) -> Result<(Project, ModelRefusals), CommandError> {
-        let update = footprint_update(project, &self.catalog, params)?;
+        let catalog = &*project.library_updates(&self.catalog).map_err(CommandError::InvalidParams)?;
+        let update = footprint_update(project, catalog, params)?;
         let delta = super::footprint_delta::compare(&project.board, update.placement, update.pinned, &update.candidate, None)?;
-        if params["acceptance"].as_str() != Some(update.acceptance(project, &self.catalog, self.source.revision(), &delta).as_str()) {
+        if params["acceptance"].as_str() != Some(update.acceptance(project, catalog, self.source.revision(), &delta).as_str()) {
             return Err(invalid("Footprint preview is stale or does not match this target; preview again."));
         }
         if update.placement.locked {
@@ -240,14 +241,14 @@ impl FootprintRevisionJob {
         let selection = native_selection(&update, &assignment)?;
         let mut candidate = project.clone();
         let mut model_refusals = Vec::new();
-        self.catalog.pin_reference_images(&mut candidate, &update.candidate).map_err(CommandError::InvalidParams)?;
+        catalog.pin_reference_images(&mut candidate, &update.candidate).map_err(CommandError::InvalidParams)?;
         if let Some(selection) = selection {
             Arc::make_mut(&mut candidate.components)
                 .get_mut(&assignment.component)
                 .ok_or_else(|| CommandError::NotFound("The reviewed part instance is no longer present.".into()))?
                 .part = Some(selection);
             // A revision can pin another model; embed it from the captured catalog, as edits do.
-            model_refusals = crate::part_instances::model_storage::embed_new_pins(Some(project), &mut candidate, &self.catalog);
+            model_refusals = crate::part_instances::model_storage::embed_new_pins(Some(project), &mut candidate, catalog);
         }
         Arc::make_mut(&mut candidate.board).replace_reviewed_footprint(assignment, update.candidate).map_err(CommandError::InvalidParams)?;
         if let Some(baseline) = &candidate.board.baseline {

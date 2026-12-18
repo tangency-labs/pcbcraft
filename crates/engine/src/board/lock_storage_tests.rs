@@ -328,7 +328,7 @@ fn arc_and_footprint_lock_edits_keep_current_format_and_bytes() {
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), lock_docs);
 }
 
-/// Relations are an optional record beside arcs and footprint locks: the board saves board/94
+/// Relations are an optional record beside arcs and footprint locks: the board saves board/95
 /// while it has one, and relations are not an edit permission.
 #[test]
 fn a_format_f1_composes_with_native_arc_lock_corpus() {
@@ -401,7 +401,7 @@ fn a_format_f1_composes_with_native_arc_lock_corpus() {
 }
 
 /// Check via net assignments and material reports independently of the arc/lock corpus; both
-/// save in the current format, and board/94 while a relation exists.
+/// save in the current format, and board/95 while a relation exists.
 #[test]
 fn a_format_f1_composes_with_assigned_via_and_material_report() {
     use crate::board::relations::{
@@ -456,7 +456,7 @@ fn a_format_f1_composes_with_assigned_via_and_material_report() {
     }
 }
 
-/// Relations ride beside named layer groups under board/94 without changing the groups; an empty
+/// Relations ride beside named layer groups under board/95 without changing the groups; an empty
 /// group list is still refused, and deleting the last relation returns the exact native bytes.
 #[test]
 fn a_format_f1_composes_with_named_layer_groups() {
@@ -498,7 +498,7 @@ fn a_format_f1_composes_with_named_layer_groups() {
     assert_eq!(bytes(&s), native);
 }
 
-/// Relations ride beside teardrops under board/94. Relation edits on a teardrop board are refused like every
+/// Relations ride beside teardrops under board/95. Relation edits on a teardrop board are refused like every
 /// other non-teardrop board edit, so the exact teardrop control is reached by removing the teardrop.
 #[test]
 fn a_format_f1_composes_with_teardrops() {

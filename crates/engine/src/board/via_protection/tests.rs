@@ -172,7 +172,7 @@ fn native_reader_refuses_malformed_protection() {
     assert!(
         edit(&protected, &|board| board["format"] = json!(persistence::RELATIONS_BOARD_FORMAT))
             .unwrap_err()
-            .contains("format 94 requires a relations record")
+            .contains("format 95 requires a relations record")
     );
     assert!(edit(&protected, &|board| board["format"] = json!("pcbcraft-board/9999")).unwrap_err().contains("newer"));
     assert_eq!(persistence::CURRENT_BOARD_FORMAT, plain_format, "unprotected boards keep the current write format");

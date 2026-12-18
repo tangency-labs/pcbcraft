@@ -60,7 +60,7 @@ impl PcbApp {
 
     /// The focused view's selected track segments, without vias or stale ids, in board order.
     /// Lazy, so the ribbon's enable check can stop at the second match.
-    fn selected_track_ids(&self) -> impl Iterator<Item = uuid::Uuid> + '_ {
+    pub(super) fn selected_track_ids(&self) -> impl Iterator<Item = uuid::Uuid> + '_ {
         let board = self.views.active.board.target.and_then(|target| self.session.project()?.board_view(target));
         let tracks = board.map_or(&[][..], |board| board.tracks());
         self.views.active.board.tracks.selected.iter().filter(move |id| tracks.binary_search_by_key(*id, |t| t.id).is_ok()).copied()
@@ -336,6 +336,15 @@ impl PcbApp {
             active: false,
             menu_check: None,
         };
+        let straighten = RibbonTool {
+            icon: ToolIcon::Track,
+            label: "Straighten Tracks…",
+            description: "Remove detours and needless corners from the selected tracks",
+            shortcut: "",
+            enabled: idle && !editing && !self.views.active.board.tracks.committing() && self.selected_track_ids().next().is_some(),
+            active: matches!(self.dialog, Dialog::StraightenTracks(_)),
+            menu_check: None,
+        };
         let count = self.views.active.board.selection.len();
         let aligns: Vec<RibbonTool> = ALIGNMENTS
             .iter()
@@ -376,17 +385,18 @@ impl PcbApp {
             active: false,
             menu_check: None,
         };
-        let menu: Vec<_> = [delete, merge].into_iter().chain(aligns).chain([circle, swap, tidy]).collect();
+        let menu: Vec<_> = [delete, merge, straighten].into_iter().chain(aligns).chain([circle, swap, tidy]).collect();
         match workspace::ribbon_group_with_menu(ui, "Modify", &modify, &menu) {
             Some(0) => self.views.active.board.move_requested = true,
             Some(1) => self.views.active.board.rotate_requested = 90,
             Some(2) => self.views.active.board.flip_requested = true,
             Some(3) => self.delete_board_items(),
             Some(4) => self.merge_selected_tracks(),
-            Some(index) if (5..5 + ALIGNMENTS.len()).contains(&index) => self.align_footprints(ALIGNMENTS[index - 5].1),
-            Some(index) if index == 5 + ALIGNMENTS.len() => self.begin_arrange_circle(),
-            Some(index) if index == 6 + ALIGNMENTS.len() => self.swap_footprints(),
-            Some(index) if index == 7 + ALIGNMENTS.len() => self.tidy_reference_text(),
+            Some(5) => self.begin_straighten_tracks(),
+            Some(index) if (6..6 + ALIGNMENTS.len()).contains(&index) => self.align_footprints(ALIGNMENTS[index - 6].1),
+            Some(index) if index == 6 + ALIGNMENTS.len() => self.begin_arrange_circle(),
+            Some(index) if index == 7 + ALIGNMENTS.len() => self.swap_footprints(),
+            Some(index) if index == 8 + ALIGNMENTS.len() => self.tidy_reference_text(),
             _ => {}
         }
     }
@@ -396,7 +406,9 @@ impl PcbApp {
         let project = self.session.project();
         let enabled = project.and_then(|project| project.board_target()).is_some();
         let board = project.and_then(|project| self.views.active.board.target.and_then(|target| project.board_view(target)));
-        let can_pour = !self.views.active.board.editing_footprint() && board.is_some_and(|board| !board.zones().is_empty());
+        let can_pour = !self.views.active.board.editing_footprint()
+            && !crate::board_clipboard::shows_earlier(&self.views.active.board)
+            && board.is_some_and(|board| !board.zones().is_empty());
         let fill_shortcut = self.keymap.display_or_empty(crate::keymap::BOARD_POUR_COPPER);
         let unfill_shortcut = self.keymap.display_or_empty(crate::keymap::BOARD_REMOVE_POURS);
         let tools = [
@@ -737,16 +749,27 @@ impl PcbApp {
             .project()
             .and_then(|project| self.views.active.board.target.and_then(|target| project.board_view(target)))
             .and_then(|board| crate::board_outline_corners::default_target_drawing(board, self.views.active.board.drawing.selected.as_deref()));
-        let corners = [RibbonTool {
-            icon: ToolIcon::Chamfer,
-            label: "Chamfer",
-            description: "Chamfer corners of a board outline",
+        use pcbcraft_engine::board::drawing::CornerStyle;
+        let can_round = chamfer_target.as_ref().is_some_and(|d| {
+            self.session
+                .project()
+                .and_then(|p| p.board_view(self.views.active.board.target?))
+                .is_some_and(|v| crate::board_outline_corners::can_round(v, d))
+        });
+        let corners = [
+            (CornerStyle::Chamfer, ToolIcon::Chamfer, "Chamfer", "Chamfer corners of a board outline", chamfer_target.is_some()),
+            (CornerStyle::Round, ToolIcon::Fillet, "Round", "Round corners of a board outline", can_round),
+        ]
+        .map(|(style, icon, label, description, available)| RibbonTool {
+            icon,
+            label,
+            description,
             shortcut: "",
-            enabled: enabled && !editing && chamfer_target.is_some(),
-            active: matches!(self.dialog, Dialog::OutlineCorners(_)),
+            enabled: enabled && !editing && available,
+            active: matches!(&self.dialog, Dialog::OutlineCorners(e) if e.style==style),
             menu_check: None,
-        }];
-        if workspace::ribbon_group(ui, "Corners", &corners) == Some(0)
+        });
+        if let Some(index) = workspace::ribbon_group(ui, "Corners", &corners)
             && let Some(drawing) = chamfer_target
             && let Some(source) = self.views.active.input(&self.session)
         {
@@ -755,7 +778,12 @@ impl PcbApp {
             self.views.active.board.dimension.cancel();
             self.views.active.board.drawing.cancel();
             self.views.active.board.drawing.select(Some(drawing.id.to_string()));
-            self.begin_outline_corners(crate::board_outline_corners::OpenRequest { source, drawing: drawing.id, corners: None });
+            self.begin_outline_corners(crate::board_outline_corners::OpenRequest {
+                style: if index == 1 { CornerStyle::Round } else { CornerStyle::Chamfer },
+                source,
+                drawing: drawing.id,
+                corners: None,
+            });
         }
         let has_silkscreen = self
             .session
@@ -1461,6 +1489,13 @@ impl PcbApp {
                 .reference_check
                 .location(&self.session, project.target, Self::reference_check_selection(view, project))
                 .filter(|location| !view.board.hidden_layers.contains(&location.layer.to_string())),
+            straighten: match &self.dialog {
+                // A proposal made from an earlier project snapshot is not drawn.
+                Dialog::StraightenTracks(edit) if source.is_some_and(|source| edit.source == source) && edit.prepared_current(&self.session) => {
+                    Some(edit)
+                }
+                _ => None,
+            },
             #[cfg(not(target_arch = "wasm32"))]
             compare: view.board.compare.overlay(project.target),
             read_only: false,
@@ -1595,6 +1630,8 @@ impl PcbApp {
                     // Only this tool's accepted creation renews its chosen net; unrelated edits
                     // leave the captured authority stale and cancel before another point starts.
                     self.views.active.board.zones.zone_source = self.views.active.input(&self.session);
+                } else if self.views.active.board.zones.reshape().is_some() {
+                    self.views.active.board.zones.cancel();
                 }
             }
             if let Some(mut edit) = pick.drawing_edit

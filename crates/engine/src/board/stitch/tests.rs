@@ -498,7 +498,7 @@ fn stitch_groups_coexist_with_driving_relations() {
     assert_eq!(encode_documents(decode_documents(&grouped).unwrap()).unwrap(), grouped);
     assert!(refuses_stitch_groups(relabel(&grouped, "pcbcraft-board/80")));
 
-    // Removing the group leaves a reference dimension and a multi-layer zone: format 94.
+    // Removing the group leaves a reference dimension and a multi-layer zone: format 95.
     // Removing the reference dimension too returns the board to format 70.
     run(&mut s, REMOVE_STITCH_GROUP, json!({"group": group})).unwrap();
     let after_remove = encode_documents(s.snapshot().unwrap()).unwrap();
@@ -757,8 +757,8 @@ fn grouped_boards_use_a_header_above_format_85() {
         Err(error) if error.contains("relation witnesses on slanted edges require pcbcraft-board/87")
     ));
     assert!(matches!(
-        relabel(&grouped, "pcbcraft-board/95"),
-        Err(error) if error.contains("saved by a newer PCBCraft in format pcbcraft-board/95; this version reads formats up to pcbcraft-board/94")
+        relabel(&grouped, "pcbcraft-board/96"),
+        Err(error) if error.contains("saved by a newer PCBCraft in format pcbcraft-board/96; this version reads formats up to pcbcraft-board/95")
     ));
 }
 
