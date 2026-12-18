@@ -163,6 +163,7 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
         let id = command.id;
         // These are independent expectations, not derived from the production access policy.
         let params = match id {
+            board::height::CHECK_HEIGHTS => json!({"board":board,"max_nm":2_000_000,"heights":{}}),
             netlist::EXPORT_BOARD_NETLIST
             | CHECK_ASSEMBLY
             | board::fill::INSPECT_FILL
@@ -198,6 +199,7 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             | CHECK_DESIGN
             | net_classes::INSPECT
             | design_rules::INSPECT
+            | design_rules::KINDS
             | nets::INSPECT_CLASSES
             | nets::SHEET_OVERVIEW
             | part_groups::INSPECT
@@ -389,6 +391,7 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             board::matching_groups::report::REPORT => json!({"board":board}),
             nets::INSPECT_APPEARANCE => json!({"target":net}),
             nets::FIND_CLASS_CANDIDATES => json!({"pattern":"REV*"}),
+            part_groups::FIND_GROUP_CANDIDATES => json!({"field":"Rating","pattern":"*"}),
             nets::intent::INSPECT => json!({"version":1,"target":{"kind":"net_class","project":project.id(),"class":class}}),
             sources::SEARCH => json!({"query":"resistor"}),
             sources::RESOLVE_PART => json!({"library":"parts-demo","definition":"resistor","definition_revision":1}),
@@ -553,6 +556,9 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
         }
         if id == nets::FIND_CLASS_CANDIDATES {
             assert_eq!(actual["candidates"][0]["names"], json!(["REVIEW"]));
+        }
+        if id == part_groups::FIND_GROUP_CANDIDATES {
+            assert!(actual["candidates"].is_array(), "{id}");
         }
         if id == annotation::PREVIEW {
             assert_eq!(actual["annotation_preview"]["rows"].as_array().map(Vec::len), Some(1));

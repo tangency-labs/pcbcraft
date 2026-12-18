@@ -577,6 +577,7 @@ fn schematic_cases(coverage: &mut Coverage) {
             ("parameter.set", ParameterEdit, json!({"scope":"project","name":"TITLE","value":"Parity","expected_revision":null})),
             ("part_groups.create", Allocate(&[&["/project/part_groups/groups/0/id"]]), json!({"name":"Inputs","expected_revision":null})),
             ("part_groups.inspect", Read, json!({})),
+            ("part_instances.find_group_candidates", Payload("candidates"), json!({"field":"Rating","pattern":"HV*"})),
             ("part_instances.inspect_groups", Read, json!({"part_instance":part})),
             ("project.export_netlist", Payload("netlist"), json!({})),
             ("project.rename", Edit, json!({"name":"Renamed project"})),
@@ -664,6 +665,7 @@ fn design_rule_cases(coverage: &mut Coverage) {
         &s,
         &[
             ("rules.inspect", Payload("rules"), json!({})),
+            ("rules.kinds", Payload("kinds"), json!({})),
             ("rules.update", Edit, json!({"rule":rule,"definition":definition,"expected_revision":null})),
             ("rules.remove", Edit, json!({"rule":rule,"expected_revision":null})),
         ],
@@ -797,6 +799,7 @@ fn board_cases(coverage: &mut Coverage) {
     coverage.run(
         &s,
         &[
+            ("pcb.check_heights", Payload("height_check"), json!({"board":board,"max_nm":2_000_000,"heights":{}})),
             ("pcb.export_netlist", Payload("netlist"), json!({"board":board,"dry_run":true})),
             (
                 "pcb.calculate_impedance",
