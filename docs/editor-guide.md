@@ -1256,8 +1256,10 @@ drawings so the ambiguity is visible, while disjoint cut-outs elsewhere on the b
 remain cut-outs.
 To make an outline from existing graphics, select them on a non-copper layer
 such as Mechanical and choose **Layout → Modify → Set Board Outline from
-Selection**. The action keeps the original graphics and their circular arcs,
-and replaces the outline in one undo step. Ends must join exactly, and the
+Selection**. Check the proposed loop and cut-out counts and whether the
+existing outline will be replaced. **Cancel** leaves the board untouched.
+**Confirm** copies the geometry, including circular arcs, in one undo step
+and keeps the original graphics. Ends must join exactly, and the
 selection must form one simple outer boundary with any cut-outs fully inside
 it and clear of each other. Arcs whose endpoints differ slightly in radius
 must run in a consistent direction around each loop: reversing one would

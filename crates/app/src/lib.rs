@@ -441,6 +441,13 @@ enum Dialog {
     ArtworkImport(Box<board_artwork_import::Edit>),
     /// Matching blocks to place and route like the selected one, before they change.
     CopyLayout(Box<copy_layout::Edit>),
+    /// A validated selection, bound to the board and revision shown before replacement.
+    OutlinePreview {
+        view: ViewId,
+        params: Value,
+        loops: usize,
+        replaced: usize,
+    },
     /// Places around a circle for the selected footprints, before they are applied.
     ArrangeCircle(Box<arrange_circle::Edit>),
     /// Disposable layer/stackup edits retain their originating board and revision.
@@ -1578,6 +1585,7 @@ impl PcbApp {
             Dialog::LibrarySimulationModel(draft) => self.views.owner(draft.view),
             Dialog::ArtworkImport(edit) => self.views.owner(edit.view),
             Dialog::CopyLayout(edit) => self.views.owner(edit.view),
+            Dialog::OutlinePreview { view, .. } => self.views.owner(*view),
             Dialog::ArrangeCircle(edit) => self.views.owner(edit.view),
             Dialog::SchematicPdf(edit) => self.views.owner(edit.view),
             Dialog::StraightenTracks(edit) => self.views.owner(edit.source.view()),
@@ -3803,6 +3811,26 @@ impl PcbApp {
             Dialog::Template(edit) => self.template_dialog(ctx, edit),
             Dialog::ArtworkImport(edit) => self.artwork_import_dialog(ctx, edit),
             Dialog::CopyLayout(edit) => self.copy_layout_dialog(ctx, edit),
+            Dialog::OutlinePreview { view, params, loops, replaced } => {
+                let (mut submit, mut cancel) = (false, false);
+                let closing = shell::dialog(ctx, "outline_preview", "Set Board Outline", |ui| {
+                    ui.label(format!("Proposed outline: 1 outer loop, {} cut-outs.", loops.saturating_sub(1)));
+                    if replaced == 0 {
+                        ui.label("No existing Board Outline to replace.");
+                    } else {
+                        ui.label(format!("Replaces the existing Board Outline. Graphics removed: {replaced}."));
+                    }
+                    ui.horizontal(|ui| {
+                        submit = pcbcraft_chrome::controls::named_button(ui, true, "Confirm", dialog_target!("outline_preview", "confirm")).clicked();
+                        cancel = pcbcraft_chrome::controls::named_button(ui, true, "Cancel", dialog_target!("outline_preview", "cancel")).clicked();
+                    });
+                });
+                if submit {
+                    self.run(pcbcraft_engine::SET_OUTLINE_FROM_DRAWINGS, &params);
+                } else if !(closing || cancel) {
+                    self.dialog = Dialog::OutlinePreview { view, params, loops, replaced };
+                }
+            }
             Dialog::ArrangeCircle(edit) => self.arrange_circle_dialog(ctx, edit),
             Dialog::BoardSetup(edit) => self.board_setup_dialog(ctx, edit),
             Dialog::OutputSetup(draft) => self.output_setup_dialog(ctx, draft),

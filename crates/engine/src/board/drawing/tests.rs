@@ -1087,10 +1087,10 @@ fn invalid_outline_topology_is_refused_without_replacing_the_board() {
     let history = (s.undo.len(), s.redo.len());
     assert!(history.1 > 0);
     for (drawings, reason) in [
-        (vec![ids[0]], "crosses or overlaps itself"),
-        (vec![ids[1]], "crosses or overlaps itself"),
+        (vec![ids[0]], "edges 1 and 3; edge starts (nm): (0, 0) and (0, 10000000)"),
+        (vec![ids[1]], "edges 1 and 2; edge starts (nm): (0, 0) and (5000000, 0)"),
         (vec![ids[2], ids[3]], "exactly one outer outline"),
-        (vec![ids[2], ids[4]], "cross, touch or overlap at edges 4 and 1"),
+        (vec![ids[2], ids[4]], "cross, touch or overlap at edges 4 and 1; edge starts (nm): (0, 10000000) and (0, 1000000)"),
         (vec![ids[2], ids[5], ids[6]], "cross, touch or overlap"),
         (vec![ids[2], ids[5], ids[7]], "cannot enclose another cut-out"),
     ] {
@@ -1200,7 +1200,7 @@ fn selected_arcs_must_not_retrace_one_another() {
     for dry_run in [true, false] {
         let params = json!({"drawings":ids,"expected_revision":revision,"dry_run":dry_run});
         let error = s.execute(SET_OUTLINE_FROM_DRAWINGS, &params).unwrap_err();
-        assert!(error.to_string().contains("outline loop 1 crosses or overlaps itself at edges 1 and 2"), "{error}");
+        assert!(error.to_string().contains("edges 1 and 2; edge starts (nm): (-5000000, 0) and (5000000, 0)"), "{error}");
         assert_eq!(s.revision(), revision);
     }
     let set_half = |s: &mut Session, id, x, direction| {
@@ -1211,7 +1211,7 @@ fn selected_arcs_must_not_retrace_one_another() {
     set_half(&mut s, ids[1], 5 * MM, "counterclockwise");
     let revision = s.revision();
     let error = s.execute(SET_OUTLINE_FROM_DRAWINGS, &json!({"drawings":ids,"expected_revision":revision})).unwrap_err();
-    assert!(error.to_string().contains("crosses or overlaps itself"), "{error}");
+    assert!(error.to_string().contains("edges 1 and 2; edge starts (nm): (-5000000, 0) and (5000000, 0)"), "{error}");
     assert_eq!(s.revision(), revision);
     set_half(&mut s, ids[1], 5 * MM, "clockwise");
     s.execute(SET_OUTLINE_FROM_DRAWINGS, &json!({"drawings":ids,"expected_revision":s.revision()})).unwrap();

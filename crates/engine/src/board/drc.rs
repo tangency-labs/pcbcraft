@@ -1579,6 +1579,11 @@ fn extra_contact(u: ContourEdge, v: ContourEdge, shared: &[Point]) -> bool {
     }
 }
 
+/// Locate both edges on the board even if joining the selection reversed their order.
+pub(super) fn outline_contact(reason: String, a: Point, b: Point) -> String {
+    format!("{reason}; edge starts (nm): ({}, {}) and ({}, {})", a.x_nm, a.y_nm, b.x_nm, b.y_nm)
+}
+
 /// Validate an explicit replacement without changing DRC's treatment of existing drawings.
 /// Input rings are already structurally validated. Require one simple outer contour;
 /// every other simple contour must be strictly inside it, and outside every other cut-out.
@@ -1602,7 +1607,8 @@ pub(super) fn validate_selected_outline(drawings: &[Drawing]) -> Result<(), Stri
                     n += 1;
                 }
                 if extra_contact(a, b, &shared[..n]) {
-                    return Err(format!("outline loop {} crosses or overlaps itself at edges {} and {}", i + 1, j + 1, k + 1));
+                    let reason = format!("outline loop {} crosses or overlaps itself at edges {} and {}", i + 1, j + 1, k + 1);
+                    return Err(outline_contact(reason, a.start(), b.start()));
                 }
             }
         }
@@ -1610,7 +1616,8 @@ pub(super) fn validate_selected_outline(drawings: &[Drawing]) -> Result<(), Stri
             if bounds_meet(contour.bounds, other.bounds) {
                 for (k, &edge) in other.edges.iter().enumerate() {
                     if let Some(l) = contour.edges.iter().position(|&candidate| contour_edges_meet(edge, candidate)) {
-                        return Err(format!("outline loops {} and {} cross, touch or overlap at edges {} and {}", j + 1, i + 1, k + 1, l + 1));
+                        let reason = format!("outline loops {} and {} cross, touch or overlap at edges {} and {}", j + 1, i + 1, k + 1, l + 1);
+                        return Err(outline_contact(reason, edge.start(), contour.edges[l].start()));
                     }
                 }
             }

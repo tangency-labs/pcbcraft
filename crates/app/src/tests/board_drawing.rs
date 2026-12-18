@@ -130,6 +130,18 @@ fn modify_menu_sets_board_outline_from_selected_graphics() {
     h.run();
     click(&mut h, "Modify menu");
     click(&mut h, "Set Board Outline from Selection");
+    h.run();
+    h.get_by_label("Proposed outline: 1 outer loop, 0 cut-outs.");
+    h.get_by_label("Replaces the existing Board Outline. Graphics removed: 1.");
+    assert_eq!(h.state().session.revision(), revision);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+    click(&mut h, "Cancel");
+    h.run();
+    assert_eq!(h.state().session.revision(), revision);
+    click(&mut h, "Modify menu");
+    click(&mut h, "Set Board Outline from Selection");
+    h.run();
+    click(&mut h, "Confirm");
     assert_eq!(h.state().message, None);
     assert_eq!(h.state().session.revision(), revision + 1);
     let after = drawings(&h);

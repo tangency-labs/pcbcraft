@@ -112,7 +112,8 @@ fn chain_loops(sources: &[&Drawing]) -> Result<Vec<Loop>, String> {
         // The final edge already uses this end's predecessor as its arc index, if curved.
         ring.points.pop();
         if ring.points.len() == 2 && ring.arcs.is_empty() {
-            return Err(format!("outline loop {} crosses or overlaps itself at edges 1 and 2", loops.len() + 1));
+            let reason = format!("outline loop {} crosses or overlaps itself at edges 1 and 2", loops.len() + 1);
+            return Err(super::super::drc::outline_contact(reason, ring.points[0], ring.points[1]));
         }
         loops.push(ring);
     }

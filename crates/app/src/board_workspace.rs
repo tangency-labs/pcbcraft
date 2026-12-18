@@ -93,16 +93,25 @@ impl PcbApp {
         self.prepare_canvas_copper(crate::board_drawing::Command::new(source, pcbcraft_engine::MERGE_TRACKS, params));
     }
 
-    /// Replace the focused board outline through the same revision-checked command as MCP.
-    /// The standard command runner keeps the selection on success and shows refusals in status.
+    /// Preview the same selection and revision that confirmation will commit.
     fn set_outline_from_selection(&mut self) {
         let Some(target) = self.views.active.board.target else { return };
         let drawings = self.views.active.board.drawing.selection();
         if drawings.is_empty() {
             return;
         }
-        let params = serde_json::json!({"board":target.board,"drawings":drawings,"expected_revision":self.session.revision()});
-        self.run(pcbcraft_engine::SET_OUTLINE_FROM_DRAWINGS, &params);
+        let mut params = serde_json::json!({"board":target.board,"drawings":drawings,"expected_revision":self.session.revision(),"dry_run":true});
+        match self.session.execute(pcbcraft_engine::SET_OUTLINE_FROM_DRAWINGS, &params) {
+            Ok(reply) => {
+                let report = &reply["outline_from_drawings"];
+                let loops = report["loops"].as_array().map_or(0, Vec::len);
+                let replaced = report["replaced"].as_array().map_or(0, Vec::len);
+                params["dry_run"] = false.into();
+                self.message = None;
+                self.dialog = Dialog::OutlinePreview { view: self.views.active.id(), params, loops, replaced };
+            }
+            Err(error) => self.message = Some(error.to_string()),
+        }
     }
 
     /// Present the requested document here, beside it, or directly in a native window. Target
