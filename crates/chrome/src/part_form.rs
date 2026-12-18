@@ -18,8 +18,14 @@ pub fn document(ui: &mut Ui, mut add: impl FnMut(&mut Ui, bool)) {
 
 /// Use the shared primary action band after the fields; it stays outside the scrolling body.
 /// An empty Cancel label omits that action because document closing belongs to the workspace.
-pub fn publication(ui: &mut Ui, status: &str, enabled: bool) -> bool {
-    kit::footer(ui, "Publish…", "", enabled, kit::Footer { status: Some(status), confirm: true, ..Default::default() }) == kit::Action::Ok
+pub fn publication(ui: &mut Ui, status: &str, local: bool, enabled: bool) -> bool {
+    kit::footer(
+        ui,
+        if local { "Save to project" } else { "Publish…" },
+        "",
+        enabled,
+        kit::Footer { status: Some(status), confirm: true, ..Default::default() },
+    ) == kit::Action::Ok
 }
 
 /// Keep pad identities and terminal choices aligned with the app's shared selectable tables.

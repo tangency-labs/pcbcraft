@@ -19,6 +19,7 @@ pub mod kicad;
 pub mod layout;
 pub mod library;
 pub mod recovery;
+pub mod spacing_tables;
 pub use folder::{RECOVERY_PENDING, load, load_with_upgrade, save, trash_archived_folder};
 #[cfg(test)]
 mod class_thermal_tests;
@@ -182,8 +183,10 @@ pub fn open_archive_save_lock(path: &Path) -> std::io::Result<File> {
 /// Open a folder, its project.json entry point, or a packed archive.
 /// Interrupted folder saves recover under the writer lock before any documents are adopted.
 pub fn open(path: &Path) -> Result<Arc<Project>, String> {
-    let (project, _) = read_project_with(path, |root| Ok((load(root)?, ())))?;
-    pcbcraft_engine::persistence::prepare_opened(project)
+    let (project, folder) = read_project_with(path, |root| Ok((load(root)?, root.to_owned())))?;
+    let mut project = pcbcraft_engine::persistence::prepare_opened(project)?;
+    kicad::restore_links(&mut project, folder.as_deref().unwrap_or(path), None);
+    Ok(project)
 }
 
 /// Read a disposable preview without creating locks, recovering interrupted saves, or writing
@@ -585,7 +588,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("oversized");
         save(&root, None, &encode_documents(project()).unwrap(), &mut |_| Ok(())).unwrap();
-        fs::write(root.join("board.json"), vec![b' '; 17 * 1024 * 1024]).unwrap();
+        fs::write(root.join("board.json"), vec![b' '; pcbcraft_engine::persistence::MAX_DOCUMENT_BYTES + 1]).unwrap();
         let error = open(&root).unwrap_err();
         assert!(error.ends_with("board.json: exceeds size limit"), "{error}");
         assert!(!error.contains(r"\\?\"), "{error}");

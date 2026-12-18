@@ -594,6 +594,69 @@ fn segment(layer: Uuid, start: Point, end: Point) -> Track {
 }
 
 #[test]
+fn proposal_shares_the_overlay_limit_across_tracks_and_vias() {
+    let mut fixture = routing_fixture();
+    let target = fixture.session.project().unwrap().board_target().unwrap();
+    let query = fixture.session.clearance_query(target, 200_000).unwrap();
+    let sample = build_five_track_proposal(&fixture, &query);
+    let track = sample.tracks().next().unwrap();
+    let via = sample.vias().next().unwrap();
+    let limit = ClearanceQuery::OVERLAY_LIMIT;
+    for tracks in [0, limit / 2, limit] {
+        let mut proposal = RoutingProposal::new(&query);
+        for i in 0..limit {
+            let id = Uuid::from_u128(i as u128 + 1);
+            if i < tracks {
+                proposal.add_track(Track { id, ..track.clone() }, None, None).unwrap();
+            } else {
+                proposal.add_via(Via { id, ..via.clone() }, None, None).unwrap();
+            }
+        }
+        assert!(matches!(proposal.add_track(track.clone(), None, None), Err(CommandError::CapExceeded(_))));
+        assert!(matches!(proposal.add_via(via.clone(), None, None), Err(CommandError::CapExceeded(_))));
+        assert_eq!(proposal.len(), limit);
+        proposal.populate_overlay(&query).unwrap();
+
+        // Bypass the public builder to exercise the publication backstop independently.
+        proposal.tracks.push(sample.tracks[0].clone());
+        let before = fixture.session.snapshot().unwrap();
+        assert!(matches!(fixture.session.apply_routing_proposal(&proposal), Err(CommandError::CapExceeded(_))));
+        assert!(Arc::ptr_eq(&before, &fixture.session.snapshot().unwrap()));
+    }
+}
+
+#[test]
+fn proposal_applies_and_undoes_beside_an_unchanged_arc() {
+    use crate::board::arc::{ArcTrack, Direction};
+
+    let mut fixture = routing_fixture();
+    let mut project = fixture.session.project().unwrap().clone();
+    let target = project.board_target().unwrap();
+    let arc = ArcTrack {
+        id: fresh_id().unwrap(),
+        layer: fixture.front,
+        width_nm: DEFAULT_WIDTH_NM,
+        center: Point { x_nm: 6_000_000, y_nm: -5_000_000 },
+        start: Point { x_nm: 5_000_000, y_nm: -5_000_000 },
+        end: Point { x_nm: 7_000_000, y_nm: -5_000_000 },
+        direction: Direction::Clockwise,
+    };
+    Arc::make_mut(&mut project.board).arcs.push(arc.clone());
+    fixture.session.open_snapshot(Arc::new(project));
+    let query = fixture.session.clearance_query(target, 200_000).unwrap();
+    let proposal = build_five_track_proposal(&fixture, &query);
+    assert!(proposal.check_overlay(&query).unwrap().is_clean());
+    assert!(proposal.check_drc().unwrap().introduces_no_new_findings());
+    fixture.session.apply_routing_proposal(&proposal).unwrap();
+    assert_eq!(fixture.session.project().unwrap().board.arcs, std::slice::from_ref(&arc));
+    assert_eq!(fixture.session.project().unwrap().board.tracks.len(), 5);
+    fixture.session.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(fixture.session.project().unwrap().board.arcs, [arc]);
+    assert!(fixture.session.project().unwrap().board.tracks.is_empty());
+    assert!(fixture.session.project().unwrap().board.vias.is_empty());
+}
+
+#[test]
 fn completed_bridge_contact_requires_independent_member_route() {
     use crate::board::{
         pad_groups::Group,

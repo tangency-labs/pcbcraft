@@ -116,14 +116,14 @@ impl Session {
         let variant = project.selected_variant(params)?;
         unsynchronized(project)?;
         let stem = stem(project, variant);
-        let files = Tables::new(project, variant)?.files(&stem, origin, profile);
+        let files = Tables::new(project, variant)?.files(&stem, origin, profile)?;
         Ok((origin, files))
     }
 }
 
 /// Refuse a board whose placed parts no longer match the schematic: the BOM would then list
 /// parts the board does not carry, or packages it does not have. Update PCB resolves each.
-fn unsynchronized(project: &Project) -> Result<(), CommandError> {
+pub(super) fn unsynchronized(project: &Project) -> Result<(), CommandError> {
     let reasons = pending_parts(project);
     if reasons.is_empty() {
         return Ok(());
@@ -202,10 +202,49 @@ fn natural_list(mut references: Vec<&str>) -> String {
     references.join(", ")
 }
 
+/// Displayed references shared by more than one physical part instance in `project`.
+pub(super) fn duplicated_references(project: &Project) -> BTreeSet<&str> {
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for part in project.components.values() {
+        *counts.entry(part.reference()).or_insert(0) += 1;
+    }
+    counts.into_iter().filter(|(_, count)| *count > 1).map(|(reference, _)| reference).collect()
+}
+
+/// Refuse any ambiguous reference in `selected`: one that `duplicated` lists, because more than
+/// one physical part of the project carries it. The refusal names every such reference in
+/// natural order.
+/// A text repeated in `selected` without a duplicated part reference behind it (such as two
+/// board-only footprints both labelled `REF**`) is not a part reference to repair and passes.
+pub(super) fn refuse_duplicate_references_with<'a>(
+    duplicated: &BTreeSet<&str>,
+    selected: impl IntoIterator<Item = &'a str>,
+) -> Result<(), CommandError> {
+    let ambiguous: BTreeSet<_> = selected.into_iter().filter(|reference| duplicated.contains(*reference)).collect();
+    if ambiguous.is_empty() {
+        return Ok(());
+    }
+    let references = natural_list(ambiguous.into_iter().collect());
+    Err(CommandError::Unavailable(format!(
+        "Duplicate references in the selected output: {references}. Repair duplicate references in Annotate (Reset duplicates only) before exporting."
+    )))
+}
+
 /// One BOM part: its row cells after the reference, and how it is populated.
 struct Part<'s> {
     part: &'s PartInstance,
     cells: Vec<String>,
+}
+
+/// One part of the BOM, unformatted.
+pub(super) struct BomRow {
+    /// The component's identity, as [`Footprint::schematic_owner`] names it.
+    pub(super) ordinal: u64,
+    pub(super) reference: String,
+    /// Whether the exported build fits it.
+    pub(super) fitted: bool,
+    /// Column header and raw text, in BOM column order.
+    pub(super) cells: Vec<(String, String)>,
 }
 
 /// A BOM as raw cell text: the header, then one row per part or group.
@@ -242,6 +281,8 @@ pub(crate) struct Tables<'a> {
     footprints: BTreeMap<u64, String>,
     /// The exported variant; none exports Base.
     variant: Option<&'a Variant>,
+    /// Displayed references shared by more than one physical part instance in the project.
+    duplicated: BTreeSet<&'a str>,
     /// Whether a listed part is substituted, which adds the substitution columns.
     substituted: bool,
 }
@@ -257,6 +298,7 @@ impl<'a> Tables<'a> {
     /// substitute's library field the part cannot hold), or when the custom field cells exceed
     /// the table budget.
     pub(crate) fn new(project: &'a Project, variant: Option<&'a Variant>) -> Result<Self, CommandError> {
+        let duplicated = duplicated_references(project);
         let mut parts: Vec<_> = project.components.values().filter(|part| !part.metadata.attributes.exclude_from_board).collect();
         parts.sort_by(|a, b| reference_order(a.reference(), b.reference()).then(a.ordinal.cmp(&b.ordinal)));
         let parts = parts
@@ -316,7 +358,7 @@ impl<'a> Tables<'a> {
                 project.board.definition_for(footprint).map_or_else(|| footprint.definition.clone(), |definition| definition.name.clone())
             });
         }
-        Ok(Self { parts, tolerance, required, custom, alternates, placed, footprints, variant, substituted })
+        Ok(Self { parts, tolerance, required, custom, alternates, placed, footprints, variant, duplicated, substituted })
     }
 
     /// Whether the exported build fits `part`: the variant's choice, else Base DNP.
@@ -324,19 +366,71 @@ impl<'a> Tables<'a> {
         self.variant.map_or(!part.metadata.attributes.do_not_populate, |variant| variant.fitted(part))
     }
 
-    /// The per-part BOM, grouped BOM and placement file; `profile` affects only the placement.
-    fn files(&self, stem: &str, origin: Resolved, profile: Option<&AssemblyProfile>) -> Vec<Output> {
-        vec![
-            Output { name: format!("{stem}-BOM.csv"), contents: self.grid(false).csv() },
-            Output { name: format!("{stem}-BOM_Grouped.csv"), contents: self.grid(true).csv() },
-            Output { name: format!("{stem}-Placement.csv"), contents: self.placement(origin, profile) },
-        ]
+    /// Refuse any ambiguous reference among `selected` parts in the output being generated.
+    fn refuse_duplicate_references<'s>(&self, selected: impl IntoIterator<Item = &'s PartInstance>) -> Result<(), CommandError> {
+        refuse_duplicate_references_with(&self.duplicated, selected.into_iter().map(PartInstance::reference))
     }
 
-    /// The per-part BOM, or the grouped BOM when `grouped`.
-    pub(crate) fn grid(&self, grouped: bool) -> Grid {
+    /// The per-part BOM, grouped BOM and placement file; `profile` affects only the placement.
+    /// Refuses ambiguous references among the parts included in any of the three files.
+    fn files(&self, stem: &str, origin: Resolved, profile: Option<&AssemblyProfile>) -> Result<Vec<Output>, CommandError> {
+        self.refuse_duplicate_references(self.parts.iter().map(Cow::as_ref).filter(|part| {
+            !part.metadata.attributes.exclude_from_bom
+                || (self.fitted(part) && !part.metadata.attributes.exclude_from_position_files && self.placed.contains_key(&part.ordinal))
+        }))?;
+        Ok(vec![
+            Output { name: format!("{stem}-BOM.csv"), contents: self.grid_unchecked(false).csv() },
+            Output { name: format!("{stem}-BOM_Grouped.csv"), contents: self.grid_unchecked(true).csv() },
+            Output { name: format!("{stem}-Placement.csv"), contents: self.placement(origin, profile) },
+        ])
+    }
+
+    /// The per-part BOM, or the grouped BOM when `grouped`, refusing ambiguous references in the
+    /// selected rows.
+    pub(crate) fn grid(&self, grouped: bool) -> Result<Grid, CommandError> {
+        self.check_bom_references(grouped)?;
+        Ok(self.grid_unchecked(grouped))
+    }
+
+    /// Compare only fitted parts, but keep per-part rows so renumbered parts match by component
+    /// ID. The comparison discards DNP rows before matching.
+    fn comparison_grid(&self) -> Result<Grid, CommandError> {
+        self.check_bom_references(true)?;
+        Ok(self.grid_unchecked(false))
+    }
+
+    /// Refuse ambiguous references in BOM rows, ignoring unfitted parts for grouped output and
+    /// comparisons but not for a per-part export.
+    fn check_bom_references(&self, fitted_only: bool) -> Result<(), CommandError> {
+        let selected =
+            self.parts.iter().map(Cow::as_ref).filter(|part| !part.metadata.attributes.exclude_from_bom && (!fitted_only || self.fitted(part)));
+        self.refuse_duplicate_references(selected)
+    }
+
+    /// Build the per-part or grouped BOM once references in the selected output have been checked.
+    fn grid_unchecked(&self, grouped: bool) -> Grid {
         let bom: Vec<_> = self.parts.iter().filter(|part| !part.metadata.attributes.exclude_from_bom).map(|part| self.bom_part(part)).collect();
         if grouped { self.grouped(&bom) } else { self.bom(&bom) }
+    }
+
+    /// The ordinals of the parts this build fits, also of those left out of the BOM.
+    pub(super) fn fitted_parts(&self) -> std::collections::BTreeSet<u64> {
+        self.parts.iter().filter(|part| self.fitted(part)).map(|part| part.ordinal).collect()
+    }
+
+    /// The parts of the per-part BOM with the cells that tell ordered parts apart, for formats
+    /// that write the BOM themselves.
+    pub(super) fn bom_rows(&self) -> Vec<BomRow> {
+        let headers: Vec<_> = self.columns().map(str::to_owned).collect();
+        let listed = self.parts.iter().filter(|part| !part.metadata.attributes.exclude_from_bom);
+        listed
+            .map(|part| BomRow {
+                ordinal: part.ordinal,
+                reference: part.reference().to_owned(),
+                fitted: self.fitted(part),
+                cells: headers.iter().cloned().zip(self.bom_part(part).cells).collect(),
+            })
+            .collect()
     }
 
     /// Value, Footprint, Manufacturer, MPN, the alternates' manufacturer, MPN and note by rank,

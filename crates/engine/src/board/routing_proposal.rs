@@ -199,8 +199,17 @@ impl RoutingProposal {
         ids.into_iter().find(|&index| !query.objects()[index].mechanical && query.objects()[index].contour.touches(&probe))
     }
 
+    fn check_capacity(&self, additional: usize) -> Result<(), CommandError> {
+        if self.len() + additional > ClearanceQuery::OVERLAY_LIMIT {
+            let limit = ClearanceQuery::OVERLAY_LIMIT;
+            return Err(CommandError::CapExceeded(format!("a routing proposal supports at most {limit} tracks and vias combined")));
+        }
+        Ok(())
+    }
+
     /// Add one validated track segment to this proposal without editing the session.
     pub fn add_track(&mut self, track: Track, intended_from: Option<usize>, net_hint: Option<String>) -> Result<(), CommandError> {
+        self.check_capacity(1)?;
         track.validate().map_err(CommandError::InvalidParams)?;
         if !self.copper_layers.contains(&track.layer) {
             return Err(CommandError::InvalidParams("proposed track layer is not a copper layer in the captured board setup".into()));
@@ -221,6 +230,7 @@ impl RoutingProposal {
 
     /// Add one validated through via to this proposal without editing the session.
     pub fn add_via(&mut self, via: Via, intended_from: Option<usize>, net_hint: Option<String>) -> Result<(), CommandError> {
+        self.check_capacity(1)?;
         via.validate().map_err(CommandError::InvalidParams)?;
         if self.copper_layers.len() < 2 {
             return Err(CommandError::InvalidParams("proposed via requires at least two copper layers".into()));
@@ -500,6 +510,7 @@ impl Session {
 
     fn apply_routing_proposal_checked(&mut self, proposal: &RoutingProposal, before_publish: impl FnOnce()) -> Result<u64, CommandError> {
         self.authorize_command(ADD_TRACKS)?;
+        proposal.check_capacity(0)?;
         if !proposal.is_current(self) {
             return Err(CommandError::StaleRevision { current: self.revision() });
         }
@@ -549,7 +560,9 @@ impl Session {
         // Keep Remove pours shared across undo/redo. The live cache keys completed fills by
         // board source, so the new board cannot reuse a result from before the additions.
         candidate.board_fill = Arc::clone(&source.authority().snapshot().board_fill);
-        let prepared = self.prepare_change(candidate)?;
+        // After arc-aware connectivity and DRC checks, use ordinary lock and relation validation.
+        let prepared = self.prepare_with(candidate, &super::relations::RelationInput::default())?;
+        prepared.disclosure.require_no_decisions()?;
         before_publish();
         // Another session sharing the source can change pour policy during DRC or preparation.
         // Check after adoption while history and previews can still be restored exactly.
