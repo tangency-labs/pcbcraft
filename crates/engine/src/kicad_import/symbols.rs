@@ -599,7 +599,7 @@ fn convex(points: &[(i64, i64)]) -> bool {
 /// The circle through three points in the y-down frame, as center, radius and whole-degree start
 /// and sweep from `a` through `m` to `b`. `None` when the points are (nearly) in a line, the
 /// sweep rounds to nothing or the radius is more than `reach_nm`.
-pub(super) fn arc(a: (i64, i64), m: (i64, i64), b: (i64, i64), reach_nm: i64) -> Option<((i64, i64), i64, i64, i64)> {
+pub(crate) fn arc(a: (i64, i64), m: (i64, i64), b: (i64, i64), reach_nm: i64) -> Option<((i64, i64), i64, i64, i64)> {
     let (ax, ay, mx, my, bx, by) = (a.0 as f64, a.1 as f64, m.0 as f64, m.1 as f64, b.0 as f64, b.1 as f64);
     let d = 2.0 * (ax * (my - by) + mx * (by - ay) + bx * (ay - my));
     if d.abs() < 1.0 {
@@ -659,7 +659,7 @@ fn reference_prefix(kicad: &str) -> String {
 
 /// Whether `number` is a pin number the native format holds: 1 to 8 ASCII letters, digits, `+`,
 /// `-` or `_`. The length is checked first, so a long number isn't read through.
-pub(super) fn valid_number(number: &str) -> bool {
+pub(crate) fn valid_number(number: &str) -> bool {
     (1..=8).contains(&number.len()) && number.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'_'))
 }
 
@@ -677,7 +677,7 @@ pub(super) fn shown(text: &str) -> String {
 /// `text` without control characters, at most `limit` characters taken from its first
 /// 4 × `limit`; `None` when that leaves it blank, as it does for a text that starts with that
 /// many control characters.
-pub(super) fn clip(text: &str, limit: usize) -> Option<String> {
+pub(crate) fn clip(text: &str, limit: usize) -> Option<String> {
     // Look at a bounded prefix only, so a huge text costs no more than a short one.
     let clipped: String = text.chars().take(limit.saturating_mul(4)).filter(|c| !c.is_control()).take(limit).collect();
     let trimmed = clipped.trim();
@@ -686,7 +686,7 @@ pub(super) fn clip(text: &str, limit: usize) -> Option<String> {
 
 /// A native symbol ID for a KiCad symbol name: lowercase letters and digits joined by single
 /// hyphens, at most 56 characters, so a caller can add a short suffix to keep IDs distinct.
-pub(super) fn native_id(name: &str) -> String {
+pub(crate) fn native_id(name: &str) -> String {
     let mut id = String::new();
     for c in name.chars() {
         if c.is_ascii_alphanumeric() {

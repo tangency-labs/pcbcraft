@@ -9,6 +9,7 @@
 
 pub mod pcb;
 mod raw;
+pub mod sch;
 
 use std::io::{Cursor, Read};
 

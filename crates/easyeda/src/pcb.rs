@@ -350,22 +350,22 @@ pub struct DeviceDocument {
 }
 
 /// The JSON object behind `value`, or an invalid-record error.
-fn object(value: &Value) -> Result<&Map<String, Value>, Error> {
+pub(crate) fn object(value: &Value) -> Result<&Map<String, Value>, Error> {
     value.as_object().ok_or_else(|| Error::InvalidRecord("expected a JSON object".into()))
 }
 
 /// A finite number from `value`; `what` names the field in the error.
-fn number(value: &Value, what: &str) -> Result<f64, Error> {
+pub(crate) fn number(value: &Value, what: &str) -> Result<f64, Error> {
     value.as_f64().filter(|value| value.is_finite()).ok_or_else(|| Error::InvalidRecord(format!("{what} must be a finite number")))
 }
 
 /// The required finite number stored under `key`.
-fn field_number(map: &Map<String, Value>, key: &str) -> Result<f64, Error> {
+pub(crate) fn field_number(map: &Map<String, Value>, key: &str) -> Result<f64, Error> {
     map.get(key).ok_or_else(|| Error::InvalidRecord(format!("missing field `{key}`"))).and_then(|value| number(value, key))
 }
 
 /// The finite number under `key`, `None` when absent or null; a non-numeric value is an error.
-fn optional_number(map: &Map<String, Value>, key: &str) -> Result<Option<f64>, Error> {
+pub(crate) fn optional_number(map: &Map<String, Value>, key: &str) -> Result<Option<f64>, Error> {
     match map.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(value) => number(value, key).map(Some),
@@ -373,7 +373,7 @@ fn optional_number(map: &Map<String, Value>, key: &str) -> Result<Option<f64>, E
 }
 
 /// The string under `key`, `None` when absent or null; a non-string value is an error.
-fn optional_string(map: &Map<String, Value>, key: &str) -> Result<Option<String>, Error> {
+pub(crate) fn optional_string(map: &Map<String, Value>, key: &str) -> Result<Option<String>, Error> {
     match map.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(value)) => Ok(Some(value.clone())),
@@ -382,17 +382,17 @@ fn optional_string(map: &Map<String, Value>, key: &str) -> Result<Option<String>
 }
 
 /// The required string stored under `key`.
-fn string(map: &Map<String, Value>, key: &str) -> Result<String, Error> {
+pub(crate) fn string(map: &Map<String, Value>, key: &str) -> Result<String, Error> {
     map.get(key).and_then(Value::as_str).map(str::to_owned).ok_or_else(|| Error::InvalidRecord(format!("`{key}` must be a string")))
 }
 
 /// The boolean under `key`; absent or non-boolean values read as false.
-fn optional_bool(map: &Map<String, Value>, key: &str) -> bool {
+pub(crate) fn optional_bool(map: &Map<String, Value>, key: &str) -> bool {
     map.get(key).and_then(Value::as_bool).unwrap_or(false)
 }
 
 /// An integral number from `value`; fractional values are an error.
-fn integer(value: &Value, what: &str) -> Result<i64, Error> {
+pub(crate) fn integer(value: &Value, what: &str) -> Result<i64, Error> {
     if let Some(value) = value.as_i64() {
         return Ok(value);
     }

@@ -128,7 +128,8 @@
   `.epru` UTF-8 text up to 8 MiB only, and the live window command
   `file.import_easyeda` starts the desktop import. Supported
   pads, routed copper, outline, silkscreen and process artwork import as a standalone
-  native board with explicit reporting or refusal for unsupported data.
+  native board with explicit reporting or refusal for unsupported data. A file with only
+  schematic pages imports as one sheet per page (symbols, wires, power symbols).
 
 ### Remaining scope
 

@@ -2298,7 +2298,10 @@ black-box inspection of a user-supplied `.epro2`/`.epru` sample. No EasyEDA
 implementation source, headers, tests or source-derived fixtures were read or
 copied. The `.epru` sample is not embedded in the repository. The `zip` crate is
 already used by PCBcraft under its MIT/Apache-2.0 license; no new third-party code
-was added for this reader beyond that dependency registration.
+was added for this reader beyond that dependency registration. The schematic import
+(`crates/easyeda/src/sch.rs`, `crates/engine/src/easyeda_import/schematic.rs`) follows the
+same sources, studied black-box on two user-supplied multi-page `.epro2` projects that are
+not committed; it reuses PCBcraft's own KiCad-import wire planning and symbol helpers.
 
 ## Shared Craft plugin host
 
