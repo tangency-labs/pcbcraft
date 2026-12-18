@@ -1,4 +1,6 @@
 //! Editor pane layout and focus presentation. The host owns views, focus and document state.
+mod strip;
+pub use strip::*;
 
 use egui::{FontId, Rect, Role, Sense, Stroke, Ui, WidgetInfo, pos2, vec2};
 
@@ -52,7 +54,7 @@ pub fn split(ui: &mut Ui, ratio: &mut f32, axis: SplitAxis) -> [Rect; 2] {
     let rect = ui.available_rect_before_wrap();
     let horizontal = axis == SplitAxis::Columns || (axis == SplitAxis::Auto && rect.width() >= 900.0);
     let extent = if horizontal { rect.width() } else { rect.height() };
-    let gap = t.space_6.min(extent);
+    let gap = t.space_12.min(extent);
     let position = |ratio: f32| (extent - gap) * ratio;
     let at = position(*ratio);
     let divider = if horizontal {
@@ -66,15 +68,11 @@ pub fn split(ui: &mut Ui, ratio: &mut f32, axis: SplitAxis) -> [Rect; 2] {
         let delta = if horizontal { response.drag_delta().x } else { response.drag_delta().y };
         *ratio = (*ratio + delta / (extent - gap)).clamp(0.25, 0.75);
     }
-    response.on_hover_cursor(if horizontal { egui::CursorIcon::ResizeHorizontal } else { egui::CursorIcon::ResizeVertical });
-    let at = position(*ratio);
-    if horizontal {
-        let x = rect.left() + at;
-        ui.painter().rect_filled(Rect::from_min_max(pos2(x, rect.top()), pos2(x + gap, rect.bottom())), 0, t.border);
-    } else {
-        let y = rect.top() + at;
-        ui.painter().rect_filled(Rect::from_min_max(pos2(rect.left(), y), pos2(rect.right(), y + gap)), 0, t.border);
+    if response.hovered() || response.dragged() {
+        let line = if horizontal { [divider.center_top(), divider.center_bottom()] } else { [divider.left_center(), divider.right_center()] };
+        ui.painter().line_segment(line, Stroke::new(2., t.accent));
     }
+    response.on_hover_cursor(if horizontal { egui::CursorIcon::ResizeHorizontal } else { egui::CursorIcon::ResizeVertical });
     split_rects(rect, *ratio, axis)
 }
 
@@ -82,7 +80,7 @@ pub fn split(ui: &mut Ui, ratio: &mut f32, axis: SplitAxis) -> [Rect; 2] {
 pub fn split_rects(rect: Rect, ratio: f32, axis: SplitAxis) -> [Rect; 2] {
     let horizontal = axis == SplitAxis::Columns || (axis == SplitAxis::Auto && rect.width() >= 900.0);
     let extent = if horizontal { rect.width() } else { rect.height() };
-    let gap = Tokens::get().space_6.min(extent);
+    let gap = Tokens::get().space_12.min(extent);
     let at = (extent - gap) * ratio;
     if horizontal {
         let x = rect.left() + at;
@@ -91,6 +89,14 @@ pub fn split_rects(rect: Rect, ratio: f32, axis: SplitAxis) -> [Rect; 2] {
         let y = rect.top() + at;
         [Rect::from_min_max(rect.min, pos2(rect.right(), y)), Rect::from_min_max(pos2(rect.left(), y + gap), rect.max)]
     }
+}
+
+/// Paint the elevated frame below the peer canvas and its controls.
+pub fn peer_card(painter: &egui::Painter, rect: Rect) {
+    let frame = crate::workspace::panel_frame(painter.ctx(), true);
+    let card = Rect::from_min_max(rect.min + vec2(0., Tokens::get().space_4), rect.max);
+    painter.add(frame.shadow.as_shape(card, frame.corner_radius));
+    painter.rect_stroke(card, frame.corner_radius, frame.stroke, egui::StrokeKind::Outside);
 }
 
 /// Height of a split pane's header, also used to keep workspace cards below it.
@@ -103,7 +109,8 @@ pub fn header_height() -> f32 {
 /// Their horizontal anchors span the host and do not move when a different pane takes focus.
 pub fn panel_area(mut area: Rect, panes: &[Rect], headers: bool, spacing: f32) -> Rect {
     if headers {
-        let top = area.top();
+        // Split panes are inset from the host. Only a later row limits card height.
+        let top = panes.iter().map(Rect::top).reduce(f32::min).unwrap_or(area.top());
         for pane in panes {
             if pane.top() > top {
                 area.max.y = area.bottom().min(pane.top() - spacing);
@@ -123,20 +130,25 @@ pub enum PaneAction {
     Detach,
     Dock,
     Close,
+    Zoom,
     Drag,
 }
 
-/// Show the current document path in a split or detached pane's header. Focus changes its
-/// underline, leaving the workspace stationary. Inset tabs retain rounded Craft corners;
-/// the host paints the canvas backdrop through the unused header space.
-/// The header consumes exactly its height, without trailing widget spacing before the canvas.
-/// Long paths elide from the left to retain the sheet name;
-/// accessibility and hover text always contain the complete path. Return a focus click and
-/// an optional view action; the close button dismisses only this pane, and native placement
-/// rows and dragging are omitted for browser hosts. A primary drag past egui's threshold returns
-/// `Drag`; the host owns the gesture, stable identities and actions applied after rendering.
-/// Detached native panes also expose a leading Dock button, independent of header length.
-pub fn pane_header(ui: &mut Ui, path: &str, focused: bool, native: bool, detached: bool) -> (bool, Option<PaneAction>) {
+/// Reserve the same band for both roles. A split's focused view uses a compact drag
+/// handle over its own grid, while peers keep a full card header.
+/// Keep the entire path accessible when the painted label is elided.
+#[allow(clippy::too_many_arguments)]
+pub fn pane_header(
+    ui: &mut Ui,
+    path: &str,
+    name: &str,
+    scope: &str,
+    focused: bool,
+    native: bool,
+    detached: bool,
+    menu: bool,
+    split: bool,
+) -> (bool, Option<PaneAction>) {
     let t = Tokens::get();
     let spacing = ui.spacing().item_spacing.y;
     ui.spacing_mut().item_spacing.y = 0.0;
@@ -146,27 +158,32 @@ pub fn pane_header(ui: &mut Ui, path: &str, focused: bool, native: bool, detache
     let measure = |text: &str| ui.painter().layout_no_wrap(text.to_owned(), font.clone(), t.text);
     let close_width = t.space_24;
     let dock_width = if native && detached { 2.0 * t.space_24 } else { 0.0 };
-    let available = (strip.width() - 2.0 * t.space_4 - 2.0 * t.space_12 - close_width - dock_width).max(0.0);
-    let mut label = path.to_owned();
+    let zoom = split && strip.width() > 150.;
+    let detach = native && !detached && strip.width() > 180.;
+    let tools = (usize::from(zoom) + usize::from(detach)) as f32 * close_width;
+    let available = (strip.width() - tools - 2.0 * t.space_4 - 2.0 * t.space_12 - close_width - dock_width).max(0.0);
+    let ground = focused && split;
+    let mut label = name.to_owned();
     if measure(&label).size().x > available {
-        for (index, _) in path.char_indices().skip(1) {
-            label = format!("…{}", &path[index..]);
+        for (index, _) in name.char_indices().skip(1) {
+            label = format!("…{}", &name[index..]);
             if measure(&label).size().x <= available {
                 break;
             }
         }
     }
     let galley = measure(&label);
-    let width = (galley.size().x + 2.0 * t.space_12 + close_width + dock_width).min(strip.width());
-    let tab = Rect::from_min_size(
-        strip.min + vec2(t.space_4, t.space_4),
-        vec2(width.min((strip.width() - 2.0 * t.space_4).max(0.0)), strip.height() - t.space_4),
-    );
-    let close_rect = Rect::from_min_max(pos2((tab.right() - close_width).max(tab.left()), tab.top()), tab.max);
+    let mut tab = Rect::from_min_max(strip.min + vec2(0., t.space_4), strip.max);
+    if ground {
+        tab.max.x = (tab.left() + galley.size().x + t.space_24 + t.space_12 + dock_width).min(strip.right() - tools - close_width).max(tab.left());
+    }
+    let actions_right = if ground { (tab.right() + tools + close_width).min(strip.right()) } else { strip.right() };
+    let controls = Rect::from_min_max(tab.min, pos2(actions_right, tab.bottom()));
+    let close_rect = Rect::from_min_max(pos2((controls.right() - close_width).max(tab.left()), tab.top()), controls.max);
     let dock_rect = Rect::from_min_max(tab.min, pos2((tab.left() + dock_width).min(close_rect.left()), tab.bottom()));
     let response = ui
         .interact(
-            Rect::from_min_max(dock_rect.right_top(), close_rect.left_bottom()),
+            Rect::from_min_max(dock_rect.right_top(), close_rect.left_bottom() - vec2(tools, 0.)),
             ui.scope_id().with("sheet_tab"),
             if native { Sense::click_and_drag() } else { Sense::click() },
         )
@@ -178,21 +195,69 @@ pub fn pane_header(ui: &mut Ui, path: &str, focused: bool, native: bool, detache
             egui::CursorIcon::Grab
         });
     response.widget_info(|| WidgetInfo::selected(Role::Button, true, focused, path));
-    let painter = ui.painter_at(tab);
-    // Keep the tab legible over either canvas, including the always-dark PCB in light mode.
-    // Reuse the shared shape for its resting surface and workspace selection/hover palette.
-    let mut palette = solidcraft_theme::Tokens::get();
-    palette.app_bar_tab_active = t.panel;
-    solidcraft_ui_kit::app_bar::tab_shape(&painter, &palette, tab, true, false);
-    palette.app_bar_tab_active = t.selected_bg;
-    palette.app_bar_hover = t.hover;
-    solidcraft_ui_kit::app_bar::tab_shape(&painter, &palette, tab, focused, response.hovered());
-    painter.galley(pos2(dock_rect.right() + t.space_12, tab.center().y - galley.size().y / 2.0), galley, t.text);
-    painter.line_segment([tab.left_bottom(), tab.right_bottom()], Stroke::new(2.0, if focused { t.accent } else { t.border }));
-    let close = solidcraft_ui_kit::icon_button_at(ui, close_rect, "close", &format!("Close view {path}"));
-    let mut action = close.on_hover_text("Close view").clicked().then_some(PaneAction::Close);
+    crate::automation::publish(ui, &response, scope);
+    let painter = ui.painter_at(strip);
+    let corners = if ground {
+        egui::CornerRadius::same((tab.height() / 2.) as u8)
+    } else {
+        egui::CornerRadius { nw: t.radius_md, ne: t.radius_md, ..Default::default() }
+    };
+    if ground {
+        painter.add(crate::workspace::panel_frame(ui.ctx(), true).shadow.as_shape(tab, corners));
+    }
+    painter.rect_filled(tab, corners, t.panel_header);
+    painter.rect_stroke(tab, corners, Stroke::new(1., t.border), egui::StrokeKind::Inside);
+    let left = dock_rect.right() + t.space_12;
+    if ground {
+        painter.circle_filled(pos2(left, tab.center().y), t.space_3, t.accent);
+    }
+    let x = if ground { left + t.space_12 } else { left };
+    ui.painter_at(response.rect).galley(pos2(x, tab.center().y - galley.size().y / 2.), galley, t.text);
+    // Keep the controls mounted as Tab moves focus off the label and between buttons.
+    let focus_key = response.id.with("actions_focused");
+    let show_actions = !ground
+        || ui.rect_contains_pointer(controls.expand(2.))
+        || response.has_focus()
+        || ui.data(|data| data.get_temp::<bool>(focus_key).unwrap_or(false));
+    let mut action = None;
+    if show_actions {
+        if ground {
+            painter.rect_filled(Rect::from_min_max(tab.right_top(), controls.max), t.radius_md, t.panel_header);
+        }
+        let close = solidcraft_ui_kit::icon_button_at(ui, close_rect, "close", &format!("Close view {path}"));
+        crate::automation::publish(ui, &close, format!("{scope}:close"));
+        let mut actions_focused = close.has_focus();
+        action = close.on_hover_text("Close view").clicked().then_some(PaneAction::Close);
+        let mut right = close_rect.left();
+        for (visible, key, label, command) in
+            [(zoom, "maximize", "Maximize pane", PaneAction::Zoom), (detach, "detach", "Detach pane", PaneAction::Detach)]
+        {
+            if !visible {
+                continue;
+            }
+            let rect = close_rect.translate(vec2(right - close_rect.right(), 0.));
+            right -= close_width;
+            let button = if key == "maximize" {
+                solidcraft_ui_kit::icon_button_at(ui, rect, "fit", label)
+            } else {
+                let r = crate::controls::glyph_target(ui, ui.scope_id().with(key), rect, label, true, false);
+                crate::menu::MenuIcon::ExternalLink.paint_sized(&painter, rect.center(), t.space_16, t, r.hovered());
+                r
+            };
+            actions_focused |= button.has_focus();
+            crate::automation::publish(ui, &button, format!("{scope}:{key}"));
+            if button.clicked() {
+                action = Some(command);
+            }
+        }
+        ui.data_mut(|data| data.insert_temp(focus_key, actions_focused));
+    }
+    if zoom && response.double_clicked() {
+        action = Some(PaneAction::Zoom);
+    }
     if dock_width > 0.0 && dock_rect.width() > t.space_8 {
         let dock = ui.interact(dock_rect, ui.scope_id().with("dock_pane"), Sense::click());
+        crate::automation::publish(ui, &dock, format!("{scope}:dock"));
         dock.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Dock in main window"));
         let ink = ui.painter_at(dock_rect);
         let button = dock_rect.shrink(t.space_3);
@@ -206,7 +271,15 @@ pub fn pane_header(ui: &mut Ui, path: &str, focused: bool, native: bool, detache
     if native && response.drag_started_by(egui::PointerButton::Primary) {
         action = Some(PaneAction::Drag);
     }
-    crate::menu::context(&response, |ui| {
+    if menu {
+        tab_menu(&response, scope, native, detached, &mut action);
+    }
+    (response.on_hover_text(path).clicked(), action)
+}
+
+/// Offer the pane header's view actions from its tab's context menu.
+fn tab_menu(response: &egui::Response, scope: &str, native: bool, detached: bool, action: &mut Option<PaneAction>) {
+    crate::menu::named_context(response, format!("{scope}:menu"), |ui| {
         let mut choices = vec![
             ("Split up", PaneAction::Split(DockSide::Top)),
             ("Split down", PaneAction::Split(DockSide::Bottom)),
@@ -222,16 +295,15 @@ pub fn pane_header(ui: &mut Ui, path: &str, focused: bool, native: bool, detache
         choices.push(("Close view", PaneAction::Close));
         for (label, choice) in choices {
             if crate::MenuItem::new(label).show(ui) {
-                action = Some(choice);
+                *action = Some(choice);
             }
         }
     });
-    (response.on_hover_text(path).clicked(), action)
 }
 
 /// The second half created by docking beside a pane, matching the equal split's orientation.
 pub fn dock_region(rect: Rect) -> Rect {
-    let gap = Tokens::get().space_6;
+    let gap = Tokens::get().space_12;
     if rect.width() >= 900.0 {
         Rect::from_min_max(pos2(rect.center().x + gap / 2.0, rect.top()), rect.max)
     } else {
