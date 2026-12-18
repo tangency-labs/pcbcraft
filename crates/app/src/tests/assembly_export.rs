@@ -245,9 +245,15 @@ fn variant_matrix_navigation_and_preview_are_read_only() {
     assert_ne!(expected[0], expected[1]);
     click_tab(&mut h, "Analyze");
     live_click(&mut h, "toolbar:Reports:Variants");
+    // At maximum zoom, panning to the footprint center can show only the gap between pads.
+    h.state_mut().views.other_mut().camera.set_zoom(1024.);
     click(&mut h, &reference);
+    h.run();
     assert!(h.state().views.active.schematic.selection.symbols.contains("symbol-2"));
-    assert!(h.state().views.view(board).unwrap().board.selection.contains("footprint-3"));
+    let view = h.state().views.view(board).unwrap();
+    assert!(view.board.selection.contains("footprint-3"));
+    let layout = h.state().session.project().unwrap().board_view(view.board.target.unwrap()).unwrap();
+    assert!(view.camera.shows(view.camera.board_selection_bounds(layout, &view.board.selection)));
     click(&mut h, "Export matrix CSV");
     let (name, bytes) = h.state().fabrication_exports.captured_file.as_ref().unwrap();
     assert_eq!(name, "Variants.csv");

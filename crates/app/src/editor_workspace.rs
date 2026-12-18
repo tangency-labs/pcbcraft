@@ -726,7 +726,8 @@ impl EditorViews {
                     view.board.zones.select(None);
                     view.board.drawing.select(None);
                     view.board.selection = board.footprints_for_selection(&all);
-                    view.camera.reveal_board(board, &view.board.selection, &[], &view.board.hidden_layers);
+                    let bounds = view.camera.board_selection_bounds(board, &view.board.selection);
+                    view.camera.request_frame(bounds);
                 }
                 _ => {}
             }
