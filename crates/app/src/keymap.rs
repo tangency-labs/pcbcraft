@@ -1707,8 +1707,22 @@ mod tests {
                 let blocked = matches!(name, "Ctrl+N" | "Ctrl+Q" | "Ctrl+L" | "Ctrl+Shift+M");
                 let cancel = matches!(
                     name,
-                    "Ctrl+O" | "Ctrl+S" | "Ctrl+Shift+S" | "Ctrl+Comma" | "Ctrl+Z" | "Ctrl+Y" | "Ctrl+Shift+Z" | "Ctrl+D" | "Ctrl+A" | "Ctrl+U"
-                        | "Alt+Backspace" | "Ctrl+Shift+X" | "Ctrl+B" | "PageUp" | "PageDown" | "Ctrl+Slash"
+                    "Ctrl+O"
+                        | "Ctrl+S"
+                        | "Ctrl+Shift+S"
+                        | "Ctrl+Comma"
+                        | "Ctrl+Z"
+                        | "Ctrl+Y"
+                        | "Ctrl+Shift+Z"
+                        | "Ctrl+D"
+                        | "Ctrl+A"
+                        | "Ctrl+U"
+                        | "Alt+Backspace"
+                        | "Ctrl+Shift+X"
+                        | "Ctrl+B"
+                        | "PageUp"
+                        | "PageDown"
+                        | "Ctrl+Slash"
                 );
                 if !blocked && (!spec.desktop_only || spec.id == FILE_SAVE) {
                     visible += 1;
@@ -1719,7 +1733,8 @@ mod tests {
                         mods.ctrl = false;
                         mods.mac_cmd = true;
                     }
-                    assert!(km.matches_key_event_with(spec.id, key, mods, MatchMode::Exact, &[], mac), "{name}");
+                    let expected = !cfg!(target_arch = "wasm32") || !blocked;
+                    assert_eq!(km.matches_key_event_with(spec.id, key, mods, MatchMode::Exact, &[], mac), expected, "{name}");
                     assert_eq!(reserved(key, mods), blocked, "{name}");
                     assert_eq!(prevent_default(key, mods, false), cancel, "{name}");
                 }

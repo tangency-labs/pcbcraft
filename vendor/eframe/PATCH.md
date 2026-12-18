@@ -7,7 +7,7 @@ compared with the original crates.io package before being carried forward.
 The package manifest retains registry dependency versions; no dependency is fetched
 from a moving Git branch. The local changes are in `src/epi.rs`,
 `src/native/epi_integration.rs`, `src/native/canvas_shortcut.rs`, `src/native/winit_integration.rs`, `src/native/wgpu_integration.rs`,
-`src/native/glow_integration.rs` and `src/web/events.rs`, plus local license
+`src/native/glow_integration.rs`, `src/lib.rs`, `src/web_shortcuts.rs` and `src/web/events.rs`, plus local license
 paths in `Cargo.toml`.
 
 PCBcraft uses immediate viewports sharing one application/session. Upstream eframe
@@ -59,6 +59,13 @@ rootless redraw/quit path, last-driver removal and arrangement restoration with 
 application tests cover modal cancellation, failed saves, outstanding file jobs
 and stale view addresses. Resource creation failure retains the native root when
 no immediate child exists; the public request documents this precondition.
+
+## Browser shortcut delivery
+
+`web_shortcuts` separates browser-owned keys from cancellable app chords and
+leaves AltGraph text to the text input path before physical-key fallback. The
+app uses the same reserved-key predicate for its hints. Recheck these policies
+against the registry test `platform_defaults_and_browser_policy_agree` on updates.
 
 ## Clipboard read completion
 

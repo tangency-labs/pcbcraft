@@ -8,6 +8,13 @@ manifest retains registry dependency versions; no dependency is fetched from a
 moving Git branch. The local changes are in `src/lib.rs` and `src/clipboard.rs`,
 plus this file.
 
+## AltGraph text
+
+Track named AltGraph (also physical Right Alt on Windows) until release or
+focus loss. Printable characters go to Text before clipboard and physical-key
+fallback, so e.g. Polish ź cannot trigger X. Recheck against the app's
+`native_alt_graph_text_reaches_the_field_without_physical_shortcuts` test on updates.
+
 ## What changed and why
 
 Upstream translates an ordinary Cmd/Ctrl+V press into `Event::Paste` only when

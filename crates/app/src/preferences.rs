@@ -1664,15 +1664,14 @@ fn shortcuts_page(ui: &mut Ui, data: &mut PageData<'_>) {
     settings::heading(ui, "Shortcuts", "The keys PCBCraft answers to. They can't be changed yet.");
     ui.collapsing("Platform defaults and limits", |ui| {
         ui.label("Windows and Linux use Ctrl. macOS uses Cmd. Browsers accept Ctrl or Cmd when the page receives the key.");
-        ui.label("Use the ribbon for Global Label and Measure in a browser. The address bar and browser profile tools can take those keys.");
+        ui.label("In a browser, use L then Scope → Global, or Inspect → Measure. The address bar and browser tools can take those shortcuts.");
         ui.label("AltGr types characters such as @, € and ł. Layouts, system shortcuts and browser extensions can change delivery.");
         ui.label("These are simulated defaults, not hardware results. Library Editors means Symbol and Footprint; courtyard is Footprint only.");
         let defaults = crate::keymap::Keymap::default();
         for spec in crate::keymap::SHORTCUTS.iter().filter(|spec| !spec.defaults.is_empty()) {
             let desktop = defaults.labels(spec.id, false, false).collect::<Vec<_>>().join(" / ");
             let mac = defaults.labels(spec.id, true, false).collect::<Vec<_>>().join(" / ");
-            let web = defaults.labels(spec.id, false, true).collect::<Vec<_>>().join(" / ");
-            let browser = if web.is_empty() {
+            let browser = if defaults.labels(spec.id, false, true).next().is_none() {
                 "unavailable"
             } else if spec.id == crate::keymap::FILE_SAVE {
                 "library export only"
