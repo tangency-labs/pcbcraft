@@ -1848,8 +1848,9 @@ fn a_net_eco_local_split_short_and_disconnected_control() {
 }
 
 /// Check that existing contracts differ from the retained base only in the compatibility
-/// cases below. For `pcb.add_tracks`, allow the `segment_widths_nm` guard and the optional
-/// `remove_loops`, `remove_vias` and `dry_run` booleans, but no other parameter drift.
+/// cases below, including optional net-class clearances. For `pcb.add_tracks`, allow the
+/// `segment_widths_nm` guard and the optional `remove_loops`, `remove_vias` and `dry_run`
+/// booleans, but no other parameter drift.
 /// The fixture starts at the `076617f63e8d` pre-relations snapshot and includes the API version 2
 /// update and `annotate.preview.options`. The zone layer selectors (#1062) raise the version to 3.
 #[test]
@@ -2065,6 +2066,7 @@ fn a_eco_compat_exact_base_command_contracts() {
             }
             // Optional zone connection settings of a net class (#304).
             crate::net_classes::CREATE | crate::net_classes::UPDATE => {
+                assert!(props.remove("clearance_to").is_some());
                 let length = json!({"type": "integer", "minimum": 10_000, "maximum": 10_000_000});
                 let thermal = json!({
                     "type": "object",
