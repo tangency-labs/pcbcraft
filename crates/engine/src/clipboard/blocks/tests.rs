@@ -2138,6 +2138,70 @@ fn insert_rejects_block_carrying_project_metadata_layout_root_net_registry_or_li
     }
 }
 
+/// Shared destination nets must not expand the preview or impose a dry-run-only validation limit.
+#[test]
+fn repeated_block_preview_and_commit_share_validation() {
+    let mut source = Session::default();
+    source.apply("project.new", &json!({"name":"Scale electrical block"})).unwrap();
+    let root = source.project().unwrap().sheet_target();
+    for index in 0..24 {
+        apply(&mut source, crate::PLACE_SYMBOL, json!({"sheet":root.id(),"definition":"resistor","x_nm":index*10*GRID_NM,"y_nm":0}));
+        let (name, style) = if index == 0 { ("COMMON".to_owned(), "global") } else { (format!("NET_{}", index % 6), "local") };
+        apply(&mut source, net_labels::ADD, json!({"sheet":root.id(),"name":name,"style":style,"x_nm":index*10*GRID_NM,"y_nm":-6*GRID_NM}));
+    }
+    let view = source.project().unwrap().for_sheet(root).unwrap();
+    let pins: Vec<_> = view.symbols().iter().map(|symbol| symbol.terminals()).collect();
+    let labels: Vec<_> = view.net_labels().iter().map(|label| label.id).collect();
+    for (pin, label) in pins.iter().zip(labels) {
+        connect(&mut source, root, WireEndpoint::Terminal(pin[0]), WireEndpoint::NetLabel(label));
+    }
+    let block_text =
+        source.execute(CAPTURE, &json!({"name":"Wired scale block","sheet":root.id(),"expected_revision":source.revision()})).unwrap()["block"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+    let mut target = Session::default();
+    target.apply("project.new", &json!({"name":"Scale electrical destination"})).unwrap();
+    let dest_root = target.project().unwrap().sheet_target();
+    for step in 0..8 {
+        apply(&mut target, INSERT, json!({"sheet":dest_root.id(),"text":block_text,"x_nm":step*60*GRID_NM,"y_nm":0}));
+    }
+
+    let watermark = target.project().unwrap().allocation_high_water();
+    let revision = target.revision();
+    let mut params = json!({"sheet":dest_root.id(),"text":block_text,"x_nm":480*GRID_NM,"y_nm":0,"expected_revision":revision,"dry_run":true});
+    let reply = target.execute(INSERT, &params).unwrap();
+    let preview = &reply["block_preview"];
+    assert!(preview.get("electrical").is_none());
+    assert_eq!(preview["references"].as_array().unwrap().len(), 24);
+    assert_eq!(preview["counts"]["wires"], 24);
+    assert_eq!(preview["counts"]["sheets"], 1);
+    target.apply(INSERT, &params).unwrap();
+    assert_eq!(target.revision(), revision);
+    assert_eq!(target.project().unwrap().allocation_high_water(), watermark);
+
+    params["dry_run"] = json!(false);
+    target.apply(INSERT, &params).unwrap();
+    let after = target.project().unwrap();
+    assert_eq!(after.components.len(), 24 * 9);
+    let actual = after.borrowed_electrical_connectivity();
+    let touched_groups = (0..actual.nets.len())
+        .filter(|&group| {
+            actual.endpoints(group).any(|end| {
+                let id = match end {
+                    WireEndpoint::Terminal(terminal) => terminal.symbol,
+                    WireEndpoint::Junction(id) | WireEndpoint::Label(id) | WireEndpoint::NetLabel(id) | WireEndpoint::SheetPin(id) => id,
+                };
+                id > watermark
+            })
+        })
+        .count();
+    // Six local nets plus the shared global COMMON net.
+    assert_eq!(touched_groups, 7);
+    assert!(actual.nets.len() > 50, "expected large untouched net population");
+}
+
 /// Minimal binary PNG header + IHDR bytes (non-UTF-8) for testing asset payload stripping and rejection.
 const TEST_PNG: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde";
 

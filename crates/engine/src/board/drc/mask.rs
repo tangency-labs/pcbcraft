@@ -15,7 +15,7 @@ use std::{collections::BTreeMap, vec::IntoIter};
 /// Gaps narrower than this are touching openings. Board coordinates are whole nanometres, so
 /// turning a part rounds the corners of abutting openings apart by a fraction of one; such a
 /// gap is below the resolution of the board and is never printable mask.
-const TOUCH_NM: f64 = 1.0;
+pub(super) const TOUCH_NM: f64 = 1.0;
 
 /// The narrowest strip found between the inspected object and one other object, with the
 /// opening of each that bounds it.

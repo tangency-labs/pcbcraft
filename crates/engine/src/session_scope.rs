@@ -2,8 +2,8 @@
 
 use crate::{
     CANCEL_BOARD_SETUP_PREVIEW, CANCEL_UPDATE, CHECK_ASSEMBLY, CHECK_DESIGN, CommandError, EXPORT_ASSEMBLY, EXPORT_FABRICATION, INSPECT_JUNCTION,
-    INSPECT_LAYER_GROUPS, PREVIEW_ASSEMBLY_PROFILE, PREVIEW_BOARD_SETUP, PREVIEW_UPDATE, Session, annotation, board, clipboard, clipboard_text,
-    command, erc,
+    INSPECT_LAYER_GROUPS, INSPECT_PAD_OPENINGS, PREVIEW_ASSEMBLY_PROFILE, PREVIEW_BOARD_SETUP, PREVIEW_UPDATE, Session, annotation, board, clipboard,
+    clipboard_text, command, erc,
     library::{check, sources},
     net_classes, netlist, nets, no_connect, parameters, part_groups, part_instances, sheet_split, sheets,
 };
@@ -129,6 +129,7 @@ pub fn is_read_command(id: &str) -> bool {
             | CHECK_ASSEMBLY
             | board::drc::capability::CHECK_CAPABILITY
             | EXPORT_FABRICATION
+            | INSPECT_PAD_OPENINGS
             | EXPORT_ASSEMBLY
             | board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING
             | board::specctra::EXPORT_SPECCTRA_DSN
