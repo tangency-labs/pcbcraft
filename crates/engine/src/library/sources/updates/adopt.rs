@@ -1,6 +1,6 @@
 //! Prepare one all-or-nothing edit for a selection of library updates that keep every connection.
 use super::{Catalog, Inventory, Key, Kind, inspect_revision};
-use crate::library::sources::ResolvedPart;
+use crate::library::sources::{ResolvedPart, symbol_digest};
 use crate::{CommandError, Project, Session, board::assignment::component_ids, part_instances::Selection, schematic::SymbolDefinition};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -112,8 +112,14 @@ fn prepare(project: &Project, catalog: &Catalog, mut ids: Vec<u64>) -> Result<(P
         };
         let drawing_changed = matches!(&replacement, Replacement::Symbol(next) | Replacement::Part(_, Some(next))
             if drawing_changed(&instance.definition, next));
-        changes.push(json!({"part_instance":instance.id(),"reference":instance.reference(),"from":key,"to":target,
-            "digest":discovery["latest_digest"],"fields":fields,"drawing_changed":drawing_changed}));
+        let mut change = json!({"part_instance":instance.id(),"reference":instance.reference(),"from":key,"to":target,
+            "digest":discovery["latest_digest"],"fields":fields,"drawing_changed":drawing_changed});
+        if let Replacement::Part(_, Some(symbol)) = &replacement {
+            // The part digest covers only the part document. Binding the redrawn symbol's content
+            // into the preview makes Apply refuse a different drawing loaded at the same address.
+            change["symbol_digest"] = json!(symbol_digest(symbol)?);
+        }
+        changes.push(change);
         replacements.insert(id, replacement);
     }
 
@@ -151,8 +157,9 @@ fn prepare(project: &Project, catalog: &Catalog, mut ids: Vec<u64>) -> Result<(P
     Ok((candidate, changes))
 }
 
-/// The symbol a newer part revision brings when it only redraws the old one, `None` when both
-/// revisions name the same exact symbol, or why the symbol change can't be adopted. A redrawn
+/// The symbol a newer part revision brings when it names a newer revision of the same symbol
+/// that only redraws it, `None` when both revisions name the same exact symbol, or why the
+/// symbol change can't be adopted. A redrawn
 /// symbol must keep every connection and all metadata, exactly as a symbol-only update must; the
 /// caller still checks that the rest of the part, its category and its footprints are unchanged.
 fn redrawn_symbol(old: &ResolvedPart, next: &ResolvedPart) -> Result<Option<Arc<SymbolDefinition>>, String> {
@@ -164,6 +171,9 @@ fn redrawn_symbol(old: &ResolvedPart, next: &ResolvedPart) -> Result<Option<Arc<
     }
     if before.library != after.library || before.id != after.id {
         return Err("The update replaces the part's symbol with a different one.".into());
+    }
+    if after.revision() <= before.revision() {
+        return Err("The update returns the part's symbol to an older revision.".into());
     }
     if let Some(reason) = before.connection_change(after) {
         return Err(format!("The update changes connections: {reason}."));

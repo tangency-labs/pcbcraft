@@ -248,13 +248,18 @@ fn available_revisions_preserves_conflicts_without_latest_fallback() {
 
 /// Pin an owning part using an exact, attributed symbol from a registered source.
 fn pinned_part_fixture() -> (Session, Documents, Key, PartDefinition) {
+    pinned_part_fixture_on(1)
+}
+
+/// Like [`pinned_part_fixture`], with the part naming the given revision of the fixture symbol.
+fn pinned_part_fixture_on(symbol_revision: u32) -> (Session, Documents, Key, PartDefinition) {
     use crate::{library::sources::part_digest, part_instances::PLACE_PART};
 
     let (mut session, mut documents, key) = fixture(2);
     let part = PartDefinition::read(
         &json!({"format":"pcbcraft-part/1","library":key.library,"id":"owned-part","revision":1,
         "name":"Pinned owning part","license":"MIT OR Apache-2.0","source":{"kind":"original","reference":"Revision query test","locator":"synthetic-native-record"},
-        "symbol":{"library":key.library,"id":key.id,"revision":1},"packages":{}})
+        "symbol":{"library":key.library,"id":key.id,"revision":symbol_revision},"packages":{}})
         .to_string(),
     )
     .unwrap();
@@ -997,6 +1002,49 @@ fn adoption_refuses_a_generic_part_whose_symbol_is_not_only_redrawn() {
         part.license = "MIT".into();
     });
     assert!(error.contains("changes part semantics or exact dependencies"), "{error}");
+}
+
+/// A part revision may not take its symbol back to an older revision, even a compatible one.
+#[test]
+fn adoption_refuses_a_generic_part_whose_symbol_goes_back_a_revision() {
+    let (mut session, mut documents, key, mut part) = pinned_part_fixture_on(2);
+    part.revision = 2;
+    part.symbol = Some(Reference { library: key.library.clone(), id: key.id.clone(), revision: 1 });
+    documents.insert("parts/owned-r2.json".into(), part.encode().unwrap());
+    session.execute(LOAD, &json!({"source":"demo","documents":documents})).unwrap();
+    let before = session.snapshot().unwrap();
+    let instance = before.components().next().unwrap().id();
+    let error = session.execute(PREVIEW_ADOPTION, &json!({"instances":[instance],"expected_revision":session.revision()})).unwrap_err();
+    assert!(error.to_string().contains("returns the part's symbol to an older revision"), "{error}");
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+}
+
+/// The reviewed preview binds the redrawn symbol's content: another compatible drawing at the
+/// same address, loaded after the preview through a new registration, makes Apply refuse.
+#[test]
+fn adoption_of_a_part_refuses_a_different_drawing_loaded_after_the_preview() {
+    let (mut session, mut documents, key, mut part) = pinned_part_fixture();
+    let drawn = |documents: &Documents, corner: &str| symbol_document(documents, |symbol| replace_first(symbol, "-2540000", corner));
+    let first = drawn(&documents, "-3810000");
+    let second = drawn(&documents, "-3048000");
+    documents.insert("symbols/later-r2.json".into(), first);
+    part.revision = 2;
+    part.symbol = Some(Reference { library: key.library.clone(), id: key.id.clone(), revision: 2 });
+    documents.insert("parts/owned-r2.json".into(), part.encode().unwrap());
+    session.execute(REMOVE, &json!({"source":"demo"})).unwrap();
+    session.execute(LOAD, &json!({"source":"demo","documents":documents})).unwrap();
+    let before = session.snapshot().unwrap();
+    let instance = before.components().next().unwrap().id();
+    let mut params = json!({"instances":[instance],"expected_revision":session.revision()});
+    let preview = session.execute(PREVIEW_ADOPTION, &params).unwrap();
+    assert_eq!(preview["changes"][0]["drawing_changed"], true);
+    session.execute(REMOVE, &json!({"source":"demo"})).unwrap();
+    documents.insert("symbols/later-r2.json".into(), second);
+    session.execute(LOAD, &json!({"source":"demo","documents":documents})).unwrap();
+    params["preview"] = preview["preview"].clone();
+    let error = session.execute(APPLY_ADOPTION, &params).unwrap_err();
+    assert!(error.to_string().contains("no longer matches the reviewed changes"), "{error}");
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
 }
 
 /// An orderable selection pins the old generic part, so even a name-only update is refused.
