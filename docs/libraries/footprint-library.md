@@ -265,6 +265,7 @@ orientation and label settings, and
 [courtyard heights and requirements](footprint-schema.md#courtyard-heights-and-required-courtyards).
 A footprint with filled silkscreen artwork uses `pcbcraft-footprint/23` instead, and one with a rule area that
 [allows pad nets](footprint-schema-v14.md#allow-the-nets-of-some-pads) uses `pcbcraft-footprint/24`.
+A [hole tolerance or press-fit](footprint-schema-v14.md#hole-tolerance-and-press-fit) uses `pcbcraft-footprint/25`.
 Existing files retain their original format
 (including historical `pcbcraft-footprint/8` for opposite-face lands,
 `pcbcraft-footprint/9` for per-layer copper or process openings,
@@ -331,6 +332,8 @@ authored fields take a new format instead: `pcbcraft-footprint/7` adds the optio
 `pcbcraft-footprint/23` is format 22 plus [filled silkscreen artwork](footprint-schema.md#filled-silkscreen-artwork), and is written only
 for a footprint that has it. `pcbcraft-footprint/24` adds rule areas that
 [allow the nets of some pads](footprint-schema-v14.md#allow-the-nets-of-some-pads) in the same way.
+`pcbcraft-footprint/25` does so for a
+[hole tolerance or press-fit](footprint-schema-v14.md#hole-tolerance-and-press-fit).
 
 Placement supplies the built-in definition ID and an explicit `mapping` object
 from symbol terminal ID to one pad-number string or a nonempty list of pad-number
