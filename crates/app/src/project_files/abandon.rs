@@ -58,6 +58,7 @@ impl ProjectFiles {
         if operation == "import_kicad"
             && let Some(cancel) = self.import_cancel.take()
         {
+            self.import_progress = None;
             cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         self.stalled.push(receiver);
@@ -67,7 +68,8 @@ impl ProjectFiles {
             "Stopped waiting for the open. The current project is unchanged."
         };
         self.completed += 1;
-        self.last = Some(Finished { operation, status: "abandoned", path: destination, error: Some(notice.to_owned()) });
+        self.last =
+            Some(Finished { operation, status: "abandoned", path: destination, error: Some(notice.to_owned()), duplicate_references: Vec::new() });
         Ok(notice.to_owned())
     }
 
