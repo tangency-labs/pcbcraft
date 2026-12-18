@@ -3310,3 +3310,5 @@ fn project_save_choices_fit_a_narrow_window() {
 #[path = "../../../vendor/eframe/src/native/canvas_shortcut.rs"]
 mod native_canvas_shortcut;
 mod schematic_pdf_export;
+#[cfg(not(target_arch = "wasm32"))]
+mod step_export_menu;

@@ -131,6 +131,8 @@ mod recovery_offer;
 mod render_workspace;
 mod schematic_pdf_export;
 #[cfg(not(target_arch = "wasm32"))]
+mod step_export_dialog;
+#[cfg(not(target_arch = "wasm32"))]
 pub use render_workspace::snapshot as board_snapshot;
 #[cfg(not(target_arch = "wasm32"))]
 pub use render_workspace::step_export;
@@ -450,6 +452,9 @@ enum Dialog {
     OutputSetup(Box<output_setup::Draft>),
     /// Sheets and print colours of a schematic PDF.
     SchematicPdf(Box<schematic_pdf_export::Edit>),
+    /// What a board assembly STEP export holds.
+    #[cfg(not(target_arch = "wasm32"))]
+    StepExport(Box<step_export_dialog::Edit>),
     BoardProperties(Box<board_properties::Edit>),
     BoardRules(Box<board_rules::Edit>),
     Rules(Box<net_class_editor::Edit>),
@@ -1294,6 +1299,10 @@ impl PcbApp {
         if MenuItem::new("Export Schematic PDF…").named("file:export_schematic_pdf").enabled(self.can_export_schematic_pdf()).show(ui) {
             self.open_schematic_pdf();
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if MenuItem::new("Export STEP…").named("file:export_step").enabled(self.can_export_step()).show(ui) {
+            self.open_step_export();
+        }
 
         menu::separator(ui);
         if MenuItem::new("Close Project").named("file:close_project").enabled(self.can_close_document()).show(ui) {
@@ -1582,6 +1591,8 @@ impl PcbApp {
             Dialog::CopyLayout(edit) => self.views.owner(edit.view),
             Dialog::ArrangeCircle(edit) => self.views.owner(edit.view),
             Dialog::SchematicPdf(edit) => self.views.owner(edit.view),
+            #[cfg(not(target_arch = "wasm32"))]
+            Dialog::StepExport(edit) => self.views.owner(edit.view),
             Dialog::StraightenTracks(edit) => self.views.owner(edit.source.view()),
             Dialog::CommandSearch(search) => search.view.and_then(|view| self.views.owner(view)),
             _ => None,
@@ -3809,6 +3820,8 @@ impl PcbApp {
             Dialog::BoardSetup(edit) => self.board_setup_dialog(ctx, edit),
             Dialog::OutputSetup(draft) => self.output_setup_dialog(ctx, draft),
             Dialog::SchematicPdf(edit) => self.schematic_pdf_dialog(ctx, edit),
+            #[cfg(not(target_arch = "wasm32"))]
+            Dialog::StepExport(edit) => self.step_export_dialog(ctx, edit),
             Dialog::BoardProperties(edit) => self.board_properties_dialog(ctx, edit),
             Dialog::BoardRules(edit) => self.board_rules_dialog(ctx, edit),
             Dialog::Rules(edit) => self.rules_dialog(ctx, edit),

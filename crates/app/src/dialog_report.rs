@@ -230,6 +230,8 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::CopyLayout(edit) => ("copy_layout", Some("Copy Layout to Matching Blocks"), owned(edit.dismiss_target())),
         Dialog::BoardSetup(_) => ("board_setup", Some("Board setup"), fixed(dialog_target!("board_setup", "cancel"))),
         Dialog::SchematicPdf(_) => ("schematic_pdf", Some("Export Schematic PDF"), fixed(dialog_target!("schematic_pdf", "cancel"))),
+        #[cfg(not(target_arch = "wasm32"))]
+        Dialog::StepExport(_) => ("step_export", Some("Export STEP"), fixed(dialog_target!("step_export", "cancel"))),
         Dialog::OutputSetup(draft) => ("output_setup", Some("Output Setup"), owned(draft.dismiss_target())),
         Dialog::BoardProperties(edit) => ("board_properties", None, owned(edit.dismiss_target())),
         Dialog::BoardRules(_) => ("board_rules", Some("Board Rules"), fixed(dialog_target!("board_rules", "cancel"))),
@@ -458,6 +460,7 @@ mod tests {
             | Dialog::BrowseRenderBoard(_)
             | Dialog::Agent { .. }
             | Dialog::FootprintModel(_)
+            | Dialog::StepExport(_)
             | Dialog::ModelImport(_) => Checked::Source,
         }
     }
