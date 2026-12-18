@@ -67,7 +67,7 @@ pub(crate) fn face_land(pad: &RectPad, side: super::user_artwork::LocalSide) -> 
             LayerFeature::Shape { land } => land.place(pad.center, &|p| p),
         },
         None => {
-            let legacy = (side == LocalSide::Opposite).then_some(pad.opposite_copper.as_ref()).flatten();
+            let legacy = (side == LocalSide::Opposite).then_some(pad.opposite_copper.as_deref()).flatten();
             Some(legacy.cloned().unwrap_or_else(|| pad.land()).place(pad.center, &|p| p))
         }
     }
@@ -597,7 +597,7 @@ mod tests {
         editor.execute(editor.revision(), Action::SetFootprintPadGroups { net_ties: ties.clone(), jumper_groups: jumpers.clone() }).unwrap();
         let snapshot = editor.snapshot();
         let definition = snapshot.footprint().unwrap();
-        assert_eq!(definition.format, super::super::definition::USER_ARTWORK_FORMAT);
+        assert_eq!(definition.format, super::super::definition::CURRENT_FORMAT);
         assert_eq!(definition.net_ties, ties);
         assert_eq!(definition.jumper_groups, jumpers);
         let reopened: Item = serde_json::from_value(serde_json::to_value(snapshot.as_ref()).unwrap()).unwrap();

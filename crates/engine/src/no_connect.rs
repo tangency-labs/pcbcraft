@@ -12,7 +12,7 @@ use std::{
     sync::Arc,
 };
 
-/// Set or remove one logical terminal or wire end's intentional no-connect state.
+/// Set or remove intentional no-connect state on one or many logical terminals or wire ends.
 pub const SET: &str = "schematic.set_no_connect";
 /// Inspect no-connect intent and its focused unconnected-pin, dangling-end and conflict diagnostics.
 pub const CHECK: &str = "schematic.check_no_connects";
@@ -110,6 +110,9 @@ pub struct Report {
     pub total_markers: usize,
     pub findings: Vec<Finding>,
     pub total_findings: usize,
+    /// How many of `total_findings` are errors, counted past the detailed list. Not serialized.
+    #[serde(skip)]
+    pub total_errors: usize,
     pub truncated: bool,
     pub wire_markers: Vec<WireMarker>,
     pub wire_findings: Vec<WireFinding>,
@@ -118,12 +121,14 @@ pub struct Report {
 impl Report {
     /// Count every finding while retaining a bounded detailed prefix for UI/MCP consumers.
     fn finding(&mut self, rule: &'static str, target: &Target, appearances: Vec<Appearance>) {
+        let severity = if rule == "unconnected_pin" { "warning" } else { "error" };
         self.total_findings += 1;
+        self.total_errors += usize::from(severity == "error");
         if self.findings.len() < MAX_FINDINGS {
             self.findings.push(Finding {
                 key: format!("{rule}/{}/{}", target.part, target.terminal),
                 rule,
-                severity: if rule == "unconnected_pin" { "warning" } else { "error" },
+                severity,
                 target: target.clone(),
                 appearances,
             });
@@ -179,6 +184,12 @@ impl Project {
         Some(Target { part: symbol.component_id(), terminal: terminal.number().into() })
     }
 
+    /// The nets of `graph`, this project's whole graph, that a wire attaches to on any sheet.
+    pub(crate) fn wired_nets(&self, graph: &crate::schematic::Connectivity) -> BTreeSet<usize> {
+        let wires = self.sheets.iter().flat_map(|sheet| sheet.wires.iter());
+        wires.flat_map(|wire| wire.terminals()).filter_map(|terminal| graph.net_index_for(terminal)).collect()
+    }
+
     /// Check current connectivity without modifying graph caches' semantic contents or authored
     /// state. A wire stub or named contact counts as a connection; repeated bare appearances
     /// alone do not. Missing/type-changed records produce findings instead of suppressing others.
@@ -186,18 +197,11 @@ impl Project {
         let mut locations = BTreeMap::new();
         let graph = self.borrowed_electrical_connectivity();
         // A shared symbol contact is a net even when it has no external connection.
-        let wired_nets: BTreeSet<_> = self
-            .sheets
-            .iter()
-            .flat_map(|sheet| sheet.wires.iter())
-            .flat_map(|wire| wire.terminals())
-            .filter_map(|terminal| graph.net_index_for(terminal))
-            .collect();
+        let wired_nets = self.wired_nets(graph);
         for sheet in self.sheets.iter() {
             let target = SheetTarget { project: self.id(), sheet: sheet.sheet_id };
-            let Some(view) = self.for_sheet(target) else { continue };
-            for symbol in view.symbols() {
-                locations.insert(symbol.ordinal, (target, symbol.clone()));
+            for symbol in sheet.symbols.iter() {
+                locations.insert(symbol.ordinal, (target, symbol));
             }
         }
         let appearances = |component, token: &str| {
@@ -221,6 +225,7 @@ impl Project {
             total_markers: 0,
             findings: Vec::new(),
             total_findings: 0,
+            total_errors: 0,
             truncated: false,
             wire_markers: Vec::new(),
             wire_findings: Vec::new(),
@@ -249,17 +254,25 @@ impl Project {
                 }
             }
             for pin in part.definition.pins() {
-                if !part.no_connects.contains_key(&pin.number)
-                    && self.effective_pin(part, pin).1 != ElectricalType::NoConnect
-                    && self.component_terminal(part.ordinal, &pin.number).is_some()
-                    && !connected(part.ordinal, &pin.number)
-                {
-                    let target = Target { part: part.id(), terminal: pin.number.clone() };
-                    report.finding(
-                        "unconnected_pin",
-                        &target,
-                        if report.findings.len() < MAX_FINDINGS { appearances(part.ordinal, &pin.number) } else { Vec::new() },
-                    );
+                if !part.no_connects.contains_key(&pin.number) && self.effective_pin(part, pin).1 != ElectricalType::NoConnect {
+                    let mut placed = false;
+                    let mut pin_connected = false;
+                    for terminal in self.component_terminals(part.ordinal, &pin.number) {
+                        placed = true;
+                        if graph.net_index_for(terminal).is_some_and(|net| wired_nets.contains(&net) || !graph.net_names(net).is_empty()) {
+                            pin_connected = true;
+                            break;
+                        }
+                    }
+                    if placed && !pin_connected {
+                        if report.findings.len() < MAX_FINDINGS {
+                            let target = Target { part: part.id(), terminal: pin.number.clone() };
+                            let positions = appearances(part.ordinal, &pin.number);
+                            report.finding("unconnected_pin", &target, positions);
+                        } else {
+                            report.total_findings += 1;
+                        }
+                    }
                 }
             }
         }
@@ -270,26 +283,38 @@ impl Project {
     }
 }
 
-impl Session {
-    /// Author/remove only validated terminal or wire-end intent at the expected revision. An unchanged
-    /// request is a no-op; incompatible retained records can always be explicitly removed.
-    pub(crate) fn set_no_connect(&mut self, params: &Value) -> Result<(), CommandError> {
-        self.check_revision(params)?;
-        let attachment =
-            Attachment::parse(&params["target"]).ok_or_else(|| CommandError::InvalidParams("Expected a part terminal or wire-end target.".into()))?;
-        if let Attachment::WireEnd(target) = attachment {
-            return self.set_wire_no_connect(&target, params);
-        }
-        let target = Target::parse(&params["target"]).ok_or_else(|| CommandError::InvalidParams("Expected a part terminal target.".into()))?;
+/// Prefix a bulk no-connect refusal with the offending target's index and value, keeping the
+/// error kind so clients can still tell a missing target from an invalid or over-limit one.
+fn name_target(error: CommandError, index: usize, value: &Value) -> CommandError {
+    let named = |message: String| format!("targets[{index}] {value}: {message}");
+    match error {
+        CommandError::InvalidParams(message) => CommandError::InvalidParams(named(message)),
+        CommandError::NotFound(message) => CommandError::NotFound(named(message)),
+        CommandError::CapExceeded(message) => CommandError::CapExceeded(named(message)),
+        other => other,
+    }
+}
+
+impl Project {
+    /// Set or clear one logical terminal's intent in this candidate, capturing the pin's current
+    /// effective electrical type when marking. Returns whether the candidate changed. Marking a
+    /// terminal that already carries intent leaves it unchanged, even when its placed appearance
+    /// is gone or its type has changed since: the record keeps its captured type and the check
+    /// keeps reporting the conflict until the mark is removed and authored again. A new mark
+    /// needs a placed appearance and room under the per-part and project marker limits;
+    /// unmarking refuses only an unknown terminal that carries no retained intent. Errors leave
+    /// the candidate unchanged.
+    fn mark_terminal(&mut self, target: &Target, marked: bool) -> Result<bool, CommandError> {
         let id = target.ordinal().ok_or_else(|| CommandError::InvalidParams("Invalid part identity.".into()))?;
-        let marked = params["marked"].as_bool().ok_or_else(|| CommandError::InvalidParams("marked must be a boolean.".into()))?;
-        let original = self.open_project()?;
-        let part = original.components.get(&id).ok_or_else(|| CommandError::NotFound("Unknown part instance.".into()))?;
+        let part = self.components.get(&id).ok_or_else(|| CommandError::NotFound("Unknown part instance.".into()))?;
+        if marked && part.no_connects.contains_key(&target.terminal) {
+            return Ok(false);
+        }
         if !marked && !part.no_connects.contains_key(&target.terminal) && !part.definition.pins().iter().any(|pin| pin.number == target.terminal) {
             return Err(CommandError::NotFound("Unknown terminal.".into()));
         }
         let expected = if marked {
-            if original.component_terminal(id, &target.terminal).is_none() {
+            if self.component_terminal(id, &target.terminal).is_none() {
                 return Err(CommandError::InvalidParams("No placed appearance of this terminal.".into()));
             }
             Some(
@@ -297,38 +322,80 @@ impl Session {
                     .pins()
                     .iter()
                     .find(|pin| pin.number == target.terminal)
-                    .map(|pin| original.effective_pin(part, pin).1)
+                    .map(|pin| self.effective_pin(part, pin).1)
                     .ok_or_else(|| CommandError::NotFound("Unknown terminal.".into()))?,
             )
         } else {
             None
         };
         if part.no_connects.get(&target.terminal).copied() == expected {
-            return Ok(());
+            return Ok(false);
         }
         if expected.is_some()
             && !part.no_connects.contains_key(&target.terminal)
-            && (part.no_connects.len() >= MAX_TERMINALS || original.no_connect_count() >= MAX_MARKERS)
+            && (part.no_connects.len() >= MAX_TERMINALS || self.no_connect_count() >= MAX_MARKERS)
         {
             return Err(CommandError::CapExceeded("No-connect marker limit reached.".into()));
         }
-        let mut project =
-            if original.layout.is_none() { original.with_board_folders(".").map_err(CommandError::InvalidParams)? } else { original.clone() };
-        if !project.has_sheet_occurrences() {
-            project = project.with_sheet_occurrences().map_err(CommandError::InvalidParams)?;
+        let part = Arc::make_mut(&mut self.components).get_mut(&id).ok_or_else(|| CommandError::NotFound("Unknown part instance.".into()))?;
+        match expected {
+            Some(electrical_type) => part.no_connects.insert(target.terminal.clone(), electrical_type),
+            None => part.no_connects.remove(&target.terminal),
+        };
+        Ok(true)
+    }
+}
+
+impl Session {
+    /// Author or remove validated terminal or wire-end intent at the expected revision, for one
+    /// `target` or a `targets` list (exactly one of the two). Every target is checked against the
+    /// accumulating candidate before anything is published, so a list is one revision and one
+    /// undo step, and any refusal leaves the project and revision unchanged. A list refusal
+    /// names the zero-based index and value of the offending target. Targets already in the
+    /// requested state, including repeats within the list, are left unchanged; a request that
+    /// changes nothing is a no-op. Incompatible retained records can always be explicitly removed.
+    pub(crate) fn set_no_connect(&mut self, params: &Value) -> Result<(), CommandError> {
+        self.check_revision(params)?;
+        let marked = params["marked"].as_bool().ok_or_else(|| CommandError::InvalidParams("marked must be a boolean.".into()))?;
+        let (targets, listed) = match (params.get("target"), params.get("targets")) {
+            (Some(target), None) => (std::slice::from_ref(target), false),
+            (None, Some(Value::Array(targets))) if !targets.is_empty() && targets.len() <= MAX_MARKERS => (targets.as_slice(), true),
+            (None, Some(_)) => return Err(CommandError::InvalidParams(format!("targets must list 1 to {MAX_MARKERS} targets."))),
+            _ => return Err(CommandError::InvalidParams("Give exactly one of target or targets.".into())),
+        };
+        let original = self.open_project()?;
+        let mut candidate = original.clone();
+        let (mut changed, mut pins_changed) = (false, false);
+        for (index, value) in targets.iter().enumerate() {
+            let applied = Attachment::parse(value)
+                .ok_or_else(|| CommandError::InvalidParams("Expected a part terminal or wire-end target.".into()))
+                .and_then(|attachment| match attachment {
+                    Attachment::Pin(target) => candidate.mark_terminal(&target, marked).inspect(|&pin| pins_changed |= pin),
+                    Attachment::WireEnd(target) => candidate.mark_wire_end(&target, marked),
+                });
+            changed |= applied.map_err(|error| if listed { name_target(error, index, value) } else { error })?;
         }
-        let part = Arc::make_mut(&mut project.components).get_mut(&id).ok_or_else(|| CommandError::NotFound("Unknown part instance.".into()))?;
-        if let Some(electrical_type) = expected {
-            part.no_connects.insert(target.terminal, electrical_type);
-        } else {
-            part.no_connects.remove(&target.terminal);
+        if !changed {
+            return Ok(());
         }
-        self.change(project)
+        if pins_changed {
+            if candidate.layout.is_none() {
+                candidate = candidate.with_board_folders(".").map_err(CommandError::InvalidParams)?;
+            }
+            if !candidate.has_sheet_occurrences() {
+                candidate = candidate.with_sheet_occurrences().map_err(CommandError::InvalidParams)?;
+            }
+        }
+        self.change(candidate)
     }
 
-    /// Return one source-revision-qualified focused check through the normal shared query path.
+    /// Return one source-revision-qualified focused check through the shared ERC rule registry.
+    /// Only the no-connect rule runs, and the response keeps its original shape and keys.
     pub(crate) fn no_connect_report(&self) -> Result<Value, CommandError> {
-        Ok(json!({"revision": self.revision(), "no_connect_check": self.open_project()?.check_no_connects(self.revision())}))
+        let crate::erc::RuleResult::NoConnectCheck(check) = crate::erc::NO_CONNECT.evaluate(self.open_project()?, self.revision()) else {
+            return Err(CommandError::Unavailable("the no-connect rule returned another kind of report".into()));
+        };
+        Ok(json!({"revision": self.revision(), "no_connect_check": check}))
     }
 }
 

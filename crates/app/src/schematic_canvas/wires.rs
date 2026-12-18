@@ -3,7 +3,7 @@ use pcbcraft_chrome::{Tokens, theme};
 use pcbcraft_engine::{
     Project,
     nets::Appearance,
-    schematic::{Point, SymbolPlacement, WireEndpoint, orthogonal_path},
+    schematic::{Point, SymbolPlacement, Wire, WireEndpoint, orthogonal_path},
     wire::{Anchor, Reshape},
 };
 
@@ -12,7 +12,9 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 mod departure;
+mod preview_cache;
 mod targets;
+pub(crate) use preview_cache::{PreviewCache, PreviewKey};
 
 #[cfg(test)]
 mod tests;
@@ -20,6 +22,17 @@ mod tests;
 /// Extra screen-space width painted on each side of emphasized wire ink. Because strokes are
 /// screen-space, the outline stays visible at every zoom level.
 const EMPHASIS_HALO: f32 = 2.0;
+
+/// Keep a quarter-width active border on each side at every zoom, with a screen-space
+/// visibility floor so antialiasing cannot consume the selection cue at overview scale.
+fn active_outline_width(width: f32) -> f32 {
+    width + 2.0 * (width * 0.25).max(2.0)
+}
+
+/// Resolve the saved net ink independently of selection or cross-probe emphasis.
+fn wire_color(appearance: Option<&Appearance>) -> Color32 {
+    appearance.and_then(|appearance| appearance.color).map_or(Tokens::drawing().schematic_wire, |rgb| Color32::from_rgb(rgb[0], rgb[1], rgb[2]))
+}
 
 /// The derived wire appearance map for one snapshot, shared by `Rc` so a cache hit copies only a
 /// reference, never the project-wide map.
@@ -244,7 +257,15 @@ pub(super) fn marker_drag(project: &Project, marker: pcbcraft_engine::no_connect
 /// junctions, then an interior corner, then a leg, each within the pin hit radius (the wire
 /// stroke radius for legs). Pins can't be dragged off their parts, so terminal ends grab
 /// nothing. `origin` is the snapped press point. `None` when nothing of that wire is there.
-pub(super) fn reshape_at(project: &Project, camera: &Camera, rect: Rect, wire: &str, pointer: Pos2, origin: Point) -> Option<ReshapeDrag> {
+pub(super) fn reshape_at(
+    project: &Project,
+    camera: &Camera,
+    rect: Rect,
+    wire: &str,
+    pointer: Pos2,
+    origin: Point,
+    appearances: &Appearances,
+) -> Option<ReshapeDrag> {
     let found = project.wires().iter().find(|candidate| candidate.id() == wire)?;
     let route = project.wire_path(found);
     let near = |point: Point| camera.screen(point, rect).distance(pointer) <= theme::SCHEMATIC_HANDLE_HIT_RADIUS;
@@ -260,7 +281,7 @@ pub(super) fn reshape_at(project: &Project, camera: &Camera, rect: Rect, wire: &
     if let Some(&corner) = route.get(1..route.len().saturating_sub(1)).unwrap_or_default().iter().find(|&&corner| near(corner)) {
         return Some(drag(Reshape::Corner { wire: wire.to_owned(), at: corner }, corner, None));
     }
-    let leg = leg_at(project, camera, rect, pointer, 0).filter(|leg| leg.wire == wire)?;
+    let leg = leg_at(project, camera, rect, pointer, 0, appearances).filter(|leg| leg.wire == wire)?;
     let (a, b) = (leg.route[leg.leg], leg.route[leg.leg + 1]);
     let at = leg.inside();
     let constraint = (!project.wire_moves_freely(wire)).then_some(a.y_nm == b.y_nm);
@@ -320,7 +341,7 @@ pub(super) fn paint_handles(
     wire: &str,
     paper: pcbcraft_chrome::paper::Appearance,
 ) {
-    let tokens = Tokens::get();
+    let tokens = Tokens::drawing();
     let Some(found) = project.wires().iter().find(|candidate| candidate.id() == wire) else {
         return;
     };
@@ -343,16 +364,24 @@ pub(super) fn paint_handles(
 /// order: a wider underlay, then the ink itself. A wire matching its background must use an
 /// underlay that differs from its ink, even when both match the theme's text color.
 fn emphasis_strokes(color: Color32, width: f32) -> [(f32, Color32); 2] {
-    let text = Tokens::get().text;
+    let text = Tokens::drawing().text;
     let outline = if text == color { if egui::Rgba::from(color).intensity() < 0.18 { Color32::WHITE } else { Color32::BLACK } } else { text };
     [(width + 2.0 * EMPHASIS_HALO, outline), (width, color)]
 }
 
-/// Whether `color` equals either surface a schematic wire can be drawn on. A route may cross the
-/// canvas/paper boundary, so checking both the canvas and the paper fill covers every portion; with
-/// a uniform paper [`Appearance::fill`] is the canvas, making this a single comparison.
+/// Whether `color` equals any surface a schematic wire can be drawn on: the canvas, the paper
+/// fill, or the surround outside a sheet's page. A route may cross the page edge, so checking all
+/// three covers every portion. Under a shared theme the surround differs from the canvas even on a
+/// uniform page, so a wire matching only the surround still needs its underlay.
 fn matches_any_surface(color: Color32, paper: pcbcraft_chrome::paper::Appearance) -> bool {
-    color == paper.canvas || color == paper.fill()
+    color == paper.canvas || color == paper.fill() || color == paper.surround
+}
+
+/// The wider stroke to paint under unselected `ink` that matches a surface it may cross, by the
+/// rule for wires ([`matches_any_surface`]), or `None` when the ink needs no cue.
+pub(crate) fn surface_underlay(ink: Stroke, paper: pcbcraft_chrome::paper::Appearance) -> Option<Stroke> {
+    let [(width, outline), _] = emphasis_strokes(ink.color, ink.width);
+    matches_any_surface(ink.color, paper).then(|| Stroke::new(width, outline))
 }
 
 /// Paint a model-space polyline with the emphasis underlay and ink from [`emphasis_strokes`].
@@ -362,13 +391,46 @@ fn paint_emphasized(painter: &Painter, rect: Rect, camera: &Camera, points: Vec<
     paint_stroke(painter, rect, camera, points, Stroke::new(ink_width, ink_color));
 }
 
-/// Count the wire ends on each junction. One end is a free point, two read as one continuous
-/// route and three or more are drawn as a junction dot.
-pub(super) fn junction_ends(project: &Project) -> std::collections::BTreeMap<u64, usize> {
+/// Scale nominal net width with the drawing, retaining a subpixel visibility floor at overview
+/// zoom. A saved width is in hundredths of a point at the camera's 100% drawing scale.
+fn wire_width(camera: &Camera, appearance: Option<&Appearance>) -> f32 {
+    let nominal = appearance
+        .and_then(|appearance| appearance.width_cp)
+        .map_or(f32::from(pcbcraft_engine::nets::DEFAULT_WIDTH_CP) / 100.0, |cp| f32::from(cp) / 100.0);
+    (nominal * camera.zoom()).max(0.75)
+}
+
+/// Size the dot from the visible wire width at every zoom level.
+fn junction_radius(width: f32) -> f32 {
+    let emphasis = (width * 0.75).min(1.25);
+    width * theme::SCHEMATIC_JUNCTION_RADIUS_RATIO + emphasis
+}
+
+/// Outline active wires without changing their saved ink or width. A surface-colored cue gets
+/// a contrasting fallback, while its border remains thin relative to the wire itself.
+fn paint_active(
+    painter: &Painter,
+    rect: Rect,
+    camera: &Camera,
+    points: Vec<Point>,
+    ink: Stroke,
+    outline: Color32,
+    paper: pcbcraft_chrome::paper::Appearance,
+) {
+    let outline = if matches_any_surface(outline, paper) { emphasis_strokes(outline, ink.width)[0].1 } else { outline };
+    paint_stroke(painter, rect, camera, points.clone(), Stroke::new(active_outline_width(ink.width), outline));
+    paint_stroke(painter, rect, camera, points, ink);
+}
+
+/// Count the wire ends on each junction and retain one wire to resolve the net's appearance.
+/// One end is a free point, two read as a continuous route and three or more get a dot.
+pub(super) fn junction_ends(project: &Project) -> std::collections::BTreeMap<u64, (usize, &Wire)> {
     let mut ends = std::collections::BTreeMap::new();
-    for endpoint in project.wires().iter().flat_map(|wire| wire.endpoints()) {
-        if let WireEndpoint::Junction(id) = endpoint {
-            *ends.entry(id).or_default() += 1;
+    for wire in project.wires() {
+        for endpoint in wire.endpoints() {
+            if let WireEndpoint::Junction(id) = endpoint {
+                ends.entry(id).and_modify(|(count, _)| *count += 1).or_insert((1, wire));
+            }
         }
     }
     ends
@@ -378,13 +440,11 @@ pub(super) fn junction_ends(project: &Project) -> std::collections::BTreeMap<u64
 /// KiCad, a free point on one wire end is unconnected and drawn as a small open square; where two
 /// wire ends meet the route reads as continuous, so nothing is drawn; three or more get a filled
 /// junction dot.
-/// Local selection takes precedence over a counterpart highlight for the ink color; neither changes
-/// connectivity. A selected or highlighted wire gets the contrasting underlay from
-/// [`emphasis_strokes`] beneath its ink, so it stays distinguishable even when a net color matches
-/// the theme's selection accent and its drawn width is already the maximum. A plain wire whose saved
-/// color matches either resolved surface gets the same underlay, including when its route crosses
-/// the canvas/paper boundary (see [`matches_any_surface`]), so no portion disappears into the
-/// background in any paper mode.
+/// Local selection takes precedence over a counterpart highlight for the thin outline color;
+/// neither changes connectivity or replaces the wire's saved ink and thickness.
+/// Ink matching any resolved surface (canvas, paper or surround) gets a contrasting underlay,
+/// including when its route crosses the page edge (see [`matches_any_surface`]), so no portion
+/// disappears into the background in any paper mode.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn paint(
     painter: &Painter,
@@ -398,7 +458,7 @@ pub(super) fn paint(
     appearances: &Appearances,
     paper: pcbcraft_chrome::paper::Appearance,
 ) {
-    let tokens = Tokens::get();
+    let tokens = Tokens::drawing();
     let preview =
         moved.map(|(symbol, point)| (symbol.terminals(), symbol.unit_definition().pin_positions(point, symbol.turns(), symbol.is_mirrored())));
     let position = |endpoint| {
@@ -418,23 +478,23 @@ pub(super) fn paint(
         let override_ = appearances.get(&wire.id());
         let is_selected = selected.contains(&wire.id());
         let is_highlighted = highlighted.contains(&wire.id()) || net.is_some_and(|net| net.contains(&wire.endpoints()[0]));
-        let color = if is_selected {
-            tokens.accent
-        } else if is_highlighted {
-            tokens.schematic_highlight
-        } else if let Some(appearance) = override_.and_then(|appearance| appearance.color) {
-            Color32::from_rgb(appearance[0], appearance[1], appearance[2])
-        } else {
-            tokens.schematic_wire
-        };
-        // A drawn width is a screen-space stroke, so it stays readable at every zoom level.
-        let width =
-            override_.and_then(|appearance| appearance.width_cp).map_or(theme::SCHEMATIC_SYMBOL_STROKE, |width_cp| f32::from(width_cp) / 100.0);
+        let color = wire_color(override_);
+        let width = wire_width(camera, override_);
         let route = pcbcraft_engine::wire::wire_path(wire, from, to);
-        // A routed wire can cross the canvas/paper boundary; match against both resolved surfaces
-        // so no portion can vanish into a same-coloured background.
+        // A routed wire can cross the page edge; match against every resolved surface so no
+        // portion can vanish into a same-coloured background.
         let matches_surface = matches_any_surface(color, paper);
-        if is_selected || is_highlighted || matches_surface {
+        if is_selected || is_highlighted {
+            paint_active(
+                painter,
+                rect,
+                camera,
+                route,
+                Stroke::new(width, color),
+                if is_selected { tokens.accent } else { tokens.schematic_highlight },
+                paper,
+            );
+        } else if matches_surface {
             paint_emphasized(painter, rect, camera, route, color, width);
         } else {
             paint_stroked_route(painter, rect, camera, route, color, width);
@@ -443,17 +503,30 @@ pub(super) fn paint(
     let ends = junction_ends(project);
     for (id, point) in project.junctions() {
         let pos = camera.screen(point, rect);
-        if !rect.contains(pos) {
-            continue;
-        }
-        match ends.get(&id).copied().unwrap_or_default() {
-            2 => {}
-            0 | 1 if !project.net_labels().iter().any(|label| label.style.contact() && label.at == point) => {
-                paint_dangling(painter, pos, tokens.schematic_wire)
+        match ends.get(&id).copied() {
+            Some((2, _)) => {}
+            // A wire ending on a bus entry is not dangling; the entry draws its own open end.
+            None | Some((1, _)) => {
+                if rect.contains(pos)
+                    && !project.net_labels().iter().any(|label| label.style.contact() && label.at == point)
+                    && !project.bus_entry_wire_ends().any(|end| end == point)
+                {
+                    paint_dangling(painter, pos, tokens.schematic_wire);
+                }
             }
-            0 | 1 => {}
-            _ => {
-                painter.circle_filled(pos, theme::SCHEMATIC_JUNCTION_RADIUS, tokens.schematic_wire);
+            Some((_, wire)) => {
+                let appearance = (!appearances.is_empty()).then(|| appearances.get(&wire.id())).flatten();
+                let ink = Stroke::new(wire_width(camera, appearance), wire_color(appearance));
+                let radius = junction_radius(ink.width);
+                let underlay = surface_underlay(ink, paper);
+                let outer_radius = underlay.map_or(radius, |stroke| radius + (stroke.width - ink.width) / 2.0);
+                if !rect.expand(outer_radius).contains(pos) {
+                    continue;
+                }
+                if let Some(underlay) = underlay {
+                    painter.circle_filled(pos, outer_radius, underlay.color);
+                }
+                painter.circle_filled(pos, radius, ink.color);
             }
         }
     }
@@ -471,8 +544,13 @@ pub(crate) struct LegTarget {
     pub(crate) split: Option<Point>,
     /// Whether the captured leg has a corner, pin or shared junction that Break can release.
     pub(crate) breakable: bool,
+    /// The junction this leg ends at, and where, when enough wire ends meet there for Detach
+    /// Branch. If both ends of a one-leg wire qualify, the end nearer the click.
+    pub(crate) junction: Option<(u64, Point)>,
     /// The revision the menu was opened at; an edit after another change is refused.
     pub(crate) revision: u64,
+    /// Chosen in the Detach Branch dialog: its junction end is painted as the end that comes free.
+    pub(crate) detaching: bool,
 }
 
 impl LegTarget {
@@ -491,7 +569,38 @@ impl LegTarget {
         if hits.next().is_some() || route.contains(&at) {
             return None;
         }
-        Some(Self { wire: wire.to_owned(), route, leg, split: Some(at), breakable: project.wire_segment_can_break(wire, at), revision })
+        Some(Self {
+            wire: wire.to_owned(),
+            route,
+            leg,
+            split: Some(at),
+            breakable: project.wire_segment_can_break(wire, at),
+            junction: None,
+            revision,
+            detaching: false,
+        })
+    }
+
+    /// The leg of `wire` that ends at `junction`, marked as the branch the Detach Branch dialog
+    /// will release. None when the wire is missing or does not end there.
+    pub(crate) fn at_junction(project: &Project, wire: &str, junction: u64, revision: u64) -> Option<Self> {
+        let found = project.wires().iter().find(|candidate| candidate.id() == wire)?;
+        let route = project.wire_path(found);
+        let last_leg = route.len().checked_sub(2)?;
+        let end = found.endpoints().iter().position(|endpoint| *endpoint == WireEndpoint::Junction(junction))?;
+        let (leg, point) = if end == 0 { (0, *route.first()?) } else { (last_leg, *route.last()?) };
+        let (a, b) = (*route.get(leg)?, *route.get(leg + 1)?);
+        let midpoint = Point { x_nm: a.x_nm + (b.x_nm - a.x_nm) / 2, y_nm: a.y_nm + (b.y_nm - a.y_nm) / 2 };
+        Some(Self {
+            wire: wire.to_owned(),
+            breakable: project.wire_segment_can_break(wire, midpoint),
+            route,
+            leg,
+            split: None,
+            junction: Some((junction, point)),
+            revision,
+            detaching: true,
+        })
     }
 
     /// A point strictly inside the leg, naming it for Break and Delete Segment. Legs join grid points, so
@@ -504,20 +613,35 @@ impl LegTarget {
 
 /// Paint only the selected leg at its validated movement offset, including both axes for
 /// a detached piece. The rest keeps ordinary ink so Delete's scope is visible before use. The
-/// accent leg is a narrower stroke of the same color as a selected wire, so it gets the same
-/// contrasting underlay to stay visible when the wire's net color is also the accent.
-pub(super) fn paint_selected_leg(painter: &Painter, rect: Rect, camera: &Camera, leg: &LegTarget, offset: Point) {
+/// accent leg outlines the wire's saved ink and width just like a whole-wire selection. A leg
+/// chosen in the Detach Branch dialog also marks its junction end as the end that comes free.
+pub(super) fn paint_selected_leg(
+    painter: &Painter,
+    rect: Rect,
+    camera: &Camera,
+    leg: &LegTarget,
+    offset: Point,
+    appearances: &Appearances,
+    paper: pcbcraft_chrome::paper::Appearance,
+) {
     let points =
         leg.route[leg.leg..=leg.leg + 1].iter().map(|point| Point { x_nm: point.x_nm + offset.x_nm, y_nm: point.y_nm + offset.y_nm }).collect();
-    paint_emphasized(painter, rect, camera, points, Tokens::get().accent, 2.0 * theme::SCHEMATIC_SYMBOL_STROKE);
+    let appearance = appearances.get(&leg.wire);
+    paint_active(painter, rect, camera, points, Stroke::new(wire_width(camera, appearance), wire_color(appearance)), Tokens::drawing().accent, paper);
+    if leg.detaching
+        && let Some((_, point)) = leg.junction
+    {
+        let at = Point { x_nm: point.x_nm + offset.x_nm, y_nm: point.y_nm + offset.y_nm };
+        paint_dangling(painter, camera.screen(at, rect), Tokens::drawing().accent);
+    }
 }
 
 /// Find the wire leg nearest the pointer, within the wire hit radius, and the grid point on it
 /// where Slice would split: the snapped pointer projected onto the leg, kept away from the
 /// route's two ends. A split point at a leg's end uses that corner if it is inside the route.
 /// Returns `None` off every wire.
-pub(super) fn leg_at(project: &Project, camera: &Camera, rect: Rect, pointer: Pos2, revision: u64) -> Option<LegTarget> {
-    let id = at(project, camera, rect, pointer)?;
+pub(super) fn leg_at(project: &Project, camera: &Camera, rect: Rect, pointer: Pos2, revision: u64, appearances: &Appearances) -> Option<LegTarget> {
+    let id = at(project, camera, rect, pointer, appearances)?;
     let wire = project.wires().iter().find(|wire| wire.id() == id)?;
     let route = project.wire_path(wire);
     let leg = route
@@ -537,7 +661,31 @@ pub(super) fn leg_at(project: &Project, camera: &Camera, rect: Rect, pointer: Po
     let split = (!ends.contains(&Some(on_leg))).then_some(on_leg);
     let midpoint = Point { x_nm: a.x_nm + (b.x_nm - a.x_nm) / 2, y_nm: a.y_nm + (b.y_nm - a.y_nm) / 2 };
     let breakable = project.wire_segment_can_break(&id, midpoint);
-    Some(LegTarget { wire: id, route, leg, split, breakable, revision })
+    let junction = junction_end(project, wire.endpoints(), &route, leg, |point| camera.screen(point, rect).distance_sq(pointer));
+    Some(LegTarget { wire: id, route, leg, split, breakable, junction, revision, detaching: false })
+}
+
+/// The junction at an end of `route` that leg `leg` touches, where at least
+/// [`pcbcraft_engine::wire::MIN_DETACH_BRANCHES`] wire ends meet, with its point. When both ends
+/// qualify, the one with the smaller `distance` wins.
+fn junction_end(
+    project: &Project,
+    endpoints: [WireEndpoint; 2],
+    route: &[Point],
+    leg: usize,
+    distance: impl Fn(Point) -> f32,
+) -> Option<(u64, Point)> {
+    let last_leg = route.len().checked_sub(2);
+    let [from, to] = endpoints;
+    let ends = [(leg == 0, from, route.first()), (Some(leg) == last_leg, to, route.last())];
+    ends.into_iter()
+        .filter_map(|(touches, endpoint, point)| match (touches, endpoint, point) {
+            (true, WireEndpoint::Junction(id), Some(point)) if project.junction_degree(id) >= pcbcraft_engine::wire::MIN_DETACH_BRANCHES => {
+                Some((id, *point))
+            }
+            _ => None,
+        })
+        .min_by(|a, b| distance(a.1).total_cmp(&distance(b.1)))
 }
 
 /// Two selected wires and the crossing their group menu offers to join, captured when the menu
@@ -605,12 +753,13 @@ fn describe_join(report: &serde_json::Value) -> String {
 /// Preview a hovered Join at Crossing: both routes in the accent colour and the junction dot
 /// the edit will add.
 pub(super) fn paint_join_preview(painter: &Painter, rect: Rect, camera: &Camera, join: &JoinTarget) {
-    let tokens = Tokens::get();
+    let tokens = Tokens::drawing();
+    let width = wire_width(camera, None);
     for route in &join.routes {
-        paint_emphasized(painter, rect, camera, route.clone(), tokens.accent, 2.0 * theme::SCHEMATIC_SYMBOL_STROKE);
+        paint_emphasized(painter, rect, camera, route.clone(), tokens.accent, width);
     }
     if let Some(at) = join.at {
-        painter.circle_filled(camera.screen(at, rect), theme::SCHEMATIC_JUNCTION_RADIUS, tokens.accent);
+        painter.circle_filled(camera.screen(at, rect), junction_radius(width), tokens.accent);
     }
 }
 
@@ -623,11 +772,12 @@ fn distance_sq(pointer: Pos2, a: Pos2, b: Pos2) -> f32 {
 
 /// What the hovered row of a wire's menu will change: the whole route or one leg in the error
 /// colour for deletion, a ring where Slice will split it, or the leg in the accent colour with
-/// unconnected-end squares where Break will separate it. With no row hovered, the leg under the
+/// unconnected-end squares where Break will separate it, or at the junction Detach Branch will
+/// leave. With no row hovered, the leg under the
 /// click is drawn in the accent colour. Previews use a heavier stroke and the same contrasting
 /// underlay as selection, so they stand out from a wire styled with that accent or error colour.
 pub(super) fn paint_leg_preview(painter: &Painter, rect: Rect, camera: &Camera, target: &LegTarget, hovered: Option<super::WireAction>) {
-    let tokens = Tokens::get();
+    let tokens = Tokens::drawing();
     let paint_route = |painter: &Painter, rect: Rect, camera: &Camera, points: Vec<Point>, color: Color32| {
         paint_emphasized(painter, rect, camera, points, color, 2.0 * theme::SCHEMATIC_SYMBOL_STROKE);
     };
@@ -646,6 +796,12 @@ pub(super) fn paint_leg_preview(painter: &Painter, rect: Rect, camera: &Camera, 
         Some(super::WireAction::Break) => {
             paint_route(painter, rect, camera, leg.clone(), tokens.accent);
             for point in leg {
+                paint_dangling(painter, camera.screen(point, rect), tokens.accent);
+            }
+        }
+        Some(super::WireAction::DetachBranch) => {
+            paint_route(painter, rect, camera, leg, tokens.accent);
+            if let Some((_, point)) = target.junction {
                 paint_dangling(painter, camera.screen(point, rect), tokens.accent);
             }
         }
@@ -677,6 +833,10 @@ pub(super) fn pick(
         let point = target.and_then(|anchor| anchor.position(project)).unwrap_or_else(|| {
             if painter.ctx().input(|input| input.modifiers.ctrl) { camera.unsnapped(pointer, rect) } else { camera.snap(pointer, rect) }
         });
+        if target.is_none() && (source_body_at(project, camera, rect, pointer) || source_body_at(project, camera, rect, camera.screen(point, rect))) {
+            painter.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
+            return None;
+        }
         let allowed =
             target.is_none_or(|anchor| draft.target_cache.borrow_mut().get(project, revision, camera, rect).connection_allowed(project, anchor));
         if allowed {
@@ -706,11 +866,20 @@ pub(super) fn preview(
     auto_heal: bool,
     revision: u64,
 ) -> Option<Anchor> {
-    let tokens = Tokens::get();
+    let tokens = Tokens::drawing();
     let mut cache = draft.target_cache.borrow_mut();
     let targets = cache.get(project, revision, camera, rect);
     let snap_to_grid = !painter.ctx().input(|input| input.modifiers.ctrl);
-    let target = pointer.filter(|pos| rect.contains(*pos)).and_then(|at| targets.anchor(camera, rect, at, None, snap_to_grid));
+    let target = pointer.filter(|pos| rect.contains(*pos)).and_then(|at| {
+        let anchor = targets.anchor(camera, rect, at, None, snap_to_grid)?;
+        // Real pins and existing wire contacts keep priority, even if drawn over a source.
+        if matches!(anchor, Anchor::Free(point) if source_body_at(project, camera, rect, at)
+            || source_body_at(project, camera, rect, camera.screen(point, rect)))
+        {
+            return None;
+        }
+        Some(anchor)
+    });
     if let Some(from) = start.and_then(|anchor| anchor.position(project))
         && let Some(to) = target.and_then(|anchor| anchor.position(project))
         && let Some(path) = draft.path(from, to, auto_heal)
@@ -733,6 +902,14 @@ pub(super) fn preview(
         paint_pin(painter, pos, if active { tokens.schematic_wire } else { tokens.canvas_ink });
     }
     target
+}
+
+/// Detect a simulation source body so a wire cannot start from its decorative strokes.
+fn source_body_at(project: &Project, camera: &Camera, rect: Rect, pointer: Pos2) -> bool {
+    project.symbols().iter().any(|symbol| {
+        symbol.definition.simulation.as_ref().is_some_and(|binding| binding.model.is_source())
+            && super::symbol_contains(symbol, camera.screen(symbol.position, rect), camera.unit_step(), pointer)
+    })
 }
 
 /// Project visible targets for drawing/dragging. A named marker takes priority at an exact
@@ -846,19 +1023,21 @@ pub(super) fn node_at(project: &Project, camera: &Camera, rect: Rect, pointer: P
 /// Mark a validated attachment destination using the same pin ring as the wire drawing tool.
 pub(super) fn paint_attachment(painter: &Painter, rect: Rect, project: &Project, camera: &Camera, target: Anchor) {
     if let Some(point) = target.position(project) {
-        paint_pin(painter, camera.screen(point, rect), Tokens::get().accent);
+        paint_pin(painter, camera.screen(point, rect), Tokens::drawing().accent);
     }
 }
 
-/// Return the closest wire stroke under the pointer, leaving symbol picking to the caller.
-pub(super) fn at(project: &Project, camera: &Camera, rect: Rect, pointer: Pos2) -> Option<String> {
+/// Return the closest centerline within the visible stroke or minimum picking tolerance.
+/// Reuse the canvas appearance map so wide-wire picking does not rebuild connectivity.
+pub(super) fn at(project: &Project, camera: &Camera, rect: Rect, pointer: Pos2, appearances: &Appearances) -> Option<String> {
     project
         .wires()
         .iter()
         .filter_map(|wire| {
             let points: Vec<_> = project.wire_path(wire).into_iter().map(|point| camera.screen(point, rect)).collect();
             let distance = points.windows(2).map(|pair| distance_sq(pointer, pair[0], pair[1])).min_by(f32::total_cmp)?;
-            (distance < theme::SCHEMATIC_WIRE_HIT_RADIUS.powi(2)).then(|| (distance, wire.id()))
+            let radius = theme::SCHEMATIC_WIRE_HIT_RADIUS.max(wire_width(camera, appearances.get(&wire.id())) / 2.0);
+            (distance <= radius.powi(2)).then(|| (distance, wire.id()))
         })
         .min_by(|a, b| a.0.total_cmp(&b.0))
         .map(|(_, id)| id)

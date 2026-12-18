@@ -1,0 +1,478 @@
+{
+  "format": "pcbcraft-board/59",
+  "setup": {
+    "layers": [
+    {"id":"01bd08e0-ea68-451d-8521-b7f9e1ea0853","name":"Front paste","purpose":"paste","side":"front"}
+
+    ,
+    {"id":"19573c5e-31c5-4b87-b5d7-6e029cd79664","name":"Top","purpose":"copper","side":"front"}
+
+    ,
+    {"id":"3f8d7588-62bd-4269-8232-aa22dfad82a5","name":"Front fabrication","purpose":"fabrication","side":"front"}
+
+    ,
+    {"id":"5958de15-a6f7-4cf0-80e6-f58e1aec5589","name":"Back mask","purpose":"mask","side":"back"}
+
+    ,
+    {"id":"6a2e7626-12a0-4d1c-b234-575cb193280e","name":"Front courtyard","purpose":"courtyard","side":"front"}
+
+    ,
+    {"id":"733ca7bd-b321-424b-a8ba-593340c155d7","name":"Front mask","purpose":"mask","side":"front"}
+
+    ,
+    {"id":"76922fad-81e0-89ba-aa3b-485552c10224","name":"Board Outline","purpose":"outline"}
+
+    ,
+    {"id":"8ba387c4-3261-44db-b970-827e648aab16","name":"Back courtyard","purpose":"courtyard","side":"back"}
+
+    ,
+    {"id":"9adc0cee-cc91-4d1e-8041-95d28129860d","name":"Back silkscreen","purpose":"silkscreen","side":"back"}
+
+    ,
+    {"id":"9b504fc1-6cfb-4093-843b-9c96be39a79c","name":"Bottom","purpose":"copper","side":"back"}
+
+    ,
+    {"id":"b92e8f90-02b2-4ad6-8098-57ceca1727a1","name":"Back paste","purpose":"paste","side":"back"}
+
+    ,
+    {"id":"eca8005f-997e-4ac6-a499-15bbdb371b43","name":"Back fabrication","purpose":"fabrication","side":"back"}
+
+    ,
+    {"id":"f810404d-e43a-4e50-a54a-c16503731074","name":"Front silkscreen","purpose":"silkscreen","side":"front"}
+    ],
+    "stackup": {
+      "id": "c1a545a4-31eb-46a8-92f8-36d2ab313f46",
+      "strata": [
+    {"kind":"copper","layer":"19573c5e-31c5-4b87-b5d7-6e029cd79664"}
+
+    ,
+    {"kind":"dielectric","id":"9fa7b6d0-f3e8-497b-a55c-ed18a2befae7"}
+
+    ,
+    {"kind":"copper","layer":"9b504fc1-6cfb-4093-843b-9c96be39a79c"}
+      ]
+    }
+  },
+  "baseline": {
+    "format": "pcbcraft-board-baseline/4",
+    "project": "0591f6d0-f502-4cab-b8bc-a49b9c0c58ed",
+    "board": "451216a4-b94e-438c-af55-3e37e3e739e5",
+    "source": {"capture_id":"46f7e983-d747-4584-a358-132c505f1349","content_digest":"a4c7d884aafa85cc52de460b94293bab34625a6222be2f9db3fedd7b6e14a1c3"},
+    "components": {
+      "3":{"library":"basic-components","definition":"connector","revision":4,"reference":"J1","value":"3.3 V input","terminals":["1","2"],"package":{"library":"basic-components","definition":"header-1x02-254","revision":3,"mapping":{"1":"1","2":"2"}}}
+      ,
+      "6":{"library":"basic-components","definition":"connector","revision":4,"reference":"J2","value":"Collector probes","terminals":["1","2"],"package":{"library":"basic-components","definition":"header-1x02-254","revision":3,"mapping":{"1":"1","2":"2"}}}
+      ,
+      "8":{"library":"basic-components","definition":"resistor","revision":3,"reference":"R1","value":"470","terminals":["1","2"],"package":{"library":"basic-components","definition":"resistor-0603","revision":4,"mapping":{"1":"1","2":"2"}}}
+      ,
+      "10":{"library":"basic-components","definition":"led","revision":2,"reference":"D1","value":"Green","terminals":["1","2"],"package":{"library":"basic-components","definition":"led-0402","revision":4,"mapping":{"1":"2","2":"1"}}}
+      ,
+      "12":{"library":"basic-components","definition":"npn","revision":1,"reference":"Q1","value":"PMBT3904","terminals":["1","2","3"],"package":{"library":"basic-components","definition":"sot23","revision":5,"mapping":{"1":"1","2":"2","3":"3"}}}
+      ,
+      "15":{"library":"basic-components","definition":"resistor","revision":3,"reference":"R2","value":"470","terminals":["1","2"],"package":{"library":"basic-components","definition":"resistor-0603","revision":4,"mapping":{"1":"1","2":"2"}}}
+      ,
+      "17":{"library":"basic-components","definition":"led","revision":2,"reference":"D2","value":"Amber","terminals":["1","2"],"package":{"library":"basic-components","definition":"led-0402","revision":4,"mapping":{"1":"2","2":"1"}}}
+      ,
+      "19":{"library":"basic-components","definition":"npn","revision":1,"reference":"Q2","value":"PMBT3904","terminals":["1","2","3"],"package":{"library":"basic-components","definition":"sot23","revision":5,"mapping":{"1":"1","2":"2","3":"3"}}}
+      ,
+      "21":{"library":"basic-components","definition":"resistor-iec","revision":1,"reference":"R3","value":"100k","terminals":["1","2"],"package":{"library":"basic-components","definition":"resistor-0603","revision":4,"mapping":{"1":"1","2":"2"}}}
+      ,
+      "23":{"library":"basic-components","definition":"resistor-iec","revision":1,"reference":"R4","value":"100k","terminals":["1","2"],"package":{"library":"basic-components","definition":"resistor-0603","revision":4,"mapping":{"1":"1","2":"2"}}}
+      ,
+      "25":{"library":"basic-components","definition":"capacitor","revision":3,"reference":"C1","value":"4.7uF","terminals":["1","2"],"package":{"library":"basic-components","definition":"capacitor-0603","revision":4,"mapping":{"1":"1","2":"2"}}}
+      ,
+      "27":{"library":"basic-components","definition":"capacitor","revision":3,"reference":"C2","value":"4.7uF","terminals":["1","2"],"package":{"library":"basic-components","definition":"capacitor-0603","revision":4,"mapping":{"1":"1","2":"2"}}}
+      ,
+      "29":{"library":"basic-components","definition":"capacitor","revision":3,"reference":"C3","value":"100nF","terminals":["1","2"],"package":{"library":"basic-components","definition":"capacitor-0603","revision":4,"mapping":{"1":"1","2":"2"}}}
+      ,
+      "31":{"library":"basic-components","definition":"capacitor","revision":3,"reference":"C4","value":"10uF","terminals":["1","2"],"package":{"library":"basic-components","definition":"capacitor-0603","revision":4,"mapping":{"1":"1","2":"2"}}}
+    },
+    "nets": [
+      {"display_name":"+3V3","terminals":[{"component":3,"terminal":"1"},{"component":8,"terminal":"1"},{"component":15,"terminal":"1"},{"component":21,"terminal":"1"},{"component":23,"terminal":"1"},{"component":29,"terminal":"1"},{"component":31,"terminal":"1"}],"names":["+3V3"]}
+      ,
+      {"display_name":"GND","terminals":[{"component":3,"terminal":"2"},{"component":12,"terminal":"2"},{"component":19,"terminal":"2"},{"component":29,"terminal":"2"},{"component":31,"terminal":"2"}],"names":["GND"]}
+      ,
+      {"display_name":"COL_A","terminals":[{"component":6,"terminal":"1"},{"component":10,"terminal":"2"},{"component":12,"terminal":"3"},{"component":25,"terminal":"1"}],"names":["COL_A"]}
+      ,
+      {"display_name":"COL_B","terminals":[{"component":6,"terminal":"2"},{"component":17,"terminal":"2"},{"component":19,"terminal":"3"},{"component":27,"terminal":"1"}],"names":["COL_B"]}
+      ,
+      {"display_name":"LED_A","terminals":[{"component":8,"terminal":"2"},{"component":10,"terminal":"1"}],"names":["LED_A"]}
+      ,
+      {"display_name":"BASE_A","terminals":[{"component":12,"terminal":"1"},{"component":21,"terminal":"2"},{"component":27,"terminal":"2"}],"names":["BASE_A"]}
+      ,
+      {"display_name":"LED_B","terminals":[{"component":15,"terminal":"2"},{"component":17,"terminal":"1"}],"names":["LED_B"]}
+      ,
+      {"display_name":"BASE_B","terminals":[{"component":19,"terminal":"1"},{"component":23,"terminal":"2"},{"component":25,"terminal":"2"}],"names":["BASE_B"]}
+    ]
+  },
+  "graphics": {
+    "layers": [
+    ],
+    "items": [
+    {"id":"74f84737-e85d-4197-9de0-9bcfbce5cbfb","layer":"76922fad-81e0-89ba-aa3b-485552c10224","points":[{"x_nm":-20000000,"y_nm":-13000000},{"x_nm":-18000000,"y_nm":-15000000},{"x_nm":18000000,"y_nm":-15000000},{"x_nm":20000000,"y_nm":-13000000},{"x_nm":20000000,"y_nm":13000000},{"x_nm":18000000,"y_nm":15000000},{"x_nm":-18000000,"y_nm":15000000},{"x_nm":-20000000,"y_nm":13000000}],"closed":true}
+    ]
+  },
+  "tracks": [
+    {"id":"019adaf6-e8d3-4731-93bb-10fdfebaaff8","layer":"9b504fc1-6cfb-4093-843b-9c96be39a79c","width_nm":250000,"start":{"x_nm":0,"y_nm":4000000},"end":{"x_nm":-1000000,"y_nm":5000000}}
+
+    ,
+    {"id":"040c5830-4a99-48c4-96c4-620549b84967","layer":"9b504fc1-6cfb-4093-843b-9c96be39a79c","width_nm":250000,"start":{"x_nm":-1000000,"y_nm":9000000},"end":{"x_nm":4000000,"y_nm":9000000}}
+
+    ,
+    {"id":"077a260d-65a7-4fc9-8b73-387e24807f7c","layer":"9b504fc1-6cfb-4093-843b-9c96be39a79c","width_nm":250000,"start":{"x_nm":16270000,"y_nm":7070000},"end":{"x_nm":16270000,"y_nm":9000000}}
+
+    ,
+    {"id":"0b08e69b-3858-404a-93d3-0e81caf6740b","layer":"19573c5e-31c5-4b87-b5d7-6e029cd79664","width_nm":250000,"start":{"x_nm":-17000000,"y_nm":-1775000},"end":{"x_nm":-15775000,"y_nm":-3000000}}
+
+    ,
+    {"id":"0ce48dd3-0ad0-47fb-bf1f-894fa8f5abb4","layer":"9b504fc1-6cfb-4093-843b-9c96be39a79c","width_nm":250000,"start":{"x_nm":-2000000,"y_nm":8000000},"end":{"x_nm":-1000000,"y_nm":9000000}}
+
+    ,
+    {"id":"0d183fd6-c7f5-4ecb-9117-1133cb190b7d","layer":"19573c5e-31c5-4b87-b5d7-6e029cd79664","width_nm":250000,"start":{"x_nm":3000000,"y_nm":-4250000},"end":{"x_nm":3000000,"y_nm":-3000000}}
+
+    ,
+    {"id":"143b8252-b4dd-4050-ac13-e09163e0e2c9","layer":"9b504fc1-6cfb-4093-843b-9c96be39a79c","width_nm":250000,"start":{"x_nm":-5000000,"y_nm":6000000},"end":{"x_nm":-4000000,"y_nm":7000000}}
+
+    ,
+    {"id":"1608f805-88e5-40ed-bf76-b294b7c2bce5","layer":"19573c5e-31c5-4b87-b5d7-6e029cd79664","width_nm":250000,"start":{"x_nm":-3800000,"y_nm":6000000},"end":{"x_nm":-5000000,"y_nm":6000000}}
+
+    ,
+    {"id":"17ca1090-8165-46b2-9549-652eddef9167","layer":"9b504fc1-6cfb-4093-843b-9c96be39a79c","width_nm":250000,"start":{"x_nm":-6000000,"y_nm":-1200000},"end":{"x_nm":-9000000,"y_nm":1800000}}
+
+    ,
+    {"id":"1e9b6857-989f-4c64-918d-b138c449afe7","layer":"9b504fc1-6cfb-4093-843b-9c96be39a79c","width_nm":250000,"start":{"x_nm":12000000,"y_nm":-10500000},"end":{"x_nm":12000000,"y_nm":-7200000}}
+
+    ,
+    {"id":"22527461-3512-43a7-9a7c-8d5b4fa862e7","layer":"19573c5e-31c5-4b87-b5d7-6e029cd79664","width_nm":250000,"start":{"x_nm":-9000000,"y_nm":-6750000},"end":{"x_nm":-9000000,"y_nm":-9550000}}
+
+    ,
+    {"id":"2366c94b-e647-49a9-93cd-f17b796ef4d7","layer":"9b504fc1-6cfb-4093-843b-9c96be39a79c","width_nm":250000,"start":{"x_nm":-9000000,"y_nm":6000000},"end":{"x_nm":-5000000,"y_nm":6000000}}
+
+    ,
+    {"id":"2e2500c4-c275-4345-bfee-da009f78f049","layer":"9b504fc1-6cfb-4093-843b-9c96be39a79c","width_nm":250000,"start":{"x_nm":-8000000,"y_nm":4000000},"end":{"x_nm":-7000000,"y_nm":5000000}}
+
+    ,
+    {"id":"301d151f-19a6-4ff1-aed5-f07d108a7e8c","layer":"19573c5e-31c5-4b87-b5d7-6e029cd79664","width_nm":250000,"start":{"x_nm":-9000000,"y_nm":-10450000},"end":{"x_nm":-9000000,"y_nm":-11500000}}
+
+    ,
+    {"id":"327708dd-06fd-4262-ab3e-a56481fb925f","layer":"19573c5e-31c5-4b87-b5d7-6e029cd79664","width_nm":250000,"start":{"x_nm":9000000,"y_nm":-10450000},"end":{"x_nm":9000000,"y_nm":-11500000}}
+
+    ,
+    {"id":"379d4d81-9956-496f-8fa8-9f21e195a1d1","layer":"19573c5e-31c5-4b87-b5d7-6e029cd79664","width_nm":250000,"start":{"x_nm":4000000,"y_nm":2000000},"end":{"x_nm":4000000,"y_nm":3000000}}
+
+    ,
+    {"id":"3c507957-c5aa-41cb-98c4-5acd6a3805d3","layer":"19573c5e-31c5-4b87-b5d7-6e029cd79664","width_nm":250000,"start":{"x_nm":-13730000,"y_nm":9000000},"end":{"x_nm":-12500000,"y_nm":10230000}}
+
+    ,
+    {"id":"3c55101a-add4-4f0e-a990-27bc8e58a6d1","layer":"19573c5e-31c5-4b87-b5d7-6e029cd79664","width_nm":250000,"start":{"x_nm":-12500000,"y_nm":11000000},"end":{"x_nm":8000000,"y_nm":11000000}}
+
+    ,
+    {"id":"419d187e-1947-4b80-b901-8347c25652fc","layer":"19573c5e-31c5-4b87-b5d7-6e029cd79664","width_nm":250000,"start":{"x_nm":-13000000,"y_nm":4000000},"end":{"x_nm":-12500000,"y_nm":4500000}}
+
+    ,
+    {"id":"421c2029-8c53-4d40-8e74-30399205a917","layer":"19573c5e-31c5-4b87-b5d7-6e029cd79664","width_nm":250000,"start":{"x_nm":-5050000,"y_nm":3000000},"end":{"x_nm":-6000000,"y_nm":3950000}}
+
+    ,
+    {"id":"4265f50a-fa04-48af-ba49-3c5a90a32d40","layer":"19573c5e-31c5-4b87-b5d7-6e029cd79664","width_nm":250000,"start":{"x_nm":-2200000,"y_nm":6000000},"end":{"x_nm":-1000000,"y_nm":6000000}}
+
+    ,
+    {"id":"42c0b3ef-386b-48e3-bf04-97a58b876b49","layer":"19573c5e-31c5-4b87-b5d7-6e029cd79664","width_nm":250000,"start":{"x_nm":9000000,"y_nm":-5250000},"end":{"x_nm":9000000,"y_nm":-3000000}}
+
+    ,
+    {"id":"45cebaf6-025c-46e7-8bf0-0f80b6fd8210","layer":"19573c5e-31c5-4b87-b5d7-6e029cd79664","width_nm":250000,"start":{"x_nm":-3000000,"y_nm":-5750000},"end":{"x_nm":-3000000,"y_nm":-7000000}}
+
+    ,
+    {"id":"4ccfee5c-6ae5-46a8-be2e-198d6cee9937","layer":"9b504fc1-6cfb-4093-843b-9c96be39a79c","width_nm":250000,"start":{"x_nm":-12000000,"y_nm":-10500000},"end":{"x_nm":-12000000,"y_nm":-7200000}}
+
+    ,
+    {"id":"5244cdae-86f5-485d-ba36-c4214850c833","layer":"9b504fc1-6cfb-4093-843b-9c96be39a79c","width_nm":250000,"start":{"x_nm":-4000000,"y_nm":4000000},"end":{"x_nm":-8000000,"y_nm":4000000}}
+
+    ,
+    {"id":"537c95c1-704e-46ba-b990-0e1a9ec7436a","layer":"9b504fc1-6cfb-4093-843b-9c96be39a79c","width_nm":250000,"start":{"x_nm":10000000,"y_nm":2800000},"end":{"x_nm":12000000,"y_nm":2800000}}
+
+    ,
+    {"id":"572e5845-7b7b-4d0a-ac8c-0688dba00969","layer":"9b504fc1-6cfb-4093-843b-9c96be39a79c","width_nm":250000,"start":{"x_nm":3000000,"y_nm":-7000000},"end":{"x_nm":1000000,"y_nm":-5000000}}
+
+    ,
+    {"id":"5b525920-3588-483a-b839-3be25bca0215","layer":"9b504fc1-6cfb-4093-843b-9c96be39a79c","width_nm":250000,"start":{"x_nm":5000000,"y_nm":8000000},"end":{"x_nm":5000000,"y_nm":6000000}}
+
+    ,
+    {"id":"5cb5d1da-a00e-4d4e-8aae-269c3b310101","layer":"9b504fc1-6cfb-4093-843b-9c96be39a79c","width_nm":250000,"start":{"x_nm":-4000000,"y_nm":11000000},"end":{"x_nm":-2000000,"y_nm":13000000}}
+
+    ,
+    {"id":"5fe626df-ec7a-4c7c-94ef-7db8bbb609d5","layer":"9b504fc1-6cfb-4093-843b-9c96be39a79c","width_nm":250000,"start":{"x_nm":-9000000,"y_nm":1800000},"end":{"x_nm":-9000000,"y_nm":6000000}}
+
+    ,
+    {"id":"60eda5e6-5d73-4b01-b1cb-1934d3d2a3af","layer":"19573c5e-31c5-4b87-b5d7-6e029cd79664","width_nm":250000,"start":{"x_nm":-9000000,"y_nm":-5250000},"end":{"x_nm":-9000000,"y_nm":-3000000}}
+
+    ,
+    {"id":"64814885-47c0-4565-9270-978c86cd1fed","layer":"9b504fc1-6cfb-4093-843b-9c96be39a79c","width_nm":250000,"start":{"x_nm":-4000000,"y_nm":7000000},"end":{"x_nm":-4000000,"y_nm":11000000}}
+
+    ,
+    {"id":"64e35cd0-b093-4a1a-ac38-57516c6162de","layer":"19573c5e-31c5-4b87-b5d7-6e029cd79664","width_nm":250000,"start":{"x_nm":3800000,"y_nm":6000000},"end":{"x_nm":5000000,"y_nm":6000000}}
+
+    ,
+    {"id":"67aab939-55d8-4b4d-99b7-60ed431c4403","layer":"9b504fc1-6cfb-4093-843b-9c96be39a79c","width_nm":250000,"start":{"x_nm":10000000,"y_nm":-12500000},"end":{"x_nm":12000000,"y_nm":-10500000}}
+
+    ,
+    {"id":"6b507b75-4d49-491a-9bb6-c30fa2060275","layer":"19573c5e-31c5-4b87-b5d7-6e029cd79664","width_nm":250000,"start":{"x_nm":6950000,"y_nm":2000000},"end":{"x_nm":8000000,"y_nm":3050000}}
+
+    ,
+    {"id":"6d7b63cd-67bd-439e-acc6-821acc916822","layer":"9b504fc1-6cfb-4093-843b-9c96be39a79c","width_nm":250000,"start":{"x_nm":12000000,"y_nm":13000000},"end":{"x_nm":13730000,"y_nm":11270000}}
+
+    ,
+    {"id":"6d88f6b7-957c-4c19-a142-0789b7491ef3","layer":"19573c5e-31c5-4b87-b5d7-6e029cd79664","width_nm":250000,"start":{"x_nm":-14200000,"y_nm":4000000},"end":{"x_nm":-13000000,"y_nm":4000000}}
+
+    ,
+    {"id":"7456df27-1bee-43c6-bcb7-31b238efc7f8","layer":"9b504fc1-6cfb-4093-843b-9c96be39a79c","width_nm":250000,"start":{"x_nm":-10000000,"y_nm":-12500000},"end":{"x_nm":-12000000,"y_nm":-10500000}}
+
+    ,
+    {"id":"77cff9bf-507d-462a-9a0b-786150d014e2","layer":"19573c5e-31c5-4b87-b5d7-6e029cd79664","width_nm":250000,"start":{"x_nm":-16270000,"y_nm":9000000},"end":{"x_nm":-17000000,"y_nm":8270000}}
+
+    ,
+    {"id":"7ab9feb1-040d-4630-b5ef-11cf8da21531","layer":"19573c5e-31c5-4b87-b5d7-6e029cd79664","width_nm":250000,"start":{"x_nm":5050000,"y_nm":2000000},"end":{"x_nm":4000000,"y_nm":2000000}}
+
+    ,
+    {"id":"7b54f83b-9598-4a1d-9435-5ae17834bc65","layer":"9b504fc1-6cfb-4093-843b-9c96be39a79c","width_nm":250000,"start":{"x_nm":-1000000,"y_nm":5000000},"end":{"x_nm":-1000000,"y_nm":6000000}}
+
+    ,
+    {"id":"7c009b20-8ab6-4204-9d7a-769712b4ef13","layer":"19573c5e-31c5-4b87-b5d7-6e029cd79664","width_nm":250000,"start":{"x_nm":8000000,"y_nm":3050000},"end":{"x_nm":8000000,"y_nm":11000000}}
+
+    ,
+    {"id":"7f5cbec5-e0cf-48b4-bad1-a6250bb41133","layer":"9b504fc1-6cfb-4093-843b-9c96be39a79c","width_nm":250000,"start":{"x_nm":12000000,"y_nm":2800000},"end":{"x_nm":16270000,"y_nm":7070000}}
+
+    ,
+    {"id":"83dbaea1-bc2a-4d7f-b338-10b4032fe560","layer":"19573c5e-31c5-4b87-b5d7-6e029cd79664","width_nm":250000,"start":{"x_nm":-13000000,"y_nm":0},"end":{"x_nm":-12500000,"y_nm":500000}}
+
+    ,
+    {"id":"84114c3f-2ad1-4a12-afd1-bbbaaaf6f38b","layer":"19573c5e-31c5-4b87-b5d7-6e029cd79664","width_nm":250000,"start":{"x_nm":-6950000,"y_nm":2000000},"end":{"x_nm":-8000000,"y_nm":2000000}}
+
+    ,
+    {"id":"8dcc8803-3888-4d06-8ed8-7d7f25244476","layer":"19573c5e-31c5-4b87-b5d7-6e029cd79664","width_nm":250000,"start":{"x_nm":-6000000,"y_nm":3950000},"end":{"x_nm":-6000000,"y_nm":11000000}}
+
+    ,
+    {"id":"8fd18f9b-2a5e-4338-afce-78b73d20fd71","layer":"9b504fc1-6cfb-4093-843b-9c96be39a79c","width_nm":250000,"start":{"x_nm":4000000,"y_nm":9000000},"end":{"x_nm":5000000,"y_nm":8000000}}
+
+    ,
+    {"id":"94ee38b8-e7c7-4905-bd52-b604033e1d46","layer":"19573c5e-31c5-4b87-b5d7-6e029cd79664","width_nm":250000,"start":{"x_nm":-5050000,"y_nm":2000000},"end":{"x_nm":-5050000,"y_nm":3000000}}
+
+    ,
+    {"id":"984bf770-24da-46af-8a42-e8f7d880926b","layer":"19573c5e-31c5-4b87-b5d7-6e029cd79664","width_nm":250000,"start":{"x_nm":-15800000,"y_nm":4000000},"end":{"x_nm":-17000000,"y_nm":4000000}}
+
+    ,
+    {"id":"9b0b0fbf-ac5f-45ab-a256-d629da08b94c","layer":"19573c5e-31c5-4b87-b5d7-6e029cd79664","width_nm":250000,"start":{"x_nm":9000000,"y_nm":-11500000},"end":{"x_nm":10000000,"y_nm":-12500000}}
+
+    ,
+    {"id":"9b5ac3d6-656e-4649-bbfc-b0ca4515416e","layer":"19573c5e-31c5-4b87-b5d7-6e029cd79664","width_nm":250000,"start":{"x_nm":9000000,"y_nm":-6750000},"end":{"x_nm":9000000,"y_nm":-9550000}}
+
+    ,
+    {"id":"9dff12c6-f25d-4c7f-9195-b9a197394289","layer":"19573c5e-31c5-4b87-b5d7-6e029cd79664","width_nm":250000,"start":{"x_nm":-17000000,"y_nm":8270000},"end":{"x_nm":-17000000,"y_nm":-1775000}}
+
+    ,
+    {"id":"9f681e94-395c-431b-b7e7-4c443a85c6c5","layer":"9b504fc1-6cfb-4093-843b-9c96be39a79c","width_nm":250000,"start":{"x_nm":-1000000,"y_nm":1000000},"end":{"x_nm":-4000000,"y_nm":4000000}}
+
+    ,
+    {"id":"9f8eb419-040e-456f-8185-0ff180a356e0","layer":"9b504fc1-6cfb-4093-843b-9c96be39a79c","width_nm":250000,"start":{"x_nm":-2000000,"y_nm":13000000},"end":{"x_nm":12000000,"y_nm":13000000}}
+
+    ,
+    {"id":"a52c700c-9f7b-454b-a77d-6f1101eeece3","layer":"9b504fc1-6cfb-4093-843b-9c96be39a79c","width_nm":250000,"start":{"x_nm":3000000,"y_nm":4000000},"end":{"x_nm":0,"y_nm":4000000}}
+
+    ,
+    {"id":"a79f274d-3323-42b0-a581-ea8328dcf12b","layer":"19573c5e-31c5-4b87-b5d7-6e029cd79664","width_nm":250000,"start":{"x_nm":-12500000,"y_nm":4500000},"end":{"x_nm":-12500000,"y_nm":11000000}}
+
+    ,
+    {"id":"a906d6a6-7c26-431c-9b38-4d1ee0832178","layer":"19573c5e-31c5-4b87-b5d7-6e029cd79664","width_nm":250000,"start":{"x_nm":-14200000,"y_nm":0},"end":{"x_nm":-13000000,"y_nm":0}}
+
+    ,
+    {"id":"aa817ab2-957e-431a-8d81-3118ad102719","layer":"9b504fc1-6cfb-4093-843b-9c96be39a79c","width_nm":250000,"start":{"x_nm":1000000,"y_nm":-5000000},"end":{"x_nm":1000000,"y_nm":0}}
+
+    ,
+    {"id":"ade86bf2-f1e7-4972-b6f7-81ad16bf7a57","layer":"9b504fc1-6cfb-4093-843b-9c96be39a79c","width_nm":250000,"start":{"x_nm":-7000000,"y_nm":5000000},"end":{"x_nm":-3000000,"y_nm":5000000}}
+
+    ,
+    {"id":"b0d7f550-d4ef-43d5-b13a-b5e09464a45d","layer":"19573c5e-31c5-4b87-b5d7-6e029cd79664","width_nm":250000,"start":{"x_nm":6000000,"y_nm":0},"end":{"x_nm":6000000,"y_nm":-1200000}}
+
+    ,
+    {"id":"b872161a-f015-4e59-a817-edb127efc6ed","layer":"19573c5e-31c5-4b87-b5d7-6e029cd79664","width_nm":250000,"start":{"x_nm":-9000000,"y_nm":-11500000},"end":{"x_nm":-10000000,"y_nm":-12500000}}
+
+    ,
+    {"id":"bd8e420f-4238-4624-b488-ae17243a7206","layer":"19573c5e-31c5-4b87-b5d7-6e029cd79664","width_nm":250000,"start":{"x_nm":3500000,"y_nm":0},"end":{"x_nm":2225000,"y_nm":1275000}}
+
+    ,
+    {"id":"be9cde7e-cacd-4586-8721-02ab823ec388","layer":"9b504fc1-6cfb-4093-843b-9c96be39a79c","width_nm":250000,"start":{"x_nm":4000000,"y_nm":3000000},"end":{"x_nm":3000000,"y_nm":4000000}}
+
+    ,
+    {"id":"c917750b-d3ac-42e8-b426-7c5fadd6b59a","layer":"9b504fc1-6cfb-4093-843b-9c96be39a79c","width_nm":250000,"start":{"x_nm":-3000000,"y_nm":-7000000},"end":{"x_nm":-1000000,"y_nm":-5000000}}
+
+    ,
+    {"id":"ca88baa8-c0fd-4acb-9751-e29e3bab8c7b","layer":"9b504fc1-6cfb-4093-843b-9c96be39a79c","width_nm":250000,"start":{"x_nm":-12000000,"y_nm":-7200000},"end":{"x_nm":-6000000,"y_nm":-1200000}}
+
+    ,
+    {"id":"d50aad6e-2646-4ca4-ab83-3ffb66823b96","layer":"19573c5e-31c5-4b87-b5d7-6e029cd79664","width_nm":250000,"start":{"x_nm":6000000,"y_nm":0},"end":{"x_nm":3500000,"y_nm":0}}
+
+    ,
+    {"id":"d62e78fa-c6d4-43e6-ac65-992db97e6b61","layer":"19573c5e-31c5-4b87-b5d7-6e029cd79664","width_nm":250000,"start":{"x_nm":-8000000,"y_nm":2000000},"end":{"x_nm":-8000000,"y_nm":4000000}}
+
+    ,
+    {"id":"deb51f29-c66e-49bc-a15d-4522754718b2","layer":"19573c5e-31c5-4b87-b5d7-6e029cd79664","width_nm":250000,"start":{"x_nm":-12500000,"y_nm":500000},"end":{"x_nm":-12500000,"y_nm":4500000}}
+
+    ,
+    {"id":"e0cc5ced-7606-4db3-8c07-861d280bc780","layer":"19573c5e-31c5-4b87-b5d7-6e029cd79664","width_nm":250000,"start":{"x_nm":-12500000,"y_nm":10230000},"end":{"x_nm":-12500000,"y_nm":11000000}}
+
+    ,
+    {"id":"e17f1fbd-76a0-4598-870a-ba620bfe188f","layer":"19573c5e-31c5-4b87-b5d7-6e029cd79664","width_nm":250000,"start":{"x_nm":-15800000,"y_nm":0},"end":{"x_nm":-17000000,"y_nm":0}}
+
+    ,
+    {"id":"e88cb69f-fe3a-47c0-8505-8bff26f5433d","layer":"19573c5e-31c5-4b87-b5d7-6e029cd79664","width_nm":250000,"start":{"x_nm":-6000000,"y_nm":0},"end":{"x_nm":-6000000,"y_nm":-1200000}}
+
+    ,
+    {"id":"e9476099-76ab-4531-ac31-1c2cf2197bf6","layer":"9b504fc1-6cfb-4093-843b-9c96be39a79c","width_nm":250000,"start":{"x_nm":12000000,"y_nm":-7200000},"end":{"x_nm":6000000,"y_nm":-1200000}}
+
+    ,
+    {"id":"e99db543-2b32-464a-a591-0d6b7bed3d16","layer":"9b504fc1-6cfb-4093-843b-9c96be39a79c","width_nm":250000,"start":{"x_nm":-3000000,"y_nm":5000000},"end":{"x_nm":-2000000,"y_nm":6000000}}
+
+    ,
+    {"id":"ec10f32f-785a-4bf5-a61e-827cad57b749","layer":"9b504fc1-6cfb-4093-843b-9c96be39a79c","width_nm":250000,"start":{"x_nm":-1000000,"y_nm":-5000000},"end":{"x_nm":-1000000,"y_nm":1000000}}
+
+    ,
+    {"id":"eec216b1-3aee-4804-ab3a-c05b9d30d7f7","layer":"9b504fc1-6cfb-4093-843b-9c96be39a79c","width_nm":250000,"start":{"x_nm":6000000,"y_nm":-1200000},"end":{"x_nm":10000000,"y_nm":2800000}}
+
+    ,
+    {"id":"eee10788-d3b7-46d7-a0c1-b18a13bf811f","layer":"19573c5e-31c5-4b87-b5d7-6e029cd79664","width_nm":250000,"start":{"x_nm":2225000,"y_nm":1275000},"end":{"x_nm":2200000,"y_nm":6000000}}
+
+    ,
+    {"id":"ef5430d9-db7c-499c-b187-8c6f44d217b4","layer":"19573c5e-31c5-4b87-b5d7-6e029cd79664","width_nm":250000,"start":{"x_nm":-17000000,"y_nm":-3000000},"end":{"x_nm":9000000,"y_nm":-3000000}}
+
+    ,
+    {"id":"f61d7b06-db3f-47b2-be0b-755756639005","layer":"9b504fc1-6cfb-4093-843b-9c96be39a79c","width_nm":250000,"start":{"x_nm":1000000,"y_nm":0},"end":{"x_nm":4000000,"y_nm":3000000}}
+
+    ,
+    {"id":"f677da11-5158-41f3-8e85-16cc27e6341d","layer":"19573c5e-31c5-4b87-b5d7-6e029cd79664","width_nm":250000,"start":{"x_nm":3000000,"y_nm":-5750000},"end":{"x_nm":3000000,"y_nm":-7000000}}
+
+    ,
+    {"id":"f7bb6380-a924-4d47-a7d3-d832a2ec6f3f","layer":"9b504fc1-6cfb-4093-843b-9c96be39a79c","width_nm":250000,"start":{"x_nm":-2000000,"y_nm":6000000},"end":{"x_nm":-2000000,"y_nm":8000000}}
+
+    ,
+    {"id":"fa9a287d-4656-4d91-9467-f50b4b50c9ab","layer":"9b504fc1-6cfb-4093-843b-9c96be39a79c","width_nm":250000,"start":{"x_nm":13730000,"y_nm":11270000},"end":{"x_nm":13730000,"y_nm":9000000}}
+
+    ,
+    {"id":"fe169702-1040-4742-934a-d38e9fa1e3fe","layer":"19573c5e-31c5-4b87-b5d7-6e029cd79664","width_nm":250000,"start":{"x_nm":-3000000,"y_nm":-4250000},"end":{"x_nm":-3000000,"y_nm":-3000000}}
+  ],
+  "vias": [
+    {"id":"004c3404-e126-47f9-811a-e6d0b661cd75","at":{"x_nm":-10000000,"y_nm":-12500000},"diameter_nm":600000,"drill_nm":300000}
+
+    ,
+    {"id":"04e44000-d6e3-4403-88a7-80f9276cae15","at":{"x_nm":5000000,"y_nm":6000000},"diameter_nm":600000,"drill_nm":300000}
+
+    ,
+    {"id":"501d9993-a8dd-4f77-b3f9-5fb8f5a145ee","at":{"x_nm":4000000,"y_nm":3000000},"diameter_nm":600000,"drill_nm":300000}
+
+    ,
+    {"id":"6b5720ac-2ffc-49b0-8be8-83664db2ed43","at":{"x_nm":3000000,"y_nm":-7000000},"diameter_nm":600000,"drill_nm":300000}
+
+    ,
+    {"id":"78fb6dfe-b37a-4029-8109-a2b19f3b61a4","at":{"x_nm":-1000000,"y_nm":6000000},"diameter_nm":600000,"drill_nm":300000}
+
+    ,
+    {"id":"7dcb7305-fa7a-4c51-92f0-c90c427f1a3e","at":{"x_nm":-8000000,"y_nm":4000000},"diameter_nm":600000,"drill_nm":300000}
+
+    ,
+    {"id":"83656fa9-a91e-4650-b7d4-7e9cb49c2d53","at":{"x_nm":-6000000,"y_nm":-1200000},"diameter_nm":600000,"drill_nm":300000}
+
+    ,
+    {"id":"9d033fb6-515d-402f-bc90-20ba6dd71730","at":{"x_nm":6000000,"y_nm":-1200000},"diameter_nm":600000,"drill_nm":300000}
+
+    ,
+    {"id":"beab7d46-9a53-40d1-8b9e-c24d573f320a","at":{"x_nm":10000000,"y_nm":-12500000},"diameter_nm":600000,"drill_nm":300000}
+
+    ,
+    {"id":"cdb55ef3-3aea-4595-8906-cd14e87c4f0e","at":{"x_nm":-3000000,"y_nm":-7000000},"diameter_nm":600000,"drill_nm":300000}
+
+    ,
+    {"id":"e2f2d604-6f88-41a9-95da-efc7c795b555","at":{"x_nm":-5000000,"y_nm":6000000},"diameter_nm":600000,"drill_nm":300000}
+  ],
+  "assignments": [
+    {"component":3,"library":"basic-components","definition":"header-1x02-254","definition_revision":3,"mapping":{"1":"1","2":"2"}}
+
+    ,
+    {"component":6,"library":"basic-components","definition":"header-1x02-254","definition_revision":3,"mapping":{"1":"1","2":"2"}}
+
+    ,
+    {"component":8,"library":"basic-components","definition":"resistor-0603","definition_revision":4,"mapping":{"1":"1","2":"2"}}
+
+    ,
+    {"component":10,"library":"basic-components","definition":"led-0402","definition_revision":4,"mapping":{"1":"2","2":"1"}}
+
+    ,
+    {"component":12,"library":"basic-components","definition":"sot23","definition_revision":5,"mapping":{"1":"1","2":"2","3":"3"}}
+
+    ,
+    {"component":15,"library":"basic-components","definition":"resistor-0603","definition_revision":4,"mapping":{"1":"1","2":"2"}}
+
+    ,
+    {"component":17,"library":"basic-components","definition":"led-0402","definition_revision":4,"mapping":{"1":"2","2":"1"}}
+
+    ,
+    {"component":19,"library":"basic-components","definition":"sot23","definition_revision":5,"mapping":{"1":"1","2":"2","3":"3"}}
+
+    ,
+    {"component":21,"library":"basic-components","definition":"resistor-0603","definition_revision":4,"mapping":{"1":"1","2":"2"}}
+
+    ,
+    {"component":23,"library":"basic-components","definition":"resistor-0603","definition_revision":4,"mapping":{"1":"1","2":"2"}}
+
+    ,
+    {"component":25,"library":"basic-components","definition":"capacitor-0603","definition_revision":4,"mapping":{"1":"1","2":"2"}}
+
+    ,
+    {"component":27,"library":"basic-components","definition":"capacitor-0603","definition_revision":4,"mapping":{"1":"1","2":"2"}}
+
+    ,
+    {"component":29,"library":"basic-components","definition":"capacitor-0603","definition_revision":4,"mapping":{"1":"1","2":"2"}}
+
+    ,
+    {"component":31,"library":"basic-components","definition":"capacitor-0603","definition_revision":4,"mapping":{"1":"1","2":"2"}}
+  ],
+  "footprints": [
+    {"id":122,"component":3,"definition":"header-1x02-254","definition_revision":3,"library":"basic-components","mapping":{"1":"1","2":"2"},"x_nm":-15000000,"y_nm":9000000}
+
+    ,
+    {"id":123,"component":6,"definition":"header-1x02-254","definition_revision":3,"library":"basic-components","mapping":{"1":"1","2":"2"},"x_nm":15000000,"y_nm":9000000}
+
+    ,
+    {"id":124,"component":10,"definition":"led-0402","definition_revision":4,"library":"basic-components","mapping":{"1":"2","2":"1"},"x_nm":-9000000,"y_nm":-10000000,"rotation":270}
+
+    ,
+    {"id":126,"component":17,"definition":"led-0402","definition_revision":4,"library":"basic-components","mapping":{"1":"2","2":"1"},"x_nm":9000000,"y_nm":-10000000,"rotation":270}
+
+    ,
+    {"id":128,"component":8,"definition":"resistor-0603","definition_revision":4,"library":"basic-components","mapping":{"1":"1","2":"2"},"x_nm":-9000000,"y_nm":-6000000,"rotation":90}
+
+    ,
+    {"id":130,"component":15,"definition":"resistor-0603","definition_revision":4,"library":"basic-components","mapping":{"1":"1","2":"2"},"x_nm":9000000,"y_nm":-6000000,"rotation":90}
+
+    ,
+    {"id":132,"component":12,"definition":"sot23","definition_revision":5,"library":"basic-components","mapping":{"1":"1","2":"2","3":"3"},"x_nm":-6000000,"y_nm":1000000,"reference_offset":{"x_nm":-2400000,"y_nm":0}}
+
+    ,
+    {"id":134,"component":19,"definition":"sot23","definition_revision":5,"library":"basic-components","mapping":{"1":"1","2":"2","3":"3"},"x_nm":6000000,"y_nm":1000000,"reference_offset":{"x_nm":2400000,"y_nm":0}}
+
+    ,
+    {"id":136,"component":21,"definition":"resistor-0603","definition_revision":4,"library":"basic-components","mapping":{"1":"1","2":"2"},"x_nm":-3000000,"y_nm":-5000000,"rotation":90}
+
+    ,
+    {"id":138,"component":23,"definition":"resistor-0603","definition_revision":4,"library":"basic-components","mapping":{"1":"1","2":"2"},"x_nm":3000000,"y_nm":-5000000,"rotation":90}
+
+    ,
+    {"id":140,"component":25,"definition":"capacitor-0603","definition_revision":4,"library":"basic-components","mapping":{"1":"1","2":"2"},"x_nm":-3000000,"y_nm":6000000}
+
+    ,
+    {"id":141,"component":27,"definition":"capacitor-0603","definition_revision":4,"library":"basic-components","mapping":{"1":"1","2":"2"},"x_nm":3000000,"y_nm":6000000}
+
+    ,
+    {"id":142,"component":29,"definition":"capacitor-0603","definition_revision":4,"library":"basic-components","mapping":{"1":"1","2":"2"},"x_nm":-15000000,"y_nm":4000000}
+
+    ,
+    {"id":143,"component":31,"definition":"capacitor-0603","definition_revision":4,"library":"basic-components","mapping":{"1":"1","2":"2"},"x_nm":-15000000,"y_nm":0}
+  ]
+}
