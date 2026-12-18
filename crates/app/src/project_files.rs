@@ -755,8 +755,7 @@ impl ProjectFiles {
                 std::thread::Builder::new()
                     .name("pcbcraft-save".to_owned())
                     .spawn(move || {
-                        let _ = send.send(native::save(snapshot, previous, encoding));
-                        ctx.request_repaint();
+                        native::history::save_and_report(snapshot, previous, encoding, send, || ctx.request_repaint());
                     })
                     .map_err(|error| format!("Could not start saving the project: {error}"))?;
             }
