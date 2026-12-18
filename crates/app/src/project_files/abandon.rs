@@ -58,6 +58,7 @@ impl ProjectFiles {
         if operation == "import_kicad"
             && let Some(cancel) = self.import_cancel.take()
         {
+            self.import_progress = None;
             cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         self.stalled.push(receiver);

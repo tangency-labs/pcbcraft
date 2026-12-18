@@ -1960,6 +1960,25 @@
         "type": "object"
       }
     },
+    "library.save_project_item": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "draft": {
+            "type": "object"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "expected_revision",
+          "draft"
+        ],
+        "type": "object"
+      }
+    },
     "library.search": {
       "params": {
         "additionalProperties": false,

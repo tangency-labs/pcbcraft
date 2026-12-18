@@ -859,6 +859,7 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::library::sources::AVAILABLE_REVISIONS
                 | pcbcraft_engine::library::sources::PREVIEW_ADOPTION
                 | pcbcraft_engine::library::sources::APPLY_ADOPTION
+                | pcbcraft_engine::library::sources::SAVE_PROJECT_ITEM
                 | pcbcraft_engine::library::sources::WHERE_USED
                 | pcbcraft_engine::library::sources::PREVIEW_FOOTPRINT_REVISION
                 | pcbcraft_engine::library::sources::lifecycle::ADOPT

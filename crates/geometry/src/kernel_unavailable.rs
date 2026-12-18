@@ -67,7 +67,7 @@ pub(crate) struct Read {
 }
 
 /// No STEP text can be read: always `kernel_unavailable`.
-pub(crate) fn read(_text: &str) -> Result<Read> {
+pub(crate) fn read(_text: &str, _preview: bool) -> Result<Read> {
     Err(unavailable("STEP read"))
 }
 

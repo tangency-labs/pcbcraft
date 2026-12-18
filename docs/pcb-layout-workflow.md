@@ -205,7 +205,9 @@ waits for the preview to finish loading.
 
 [![The 3D renderer showing the LED flasher with the Browser on the left and Layers and Visibility filters below the compass.](book/images/board-3d.png)](book/images/board-3d.png)
 
-Drag to orbit, middle-drag to pan, and scroll to zoom. Use the compass or the
+Drag to orbit past either face, middle-drag to pan, and scroll to zoom.
+Select **Flip board view** at the upper right of the compass to see the
+opposite side while keeping the same zoom and center. Use the compass or the
 number keys (`1` Top, `2` Bottom, `3` Front, `4` Back, `5` Left, `6` Right, `0`
 Isometric) to look along a board axis or return to the isometric view. **Fit**
 (`F`) frames the board in the current orientation, above the navigation bar at
