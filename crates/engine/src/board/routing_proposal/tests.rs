@@ -671,6 +671,31 @@ fn segment(layer: Uuid, start: Point, end: Point) -> Track {
 }
 
 #[test]
+fn floating_route_clearance_distinguishes_completed_islands() {
+    let fixture = routing_fixture();
+    let target = fixture.session.project().unwrap().board_target().unwrap();
+    let query = fixture.session.clearance_query(target, 200_000).unwrap();
+    let mut proposal = RoutingProposal::new(&query);
+    let start = Point { x_nm: 4_000_000, y_nm: 5_000_000 };
+    let join = Point { x_nm: 5_000_000, ..start };
+    let end = Point { x_nm: 6_000_000, ..start };
+    for (a, b) in [(start, join), (join, end)] {
+        proposal.add_track(segment(fixture.front, a, b), None, None).unwrap();
+    }
+    let report = proposal.check_overlay(&query).unwrap();
+    assert!(report.is_clean());
+    assert!(report.results.iter().all(|(_, result)| result.decisions.iter().any(|d| d.touches)));
+    assert!(proposal.check_drc().unwrap().introduces_no_new_findings());
+
+    let near = Point { x_nm: end.x_nm + DEFAULT_WIDTH_NM + 100_000, ..end };
+    let other = segment(fixture.front, near, Point { x_nm: near.x_nm + 1_000_000, ..near });
+    let id = other.id;
+    proposal.add_track(other, None, None).unwrap();
+    let report = proposal.check_overlay(&query).unwrap();
+    assert!(report.findings.iter().any(|f| f.decision.obstacle == ObstacleId::Added(id) && f.decision.clearance_violation));
+}
+
+#[test]
 fn dense_preview_refuses_instead_of_returning_a_partial_clean_report() {
     let fixture = routing_fixture();
     let target = fixture.session.project().unwrap().board_target().unwrap();
@@ -1387,9 +1412,12 @@ fn preview_refuses_revoked_pour_authority_even_after_refill() {
     let query = session.clearance_query(board.target, 200_000).unwrap();
     let proposal = RoutingProposal::new(&query);
     proposal.check_drc().unwrap();
+    assert!(proposal.check_overlay(&query).unwrap().is_clean());
     for command in [fill::UNFILL_ZONES, fill::REFILL_ZONES] {
         session.execute(command, &json!({})).unwrap();
         let before = view(&session).completed_zone_fill();
+        assert!(matches!(proposal.populate_overlay(&query), Err(CommandError::Unavailable(_))));
+        assert!(matches!(proposal.check_overlay(&query), Err(CommandError::Unavailable(_))));
         assert!(matches!(proposal.check_drc(), Err(CommandError::Unavailable(_))));
         assert!(matches!(proposal.candidate_project(), Err(CommandError::Unavailable(_))));
         let after = view(&session).completed_zone_fill();

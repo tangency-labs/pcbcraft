@@ -277,6 +277,7 @@ impl RoutingProposal {
                 }
             });
         }
+        self.check_pour_authority()?;
         let mut overlay = query.overlay();
         for entry in &self.tracks {
             let contour = Contour::segment(entry.track.start, entry.track.end, entry.track.width_nm)?;
@@ -324,10 +325,15 @@ impl RoutingProposal {
 
     fn baseline(&self) -> Result<Project, CommandError> {
         let detached = self.authority.snapshot().routing_snapshot();
+        self.check_pour_authority()?;
+        Ok(detached)
+    }
+
+    fn check_pour_authority(&self) -> Result<(), CommandError> {
         if !self.authority.fill_is_current() {
             return Err(CommandError::Unavailable("Pour policy changed since routing capture.".into()));
         }
-        Ok(detached)
+        Ok(())
     }
 
     fn additions(&self, baseline: &Project) -> Result<(Project, BTreeSet<Uuid>), CommandError> {
