@@ -234,22 +234,28 @@ pub(super) fn visit(
     Ok(())
 }
 
-/// Build a round-ended copper region in board/1, reflecting the editor's Y-down arc without
-/// changing the authored sweep, width or layer. Both exposed copper and mask tint use it.
-pub(super) fn arc_region(track: &ArcTrack) -> Result<Regions> {
-    let arc = ArcGeometry::from_track(track)
-        .map_err(|message| pcbcraft_geometry::GeometryError::new(pcbcraft_geometry::ErrorCode::InvalidParams, message))?;
-    arc_geometry_region(track.center, &arc)
-}
-
-/// Build a round-ended circular region in board/1 from validated arc geometry, reflecting
-/// the editor's Y-down arc without changing the authored sweep or width.
-pub(super) fn arc_geometry_region(center: Point, arc: &ArcGeometry) -> Result<Regions> {
+/// Build a round-ended circular stroke region in board/1 from validated Y-down arc geometry.
+fn arc_geometry_region(center: Point, arc: ArcGeometry) -> Result<Regions> {
     let sweep = match arc.direction() {
         Direction::Clockwise => -arc.sweep(),
         Direction::Counterclockwise => arc.sweep(),
     };
     Regions::circular_stroke(board1_xy(center), arc.radius(), -arc.start_angle(), sweep, arc.half_width())
+}
+
+/// Build a round-ended copper region in board/1, reflecting the editor's Y-down arc without
+/// changing the authored sweep, width or layer. Both exposed copper and mask tint use it.
+pub(super) fn arc_region(track: &ArcTrack) -> Result<Regions> {
+    let arc = ArcGeometry::from_track(track)
+        .map_err(|message| pcbcraft_geometry::GeometryError::new(pcbcraft_geometry::ErrorCode::InvalidParams, message))?;
+    arc_geometry_region(track.center, arc)
+}
+
+/// Build a round-ended drawing arc stroke in board/1, reflecting the editor's Y-down sweep.
+pub(super) fn drawing_arc_region(center: Point, start: Point, end: Point, direction: Direction, width_nm: i64) -> Result<Regions> {
+    let arc = ArcGeometry::from_stroke(center, start, end, direction, width_nm)
+        .map_err(|message| pcbcraft_geometry::GeometryError::new(pcbcraft_geometry::ErrorCode::InvalidParams, message))?;
+    arc_geometry_region(center, arc)
 }
 
 /// Collect the same supported round openings as the board substrate, suppressing duplicates.

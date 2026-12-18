@@ -3,9 +3,7 @@
 //! The profile is the one authoring checks: on a board whose footprints own outline paths, the
 //! authored drawings are resolved with those cutouts and segments before the edges are walked.
 //! Every part of that resolution is stepped, so a move never resolves the profile in one call.
-use super::{
-    ArcEdge, BoardView, CommandError, Contour, ContourEdge, Outline, OutlineContour, OutlineEdge, Point, Uuid, arc_bounds, contour_edges_meet,
-};
+use super::{ArcEdge, BoardView, CommandError, Contour, ContourEdge, Outline, OutlineContour, OutlineEdge, Point, Uuid, contour_edges_meet};
 use crate::board::{
     cutouts::ProfileSteps,
     drawing::Drawing,
@@ -130,7 +128,11 @@ impl MoveOutline {
                 self.parent.push(self.parent.len());
                 self.size.push(1);
                 self.roots.push(None);
-                self.outline.polygons.push(OutlineContour::empty(drawing.points.len(), !drawing.arcs.is_empty()));
+                self.outline.polygons.push(OutlineContour {
+                    edges: Vec::with_capacity(drawing.points.len()),
+                    bounds: [i64::MAX, i64::MAX, i64::MIN, i64::MIN],
+                    curved: !drawing.arcs.is_empty(),
+                });
                 self.outline.drawings.push(drawing.id);
             }
             let Some(&start) = drawing.points.get(self.point) else {
@@ -139,11 +141,11 @@ impl MoveOutline {
                 continue;
             };
             let end = drawing.points[(self.point + 1) % drawing.points.len()];
-            let arc = drawing.arcs.iter().find(|arc| arc.edge == self.point).map(|arc| ArcEdge {
-                center: arc.center,
+            let arc = drawing.arcs.binary_search_by_key(&self.point, |arc| arc.edge).ok().map(|idx| ArcEdge {
+                center: drawing.arcs[idx].center,
                 start,
                 end,
-                direction: arc.direction,
+                direction: drawing.arcs[idx].direction,
             });
             if !drawing.closed {
                 if self.point + 1 < drawing.points.len() {
@@ -152,18 +154,14 @@ impl MoveOutline {
                 self.point += 1;
                 continue;
             }
-            let edge = arc.map_or(ContourEdge::Line(start, end), ContourEdge::Arc);
+            let contour_edge = match arc {
+                Some(arc) => ContourEdge::Arc(arc),
+                None => ContourEdge::Line(start, end),
+            };
+            let eb = contour_edge.bounds();
             let shape = match arc {
+                Some(_) => Contour::capsule(Point { x_nm: eb[0], y_nm: eb[1] }, Point { x_nm: eb[2], y_nm: eb[3] }, 0.),
                 None => Contour::capsule(start, end, 0.),
-                Some(arc) => {
-                    let [min_x, min_y, max_x, max_y] = arc_bounds(arc);
-                    Contour::quadrilateral([
-                        Point { x_nm: min_x, y_nm: min_y },
-                        Point { x_nm: max_x, y_nm: min_y },
-                        Point { x_nm: max_x, y_nm: max_y },
-                        Point { x_nm: min_x, y_nm: max_y },
-                    ])
-                }
             };
             let Some(search) = &mut self.search else {
                 self.search = Some(Search::new(&self.index, &shape, Uuid::nil(), 0.));
@@ -173,16 +171,21 @@ impl MoveOutline {
             match search.next(&self.index)? {
                 Hit::Pending => (),
                 Hit::Candidate(i) => {
-                    let (other_edge, other) = self.indexed[i];
-                    let other_edge = &self.outline.edges[other_edge];
-                    let other_contour_edge = other_edge.arc.map_or(ContourEdge::Line(other_edge.start, other_edge.end), ContourEdge::Arc);
-                    if other != polygon && contour_edges_meet(edge, other_contour_edge) {
+                    let (edge, other) = self.indexed[i];
+                    let edge = &self.outline.edges[edge];
+                    let other_edge = match edge.arc {
+                        Some(arc) => ContourEdge::Arc(arc),
+                        None => ContourEdge::Line(edge.start, edge.end),
+                    };
+                    if other != polygon && contour_edges_meet(contour_edge, other_edge) {
                         self.join(polygon, other);
                     }
                 }
                 Hit::Done => {
                     self.search = None;
-                    self.outline.polygons[polygon].push(edge);
+                    let poly = &mut self.outline.polygons[polygon];
+                    poly.bounds = [poly.bounds[0].min(eb[0]), poly.bounds[1].min(eb[1]), poly.bounds[2].max(eb[2]), poly.bounds[3].max(eb[3])];
+                    poly.edges.push(contour_edge);
                     self.index.insert(&shape, &[Uuid::nil()], self.indexed.len());
                     self.indexed.push((self.outline.edges.len(), polygon));
                     self.outline.edges.push(OutlineEdge { drawing: drawing.id, closed: true, start, end, arc });

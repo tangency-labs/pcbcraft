@@ -1,8 +1,5 @@
 //! Resumable containment and blocking-edge selection for a moved taper.
-use super::{
-    CommandError, Contour, ContourEdge, Outline, Uuid, arc_horizontal_crossings, edge_order, outline_anchors, point_on_arc, point_on_segment,
-    ray_crosses,
-};
+use super::{CommandError, Contour, Outline, Uuid, contour_edge_crossings, edge_order, outline_anchors};
 
 #[cfg(test)]
 thread_local! { pub(in crate::board) static EDGE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
@@ -14,7 +11,6 @@ pub(in crate::board) struct MoveEdge {
     polygon: usize,
     vertex: usize,
     inside: bool,
-    on_boundary: bool,
     around: usize,
     // Smallest containing drawing ID in each component for the current anchor.
     drawings: Vec<Option<Uuid>>,
@@ -45,40 +41,23 @@ impl MoveEdge {
                     if let Some(&edge) = poly.edges.get(self.vertex) {
                         #[cfg(test)]
                         EDGE_VISITS.set(EDGE_VISITS.get() + 1);
-                        match edge {
-                            ContourEdge::Line(a, b) => {
-                                if poly.curved {
-                                    if point_on_segment(point, a, b) {
-                                        self.on_boundary = true;
-                                    } else {
-                                        let dx = i128::from(b.x_nm - a.x_nm);
-                                        let dy = i128::from(b.y_nm - a.y_nm);
-                                        let px = i128::from(point.x_nm - a.x_nm);
-                                        let py = i128::from(point.y_nm - a.y_nm);
-                                        if (a.y_nm > point.y_nm) != (b.y_nm > point.y_nm) && (dx * py - dy * px).signum() == dy.signum() {
-                                            self.inside = !self.inside;
-                                        }
-                                    }
-                                } else {
-                                    self.inside ^= ray_crosses(point, a, b);
-                                }
+                        match contour_edge_crossings(point, edge, poly.curved) {
+                            Some(hits) => {
+                                self.inside ^= hits % 2 == 1;
+                                self.vertex += 1;
                             }
-                            ContourEdge::Arc(arc) => {
-                                if point_on_arc(point, arc) {
-                                    self.on_boundary = true;
-                                } else if arc_horizontal_crossings(point, arc) % 2 == 1 {
-                                    self.inside = !self.inside;
-                                }
+                            None => {
+                                self.inside = false;
+                                self.vertex = poly.edges.len();
                             }
                         }
-                        self.vertex += 1;
                     } else {
                         // Component numbers are assigned densely in polygon order by MoveOutline.
                         let c = outline.component[self.polygon];
                         if c == self.drawings.len() {
                             self.drawings.push(None);
                         }
-                        if self.inside && !self.on_boundary {
+                        if self.inside {
                             let id = outline.drawings[self.polygon];
                             let slot = &mut self.drawings[c];
                             self.around += usize::from(slot.is_none());
@@ -93,7 +72,6 @@ impl MoveEdge {
                         self.polygon += 1;
                         self.vertex = 0;
                         self.inside = false;
-                        self.on_boundary = false;
                     }
                 } else if self.around.is_multiple_of(2) {
                     self.outside = true;

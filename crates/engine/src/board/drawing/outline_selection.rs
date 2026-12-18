@@ -112,8 +112,8 @@ impl Session {
             if matches!(purpose(source.layer), Some(LayerPurpose::Outline | LayerPurpose::Copper)) {
                 return Err(CommandError::InvalidParams("select graphics on a non-copper layer other than Board Outline".into()));
             }
-            if source.text.is_some() {
-                return Err(CommandError::InvalidParams("board text cannot be used to form a Board Outline".into()));
+            if source.text.is_some() || source.code.is_some() {
+                return Err(CommandError::InvalidParams("board text and codes cannot be used to form a Board Outline".into()));
             }
             sources.push(source);
         }
@@ -135,7 +135,7 @@ impl Session {
         let mut outlines = Vec::with_capacity(loops.len());
         for ring in loops {
             let drawing =
-                Drawing { id: crate::fresh_id()?, layer, points: ring.points, closed: true, filled: false, stroke_nm, text: None, arcs: ring.arcs };
+                Drawing { id: crate::fresh_id()?, layer, points: ring.points, closed: true, filled: false, stroke_nm, text: None, code: None, arcs: ring.arcs };
             drawing.validate().map_err(CommandError::InvalidParams)?;
             outlines.push(drawing);
         }

@@ -71,13 +71,11 @@ fn rounded_rectangle_profile_reads_back_four_exact_arcs() {
     assert_eq!(profile_text.lines().filter(|line| *line == "G75*").count(), 1);
     assert_eq!(profile_text.lines().filter(|line| *line == "G02*").count(), 4);
     assert_eq!(profile_text.lines().filter(|line| *line == "G03*").count(), 0);
-    assert_eq!(
-        try_read_gerber(&profile_text.replace("G75*\n", ""), OUTLINE_FILE.1, OUTLINE_FILE.2).unwrap_err(),
-        "circular mode without G75 or inside region"
-    );
+    assert_eq!(try_read_gerber(&profile_text.replace("G75*\n", ""), OUTLINE_FILE.1, OUTLINE_FILE.2).unwrap_err(), "unsupported circular mode");
 
     let read = read_gerber(&outputs, OUTLINE_FILE);
     assert_eq!(read.strokes.len(), 4);
+    assert!(read.objects.iter().all(|(function, _)| *function == Some("Profile")));
     assert_eq!(
         read.arcs,
         vec![
@@ -87,7 +85,6 @@ fn rounded_rectangle_profile_reads_back_four_exact_arcs() {
                 center: pt(37_000_000, -3_000_000),
                 clockwise: true,
                 width: OUTLINE_NM,
-                function: Some("Profile"),
             },
             ReadArc {
                 start: pt(40_000_000, -17_000_000),
@@ -95,7 +92,6 @@ fn rounded_rectangle_profile_reads_back_four_exact_arcs() {
                 center: pt(37_000_000, -17_000_000),
                 clockwise: true,
                 width: OUTLINE_NM,
-                function: Some("Profile"),
             },
             ReadArc {
                 start: pt(3_000_000, -20_000_000),
@@ -103,16 +99,8 @@ fn rounded_rectangle_profile_reads_back_four_exact_arcs() {
                 center: pt(3_000_000, -17_000_000),
                 clockwise: true,
                 width: OUTLINE_NM,
-                function: Some("Profile"),
             },
-            ReadArc {
-                start: pt(0, -3_000_000),
-                end: pt(3_000_000, 0),
-                center: pt(3_000_000, -3_000_000),
-                clockwise: true,
-                width: OUTLINE_NM,
-                function: Some("Profile"),
-            },
+            ReadArc { start: pt(0, -3_000_000), end: pt(3_000_000, 0), center: pt(3_000_000, -3_000_000), clockwise: true, width: OUTLINE_NM },
         ]
     );
     for arc in &read.arcs {
@@ -177,7 +165,6 @@ fn rounded_rectangle_profile_reads_back_four_exact_arcs() {
         center: shift(pt(20_000_000, -10_000_000)),
         clockwise: false,
         width: OUTLINE_NM,
-        function: Some("Profile"),
     };
     assert_eq!(cutout, [cutout_arc(16_000_000, 24_000_000), cutout_arc(24_000_000, 16_000_000)]);
 
@@ -189,7 +176,12 @@ fn rounded_rectangle_profile_reads_back_four_exact_arcs() {
     assert_eq!(capture.bytes(), zip(&shifted).unwrap().as_slice());
     assert_eq!(exported["fabrication"]["manifest"], embedded_manifest(&capture));
     let package = review::Package::read(capture.bytes()).unwrap();
-    assert!(package.layers.iter().any(|layer| layer.role == review::LayerRole::Profile && !layer.marks.is_empty()));
+    let layer = package.layers.iter().find(|layer| layer.role == review::LayerRole::Profile).unwrap();
+    assert!(layer.marks.len() > read.arcs.len() + read.strokes.len(), "curves are drawn with display chords");
+    let outline = &exported["fabrication"]["outline"];
+    assert_eq!(outline["arcs"].as_object().unwrap().len(), 2);
+    assert_eq!(outline["width_nm"], 40_000_000);
+    assert_eq!(outline["height_nm"], 20_000_000);
     assert_eq!(s.revision(), revision);
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), documents);
 }
@@ -222,7 +214,11 @@ fn straight_outline_emits_unchanged_profile_without_g75() {
         }),
     )
     .unwrap();
-    assert!(file(&view(&s).fabrication_outputs().unwrap(), OUTLINE_FILE.0).contains("G75*"));
+    let fabrication = view(&s).fabrication().unwrap();
+    assert!(file(&fabrication.files, OUTLINE_FILE.0).contains("G75*"));
+    let circle = fabrication.outline.unwrap();
+    assert_eq!((circle.width_nm, circle.height_nm), (10_000_000, 10_000_000));
+    assert_eq!(circle.arcs[&0][0].center, pt(15_000_000, -10_000_000));
     s.apply("edit.undo", &json!({})).unwrap();
     assert_eq!(view(&s).drawings()[0].points, pts);
     assert_eq!(view(&s).fabrication_outputs().unwrap(), straight);
@@ -264,7 +260,6 @@ fn near_full_outline_arc_splits_at_antipode_and_short_chord_fails_closed() {
                 center: pt(10_000_000, -10_000_000),
                 clockwise: true,
                 width: OUTLINE_NM,
-                function: Some("Profile"),
             },
             ReadArc {
                 start: pt(5_000_000, -10_000_000),
@@ -272,27 +267,33 @@ fn near_full_outline_arc_splits_at_antipode_and_short_chord_fails_closed() {
                 center: pt(10_000_000, -10_000_000),
                 clockwise: true,
                 width: OUTLINE_NM,
-                function: Some("Profile"),
             },
         ]
     );
 
-    // Replace with a tiny-chord (< 2 µm) curved outline: start (5_000_000, 0), end (5_000_000, 1_000)
-    // around (0, 0) (r^2 diff = 1e6, delta_r = 0.1 nm <= 1 nm, chord = 1 µm < 2 µm).
+    // At this radius both drawings pass the 1 nm radial tolerance. Only their plotted chord differs.
     let id = view(&s).drawings()[0].id;
-    s.apply(
-        SET_DRAWING,
-        &json!({
-            "drawing": id,
-            "points": [pt_json(5_000_000, 0), pt_json(5_000_000, 1_000), pt_json(0, 5_000_000)],
-            "arcs": [
-                {"edge": 0, "center": pt_json(0, 0), "direction": "clockwise"},
-            ],
-            "closed": true,
-            "expected_revision": s.revision(),
-        }),
-    )
-    .unwrap();
+    let set_chord = |s: &mut Session, chord_nm: i64| {
+        s.apply(
+            SET_DRAWING,
+            &json!({
+                "drawing": id,
+                "points": [pt_json(5_000_000, 0), pt_json(5_000_000, chord_nm), pt_json(0, 5_000_000)],
+                "arcs": [{"edge": 0, "center": pt_json(0, 0), "direction": "clockwise"}],
+                "closed": true,
+                "expected_revision": s.revision(),
+            }),
+        )
+        .unwrap();
+    };
+    set_chord(&mut s, 2_000);
+    let accepted_documents = encode_documents(s.snapshot().unwrap()).unwrap();
+    let accepted_profile = view(&s).fabrication_outputs().unwrap();
+    let boundary = read_gerber(&accepted_profile, OUTLINE_FILE);
+    assert_eq!(boundary.arcs.len(), 1);
+    assert_eq!((boundary.arcs[0].start, boundary.arcs[0].end), (pt(5_000_000, 0), pt(5_000_000, -2_000)));
+
+    set_chord(&mut s, 1_999);
 
     let revision = s.revision();
     let documents = encode_documents(s.snapshot().unwrap()).unwrap();
@@ -306,6 +307,11 @@ fn near_full_outline_arc_splits_at_antipode_and_short_chord_fails_closed() {
     assert_eq!(s.apply(EXPORT_FABRICATION, &addressed).unwrap_err().to_string(), archive_err.to_string());
     assert_eq!(s.revision(), revision);
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), documents);
+
+    // A refused export must not consume the drawing edit or insert another Undo entry.
+    s.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), accepted_documents);
+    assert_eq!(view(&s).fabrication_outputs().unwrap(), accepted_profile);
 }
 
 /// Open curved outline drawings stay out of the physical profile, and curved silkscreen artwork
@@ -323,7 +329,7 @@ fn curved_open_outline_and_technical_layer_drawings_use_own_layer_and_function()
         ADD_DRAWING,
         &json!({
             "layer": silk_top,
-            "points": [pt_json(10_000_000, 5_000_000), pt_json(13_000_000, 8_000_000)],
+            "points": [pt_json(10_000_000, 5_000_000), pt_json(13_000_000, 8_000_000), pt_json(13_000_000, 9_000_000)],
             "arcs": [{"edge": 0, "center": pt_json(10_000_000, 8_000_000), "direction": "clockwise"}],
             "closed": false,
             "stroke_nm": 150_000,
@@ -344,9 +350,21 @@ fn curved_open_outline_and_technical_layer_drawings_use_own_layer_and_function()
             center: pt(10_000_000, -8_000_000),
             clockwise: true,
             width: 150_000,
-            function: Some("Material"),
         }]
     );
+    assert_eq!(silk.objects[0].0, Some("Material"));
+
+    // IPC-2581 consumes the same two edges, not a chord or the copper track aperture function.
+    let mut plots = Vec::new();
+    view(&s).plotted_fabrication(Selection::default(), None, Some(&mut plots)).unwrap();
+    let top = plots.iter().find(|plot| plot.surface == plot::Surface::Silkscreen(Side::Front)).unwrap();
+    assert_eq!(top.items.len(), 2);
+    assert!(top.items.iter().all(|item| item.function == Some(ApertureFunction::Material)));
+    let arc = &silk.arcs[0];
+    let expected = plot::Ink::Arc { ends: [arc.start, arc.end], center: arc.center, clockwise: arc.clockwise, width_nm: arc.width };
+    assert!(top.items[0].ink == expected);
+    let line = plot::Ink::Stroke { points: vec![arc.end, pt(13_000_000, -9_000_000)], width_nm: arc.width };
+    assert!(top.items[1].ink == line);
 
     // Open curved outline artwork is not a physical edge and must not affect any output.
     s.apply(
@@ -361,96 +379,4 @@ fn curved_open_outline_and_technical_layer_drawings_use_own_layer_and_function()
     )
     .unwrap();
     assert_eq!(view(&s).fabrication_outputs().unwrap(), after_silk);
-}
-
-/// Fabrication's `OutlineView` includes circular-arc extrema (matching `BoardView::outline_bounds`
-/// transformed into the output frame) for 2-vertex circular outlines and D-shaped outlines, while
-/// ignoring open curved outline drawings.
-#[test]
-fn outline_view_includes_circular_arc_extrema() {
-    // 1. Two-vertex circular outline centered at (20 mm, 15 mm), r = 5 mm, with a non-zero origin.
-    let mut s = blank_board();
-    let layer = outline_layer(&s);
-    s.apply(
-        ADD_DRAWING,
-        &json!({
-            "layer": layer,
-            "points": [pt_json(15_000_000, 15_000_000), pt_json(25_000_000, 15_000_000)],
-            "arcs": [
-                {"edge": 0, "center": pt_json(20_000_000, 15_000_000), "direction": "clockwise"},
-                {"edge": 1, "center": pt_json(20_000_000, 15_000_000), "direction": "clockwise"},
-            ],
-            "closed": true,
-            "expected_revision": s.revision(),
-        }),
-    )
-    .unwrap();
-    let board = view(&s).target.board;
-    s.apply(
-        SET_PLACEMENT_ORIGIN,
-        &json!({
-            "board": board,
-            "origin": {"kind": "point", "x_nm": 3_000_000, "y_nm": 22_000_000},
-            "expected_revision": s.revision(),
-        }),
-    )
-    .unwrap();
-
-    let fab = view(&s).fabrication().unwrap();
-    let outline = fab.outline.as_ref().unwrap();
-    // Board bounds are [15..25 mm] x [10..20 mm]; in output frame (x - 3 mm, 22 mm - y):
-    // X = [12..22 mm], Y = [2..12 mm].
-    assert_eq!(outline.min, pt(12_000_000, 2_000_000));
-    assert_eq!(outline.max, pt(22_000_000, 12_000_000));
-    assert_eq!((outline.width_nm, outline.height_nm), (10_000_000, 10_000_000));
-    assert_eq!((outline.width_mm.as_str(), outline.height_mm.as_str()), ("10.00", "10.00"));
-    let (board_min, board_max) = view(&s).outline_bounds().unwrap();
-    let frame = fab.origin.frame();
-    let (a, b) = (frame.to_output(board_min), frame.to_output(board_max));
-    assert_eq!(outline.min, pt(a.x_nm.min(b.x_nm), a.y_nm.min(b.y_nm)));
-    assert_eq!(outline.max, pt(a.x_nm.max(b.x_nm), a.y_nm.max(b.y_nm)));
-    assert_eq!(s.execute(EXPORT_FABRICATION, &json!({"board": board})).unwrap()["fabrication"]["outline"], json!(outline));
-
-    // 2. D-shaped outline: rectangle [0..20 mm] x [0..10 mm] with a CW semicircular bulge on the
-    // right edge (center (20 mm, 5 mm), r = 5 mm -> rightmost edge at x = 25 mm), plus an open
-    // curved outline farther out that must be excluded from OutlineView.
-    let mut d = blank_board();
-    let d_layer = outline_layer(&d);
-    d.apply(
-        ADD_DRAWING,
-        &json!({
-            "layer": d_layer,
-            "points": [
-                pt_json(0, 0),
-                pt_json(20_000_000, 0),
-                pt_json(20_000_000, 10_000_000),
-                pt_json(0, 10_000_000),
-            ],
-            "arcs": [
-                {"edge": 1, "center": pt_json(20_000_000, 5_000_000), "direction": "clockwise"},
-            ],
-            "closed": true,
-            "expected_revision": d.revision(),
-        }),
-    )
-    .unwrap();
-    // Open curved outline reaching x = 60 mm must not widen the board outline view.
-    d.apply(
-        ADD_DRAWING,
-        &json!({
-            "layer": d_layer,
-            "points": [pt_json(50_000_000, 0), pt_json(50_000_000, 20_000_000)],
-            "arcs": [{"edge": 0, "center": pt_json(50_000_000, 10_000_000), "direction": "clockwise"}],
-            "closed": false,
-            "expected_revision": d.revision(),
-        }),
-    )
-    .unwrap();
-    let d_fab = view(&d).fabrication().unwrap();
-    let d_outline = d_fab.outline.as_ref().unwrap();
-    // Board zero frame (Y up): X = [0..25 mm], Y = [-10..0 mm].
-    assert_eq!(d_outline.min, pt(0, -10_000_000));
-    assert_eq!(d_outline.max, pt(25_000_000, 0));
-    assert_eq!((d_outline.width_nm, d_outline.height_nm), (25_000_000, 10_000_000));
-    assert_eq!((d_outline.width_mm.as_str(), d_outline.height_mm.as_str()), ("25.00", "10.00"));
 }

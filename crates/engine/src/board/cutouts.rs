@@ -80,7 +80,7 @@ fn path(points: &[Point], closed: bool) -> OutlinePath {
 
 impl BoardView<'_> {
     /// Authored Board Outline paths. Footprint-owned paths are absent from the drawing editor.
-    pub(super) fn authored_outline(self) -> Vec<Drawing> {
+    pub(crate) fn authored_outline(self) -> Vec<Drawing> {
         let layers = self.layers();
         self.drawings()
             .into_iter()
@@ -124,8 +124,9 @@ impl BoardView<'_> {
             closed,
             filled: false,
             stroke_nm: None,
-            text: None,
             arcs: Vec::new(),
+            text: None,
+            code: None,
         })
     }
 
@@ -142,7 +143,7 @@ impl BoardView<'_> {
     /// Resolve the authored profile and footprint-owned paths without consuming either owner.
     pub(super) fn resolve_profile(self, outline: &mut Vec<Drawing>, owned: &[Drawing]) -> Result<(), String> {
         if !owned.is_empty() && outline.iter().any(|drawing| !drawing.arcs.is_empty()) {
-            return Err("Footprint outline paths and cutouts do not yet support curved Board Outline drawings.".into());
+            return Err("Footprint outline paths do not yet support curved Board Outline drawings.".into());
         }
         let (cutouts, segments): (Vec<_>, Vec<_>) = owned.iter().cloned().partition(|drawing| drawing.closed);
         if let Some(first) = segments.first().or_else(|| cutouts.first().filter(|_| outline.iter().any(|drawing| !drawing.closed))) {
@@ -177,8 +178,9 @@ impl BoardView<'_> {
             closed: true,
             filled: false,
             stroke_nm: None,
-            text: None,
             arcs: Vec::new(),
+            text: None,
+            code: None,
         }
     }
 
@@ -218,7 +220,6 @@ pub(super) struct ProfileSteps {
     outline: Vec<Drawing>,
     open: bool,
     closed: bool,
-    curved: bool,
     cutouts: Vec<Drawing>,
     segments: Vec<Drawing>,
     layer: Option<Uuid>,
@@ -243,7 +244,6 @@ impl ProfileSteps {
             outline: Vec::new(),
             open: false,
             closed: false,
-            curved: false,
             cutouts: Vec::new(),
             segments: Vec::new(),
             layer: None,
@@ -274,10 +274,12 @@ impl ProfileSteps {
                 match drawing {
                     Some(outline) => {
                         if let Some(drawing) = outline {
+                            if !self.owned.as_slice().is_empty() && !drawing.arcs.is_empty() {
+                                return Err("Footprint outline paths do not yet support curved Board Outline drawings.".into());
+                            }
                             count_work(drawing.points.len());
                             self.open |= !drawing.closed;
                             self.closed |= drawing.closed;
-                            self.curved |= !drawing.arcs.is_empty();
                             self.outline.push(drawing);
                         }
                         self.drawing += 1;
@@ -289,9 +291,6 @@ impl ProfileSteps {
                 Some(drawing) if drawing.closed => self.cutouts.push(drawing),
                 Some(drawing) => self.segments.push(drawing),
                 None => {
-                    if self.curved && (!self.cutouts.is_empty() || !self.segments.is_empty()) {
-                        return Err("Footprint outline paths and cutouts do not yet support curved Board Outline drawings.".into());
-                    }
                     let first = self.segments.first().or_else(|| self.cutouts.first().filter(|_| self.open));
                     self.layer = first.map(|drawing| drawing.layer);
                     self.index = 0;
