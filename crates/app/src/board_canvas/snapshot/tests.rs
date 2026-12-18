@@ -120,6 +120,22 @@ fn comparison_picture_respects_old_layers_and_clips_the_hollow_rim() {
     assert!(!marked(-32, Some(vec![outline]), 34));
     // At one pixel per millimetre the centre is two pixels left of the picture.
     assert!(marked(2, None, 0));
+
+    // Select just the earlier courtyard. Its rim should appear without any current layers.
+    let courtyard = layer(view(&session), LayerPurpose::Courtyard, Some(Side::Front));
+    let region = [Point { x_nm: -32 * MM, y_nm: -32 * MM }, Point { x_nm: 32 * MM, y_nm: 32 * MM }];
+    let mut choice = LayoutView { region: Some(region), layers: Some(vec![courtyard]), ..Default::default() };
+    let picture = render_comparison(&earlier, &current, target, &choice, [64, 64]).unwrap();
+    assert!(picture.layers.is_empty());
+    assert_eq!(picture.active, None);
+    assert!(render_layout(current.board_view(target).unwrap(), &choice, [64, 64]).is_err());
+    choice.layers = Some(vec![]);
+    let plain = render_layout(current.board_view(target).unwrap(), &choice, [64, 64]).unwrap();
+    assert_ne!(picture.image.pixel(18, 32), plain.image.pixel(18, 32));
+    assert_eq!(picture.image.pixel(34, 32), plain.image.pixel(34, 32));
+    choice.layers = Some(vec![outline, courtyard, Uuid::nil()]);
+    let error = render_comparison(&earlier, &current, target, &choice, [64, 64]).unwrap_err();
+    assert!(error.contains(&Uuid::nil().to_string()));
 }
 
 /// From below X is reversed, the reported area stays in board coordinates and the bottom copper
@@ -163,7 +179,7 @@ fn a_picture_paints_what_the_editor_paints() {
         ctx.begin_pass(egui::RawInput { screen_rect: Some(canvas), ..Default::default() });
         let layer = egui::UiBuilder::new().layer_id(egui::LayerId::background()).max_rect(canvas);
         let mut ui = Ui::new(ctx.clone(), egui::Id::unique("canvas"), layer);
-        let (mut camera, mut state) = (Camera::board(), state(view(&session), &LayoutView::default()).unwrap());
+        let (mut camera, mut state) = (Camera::board(), state(view(&session), &LayoutView::default(), None).unwrap());
         camera.request_fit();
         if source.is_some() {
             assert_eq!(paint(&mut ui, view(&session), &mut camera, &mut state, Overlays::default()), None);

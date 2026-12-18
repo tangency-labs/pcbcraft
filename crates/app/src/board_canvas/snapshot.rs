@@ -53,10 +53,11 @@ pub struct LayoutSnapshot {
 /// width or height or with a corner more than [`REGION_LIMIT_NM`] from the origin, a layer that is
 /// not on the board, and a board that the canvas cannot show.
 pub fn render_layout(board: BoardView<'_>, view: &LayoutView, size: [u32; 2]) -> Result<LayoutSnapshot, String> {
-    render(board, view, size, None)
+    render(board, view, size, None, None)
 }
 
-/// Paint the current layout with the editor's old and new change marks.
+/// Paint the current layout with the editor's old and new change marks. Selected layers may
+/// belong to either copy; the returned layer list describes only the current layout.
 ///
 /// # Errors
 /// As for [`render_layout`], or if the copies cannot be compared at this board address.
@@ -69,10 +70,16 @@ pub fn render_comparison(
 ) -> Result<LayoutSnapshot, String> {
     let board = after.board_view(target).ok_or("The addressed board is unavailable.")?;
     let overlay = crate::board_compare::Overlay::picture(before, after, target, view.layers.as_deref())?;
-    render(board, view, size, Some(overlay))
+    render(board, view, size, Some(overlay), before.board_view(target))
 }
 
-fn render(board: BoardView<'_>, view: &LayoutView, size: [u32; 2], compare: Option<crate::board_compare::Overlay>) -> Result<LayoutSnapshot, String> {
+fn render(
+    board: BoardView<'_>,
+    view: &LayoutView,
+    size: [u32; 2],
+    compare: Option<crate::board_compare::Overlay>,
+    earlier: Option<BoardView<'_>>,
+) -> Result<LayoutSnapshot, String> {
     if view.region.is_some_and(|[min, max]| min.x_nm >= max.x_nm || min.y_nm >= max.y_nm) {
         return Err("the region's `max` must be greater than its `min` on both axes".to_owned());
     }
@@ -81,7 +88,7 @@ fn render(board: BoardView<'_>, view: &LayoutView, size: [u32; 2], compare: Opti
         return Err("the region's corners must lie within 1000 mm of the board's origin".to_owned());
     }
     board.require_no_teardrops()?;
-    let mut state = state(board, view)?;
+    let mut state = state(board, view, earlier)?;
     let layers = board.layers().into_iter().filter(|layer| !state.hidden_layers.contains(&layer.id.to_string())).collect();
     let active = state.active_layer.as_deref().and_then(|id| Uuid::try_parse(id).ok());
     crate::board_snapshot::check_size(size)?;
@@ -109,11 +116,12 @@ fn render(board: BoardView<'_>, view: &LayoutView, size: [u32; 2], compare: Opti
 
 /// A new view's state for `board`, with the requested layers. The copper nearest to the viewer
 /// among them is the active layer, which is painted last.
-fn state(board: BoardView<'_>, view: &LayoutView) -> Result<BoardState, String> {
+fn state(board: BoardView<'_>, view: &LayoutView, earlier: Option<BoardView<'_>>) -> Result<BoardState, String> {
     let mut state = BoardState { target: Some(board.target), layer_defaults_applied: true, ..Default::default() };
     let all = board.layers();
     if let Some(shown) = &view.layers {
-        if let Some(unknown) = shown.iter().find(|id| !all.iter().any(|layer| layer.id == **id)) {
+        let old = earlier.map(BoardView::layers).unwrap_or_default();
+        if let Some(unknown) = shown.iter().find(|id| !all.iter().chain(&old).any(|layer| layer.id == **id)) {
             return Err(format!("layer {unknown} is not on this board"));
         }
         state.hidden_layers.extend(all.iter().filter(|layer| !shown.contains(&layer.id)).map(|layer| layer.id.to_string()));
