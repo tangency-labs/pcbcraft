@@ -1,0 +1,19 @@
+{
+  "format": "pcbcraft-model/1",
+  "library": "basic-components",
+  "id": "chip-capacitor-0603",
+  "revision": 1,
+  "name": "Capacitor 0603 (1608 metric)",
+  "license": "MIT OR Apache-2.0",
+  "source": {
+    "kind": "original",
+    "reference": "PCBcraft",
+    "locator": "scripts/generate-passive-models.py, nominal 1.6 x 0.8 x 0.8 mm"
+  },
+  "redistribution": "allowed",
+  "geometry": {
+    "kind": "step",
+    "sha256": "6dd7a8b07cc9eebbdb3f8e0137af6f99f36ded064de5446b266e6e13c0f0227d",
+    "size_bytes": 17999
+  }
+}

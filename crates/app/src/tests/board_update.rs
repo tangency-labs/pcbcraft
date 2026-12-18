@@ -2,6 +2,7 @@
 use super::*;
 use pcbcraft_engine::{
     ASSIGN_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINT, PREVIEW_UPDATE,
+    board::padstack::SET_PAD_PROPERTIES,
     persistence::{decode_documents, encode_documents},
 };
 
@@ -141,6 +142,69 @@ fn initial_update_apply_undo_reopen_and_noop_use_the_real_dialog() {
     assert_eq!(h.state().session.project().unwrap().boards().next().unwrap().footprints().count(), 1);
     edit(&mut h, "edit.undo", json!({}));
     super::assert_same_content(&decode_documents(&accepted).unwrap(), &h.state().session.snapshot().unwrap());
+}
+
+/// A board saved before display names were stored lists its generated net name as a rename, and
+/// Apply accepts it in one step.
+#[test]
+fn a_legacy_net_name_is_reviewed_as_a_rename() {
+    let mut h = super::board_tracks::routable();
+    let mut documents = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let (format, name) = ("pcbcraft-board-baseline/4", "\"display_name\":\"Net-0001\",");
+    let bytes = documents.values_mut().find(|bytes| String::from_utf8_lossy(bytes).contains(format)).unwrap();
+    let text = String::from_utf8(bytes.clone()).unwrap();
+    assert_eq!(text.matches(name).count(), 1, "{text}");
+    *bytes = text.replace(format, "pcbcraft-board-baseline/3").replace(name, "").into_bytes();
+    h.state_mut().session.open_snapshot(decode_documents(&documents).unwrap());
+    h.run();
+    let app = h.state_mut();
+    app.begin_board_update(app.views.active.id()).unwrap();
+    h.run();
+    h.get_by_label("Rename net R1.1 → Net-0001 — R1.1, R2.1.");
+    assert!(h.query_by_label_contains("previous connections").is_none());
+    let revision = h.state().session.revision();
+    click(&mut h, "Update PCB");
+    assert_eq!((h.state().message.as_ref(), h.state().session.revision()), (None, revision + 1));
+    let app = h.state_mut();
+    app.begin_board_update(app.views.active.id()).unwrap();
+    h.run();
+    h.get_by_label("PCB is up to date.");
+}
+
+/// A package change lists all incompatible placed-pad overrides and disables Apply.
+/// Resetting the overrides makes the same desired package available for review.
+#[test]
+fn pad_override_conflicts_block_apply_until_reset() {
+    let mut h = fixture(true);
+    place_first(&mut h, 0, 0);
+    edit(&mut h, pcbcraft_engine::INITIALIZE_UPDATE_BASELINE, json!({}));
+    let board = h.state().session.project().unwrap().boards().next().unwrap();
+    let footprint = board.footprint_ids().next().unwrap();
+    for pad in ["1", "2"] {
+        let board = h.state().session.project().unwrap().boards().next().unwrap();
+        let mut properties = board.pad_properties(&footprint, pad).unwrap().effective.clone();
+        properties.width_nm += 20_000;
+        edit(&mut h, SET_PAD_PROPERTIES, json!({"footprint":footprint,"pad":pad,"properties":properties}));
+    }
+    assign(&mut h, "resistor-0603", json!({"1":"1","2":"2"}));
+    let before = h.state().session.snapshot().unwrap();
+    open(&mut h);
+    h.get_by_label("Total warnings: 0, errors: 2.");
+    for pad in ["1", "2"] {
+        h.get_by_label(&format!("Reset the board-local override on R1 ({footprint}) pad {pad} in Pad Properties."));
+    }
+    assert!(h.get_by_label("Update PCB").accesskit_node().is_disabled());
+    h.key_press(Key::Enter);
+    h.run();
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+    click(&mut h, "Close");
+
+    for pad in ["1", "2"] {
+        edit(&mut h, SET_PAD_PROPERTIES, json!({"footprint":footprint,"pad":pad,"properties":null}));
+    }
+    open(&mut h);
+    h.get_by_label("Total warnings: 0, errors: 0.");
+    assert!(!h.get_by_label("Update PCB").accesskit_node().is_disabled());
 }
 
 /// Missing packages explain the blocker; assignment refreshes the review without extra confirmation.
