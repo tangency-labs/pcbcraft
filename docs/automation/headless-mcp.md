@@ -762,6 +762,19 @@ deleted net label, are still removed. The editor passes the person's **Keep wire
 on delete** preference, on by default; other clients choose per request, and the
 preference itself is `keep_wires_on_delete` in `app.set_preferences`.
 
+`schematic.capture_block` and `schematic.insert_block` are headless-only commands
+for standalone [reusable schematic blocks](../schematic/reusable-blocks.md)
+(`.pcblock`, `pcbcraft-block/1`). `schematic.capture_block` is read-only
+(available with `--read-only`) and returns `block` text with `revision` even
+when `inspect: false`; omit `items` to capture the addressed sheet subtree, or
+supply `items` and optional `objects` to capture a selection.
+`schematic.insert_block` takes `text`, `x_nm`, `y_nm`, `expected_revision` and
+optional `sheet` and `dry_run`. With `dry_run: true`, it validates and prepares
+the exact candidate without editing and retains `block_preview` even when
+`inspect: false`; committing inserts an independent copy with fresh references
+and isolated local nets in one undo step. Live editors omit both commands from
+their catalogs and refuse them with `unavailable`.
+
 `schematic.align_symbols` and `schematic.distribute_symbols` move `symbols` along one
 `axis` so their origins line up or are evenly spaced, with attached wiring kept
 orthogonal and connected, as one undo step. Targets snap to `grid_nm` when given, as the
