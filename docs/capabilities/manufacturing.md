@@ -24,6 +24,9 @@
   record per pad, via and unplated hole with its net, position, size, side and mask state. It is
   refused while the board and schematic differ. See
   [Bare-board test netlist](../manufacturing/test-netlist.md).
+- **IPC-2581 revision C** through [`pcb.export_ipc2581`](../manufacturing/ipc-2581.md): one XML file
+  with the board's layers, drilling, nets, placements and bill of materials, for Base or one
+  assembly variant. There is no Output Setup entry for it yet.
 - **Fabrication profile check** through [`pcb.check_capability`](../manufacturing/fabrication-profile-check.md):
   a board against one fabricator's limits, without using or changing the board's rules.
 - **Assembly drawings** from **Output Setup** and through [`pcb.export_assembly_drawing`](../manufacturing/assembly-drawings.md):
@@ -40,7 +43,9 @@
   disables it.
 - The embedded manifest records member byte sizes and SHA-256. Desktop saves one ZIP and the browser
   requests one download. [Fabrication through MCP](../manufacturing/fabrication-mcp.md) returns file
-  text, the resolved origin and member integrity metadata.
+  text, the resolved origin and member integrity metadata. The [pad-opening query](../manufacturing/fabrication-mcp.md#inspect-a-pads-openings)
+  reports resolved mask and paste openings (including windowed paste), provenance, analytic area
+  and paste coverage for one placed pad and board side without generating files.
 - **BOM table** from **Analyze → Reports → BOM** in both design workspaces, with or without a
   board: per part or grouped, for Base or a variant, sortable, and saved as CSV, TSV, XLSX or
   HTML; agents read the same rows with `project.bom` and the files with `project.export_bom`.
@@ -58,8 +63,12 @@
   pending removals and package or pad-map changes.
 - **Assembly variants** from **Analyze → Reports → Variants** and the `project.*_variant`
   commands: up to 128 named builds per project, no board needed, each choosing fitted or not
-  fitted per part over Base, picked as the build in the BOM table. See
-  [assembly variants](../manufacturing/bom-and-placement.md#assembly-variants).
+  fitted per part over Base, picked as the build in the BOM table and supported in
+  `pcb.export_assembly` and `pcb.export_fabrication`. Fabrication records the variant UUID
+  in the manifest and omits unfitted parts only from X3 assembly layers. Silkscreen,
+  paste and other bare-board files are unchanged. See
+  [assembly variants](../manufacturing/bom-and-placement.md#assembly-variants) and
+  [fabrication through MCP](../manufacturing/fabrication-mcp.md#generate-fabrication-files).
 - A named placement origin can be board zero, the outline's lower-left corner or a fixed point.
 - Immutable [assembly profiles](../automation/board-commands.md#assembly-output-profiles) pin
   bottom-side conventions and per-definition rotation and centroid corrections. The commands
@@ -94,8 +103,13 @@ including text from KiCad import, uses the same strokes in Layout and Gerbers, a
 Silkscreen, mask and paste artwork is included in the matching fabrication layer; documentation-layer
 graphics remain native board content. [Gerber X2 copper exports](../editor-guide.md#pcb-layout)
 include net and component ownership attributes and identify pins on outer copper.
-The Gerber profile plots each closed Board Outline path as a separate loop,
-including cutouts. Export omits open outline paths.
+The Gerber profile plots each closed Board Outline contour as a separate loop,
+including cutouts. Without footprint outline paths, Gerber omits open paths and
+plots curved outline edges as native arcs. Any footprint outline path, even a
+closed cutout, rules out curves in open or closed Board Outline drawings. With
+an open footprint outline segment, all open outline paths must join into closed
+loops. Gerber plots those loops, but export fails if even an unrelated outline
+path has an unmatched endpoint. Manufacturing ZIP review displays curves as short strokes.
 For exported pads, Gerber retains C flashes for round pads. R/O flashes require individually quarter-turn library and placement rotations
 and nondegenerate resolved axis rectangles; R also requires a midpoint at the integer pad
 center, and O requires matching width/height parity for integral capsule endpoints. Other

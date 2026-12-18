@@ -1342,13 +1342,14 @@ fn named_input_moves_a_sheet_pin_by_its_menu_and_by_a_drag() {
 /// Wait for a named click's accepted UI pass before inspecting or sending more input.
 fn click_handle(h: &mut Harness<'_, PcbApp>, handle: &str) {
     command(h, "ui.click", json!({"window":0,"target":{"handle":handle}})).unwrap();
-    assert_eq!(finish(h)["state"], "completed");
+    let result = finish(h);
+    assert_eq!(result["state"], "completed", "clicking {handle}: {result}");
     h.run();
 }
 
 /// A DRC finding row is a live target scoped to its view. A named click selects and frames the
 /// reported track as a pointer click does, without editing the project; once an edit makes the
-/// result out of date the row stays listed but its target is disabled.
+/// result out of date the row and its target disappear.
 #[test]
 fn named_drc_finding_selects_and_frames_its_track() {
     use pcbcraft_engine::schematic::Point;
@@ -1410,8 +1411,7 @@ fn named_drc_finding_selects_and_frames_its_track() {
     h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":top,"width_nm":250_000,"points":moved,"expected_revision":revision}));
     h.run();
     let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":format!("board_drc:{view}:")})).unwrap();
-    assert!(handles["handles"].as_array().unwrap().iter().any(|target| target["name"] == handle && target["enabled"] == false), "{handles}");
-    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":handle})).unwrap_err().contains("disabled"));
+    assert!(!handles["handles"].as_array().unwrap().iter().any(|target| target["name"] == handle), "{handles}");
 }
 
 /// Wait for the focused view's DRC card to finish its queued check through ordinary frames.
@@ -1430,7 +1430,7 @@ fn finish_card_check(h: &mut Harness<'_, PcbApp>) {
 /// live targets disabled at the ends; each page lists the same findings as `pcb.check_design`
 /// with that offset, with the engine's total. Row targets use the global finding position, so
 /// `finding:1000` on the second page focuses that finding. Enter on a focused page button pages
-/// like a click. An edit disables every paging and row target and a direct page request is
+/// like a click. An edit removes every paging and row target and a direct page request is
 /// refused, and nothing ever edits the project.
 #[test]
 fn named_drc_pages_list_every_finding_with_global_row_targets() {
@@ -1527,15 +1527,14 @@ fn named_drc_pages_list_every_finding_with_global_row_targets() {
     let ends = [Point { x_nm: 0, y_nm: 60_000_000 }, Point { x_nm: 5_000_000, y_nm: 60_000_000 }];
     h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":top,"width_nm":250_000,"points":ends,"expected_revision":revision}));
     h.run();
-    assert_eq!(enabled(&mut h, &previous), Some(false), "an out-of-date result cannot page");
-    assert_eq!(enabled(&mut h, &next), Some(false));
-    assert_eq!(enabled(&mut h, &format!("{prefix}finding:{MAX_LISTED}")), Some(false));
-    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":previous})).unwrap_err().contains("disabled"));
+    assert_eq!(enabled(&mut h, &previous), None);
+    assert_eq!(enabled(&mut h, &next), None);
+    assert_eq!(enabled(&mut h, &format!("{prefix}finding:{MAX_LISTED}")), None);
     let edited = state(&h);
     h.state_mut().page_drc(Vec::new());
     assert_eq!(h.state().message.as_deref(), Some(crate::board_drc::OUT_OF_DATE));
     assert!(!h.state().views.active.board.drc.pending(), "a refused page queues no check");
-    assert_eq!(listed(&h).0, MAX_LISTED, "the displayed page stays");
+    assert!(h.state().views.active.board.drc.report().is_none());
     assert_eq!(state(&h), edited);
 }
 
@@ -1610,7 +1609,7 @@ fn named_drc_finding_honours_selection_filters_for_editing() {
         let before = h.state().session.inspect();
         click_handle(&mut h, &format!("board_drc:{view}:finding:{index}"));
         assert!(corners().all(|at| shown(&h, at)), "both outlines are framed");
-        let markers = h.state().views.active.board.drc.markers(Some(board));
+        let markers = h.state().views.active.board.drc.markers(Some(board), &h.state().session);
         assert_eq!(markers.iter().filter(|(_, focused)| *focused).count(), 1, "the finding stays highlighted");
         assert!(markers[index].1);
         let selected = h.state().views.active.board.drawing.selection();
@@ -4244,6 +4243,19 @@ pub(crate) fn exercise_diagnostic_controls(h: &mut Harness<'_, PcbApp>) {
     }
     click_handle(h, &format!("{PREFIX}:stderr"));
     click_handle(h, &format!("{PREFIX}:stderr:warn"));
+    // The settings worker temporarily disables the level controls and shows a
+    // status row above Review. Wait for the final layout before aiming the click.
+    let deadline = Instant::now() + std::time::Duration::from_secs(3);
+    let stderr = format!("{PREFIX}:stderr");
+    loop {
+        h.step();
+        let controls = command(h, "ui.handles", json!({"window":0,"prefix":stderr})).unwrap();
+        if controls["handles"].as_array().unwrap().iter().any(|t| t["name"] == stderr && t["enabled"] == true) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "logging settings did not settle: {controls}");
+    }
+    h.run();
     assert!(listed["handles"].as_array().unwrap().iter().any(|t| t["name"] == format!("{PREFIX}:clear") && t["enabled"] == false));
     click_handle(h, &format!("{PREFIX}:review"));
 }

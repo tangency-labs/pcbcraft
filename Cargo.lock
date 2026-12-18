@@ -4089,6 +4089,7 @@ dependencies = [
  "pcbcraft-engine",
  "serde",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]

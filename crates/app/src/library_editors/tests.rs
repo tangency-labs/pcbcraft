@@ -499,6 +499,8 @@ fn properties_forms_validate_atomically_and_protect_unsaved_fields() {
     h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
     h.get_by_label("Drill (mm)").type_text("0.3");
     h.run();
+    h.get_by_label("Apply").scroll_to_me();
+    h.run();
     crate::tests::click(&mut h, "Apply");
     let item = h.state().library_editors.documents[&id].session.snapshot();
     let pcbcraft_engine::authoring::Primitive::Pad { pad } = &item.objects[&1] else { panic!("expected pad") };
