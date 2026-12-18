@@ -1,5 +1,6 @@
-//! `pcbcraft-cli check` and `pcbcraft-cli export` through the built executable: exit statuses,
-//! the report beside the same commands in a read-only session, and unchanged project files.
+//! `pcbcraft-cli check`, `pcbcraft-cli export` and `pcbcraft-cli print-set` through the built
+//! executable: exit statuses, the report and the PDF beside the same commands in a read-only
+//! session, and unchanged project files.
 #![allow(clippy::unwrap_used)]
 
 use std::{
@@ -10,7 +11,7 @@ use std::{
 };
 
 use pcbcraft_engine::{
-    ADD_TRACKS, CHECK_DESIGN, CONNECT_PINS, INITIALIZE_BOARD_SETUP, PLACE_SYMBOL, Session, SessionScope,
+    ADD_TRACKS, CHECK_DESIGN, CONNECT_PINS, INITIALIZE_BOARD_SETUP, PLACE_SYMBOL, SET_PRINT_SET, Session, SessionScope,
     board::{drawing::ADD_DRAWING, fabrication::review::Package, output_recipe::SET_OUTPUT_RECIPE, setup::LayerPurpose, zones::ADD_ZONE},
     erc,
 };
@@ -278,4 +279,61 @@ fn export_runs_a_saved_recipe_with_poured_zones() {
     assert!(!dir.path().join("none.zip").exists());
     let taken = run(dir.path(), &["export", "board.pc", "Fab", "by-id.zip"]);
     assert!(text(&taken.stderr).contains("export output already exists"), "{}", text(&taken.stderr));
+}
+
+/// A saved print set, by name or ID, writes a new PDF with one page per entry: the document
+/// `pcb.export_print_set` draws in a read-only session, with the zone poured in memory, and the
+/// same bytes on every run. The project keeps its bytes. A page naming a layer the board does
+/// not have is refused with the layer's ID, and nothing is written.
+#[test]
+fn print_set_writes_the_saved_set_as_a_pdf() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = clean_board();
+    let copper: Vec<Value> = {
+        let project = session.project().unwrap();
+        let board = project.board_view(project.board_target().unwrap()).unwrap();
+        board.layers().iter().filter(|layer| layer.purpose == LayerPurpose::Copper).map(|layer| json!(layer.id)).collect()
+    };
+    let board = session.project().unwrap().board_target().unwrap().board;
+    let (set, broken, missing) =
+        ("00000000-0000-4000-8000-000000000087", "00000000-0000-4000-8000-000000000088", "00000000-0000-4000-8000-0000000000ff");
+    let page = |layer: &Value, side: &str, scale: &str, title: &str| json!({"layers": [layer], "side": side, "scale": scale, "title_block": {"title": title}});
+    let review = json!({"name": "Review set", "board": board, "paper": "a4", "orientation": "landscape",
+        "pages": [page(&copper[0], "top", "1:1", "Top copper"), page(&copper[1], "bottom", "fit", "Bottom copper")]});
+    let gone = json!({"name": "Broken", "board": board, "paper": "a4", "orientation": "portrait", "pages": [page(&json!(missing), "top", "fit", "Gone")]});
+    for (id, content) in [(set, review), (broken, gone)] {
+        session.apply(SET_PRINT_SET, &json!({"print_set": id, "expected_revision": session.revision(), "content": content})).unwrap();
+    }
+    for x_nm in [0, 25_400_000] {
+        session.apply(PLACE_SYMBOL, &json!({"definition": "resistor", "x_nm": x_nm, "y_nm": 0, "expected_revision": session.revision()})).unwrap();
+    }
+    let pins: Vec<_> = session.project().unwrap().symbols().iter().map(|symbol| json!({"symbol": symbol.id(), "terminal": "1"})).collect();
+    session.apply(CONNECT_PINS, &json!({"from": pins[0], "to": pins[1], "expected_revision": session.revision()})).unwrap();
+    let anchor = session.project().unwrap().inspect_net_registry().unwrap()["nets"][0]["anchor"].clone();
+    let points = [(1, 1), (19, 1), (19, 9), (1, 9)].map(|(x, y)| json!({"x_nm": x * MM, "y_nm": y * MM}));
+    let zone = json!({"layer": copper[0], "target": {"kind": "derived", "anchor": anchor}, "points": points, "expected_revision": session.revision()});
+    session.apply(ADD_ZONE, &zone).unwrap();
+    let saved = save(&session, dir.path());
+
+    let by_name = run(dir.path(), &["print-set", "board.pc", "Review set", "by-name.pdf"]);
+    assert_eq!(by_name.status.code(), Some(0), "{}", text(&by_name.stderr));
+    assert_eq!(text(&by_name.stdout), "Print set Review set (2 pages) written to by-name.pdf\n");
+    assert_eq!(run(dir.path(), &["print-set", "board.pc", set, "by-id.pdf"]).status.code(), Some(0));
+    let written = fs::read(dir.path().join("by-name.pdf")).unwrap();
+    assert!(written.starts_with(b"%PDF-"));
+    assert_eq!(fs::read(dir.path().join("by-id.pdf")).unwrap(), written, "the same bytes on every run");
+    let drawn = reader(&dir.path().join("board.pc")).print_set_document(&json!({"print_set": set})).unwrap();
+    assert_eq!((drawn.bytes, drawn.pages.len()), (written, 2), "the command's document");
+    assert_eq!(fs::read(dir.path().join("board.pc")).unwrap(), saved);
+
+    let refused = run(dir.path(), &["print-set", "board.pc", "Broken", "broken.pdf"]);
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(text(&refused.stderr).contains(&format!("Print set page 1 names layer {missing}")), "{}", text(&refused.stderr));
+    assert!(!dir.path().join("broken.pdf").exists());
+    let unknown = run(dir.path(), &["print-set", "board.pc", "Assembly", "none.pdf"]);
+    assert_eq!(unknown.status.code(), Some(1));
+    assert!(text(&unknown.stderr).contains(&format!("choose one of: Review set ({set}), Broken ({broken})")), "{}", text(&unknown.stderr));
+    assert!(!dir.path().join("none.pdf").exists());
+    let taken = run(dir.path(), &["print-set", "board.pc", "Review set", "by-id.pdf"]);
+    assert!(text(&taken.stderr).contains("print set output already exists"), "{}", text(&taken.stderr));
 }

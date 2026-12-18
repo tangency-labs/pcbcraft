@@ -1884,6 +1884,11 @@ impl Session {
     /// copper retry hint, except in a read-only session, which cannot run Pour copper: there the
     /// failure is refused here with its reason only.
     fn pour_missing_fill(&self, view: BoardView<'_>, selection: Selection<'_>) -> Result<(), CommandError> {
+        self.pour_missing_fill_or(view, selection, "No fabrication files were generated.")
+    }
+
+    /// [`Self::pour_missing_fill`], ending a refusal with `nothing`, what the command did not make.
+    fn pour_missing_fill_or(&self, view: BoardView<'_>, selection: Selection<'_>, nothing: &str) -> Result<(), CommandError> {
         // Only a read-only session pours here. An edit session (headless or the live editor) can
         // run Pour copper, which the editor does off its thread; pouring synchronously here would
         // block a live editor until the fill finished.
@@ -1902,7 +1907,7 @@ impl Session {
                 Err(message) => message,
             },
         };
-        Err(CommandError::Unavailable(format!("Copper zones could not be poured: {failure} No fabrication files were generated.")))
+        Err(CommandError::Unavailable(format!("Copper zones could not be poured: {failure} {nothing}")))
     }
 }
 

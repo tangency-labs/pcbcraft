@@ -40,10 +40,16 @@ one vector PDF with one page per entry, without editing the project. `execute` r
 `file` with the suggested `name` (`<project>-<print set>.pdf`), `encoding` (`base64`)
 and `contents`, and `pages`: for each page its `title`, `side`, `mirrored`, `scale`,
 and `paper_per_board`, drawing millimetres per board millimetre. The caller writes
-the file. The command also runs in a `--read-only` session.
+the file. The command also runs in a `--read-only` session, where a copper zone
+fill that has not been calculated is poured in memory first, as for
+`pcb.export_fabrication`; the project is not changed.
 
-Through MCP, call both commands with `engine.execute`. The headless MCP stdio
-server is the command-line route; there is no separate print command.
+Through MCP, call both commands with `engine.execute`.
+
+From the command line, `pcbcraft-cli print-set PROJECT PRINT_SET OUTPUT.pdf` writes
+the same PDF to a new file, with the set named by its exact name or its ID. It opens
+the project read-only, pours copper zones in memory and never changes the project.
+See [checks and outputs from the command line](../automation/command-line-checks.md#write-a-print-sets-pdf).
 
 In the editor, open **Output Setup** from PCB Layout's **Manufacture → Fabrication**
 group or from **Manufacturing → Review → Package**. Under **Print set**, choose a saved
@@ -88,7 +94,8 @@ The export is refused, and returns no file, when:
 - a ratio does not fit the drawing area of the paper; the message gives both sizes in
   millimetres;
 - the board cannot be plotted for fabrication, for example without a closed Board
-  Outline, or in the editor while a copper zone fill has not been poured yet.
+  Outline, or in the editor while a copper zone fill has not been poured yet, or a
+  zone that a page's copper needs cannot be poured.
 
 ## Not yet available
 

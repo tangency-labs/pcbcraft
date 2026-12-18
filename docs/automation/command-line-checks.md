@@ -1,8 +1,9 @@
 # Checks and outputs from the command line
 
 `pcbcraft-cli check` runs the electrical and design rules checks (ERC and DRC)
-on a project, and `pcbcraft-cli export` writes the files of a saved output
-recipe. Both are meant for scripts and continuous integration. They run the same
+on a project, `pcbcraft-cli export` writes the files of a saved output
+recipe, and `pcbcraft-cli print-set` writes a saved print set as a PDF. They are
+meant for scripts and continuous integration. They run the same
 commands as the editor and [MCP](../mcp.md), so the results are the same.
 
 The project can be a `.pc` package or a project folder. It is opened as a
@@ -58,15 +59,28 @@ is the package the editor writes for that recipe. The command exits with 0 when
 the file is written and with 1 otherwise. It does not run DRC, so run `check`
 first.
 
-Neither command replaces an existing file. For a project folder, choose a
+## Write a print set's PDF
+
+```sh
+pcbcraft-cli print-set board.pc "Review set" review.pdf
+```
+
+Name the [print set](../manufacturing/print-sets.md) by its exact name or by its
+ID, as for a recipe. The PDF is the document `pcb.export_print_set` returns and
+the editor saves, one page per entry, and the same project gives the same bytes.
+The command exits with 0 when the file is written and with 1 otherwise; a page
+that names a layer the board does not have is refused with the page number and
+the layer ID.
+
+None of these commands replaces an existing file. For a project folder, choose a
 destination outside that folder.
 
 ## Copper zones
 
 Zone fills are never saved in a project, so there is no outdated fill to find.
-Both commands calculate the fill in memory from the saved zones. If a zone cannot
-be filled, DRC reports it as an error and `export` stops with the reason when
-the recipe includes copper.
+Each command calculates the fill in memory from the saved zones. If a zone cannot
+be filled, DRC reports it as an error, and `export` and `print-set` stop with the
+reason when the recipe or a page includes copper.
 
 ## GitHub Actions
 

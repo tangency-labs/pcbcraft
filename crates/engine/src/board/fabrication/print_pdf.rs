@@ -10,7 +10,7 @@ use super::{
     pours::{Segment, Shape},
 };
 use crate::{
-    CommandError,
+    CommandError, Session,
     board::{
         arc::Direction,
         output_recipe::{Content as Recipe, Units},
@@ -240,50 +240,70 @@ fn field(page: &mut Page, at: [f64; 2], size: f64, width: f64, text: &str) -> Re
     page.text(at, size, 0., TextAlign::Start, text)
 }
 
+/// The layers of each page of `set`, resolved against the board's `layers`, and the one ad-hoc
+/// selection that plots every chosen layer and the outline in one frame. A layer the board does
+/// not have, or one with no Gerber plot, is refused with its page number and ID.
+fn resolve<'a>(layers: &'a [Layer], set: &PrintSet) -> Result<(Vec<Vec<(&'a Layer, Drawn)>>, Recipe), CommandError> {
+    let content = &set.content;
+    let mut pages = Vec::with_capacity(content.pages.len());
+    for (index, page) in content.pages.iter().enumerate() {
+        let number = index + 1;
+        let resolved = page
+            .layers
+            .iter()
+            .map(|id| {
+                let layer = layers.iter().find(|layer| layer.id == *id).ok_or_else(|| {
+                    CommandError::Unavailable(format!("Print set page {number} names layer {id}, which this board does not have."))
+                })?;
+                let drawn = drawn(layer).ok_or_else(|| {
+                    CommandError::Unavailable(format!(
+                        "Print set page {number} names the {} layer ({id}), which has no Gerber plot. Print sets draw copper, solder mask, paste, adhesive, silkscreen and Board Outline layers.",
+                        layer.name
+                    ))
+                })?;
+                Ok((layer, drawn))
+            })
+            .collect::<Result<Vec<_>, CommandError>>()?;
+        pages.push(resolved);
+    }
+    let mut gerber_layers: Vec<Uuid> = pages.iter().flatten().map(|(layer, _)| layer.id).collect();
+    gerber_layers.extend(layers.iter().filter(|layer| layer.purpose == LayerPurpose::Outline).map(|layer| layer.id));
+    gerber_layers.sort_unstable();
+    gerber_layers.dedup();
+    let recipe = Recipe {
+        name: content.name.clone(),
+        board: content.board,
+        units: Units::Mm,
+        file_stem: "print".into(),
+        gerber_layers,
+        drill: false,
+        assembly_layers: false,
+        test_netlist: false,
+        origin: None,
+        assembly_profile: None,
+    };
+    Ok((pages, recipe))
+}
+
+impl Session {
+    /// Before a print set is drawn in a read-only session, pour a copper zone fill that has not
+    /// been calculated in memory, as `pcb.export_fabrication` does, when a page draws copper. Edit
+    /// sessions keep the pending-fill refusal and leave pouring to Pour copper. A missing layer
+    /// is refused first, with its ID.
+    pub(crate) fn pour_missing_print_fill(&self, view: BoardView<'_>, set: &PrintSet) -> Result<(), CommandError> {
+        let layers = view.layers();
+        let (_, recipe) = resolve(&layers, set)?;
+        self.pour_missing_fill_or(view, Selection::output_setup(Some(&recipe)), "No print set was drawn.")
+    }
+}
+
 impl BoardView<'_> {
     /// Draw `set` as one PDF, as [`crate::board::print_set::EXPORT_PRINT_SET`] describes. Every
     /// layer a page names is resolved now; a missing one is refused with its ID.
     pub fn print_set(self, set: &PrintSet) -> Result<PrintedSet, CommandError> {
         let content = &set.content;
         let layers = self.layers();
-        let mut pages = Vec::with_capacity(content.pages.len());
-        for (index, page) in content.pages.iter().enumerate() {
-            let number = index + 1;
-            let resolved = page
-                .layers
-                .iter()
-                .map(|id| {
-                    let layer = layers.iter().find(|layer| layer.id == *id).ok_or_else(|| {
-                        CommandError::Unavailable(format!("Print set page {number} names layer {id}, which this board does not have."))
-                    })?;
-                    let drawn = drawn(layer).ok_or_else(|| {
-                        CommandError::Unavailable(format!(
-                            "Print set page {number} names the {} layer ({id}), which has no Gerber plot. Print sets draw copper, solder mask, paste, adhesive, silkscreen and Board Outline layers.",
-                            layer.name
-                        ))
-                    })?;
-                    Ok((layer, drawn))
-                })
-                .collect::<Result<Vec<_>, CommandError>>()?;
-            pages.push(resolved);
-        }
-        // One ad-hoc selection plots every chosen layer and the outline in one frame.
-        let mut gerber_layers: Vec<Uuid> = pages.iter().flatten().map(|(layer, _)| layer.id).collect();
-        gerber_layers.extend(layers.iter().filter(|layer| layer.purpose == LayerPurpose::Outline).map(|layer| layer.id));
-        gerber_layers.sort_unstable();
-        gerber_layers.dedup();
-        let recipe = Recipe {
-            name: content.name.clone(),
-            board: content.board,
-            units: Units::Mm,
-            file_stem: "print".into(),
-            gerber_layers,
-            drill: false,
-            assembly_layers: false,
-            test_netlist: false,
-            origin: None,
-            assembly_profile: None,
-        };
+        let (pages, recipe) = resolve(&layers, set)?;
         let mut plots: Vec<Plot> = Vec::new();
         let fabrication =
             self.plotted_fabrication(Selection::output_setup(Some(&recipe)), None, Some(&mut plots)).map_err(CommandError::Unavailable)?;

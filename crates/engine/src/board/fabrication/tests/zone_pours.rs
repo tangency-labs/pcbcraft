@@ -929,6 +929,64 @@ fn read_only_recipe_export_pours_a_missing_fill_in_memory() {
     assert_eq!(encode_documents(reader.snapshot().unwrap()).unwrap(), documents);
 }
 
+/// A saved print set takes the same read-only path: `pcb.export_print_set` (and the document the
+/// command line writes) pours a missing fill in memory when a page draws copper, and draws the
+/// pour as an edit session does once the board is poured. The revision, history, shared
+/// snapshot and encoded project documents stay as they were. An edit session keeps the
+/// pending-fill refusal.
+#[test]
+fn read_only_print_set_pours_a_missing_fill_in_memory() {
+    use crate::{
+        SessionScope,
+        board::print_set::{EXPORT_PRINT_SET, SET_PRINT_SET},
+        persistence::encode_documents,
+    };
+    use std::sync::Arc;
+    const SET: Uuid = Uuid::from_u128(0x5153);
+
+    let with_set = |s: &mut Session| {
+        let front = copper_layers(s)[0];
+        let board = s.project().unwrap().board_target().unwrap().board;
+        let content = json!({"name":"Copper","board":board,"paper":"a4","orientation":"landscape","pages":[
+            {"layers":[front],"side":"top","scale":"fit","title_block":{"title":"Top copper"}}]});
+        s.apply(SET_PRINT_SET, &json!({"print_set": SET, "expected_revision": s.revision(), "content": content})).unwrap();
+    };
+    let params = json!({"print_set": SET});
+    let pdf = |s: &Session| s.print_set_document(&params).unwrap_or_else(|error| panic!("{error}")).bytes;
+
+    let mut bare = notched_board();
+    with_set(&mut bare);
+    let without_pours = pdf(&bare);
+
+    let mut author = notched_board();
+    add_pours(&mut author, Connection::Solid, false);
+    with_set(&mut author);
+    let refused = author.execute(EXPORT_PRINT_SET, &params).unwrap_err().to_string();
+    assert!(refused.contains("Copper zones are not poured for the current board yet."), "{refused}");
+    let project = author.snapshot().unwrap();
+    let documents = encode_documents(project.clone()).unwrap();
+
+    let mut reader = Session::with_scope(SessionScope::ReadOnly);
+    reader.open_snapshot(project.clone());
+    let (revision, root) = (reader.revision(), reader.history_root_revision());
+    let state = |reader: &mut Session| reader.execute(INSPECT_FILL, &json!({})).unwrap()["zone_fill"]["result"]["state"].clone();
+    assert_eq!(state(&mut reader), "pending");
+    let reply = reader.execute(EXPORT_PRINT_SET, &params).unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(reply["revision"], json!(revision));
+    assert_eq!(state(&mut reader), "ready");
+    let read_only = pdf(&reader);
+    assert_ne!(read_only, without_pours, "the pour is drawn");
+
+    // The edit session draws the same document once its board is poured.
+    let v = view(&author);
+    let _ = v.check_design(v.effective_rules().values);
+    assert_eq!(pdf(&author), read_only);
+
+    assert_eq!((reader.revision(), reader.history_root_revision()), (revision, root));
+    assert!(Arc::ptr_eq(&project, &reader.snapshot().unwrap()));
+    assert_eq!(encode_documents(reader.snapshot().unwrap()).unwrap(), documents);
+}
+
 /// The Manufacturing review opens a package with pours and draws their copper: the marks a pour
 /// adds to each copper layer cover the analytic fill area of that layer, within the display
 /// flattening of arcs.

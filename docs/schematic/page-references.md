@@ -39,6 +39,7 @@ keeps that sheet's labels.
 
 ## Storage
 
-While the references are shown, `project.json` has format `pcbcraft-project/78`
-and `"page_references": {"limit": 5}`. Turning them off restores the earlier
-format. See [native project storage](../formats/native-project-storage.md).
+While the references are shown, `project.json` has format `pcbcraft-project/78`,
+or `pcbcraft-project/81` when the project also has saved
+[print sets](../manufacturing/print-sets.md), and `"page_references": {"limit": 5}`.
+Turning them off restores the earlier format. See [native project storage](../formats/native-project-storage.md).

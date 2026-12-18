@@ -429,11 +429,17 @@ impl Session {
         self.change(candidate)
     }
 
-    /// Answer [`EXPORT_PRINT_SET`] for the addressed board with the PDF as base64 and what each
-    /// page shows. Edits nothing.
-    pub(crate) fn print_set_report(&self, params: &Value) -> Result<Value, CommandError> {
+    /// Draw the saved print set `params.print_set` of the addressed board (`params.board`, or the
+    /// only board) as [`EXPORT_PRINT_SET`] does and return the document itself, for a host that
+    /// writes the file. In a read-only session a copper zone fill that has not been calculated is
+    /// poured in memory first, as `pcb.export_fabrication` does; nothing is edited.
+    pub fn print_set_document(&self, params: &Value) -> Result<PrintedSet, CommandError> {
         let project = self.open_project()?;
-        let target = project.resolve_board(params.get("board").and_then(Value::as_str))?;
+        let board = match params.get("board").filter(|board| !board.is_null()) {
+            None => None,
+            Some(board) => Some(board.as_str().ok_or_else(|| CommandError::InvalidParams("board must be a board UUID string".into()))?),
+        };
+        let target = project.resolve_board(board)?;
         let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
         let id: Uuid = serde_json::from_value(params["print_set"].clone()).map_err(|error| CommandError::InvalidParams(error.to_string()))?;
         let set = project
@@ -441,7 +447,14 @@ impl Session {
             .iter()
             .find(|set| set.id == id && set.content.board == target.board)
             .ok_or_else(|| CommandError::NotFound(format!("The board has no print set {id}.")))?;
-        let printed = view.print_set(set)?;
+        self.pour_missing_print_fill(view, set)?;
+        view.print_set(set)
+    }
+
+    /// Answer [`EXPORT_PRINT_SET`] with the PDF of [`Self::print_set_document`] as base64 and
+    /// what each page shows. Edits nothing.
+    pub(crate) fn print_set_report(&self, params: &Value) -> Result<Value, CommandError> {
+        let printed = self.print_set_document(params)?;
         let contents = base64::engine::general_purpose::STANDARD.encode(&printed.bytes);
         Ok(json!({"revision": self.revision, "file": {"name": printed.name, "encoding": "base64", "contents": contents}, "pages": printed.pages}))
     }

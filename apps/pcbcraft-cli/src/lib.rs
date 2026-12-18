@@ -1,6 +1,7 @@
 //! PCBCraft without a window. `pcbcraft-cli mcp` serves MCP on stdin and stdout (including
 //! headless 3D board snapshots via `pcb.render_snapshot`); `pcbcraft-cli snapshot` writes a PNG
-//! of a named 3D view; `pcbcraft-cli check` and `export` run the checks and a saved output recipe.
+//! of a named 3D view; `pcbcraft-cli check`, `export` and `print-set` run the checks, a saved
+//! output recipe and a saved print set.
 
 use std::{
     ffi::{OsStr, OsString},
@@ -87,6 +88,10 @@ const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FO
        pcbcraft-cli export PROJECT RECIPE OUTPUT.zip
                         Write the files of a saved output recipe, named by its name or ID, to a new
                         ZIP. Copper zones are poured in memory first. The project is never changed.
+       pcbcraft-cli print-set PROJECT PRINT_SET OUTPUT.pdf
+                        Write a saved print set, named by its name or ID, to a new vector PDF with
+                        one page per entry. Copper zones are poured in memory first. The project
+                        is never changed.
        pcbcraft-cli timing-summary FILE
                         Summarize per-phase call timings recorded to FILE when PCBCRAFT_MCP_TIMING=FILE is set.
        pcbcraft-cli --help, -h
@@ -129,6 +134,7 @@ pub fn run(args: Vec<OsString>) -> ExitCode {
             }
         }
         [command, project, recipe, output] if command == "export" => checks::export(Path::new(project), recipe, Path::new(output)),
+        [command, project, print_set, output] if command == "print-set" => checks::print_set(Path::new(project), print_set, Path::new(output)),
         [command, file] if command == "timing-summary" => timing_summary(Path::new(file)),
         [command, options @ ..] if command == "recovery" => {
             let Some(action) = recovery_options(options) else {
