@@ -1976,12 +1976,19 @@ impl Session {
                     errors.insert(id.clone(), "Not a Git snapshot".into());
                 } else if let Err(error) = candidate.install_inner(id, source.clone()) {
                     errors.insert(id.clone(), error.to_string());
+                } else if let Err(error) = self.libraries.check_git_consumers("", &candidate) {
+                    // Check only previously resolving consumers at each addition. The new
+                    // registrations may need each other, so validate them only as a full batch.
+                    errors.insert(id.clone(), error.to_string());
+                    break;
                 }
             }
+            if pending.keys().any(|id| errors.contains_key(id)) {
+                pending.retain(|id, _| !errors.contains_key(id));
+                continue;
+            }
             for (id, source) in &pending {
-                if !errors.contains_key(id)
-                    && let Err(error) = candidate.validate_git(source)
-                {
+                if let Err(error) = candidate.validate_git(source) {
                     if matches!(&error, CommandError::InvalidParams(reason) if reason.starts_with("Unavailable ")) {
                         retry.insert(id.clone());
                     }
@@ -1991,14 +1998,7 @@ impl Session {
             let count = pending.len();
             pending.retain(|id, _| !errors.contains_key(id));
             if pending.len() == count {
-                // Offline restore only adds registrations. Protect all existing consumers.
-                if let Err(error) = self.libraries.check_git_consumers("", &candidate) {
-                    for id in pending.keys() {
-                        errors.insert(id.clone(), error.to_string());
-                    }
-                } else {
-                    self.libraries = Arc::new(candidate);
-                }
+                self.libraries = Arc::new(candidate);
                 break;
             }
         }
