@@ -157,6 +157,7 @@ pub(super) struct Table {
     footprint: String,
     find: String,
     replacement: String,
+    last_cell: Option<egui::Id>,
     draft: Option<Draft>,
     preview: Option<Preview>,
     error: Option<String>,
@@ -248,6 +249,9 @@ impl Table {
                 .copied()
                 .filter_map(|row| {
                     let old = column.cell(row);
+                    if !old.contains(&self.find) {
+                        return None;
+                    }
                     let new = old.replace(&self.find, &self.replacement);
                     (new.trim() != old).then_some((row, new))
                 })
@@ -420,7 +424,11 @@ impl PcbApp {
                     }
                     let response = ui.interact(ui.max_rect(), ui.make_persistent_id((&handle, "select")), egui::Sense::click());
                     let enter = response.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    if response.double_clicked() || enter {
+                    // egui counts rapid clicks even when they land on different cells. A fast
+                    // Shift/Ctrl selection must not start an editor on the second row.
+                    let modifiers = ui.input(|i| i.modifiers);
+                    let double = response.double_clicked() && table.last_cell == Some(response.id) && !modifiers.shift && !modifiers.command;
+                    if double || enter {
                         begin = Some(Draft {
                             component: row.component.clone(),
                             column: column.clone(),
@@ -430,7 +438,7 @@ impl PcbApp {
                         });
                     } else if response.clicked() {
                         response.request_focus();
-                        let modifiers = ui.input(|i| i.modifiers);
+                        table.last_cell = Some(response.id);
                         clicked = Some((index, modifiers));
                         if !modifiers.shift && *column != Column::Reference {
                             table.field.clone_from(&keys[col]);

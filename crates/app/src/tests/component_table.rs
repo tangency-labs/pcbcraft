@@ -122,10 +122,20 @@ fn inline_double_click_cancels_on_escape_and_refuses_a_stale_draft() {
     open(&mut h);
     let before = bytes(&h);
     let at = h.get_by_label("https://example.com/r.pdf").rect().center();
-    same_frame_click(&mut h, at);
-    same_frame_click(&mut h, at);
+    // Harness idle frames exceed the double-click interval. Send both clicks within 100 ms.
+    let start = h.ctx.input(|i| i.time) + 1.;
+    h.input_mut().time = Some(start);
+    h.event(egui::Event::PointerMoved(at));
+    h.step();
+    for (index, pressed) in [true, false, true, false].into_iter().enumerate() {
+        h.input_mut().time = Some(start + (index + 1) as f64 / 60.);
+        h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+        h.step();
+    }
+    h.run();
     h.event(egui::Event::Text("cancelled".into()));
     h.run();
+    assert!(h.query_by_label("https://example.com/r.pdf").is_none());
     h.key_press(Key::Escape);
     h.run();
     assert_eq!(bytes(&h), before);
