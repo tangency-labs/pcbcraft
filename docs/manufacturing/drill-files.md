@@ -83,7 +83,10 @@ written `-PTH.drl` and, when present, `-NPTH.drl` files and compares their hit
 and routed-slot counts per plating kind, tool number and finished diameter (at the 0.001 mm
 drill unit) against the board snapshot. It reports `matched`, plated and
 non-plated totals, ordered per-tool `entries`, any `mismatches`, and
-`parse_errors` if a drill file could not be read. Read-back rejects coordinates
+`parse_errors` if a drill file could not be read. An unreadable file is kept
+apart from one with missing holes: its file total and per-tool file counts are
+null and its tools are not listed as mismatches, while the other drill file is
+still compared. Read-back rejects coordinates
 in exponent notation and tool numbers outside 1–99, even if the hole counts
 would otherwise match. A census error is reported without changing the exported
 files.

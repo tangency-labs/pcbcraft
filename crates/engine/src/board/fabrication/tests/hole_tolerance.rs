@@ -100,9 +100,9 @@ fn drill_census_distinguishes_same_size_tools() {
         .unwrap();
     assert!(!changed.matched);
     assert!(changed.parse_errors.is_empty());
-    assert_eq!(changed.file_non_plated_total, changed.board_non_plated_total);
+    assert_eq!(changed.file_non_plated_total, Some(changed.board_non_plated_total));
     let counts: Vec<_> = changed.mismatches.iter().map(|row| (row.plating, row.tool, row.board_count, row.file_count)).collect();
-    assert_eq!(counts, [(DrillPlating::NonPlated, 1, 1, 2), (DrillPlating::NonPlated, 2, 1, 0)]);
+    assert_eq!(counts, [(DrillPlating::NonPlated, 1, 1, Some(2)), (DrillPlating::NonPlated, 2, 1, Some(0))]);
 }
 
 /// A board-local pad edit keeps the footprint's requirements: they are neither copied into the

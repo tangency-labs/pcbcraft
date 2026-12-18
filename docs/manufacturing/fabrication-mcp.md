@@ -75,6 +75,10 @@ and finished diameter. `matched` is false for a read error or a count difference
 Alongside totals and ordered `entries`, `mismatches` lists the affected tools:
 `file_count` below `board_count` means missing holes; above it means extra holes.
 This checks counts, not positions. `parse_errors` describes unreadable files.
+A file that cannot be read has no count: its `file_plated_total` or
+`file_non_plated_total` and the `file_count` of its tools are null, and its
+tools are not listed in `mismatches`, while the other file is still compared.
+An absent `-NPTH.drl` counts as zero non-plated holes.
 Saved recipes also include the check in `fabrication.run.drill_census`.
 `fabrication.outline` describes the board edge the outline file draws, in the
 same output frame: `contours` lists the vertices of each closed loop in the

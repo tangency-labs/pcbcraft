@@ -4717,14 +4717,14 @@ fn drill_census_matches_board_counts_for_plated_and_non_plated_holes() {
     let history = (mixed.undo.len(), mixed.redo.len());
     let direct = view(&mixed).fabrication().unwrap();
     let expected_entries = vec![
-        DrillCensusEntry { plating: DrillPlating::Plated, tool: 1, diameter_nm: 300_000, diameter_mm: "0.300".into(), board_count: 1, file_count: 1 },
+        DrillCensusEntry { plating: DrillPlating::Plated, tool: 1, diameter_nm: 300_000, diameter_mm: "0.300".into(), board_count: 1, file_count: Some(1) },
         DrillCensusEntry {
             plating: DrillPlating::Plated,
             tool: 2,
             diameter_nm: 1_000_000,
             diameter_mm: "1.000".into(),
             board_count: 2,
-            file_count: 2,
+            file_count: Some(2),
         },
         DrillCensusEntry {
             plating: DrillPlating::NonPlated,
@@ -4732,7 +4732,7 @@ fn drill_census_matches_board_counts_for_plated_and_non_plated_holes() {
             diameter_nm: 2_000_000,
             diameter_mm: "2.000".into(),
             board_count: 1,
-            file_count: 1,
+            file_count: Some(1),
         },
         DrillCensusEntry {
             plating: DrillPlating::NonPlated,
@@ -4740,7 +4740,7 @@ fn drill_census_matches_board_counts_for_plated_and_non_plated_holes() {
             diameter_nm: 3_200_000,
             diameter_mm: "3.200".into(),
             board_count: 2,
-            file_count: 2,
+            file_count: Some(2),
         },
     ];
     let direct_census = direct.drill_census.as_ref().unwrap();
@@ -4749,9 +4749,9 @@ fn drill_census_matches_board_counts_for_plated_and_non_plated_holes() {
         &DrillCensus {
             matched: true,
             board_plated_total: 3,
-            file_plated_total: 3,
+            file_plated_total: Some(3),
             board_non_plated_total: 3,
-            file_non_plated_total: 3,
+            file_non_plated_total: Some(3),
             entries: expected_entries,
             mismatches: Vec::new(),
             parse_errors: Vec::new(),
@@ -4771,16 +4771,16 @@ fn drill_census_matches_board_counts_for_plated_and_non_plated_holes() {
     let plated_only = drill_fixture(&[]);
     let plated_census = view(&plated_only).fabrication().unwrap().drill_census.unwrap();
     assert!(plated_census.matched);
-    assert_eq!((plated_census.board_plated_total, plated_census.file_plated_total), (3, 3));
-    assert_eq!((plated_census.board_non_plated_total, plated_census.file_non_plated_total), (0, 0));
+    assert_eq!((plated_census.board_plated_total, plated_census.file_plated_total), (3, Some(3)));
+    assert_eq!((plated_census.board_non_plated_total, plated_census.file_non_plated_total), (0, Some(0)));
     assert!(plated_census.mismatches.is_empty());
 
     // Hole-free board (SMD pads only, no vias, no NPTH).
     let smd_only = aperture_fixture(PadShape::Rectangle, 800_000, 600_000, 0, 0, false);
     let empty_census = view(&smd_only).fabrication().unwrap().drill_census.unwrap();
     assert!(empty_census.matched);
-    assert_eq!((empty_census.board_plated_total, empty_census.file_plated_total), (0, 0));
-    assert_eq!((empty_census.board_non_plated_total, empty_census.file_non_plated_total), (0, 0));
+    assert_eq!((empty_census.board_plated_total, empty_census.file_plated_total), (0, Some(0)));
+    assert_eq!((empty_census.board_non_plated_total, empty_census.file_non_plated_total), (0, Some(0)));
     assert!(empty_census.entries.is_empty());
     assert!(empty_census.mismatches.is_empty());
 }
@@ -4807,8 +4807,8 @@ fn drill_census_flags_mismatch_when_hook_drops_one_hole() {
     assert_eq!(dropped_pth.drill_chart, view(&s).fabrication().unwrap().drill_chart);
     let dropped_pth = dropped_pth.drill_census.unwrap();
     assert!(!dropped_pth.matched);
-    assert_eq!((dropped_pth.board_plated_total, dropped_pth.file_plated_total), (3, 2));
-    assert_eq!((dropped_pth.board_non_plated_total, dropped_pth.file_non_plated_total), (2, 2));
+    assert_eq!((dropped_pth.board_plated_total, dropped_pth.file_plated_total), (3, Some(2)));
+    assert_eq!((dropped_pth.board_non_plated_total, dropped_pth.file_non_plated_total), (2, Some(2)));
     assert_eq!(
         dropped_pth.mismatches,
         vec![DrillCensusEntry {
@@ -4817,7 +4817,7 @@ fn drill_census_flags_mismatch_when_hook_drops_one_hole() {
             diameter_nm: 1_000_000,
             diameter_mm: "1.000".into(),
             board_count: 2,
-            file_count: 1
+            file_count: Some(1)
         }]
     );
     assert!(dropped_pth.parse_errors.is_empty());
@@ -4834,8 +4834,8 @@ fn drill_census_flags_mismatch_when_hook_drops_one_hole() {
         .drill_census
         .unwrap();
     assert!(!dropped_npth.matched);
-    assert_eq!((dropped_npth.board_plated_total, dropped_npth.file_plated_total), (3, 3));
-    assert_eq!((dropped_npth.board_non_plated_total, dropped_npth.file_non_plated_total), (2, 1));
+    assert_eq!((dropped_npth.board_plated_total, dropped_npth.file_plated_total), (3, Some(3)));
+    assert_eq!((dropped_npth.board_non_plated_total, dropped_npth.file_non_plated_total), (2, Some(1)));
     assert_eq!(
         dropped_npth.mismatches,
         vec![DrillCensusEntry {
@@ -4844,7 +4844,7 @@ fn drill_census_flags_mismatch_when_hook_drops_one_hole() {
             diameter_nm: 3_200_000,
             diameter_mm: "3.200".into(),
             board_count: 2,
-            file_count: 1,
+            file_count: Some(1),
         }]
     );
     assert!(dropped_npth.parse_errors.is_empty());
@@ -4852,7 +4852,7 @@ fn drill_census_flags_mismatch_when_hook_drops_one_hole() {
     // Omit -NPTH.drl completely while the board has non-plated holes.
     let missing_npth = view(&s).fabrication_with_drill_hook(|_, npth| *npth = None).unwrap().drill_census.unwrap();
     assert!(!missing_npth.matched);
-    assert_eq!((missing_npth.board_non_plated_total, missing_npth.file_non_plated_total), (2, 0));
+    assert_eq!((missing_npth.board_non_plated_total, missing_npth.file_non_plated_total), (2, Some(0)));
     assert_eq!(
         missing_npth.mismatches,
         vec![DrillCensusEntry {
@@ -4861,7 +4861,7 @@ fn drill_census_flags_mismatch_when_hook_drops_one_hole() {
             diameter_nm: 3_200_000,
             diameter_mm: "3.200".into(),
             board_count: 2,
-            file_count: 0,
+            file_count: Some(0),
         }]
     );
 
@@ -4875,7 +4875,7 @@ fn drill_census_flags_mismatch_when_hook_drops_one_hole() {
         .drill_census
         .unwrap();
     assert!(!extra_npth.matched);
-    assert_eq!((extra_npth.board_non_plated_total, extra_npth.file_non_plated_total), (2, 3));
+    assert_eq!((extra_npth.board_non_plated_total, extra_npth.file_non_plated_total), (2, Some(3)));
     assert_eq!(
         extra_npth.mismatches,
         vec![DrillCensusEntry {
@@ -4884,7 +4884,7 @@ fn drill_census_flags_mismatch_when_hook_drops_one_hole() {
             diameter_nm: 3_200_000,
             diameter_mm: "3.200".into(),
             board_count: 2,
-            file_count: 3,
+            file_count: Some(3),
         }]
     );
 }
@@ -4906,12 +4906,128 @@ fn drill_census_rejects_exponent_coordinates_without_changing_hit_count() {
     };
     let valid = with_hit("X+29Y+21.");
     assert!(valid.matched);
-    assert_eq!((valid.board_plated_total, valid.file_plated_total), (3, 3));
+    assert_eq!((valid.board_plated_total, valid.file_plated_total), (3, Some(3)));
     for hit in ["X2.9E1Y21.000", "X29.000Y2.1E1"] {
         let census = with_hit(hit);
         assert!(!census.matched, "{hit}");
         assert_eq!(census.parse_errors, vec![format!("plated drill file: coordinate: {hit}")]);
+        // The unreadable plated file has no count, so its holes are not reported as missing.
+        assert_eq!((census.board_plated_total, census.file_plated_total), (3, None), "{hit}");
+        assert_eq!((census.board_non_plated_total, census.file_non_plated_total), (0, Some(0)), "{hit}");
+        assert!(census.mismatches.is_empty(), "{hit}: {:?}", census.mismatches);
+        let rows: Vec<_> = census.entries.iter().map(|row| (row.plating, row.tool, row.board_count, row.file_count)).collect();
+        assert_eq!(rows, [(DrillPlating::Plated, 1, 1, None), (DrillPlating::Plated, 2, 2, None)], "{hit}");
     }
+
+    // A real shortfall in a readable file is still reported as missing holes.
+    let dropped = view(&s)
+        .fabrication_with_drill_hook(|pth, _| {
+            let removed = pth.replacen("X29.000000Y21.000000\n", "", 1);
+            assert_ne!(removed, *pth, "fixture must contain the targeted plated hit");
+            *pth = removed;
+        })
+        .unwrap()
+        .drill_census
+        .unwrap();
+    assert!(!dropped.matched);
+    assert!(dropped.parse_errors.is_empty());
+    assert_eq!((dropped.board_plated_total, dropped.file_plated_total), (3, Some(2)));
+    let rows: Vec<_> = dropped.mismatches.iter().map(|row| (row.plating, row.tool, row.board_count, row.file_count)).collect();
+    assert_eq!(rows, [(DrillPlating::Plated, 2, 2, Some(1))]);
+}
+
+/// An unreadable drill file reports its counts as unavailable instead of as missing holes, while
+/// the other drill file is still compared and its real shortfall still reported.
+#[test]
+fn drill_census_keeps_an_unreadable_file_apart_from_missing_holes() {
+    use crate::board::definition::CircularNpth;
+    let holes = [
+        CircularNpth { center: Point { x_nm: 3_000_000, y_nm: 5_000_000 }, diameter_nm: 3_200_000, machining: Vec::new(), finished_hole: None },
+        CircularNpth { center: Point { x_nm: -4_000_000, y_nm: 6_000_000 }, diameter_nm: 3_200_000, machining: Vec::new(), finished_hole: None },
+    ];
+    let mut session = drill_fixture(&holes);
+    let drop_plated = |pth: &mut String| {
+        let removed = pth.replacen("X29.000000Y21.000000\n", "", 1);
+        assert_ne!(removed, *pth, "fixture must contain the targeted plated hit");
+        *pth = removed;
+    };
+    let drop_non_plated = |npth: &mut Option<String>| {
+        let text = npth.as_mut().unwrap();
+        let removed = text.replacen("X35.000000Y27.000000\n", "", 1);
+        assert_ne!(removed, *text, "fixture must contain the targeted non-plated hit");
+        *text = removed;
+    };
+    let spoil = |text: &mut String, hit: &str, spoiled: &str| {
+        let edited = text.replacen(hit, spoiled, 1);
+        assert_ne!(edited, *text, "fixture must contain {hit}");
+        *text = edited;
+    };
+    let rows = |entries: &[DrillCensusEntry]| entries.iter().map(|row| (row.plating, row.tool, row.board_count, row.file_count)).collect::<Vec<_>>();
+
+    // -NPTH.drl cannot be read; -PTH.drl is missing one hit.
+    let census = view(&session)
+        .fabrication_with_drill_hook(|pth, npth| {
+            drop_plated(pth);
+            spoil(npth.as_mut().unwrap(), "X35.000000Y27.000000\n", "X3.5E1Y27.000\n");
+        })
+        .unwrap()
+        .drill_census
+        .unwrap();
+    assert!(!census.matched);
+    assert_eq!(census.parse_errors, vec!["non-plated drill file: coordinate: X3.5E1Y27.000"]);
+    assert_eq!((census.board_plated_total, census.file_plated_total), (3, Some(2)));
+    assert_eq!((census.board_non_plated_total, census.file_non_plated_total), (2, None));
+    assert_eq!(rows(&census.mismatches), [(DrillPlating::Plated, 2, 2, Some(1))]);
+    assert_eq!(
+        rows(&census.entries),
+        [(DrillPlating::Plated, 1, 1, Some(1)), (DrillPlating::Plated, 2, 2, Some(1)), (DrillPlating::NonPlated, 1, 2, None)]
+    );
+    let json = serde_json::to_value(&census).unwrap();
+    assert_eq!(json["file_non_plated_total"], Value::Null);
+    assert_eq!(json["entries"][2]["file_count"], Value::Null);
+    assert_eq!(json["mismatches"][0]["file_count"], 1);
+
+    // -PTH.drl cannot be read; -NPTH.drl is missing one hit.
+    let census = view(&session)
+        .fabrication_with_drill_hook(|pth, npth| {
+            spoil(pth, "X29.000000Y21.000000\n", "X2.9E1Y21.000\n");
+            drop_non_plated(npth);
+        })
+        .unwrap()
+        .drill_census
+        .unwrap();
+    assert!(!census.matched);
+    assert_eq!(census.parse_errors, vec!["plated drill file: coordinate: X2.9E1Y21.000"]);
+    assert_eq!((census.board_plated_total, census.file_plated_total), (3, None));
+    assert_eq!((census.board_non_plated_total, census.file_non_plated_total), (2, Some(1)));
+    assert_eq!(rows(&census.mismatches), [(DrillPlating::NonPlated, 1, 2, Some(1))]);
+    assert_eq!(
+        rows(&census.entries),
+        [(DrillPlating::Plated, 1, 1, None), (DrillPlating::Plated, 2, 2, None), (DrillPlating::NonPlated, 1, 2, Some(1))]
+    );
+
+    // Both files unreadable: no count is available, so no tool is reported as missing.
+    let census = view(&session)
+        .fabrication_with_drill_hook(|pth, npth| {
+            spoil(pth, "X29.000000Y21.000000\n", "X2.9E1Y21.000\n");
+            spoil(npth.as_mut().unwrap(), "X35.000000Y27.000000\n", "X3.5E1Y27.000\n");
+        })
+        .unwrap()
+        .drill_census
+        .unwrap();
+    assert!(!census.matched);
+    assert_eq!(census.parse_errors.len(), 2);
+    assert_eq!((census.file_plated_total, census.file_non_plated_total), (None, None));
+    assert!(census.mismatches.is_empty());
+    assert!(census.entries.iter().all(|row| row.file_count.is_none()));
+
+    // The export report carries the same distinction, and the project is untouched.
+    let revision = session.revision();
+    let report = session.execute(EXPORT_FABRICATION, &json!({})).unwrap();
+    assert_eq!(report["fabrication"]["drill_census"]["matched"], true);
+    assert_eq!(report["fabrication"]["drill_census"]["file_plated_total"], 3);
+    assert_eq!(report["fabrication"]["drill_census"]["file_non_plated_total"], 2);
+    assert_eq!(session.revision(), revision);
 }
 
 /// Renumbering a tool changes neither the hit count nor the diameter; 99 is valid but 100 is not.
@@ -4933,10 +5049,12 @@ fn drill_census_rejects_tool_numbers_above_xnc_limit_without_changing_hit_count(
     assert!(valid.parse_errors.is_empty());
     assert!(!valid.matched, "the chart still calls for T1, not T99");
     assert_eq!(valid.mismatches.iter().map(|row| row.tool).collect::<Vec<_>>(), [1, 99]);
-    assert_eq!((valid.board_plated_total, valid.file_plated_total), (3, 3));
+    assert_eq!((valid.board_plated_total, valid.file_plated_total), (3, Some(3)));
     let invalid = with_tool(100);
     assert!(!invalid.matched);
     assert_eq!(invalid.parse_errors, vec!["plated drill file: invalid tool declaration: T100C0.300"]);
+    assert_eq!((invalid.board_plated_total, invalid.file_plated_total), (3, None));
+    assert!(invalid.mismatches.is_empty());
 }
 
 /// Malformed drill files and missing, duplicate or mismatched FileFunction plating attributes
@@ -4953,6 +5071,8 @@ fn drill_census_flags_parse_and_file_function_errors() {
         .unwrap();
     assert!(!truncated.matched);
     assert_eq!(truncated.parse_errors, vec!["plated drill file: the last command must be M30"]);
+    assert_eq!(truncated.file_plated_total, None);
+    assert!(truncated.mismatches.is_empty());
 
     let wrong_function = view(&s)
         .fabrication_with_drill_hook(|pth, _| {
@@ -5036,8 +5156,8 @@ fn drill_census_counts_plated_and_non_plated_routed_slots() {
     let direct = view(&s).fabrication().unwrap();
     let census = direct.drill_census.as_ref().unwrap();
     assert!(census.matched, "{census:?}");
-    assert_eq!((census.board_plated_total, census.file_plated_total), (3, 3));
-    assert_eq!((census.board_non_plated_total, census.file_non_plated_total), (1, 1));
+    assert_eq!((census.board_plated_total, census.file_plated_total), (3, Some(3)));
+    assert_eq!((census.board_non_plated_total, census.file_non_plated_total), (1, Some(1)));
     assert_eq!(
         census.entries,
         vec![
@@ -5047,7 +5167,7 @@ fn drill_census_counts_plated_and_non_plated_routed_slots() {
                 diameter_nm: 600_000,
                 diameter_mm: "0.600".into(),
                 board_count: 1,
-                file_count: 1
+                file_count: Some(1)
             },
             DrillCensusEntry {
                 plating: DrillPlating::Plated,
@@ -5055,7 +5175,7 @@ fn drill_census_counts_plated_and_non_plated_routed_slots() {
                 diameter_nm: 1_000_000,
                 diameter_mm: "1.000".into(),
                 board_count: 2,
-                file_count: 2
+                file_count: Some(2)
             },
             DrillCensusEntry {
                 plating: DrillPlating::NonPlated,
@@ -5063,7 +5183,7 @@ fn drill_census_counts_plated_and_non_plated_routed_slots() {
                 diameter_nm: 1_200_000,
                 diameter_mm: "1.200".into(),
                 board_count: 1,
-                file_count: 1
+                file_count: Some(1)
             },
         ]
     );
@@ -5082,7 +5202,7 @@ fn drill_census_counts_plated_and_non_plated_routed_slots() {
         .drill_census
         .unwrap();
     assert!(!dropped_slot.matched);
-    assert_eq!((dropped_slot.board_non_plated_total, dropped_slot.file_non_plated_total), (1, 0));
+    assert_eq!((dropped_slot.board_non_plated_total, dropped_slot.file_non_plated_total), (1, Some(0)));
     assert_eq!(
         dropped_slot.mismatches,
         vec![DrillCensusEntry {
@@ -5091,7 +5211,7 @@ fn drill_census_counts_plated_and_non_plated_routed_slots() {
             diameter_nm: 1_200_000,
             diameter_mm: "1.200".into(),
             board_count: 1,
-            file_count: 0,
+            file_count: Some(0),
         }]
     );
 

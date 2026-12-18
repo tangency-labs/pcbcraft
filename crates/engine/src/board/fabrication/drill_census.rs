@@ -23,8 +23,10 @@ pub struct DrillCensusEntry {
     pub diameter_mm: String,
     /// Number of holes on the board snapshot with this plating and finished diameter.
     pub board_count: usize,
-    /// Number of drill hits parsed from the written drill file for this plating and diameter.
-    pub file_count: usize,
+    /// Number of drill hits and routed slots parsed from the written drill file for this plating,
+    /// tool and diameter, or `None` when that drill file could not be read back (see
+    /// `parse_errors`). An absent drill file counts as zero.
+    pub file_count: Option<usize>,
 }
 
 /// Verification record comparing the board's drill holes and finished slots against the hits and
@@ -33,19 +35,23 @@ pub struct DrillCensusEntry {
 pub struct DrillCensus {
     /// True when every `(plating, tool, diameter)` count in the written drill files equals the board
     /// snapshot and every written drill file parsed cleanly. This compares counts, not positions.
+    /// An unreadable file makes this false without being reported as missing holes.
     pub matched: bool,
     /// Total plated openings expected from the board snapshot (vias, plated pad drills and plated slots).
     pub board_plated_total: usize,
-    /// Total plated drill hits and routed slots parsed from the written plated drill file.
-    pub file_plated_total: usize,
+    /// Total plated drill hits and routed slots parsed from the written plated drill file, or
+    /// `None` when that file could not be read back.
+    pub file_plated_total: Option<usize>,
     /// Total non-plated openings expected from the board snapshot (circular holes and non-plated slots).
     pub board_non_plated_total: usize,
-    /// Total non-plated drill hits and routed slots parsed from the written non-plated drill file.
-    pub file_non_plated_total: usize,
+    /// Total non-plated drill hits and routed slots parsed from the written non-plated drill file
+    /// (zero when no such file was written), or `None` when that file could not be read back.
+    pub file_non_plated_total: Option<usize>,
     /// Ordered per-`(plating, tool, diameter_nm)` counts covering every size seen on the board or in
     /// the written drill files.
     pub entries: Vec<DrillCensusEntry>,
-    /// Subset of `entries` whose `board_count != file_count`, in the same deterministic order.
+    /// Subset of `entries` whose file count was read and differs from `board_count`, in the same
+    /// deterministic order. Tools of an unreadable file are never listed here.
     pub mismatches: Vec<DrillCensusEntry>,
     /// Drill file read-back errors (omitted when every written drill file parsed cleanly).
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -59,43 +65,41 @@ impl DrillCensus {
         let board_plated = board_counts(chart, DrillPlating::Plated);
         let board_non_plated = board_counts(chart, DrillPlating::NonPlated);
         let mut parse_errors = Vec::new();
-        let file_plated = match parse_drill_file_counts(pth_text, DrillPlating::Plated) {
-            Ok(counts) => counts,
+        // An unreadable file has no counts (`None`), so its tools are neither matched nor missing.
+        let mut read_back = |text: &str, plating, label: &str| match parse_drill_file_counts(text, plating) {
+            Ok(counts) => Some(counts),
             Err(error) => {
-                parse_errors.push(format!("plated drill file: {error}"));
-                BTreeMap::new()
+                parse_errors.push(format!("{label} drill file: {error}"));
+                None
             }
         };
+        let file_plated = read_back(pth_text, DrillPlating::Plated, "plated");
         let file_non_plated = match npth_text {
-            Some(text) => match parse_drill_file_counts(text, DrillPlating::NonPlated) {
-                Ok(counts) => counts,
-                Err(error) => {
-                    parse_errors.push(format!("non-plated drill file: {error}"));
-                    BTreeMap::new()
-                }
-            },
-            None => BTreeMap::new(),
+            Some(text) => read_back(text, DrillPlating::NonPlated, "non-plated"),
+            None => Some(Counts::new()),
         };
 
         let mut entries = Vec::new();
-        for (plating, board_map, file_map) in
-            [(DrillPlating::Plated, &board_plated, &file_plated), (DrillPlating::NonPlated, &board_non_plated, &file_non_plated)]
-        {
-            let tools: BTreeSet<_> = board_map.keys().chain(file_map.keys()).copied().collect();
+        for (plating, board_map, file_map) in [
+            (DrillPlating::Plated, &board_plated, file_plated.as_ref()),
+            (DrillPlating::NonPlated, &board_non_plated, file_non_plated.as_ref()),
+        ] {
+            let tools: BTreeSet<_> = board_map.keys().chain(file_map.into_iter().flat_map(BTreeMap::keys)).copied().collect();
             for key @ (tool, diameter_nm) in tools {
                 let board_count = board_map.get(&key).copied().unwrap_or(0);
-                let file_count = file_map.get(&key).copied().unwrap_or(0);
+                let file_count = file_map.map(|counts| counts.get(&key).copied().unwrap_or(0));
                 entries.push(DrillCensusEntry { plating, tool, diameter_nm, diameter_mm: mm(diameter_nm, DRILL_DECIMALS), board_count, file_count });
             }
         }
-        let mismatches: Vec<DrillCensusEntry> = entries.iter().filter(|entry| entry.board_count != entry.file_count).cloned().collect();
+        let mismatches: Vec<DrillCensusEntry> =
+            entries.iter().filter(|entry| entry.file_count.is_some_and(|count| count != entry.board_count)).cloned().collect();
         let matched = mismatches.is_empty() && parse_errors.is_empty();
         Self {
             matched,
             board_plated_total: board_plated.values().sum(),
-            file_plated_total: file_plated.values().sum(),
+            file_plated_total: file_plated.map(|counts| counts.values().sum()),
             board_non_plated_total: board_non_plated.values().sum(),
-            file_non_plated_total: file_non_plated.values().sum(),
+            file_non_plated_total: file_non_plated.map(|counts| counts.values().sum()),
             entries,
             mismatches,
             parse_errors,
