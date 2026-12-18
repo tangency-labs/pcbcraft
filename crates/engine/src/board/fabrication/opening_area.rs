@@ -89,7 +89,7 @@ impl Area {
     }
 
     /// Report the covered fraction in parts per million, rounded once, ties up.
-    pub(super) fn coverage_ppm(self, copper: Self) -> Result<u64, String> {
+    pub(super) fn coverage_ppm(self, copper: Self) -> Result<i128, String> {
         if copper.0 <= 0 {
             return Err("Paste coverage needs a copper land on the requested side.".into());
         }
@@ -98,7 +98,7 @@ impl Area {
             .checked_mul(PPM)
             .and_then(|value| value.checked_add(copper.0 / 2))
             .ok_or_else(|| "Paste coverage exceeds the report's numeric range.".to_owned())?;
-        u64::try_from(scaled / copper.0).map_err(|_| "Paste coverage exceeds the report's numeric range.".into())
+        Ok(scaled / copper.0)
     }
 }
 
