@@ -3249,11 +3249,6 @@ fn parse_pinned_symbol(documents: &Documents, path: &str) -> Result<serde_json::
     Ok(value)
 }
 
-fn parse<T: serde::de::DeserializeOwned>(documents: &Documents, path: &str) -> Result<T, String> {
-    let bytes = documents.get(path).ok_or_else(|| format!("{path}: missing project document"))?;
-    serde_json::from_slice(bytes).map_err(|error| format!("{path}: {error}"))
-}
-
 /// A project document whose format tag names the release that wrote it.
 trait Versioned {
     /// The newest format of this document's family that this build reads.
