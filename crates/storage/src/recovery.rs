@@ -26,7 +26,7 @@
 //! journal. The same timer paces the opt-in save to the project, which goes through the
 //! ordinary save path and never through this module.
 
-use crate::open_lock_file;
+use crate::{LockedFile, open_lock_file};
 pub mod offer;
 
 use pcbcraft_engine::{
@@ -546,8 +546,8 @@ fn rebase_limit(snapshot_bytes: u64, floor: u64) -> u64 {
 pub struct EditJournal {
     dir: PathBuf,
     id: String,
-    /// Kept open and locked; released when the journal is dropped or the process ends.
-    _lock: File,
+    /// Kept open and locked; explicitly unlocked when the journal is dropped, or released by the OS if the process ends.
+    _lock: LockedFile,
     /// The journal, open for appending. `None` while a snapshot is required, including after
     /// an oversized record, a partial write or a partially published rebase. Entry removal
     /// also closes the journal and prevents reuse.
@@ -606,7 +606,7 @@ impl EditJournal {
             }
         }
         let lock = open_entry_lock(&entry_file(dir, id, "lock"), fresh).map_err(|e| e.to_string())?;
-        crate::try_lock(&lock).map_err(|_| format!("Recovery entry `{id}` is in use by another session."))?;
+        let lock = LockedFile::try_lock(lock).map_err(|_| format!("Recovery entry `{id}` is in use by another session."))?;
         Ok(Self {
             dir: dir.to_path_buf(),
             id: id.to_owned(),
@@ -658,7 +658,7 @@ impl EditJournal {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            let held_meta = self._lock.metadata().map_err(|e| e.to_string())?;
+            let held_meta = self._lock.as_file().metadata().map_err(|e| e.to_string())?;
             if (path_meta.dev(), path_meta.ino()) != (held_meta.dev(), held_meta.ino()) {
                 self.file = None;
                 self.removed = true;
@@ -1413,15 +1413,14 @@ fn open_candidate_lock(dir: &Path, path: &Path) -> std::io::Result<File> {
 }
 
 /// Try to acquire candidate `id`'s `.lock` file without following symlinks.
-/// Returns `Some(Some(file))` when locked, `Some(None)` when no `.lock` file exists, or `None`
+/// Returns `Some(Some(lock))` when locked, `Some(None)` when no `.lock` file exists, or `None`
 /// when the entry is busy, non-regular (symlink/directory), or unreadable and should be skipped.
-fn try_lock_candidate(dir: &Path, id: &str) -> Option<Option<File>> {
+fn try_lock_candidate(dir: &Path, id: &str) -> Option<Option<LockedFile>> {
     let lock_path = entry_file(dir, id, "lock");
     match fs::symlink_metadata(&lock_path) {
         Err(error) if error.kind() == ErrorKind::NotFound => Some(None),
         Ok(metadata) if metadata.file_type().is_file() => match open_candidate_lock(dir, &lock_path) {
-            Ok(lock) if crate::try_lock(&lock).is_ok() => Some(Some(lock)),
-            Ok(_) => None,
+            Ok(lock) => LockedFile::try_lock(lock).ok().map(Some),
             Err(error) if error.kind() == ErrorKind::NotFound => Some(None),
             Err(_) => None,
         },
@@ -1467,9 +1466,9 @@ where
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(0),
         Err(error) => return Err(error.to_string()),
     };
-    if crate::try_lock(&gate).is_err() {
+    let Ok(gate) = LockedFile::try_lock(gate) else {
         return Ok(0);
-    }
+    };
     let mut ids = std::collections::BTreeSet::new();
     for name in discover(dir)?.into_iter().take(scan_limit) {
         let Some(name) = name else { continue };
@@ -1529,8 +1528,8 @@ where
 }
 
 /// Delete entry `id`, whose lock (if it has one) the caller holds under the folder gate. The lock
-/// is closed before its path is removed, as Windows requires.
-fn remove_unlocked(dir: &Path, id: &str, lock: Option<File>) -> Result<(), String> {
+/// is unlocked and closed before its path is removed, as Windows requires.
+fn remove_unlocked(dir: &Path, id: &str, lock: Option<LockedFile>) -> Result<(), String> {
     for ext in ["pc", "journal"] {
         remove_if_present(&entry_file(dir, id, ext))?;
     }
@@ -1546,10 +1545,9 @@ fn remove_unlocked(dir: &Path, id: &str, lock: Option<File>) -> Result<(), Strin
 /// Reserve lock-path creation and removal within this folder. The gate file stays in place:
 /// closing an entry's lock before deleting it on Windows must not let another writer acquire
 /// that old lock and then lose its path. Contention is refused without waiting.
-fn entry_gate(dir: &Path) -> std::io::Result<File> {
+fn entry_gate(dir: &Path) -> std::io::Result<LockedFile> {
     let gate = open_lock_file(&dir.join(".entries.lock"))?;
-    crate::try_lock(&gate).map_err(|_| std::io::Error::other("Recovery entries are being opened or removed."))?;
-    Ok(gate)
+    LockedFile::try_lock(gate).map_err(|_| std::io::Error::other("Recovery entries are being opened or removed."))
 }
 
 /// On Windows an owned entry lock cannot be unlinked underneath its recorder; when deleting,
@@ -1579,7 +1577,7 @@ fn discard_owned(mut journal: EditJournal, deadline: Instant) -> Result<(), Stri
     {
         use std::os::unix::fs::MetadataExt;
         let actual = fs::metadata(&lock_path).map_err(|e| e.to_string())?;
-        let held = journal._lock.metadata().map_err(|e| e.to_string())?;
+        let held = journal._lock.as_file().metadata().map_err(|e| e.to_string())?;
         if (actual.dev(), actual.ino()) != (held.dev(), held.ino()) {
             return Err("The recovery entry lock was replaced; leaving the entry alone.".into());
         }
@@ -1613,7 +1611,7 @@ pub fn remove_entry(dir: &Path, id: &str) -> Result<(), String> {
     let lock_path = entry_file(dir, id, "lock");
     match open_entry_lock(&lock_path, false) {
         Ok(lock) => {
-            crate::try_lock(&lock).map_err(|_| format!("Recovery entry `{id}` is in use by another session."))?;
+            let lock = LockedFile::try_lock(lock).map_err(|_| format!("Recovery entry `{id}` is in use by another session."))?;
             remove_unlocked(dir, id, Some(lock))
         }
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),

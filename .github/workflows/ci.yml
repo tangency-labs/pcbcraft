@@ -83,6 +83,7 @@ jobs:
       - run: python -B scripts/check-footprint-schemas.py
       - run: python -B -m unittest discover -s scripts -p 'test_*.py'
       - run: node --no-warnings --experimental-vm-modules --test scripts/test-performance-page.cjs scripts/test-rendered-performance-page.cjs
+      - run: node --test scripts/test-part-field-name-contract.cjs
       - run: node scripts/test-native-library-picker.cjs
 
   quick-compile:

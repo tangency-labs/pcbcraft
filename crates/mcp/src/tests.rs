@@ -2039,6 +2039,19 @@ fn headless_read_only_reports_scope_and_refuses_edits_in_both_modes() {
     assert_eq!(body(&call(&mut s, "inspect_project", json!({}))), before);
 }
 
+#[test]
+fn headless_read_only_checks_heights_without_project_inspection() {
+    let mut editor = Session::default();
+    editor.apply("project.new", &json!({"create_board":true})).unwrap();
+    let mut server = Server::new(Box::new(Headless::with_scope(pcbcraft_engine::SessionScope::ReadOnly, editor.snapshot())));
+    let before = body(&call(&mut server, "inspect_project", json!({})));
+    let args = json!({"command":pcbcraft_engine::CHECK_HEIGHTS,"params":{"max_nm":2_000_000,"heights":{}},"inspect":false});
+    let result = body(&call(&mut server, "execute", args));
+    assert_eq!(result["height_check"]["rows"], json!([]));
+    assert_eq!(result["height_check"]["board"]["board"], before["project"]["boards"][0]["id"]);
+    assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);
+}
+
 /// A read-only headless session reports an adopted assessment offline and admits the exact
 /// source lookup, while adoption is refused in both return modes. Project and history stay unchanged.
 #[test]
