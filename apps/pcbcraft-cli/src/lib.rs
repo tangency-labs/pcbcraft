@@ -635,7 +635,7 @@ fn headless_options(mut options: &[OsString]) -> Option<(SessionScope, Option<&P
 /// same snapshot with the storage baseline that `file.save` writes back against.
 struct Opened {
     project: Arc<Project>,
-    saved: Option<(Arc<Project>, Baseline)>,
+    saved: Option<SaveState>,
     original: Option<SavedDesign>,
 }
 
@@ -675,7 +675,9 @@ fn open_for_edit(path: &Path) -> Result<Opened, String> {
     let (read, baseline) = pcbcraft_storage::in_place::open(&path)?;
     let project = prepare_opened(read.clone())?;
     let original = SavedDesign::before_upgrade(&read, &project);
-    Ok(Opened { project: Arc::clone(&project), saved: Some((project, baseline)), original })
+    let disk = if original.is_some() { read } else { project.clone() };
+    let saved = SaveState { opened: project.clone(), disk, baseline };
+    Ok(Opened { project, saved: Some(saved), original })
 }
 
 /// A headless session whose `file.save_as` writes new project copies through [`save_copy`] and
@@ -730,17 +732,21 @@ enum Protected<'a> {
 /// saver (not waited for), or an I/O failure. The exception is a folder save that fails after
 /// publishing its recovery journal: `saved` then keeps its snapshot with the storage retry
 /// baseline, so the next `file.save` accepts this session's own recovered write (#1046).
-fn save_in_place(saved: &mut Option<(Arc<Project>, Baseline)>, project: Arc<Project>) -> Result<SavedProject, Failure> {
-    let Some((previous, baseline)) = saved.as_mut() else {
+fn save_in_place(saved: &mut Option<SaveState>, project: Arc<Project>) -> Result<SavedProject, Failure> {
+    let Some(SaveState { opened, disk, baseline }) = saved.as_mut() else {
         return Err(Failure::new(ErrorCode::Unavailable, "This session has no saved location; use file.save_as to write a new project."));
     };
-    if !previous.same_document(&project) {
+    if !opened.same_document(&project) {
         return Err(Failure::new(
             ErrorCode::Unavailable,
             "The open project is not the one this session opened; use file.save_as to write it as a new project.",
         ));
     }
-    let (written, next) = match baseline.save(project, Some(&*previous), &mut |_| Ok(())) {
+    // Preserve no-op saves, but compare edited documents with their actual disk inputs.
+    // Otherwise an unchanged upgraded board can retain old references to rekeyed assets.
+    let unchanged = Arc::ptr_eq(opened, &project);
+    let previous = if unchanged { &*opened } else { &*disk };
+    let (written, next) = match baseline.save(project, Some(previous), &mut |_| Ok(())) {
         Ok(written) => written,
         Err(error) => {
             let path = baseline.path().display().to_string();
@@ -752,8 +758,19 @@ fn save_in_place(saved: &mut Option<(Arc<Project>, Baseline)>, project: Arc<Proj
         }
     };
     let result = SavedProject { snapshot: Arc::clone(&written), path: next.path().to_owned(), encoding: next.encoding() };
-    *saved = Some((written, next));
+    if !unchanged {
+        *disk = written.clone();
+    }
+    *opened = written;
+    *baseline = next;
     Ok(result)
+}
+
+/// The saved bytes may predate in-memory library upgrades until the first edit.
+struct SaveState {
+    opened: Arc<Project>,
+    disk: Arc<Project>,
+    baseline: Baseline,
 }
 
 /// The canonical folder an opened native project lives in: the folder itself, or the parent of
