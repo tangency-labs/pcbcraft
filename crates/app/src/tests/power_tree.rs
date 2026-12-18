@@ -323,11 +323,7 @@ fn power_tree_dialog_surfaces_shared_converter_cycle_tag_and_unresolved_item() {
             s,
             &mut docs,
             "dual-conv",
-            &[
-                ("1", "IN1", ElectricalType::PowerIn, None),
-                ("2", "IN2", ElectricalType::PowerIn, None),
-                ("3", "OUT", ElectricalType::PowerOut, None),
-            ],
+            &[("1", "IN1", ElectricalType::PowerIn, None), ("2", "IN2", ElectricalType::PowerIn, None), ("3", "OUT", ElectricalType::PowerOut, None)],
         );
         register_part(s, &mut docs, "conv", &[("1", "IN", ElectricalType::PowerIn, None), ("2", "OUT", ElectricalType::PowerOut, None)]);
 

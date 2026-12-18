@@ -966,15 +966,8 @@ impl Project {
             }
         }
 
-        let cycles = detect_power_cycles(
-            self,
-            &nets,
-            &ordered_rails,
-            &has_upstream_converter,
-            &rail_converters_out,
-            &converter_data,
-            &mut unresolved,
-        );
+        let cycles =
+            detect_power_cycles(self, &nets, &ordered_rails, &has_upstream_converter, &rail_converters_out, &converter_data, &mut unresolved);
 
         let mut ctx = TreeBuildContext {
             expanded_converters: BTreeSet::new(),
@@ -1202,7 +1195,12 @@ fn detect_power_cycles(
                                         reference: Some(part.reference().to_owned()),
                                         terminal: None,
                                         reasons: Vec::new(),
-                                        detail: format!("Converter {} creates a power cycle from {} back to {}.", part.reference(), from_name, target.name),
+                                        detail: format!(
+                                            "Converter {} creates a power cycle from {} back to {}.",
+                                            part.reference(),
+                                            from_name,
+                                            target.name
+                                        ),
                                     });
                                 }
                             }
