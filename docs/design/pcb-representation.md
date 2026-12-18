@@ -414,14 +414,11 @@ output recipes. Changing a project default does not mutate previously adopted
 board setups. Electrical rule defaults use explicit precedence and per-board
 resolution. The engine imports and exports standalone
 [`pcbcraft-fabrication-profile/1` JSON](../formats/fabrication-profiles.md),
-pins immutable revisions in the project catalog (`pcbcraft-project/72`) via
+pins immutable revisions in the project catalog (`pcbcraft-project/79`) via
 `pcb.set_fabrication_profile`, and pins one exact `(profile, revision, digest)` on
-a board (`pcbcraft-board/79`) via `pcb.pin_fabrication_profile` in one command and
-one undo step. `pcb.check_design` applies the board's pinned profile (and any
-optional inline `fabrication_profile`) to tighten its copper spacing, trace width,
-edge clearance, via land diameter and annular ring minimums and cites the governing
-profile entry and provenance on findings. Offered-stackup adoption, rule-floor
-resolution and re-pin rule diff previews remain planned.
+a board (`pcbcraft-board/94`) via `pcb.pin_fabrication_profile` in one command and
+one undo step. Rule-floor resolution, re-pin rule diff previews and profile-backed
+DRC checks remain planned.
 
 The portable profile schema covers these groups:
 
@@ -458,10 +455,10 @@ routing preferences. An impedance-derived width or pair gap must satisfy the
 selected process limits; pair spacing is not a substitute for general clearance.
 Keep unresolved/conflicting settings visible to users and MCP, with contributing
 profile/rule revisions, and invalidate calculations on input changes. The project
-settings UI, offered-stackup adoption, rule-floor resolution and re-pin rule diff
-previews remain planned; pinning a profile revision on a board or checking against
-it in `pcb.check_design` does not mutate design rules, stackup setup, copper
-geometry or output recipes.
+settings UI, offered-stackup adoption, rule-floor resolution, re-pin rule diff
+previews and profile-backed DRC remain planned; pinning a profile revision on a
+board does not mutate design rules, stackup setup, copper geometry or output
+recipes.
 
 ## Units and numeric input — #75
 
@@ -478,7 +475,8 @@ these types and functions for existing callers, while keeping display-only
 labels, readouts and the unit button. New human-readable callers can depend on
 `pcbcraft-units` directly without chrome or a view's display preference. A typed
 suffix overrides the explicitly supplied default unit; bare human-entered values
-require that default. The extraction preserves syntax, rounding, representable
+require that default. Arithmetic in a typed length (#1417) is evaluated in the same parser and
+rounded once, at the end. The extraction preserves syntax, rounding, representable
 precision and overflow errors. Board Properties footprint X/Y, track width and
 via pad/drill fields use the same parser (#281): they show exact editable text,
 never re-enter untouched text, and refuse unknown units or values outside the

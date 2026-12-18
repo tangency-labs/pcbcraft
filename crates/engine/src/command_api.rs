@@ -22,7 +22,7 @@ use sha2::{Digest, Sha256};
 /// The command API compatibility version. Raise it only by an explicit decision that a published
 /// change breaks existing callers; backward-compatible catalog additions change
 /// [`catalog_revision`] instead, and the version never falls.
-pub const COMMAND_API_VERSION: u32 = 1;
+pub const COMMAND_API_VERSION: u32 = 4;
 
 /// The optional protocol features this build offers, so a client can check before relying on
 /// one. Features are only ever appended.
@@ -252,6 +252,10 @@ const RESTRICTIONS: &[&str] = &["pattern", "format", "const", "multipleOf"];
 /// - `anyOf`: alternatives appended is compatible, removed breaking; common ones are compared.
 /// - `oneOf`: any change is breaking, because a value that matched one alternative may then
 ///   match two, and `oneOf` refuses it; common alternatives are still compared for the path.
+///   When a required `const` property tells every alternative apart, no value can match two, so
+///   alternatives are compared as ordinary schemas (see `is_tagged_one_of`).
+///   `null` or one other type cannot overlap, so there the alternatives are compared as ordinary
+///   schemas (see `is_nullable`).
 /// - `prefixItems`: compared item by item; a changed length is breaking.
 /// - `examples`: an annotation, so compatible.
 /// - `if`/`then`/`else`: adding `if` and `then` together with no `else` is compatible for an
@@ -261,6 +265,14 @@ const RESTRICTIONS: &[&str] = &["pattern", "format", "const", "multipleOf"];
 ///   guard is disjoint from the old schema by the same rule as a top-level `if`/`then`, so an
 ///   operation-specific condition can join a schema that already has one. Other changes are
 ///   breaking.
+/// - a top-level `oneOf` added to a closed object whose alternatives are only `required` lists
+///   is compatible when one alternative names only old required parameters and every other one
+///   requires a parameter the old schema refused, so each old call matches exactly one (see
+///   `is_exclusive_required_one_of`).
+/// - wrapping a typed schema without `default` in a pure `oneOf` that keeps the old schema verbatim
+///   as one arm and adds only arms with disjoint JSON `type`s (`integer` overlapping `number`) is
+///   compatible, because every old value matches that one arm and no other (see
+///   `is_disjoint_type_one_of_widening`).
 /// - `not`, `$ref`, `patternProperties`, `dependentRequired`, `dependentSchemas`,
 ///   `dependencies`: compared as a whole; any change is breaking.
 /// - any other keyword: any change is breaking, because the classifier cannot tell.
@@ -346,13 +358,21 @@ fn schema(walk: &mut Walk, path: &str, old: &Value, new: &Value) {
         walk.push(!loosened, path, format!("changed from {old} to {new}"));
         return;
     };
+    if is_disjoint_type_one_of_widening(old, old_object, new_object) {
+        walk.push(false, path, format!("changed from {old} to {new}"));
+        return;
+    }
     let closed = old_object.get("additionalProperties") == Some(&Value::Bool(false)) && !old_object.contains_key("patternProperties");
     let compatible_if_then = is_disjoint_if_then(old_object, new_object, closed);
     let compatible_all_of = is_disjoint_all_of(old_object, new_object, closed);
+    let compatible_one_of = is_exclusive_required_one_of(old_object, new_object, closed);
     for key in old_object.keys().chain(new_object.keys()).collect::<BTreeSet<_>>() {
         let (before, after) = (old_object.get(key), new_object.get(key));
         if before != after {
-            if (compatible_if_then && matches!(key.as_str(), "if" | "then")) || (compatible_all_of && key == "allOf") {
+            if (compatible_if_then && matches!(key.as_str(), "if" | "then"))
+                || (compatible_all_of && key == "allOf")
+                || (compatible_one_of && key == "oneOf")
+            {
                 walk.push(false, &format!("{path}.{key}"), format!("changed from {} to {}", shown(before), shown(after)));
             } else {
                 keyword(walk, &format!("{path}.{key}"), key, before, after, closed);
@@ -400,6 +420,74 @@ fn is_disjoint_all_of(old: &Map<String, Value>, new: &Map<String, Value>, closed
         let Some(if_obj) = entry.get("if").and_then(Value::as_object) else { return false };
         entry.len() == 2 && entry.contains_key("then") && is_disjoint_guard(old, if_obj, closed)
     })
+}
+
+/// A new top-level `oneOf` of exclusive parameter forms is compatible when every call the old
+/// closed object schema accepted matches exactly one alternative. The old schema must be a closed
+/// `object` without `oneOf`, and each alternative must be only a non-empty `required` list. Exactly
+/// one alternative may name only parameters the old schema already required (every old call
+/// matches it); every other alternative must require a name the old schema refused (no old call
+/// matches it). Anything else returns `false`, leaving the change to the general `oneOf` rule.
+fn is_exclusive_required_one_of(old: &Map<String, Value>, new: &Map<String, Value>, closed: bool) -> bool {
+    /// The strings of a list of names, or `None` when it is absent or holds a non-string.
+    fn names(value: Option<&Value>) -> Option<Vec<&str>> {
+        value?.as_array()?.iter().map(Value::as_str).collect()
+    }
+    if !closed || old.contains_key("oneOf") || old.get("type").and_then(Value::as_str) != Some("object") {
+        return false;
+    }
+    let Some(entries) = new.get("oneOf").and_then(Value::as_array).filter(|entries| !entries.is_empty()) else {
+        return false;
+    };
+    let old_required = names(old.get("required")).unwrap_or_default();
+    let empty = Map::new();
+    let old_props = old.get("properties").and_then(Value::as_object).unwrap_or(&empty);
+    let mut always = 0;
+    for entry in entries {
+        let Some(entry) = entry.as_object().filter(|entry| entry.len() == 1) else { return false };
+        let Some(required) = names(entry.get("required")).filter(|required| !required.is_empty()) else { return false };
+        if required.iter().all(|name| old_required.contains(name)) {
+            always += 1;
+        } else if required.iter().all(|name| old_props.contains_key(*name)) {
+            return false;
+        }
+    }
+    always == 1
+}
+
+/// Whether `new_object` widens `old` into a pure `oneOf` keeping `old` verbatim as one arm and
+/// adding only arms whose JSON `type` is disjoint from `old`'s `type` (`integer` overlaps
+/// `number`). Every value `old` accepted then matches that one arm and no other. A `default` on
+/// `old` disqualifies the widening so default-value semantics are not moved.
+fn is_disjoint_type_one_of_widening(old: &Value, old_object: &Map<String, Value>, new_object: &Map<String, Value>) -> bool {
+    if has_default(old) || new_object.len() != 1 {
+        return false;
+    }
+    let Some(old_types) = types(old_object.get("type")).filter(|set| !set.is_empty()) else {
+        return false;
+    };
+    let Some(arms) = new_object.get("oneOf").and_then(Value::as_array).filter(|arms| arms.len() >= 2) else {
+        return false;
+    };
+    let mut matched_old = 0usize;
+    for arm in arms {
+        if arm == old {
+            matched_old += 1;
+            continue;
+        }
+        let Some(arm_types) = arm.as_object().and_then(|obj| types(obj.get("type"))).filter(|set| !set.is_empty()) else {
+            return false;
+        };
+        if types_overlap(&old_types, &arm_types) {
+            return false;
+        }
+    }
+    matched_old == 1
+}
+
+/// Whether two JSON Schema `type` sets can match a common JSON value (`integer` is a subset of `number`).
+fn types_overlap(left: &BTreeSet<&str>, right: &BTreeSet<&str>) -> bool {
+    left.iter().any(|&a| right.iter().any(|&b| a == b || (a == "integer" && b == "number") || (a == "number" && b == "integer")))
 }
 
 /// Whether the object guard `if_obj` cannot match any input the old object schema accepted:
@@ -631,30 +719,81 @@ fn required(walk: &mut Walk, path: &str, before: Option<&Value>, after: Option<&
 /// Compare two lists of schemas under `anyOf`, `oneOf` or `prefixItems`. Common positions are
 /// compared as schemas. Under `anyOf` appended alternatives are compatible; under `oneOf` every
 /// difference is breaking, also a compatible one inside an alternative, since a value may then
-/// match two alternatives; under `prefixItems` a changed length is breaking. A list added or
-/// dropped is breaking.
+/// match two alternatives. Disjoint nullable or tagged lists allow ordinary schema comparisons,
+/// and so does a tagged list beside one `null` arm in both, compared without that arm.
+/// Under `prefixItems` a changed length is breaking. A list added or dropped is breaking.
 fn alternatives(walk: &mut Walk, path: &str, key: &str, before: Option<&Value>, after: Option<&Value>) {
     let (Some(old), Some(new)) = (before.and_then(Value::as_array), after.and_then(Value::as_array)) else {
         walk.push(true, path, format!("changed from {} to {}", shown(before), shown(after)));
         return;
     };
+    if key == "oneOf"
+        && let (Some(old_tagged), Some(new_tagged)) = (without_null(old), without_null(new))
+        && is_tagged_one_of(&old_tagged, &new_tagged)
+    {
+        // A value is null or an object, never both, so the null arm cannot overlap a tagged arm;
+        // the tagged arms compare by position once it is set aside, wherever it stood.
+        let (old_tagged, new_tagged) = (Value::Array(old_tagged), Value::Array(new_tagged));
+        alternatives(walk, &format!("{path}(without null)"), key, Some(&old_tagged), Some(&new_tagged));
+        return;
+    }
+    let disjoint_one_of = key == "oneOf" && ((is_nullable(old) && is_nullable(new)) || is_tagged_one_of(old, new));
     let mut inner = Vec::new();
     let mut nested = Walk { id: walk.id, out: &mut inner };
     for (index, (a, b)) in old.iter().zip(new).enumerate() {
         schema(&mut nested, &format!("{path}[{index}]"), a, b);
     }
     if new.len() > old.len() {
-        nested.push(key != "anyOf", path, format!("{} alternative(s) appended", new.len() - old.len()));
+        nested.push(key != "anyOf" && !disjoint_one_of, path, format!("{} alternative(s) appended", new.len() - old.len()));
     } else if new.len() < old.len() {
         nested.push(true, path, format!("{} alternative(s) removed", old.len() - new.len()));
     }
     for mut change in inner {
-        if key == "oneOf" && !change.breaking {
+        if key == "oneOf" && !disjoint_one_of && !change.breaking {
             change.breaking = true;
             change.what.push_str(" (inside oneOf, a value may now match two alternatives)");
         }
         walk.out.push(change);
     }
+}
+
+/// Whether one property tells every alternative of both `oneOf` lists apart: each alternative is
+/// an object schema that requires the property and fixes it to a text `const`, no two alternatives
+/// of a list share a text, and common positions keep theirs. A value then matches at most the
+/// alternative that names its text, so a change inside one alternative cannot make another match.
+fn is_tagged_one_of(old: &[Value], new: &[Value]) -> bool {
+    /// The text each alternative fixes `name` to, or `None` when one does not or two share it.
+    fn tags<'a>(list: &'a [Value], name: &str) -> Option<Vec<&'a str>> {
+        let tags = list
+            .iter()
+            .map(|arm| {
+                let required = arm.get("required")?.as_array()?.iter().any(|entry| entry.as_str() == Some(name));
+                let object = arm.get("type")?.as_str() == Some("object");
+                (required && object).then(|| arm.get("properties")?.get(name)?.get("const")?.as_str()).flatten()
+            })
+            .collect::<Option<Vec<_>>>()?;
+        (tags.iter().collect::<BTreeSet<_>>().len() == tags.len()).then_some(tags)
+    }
+    let Some(names) = old.first().and_then(|arm| arm.get("properties")).and_then(Value::as_object) else { return false };
+    names.keys().any(|name| match (tags(old, name), tags(new, name)) {
+        (Some(old), Some(new)) => old.iter().zip(&new).all(|(a, b)| a == b),
+        _ => false,
+    })
+}
+
+/// The alternatives other than a single `{"type": "null"}` arm, or `None` unless exactly one arm
+/// is that bare `null` schema.
+fn without_null(list: &[Value]) -> Option<Vec<Value>> {
+    let is_null = |arm: &Value| arm.as_object().is_some_and(|arm| arm.len() == 1 && arm.get("type").and_then(Value::as_str) == Some("null"));
+    (list.iter().filter(|arm| is_null(arm)).count() == 1).then(|| list.iter().filter(|arm| !is_null(arm)).cloned().collect())
+}
+
+/// Whether the alternatives are `null` and one schema of a single other type, in this order. No
+/// value has both types, so a change inside the second cannot make a value match two.
+fn is_nullable(list: &[Value]) -> bool {
+    let [null, other] = list else { return false };
+    null.as_object().is_some_and(|arm| arm.len() == 1 && arm.get("type").and_then(Value::as_str) == Some("null"))
+        && other.get("type").and_then(Value::as_str).is_some_and(|kind| kind != "null")
 }
 
 /// Why described commands do not match the committed snapshot.

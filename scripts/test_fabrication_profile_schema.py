@@ -17,15 +17,6 @@ class FabricationProfileSchema(unittest.TestCase):
         cls.set_plain = Draft202012Validator(cls.set_schema)
         cls.pin_validator = Draft202012Validator(cls.pin_schema, format_checker=FormatChecker())
         cls.pin_plain = Draft202012Validator(cls.pin_schema)
-        check_params = commands['pcb.check_design']['params']
-        cls.check_validator = Draft202012Validator(check_params, format_checker=FormatChecker())
-        cls.check_plain = Draft202012Validator(check_params)
-        cls.inline_schema = check_params['properties']['fabrication_profile']
-
-    def test_check_profile_matches_pinned_content_but_not_retirement(self):
-        branches = self.validator.schema['properties']['content']['oneOf']
-        self.assertEqual([{'type': 'null'}, self.inline_schema], branches)
-        self.assertFalse(Draft202012Validator(self.inline_schema).is_valid(None))
 
     def test_command_content(self):
         profile = 'ab123456-1234-1234-1234-123456789abc'
@@ -38,10 +29,7 @@ class FabricationProfileSchema(unittest.TestCase):
         cases = Path(__file__).resolve().parents[1] / 'crates/engine/tests/fixtures/profile-via-capabilities.json'
         for expected, vias in json.loads(cases.read_text()):
             with self.subTest(vias=vias):
-                constraints = {'via_capabilities': vias}
-                self.assertEqual(valid(constraints=constraints), expected)
-                check = {'board': profile, 'fabrication_profile': {**content, 'constraints': constraints}}
-                self.assertEqual(self.check_validator.is_valid(check), expected)
+                self.assertEqual(valid(constraints={'via_capabilities': vias}), expected)
         self.assertTrue(valid(version_date='2024-02-29'))
         self.assertTrue(valid(constraints={'via_capabilities': {'microvia': {'supported': False}}}))
         self.assertTrue(valid(provenance={'document': 'Table', 'locator': 'https://example.invalid/a@b'}))
@@ -62,8 +50,6 @@ class FabricationProfileSchema(unittest.TestCase):
                 self.assertFalse(valid(**change))
         self.assertFalse(self.set_plain.is_valid(
             dict(profile=profile, expected_revision=0, content={**content, 'version_date': '2026-12-01\n'})))
-        self.assertFalse(self.check_plain.is_valid(
-            dict(board=profile, fabrication_profile={**content, 'version_date': '2026-12-01\n'})))
 
     def test_offered_stackup_material_provenance(self):
         profile = 'ab123456-1234-1234-1234-123456789abc'
@@ -97,18 +83,15 @@ class FabricationProfileSchema(unittest.TestCase):
             return dict(profile=profile, expected_revision=0, content=content)
 
         ok = {'document': 'FR-4 Datasheet', 'locator': 'https://example.invalid/fr4'}
-        for check_mode in (False, True):
-            validate = (lambda p: self.check_validator.is_valid(dict(board=profile, fabrication_profile=p['content']))) if check_mode else self.validator.is_valid
-            mode_label = 'check' if check_mode else 'set'
-            self.assertTrue(validate(make_params(ok, ok)), mode_label)
-            for bad_locator in ('file:///etc/passwd', '/etc/passwd', 'https://user:pass@example.invalid/fr4'):
-                bad = {'document': 'FR-4 Datasheet', 'locator': bad_locator}
-                with self.subTest(mode=mode_label, scope='material', locator=bad_locator):
-                    self.assertFalse(validate(make_params(bad, ok)))
-                with self.subTest(mode=mode_label, scope='report', locator=bad_locator):
-                    self.assertFalse(validate(make_params(ok, bad)))
-            self.assertFalse(validate(make_params({'document': ' padded'}, ok)), mode_label)
-            self.assertFalse(validate(make_params(ok, {'document': 'Tg', 'revision': 'rev\n1'})), mode_label)
+        self.assertTrue(self.validator.is_valid(make_params(ok, ok)))
+        for bad_locator in ('file:///etc/passwd', '/etc/passwd', 'https://user:pass@example.invalid/fr4'):
+            bad = {'document': 'FR-4 Datasheet', 'locator': bad_locator}
+            with self.subTest(scope='material', locator=bad_locator):
+                self.assertFalse(self.validator.is_valid(make_params(bad, ok)))
+            with self.subTest(scope='report', locator=bad_locator):
+                self.assertFalse(self.validator.is_valid(make_params(ok, bad)))
+        self.assertFalse(self.validator.is_valid(make_params({'document': ' padded'}, ok)))
+        self.assertFalse(self.validator.is_valid(make_params(ok, {'document': 'Tg', 'revision': 'rev\n1'})))
 
     def test_pin_digest_trailing_newline(self):
         board = 'cd123456-1234-1234-1234-123456789abc'

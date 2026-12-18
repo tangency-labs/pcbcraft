@@ -1,0 +1,200 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:pcbcraft:schema:footprint:24",
+  "title": "PCBcraft canonical published footprint definition, format 24",
+  "description": "Format 22 plus rule areas that let the nets of named pads through (`allow_pad_nets`), with optional format 23 silkscreen fill. This format requires at least one such area, so a definition without one is written in format 22 or 23. The engine also checks that each named pad exists in the footprint and that the area forbids some copper.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "format",
+    "library",
+    "id",
+    "revision",
+    "name",
+    "license",
+    "source",
+    "pads",
+    "graphics",
+    "rule_areas"
+  ],
+  "dependentRequired": {
+    "reference_offset": [
+      "reference"
+    ],
+    "reference_images": [
+      "assets"
+    ]
+  },
+  "properties": {
+    "format": {
+      "const": "pcbcraft-footprint/24"
+    },
+    "library": {
+      "$ref": "urn:pcbcraft:schema:footprint:23#/properties/library"
+    },
+    "id": {
+      "$ref": "urn:pcbcraft:schema:footprint:23#/properties/id"
+    },
+    "revision": {
+      "$ref": "urn:pcbcraft:schema:footprint:23#/properties/revision"
+    },
+    "name": {
+      "$ref": "urn:pcbcraft:schema:footprint:23#/properties/name"
+    },
+    "license": {
+      "$ref": "urn:pcbcraft:schema:footprint:23#/properties/license"
+    },
+    "source": {
+      "$ref": "urn:pcbcraft:schema:footprint:23#/properties/source"
+    },
+    "non_plated_holes": {
+      "$ref": "urn:pcbcraft:schema:footprint:23#/properties/non_plated_holes"
+    },
+    "graphics": {
+      "$ref": "urn:pcbcraft:schema:footprint:23#/properties/graphics"
+    },
+    "artwork": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 256,
+      "items": {
+        "anyOf": [
+          {
+            "$ref": "urn:pcbcraft:schema:footprint:22#/$defs/artwork"
+          },
+          {
+            "$ref": "urn:pcbcraft:schema:footprint:23#/$defs/filled_silkscreen_artwork"
+          }
+        ]
+      },
+      "description": "Format 22 artwork and format 23 solid-filled closed silkscreen shapes."
+    },
+    "silkscreen": {
+      "$ref": "urn:pcbcraft:schema:footprint:23#/properties/silkscreen"
+    },
+    "reference": {
+      "$ref": "urn:pcbcraft:schema:footprint:23#/properties/reference"
+    },
+    "reference_offset": {
+      "$ref": "urn:pcbcraft:schema:footprint:23#/properties/reference_offset"
+    },
+    "orientation": {
+      "$ref": "urn:pcbcraft:schema:footprint:23#/properties/orientation"
+    },
+    "pads": {
+      "$ref": "urn:pcbcraft:schema:footprint:23#/properties/pads"
+    },
+    "user_layers": {
+      "$ref": "urn:pcbcraft:schema:footprint:23#/properties/user_layers"
+    },
+    "layer_artwork": {
+      "$ref": "urn:pcbcraft:schema:footprint:23#/properties/layer_artwork"
+    },
+    "outline_cutouts": {
+      "$ref": "urn:pcbcraft:schema:footprint:23#/properties/outline_cutouts"
+    },
+    "outline_segments": {
+      "$ref": "urn:pcbcraft:schema:footprint:23#/properties/outline_segments"
+    },
+    "mechanical_slots": {
+      "$ref": "urn:pcbcraft:schema:footprint:23#/properties/mechanical_slots"
+    },
+    "fields": {
+      "$ref": "urn:pcbcraft:schema:footprint:23#/properties/fields"
+    },
+    "process": {
+      "$ref": "urn:pcbcraft:schema:footprint:23#/properties/process"
+    },
+    "assets": {
+      "$ref": "urn:pcbcraft:schema:footprint:23#/properties/assets"
+    },
+    "imported_body_models": {
+      "$ref": "urn:pcbcraft:schema:footprint:23#/properties/imported_body_models"
+    },
+    "reference_images": {
+      "$ref": "urn:pcbcraft:schema:footprint:23#/properties/reference_images"
+    },
+    "net_ties": {
+      "$ref": "urn:pcbcraft:schema:footprint:23#/properties/net_ties"
+    },
+    "jumper_groups": {
+      "$ref": "urn:pcbcraft:schema:footprint:23#/properties/jumper_groups"
+    },
+    "rule_areas": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 128,
+      "items": {
+        "anyOf": [
+          {
+            "$ref": "urn:pcbcraft:schema:footprint:14#/$defs/rule_area"
+          },
+          {
+            "$ref": "#/$defs/pad_net_rule_area"
+          }
+        ]
+      },
+      "contains": {
+        "$ref": "#/$defs/pad_net_rule_area"
+      },
+      "description": "Copper and placement restrictions, where at least one lets the nets of named pads through."
+    },
+    "assembly_label": {
+      "$ref": "urn:pcbcraft:schema:footprint:23#/properties/assembly_label"
+    },
+    "courtyard_required": {
+      "$ref": "urn:pcbcraft:schema:footprint:23#/properties/courtyard_required"
+    }
+  },
+  "$defs": {
+    "pad_net_rule_area": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "$ref": "urn:pcbcraft:schema:footprint:14#/$defs/rule_area/properties/id"
+        },
+        "name": {
+          "$ref": "urn:pcbcraft:schema:footprint:14#/$defs/rule_area/properties/name"
+        },
+        "boundary": {
+          "$ref": "urn:pcbcraft:schema:footprint:14#/$defs/rule_area/properties/boundary"
+        },
+        "holes": {
+          "$ref": "urn:pcbcraft:schema:footprint:14#/$defs/rule_area/properties/holes"
+        },
+        "layers": {
+          "$ref": "urn:pcbcraft:schema:footprint:14#/$defs/rule_area/properties/layers"
+        },
+        "disallow": {
+          "$ref": "urn:pcbcraft:schema:footprint:14#/$defs/rule_area/properties/disallow",
+          "contains": {
+            "enum": [
+              "pours",
+              "tracks",
+              "vias",
+              "pads"
+            ]
+          }
+        },
+        "allow_pad_nets": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 1024,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/terminal_id"
+          },
+          "description": "Numbers of pads of this footprint. On each placement, copper on the net of one of these pads may enter the area. A pad without a net allows nothing."
+        }
+      },
+      "required": [
+        "id",
+        "boundary",
+        "layers",
+        "disallow",
+        "allow_pad_nets"
+      ]
+    }
+  }
+}

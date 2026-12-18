@@ -352,7 +352,8 @@ fn identity_format_dates_size_and_duplicate_keys_are_enforced() {
     assert!(FabricationProfile::decode(dup_nested.as_bytes()).unwrap_err().contains("Duplicate JSON key"));
 }
 
-/// Offline provenance rejects machine-local paths and embedded credentials everywhere in the profile.
+/// Offline provenance rejects machine-local paths, relative paths, embedded credentials and
+/// query-string URLs everywhere in the profile, while preserving plain HTTPS and non-path citations.
 #[test]
 fn provenance_rejects_local_paths_and_embedded_credentials() {
     let base = full_synthetic_profile_json();
@@ -360,12 +361,27 @@ fn provenance_rejects_local_paths_and_embedded_credentials() {
         ("file:///etc/fab-profile.json", "machine-local file path"),
         ("FILE://localhost/spec.pdf", "machine-local file path"),
         ("/home/designer/specs/fab.pdf", "machine-local file path"),
+        ("~", "machine-local file path"),
         ("~/specs/fab.pdf", "machine-local file path"),
+        ("~\\specs\\fab.pdf", "machine-local file path"),
+        (".", "machine-local file path"),
+        ("..", "machine-local file path"),
+        ("./specs/fab.pdf", "machine-local file path"),
+        (".\\specs\\fab.pdf", "machine-local file path"),
+        ("../specs/fab.pdf", "machine-local file path"),
+        ("..\\specs\\fab.pdf", "machine-local file path"),
         ("C:\\specs\\fab.pdf", "machine-local file path"),
         ("D:/specs/fab.pdf", "machine-local file path"),
+        ("C:specs\\fab.pdf", "machine-local file path"),
+        ("c:specs/fab.pdf", "machine-local file path"),
+        ("C:", "machine-local file path"),
         ("\\\\server\\share\\fab.pdf", "machine-local file path"),
         ("https://user:secret@example.invalid/fab.pdf", "embedded credentials"),
         ("https://token@example.invalid/fab.pdf", "embedded credentials"),
+        ("https://example.invalid/fab.pdf?token=secret", "query parameters; use a stable citation URL"),
+        ("https://example.invalid/fab.pdf?X-Amz-Signature=abc&X-Amz-Expires=3600", "query parameters; use a stable citation URL"),
+        ("https://example.invalid/fab.pdf?sig=1#page=2", "query parameters; use a stable citation URL"),
+        ("https://example.invalid/fab.pdf#page=2?token=secret", "query parameters; use a stable citation URL"),
     ] {
         let mut top = base.clone();
         top["provenance"]["locator"] = json!(bad_locator);
@@ -374,6 +390,22 @@ fn provenance_rejects_local_paths_and_embedded_credentials() {
         let mut mat = base.clone();
         mat["offered_stackups"][0]["setup"]["materials"][0]["source"]["locator"] = json!(bad_locator);
         assert_decode_err_contains(&mat, expected);
+    }
+
+    for valid_locator in [
+        "https://example.invalid/capabilities/4l-standard",
+        "https://example.invalid/capabilities/4l-standard#table-2",
+        "IPC-4101/21",
+        "Table 3.2, p. 14",
+        "doi:10.1234/example.spec",
+    ] {
+        let mut top = base.clone();
+        top["provenance"]["locator"] = json!(valid_locator);
+        assert!(FabricationProfile::decode(&canonical_bytes(&top)).is_ok(), "profile locator={valid_locator}");
+
+        let mut mat = base.clone();
+        mat["offered_stackups"][0]["setup"]["materials"][0]["source"]["locator"] = json!(valid_locator);
+        assert!(FabricationProfile::decode(&canonical_bytes(&mat)).is_ok(), "material locator={valid_locator}");
     }
 }
 
@@ -420,13 +452,22 @@ fn nested_material_report_sources_reject_local_paths_and_embedded_credentials() 
             ("file:///synthetic/report.pdf", "locator must not contain a machine-local file path"),
             ("/synthetic/report.pdf", "locator must not contain a machine-local file path"),
             ("~/synthetic/report.pdf", "locator must not contain a machine-local file path"),
+            ("../synthetic/report.pdf", "locator must not contain a machine-local file path"),
+            ("./synthetic/report.pdf", "locator must not contain a machine-local file path"),
             ("C:\\synthetic\\report.pdf", "locator must not contain a machine-local file path"),
+            ("C:synthetic\\report.pdf", "locator must not contain a machine-local file path"),
             ("\\\\synthetic\\share\\report.pdf", "locator must not contain a machine-local file path"),
             ("https://user:secret@example.invalid/report.pdf", "locator must not contain embedded credentials"),
+            ("https://example.invalid/report.pdf?token=secret", "locator URL must not contain query parameters; use a stable citation URL"),
         ] {
             let mut candidate = base.clone();
             candidate["offered_stackups"][0]["setup"]["materials"][0][field][0]["source"]["locator"] = json!(bad_locator);
             assert_decode_err_contains(&candidate, &format!("{label} {expected}"));
+        }
+        for valid_locator in ["https://example.invalid/reports/synthetic#table-1", "IPC-4101/21"] {
+            let mut candidate = base.clone();
+            candidate["offered_stackups"][0]["setup"]["materials"][0][field][0]["source"]["locator"] = json!(valid_locator);
+            assert!(FabricationProfile::decode(&canonical_bytes(&candidate)).is_ok(), "report={field} locator={valid_locator}");
         }
     }
 }

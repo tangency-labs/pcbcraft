@@ -1,0 +1,19 @@
+{
+  "format": "pcbcraft-model/1",
+  "library": "basic-components",
+  "id": "chip-capacitor-1206",
+  "revision": 1,
+  "name": "Capacitor 1206 (3216 metric)",
+  "license": "MIT OR Apache-2.0",
+  "source": {
+    "kind": "original",
+    "reference": "PCBcraft",
+    "locator": "scripts/generate-passive-models.py, nominal 3.2 x 1.6 x 1.6 mm"
+  },
+  "redistribution": "allowed",
+  "geometry": {
+    "kind": "step",
+    "sha256": "a89b9a1be4c66fb00ec8e9572778d9b11027282d3cd7ab7e1fa4cb683d0d724b",
+    "size_bytes": 18907
+  }
+}

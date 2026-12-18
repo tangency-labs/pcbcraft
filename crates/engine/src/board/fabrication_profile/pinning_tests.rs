@@ -122,8 +122,11 @@ fn pin_save_reload_reports_same_profile_id_revision_and_digest() {
 
     // Pin profile into project catalog, then pin exact revision on board with digest check.
     set_profile(&mut session, profile_id, content).unwrap();
+    let before_pin = session.snapshot().unwrap();
     pin_profile(&mut session, board, json!({"profile": profile_id, "revision": 2, "digest": expected_digest})).unwrap();
 
+    let diff = crate::board::diff::compare_all(&before_pin, session.project().unwrap(), before_pin.board_target().unwrap()).unwrap();
+    assert_eq!(diff.also_changed, [crate::board::diff::BoardData::FabricationProfile]);
     let expected_adoption = Adoption { profile: profile_id, revision: 2, digest: expected_digest.clone() };
     assert_eq!(board_view(&session).fabrication_profile(), Some(&expected_adoption));
     assert_eq!(board_view(&session).pinned_fabrication_profile(), Some(&decoded));
@@ -295,10 +298,10 @@ fn pinning_does_not_mutate_board_data_and_coexists_with_existing_features() {
         min_track_width_nm: 150_000,
         min_via_diameter_nm: 600_000,
         min_via_drill_nm: 300_000,
-        ..Default::default()
+        ..crate::board::rules::Values::default()
     };
     session.apply(SET_RULES, &json!({"board": board, "expected_revision": session.revision(), "rules": rules})).unwrap();
-    let copper_id = board_view(&session).layers().into_iter().find(|l| l.purpose == crate::board::setup::LayerPurpose::Copper).unwrap().id;
+    let copper_id = session.project().unwrap().board_setup().unwrap().copper_stack().next().unwrap().layer;
     let mut with_keepout = Project::clone(session.project().unwrap());
     Arc::make_mut(&mut with_keepout.board).pour_keepouts.push(PourKeepout {
         name: "Antenna Keepout".into(),
@@ -414,7 +417,7 @@ fn persistence_refuses_tampered_digests_wrong_versions_and_legacy_single_file() 
     edit_json(&mut bad, ENTRY_POINT, |v| v["format"] = json!(CURRENT_PROJECT_FORMAT));
     assert!(decode_documents(&bad).unwrap_err().contains("fabrication_profiles"));
 
-    // 2. project/72 without fabrication_profiles or with empty catalog is refused.
+    // 2. project/79 without fabrication_profiles or with empty catalog is refused.
     let mut bad = saved.clone();
     edit_json(&mut bad, ENTRY_POINT, |v| {
         v.as_object_mut().unwrap().remove("fabrication_profiles");
@@ -434,16 +437,16 @@ fn persistence_refuses_tampered_digests_wrong_versions_and_legacy_single_file() 
     edit_json(&mut bad, ENTRY_POINT, |v| v["fabrication_profiles"] = json!([[], [], []]));
     assert!(decode_documents(&bad).is_err());
 
-    // 4. board/59 or /64 with fabrication_profile is refused; board/79 without it or with null/array is refused.
+    // 4. board/59 or /64 with fabrication_profile is refused; board/94 without it or with null/array is refused.
     let mut bad = saved.clone();
     edit_json(&mut bad, &bpath, |v| v["format"] = json!(CURRENT_BOARD_FORMAT));
-    assert!(decode_documents(&bad).unwrap_err().contains("board format 79"));
+    assert!(decode_documents(&bad).unwrap_err().contains("board format 94"));
 
     let mut bad = saved.clone();
     edit_json(&mut bad, &bpath, |v| {
         v.as_object_mut().unwrap().remove("fabrication_profile");
     });
-    assert!(decode_documents(&bad).unwrap_err().contains("board format 79"));
+    assert!(decode_documents(&bad).unwrap_err().contains("board format 94"));
 
     let mut bad = saved.clone();
     edit_json(&mut bad, &bpath, |v| v["fabrication_profile"] = Value::Null);

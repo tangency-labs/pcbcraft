@@ -28,10 +28,7 @@ pub use pinning::{
     Adoption, Catalog, MAX_CATALOG_BYTES, MAX_PROFILES, MAX_REVISIONS, PIN_FABRICATION_PROFILE, ProfileHead, RevisionWatermark,
     SET_FABRICATION_PROFILE,
 };
-pub(crate) use pinning::{
-    CatalogEncoding, CatalogValidation, command_uuid, content_schema, parse_check_profile, parse_command_content, parse_pin, pin_schema,
-    profile_schema,
-};
+pub(crate) use pinning::{CatalogEncoding, CatalogValidation, command_uuid, content_schema, parse_command_content, parse_pin, pin_schema};
 
 /// Maximum portable fabrication profile payload in bytes, enforced on incoming input before
 /// parsing and on canonical pretty-printed JSON export (including its trailing newline).
@@ -640,7 +637,7 @@ impl FabricationProfile {
     ///
     /// Rejects incoming payloads or canonical exports over 1 MiB, positional records, duplicate
     /// object keys, unsupported versions or fields, non-canonical units, invalid calendar dates,
-    /// local-path or credential locators and contradictory constraint combinations.
+    /// local-path, credential or query-string URL locators and contradictory constraint combinations.
     pub fn decode(bytes: &[u8]) -> Result<Self, String> {
         if bytes.len() > MAX_PROFILE_BYTES {
             return Err(INPUT_SIZE_ERROR.into());
@@ -944,27 +941,39 @@ fn validate_material_sources(material: &Material) -> Result<(), String> {
     Ok(())
 }
 
-/// Validate offline provenance metadata and refuse machine-local paths or embedded URL credentials.
+/// Validate offline provenance metadata and refuse machine-local paths, embedded URL credentials
+/// or URL query strings that could carry signed authorization tokens.
 fn validate_source(label: &str, source: &Source) -> Result<(), String> {
     validate_text(&format!("{label} document"), &source.document, 200)?;
     validate_optional_text(&format!("{label} revision"), &source.revision, 80)?;
     validate_optional_text(&format!("{label} locator"), &source.locator, 1024)?;
     if let Some(locator) = &source.locator {
         let lower = locator.to_ascii_lowercase();
-        let is_windows_drive = matches!(locator.as_bytes(), [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic());
+        let is_windows_drive = matches!(locator.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic());
+        let is_explicit_relative = locator == "."
+            || locator == ".."
+            || locator.starts_with("./")
+            || locator.starts_with(".\\")
+            || locator.starts_with("../")
+            || locator.starts_with("..\\");
         if lower.starts_with("file:")
             || locator.starts_with('/')
             || locator.starts_with('\\')
+            || locator == "~"
             || locator.starts_with("~/")
             || locator.starts_with("~\\")
+            || is_explicit_relative
             || is_windows_drive
         {
             return Err(format!("{label} locator must not contain a machine-local file path."));
         }
-        if let Some((_, after_scheme)) = locator.split_once("://")
-            && after_scheme.split(['/', '?', '#']).next().is_some_and(|authority| authority.contains('@'))
-        {
-            return Err(format!("{label} locator must not contain embedded credentials."));
+        if let Some((_, after_scheme)) = locator.split_once("://") {
+            if after_scheme.split(['/', '?', '#']).next().is_some_and(|authority| authority.contains('@')) {
+                return Err(format!("{label} locator must not contain embedded credentials."));
+            }
+            if after_scheme.contains('?') {
+                return Err(format!("{label} locator URL must not contain query parameters; use a stable citation URL without query strings."));
+            }
         }
     }
     Ok(())

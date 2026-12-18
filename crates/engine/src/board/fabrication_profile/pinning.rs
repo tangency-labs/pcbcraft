@@ -392,10 +392,6 @@ impl<'a> BoardView<'a> {
 
 /// Published schema for the `content` parameter of [`SET_FABRICATION_PROFILE`].
 pub(crate) fn content_schema() -> Value {
-    json!({"oneOf": [{"type": "null"}, profile_schema()]})
-}
-
-pub(crate) fn profile_schema() -> Value {
     let text = |max: usize| {
         json!({"type": "string", "minLength": 1, "maxLength": max, "allOf": [
             {"not": {"pattern": r"^[\s\u0085]|[\s\u0085]$"}}, {"not": {"pattern": r"[\u0000-\u001f\u007f-\u009f]"}}
@@ -422,6 +418,9 @@ pub(crate) fn profile_schema() -> Value {
         }
     }
     json!({
+        "oneOf": [
+            {"type": "null"},
+            {
                 "type": "object",
                 "additionalProperties": false,
                 "required": ["format", "id", "revision", "name", "version_date", "provenance", "units", "constraints"],
@@ -454,6 +453,8 @@ pub(crate) fn profile_schema() -> Value {
                         }}
                     }
                 }
+            }
+        ]
     })
 }
 
@@ -482,12 +483,8 @@ pub(crate) fn parse_command_content(value: &Value) -> Result<Option<FabricationP
     if value.is_null() {
         return Ok(None);
     }
-    parse_check_profile(value).map(Some)
-}
-
-pub(crate) fn parse_check_profile(value: &Value) -> Result<FabricationProfile, String> {
     if !value.is_object() {
-        return Err("must be a fabrication profile object".into());
+        return Err("must be a fabrication profile object or null to retire the profile".into());
     }
     // Bound the decoded command before allocating a private copy. JSON Schema's integer type
     // includes integral decimals; normalize those on the command wire, never in portable files.
@@ -498,7 +495,7 @@ pub(crate) fn parse_check_profile(value: &Value) -> Result<FabricationProfile, S
         return Err("id must identify a fabrication profile by non-nil hyphenated UUID".into());
     }
     let bytes = serde_json::to_vec(&content).map_err(|error| error.to_string())?;
-    FabricationProfile::decode(&bytes)
+    FabricationProfile::decode(&bytes).map(Some)
 }
 
 /// Leave fractional numbers for the typed codec to refuse; never round them to an integer.

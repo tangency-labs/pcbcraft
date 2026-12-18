@@ -3,7 +3,10 @@
 use super::{PIN_FABRICATION_PROFILE, SET_FABRICATION_PROFILE};
 use crate::{
     CommandError, Project, Session,
-    board::work::{Progress, Source},
+    board::{
+        relations::RelationStage,
+        work::{Progress, Source},
+    },
     persistence::DocumentsEncoder,
 };
 use serde_json::Value;
@@ -15,7 +18,7 @@ pub struct ProfileJob {
     command: &'static str,
     params: Value,
     defer_nets: bool,
-    relation_stage: crate::board::relations::RelationStage,
+    relation_stage: RelationStage,
     pending: Option<(Arc<Project>, u64, DocumentsEncoder)>,
     result: Option<Result<PreparedProfile, CommandError>>,
 }
@@ -126,20 +129,14 @@ impl ProfileJob {
             let project = &self.source.snapshot;
             let candidate = if board { project.pin_candidate(&self.params)? } else { project.profile_candidate(&self.params)? };
             if let Some(candidate) = candidate {
-                let (mut candidate, highest) =
-                    Session::prepare_core_from_snapshot(Some(project), self.defer_nets, self.relation_stage, candidate, Project::reconcile_nets)?;
-                if self.relation_stage == crate::board::relations::RelationStage::Outer {
-                    let previous = Some(project.as_ref()).filter(|p| p.same_document(&candidate));
-                    Session::finalize_relations_with_contacts(
-                        previous,
-                        &mut candidate,
-                        (self.source.revision() + 1).max(highest),
-                        &crate::board::relations::RelationInput::default(),
-                        None,
-                        false,
-                    )?
-                    .require_no_decisions()?;
-                }
+                let (candidate, highest) = Session::prepare_profile_from_snapshot(
+                    Some(project),
+                    self.source.revision(),
+                    self.defer_nets,
+                    self.relation_stage,
+                    candidate,
+                    Project::reconcile_nets,
+                )?;
                 let candidate = Project::with_allocation_watermark(Arc::new(candidate), project.numeric_id_high_water);
                 self.pending = Some((candidate.clone(), highest, DocumentsEncoder::new(candidate)));
                 return Ok(None);

@@ -290,6 +290,26 @@ fn display_name_record<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Opt
     String::deserialize(deserializer).map(Some)
 }
 
+/// The accepted net of every terminal of one baseline, with owned keys so a job that projects
+/// footprints in batches can build it once and keep it between steps.
+#[derive(Debug)]
+pub(crate) struct TerminalNets {
+    baseline: Arc<Baseline>,
+    nets: BTreeMap<u64, BTreeMap<String, usize>>,
+}
+
+impl TerminalNets {
+    /// Whether this lookup was built from exactly `baseline`, not an equal-looking copy.
+    pub(crate) fn is_for(&self, baseline: &Arc<Baseline>) -> bool {
+        Arc::ptr_eq(&self.baseline, baseline)
+    }
+
+    /// The accepted net index of one component terminal.
+    pub(crate) fn get(&self, component: u64, terminal: &str) -> Option<usize> {
+        self.nets.get(&component)?.get(terminal).copied()
+    }
+}
+
 /// A proposed or accepted immutable logical input for one addressed physical board.
 /// Only an accepted transaction may publish a proposed value as the board baseline.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -580,6 +600,27 @@ impl Baseline {
             .collect()
     }
 
+    /// Build the same terminal lookup as [`Self::terminal_net_index`] with owned keys, bound to
+    /// this baseline, so a resumable job can keep it across bounded steps instead of
+    /// rebuilding it for every batch.
+    pub(crate) fn terminal_nets(self: &Arc<Self>) -> TerminalNets {
+        let mut nets: BTreeMap<u64, BTreeMap<String, usize>> = BTreeMap::new();
+        for ((component, terminal), index) in self.terminal_net_index() {
+            nets.entry(component).or_default().insert(terminal.to_owned(), index);
+        }
+        TerminalNets { baseline: Arc::clone(self), nets }
+    }
+
+    /// Resolve frozen selector name by accepted-net index without synthetic fallback text.
+    /// Unnamed pad-only, legacy or fallback nets have no selector name.
+    pub(crate) fn resolved_net_name(&self, index: usize) -> Option<String> {
+        let net = self.nets.get(index)?;
+        if let Some(display) = &net.display_name {
+            return (!matches!(display.as_str(), "Unconnected" | "Unresolved net") || !net.names.is_empty()).then(|| display.clone());
+        }
+        net.names.iter().min().cloned()
+    }
+
     /// Resolve frozen presentation by accepted-net index. Older baselines use their smallest
     /// authored name or historical reference/designator, without consulting pending schematic data.
     pub(crate) fn net_name(&self, index: usize) -> Option<String> {
@@ -683,12 +724,31 @@ impl Blocker {
     }
 }
 
+/// A net from a baseline saved before display names or net origins were stored. Its terminals
+/// and authored names are unchanged, so applying the update only completes its record.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct NetPromotion {
+    pub terminals: Vec<TerminalKey>,
+    /// The name the board shows now.
+    pub from: String,
+    /// The name it shows after Apply. Equal to `from` when only the origin was missing.
+    pub to: String,
+    /// Set for an unnamed net with one terminal whose accepted origin is unknown: the origin
+    /// in the current schematic, which Apply records.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub records_origin: Option<NetOrigin>,
+}
+
 /// Deterministic differences between accepted and proposed logical inputs.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Preview {
     pub components: Vec<ComponentChange>,
     pub removed_nets: Vec<NetState>,
     pub added_nets: Vec<NetState>,
+    /// Older records that Apply completes without changing a connection. Left out of the report
+    /// when there are none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub promoted_nets: Vec<NetPromotion>,
     pub blockers: Vec<Blocker>,
 }
 
@@ -696,7 +756,11 @@ impl Preview {
     /// Report whether no physical/electrical change awaits acceptance. Live
     /// reference/value changes and a new capture UUID alone do not create updates.
     pub fn is_noop(&self) -> bool {
-        self.components.is_empty() && self.removed_nets.is_empty() && self.added_nets.is_empty() && self.blockers.is_empty()
+        self.components.is_empty()
+            && self.removed_nets.is_empty()
+            && self.added_nets.is_empty()
+            && self.promoted_nets.is_empty()
+            && self.blockers.is_empty()
     }
 }
 
@@ -736,9 +800,38 @@ pub fn preview(accepted: &Baseline, proposed: &Baseline) -> Result<Preview, Stri
     }
     let (before, after) = (shown_nets(accepted), shown_nets(proposed));
     let (old, new): (BTreeSet<_>, BTreeSet<_>) = (before.iter().collect(), after.iter().collect());
-    let removed_nets = accepted.nets.iter().zip(&before).filter(|(_, shown)| !new.contains(shown)).map(|(net, _)| net.clone()).collect();
-    let added_nets = proposed.nets.iter().zip(&after).filter(|(_, shown)| !old.contains(shown)).map(|(net, _)| net.clone()).collect();
-    Ok(Preview { components: changes, removed_nets, added_nets, blockers })
+    let mut removed_nets: Vec<_> = accepted.nets.iter().zip(&before).filter(|(_, shown)| !new.contains(shown)).map(|(net, _)| net.clone()).collect();
+    let mut added_nets: Vec<_> = proposed.nets.iter().zip(&after).filter(|(_, shown)| !old.contains(shown)).map(|(net, _)| net.clone()).collect();
+    let current: BTreeMap<&[TerminalKey], usize> = proposed.nets.iter().enumerate().map(|(index, net)| (net.terminals.as_slice(), index)).collect();
+    let promoted_nets: Vec<_> = accepted
+        .nets
+        .iter()
+        .zip(&before)
+        .filter(|(_, shown)| !new.contains(shown))
+        .filter_map(|(net, shown)| {
+            let index = *current.get(net.terminals.as_slice())?;
+            promotion(net, shown.3.as_deref()?, &proposed.nets[index], after[index].3.as_deref()?)
+        })
+        .collect();
+    let promoted: BTreeSet<_> = promoted_nets.iter().map(|net| net.terminals.as_slice()).collect();
+    removed_nets.retain(|net| !promoted.contains(net.terminals.as_slice()));
+    added_nets.retain(|net| !promoted.contains(net.terminals.as_slice()));
+    Ok(Preview { components: changes, removed_nets, added_nets, promoted_nets, blockers })
+}
+
+/// The promotion of an accepted net to its proposed record with the same terminals, or `None`
+/// when they differ in more than what an older baseline could not store. `from` and `to` are the
+/// names the board shows for them. A stored name or origin that changes is an ordinary change.
+fn promotion(accepted: &NetState, from: &str, proposed: &NetState, to: &str) -> Option<NetPromotion> {
+    let renamed = accepted.display_name.is_none() || from == to;
+    let origin_known = accepted.accepted_origin().is_some();
+    let same_origin = !origin_known || accepted.origin == proposed.origin;
+    (accepted.terminals == proposed.terminals && accepted.names == proposed.names && renamed && same_origin).then(|| NetPromotion {
+        terminals: accepted.terminals.clone(),
+        from: from.into(),
+        to: to.into(),
+        records_origin: if origin_known { None } else { proposed.accepted_origin() },
+    })
 }
 
 /// Add placement checks to the logical review. Both the cached preview and

@@ -4,8 +4,6 @@ use crate::board::{
     clearance::ObjectKind,
     track::{Ends, replacements::retained_joint},
 };
-use pcbcraft_geometry::planar::Regions;
-use std::collections::btree_map::Entry;
 
 /// A sparse set of source contours translated before the track cascade.
 /// Every follower remains a single segment with the original identity.
@@ -16,37 +14,16 @@ pub(super) struct Motion {
     vias: Vec<ViaMove>,
 }
 
-/// Lazy authored pour geometry and memberships for one immutable solve.
+/// Plane contacts for one immutable solve, yielding before each via's check.
 #[derive(Default)]
-struct ViaPours {
-    memberships: Option<BTreeMap<usize, Option<Uuid>>>,
-    material: BTreeMap<Uuid, Regions>,
-}
+struct ViaPours(crate::board::route::pours::PlaneContacts);
 
 impl ViaPours {
-    /// Pin vias that could connect to an enabled pour of their own net.
-    /// Foreign pours clear around displaced copper on refill.
-    async fn contacts(&mut self, view: crate::board::view::BoardView<'_>, via: &Object) -> Result<bool, CommandError> {
-        let [index] = via.intended_nets.as_slice() else { return Ok(false) };
-        if !crate::board::route::has_enabled_zone_pours(view) {
-            return Ok(false);
-        }
-        let memberships = match &mut self.memberships {
-            Some(cached) => cached,
-            None => self.memberships.insert(crate::board::fill::persistent_memberships(view).map_err(CommandError::Unavailable)?),
-        };
-        let Some(Some(net)) = memberships.get(index) else { return Ok(false) };
-        for zone in view.zones().iter().filter(|zone| zone.net == *net) {
-            super::super::search::yield_unit().await;
-            let region = match self.material.entry(zone.id) {
-                Entry::Occupied(cached) => cached.into_mut(),
-                Entry::Vacant(entry) => entry.insert(crate::board::fill::zone_material(zone).map_err(CommandError::Unavailable)?),
-            };
-            if crate::board::fill::intersects_copper(region, &via.contour, 0).map_err(CommandError::Unavailable)? {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+    /// Pin vias that touch current filled copper of their own net, or its authored outline while
+    /// that fill is unavailable. Foreign pours clear around displaced copper on refill.
+    async fn contacts(&mut self, query: &ClearanceQuery, via: &Object) -> Result<bool, CommandError> {
+        super::super::search::yield_unit().await;
+        self.0.pins(query.authority(), via)
     }
 }
 
@@ -62,8 +39,9 @@ impl Motion {
         let mut job = pin!(async {
             let chains = chains::capture(query).await.unwrap();
             let guide = super::super::posture::elbow(request.head, request.target, request.posture, request.flipped);
-            let route = gesture_geometry(query, request, &guide).unwrap();
-            Self::vias(query, &route, &chains, &pickup(query, request).unwrap(), MAX_BUDGET, &AtomicUsize::new(0)).await.unwrap().vias
+            let pickup = pickup(query, request).unwrap();
+            let route = gesture_geometry(query, request, &pickup.nets, &guide).unwrap();
+            Self::vias(query, &route, &chains, &pickup, MAX_BUDGET, &AtomicUsize::new(0)).await.unwrap().vias
         });
         let mut cx = Context::from_waker(Waker::noop());
         for _ in 0..MAX_BUDGET {
@@ -124,7 +102,7 @@ impl Motion {
                     continue;
                 }
                 let item = &query.objects()[i];
-                if pours.contacts(view, item).await? {
+                if pours.contacts(query, item).await? {
                     continue;
                 }
                 let mut attached = Vec::new();
@@ -204,7 +182,7 @@ impl Motion {
             let old = &query.objects()[i];
             use crate::board::footprint_rule_area::Restriction;
             if let Some(rule) = Restriction::for_copper(old.kind)
-                && query.authority().restricted_area(shape, &old.layers, rule)?.is_some()
+                && query.authority().restricted_area(shape, &old.layers, rule, &old.intended_nets)?.is_some()
             {
                 return Ok(false);
             }
@@ -285,7 +263,7 @@ impl Motion {
         progress: Arc<AtomicUsize>,
     ) -> Result<Option<Plan>, CommandError> {
         let guide = super::super::posture::elbow(request.head, request.target, request.posture, request.flipped);
-        let route = gesture_geometry(query, request, &guide)?;
+        let route = gesture_geometry(query, request, &pickup.nets, &guide)?;
         let motion = Self::vias(query, &route, chains, pickup, budget, &progress).await?;
         let Some((projected, frozen)) = motion.projection(query, chains)? else { return Ok(None) };
         let search = Search::prepare(&projected, chains, request, budget, progress, pickup.clone(), &frozen).await?;
@@ -312,8 +290,8 @@ impl Motion {
 }
 
 /// Reserve the exact fixed pieces and open segment geometry used for this candidate.
-fn gesture_geometry(query: &ClearanceQuery, request: &Request, points: &[Point]) -> Result<Vec<(Contour, Vec<Uuid>)>, CommandError> {
-    let mut route: Vec<_> = request.fixed.iter().map(|p| p.geometry(query)).collect::<Result<_, _>>()?;
+fn gesture_geometry(query: &ClearanceQuery, request: &Request, nets: &[usize], points: &[Point]) -> Result<Vec<(Contour, Vec<Uuid>)>, CommandError> {
+    let mut route: Vec<_> = request.fixed.iter().map(|p| p.geometry(query, nets)).collect::<Result<_, _>>()?;
     route.extend(points.windows(2).map(|p| (Contour::capsule(p[0], p[1], request.width_nm as f64 / 2.), vec![request.layer])));
     Ok(route)
 }
@@ -329,9 +307,6 @@ pub(in crate::board::route) async fn drag(
     progress: Arc<AtomicUsize>,
 ) -> Result<Plan, CommandError> {
     let view = query.authority().view().ok_or_else(|| CommandError::Unavailable("Missing board.".into()))?;
-    if mode == Mode::Walkaround {
-        crate::board::route::check_joint_drag_pours(view)?;
-    }
     // Bound the directly supplied geometry by the existing placement gesture budget.
     if ends.len() > crate::board::track::MAX_PATH_POINTS {
         return Err(CommandError::InvalidParams("A routing drag supports at most 256 directly moved tracks.".into()));
@@ -440,7 +415,7 @@ pub(in crate::board::route) async fn drag(
     };
     let pickup = Pickup { source: origin, nets, islands: BTreeSet::from([island]) };
     let motion = if mode == Mode::ShoveVias {
-        let route = gesture_geometry(&projected, &request, &[head, target])?;
+        let route = gesture_geometry(&projected, &request, &pickup.nets, &[head, target])?;
         Motion::vias(&projected, &route, &chains, &pickup, budget, &progress).await?
     } else {
         Motion::default()
@@ -686,10 +661,12 @@ fn fixed_drag_plan(replacements: Vec<Replacement>, probes: usize) -> Plan {
     Plan {
         adjusted_target: None,
         start_blocked: false,
+        start_blocker: None,
         replacements,
         via_moves: Vec::new(),
         shove: None,
         points: Vec::new(),
+        narrowed: None,
         outcome: Outcome::Reached,
         blocker: None,
         collisions: Default::default(),
@@ -732,11 +709,11 @@ mod tests {
         for (at, expected) in [(far, false), (cutout, false), (edge, true)] {
             let via = query.objects().iter().find(|object| object.kind == ObjectKind::Via && object.at == at).unwrap();
             {
-                let mut probe = std::pin::pin!(pours.contacts(view, via));
+                let mut probe = std::pin::pin!(pours.contacts(&query, via));
                 assert!(matches!(probe.as_mut().poll(&mut context), Poll::Pending));
                 assert_eq!(probe.as_mut().poll(&mut context).map(Result::unwrap), Poll::Ready(expected));
             }
-            assert_eq!(pours.material.keys().copied().collect::<Vec<_>>(), [view.zones()[0].id]);
+            assert_eq!(pours.0.outlines.keys().copied().collect::<Vec<_>>(), [view.zones()[0].id]);
         }
     }
 

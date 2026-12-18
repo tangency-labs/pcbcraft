@@ -6,6 +6,10 @@ use std::sync::Arc;
 
 mod enums;
 mod integers;
+mod solder_mask;
+
+/// The board header written while the stackup records a solder mask entry.
+const SOLDER_MASK_BOARD_FORMAT: &str = "pcbcraft-board/72";
 
 /// The reader's reason for refusing the stack fields under an older header.
 const STACK_REFUSAL: &str = "require board format 23";
@@ -632,18 +636,20 @@ fn initializing_a_created_board_keeps_its_outline_layer_identity() {
 fn saved_board(s: &Session) -> persistence::Documents {
     let documents = persistence::encode_documents(s.snapshot().unwrap()).unwrap();
     let board: Value = serde_json::from_slice(&documents[&persistence::test_board_path(&documents)]).unwrap();
-    assert_eq!(board["format"], persistence::CURRENT_BOARD_FORMAT);
+    let masked = s.project().unwrap().board_setup().is_some_and(BoardSetup::has_solder_mask);
+    assert_eq!(board["format"], if masked { SOLDER_MASK_BOARD_FORMAT } else { persistence::CURRENT_BOARD_FORMAT });
     assert_eq!(persistence::encode_documents(persistence::decode_documents(&documents).unwrap()).unwrap(), documents);
     documents
 }
 
-/// Replace the board header of saved documents, keeping its body.
+/// Replace the current or solder mask board header of saved documents, keeping its body.
 fn with_header(documents: &persistence::Documents, to: &str) -> persistence::Documents {
     let path = persistence::test_board_path(documents);
     let text = String::from_utf8(documents[&path].clone()).unwrap();
-    assert!(text.contains(persistence::CURRENT_BOARD_FORMAT));
+    let from = if text.contains(SOLDER_MASK_BOARD_FORMAT) { SOLDER_MASK_BOARD_FORMAT } else { persistence::CURRENT_BOARD_FORMAT };
+    assert!(text.contains(from));
     let mut changed = documents.clone();
-    changed.insert(path, text.replace(persistence::CURRENT_BOARD_FORMAT, to).into_bytes());
+    changed.insert(path, text.replace(from, to).into_bytes());
     changed
 }
 

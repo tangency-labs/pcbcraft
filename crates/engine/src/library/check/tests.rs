@@ -100,6 +100,7 @@ fn connector_part(footprint: &Reference, mapping: &[(&str, &[&str])], unconnecte
     part.packages.insert(
         "main".into(),
         Package {
+            model: None,
             name: "Main".into(),
             footprint: footprint.clone(),
             mapping: mapping.iter().map(|(terminal, pads)| ((*terminal).into(), pads.iter().map(|pad| (*pad).into()).collect())).collect(),
@@ -328,7 +329,7 @@ fn symbol_less_package_skips_unaccounted_pad_check_but_empty_symbol_map_reports_
     let Record::Part(part) = &mut symbol_less else { panic!("part expected") };
     part.packages.insert(
         "main".into(),
-        Package { name: "Main".into(), footprint: fixture.footprint.clone(), mapping: BTreeMap::new(), unconnected_pads: Vec::new() },
+        Package { model: None, name: "Main".into(), footprint: fixture.footprint.clone(), mapping: BTreeMap::new(), unconnected_pads: Vec::new() },
     );
     assert!(check(&Capture::from_part_record(&symbol_less, &fixture.documents, &catalog).unwrap()).is_clean());
 
@@ -382,7 +383,8 @@ fn unknown_terminal_assignment_is_refused_before_counting_pad_coverage() -> Resu
 fn symbol_less_package_assignments_are_refused() -> Result<(), Box<dyn std::error::Error>> {
     let mut fixture = fixture();
     let Record::Part(mut part) = Record::new_part(None)? else { return Err("expected a generic part".into()) };
-    let bare = Package { name: "Main".into(), footprint: fixture.footprint.clone(), mapping: BTreeMap::new(), unconnected_pads: Vec::new() };
+    let bare =
+        Package { model: None, name: "Main".into(), footprint: fixture.footprint.clone(), mapping: BTreeMap::new(), unconnected_pads: Vec::new() };
     part.packages.insert("main".into(), bare.clone());
     for params in part_inputs(&fixture.documents, &part)? {
         let report = fixture.session.execute(CHECK, &params)?;
@@ -574,21 +576,71 @@ fn padstack_footprint_formats_eight_and_nine_are_checked() -> Result<(), Box<dyn
     Ok(())
 }
 
-/// Footprint format 21 accepts optional assembly label settings and per-layer pad stacks;
-/// earlier footprint formats refuse `assembly_label`.
+/// Format 22 carries optional courtyard height bands, requirement flags, assembly labels and
+/// pad stacks; format 21 and earlier formats refuse courtyard metadata.
 #[test]
-fn transported_footprint_assembly_label_follows_native_format() -> Result<(), Box<dyn std::error::Error>> {
-    use crate::board::definition::{LAYER_PADSTACK_FORMAT, ORIENTATION_FORMAT};
+fn courtyard_height_format_twenty_two_is_checked() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::board::definition::{ASSEMBLY_LABEL_FORMAT, Artwork, GraphicPurpose};
+    use crate::library_graphics::{Fill, Geometry, Graphic};
 
     let mut fixture = fixture();
     let catalog = Catalog::default();
+
+    let mut v22: Value = serde_json::from_str(&fixture.documents[&fixture.footprint_path])?;
+    v22["format"] = json!(CURRENT_FORMAT);
+    v22["courtyard_required"] = json!(true);
+    let geometry = Geometry::Rectangle { min: Point { x_nm: -1_000_000, y_nm: -1_000_000 }, max: Point { x_nm: 1_000_000, y_nm: 1_000_000 } };
+    let artwork = Artwork {
+        purpose: GraphicPurpose::Courtyard,
+        graphic: Graphic { geometry, stroke_nm: 50_000, fill: Fill::None },
+        height_min_nm: Some(0),
+        height_max_nm: Some(2_000_000),
+    };
+    v22["artwork"] = serde_json::to_value(vec![artwork])?;
+    let v22_docs = edited(&fixture, |_| v22.to_string());
+    assert_eq!(fixture.session.execute(CHECK, &json!({"documents":v22_docs}))?["findings"], json!([]));
+
+    let mut v22_stack = v22.clone();
+    v22_stack["pads"][0]["pad_stack"] = json!({"mounting_mask":{"kind":"omitted"}});
+    let v22_stack_docs = edited(&fixture, |_| v22_stack.to_string());
+    assert_eq!(fixture.session.execute(CHECK, &json!({"documents":v22_stack_docs}))?["findings"], json!([]));
+
+    let mut v22_plain: Value = serde_json::from_str(&fixture.documents[&fixture.footprint_path])?;
+    v22_plain["format"] = json!(CURRENT_FORMAT);
+    let v22_plain_docs = edited(&fixture, |_| v22_plain.to_string());
+    assert_eq!(fixture.session.execute(CHECK, &json!({"documents":v22_plain_docs}))?["findings"], json!([]));
+
+    let mut older = v22;
+    older["format"] = json!(ASSEMBLY_LABEL_FORMAT);
+    assert_eq!(
+        Capture::from_documents(&edited(&fixture, |_| older.to_string()), &catalog),
+        Err(CheckError::UnsupportedFormat { file: fixture.footprint_path.clone(), format: ASSEMBLY_LABEL_FORMAT.into() })
+    );
+    Ok(())
+}
+
+/// Footprint formats 21 and 22 accept optional assembly label settings and per-layer pad stacks;
+/// earlier footprint formats refuse `assembly_label`.
+#[test]
+fn transported_footprint_assembly_label_follows_native_format() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::board::definition::{ASSEMBLY_LABEL_FORMAT, LAYER_PADSTACK_FORMAT, ORIENTATION_FORMAT};
+
+    let mut fixture = fixture();
+    let catalog = Catalog::default();
+
+    for format in [ASSEMBLY_LABEL_FORMAT, CURRENT_FORMAT] {
+        let mut current: Value = serde_json::from_str(&fixture.documents[&fixture.footprint_path])?;
+        current["format"] = json!(format);
+        current["assembly_label"] = json!({"rotation": 90});
+        current["pads"][0]["pad_stack"] = json!({"mounting_mask":{"kind":"omitted"}});
+        let current_docs = edited(&fixture, |_| current.to_string());
+        assert_eq!(fixture.session.execute(CHECK, &json!({"documents":current_docs}))?["findings"], json!([]));
+    }
 
     let mut current: Value = serde_json::from_str(&fixture.documents[&fixture.footprint_path])?;
     current["format"] = json!(CURRENT_FORMAT);
     current["assembly_label"] = json!({"rotation": 90});
     current["pads"][0]["pad_stack"] = json!({"mounting_mask":{"kind":"omitted"}});
-    let current_docs = edited(&fixture, |_| current.to_string());
-    assert_eq!(fixture.session.execute(CHECK, &json!({"documents":current_docs}))?["findings"], json!([]));
 
     let mut v9 = current.clone();
     v9["format"] = json!(LAYER_PADSTACK_FORMAT);
@@ -923,6 +975,7 @@ fn packages_share_one_exact_footprint_index() {
             (
                 format!("pkg-{i}"),
                 Package {
+                    model: None,
                     name: format!("Package {i}"),
                     footprint: fixture.footprint.clone(),
                     mapping: BTreeMap::new(),
@@ -1060,7 +1113,8 @@ fn snapshot_job_matches_command_and_refuses_cancellation() {
 #[test]
 fn aggregate_work_counts_repeated_assignments() -> Result<(), CheckError> {
     let reference = Reference { library: LIBRARY.into(), id: "example".into(), revision: 1 };
-    let mut package = Package { name: "Main".into(), footprint: reference.clone(), mapping: BTreeMap::new(), unconnected_pads: vec!["1".into()] };
+    let mut package =
+        Package { model: None, name: "Main".into(), footprint: reference.clone(), mapping: BTreeMap::new(), unconnected_pads: vec!["1".into()] };
     let mut measured = Budget::work(100);
     bounded_package(&reference, "main", &package, &mut measured)?;
     let limit = 100 - measured.remaining;
@@ -1102,7 +1156,7 @@ fn aggregate_report_lists_a_prefix_and_counts_the_rest() -> Result<(), Box<dyn s
     assert!(none.findings().is_empty() && none.truncated() && !none.is_clean() && none.blocks_publish());
     assert_eq!((none.omitted(), none.counts().error, none.totals()[&RuleId::PackagePadUnaccounted]), (1, 1, 1));
     assert_eq!(none.capture_digest(), report.capture_digest(), "the listing never changes the capture");
-    let canonical = serde_json::to_vec(&(capture.footprints(), capture.packages()))?;
+    let canonical = serde_json::to_vec(&(capture.footprints(), capture.packages(), capture.contacts()))?;
     assert_eq!(capture.digest(), format!("{:x}", Sha256::digest(canonical)));
 
     let Record::Part(part) = &mut record else { return Err("expected a generic part".into()) };
@@ -1115,7 +1169,15 @@ fn aggregate_report_lists_a_prefix_and_counts_the_rest() -> Result<(), Box<dyn s
     assert_eq!((&value["truncated"], &value["omitted"], &value["counts"]["error"]), (&json!(true), &json!(1), &json!(2)));
     assert_eq!(
         value["totals"],
-        json!({"pad.number.repeated":0,"package.terminal.unmapped":0,"package.pad.unaccounted":2,"package.pad.not_in_footprint":0,"package.pad.repeated":0})
+        json!({
+            "pad.number.repeated": 0,
+            "package.terminal.unmapped": 0,
+            "package.pad.unaccounted": 2,
+            "package.pad.not_in_footprint": 0,
+            "package.pad.repeated": 0,
+            "symbol.contact.mixed": 0,
+            "footprint.courtyard.missing": 0
+        })
     );
     assert!(serde_json::to_vec(&two)?.len() <= limit);
     Ok(())
@@ -1132,6 +1194,7 @@ fn truncated_report_lists_findings_in_report_order_not_evaluation_order() -> Res
     let mut record = connector_part(&fixture.footprint, &[("1", &["1"]), ("2", &["2"])], &[]);
     let Record::Part(part) = &mut record else { return Err("expected a generic part".into()) };
     let next = Package {
+        model: None,
         name: "Next".into(),
         footprint: fixture.footprint.clone(),
         mapping: BTreeMap::from([("1".into(), vec!["1".into()])]),
@@ -1427,18 +1490,24 @@ fn check_stage_and_severity_require_strings() {
 }
 
 /// A required rule can be lowered to a warning (last good value) but not to info (first bad
-/// value); an optional rule can.
+/// value); an optional rule can. The built-in rules are required exactly when they are errors,
+/// so the optional mixed-contact warning accepts info.
 #[test]
 fn check_override_required_floor() {
     let mut fixture = fixture();
     let capture = Capture::from_documents(&fixture.documents, &Catalog::default()).unwrap();
     let options = |severity: Severity| Options { severity: BTreeMap::from([("pad.number.repeated".to_owned(), severity)]), ..Options::default() };
-    assert!(RULES.iter().all(|rule| rule.required));
+    assert!(RULES.iter().all(|rule| rule.required == (rule.severity == Severity::Error)));
+    let mixed = Options { severity: BTreeMap::from([("symbol.contact.mixed".to_owned(), Severity::Info)]), ..Options::default() };
+    assert!(check_with(&capture, &mixed, RULES).is_ok());
+    assert!(RULES.iter().any(|rule| rule.id == RuleId::FootprintCourtyardMissing && !rule.required));
     assert!(check_with(&capture, &options(Severity::Warning), RULES).is_ok());
     assert_eq!(
         check_with(&capture, &options(Severity::Info), RULES).unwrap_err(),
         CheckError::BelowFloor { rule: "pad.number.repeated".into(), floor: Severity::Warning }
     );
+    let courtyard_info = Options { severity: BTreeMap::from([("footprint.courtyard.missing".to_owned(), Severity::Info)]), ..Options::default() };
+    assert!(check_with(&capture, &courtyard_info, RULES).is_ok());
     let optional = [Rule { required: false, ..RULES[0] }];
     assert!(check_with(&capture, &options(Severity::Info), &optional).is_ok());
     let params = json!({"documents":fixture.documents,"severity":{"pad.number.repeated":"info"}});
@@ -1484,6 +1553,7 @@ fn command_severity_schema_matches_runtime_without_edits() {
         (rule, json!("warning"), true),
         (rule, json!("error"), true),
         (rule, json!({"warning":null}), false),
+        ("symbol.contact.mixed", json!("info"), true),
     ] {
         // In this closed object an override is accepted only by its named string enum.
         let admitted = properties
@@ -2143,4 +2213,293 @@ fn native_limit_long_identities_are_charged_once_per_part() {
 fn measure_native_limit_long_identity_packages() {
     let (documents, session) = long_identity_library();
     measure_native_library("long_identity_packages", &documents, session.libraries(), true);
+}
+
+/// A format-1 footprint with an explicit null height key is rejected by `library.check`,
+/// while a valid format-22 footprint with null height keys is accepted.
+#[test]
+fn historical_null_height_keys_are_rejected_by_library_check() {
+    let mut fixture = fixture();
+    let mut historical: Value = serde_json::from_str(&fixture.documents[&fixture.footprint_path]).unwrap();
+    historical["format"] = json!("pcbcraft-footprint/1");
+    historical["graphics"] = json!([{
+        "purpose": "courtyard",
+        "center": {"x_nm": 0, "y_nm": 0},
+        "width_nm": 2_000_000,
+        "height_nm": 2_000_000,
+        "rotation": 0,
+        "height_max_nm": null
+    }]);
+    let documents = edited(&fixture, |_| historical.to_string());
+    assert!(matches!(
+        Capture::from_documents(&documents, fixture.session.libraries()),
+        Err(CheckError::UnsupportedFormat { ref file, ref format }) if file == &fixture.footprint_path && format == "pcbcraft-footprint/1"
+    ));
+    let refused = fixture.session.execute(CHECK, &json!({"documents": documents})).unwrap_err();
+    assert!(matches!(refused, CommandError::InvalidParams(message) if message.contains("pcbcraft-footprint/1")));
+
+    historical["format"] = json!(crate::board::definition::CURRENT_FORMAT);
+    let current_docs = edited(&fixture, |_| historical.to_string());
+    let clean = fixture.session.execute(CHECK, &json!({"documents": current_docs})).unwrap();
+    assert_eq!(clean["findings"], json!([]));
+}
+
+/// Footprints with `courtyard_required: true`, pads, and no courtyard receive a nonblocking
+/// `footprint.courtyard.missing` warning in `library.check` for both transported documents and
+/// authoring drafts; footprints with a courtyard, without `courtyard_required`, or with no pads
+/// stay clean.
+#[test]
+fn missing_required_courtyard_is_reported_through_library_check() {
+    let mut fixture = fixture();
+    let base_documents = fixture.documents.clone();
+    let footprint_path = fixture.footprint_path.clone();
+    let make_doc = |required: bool, keep_pads: bool, courtyard: Option<&str>| {
+        let mut value: Value = serde_json::from_str(&base_documents[&footprint_path]).unwrap();
+        value["format"] = json!(crate::board::definition::CURRENT_FORMAT);
+        if required {
+            value["courtyard_required"] = json!(true);
+        }
+        if !keep_pads {
+            value["pads"] = json!([]);
+            value["non_plated_holes"] = json!([{"center": {"x_nm": 0, "y_nm": 0}, "diameter_nm": 1_000_000}]);
+        }
+        value["graphics"] = match courtyard {
+            Some("graphics") => json!([{
+                "purpose": "courtyard",
+                "center": {"x_nm": 0, "y_nm": 0},
+                "width_nm": 4_000_000,
+                "height_nm": 4_000_000,
+                "rotation": 0
+            }]),
+            _ => json!([]),
+        };
+        if courtyard == Some("artwork") {
+            value["artwork"] = json!([{
+                "purpose": "courtyard",
+                "graphic": {
+                    "geometry": {
+                        "type": "rectangle",
+                        "min": {"x_nm": -2_000_000, "y_nm": -2_000_000},
+                        "max": {"x_nm": 2_000_000, "y_nm": 2_000_000}
+                    },
+                    "stroke_nm": 50_000,
+                    "fill": "none"
+                }
+            }]);
+        }
+        let mut documents = base_documents.clone();
+        documents.insert(footprint_path.clone(), value.to_string());
+        documents
+    };
+
+    // Required, unique pads, no courtyard -> nonblocking warning finding.
+    let missing_docs = make_doc(true, true, None);
+    let report = fixture.session.execute(CHECK, &json!({"documents": missing_docs})).unwrap();
+    assert_eq!(report["blocks_publish"], json!(false));
+    assert_eq!(report["counts"], json!({"error": 0, "warning": 1, "info": 0}));
+    assert_eq!(report["totals"]["footprint.courtyard.missing"], json!(1));
+    let findings = report["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 1, "{report}");
+    assert_eq!(findings[0]["rule"], json!("footprint.courtyard.missing"));
+    assert_eq!(findings[0]["severity"], json!("warning"));
+    assert_eq!(findings[0]["measured"], json!({"value": 0, "unit": "count"}));
+    assert_eq!(findings[0]["limit"], json!({"value": 1, "unit": "count", "comparator": "min"}));
+    assert_eq!(
+        findings[0]["subject"],
+        json!({
+            "kind": "footprint",
+            "footprint": fixture.footprint,
+            "source": {"kind": "document", "path": fixture.footprint_path}
+        })
+    );
+    assert_eq!(findings[0]["occurrences"], json!([]));
+
+    // Severity override to "info" is permitted (optional rule), and "error" sets blocks_publish.
+    let as_info = fixture.session.execute(CHECK, &json!({"documents": missing_docs, "severity": {"footprint.courtyard.missing": "info"}})).unwrap();
+    assert_eq!(as_info["findings"][0]["severity"], json!("info"));
+    assert_eq!(as_info["counts"], json!({"error": 0, "warning": 0, "info": 1}));
+    assert_eq!(as_info["blocks_publish"], json!(false));
+
+    let as_error = fixture.session.execute(CHECK, &json!({"documents": missing_docs, "severity": {"footprint.courtyard.missing": "error"}})).unwrap();
+    assert_eq!(as_error["findings"][0]["severity"], json!("error"));
+    assert_eq!(as_error["counts"], json!({"error": 1, "warning": 0, "info": 0}));
+    assert_eq!(as_error["blocks_publish"], json!(true));
+
+    // Clean cases: courtyard drawn (graphics or artwork), not required, or no pads.
+    for (label, docs) in [
+        ("courtyard rectangle", make_doc(true, true, Some("graphics"))),
+        ("courtyard artwork", make_doc(true, true, Some("artwork"))),
+        ("not required", make_doc(false, true, None)),
+        ("no pads", make_doc(true, false, None)),
+    ] {
+        let clean = fixture.session.execute(CHECK, &json!({"documents": docs})).unwrap();
+        assert_eq!(clean["findings"], json!([]), "{label}: {clean}");
+        assert_eq!(clean["blocks_publish"], json!(false), "{label}");
+    }
+
+    // Authoring draft checks carry courtyard_required and courtyard presence too.
+    let mut draft = (*fixture.footprint_editor.snapshot()).clone();
+    draft.objects.retain(|_, primitive| {
+        !matches!(primitive, Primitive::Outline { graphic } if graphic.purpose == crate::board::definition::GraphicPurpose::Courtyard)
+            && !matches!(primitive, Primitive::Artwork { artwork } if artwork.purpose == crate::board::definition::GraphicPurpose::Courtyard)
+    });
+    draft.courtyard_required = true;
+    draft.refresh_footprint_format();
+    let draft_report = fixture.session.execute(CHECK, &json!({"documents": {}, "item": draft})).unwrap();
+    assert_eq!(draft_report["blocks_publish"], json!(false));
+    assert_eq!(draft_report["counts"], json!({"error": 0, "warning": 1, "info": 0}));
+    assert_eq!(draft_report["findings"].as_array().unwrap().len(), 1);
+    assert_eq!(draft_report["findings"][0]["rule"], json!("footprint.courtyard.missing"));
+    assert_eq!(draft_report["findings"][0]["subject"]["source"], json!({"kind": "draft"}));
+
+    // Adding a courtyard outline to the draft makes it clean again and changes the capture digest.
+    let mut editor = crate::authoring::Session::new(draft, false).unwrap();
+    editor
+        .execute(
+            0,
+            Action::Insert {
+                primitive: Primitive::Outline {
+                    graphic: crate::board::definition::GraphicRect {
+                        purpose: crate::board::definition::GraphicPurpose::Courtyard,
+                        center: Point { x_nm: 0, y_nm: 0 },
+                        width_nm: 4_000_000,
+                        height_nm: 4_000_000,
+                        rotation: 0,
+                        height_min_nm: None,
+                        height_max_nm: None,
+                    },
+                },
+            },
+        )
+        .unwrap();
+    let clean_draft = fixture.session.execute(CHECK, &json!({"documents": {}, "item": editor.snapshot().as_ref()})).unwrap();
+    assert_eq!(clean_draft["findings"], json!([]));
+    assert_ne!(clean_draft["capture_digest"], draft_report["capture_digest"]);
+}
+
+/// The fixture documents with the transported symbol edited as JSON, raising an older document
+/// to `pcbcraft-symbol/7`, the first format that lets pins share a contact.
+fn edit_symbol(documents: &Documents, edit: impl FnOnce(&mut Value)) -> Documents {
+    let mut documents = documents.clone();
+    let text = documents.iter_mut().find(|(path, _)| path.starts_with("symbols/")).map(|(_, text)| text).unwrap();
+    let mut value: Value = serde_json::from_str(text).unwrap();
+    let version = |format: &Value| format.as_str().and_then(|format| format.strip_prefix("pcbcraft-symbol/")?.parse::<u32>().ok()).unwrap();
+    if version(&value["format"]) < 7 {
+        value["format"] = json!(crate::library::SYMBOL_FORMAT_V7);
+    }
+    edit(&mut value);
+    *text = serde_json::to_string_pretty(&value).unwrap() + "\n";
+    documents
+}
+
+/// Move terminal `moved` onto the contact of terminal `onto` in the first unit, and give each
+/// listed terminal a name (or none) and an electrical type. A generator that rounds half-grid
+/// pin positions onto one grid point writes such a symbol (#968).
+fn stack_pins(documents: &Documents, moved: &str, onto: &str, terminals: &[(&str, Option<&str>, &str)]) -> Documents {
+    edit_symbol(documents, |value| {
+        let pins = value["units"][0]["pins"].as_array_mut().unwrap();
+        let at = |terminal: &str| pins.iter().position(|pin| pin["terminal"] == terminal).unwrap();
+        let (from, to) = (at(moved), at(onto));
+        pins[from]["at_nm"] = pins[to]["at_nm"].clone();
+        for (id, name, electrical_type) in terminals {
+            let terminal = value["terminals"].as_array_mut().unwrap().iter_mut().find(|terminal| terminal["id"] == *id).unwrap();
+            let fields = terminal.as_object_mut().unwrap();
+            match name {
+                Some(name) => fields.insert("name".into(), json!(name)),
+                None => fields.remove("name"),
+            };
+            fields.insert("electrical_type".into(), json!(electrical_type));
+        }
+    })
+}
+
+/// The mixed-contact findings of a transported library.
+fn contact_findings(documents: &Documents, catalog: &Catalog) -> Vec<Finding> {
+    let report = check(&Capture::from_documents(documents, catalog).unwrap());
+    report.findings().iter().filter(|finding| finding.rule == RuleId::SymbolContactMixed).cloned().collect()
+}
+
+/// Terminals 3 ("P3") and 4 ("P4") stacked on one contact are joined on every net that touches
+/// it. The check warns once for that contact, names each terminal's number, name and type, and
+/// still allows publication.
+#[test]
+fn differently_named_terminals_on_one_contact_are_a_warning() {
+    let fixture = fixture();
+    let documents = stack_pins(&fixture.documents, "4", "3", &[]);
+    let capture = Capture::from_documents(&documents, fixture.session.libraries()).unwrap();
+    let direct = check(&capture);
+    let report = serde_json::to_value(&direct).unwrap();
+
+    let [finding] = direct.findings() else { panic!("exactly one finding: {report}") };
+    let (path, text) = documents.iter().find(|(path, _)| path.starts_with("symbols/")).unwrap();
+    let symbol: Value = serde_json::from_str(text).unwrap();
+    let pins = symbol["units"][0]["pins"].as_array().unwrap();
+    let at = pins.iter().find(|pin| pin["terminal"] == "3").unwrap()["at_nm"].clone();
+    let terminal = |id: &str| {
+        let declared = symbol["terminals"].as_array().unwrap().iter().find(|terminal| terminal["id"] == id).unwrap();
+        ContactTerminal {
+            terminal: id.into(),
+            name: declared["name"].as_str().map(Into::into),
+            electrical_type: serde_json::from_value(declared["electrical_type"].clone()).unwrap(),
+        }
+    };
+    assert_eq!(
+        *finding,
+        Finding {
+            rule: RuleId::SymbolContactMixed,
+            severity: Severity::Warning,
+            subject: Subject::Contact {
+                symbol: Reference { library: LIBRARY.into(), id: symbol["id"].as_str().unwrap().into(), revision: 1 },
+                unit: symbol["units"][0]["id"].as_str().unwrap().into(),
+                at_nm: serde_json::from_value(at).unwrap(),
+                terminals: vec![terminal("3"), terminal("4")],
+                source: CaptureSource::Document { path: path.clone() },
+            },
+            occurrences: Vec::new(),
+            measured: Quantity { value: 2, unit: Unit::Count },
+            limit: Limit { value: 1, unit: Unit::Count, comparator: Comparator::Max },
+            basis: Basis::ProjectRule { doc: "docs/libraries/symbol-schema.md", section: "Identity and ownership" },
+        }
+    );
+    assert_eq!(report["findings"][0]["rule"], "symbol.contact.mixed");
+    assert_eq!(report["findings"][0]["subject"]["kind"], "contact");
+    let declared = &symbol["terminals"].as_array().unwrap().iter().find(|terminal| terminal["id"] == "4").unwrap();
+    assert_eq!(
+        report["findings"][0]["subject"]["terminals"][1],
+        json!({"terminal": "4", "name": declared["name"], "electrical_type": declared["electrical_type"]})
+    );
+    assert_eq!((direct.counts().warning, direct.counts().error), (1, 0));
+    assert!(!direct.blocks_publish());
+    assert_eq!(capture.contacts().len(), 1);
+    // The same symbol with the pins apart is clean, and the contact changes the capture digest.
+    let apart = Capture::from_documents(&fixture.documents, fixture.session.libraries()).unwrap();
+    assert!(check(&apart).is_clean());
+    assert_ne!(apart.digest(), capture.digest());
+}
+
+/// One stacked pair per case: terminals with the same name and electrical type stay silent
+/// whatever their pin numbers, including two `power_out` and two unnamed terminals; a
+/// different name or a different type, such as a `power_out` with a `power_in`, warns.
+#[test]
+fn stacked_contact_groups_by_name_and_electrical_type() {
+    let fixture = fixture();
+    let catalog = fixture.session.libraries();
+    for (case, terminals, measured) in [
+        ("same name and type", [("3", Some("GND"), "passive"), ("4", Some("GND"), "passive")], None),
+        ("same name, power_in and passive", [("3", Some("VDD"), "power_in"), ("4", Some("VDD"), "passive")], Some(2)),
+        ("same name, power_out and power_in", [("3", Some("VDD"), "power_out"), ("4", Some("VDD"), "power_in")], Some(2)),
+        ("same name, two power_out", [("3", Some("VOUT"), "power_out"), ("4", Some("VOUT"), "power_out")], None),
+        ("different names", [("3", Some("VDD12A"), "power_in"), ("4", Some("VDD25_OUT"), "power_in")], Some(2)),
+        ("unnamed, same type", [("3", None, "passive"), ("4", None, "passive")], None),
+        ("one unnamed", [("3", None, "passive"), ("4", Some("P4"), "passive")], Some(2)),
+    ] {
+        let findings = contact_findings(&stack_pins(&fixture.documents, "4", "3", &terminals), catalog);
+        assert_eq!(findings.iter().map(|finding| finding.measured.value).collect::<Vec<_>>(), Vec::from_iter(measured), "{case}");
+    }
+    // A severity override changes the report but never the capture digest.
+    let documents = stack_pins(&fixture.documents, "4", "3", &[]);
+    let capture = Capture::from_documents(&documents, catalog).unwrap();
+    let options = Options { severity: BTreeMap::from([("symbol.contact.mixed".to_owned(), Severity::Error)]), ..Options::default() };
+    let raised = check_with(&capture, &options, RULES).unwrap();
+    assert_eq!((raised.counts().error, raised.blocks_publish(), raised.capture_digest()), (1, true, capture.digest()));
 }

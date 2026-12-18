@@ -125,7 +125,7 @@ fn changes(item: &Item, pins: &[PinRemap]) -> Result<Vec<Change>, String> {
     Ok(changes)
 }
 
-/// Apply the already explicit map to every appearance and power-role terminal on a private candidate.
+/// Apply the already explicit map to every appearance, power-role terminal, and simulation binding on a private candidate.
 /// Session validation and history publication remain the sole authored transaction authority.
 pub(super) fn apply(item: &mut Item, pins: &[PinRemap]) -> Result<(), String> {
     let changes = changes(item, pins)?;
@@ -141,6 +141,13 @@ pub(super) fn apply(item: &mut Item, pins: &[PinRemap]) -> Result<(), String> {
         && let Some(next) = map.get(&*terminal)
     {
         *terminal = next.clone();
+    }
+    if let Some(binding) = &mut item.simulation {
+        for terminal in &mut binding.terminals {
+            if let Some(next) = map.get(terminal) {
+                *terminal = next.clone();
+            }
+        }
     }
     Ok(())
 }

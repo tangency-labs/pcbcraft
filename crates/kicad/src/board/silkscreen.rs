@@ -26,28 +26,34 @@ pub struct SilkText {
     pub mirrored: bool,
 }
 
+enum TextKind {
+    Board,
+    SingleLine,
+    Property,
+}
+
+/// Only standalone board labels can expand into multiple native drawing records.
+pub(super) fn board_text(node: &Node<'_>, bottom: bool) -> Result<SilkText, &'static str> {
+    text_with_content(node, bottom, 0, TextKind::Board)
+}
+
 /// Preserve supported effects and give names to styling that would change the text.
 pub(super) fn text(node: &Node<'_>, bottom: bool) -> Result<SilkText, &'static str> {
-    text_with_content(node, bottom, usize::from(node.head() == Some("fp_text")), false)
+    text_with_content(node, bottom, usize::from(node.head() == Some("fp_text")), TextKind::SingleLine)
 }
 
 /// A footprint property carries its value in the second position and may be hidden.
 pub(super) fn property_text(node: &Node<'_>) -> Result<SilkText, &'static str> {
-    text_with_content(node, false, 1, true)
+    text_with_content(node, false, 1, TextKind::Property)
 }
 
 /// Decode text layout, including the stored layout of a hidden footprint property.
-fn text_with_content(node: &Node<'_>, bottom: bool, content_index: usize, allow_hidden: bool) -> Result<SilkText, &'static str> {
+fn text_with_content(node: &Node<'_>, bottom: bool, content_index: usize, kind: TextKind) -> Result<SilkText, &'static str> {
     let content = node.text(content_index).ok_or("missing text")?;
-    if content.trim().is_empty() || content.chars().count() > 128 || content.chars().any(char::is_control) {
-        return Err("empty, multiline, or over-limit text");
-    }
-    let footprint_field = node.head() == Some("fp_text") && matches!(content, "${REFERENCE}" | "${VALUE}");
-    if content.contains("${") && !footprint_field {
-        return Err("text variable expansion is unsupported");
-    }
-    if ["~{", "^{", "_{"].iter().any(|marker| content.contains(marker)) {
-        return Err("overbar, superscript, and subscript markup is unsupported");
+    let allow_hidden = matches!(kind, TextKind::Property);
+    let multiline = matches!(kind, TextKind::Board);
+    if content.trim().is_empty() || content.chars().take(129).count() > 128 || content.chars().any(|c| c.is_control() && !(multiline && c == '\n')) {
+        return Err("empty, over-limit text or unsupported control character");
     }
     let layer = unique(node, "layer")?.ok_or("missing text layer")?;
     if layer.args().len() != 1 {

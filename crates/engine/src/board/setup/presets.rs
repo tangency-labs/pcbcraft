@@ -29,7 +29,7 @@ impl BoardSetup {
     /// remain intact; the chosen built-in material retains its catalog pin. Multilayer drafts are refused.
     /// Nominal foil uses 35/70 µm; the dielectric takes the residual of a chosen 1.6 mm total.
     /// Copper tolerance, basis and base copper describe the replaced values, so they are cleared;
-    /// roles and the declared finished board thickness are kept.
+    /// roles, the declared finished board thickness and solder mask entries are kept.
     pub fn with_starting_stackup(&self, preset: StackupPreset) -> Result<Self, CommandError> {
         if self.stackup.strata.len() != 3 {
             return Err(CommandError::InvalidParams("starting stackup presets require two copper layers".into()));

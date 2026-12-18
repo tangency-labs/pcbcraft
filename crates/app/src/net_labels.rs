@@ -3,12 +3,12 @@ use crate::{
     Dialog, PcbApp, ViewInput,
     schematic_canvas::{Camera, Click, Tool},
 };
-use egui::{Key, Modifiers, Pos2, Rect, Response, Ui};
+use egui::{Key, Modifiers, Painter, Pos2, Rect, Response, Ui};
 use pcbcraft_chrome::{MenuItem, Tokens, net_label as chrome, shell};
 use pcbcraft_engine::{
     Project, SheetTarget,
     net_labels::{self as engine, Label, Style},
-    schematic::Point,
+    schematic::{Point, TextAlign, WireEndpoint},
 };
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -107,22 +107,30 @@ impl Placement {
     }
 }
 
-/// Map electrical styles into presentation without making chrome depend on the engine.
-pub(super) fn visual(style: Style) -> chrome::Style {
-    match style {
+/// Map a label's style and global shape into presentation without making chrome depend on
+/// the engine. A shape on anything but a global label is not drawn; validation refuses it.
+pub(super) fn visual(label: &Label) -> chrome::Style {
+    use pcbcraft_engine::net_labels::Shape;
+    match label.style {
         Style::Local => chrome::Style::Local,
-        Style::Global => chrome::Style::Global,
+        Style::Global => chrome::Style::Global(label.shape.map(|shape| match shape {
+            Shape::Input => chrome::Shape::Input,
+            Shape::Output => chrome::Shape::Output,
+            Shape::Bidirectional => chrome::Shape::Bidirectional,
+            Shape::TriState => chrome::Shape::TriState,
+            Shape::Passive => chrome::Shape::Passive,
+        })),
         Style::Bus => chrome::Style::Bus,
     }
 }
 
 /// Measure name/glyph bounds without adding any shapes to the scene.
-pub(super) fn bounds(painter: &egui::Painter, camera: &Camera, rect: Rect, label: &Label) -> Rect {
+pub(super) fn bounds(project: &Project, painter: &egui::Painter, camera: &Camera, rect: Rect, label: &Label) -> Rect {
     chrome::bounds_with_text(
         painter,
         camera.screen(label.at, rect),
-        &label.name,
-        visual(label.style),
+        &project.resolved_net_name(&label.name),
+        visual(label),
         label.rotation,
         camera.unit_step(),
         visual_text(label, camera.unit_step()).as_ref(),
@@ -184,8 +192,8 @@ pub(super) fn hovered(project: &Project, camera: &Camera, ctx: &egui::Context, a
         chrome::bounds_with_text(
             &ctx.debug_painter(),
             camera.screen(label.at, rect),
-            &label.name,
-            visual(label.style),
+            &project.resolved_net_name(&label.name),
+            visual(label),
             label.rotation,
             camera.unit_step(),
             visual_text(label, camera.unit_step()).as_ref(),
@@ -198,7 +206,7 @@ pub(super) fn hovered(project: &Project, camera: &Camera, ctx: &egui::Context, a
 /// outlines follow the owning view's input/filter state and do not change electrical selection.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn paint(
-    ui: &Ui,
+    painter: &Painter,
     rect: Rect,
     camera: &Camera,
     project: &Project,
@@ -208,13 +216,24 @@ pub(super) fn paint(
     net: Option<&std::collections::BTreeSet<pcbcraft_engine::schematic::WireEndpoint>>,
     editing: Option<&crate::inline_text::Target>,
 ) {
-    let painter = ui.painter_at(rect);
     let attached = attached(project);
     let moving = match tool {
         Some(Tool::NetLabel { label, .. }) => Some(label),
         _ => None,
     };
+    let step = camera.unit_step();
+    let references = crate::page_references::Shown::of(project, step);
+    let refer = |label: &Label, at: Pos2, rotation: u16| {
+        if let Some(references) = references.as_ref().filter(|_| label.style.global()) {
+            let end = chrome::tag_end(painter, at, &project.resolved_net_name(&label.name), rotation, step);
+            // Text stays upright, so it runs back towards the tag on the far sides.
+            let align = if matches!(rotation, 180 | 270) { TextAlign::End } else { TextAlign::Start };
+            let end = end + (end - at).normalized() * (step / 2.);
+            references.paint(painter, WireEndpoint::NetLabel(label.id), end, align, rotation % 180 == 90, Tokens::drawing().text);
+        }
+    };
     for label in project.net_labels().iter().filter(|label| moving.is_none_or(|m| m.id != label.id)) {
+        refer(label, camera.screen(label.at, rect), label.rotation);
         let mut appearance = visual_text(label, camera.unit_step());
         if matches!(editing,Some(crate::inline_text::Target::NetName(id)) if *id==label.id) {
             let hidden = label.text.clone().unwrap_or_default();
@@ -222,18 +241,18 @@ pub(super) fn paint(
             appearance = visual_text(&hidden_label, camera.unit_step());
         }
         chrome::paint_with_text(
-            &painter,
+            painter,
             camera.screen(label.at, rect),
-            &label.name,
-            visual(label.style),
+            &project.resolved_net_name(&label.name),
+            visual(label),
             label.rotation,
             camera.unit_step(),
             if selected.net_labels.contains(&label.object_id()) {
-                Tokens::get().accent
+                Tokens::drawing().accent
             } else if net.is_some_and(|net| net.contains(&pcbcraft_engine::schematic::WireEndpoint::NetLabel(label.id))) {
-                Tokens::get().schematic_highlight
+                Tokens::drawing().schematic_highlight
             } else {
-                Tokens::get().text
+                Tokens::drawing().text
             },
             attached.contains(&label.id),
             appearance.as_ref(),
@@ -242,14 +261,15 @@ pub(super) fn paint(
     if let Some(label) = moving
         && let Some(Placement { at, rotation }) = placement
     {
+        refer(label, camera.screen(at, rect), rotation);
         chrome::paint_with_text(
-            &painter,
+            painter,
             camera.screen(at, rect),
-            &label.name,
-            visual(label.style),
+            &project.resolved_net_name(&label.name),
+            visual(label),
             rotation,
             camera.unit_step(),
-            Tokens::get().accent,
+            Tokens::drawing().accent,
             attached.contains(&label.id),
             visual_text_at(label, camera.unit_step(), rotation).as_ref(),
         );
@@ -272,6 +292,7 @@ pub(super) fn input(
     selection: &pcbcraft_engine::selection::Selection,
     placement: Option<Placement>,
     filters: crate::selection_filters::Filters,
+    keymap: &crate::keymap::Keymap,
 ) -> Option<Option<Click>> {
     if let Some(Tool::NetLabel { label, drag, .. }) = tool {
         if !enabled || ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false)))) {
@@ -280,7 +301,7 @@ pub(super) fn input(
         if response.secondary_clicked() {
             return Some(Some(Click::NetLabelCancel));
         }
-        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::R)) {
+        if keymap.consume(ui.ctx(), crate::keymap::SCHEMATIC_ROTATE) {
             return Some(Some(Click::NetLabelRotate(placement.map_or(label.rotation, |pose| pose.rotation))));
         }
         if drag.is_some() && ui.input(|i| i.pointer.button_released(egui::PointerButton::Primary)) {
@@ -309,7 +330,7 @@ pub(super) fn input(
             .net_labels()
             .iter()
             .rev()
-            .find(|label| filters.allows_net_label(label.style) && bounds(ui.painter(), camera, rect, label).contains(origin))
+            .find(|label| filters.allows_net_label(label.style) && bounds(project, ui.painter(), camera, rect, label).contains(origin))
     {
         if selection.len() <= 1 || !selection.net_labels.contains(&label.object_id()) {
             return Some(Some(Click::NetLabelDrag(label.clone(), camera.screen(label.at, rect) - origin)));
@@ -319,47 +340,70 @@ pub(super) fn input(
     if !enabled && !response.context_menu_opened() {
         return None;
     }
+    let menu_id = response.id.with("named_anchor_context");
+    let routed = enabled.then(|| crate::editor_workspace::routed_secondary(ui, rect)).flatten();
+    let secondary_click = routed.is_some() || response.secondary_clicked();
     if selection.len() > 1 {
+        if secondary_click || !response.context_menu_opened() {
+            ui.data_mut(|data| data.remove::<u64>(menu_id));
+        }
         return None;
     }
-    let hit = response
-        .hover_pos()
-        .or_else(|| response.interact_pointer_pos())
-        .and_then(|p| {
-            project
-                .net_labels()
-                .iter()
-                .rev()
-                .find(|label| filters.allows_net_label(label.style) && bounds(ui.painter(), camera, rect, label).contains(p))
-        })
-        .cloned();
-    let menu_id = response.id.with("named_anchor_context");
-    if response.secondary_clicked() {
-        ui.data_mut(|data| match &hit {
+    let hit_at = |p| {
+        project
+            .net_labels()
+            .iter()
+            .rev()
+            .find(|label| filters.allows_net_label(label.style) && bounds(project, ui.painter(), camera, rect, label).contains(p))
+            .cloned()
+    };
+    let hit = response.hover_pos().or_else(|| response.interact_pointer_pos()).and_then(&hit_at);
+    if secondary_click {
+        let context_hit = if let Some(p) = routed { hit_at(p) } else { hit.clone() };
+        ui.data_mut(|data| match &context_hit {
             Some(label) => {
                 data.insert_temp(menu_id, label.id);
             }
             None => data.remove::<u64>(menu_id),
         });
+    } else if !response.context_menu_opened() {
+        ui.data_mut(|data| data.remove::<u64>(menu_id));
+    }
+    // An open menu whose label disappeared (for example by undo) closes rather than
+    // letting the generic canvas menu draw in the same popup.
+    if let Some(id) = ui.data(|data| data.get_temp::<u64>(menu_id))
+        && !project.net_labels().iter().any(|label| label.id == id && filters.allows_net_label(label.style))
+    {
+        ui.data_mut(|data| data.remove::<u64>(menu_id));
+        if response.context_menu_opened() {
+            egui::Popup::close_id(ui.ctx(), egui::Popup::default_response_id(response));
+            return Some(None);
+        }
     }
     if let Some(id) = ui.data(|data| data.get_temp::<u64>(menu_id))
         && let Some(label) = project.net_labels().iter().find(|label| label.id == id && filters.allows_net_label(label.style))
-        && let Some(menu) = pcbcraft_chrome::menu::named_context(response, format!("canvas_menu:{}:schematic:net_label:{id}", view.0), |ui| {
-            if MenuItem::new("Edit text…").show(ui) {
-                return Some(Click::NetLabelAction(label.clone(), Action::EditText));
-            }
-            if MenuItem::new("Move to New Sheet…").show(ui) {
-                return Some(Click::SplitNetLabel(label.id));
-            }
-            for (name, action) in
-                [("Properties…", Action::Properties), ("Move", Action::Move), ("Rotate", Action::Rotate), ("Delete Net Label", Action::Delete)]
-            {
-                if MenuItem::new(name).show(ui) {
-                    return Some(Click::NetLabelAction(label.clone(), action));
+        && let Some(menu) =
+            pcbcraft_chrome::menu::named_context_with_click(response, format!("canvas_menu:{}:schematic:net_label:{id}", view.0), routed, |ui| {
+                use pcbcraft_chrome::workspace::ToolIcon;
+                if MenuItem::new("Edit text…").tool_icon(ToolIcon::Text).show(ui) {
+                    return Some(Click::NetLabelAction(label.clone(), Action::EditText));
                 }
-            }
-            None
-        })
+                if MenuItem::new("Move to New Sheet…").tool_icon(ToolIcon::Sheet).show(ui) {
+                    return Some(Click::SplitNetLabel(label.id));
+                }
+                for (name, icon, action) in [
+                    ("Properties…", ToolIcon::Settings, Action::Properties),
+                    ("Move", ToolIcon::Move, Action::Move),
+                    ("Rotate", ToolIcon::Rotate, Action::Rotate),
+                    ("Delete Net Label", ToolIcon::Delete, Action::Delete),
+                ] {
+                    let row = MenuItem::new(name).tool_icon(icon);
+                    if if matches!(action, Action::Delete) { row.danger() } else { row }.show(ui) {
+                        return Some(Click::NetLabelAction(label.clone(), action));
+                    }
+                }
+                None
+            })
     {
         return Some(menu.inner);
     }
@@ -370,16 +414,17 @@ pub(super) fn input(
     let label = hit.or_else(|| {
         selection.single_net_label().and_then(|id| project.net_labels().iter().find(|l| l.id == id && filters.allows_net_label(l.style)).cloned())
     })?;
-    for (key, action) in [
-        (Key::E, Action::Properties),
-        (Key::M, Action::Move),
-        (Key::R, Action::Rotate),
-        (Key::Delete, Action::Delete),
-        (Key::Backspace, Action::Delete),
+    for (action_id, action) in [
+        (crate::keymap::SCHEMATIC_EDIT, Action::Properties),
+        (crate::keymap::SCHEMATIC_MOVE, Action::Move),
+        (crate::keymap::SCHEMATIC_ROTATE, Action::Rotate),
     ] {
-        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, key)) {
+        if keymap.consume(ui.ctx(), action_id) {
             return Some(Some(Click::NetLabelAction(label, action)));
         }
+    }
+    if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Delete) || i.consume_key(Modifiers::NONE, Key::Backspace)) {
+        return Some(Some(Click::NetLabelAction(label, Action::Delete)));
     }
     if hovered && response.double_clicked() {
         return Some(Some(Click::NetLabelAction(label, Action::Properties)));
@@ -419,7 +464,7 @@ impl PcbApp {
         let Some(source) = self.views.active.input(&self.session) else {
             return;
         };
-        let label = Label { id: 0, name: "SIGNAL".into(), style, at: Point { x_nm: 0, y_nm: 0 }, rotation: 0, text: None };
+        let label = Label { id: 0, name: "SIGNAL".into(), style, shape: None, at: Point { x_nm: 0, y_nm: 0 }, rotation: 0, text: None };
         self.net_label_action(source, label, Action::Properties);
     }
     /// Apply only view-authorized actions; property edits and previews retain the source revision.

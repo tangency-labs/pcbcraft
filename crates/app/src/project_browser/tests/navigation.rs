@@ -18,72 +18,75 @@ fn project_harness(width: f32) -> Harness<'static, PcbApp> {
     h
 }
 
-/// Repeated row clicks inspect a board's tree without replacing the current editor.
+/// Clipboard events can use a Browser-selected schematic symbol while the row retains focus.
 #[test]
-fn repeated_browser_clicks_do_not_switch_workspaces() {
+fn browser_focus_preserves_schematic_clipboard_events() {
     let mut h = project_harness(1400.0);
-    let before = h.state().session.snapshot().unwrap();
-    for _ in 0..3 {
-        h.get_by_label("Board Board").click();
-        h.step();
-        assert_eq!(h.state().views.active.workspace, Workspace::Schematic);
-    }
-    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+    click(&mut h, "Expand Symbols");
+    click(&mut h, "R1  R");
+    assert!(pcbcraft_chrome::workspace::browser_has_keyboard_focus(&h.ctx));
+    assert_eq!(h.state().views.active.schematic.selection.single_symbol(), Some("symbol-2"));
+
+    let revision = h.state().session.revision();
+    h.event(egui::Event::Copy);
+    h.step();
+    let copied = h
+        .output()
+        .platform_output
+        .commands
+        .iter()
+        .find_map(|command| match command {
+            egui::OutputCommand::CopyText(text) => Some(text.clone()),
+            _ => None,
+        })
+        .expect("Copy sends the selected symbol to the clipboard");
+    assert_eq!(h.state().session.revision(), revision);
+
+    h.event(egui::Event::Cut);
+    h.run();
+    assert_eq!(h.state().session.revision(), revision + 1, "Cut removes the selected symbol");
+
+    click(&mut h, "Main");
+    assert!(pcbcraft_chrome::workspace::browser_has_keyboard_focus(&h.ctx));
+    h.event(egui::Event::Paste(copied));
+    h.run();
+    assert!(h.state().views.active.schematic.clipboard.active(), "Paste starts placement: {:?}", h.state().message);
+    assert_eq!(h.state().session.revision(), revision + 1);
 }
 
-/// Sheets and Boards have the same row metrics and navigation from both workspaces. Picking
-/// an inactive document's object requires explicit opening before selecting its object.
+/// Only documents belonging to the focused workspace appear in the Browser.
 #[test]
-fn common_browser_navigates_both_workspaces_without_document_edits() {
+fn browser_tracks_workspace_without_document_edits() {
     for width in [1400.0, 700.0] {
         let mut h = project_harness(width);
         let before = h.state().session.inspect();
         let bytes = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
         let sheet_height = h.get_by_label("Main").rect().height();
+        h.get_by_role_and_label(egui::Role::Button, "Sheets");
+        assert!(h.query_by_label("Boards").is_none());
+        click(&mut h, "Expand Symbols");
+        click(&mut h, "Choose workspace");
+        click(&mut h, "PCB Layout");
         assert_eq!(h.get_by_label("Board Board").rect().height(), sheet_height);
-        h.get_by_role_and_label(egui::Role::Button, "Sheets");
-        h.get_by_label("Boards");
-        let camera = h.state().views.active.camera.saved_state();
-        click(&mut h, "Board Board");
-        assert_eq!(h.state().views.active.workspace, Workspace::Schematic);
-        assert_eq!(h.state().views.active.camera.saved_state(), camera);
-        click(&mut h, "Footprint R1  R");
-        assert_eq!(h.state().views.active.workspace, Workspace::Schematic);
-        crate::tests::open_browser_row(&mut h, "Board Board", "Open in PCB layout");
-        assert_eq!(h.state().views.active.workspace, Workspace::Board);
-        h.get_by_role_and_label(egui::Role::Button, "Sheets");
-        h.get_by_label("Main");
+        assert!(h.query_by_label("Main").is_none());
+        assert!(h.query_by_label("Symbols").is_none());
         h.get_by_label("Boards");
         assert_eq!(h.get_by_label("Footprint R1  R").rect().height(), sheet_height);
         click(&mut h, "Footprint R1  R");
-        let board_selection = h.state().views.active.board.selection.clone();
-        assert_eq!(board_selection.len(), 1);
+        assert_eq!(h.state().views.active.board.selection.len(), 1);
         h.get_by_label("generic-through-hole-2");
-        // The arrow can inspect a different document without navigating to it.
-        click(&mut h, "Expand Main");
-        assert_eq!(h.state().views.active.workspace, Workspace::Board);
-        click(&mut h, "Expand Symbols");
+        click(&mut h, "Choose workspace");
+        click(&mut h, "Schematic");
+        assert!(h.query_by_label("Footprint R1  R").is_none());
         click(&mut h, "R2  R");
-        assert_eq!(h.state().views.active.workspace, Workspace::Board);
-        crate::tests::open_browser_row(&mut h, "R2  R", "Show in Schematic");
-        assert_eq!(h.state().views.active.workspace, Workspace::Schematic);
         assert_eq!(h.state().views.active.schematic.selection.single_symbol(), Some("symbol-3"));
-        assert_eq!(h.get_by_label("R1  R").rect().height(), sheet_height);
-        // A footprint row opens another workspace only through an explicit action.
-        click(&mut h, "Expand Board");
-        click(&mut h, "Footprint R1  R");
-        assert_eq!(h.state().views.active.workspace, Workspace::Schematic);
-        crate::tests::open_browser_row(&mut h, "Footprint R1  R", "Show in PCB layout");
-        assert_eq!(h.state().views.active.workspace, Workspace::Board);
-        assert_eq!(h.state().views.active.board.selection, board_selection);
         assert_eq!(h.state().session.inspect(), before);
         assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), bytes);
     }
 }
 
 /// Zoom to Selection on a Browser row, from its context menu or a double click, selects and
-/// frames the object in its own workspace. It is a view change: project bytes stay the same. A row
-/// from the other workspace keeps only its explicit Show action.
+/// frames the object in its own workspace. It is a view change: project bytes stay the same.
 #[test]
 fn browser_rows_zoom_to_their_object_without_document_edits() {
     let mut h = project_harness(1400.0);
@@ -94,14 +97,9 @@ fn browser_rows_zoom_to_their_object_without_document_edits() {
     crate::tests::open_browser_row(&mut h, "R1  R", "Zoom to Selection");
     assert_eq!(h.state().views.active.schematic.selection.single_symbol(), Some("symbol-2"));
     assert!(h.state().views.active.camera.zoom() > fitted);
-    click(&mut h, "Expand Board");
-    h.get_by_label("Footprint R1  R").click_secondary();
-    h.run();
-    assert!(h.query_by_label("Zoom to Selection").is_none());
-    h.key_press(egui::Key::Escape);
-    h.run();
-
-    crate::tests::open_browser_row(&mut h, "Board Board", "Open in PCB layout");
+    assert!(h.query_by_label("Footprint R1  R").is_none());
+    click(&mut h, "Choose workspace");
+    click(&mut h, "PCB Layout");
     let fitted = h.state().views.active.camera.zoom();
     let at = h.get_by_label("Footprint R1  R").rect().center();
     h.hover_at(at);
@@ -202,7 +200,8 @@ fn a_filtered_footprint_zoom_does_not_frame_another_selection() {
     let locked = pcbcraft_engine::persistence::decode_documents(&documents).unwrap();
     h.state_mut().session.open_snapshot(locked);
     h.run();
-    crate::tests::open_browser_row(&mut h, "Board Board", "Open in PCB layout");
+    click(&mut h, "Choose workspace");
+    click(&mut h, "PCB Layout");
     click(&mut h, "Activate layer Top");
     let layer = h.state().views.active.board.active_layer.clone().unwrap();
     let revision = h.state().session.revision();
@@ -237,23 +236,24 @@ fn a_filtered_footprint_zoom_does_not_frame_another_selection() {
 #[test]
 fn browser_folding_and_visibility_are_consistent_on_the_board() {
     let mut h = project_harness(1400.0);
-    crate::tests::open_browser_row(&mut h, "Board Board", "Open in PCB layout");
+    click(&mut h, "Choose workspace");
+    click(&mut h, "PCB Layout");
     let before = h.state().session.inspect();
     click(&mut h, "Collapse Footprints");
     assert!(h.query_by_label("Footprint R1  R").is_none());
     click(&mut h, "Expand Footprints");
     h.get_by_label("Footprint R1  R");
     click(&mut h, "Collapse Browser");
-    assert!(h.query_by_label("Main").is_none());
+    assert!(h.query_by_label("Board Board").is_none());
     click(&mut h, "Expand Browser");
-    h.get_by_label("Main");
+    h.get_by_label("Board Board");
     h.state_mut().browser.open = false;
     h.run();
     assert!(h.query_by_label("Collapse Browser").is_none());
     h.get_by_label("Collapse Layers");
     h.state_mut().browser.open = true;
     h.run();
-    h.get_by_label("Main");
+    h.get_by_label("Board Board");
     assert_eq!(h.state().session.inspect(), before);
 }
 
@@ -274,7 +274,7 @@ fn browser_ribbon_toggle_can_restore_visibility_from_either_workspace() {
         assert!(h.query_by_label("Main").is_none());
         click(&mut h, "Toggle Browser");
         assert!(h.state().browser.open);
-        h.get_by_label("Main");
+        assert!(h.query_by_label("Main").is_none());
         h.get_by_label("Footprint R1  R");
         click(&mut h, "Toggle Browser");
         assert!(!h.state().browser.open);
@@ -291,15 +291,14 @@ fn browser_ribbon_toggle_can_restore_visibility_from_either_workspace() {
     }
 }
 
-/// Selecting an inactive board's object creates its view before its panel layout exists.
+/// The first footprint pick after switching to PCB Layout uses the new panel layout.
 /// Centering waits for that layout, so the placement stays clear of Browser and Properties.
 #[test]
 fn first_footprint_pick_centers_in_the_destination_uncovered_canvas() {
     for width in [1400.0, 700.0] {
         let mut h = project_harness(width);
-        click(&mut h, "Expand Board");
-        click(&mut h, "Footprint R1  R");
-        assert_eq!(h.state().views.active.workspace, Workspace::Schematic);
+        click(&mut h, "Choose workspace");
+        click(&mut h, "PCB Layout");
         crate::tests::open_browser_row(&mut h, "Footprint R1  R", "Show in PCB layout");
         assert_eq!(h.state().views.active.workspace, Workspace::Board);
         let center = h.state().views.active.camera.center();
@@ -359,9 +358,11 @@ fn browser_navigation_stays_in_the_focused_split_pane() {
     let rect = h.get_by_label("Schematic canvas 1").rect();
     let origin = pcbcraft_engine::schematic::Point { x_nm: 0, y_nm: 0 };
     let at = h.state().views.view(first).unwrap().camera.screen(origin, rect);
-    click(&mut h, "Main");
-    assert_eq!(h.state().views.active.workspace, Workspace::Board);
-    crate::tests::open_browser_row(&mut h, "Main", "Open in Schematic");
+    assert!(h.query_by_label("Main").is_none());
+    click(&mut h, "Footprint R1  R");
+    assert_eq!(h.state().views.active.board.selection.len(), 1);
+    click(&mut h, "Choose workspace");
+    click(&mut h, "Schematic");
     assert_eq!(h.state().views.active.workspace, Workspace::Schematic);
     assert_ne!(h.state().views.active.id(), first);
     assert_eq!(h.state().views.view(first).unwrap().target(), target);
