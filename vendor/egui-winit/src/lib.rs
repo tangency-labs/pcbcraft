@@ -937,12 +937,16 @@ impl State {
 
         // Do not turn layout text (e.g. Polish ź on physical X) into Cut or a
         // shortcut. Windows may report Right Alt without an AltGraph name.
-        if physical_key == Some(egui::Key::AltRight) || matches!(winit_logical_key, winit::keyboard::Key::Named(winit::keyboard::NamedKey::AltGraph)) {
-            self.alt_graph = pressed && (cfg!(target_os = "windows") || matches!(winit_logical_key, winit::keyboard::Key::Named(winit::keyboard::NamedKey::AltGraph)));
+        if physical_key == Some(egui::Key::AltRight) || matches!(winit_logical_key, winit::keyboard::Key::Named(winit::keyboard::NamedKey::AltGraph))
+        {
+            self.alt_graph = pressed
+                && (cfg!(target_os = "windows") || matches!(winit_logical_key, winit::keyboard::Key::Named(winit::keyboard::NamedKey::AltGraph)));
         }
         if self.alt_graph && matches!(winit_logical_key, winit::keyboard::Key::Character(_) | winit::keyboard::Key::Dead(_)) {
-            if pressed && let Some(text) = event_text.or_else(|| winit_logical_key.to_text())
-                && !text.is_empty() && text.chars().all(is_printable_char)
+            if pressed
+                && let Some(text) = event_text.or_else(|| winit_logical_key.to_text())
+                && !text.is_empty()
+                && text.chars().all(is_printable_char)
             {
                 self.egui_input.events.push(egui::Event::Text(text.to_owned()));
             }
