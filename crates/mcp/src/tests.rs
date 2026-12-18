@@ -6151,6 +6151,198 @@ fn workflow_guide_names_catalog_commands_that_its_bounded_describe_calls_fetch()
     assert_eq!(fetched, unique, "the calls fetch exactly the commands the guide names, each once");
 }
 
+/// Headless MCP reports duplicate references on open (in initialize instructions and
+/// inspect_project) and repairs them through `annotate.preview` (`options.reset_duplicates`)
+/// plus `annotate.apply`.
+#[test]
+fn headless_mcp_reports_and_repairs_duplicate_references() {
+    let mut base = Session::default();
+    base.apply("project.new", &json!({})).unwrap();
+    let sheet = base.project().unwrap().sheet_target().id();
+    for (x_nm, reference) in [(0, "R1"), (2_000_000, "R5"), (6_000_000, "R6")] {
+        let rev = base.revision();
+        base.apply(PLACE_RESISTOR, &json!({"sheet":sheet,"x_nm":x_nm,"y_nm":0,"expected_revision":rev})).unwrap();
+        let symbol = base.project().unwrap().symbols().last().unwrap().id();
+        let rev = base.revision();
+        base.apply(
+            pcbcraft_engine::SET_SYMBOL_FIELDS,
+            &json!({"sheet":sheet,"symbol":symbol,"reference":reference,"value":"1k","expected_revision":rev}),
+        )
+        .unwrap();
+    }
+    let mut docs = pcbcraft_engine::persistence::encode_documents(base.snapshot().unwrap()).unwrap();
+    let mut entry: Value = serde_json::from_slice(&docs[pcbcraft_engine::persistence::ENTRY_POINT]).unwrap();
+    let first_r5 = format!("component-{}", entry["components"][1]["id"].as_u64().unwrap());
+    let second_r5 = format!("component-{}", entry["components"][2]["id"].as_u64().unwrap());
+    entry["components"][2]["reference"] = json!("R5");
+    docs.insert(pcbcraft_engine::persistence::ENTRY_POINT.into(), serde_json::to_vec(&entry).unwrap());
+    let loaded = pcbcraft_engine::persistence::decode_documents(&docs).unwrap();
+
+    // A host capability and a project warning must neither mask nor imply one another.
+    for (project, duplicate) in [(base.snapshot().unwrap(), false), (loaded.clone(), true)] {
+        for compare in [false, true] {
+            let mut host = Headless::with_scope(pcbcraft_engine::SessionScope::Edit, Some(project.clone()));
+            if compare {
+                host = host.with_read_copy(crate::ReadCopy::new(|_| panic!("discovery must not read a copy")));
+            }
+            let description = crate::Backend::describe(&host);
+            assert_eq!(description.contains("file.compare_board"), compare);
+            assert_eq!(description.contains("duplicate references"), duplicate);
+            assert_eq!(description.contains("annotate.preview"), duplicate);
+            assert_eq!(description.contains("annotate.apply"), duplicate);
+            if compare && duplicate {
+                assert!(description.find("file.compare_board").unwrap() < description.find("duplicate references").unwrap());
+            }
+        }
+    }
+
+    let mut server = Server::new(Box::new(Headless::with_scope(pcbcraft_engine::SessionScope::Edit, Some(loaded))));
+    let init = rpc(&mut server, "initialize", json!({"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}));
+    let instructions = init["result"]["instructions"].as_str().unwrap();
+    assert!(instructions.contains(&format!("duplicate references: R5 ({first_r5}, {second_r5})")), "{instructions}");
+    assert!(instructions.contains("reset_duplicates"), "{instructions}");
+
+    let inspected = body(&call(&mut server, "inspect_project", json!({})));
+    assert_eq!(inspected["project"]["duplicate_references"], json!([{"reference":"R5","part_instances":[first_r5, second_r5]}]));
+
+    let preview = body(&call(
+        &mut server,
+        "execute",
+        json!({"command":pcbcraft_engine::annotation::PREVIEW,"params":{"options":{"reset_duplicates":true}},"inspect":false}),
+    ));
+    assert_eq!(preview["annotation_preview"]["errors"], json!([]));
+    let token = preview["token"].as_str().unwrap().to_owned();
+    let applied = call(&mut server, "execute", json!({"command":pcbcraft_engine::annotation::APPLY,"params":{"token":token}}));
+    assert_ne!(applied["isError"], true, "{applied}");
+
+    let after = body(&call(&mut server, "inspect_project", json!({})));
+    assert!(after["project"].get("duplicate_references").is_none());
+}
+
+/// Round-trip through both headless and live MCP for a project opened with two placed R5s:
+/// native save remains available, assembly and BOM exports refuse naming R5 before repair,
+/// and succeed with distinct references afterward.
+#[test]
+fn assembly_export_refuses_duplicate_references_before_repair_and_succeeds_after_through_headless_and_live_mcp() {
+    use crate::live::{Editor, call_editor};
+    use pcbcraft_engine::{APPLY_UPDATE, ASSIGN_FOOTPRINT, EXPORT_ASSEMBLY, EXPORT_BOM, PLACE_ASSIGNED_FOOTPRINT, PREVIEW_UPDATE};
+    struct OpenEditor(Session);
+    impl Editor for OpenEditor {
+        fn session(&mut self) -> &mut Session {
+            &mut self.0
+        }
+        fn refusal(&self, _command: &str) -> Option<String> {
+            None
+        }
+        fn window_commands(&self) -> Vec<Value> {
+            vec![]
+        }
+        fn inspect(&self) -> Value {
+            json!({})
+        }
+        fn run_window_command(&mut self, _id: &str, _params: &Value) -> Result<(), crate::Failure> {
+            Err("not a window operation".into())
+        }
+    }
+
+    let mut base = Session::default();
+    base.apply("project.new", &json!({"create_board":true})).unwrap();
+    let sheet = base.project().unwrap().sheet_target().id();
+    let definition = base.project().unwrap().footprint_catalog().into_iter().find(|definition| definition.id == "resistor-0402").unwrap();
+    for (index, (reference, board_x)) in [("R5", 2_000_000_i64), ("R6", 8_000_000_i64)].into_iter().enumerate() {
+        let rev = base.revision();
+        base.apply(PLACE_RESISTOR, &json!({"sheet":sheet,"x_nm":index as i64 * 10_000_000,"y_nm":0,"expected_revision":rev})).unwrap();
+        let symbol = base.project().unwrap().symbols().last().unwrap().id();
+        let rev = base.revision();
+        base.apply(
+            pcbcraft_engine::SET_SYMBOL_FIELDS,
+            &json!({"sheet":sheet,"symbol":symbol,"reference":reference,"value":"10k","expected_revision":rev}),
+        )
+        .unwrap();
+        let component = base.project().unwrap().symbols().last().unwrap().component_id();
+        let rev = base.revision();
+        base.apply(
+            ASSIGN_FOOTPRINT,
+            &json!({"component":component,"library":definition.library,"definition":definition.id,
+                "definition_revision":definition.revision,"mapping":{"1":"1","2":"2"},"expected_revision":rev}),
+        )
+        .unwrap();
+        let preview = base.execute(PREVIEW_UPDATE, &json!({"expected_revision":base.revision()})).unwrap()["board_update_preview"].clone();
+        base.apply(APPLY_UPDATE, &json!({"plan_token":preview["plan_token"],"expected_revision":base.revision()})).unwrap();
+        let rev = base.revision();
+        base.apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":component,"x_nm":board_x,"y_nm":0,"expected_revision":rev})).unwrap();
+    }
+    let mut docs = pcbcraft_engine::persistence::encode_documents(base.snapshot().unwrap()).unwrap();
+    let mut entry: Value = serde_json::from_slice(&docs[pcbcraft_engine::persistence::ENTRY_POINT]).unwrap();
+    entry["components"][1]["reference"] = json!("R5");
+    docs.insert(pcbcraft_engine::persistence::ENTRY_POINT.into(), serde_json::to_vec(&entry).unwrap());
+    let loaded = pcbcraft_engine::persistence::decode_documents(&docs).unwrap();
+
+    // Native save still works before repair.
+    let saved = pcbcraft_engine::persistence::encode_documents(loaded.clone()).unwrap();
+    assert_eq!(pcbcraft_engine::persistence::decode_documents(&saved).unwrap().duplicate_references().len(), 1);
+
+    let mut server = Server::new(Box::new(Headless::with_scope(pcbcraft_engine::SessionScope::Edit, Some(loaded.clone()))));
+    let mut live_session = Session::default();
+    live_session.open_snapshot(loaded);
+    let mut editor = OpenEditor(live_session);
+
+    // Before repair, both headless and live MCP refuse assembly and grouped BOM export naming R5.
+    for (command, params) in [(EXPORT_ASSEMBLY, json!({})), (EXPORT_BOM, json!({"format":"csv","grouped":true}))] {
+        let headless = call(&mut server, "execute", json!({"command":command,"params":params,"inspect":false}));
+        assert_eq!(headless["isError"], true, "{headless}");
+        assert!(headless.to_string().contains("R5"), "{headless}");
+        let request = json!({"method":"engine.execute","params":{"command":command,"params":params,"inspect":false}});
+        let live_err = call_editor(&mut editor, &request).unwrap_err();
+        assert!(live_err.to_string().contains("R5"), "{live_err}");
+    }
+
+    // Repair via annotate.preview(reset_duplicates) + annotate.apply in both headless and live MCP.
+    let preview = body(&call(
+        &mut server,
+        "execute",
+        json!({"command":pcbcraft_engine::annotation::PREVIEW,"params":{"options":{"reset_duplicates":true}},"inspect":false}),
+    ));
+    assert_eq!(preview["annotation_preview"]["errors"], json!([]));
+    let token = preview["token"].as_str().unwrap().to_owned();
+    let applied = call(&mut server, "execute", json!({"command":pcbcraft_engine::annotation::APPLY,"params":{"token":token}}));
+    assert_ne!(applied["isError"], true, "{applied}");
+
+    let preview_req = json!({
+        "method": "engine.execute",
+        "params": {"command":pcbcraft_engine::annotation::PREVIEW,"params":{"options":{"reset_duplicates":true}},"inspect":false}
+    });
+    let live_preview = call_editor(&mut editor, &preview_req).unwrap();
+    let live_token = live_preview["token"].as_str().unwrap().to_owned();
+    let apply_req = json!({"method":"engine.execute","params":{"command":pcbcraft_engine::annotation::APPLY,"params":{"token":live_token}}});
+    call_editor(&mut editor, &apply_req).unwrap();
+
+    // After repair, both headless and live MCP export identical files with distinct references.
+    let headless_reply = call(&mut server, "execute", json!({"command":EXPORT_ASSEMBLY,"params":{},"inspect":false}));
+    assert_ne!(headless_reply["isError"], true, "{headless_reply}");
+    let headless_assembly = body(&headless_reply)["assembly"].clone();
+    let live_assembly = call_editor(
+        &mut editor,
+        &json!({"method":"engine.execute","params":{"command":EXPORT_ASSEMBLY,"params":{},"inspect":false}}),
+    )
+    .unwrap()["assembly"]
+        .clone();
+    assert_eq!(live_assembly, headless_assembly);
+    let grouped = headless_assembly["files"][1]["contents"].as_str().unwrap();
+    let placement = headless_assembly["files"][2]["contents"].as_str().unwrap();
+    assert!(!grouped.contains("R5,R5") && grouped.contains("\"R1,R5\""), "{grouped}");
+    assert!(placement.contains("R1,10k,") && placement.contains("R5,10k,"), "{placement}");
+
+    let bom_reply = call(&mut server, "execute", json!({"command":EXPORT_BOM,"params":{"format":"csv","grouped":true},"inspect":false}));
+    assert_ne!(bom_reply["isError"], true, "{bom_reply}");
+    let live_bom = call_editor(
+        &mut editor,
+        &json!({"method":"engine.execute","params":{"command":EXPORT_BOM,"params":{"format":"csv","grouped":true},"inspect":false}}),
+    )
+    .unwrap();
+    assert_eq!(live_bom["file"], body(&bom_reply)["file"]);
+}
+
 /// A placement whose new model cannot be embedded succeeds, and the reply names the model and the
 /// reason in its warnings, with inspection off as well as on.
 #[test]
