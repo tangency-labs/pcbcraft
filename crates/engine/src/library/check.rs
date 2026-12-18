@@ -2758,9 +2758,10 @@ fn signed_dist_segment_to_analytic(
     }
     if best < 0. {
         Ok(best)
-    } else if all_edges.iter().any(|edge| {
-        matches!(*edge, LandBoundaryEdge::Line(c, d) if point_to_segment_dist(a, c, d) <= 1e-6 && point_to_segment_dist(b, c, d) <= 1e-6)
-    }) {
+    } else if all_edges
+        .iter()
+        .any(|edge| matches!(*edge, LandBoundaryEdge::Line(c, d) if point_to_segment_dist(a, c, d) <= 1e-6 && point_to_segment_dist(b, c, d) <= 1e-6))
+    {
         // The planar mm-to-nm conversion can put a coincident line a few ulps into copper.
         Ok(0.)
     } else if regions.segment_penetrates([a.0, a.1], [b.0, b.1]).unwrap_or(false) {
