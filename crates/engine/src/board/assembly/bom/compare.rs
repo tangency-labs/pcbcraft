@@ -312,7 +312,8 @@ impl Side {
             // Counted before a cell is copied, from the row as written.
             // One part may have a comma in its designator; the grouped BOM gives it a row of its own.
             let count = row.get(quantity).and_then(|count| count.trim().parse::<usize>().ok());
-            let several = grouped && count != Some(1);
+            let single = row.get(reference).and_then(|cell| super::single_owner(cell, grouped, is_bom_only)).is_some();
+            let several = grouped && !single && count != Some(1);
             let named = if several { row.get(reference).map_or(1, |cell| cell.split(',').count()) } else { 1 };
             let text = kept.iter().filter_map(|column| row.get(*column)).map(String::len).sum();
             bytes = bytes.saturating_add(cell_bytes(grid.header.len(), text).saturating_mul(named));
@@ -320,7 +321,11 @@ impl Side {
                 return Err(TOO_LARGE.into());
             }
             row.resize(grid.header.len(), String::new());
-            let references: Vec<_> = if several { row[reference].split(',').map(str::trim).collect() } else { vec![row[reference].trim()] };
+            let references: Vec<_> = if several {
+                row[reference].split(',').map(str::trim).collect()
+            } else {
+                vec![super::single_owner(&row[reference], grouped, is_bom_only).unwrap_or(&row[reference]).trim()]
+            };
             let component = component.map(|column| row[column].trim().to_owned()).unwrap_or_default();
             let cells: Vec<_> = kept.iter().map(|column| row[*column].clone()).collect();
             if is_bom_only {

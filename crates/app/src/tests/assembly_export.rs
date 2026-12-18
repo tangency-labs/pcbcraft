@@ -848,6 +848,11 @@ fn symbol_properties_attaches_bom_only_parts_shown_in_live_bom_and_removed_with_
     live_click(&mut h, &format!("{scope}:bom_part:0:mpn"));
     h.event(egui::Event::Text("91292A113".into()));
     h.run();
+    // Changing footprint leaves this editor, so it must wait for the draft to be saved or reset.
+    live_click(&mut h, &format!("{scope}:tab:general"));
+    let targets = pcbcraft_chrome::automation::targets(&h.ctx);
+    assert!(!targets.iter().find(|target| target.name == format!("{scope}:footprint")).unwrap().enabled);
+    live_click(&mut h, &format!("{scope}:tab:bom_parts"));
     live_click(&mut h, &format!("{scope}:bom_part:save"));
     assert_eq!(h.state().message, None);
     let saved = &h.state().session.project().unwrap().components().next().unwrap().bom_parts;

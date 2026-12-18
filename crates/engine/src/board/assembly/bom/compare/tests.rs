@@ -356,9 +356,16 @@ fn a_tolerance_field_is_told_from_the_tolerance_column() {
 /// A grouped file keeps a designator with a comma apart, so the file can be compared again.
 #[test]
 fn a_grouped_file_with_a_comma_in_a_designator_reads_back() {
-    let Schematic { mut s, .. } = schematic();
+    let Schematic { mut s, parts } = schematic();
     let symbol = s.project().unwrap().symbols()[0].id();
     apply(&mut s, crate::SET_SYMBOL_FIELDS, json!({"symbol":symbol,"reference":"R1,A"}));
+    let edits = parts.map(|component| json!({"component":component,"bom_parts":[{"value":"M3 screw","quantity":4}]}));
+    s.execute(crate::part_instances::SET_FIELDS, &json!({"expected_revision":s.revision(),"edits":edits})).unwrap();
+    let view = s.bom_view(&json!({"grouped":true})).unwrap();
+    assert_eq!(view.categories.len(), 1);
+    assert_eq!(view.categories[0].category, "R");
+    assert_eq!(view.categories[0].quantity, 15);
+    assert!(view.rows.iter().any(|row| row[0] == "R2,R3" && row[1] == "M3 screw" && row.last().unwrap() == "8"));
     let grouped = saved(&mut s, "csv", true);
     assert!(grouped.contains("\r\n\"R1,A\","), "{grouped}");
     assert_eq!(brief(&changes(&mut s, json!({"before_bom":grouped}))), own(&[]));

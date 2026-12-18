@@ -624,7 +624,8 @@ fn bom_lines<'r>(rows: &'r [BomRow], packages: &BTreeMap<u64, Key>) -> Vec<Vec<&
     let mut lines: Vec<Vec<&BomRow>> = Vec::new();
     let mut index = BTreeMap::new();
     for row in rows {
-        let line = *index.entry((&row.cells, packages.get(&row.ordinal))).or_insert_with(|| {
+        let package = if row.bom_only { None } else { packages.get(&row.ordinal) };
+        let line = *index.entry((&row.cells, package)).or_insert_with(|| {
             lines.push(Vec::new());
             lines.len() - 1
         });
@@ -654,7 +655,7 @@ impl<'a> PartNumbers<'a> {
             let cell =
                 |header: &str| line.first().and_then(|row| row.cells.iter().find(|(name, _)| name == header)).map_or("", |(_, value)| value.as_str());
             let wanted = if cell("MPN").is_empty() { format!("{} {}", cell("Value"), cell("Footprint")) } else { cell("MPN").to_owned() };
-            line_of.extend(line.iter().map(|row| (row.ordinal, index)));
+            line_of.extend(line.iter().filter(|row| !row.bom_only).map(|row| (row.ordinal, index)));
             let number = names.allocate(wanted.trim(), "Part");
             // A line without an MPN, value or footprint has no name of its own to change.
             if !wanted.trim().is_empty() {
@@ -747,19 +748,26 @@ impl<'a> Sheet<'a> {
         for (number, line) in &numbers.lines {
             let Some(first) = line.first() else { continue };
             let cell = |header: &str| first.cells.iter().find(|(name, _)| name == header).map_or("", |(_, value)| value.as_str());
-            let quantity = line.iter().filter(|row| row.fitted).count().to_string();
+            let quantity = line.iter().filter(|row| row.fitted).map(|row| row.quantity as u64).sum::<u64>().to_string();
+            let category = if first.bom_only { "MECHANICAL" } else { "ELECTRICAL" };
             let mut attributes = vec![("OEMDesignNumberRef", number.clone()), ("quantity", quantity)];
-            if let Some(component) = placed.get(&first.ordinal) {
+            if !first.bom_only
+                && let Some(component) = placed.get(&first.ordinal)
+            {
                 attributes.push(("pinCount", self.packages[component.package].definition.pads.len().to_string()));
             }
-            attributes.push(("category", "ELECTRICAL".into()));
+            attributes.push(("category", category.into()));
             if !cell("Description").is_empty() {
                 attributes.push(("description", cell("Description").to_owned()));
             }
             xml.open("BomItem", &attributes.iter().map(|(name, value)| (*name, value.as_str())).collect::<Vec<_>>());
             for row in line {
                 let populate = row.fitted.to_string();
-                if let Some(component) = placed.get(&row.ordinal) {
+                if row.bom_only {
+                    // Identify the attachment without claiming its owner's package or placement.
+                    let written = names.allocate(&format!("{}-BOM", row.reference), "Part");
+                    xml.empty("RefDes", &[("name", &written), ("populate", &populate)]);
+                } else if let Some(component) = placed.get(&row.ordinal) {
                     listed.insert(row.ordinal);
                     self.ref_des(xml, component, &populate);
                 } else {
@@ -769,7 +777,7 @@ impl<'a> Sheet<'a> {
                     xml.empty("RefDes", &[("name", &written), ("populate", &populate)]);
                 }
             }
-            xml.open("Characteristics", &[("category", "ELECTRICAL")]);
+            xml.open("Characteristics", &[("category", category)]);
             for (header, value) in first.cells.iter().filter(|(header, value)| !value.is_empty() && header != "Description") {
                 textual(xml, header, value);
             }

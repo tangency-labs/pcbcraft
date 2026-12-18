@@ -199,9 +199,17 @@ fn reference_prefix(reference: &str) -> Option<String> {
     (len > 0).then(|| trimmed[..len].to_ascii_uppercase())
 }
 
+/// A grouped BOM-only row may explicitly mark a single owner, independent of its quantity.
+fn single_owner(references: &str, grouped: bool, bom_only: bool) -> Option<&str> {
+    if grouped && bom_only { references.strip_prefix('\\') } else { None }
+}
+
 /// Category key of a BOM row's Reference/References cell. A grouped row belongs to a prefix
 /// category only when every reference in it shares that prefix; otherwise it goes to `Other`.
-fn row_category(references: &str, quantity: usize, grouped: bool) -> CategoryKey {
+fn row_category(references: &str, quantity: usize, grouped: bool, bom_only: bool) -> CategoryKey {
+    if let Some(owner) = single_owner(references, grouped, bom_only) {
+        return reference_prefix(owner).map_or(CategoryKey::Other, CategoryKey::Prefix);
+    }
     // Per-part rows always carry one component's reference, even when a BOM-only part has quantity > 1.
     // Tables::grouped isolates references containing commas.
     if !grouped || quantity == 1 {
@@ -320,11 +328,14 @@ impl BomView {
     /// for every numeric custom field column, without altering `grid.header` or `grid.rows`.
     fn from_grid(revision: u64, grouped: bool, variant: Value, grid: Grid, contents: Vec<super::Contents>) -> Self {
         let quantity_col = grid.header.len().saturating_sub(1);
+        let bom_only =
+            grid.header.iter().zip(&contents).position(|(name, kind)| name == super::BOM_ONLY_HEADER && matches!(kind, super::Contents::Generated));
         let mut by_key: BTreeMap<CategoryKey, Vec<usize>> = BTreeMap::new();
         let mut total_quantity = 0usize;
         for (index, row) in grid.rows.iter().enumerate() {
             let quantity = row.get(quantity_col).and_then(|q| q.parse::<usize>().ok()).unwrap_or(0);
-            let key = row_category(row.first().map_or("", String::as_str), quantity, grouped);
+            let attached = bom_only.and_then(|column| row.get(column)).is_some_and(|mark| mark == super::BOM_ONLY_VALUE);
+            let key = row_category(row.first().map_or("", String::as_str), quantity, grouped, attached);
             by_key.entry(key).or_default().push(index);
             total_quantity += quantity;
         }

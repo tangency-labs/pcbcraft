@@ -177,7 +177,7 @@ fn package_mismatch(project: &Project, assigned: &BTreeMap<u64, Assignment>, par
 
 /// Check the fitted parts of `tables` at the given levels.
 fn check(project: &Project, tables: &Tables, required: &[&str], level: impl Fn(Rule) -> Level) -> Report {
-    let listed: Vec<Part> = tables.bom_rows(true);
+    let listed: Vec<Part> = tables.listed_rows(true);
     let mut lines: Vec<Line> = Vec::new();
     let mut index = BTreeMap::<&[String], usize>::new();
     for Part { part, cells, bom_only, .. } in &listed {

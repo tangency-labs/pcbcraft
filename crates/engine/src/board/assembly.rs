@@ -249,6 +249,8 @@ pub(super) struct BomRow {
     pub(super) reference: String,
     /// Whether the exported build fits it.
     pub(super) fitted: bool,
+    pub(super) quantity: usize,
+    pub(super) bom_only: bool,
     /// Column header and raw text, in BOM column order.
     pub(super) cells: Vec<(String, String)>,
 }
@@ -436,7 +438,7 @@ impl<'a> Tables<'a> {
     /// Every BOM row in natural reference order: each listed schematic component followed by any
     /// BOM-only parts attached to it. When `fitted_only` is true, not-fitted components and their
     /// attached BOM-only parts are omitted.
-    fn bom_rows(&self, fitted_only: bool) -> Vec<Part<'_>> {
+    fn listed_rows(&self, fitted_only: bool) -> Vec<Part<'_>> {
         let mut rows = Vec::new();
         for part in self.parts.iter().filter(|part| !fitted_only || self.fitted(part)) {
             if !part.metadata.attributes.exclude_from_bom {
@@ -451,7 +453,7 @@ impl<'a> Tables<'a> {
 
     /// Build the per-part or grouped BOM once references in the selected output have been checked.
     fn grid_unchecked(&self, grouped: bool) -> Grid {
-        let bom = self.bom_rows(false);
+        let bom = self.listed_rows(false);
         if grouped { self.grouped(&bom) } else { self.bom(&bom) }
     }
 
@@ -464,13 +466,15 @@ impl<'a> Tables<'a> {
     /// that write the BOM themselves.
     pub(super) fn bom_rows(&self) -> Vec<BomRow> {
         let headers: Vec<_> = self.columns().map(str::to_owned).collect();
-        let listed = self.parts.iter().filter(|part| !part.metadata.attributes.exclude_from_bom);
-        listed
-            .map(|part| BomRow {
+        self.listed_rows(false)
+            .into_iter()
+            .map(|Part { part, cells, quantity, bom_only }| BomRow {
                 ordinal: part.ordinal,
                 reference: part.reference().to_owned(),
                 fitted: self.fitted(part),
-                cells: headers.iter().cloned().zip(self.bom_part(part).cells).collect(),
+                quantity,
+                bom_only,
+                cells: headers.iter().cloned().zip(cells).collect(),
             })
             .collect()
     }
@@ -600,24 +604,27 @@ impl<'a> Tables<'a> {
     /// Populated parts with equal cells share a row; references keep their natural order. A
     /// reference with a comma has a row of its own, so that the references of a row can be told apart.
     fn grouped(&self, parts: &[Part]) -> Grid {
-        let mut groups: Vec<(&[String], Vec<&str>, usize)> = Vec::new();
+        let mut groups: Vec<(&[String], Vec<Cow<'_, str>>, usize)> = Vec::new();
         let mut index = BTreeMap::<&[String], usize>::new();
-        for Part { part, cells, quantity, .. } in parts.iter().filter(|part| self.fitted(part.part)) {
-            if part.reference().contains(',') {
-                groups.push((cells, vec![part.reference()], *quantity));
+        // A leading backslash marks a single BOM-only owner: quantity cannot tell us how many
+        // owners there are. Escape a literal leading backslash the same way.
+        for Part { part, cells, quantity, bom_only } in parts.iter().filter(|part| self.fitted(part.part)) {
+            if part.reference().contains(',') || (*bom_only && part.reference().starts_with('\\')) {
+                let owner = if *bom_only { Cow::Owned(format!("\\{}", part.reference())) } else { Cow::Borrowed(part.reference()) };
+                groups.push((cells, vec![owner], *quantity));
                 continue;
             }
             match index.entry(cells.as_slice()) {
                 Entry::Occupied(entry) => {
                     let group = &mut groups[*entry.get()];
-                    if group.1.last().copied() != Some(part.reference()) {
-                        group.1.push(part.reference());
+                    if group.1.last().map(Cow::as_ref) != Some(part.reference()) {
+                        group.1.push(Cow::Borrowed(part.reference()));
                     }
                     group.2 = group.2.saturating_add(*quantity);
                 }
                 Entry::Vacant(entry) => {
                     entry.insert(groups.len());
-                    groups.push((cells, vec![part.reference()], *quantity));
+                    groups.push((cells, vec![Cow::Borrowed(part.reference())], *quantity));
                 }
             }
         }

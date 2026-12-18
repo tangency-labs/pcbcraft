@@ -651,7 +651,8 @@ impl PcbApp {
         let mut library_action = None;
         let mut pin_function = None;
         let mut save_bom_parts = false;
-        let can_choose = !edit.changed();
+        let can_save_bom = !edit.changed();
+        let can_choose = can_save_bom && !edit.bom_parts_changed();
         let title = format!("{} · Symbol properties", edit.original.0);
         let footprint = self.package_label(&edit.component);
         let project = self.views.active.snapshot(&self.session);
@@ -712,7 +713,7 @@ impl PcbApp {
                     ui.label(shell::dim(
                         "BOM-only parts (screws, standoffs, heatsinks) appear in the BOM with their quantity, disappear when this component is deleted, and never enter the netlist or board.",
                     ));
-                    if !can_choose {
+                    if !can_save_bom {
                         ui.label(shell::dim("Apply or cancel pending placement and field changes before saving BOM-only parts."));
                     }
                     ui.add_space(pcbcraft_chrome::Tokens::get().space_8);
@@ -758,7 +759,7 @@ impl PcbApp {
                         }
                         if pcbcraft_chrome::controls::named_button(
                             ui,
-                            can_choose && edit.bom_parts_changed(),
+                            can_save_bom && edit.bom_parts_changed(),
                             "Save BOM-only parts",
                             format!("{scope}:bom_part:save"),
                         )
@@ -776,7 +777,7 @@ impl PcbApp {
                 }
                 Tab::Terminals => {
                     if !can_choose {
-                        ui.label(shell::dim("Apply or cancel pending placement and field changes before selecting a pin function."));
+                        ui.label(shell::dim("Save or reset pending property changes before selecting a pin function."));
                     }
                     if let Some(project) = project.as_deref()
                         && let Some(part) = pin_function_owner(project, &edit.symbol)
@@ -917,7 +918,7 @@ impl PcbApp {
         } else if choose {
             self.begin_footprint_assignment(Some(edit.component));
         } else if let Some(library_action) = library_action {
-            if !self.views.active.accepts(edit.source, &self.session) || edit.changed() {
+            if !self.views.active.accepts(edit.source, &self.session) || !can_choose {
                 edit.refuse("View or project changed; reopen symbol properties to continue.".into());
                 self.dialog = Dialog::EditFields(Box::new(edit));
             } else {
