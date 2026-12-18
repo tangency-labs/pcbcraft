@@ -1,8 +1,8 @@
 //! Shared baseline codec for standalone files and embedded board history.
 
 use super::{
-    Baseline, DISPLAY_FORMAT, FORMAT, MAX_BASELINE_BYTES, MAX_BASELINE_NETS, MULTIPAD_FORMAT, NET_ORIGIN_FORMAT, NetState, Package, PartInstanceState,
-    QUANTITY_FORMAT, TerminalKey, strictly_sorted,
+    Baseline, DISPLAY_FORMAT, FORMAT, MAX_BASELINE_BYTES, MAX_BASELINE_NETS, MULTIPAD_FORMAT, NET_ORIGIN_FORMAT, NetState, Package,
+    PartInstanceState, QUANTITY_FORMAT, TerminalKey, strictly_sorted,
 };
 use crate::{MAX_OBJECT_ID, MAX_SYMBOLS, library::parts::Value, schematic::PinNumber};
 use std::{
