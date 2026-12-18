@@ -47,6 +47,7 @@ pub mod pin_functions;
 #[cfg(feature = "plugins")]
 pub mod plugin_host;
 pub mod query;
+pub mod recovery_journal;
 pub mod schematic;
 pub mod schematic_pdf;
 pub mod selection;
