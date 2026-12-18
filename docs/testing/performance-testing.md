@@ -319,8 +319,8 @@ WebAssembly uses one worker. Results retain canonical order for every worker cou
 artifact, comparing DRC JSON, exact fill worker payloads, and copper/ratsnest results outside the timed work:
 
 ```sh
-target/release/examples/board_perf generate envelope-pour-v1 HEAD /tmp/envelope-pour.json
-target/release/examples/board_perf parallel /tmp/envelope-pour.json /tmp/native-env.json 5 8 /tmp/envelope-parallel.json
+target/release/examples/board_perf generate envelope-pour-v1 HEAD target/envelope-pour.json
+target/release/examples/board_perf parallel target/envelope-pour.json target/native-env.json 5 8 target/envelope-parallel.json
 ```
 
 The reported p50/p95 ratios are measurements on the named host, not CI gates.
