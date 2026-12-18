@@ -347,7 +347,7 @@ pub(crate) const PAIR_MEMBER_BOARD_FORMAT: &str = "pcbcraft-board/93";
 pub(crate) const READABLE_TEXT_BOARD_FORMAT: &str = "pcbcraft-board/94";
 /// Format 94 vocabulary with every record optional (readable text included) plus the `hatch`
 /// setting in a zone's options. Written whenever a zone is hatched, and requires one, so a release
-/// that reads formats up to 95 reports the board as newer instead of refusing an unknown option.
+/// that reads formats up to 94 reports the board as newer instead of refusing an unknown option.
 pub(crate) const HATCHED_ZONE_BOARD_FORMAT: &str = "pcbcraft-board/95";
 const PROFILE_BOARD_FORMAT: &str = "pcbcraft-board/22";
 const STACK_BOARD_FORMAT: &str = "pcbcraft-board/23";
