@@ -150,7 +150,7 @@ fn four_m3_screws_on_j1_give_one_row_of_quantity_four_and_disappear_when_j1_is_d
 
     // Assembly export succeeds without Update PCB: BOM files include the 4 screws, Placement file NEVER does.
     let assembly = s.execute(EXPORT_ASSEMBLY, &json!({})).unwrap();
-    let files = assembly["files"].as_array().unwrap();
+    let files = assembly["assembly"]["files"].as_array().unwrap();
     let bom_csv = files.iter().find(|f| f["name"].as_str().unwrap().ends_with("-BOM.csv")).unwrap()["contents"].as_str().unwrap();
     let grouped_csv = files.iter().find(|f| f["name"].as_str().unwrap().ends_with("-BOM_Grouped.csv")).unwrap()["contents"].as_str().unwrap();
     let placement_csv = files.iter().find(|f| f["name"].as_str().unwrap().ends_with("-Placement.csv")).unwrap()["contents"].as_str().unwrap();
