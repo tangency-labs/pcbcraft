@@ -31,6 +31,8 @@ name = "board_perf_window"
 required-features = ["performance-harness"]
 
 [dependencies]
+# Binary exports and screenshots travel inline in command replies.
+base64 = "=0.22.1"
 cad-values = { workspace = true }
 solidcraft-sketch = { workspace = true }
 pcbcraft-chrome = { workspace = true }
@@ -57,8 +59,6 @@ solidcraft-geom = { workspace = true }
 solidcraft-gpu = { workspace = true }
 solidcraft-render = { workspace = true }
 image = { version = "=0.25.10", default-features = false, features = ["hdr"] }
-# `ui.screenshot` returns its PNG inline in the live JSON reply.
-base64 = "=0.22.1"
 solidcraft-viewport = { workspace = true }
 solidcraft-viewport-egui = { workspace = true }
 solidcraft-viewport-gpu = { workspace = true }
