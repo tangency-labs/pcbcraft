@@ -210,6 +210,35 @@ impl crate::Session {
 }
 
 impl Project {
+    /// Collect placement pins once. Keep derived browser rows out of the pin comparisons and
+    /// isolate the two synchronous import operations from each other and from ordinary review.
+    pub(in crate::library::sources) async fn review_inputs<'a>(
+        &self,
+        catalog: &'a Catalog,
+        meter: &WorkMeter,
+    ) -> Result<(Inventory, std::borrow::Cow<'a, Catalog>), String> {
+        let inventory = Inventory::collect_cooperative(self, meter).await?;
+        if self.local_library.items.is_empty() {
+            return Ok((inventory, std::borrow::Cow::Borrowed(catalog)));
+        }
+        let mut pins = Inventory::default();
+        for (key, entry) in &inventory.entries {
+            meter.charge(1).await;
+            pins.entries.insert(key.clone(), Entry { item: entry.item.clone(), used_by: BTreeSet::new() });
+        }
+        for (library, name) in &inventory.imported_collections {
+            meter.charge(1).await;
+            pins.imported_collections.insert(library.clone(), *name);
+        }
+        // Browser grouping and catalog conflict rebuilding are indivisible. Consume the
+        // whole step for each, so cancellation is observed between them even on small imports.
+        meter.charge(usize::MAX).await;
+        let browser = inventory.with_browser_records(self)?;
+        meter.charge(usize::MAX).await;
+        let overlay = browser.draft_catalog(catalog);
+        Ok((pins, std::borrow::Cow::Owned(overlay)))
+    }
+
     /// Supply project revisions to the existing review workflow without registering a source.
     pub(crate) fn library_updates<'a>(&self, catalog: &'a Catalog) -> Result<std::borrow::Cow<'a, Catalog>, String> {
         if self.local_library.items.is_empty() {

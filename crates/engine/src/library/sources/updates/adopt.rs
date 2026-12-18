@@ -109,7 +109,8 @@ pub struct AdoptionPreparation {
 }
 
 impl AdoptionPreparation {
-    /// Run at most `budget` work units. The owner never gets a publishable result after cancel.
+    /// Poll with a work-unit budget, not a time limit. An indivisible operation such as an
+    /// imported catalog rebuild can exceed the budget. Cancellation prevents publication.
     pub fn step(&mut self, budget: usize, cancel: &AtomicBool) -> Poll<Result<PreparedAdoption, CommandError>> {
         let canceled = || CommandError::Unavailable("Library adoption preparation canceled.".into());
         if cancel.load(Ordering::Relaxed) {
@@ -326,8 +327,8 @@ impl AdoptionJob {
 /// entire batch if a selection cannot be adopted, if its final project pins disagree, or if the
 /// post-edit project would exceed native save document-count or byte limits.
 async fn prepare_project(project: &Project, catalog: &Catalog, ids: &[u64], meter: &WorkMeter) -> Result<(Arc<Project>, Vec<Value>, String), String> {
-    let catalog = &*project.library_updates(catalog)?;
-    let inventory = Inventory::collect_cooperative(project, meter).await?;
+    let (inventory, overlay) = project.review_inputs(catalog, meter).await?;
+    let catalog = overlay.as_ref();
     let mut replacements = BTreeMap::new();
     let mut changes = Vec::with_capacity(ids.len());
     let mut digest = Sha256::new();
@@ -473,7 +474,7 @@ async fn prepare_project(project: &Project, catalog: &Catalog, ids: &[u64], mete
     drop(inventory);
     let candidate = Arc::new(candidate);
     Inventory::collect_cooperative(&candidate, meter).await?;
-    // Verify exact native save document count (4,096) and byte limits (16 MiB/doc, 48 MiB total)
+    // Verify native save limits (MAX_DOCUMENTS, MAX_DOCUMENT_BYTES and MAX_DOCUMENTS_BYTES)
     // incrementally so Preview and Apply agree and never publish an unsavable project.
     let mut encoder = crate::persistence::DocumentsEncoder::new(candidate.clone());
     loop {

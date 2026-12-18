@@ -95,6 +95,7 @@ impl Inventory {
     pub(super) async fn collect_cooperative(project: &Project, meter: &WorkMeter) -> Result<Self, String> {
         let mut inventory = Self::default();
         for library in project.local_library.owned_libraries() {
+            meter.charge(1).await;
             inventory.imported_collections.insert(library.to_owned(), "KiCad import");
         }
         for component in project.components() {
@@ -155,7 +156,11 @@ impl Inventory {
     /// # Errors
     /// Returns the inventory error if saved definitions conflict.
     pub fn for_browser(project: &Project) -> Result<Self, String> {
-        let mut inventory = Self::from_project(project)?;
+        Self::from_project(project)?.with_browser_records(project)
+    }
+
+    fn with_browser_records(self, project: &Project) -> Result<Self, String> {
+        let mut inventory = self;
         let mut library = "kicad-import".to_owned();
         let mut suffix = 0;
         while inventory.entries.keys().any(|key| key.library == library) {

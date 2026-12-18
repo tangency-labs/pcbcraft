@@ -1774,6 +1774,16 @@ fn local_edits_do_not_supply_a_removed_native_source_or_take_external_part_revis
         crate::part_authoring::Record::new_part(Reference { library: symbol.library.clone(), id: symbol.id.clone(), revision: symbol.revision })
             .unwrap();
     let local = session.save_import_item(project.id(), session.revision(), None, Kind::Part, serde_json::to_value(draft).unwrap()).unwrap();
+    // Even a small local library gives the browser cancellation points before grouping
+    // imported rows and before rebuilding the overlay's conflict index.
+    let state = AdoptionState::capture(&session);
+    let cancel = AtomicBool::new(false);
+    let mut job = session.prepare_library_adoption(AVAILABLE_REVISIONS, json!({})).unwrap().into_preparation();
+    assert!(job.step(adopt::WORK_BUDGET, &cancel).is_pending());
+    assert!(job.step(adopt::WORK_BUDGET, &cancel).is_pending());
+    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(matches!(job.step(adopt::WORK_BUDGET, &cancel), std::task::Poll::Ready(Err(CommandError::Unavailable(_)))));
+    state.assert_unchanged(&session);
     let report = session.execute(AVAILABLE_REVISIONS, &json!({})).unwrap();
     let native = report["instances"]
         .as_array()

@@ -719,6 +719,22 @@ pub fn call_editor_with_package_commit_timed(
     call_editor_with_commit_limit_timed(editor, request, MAX_REPLY_BYTES, timing, authorize)
 }
 
+fn dispatch_adoption(
+    editor: &mut dyn Editor,
+    id: &str,
+    params: &Value,
+    check_size: impl FnOnce(&Value) -> Result<(), Failure>,
+    authorize: impl FnOnce() -> Result<(), Failure>,
+) -> Result<Value, Failure> {
+    check_deferred_version(id, params)?;
+    let prepared = editor.session().prepare_library_adoption(id, params["params"].clone())?.run(&std::sync::atomic::AtomicBool::new(false))?;
+    check_size(prepared.report())?;
+    if id == AVAILABLE_REVISIONS {
+        return editor.session().commit_library_adoption(prepared, || Ok(()));
+    }
+    editor.session().commit_library_adoption(prepared, authorize)
+}
+
 /// Answer one live request by its method: the command catalog, project and editor inspection, or
 /// one command. `engine.execute` refuses headless-only commands and those the editor has
 /// disabled, then runs the rest through the editor session, the window or the UI queue.
@@ -728,7 +744,7 @@ pub fn call_editor_with_package_commit_timed(
 /// beyond it they fail and leave the project as it was. The netlist, Specctra and IPC-2581
 /// exports and the netlist comparison fail with their own message when their file is too large for
 /// a live reply. An unknown method is an invalid request.
-fn call_editor_with_commit_limit(
+pub(crate) fn call_editor_with_commit_limit(
     editor: &mut dyn Editor,
     request: &Value,
     reply_limit: usize,
@@ -804,14 +820,8 @@ fn call_editor_with_commit_limit(
                 });
             }
             if matches!(id, AVAILABLE_REVISIONS | PREVIEW_ADOPTION | APPLY_ADOPTION) {
-                check_deferred_version(id, params)?;
-                let prepared =
-                    editor.session().prepare_library_adoption(id, params["params"].clone())?.run(&std::sync::atomic::AtomicBool::new(false))?;
-                check_library_adoption_reply_size(request, prepared.report(), reply_limit)?;
-                if id == AVAILABLE_REVISIONS {
-                    return editor.session().commit_library_adoption(prepared, || Ok(()));
-                }
-                return editor.session().commit_library_adoption(prepared, authorize);
+                let check_size = |report: &Value| check_library_adoption_reply_size(request, report, reply_limit);
+                return dispatch_adoption(editor, id, params, check_size, authorize);
             }
             if id == pcbcraft_engine::PREVIEW_BOARD_SETUP {
                 check_deferred_version(id, params)?;
@@ -874,7 +884,7 @@ fn call_editor_with_commit_limit(
 
 /// Timed counterpart to [`call_editor_with_commit_limit`] used only when live timing is active.
 #[cfg(not(target_arch = "wasm32"))]
-fn call_editor_with_commit_limit_timed(
+pub(crate) fn call_editor_with_commit_limit_timed(
     editor: &mut dyn Editor,
     request: &Value,
     reply_limit: usize,
@@ -971,6 +981,20 @@ fn call_editor_with_commit_limit_timed(
                     return result.map_err(Failure::from);
                 }
                 timing.execute_ns = timing.execute_ns.saturating_add(elapsed_ns(exec_start));
+            } else if matches!(id, AVAILABLE_REVISIONS | PREVIEW_ADOPTION | APPLY_ADOPTION) {
+                timing.editor_dispatch_ns = timing.editor_dispatch_ns.saturating_add(elapsed_ns(dispatch_start));
+                let exec_start = Instant::now();
+                let mut size_ns = 0;
+                let check_size = |report: &Value| {
+                    let start = Instant::now();
+                    let checked = check_library_adoption_reply_size(request, report, reply_limit);
+                    size_ns = elapsed_ns(start);
+                    checked
+                };
+                let result = dispatch_adoption(editor, id, params, check_size, authorize);
+                timing.execute_ns = timing.execute_ns.saturating_add(elapsed_ns(exec_start).saturating_sub(size_ns));
+                timing.reply_size_check_ns = timing.reply_size_check_ns.saturating_add(size_ns);
+                return result;
             } else if id == pcbcraft_engine::COMPLETE_PACKAGES {
                 if let Err(error) = check_deferred_version(id, params) {
                     timing.editor_dispatch_ns = timing.editor_dispatch_ns.saturating_add(elapsed_ns(dispatch_start));

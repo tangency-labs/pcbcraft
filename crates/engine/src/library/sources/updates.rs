@@ -26,8 +26,8 @@ pub(super) struct RootReport<'a> {
 /// owning part, not independently replaceable dependencies. Symbol-only instances also expose
 /// their standalone footprint choice. No project, history or source registration is changed.
 pub(super) async fn inspect_cooperative(project: &Project, catalog: &Catalog, revision: u64, meter: &WorkMeter) -> Result<Value, String> {
-    let catalog = &*project.library_updates(catalog)?;
-    let inventory = Inventory::collect_cooperative(project, meter).await?;
+    let (inventory, overlay) = project.review_inputs(catalog, meter).await?;
+    let catalog = overlay.as_ref();
     let mut reports: BTreeMap<Key, Value> = BTreeMap::new();
     let mut instances = Vec::new();
     let mut outdated = Vec::new();

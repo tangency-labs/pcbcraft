@@ -3865,7 +3865,9 @@ impl DocumentsEncoder {
                             super::assets::check_references(&fp, &p.asset_payloads)?;
                             self.footprint_steps.extend(super::assets::footprint_steps(&fp).cloned());
                         }
-                        self.documents.insert(LOCAL_LIBRARY_PATH.into(), p.local_library.encode()?);
+                        let bytes = p.local_library.encode()?;
+                        self.metered_bytes = self.metered_bytes.saturating_add(bytes.len());
+                        self.documents.insert(LOCAL_LIBRARY_PATH.into(), bytes);
                     }
                     if !p.lifecycle.is_empty() {
                         let bytes = p.lifecycle.encode()?;
@@ -3874,19 +3876,20 @@ impl DocumentsEncoder {
                     }
                     crate::board::assembly::variants::validate(p.assembly_variants())?;
                     for variant in p.assembly_variants() {
-                        self.documents.insert(variant_path(variant.id), variant.encode()?);
+                        let bytes = variant.encode()?;
+                        self.metered_bytes = self.metered_bytes.saturating_add(bytes.len());
+                        self.documents.insert(variant_path(variant.id), bytes);
                     }
                     self.header.has_pinned_models |= substitutes_pin_models(p);
                     if !p.simulation_setups.is_empty() {
                         p.validate_simulation_setups()?;
-                        self.documents.insert(
-                            SIMULATION_SETUP_PATH.into(),
-                            serde_json::to_vec_pretty(&SimulationSetupDocument {
-                                format: SIMULATION_SETUP_FORMAT.into(),
-                                sheets: p.simulation_setups.as_ref().clone(),
-                            })
-                            .map_err(|error| error.to_string())?,
-                        );
+                        let bytes = serde_json::to_vec_pretty(&SimulationSetupDocument {
+                            format: SIMULATION_SETUP_FORMAT.into(),
+                            sheets: p.simulation_setups.as_ref().clone(),
+                        })
+                        .map_err(|error| error.to_string())?;
+                        self.metered_bytes = self.metered_bytes.saturating_add(bytes.len());
+                        self.documents.insert(SIMULATION_SETUP_PATH.into(), bytes);
                     }
                     let format = project_write_format_for(&EnvelopeNeeds {
                         variants: !p.assembly_variants().is_empty(),
