@@ -6,11 +6,13 @@ another project as an independent copy.
 
 ## Format and offline portability
 
-`schematic.capture_block` serializes a versioned UTF-8 JSON envelope (`format: "pcbcraft-block/1"`,
-bounded to 8 MiB) containing:
+`schematic.capture_block` writes a standalone UTF-8 JSON document of at most
+8 MiB. The `format` field (`"pcbcraft-block/1"`) identifies both the document
+kind and the format version. This is not a `pcbcraft-library-item` envelope;
+there is no separate `kind` field. The other required fields are:
 
 - `id`: block UUID
-- `revision`: positive integer block revision
+- `revision`: positive integer block revision, starting at 1
 - `name`: canonical display name
 - `root_sheet`: root sheet UUID inside the embedded native documents
 - `anchor`: integer-nanometre placement anchor (`x_nm`, `y_nm`)
@@ -52,10 +54,11 @@ and package choice.
   identities.
 - Capturing a partial subset of a multi-unit component is refused: all placed
   units of each captured part must be included.
-- Capturing a component whose assigned footprint or selected native part
-  references a project-owned packaged footprint asset (`storage: "packaged"`) is
-  refused because `.pcblock` is a standalone UTF-8 JSON document without binary
-  asset payloads.
+- If a component's assigned footprint or a retained part variant references a
+  project-owned packaged asset (`storage: "packaged"`), capture refuses the
+  entire sheet subtree or selection rather than saving an incomplete block.
+  You can still save a selection that excludes that component. This restriction
+  applies only to blocks; ordinary Copy, Cut and Paste are unchanged.
 - Capture removes body model `source_path` values from assigned footprints and
   selected part variants. Models with a library-relative asset keep that asset
   and their transforms. Path-only models are omitted because they have no
