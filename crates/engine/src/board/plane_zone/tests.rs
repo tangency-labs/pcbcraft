@@ -1424,7 +1424,8 @@ fn tied_plane_refuses_outline_reshaping_and_keeps_tie_on_layer_copies() {
         reshape::{COPY_ZONE, MERGE_ZONES, SPLIT_ZONE, SUBTRACT_FROM_ZONE},
     };
 
-    let (mut s, front, back, net) = fixture();
+    let (mut s, front, net, _) = fixture();
+    let back = copper_layers(&s)[1];
     let board = view(&s).target.board;
     drawing(&mut s, &STOCK, true);
 
