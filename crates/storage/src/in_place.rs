@@ -291,7 +291,7 @@ fn open_folder(root: &Path) -> Result<(Arc<Project>, Baseline), String> {
 /// is compared again, and the new file is renamed over it. A held lock, a changed or missing
 /// archive or a failed write is an error and leaves the old archive in place.
 pub fn replace_archive(path: &Path, expected: &[u8], bytes: &[u8]) -> Result<(), String> {
-    publish(path, Some(expected), bytes, &mut |_| Ok(()))
+    publish(path, Some(expected), bytes, false, &mut |_| Ok(())).map(|_| ())
 }
 
 /// Publish `snapshot` at a new `path`, which must not hold a project yet: a `.pc` archive for
