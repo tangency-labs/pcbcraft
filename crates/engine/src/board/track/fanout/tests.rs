@@ -701,14 +701,12 @@ fn escape_pads_reserves_native_bytes_in_order() {
 }
 
 /// Simulate retained non-board bytes using individually valid payloads rather than
-/// constructing a full library. The unchanged folder fits exactly, but no track fits.
-#[test]
-fn escape_pads_checks_aggregate_bytes_before_publication() {
+/// constructing a full library. Leave the requested headroom for routing.
+fn fill_escape_folder(s: &mut Session, headroom: usize) {
     use crate::persistence::{MAX_DOCUMENTS_BYTES, assets, check_documents_size, encode_documents};
     use std::sync::Arc;
-    let (mut s, footprints) = decoupling_board();
     let mut snapshot = s.snapshot().unwrap();
-    let mut remaining = MAX_DOCUMENTS_BYTES - encode_documents(snapshot.clone()).unwrap().values().map(Vec::len).sum::<usize>();
+    let mut remaining = MAX_DOCUMENTS_BYTES - headroom - encode_documents(snapshot.clone()).unwrap().values().map(Vec::len).sum::<usize>();
     let payloads = Arc::make_mut(&mut Arc::make_mut(&mut snapshot).asset_payloads);
     while remaining > 0 {
         let count = remaining.min(assets::MAX_ASSET_BYTES);
@@ -719,16 +717,64 @@ fn escape_pads_checks_aggregate_bytes_before_publication() {
     }
     check_documents_size(snapshot.clone()).unwrap();
     s.open_snapshot(snapshot);
+}
+
+/// The unchanged folder fits exactly, but no track fits.
+#[test]
+fn escape_pads_checks_aggregate_bytes_before_publication() {
+    use std::sync::Arc;
+    let (mut s, footprints) = decoupling_board();
+    fill_escape_folder(&mut s, 0);
     let before = s.snapshot().unwrap();
     let revision = s.revision();
     for dry_run in [true, false] {
         let params = json!({"board":board(&s),"pads":[{"footprint":footprints[0],"pad":"2"}],"direction":"right","dry_run":dry_run,"expected_revision":revision});
-        let error = s.execute(ESCAPE_PADS, &params).unwrap_err();
-        assert!(error.to_string().contains("total size limit"), "{error}");
+        let report = s.execute(ESCAPE_PADS, &params).unwrap();
+        let refused = &report["escape"]["refused"][0];
+        assert_eq!(refused["reason"], "capacity", "{report}");
+        assert!(refused["message"].as_str().unwrap().contains("total size limit"));
+        assert_eq!(report["escape"]["applied"], false);
         assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
         assert_eq!(s.revision(), revision);
         assert!(!s.next_undo_is_authored());
     }
+}
+
+/// A rejected dogbone spends nothing. The first surface pick fits exactly, the next does not.
+#[test]
+fn escape_pads_reserves_aggregate_bytes_in_order() {
+    use crate::persistence::{MAX_DOCUMENTS_BYTES, encode_documents};
+    let (mut s, footprints) = decoupling_board();
+    let pads = json!([{"footprint":footprints[0],"pad":"1"},{"footprint":footprints[1],"pad":"2"},{"footprint":footprints[0],"pad":"2"}]);
+    let bytes = |s: &Session| encode_documents(s.snapshot().unwrap()).unwrap().values().map(Vec::len).sum::<usize>();
+    let b = board(&s);
+    let before = bytes(&s);
+    run(&mut s, ESCAPE_PADS, json!({"board":b,"pads":[pads[1]],"direction":"right"}));
+    let delta = bytes(&s) - before;
+    s.apply("edit.undo", &Value::Null).unwrap();
+    fill_escape_folder(&mut s, delta);
+    let revision = s.revision();
+    let mut params = json!({"board":b,"pads":pads,"direction":"right","dry_run":true,"all_or_nothing":false});
+    let preview = run(&mut s, ESCAPE_PADS, params.clone());
+    assert_eq!(preview["escape"]["escaped"][0]["pad"], pads[1], "{preview}");
+    for (index, pick) in [0, 2].into_iter().enumerate() {
+        let refused = &preview["escape"]["refused"][index];
+        assert_eq!(refused["pad"], pads[pick], "{preview}");
+        assert_eq!(refused["reason"], "capacity");
+    }
+    params["dry_run"] = json!(false);
+    params["all_or_nothing"] = json!(true);
+    let atomic = run(&mut s, ESCAPE_PADS, params.clone());
+    assert_eq!(atomic["escape"]["applied"], false);
+    assert_eq!(s.revision(), revision);
+    assert!(!s.next_undo_is_authored());
+    params["all_or_nothing"] = json!(false);
+    let applied = run(&mut s, ESCAPE_PADS, params);
+    assert_eq!(applied["escape"]["refused"], preview["escape"]["refused"]);
+    assert_eq!(bytes(&s), MAX_DOCUMENTS_BYTES);
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert!(view(&s).tracks().is_empty());
+    assert!(!s.next_undo_is_authored());
 }
 
 /// A full via table refuses only the dogbone; the surface pick still applies once.

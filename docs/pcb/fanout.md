@@ -143,8 +143,10 @@ occupies space before the next pick is planned. The planner also checks and
 reserves one track width of onward travel for later picks in this batch. This
 extra clearance probe is not drawn. Supplied via dimensions must always be in
 range. The drill-to-diameter and design-rule checks run only when the planner
-tries a via. Picks exceeding track, via or board document capacity are refused
-in order.
+tries a via. The planner reserves track and via slots, board file bytes and
+project document bytes in pick order. If a candidate exceeds a byte limit,
+the planner tries alternatives before reporting `capacity` for that pick.
+A refused pick leaves the remaining space available to later picks.
 `direction`, `max_reach_nm`,
 `width_nm` and via sizes work as above; reach limits the extra distance to
 leave the array or place the via, not the exit track. Surface reach is measured

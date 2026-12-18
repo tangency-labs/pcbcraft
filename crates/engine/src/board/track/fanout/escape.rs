@@ -94,7 +94,7 @@ impl Planner<'_> {
         footprint: &str,
         number: &str,
         (tracks, vias): (usize, usize),
-        size: &mut crate::persistence::BoardSizeCheck,
+        size: &mut crate::persistence::RouteBudget,
     ) -> Result<Result<Escaped, Value>, CommandError> {
         let refuse = |reason: &str, message: String| Ok(Err(json!({"reason":reason,"message":message})));
         let name = format!("{footprint}:{number}");
@@ -519,7 +519,7 @@ fn extent_along(bounds: [f64; 4], center: Point, unit: [f64; 2]) -> f64 {
 /// board. Earlier accepted escapes are obstacles for later pads. A preview validates
 /// the same candidate as apply; the shared job discards it before publication.
 pub(super) async fn prepare(
-    project: &Project,
+    project: &Arc<Project>,
     target: BoardTarget,
     query: &ClearanceQuery,
     params: &Value,
@@ -535,10 +535,15 @@ pub(super) async fn prepare(
     let mut escaped = Vec::new();
     let mut refused = Vec::new();
     let mut counts = (project.board.tracks.len(), project.board.vias.len());
-    let mut size = crate::persistence::BoardSizeCheck::new(false);
-    while !size.step(project, 1).map_err(CommandError::InvalidParams)? {
-        yield_unit().await;
-    }
+    let mut size = {
+        let mut probe = Box::new(crate::persistence::RouteProbe::new(project.clone()));
+        loop {
+            if let Some(budget) = probe.step(1).map_err(CommandError::InvalidParams)? {
+                break budget;
+            }
+            yield_unit().await;
+        }
+    };
     for (footprint, number) in &request.pads {
         yield_unit().await;
         match planner.escape(view, &request, footprint, number, counts, &mut size).await? {
@@ -610,7 +615,7 @@ pub(super) async fn prepare(
         }
     }
     validate(project, &mut tracks, &mut vias).map_err(CommandError::InvalidParams)?;
-    let mut next = project.clone();
+    let mut next = project.as_ref().clone();
     let board = std::sync::Arc::make_mut(&mut next.board);
     board.tracks = tracks;
     board.vias = vias;
