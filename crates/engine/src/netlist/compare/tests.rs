@@ -643,3 +643,125 @@ fn report_budget_counts_escaping_and_shares_rows() {
     assert!(compare_with_budget(&design, &found, 4_096, 2).is_ok());
     assert!(matches!(compare_with_budget(&design, &found, 4_096, 1), Err(CommandError::Unavailable(_))));
 }
+
+/// Add a copy of R2 to `design` with terminal 1 on the net at `joined` and terminal 2 on a new
+/// net, as a design changed after the file was exported would list it. Returns the new part ID.
+fn add_part(design: &mut Netlist, r2: &str, joined: usize) -> &'static str {
+    let mut part = design.components.iter().find(|component| component.id == r2).unwrap().clone();
+    part.id = "component-99".into();
+    part.units = Vec::new();
+    design.components.push(part);
+    let terminal = |number: &str| crate::netlist::TerminalRef { part: "component-99".into(), terminal: number.into() };
+    design.nets[joined].terminals.push(terminal("1"));
+    design.nets.push(Net { id: Some(uuid::Uuid::from_u128(99)), name: "NEW".into(), names: vec!["NEW".into()], terminals: vec![terminal("2")] });
+    "component-99"
+}
+
+/// Done test: a part added to the design after the file was exported is reported with the
+/// existing net (GND here) that gained its terminal, besides the part and the new net.
+#[test]
+fn an_added_part_shows_the_existing_net_it_joins() {
+    let Fixture { session, r2, .. } = fixture();
+    let file = session.project().unwrap().netlist().unwrap().netlist;
+    let mut design = file.clone();
+    design.nets[0].name = "GND".into();
+    let mut file = file;
+    file.nets[0].name = "GND".into();
+    let part = add_part(&mut design, &r2, 0);
+    let result = compare(&design, &file).unwrap();
+    assert_eq!(result.differences.iter().map(|d| d.kind).collect::<Vec<_>>(), vec![Kind::PartMissing, Kind::NetMissing]);
+    assert_eq!(result.net_changes, vec![NetChange { expected_net: 0, found_net: 0, gained: vec![Address { part, terminal: "1" }], lost: vec![] }]);
+    let report = serde_json::to_value(&result).unwrap();
+    assert_eq!(report["net_changes"], json!([{"expected_net":0,"found_net":0,"gained":[{"part":part,"terminal":"1"}],"lost":[]}]));
+}
+
+/// Done test: a part removed from the design is reported with the existing net that lost its
+/// terminal, besides the part and the net only the file has.
+#[test]
+fn a_removed_part_shows_the_existing_net_it_leaves() {
+    let Fixture { session, r2, .. } = fixture();
+    let design = session.project().unwrap().netlist().unwrap().netlist;
+    let mut file = design.clone();
+    let part = add_part(&mut file, &r2, 1);
+    let result = compare(&design, &file).unwrap();
+    assert_eq!(result.differences.iter().map(|d| d.kind).collect::<Vec<_>>(), vec![Kind::PartExtra, Kind::NetExtra]);
+    assert_eq!(result.net_changes, vec![NetChange { expected_net: 1, found_net: 1, gained: vec![], lost: vec![Address { part, terminal: "1" }] }]);
+}
+
+/// Through the command: a file without R2 reports the design net that has R2.1 as gaining it,
+/// and a terminal moved between nets appears as a loss on one net and a gain on the other.
+/// Unchanged nets are not listed, and a matching file has no net changes.
+#[test]
+fn net_changes_list_only_nets_whose_members_differ() {
+    let Fixture { mut session, u1, r2, .. } = fixture();
+    let text = exported(&mut session);
+    assert_eq!(run(&mut session, &text)["net_changes"], json!([]));
+    let original: Value = serde_json::from_str(&text).unwrap();
+
+    let mut without = original.clone();
+    without["components"].as_array_mut().unwrap().retain(|component| component["id"] != r2.as_str());
+    for net in without["nets"].as_array_mut().unwrap() {
+        net["terminals"].as_array_mut().unwrap().retain(|t| t["part"] != r2.as_str());
+    }
+    without["unconnected"].as_array_mut().unwrap().retain(|t| t["part"] != r2.as_str());
+    let result = run(&mut session, &without.to_string());
+    let net = net_of(&original, &r2, "1");
+    assert_eq!(result["net_changes"], json!([{"expected_net":net,"found_net":net,"gained":[{"part":r2,"terminal":"1"}],"lost":[]}]));
+
+    let (from, to) = (net_of(&original, &u1, "2"), net_of(&original, &u1, "1"));
+    let mut moved = original.clone();
+    move_terminal(&mut moved, &u1, "2", to);
+    let result = run(&mut session, &moved.to_string());
+    let gained = json!({"expected_net":from,"found_net":from,"gained":[{"part":u1,"terminal":"2"}],"lost":[]});
+    let lost = json!({"expected_net":to,"found_net":to,"gained":[],"lost":[{"part":u1,"terminal":"2"}]});
+    let expected = if from < to { json!([gained, lost]) } else { json!([lost, gained]) };
+    assert_eq!(result["net_changes"], expected);
+}
+
+/// Done test: a renamed net stays a rename note and is not also reported as gaining or losing
+/// terminals, with or without persistent IDs; renamed while gaining a part's terminal, only
+/// that terminal is listed.
+#[test]
+fn a_renamed_net_is_not_a_membership_change() {
+    let Fixture { mut session, r2, .. } = fixture();
+    let text = exported(&mut session);
+    let mut renamed: Value = serde_json::from_str(&text).unwrap();
+    renamed["nets"][1]["name"] = json!("RENAMED");
+    renamed["nets"][1]["names"] = json!(["RENAMED"]);
+    let result = run(&mut session, &renamed.to_string());
+    assert_eq!(kinds(&result["notes"]), vec!["net_renamed", "net_renamed"]);
+    assert_eq!(result["net_changes"], json!([]));
+    for net in renamed["nets"].as_array_mut().unwrap() {
+        net["id"] = Value::Null;
+    }
+    let result = run(&mut session, &renamed.to_string());
+    assert_eq!(result["differences"], json!([]));
+    assert_eq!(result["net_changes"], json!([]));
+
+    let file = session.project().unwrap().netlist().unwrap().netlist;
+    let mut design = file.clone();
+    let part = add_part(&mut design, &r2, 1);
+    let mut file = file;
+    file.nets[1].name = "RENAMED".into();
+    let result = compare(&design, &file).unwrap();
+    assert_eq!(result.notes.iter().map(|n| n.kind).collect::<Vec<_>>(), vec![Kind::NetRenamed]);
+    assert_eq!(result.net_changes, vec![NetChange { expected_net: 1, found_net: 1, gained: vec![Address { part, terminal: "1" }], lost: vec![] }]);
+}
+
+/// Net changes share the report's row and byte budgets: an added part costs a part row, a net
+/// row and the net-change entry, and the entry's encoded bytes are charged before it is kept.
+#[test]
+fn net_changes_count_toward_the_report_budget() {
+    let Fixture { session, r2, .. } = fixture();
+    let file = session.project().unwrap().netlist().unwrap().netlist;
+    let mut design = file.clone();
+    add_part(&mut design, &r2, 0);
+    let report = compare_with_budget(&design, &file, 4_096, 3).unwrap();
+    assert_eq!((report.differences.len(), report.net_changes.len()), (2, 1));
+    assert!(matches!(compare_with_budget(&design, &file, 4_096, 2), Err(CommandError::Unavailable(_))));
+    let bytes: usize = report.differences.iter().map(|row| serde_json::to_vec(row).unwrap().len() + 1).sum::<usize>()
+        + serde_json::to_vec(&report.net_changes[0]).unwrap().len()
+        + 1;
+    assert!(compare_with_budget(&design, &file, bytes, 3).is_ok());
+    assert!(matches!(compare_with_budget(&design, &file, bytes - 1, 3), Err(CommandError::Unavailable(_))));
+}

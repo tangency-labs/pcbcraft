@@ -1,7 +1,15 @@
 # 3D model records, bindings and frames
 
-**Status: proposed contract.** Nothing on this page is implemented yet. No
-command, panel, codec or saved project uses a model record. This page settles the
+**Status: proposed contract, partly implemented.** The engine reads, validates
+and canonically writes `pcbcraft-model/1` records, and native library folders and
+bundles load them from `models/*.json` as their own item kind (`model` in
+`library.search`). Part packages bind them in `pcbcraft-part/7`, set in the
+part form with an alignment or as no body. Model import reads a STEP file, checks
+every solid, and publishes the record with its asset `models/assets/<sha256>.step`
+(`library.prepare_model_import`, `app.library_import_model`). A project pins
+each loaded record that its parts' packages bind, and `project.set_model_storage`
+links or embeds them. `pcb.inspect_model_states` reports the [state](#model-states)
+of each placed footprint through MCP; no panel shows it yet. This page settles the
 shared contract for [#86](https://github.com/tangency-labs/pcbcraft/issues/86)
 so that later slices can build on it: the standalone 3D view, STEP export, the
 board solid and `board/1` for the Craft bridge
@@ -102,8 +110,8 @@ A model binds to a **package variant** of a part definition, not to the part as 
 whole and not to a footprint: one footprint serves many parts with different
 bodies, and one part can have several packages. The proposed `pcbcraft-part/7`
 adds an optional `model` field to each `packages.<variant>` record in
-[format 6](../libraries/part-schema.md#formats-and-implementation). The new
-part schema and codec arrive with the implementation slice.
+[format 6](../libraries/part-schema.md#formats-and-implementation). Its schema is
+[part-v7.schema.json](../schemas/part-v7.schema.json).
 
 Format 7 preserves format 6's descriptive metadata, optional terminal ratings,
 and [optional drawings](../libraries/part-schema.md#optional-drawings-and-compatibility).
@@ -111,6 +119,9 @@ A footprint-only part can carry a model binding with no `symbol` and an empty
 `mapping` on each package. When `terminal_ratings` is present, it must be
 nonempty and refer to terminals on the exact symbol under the existing rules.
 
+- **Writers today.** Format 6 is still current. A draft uses format 7 while a
+  package has a binding, including `no_body`, and returns to format 6 when the
+  last binding is removed. The rules below apply once format 7 becomes current.
 - **Writers.** Once format 7 is current, new generic part drafts and published
   revisions use it whether or not they contain a model binding, supply ranges,
   or descriptive metadata. Removing the last binding omits its `model` field.
@@ -125,7 +136,6 @@ nonempty and refer to terminals on the exact symbol under the existing rules.
   "kind": "library",
   "definition": { "library": "basic-components", "id": "sot-23", "revision": 1 },
   "alignment": {
-    "offset": { "x_nm": 0, "y_nm": 0, "z_nm": 0 },
     "rotation_mdeg": { "x": 0, "y": 0, "z": 90000 }
   }
 }
@@ -148,7 +158,9 @@ nonempty and refer to terminals on the exact symbol under the existing rules.
   Projects adopt it explicitly, as for any part revision.
 - **Part form.** The binding fills the model slot that
   [#309](https://github.com/tangency-labs/pcbcraft/issues/309) reserves on each
-  package row.
+  package row, under Package details. Publication requires the bound record to
+  be loaded. A binding whose record later goes missing is kept as authored, for
+  the `record_missing` state to report.
 
 A per-manufacturer-part override (the same footprint with a different body for
 each MPN) and models for symbol-only instances with a directly assigned footprint
@@ -246,9 +258,21 @@ assets/<sha256>.step                             # Embed only
 - **Embed** stores the bytes once per hash under `assets/`, and the `.pc`
   manifest's reserved `assets` list names each one with its path, size and
   SHA-256.
-- **Mode.** A project-level default with an override for each model. Switching
-  mode keeps the record identity and the alignment. Caching a linked model never
-  changes the mode or marks the project changed.
+- **Mode.** A project-level default with an override for each model, saved in
+  `project.json` as `model_storage` under `pcbcraft-project/72` and keyed by exact
+  model identity. Link is the default and is never stored, and an override equal
+  to the default is omitted. Switching mode keeps the record identity and the
+  alignment. Caching a linked model never changes the mode or marks the project
+  changed.
+- **Explicit choice.** When redistribution, missing or changed bytes, or the size
+  limits prevent a model left in Embed from being embedded, the mode edit is refused
+  and names each such model with its reason. Keeping one linked is a `link` choice
+  for it in the same edit; with an Embed default that choice is saved. An edit that
+  places a part is not refused for its model, since a model never blocks electrical
+  editing: a new model that cannot be embedded stays Embed without bytes, and the
+  edit warns with the model and the reason in the editor and in the MCP reply.
+- **Asset path.** A project model asset is `assets/<sha256>.step`. Existing
+  project assets without an extension keep their paths.
 - **Integrity.** Bytes whose SHA-256 or size differ from the record are rejected,
   never substituted.
 - **Git.** An unchanged save changes no bytes. Asset files are immutable; they
@@ -256,10 +280,11 @@ assets/<sha256>.step                             # Embed only
 
 ### Packed projects
 
-Today a [`.pc` manifest](../formats/native-project-storage.md#packed-projects-and-manifests)
-must have an empty `assets` list, and any missing file or digest mismatch fails
-the open. The storage slice adds asset support in a new container format,
-`pcbcraft-container/4`, and keeps the two kinds of entry apart:
+A [`.pc` manifest](../formats/native-project-storage.md#packed-projects-and-manifests)
+with a pinned model record or an embedded model asset uses
+`pcbcraft-container/4`; archives without model entries stay
+`pcbcraft-container/3` and keep their bytes on an unchanged save. Container/4
+keeps the two kinds of entry apart:
 
 - **Other documents stay strict.** Every other `parts` entry keeps the current
   rules, and an unlisted file still fails the open.
@@ -284,8 +309,14 @@ the open. The storage slice adds asset support in a new container format,
   Records and bindings always stay, and the save notice names each asset it
   left out.
 
-How embedded assets count against the packed-project size limits is settled by
-the storage slice.
+Embedded model assets count apart from the documents and other assets: at most
+64 MiB each and 256 MiB together, in a packed file of at most 512 MiB. The JSON
+document set keeps its 48 MiB limit and other assets their 24 MiB limit. ZIP
+reads are bounded per entry and in total by the same limits before decompression.
+
+Implemented so far: Embed, the mode, the asset path, the limits and container/4
+dropping a missing or changed listed model record or asset on open. The model
+states and the notices that name each dropped file come with the 3D view.
 
 ## Model states
 
@@ -307,6 +338,17 @@ they are mutually exclusive:
 
 A partial read is never used: if any solid is refused, the model is
 `unreadable` and contributes no body.
+
+`pcb.inspect_model_states` reports these states for one board, in board order:
+each row names the footprint, its component and reference, the state, the bound
+model, the storage mode the bytes were looked for in and, when there is more to
+say, the reason, such as each refused entity. A footprint follows its component's
+package; a board-only placement is `unbound`. The editor only classifies the
+snapshot; reading library bytes, hashing them and running the STEP reader happen
+on a worker, one model at a time. The reader's verdict depends only on the exact
+bytes, so a session keeps it by SHA-256; library bytes are verified again on every
+check. An Embed model whose record does not allow redistribution is looked for in
+the libraries, as Embed leaves it linked.
 
 | Consumer | Behaviour |
 | --- | --- |
@@ -357,9 +399,36 @@ height stands in for a missing model in a mechanical output.
 ## Delivery order
 
 1. This contract and the model record schema.
-2. Engine codecs for `pcbcraft-model/1` and `pcbcraft-part/7`, and native library
-   loading of `models/`.
+2. Engine codec for `pcbcraft-model/1` and native library loading of `models/`
+   (implemented).
 3. Project pinning, link and embed, `pcbcraft-container/4` manifest assets and hash checks.
-4. Model import through a shared command and the part form slot.
+   Pinning and Link are implemented: Save writes each bound record that was loaded
+   when the part was placed, under the feature-gated `pcbcraft-project/70` header
+   (with assembly variants optional). Bindings without a pinned record keep
+   `pcbcraft-project/68` (or `pcbcraft-project/69` with assembly variants), and
+   earlier headers refuse `library/models/` documents. Under `pcbcraft-project/70`,
+   a pinned record that is missing or unreadable in the decoded documents is not
+   pinned on open; the binding stays, and the `record_missing` report comes later.
+   When no valid pinned model remains, the next save returns `project.json` to
+   `pcbcraft-project/68` (or `pcbcraft-project/69`) and leaves the bad file out;
+   while another valid pinned model remains, the next save that re-encodes the
+   documents leaves it out. Embed, the project default and per-model mode
+   (`pcbcraft-project/72`), model assets at `assets/<sha256>.step` and
+   `pcbcraft-container/4` are implemented: a container/4 archive whose manifest
+   names a missing or changed model record or asset opens without it.
+4. Binding authoring end to end: the `pcbcraft-part/7` codec and the package
+   model control, so a binding can be set, saved and reopened. Parts without a
+   binding keep saving as format 6 (implemented).
+5. Model import through a shared command (implemented: `library.prepare_model_import`
+   prepares inline STEP of up to 8 MiB without writing, and the desktop's
+   `app.library_import_model` imports up to 64 MiB by path and publishes it).
 
-The 3D view, STEP export and `board/1` follow from these.
+6. Saved STEP geometry in the desktop Parts Library Preview (implemented):
+   exact asset size/hash verification, source-frame correction, fit on selection,
+   orbit/pan/zoom/Fit, and a recoverable missing/unreadable state. See the
+   [library preview controls](../libraries/library-workspace.md#how-to-import-a-3d-model).
+
+7. The [desktop board view](../pcb/board-3d-view.md#component-models) renders
+   placed components from pinned package bindings using Link or Embed.
+   Library preview remains independent of project pinning. Project-driven
+   STEP assembly export and `board/1` integration are separate work.

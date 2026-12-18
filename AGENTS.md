@@ -8,15 +8,35 @@ descriptions consistent. Mark proposals and historical plans clearly, and
 link canonical contracts instead of duplicating their rules. Add a link from
 the relevant guide or the map when a new document needs a reading path.
 
+## Changelog and release notes
+
+Leave `CHANGELOG.md` out of routine feature, fix, and documentation PRs. Summarize
+significant changes in the PR description, including internal changes that
+affect compatibility, tooling, or maintenance. Edit `CHANGELOG.md` only when a
+maintainer explicitly requests changelog maintenance or release preparation.
+Keep each published release's notes tied to its tag and record later changes
+under `Unreleased`.
+
 ## Claiming issues
 
 Before implementing an issue, check its discussion and open PRs, then leave a
 `claimed` comment stating the scope you will work on. Follow the
 [issue claim policy](CONTRIBUTING.md#claim-the-issue-before-starting): the first
-claimant has merge priority, subject to review and verification. Coordinate with
-an existing claimant rather than starting a competing implementation; do not
-treat an unresolved or quiet claim as released without a maintainer's recorded
-decision. Comment on the issue when releasing your own claim.
+claimant has merge priority, subject to review and verification. Coordinate
+with an existing claimant before starting a separate implementation. When a
+claim goes quiet, follow the notice and response periods in the claim policy
+and wait for a maintainer to record the release on the issue before taking
+over. Comment on the issue if you release your own claim.
+
+## Re-review flagged PRs
+
+Only maintainers add `review: needs follow-up`. Before claiming new work,
+check your open PRs for the label. If a maintainer has flagged a PR, re-review
+the latest commit against unresolved review threads and CodeRabbit's review
+summary, including findings outside the diff. Address actionable findings
+within your scope and report anything that still needs a maintainer's decision.
+Summarize the fixes and verification on the PR so a maintainer can clear the
+label once the follow-up is complete.
 
 ## Opening issues
 
@@ -62,12 +82,37 @@ The project is MIT OR Apache-2.0, so code can move freely between the Craft apps
 ## How it's built
 
 - One command set: anything a person can do, MCP can do through the same internal commands.
+- When adding or changing an interactive editor control, publish stable live MCP targets for the
+  control and its actionable choices in the same PR. Reuse the shared chrome adapters and verify
+  the workflow through `ui.handles` and named input. When adding an engine command intended for
+  live use, update and verify the live MCP allowlist too.
 - No file surgery: agents never hand-edit project files to get things done.
 - Same controls as KiCad. New ideas go on top of that base, not in place of it. Don't copy KiCad's icons or artwork.
 - Project files stay friendly to Git: a save with no changes gives zero diff, and moving one part changes only that part's lines.
 - Use the shared Craft UI toolkit through `crates/chrome` for interface controls, icons, layout and styling whenever a suitable component exists. Follow the toolkit reuse workflow below before building custom chrome.
 - Copying from SolidCraft and the other MIT/Apache Craft apps is fine and encouraged. Record it in `ATTRIBUTION.md`.
 - Add or update Rust `///` doc comments for new or changed public APIs and for new or changed functions with branching logic, including private helpers. Describe behavior callers rely on, such as input constraints, errors, or state changes. Review the diff for missing or stale doc comments before opening a PR. CodeRabbit’s [Docstring Coverage check](https://docs.coderabbit.ai/pr-reviews/pre-merge-checks) targets 80% of eligible functions touched by the diff.
+
+## Diagnostic logging
+
+When changing a workflow that can stall, fail silently or finish after a client
+disconnects, check whether the existing [desktop diagnostics](docs/mcp.md#desktop-diagnostic-logs)
+would explain what happened. Add events at the relevant operation boundaries
+when evidence is missing. Reuse the operation or request ID so a timeout and
+a later completion can be matched. Report an unknown outcome when completion
+has not been observed.
+
+Use the desktop diagnostics worker in `crates/app/src/diagnostics.rs`. Keep
+lower-level crates independent of the app by reporting outcomes to their caller.
+Reserve stdout for command results and MCP traffic. Use ERROR for failures
+that prevent an operation, WARN for recoverable problems, INFO for lifecycle
+events and DEBUG or TRACE for additional detail. Avoid per-frame or per-item
+events in hot loops.
+
+Even at TRACE, use fixed event names, stable error codes and allowlisted fields.
+Exclude credentials, prompts, raw arguments, project contents, identifying
+paths and free-form error text. For new event types, test the failure or
+recovery path and check that sensitive fixture data stays out of the log.
 
 ## Composition and module boundaries
 

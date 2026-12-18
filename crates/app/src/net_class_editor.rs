@@ -2,11 +2,11 @@
 //! for schematic and PCB views.
 use crate::rule_diagram::label;
 use crate::{Dialog, PcbApp, ViewInput, editor_view::DocumentTarget};
-use pcbcraft_chrome::{controls, properties, rule_form as form, shell, units};
+use pcbcraft_chrome::{automation, controls, properties, rule_form as form, shell, units};
 use pcbcraft_engine::{
     Project,
-    board::view::BoardTarget,
-    net_classes::{self, ContributionStatus, Definition, Property, Resolution, Rules, Source},
+    board::{view::BoardTarget, zones},
+    net_classes::{self, ContributionStatus, Definition, Property, Resolution, Rules, Source, Thermal, ThermalSetting},
     nets::{Anchor, ClassBinding, ClassTarget, intent},
 };
 use serde_json::{Value, json};
@@ -30,6 +30,18 @@ struct Field {
     text: String,
 }
 
+/// One sparse class thermal row. A disabled row has no class opinion, so each zone's own
+/// setting applies; a length keeps its original integer like a dimensional field.
+#[derive(Debug)]
+struct ThermalField {
+    setting: ThermalSetting,
+    enabled: bool,
+    connection: zones::Connection,
+    original: i64,
+    initial: String,
+    text: String,
+}
+
 /// A disposable sparse definition never manufactures an identity before the create command.
 #[derive(Debug)]
 struct ClassDraft {
@@ -38,12 +50,56 @@ struct ClassDraft {
     original_name: String,
     original_rules: Rules,
     fields: Vec<Field>,
+    original_thermal: Thermal,
+    thermal: Vec<ThermalField>,
+}
+
+/// Designer-facing names for class thermal settings, matching the zone Properties fields.
+fn thermal_label(setting: ThermalSetting) -> &'static str {
+    match setting {
+        ThermalSetting::Connection => "Pad connection",
+        ThermalSetting::ThermalGapNm => "Thermal relief gap",
+        ThermalSetting::SpokeWidthNm => "Thermal spoke width",
+    }
+}
+
+/// The zone vocabulary's connection names, shown and published the same way as zone Properties.
+fn connection_name(connection: zones::Connection) -> (&'static str, &'static str) {
+    match connection {
+        zones::Connection::Thermal => ("thermal", "Thermal"),
+        zones::Connection::Solid => ("solid", "Solid"),
+        zones::Connection::None => ("none", "None"),
+    }
+}
+
+/// Format one resolved class value, or `None` when the class set has no agreed value.
+fn thermal_value(thermal: &Thermal, setting: ThermalSetting, unit: units::Unit) -> Option<String> {
+    match setting {
+        ThermalSetting::Connection => thermal.connection.map(|connection| connection_name(connection).1.to_owned()),
+        ThermalSetting::ThermalGapNm => thermal.thermal_gap_nm.map(|value| units::label(value, unit)),
+        ThermalSetting::SpokeWidthNm => thermal.spoke_width_nm.map(|value| units::label(value, unit)),
+    }
+}
+
+impl ThermalField {
+    /// Disabled rows show the zone default they would start from once enabled.
+    fn new(setting: ThermalSetting, thermal: &Thermal, unit: units::Unit) -> Self {
+        let defaults = zones::Options::default();
+        let (enabled, original) = match setting {
+            ThermalSetting::Connection => (thermal.connection.is_some(), 0),
+            ThermalSetting::ThermalGapNm => (thermal.thermal_gap_nm.is_some(), thermal.thermal_gap_nm.unwrap_or(defaults.thermal_gap_nm)),
+            ThermalSetting::SpokeWidthNm => (thermal.spoke_width_nm.is_some(), thermal.spoke_width_nm.unwrap_or(defaults.spoke_width_nm)),
+        };
+        let initial = units::edit_label(original, unit);
+        Self { setting, enabled, connection: thermal.connection.unwrap_or(defaults.connection), original, initial: initial.clone(), text: initial }
+    }
 }
 
 /// One current chooser row has an exact typed target, independent of its editable display name.
 #[derive(Debug)]
 struct NetChoice {
     label: String,
+    key: String,
     target: ClassTarget,
 }
 
@@ -70,6 +126,8 @@ enum Reference {
 /// Editable requirement text. The magnitude stays exact decimal text for the engine to check.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct VoltageFields {
+    current: String,
+    rise: String,
     declared: bool,
     value: String,
     peak_ac: bool,
@@ -122,7 +180,30 @@ impl ClassDraft {
                 Field { property, enabled: rules.contains_key(&property), original, initial: initial.clone(), text: initial }
             })
             .collect();
-        Self { id: class.map(|class| class.id), name: name.clone(), original_name: name, original_rules: rules, fields }
+        let original_thermal = class.map(|class| class.thermal).unwrap_or_default();
+        let thermal = ThermalSetting::ALL.into_iter().map(|setting| ThermalField::new(setting, &original_thermal, unit)).collect();
+        Self { id: class.map(|class| class.id), name: name.clone(), original_name: name, original_rules: rules, fields, original_thermal, thermal }
+    }
+    /// Parse enabled thermal rows, keeping untouched lengths exact, and check them with the
+    /// engine's validator. Disabled rows have no class opinion.
+    fn thermal(&self, unit: units::Unit) -> Result<Thermal, String> {
+        let mut result = Thermal::default();
+        for field in self.thermal.iter().filter(|field| field.enabled) {
+            let length = || {
+                if field.initial == field.text {
+                    Ok(field.original)
+                } else {
+                    units::parse_length(&field.text, unit).map_err(|error| format!("{}: {error}", thermal_label(field.setting)))
+                }
+            };
+            match field.setting {
+                ThermalSetting::Connection => result.connection = Some(field.connection),
+                ThermalSetting::ThermalGapNm => result.thermal_gap_nm = Some(length()?),
+                ThermalSetting::SpokeWidthNm => result.spoke_width_nm = Some(length()?),
+            }
+        }
+        net_classes::validate_thermal(&result)?;
+        Ok(result)
     }
     /// Parse only changed text and ask the shared engine validator to check sparse relationships.
     fn rules(&self, unit: units::Unit) -> Result<Rules, String> {
@@ -144,7 +225,14 @@ impl ClassDraft {
     }
     /// Changed drafts cannot be replaced by a different page or definition without Apply/Cancel.
     fn changed(&self, unit: units::Unit) -> bool {
-        self.id.is_none() || self.name != self.original_name || self.rules(unit).as_ref() != Ok(&self.original_rules)
+        self.id.is_none()
+            || self.name != self.original_name
+            || self.rules(unit).as_ref() != Ok(&self.original_rules)
+            || self.thermal(unit).as_ref() != Ok(&self.original_thermal)
+    }
+    /// Both the dimensional rules and the thermal settings parse and validate.
+    fn valid(&self, unit: units::Unit) -> Result<(Rules, Thermal), String> {
+        Ok((self.rules(unit)?, self.thermal(unit)?))
     }
 }
 
@@ -167,7 +255,7 @@ pub(super) fn selected_target(
                     unsupported = true;
                 }
             }
-            for item in own.net_labels().iter().filter(|item| schematic.net_labels.contains(&item.object_id())) {
+            for item in own.net_labels().iter().filter(|item| item.style.contact() && schematic.net_labels.contains(&item.object_id())) {
                 if let Some(target) = project
                     .net_class_target_for_endpoint(sheet, pcbcraft_engine::schematic::WireEndpoint::NetLabel(item.id))
                     .map_err(|error| error.to_string())?
@@ -231,10 +319,11 @@ impl Edit {
                     references.push((id, label.clone()));
                 }
             }
-            nets.push(NetChoice { label, target: ClassTarget::Derived { anchor } });
+            let key = row["id"].as_str().map_or_else(|| row["anchor"].to_string(), str::to_owned);
+            nets.push(NetChoice { label, key, target: ClassTarget::Derived { anchor } });
         }
         for record in registry["records"].as_array().into_iter().flatten() {
-            if record["state"]["kind"] == "active" || record["authored_intent"]["voltage"].is_null() {
+            if record["state"]["kind"] == "active" || record["authored_intent"].is_null() {
                 continue;
             }
             let Some(id) = record["id"].as_str().and_then(|id| Uuid::parse_str(id).ok()) else { continue };
@@ -325,14 +414,19 @@ impl Edit {
         let owner = self.owners.get(index).ok_or("Net or class no longer available.")?;
         let report = self.project.inspect_electrical_intent(&owner.target).map_err(|error| error.to_string())?;
         let saved = &report["intent"]["working_voltage"];
+        let quantity = |name: &str| report["intent"][name]["value"].as_str().unwrap_or_default().to_owned();
+        let current = quantity("maximum_continuous_current");
+        let rise = quantity("allowed_temperature_rise");
         let fields = if saved.is_null() {
-            VoltageFields { declared: false, value: String::new(), peak_ac: false, reference: Reference::Earth }
+            VoltageFields { current, rise, declared: false, value: String::new(), peak_ac: false, reference: Reference::Earth }
         } else {
             let reference = match saved["reference"]["address"]["net"].as_str() {
                 Some(net) => Reference::Net(Uuid::parse_str(net).map_err(|error| error.to_string())?),
                 None => Reference::Earth,
             };
             VoltageFields {
+                current,
+                rise,
                 declared: true,
                 value: saved["magnitude"]["value"].as_str().unwrap_or_default().to_owned(),
                 peak_ac: saved["basis"] == "peak_ac",
@@ -345,14 +439,22 @@ impl Edit {
     }
     /// Build the `electrical_intent.set` replacement. An undeclared requirement clears it.
     fn voltage_intent(&self, fields: &VoltageFields) -> Value {
+        let mut intent = json!({"working_voltage": null});
+        for (key, text, unit) in [("maximum_continuous_current", &fields.current, "A"), ("allowed_temperature_rise", &fields.rise, "K")] {
+            if !text.trim().is_empty() {
+                intent[key] = json!({"value":text.trim(),"unit":unit});
+            }
+        }
         if !fields.declared {
-            return json!({"working_voltage": null});
+            return intent;
         }
         let reference = match fields.reference {
             Reference::Earth => json!({"kind":"earth"}),
             Reference::Net(net) => json!({"kind":"net","address":{"project":self.project.id(),"scope":self.scope,"net":net}}),
         };
-        json!({"working_voltage":{"magnitude":{"value":fields.value.trim(),"unit":"V"},"basis":if fields.peak_ac { "peak_ac" } else { "dc" },"reference":reference}})
+        intent["working_voltage"] =
+            json!({"magnitude":{"value":fields.value.trim(),"unit":"V"},"basis":if fields.peak_ac { "peak_ac" } else { "dc" },"reference":reference});
+        intent
     }
     /// Use exact class UUIDs for selection and retain all sparse source integers in the draft.
     fn load_class(&mut self, id: Option<Uuid>) {
@@ -381,9 +483,10 @@ impl Edit {
 
 /// Render authored and inherited values in the same aligned form cells. Disabled fields retain
 /// their source value and exact edit text, and the host owns each sparse opinion's checkbox.
-fn class_fields(ui: &mut egui::Ui, draft: &mut ClassDraft) {
+fn class_fields(ui: &mut egui::Ui, draft: &mut ClassDraft, scope: &str) {
     ui.label("Class name");
-    controls::text(ui, &mut draft.name).accessible_name("Class name");
+    let name = controls::text(ui, &mut draft.name).accessible_name("Class name");
+    automation::publish(ui, &name, format!("{scope}:name"));
     for preferred in [false, true] {
         {
             let mut fields: Vec<_> = draft.fields.iter_mut().filter(|field| field.property.is_preference() == preferred).collect();
@@ -396,12 +499,14 @@ fn class_fields(ui: &mut egui::Ui, draft: &mut ClassDraft) {
                 |ui, field, cell| match cell {
                     form::Cell::Diagram => crate::rule_diagram::show(ui, field.property),
                     form::Cell::Rule => {
-                        controls::checkbox(ui, &mut field.enabled, label(field.property));
+                        let enabled = controls::checkbox(ui, &mut field.enabled, label(field.property));
+                        automation::publish(ui, &enabled, format!("{scope}:{}:enabled", field.property.as_str()));
                     }
                     form::Cell::Value => {
                         let mut inherited = "Not specified".to_owned();
                         let text = if field.enabled { &mut field.text } else { &mut inherited };
-                        form::length_field(ui, text, field.enabled, format!("{} value", label(field.property)));
+                        let value = form::length_field(ui, text, field.enabled, format!("{} value", label(field.property)));
+                        automation::publish(ui, &value, format!("{scope}:{}:value", field.property.as_str()));
                     }
                     form::Cell::Source => {
                         ui.label(shell::dim(if !field.enabled {
@@ -418,6 +523,103 @@ fn class_fields(ui: &mut egui::Ui, draft: &mut ClassDraft) {
             );
         }
     }
+    thermal_fields(ui, &mut draft.thermal, scope);
+}
+
+/// Sparse zone connection rows. Each is published as `{scope}:thermal:{setting}:enabled` and
+/// `{scope}:thermal:{setting}:value`; connection choices add `:{thermal|solid|none}`.
+fn thermal_fields(ui: &mut egui::Ui, fields: &mut [ThermalField], scope: &str) {
+    form::rows(ui, "class_thermal", "Zone connections", ["Class value", "Contribution"], fields, |ui, field, cell| {
+        let handle = format!("{scope}:thermal:{}", field.setting.as_str());
+        match cell {
+            form::Cell::Diagram => {}
+            form::Cell::Rule => {
+                let enabled = controls::checkbox(ui, &mut field.enabled, thermal_label(field.setting));
+                automation::publish(ui, &enabled, format!("{handle}:enabled"));
+            }
+            form::Cell::Value if field.setting == ThermalSetting::Connection => {
+                ui.add_enabled_ui(field.enabled, |ui| {
+                    let shown = if field.enabled { connection_name(field.connection).1 } else { "Not specified" };
+                    let trigger = controls::Choice::from_id_salt("thermal_connection")
+                        .width(ui.available_width())
+                        .selected_text(shown)
+                        .show_ui(ui, |ui| {
+                            for option in [zones::Connection::Thermal, zones::Connection::Solid, zones::Connection::None] {
+                                let (key, label) = connection_name(option);
+                                let choice = ui.selectable_value(&mut field.connection, option, label);
+                                automation::publish(ui, &choice, format!("{handle}:value:{key}"));
+                            }
+                        })
+                        .response
+                        .accessible_name(format!("{} value", thermal_label(field.setting)));
+                    automation::publish(ui, &trigger, format!("{handle}:value"));
+                });
+            }
+            form::Cell::Value => {
+                let mut inherited = "Not specified".to_owned();
+                let text = if field.enabled { &mut field.text } else { &mut inherited };
+                let value = form::length_field(ui, text, field.enabled, format!("{} value", thermal_label(field.setting)));
+                automation::publish(ui, &value, format!("{handle}:value"));
+            }
+            form::Cell::Source => {
+                ui.label(shell::dim(if field.enabled { "Replaces zone setting" } else { "None" }));
+            }
+        }
+    });
+}
+
+/// Effective class thermal settings for the selected net. Agreed values replace each zone's own
+/// setting for the net's pads; a disagreement leaves the zone's setting in force and is shown.
+fn thermal_resolution(ui: &mut egui::Ui, project: &Project, result: &Resolution, unit: units::Unit, preview: bool) {
+    let thermal = &result.thermal;
+    if thermal.is_empty() {
+        return;
+    }
+    if !thermal.conflicts.is_empty() {
+        form::conflict(ui, |ui| {
+            ui.strong("Zone connection conflicts");
+            for setting in &thermal.conflicts {
+                ui.label(format!("{}: classes disagree, so each zone's own setting applies.", thermal_label(*setting)));
+            }
+        });
+    }
+    let mut settings = ThermalSetting::ALL;
+    form::rows(
+        ui,
+        "effective_thermal",
+        "Zone connections",
+        if preview { ["Preview value", "Preview source"] } else { ["Effective value", "Active source"] },
+        &mut settings,
+        |ui, setting, cell| match cell {
+            form::Cell::Diagram => {}
+            form::Cell::Rule => {
+                ui.label(thermal_label(*setting));
+            }
+            form::Cell::Value => {
+                if let Some(value) = thermal_value(&thermal.values, *setting, unit) {
+                    ui.label(value);
+                } else if thermal.conflicts.contains(setting) {
+                    ui.label(shell::error("Classes disagree"));
+                } else {
+                    ui.label(shell::dim("Zone setting"));
+                }
+            }
+            form::Cell::Source => {
+                let names: Vec<_> = thermal
+                    .sources(*setting)
+                    .map(|contribution| {
+                        project.net_classes().get(contribution.rule).map_or_else(|| "Class".into(), |class| class_label(project, class))
+                    })
+                    .collect();
+                let text = if names.is_empty() { "Each zone".to_owned() } else { names.join(", ") };
+                ui.add(egui::Label::new(&text).truncate()).accessible_name(format!(
+                    "{} {}: {text}",
+                    if preview { "Preview source" } else { "Active source" },
+                    thermal_label(*setting)
+                ));
+            }
+        },
+    );
 }
 
 /// Use human names in the main form; precise UUIDs/revisions remain in the source disclosure.
@@ -524,6 +726,7 @@ fn resolution(ui: &mut egui::Ui, project: &Project, result: &Resolution, unit: u
             );
         }
     }
+    thermal_resolution(ui, project, result, unit, preview);
     form::section(ui, "Details", |ui| {
         controls::collapsing(ui, "rule_sources", "Contributions and identities", false, None, |ui| {
             for property in Property::ALL {
@@ -586,32 +789,38 @@ fn split_review(report: &Value) -> bool {
     reasons.is_some_and(|reasons| !reasons.is_empty() && reasons.iter().all(|reason| reason.as_str().is_some_and(|r| r.ends_with("_split"))))
 }
 
-/// Author and inspect one working-voltage requirement through `electrical_intent`. The
+/// Author and inspect voltage, current and rise through `electrical_intent`. The
 /// status rows repeat the shared inspection report: where the value came from, that nothing
 /// verifies it yet, and whether its owner or reference needs review. A retained reference
 /// that is no longer current stays selectable so editing the value does not silently drop it.
 /// Returns whether the designer asked to revert this page's draft.
-fn voltage_page(ui: &mut egui::Ui, edit: &mut Edit, dirty: bool, pick_owner: &mut Option<usize>) -> bool {
+fn voltage_page(ui: &mut egui::Ui, edit: &mut Edit, dirty: bool, pick_owner: &mut Option<usize>, scope: &str) -> bool {
     ui.add_enabled_ui(!dirty, |ui| {
-        controls::Choice::from_id_salt("voltage_owner_choice")
+        let trigger = controls::Choice::from_id_salt("voltage_owner_choice")
             .width(ui.available_width())
             .selected_text(
                 edit.voltage.as_ref().and_then(|draft| edit.owners.get(draft.owner)).map_or("Choose net or class", |owner| owner.label.as_str()),
             )
             .show_ui(ui, |ui| {
                 for (index, owner) in edit.owners.iter().enumerate() {
-                    ui.selectable_value(pick_owner, Some(index), &owner.label);
+                    let option = ui.selectable_value(pick_owner, Some(index), &owner.label);
+                    automation::publish(ui, &option, format!("{scope}:owner:{}", owner.target));
                 }
             })
             .response
             .accessible_name("Declared on");
+        automation::publish(ui, &trigger, format!("{scope}:owner"));
     });
-    let discard = ui.add_enabled_ui(dirty, |ui| controls::button(ui, "Revert working voltage changes")).inner.clicked();
+    let revert = ui.add_enabled_ui(dirty, |ui| controls::button(ui, "Revert working voltage changes")).inner;
+    automation::publish(ui, &revert, format!("{scope}:revert"));
+    let discard = revert.clicked();
     let Some(draft) = &mut edit.voltage else {
         ui.label(shell::dim(if edit.owners.is_empty() { "No saved nets or classes" } else { "No net or class selected" }));
         return discard;
     };
     let own_net = edit.owners.get(draft.owner).and_then(|owner| owner.net);
+    let owner = &edit.owners[draft.owner];
+    let scope = format!("{scope}:requirement:{}", owner.target);
     let historical = edit.owners.get(draft.owner).is_some_and(|owner| owner.historical);
     form::section(ui, "Requirement", |ui| {
         if historical {
@@ -623,22 +832,27 @@ fn voltage_page(ui: &mut egui::Ui, edit: &mut Edit, dirty: bool, pick_owner: &mu
                 "This net identity is no longer active. Its declaration can be reviewed or cleared, not changed."
             }));
         }
-        controls::checkbox(ui, &mut draft.fields.declared, "Declare working voltage");
+        let declared = controls::checkbox(ui, &mut draft.fields.declared, "Declare working voltage");
+        automation::publish(ui, &declared, format!("{scope}:declared"));
         ui.add_enabled_ui(draft.fields.declared && !historical, |ui| {
             properties::field(ui, "Value", |ui| {
-                controls::text(ui, &mut draft.fields.value).accessible_name("Working voltage value");
+                let value = controls::text(ui, &mut draft.fields.value).accessible_name("Working voltage value");
+                automation::publish(ui, &value, format!("{scope}:value"));
                 ui.label("V");
             });
             properties::field(ui, "Basis", |ui| {
-                controls::Choice::from_id_salt("voltage_basis")
+                let trigger = controls::Choice::from_id_salt("voltage_basis")
                     .width(160.)
                     .selected_text(if draft.fields.peak_ac { "Peak AC" } else { "DC" })
                     .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut draft.fields.peak_ac, false, "DC");
-                        ui.selectable_value(&mut draft.fields.peak_ac, true, "Peak AC");
+                        for (key, peak, label) in [("dc", false, "DC"), ("peak_ac", true, "Peak AC")] {
+                            let option = ui.selectable_value(&mut draft.fields.peak_ac, peak, label);
+                            automation::publish(ui, &option, format!("{scope}:basis:{key}"));
+                        }
                     })
                     .response
                     .accessible_name("Voltage basis");
+                automation::publish(ui, &trigger, format!("{scope}:basis"));
             });
             let retained = match draft.original.reference {
                 Reference::Net(net) if !edit.references.iter().any(|(id, _)| *id == net) => Some(net),
@@ -653,20 +867,24 @@ fn voltage_page(ui: &mut egui::Ui, edit: &mut Edit, dirty: bool, pick_owner: &mu
                     .map_or_else(|| format!("Retained net · {}", &net.to_string()[..8]), |(_, name)| name.clone()),
             };
             properties::field(ui, "Reference", |ui| {
-                controls::Choice::from_id_salt("voltage_reference")
+                let trigger = controls::Choice::from_id_salt("voltage_reference")
                     .width(ui.available_width())
                     .selected_text(reference_label(draft.fields.reference))
                     .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut draft.fields.reference, Reference::Earth, "Earth");
+                        let earth = ui.selectable_value(&mut draft.fields.reference, Reference::Earth, "Earth");
+                        automation::publish(ui, &earth, format!("{scope}:reference:earth"));
                         for (id, name) in edit.references.iter().filter(|(id, _)| Some(*id) != own_net) {
-                            ui.selectable_value(&mut draft.fields.reference, Reference::Net(*id), name);
+                            let option = ui.selectable_value(&mut draft.fields.reference, Reference::Net(*id), name);
+                            automation::publish(ui, &option, format!("{scope}:reference:{id}"));
                         }
                         if let Some(net) = retained {
-                            ui.selectable_value(&mut draft.fields.reference, Reference::Net(net), reference_label(Reference::Net(net)));
+                            let option = ui.selectable_value(&mut draft.fields.reference, Reference::Net(net), reference_label(Reference::Net(net)));
+                            automation::publish(ui, &option, format!("{scope}:reference:{net}"));
                         }
                     })
                     .response
                     .accessible_name("Voltage reference");
+                automation::publish(ui, &trigger, format!("{scope}:reference"));
             });
         });
     });
@@ -699,6 +917,26 @@ fn voltage_page(ui: &mut egui::Ui, edit: &mut Edit, dirty: bool, pick_owner: &mu
         }
         if dirty {
             ui.label(shell::dim("Unsaved working voltage"));
+        }
+    });
+    form::section(ui, "Current sizing targets", |ui| {
+        for (label, field, unit, id) in
+            [("Continuous current", &mut draft.fields.current, "A", "current"), ("Allowed rise", &mut draft.fields.rise, "K", "rise")]
+        {
+            properties::field(ui, label, |ui| {
+                let value = ui.add_enabled_ui(!historical, |ui| controls::text(ui, field).accessible_name(label)).inner;
+                automation::publish(ui, &value, format!("{scope}:{id}"));
+                ui.label(unit);
+            });
+        }
+        if historical && (!draft.fields.current.is_empty() || !draft.fields.rise.is_empty()) {
+            let clear = controls::button(ui, "Clear all electrical targets");
+            automation::publish(ui, &clear, format!("{scope}:clear_targets"));
+            if clear.clicked() {
+                draft.fields.declared = false;
+                draft.fields.current.clear();
+                draft.fields.rise.clear();
+            }
         }
     });
     discard
@@ -742,10 +980,10 @@ impl Edit {
     /// Validate only this editor's staged fields; other setup pages retain independent drafts.
     pub(super) fn can_apply(&self) -> bool {
         match self.page {
-            Page::Classes => self.draft.as_ref().is_some_and(|d| d.rules(self.unit).is_ok()) && self.changed(),
+            Page::Classes => self.draft.as_ref().is_some_and(|d| d.valid(self.unit).is_ok()) && self.changed(),
             Page::Net => self.target.is_some() && self.changed(),
             Page::Voltage => self.voltage.as_ref().is_some_and(|draft| {
-                let confirm = draft.fields.declared && split_review(&draft.report);
+                let confirm = split_review(&draft.report);
                 (self.changed() || confirm) && (!draft.fields.declared || !draft.fields.value.trim().is_empty())
             }),
         }
@@ -760,8 +998,9 @@ impl Edit {
     pub(super) fn show(&mut self, ui: &mut egui::Ui, current: bool, color_board: Option<BoardTarget>) -> Actions {
         let edit = self;
         let page = edit.page;
+        let scope = format!("net_classes:{}", edit.source.view().0);
         let dirty = edit.changed();
-        let rules = edit.draft.as_ref().map(|draft| draft.rules(edit.unit));
+        let rules = edit.draft.as_ref().map(|draft| draft.valid(edit.unit));
         let mut pick_class = edit.selected_class;
         let mut pick_net = edit.net_index;
         let mut pick_owner = edit.voltage.as_ref().map(|draft| draft.owner);
@@ -770,10 +1009,15 @@ impl Edit {
         let mut net_color = None;
         let discard;
         ui.add_enabled_ui(!dirty, |ui| {
-            properties::tabs(
+            properties::named_tabs(
                 ui,
                 &mut edit.page,
-                &[(Page::Classes, "Class definitions"), (Page::Net, "Effective net rules"), (Page::Voltage, "Working voltage")],
+                &[
+                    (Page::Classes, "classes", "Class definitions"),
+                    (Page::Net, "net", "Effective net rules"),
+                    (Page::Voltage, "voltage", "Working voltage"),
+                ],
+                &format!("{scope}:page"),
             )
         });
         if !current {
@@ -783,7 +1027,7 @@ impl Edit {
             Page::Classes => {
                 ui.add_enabled_ui(!dirty, |ui| {
                     ui.horizontal_wrapped(|ui| {
-                        controls::Choice::from_id_salt("class_choice")
+                        let trigger = controls::Choice::from_id_salt("class_choice")
                             .width(240.)
                             .selected_text(
                                 edit.selected_class
@@ -792,54 +1036,70 @@ impl Edit {
                             )
                             .show_ui(ui, |ui| {
                                 for class in &edit.project.net_classes().definitions {
-                                    ui.selectable_value(
+                                    let option = ui.selectable_value(
                                         &mut pick_class,
                                         Some(class.id),
                                         format!("{} · r{}", class_label(&edit.project, class), class.revision),
                                     );
+                                    automation::publish(ui, &option, format!("{scope}:class:{}", class.id));
                                 }
                             })
                             .response
                             .accessible_name("Class");
-                        new_class = controls::button(ui, "New class").clicked();
-                        board_defaults = ui
-                            .add_enabled(edit.project.board_target().is_some(), pcbcraft_chrome::catalog::button("Board defaults…", false))
-                            .clicked();
+                        automation::publish(ui, &trigger, format!("{scope}:class"));
+                        let new = controls::button(ui, "New class");
+                        automation::publish(ui, &new, format!("{scope}:class:new"));
+                        new_class = new.clicked();
+                        let defaults =
+                            ui.add_enabled(edit.project.board_target().is_some(), pcbcraft_chrome::catalog::button("Board defaults…", false));
+                        automation::publish(ui, &defaults, format!("{scope}:board_defaults"));
+                        board_defaults = defaults.clicked();
                     })
                 });
-                discard = ui.add_enabled_ui(dirty, |ui| controls::button(ui, "Discard class changes")).inner.clicked();
+                let revert = ui.add_enabled_ui(dirty, |ui| controls::button(ui, "Discard class changes")).inner;
+                automation::publish(ui, &revert, format!("{scope}:class:revert"));
+                discard = revert.clicked();
                 if let Some(draft) = &mut edit.draft {
                     // Revert actions may appear while typing; field identity must not depend on them.
-                    ui.push_id("class_draft_fields", |ui| class_fields(ui, draft));
+                    let key = draft.id.map_or_else(|| "new".into(), |id| id.to_string());
+                    ui.push_id("class_draft_fields", |ui| class_fields(ui, draft, &format!("{scope}:definition:{key}")));
                 }
             }
             Page::Net => {
-                controls::search(ui, ui.scope_id().with("net_search"), &mut edit.net_search, "Search nets", "Search nets");
+                let search = controls::search(ui, ui.scope_id().with("net_search"), &mut edit.net_search, "Search nets", "Search nets");
+                automation::publish(ui, &search, format!("{scope}:net:search"));
                 ui.add_enabled_ui(!dirty, |ui| {
-                    controls::Choice::from_id_salt("class_net_choice")
+                    let trigger = controls::Choice::from_id_salt("class_net_choice")
                         .width(ui.available_width())
                         .selected_text(edit.net_index.and_then(|index| edit.nets.get(index)).map_or("Choose net", |net| net.label.as_str()))
                         .show_ui(ui, |ui| {
                             for (index, net) in
                                 edit.nets.iter().enumerate().filter(|(_, net)| net.label.to_lowercase().contains(&edit.net_search.to_lowercase()))
                             {
-                                ui.selectable_value(&mut pick_net, Some(index), &net.label);
+                                let option = ui.selectable_value(&mut pick_net, Some(index), &net.label);
+                                automation::publish(ui, &option, format!("{scope}:net:{}", net.key));
                             }
                         })
                         .response
                         .accessible_name("Net");
+                    automation::publish(ui, &trigger, format!("{scope}:net"));
                 });
                 if let Some(board) = color_board
                     && let Some((net, label)) = edit.net_color_target(board)
-                    && controls::button(ui, "Net color…").clicked()
                 {
-                    net_color = Some((board, net, label.to_owned()));
+                    let color = controls::button(ui, "Net color…");
+                    automation::publish(ui, &color, format!("{scope}:net:{net}:color"));
+                    if color.clicked() {
+                        net_color = Some((board, net, label.to_owned()));
+                    }
                 }
-                discard = ui.add_enabled_ui(dirty, |ui| controls::button(ui, "Revert assignment changes")).inner.clicked();
+                let revert = ui.add_enabled_ui(dirty, |ui| controls::button(ui, "Revert assignment changes")).inner;
+                automation::publish(ui, &revert, format!("{scope}:net:revert"));
+                discard = revert.clicked();
                 if let Some(error) = &edit.selection_error {
                     ui.label(shell::error(error));
                 }
-                if edit.target.is_some() {
+                if let Some(net) = edit.net_index.and_then(|index| edit.nets.get(index)).filter(|_| edit.target.is_some()) {
                     form::section(ui, "Assigned classes", |ui| {
                         if edit.project.net_classes().definitions.is_empty() {
                             ui.label(shell::dim("No class definitions"));
@@ -847,12 +1107,10 @@ impl Edit {
                         for class in &edit.project.net_classes().definitions {
                             let mut selected = edit.classes.contains(&class.id);
                             let name = class_label(&edit.project, class);
-                            if ui
-                                .push_id(class.id, |ui| controls::checkbox(ui, &mut selected, &name))
-                                .inner
-                                .on_hover_text(class.id.to_string())
-                                .changed()
-                            {
+                            let assignment =
+                                ui.push_id(class.id, |ui| controls::checkbox(ui, &mut selected, &name)).inner.on_hover_text(class.id.to_string());
+                            automation::publish(ui, &assignment, format!("{scope}:assignment:{}:{}", net.key, class.id));
+                            if assignment.changed() {
                                 if selected {
                                     edit.classes.insert(class.id);
                                 } else {
@@ -871,7 +1129,7 @@ impl Edit {
                     ui.label(shell::dim("No supported net selected"));
                 }
             }
-            Page::Voltage => discard = voltage_page(ui, edit, dirty, &mut pick_owner),
+            Page::Voltage => discard = voltage_page(ui, edit, dirty, &mut pick_owner, &format!("{scope}:voltage")),
         }
         if let Some(error) = &edit.error {
             ui.label(shell::error(error));
@@ -942,16 +1200,27 @@ impl PcbApp {
         let primary = edit.primary();
         let valid = edit.can_apply();
         let mut actions = None;
-        let action = pcbcraft_chrome::catalog::settings_form_width(ctx, "Rules", 800., primary, current && valid, |ui| {
-            form::body(ui, |ui| {
-                egui::ScrollArea::vertical().id_salt("class_rule_body").auto_shrink([false, false]).show(ui, |ui| {
-                    pcbcraft_chrome::workspace::describe_scroll_viewport(ui);
-                    actions = Some(edit.show(ui, current, color_board));
+        let mut pairs = false;
+        let action =
+            pcbcraft_chrome::catalog::settings_form_width(ctx, crate::dialog_target!("rules"), "Rules", 800., primary, current && valid, |ui| {
+                let pairs_button = ui.add_enabled_ui(current && !edit.changed(), |ui| controls::button(ui, "Differential pairs…")).inner;
+                automation::publish(ui, &pairs_button, format!("net_classes:{}:pairs", edit.source.view().0));
+                pairs = pairs_button.clicked();
+                form::body(ui, |ui| {
+                    egui::ScrollArea::vertical().id_salt("class_rule_body").auto_shrink([false, false]).show(ui, |ui| {
+                        pcbcraft_chrome::workspace::describe_scroll_viewport(ui);
+                        actions = Some(edit.show(ui, current, color_board));
+                    });
                 });
             });
-        });
         if action.close {
             return;
+        }
+        if pairs && current && !edit.changed() {
+            match self.begin_pairs_from(edit.source) {
+                Ok(()) => return,
+                Err(error) => edit.error = Some(error),
+            }
         }
         if let Some(mut actions) = actions {
             if actions.board_defaults && current {
@@ -1021,9 +1290,9 @@ impl PcbApp {
             match edit.page {
                 Page::Classes => {
                     if let Some(draft) = &edit.draft {
-                        match draft.rules(edit.unit) {
-                            Ok(rules) => {
-                                let mut params = json!({"name":draft.name,"rules":rules,"expected_revision":edit.source.revision});
+                        match draft.valid(edit.unit) {
+                            Ok((rules, thermal)) => {
+                                let mut params = json!({"name":draft.name,"rules":rules,"thermal":thermal,"expected_revision":edit.source.revision});
                                 if let Some(id) = draft.id {
                                     params["class"] = json!(id);
                                 }

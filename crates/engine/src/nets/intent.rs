@@ -1,4 +1,4 @@
-//! One authored working-voltage requirement per net or net class. Ownership and transaction
+//! Authored voltage, current and rise targets per net or net class. Ownership and transaction
 //! policy stay separate from future rule resolution; neither class membership nor connectivity
 //! derives values here, and no checker verifies them yet.
 
@@ -11,9 +11,9 @@ use serde_json::{Value, json};
 use std::{fmt, marker::PhantomData, sync::Arc};
 use uuid::Uuid;
 
-/// Replace the authored working voltage on one existing net or net-class record.
+/// Replace the authored requirements on one existing net or net-class record.
 pub const SET: &str = "electrical_intent.set";
-/// Read the authored working voltage with its source, verification and review state, not
+/// Read the authored requirements with its source, verification and review state, not
 /// effective or inherited values.
 pub const INSPECT: &str = "electrical_intent.inspect";
 /// Revision of the authored-value contract, not a native document format number.
@@ -26,6 +26,13 @@ pub const CONTRACT_VERSION: u8 = 1;
 pub struct IntentV1 {
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present_named")]
     voltage: Option<WorkingVoltage>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::persistence::present")]
+    current_a: Option<ExactDecimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::persistence::present")]
+    rise_k: Option<ExactDecimal>,
+    /// Without a voltage, keep the same owner split baseline here instead.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    net_splits_seen: u32,
 }
 
 /// Validated exact decimal; the containing field supplies the dimension.
@@ -66,8 +73,8 @@ fn splits_of(project: &Project, net: Uuid) -> u32 {
     splits_in(&project.net_registry.records, net)
 }
 
-/// Count the records whose lineage names this net, for a registry that is not yet installed.
-fn splits_in(records: &[Record], net: Uuid) -> u32 {
+/// Count the records whose immutable lineage names this net, including historical descendants.
+pub(crate) fn splits_in(records: &[Record], net: Uuid) -> u32 {
     let count = records.iter().filter(|record| record.lineage.iter().any(|source| source.net == Some(net))).count();
     u32::try_from(count).unwrap_or(u32::MAX)
 }
@@ -89,7 +96,7 @@ enum Reference {
     Net { net: Uuid },
 }
 
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Target {
     Net {
@@ -142,13 +149,16 @@ struct VoltageInput {
     reference: ReferenceInput,
 }
 
-/// Decoded only through [`named`]; positional arrays are refused. An absent or null working
-/// voltage is unset; any other field is refused.
+/// Decoded only through [`named`]; positional arrays are refused. Absent or null fields are unset.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct IntentInput {
     #[serde(default, deserialize_with = "named_or_null")]
     working_voltage: Option<VoltageInput>,
+    #[serde(default, deserialize_with = "named_or_null")]
+    maximum_continuous_current: Option<QuantityInput>,
+    #[serde(default, deserialize_with = "named_or_null")]
+    allowed_temperature_rise: Option<QuantityInput>,
 }
 
 #[derive(Deserialize)]
@@ -191,7 +201,7 @@ impl<'de, T: Deserialize<'de>> Visitor<'de> for NamedFields<T> {
 /// Decode a record from an object only. A positional array is refused rather than read in field
 /// declaration order (or, for an internally tagged enum, with its first element as the tag),
 /// which is not part of the command contract or the native format.
-fn named<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(de: D) -> Result<T, D::Error> {
+pub(crate) fn named<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(de: D) -> Result<T, D::Error> {
     de.deserialize_map(NamedFields(PhantomData))
 }
 
@@ -215,9 +225,14 @@ fn named_or_null<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(de: D) -
     Option::<Named<T>>::deserialize(de).map(|value| value.map(|Named(value)| value))
 }
 
+/// Decode an array of named records without permitting positional arrays for its elements.
+pub(crate) fn named_rows<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(de: D) -> Result<Vec<T>, D::Error> {
+    Vec::<Named<T>>::deserialize(de).map(|rows| rows.into_iter().map(|Named(row)| row).collect())
+}
+
 /// Decode a saved field that is present only when authored; null is refused and the value must be
 /// an object.
-fn present_named<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(de: D) -> Result<Option<T>, D::Error> {
+pub(crate) fn present_named<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(de: D) -> Result<Option<T>, D::Error> {
     named(de).map(Some)
 }
 
@@ -252,7 +267,10 @@ pub(crate) fn intent_schema() -> Value {
     ]});
     let voltage =
         object(json!({"magnitude":quantity("V"),"basis":{"enum":["dc","peak_ac"]},"reference":reference}), &["magnitude", "basis", "reference"]);
-    object(json!({"working_voltage":optional(voltage)}), &[])
+    object(
+        json!({"working_voltage":optional(voltage),"maximum_continuous_current":optional(quantity("A")),"allowed_temperature_rise":optional(quantity("K"))}),
+        &[],
+    )
 }
 
 /// Validate the target shape independently of any current project.
@@ -262,7 +280,9 @@ pub(crate) fn validate_target(value: &Value) -> Result<(), &'static str> {
 
 /// Validate the input shape. Units, canonical decimals and ownership are checked by the edit.
 pub(crate) fn validate_intent(value: &Value) -> Result<(), &'static str> {
-    named::<_, IntentInput>(value.clone()).map(|_| ()).map_err(|_| "requires an object with only an optional working_voltage")
+    named::<_, IntentInput>(value.clone())
+        .map(|_| ())
+        .map_err(|_| "requires an object with optional working voltage, continuous current and temperature rise")
 }
 
 impl ExactDecimal {
@@ -276,6 +296,14 @@ impl ExactDecimal {
                 if signed { "" } else { "nonnegative " },
                 quantity.unit()
             )));
+        }
+        Ok(value)
+    }
+
+    fn positive(input: QuantityInput, quantity: Quantity) -> Result<Self, CommandError> {
+        let value = Self::checked(input, quantity, false)?;
+        if value.0 == "0" {
+            return Err(CommandError::InvalidParams(format!("Expected a positive value in {}.", quantity.unit())));
         }
         Ok(value)
     }
@@ -294,7 +322,22 @@ impl ExactDecimal {
 impl IntentV1 {
     /// Empty intent is omitted from native storage; explicit zero is not empty.
     pub(crate) fn is_empty(&self) -> bool {
-        self.voltage.is_none()
+        self.voltage.is_none() && self.current_a.is_none() && self.rise_k.is_none()
+    }
+
+    fn owner_baseline(&self) -> u32 {
+        self.voltage.as_ref().map_or(self.net_splits_seen, |v| v.net_splits_seen)
+    }
+
+    /// Exact values for the resolver. Never combine incomplete targets from different owners.
+    pub(crate) fn width_inputs(&self) -> Option<(Option<&str>, Option<&str>)> {
+        let current = self.current_a.as_ref().map(|v| v.0.as_str());
+        let rise = self.rise_k.as_ref().map(|v| v.0.as_str());
+        (current.is_some() || rise.is_some()).then_some((current, rise))
+    }
+
+    pub(crate) fn needs_width_review(&self, project: &Project, net: Uuid) -> bool {
+        splits_of(project, net) > self.owner_baseline()
     }
 
     /// Validate saved references using the local registry, retaining historical IDs but refusing
@@ -313,10 +356,21 @@ impl IntentV1 {
     /// split. A smaller one is a pending review and stays valid across reopening. A class owner
     /// has no lineage of its own.
     pub(crate) fn validate_split_baselines(&self, owner: Option<Uuid>, records: &[Record]) -> Result<(), String> {
+        self.validate_split_baselines_with(owner, |net| splits_in(records, net))
+    }
+
+    /// Share the baseline checks with incremental registry validation's indexed counts.
+    pub(super) fn validate_split_baselines_with(&self, owner: Option<Uuid>, mut splits: impl FnMut(Uuid) -> u32) -> Result<(), String> {
+        if self.is_empty() {
+            return Ok(());
+        }
+        let owner_splits = owner.map_or(0, &mut splits);
+        if self.net_splits_seen > owner_splits {
+            return Err("Authored intent records more net splits than the local net registry.".into());
+        }
         let Some(voltage) = &self.voltage else { return Ok(()) };
-        let owner_splits = owner.map_or(0, |net| splits_in(records, net));
         let reference_splits = match voltage.reference {
-            Reference::Net { net } => splits_in(records, net),
+            Reference::Net { net } => splits(net),
             Reference::Earth {} => 0,
         };
         if voltage.net_splits_seen > owner_splits || voltage.reference_splits_seen > reference_splits {
@@ -347,7 +401,16 @@ impl IntentV1 {
                 Ok::<_, CommandError>(WorkingVoltage { magnitude_volts, basis: input.basis, reference, net_splits_seen, reference_splits_seen })
             })
             .transpose()?;
-        Ok(Self { voltage })
+        let current_a = input.maximum_continuous_current.map(|v| ExactDecimal::positive(v, Quantity::Current)).transpose()?;
+        let rise_k = input.allowed_temperature_rise.map(|v| ExactDecimal::positive(v, Quantity::Temperature)).transpose()?;
+        let mut intent = Self { voltage, current_a, rise_k, net_splits_seen: 0 };
+        if intent.voltage.is_none()
+            && !intent.is_empty()
+            && let Target::Net { address } = target
+        {
+            intent.net_splits_seen = splits_of(project, address.net);
+        }
+        Ok(intent)
     }
 
     /// Read only authored intent. Null is explicitly unset, including on a historical net.
@@ -360,7 +423,14 @@ impl IntentV1 {
             };
             json!({"magnitude": voltage.magnitude_volts.inspect(Quantity::Voltage), "basis": voltage.basis, "reference": reference})
         });
-        json!({"working_voltage": voltage})
+        let mut result = json!({"working_voltage": voltage});
+        if let Some(current) = &self.current_a {
+            result["maximum_continuous_current"] = current.inspect(Quantity::Current);
+        }
+        if let Some(rise) = &self.rise_k {
+            result["allowed_temperature_rise"] = rise.inspect(Quantity::Temperature);
+        }
+        result
     }
 
     /// Report where an authored requirement came from and whether it still describes current
@@ -368,7 +438,9 @@ impl IntentV1 {
     /// one branch kept its UUID), merged, left ambiguous, retired by resolution or removed
     /// keeps the original declaration and reference but flags it for review; nothing is redirected.
     fn requirement(&self, project: &Project, target: Target) -> Value {
-        let Some(voltage) = &self.voltage else { return Value::Null };
+        if self.is_empty() {
+            return Value::Null;
+        }
         let mut reasons = Vec::new();
         let mut check = |net: Uuid, seen: u32, role: &str| match project.net_registry.record(net).map(|record| &record.state) {
             Some(State::Active {}) if splits_of(project, net) > seen => reasons.push(format!("{role}_split")),
@@ -380,12 +452,14 @@ impl IntentV1 {
         };
         let source = match target {
             Target::Net { address } => {
-                check(address.net, voltage.net_splits_seen, "net");
+                check(address.net, self.owner_baseline(), "net");
                 "authored_on_net"
             }
             Target::NetClass { .. } => "authored_on_net_class",
         };
-        if let Reference::Net { net } = voltage.reference {
+        if let Some(voltage) = &self.voltage
+            && let Reference::Net { net } = voltage.reference
+        {
             check(net, voltage.reference_splits_seen, "reference");
         }
         json!({
@@ -399,6 +473,14 @@ impl IntentV1 {
     /// A selected reference is not inherited or changed when other intent fields change.
     fn reference(&self) -> Option<Reference> {
         self.voltage.as_ref().map(|voltage| voltage.reference)
+    }
+
+    /// Return the local net UUID referenced by an authored working voltage, if any.
+    pub(crate) fn referenced_net(&self) -> Option<Uuid> {
+        match self.reference()? {
+            Reference::Net { net } => Some(net),
+            Reference::Earth {} => None,
+        }
     }
 }
 
@@ -449,8 +531,7 @@ impl Target {
         match self {
             Self::Net { address } => {
                 let registry = Arc::make_mut(&mut candidate.net_registry);
-                let record = registry
-                    .records
+                let record = Arc::make_mut(&mut registry.records)
                     .iter_mut()
                     .find(|record| record.id == address.net)
                     .ok_or_else(|| CommandError::InvalidParams("Unknown net identity.".into()))?;
@@ -509,6 +590,7 @@ impl Session {
         }
         let candidate = request.target.replace(project, intent)?;
         if !request.dry_run {
+            candidate.carry_net_proof_after_intent_edit(project);
             self.publish_prepared_change(candidate, 0);
         }
         Ok(())
@@ -527,7 +609,7 @@ impl Session {
 }
 
 impl Project {
-    /// Read one record's authored working voltage and requirement state exactly as
+    /// Read one record's authored values and requirement state exactly as
     /// `electrical_intent.inspect` reports them, for in-process editors that hold a snapshot.
     pub fn inspect_electrical_intent(&self, target: &Value) -> Result<Value, CommandError> {
         let target: Target = named(target.clone()).map_err(|error: serde_json::Error| CommandError::InvalidParams(error.to_string()))?;
@@ -537,7 +619,7 @@ impl Project {
     /// Share one read path between the command adapter and in-process editors.
     fn electrical_intent(&self, target: Target) -> Result<Value, CommandError> {
         let intent = target.existing(self, false)?;
-        Ok(json!({"intent": intent.inspect(self), "requirement": intent.requirement(self, target)}))
+        Ok(json!({"target":target, "intent": intent.inspect(self), "requirement": intent.requirement(self, target)}))
     }
 }
 
@@ -545,7 +627,11 @@ impl Project {
 /// additionally refuse its presence, and older builds refuse it as an unknown field.
 pub(crate) fn stored<'de, D: serde::Deserializer<'de>>(de: D) -> Result<IntentV1, D::Error> {
     let intent: IntentV1 = named(de)?;
-    if intent.is_empty() || intent.voltage.as_ref().is_some_and(|v| !v.magnitude_volts.valid(v.basis == VoltageBasis::Dc)) {
+    if intent.is_empty()
+        || (intent.voltage.is_some() && intent.net_splits_seen != 0)
+        || [&intent.current_a, &intent.rise_k].into_iter().flatten().any(|v| !v.valid(false) || v.0 == "0")
+        || intent.voltage.as_ref().is_some_and(|v| !v.magnitude_volts.valid(v.basis == VoltageBasis::Dc))
+    {
         return Err(serde::de::Error::custom("Saved electrical intent must be nonempty and contain canonical values."));
     }
     Ok(intent)

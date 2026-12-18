@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Zoom to selection</title>
+  <path d="M38.5 38.5L52 52" fill="none" stroke="currentColor" stroke-width="5.6" stroke-linejoin="round" stroke-linecap="round"/>
+  <circle cx="27" cy="27" r="15" fill="none" stroke="currentColor" stroke-width="5.6" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M23 21L31 21A2 2 0 0 1 33 23L33 31A2 2 0 0 1 31 33L23 33A2 2 0 0 1 21 31L21 23A2 2 0 0 1 23 21Z" fill="currentColor"/>
+</svg>

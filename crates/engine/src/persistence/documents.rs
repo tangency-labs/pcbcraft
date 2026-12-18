@@ -1,6 +1,6 @@
 //! The Git working format: an entry point and independently editable documents.
 
-use super::part_group_storage::{CompactMemberships, StoredInstances};
+use super::part_group_storage::{CompactMemberships, CompactPartInstance, StoredInstances};
 use super::*;
 
 /// The fixed, plain-text entry point inside a project folder.
@@ -38,13 +38,52 @@ pub fn migrate_board_layout(mut documents: Documents, root: &str) -> Result<Docu
     Ok(documents)
 }
 /// Each JSON document is bounded independently; large projects need not fit in one legacy file.
-pub const MAX_DOCUMENT_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_DOCUMENT_BYTES: usize = 18 * 1024 * 1024;
 /// Bound total decoded documents below the packed-file limit, leaving room for ZIP metadata.
 pub const MAX_DOCUMENTS_BYTES: usize = 48 * 1024 * 1024;
 /// Bound directory metadata as well as payload allocation.
 pub const MAX_DOCUMENTS: usize = 4096;
-/// The sole project entry-point version emitted by the native writer.
+/// The base project entry-point version emitted by the native writer.
 pub const CURRENT_PROJECT_FORMAT: &str = "pcbcraft-project/68";
+/// The current vocabulary plus registered project assembly variants. Written only when a variant
+/// exists without pinned 3D model records, so projects without variants keep project/68 and their bytes.
+pub const VARIANT_PROJECT_FORMAT: &str = "pcbcraft-project/69";
+/// The current vocabulary (with assembly variants optional) plus pinned 3D model records under
+/// `library/models/<library>/<model>.r<revision>.json`. Written only when at least one placed
+/// part pins a model record, so projects without pinned models keep project/68 or project/69.
+pub const MODEL_PROJECT_FORMAT: &str = "pcbcraft-project/70";
+/// The project vocabulary with optional variants/models plus instance-owned simulation source settings.
+pub const SIMULATION_PROJECT_FORMAT: &str = "pcbcraft-project/71";
+/// Project/71 plus a required `model_storage` setting: an Embed default or per-model choices,
+/// keyed by exact model identity, and the embedded model assets `assets/<sha256>.step`. Written
+/// only while the setting is not all-Link, so other projects keep project/68 to /71.
+pub const STORAGE_PROJECT_FORMAT: &str = "pcbcraft-project/72";
+/// Current optional records plus variable substitution in scalar electrical names. Earlier
+/// readers must refuse this envelope instead of silently treating those names as literals.
+const VARIABLE_NET_PROJECT_FORMAT: &str = "pcbcraft-project/73";
+/// All files of a project together: the JSON document set plus its embedded model assets.
+pub const MAX_STORED_BYTES: usize = MAX_DOCUMENTS_BYTES + super::assets::MAX_MODEL_ASSETS_BYTES;
+
+/// The size limit of one project file: an embedded model asset, or any other document or asset.
+pub fn document_limit(path: &str) -> usize {
+    if super::assets::is_model_asset_path(path) { super::assets::MAX_MODEL_ASSET_BYTES } else { MAX_DOCUMENT_BYTES }
+}
+/// Adds the required authored Simulation setup document to the native project.
+pub(super) const SIMULATION_SETUP_PROJECT_FORMAT: &str = "pcbcraft-project/74";
+/// Project/74 (each of its optional records still optional) plus net classes with thermal
+/// settings, which it requires. Written only while a class has them, so earlier readers report a
+/// newer file instead of an unknown class field, and other projects keep their header.
+pub(crate) const CLASS_THERMAL_PROJECT_FORMAT: &str = "pcbcraft-project/75";
+/// Project/75 (each of its optional records still optional, class thermal settings included) plus
+/// ranked alternate parts on components, which it requires. Written only while a component has
+/// alternates, so earlier readers report a newer file and other projects keep their header.
+pub(crate) const ALTERNATES_PROJECT_FORMAT: &str = "pcbcraft-project/76";
+/// Project/76 with every one of its records optional, alternate parts included, plus the required
+/// `page_references` setting. Written only while page references are shown, so other projects keep their header.
+pub const PAGE_REFERENCE_PROJECT_FORMAT: &str = "pcbcraft-project/78";
+/// Project-relative file owned by an entry point with authored Simulation settings.
+pub const SIMULATION_SETUP_PATH: &str = "simulation.json";
+const SIMULATION_SETUP_FORMAT: &str = "pcbcraft-project-simulation/1";
 const PRE_INTENT_PROJECT_FORMAT: &str = "pcbcraft-project/63";
 const PRE_RECIPE_PROJECT_FORMAT: &str = "pcbcraft-project/61";
 const PRE_APPEARANCE_PROJECT_FORMAT: &str = "pcbcraft-project/62";
@@ -61,6 +100,9 @@ const PART_GROUP_PROJECT_FORMAT: &str = "pcbcraft-project/24";
 const ASSEMBLY_PROFILE_PROJECT_FORMAT: &str = "pcbcraft-project/36";
 const COMPACT_PART_GROUP_PROJECT_FORMAT: &str = "pcbcraft-project/39";
 const PAIR_PROJECT_FORMAT: &str = "pcbcraft-project/45";
+/// Optional project-owned lifecycle assessments; only the current project format carries them.
+const LOCAL_LIBRARY_PATH: &str = "library/project-items.json";
+const LIFECYCLE_PATH: &str = "library/lifecycle.json";
 // Read-only recipe envelopes from earlier builds.
 const OUTPUT_RECIPE_PROJECT_FORMAT: &str = "pcbcraft-project/47";
 const RECIPE_LOCK_PROJECT_FORMAT: &str = "pcbcraft-project/57";
@@ -89,6 +131,61 @@ const PAGE_SHEET_FORMAT: &str = "pcbcraft-sheet/9";
 /// Current sheet write format. Raw snapshots may omit paper until opened for editing.
 pub const CURRENT_SHEET_FORMAT: &str = "pcbcraft-sheet/10";
 pub(super) const SHEET_PIN_FORMAT: &str = "pcbcraft-sheet/11";
+/// Sheet format 12: format 11's vocabulary (optional parent-pin positions) plus wire locks.
+/// Written when a sheet has a locked wire and no multi-line note, bus record or drawing, so
+/// sheets without locks keep format 10, 11, 14 or 15 and stay readable by builds that know only
+/// those; format 12 requires at least one locked wire and refuses a multi-line note, bus records
+/// and drawings. A locked sheet with a multi-line note is written as format 16, one with a bus
+/// record as format 17, and one with a drawing as format 20.
+pub(super) const LOCKED_WIRE_SHEET_FORMAT: &str = "pcbcraft-sheet/12";
+/// Sheet format 18: sheet format 14's vocabulary (format 11 plus multi-line notes, both
+/// optional) plus standalone drawings. Written whenever a sheet has a drawing and neither bus
+/// records nor a locked wire, so sheets without drawings keep their earlier format and stay
+/// readable by builds that know only those; older builds refuse a drawing by version, not by an
+/// unknown field. Format 18 requires at least one drawing and refuses bus records and wire locks.
+/// The drawing formats sit above format 17, the newest that earlier releases read, so those
+/// releases report a sheet with drawings as saved by a newer build.
+pub(super) const DRAWING_SHEET_FORMAT: &str = "pcbcraft-sheet/18";
+/// Sheet format 13 is unassigned. It was once reserved for drawings, but no release writes it,
+/// so the reader refuses it by name instead of reading it as any other format.
+const UNASSIGNED_SHEET_FORMAT: &str = "pcbcraft-sheet/13";
+/// Sheet format 15: sheet format 14's vocabulary (format 11 plus multi-line notes, both
+/// optional) plus buses and bus entries. Written whenever a sheet has a bus or an entry and
+/// neither a locked wire nor a drawing, so sheets without them keep format 10, 11 or 14 and stay
+/// readable by builds that know only those; older builds refuse bus records by version. Format
+/// 15 requires a bus or an entry and refuses a locked wire and drawings; a sheet with a locked
+/// wire is written as format 17, and one with a drawing as format 19 or 20.
+pub(super) const BUS_SHEET_FORMAT: &str = "pcbcraft-sheet/15";
+/// Sheet format 19: sheet format 15's vocabulary plus standalone drawings, for a sheet that has
+/// both a drawing and a bus or bus entry and no locked wire. It requires at least one drawing and
+/// at least one bus record, so each feature alone keeps its own format (18 or 15), and it refuses
+/// wire locks; a sheet that also has a locked wire is written as format 20.
+pub(super) const DRAWING_BUS_SHEET_FORMAT: &str = "pcbcraft-sheet/19";
+/// Sheet format 20: every optional sheet record (parent-pin positions, multi-line notes, buses
+/// and bus entries) plus drawings and wire locks, for a sheet that has both a drawing and a
+/// locked wire. It requires at least one drawing and at least one locked wire, so a sheet with
+/// only one of them keeps format 18, 19, 12, 16 or 17 and its bytes; builds that know only those
+/// refuse the combination by version.
+pub(super) const DRAWING_LOCK_SHEET_FORMAT: &str = "pcbcraft-sheet/20";
+/// Sheet format 14: format 11 plus text notes with line breaks. Written only when a sheet has
+/// a multi-line note and no locked wire, bus record or drawing, so sheets with single-line notes
+/// keep their format 10 or 11 bytes and stay readable by builds that know only those; older
+/// builds refuse a multi-line note by version. A sheet that also has a drawing is written as
+/// format 18, 19 or 20, one with a bus or an entry as format 15 or 17, and one with a locked
+/// wire as format 16.
+pub(super) const MULTILINE_SHEET_FORMAT: &str = "pcbcraft-sheet/14";
+/// Sheet format 16: format 14's vocabulary plus wire locks. Written only when a sheet has both a
+/// locked wire and a multi-line note, and it requires both, so each sheet has one canonical
+/// header and builds that know only format 12 or 14 refuse the combination by version.
+/// Format 16 refuses bus records and drawings; a sheet with bus records and a locked wire is
+/// written as format 17, and one with a drawing and a locked wire as format 20.
+pub(super) const LOCKED_MULTILINE_SHEET_FORMAT: &str = "pcbcraft-sheet/16";
+/// Sheet format 17: format 15's vocabulary (format 14 plus buses and bus entries) plus wire
+/// locks. Written only when a sheet has both a bus record and a locked wire, and it requires
+/// both, so each sheet has one canonical header and builds that know only format 12, 15 or 16
+/// refuse the combination by version. Multi-line notes and parent-pin positions stay optional;
+/// drawings are refused, and a locked sheet with a drawing is written as format 20.
+pub(super) const LOCKED_BUS_SHEET_FORMAT: &str = "pcbcraft-sheet/17";
 const MIRROR_SHEET_FORMAT: &str = "pcbcraft-sheet/6";
 const TEXT_LAYOUT_FORMAT: &str = "pcbcraft-sheet/5";
 const FIELDS_SHEET_FORMAT: &str = "pcbcraft-sheet/4";
@@ -118,6 +215,136 @@ const MARKED_BOARD_FORMAT: &str = "pcbcraft-board/43";
 pub const CURRENT_BOARD_FORMAT: &str = "pcbcraft-board/59";
 /// Sparse individual pad properties require a reader that understands board overrides.
 pub(crate) const PAD_OVERRIDE_BOARD_FORMAT: &str = "pcbcraft-board/60";
+/// Board-only placements use a local reference instead of a schematic owner.
+pub(crate) const BOARD_ONLY_FORMAT: &str = "pcbcraft-board/61";
+/// Closed silkscreen paths can carry an authored fill.
+pub(crate) const FILLED_DRAWING_BOARD_FORMAT: &str = "pcbcraft-board/62";
+pub(crate) const ZONE_HOLES_BOARD_FORMAT: &str = "pcbcraft-board/63";
+pub(crate) const POUR_KEEPOUT_BOARD_FORMAT: &str = "pcbcraft-board/64";
+pub(crate) const BOARD_TEXT_FORMAT: &str = "pcbcraft-board/65";
+pub(crate) const LOCAL_NETS_BOARD_FORMAT: &str = "pcbcraft-board/66";
+/// Format 66 vocabulary plus separate paste openings in a board-local pad override. Written
+/// only when such an override exists, so boards without one keep their earlier format.
+pub(crate) const WINDOWED_PASTE_BOARD_FORMAT: &str = "pcbcraft-board/67";
+/// Format 67 vocabulary plus via protection on a via or as the board default. Written only
+/// when protection is present, so boards without it keep their earlier format.
+pub(crate) const VIA_PROTECTION_BOARD_FORMAT: &str = "pcbcraft-board/68";
+/// Format 72 vocabulary — solder-mask stackup entries included — plus whole-layer defaults or
+/// named reference profiles, which require an intent-aware reader. Written only when intent is
+/// present, so boards without reference records keep the format their other features require.
+/// Format 71 stays exactly as #978
+/// shipped it and carries no reference records.
+pub(crate) const REFERENCE_INTENT_BOARD_FORMAT: &str = "pcbcraft-board/83";
+/// Branch-specific review authority must not be accepted by a count-only reader.
+pub(super) const EXACT_REFERENCE_REVIEW_BOARD_FORMAT: &str = "pcbcraft-board/84";
+/// Format 68 vocabulary plus a zone fill minimum width. Written only when a zone sets one and the
+/// board has no record that needs format 70, 71 or 72 and no zone island area limit (format 82),
+/// so boards without one keep their earlier format.
+pub(crate) const ZONE_MIN_WIDTH_BOARD_FORMAT: &str = "pcbcraft-board/69";
+/// Format 68 vocabulary plus zones filled on several copper layers (a `layers` list). Written
+/// only when such a zone exists, so boards whose zones each have one layer keep their earlier
+/// format and bytes. Zone minimum widths are refused.
+pub(crate) const MULTI_LAYER_ZONE_BOARD_FORMAT: &str = "pcbcraft-board/70";
+/// Format 68 vocabulary plus authored length-matching groups; every zone keeps one layer and zone
+/// minimum widths are refused.
+/// Format 68 vocabulary plus authored length-matching groups.
+pub(crate) const MATCHING_GROUP_BOARD_FORMAT: &str = "pcbcraft-board/71";
+/// Format 79 vocabulary (matching groups, solder mask entries and multi-layer zones each
+/// optional) plus zone fill minimum widths. Written only when a zone sets a minimum width and the
+/// board also has a zone on several copper layers, matching groups or a solder mask entry (the
+/// records that need format 70, 71 or 72), so boards with a minimum width alone keep format 69.
+/// Format 75 requires a minimum width and at least one of those records, and refuses a zone
+/// island area limit; a board with both moves to format 82.
+pub(crate) const MIN_WIDTH_MATCHING_GROUP_BOARD_FORMAT: &str = "pcbcraft-board/75";
+/// Format 71 vocabulary (with matching groups optional) plus `front_solder_mask` or
+/// `back_solder_mask` in `setup.stackup`. Written only when the stackup records either entry, so
+/// boards without one keep their earlier format. Formats 59 through 71 still read the entries
+/// written before this format. Zone minimum widths are refused.
+pub(crate) const SOLDER_MASK_BOARD_FORMAT: &str = "pcbcraft-board/72";
+/// Format 84 vocabulary with reference intent and exact review lineage optional, plus
+/// at least one circular-arc drawing edge. Only boards with drawing arcs use this header.
+pub(crate) const CURVED_DRAWING_BOARD_FORMAT: &str = "pcbcraft-board/85";
+/// Format 72 vocabulary (matching groups and solder mask entries each optional) plus multi-layer
+/// zones. Written only for a board with a zone on several copper layers together with matching
+/// groups or a solder mask entry, so each feature alone keeps format 70, 71 or 72. Zone minimum
+/// widths are refused; a board that adds one moves to format 75.
+pub(crate) const MATCHING_MULTI_LAYER_BOARD_FORMAT: &str = "pcbcraft-board/79";
+/// Format 72 vocabulary (matching groups and solder mask entries optional) plus a zone's
+/// unconnected-island area limit. Written only when a zone sets the limit, every zone has one
+/// layer, no zone sets a minimum width and no relation is driving, so boards without the limit
+/// keep their earlier format. Zone minimum widths and driving relations are refused.
+pub(crate) const UNCONNECTED_ISLAND_AREA_BOARD_FORMAT: &str = "pcbcraft-board/73";
+/// Format 75 and 79 vocabulary (zone minimum widths, multi-layer zones, matching groups and
+/// solder mask entries each optional) plus driving board relations. Written only when a relation
+/// is driving and no zone sets an unconnected-island area limit, so boards with reference
+/// relations only keep their earlier format. A board that also has an island area limit moves to
+/// format 82. A board that also has a curved drawing uses format 85 instead, which accepts driving
+/// relations and island area limits too.
+pub(crate) const DRIVING_RELATION_BOARD_FORMAT: &str = "pcbcraft-board/80";
+/// Format 79 vocabulary (multi-layer zones, with matching groups and solder mask entries
+/// optional) plus a zone's unconnected-island area limit. Written only for a board with both a
+/// multi-layer zone and the limit, no zone minimum width and no driving relation. Zone minimum
+/// widths and driving relations are refused.
+pub(crate) const MULTI_LAYER_ISLAND_AREA_BOARD_FORMAT: &str = "pcbcraft-board/81";
+/// Format 80 vocabulary (zone minimum widths, multi-layer zones, matching groups, solder mask
+/// entries and driving relations each optional) plus zone unconnected-island area limits.
+/// Written only when the board has a zone island area limit together with a zone minimum width
+/// (on the same or a different zone) or a driving relation, so a board with only one of them
+/// keeps format 69, 73, 75, 80 or 81. Format 82 requires the island area limit and at least one
+/// of the other two.
+pub(crate) const COMBINED_ISLAND_AREA_BOARD_FORMAT: &str = "pcbcraft-board/82";
+/// Format 85 vocabulary with every record optional (zone minimum widths, multi-layer zones,
+/// matching groups, solder mask entries, driving relations, zone unconnected-island area limits,
+/// reference intent, exact reference reviews and circular-arc drawing edges) plus the via
+/// `stitch_group` member, which no earlier format accepts. Written whenever a via carries a
+/// stitch group, and required by one, so a release that reads formats up to 85 reports a grouped
+/// board as newer instead of refusing an unknown via member. Removing the last group returns the
+/// board to the format its other records need, format 85 when it has a drawing arc.
+pub(crate) const STITCH_GROUP_BOARD_FORMAT: &str = "pcbcraft-board/86";
+/// Format 86 vocabulary with every record optional (drawing arcs, reference intent, exact review
+/// lineage, zone minimum widths, island area limits, multi-layer zones, matching groups, solder
+/// mask entries, driving relations and via stitch groups) plus relation display witnesses on
+/// slanted edges. Written only when a stored relation witness is an edge on neither board axis, so
+/// boards whose dimensions use axis edges keep their earlier format. This format requires such a
+/// witness.
+pub(crate) const SLANTED_RELATION_BOARD_FORMAT: &str = "pcbcraft-board/87";
+/// Format 87 vocabulary with every record optional (slanted relation witnesses, via stitch groups
+/// and drawing arcs included) plus the `solder_mask` object in `rules`. Written whenever the board
+/// rules set a solder mask minimum, and required by one, so a release that reads formats up to 87
+/// reports the board as newer instead of refusing an unknown rules field. Clearing the rule returns
+/// the board to the format its other records need.
+pub(crate) const MASK_RULE_BOARD_FORMAT: &str = "pcbcraft-board/88";
+/// Format 88 vocabulary with every record optional (solder mask rules and slanted relation
+/// witnesses included) plus `path` members in `matching_groups`. Written whenever a matching group
+/// has one, and required by one, so a release that reads formats up to 88 reports the board as
+/// newer instead of refusing an unknown member kind. Removing the last path member returns the
+/// board to the format its other records need.
+pub(crate) const PATH_MEMBER_BOARD_FORMAT: &str = "pcbcraft-board/89";
+/// Format 89 vocabulary with every record optional (the solder mask rule included) plus the
+/// board's `dimension_follow` setting, stored only as `keep_layout`. Written whenever a board keeps
+/// the layout when parts turn, and required by it, so a release that reads formats up to 89
+/// reports the board as newer instead of refusing an unknown field. Returning to Least movement
+/// returns the board to the format its other records need.
+pub(crate) const DIMENSION_FOLLOW_BOARD_FORMAT: &str = "pcbcraft-board/90";
+/// Format 90 vocabulary with every record optional (path members and Keep layout included) plus the
+/// `code` member of a board drawing. Written whenever a drawing is a code, and requires one, so a
+/// release that reads formats up to 90 reports the board as newer instead of refusing an unknown member.
+pub(crate) const CODE_DRAWING_BOARD_FORMAT: &str = "pcbcraft-board/91";
+/// Format 91 vocabulary with every record optional (code drawings included) plus the
+/// `parallel_runs` list in `rules`. Written whenever the board rules have a parallel run limit,
+/// and required by one, so a release that reads formats up to 91 reports the board as newer
+/// instead of refusing an unknown rules field. Removing the last limit returns the board to the
+/// format its other records need.
+pub(crate) const PARALLEL_RUN_BOARD_FORMAT: &str = "pcbcraft-board/92";
+/// Format 92 vocabulary with every record optional (parallel run limits included) plus `pair`
+/// members and `max_pair_skew_nm` in `matching_groups`. Written whenever a matching group has
+/// either, and required by one, so a release that reads formats up to 92 reports the board as
+/// newer instead of refusing an unknown member kind or field. Removing the last one returns the
+/// board to the format its other records need.
+pub(crate) const PAIR_MEMBER_BOARD_FORMAT: &str = "pcbcraft-board/93";
+/// Format 93 vocabulary, all optional, plus required non-default reference readability.
+/// Earlier formats omit the field entirely and keep their previous bytes.
+pub(crate) const READABLE_TEXT_BOARD_FORMAT: &str = "pcbcraft-board/94";
 const PROFILE_BOARD_FORMAT: &str = "pcbcraft-board/22";
 const STACK_BOARD_FORMAT: &str = "pcbcraft-board/23";
 const REPORT_BOARD_FORMAT: &str = "pcbcraft-board/25";
@@ -143,6 +370,210 @@ const STROKED_BOARD_FORMAT: &str = "pcbcraft-board/16";
 /// Relative portable paths and exact document bytes; folders carry no hash manifest.
 pub type Documents = BTreeMap<String, Vec<u8>>;
 
+/// Read a native JSON document's format tag without deserializing its authored data.
+pub fn document_format(bytes: &[u8]) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Header {
+        format: String,
+    }
+    serde_json::from_slice::<Header>(bytes).ok().map(|header| header.format)
+}
+
+/// Whether a decoded baseline already has the same managed headers the native writer would emit.
+/// Use during Open or on a file worker, not during rendering: this inspects the stored documents
+/// and the subset of authored records that choose the write format. Documents that hold a model
+/// asset the project left out are not current, so a save rewrites them without it. Layout and
+/// package upgrades are the caller's responsibility.
+pub fn has_current_write_formats(documents: &Documents, snapshot: &Project) -> bool {
+    let has_format = |path: &str, expected: &str| documents.get(path).and_then(|bytes| document_format(bytes)).as_deref() == Some(expected);
+    // A model asset that no embedded record adopted is left out, so its documents need a rewrite.
+    documents.keys().all(|path| !super::assets::is_model_asset_path(path) || snapshot.asset_payload(path).is_some())
+        && has_format(ENTRY_POINT, project_write_format(snapshot))
+        && (snapshot.simulation_setups.is_empty() || has_format(SIMULATION_SETUP_PATH, SIMULATION_SETUP_FORMAT))
+        && snapshot.board_document_path().is_none_or(|path| has_format(&path, snapshot.board_write_format()))
+        && snapshot.instances_document_path().is_none_or(|path| has_format(&path, CURRENT_INSTANCES_FORMAT))
+        && snapshot.sheets.iter().all(|sheet| {
+            let format = sheet_write_format(
+                sheet.labels.iter().any(|label| label.parent_pin.is_some()),
+                has_multiline_note(&sheet.texts),
+                !sheet.graphics.is_empty(),
+                has_bus_records(sheet),
+                sheet.wires.iter().any(|wire| wire.locked),
+            );
+            has_format(&format!("sheets/{}.json", sheet.sheet_id), format)
+        })
+}
+
+/// Whether a native project entry point owns the top-level `variants` folder:
+/// `pcbcraft-project/69` always does, and the later model-capable formats do when they carry a non-null
+/// `assembly_variants` field.
+pub fn project_owns_variants(entry: &[u8]) -> bool {
+    #[derive(Deserialize)]
+    struct Header {
+        format: String,
+        #[serde(default)]
+        assembly_variants: Option<serde::de::IgnoredAny>,
+    }
+    serde_json::from_slice::<Header>(entry).ok().is_some_and(|header| {
+        header.format == VARIANT_PROJECT_FORMAT
+            || (matches!(
+                header.format.as_str(),
+                MODEL_PROJECT_FORMAT
+                    | SIMULATION_PROJECT_FORMAT
+                    | STORAGE_PROJECT_FORMAT
+                    | VARIABLE_NET_PROJECT_FORMAT
+                    | SIMULATION_SETUP_PROJECT_FORMAT
+                    | CLASS_THERMAL_PROJECT_FORMAT
+                    | ALTERNATES_PROJECT_FORMAT
+                    | PAGE_REFERENCE_PROJECT_FORMAT
+            ) && header.assembly_variants.is_some())
+    })
+}
+
+/// Whether this entry point claims the Simulation setup member of its folder or archive:
+/// `pcbcraft-project/74` always does, and `/75`, `/76` and `/78` do when their `simulation_setup`
+/// field is true.
+pub fn project_owns_simulation_setup(entry: &[u8]) -> bool {
+    #[derive(Deserialize)]
+    struct Header {
+        format: String,
+        #[serde(default)]
+        simulation_setup: Option<bool>,
+    }
+    serde_json::from_slice::<Header>(entry).is_ok_and(|header| {
+        header.format == SIMULATION_SETUP_PROJECT_FORMAT
+            || (matches!(header.format.as_str(), CLASS_THERMAL_PROJECT_FORMAT | ALTERNATES_PROJECT_FORMAT | PAGE_REFERENCE_PROJECT_FORMAT)
+                && header.simulation_setup == Some(true))
+    })
+}
+
+/// Whether any placed part in the project pins a 3D model record.
+fn has_pinned_models(project: &Project) -> bool {
+    project.components.values().any(|component| component.part.as_ref().is_some_and(|part| !part.resolved.models.is_empty()))
+        || substitutes_pin_models(project)
+}
+
+/// Whether a variant substitute pins a 3D model record, which the project stores with it.
+fn substitutes_pin_models(project: &Project) -> bool {
+    project.assembly_variants().iter().any(|variant| variant.substitutions.values().any(|substitute| !substitute.resolved.models.is_empty()))
+}
+
+/// The authored data that each need a newer project envelope, oldest first.
+struct EnvelopeNeeds {
+    variants: bool,
+    pinned_models: bool,
+    source_settings: bool,
+    model_storage: bool,
+    variable_names: bool,
+    simulation_setup: bool,
+    class_thermal: bool,
+    alternates: bool,
+    page_references: bool,
+}
+
+/// Select the oldest current envelope that represents all authored data.
+fn project_write_format_for(needs: &EnvelopeNeeds) -> &'static str {
+    if needs.page_references {
+        PAGE_REFERENCE_PROJECT_FORMAT
+    } else if needs.alternates {
+        ALTERNATES_PROJECT_FORMAT
+    } else if needs.class_thermal {
+        CLASS_THERMAL_PROJECT_FORMAT
+    } else if needs.simulation_setup {
+        SIMULATION_SETUP_PROJECT_FORMAT
+    } else if needs.variable_names {
+        VARIABLE_NET_PROJECT_FORMAT
+    } else if needs.model_storage {
+        STORAGE_PROJECT_FORMAT
+    } else if needs.source_settings {
+        SIMULATION_PROJECT_FORMAT
+    } else if needs.pinned_models {
+        MODEL_PROJECT_FORMAT
+    } else if needs.variants {
+        VARIANT_PROJECT_FORMAT
+    } else {
+        CURRENT_PROJECT_FORMAT
+    }
+}
+
+/// Detect reserved variable syntax in scalar names. Ordinary strings keep their previous
+/// envelope; the incremental writer gathers this same fact one component/label row at a time.
+fn has_variable_net_names(project: &Project) -> bool {
+    project.components.values().any(|part| part.definition.power_terminal().is_some() && part.value().contains("${"))
+        || project.sheets.iter().any(|sheet| {
+            sheet.net_labels.iter().any(|label| label.style.contact() && label.name.contains("${"))
+                || sheet.labels.iter().any(|label| label.name.contains("${"))
+        })
+}
+
+/// Select the entry-point writer generation for a snapshot.
+fn project_write_format(project: &Project) -> &'static str {
+    project_write_format_for(&EnvelopeNeeds {
+        variants: !project.assembly_variants().is_empty(),
+        pinned_models: has_pinned_models(project),
+        source_settings: project.components.values().any(|part| part.simulation_source.is_some()),
+        model_storage: !project.model_storage.is_default(),
+        variable_names: has_variable_net_names(project),
+        simulation_setup: !project.simulation_setups.is_empty(),
+        class_thermal: project.net_classes.has_thermal(),
+        alternates: project.components.values().any(|part| !part.alternates.is_empty()),
+        page_references: project.page_reference_settings.is_some(),
+    })
+}
+
+/// The registered document of one variant, in the project's `variants` folder.
+fn variant_path(id: Uuid) -> String {
+    format!("variants/{id}.json")
+}
+
+/// Select the sheet writer generation that expresses the sheet: format 20 when the sheet has a
+/// drawing and a locked wire, else format 19 when it has a drawing and a bus or bus entry, else
+/// format 18 for drawings alone, else format 17 when it has a bus or bus entry and a locked
+/// wire, else format 15 when it has a bus or bus entry (formats 15, 17, 18, 19 and 20 also carry
+/// multi-line notes, and 20 also carries bus records), else format 16 when a wire is locked and
+/// a note holds a line break, else format 12 when a wire is locked, else format 14 when the
+/// sheet has a multi-line note, else format 11 when a parent-pin position is authored, else 10.
+/// Every format from 11 on carries parent-pin positions.
+fn sheet_write_format(
+    has_parent_pin: bool,
+    has_multiline_note: bool,
+    has_drawing: bool,
+    has_bus_records: bool,
+    has_locked_wire: bool,
+) -> &'static str {
+    if has_drawing && has_locked_wire {
+        DRAWING_LOCK_SHEET_FORMAT
+    } else if has_drawing && has_bus_records {
+        DRAWING_BUS_SHEET_FORMAT
+    } else if has_drawing {
+        DRAWING_SHEET_FORMAT
+    } else if has_bus_records && has_locked_wire {
+        LOCKED_BUS_SHEET_FORMAT
+    } else if has_bus_records {
+        BUS_SHEET_FORMAT
+    } else if has_locked_wire && has_multiline_note {
+        LOCKED_MULTILINE_SHEET_FORMAT
+    } else if has_locked_wire {
+        LOCKED_WIRE_SHEET_FORMAT
+    } else if has_multiline_note {
+        MULTILINE_SHEET_FORMAT
+    } else if has_parent_pin {
+        SHEET_PIN_FORMAT
+    } else {
+        CURRENT_SHEET_FORMAT
+    }
+}
+
+/// Whether a sheet holds a bus or a bus entry, which only sheet formats 15, 17, 19 and 20 may carry.
+fn has_bus_records(sheet: &crate::sheets::SchematicSheet) -> bool {
+    !sheet.buses.is_empty() || !sheet.bus_entries.is_empty()
+}
+
+/// Whether any note holds a line break, which only sheet formats 14 to 20 may carry.
+fn has_multiline_note(texts: &[crate::sheet_text::Text]) -> bool {
+    texts.iter().any(|text| text.text.contains('\n'))
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct SheetReference {
@@ -159,6 +590,8 @@ struct ProjectDocument {
     schematic_instances: Option<StoredInstances>,
     #[serde(default, deserialize_with = "present")]
     net_classes: Option<crate::net_classes::Catalog>,
+    #[serde(default, deserialize_with = "present")]
+    design_rules: Option<crate::design_rules::Record>,
     #[serde(default, deserialize_with = "present")]
     part_groups: Option<crate::part_groups::Catalog>,
     #[serde(default, deserialize_with = "present")]
@@ -177,8 +610,64 @@ struct ProjectDocument {
     assembly_profiles: Option<crate::board::assembly_profile::Catalog>,
     #[serde(default, deserialize_with = "crate::board::output_recipe::stored_recipes")]
     output_recipes: Option<Vec<crate::board::output_recipe::Recipe>>,
+    #[serde(default, deserialize_with = "present")]
+    assembly_variants: Option<Vec<Uuid>>,
+    #[serde(default, deserialize_with = "present")]
+    model_storage: Option<crate::part_instances::model_storage::Stored>,
+    /// Project/78 only, which requires it: how page references are shown.
+    #[serde(default, deserialize_with = "present")]
+    page_references: Option<crate::page_references::Settings>,
+    /// Project/75 and later: true when the Simulation setup document exists, otherwise omitted.
+    #[serde(default, deserialize_with = "present")]
+    simulation_setup: Option<bool>,
     sheets: Vec<SheetReference>,
     components: Vec<ComponentRecord<'static>>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SimulationSetupDocument {
+    format: String,
+    #[serde(deserialize_with = "unique_simulation_sheets")]
+    sheets: crate::simulation_setup::Configurations,
+}
+
+/// Read a bounded sheet map and reject duplicate UUIDs even when their JSON spellings differ.
+fn unique_simulation_sheets<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<crate::simulation_setup::Configurations, D::Error> {
+    struct SheetConfigurations;
+
+    impl<'de> serde::de::Visitor<'de> for SheetConfigurations {
+        type Value = crate::simulation_setup::Configurations;
+
+        /// Describe the JSON shape used by the Simulation document.
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a map of distinct Simulation sheet UUIDs")
+        }
+
+        /// Test each parsed key before reading the corresponding configuration.
+        fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+            let mut configurations = Self::Value::new();
+            while let Some(sheet) = map.next_key::<Uuid>()? {
+                if configurations.contains_key(&sheet) {
+                    return Err(serde::de::Error::custom(format_args!("duplicate Simulation sheet UUID {sheet}")));
+                }
+                if configurations.len() >= crate::sheets::MAX_SHEETS {
+                    return Err(serde::de::Error::custom("too many Simulation sheet configurations"));
+                }
+                configurations.insert(sheet, map.next_value()?);
+            }
+            Ok(configurations)
+        }
+    }
+
+    deserializer.deserialize_map(SheetConfigurations)
+}
+
+impl Versioned for SimulationSetupDocument {
+    const NEWEST: &'static str = SIMULATION_SETUP_FORMAT;
+    fn format(&self) -> &str {
+        &self.format
+    }
 }
 
 #[derive(Deserialize)]
@@ -222,7 +711,16 @@ impl ProjectDocument {
             | PRE_APPEARANCE_PROJECT_FORMAT
             | LEGACY_APPEARANCE_PROJECT_FORMAT
             | PRE_INTENT_PROJECT_FORMAT
-            | CURRENT_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
+            | CURRENT_PROJECT_FORMAT
+            | VARIANT_PROJECT_FORMAT
+            | MODEL_PROJECT_FORMAT
+            | SIMULATION_PROJECT_FORMAT
+            | STORAGE_PROJECT_FORMAT
+            | VARIABLE_NET_PROJECT_FORMAT
+            | SIMULATION_SETUP_PROJECT_FORMAT
+            | CLASS_THERMAL_PROJECT_FORMAT
+            | ALTERNATES_PROJECT_FORMAT
+            | PAGE_REFERENCE_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
             OUTPUT_RECIPE_PROJECT_FORMAT => ASSEMBLY_PROFILE_PROJECT_FORMAT,
             RECIPE_LOCK_PROJECT_FORMAT => DESIGNATOR_LOCK_PROJECT_FORMAT,
             RECIPE_PIN_FUNCTION_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
@@ -365,6 +863,12 @@ struct SheetDocument {
     parameters: Option<crate::parameters::Parameters>,
     #[serde(default, deserialize_with = "present")]
     texts: Option<Vec<crate::sheet_text::Text>>,
+    #[serde(default, deserialize_with = "present")]
+    graphics: Option<Vec<crate::sheet_graphics::SheetGraphic>>,
+    #[serde(default, deserialize_with = "present")]
+    buses: Option<Vec<crate::buses::Bus>>,
+    #[serde(default, deserialize_with = "present")]
+    bus_entries: Option<Vec<crate::buses::BusEntry>>,
 }
 
 /// Persisted provenance for a leg drawn by a retained named-contact pose. The exact wire
@@ -387,14 +891,46 @@ impl From<&crate::wire::GeneratedLeg> for GeneratedLegRecord<'static> {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct RawSilkscreenSettings {
+    text_height_nm: i64,
+    stroke_width_nm: i64,
+    pad_clearance_nm: i64,
+    #[serde(default, deserialize_with = "present")]
+    text_readability: Option<crate::board::silkscreen::TextReadability>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct BoardDocument {
     format: String,
+    /// Optional reference-only relations. Read the raw record until board format dispatch has
+    /// accepted the header. Older builds without relation support reject the field.
+    #[serde(default, deserialize_with = "present")]
+    relations: Option<Box<serde_json::value::RawValue>>,
+    /// How a turn keeps placement dimensions; only `keep_layout` is stored, under format 90.
+    #[serde(default, deserialize_with = "present")]
+    dimension_follow: Option<crate::board::relations::Follow>,
+    #[serde(default, deserialize_with = "present")]
+    reference_intent: Option<crate::board::reference_intent::StoredReferenceIntent>,
+    /// The sticky pad-override compatibility marker, hidden by higher headers that choose
+    /// their own format number. Only the reference formats 83 and 84, the curved-drawing
+    /// format 85 and the stitch-group format 86 write it explicitly;
+    /// every older header keeps restoring it from the format number or the override records.
+    /// Presence-aware: the field itself is out of vocabulary for older headers even when false.
+    #[serde(default, deserialize_with = "present")]
+    pad_override_format: Option<bool>,
+    #[serde(default, deserialize_with = "present")]
+    local_nets: Option<Vec<crate::board::local_nets::Row>>,
+    #[serde(default, deserialize_with = "present")]
+    via_protection: Option<crate::board::via_protection::ViaProtection>,
     #[serde(default, deserialize_with = "present")]
     arcs: Option<Vec<crate::board::arc::ArcTrack>>,
     #[serde(default, deserialize_with = "present")]
     teardrops: Option<Vec<crate::board::teardrop::Record>>,
     #[serde(default, deserialize_with = "present")]
     zones: Option<Vec<Box<serde_json::value::RawValue>>>,
+    #[serde(default, deserialize_with = "present")]
+    pour_keepouts: Option<Vec<crate::board::zones::PourKeepout>>,
     #[serde(default, deserialize_with = "present")]
     rules: Option<crate::board::rules::Settings>,
     #[serde(default, deserialize_with = "present")]
@@ -406,7 +942,7 @@ struct BoardDocument {
     #[serde(default, deserialize_with = "present")]
     setup: Option<Box<serde_json::value::RawValue>>,
     #[serde(default, deserialize_with = "present")]
-    silkscreen: Option<crate::board::silkscreen::Settings>,
+    silkscreen: Option<RawSilkscreenSettings>,
     #[serde(default, deserialize_with = "present")]
     assignments: Option<Vec<crate::board::assignment::Assignment>>,
     #[serde(default, deserialize_with = "present")]
@@ -419,18 +955,26 @@ struct BoardDocument {
     vias: Option<Vec<crate::board::track::Via>>,
     #[serde(default, deserialize_with = "super::present")]
     test_points: Option<Vec<crate::board::test_points::Record>>,
+    /// Authored matching groups, written only under the matching-group board header.
+    #[serde(default, deserialize_with = "crate::board::matching_groups::stored_groups")]
+    matching_groups: Option<Vec<crate::board::matching_groups::MatchingGroup>>,
     footprints: Vec<Footprint>,
 }
 
 /// Accept only paths owned by this format. Pinned item identities must match their files on decode.
 pub fn is_document_path(path: &str) -> bool {
-    if path == ENTRY_POINT || path == "board.json" || layout::is_board_path(path) || layout::is_instances_path(path) {
+    if matches!(path, ENTRY_POINT | "board.json" | LOCAL_LIBRARY_PATH | LIFECYCLE_PATH | SIMULATION_SETUP_PATH)
+        || layout::is_board_path(path)
+        || layout::is_instances_path(path)
+        || layout::is_variant_path(path)
+        || super::assets::is_asset_path(path)
+    {
         return true;
     }
     let pieces: Vec<_> = path.split('/').collect();
     match pieces.as_slice() {
         ["sheets", name] => name.strip_suffix(".json").and_then(|name| Uuid::parse_str(name).ok()).is_some(),
-        ["library", "symbols" | "footprints" | "parts" | "categories" | "manufacturer-parts", library, name] => {
+        ["library", "symbols" | "footprints" | "parts" | "categories" | "manufacturer-parts" | "models", library, name] => {
             let id = |text: &str| {
                 (1..=64).contains(&text.len())
                     && text.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
@@ -475,15 +1019,149 @@ pub fn is_document_path(path: &str) -> bool {
 /// The older recipe envelopes stay readable and require recipes: project/47 follows project/36
 /// without requiring profiles, project/57 follows project/51, and project/60 follows project/56
 /// with optional designator locks.
+/// Only the current project header accepts optional lifecycle assessments in
+/// `library/lifecycle.json`; older headers refuse that document.
 /// Board format 24 requires explicit via intent and accepts optional extended stack fields
 /// and assembly profile adoptions. Earlier headers refuse via intent.
 /// Board format 25 requires a thermal/insulation material report and accepts assigned vias,
 /// assembly profiles and extended stack fields optionally. Earlier headers refuse the reports.
+/// Board format 72 accepts every format 71 record, with matching groups optional, and requires
+/// a front or back solder mask entry; formats 59 through 68 and 71 also accept the entries, as
+/// saved before format 72 existed.
+/// Board formats 83 and 84 require nonempty reference intent and validate it against the board's
+/// copper stack and net registry. Only format 84 requires an exact lineage review; formats 84 to
+/// 94 permit one, and formats 85 to 94 accept reference intent optionally.
+/// Board format 80 accepts every format 75 and 79 record (zone minimum widths, multi-layer
+/// zones, matching groups and solder mask entries each optional), and requires a driving
+/// relation. Board format 82 accepts every format 80 record with driving relations optional,
+/// plus zone unconnected-island area limits, and requires an island area limit together with a
+/// zone minimum width or a driving relation. Board format 85 accepts every format 84 record with
+/// each optional and requires a circular-arc drawing edge. Board format 86 accepts every format
+/// 85 record with each optional, drawing arcs included, and requires a via stitch group, which only
+/// formats 86 to 94 accept; a board whose vias carry one is also refused unless it has a board
+/// setup. Board format 87 accepts every format 86 record, each optional, and requires a relation
+/// witness on a slanted edge. Board format 88 accepts every format 87 record, each optional, and
+/// requires a solder mask rule. Format 89 accepts every format 88 record, each optional, and
+/// requires a matching-group path member. Format 90 accepts every format 89 record, each
+/// optional, and requires `dimension_follow` as `keep_layout`. Format 91 accepts every format 90
+/// record, each optional, and requires a code drawing, which only formats 91 to 94 accept. Format
+/// 92 accepts every format 91 record, each optional, and requires a parallel run limit, which only
+/// formats 92 to 94 accept. Format 93 accepts every format 92 record, each optional, and requires
+/// a matching-group pair member or pair skew limit, which earlier formats refuse. Format 94 adds required
+/// non-default text readability to the optional format 93 vocabulary. Only formats
+/// 88 to 94 accept the solder mask rule, only formats 89 to 94 accept path members, and only
+/// formats 87 to 94 accept slanted witnesses.
 pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     check_documents(documents)?;
     let mut project: ProjectDocument = parse_versioned(documents, ENTRY_POINT)?;
+    // Project/70 is the current vocabulary with pinned 3D model records and optional assembly
+    // variants; project/69 requires a nonempty variant registry and forbids pinned model records.
+    // Project/73 adds variable electrical names. Project/74 adds sheet Simulation setups.
+    // Project/75 accepts every project/74 record, each of them optional, and requires a class
+    // with thermal settings; its `simulation_setup` field says whether the setup document exists.
+    // Project/76 accepts every project/75 record, class thermal settings optional too, and requires
+    // a component with alternate parts. Project/78 makes those optional as well and requires
+    // `page_references`.
+    let page_reference_format = project.format == PAGE_REFERENCE_PROJECT_FORMAT;
+    let page_references = match (page_reference_format, project.page_references.take()) {
+        (true, Some(settings)) => Some(settings.validate().map_err(|error| format!("{ENTRY_POINT}: {error}."))?),
+        (false, None) => None,
+        (required, _) => check_project_field(&project.format, "page_references", required, !required).map(|()| None)?,
+    };
+    let class_thermal_format = project.format == CLASS_THERMAL_PROJECT_FORMAT;
+    let alternates_format = project.format == ALTERNATES_PROJECT_FORMAT;
+    let variable_format = page_reference_format || alternates_format || class_thermal_format || project.format == VARIABLE_NET_PROJECT_FORMAT;
+    let setup_format = match (project.format.as_str(), project.simulation_setup) {
+        (SIMULATION_SETUP_PROJECT_FORMAT, None)
+        | (CLASS_THERMAL_PROJECT_FORMAT | ALTERNATES_PROJECT_FORMAT | PAGE_REFERENCE_PROJECT_FORMAT, Some(true)) => true,
+        (CLASS_THERMAL_PROJECT_FORMAT | ALTERNATES_PROJECT_FORMAT | PAGE_REFERENCE_PROJECT_FORMAT, Some(false)) => {
+            return Err(format!("{ENTRY_POINT}: simulation_setup is true or omitted."));
+        }
+        (format, Some(_)) => return Err(format!("{ENTRY_POINT}: simulation_setup not allowed in {format}.")),
+        (_, None) => false,
+    };
+    // Checked first, so an earlier header names the alternates rather than a later rule.
+    match (alternates_format, project.components.iter().any(|part| part.alternates.is_some())) {
+        (false, true) if !page_reference_format => return Err(format!("{ENTRY_POINT}: Alternate parts require {ALTERNATES_PROJECT_FORMAT}.")),
+        (true, false) => return Err(format!("{ENTRY_POINT}: {ALTERNATES_PROJECT_FORMAT} holds alternate parts, and that format requires them.")),
+        _ => {}
+    }
+    let storage_format = project.format == STORAGE_PROJECT_FORMAT || ((variable_format || setup_format) && project.model_storage.is_some());
+    let simulation_format = variable_format || setup_format || storage_format || project.format == SIMULATION_PROJECT_FORMAT;
+    let simulation_setups = match (setup_format, documents.contains_key(SIMULATION_SETUP_PATH)) {
+        (true, true) => {
+            let doc: SimulationSetupDocument = parse_versioned(documents, SIMULATION_SETUP_PATH)?;
+            let bytes = std::str::from_utf8(&documents[SIMULATION_SETUP_PATH]).map_err(|error| format!("{SIMULATION_SETUP_PATH}: {error}"))?;
+            super::reject_duplicate_json_keys(bytes).map_err(|error| format!("{SIMULATION_SETUP_PATH}: {error}"))?;
+            if doc.format != SIMULATION_SETUP_FORMAT || doc.sheets.is_empty() {
+                return Err(format!("{SIMULATION_SETUP_PATH}: invalid simulation setup document."));
+            }
+            doc.sheets
+        }
+        (true, false) | (false, true) => {
+            return Err(format!(
+                "{SIMULATION_SETUP_PATH} and {SIMULATION_SETUP_PROJECT_FORMAT}, or simulation_setup in {CLASS_THERMAL_PROJECT_FORMAT} and {PAGE_REFERENCE_PROJECT_FORMAT}, require each other."
+            ));
+        }
+        (false, false) => Default::default(),
+    };
+    if !simulation_format && project.components.iter().any(|part| part.simulation_source.is_some()) {
+        return Err(format!("{ENTRY_POINT}: simulation source settings require {SIMULATION_PROJECT_FORMAT}."));
+    }
+    let model_format = simulation_format || project.format == MODEL_PROJECT_FORMAT;
+    let model_storage = match (storage_format, project.model_storage.take()) {
+        (true, Some(stored)) => {
+            crate::part_instances::model_storage::ModelStorage::read(stored).map_err(|error| format!("{ENTRY_POINT}: model_storage: {error}."))?
+        }
+        (false, None) => Default::default(),
+        (required, _) => check_project_field(&project.format, "model_storage", required, !required).map(|_| Default::default())?,
+    };
+    let variant_format = project.format == VARIANT_PROJECT_FORMAT;
+    let variant_ids = match (variant_format, model_format, project.assembly_variants.take()) {
+        (true, _, Some(ids)) | (_, true, Some(ids)) if !ids.is_empty() => {
+            // Bound the registry before any variant document is decoded for it.
+            if ids.len() > crate::board::assembly::variants::MAX_VARIANTS || ids.windows(2).any(|pair| pair[0] >= pair[1]) {
+                return Err(format!(
+                    "{ENTRY_POINT}: assembly_variants lists at most {} distinct IDs in ascending order.",
+                    crate::board::assembly::variants::MAX_VARIANTS
+                ));
+            }
+            project.format = CURRENT_PROJECT_FORMAT.into();
+            ids
+        }
+        (false, true, None) => {
+            project.format = CURRENT_PROJECT_FORMAT.into();
+            Vec::new()
+        }
+        (false, false, None) => Vec::new(),
+        _ => {
+            return Err(format!(
+                "{ENTRY_POINT}: assembly_variants requires {VARIANT_PROJECT_FORMAT}, {MODEL_PROJECT_FORMAT}, {STORAGE_PROJECT_FORMAT} or {SIMULATION_SETUP_PROJECT_FORMAT} and a nonempty list; {VARIANT_PROJECT_FORMAT} requires it."
+            ));
+        }
+    };
+    if !model_format && let Some(path) = documents.keys().find(|path| path.starts_with("library/models/")) {
+        return Err(format!("{path}: pinned model records require {MODEL_PROJECT_FORMAT}."));
+    }
     let mut compact_part_groups = project.format == COMPACT_PART_GROUP_PROJECT_FORMAT;
     let current_format = project.format == CURRENT_PROJECT_FORMAT;
+    // Design rules are an optional record of the current envelope; earlier headers refuse them.
+    if !current_format && project.design_rules.is_some() {
+        return Err(format!("{ENTRY_POINT}: design_rules requires {CURRENT_PROJECT_FORMAT}"));
+    }
+    let design_rules = project.design_rules.take().map(crate::design_rules::decode).transpose()?.unwrap_or_default();
+    let local_library = match documents.get(LOCAL_LIBRARY_PATH) {
+        Some(bytes) if current_format => crate::library::sources::inventory::LocalLibrary::decode(bytes)?,
+        Some(_) => return Err(format!("{LOCAL_LIBRARY_PATH} requires {CURRENT_PROJECT_FORMAT}.")),
+        None => Default::default(),
+    };
+    let lifecycle = match documents.get(LIFECYCLE_PATH) {
+        Some(bytes) if current_format => {
+            crate::library::sources::lifecycle::Assessments::decode(bytes).map_err(|error| format!("{LIFECYCLE_PATH}: {error}"))?
+        }
+        Some(_) => return Err(format!("{LIFECYCLE_PATH} requires {CURRENT_PROJECT_FORMAT}.")),
+        None => Default::default(),
+    };
     let legacy_appearance = project.format == LEGACY_APPEARANCE_PROJECT_FORMAT;
     let pre_intent = project.format == PRE_INTENT_PROJECT_FORMAT;
     let supports_appearance = current_format || pre_intent || legacy_appearance;
@@ -735,6 +1413,31 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let mut sheet_ids = BTreeSet::from([project.id]);
     let mut sheet_names = BTreeSet::new();
     let mut used = BTreeSet::from([ENTRY_POINT.to_owned()]);
+    if setup_format {
+        used.insert(SIMULATION_SETUP_PATH.to_owned());
+    }
+    if !local_library.is_empty() {
+        used.insert(LOCAL_LIBRARY_PATH.to_owned());
+    }
+    if !lifecycle.is_empty() {
+        used.insert(LIFECYCLE_PATH.to_owned());
+    }
+    let mut assembly_variants = Vec::with_capacity(variant_ids.len());
+    // Substitutes by variant index, resolved once the pinned library records are read.
+    let mut substitute_records = Vec::new();
+    for id in variant_ids {
+        let path = variant_path(id);
+        let bytes = documents.get(&path).ok_or_else(|| format!("{path}: missing assembly variant document"))?;
+        refuse_newer_tag(&path, bytes, crate::board::assembly::variants::ENTRIES_FORMAT)?;
+        let (variant, records) = crate::board::assembly::variants::Variant::decode(bytes).map_err(|error| format!("{path}: {error}"))?;
+        if variant.id != id {
+            return Err(format!("{path}: variant identity does not match {ENTRY_POINT}"));
+        }
+        substitute_records.extend(records.into_iter().map(|(ordinal, record)| (assembly_variants.len(), ordinal, record)));
+        assembly_variants.push(variant);
+        used.insert(path);
+    }
+    crate::board::assembly::variants::validate(&assembly_variants).map_err(|error| format!("{ENTRY_POINT}: {error}"))?;
     let instance_records = if occurrences {
         match (project_instances_path(&documents[ENTRY_POINT])?, project.schematic_instances.clone()) {
             (Some(path), None) => {
@@ -829,11 +1532,20 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         check_project_field(&incoming_format, "differential pairs", pair_format, stored_registry.is_some_and(crate::nets::Registry::has_pairs))?;
     }
     // The project envelope versions authored net and class intent, including fields nested
-    // inside the project-owned net-classes/1 catalog. Older projects cannot carry them.
+    // inside the project-owned net-class catalog. Older projects cannot carry them.
     let net_intent = stored_registry.is_some_and(crate::nets::Registry::has_authored_intent);
     let class_intent = net_classes.as_ref().is_some_and(crate::net_classes::Catalog::has_authored_intent);
     if !current_format && (net_intent || class_intent) {
         return Err(format!("Authored electrical intent requires {CURRENT_PROJECT_FORMAT}."));
+    }
+    let has_thermal = net_classes.as_ref().is_some_and(crate::net_classes::Catalog::has_thermal);
+    if has_thermal && !class_thermal_format && !alternates_format && !page_reference_format {
+        return Err(format!(
+            "Class thermal settings require {CLASS_THERMAL_PROJECT_FORMAT}, {ALTERNATES_PROJECT_FORMAT} or {PAGE_REFERENCE_PROJECT_FORMAT}."
+        ));
+    }
+    if class_thermal_format && !has_thermal {
+        return Err(format!("{CLASS_THERMAL_PROJECT_FORMAT} holds class thermal settings, and that format requires them."));
     }
     let has_numbers = stored_registry.is_some_and(crate::nets::Registry::has_generated_numbers);
     if !supports_part_groups {
@@ -856,15 +1568,78 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     // Read all interfaces before resolving parent-side endpoint ownership.
     for reference in &project.sheets {
         let mut sheet: SheetDocument = parse_versioned(documents, &reference.file)?;
+        if sheet.format == UNASSIGNED_SHEET_FORMAT {
+            return Err(format!("{}: sheet format 13 is not a PCBCraft sheet format; drawings use sheet format 18, 19 or 20", reference.file));
+        }
         let explicit_pins = sheet.format == SHEET_PIN_FORMAT;
-        let current = explicit_pins || sheet.format == CURRENT_SHEET_FORMAT;
+        let drawing_lock_format = sheet.format == DRAWING_LOCK_SHEET_FORMAT;
+        let drawing_bus_format = sheet.format == DRAWING_BUS_SHEET_FORMAT;
+        let drawing_format = drawing_lock_format || drawing_bus_format || sheet.format == DRAWING_SHEET_FORMAT;
+        let combined = sheet.format == LOCKED_MULTILINE_SHEET_FORMAT;
+        let locked_buses = sheet.format == LOCKED_BUS_SHEET_FORMAT;
+        let locks = drawing_lock_format || combined || locked_buses || sheet.format == LOCKED_WIRE_SHEET_FORMAT;
+        // Formats 15, 17 and 19 require a bus record; format 20 carries them optionally.
+        let bus_required = drawing_bus_format || locked_buses || sheet.format == BUS_SHEET_FORMAT;
+        let bus_allowed = bus_required || drawing_lock_format;
+        // Formats 14 and 16 require a multi-line note; formats 15 and 17 to 20 allow one.
+        let multiline = combined || sheet.format == MULTILINE_SHEET_FORMAT;
+        let multiline_allowed = multiline || drawing_format || bus_allowed;
+        let current = explicit_pins || locks || drawing_format || bus_allowed || multiline || sheet.format == CURRENT_SHEET_FORMAT;
         let has_pin_positions = sheet.labels.as_ref().is_some_and(|labels| labels.iter().any(|label| label.parent_pin.is_some()));
-        if explicit_pins != has_pin_positions {
-            return Err(format!("{}: explicit parent pin positions require sheet format 11, and format 11 requires a position", reference.file));
+        // Drawings, buses, bus entries and wire locks have their own formats so older builds
+        // refuse them by version, not by an unknown field. Format 18 requires a drawing, formats
+        // 19 and 20 require one beside a bus record or a locked wire, every other format refuses
+        // drawings, and no list is written empty. Checked before the pin rule so a sheet
+        // labelled with an older format reports the missing format.
+        if drawing_format != sheet.graphics.as_ref().is_some_and(|graphics| !graphics.is_empty())
+            || sheet.graphics.as_ref().is_some_and(Vec::is_empty)
+        {
+            return Err(format!(
+                "{}: drawings require sheet format 18 (or 19 with a bus or bus entry, or 20 with a locked wire); format 18 requires at least one drawing, as do formats 19 and 20",
+                reference.file
+            ));
+        }
+        let has_buses = sheet.buses.as_ref().is_some_and(|buses| !buses.is_empty());
+        let has_entries = sheet.bus_entries.as_ref().is_some_and(|entries| !entries.is_empty());
+        if (bus_required && !(has_buses || has_entries))
+            || (!bus_allowed && (has_buses || has_entries))
+            || sheet.buses.as_ref().is_some_and(Vec::is_empty)
+            || sheet.bus_entries.as_ref().is_some_and(Vec::is_empty)
+        {
+            return Err(format!(
+                "{}: buses and bus entries require sheet format 15 (or 17 with a locked wire, 19 with a drawing, or 20 with a drawing and a locked wire); format 15 requires a bus or bus entry, as do formats 17 and 19",
+                reference.file
+            ));
         }
         // Notes are an optional record of the current formats; the writer omits an empty one.
         if sheet.texts.as_ref().is_some_and(|texts| !current || texts.is_empty()) {
-            return Err(format!("{}: text notes require sheet format 10 or 11 and at least one note", reference.file));
+            return Err(format!("{}: text notes require sheet format 10 or a later sheet format and at least one note", reference.file));
+        }
+        // Line breaks have their own formats so older builds refuse them by version: format 14,
+        // format 16 beside a locked wire, or formats 15, 17, 18, 19 and 20 beside drawings or bus
+        // records. Formats 14 and 16 require one; format 12 refuses one.
+        let has_line_break = sheet.texts.as_deref().is_some_and(has_multiline_note);
+        if (has_line_break && !multiline_allowed) || (multiline && !has_line_break) {
+            return Err(format!(
+                "{}: multi-line text notes require sheet format 14 (or 16 with a locked wire, 18, 19 or 20 with a drawing, or 15 or 17 with a bus or bus entry), and formats 14 and 16 require one",
+                reference.file
+            ));
+        }
+        if !locks && !drawing_format && !bus_allowed && !multiline && explicit_pins != has_pin_positions {
+            return Err(format!(
+                "{}: explicit parent pin positions require sheet format 11 or later, and format 11 requires a position",
+                reference.file
+            ));
+        }
+        // Wire locks have their own formats so older builds refuse them by version, not by an
+        // unknown field: format 12, format 16 beside a multi-line note, format 17 beside bus
+        // records or format 20 beside a drawing. Each requires at least one lock; formats 14, 15,
+        // 18 and 19 refuse one.
+        if locks != sheet.wires.iter().any(|wire| wire.locked) {
+            return Err(format!(
+                "{}: wire locks require sheet format 12 (or 16 with a multi-line note, 17 with a bus or bus entry, or 20 with a drawing), and formats 12, 16, 17 and 20 require a locked wire",
+                reference.file
+            ));
         }
         match (sheet.format.as_str(), sheet.labels.is_some(), sheet.subsheets.is_some(), sheet.net_labels.is_some()) {
             (SHEET_FORMAT, false, false, false)
@@ -875,7 +1650,22 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             | (MIRROR_SHEET_FORMAT, true, true, true)
             | (GENERATED_SHEET_FORMAT, true, true, true)
             | (WIRE_END_SHEET_FORMAT, true, true, true)
-            | (PAGE_SHEET_FORMAT | CURRENT_SHEET_FORMAT | SHEET_PIN_FORMAT, true, true, true) => {}
+            | (
+                PAGE_SHEET_FORMAT
+                | CURRENT_SHEET_FORMAT
+                | SHEET_PIN_FORMAT
+                | LOCKED_WIRE_SHEET_FORMAT
+                | DRAWING_SHEET_FORMAT
+                | MULTILINE_SHEET_FORMAT
+                | BUS_SHEET_FORMAT
+                | LOCKED_MULTILINE_SHEET_FORMAT
+                | LOCKED_BUS_SHEET_FORMAT
+                | DRAWING_BUS_SHEET_FORMAT
+                | DRAWING_LOCK_SHEET_FORMAT,
+                true,
+                true,
+                true,
+            ) => {}
             _ => return Err(format!("{}: incompatible sheet format and hierarchy fields", reference.file)),
         }
         if !current
@@ -978,6 +1768,21 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             validate_id(&mut hierarchy_ids, text.id)?;
         }
         metadata.texts = Arc::new(texts);
+        let mut graphics = sheet.graphics.take().unwrap_or_default();
+        graphics.sort_by_key(|graphic| graphic.id);
+        for graphic in &graphics {
+            validate_id(&mut hierarchy_ids, graphic.id)?;
+        }
+        metadata.graphics = Arc::new(graphics);
+        let mut buses = sheet.buses.take().unwrap_or_default();
+        buses.sort_by_key(|bus| bus.id);
+        let mut entries = sheet.bus_entries.take().unwrap_or_default();
+        entries.sort_by_key(|entry| entry.id);
+        for id in buses.iter().map(|bus| bus.id).chain(entries.iter().map(|entry| entry.id)) {
+            validate_id(&mut hierarchy_ids, id)?;
+        }
+        metadata.buses = Arc::new(buses);
+        metadata.bus_entries = Arc::new(entries);
         hierarchy_sheets.push(metadata);
         parsed_sheets.push(sheet);
     }
@@ -990,19 +1795,32 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         components: Arc::default(),
         pin_functions: Arc::default(),
         units: Arc::default(),
+        page_reference_settings: None,
+        page_references: Arc::default(),
         schematic_packages: Arc::default(),
         board: Arc::default(),
         named_graph: Arc::default(),
+        asset_payloads: Arc::default(),
+        linked_steps: Arc::default(),
+        model_storage: Arc::default(),
+        rejected_model_assets: Arc::default(),
         board_graphics: Arc::default(),
         board_fill: Arc::default(),
+        via_contacts: Arc::default(),
         upgraded_from: None,
         layout: None,
         circuit_use: None,
         net_registry: Arc::default(),
+        net_records_proof: Default::default(),
         net_classes: Arc::default(),
+        design_rules: Arc::default(),
         parameters: Arc::default(),
         assembly_profiles: Arc::default(),
+        local_library: Arc::default(),
+        lifecycle: Arc::default(),
         output_recipes: Arc::default(),
+        simulation_setups: Arc::default(),
+        assembly_variants: Arc::default(),
         part_groups: Arc::default(),
         part_group_memberships: Arc::default(),
         prefer_compact_part_groups: compact_part_groups,
@@ -1010,6 +1828,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     metadata.validate_hierarchy()?;
     metadata.validate_net_labels()?;
     metadata.validate_texts()?;
+    metadata.validate_graphics()?;
+    metadata.validate_buses()?;
     for sheet in metadata.sheets() {
         let projection = metadata.for_sheet(sheet.target).ok_or("missing sheet")?;
         anchors.extend(projection.hierarchy_endpoints().map(|(end, _)| end));
@@ -1080,7 +1900,14 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     } else {
         BoardDocument {
             format: BOARD_FORMAT.into(),
+            reference_intent: None,
+            pad_override_format: None,
+            relations: None,
+            dimension_follow: None,
+            local_nets: None,
+            via_protection: None,
             zones: None,
+            pour_keepouts: None,
             rules: None,
             placement_origin: None,
             assembly_profiles: None,
@@ -1093,15 +1920,256 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             vias: None,
             arcs: None,
             test_points: None,
+            matching_groups: None,
             teardrops: None,
             baseline: None,
             footprints: vec![],
         }
     };
 
-    // Current boards use one record vocabulary. The older headers still require or forbid
-    // particular records, while all versions share the record and geometry validators.
-    let supports_pad_overrides = board.format == PAD_OVERRIDE_BOARD_FORMAT;
+    // All versions share record and geometry validators. Format 85 requires a drawing arc.
+    // Format 86 accepts every format 85 record (drawing arcs, zone minimum widths, multi-layer
+    // zones, solder mask entries, matching groups, driving relations, island area limits,
+    // reference intent and exact reviews, each optional) and requires via stitch groups. Format
+    // 87 accepts every format 86 record, stitch groups included, each optional, and requires a
+    // slanted relation witness, checked once the relations are decoded below. Format 88 accepts
+    // every format 87 record, each optional, and requires a solder mask rule. Format 89
+    // accepts every format 88 record, each optional, and requires a matching-group path member.
+    // Format 90 accepts every format 89 record, each optional, and requires Keep layout.
+    // Format 91 accepts every format 90 record, each optional, and requires a drawing that is a code.
+    // Format 92 accepts every format 91 record, each optional, and requires a parallel run limit.
+    // Format 93 accepts every format 92 record, each optional, and requires a matching-group pair
+    // member or pair skew limit.
+    let curved_drawings = board.format == CURVED_DRAWING_BOARD_FORMAT;
+    let stitch_group_format = board.format == STITCH_GROUP_BOARD_FORMAT;
+    let slanted_format = board.format == SLANTED_RELATION_BOARD_FORMAT;
+    let mask_rule_format = board.format == MASK_RULE_BOARD_FORMAT;
+    let path_member_format = board.format == PATH_MEMBER_BOARD_FORMAT;
+    let follow_format = board.format == DIMENSION_FOLLOW_BOARD_FORMAT;
+    let code_format = board.format == CODE_DRAWING_BOARD_FORMAT;
+    let parallel_run_format = board.format == PARALLEL_RUN_BOARD_FORMAT;
+    let pair_member_format = board.format == PAIR_MEMBER_BOARD_FORMAT;
+    let readable_text_format = board.format == READABLE_TEXT_BOARD_FORMAT;
+    let silkscreen = board
+        .silkscreen
+        .as_ref()
+        .map(|raw| {
+            let text_readability = match raw.text_readability {
+                Some(mode) => {
+                    if !readable_text_format {
+                        return Err(format!(
+                            "board.json: silkscreen text_readability requires board format {READABLE_TEXT_BOARD_FORMAT} and must be omitted when off"
+                        ));
+                    }
+                    if mode.is_default() {
+                        return Err("board.json: silkscreen text_readability must be omitted when off".into());
+                    }
+                    mode
+                }
+                None => crate::board::silkscreen::TextReadability::Off,
+            };
+            crate::board::silkscreen::Settings::new(raw.text_height_nm, raw.stroke_width_nm, raw.pad_clearance_nm, text_readability)
+                .map_err(|error| format!("board.json: {error}"))
+        })
+        .transpose()?;
+    if readable_text_format && silkscreen.is_none_or(|settings| settings.text_readability.is_default()) {
+        return Err(format!("board.json: board format {READABLE_TEXT_BOARD_FORMAT} requires a non-default silkscreen text_readability"));
+    }
+    let parallel_run_vocabulary = parallel_run_format || pair_member_format || readable_text_format;
+    let path_member_vocabulary = path_member_format || follow_format || code_format || parallel_run_vocabulary;
+    let curved_vocabulary = curved_drawings || stitch_group_format || slanted_format || mask_rule_format || path_member_vocabulary;
+    let has_code = board.graphics.as_ref().is_some_and(|data| data.items.iter().any(|item| item.code.is_some()));
+    if (code_format && !has_code) || (has_code && !code_format && !parallel_run_vocabulary) {
+        return Err(format!(
+            "board.json: code drawings require board format {CODE_DRAWING_BOARD_FORMAT}, {PARALLEL_RUN_BOARD_FORMAT}, {PAIR_MEMBER_BOARD_FORMAT} or {READABLE_TEXT_BOARD_FORMAT}, and {CODE_DRAWING_BOARD_FORMAT} requires one."
+        ));
+    }
+    let reference_format = board.format == REFERENCE_INTENT_BOARD_FORMAT || board.format == EXACT_REFERENCE_REVIEW_BOARD_FORMAT;
+    let has_drawing_arcs = board.graphics.as_ref().is_some_and(|data| data.items.iter().any(|item| !item.arcs.is_empty()));
+    if (curved_drawings && !has_drawing_arcs) || (has_drawing_arcs && !curved_vocabulary) {
+        return Err(format!(
+            "board.json: curved drawings require {CURVED_DRAWING_BOARD_FORMAT}, {STITCH_GROUP_BOARD_FORMAT}, {SLANTED_RELATION_BOARD_FORMAT}, {MASK_RULE_BOARD_FORMAT}, {PATH_MEMBER_BOARD_FORMAT}, {DIMENSION_FOLLOW_BOARD_FORMAT}, {CODE_DRAWING_BOARD_FORMAT}, {PARALLEL_RUN_BOARD_FORMAT}, {PAIR_MEMBER_BOARD_FORMAT} or {READABLE_TEXT_BOARD_FORMAT}, and {CURVED_DRAWING_BOARD_FORMAT} requires at least one drawing arc"
+        ));
+    }
+    let has_stitch_groups = board.vias.as_ref().is_some_and(|vias| vias.iter().any(|via| via.stitch_group.is_some()));
+    if (stitch_group_format && !has_stitch_groups)
+        || (has_stitch_groups && !stitch_group_format && !slanted_format && !mask_rule_format && !path_member_vocabulary)
+    {
+        return Err(format!(
+            "board.json: via stitch groups require board format {READABLE_TEXT_BOARD_FORMAT}, {PAIR_MEMBER_BOARD_FORMAT}, {PARALLEL_RUN_BOARD_FORMAT}, {CODE_DRAWING_BOARD_FORMAT}, {DIMENSION_FOLLOW_BOARD_FORMAT}, {PATH_MEMBER_BOARD_FORMAT}, {MASK_RULE_BOARD_FORMAT}, {SLANTED_RELATION_BOARD_FORMAT} or {STITCH_GROUP_BOARD_FORMAT}, which requires a via stitch group."
+        ));
+    }
+    let has_parallel_runs = board.rules.as_ref().is_some_and(|rules| !rules.parallel_runs.is_empty());
+    if (parallel_run_format && !has_parallel_runs) || (has_parallel_runs && !parallel_run_vocabulary) {
+        return Err(format!(
+            "board.json: parallel run limits require board format {PARALLEL_RUN_BOARD_FORMAT}, {PAIR_MEMBER_BOARD_FORMAT} or {READABLE_TEXT_BOARD_FORMAT}, and {PARALLEL_RUN_BOARD_FORMAT} requires one."
+        ));
+    }
+    let has_mask_rule = board.rules.as_ref().is_some_and(crate::board::rules::Settings::has_mask_rule);
+    if (mask_rule_format && !has_mask_rule) || (has_mask_rule && !mask_rule_format && !path_member_vocabulary) {
+        return Err(format!(
+            "board.json: solder mask rules require board format {MASK_RULE_BOARD_FORMAT}, {PATH_MEMBER_BOARD_FORMAT}, {DIMENSION_FOLLOW_BOARD_FORMAT}, {CODE_DRAWING_BOARD_FORMAT}, {PARALLEL_RUN_BOARD_FORMAT}, {PAIR_MEMBER_BOARD_FORMAT} or {READABLE_TEXT_BOARD_FORMAT}, and {MASK_RULE_BOARD_FORMAT} requires one."
+        ));
+    }
+    let has_path_members = board.matching_groups.as_deref().is_some_and(crate::board::matching_groups::has_path_members);
+    if has_path_members && !path_member_vocabulary {
+        return Err(format!(
+            "board.json: matching-group path members require board format {PATH_MEMBER_BOARD_FORMAT}, {DIMENSION_FOLLOW_BOARD_FORMAT}, {CODE_DRAWING_BOARD_FORMAT}, {PARALLEL_RUN_BOARD_FORMAT}, {PAIR_MEMBER_BOARD_FORMAT} or {READABLE_TEXT_BOARD_FORMAT}."
+        ));
+    }
+    if path_member_format && !has_path_members {
+        return Err(format!("board.json: that format requires one matching-group path member in {PATH_MEMBER_BOARD_FORMAT}."));
+    }
+    let keeps_layout = board.dimension_follow == Some(crate::board::relations::Follow::KeepLayout);
+    if (follow_format && !keeps_layout)
+        || (keeps_layout && !follow_format && !code_format && !parallel_run_vocabulary)
+        || board.dimension_follow == Some(crate::board::relations::Follow::LeastMovement)
+    {
+        return Err(format!(
+            "board.json: dimension_follow is saved only as keep_layout and requires board format {DIMENSION_FOLLOW_BOARD_FORMAT}, {CODE_DRAWING_BOARD_FORMAT}, {PARALLEL_RUN_BOARD_FORMAT}, {PAIR_MEMBER_BOARD_FORMAT} or {READABLE_TEXT_BOARD_FORMAT}, and {DIMENSION_FOLLOW_BOARD_FORMAT} requires it."
+        ));
+    }
+    let has_pair_matching = board.matching_groups.as_deref().is_some_and(crate::board::matching_groups::has_pair_matching);
+    if pair_member_format && !has_pair_matching {
+        return Err(format!("board.json: missing pair member or pair skew limit in {PAIR_MEMBER_BOARD_FORMAT}; that format requires one."));
+    }
+    if has_pair_matching && !pair_member_format && !readable_text_format {
+        return Err(format!(
+            "board.json: matching-group pair members and pair skew limits require board format {PAIR_MEMBER_BOARD_FORMAT} or {READABLE_TEXT_BOARD_FORMAT}."
+        ));
+    }
+    if board.setup.is_none() && has_stitch_groups {
+        return Err("board.json: via stitch groups require a board setup.".into());
+    }
+    // Format 72 adds only solder mask entries, checked once the setup is decoded below; it
+    // accepts every format 71 record, including matching groups, without requiring one. Format
+    // 75 is the format 79 vocabulary plus zone minimum widths and needs groups, a solder mask
+    // entry or a multi-layer zone. Format 79 accepts the format 72 records plus multi-layer zones;
+    // it requires matching groups or a mask entry, checked with the masks below. Format 80 accepts
+    // every format 75 and 79 record (zone minimum widths, multi-layer zones, matching groups and
+    // solder mask entries each optional) and requires a driving relation, checked once the
+    // relations are decoded below. Format 73 accepts the format 72 records and requires a zone's
+    // unconnected-island area limit; format 81 accepts the format 79 records and requires both a
+    // multi-layer zone and that limit. Format 82 accepts every format 80 record with driving
+    // relations optional, and requires an island area limit together with a zone minimum width
+    // or a driving relation. Formats 85 to 94 accept every format 75, 80 and 82 record
+    // without requiring any of them. Format 70 and older refuse matching groups.
+    let driving_format = board.format == DRIVING_RELATION_BOARD_FORMAT;
+    let combined_island_area_format = board.format == COMBINED_ISLAND_AREA_BOARD_FORMAT;
+    let island_area_format =
+        combined_island_area_format || matches!(board.format.as_str(), UNCONNECTED_ISLAND_AREA_BOARD_FORMAT | MULTI_LAYER_ISLAND_AREA_BOARD_FORMAT);
+    let min_width_format = board.format == MIN_WIDTH_MATCHING_GROUP_BOARD_FORMAT;
+    let matching_multi_layer_format = board.format == MATCHING_MULTI_LAYER_BOARD_FORMAT;
+    let both_format = min_width_format || matching_multi_layer_format;
+    let has_matching_groups = board.matching_groups.is_some();
+    let solder_mask_format = board.format == SOLDER_MASK_BOARD_FORMAT;
+    let matching_group_format = board.format == MATCHING_GROUP_BOARD_FORMAT;
+    // Format 71 exists for matching groups and requires them; the solder-mask format 72, the
+    // reference formats 83 and 84 and formats 85 to 94 carry the group vocabulary with the
+    // groups optional.
+    if (matching_group_format && board.matching_groups.is_none())
+        || (!matching_group_format
+            && !solder_mask_format
+            && !both_format
+            && !driving_format
+            && !island_area_format
+            && !curved_vocabulary
+            && !reference_format
+            && board.matching_groups.is_some())
+    {
+        return Err(
+            "board.json: matching_groups require board format 71, 72, 73, 75, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93 or 94, and format 71 requires matching_groups"
+                .into(),
+        );
+    }
+    // Formats 83 and 84 require reference intent. Formats 85 to 94 carry those records
+    // optionally, with the exact lineage itself identifying the stronger review.
+    if (reference_format && board.reference_intent.is_none())
+        || (!reference_format && !curved_vocabulary && board.reference_intent.is_some())
+        || board.reference_intent.as_ref().is_some_and(|intent| intent.is_empty())
+    {
+        return Err(
+            "board.json: reference_intent requires board format 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93 or 94 and must be nonempty; formats 83 and 84 require it"
+                .into(),
+        );
+    }
+    if let Some(marker) = board.pad_override_format {
+        if !reference_format && !curved_vocabulary {
+            return Err("board.json: pad_override_format is a board format 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93 or 94 record".into());
+        }
+        if !marker {
+            return Err("board.json: pad_override_format must be true when present".into());
+        }
+    }
+    let has_exact_lineage = board.reference_intent.as_ref().is_some_and(|intent| intent.has_exact_lineage());
+    if !curved_vocabulary && (board.format == EXACT_REFERENCE_REVIEW_BOARD_FORMAT) != has_exact_lineage {
+        return Err(
+            "board.json: exact reference review requires board format 84, 85, 86, 87, 88, 89, 90, 91, 92, 93 or 94; format 84 requires at least one exact review"
+                .into(),
+        );
+    }
+    // Formats 69 and 75 require a zone minimum width; formats 80 and 82 to 94 also
+    // accept one, and every other format refuses one.
+    let zone_min_width_format = board.format == ZONE_MIN_WIDTH_BOARD_FORMAT || min_width_format;
+    let supports_zone_min_width = zone_min_width_format || curved_vocabulary || driving_format || combined_island_area_format || reference_format;
+    // Formats 70, 79 and 81 require a zone on several copper layers; formats 75, 80 and 82 to
+    // 94 also accept one.
+    let multi_layer_zone_format =
+        matching_multi_layer_format || matches!(board.format.as_str(), MULTI_LAYER_ZONE_BOARD_FORMAT | MULTI_LAYER_ISLAND_AREA_BOARD_FORMAT);
+    let supports_multi_layer_zones =
+        multi_layer_zone_format || min_width_format || curved_vocabulary || driving_format || combined_island_area_format || reference_format;
+    // Formats 73, 81 and 82 require a zone's unconnected-island area limit; formats 83 to 94
+    // also accept one, and every other format refuses one.
+    let supports_island_area = island_area_format || curved_vocabulary || reference_format;
+    let via_protection_format = board.format == VIA_PROTECTION_BOARD_FORMAT;
+    let supports_via_protection = supports_zone_min_width
+        || supports_multi_layer_zones
+        || supports_island_area
+        || solder_mask_format
+        || matching_group_format
+        || via_protection_format;
+    let has_via_protection =
+        board.via_protection.is_some() || board.vias.as_ref().is_some_and(|vias| vias.iter().any(|via| via.protection.is_some()));
+    if (via_protection_format && !has_via_protection) || (!supports_via_protection && has_via_protection) {
+        return Err("board.json: via protection requires board format 68 or later, and format 68 requires a via protection or board default".into());
+    }
+    let supports_windowed_paste = supports_via_protection || board.format == WINDOWED_PASTE_BOARD_FORMAT;
+    let has_windowed_paste =
+        board.footprints.iter().any(|footprint| footprint.pad_overrides.values().any(crate::board::definition::RectPad::has_paste_openings));
+    if (!supports_windowed_paste && has_windowed_paste) || (board.format == WINDOWED_PASTE_BOARD_FORMAT && !has_windowed_paste) {
+        return Err("board.json: separate paste openings in a pad override require board format 67 or later, and format 67 requires one".into());
+    }
+    let supports_local_nets = supports_windowed_paste || board.format == LOCAL_NETS_BOARD_FORMAT;
+    let has_local_nets = board.local_nets.as_ref().is_some_and(|rows| !rows.is_empty());
+    if (board.format == LOCAL_NETS_BOARD_FORMAT && !has_local_nets)
+        || (!supports_local_nets && has_local_nets)
+        || board.local_nets.as_ref().is_some_and(Vec::is_empty)
+    {
+        return Err("board.json: a local net table requires board format 66 or later, and format 66 requires a nonempty local net table".into());
+    }
+    let supports_text = supports_local_nets || board.format == BOARD_TEXT_FORMAT;
+    let has_text = board.graphics.as_ref().is_some_and(|graphics| graphics.items.iter().any(|drawing| drawing.text.is_some()));
+    if (!supports_text && has_text) || (board.format == BOARD_TEXT_FORMAT && !has_text) {
+        return Err("board.json: text requires board format 65 or later, and format 65 requires a text drawing".into());
+    }
+    let supports_pour_keepouts = supports_text || board.format == POUR_KEEPOUT_BOARD_FORMAT;
+    if (!supports_pour_keepouts && board.pour_keepouts.is_some())
+        || (board.format == POUR_KEEPOUT_BOARD_FORMAT && board.pour_keepouts.is_none())
+        || board.pour_keepouts.as_ref().is_some_and(Vec::is_empty)
+    {
+        return Err("board.json: a nonempty pour_keepouts array requires board format 64 or later, and format 64 requires a pour keepout".into());
+    }
+    let supports_zone_holes = supports_pour_keepouts || board.format == ZONE_HOLES_BOARD_FORMAT;
+    let supports_filled = supports_zone_holes || board.format == FILLED_DRAWING_BOARD_FORMAT;
+    let has_filled = board.graphics.as_ref().is_some_and(|graphics| graphics.items.iter().any(|item| item.filled));
+    if (has_filled && !supports_filled) || (board.format == FILLED_DRAWING_BOARD_FORMAT && !has_filled) {
+        return Err("board.json: filled drawings require format 62 or later, and format 62 requires a filled drawing".into());
+    }
+    let supports_board_only = supports_filled || board.format == BOARD_ONLY_FORMAT;
+    if !supports_board_only && board.footprints.iter().any(|footprint| footprint.board_reference.is_some()) {
+        return Err("board.json: board-only footprints require board format 61".into());
+    }
+    let supports_pad_overrides = supports_board_only || board.format == PAD_OVERRIDE_BOARD_FORMAT;
     if !supports_pad_overrides && board.footprints.iter().any(|footprint| !footprint.pad_overrides.is_empty()) {
         return Err("board.json: pad overrides require board format 60".into());
     }
@@ -1110,38 +2178,46 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let current = supports_test_points || board.format == UNMARKED_BOARD_FORMAT;
     let grouped = board.format == GROUP_BOARD_FORMAT;
     if (!supports_test_points && board.test_points.is_some()) || board.test_points.as_ref().is_some_and(Vec::is_empty) {
-        return Err(format!("board.json: test-point marks require format 43 or {CURRENT_BOARD_FORMAT} and a nonempty array."));
+        return Err("board.json: test-point marks require format 43, 59–73, 75 or 79–94 and a nonempty array.".into());
     }
     let with_teardrops = board.format == TEARDROP_BOARD_FORMAT;
     if (!current && !grouped && with_teardrops != board.teardrops.is_some()) || board.teardrops.as_ref().is_some_and(Vec::is_empty) {
-        return Err("board.json: teardrops require board format 37 or 41 and a nonempty array".into());
+        return Err("board.json: teardrops require board format 37, 41, 42, 43, 59–73, 75 or 79–94 and a nonempty array".into());
     }
     let arc_and_footprint_lock_format = board.format == ARC_LOCKED_FOOTPRINT_BOARD_FORMAT;
     let curved = board.format == ARC_BOARD_FORMAT || arc_and_footprint_lock_format;
     if (!current && !grouped && curved != board.arcs.is_some()) || board.arcs.as_ref().is_some_and(Vec::is_empty) {
-        return Err("board.json: arcs require format 26 or 35 and a nonempty array; format 26 requires arcs, as does format 35.".into());
+        return Err(
+            "board.json: circular copper arcs require format 26, 35, 41, 42, 43, 59–73, 75 or 79–94 and a nonempty array; format 26 requires arcs, as does format 35."
+                .into(),
+        );
     }
     let footprint_locks = board.format == LOCKED_FOOTPRINT_BOARD_FORMAT || arc_and_footprint_lock_format;
     if !current && !grouped && !with_teardrops && footprint_locks != board.footprints.iter().any(|footprint| footprint.locked) {
-        return Err("board.json: footprint locks require board format 34 or 35; each requires an authored footprint lock.".into());
+        return Err(
+            "board.json: active footprint locks require board format 34, 35, 37, 41, 42, 43, 59–73, 75 or 79–94; each of formats 34 and 35 requires an authored footprint lock."
+                .into(),
+        );
     }
     let extended_board_format = current || grouped || curved || footprint_locks || with_teardrops;
     let reported = board.format == REPORT_BOARD_FORMAT;
     let assigned_vias = board.format == ASSIGNED_VIA_BOARD_FORMAT;
     let has_assigned_vias = board.vias.as_ref().is_some_and(|vias| vias.iter().any(|via| via.net_assignment.is_some()));
     if (assigned_vias && !has_assigned_vias) || (!extended_board_format && !reported && !assigned_vias && has_assigned_vias) {
-        return Err(format!(
-            "board.json: explicit via assignments require format 24, 25, 26, 34, 35, 41, 42, 43 or {CURRENT_BOARD_FORMAT}; format 24 requires an assignment."
-        ));
+        return Err(
+            "board.json: explicit via assignments require format 24, 25, 26, 34, 35, 41, 42, 43, 59–73, 75 or 79–94; format 24 requires an assignment."
+                .into(),
+        );
     }
     let profiled = board.format == PROFILE_BOARD_FORMAT;
     let stacked = board.format == STACK_BOARD_FORMAT;
     if (profiled && board.assembly_profiles.is_none())
         || (!extended_board_format && !reported && !assigned_vias && !profiled && !stacked && board.assembly_profiles.is_some())
     {
-        return Err(format!(
-            "board.json: assembly profile adoptions require format 22, 23, 24, 25, 26, 34, 35, 41, 42, 43 or {CURRENT_BOARD_FORMAT}. Format 22 requires at least one profile."
-        ));
+        return Err(
+            "board.json: assembly profile adoptions require format 22, 23, 24, 25, 26, 34, 35, 41, 42, 43, 59–73, 75 or 79–94. Format 22 requires at least one profile."
+                .into(),
+        );
     }
     if board.assembly_profiles.as_ref().is_some_and(|adoptions| adoptions.is_empty()) {
         return Err("board.json: an empty assembly_profiles array is not allowed".into());
@@ -1151,9 +2227,10 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     if (originated && board.placement_origin.is_none())
         || (!extended_board_format && !reported && !assigned_vias && !originated && !profiled && !stacked && board.placement_origin.is_some())
     {
-        return Err(format!(
-            "board.json: a placement origin requires format 21, 22, 23, 24, 25, 26, 34, 35, 41, 42, 43 or {CURRENT_BOARD_FORMAT}, and format 21 requires a placement origin."
-        ));
+        return Err(
+            "board.json: a placement origin requires format 21, 22, 23, 24, 25, 26, 34, 35, 41, 42, 43, 59–73, 75 or 79–94, and format 21 requires a placement origin."
+                .into(),
+        );
     }
     if let Some(origin) = &board.placement_origin {
         origin.validate()?;
@@ -1163,9 +2240,10 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         || (!extended_board_format && !reported && !assigned_vias && !zoned && !originated && !profiled && !stacked && board.zones.is_some())
         || board.zones.as_ref().is_some_and(|zones| zones.is_empty())
     {
-        return Err(format!(
-            "board.json: zones require format 20, 21, 22, 23, 24, 25, 26, 34, 35, 41, 42, 43 or {CURRENT_BOARD_FORMAT} and a nonempty array; format 20 requires zones."
-        ));
+        return Err(
+            "board.json: zones require format 20, 21, 22, 23, 24, 25, 26, 34, 35, 41, 42, 43, 59–73, 75 or 79–94 and a nonempty array; format 20 requires zones."
+                .into(),
+        );
     }
     let ruled = board.format == RULES_BOARD_FORMAT;
     if (ruled && board.rules.is_none())
@@ -1409,7 +2487,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         let value: serde_json::Value = serde_json::from_str(raw.get()).map_err(|error| format!("board.json: {error}"))?;
         if let Some(groups) = value["stackup"].get("layer_groups") {
             if !current {
-                return Err("board.json: the layer_groups field requires board format 41.".into());
+                return Err("board.json: the layer_groups field requires board format 41, 42, 43, 59–73, 75 or 79–94.".into());
             }
             if groups.as_array().is_some_and(Vec::is_empty) {
                 return Err("board.json: layer_groups must be omitted when empty.".into());
@@ -1417,10 +2495,81 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         }
     }
     let setup = match (board.format.as_str(), board.setup) {
-        (PAD_OVERRIDE_BOARD_FORMAT | CURRENT_BOARD_FORMAT | MARKED_BOARD_FORMAT | UNMARKED_BOARD_FORMAT | GROUP_BOARD_FORMAT, Some(value)) => {
-            Some(decode_setup(&value, false)?)
-        }
-        (PAD_OVERRIDE_BOARD_FORMAT | CURRENT_BOARD_FORMAT | MARKED_BOARD_FORMAT | UNMARKED_BOARD_FORMAT, None) => None,
+        (
+            DIMENSION_FOLLOW_BOARD_FORMAT
+            | PARALLEL_RUN_BOARD_FORMAT
+            | PAIR_MEMBER_BOARD_FORMAT
+            | READABLE_TEXT_BOARD_FORMAT
+            | CODE_DRAWING_BOARD_FORMAT
+            | PATH_MEMBER_BOARD_FORMAT
+            | MASK_RULE_BOARD_FORMAT
+            | SLANTED_RELATION_BOARD_FORMAT
+            | EXACT_REFERENCE_REVIEW_BOARD_FORMAT
+            | REFERENCE_INTENT_BOARD_FORMAT
+            | CURVED_DRAWING_BOARD_FORMAT
+            | COMBINED_ISLAND_AREA_BOARD_FORMAT
+            | MULTI_LAYER_ISLAND_AREA_BOARD_FORMAT
+            | DRIVING_RELATION_BOARD_FORMAT
+            | STITCH_GROUP_BOARD_FORMAT
+            | UNCONNECTED_ISLAND_AREA_BOARD_FORMAT
+            | MIN_WIDTH_MATCHING_GROUP_BOARD_FORMAT
+            | MATCHING_MULTI_LAYER_BOARD_FORMAT
+            | SOLDER_MASK_BOARD_FORMAT
+            | MATCHING_GROUP_BOARD_FORMAT
+            | MULTI_LAYER_ZONE_BOARD_FORMAT
+            | ZONE_MIN_WIDTH_BOARD_FORMAT
+            | VIA_PROTECTION_BOARD_FORMAT
+            | WINDOWED_PASTE_BOARD_FORMAT
+            | LOCAL_NETS_BOARD_FORMAT
+            | BOARD_TEXT_FORMAT
+            | POUR_KEEPOUT_BOARD_FORMAT
+            | ZONE_HOLES_BOARD_FORMAT
+            | FILLED_DRAWING_BOARD_FORMAT
+            | BOARD_ONLY_FORMAT
+            | PAD_OVERRIDE_BOARD_FORMAT
+            | CURRENT_BOARD_FORMAT
+            | MARKED_BOARD_FORMAT
+            | UNMARKED_BOARD_FORMAT
+            | GROUP_BOARD_FORMAT,
+            Some(value),
+        ) => Some(decode_setup(&value, false)?),
+        (
+            DIMENSION_FOLLOW_BOARD_FORMAT
+            | PARALLEL_RUN_BOARD_FORMAT
+            | PAIR_MEMBER_BOARD_FORMAT
+            | READABLE_TEXT_BOARD_FORMAT
+            | CODE_DRAWING_BOARD_FORMAT
+            | PATH_MEMBER_BOARD_FORMAT
+            | MASK_RULE_BOARD_FORMAT
+            | SLANTED_RELATION_BOARD_FORMAT
+            | EXACT_REFERENCE_REVIEW_BOARD_FORMAT
+            | REFERENCE_INTENT_BOARD_FORMAT
+            | CURVED_DRAWING_BOARD_FORMAT
+            | COMBINED_ISLAND_AREA_BOARD_FORMAT
+            | MULTI_LAYER_ISLAND_AREA_BOARD_FORMAT
+            | DRIVING_RELATION_BOARD_FORMAT
+            | STITCH_GROUP_BOARD_FORMAT
+            | UNCONNECTED_ISLAND_AREA_BOARD_FORMAT
+            | MIN_WIDTH_MATCHING_GROUP_BOARD_FORMAT
+            | MATCHING_MULTI_LAYER_BOARD_FORMAT
+            | SOLDER_MASK_BOARD_FORMAT
+            | MATCHING_GROUP_BOARD_FORMAT
+            | MULTI_LAYER_ZONE_BOARD_FORMAT
+            | ZONE_MIN_WIDTH_BOARD_FORMAT
+            | VIA_PROTECTION_BOARD_FORMAT
+            | WINDOWED_PASTE_BOARD_FORMAT
+            | LOCAL_NETS_BOARD_FORMAT
+            | BOARD_TEXT_FORMAT
+            | POUR_KEEPOUT_BOARD_FORMAT
+            | ZONE_HOLES_BOARD_FORMAT
+            | FILLED_DRAWING_BOARD_FORMAT
+            | BOARD_ONLY_FORMAT
+            | PAD_OVERRIDE_BOARD_FORMAT
+            | CURRENT_BOARD_FORMAT
+            | MARKED_BOARD_FORMAT
+            | UNMARKED_BOARD_FORMAT,
+            None,
+        ) => None,
         (
             ARC_BOARD_FORMAT
             | LOCKED_FOOTPRINT_BOARD_FORMAT
@@ -1481,21 +2630,68 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         (MATERIAL_BOARD_FORMAT, Some(value)) => Some(decode_setup(&value, false)?),
         _ => return Err(format!("board.json: unsupported board format or incompatible setup: {}", board.format)),
     };
+    // Formats 59 through 71 keep reading the solder mask entries saved before format 72 existed;
+    // the next save moves such a board to format 72, 79 with a multi-layer zone, 75 with a zone
+    // minimum width, 73 or 81 with a zone island area limit, 82 with both a minimum width and an
+    // island area limit, 76 with a curved drawing, or 83 and 84 with reference intent. Format 72
+    // itself requires an entry, and format 79 requires an entry or matching groups; formats 85, 83
+    // and 84 and the slanted-edge format accept entries optionally.
+    let has_solder_mask = setup.as_ref().is_some_and(crate::board::setup::BoardSetup::has_solder_mask);
+    if !has_island_policy && has_solder_mask || solder_mask_format && !has_solder_mask {
+        return Err(format!(
+            "board.json: solder mask stackup entries require board format {CURRENT_BOARD_FORMAT} or later, and format 72 requires a front or back solder mask entry"
+        ));
+    }
+    // Format 79 is written only when a multi-layer zone shares the board with records that need
+    // format 71 or 72; a multi-layer zone alone belongs in format 70. Format 75's requirement
+    // depends on the zones and is checked once they are decoded.
+    if matching_multi_layer_format && !has_solder_mask && !has_matching_groups {
+        return Err("board.json: board format 79 requires matching_groups or a front or back solder mask entry".into());
+    }
+    let relations = board
+        .relations
+        .as_deref()
+        .map(|raw| {
+            let path = board_path.as_deref().unwrap_or("board.json");
+            let record = crate::board::relations::Relations::decode_json(raw.get()).map_err(|error| format!("{path}: relations: {error}"))?;
+            record.validate().map_err(|error| format!("{path}: relations: {error}"))?;
+            Ok::<_, String>(Arc::new(record))
+        })
+        .transpose()?;
+    // Format 80 requires a driving relation; formats 85 and 82 accept one without requiring it.
+    let has_driving = relations.as_deref().is_some_and(crate::board::relations::Relations::has_driving);
+    if (driving_format && !has_driving) || (has_driving && !driving_format && !combined_island_area_format && !curved_vocabulary && !reference_format)
+    {
+        return Err(
+            "board.json: driving relations require board format 80, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93 or 94, and format 80 requires a driving relation"
+                .into(),
+        );
+    }
+    let has_slanted = relations.as_deref().is_some_and(crate::board::relations::Relations::has_slanted);
+    if (slanted_format && !has_slanted) || (has_slanted && !slanted_format && !mask_rule_format && !path_member_vocabulary) {
+        return Err(format!(
+            "board.json: relation witnesses on slanted edges require {SLANTED_RELATION_BOARD_FORMAT}, {MASK_RULE_BOARD_FORMAT}, {PATH_MEMBER_BOARD_FORMAT}, {DIMENSION_FOLLOW_BOARD_FORMAT}, {CODE_DRAWING_BOARD_FORMAT}, {PARALLEL_RUN_BOARD_FORMAT}, {PAIR_MEMBER_BOARD_FORMAT} or {READABLE_TEXT_BOARD_FORMAT}, and {SLANTED_RELATION_BOARD_FORMAT} requires one"
+        ));
+    }
     let has_groups = setup.as_ref().is_some_and(crate::board::setup::BoardSetup::requires_group_format);
     if !current && grouped != has_groups {
-        return Err("board.json: named layer groups require board format 41, which requires at least one group.".into());
+        return Err(
+            "board.json: named layer groups require board format 41, 42, 43, 59–73, 75 or 79–94; format 41 requires at least one group.".into()
+        );
     }
     let material_reports = setup.as_ref().is_some_and(crate::board::setup::BoardSetup::requires_report_format);
     if (reported && !material_reports) || (!extended_board_format && !reported && material_reports) {
-        return Err(format!(
-            "board.json: thermal conductivity, thermal expansion, dielectric strength and tracking reports require board format 25, 26, 34, 35, 41, 42, 43 or {CURRENT_BOARD_FORMAT}; format 25 requires at least one of them."
-        ));
+        return Err(
+            "board.json: thermal conductivity, thermal expansion, dielectric strength and tracking reports require board format 25, 26, 34, 35, 41, 42, 43, 59–73, 75 or 79–94; format 25 requires at least one of them."
+                .into(),
+        );
     }
     let stack_fields = setup.as_ref().is_some_and(crate::board::setup::BoardSetup::requires_stack_format);
     if (stacked && !stack_fields) || (!extended_board_format && !reported && !assigned_vias && !stacked && stack_fields) {
-        return Err(format!(
-            "board.json: copper roles, base copper, copper thickness qualifiers and finished board thickness require board format 23, 24, 25, 26, 34, 35, 41, 42, 43 or {CURRENT_BOARD_FORMAT}; format 23 requires at least one of them."
-        ));
+        return Err(
+            "board.json: copper roles, base copper, copper thickness qualifiers and finished board thickness require board format 23, 24, 25, 26, 34, 35, 41, 42, 43, 59–73, 75 or 79–94; format 23 requires at least one of them."
+                .into(),
+        );
     }
     let mut definitions = Vec::new();
     let mut symbol_copies = BTreeMap::new();
@@ -1506,7 +2702,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         }
         if used.insert(path.clone()) {
             let value: serde_json::Value = parse(documents, &path)?;
-            refuse_newer_format(&path, value["format"].as_str().unwrap_or_default(), crate::library::SYMBOL_FORMAT_V8)?;
+            refuse_newer_format(&path, value["format"].as_str().unwrap_or_default(), crate::library::SYMBOL_FORMAT_V11)?;
             let definition = crate::library::read_saved_copy(value.clone()).map_err(|error| format!("{path}: {error}"))?;
             if definition.library != component.library
                 || definition.id != component.definition
@@ -1539,7 +2735,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             if used.insert(path.clone()) {
                 let bytes = documents.get(&path).ok_or_else(|| format!("{path}: missing pinned footprint"))?;
                 let definition = crate::board::definition::read_saved(bytes).or_else(|error| {
-                    refuse_newer_tag(&path, bytes, crate::board::definition::LAYER_PADSTACK_FORMAT)?;
+                    refuse_newer_tag(&path, bytes, crate::board::definition::FINISHED_HOLE_FORMAT)?;
                     Err(format!("{path}: {error}"))
                 })?;
                 if definition.key() != key {
@@ -1555,6 +2751,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let mut pin_functions = BTreeMap::new();
     let mut function_count = 0;
     let mut designator_locks = BTreeSet::new();
+    let mut alternates = BTreeMap::new();
     let mut marker_count = layouts.iter().map(|(_, _, _, _, _, ends)| ends.len()).sum::<usize>();
     for component in &mut project.components {
         if let Some(records) = component.pin_functions.take() {
@@ -1566,6 +2763,13 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         }
         if component.designator_locked.take() == Some(true) {
             designator_locks.insert(component.id);
+        }
+        if let Some(list) = component.alternates.take() {
+            if list.is_empty() {
+                return Err(format!("{ENTRY_POINT}: Alternate parts are a nonempty list; omit an empty one."));
+            }
+            crate::part_instances::alternates::validate(&list).map_err(|error| format!("{ENTRY_POINT}: {error}"))?;
+            alternates.insert(component.id, list);
         }
         if let Some(records) = component.no_connects.take() {
             let intents = crate::no_connect::read_intents(records)?;
@@ -1580,12 +2784,41 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             selections.insert(component.id, reader.selection(record, symbol, documents, &mut used)?);
         }
     }
+    // A variant's substitute pins its own library records, shared with any component that pins
+    // the same ones; its symbol need not be one a component uses.
+    for (index, ordinal, record) in substitute_records {
+        let variant = &mut assembly_variants[index];
+        let path = variant_path(variant.id);
+        let fail = |error: String| format!("{path}: substitution of component-{ordinal}: {error}");
+        let symbol = crate::part_instances::storage::part_symbol(documents, &record.definition).map_err(fail)?;
+        let key = (symbol.library.clone(), symbol.id.clone(), symbol.revision);
+        let symbol = match symbol_copies.get(&key) {
+            Some(symbol) => Arc::clone(symbol),
+            None => {
+                let symbol_path = format!("library/symbols/{}/{}.r{}.json", key.0, key.1, key.2);
+                if !is_document_path(&symbol_path) {
+                    return Err(fail("invalid symbol identity".into()));
+                }
+                let value: serde_json::Value = parse(documents, &symbol_path)?;
+                refuse_newer_format(&symbol_path, value["format"].as_str().unwrap_or_default(), crate::library::SYMBOL_FORMAT_V11)?;
+                let definition = crate::library::read_saved_copy(value).map_err(|error| format!("{symbol_path}: {error}"))?;
+                if (definition.library.as_str(), definition.id.as_str(), definition.revision()) != (key.0.as_str(), key.1.as_str(), key.2) {
+                    return Err(format!("{symbol_path}: saved symbol identity does not match its file name"));
+                }
+                used.insert(symbol_path);
+                symbol_copies.insert(key, Arc::clone(&definition));
+                definition
+            }
+        };
+        let selection = reader.selection(record, symbol, documents, &mut used).map_err(fail)?;
+        variant.substitutions.insert(ordinal, selection);
+    }
     if (!class_format && !parameter_format && !superset_format && no_connect_format != (marker_count != 0))
         || marker_count > crate::no_connect::MAX_MARKERS
     {
         return Err("Project format 19 requires nonempty bounded no-connect intent.".into());
     }
-    if let Some(path) = documents.keys().find(|path| !used.contains(*path)) {
+    if let Some(path) = documents.keys().find(|path| !super::assets::is_asset_path(path) && !used.contains(*path)) {
         return Err(format!("{path}: unexpected or unused project document"));
     }
     let previous_format = project.format == PREVIOUS_PROJECT_FORMAT;
@@ -1609,8 +2842,83 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         Arc::make_mut(&mut project_data.schematic_packages).definitions = std::mem::take(&mut Arc::make_mut(&mut project_data.board).definitions);
     }
     project_data.numeric_id_high_water = numeric_id_high_water;
+    // A pinned model or a packaged footprint body must verify each model asset; any other model
+    // asset never blocks the open and is left out of the next save.
+    let mut embedded =
+        crate::part_instances::model_storage::embedded_assets(&model_storage, selections.values().flat_map(|part| part.resolved.models.values()));
+    let parts = selections.values().chain(assembly_variants.iter().flat_map(|variant| variant.substitutions.values()));
+    let local_footprints = local_library.footprints().collect::<Result<Vec<_>, _>>()?;
+    for definition in project_data
+        .board
+        .definitions
+        .values()
+        .chain(project_data.schematic_packages.definitions.values())
+        .chain(local_footprints.iter())
+        .chain(parts.flat_map(|part| part.resolved.footprints.values()))
+    {
+        for path in super::assets::footprint_steps(definition) {
+            if let Some(bytes) = documents.get(path) {
+                embedded.insert((path.clone(), bytes.len()));
+            }
+        }
+    }
+    if !storage_format
+        && let Some(path) =
+            documents.keys().find(|path| super::assets::is_model_asset_path(path) && !embedded.contains(&((*path).clone(), documents[*path].len())))
+    {
+        return Err(format!(
+            "{path}: embedded model assets require {STORAGE_PROJECT_FORMAT}, {VARIABLE_NET_PROJECT_FORMAT} or {SIMULATION_SETUP_PROJECT_FORMAT} with model storage."
+        ));
+    }
+    let payloads: super::assets::Payloads = documents
+        .iter()
+        .filter(|(path, bytes)| {
+            super::assets::is_asset_path(path)
+                && (!super::assets::is_model_asset_path(path) || crate::part_instances::model_storage::verified(&embedded, path, bytes))
+        })
+        .map(|(path, bytes)| (path.clone(), Arc::from(bytes.as_slice())))
+        .collect();
+    // An embedded record's asset that is present but was not adopted has bytes that differ
+    // from the record: its components report `hash_mismatch`, not `geometry_unavailable`.
+    let rejected_model_assets: BTreeSet<String> = documents
+        .keys()
+        .filter(|path| super::assets::is_model_asset_path(path) && !payloads.contains_key(*path) && embedded.iter().any(|(named, _)| named == *path))
+        .cloned()
+        .collect();
+    if !payloads.is_empty() && !current_format {
+        return Err(format!("project assets require {CURRENT_PROJECT_FORMAT}."));
+    }
+    for definition in project_data.board.definitions.values().chain(project_data.schematic_packages.definitions.values()) {
+        super::assets::check_references(definition, &payloads)?;
+    }
+    let mut checked_parts = BTreeSet::new();
+    for selection in selections.values().chain(assembly_variants.iter().flat_map(|variant| variant.substitutions.values())) {
+        if checked_parts.insert(selection.resolved.definition.reference()) {
+            for definition in selection.resolved.footprints.values() {
+                super::assets::check_references(definition, &payloads)?;
+            }
+        }
+    }
+    for fp in &local_footprints {
+        super::assets::check_references(fp, &payloads)?;
+    }
+    project_data.asset_payloads = Arc::new(payloads);
+    project_data.model_storage = Arc::new(model_storage);
+    project_data.rejected_model_assets = Arc::new(rejected_model_assets);
+    project_data.local_library = Arc::new(local_library);
+    if !project_data.local_library.is_empty() {
+        crate::library::sources::inventory::Inventory::for_browser(project_data)?;
+    }
+    project_data.lifecycle = Arc::new(lifecycle);
+    project_data.simulation_setups = Arc::new(simulation_setups);
+    project_data.page_reference_settings = page_references;
     project_data.layout = storage_layout;
     project_data.prefer_compact_part_groups = compact_part_groups;
+    let wires_by_id: BTreeMap<u64, &Wire> = if layouts.iter().any(|(_, _, _, _, generated, _)| !generated.is_empty()) {
+        project_data.wires.iter().map(|wire| (wire.ordinal(), wire)).collect()
+    } else {
+        BTreeMap::new()
+    };
     let sheets = layouts
         .into_iter()
         .map(|(reference, symbols, junctions, wires, generated, ends)| {
@@ -1619,7 +2927,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
                 .filter_map(|record| {
                     let GeneratedLegRecord { wire: wire_id, end, other, bends } = record;
                     let bends = bends?;
-                    let wire = project_data.wires.iter().find(|wire| wire.ordinal() == wire_id)?;
+                    let wire = wires_by_id.get(&wire_id).copied()?;
                     if !wires.contains(&wire_id) || wire.bends() != Some(bends.as_slice()) {
                         return None;
                     }
@@ -1648,10 +2956,14 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
                 page: hierarchy_sheets.iter().find(|s| s.sheet_id == reference.id).ok_or("missing hierarchy sheet")?.page,
                 parameters: hierarchy_sheets.iter().find(|s| s.sheet_id == reference.id).ok_or("missing hierarchy sheet")?.parameters.clone(),
                 texts: hierarchy_sheets.iter().find(|s| s.sheet_id == reference.id).ok_or("missing hierarchy sheet")?.texts.clone(),
+                graphics: hierarchy_sheets.iter().find(|s| s.sheet_id == reference.id).ok_or("missing hierarchy sheet")?.graphics.clone(),
+                buses: hierarchy_sheets.iter().find(|s| s.sheet_id == reference.id).ok_or("missing hierarchy sheet")?.buses.clone(),
+                bus_entries: hierarchy_sheets.iter().find(|s| s.sheet_id == reference.id).ok_or("missing hierarchy sheet")?.bus_entries.clone(),
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
     project_data.sheets = Arc::new(sheets);
+    project_data.validate_simulation_setups().map_err(|error| format!("{SIMULATION_SETUP_PATH}: {error}"))?;
     for (id, records) in pin_functions {
         let part = project_data.components.get(&id).ok_or("Missing alternate pin function owner.")?;
         let choices = crate::pin_functions::read_choices(records, part)?;
@@ -1660,6 +2972,10 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     for id in designator_locks {
         let part = Arc::make_mut(&mut project_data.components).get_mut(&id).ok_or("Missing designator-locked part instance.")?;
         part.designator_locked = true;
+    }
+    for (id, list) in alternates {
+        let part = Arc::make_mut(&mut project_data.components).get_mut(&id).ok_or("Missing alternate-part owner.")?;
+        part.alternates = list;
     }
     for (id, intents) in no_connects {
         let part = Arc::make_mut(&mut project_data.components).get_mut(&id).ok_or("Missing no-connect part.")?;
@@ -1675,21 +2991,26 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         }
         baseline.validate_assets(project_data)?;
     }
+    Arc::make_mut(&mut project_data.board).relations = relations;
+    Arc::make_mut(&mut project_data.board).dimension_follow = board.dimension_follow.unwrap_or_default();
     Arc::make_mut(&mut project_data.board).setup = setup;
-    Arc::make_mut(&mut project_data.board).silkscreen = board.silkscreen;
+    Arc::make_mut(&mut project_data.board).silkscreen = silkscreen;
     Arc::make_mut(&mut project_data.board).rules = board.rules;
     Arc::make_mut(&mut project_data.board).placement_origin = board.placement_origin;
     Arc::make_mut(&mut project_data.board).assembly_profiles = board.assembly_profiles.unwrap_or_default();
     Arc::make_mut(&mut project_data.board).outline = board.outline;
-    Arc::make_mut(&mut project_data.board).pad_override_format = supports_pad_overrides;
+    Arc::make_mut(&mut project_data.board).via_protection = board.via_protection;
+    Arc::make_mut(&mut project_data.board).pad_override_format = board.pad_override_format == Some(true)
+        || board.format == PAD_OVERRIDE_BOARD_FORMAT
+        || (supports_board_only && project_data.board.footprints().iter().any(|footprint| !footprint.pad_overrides.is_empty()));
     for assignment in board.assignments.into_iter().flatten() {
-        if !assignment.valid(project_data) || project_data.board.assignments.contains_key(&assignment.component) {
+        if assignment.check(project_data).is_err() || project_data.board.assignments.contains_key(&assignment.component) {
             return Err("board.json: duplicate, unresolved or incompatible footprint assignment".into());
         }
         Arc::make_mut(&mut project_data.board).assignments.insert(assignment.component, assignment);
     }
     for assignment in footprint_choices.into_iter().flatten() {
-        if !assignment.valid(project_data) || project_data.schematic_packages.assignments.contains_key(&assignment.component) {
+        if assignment.check(project_data).is_err() || project_data.schematic_packages.assignments.contains_key(&assignment.component) {
             return Err("project.json: duplicate, unresolved or incompatible footprint choice".into());
         }
         Arc::make_mut(&mut project_data.schematic_packages).assignments.insert(assignment.component, assignment);
@@ -1710,6 +3031,10 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     crate::board::arc::validate(project_data, &arcs).map_err(|error| format!("board.json: {error}"))?;
     arcs.sort_by_key(|arc| arc.id);
     Arc::make_mut(&mut project_data.board).arcs = arcs;
+    if let Some(rows) = board.local_nets {
+        let nets = crate::board::local_nets::LocalNets::from_rows(rows, &project_data.board).map_err(|error| format!("board.json: {error}"))?;
+        Arc::make_mut(&mut project_data.board).local_nets = Arc::new(nets);
+    }
     let mut teardrops = board.teardrops.unwrap_or_default();
     teardrops.sort_by_key(|record| record.id);
     Arc::make_mut(&mut project_data.board).teardrops = teardrops;
@@ -1727,6 +3052,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     project_data.parameters = Arc::new(project_parameters);
     project_data.assembly_profiles = Arc::new(profile_catalog);
     project_data.output_recipes = Arc::new(output_recipes);
+    project_data.assembly_variants = Arc::new(assembly_variants);
     if let Some(records) = instance_records {
         project_data.install_sheet_instances(records)?;
     }
@@ -1738,32 +3064,113 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             class.authored_intent.validate_split_baselines(None, &project_data.net_registry.records)?;
         }
     }
-    let mut zones = board.zones.unwrap_or_default().iter().map(|zone| decode_zone(zone, has_island_policy)).collect::<Result<Vec<_>, _>>()?;
+    let mut zones = board
+        .zones
+        .unwrap_or_default()
+        .iter()
+        .map(|zone| {
+            decode_zone(zone, has_island_policy, supports_zone_holes, supports_island_area, supports_zone_min_width, supports_multi_layer_zones)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let format_number = &board.format["pcbcraft-board/".len()..];
+    if island_area_format && zones.iter().all(|zone| zone.options.min_unconnected_island_area_nm2 == 0) {
+        return Err(format!("board.json: board format {format_number} requires a zone with min_unconnected_island_area_nm2"));
+    }
+    // Format 82 is written only when an island area limit shares the board with a zone minimum
+    // width or a driving relation; a limit alone belongs in format 73 or 81.
+    if combined_island_area_format && !has_driving && zones.iter().all(|zone| zone.options.min_width_nm == 0) {
+        return Err("board.json: board format 82 requires a zone minimum width or a driving relation".into());
+    }
+    if zone_min_width_format && zones.iter().all(|zone| zone.options.min_width_nm == 0) {
+        return Err(format!("board.json: board format {format_number} requires a zone minimum width"));
+    }
+    if multi_layer_zone_format && zones.iter().all(|zone| zone.layers.len() < 2) {
+        return Err(format!("board.json: board format {format_number} requires a zone on several copper layers"));
+    }
+    // Format 75 is written only when a zone minimum width shares the board with records that
+    // need format 70, 71 or 72; a minimum width alone belongs in format 69.
+    if min_width_format && !has_solder_mask && !has_matching_groups && zones.iter().all(|zone| zone.layers.len() < 2) {
+        return Err("board.json: board format 75 requires matching_groups, a solder mask entry or a zone on several copper layers".into());
+    }
+    if board.format == ZONE_HOLES_BOARD_FORMAT && zones.iter().all(|zone| zone.holes.is_empty()) {
+        return Err("board.json: board format 63 requires an authored zone hole".into());
+    }
     zones.sort_by_key(|zone| zone.id);
-    Arc::make_mut(&mut project_data.board).zones = zones;
+    let board_data = Arc::make_mut(&mut project_data.board);
+    board_data.zones = zones;
+    board_data.pour_keepouts = board.pour_keepouts.unwrap_or_default();
+    crate::board::zones::validate_pour_keepouts(project_data).map_err(|e| format!("board.json: {e}"))?;
     crate::board::padstack::validate_board(&project_data.board).map_err(|e| format!("board.json: {e}"))?;
+    crate::board::footprint_rule_area::validate_board(&project_data.board).map_err(|e| format!("board.json: {e}"))?;
     crate::board::zones::validate(project_data).map_err(|e| format!("board.json: {e}"))?;
+    crate::design_rules::validate(project_data, &design_rules).map_err(|error| format!("{ENTRY_POINT}: {error}"))?;
+    project_data.design_rules = Arc::new(design_rules);
+    if let Some(groups) = board.matching_groups {
+        Arc::make_mut(&mut project_data.board).matching_groups = Arc::new(groups);
+        crate::board::matching_groups::validate(project_data).map_err(|e| format!("board.json: {e}"))?;
+    }
+    if let Some(intent) = board.reference_intent {
+        intent.validate(project_data.board.setup.as_ref(), &project_data.net_registry).map_err(|e| format!("board.json: {e}"))?;
+        Arc::make_mut(&mut project_data.board).reference_intent = Arc::new(intent);
+    }
     validate_watermark(&project)?;
     Ok(project)
 }
 
 /// Check the stored field's presence before decoding the shared command/model record,
 /// whose default intentionally accepts omitted options from older boards and commands.
-fn decode_zone(raw: &serde_json::value::RawValue, has_island_policy: bool) -> Result<crate::board::zones::Zone, String> {
+/// `min_unconnected_island_area_nm2` is accepted only when `supports_island_area` (format 73, 81,
+/// 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93 or 94) and a minimum width only when `supports_min_width` (format 69, 75, 80,
+/// 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93 or 94); each is omitted, never stored as 0, when disabled. A `layers` list needs
+/// board format 70, 75 or 79–94 (`supports_multi_layer`); the shared record refuses it with fewer
+/// than two layers, so a one-layer zone has the single `layer` encoding only.
+fn decode_zone(
+    raw: &serde_json::value::RawValue,
+    has_island_policy: bool,
+    supports_zone_holes: bool,
+    supports_island_area: bool,
+    supports_min_width: bool,
+    supports_multi_layer: bool,
+) -> Result<crate::board::zones::Zone, String> {
     #[derive(Deserialize)]
     struct ZonePolicy {
+        #[serde(default, deserialize_with = "present")]
+        holes: Option<Vec<serde_json::Value>>,
+        #[serde(default, deserialize_with = "present")]
+        layers: Option<serde_json::Value>,
         options: Policy,
     }
     #[derive(Deserialize)]
     struct Policy {
         #[serde(default, deserialize_with = "present")]
         remove_unconnected_islands: Option<bool>,
+        #[serde(default, deserialize_with = "present")]
+        min_unconnected_island_area_nm2: Option<u64>,
+        #[serde(default, deserialize_with = "present")]
+        min_width_nm: Option<i64>,
     }
     let policy: ZonePolicy = serde_json::from_str(raw.get()).map_err(|error| format!("board.json: {error}"))?;
+    if policy.holes.as_ref().is_some_and(|holes| !supports_zone_holes || holes.is_empty()) {
+        return Err("board.json: zone holes require board format 63 and must be omitted when empty".into());
+    }
+    if policy.layers.is_some() && !supports_multi_layer {
+        return Err("board.json: a zone layers list requires board format 70, 75 or 79–94".into());
+    }
     if has_island_policy != policy.options.remove_unconnected_islands.is_some() {
         return Err(format!(
-            "board.json: remove_unconnected_islands is required in {CURRENT_BOARD_FORMAT} zone options and forbidden in earlier formats"
+            "board.json: remove_unconnected_islands is required in {CURRENT_BOARD_FORMAT}–73, 75 and 79–94 zone options and forbidden in earlier formats"
         ));
+    }
+    if let Some(limit) = policy.options.min_unconnected_island_area_nm2
+        && (!supports_island_area || limit == 0)
+    {
+        return Err(
+            "board.json: min_unconnected_island_area_nm2 requires board format 73, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93 or 94 and must be omitted when 0"
+                .into(),
+        );
+    }
+    if policy.options.min_width_nm.is_some_and(|width| !supports_min_width || width == 0) {
+        return Err("board.json: a zone minimum width requires board format 69, 75, 80 or 82–94 and must be omitted when 0".into());
     }
     serde_json::from_str(raw.get()).map_err(|error| format!("board.json: {error}"))
 }
@@ -1805,17 +3212,31 @@ fn legacy_fields(value: &serde_json::Value, allowed: &[&str]) -> Result<(), Stri
 }
 
 /// Reject unsafe names, excess entries and oversized input before parsing any JSON.
+/// Embedded model assets count against their own total, not the document set's.
 pub(super) fn check_documents(documents: &Documents) -> Result<(), String> {
-    if documents.len() > MAX_DOCUMENTS || documents.values().map(Vec::len).sum::<usize>() > MAX_DOCUMENTS_BYTES {
+    let models = super::assets::model_bytes(documents.iter().map(|(path, bytes)| (path.as_str(), bytes.len())));
+    if documents.len() > MAX_DOCUMENTS || documents.values().map(Vec::len).sum::<usize>() - models > MAX_DOCUMENTS_BYTES {
         return Err("project exceeds the document count or total size limit".to_owned());
     }
+    if models > super::assets::MAX_MODEL_ASSETS_BYTES {
+        return Err(format!("embedded model assets exceed their {} MiB project total", super::assets::MAX_MODEL_ASSETS_BYTES >> 20));
+    }
     for (path, bytes) in documents {
-        if !is_document_path(path) {
-            return Err(format!("{path}: unexpected project path"));
-        }
-        if bytes.len() > MAX_DOCUMENT_BYTES {
-            return Err(format!("{path}: document exceeds its size limit"));
-        }
+        check_document_entry(path, bytes)?;
+    }
+    Ok(())
+}
+
+/// Apply the same native path and per-file limit when reading or finishing a document.
+fn check_document_entry(path: &str, bytes: &[u8]) -> Result<(), String> {
+    if super::assets::is_asset_path(path) {
+        return super::assets::check_payload(path, bytes);
+    }
+    if !is_document_path(path) {
+        return Err(format!("{path}: unexpected project path"));
+    }
+    if bytes.len() > MAX_DOCUMENT_BYTES {
+        return Err(format!("{path}: document exceeds its size limit"));
     }
     Ok(())
 }
@@ -1844,7 +3265,7 @@ trait Versioned {
 }
 
 impl Versioned for ProjectDocument {
-    const NEWEST: &'static str = CURRENT_PROJECT_FORMAT;
+    const NEWEST: &'static str = PAGE_REFERENCE_PROJECT_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -1858,14 +3279,15 @@ impl Versioned for InstancesDocument {
 }
 
 impl Versioned for SheetDocument {
-    const NEWEST: &'static str = SHEET_PIN_FORMAT;
+    const NEWEST: &'static str = DRAWING_LOCK_SHEET_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
 }
 
 impl Versioned for BoardDocument {
-    const NEWEST: &'static str = PAD_OVERRIDE_BOARD_FORMAT;
+    // The highest board format number this reader knows; the newer-format refusal compares numbers.
+    const NEWEST: &'static str = READABLE_TEXT_BOARD_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -1929,6 +3351,84 @@ pub fn encode_documents(project: Arc<Project>) -> Result<Documents, String> {
     }
 }
 
+/// Preflight the native folder writer's exact limits on an already validated edit candidate.
+/// Reuses an exact retained net-records proof instead of revalidating unchanged net records,
+/// while falling back to full registry validation when no proof is present.
+pub(crate) fn check_documents_size(project: Arc<Project>) -> Result<(), String> {
+    let mut encoder = DocumentsEncoder::size_preflight(project);
+    loop {
+        if encoder.step(256)?.is_some() {
+            return Ok(());
+        }
+    }
+}
+
+/// Native capacity available to pair rows in one already encodable folder representation.
+/// Changing whether there are pairs changes the native headers and requires a fresh probe.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PairDocumentBudget {
+    pub(crate) has_pairs: bool,
+    pub(crate) pair_rows: usize,
+}
+
+/// Additional bytes around a compact JSON row in the native folder writer.
+pub(crate) fn document_row_framing_bytes(first: bool) -> usize {
+    RECORD_INDENT.len() + RECORD_END.len() + if first { 0 } else { RECORD_SEPARATOR.len() }
+}
+
+/// Reuse the ordinary folder writer and its compact-membership fallback incrementally.
+/// The encoded documents are temporary and never enter project history or the session cache.
+pub(crate) struct PairDocumentProbe {
+    home: String,
+    has_pairs: bool,
+    row_bytes: usize,
+    encoder: DocumentsEncoder,
+    finished: Option<(PairDocumentBudget, Documents)>,
+}
+
+impl PairDocumentProbe {
+    /// Retain an exact pair-only candidate after the registry row and compact size checks.
+    pub(crate) fn new(project: Arc<Project>, row_bytes: usize) -> Self {
+        let home = project.instances_document_path().unwrap_or_else(|| ENTRY_POINT.into());
+        let has_pairs = project.net_registry.has_pairs();
+        let mut encoder = DocumentsEncoder::new(project);
+        encoder.registry_check = RegistryCheck::RequireProof;
+        Self { home, has_pairs, row_bytes, encoder, finished: None }
+    }
+
+    /// Completed native writer units, including work in a discarded legacy envelope.
+    pub(crate) fn work_done(&self) -> usize {
+        self.encoder.work_done
+    }
+
+    /// Count headroom after the native writer completes and release temporary document buffers
+    /// piecemeal, rather than dropping the entire project's output in a single successful poll.
+    pub(crate) fn step(&mut self, records: usize) -> Result<Option<PairDocumentBudget>, crate::CommandError> {
+        if let Some((budget, documents)) = &mut self.finished {
+            for _ in 0..records {
+                self.encoder.work_done += 1;
+                if documents.pop_first().is_none() {
+                    return Ok(Some(*budget));
+                }
+            }
+            return Ok(None);
+        }
+        match self.encoder.step(records) {
+            Ok(None) => Ok(None),
+            Ok(Some(documents)) => {
+                let bytes = documents.get(&self.home).ok_or_else(|| crate::CommandError::InvalidParams("Missing encoded pair document.".into()))?;
+                let file_headroom = MAX_DOCUMENT_BYTES - bytes.len();
+                let folder_headroom = MAX_DOCUMENTS_BYTES - self.encoder.folder_bytes;
+                let budget = PairDocumentBudget { has_pairs: self.has_pairs, pair_rows: self.row_bytes + file_headroom.min(folder_headroom) };
+                self.finished = Some((budget, documents));
+                Ok(None)
+            }
+            Err(error) if self.encoder.size_limit_exceeded => Err(crate::CommandError::CapExceeded(error)),
+            Err(error) => Err(crate::CommandError::InvalidParams(error)),
+        }
+    }
+}
+
 /// Build historical test input from a current encoding and the requested legacy header.
 /// Only fields that the source snapshot has not adopted are removed. Tests that supply
 /// a mismatched feature/header combination still exercise the real reader's refusals.
@@ -1971,12 +3471,54 @@ enum InstanceTail {
     CompactMemberships,
 }
 
+/// Facts selected before opening the native project header; scan their owning rows once.
+#[derive(Default)]
+struct ProjectHeaderFacts {
+    part_validation: crate::part_instances::storage::PartValidation,
+    has_bindings: bool,
+    has_numbers: bool,
+    missing_numbers: bool,
+    has_pinned_models: bool,
+    has_source_settings: bool,
+    has_variable_names: bool,
+    has_alternates: bool,
+    marker_count: usize,
+}
+
+/// How `DocumentsEncoder` validates the net registry before writing.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RegistryCheck {
+    /// Ordinary Save always runs full metered net-registry validation.
+    Full,
+    /// Pair capacity probes require an exact retained records proof and refuse unproven inputs.
+    RequireProof,
+    /// Preflight size checks for already-validated edits reuse an exact retained records proof
+    /// and fall back to full validation when no proof is present.
+    ReuseProof,
+}
+
+impl RegistryCheck {
+    /// Whether this preflight may reuse an exact retained net-records proof instead of revalidating.
+    fn reuses_proof(self, project: &Project) -> bool {
+        self == Self::ReuseProof && !project.net_registry.records.is_empty() && project.net_registry.require_records_proof(project).is_ok()
+    }
+}
+
 /// Incremental split-document writer. Each step bounds work by editable records so browser
 /// downloads can yield between frames, without constructing a legacy monolithic document.
 pub struct DocumentsEncoder {
     project: Arc<Project>,
+    /// Only bodies in definitions actually written may keep an imported model alive.
+    footprint_steps: BTreeSet<String>,
+    /// The model assets embedded records verify, found when the asset phase starts.
+    embedded_models: Option<BTreeSet<(String, usize)>>,
     documents: Documents,
     bytes: Vec<u8>,
+    work_done: usize,
+    folder_bytes: usize,
+    /// Size preflights keep asset paths for counting but borrow their bytes from the snapshot.
+    borrow_assets: bool,
+    document_cursor: Option<String>,
     phase: u8,
     sheet_cursor: usize,
     cursor: u64,
@@ -1984,11 +3526,28 @@ pub struct DocumentsEncoder {
     definitions: BTreeMap<(String, String, u32), Arc<crate::schematic::SymbolDefinition>>,
     footprint_definitions: BTreeMap<crate::board::definition::Key, Arc<crate::board::definition::FootprintDefinition>>,
     instance_records: Option<crate::instances::Instances>,
-    compact_memberships: Option<CompactMemberships>,
+    membership_catalog_ids: BTreeSet<uuid::Uuid>,
+    membership_groups: BTreeSet<uuid::Uuid>,
+    membership_dictionary: Vec<uuid::Uuid>,
+    membership_index: usize,
     use_compact_memberships: bool,
     size_limit_exceeded: bool,
-    generated_legs: Vec<GeneratedLegRecord<'static>>,
-    test_point_pad: Option<String>,
+    registry_check: RegistryCheck,
+    header: ProjectHeaderFacts,
+    sheet_has_parent_pin: bool,
+    sheet_wire_index: BTreeMap<u64, usize>,
+    live_generated_legs: Vec<usize>,
+    board_checks: BoardChecks,
+    baseline_encoding: crate::board::update::BaselineEncoding,
+    net_record_encoding: crate::nets::RecordEncoding,
+    registry_validation: crate::nets::RegistryValidation,
+    dependency_encoding: crate::part_instances::storage::DependencyEncoding,
+    /// The last variant substitute whose pinned records are stored (variant index, ordinal).
+    substitute_cursor: Option<(usize, u64)>,
+    profile_validation: crate::board::assembly_profile::CatalogValidation,
+    profile_encoding: crate::board::assembly_profile::CatalogEncoding,
+    board_rows: BoardRows,
+    matching_groups: MatchingGroupSteps,
 }
 
 /// Identical shared pins are reusable, but one immutable address cannot discard a different body.
@@ -1998,7 +3557,7 @@ fn collect_definition<T: PartialEq>(
     definition: &Arc<T>,
     kind: &str,
 ) -> Result<(), String> {
-    if definitions.get(&key).is_some_and(|existing| existing != definition) {
+    if definitions.get(&key).is_some_and(|existing| !Arc::ptr_eq(existing, definition) && existing != definition) {
         return Err(format!("Conflicting pinned {kind} {}/{}.r{} during save", key.0, key.1, key.2));
     }
     definitions.insert(key, definition.clone());
@@ -2011,35 +3570,66 @@ impl DocumentsEncoder {
         let use_compact_memberships = project.prefer_compact_part_groups && !project.part_group_memberships.is_empty();
         Self {
             project,
+            footprint_steps: BTreeSet::new(),
+            embedded_models: None,
             documents: Documents::new(),
             bytes: Vec::new(),
-            phase: 0,
+            work_done: 0,
+            folder_bytes: 0,
+            borrow_assets: false,
+            document_cursor: None,
+            phase: 26,
             sheet_cursor: 0,
             cursor: 0,
             first: true,
             definitions: BTreeMap::new(),
             footprint_definitions: BTreeMap::new(),
             instance_records: None,
-            compact_memberships: None,
+            membership_catalog_ids: BTreeSet::new(),
+            membership_groups: BTreeSet::new(),
+            membership_dictionary: Vec::new(),
+            membership_index: 0,
             use_compact_memberships,
             size_limit_exceeded: false,
-            generated_legs: Vec::new(),
-            test_point_pad: None,
+            registry_check: RegistryCheck::Full,
+            header: ProjectHeaderFacts::default(),
+            sheet_has_parent_pin: false,
+            sheet_wire_index: BTreeMap::new(),
+            live_generated_legs: Vec::new(),
+            board_checks: BoardChecks::default(),
+            baseline_encoding: crate::board::update::BaselineEncoding::default(),
+            net_record_encoding: crate::nets::RecordEncoding::default(),
+            registry_validation: crate::nets::RegistryValidation::default(),
+            dependency_encoding: crate::part_instances::storage::DependencyEncoding::default(),
+            substitute_cursor: None,
+            profile_validation: crate::board::assembly_profile::CatalogValidation::default(),
+            profile_encoding: crate::board::assembly_profile::CatalogEncoding::default(),
+            board_rows: BoardRows::default(),
+            matching_groups: MatchingGroupSteps::default(),
         }
     }
 
-    /// Write at most `records` records or phase transitions. The board-header transition also
-    /// writes its bounded setup (at most 64 material revisions, 128 layers, 127 strata and
-    /// 256 nested prepreg plies) and an enabled baseline within its 16 MiB bound.
-    /// Net and pair records each consume one record budget in their shared instance home.
+    fn size_preflight(project: Arc<Project>) -> Self {
+        Self { registry_check: RegistryCheck::ReuseProof, borrow_assets: true, ..Self::new(project) }
+    }
+
+    /// Advance at most `records` row, nested-row or phase-transition units. The board header
+    /// includes its independently bounded stackup; large accepted nets and history lists yield
+    /// between their members rather than counting their entire collection as a single unit.
     /// An expanded membership home that exceeds a byte limit restarts once using
     /// compact membership records. Only disposable encoding state changes; no project edit or Save refusal is
     /// introduced. Legacy layout metadata is adopted on the save snapshot before writing.
     pub fn step(&mut self, records: usize) -> Result<Option<Documents>, String> {
-        match self.step_records(records) {
+        match self.step_records(records, MAX_DOCUMENT_BYTES) {
             Err(_) if self.size_limit_exceeded && !self.use_compact_memberships && !self.project.part_group_memberships.is_empty() => {
                 let project = self.project.clone();
+                let registry_check = self.registry_check;
+                let borrow_assets = self.borrow_assets;
+                let work_done = self.work_done;
                 *self = Self::new(project);
+                self.work_done = work_done;
+                self.registry_check = registry_check;
+                self.borrow_assets = borrow_assets;
                 self.use_compact_memberships = true;
                 Ok(None)
             }
@@ -2047,10 +3637,169 @@ impl DocumentsEncoder {
         }
     }
 
-    /// Advance the current representation within the caller's incremental record budget.
-    fn step_records(&mut self, records: usize) -> Result<Option<Documents>, String> {
+    /// Number of grouped rows checked before writing the first component.
+    #[cfg(test)]
+    pub(crate) fn grouped_rows_checked(&self) -> Option<usize> {
+        (self.phase == 21).then_some(self.cursor as usize)
+    }
+
+    /// Progress of bounded generated-leg matching while phases 23..=25 run on a sheet:
+    /// `(phase, cursor, wires_indexed, live_legs_matched)`.
+    #[cfg(test)]
+    pub(crate) fn generated_leg_scan_progress(&self) -> Option<(u8, usize, usize, usize)> {
+        matches!(self.phase, 23..=25).then_some((self.phase, self.cursor as usize, self.sheet_wire_index.len(), self.live_generated_legs.len()))
+    }
+
+    /// Current net-registry validation stage while phase 39 validates records and meters bytes.
+    #[cfg(test)]
+    pub(crate) fn registry_validation_stage(&self) -> Option<&'static str> {
+        (self.phase == 39).then(|| self.registry_validation.stage())
+    }
+
+    /// Cumulative `(tracks, vias)` emitted, retained after the board-row phase and Save completion.
+    #[cfg(test)]
+    pub(crate) fn board_copper_progress(&self) -> (usize, usize) {
+        let board = &self.project.board;
+        match self.board_rows.phase {
+            0..=5 => (0, 0),
+            6 => (self.board_rows.index.saturating_sub(1), 0),
+            7 => (board.tracks.len(), self.board_rows.index.saturating_sub(1)),
+            _ => (board.tracks.len(), board.vias.len()),
+        }
+    }
+
+    /// Number of free text notes emitted while streaming the optional sheet `texts` array.
+    #[cfg(test)]
+    pub(crate) fn sheet_text_progress(&self) -> Option<usize> {
+        (self.phase == SHEET_TEXTS).then_some(self.cursor as usize)
+    }
+
+    /// Whether phase 31 is mid-way through checking pinned footprint definitions for pad stacks.
+    #[cfg(test)]
+    pub(crate) fn checking_board_definitions(&self) -> bool {
+        self.phase == 31 && self.board_checks.phase == 7 && self.board_checks.definition_cursor.is_some()
+    }
+
+    /// Number of board vias checked for copper identities and stitch groups in phase 31.
+    #[cfg(test)]
+    pub(crate) fn board_via_checks_progress(&self) -> Option<usize> {
+        (self.phase == 31 && self.board_checks.phase == 3).then_some(self.board_checks.index)
+    }
+
+    /// Number of board footprints checked for pad stacks and write-format selection in phase 31.
+    #[cfg(test)]
+    pub(crate) fn board_footprint_checks_progress(&self) -> Option<usize> {
+        (self.phase == 31 && self.board_checks.phase == 8).then_some(self.board_checks.index)
+    }
+
+    /// Number of board drawings checked for curved write-format selection in phase 31.
+    #[cfg(test)]
+    pub(crate) fn board_drawing_checks_progress(&self) -> Option<usize> {
+        (self.phase == 31 && self.board_checks.phase == BOARD_DRAWING_CHECK_PHASE).then_some(self.board_checks.index)
+    }
+
+    /// Advance within the caller's record budget, checking the active buffer against the document byte limit.
+    fn step_records(&mut self, records: usize, document_byte_limit: usize) -> Result<Option<Documents>, String> {
         for _ in 0..records {
+            self.work_done += 1;
             match self.phase {
+                26 => {
+                    let p = &self.project;
+                    if let Some((&id, part)) = p.components.range((std::ops::Bound::Excluded(self.cursor), std::ops::Bound::Unbounded)).next() {
+                        self.header.part_validation.row(p, part)?;
+                        self.header.has_pinned_models |= part.part.as_ref().is_some_and(|selection| !selection.resolved.models.is_empty());
+                        self.header.has_source_settings |= part.simulation_source.is_some();
+                        self.header.has_alternates |= !part.alternates.is_empty();
+                        self.header.has_variable_names |= part.definition.power_terminal().is_some() && part.value().contains("${");
+                        if !crate::no_connect::valid_terminal_markers(part) {
+                            return Err("No-connect intent exceeds its terminal or project limits.".into());
+                        }
+                        self.header.marker_count += part.no_connects.len();
+                        if self.header.marker_count > crate::no_connect::MAX_MARKERS {
+                            return Err("No-connect intent exceeds its terminal or project limits.".into());
+                        }
+                        self.cursor = id;
+                    } else {
+                        // Package choices add no header fact; continue with the registry scan.
+                        self.next();
+                        self.phase = 28;
+                    }
+                }
+                28 => {
+                    if let Some(row) = self.project.net_registry.records.get(self.cursor as usize) {
+                        self.header.has_bindings |= !row.class_bindings.is_empty();
+                        self.header.has_numbers |= row.generated_number.is_some();
+                        self.header.missing_numbers |= row.generated_number.is_none();
+                        self.cursor += 1;
+                    } else {
+                        self.next();
+                    }
+                }
+                29 => {
+                    if let Some(sheet) = self.project.sheets.get(self.sheet_cursor) {
+                        if let Some(&id) = sheet.no_connect_ends.range((std::ops::Bound::Excluded(self.cursor), std::ops::Bound::Unbounded)).next() {
+                            self.header.marker_count += 1;
+                            if self.header.marker_count > crate::no_connect::MAX_MARKERS || !sheet.junctions.contains_key(&id) {
+                                return Err("No-connect intent exceeds its terminal or project limits.".into());
+                            }
+                            self.cursor = id;
+                        } else {
+                            self.sheet_cursor += 1;
+                            self.cursor = 0;
+                        }
+                    } else {
+                        self.sheet_cursor = 0;
+                        self.cursor = 0;
+                        self.phase = VARIABLE_NET_NAMES;
+                    }
+                }
+                VARIABLE_NET_NAMES => {
+                    // Inspect one scalar label per record budget; never rescan prior rows.
+                    if self.header.has_variable_names {
+                        self.sheet_cursor = 0;
+                        self.cursor = 0;
+                        self.phase = 36;
+                    } else if let Some(sheet) = self.project.sheets.get(self.sheet_cursor) {
+                        let index = self.cursor as usize;
+                        if let Some(label) = sheet.net_labels.get(index) {
+                            self.header.has_variable_names |= label.style.contact() && label.name.contains("${");
+                            self.cursor += 1;
+                        } else if let Some(label) = sheet.labels.get(index - sheet.net_labels.len()) {
+                            self.header.has_variable_names |= label.name.contains("${");
+                            self.cursor += 1;
+                        } else {
+                            self.sheet_cursor += 1;
+                            self.cursor = 0;
+                        }
+                    } else {
+                        self.sheet_cursor = 0;
+                        self.cursor = 0;
+                        self.phase = 36;
+                    }
+                }
+                36 => {
+                    let p = &self.project;
+                    if self.profile_validation.step(&p.assembly_profiles, &p.board.assembly_profiles)? {
+                        if self.registry_check != RegistryCheck::RequireProof
+                            && !self.registry_check.reuses_proof(p)
+                            && p.has_sheet_occurrences()
+                            && !p.net_registry.records.is_empty()
+                        {
+                            let records = p.occurrence_instances();
+                            Project::clone(p).install_sheet_instances(records.clone())?;
+                            self.instance_records = Some(records);
+                            self.phase = 39;
+                        } else {
+                            self.phase = 0;
+                        }
+                    }
+                }
+                39 => {
+                    let p = &self.project;
+                    if self.registry_validation.step(&p.net_registry, p)? {
+                        self.phase = 0;
+                    }
+                }
                 0 => {
                     if self.project.layout.is_none() || self.project.numeric_id_high_water.is_none() {
                         let root = self.project.layout_root().unwrap_or(".");
@@ -2060,44 +3809,39 @@ impl DocumentsEncoder {
                         self.project = Arc::new(self.project.with_sheet_occurrences()?);
                     }
                     let p = &self.project;
-                    p.validate_no_connects()?;
-                    crate::part_instances::storage::validate_project(p)?;
-                    let records = p.sheet_instances();
-                    Project::clone(p).install_sheet_instances(records.clone())?;
-                    self.instance_records = Some(records);
-                    if self.use_compact_memberships {
-                        self.compact_memberships = Some(CompactMemberships::from_memberships(&p.part_group_memberships)?);
+                    if self.instance_records.is_none() {
+                        let records = p.occurrence_instances();
+                        Project::clone(p).install_sheet_instances(records.clone())?;
+                        self.instance_records = Some(records);
+                        if self.registry_check == RegistryCheck::RequireProof {
+                            // The pair job already checked its relationship rows and registry size in batches.
+                            // The immutable records proof replaces a second topology/intent validation.
+                            p.net_registry.require_records_proof(p)?;
+                        } else if !self.registry_check.reuses_proof(p) && (!p.net_registry.records.is_empty() || p.net_registry.has_pairs()) {
+                            // Validate a registry adopted by this save in metered steps; phase 39 returns here.
+                            self.phase = 39;
+                            continue;
+                        }
                     }
-                    let sheets = p
-                        .sheets
-                        .iter()
-                        .map(|sheet| SheetReference {
-                            id: sheet.sheet_id,
-                            name: sheet.sheet_name.clone(),
-                            file: format!("sheets/{}.json", sheet.sheet_id),
-                        })
-                        .collect::<Vec<_>>();
                     if !p.schematic_packages.assignments.is_empty() && p.board_target().is_some() {
                         return Err("Schematic package choices require a project without a board.".into());
                     }
                     p.net_classes.validate()?;
                     let has_classes = !p.net_classes.definitions.is_empty();
-                    if p.net_registry.has_class_bindings() && !has_classes {
+                    if self.header.has_bindings && !has_classes {
                         return Err("Net class assignments require their class catalog.".into());
                     }
                     p.part_groups.validate()?;
                     let has_part_groups = !p.part_groups.groups.is_empty();
-                    if !p.part_group_memberships.is_empty() {
-                        if !has_part_groups {
-                            return Err("Part-group memberships require their group catalog.".into());
-                        }
-                        p.validate_part_group_memberships(p.part_group_memberships.iter())?;
+                    if !p.part_group_memberships.is_empty() && !has_part_groups {
+                        return Err("Part-group memberships require their group catalog.".into());
                     }
-                    if p.net_registry.has_generated_numbers() && p.net_registry.records.iter().any(|record| record.generated_number.is_none()) {
+                    if self.header.has_numbers && self.header.missing_numbers {
                         return Err("Numbered net registries require a number on every record.".into());
                     }
-                    p.assembly_profiles.validate(&p.board.assembly_profiles)?;
                     let has_profiles = !p.assembly_profiles.is_empty();
+                    crate::design_rules::validate(p, &p.design_rules)?;
+                    let has_rules = !p.design_rules.is_empty();
                     let recipes = p.output_recipes();
                     crate::board::output_recipe::validate_recipes(recipes, p.board_target().map(|target| target.board))?;
                     if p.pin_function_count() > crate::pin_functions::MAX_CHOICES {
@@ -2114,7 +3858,45 @@ impl DocumentsEncoder {
                             })
                         })
                         .collect::<Result<Vec<_>, String>>()?;
-                    write!(self.bytes, "{{\n  \"format\": \"{CURRENT_PROJECT_FORMAT}\",\n  \"id\": \"{}\",\n  \"name\": {},\n", p.id, json(&p.name)?)
+                    if !p.local_library.is_empty() {
+                        for fp in p.local_library.footprints() {
+                            let fp = fp?;
+                            super::assets::check_references(&fp, &p.asset_payloads)?;
+                            self.footprint_steps.extend(super::assets::footprint_steps(&fp).cloned());
+                        }
+                        self.documents.insert(LOCAL_LIBRARY_PATH.into(), p.local_library.encode()?);
+                    }
+                    if !p.lifecycle.is_empty() {
+                        self.documents.insert(LIFECYCLE_PATH.into(), p.lifecycle.encode()?);
+                    }
+                    crate::board::assembly::variants::validate(p.assembly_variants())?;
+                    for variant in p.assembly_variants() {
+                        self.documents.insert(variant_path(variant.id), variant.encode()?);
+                    }
+                    self.header.has_pinned_models |= substitutes_pin_models(p);
+                    if !p.simulation_setups.is_empty() {
+                        p.validate_simulation_setups()?;
+                        self.documents.insert(
+                            SIMULATION_SETUP_PATH.into(),
+                            serde_json::to_vec_pretty(&SimulationSetupDocument {
+                                format: SIMULATION_SETUP_FORMAT.into(),
+                                sheets: p.simulation_setups.as_ref().clone(),
+                            })
+                            .map_err(|error| error.to_string())?,
+                        );
+                    }
+                    let format = project_write_format_for(&EnvelopeNeeds {
+                        variants: !p.assembly_variants().is_empty(),
+                        pinned_models: self.header.has_pinned_models,
+                        source_settings: self.header.has_source_settings,
+                        model_storage: !p.model_storage.is_default(),
+                        variable_names: self.header.has_variable_names,
+                        simulation_setup: !p.simulation_setups.is_empty(),
+                        class_thermal: p.net_classes.has_thermal(),
+                        alternates: self.header.has_alternates,
+                        page_references: p.page_reference_settings.is_some(),
+                    });
+                    write!(self.bytes, "{{\n  \"format\": \"{format}\",\n  \"id\": \"{}\",\n  \"name\": {},\n", p.id, json(&p.name)?)
                         .map_err(|e| e.to_string())?;
                     let high_water = p.numeric_id_high_water.ok_or("missing numeric ID watermark")?;
                     writeln!(self.bytes, "  \"numeric_id_high_water\": {high_water},").map_err(|e| e.to_string())?;
@@ -2122,12 +3904,19 @@ impl DocumentsEncoder {
                     writeln!(self.bytes, "  \"boards\": {},", json(&records)?).map_err(|e| e.to_string())?;
                     if has_classes {
                         // At most 256 bounded definitions, each on its own line for Git diffs.
-                        self.bytes.extend_from_slice(b"  \"net_classes\": {\n    \"format\": \"pcbcraft-net-classes/1\",\n    \"definitions\": [\n");
+                        // The oldest catalog format that expresses the clearances and thermal settings.
+                        let format = p.net_classes.content_format();
+                        writeln!(self.bytes, "  \"net_classes\": {{\n    \"format\": \"{format}\",\n    \"definitions\": [")
+                            .map_err(|e| e.to_string())?;
                         for (index, class) in p.net_classes.definitions.iter().enumerate() {
                             let comma = if index + 1 == p.net_classes.definitions.len() { "" } else { "," };
                             writeln!(self.bytes, "      {}{comma}", json(class)?).map_err(|e| e.to_string())?;
                         }
                         self.bytes.extend_from_slice(b"    ]\n  },\n");
+                    }
+                    if has_rules {
+                        // One rule per line in identity order, like the class catalog.
+                        writeln!(self.bytes, "  \"design_rules\": {},", crate::design_rules::encode(&p.design_rules)?).map_err(|e| e.to_string())?;
                     }
                     if has_part_groups {
                         // Same bounded one-entry-per-line layout as the net-class catalog.
@@ -2140,8 +3929,30 @@ impl DocumentsEncoder {
                         self.bytes.extend_from_slice(b"    ]\n  },\n");
                     }
                     if has_profiles {
-                        writeln!(self.bytes, "  \"assembly_profiles\": {},", json(p.assembly_profiles.as_ref())?).map_err(|e| e.to_string())?;
+                        self.bytes.extend_from_slice(b"  \"assembly_profiles\": ");
+                        self.phase = 37;
+                    } else {
+                        self.phase = 38;
                     }
+                }
+                37 => {
+                    if self.profile_encoding.step(&mut self.bytes, &self.project.assembly_profiles)? {
+                        self.bytes.extend_from_slice(b",\n");
+                        self.phase = 38;
+                    }
+                }
+                38 => {
+                    let p = &self.project;
+                    let sheets = p
+                        .sheets
+                        .iter()
+                        .map(|sheet| SheetReference {
+                            id: sheet.sheet_id,
+                            name: sheet.sheet_name.clone(),
+                            file: format!("sheets/{}.json", sheet.sheet_id),
+                        })
+                        .collect::<Vec<_>>();
+                    let recipes = p.output_recipes();
                     if !recipes.is_empty() {
                         self.bytes.extend_from_slice(b"  \"output_recipes\": [\n");
                         let mut first = true;
@@ -2150,9 +3961,80 @@ impl DocumentsEncoder {
                         }
                         self.bytes.extend_from_slice(b"\n  ],\n");
                     }
+                    if !p.assembly_variants().is_empty() {
+                        let ids: Vec<_> = p.assembly_variants().iter().map(|variant| variant.id).collect();
+                        writeln!(self.bytes, "  \"assembly_variants\": {},", json(&ids)?).map_err(|e| e.to_string())?;
+                    }
+                    if !p.model_storage.is_default() {
+                        writeln!(self.bytes, "  \"model_storage\": {},", p.model_storage.encode()?).map_err(|e| e.to_string())?;
+                    }
+                    if let Some(settings) = p.page_reference_settings {
+                        writeln!(self.bytes, "  \"page_references\": {},", json(&settings)?).map_err(|e| e.to_string())?;
+                    }
+                    // /75, /76 and /78 own the setup document only through this flag; /74 owns it implicitly.
+                    if (p.net_classes.has_thermal() || self.header.has_alternates || p.page_reference_settings.is_some())
+                        && !p.simulation_setups.is_empty()
+                    {
+                        self.bytes.extend_from_slice(b"  \"simulation_setup\": true,\n");
+                    }
                     write_parameters(&mut self.bytes, &p.parameters)?;
                     write!(self.bytes, "  \"sheets\": {},\n  \"components\": [\n", json(&sheets)?).map_err(|e| e.to_string())?;
-                    self.next();
+                    self.substitute_cursor = None;
+                    self.phase = VARIANT_SUBSTITUTES;
+                }
+                VARIANT_SUBSTITUTES => {
+                    // One pinned dependency of one variant substitute per step, then its symbol,
+                    // so a reopened project resolves the substitute without its source library.
+                    let p = &self.project;
+                    if let Some((index, ordinal)) = next_substitute(p.assembly_variants(), self.substitute_cursor) {
+                        let selection = &p.assembly_variants()[index].substitutions[&ordinal];
+                        if self.dependency_encoding.step(selection, &p.asset_payloads, &mut self.documents, &mut self.footprint_steps)? {
+                            let symbol = selection.resolved.symbol.as_ref().ok_or("substituted part without a pinned symbol during save")?;
+                            collect_definition(
+                                &mut self.definitions,
+                                (symbol.library.clone(), symbol.id.clone(), symbol.revision()),
+                                symbol,
+                                "symbol",
+                            )?;
+                            self.substitute_cursor = Some((index, ordinal));
+                        }
+                    } else if p.part_group_memberships.is_empty() {
+                        self.phase = 1;
+                    } else {
+                        self.membership_catalog_ids = p.part_groups.groups.iter().map(|group| group.id).collect();
+                        self.phase = 21;
+                    }
+                }
+                21 => {
+                    // Memberships internally hold canonical nonempty sorted sets per key. Check
+                    // their relationships and expansion limit without materializing the flat list.
+                    let p = &self.project;
+                    if let Some((part_instance, groups)) = p.part_group_memberships.grouped_row(self.cursor as usize) {
+                        self.membership_index += groups.len();
+                        if self.membership_index > crate::part_groups::MAX_MEMBERSHIPS
+                            || groups.is_empty()
+                            || groups.windows(2).any(|pair| pair[0] >= pair[1])
+                            || self
+                                .cursor
+                                .checked_sub(1)
+                                .and_then(|previous| p.part_group_memberships.grouped_row(previous as usize))
+                                .is_some_and(|(previous, _)| previous >= part_instance)
+                        {
+                            return Err("Part-group memberships must be bounded, unique and sorted by part instance and group.".into());
+                        }
+                        if !p.has_part_instance(part_instance) || groups.iter().any(|group| !self.membership_catalog_ids.contains(group)) {
+                            return Err("Part-group memberships must name existing part instances and groups.".into());
+                        }
+                        if self.use_compact_memberships {
+                            self.membership_groups.extend(groups.iter().copied());
+                        }
+                        self.cursor += 1;
+                    } else {
+                        self.membership_dictionary = std::mem::take(&mut self.membership_groups).into_iter().collect();
+                        self.cursor = 0;
+                        self.membership_index = 0;
+                        self.phase = 1;
+                    }
                 }
                 1 => {
                     if let Some((&id, c)) = self.project.components.range((std::ops::Bound::Excluded(self.cursor), std::ops::Bound::Unbounded)).next()
@@ -2169,14 +4051,16 @@ impl DocumentsEncoder {
                                 reference: c.reference.as_str().into(),
                                 value: c.value.as_str().into(),
                                 metadata: (!c.metadata.is_empty()).then(|| c.metadata.clone()),
+                                simulation_source: c.simulation_source,
                                 part: c.part.as_ref().map(|part| part.record()),
                                 no_connects: crate::no_connect::write_intents(&c.no_connects),
                                 pin_functions: self.project.pin_functions.owner(c.ordinal).and_then(crate::pin_functions::write_choices),
                                 designator_locked: c.designator_locked.then_some(true),
+                                alternates: (!c.alternates.is_empty()).then(|| c.alternates.clone()),
                             },
                         )?;
-                        if let Some(part) = &c.part {
-                            crate::part_instances::storage::collect(part, &mut self.documents)?;
+                        if c.part.is_some() {
+                            self.phase = 35;
                         }
                         collect_definition(
                             &mut self.definitions,
@@ -2194,6 +4078,13 @@ impl DocumentsEncoder {
                             self.first = true;
                             self.phase = 14;
                         }
+                    }
+                }
+                35 => {
+                    let part =
+                        self.project.components.get(&self.cursor).and_then(|component| component.part.as_ref()).ok_or("missing part during save")?;
+                    if self.dependency_encoding.step(part, &self.project.asset_payloads, &mut self.documents, &mut self.footprint_steps)? {
+                        self.phase = 1;
                     }
                 }
                 14 => {
@@ -2216,12 +4107,12 @@ impl DocumentsEncoder {
                         record(&mut self.bytes, &mut self.first, occurrence)?;
                         self.cursor += 1;
                     } else {
-                        if records.net_registry.is_some() {
+                        if !self.project.net_registry.records.is_empty() {
                             self.bytes.extend_from_slice(b"  ],\n  \"net_registry\": {\n    \"records\": [\n");
                             self.cursor = 0;
                             self.first = true;
                             self.phase = 16;
-                        } else if records.part_group_memberships.is_some() {
+                        } else if !self.project.part_group_memberships.is_empty() {
                             self.start_part_group_memberships(b"  ],\n")?;
                         } else {
                             self.finish_instance_document(InstanceTail::Occurrences)?;
@@ -2229,11 +4120,15 @@ impl DocumentsEncoder {
                     }
                 }
                 16 => {
-                    let registry =
-                        self.instance_records.as_ref().and_then(|records| records.net_registry.as_ref()).ok_or("Missing registry encoding state.")?;
+                    let registry = &self.project.net_registry;
                     if let Some(net) = registry.records.get(self.cursor as usize) {
-                        record(&mut self.bytes, &mut self.first, net)?;
-                        self.cursor += 1;
+                        if self.net_record_encoding.at_start() {
+                            start_record(&mut self.bytes, &mut self.first)?;
+                        }
+                        if self.net_record_encoding.step(&mut self.bytes, net)? {
+                            self.bytes.write_all(RECORD_END).map_err(|e| e.to_string())?;
+                            self.cursor += 1;
+                        }
                     } else if registry.has_pairs() {
                         self.bytes.extend_from_slice(b"    ],\n    \"pairs\": [\n");
                         self.cursor = 0;
@@ -2244,8 +4139,7 @@ impl DocumentsEncoder {
                     }
                 }
                 20 => {
-                    let registry =
-                        self.instance_records.as_ref().and_then(|records| records.net_registry.as_ref()).ok_or("Missing pair encoding state.")?;
+                    let registry = &self.project.net_registry;
                     if let Some(pair) = registry.pairs.get(self.cursor as usize) {
                         record(&mut self.bytes, &mut self.first, pair)?;
                         self.cursor += 1;
@@ -2254,25 +4148,63 @@ impl DocumentsEncoder {
                     }
                 }
                 19 if self.use_compact_memberships => {
-                    let memberships = self.compact_memberships.as_ref().ok_or("Missing compact part-group membership encoding state.")?;
-                    if let Some(row) = memberships.part_instances.get(self.cursor as usize) {
-                        record(&mut self.bytes, &mut self.first, row)?;
+                    if let Some((part_instance, groups)) = self.project.part_group_memberships.grouped_row(self.cursor as usize) {
+                        let row = CompactPartInstance::from_groups(part_instance, groups, &self.membership_dictionary)?;
+                        record(&mut self.bytes, &mut self.first, &row)?;
                         self.cursor += 1;
                     } else {
                         self.finish_instance_document(InstanceTail::CompactMemberships)?;
                     }
                 }
                 19 => {
-                    let memberships = self
-                        .instance_records
-                        .as_ref()
-                        .and_then(|records| records.part_group_memberships.as_ref())
-                        .ok_or("Missing part-group membership encoding state.")?;
-                    if let Some(membership) = memberships.get(self.cursor as usize) {
-                        record(&mut self.bytes, &mut self.first, membership)?;
-                        self.cursor += 1;
+                    if let Some((part_instance, groups)) = self.project.part_group_memberships.grouped_row(self.cursor as usize) {
+                        let membership = crate::part_groups::Membership { part_instance, group: groups[self.membership_index] };
+                        record(&mut self.bytes, &mut self.first, &membership)?;
+                        self.membership_index += 1;
+                        if self.membership_index == groups.len() {
+                            self.membership_index = 0;
+                            self.cursor += 1;
+                        }
                     } else {
                         self.finish_instance_document(InstanceTail::Memberships)?;
+                    }
+                }
+                40 => {
+                    if let Some(label) = self.project.sheets[self.sheet_cursor].labels.get(self.cursor as usize) {
+                        if label.parent_pin.is_some() {
+                            self.sheet_has_parent_pin = true;
+                            self.prepare_sheet_routes()?;
+                        } else {
+                            self.cursor += 1;
+                        }
+                    } else {
+                        self.prepare_sheet_routes()?;
+                    }
+                }
+                23 => {
+                    let sheet = &self.project.sheets[self.sheet_cursor];
+                    if let Some(wire) = sheet.wires.get(self.cursor as usize) {
+                        self.sheet_wire_index.insert(wire.ordinal, self.cursor as usize);
+                        self.cursor += 1;
+                    } else {
+                        self.cursor = 0;
+                        self.phase = 24;
+                    }
+                }
+                24 => {
+                    let sheet = &self.project.sheets[self.sheet_cursor];
+                    if let Some(leg) = sheet.generated_legs.get(self.cursor as usize) {
+                        if self.sheet_wire_index.get(&leg.wire).is_some_and(|&index| sheet.wires.get(index).is_some_and(|wire| leg.matches(wire))) {
+                            self.live_generated_legs.push(self.cursor as usize);
+                        }
+                        self.cursor += 1;
+                    } else {
+                        self.phase = 25;
+                    }
+                }
+                25 => {
+                    if self.sheet_wire_index.pop_first().is_none() {
+                        self.write_sheet_header()?;
                     }
                 }
                 12 => {
@@ -2345,21 +4277,11 @@ impl DocumentsEncoder {
                         record(
                             &mut self.bytes,
                             &mut self.first,
-                            &Connection { id: w.ordinal, from: from.into(), to: to.into(), bends: w.bends.clone() },
+                            &Connection { id: w.ordinal, from: from.into(), to: to.into(), bends: w.bends.clone(), locked: w.locked },
                         )?;
                         self.cursor += 1;
                     } else {
-                        let generated = {
-                            let sheet = &self.project.sheets[self.sheet_cursor];
-                            sheet
-                                .generated_legs
-                                .iter()
-                                .filter(|leg| sheet.wires.iter().any(|wire| leg.matches(wire)))
-                                .map(GeneratedLegRecord::from)
-                                .collect::<Vec<_>>()
-                        };
-                        self.generated_legs = generated;
-                        if self.generated_legs.is_empty() {
+                        if self.live_generated_legs.is_empty() {
                             self.finish_sheet_routes()?;
                         } else {
                             self.bytes.extend_from_slice(b"  ],\n  \"generated_legs\": [\n");
@@ -2370,8 +4292,11 @@ impl DocumentsEncoder {
                     }
                 }
                 17 => {
-                    if let Some(leg) = self.generated_legs.get(self.cursor as usize) {
-                        record(&mut self.bytes, &mut self.first, leg)?;
+                    if let Some(&index) = self.live_generated_legs.get(self.cursor as usize)
+                        && let Some(leg) = self.project.sheets[self.sheet_cursor].generated_legs.get(index)
+                    {
+                        let leg = GeneratedLegRecord::from(leg);
+                        record(&mut self.bytes, &mut self.first, &leg)?;
                         self.cursor += 1;
                     } else {
                         self.finish_sheet_routes()?;
@@ -2394,29 +4319,99 @@ impl DocumentsEncoder {
                         record(&mut self.bytes, &mut self.first, text)?;
                         self.cursor += 1;
                     } else {
+                        self.finish_sheet_graphics()?;
+                    }
+                }
+                SHEET_GRAPHICS => {
+                    if let Some(graphic) = self.project.sheets[self.sheet_cursor].graphics.get(self.cursor as usize) {
+                        record(&mut self.bytes, &mut self.first, graphic)?;
+                        self.cursor += 1;
+                    } else {
+                        self.finish_sheet_buses()?;
+                    }
+                }
+                SHEET_BUSES => {
+                    if let Some(bus) = self.project.sheets[self.sheet_cursor].buses.get(self.cursor as usize) {
+                        record(&mut self.bytes, &mut self.first, bus)?;
+                        self.cursor += 1;
+                    } else {
+                        self.finish_sheet_bus_entries()?;
+                    }
+                }
+                SHEET_BUS_ENTRIES => {
+                    if let Some(entry) = self.project.sheets[self.sheet_cursor].bus_entries.get(self.cursor as usize) {
+                        record(&mut self.bytes, &mut self.first, entry)?;
+                        self.cursor += 1;
+                    } else {
                         self.finish_sheet()?;
                     }
                 }
-                BOARD_TRACKS => {
-                    if let Some(track) = self.project.board.tracks.get(self.cursor as usize) {
-                        record(&mut self.bytes, &mut self.first, track)?;
-                        self.cursor += 1;
-                    } else {
-                        self.bytes.extend_from_slice(BOARD_ARRAY_END);
-                        self.start_board_list_after_tracks();
+                31 => {
+                    if self.board_checks.step(&self.project)? {
+                        let checks = &self.board_checks;
+                        let format = board_write_format(
+                            &self.project.board,
+                            checks.has_stitch_groups,
+                            checks.has_via_protection,
+                            || checks.placement_format,
+                            || checks.drawing_format,
+                        );
+                        board_metadata_header(&mut self.bytes, &self.project, format)?;
+                        if self.project.board.relations.is_some() {
+                            self.bytes.write_all(b"  \"relations\": {\n    \"relations\": [\n").map_err(|error| error.to_string())?;
+                            self.cursor = 0;
+                            self.first = true;
+                            self.phase = BOARD_RELATIONS;
+                        } else {
+                            if self.project.board.baseline.is_some() {
+                                self.bytes.write_all(b"  \"baseline\": ").map_err(|error| error.to_string())?;
+                            }
+                            self.phase = 34;
+                        }
                     }
                 }
-                BOARD_VIAS => {
-                    if let Some(via) = self.project.board.vias.get(self.cursor as usize) {
-                        record(&mut self.bytes, &mut self.first, via)?;
+                BOARD_RELATIONS => {
+                    if let Some(relation) = self.project.board.relations.as_ref().and_then(|relations| relations.relations.get(self.cursor as usize))
+                    {
+                        record(&mut self.bytes, &mut self.first, relation)?;
                         self.cursor += 1;
                     } else {
-                        self.bytes.extend_from_slice(BOARD_ARRAY_END);
-                        self.start_board_list_after_vias();
+                        self.bytes.write_all(b"    ]\n  },\n").map_err(|error| error.to_string())?;
+                        if self.project.board.baseline.is_some() {
+                            self.bytes.write_all(b"  \"baseline\": ").map_err(|error| error.to_string())?;
+                        }
+                        self.cursor = 0;
+                        self.first = true;
+                        self.phase = 34;
                     }
                 }
-                BOARD_PAD_TEST_POINTS => self.step_pad_test_points()?,
-                BOARD_VIA_TEST_POINTS => self.step_via_test_points()?,
+                34 => {
+                    let baseline = &self.project.board.baseline;
+                    let complete = match baseline {
+                        Some(baseline) => self.baseline_encoding.step(baseline, &mut self.bytes, true)?,
+                        None => true,
+                    };
+                    if complete {
+                        if baseline.is_some() {
+                            self.bytes.write_all(b",\n").map_err(|error| error.to_string())?;
+                        }
+                        board_metadata_tail(&mut self.bytes, &self.project, &self.board_checks)?;
+                        // Boards without groups keep their Save step count.
+                        self.matching_groups = MatchingGroupSteps::default();
+                        self.phase = if self.project.board.matching_groups.is_empty() { 30 } else { BOARD_MATCHING_GROUPS };
+                    }
+                    // The embedded bytes count against the board limit even before the baseline is complete.
+                }
+                BOARD_MATCHING_GROUPS => {
+                    if self.matching_groups.step(&mut self.bytes, &self.project)? {
+                        self.phase = 30;
+                    }
+                }
+                30 => {
+                    if self.board_rows.step(&mut self.bytes, &self.project.board)? {
+                        self.phase = 7;
+                    }
+                }
                 7 => {
                     if let Some((&id, assignment)) =
                         self.project.board.assignments.range((std::ops::Bound::Excluded(self.cursor), std::ops::Bound::Unbounded)).next()
@@ -2475,21 +4470,75 @@ impl DocumentsEncoder {
                 }
                 11 => {
                     if let Some(((library, id, revision), definition)) = self.footprint_definitions.pop_first() {
+                        super::assets::check_references(&definition, &self.project.asset_payloads)?;
+                        self.footprint_steps.extend(super::assets::footprint_steps(&definition).cloned());
                         crate::part_instances::storage::insert(
                             &mut self.documents,
                             format!("library/footprints/{library}/{id}.r{revision}.json"),
                             crate::board::definition::write_saved(&definition)?,
                         )?;
                     } else {
-                        self.size_limit_exceeded = self.documents.values().map(Vec::len).sum::<usize>() > MAX_DOCUMENTS_BYTES;
-                        check_documents(&self.documents)?;
+                        self.document_cursor = None;
+                        self.phase = ASSET_PAYLOADS;
+                    }
+                }
+                ASSET_PAYLOADS => {
+                    let p = &self.project;
+                    let embedded = self.embedded_models.get_or_insert_with(|| {
+                        let models = p.components.values().filter_map(|part| part.part.as_ref()).flat_map(|part| part.resolved.models.values());
+                        crate::part_instances::model_storage::embedded_assets(&p.model_storage, models)
+                    });
+                    let assets = &p.asset_payloads;
+                    let next = self.document_cursor.as_ref().map_or_else(
+                        || assets.first_key_value(),
+                        |path| assets.range((std::ops::Bound::Excluded(path.clone()), std::ops::Bound::Unbounded)).next(),
+                    );
+                    if let Some((path, bytes)) = next {
+                        // Only retained body references and embedded records carry STEP bytes.
+                        if !super::assets::is_model_asset_path(path)
+                            || self.footprint_steps.contains(path)
+                            || embedded.contains(&(path.clone(), bytes.len()))
+                        {
+                            let payload = if self.borrow_assets { Vec::new() } else { bytes.to_vec() };
+                            self.documents.insert(path.clone(), payload);
+                        }
+                        self.document_cursor = Some(path.clone());
+                    } else {
+                        self.document_cursor = None;
+                        self.phase = 32;
+                    }
+                }
+                32 | 33 => {
+                    let next = self.document_cursor.as_ref().map_or_else(
+                        || self.documents.first_key_value(),
+                        |path| self.documents.range((std::ops::Bound::Excluded(path.clone()), std::ops::Bound::Unbounded)).next(),
+                    );
+                    if let Some((path, bytes)) = next {
+                        // Resolve placeholders for both the folder total and per-entry validation.
+                        let bytes = if self.borrow_assets && bytes.is_empty() { self.project.asset_payload(path).unwrap_or(bytes) } else { bytes };
+                        if self.phase == 32 {
+                            if !super::assets::is_model_asset_path(path) {
+                                self.folder_bytes += bytes.len();
+                            }
+                        } else {
+                            check_document_entry(path, bytes)?;
+                        }
+                        self.document_cursor = Some(path.clone());
+                    } else if self.phase == 32 {
+                        self.size_limit_exceeded = self.folder_bytes > MAX_DOCUMENTS_BYTES;
+                        if self.size_limit_exceeded || self.documents.len() > MAX_DOCUMENTS {
+                            return Err("project exceeds the document count or total size limit".into());
+                        }
+                        self.document_cursor = None;
+                        self.phase = 33;
+                    } else {
                         self.phase = 13;
                         return Ok(Some(std::mem::take(&mut self.documents)));
                     }
                 }
                 _ => return Err("document encoding is already complete".to_owned()),
             }
-            if self.bytes.len() > MAX_DOCUMENT_BYTES {
+            if self.bytes.len() > document_byte_limit {
                 self.size_limit_exceeded = true;
                 return Err("encoded document exceeds its size limit".to_owned());
             }
@@ -2519,15 +4568,13 @@ impl DocumentsEncoder {
             return Ok(());
         }
         self.finish_document(ENTRY_POINT.to_owned())?;
-        self.next();
-        sheet_header(&mut self.bytes, &self.project.sheets[self.sheet_cursor])?;
-        self.phase = 12;
+        self.start_sheet()?;
         Ok(())
     }
 
     /// Close the net registry after its last list and advance to memberships or the next document.
     fn finish_registry(&mut self) -> Result<(), String> {
-        if self.instance_records.as_ref().is_some_and(|records| records.part_group_memberships.is_some()) {
+        if !self.project.part_group_memberships.is_empty() {
             self.start_part_group_memberships(b"    ]\n  },\n")
         } else {
             self.finish_instance_document(InstanceTail::Registry)
@@ -2538,11 +4585,10 @@ impl DocumentsEncoder {
     fn start_part_group_memberships(&mut self, close: &[u8]) -> Result<(), String> {
         self.bytes.extend_from_slice(close);
         if self.use_compact_memberships {
-            let memberships = self.compact_memberships.as_ref().ok_or("Missing compact part-group membership encoding state.")?;
             write!(
                 self.bytes,
                 "  \"compact_part_group_memberships\": {{\n    \"groups\": {},\n    \"part_instances\": [\n",
-                json(&memberships.groups())?
+                json(&self.membership_dictionary)?
             )
             .map_err(|error| error.to_string())?;
         } else {
@@ -2574,9 +4620,7 @@ impl DocumentsEncoder {
             return Err("Encoded instance document exceeds its size limit.".into());
         }
         self.documents.insert(path.unwrap_or_else(|| ENTRY_POINT.into()), std::mem::take(&mut self.bytes));
-        self.next();
-        sheet_header(&mut self.bytes, &self.project.sheets[self.sheet_cursor])?;
-        self.phase = 12;
+        self.start_sheet()?;
         Ok(())
     }
 
@@ -2586,22 +4630,58 @@ impl DocumentsEncoder {
         self.finish_document(format!("sheets/{}.json", self.project.sheets[self.sheet_cursor].sheet_id))?;
         self.sheet_cursor += 1;
         if self.sheet_cursor < self.project.sheets.len() {
+            self.start_sheet()?;
+        } else if self.project.board_target().is_some() {
+            self.phase = 31;
             self.cursor = 0;
             self.first = true;
-            sheet_header(&mut self.bytes, &self.project.sheets[self.sheet_cursor])?;
-            self.phase = 12;
-        } else if self.project.board_target().is_some() {
-            board_header(&mut self.bytes, &self.project)?;
-            if self.project.board.tracks.is_empty() {
-                self.start_board_list_after_tracks();
-            } else {
-                self.start_board_list(BOARD_TRACKS, BOARD_TRACKS_START);
-            }
         } else {
             self.phase = 9;
             self.cursor = 0;
             self.first = true;
         }
+        Ok(())
+    }
+
+    /// Reset per-sheet facts, then check at most one hierarchical label per step for an
+    /// explicit parent-pin position. A sheet without hierarchical labels uses the base format.
+    fn start_sheet(&mut self) -> Result<(), String> {
+        self.cursor = 0;
+        self.first = true;
+        self.live_generated_legs.clear();
+        self.sheet_has_parent_pin = false;
+        if self.project.sheets[self.sheet_cursor].labels.is_empty() {
+            self.prepare_sheet_routes()
+        } else {
+            self.phase = 40;
+            Ok(())
+        }
+    }
+
+    /// After selecting the header format, meter live generated-leg matching if needed.
+    fn prepare_sheet_routes(&mut self) -> Result<(), String> {
+        self.cursor = 0;
+        if self.project.sheets[self.sheet_cursor].generated_legs.is_empty() {
+            self.write_sheet_header()
+        } else {
+            self.phase = 23;
+            Ok(())
+        }
+    }
+
+    /// Write the current sheet header and continue with its net labels.
+    fn write_sheet_header(&mut self) -> Result<(), String> {
+        self.cursor = 0;
+        let sheet = &self.project.sheets[self.sheet_cursor];
+        let format = sheet_write_format(
+            self.sheet_has_parent_pin,
+            has_multiline_note(&sheet.texts),
+            !sheet.graphics.is_empty(),
+            has_bus_records(sheet),
+            sheet.wires.iter().any(|wire| wire.locked),
+        );
+        sheet_header(&mut self.bytes, sheet, format)?;
+        self.phase = 12;
         Ok(())
     }
 
@@ -2622,7 +4702,7 @@ impl DocumentsEncoder {
     /// keeps its exact bytes.
     fn finish_sheet_texts(&mut self) -> Result<(), String> {
         if self.project.sheets[self.sheet_cursor].texts.is_empty() {
-            return self.finish_sheet();
+            return self.finish_sheet_graphics();
         }
         self.bytes.extend_from_slice(b"  ],\n  \"texts\": [\n");
         self.cursor = 0;
@@ -2631,73 +4711,44 @@ impl DocumentsEncoder {
         Ok(())
     }
 
-    /// Start vias when present, otherwise continue past routed copper.
-    fn start_board_list_after_tracks(&mut self) {
-        if self.project.board.vias.is_empty() {
-            self.start_board_list_after_vias();
-        } else {
-            self.start_board_list(BOARD_VIAS, BOARD_VIAS_START);
+    /// Append standalone drawings after any notes, only on sheets that have them, so a sheet
+    /// without drawings keeps its exact bytes; buses and bus entries follow.
+    fn finish_sheet_graphics(&mut self) -> Result<(), String> {
+        if self.project.sheets[self.sheet_cursor].graphics.is_empty() {
+            return self.finish_sheet_buses();
         }
-    }
-
-    /// Test-point marks follow routed copper and precede placements.
-    fn start_board_list_after_vias(&mut self) {
-        if self.project.board.has_test_points() {
-            self.start_board_list(BOARD_PAD_TEST_POINTS, BOARD_TEST_POINTS_START);
-        } else {
-            self.start_board_placements();
-        }
-    }
-
-    /// Open a board array and reset the incremental record cursor and separator.
-    fn start_board_list(&mut self, phase: u8, start: &[u8]) {
-        self.bytes.extend_from_slice(start);
-        self.phase = phase;
+        self.bytes.extend_from_slice(b"  ],\n  \"graphics\": [\n");
         self.cursor = 0;
         self.first = true;
-    }
-
-    /// Emit at most one mark or advance one placement; a sparse board cannot skip a whole run
-    /// of unmarked placements inside one budget step.
-    fn step_pad_test_points(&mut self) -> Result<(), String> {
-        use std::ops::Bound::{Excluded, Unbounded};
-        let Some(footprint) = self.project.board.footprints().get(self.cursor as usize) else {
-            self.phase = BOARD_VIA_TEST_POINTS;
-            self.cursor = 0;
-            return Ok(());
-        };
-        let after = self.test_point_pad.as_deref().map_or(Unbounded, Excluded);
-        if let Some((pad, &flags)) = footprint.test_points.range::<str, _>((after, Unbounded)).next() {
-            let mark = crate::board::test_points::Record::pad(footprint.id, pad.clone(), flags);
-            record(&mut self.bytes, &mut self.first, &mark)?;
-            self.test_point_pad = Some(pad.clone());
-        } else {
-            self.cursor += 1;
-            self.test_point_pad = None;
-        }
+        self.phase = SHEET_GRAPHICS;
         Ok(())
     }
 
-    /// Visit one via per budget step after the pads, retaining UUID order and the array separator.
-    fn step_via_test_points(&mut self) -> Result<(), String> {
-        if let Some(via) = self.project.board.vias.get(self.cursor as usize) {
-            if !via.test_points.is_empty() {
-                let mark = crate::board::test_points::Record::via(via.id, via.test_points);
-                record(&mut self.bytes, &mut self.first, &mark)?;
-            }
-            self.cursor += 1;
-        } else {
-            self.bytes.extend_from_slice(BOARD_ARRAY_END);
-            self.start_board_placements();
+    /// Append buses after any notes and drawings, only on sheets that have them, one record per
+    /// line, so a sheet without buses keeps its exact bytes and an edit to one bus changes only
+    /// its line.
+    fn finish_sheet_buses(&mut self) -> Result<(), String> {
+        if self.project.sheets[self.sheet_cursor].buses.is_empty() {
+            return self.finish_sheet_bus_entries();
         }
+        self.bytes.extend_from_slice(b"  ],\n  \"buses\": [\n");
+        self.cursor = 0;
+        self.first = true;
+        self.phase = SHEET_BUSES;
         Ok(())
     }
 
-    /// Continue into the ordinary assignment and footprint phases after the optional marks.
-    fn start_board_placements(&mut self) {
-        self.start_board_list(7, board_placements_header(&self.project));
+    /// Append bus entries last, only on sheets that have them, one record per line.
+    fn finish_sheet_bus_entries(&mut self) -> Result<(), String> {
+        if self.project.sheets[self.sheet_cursor].bus_entries.is_empty() {
+            return self.finish_sheet();
+        }
+        self.bytes.extend_from_slice(b"  ],\n  \"bus_entries\": [\n");
+        self.cursor = 0;
+        self.first = true;
+        self.phase = SHEET_BUS_ENTRIES;
+        Ok(())
     }
-
     /// Advance to the next list and reset its ordering cursor and separator state.
     fn next(&mut self) {
         self.phase += 1;
@@ -2717,15 +4768,30 @@ impl DocumentsEncoder {
     }
 }
 
-const BOARD_PAD_TEST_POINTS: u8 = 21;
-const BOARD_VIA_TEST_POINTS: u8 = 22;
-const BOARD_TRACKS: u8 = 23;
-const BOARD_VIAS: u8 = 24;
-const SHEET_TEXTS: u8 = 25;
-const BOARD_TRACKS_START: &[u8] = b"  \"tracks\": [\n";
-const BOARD_VIAS_START: &[u8] = b"  \"vias\": [\n";
-const BOARD_TEST_POINTS_START: &[u8] = b"  \"test_points\": [\n";
-const BOARD_ARRAY_END: &[u8] = b"  ],\n";
+const VARIABLE_NET_NAMES: u8 = 48;
+const SHEET_TEXTS: u8 = 41;
+const SHEET_GRAPHICS: u8 = 45;
+const ASSET_PAYLOADS: u8 = 42;
+const BOARD_RELATIONS: u8 = 43;
+const BOARD_MATCHING_GROUPS: u8 = 44;
+const SHEET_BUSES: u8 = 46;
+const SHEET_BUS_ENTRIES: u8 = 47;
+const VARIANT_SUBSTITUTES: u8 = 49;
+
+/// The first variant substitute after `after` (a variant index and component ordinal), in
+/// variant order and then component order, or the first of all for None.
+fn next_substitute(variants: &[crate::board::assembly::variants::Variant], after: Option<(usize, u64)>) -> Option<(usize, u64)> {
+    let start = after.map_or(0, |(index, _)| index);
+    variants.iter().enumerate().skip(start).find_map(|(index, variant)| {
+        let next = match after {
+            Some((current, ordinal)) if current == index => {
+                variant.substitutions.range((std::ops::Bound::Excluded(ordinal), std::ops::Bound::Unbounded)).next()
+            }
+            _ => variant.substitutions.iter().next(),
+        };
+        next.map(|(ordinal, _)| (index, *ordinal))
+    })
+}
 const BOARD_FOOTPRINTS_AFTER_ASSIGNMENTS: &[u8] = b"  ],\n  \"footprints\": [\n";
 const DOCUMENT_END: &[u8] = b"  ]\n}\n";
 
@@ -2737,7 +4803,7 @@ impl Write for BoardByteCounter {
     /// Refuse the first excess byte; never return a partial successful write.
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         if bytes.len() > MAX_DOCUMENT_BYTES - self.0 {
-            return Err(std::io::Error::other("board document exceeds the 16 MiB limit"));
+            return Err(std::io::Error::other(format!("board document exceeds the {} MiB limit", MAX_DOCUMENT_BYTES / (1024 * 1024))));
         }
         self.0 += bytes.len();
         Ok(bytes.len())
@@ -2749,125 +4815,501 @@ impl Write for BoardByteCounter {
     }
 }
 
-/// Check the native board document before adopting an edited board with copper, package maps
-/// or test-point marks. Use the native writer's header, record framing, serialized fields and closing bytes.
-pub(crate) fn check_board_document_size(project: &Project) -> Result<(), String> {
-    let mut bytes = BoardByteCounter::default();
-    board_header(&mut bytes, project)?;
-    count_board_array(&mut bytes, BOARD_TRACKS_START, &project.board.tracks)?;
-    count_board_array(&mut bytes, BOARD_VIAS_START, &project.board.vias)?;
-    if project.board.has_test_points() {
-        let mut first = true;
-        bytes.write_all(BOARD_TEST_POINTS_START).map_err(|error| error.to_string())?;
-        use crate::board::test_points::Record;
-        for footprint in project.board.footprints() {
-            for (pad, &flags) in &footprint.test_points {
-                record(&mut bytes, &mut first, &Record::pad(footprint.id, pad.clone(), flags))?;
-            }
-        }
-        for via in project.board.vias.iter().filter(|via| !via.test_points.is_empty()) {
-            record(&mut bytes, &mut first, &Record::via(via.id, via.test_points))?;
-        }
-        bytes.write_all(BOARD_ARRAY_END).map_err(|error| error.to_string())?;
-    }
-    bytes.write_all(board_placements_header(project)).map_err(|error| error.to_string())?;
-    let mut first = true;
-    for assignment in project.board.assignments.values() {
-        record(&mut bytes, &mut first, assignment)?;
-    }
-    if !project.board.assignments.is_empty() {
-        bytes.write_all(BOARD_FOOTPRINTS_AFTER_ASSIGNMENTS).map_err(|error| error.to_string())?;
-        first = true;
-    }
-    for footprint in project.board.footprints() {
-        record(&mut bytes, &mut first, footprint)?;
-    }
-    bytes.write_all(DOCUMENT_END).map_err(|error| error.to_string())
+#[cfg(test)]
+thread_local! {
+    static BOARD_RECORD_WRITES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Count an optional routed-copper list with the same framing and record writer as Save.
-fn count_board_array(bytes: &mut BoardByteCounter, start: &[u8], records: &[impl Serialize]) -> Result<(), String> {
-    if !records.is_empty() {
-        bytes.write_all(start).map_err(|error| error.to_string())?;
-        let mut first = true;
-        for item in records {
-            record(bytes, &mut first, item)?;
+/// Return and reset the current test thread's serialized board-record count.
+#[cfg(test)]
+pub(crate) fn take_board_record_writes() -> usize {
+    BOARD_RECORD_WRITES.with(|count| count.replace(0))
+}
+
+const SIZE_ZONES: u8 = 0;
+const SIZE_CHECKS: u8 = 1;
+const SIZE_HEADER: u8 = 2;
+const SIZE_RELATIONS: u8 = 3;
+const SIZE_BASELINE: u8 = 4;
+const SIZE_TAIL: u8 = 5;
+const SIZE_GROUPS: u8 = 6;
+const SIZE_ROWS: u8 = 7;
+const SIZE_ASSIGNMENTS: u8 = 8;
+const SIZE_FOOTPRINTS: u8 = 9;
+const SIZE_DONE: u8 = 10;
+
+/// Resumable native board document size check matching the Save writer byte-for-byte.
+///
+/// It drives the Save writer's own step machines under a budget. One unit is one zone-edge batch
+/// ([`crate::board::zones::ZoneValidationSteps`]), one [`BoardChecks`] step, one
+/// [`BoardHeaderSteps`] step (the opening, one setup material, layer, stratum or layer group, or
+/// the setup closer), one board relation record or its closing framing, one
+/// [`crate::board::update::BaselineEncoding`] step, the metadata tail, one matching group or the
+/// groups' closing framing, one [`BoardRows`] step, or one assignment or footprint record. No unit
+/// serializes more than one board record. Dropping the check at any point cancels it cleanly.
+pub(crate) struct BoardSizeCheck {
+    bytes: BoardByteCounter,
+    phase: u8,
+    zones: crate::board::zones::ZoneValidationSteps,
+    checks: BoardChecks,
+    checks_steps: usize,
+    header: BoardHeaderSteps,
+    format: Option<&'static str>,
+    baseline: crate::board::update::BaselineEncoding,
+    baseline_steps: usize,
+    groups: MatchingGroupSteps,
+    rows: BoardRows,
+    rows_steps: usize,
+    cursor: usize,
+    last_assignment: Option<u64>,
+    first: bool,
+    completed: usize,
+    /// Zone-validation units of the checked board, counted at the first poll. The check is stepped
+    /// and polled against one project, so later polls reuse it instead of walking every zone.
+    zone_units: std::sync::OnceLock<usize>,
+}
+
+impl BoardSizeCheck {
+    /// Start counting native board bytes. Zones are validated first in bounded edge batches, so
+    /// [`BoardChecks`] skips its whole-zone rows; callers that already validated and derived every
+    /// teardrop may also skip that per-intent derivation.
+    pub(crate) fn new(validate_teardrops: bool) -> Self {
+        Self {
+            bytes: BoardByteCounter::default(),
+            phase: SIZE_ZONES,
+            zones: crate::board::zones::ZoneValidationSteps::new(),
+            checks: BoardChecks { skip_zone_rows: true, skip_teardrops: !validate_teardrops, ..BoardChecks::default() },
+            checks_steps: 0,
+            header: BoardHeaderSteps::default(),
+            format: None,
+            baseline: crate::board::update::BaselineEncoding::default(),
+            baseline_steps: 0,
+            groups: MatchingGroupSteps::default(),
+            rows: BoardRows::default(),
+            rows_steps: 0,
+            cursor: 0,
+            last_assignment: None,
+            first: true,
+            completed: 0,
+            zone_units: std::sync::OnceLock::new(),
         }
-        bytes.write_all(BOARD_ARRAY_END).map_err(|error| error.to_string())?;
     }
+
+    /// Native board bytes counted so far; equals the saved board document once `step` returns true.
+    #[cfg(test)]
+    pub(crate) fn byte_count(&self) -> usize {
+        self.bytes.0
+    }
+
+    /// Monotonic `(completed, total)` work count. Sections are counted from list lengths, except
+    /// the [`BoardChecks`] identity-set and pad-stack definition releases, the accepted baseline
+    /// and the test-point scan in [`BoardRows`]: these start from lower bounds and grow while they
+    /// are stepped, so `total` never decreases and equals `completed` once the check is done. No
+    /// poll scans a baseline, and only the first poll walks the zones (at most
+    /// [`crate::board::zones::MAX_ZONES`] zones and their hole rings); every other term is a list length.
+    pub(crate) fn progress(&self, project: &Project) -> (usize, usize) {
+        if self.phase == SIZE_DONE {
+            return (self.completed, self.completed);
+        }
+        let board = &project.board;
+        let checks = if self.phase > SIZE_CHECKS {
+            self.checks_steps
+        } else {
+            self.checks.steps_lower_bound(project).max(self.checks_steps.saturating_add(1))
+        };
+        let relations = board.relations.as_ref().map_or(0, |relations| relations.relations.len().saturating_add(1));
+        let baseline = match &board.baseline {
+            None => 0,
+            Some(_) if self.phase > SIZE_BASELINE => self.baseline_steps,
+            Some(baseline) => baseline_steps_lower_bound(baseline).max(self.baseline_steps.saturating_add(1)),
+        };
+        let rows = if self.phase > SIZE_ROWS { self.rows_steps } else { BoardRows::steps_lower_bound(board).max(self.rows_steps.saturating_add(1)) };
+        let zones = *self.zone_units.get_or_init(|| crate::board::zones::ZoneValidationSteps::total(project));
+        let total = zones
+            .saturating_add(checks)
+            .saturating_add(BoardHeaderSteps::steps(project))
+            .saturating_add(relations)
+            .saturating_add(baseline)
+            .saturating_add(1)
+            .saturating_add(MatchingGroupSteps::steps(board))
+            .saturating_add(rows)
+            .saturating_add(board.assignments.len())
+            .saturating_add(board.footprints().len());
+        (self.completed.min(total), total)
+    }
+
+    /// Count one finished unit against the caller's budget.
+    fn unit(&mut self, budget: &mut usize) {
+        *budget -= 1;
+        self.completed = self.completed.saturating_add(1);
+    }
+
+    /// Advance at most `budget` units. Returns `Ok(true)` once the closing bytes fit; a call
+    /// that returns `Ok(false)` has used its whole budget.
+    pub(crate) fn step(&mut self, project: &Project, mut budget: usize) -> Result<bool, String> {
+        let board = &project.board;
+        loop {
+            match self.phase {
+                SIZE_ZONES => {
+                    let before = budget;
+                    let done = self.zones.step(project, &mut budget)?;
+                    self.completed = self.completed.saturating_add(before - budget);
+                    if !done {
+                        return Ok(false);
+                    }
+                    self.phase = SIZE_CHECKS;
+                }
+                SIZE_DONE => return Ok(true),
+                _ if budget == 0 => return Ok(false),
+                SIZE_CHECKS => {
+                    let done = self.checks.step(project)?;
+                    self.checks_steps = self.checks_steps.saturating_add(1);
+                    self.unit(&mut budget);
+                    if done {
+                        self.phase = SIZE_HEADER;
+                    }
+                }
+                SIZE_HEADER => {
+                    let checks = &self.checks;
+                    let format = *self.format.get_or_insert_with(|| {
+                        board_write_format(
+                            board,
+                            checks.has_stitch_groups,
+                            checks.has_via_protection,
+                            || checks.placement_format,
+                            || checks.drawing_format,
+                        )
+                    });
+                    let done = self.header.step(&mut self.bytes, project, format)?;
+                    self.unit(&mut budget);
+                    if done {
+                        self.phase = SIZE_RELATIONS;
+                    }
+                }
+                SIZE_RELATIONS => {
+                    // Relations are optional data under the current board format and are omitted when none exist.
+                    let Some(relations) = &board.relations else {
+                        self.phase = SIZE_BASELINE;
+                        continue;
+                    };
+                    if self.cursor == 0 && self.first {
+                        self.bytes.write_all(b"  \"relations\": {\n    \"relations\": [\n").map_err(|error| error.to_string())?;
+                    }
+                    if let Some(relation) = relations.relations.get(self.cursor) {
+                        record(&mut self.bytes, &mut self.first, relation)?;
+                        self.cursor += 1;
+                    } else {
+                        self.bytes.write_all(b"    ]\n  },\n").map_err(|error| error.to_string())?;
+                        self.cursor = 0;
+                        self.first = true;
+                        self.phase = SIZE_BASELINE;
+                    }
+                    self.unit(&mut budget);
+                }
+                SIZE_BASELINE => {
+                    let Some(baseline) = &board.baseline else {
+                        self.phase = SIZE_TAIL;
+                        continue;
+                    };
+                    if self.baseline_steps == 0 {
+                        self.bytes.write_all(b"  \"baseline\": ").map_err(|error| error.to_string())?;
+                    }
+                    let done = self.baseline.step(baseline, &mut self.bytes, true)?;
+                    self.baseline_steps = self.baseline_steps.saturating_add(1);
+                    self.unit(&mut budget);
+                    if done {
+                        self.bytes.write_all(b",\n").map_err(|error| error.to_string())?;
+                        self.phase = SIZE_TAIL;
+                    }
+                }
+                SIZE_TAIL => {
+                    if !board.assembly_profiles.is_empty() {
+                        project.assembly_profiles.validate(&board.assembly_profiles)?;
+                    }
+                    board_metadata_tail(&mut self.bytes, project, &self.checks)?;
+                    self.unit(&mut budget);
+                    self.phase = SIZE_GROUPS;
+                }
+                SIZE_GROUPS => {
+                    if board.matching_groups.is_empty() {
+                        self.phase = SIZE_ROWS;
+                        continue;
+                    }
+                    let done = self.groups.step(&mut self.bytes, project)?;
+                    self.unit(&mut budget);
+                    if done {
+                        self.phase = SIZE_ROWS;
+                    }
+                }
+                SIZE_ROWS => {
+                    let done = self.rows.step(&mut self.bytes, board)?;
+                    self.rows_steps = self.rows_steps.saturating_add(1);
+                    self.unit(&mut budget);
+                    if done {
+                        self.phase = SIZE_ASSIGNMENTS;
+                    }
+                }
+                SIZE_ASSIGNMENTS => {
+                    let next = match self.last_assignment {
+                        Some(last) => board.assignments.range((std::ops::Bound::Excluded(last), std::ops::Bound::Unbounded)).next(),
+                        None => board.assignments.iter().next(),
+                    };
+                    if let Some((&key, assignment)) = next {
+                        record(&mut self.bytes, &mut self.first, assignment)?;
+                        self.last_assignment = Some(key);
+                        self.unit(&mut budget);
+                    } else {
+                        if !board.assignments.is_empty() {
+                            self.bytes.write_all(BOARD_FOOTPRINTS_AFTER_ASSIGNMENTS).map_err(|error| error.to_string())?;
+                        }
+                        self.first = true;
+                        self.phase = SIZE_FOOTPRINTS;
+                    }
+                }
+                SIZE_FOOTPRINTS => {
+                    if let Some(footprint) = board.footprints().get(self.cursor) {
+                        record(&mut self.bytes, &mut self.first, footprint)?;
+                        self.cursor += 1;
+                        self.unit(&mut budget);
+                    } else {
+                        self.bytes.write_all(DOCUMENT_END).map_err(|error| error.to_string())?;
+                        self.phase = SIZE_DONE;
+                        return Ok(true);
+                    }
+                }
+                _ => return Err("invalid board size check phase".into()),
+            }
+        }
+    }
+}
+
+/// Lower bound on [`crate::board::update::BaselineEncoding`] steps for `baseline`, from its
+/// component and net counts alone. Validation takes at least one step per component, nine per net
+/// (ordering, header, one terminal and its end, the names end, the name release, the membership
+/// terminal and its end, and one released membership) and five phase ends; emission takes one step
+/// per component, four per net (opening, one terminal, the terminals end and the names end) and
+/// three ends.
+fn baseline_steps_lower_bound(baseline: &crate::board::update::Baseline) -> usize {
+    8usize.saturating_add(baseline.components.len().saturating_mul(2)).saturating_add(baseline.nets.len().saturating_mul(13))
+}
+
+/// Check the native board document before adopting an edited board with copper, package maps,
+/// test-point marks or board relations. Use the native writer's header, record framing, serialized
+/// fields and closing bytes.
+pub(crate) fn check_board_document_size(project: &Project) -> Result<(), String> {
+    let mut check = BoardSizeCheck::new(true);
+    while !check.step(project, usize::MAX)? {}
     Ok(())
 }
 
-/// Open the next canonical array, shared by Save and the board size check.
-fn board_placements_header(project: &Project) -> &'static [u8] {
-    if project.board.assignments.is_empty() { b"  \"footprints\": [\n" } else { b"  \"assignments\": [\n" }
+impl Project {
+    /// The native board header Save writes for this snapshot, if it has a board document.
+    /// Shared with the app's persistence adapter, not part of the command API.
+    #[doc(hidden)]
+    pub fn board_write_format(&self) -> &'static str {
+        let (mut has_stitch_groups, mut has_via_protection) = (false, false);
+        for via in &self.board.vias {
+            has_stitch_groups |= via.stitch_group.is_some();
+            has_via_protection |= via.protection.is_some();
+            if has_stitch_groups {
+                break;
+            }
+        }
+        board_write_format(
+            &self.board,
+            has_stitch_groups,
+            has_via_protection,
+            || {
+                let mut placements = BoardPlacementFormat::default();
+                for footprint in self.board.footprints() {
+                    placements.observe(footprint);
+                }
+                placements
+            },
+            || {
+                let mut drawings = BoardDrawingFormat::default();
+                if let Some(data) = &self.board.drawings {
+                    for item in &data.items {
+                        drawings.observe(item);
+                    }
+                }
+                drawings
+            },
+        )
+    }
 }
 
-/// Emit the same current header for folder saves, packed saves and board size preflight.
-/// Optional authored records are omitted when absent.
-fn board_header(bytes: &mut impl Write, project: &Project) -> Result<(), String> {
-    crate::board::zones::validate(project)?;
-    crate::board::arc::validate(project, &project.board.arcs)?;
-    crate::board::teardrop::validate(project)?;
-    let board = &project.board;
-    crate::board::padstack::validate_board(board)?;
-    let format = if board.pad_override_format || board.footprints().iter().any(|footprint| !footprint.pad_overrides.is_empty()) {
-        PAD_OVERRIDE_BOARD_FORMAT
-    } else {
-        CURRENT_BOARD_FORMAT
-    };
-    write!(bytes, "{{\n  \"format\": \"{format}\",\n").map_err(|error| error.to_string())?;
-    if let Some(setup) = &board.setup {
-        bytes.write_all(b"  \"setup\": {\n").map_err(|error| error.to_string())?;
-        if !setup.materials().is_empty() {
-            bytes.write_all(b"    \"materials\": [\n").map_err(|error| error.to_string())?;
-            let mut first = true;
-            for material in setup.materials() {
-                record(bytes, &mut first, material)?;
-            }
-            bytes.write_all(b"    ],\n").map_err(|error| error.to_string())?;
-        }
-        bytes.write_all(b"    \"layers\": [\n").map_err(|error| error.to_string())?;
-        let mut first = true;
-        for layer in setup.layers() {
-            record(bytes, &mut first, layer)?;
-        }
-        write!(bytes, "    ],\n    \"stackup\": {{\n      \"id\": \"{}\",\n      \"strata\": [\n", setup.stackup().id).map_err(|e| e.to_string())?;
-        first = true;
-        for stratum in &setup.stackup().strata {
-            record(bytes, &mut first, stratum)?;
-        }
-        bytes.write_all(b"      ]").map_err(|error| error.to_string())?;
-        let stackup = setup.stackup();
-        if !stackup.layer_groups.is_empty() {
-            bytes.write_all(b",\n      \"layer_groups\": [\n").map_err(|error| error.to_string())?;
-            let mut first = true;
-            for group in &stackup.layer_groups {
-                record(bytes, &mut first, group)?;
-            }
-            bytes.write_all(b"      ]").map_err(|error| error.to_string())?;
-        }
-        for (field, value) in [
-            ("finished_thickness_nm", stackup.finished_thickness_nm),
-            ("finished_thickness_tolerance_nm", stackup.finished_thickness_tolerance_nm),
-            ("declared_minimum_thickness_nm", stackup.declared_minimum_thickness_nm),
-        ] {
-            if let Some(value) = value {
-                write!(bytes, ",\n      \"{field}\": {value}").map_err(|e| e.to_string())?;
-            }
-        }
-        bytes.write_all(b"\n    }\n  },\n").map_err(|error| error.to_string())?;
+/// Emit the selected header for folder saves and packed saves in one call. The board size check
+/// steps the same [`BoardHeaderSteps`] one unit at a time, so both count identical bytes.
+fn board_metadata_header(bytes: &mut impl Write, project: &Project, format: &str) -> Result<(), String> {
+    let mut header = BoardHeaderSteps::default();
+    while !header.step(bytes, project, format)? {}
+    Ok(())
+}
+
+const HEADER_OPEN: u8 = 0;
+const HEADER_MATERIALS: u8 = 1;
+const HEADER_LAYERS: u8 = 2;
+const HEADER_STRATA: u8 = 3;
+const HEADER_GROUPS: u8 = 4;
+const HEADER_CLOSE: u8 = 5;
+const HEADER_DONE: u8 = 6;
+
+/// Resumable board metadata header. Zone, arc, teardrop, pad-stack and write-format checks ran in
+/// the preceding metered passes; optional records are omitted when absent. One step writes the
+/// format line and setup opener, one setup material, layer, stratum or layer group record (with
+/// the list delimiters that follow it), or the stackup thickness fields and setup closer. A board
+/// without a setup writes its whole header in the opening step.
+#[derive(Default)]
+struct BoardHeaderSteps {
+    phase: u8,
+    index: usize,
+}
+
+impl BoardHeaderSteps {
+    /// Exact steps for `project`'s header, computed from list lengths.
+    fn steps(project: &Project) -> usize {
+        project.board.setup.as_ref().map_or(1, |setup| {
+            let stackup = setup.stackup();
+            2usize
+                .saturating_add(setup.materials().len())
+                .saturating_add(setup.layers().len())
+                .saturating_add(stackup.strata.len())
+                .saturating_add(stackup.layer_groups.len())
+        })
     }
-    if let Some(baseline) = &board.baseline {
-        let encoded = baseline.encode()?;
-        bytes.write_all(b"  \"baseline\": ").map_err(|error| error.to_string())?;
-        for (index, line) in encoded.split(|byte| *byte == b'\n').enumerate() {
-            if index != 0 {
-                bytes.write_all(b"\n  ").map_err(|error| error.to_string())?;
-            }
-            bytes.write_all(line).map_err(|error| error.to_string())?;
+
+    /// Write the next record of the current list, unless this step already wrote one.
+    fn row<T: Serialize>(&mut self, bytes: &mut impl Write, items: &[T], wrote: &mut bool) -> Result<Option<bool>, String> {
+        if self.index >= items.len() {
+            return Ok(None);
         }
-        bytes.write_all(b",\n").map_err(|error| error.to_string())?;
+        if *wrote {
+            return Ok(Some(false));
+        }
+        record(bytes, &mut (self.index == 0), &items[self.index])?;
+        self.index += 1;
+        *wrote = true;
+        Ok(Some(true))
+    }
+
+    fn enter(&mut self, phase: u8) {
+        self.phase = phase;
+        self.index = 0;
+    }
+
+    /// Advance by one header unit. Returns true once the header is complete.
+    fn step(&mut self, bytes: &mut impl Write, project: &Project, format: &str) -> Result<bool, String> {
+        let io = |error: std::io::Error| error.to_string();
+        let board = &project.board;
+        let mut wrote = false;
+        loop {
+            if self.phase == HEADER_OPEN {
+                write!(bytes, "{{\n  \"format\": \"{format}\",\n").map_err(io)?;
+                let Some(setup) = &board.setup else {
+                    self.enter(HEADER_DONE);
+                    return Ok(true);
+                };
+                bytes.write_all(b"  \"setup\": {\n").map_err(io)?;
+                if setup.materials().is_empty() {
+                    bytes.write_all(b"    \"layers\": [\n").map_err(io)?;
+                    self.enter(HEADER_LAYERS);
+                } else {
+                    bytes.write_all(b"    \"materials\": [\n").map_err(io)?;
+                    self.enter(HEADER_MATERIALS);
+                }
+                return Ok(false);
+            }
+            let setup = board.setup.as_ref().ok_or("board setup changed during the header count")?;
+            let stackup = setup.stackup();
+            match self.phase {
+                HEADER_MATERIALS => match self.row(bytes, setup.materials(), &mut wrote)? {
+                    Some(true) => {}
+                    Some(false) => return Ok(false),
+                    None => {
+                        bytes.write_all(b"    ],\n    \"layers\": [\n").map_err(io)?;
+                        self.enter(HEADER_LAYERS);
+                    }
+                },
+                HEADER_LAYERS => match self.row(bytes, setup.layers(), &mut wrote)? {
+                    Some(true) => {}
+                    Some(false) => return Ok(false),
+                    None => {
+                        write!(bytes, "    ],\n    \"stackup\": {{\n      \"id\": \"{}\",\n      \"strata\": [\n", stackup.id).map_err(io)?;
+                        self.enter(HEADER_STRATA);
+                    }
+                },
+                HEADER_STRATA => match self.row(bytes, &stackup.strata, &mut wrote)? {
+                    Some(true) => {}
+                    Some(false) => return Ok(false),
+                    None => {
+                        bytes.write_all(b"      ]").map_err(io)?;
+                        if stackup.layer_groups.is_empty() {
+                            self.enter(HEADER_CLOSE);
+                        } else {
+                            bytes.write_all(b",\n      \"layer_groups\": [\n").map_err(io)?;
+                            self.enter(HEADER_GROUPS);
+                        }
+                    }
+                },
+                HEADER_GROUPS => match self.row(bytes, &stackup.layer_groups, &mut wrote)? {
+                    Some(true) => {}
+                    Some(false) => return Ok(false),
+                    None => {
+                        bytes.write_all(b"      ]").map_err(io)?;
+                        self.enter(HEADER_CLOSE);
+                    }
+                },
+                HEADER_CLOSE => {
+                    if wrote {
+                        return Ok(false);
+                    }
+                    for (field, value) in [
+                        ("finished_thickness_nm", stackup.finished_thickness_nm),
+                        ("finished_thickness_tolerance_nm", stackup.finished_thickness_tolerance_nm),
+                        ("declared_minimum_thickness_nm", stackup.declared_minimum_thickness_nm),
+                    ] {
+                        if let Some(value) = value {
+                            write!(bytes, ",\n      \"{field}\": {value}").map_err(io)?;
+                        }
+                    }
+                    for (field, mask) in [("front_solder_mask", &stackup.front_solder_mask), ("back_solder_mask", &stackup.back_solder_mask)] {
+                        if let Some(mask) = mask {
+                            write!(bytes, ",\n      \"{field}\": {}", serde_json::to_string(mask).map_err(|e| e.to_string())?).map_err(io)?;
+                        }
+                    }
+                    bytes.write_all(b"\n    }\n  },\n").map_err(io)?;
+                    self.enter(HEADER_DONE);
+                    return Ok(true);
+                }
+                _ => return Err("invalid board header phase".into()),
+            }
+        }
+    }
+}
+
+/// Emit optional board fields after accepted history and before matching groups.
+/// The pad-override marker preserves the format-60 flag when a newer feature (reference intent,
+/// a drawing arc, a via stitch group, a slanted dimension, a solder mask rule, a matching-group
+/// path member, Keep layout, a code, a parallel run limit, or a matching-group pair member or pair
+/// skew limit, or readable text) takes precedence and there are no remaining pad overrides to recover it from.
+fn board_metadata_tail(bytes: &mut impl Write, project: &Project, checks: &BoardChecks) -> Result<(), String> {
+    let board = &project.board;
+    if board.pad_override_format
+        && (!board.reference_intent.is_empty()
+            || checks.drawing_format.has_curved
+            || checks.has_stitch_groups
+            || board.relations.as_deref().is_some_and(crate::board::relations::Relations::has_slanted)
+            || board.rules.as_ref().is_some_and(crate::board::rules::Settings::has_mask_rule)
+            || crate::board::matching_groups::has_path_members(&board.matching_groups)
+            || board.dimension_follow == crate::board::relations::Follow::KeepLayout
+            || checks.drawing_format.has_code
+            || board.rules.as_ref().is_some_and(|rules| !rules.parallel_runs.is_empty())
+            || crate::board::matching_groups::has_pair_matching(&board.matching_groups)
+            || board.silkscreen.is_some_and(|settings| !settings.text_readability.is_default()))
+        && !checks.placement_format.has_pad_overrides
+    {
+        bytes.write_all(b"  \"pad_override_format\": true,\n").map_err(|e| e.to_string())?;
     }
     if let Some(rules) = &board.rules {
         rules.validate()?;
@@ -2878,7 +5320,6 @@ fn board_header(bytes: &mut impl Write, project: &Project) -> Result<(), String>
         writeln!(bytes, "  \"placement_origin\": {},", serde_json::to_string(origin).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     }
     if !board.assembly_profiles.is_empty() {
-        project.assembly_profiles.validate(&board.assembly_profiles)?;
         writeln!(bytes, "  \"assembly_profiles\": {},", json(&board.assembly_profiles)?).map_err(|e| e.to_string())?;
     }
     if let Some(settings) = &board.silkscreen {
@@ -2887,55 +5328,711 @@ fn board_header(bytes: &mut impl Write, project: &Project) -> Result<(), String>
     if let Some(outline) = &board.outline {
         writeln!(bytes, "  \"outline\": {},", serde_json::to_string(outline).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     }
-    if let Some(graphics) = &board.drawings {
-        bytes.write_all(b"  \"graphics\": {\n    \"layers\": [\n").map_err(|error| error.to_string())?;
-        let mut first = true;
-        for layer in &graphics.layers {
-            record(bytes, &mut first, layer)?;
-        }
-        bytes.write_all(b"    ],\n    \"items\": [\n").map_err(|error| error.to_string())?;
-        first = true;
-        for item in &graphics.items {
-            record(bytes, &mut first, item)?;
-        }
-        bytes.write_all(b"    ]\n  },\n").map_err(|error| error.to_string())?;
+    if let Some(protection) = board.via_protection {
+        writeln!(bytes, "  \"via_protection\": \"{}\",", protection.as_str()).map_err(|e| e.to_string())?;
     }
-    if !board.zones.is_empty() {
-        bytes.write_all(b"  \"zones\": [\n").map_err(|error| error.to_string())?;
-        let mut first = true;
-        for zone in &board.zones {
-            record(bytes, &mut first, zone)?;
-        }
-        bytes.write_all(b"  ],\n").map_err(|error| error.to_string())?;
-    }
-    if !board.arcs.is_empty() {
-        bytes.write_all(b"  \"arcs\": [\n").map_err(|error| error.to_string())?;
-        let mut first = true;
-        for arc in &board.arcs {
-            record(bytes, &mut first, arc)?;
-        }
-        bytes.write_all(b"  ],\n").map_err(|error| error.to_string())?;
-    }
-    if !board.teardrops.is_empty() {
-        bytes.write_all(b"  \"teardrops\": [\n").map_err(|error| error.to_string())?;
-        let mut first = true;
-        for intent in &board.teardrops {
-            record(bytes, &mut first, intent)?;
-        }
-        bytes.write_all(b"  ],\n").map_err(|error| error.to_string())?;
+    if board.dimension_follow == crate::board::relations::Follow::KeepLayout {
+        bytes.write_all(b"  \"dimension_follow\": \"keep_layout\",\n").map_err(|e| e.to_string())?;
     }
     Ok(())
 }
 
+/// Resumable writer for the optional `matching_groups` array, shared by Save and
+/// [`BoardSizeCheck`] so both produce the same bytes. Boards without groups write nothing,
+/// so they keep their bytes.
+#[derive(Default)]
+struct MatchingGroupSteps {
+    /// Index of the next group to write.
+    index: usize,
+    /// Whether the array has been opened.
+    opened: bool,
+    /// Record separator state for [`record`].
+    first: bool,
+}
+
+impl MatchingGroupSteps {
+    /// Units a board's groups take: one per group plus the closing framing, or none without groups.
+    fn steps(board: &crate::board::Board) -> usize {
+        if board.matching_groups.is_empty() { 0 } else { board.matching_groups.len().saturating_add(1) }
+    }
+
+    /// Write at most one group record and return `Ok(true)` once the array is closed, or at
+    /// once when the board has no groups. The first call validates every group against the net
+    /// registry and opens the array; the last call writes the closing framing. Errors leave the
+    /// writer where it stopped; the caller abandons the whole document.
+    fn step(&mut self, bytes: &mut impl Write, project: &Project) -> Result<bool, String> {
+        let groups = &project.board.matching_groups;
+        if groups.is_empty() {
+            return Ok(true);
+        }
+        if !self.opened {
+            crate::board::matching_groups::validate(project)?;
+            bytes.write_all(b"  \"matching_groups\": [\n").map_err(|error| error.to_string())?;
+            self.opened = true;
+            self.first = true;
+        }
+        if let Some(group) = groups.get(self.index) {
+            record(bytes, &mut self.first, group)?;
+            self.index += 1;
+            return Ok(false);
+        }
+        bytes.write_all(b"  ],\n").map_err(|error| error.to_string())?;
+        Ok(true)
+    }
+}
+
+/// The last [`BoardChecks`] phase: one board drawing per step, after the reference-intent rows.
+const BOARD_DRAWING_CHECK_PHASE: u8 = 13;
+
+/// Check zone, arc, teardrop, pad-stack and write-format facts before the header without visiting
+/// all board records in one encoder step.
+#[derive(Default)]
+struct BoardChecks {
+    phase: u8,
+    index: usize,
+    /// Copper stackup positions for reference-intent rows, present only when the board
+    /// carries intent; the row phases below consume it one row per step.
+    intent_positions: Option<BTreeMap<uuid::Uuid, usize>>,
+    zones: crate::board::zones::ZoneValidation,
+    keepouts: crate::board::zones::PourKeepoutSteps,
+    copper_ids: BTreeSet<uuid::Uuid>,
+    teardrop_sites: BTreeSet<(uuid::Uuid, uuid::Uuid)>,
+    /// The board size check validated every zone in bounded edge batches already.
+    skip_zone_rows: bool,
+    /// The caller already validated and derived every teardrop intent.
+    skip_teardrops: bool,
+    copper_order: Option<Vec<uuid::Uuid>>,
+    definition_cursor: Option<crate::board::definition::Key>,
+    padstack_definitions: BTreeSet<crate::board::definition::Key>,
+    has_stitch_groups: bool,
+    has_via_protection: bool,
+    placement_format: BoardPlacementFormat,
+    drawing_format: BoardDrawingFormat,
+}
+
+/// Board write features gathered one footprint at a time by the incremental validator.
+#[derive(Clone, Copy, Default)]
+struct BoardPlacementFormat {
+    has_board_only: bool,
+    has_pad_overrides: bool,
+    /// Whether a board-local pad override carries separate paste openings (board format 67).
+    has_windowed_overrides: bool,
+}
+
+impl BoardPlacementFormat {
+    /// Record the placement fields that require a newer board header.
+    fn observe(&mut self, footprint: &Footprint) {
+        self.has_board_only |= footprint.board_reference.is_some();
+        self.has_pad_overrides |= !footprint.pad_overrides.is_empty();
+        self.has_windowed_overrides |= footprint.pad_overrides.values().any(crate::board::definition::RectPad::has_paste_openings);
+    }
+}
+
+/// Board write features gathered one drawing at a time by the incremental validator.
+#[derive(Clone, Copy, Default)]
+struct BoardDrawingFormat {
+    has_curved: bool,
+    has_text: bool,
+    has_filled: bool,
+    has_code: bool,
+}
+
+impl BoardDrawingFormat {
+    /// Record the drawing fields that require a newer board header.
+    fn observe(&mut self, drawing: &crate::board::drawing::Drawing) {
+        self.has_curved |= !drawing.arcs.is_empty();
+        self.has_text |= drawing.text.is_some();
+        self.has_filled |= drawing.filled;
+        self.has_code |= drawing.code.is_some();
+    }
+}
+
+/// Select the native writer's generation from the board's features. Readable text needs format 94. Otherwise a matching-group pair
+/// member or pair skew limit needs format 93, otherwise a parallel run limit needs format 92, otherwise a code drawing needs format 91, otherwise Keep layout needs format 90, and each carries every lower record optionally. Otherwise
+/// a matching-group path member needs format 89, then a solder mask rule needs format 88. A relation witness on a slanted edge
+/// needs format 87, which carries every record below optionally, via stitch groups and drawing arcs
+/// included. Otherwise a via stitch group needs format 86, which carries every record
+/// below optionally, drawing arcs included. Without either, drawing arcs need format 85, which
+/// carries all other current records, including reference intent. Without those, exact review
+/// lineage uses 84 and reference intent uses 83. Otherwise:
+///
+/// | Zone minimum width | Island area limit | Driving relation | Multi-layer zone | Matching groups | Solder mask entry | Format |
+/// |--------------------|-------------------|------------------|------------------|-----------------|-------------------|--------|
+/// | yes                | yes               | any              | any              | any             | any               | 82     |
+/// | any                | yes               | yes              | any              | any             | any               | 82     |
+/// | no                 | yes               | no               | yes              | any             | any               | 81     |
+/// | no                 | yes               | no               | no               | any             | any               | 73     |
+/// | any                | no                | yes              | any              | any             | any               | 80     |
+/// | yes                | no                | no               | yes              | any             | any               | 75     |
+/// | yes                | no                | no               | any              | yes             | any               | 75     |
+/// | yes                | no                | no               | any              | any             | yes               | 75     |
+/// | no                 | no                | no               | yes              | yes             | any               | 79     |
+/// | no                 | no                | no               | yes              | any             | yes               | 79     |
+/// | no                 | no                | no               | yes              | no              | no                | 70     |
+/// | no                 | no                | no               | no               | any             | yes               | 72     |
+/// | no                 | no                | no               | no               | yes             | no                | 71     |
+/// | yes                | no                | no               | no               | no              | no                | 69     |
+///
+/// Below those, via protection needs format 68 and a windowed pad override format 67. Metered
+/// writers supply via-feature, placement and drawing facts from their existing validation passes
+/// without rescanning.
+fn board_write_format(
+    board: &Board,
+    has_stitch_groups: bool,
+    has_via_protection: bool,
+    placement_format: impl FnOnce() -> BoardPlacementFormat,
+    drawing_format: impl FnOnce() -> BoardDrawingFormat,
+) -> &'static str {
+    let drawings = drawing_format();
+    let placements = placement_format();
+    let min_width = board.zones.iter().any(|zone| zone.options.min_width_nm != 0);
+    let multi_layer_zone = board.zones.iter().any(|zone| zone.layers.len() > 1);
+    let island_area = board.zones.iter().any(|zone| zone.options.min_unconnected_island_area_nm2 > 0);
+    let has_solder_mask = board.setup.as_ref().is_some_and(crate::board::setup::BoardSetup::has_solder_mask);
+    let has_groups = !board.matching_groups.is_empty();
+    let has_driving = board.relations.as_deref().is_some_and(crate::board::relations::Relations::has_driving);
+    if board.silkscreen.is_some_and(|settings| !settings.text_readability.is_default()) {
+        READABLE_TEXT_BOARD_FORMAT
+    } else if crate::board::matching_groups::has_pair_matching(&board.matching_groups) {
+        PAIR_MEMBER_BOARD_FORMAT
+    } else if board.rules.as_ref().is_some_and(|rules| !rules.parallel_runs.is_empty()) {
+        PARALLEL_RUN_BOARD_FORMAT
+    } else if drawings.has_code {
+        CODE_DRAWING_BOARD_FORMAT
+    } else if board.dimension_follow == crate::board::relations::Follow::KeepLayout {
+        DIMENSION_FOLLOW_BOARD_FORMAT
+    } else if crate::board::matching_groups::has_path_members(&board.matching_groups) {
+        PATH_MEMBER_BOARD_FORMAT
+    } else if board.rules.as_ref().is_some_and(crate::board::rules::Settings::has_mask_rule) {
+        MASK_RULE_BOARD_FORMAT
+    } else if board.relations.as_deref().is_some_and(crate::board::relations::Relations::has_slanted) {
+        SLANTED_RELATION_BOARD_FORMAT
+    } else if has_stitch_groups {
+        STITCH_GROUP_BOARD_FORMAT
+    } else if drawings.has_curved {
+        CURVED_DRAWING_BOARD_FORMAT
+    } else if board.reference_intent.has_exact_lineage() {
+        EXACT_REFERENCE_REVIEW_BOARD_FORMAT
+    } else if !board.reference_intent.is_empty() {
+        REFERENCE_INTENT_BOARD_FORMAT
+    } else if island_area && (min_width || has_driving) {
+        COMBINED_ISLAND_AREA_BOARD_FORMAT
+    } else if island_area && multi_layer_zone {
+        MULTI_LAYER_ISLAND_AREA_BOARD_FORMAT
+    } else if island_area {
+        UNCONNECTED_ISLAND_AREA_BOARD_FORMAT
+    } else if has_driving {
+        DRIVING_RELATION_BOARD_FORMAT
+    } else if min_width && (multi_layer_zone || has_solder_mask || has_groups) {
+        MIN_WIDTH_MATCHING_GROUP_BOARD_FORMAT
+    } else if multi_layer_zone && (has_solder_mask || has_groups) {
+        MATCHING_MULTI_LAYER_BOARD_FORMAT
+    } else if has_solder_mask {
+        SOLDER_MASK_BOARD_FORMAT
+    } else if has_groups {
+        MATCHING_GROUP_BOARD_FORMAT
+    } else if multi_layer_zone {
+        MULTI_LAYER_ZONE_BOARD_FORMAT
+    } else if min_width {
+        ZONE_MIN_WIDTH_BOARD_FORMAT
+    } else if board.via_protection.is_some() || has_via_protection {
+        VIA_PROTECTION_BOARD_FORMAT
+    } else if placements.has_windowed_overrides {
+        WINDOWED_PASTE_BOARD_FORMAT
+    } else if !board.local_nets.is_empty() {
+        LOCAL_NETS_BOARD_FORMAT
+    } else if drawings.has_text {
+        BOARD_TEXT_FORMAT
+    } else if !board.pour_keepouts.is_empty() {
+        POUR_KEEPOUT_BOARD_FORMAT
+    } else if board.zones.iter().any(|zone| !zone.holes.is_empty()) {
+        ZONE_HOLES_BOARD_FORMAT
+    } else if drawings.has_filled {
+        FILLED_DRAWING_BOARD_FORMAT
+    } else if placements.has_board_only {
+        BOARD_ONLY_FORMAT
+    } else if board.pad_override_format || placements.has_pad_overrides {
+        PAD_OVERRIDE_BOARD_FORMAT
+    } else {
+        CURRENT_BOARD_FORMAT
+    }
+}
+
+impl BoardChecks {
+    /// Whether the arc or teardrop checks need the board's copper identities.
+    fn needs_copper_ids(&self, board: &crate::board::Board) -> bool {
+        !board.arcs.is_empty() || (!self.skip_teardrops && !board.teardrops.is_empty())
+    }
+
+    /// Lower bound on this pass's steps from list lengths alone. The identity-set release counts
+    /// one step here and takes one more per collected identity and teardrop site; when any pinned
+    /// definition carries pad stacks, the closing pad-stack set release adds one step per such
+    /// definition plus its end step.
+    fn steps_lower_bound(&self, project: &Project) -> usize {
+        let board = &project.board;
+        let zones = if self.skip_zone_rows { 0 } else { board.zones.len() };
+        let definitions = board.definitions.len();
+        let footprints = board.footprints().len();
+        let drawings = usize::from(board.drawings.as_ref().is_some_and(|data| !data.items.is_empty()));
+        // The intent's plane defaults, signals and saved reviews each validate one row per
+        // step; an absent intent consumes none.
+        let intent_rows = if board.reference_intent.is_empty() {
+            0
+        } else {
+            board
+                .reference_intent
+                .plane_default_count()
+                .saturating_add(board.reference_intent.signal_count())
+                .saturating_add(board.reference_intent.review_count())
+        };
+        if !self.needs_copper_ids(board) {
+            return 4usize
+                .saturating_add(zones)
+                .saturating_add(definitions)
+                .saturating_add(footprints)
+                .saturating_add(drawings)
+                .saturating_add(intent_rows);
+        }
+        let teardrops = if self.skip_teardrops { 0 } else { board.teardrops.len() };
+        9usize
+            .saturating_add(zones)
+            .saturating_add(board.tracks.len())
+            .saturating_add(board.vias.len())
+            .saturating_add(board.arcs.len())
+            .saturating_add(teardrops)
+            .saturating_add(definitions)
+            .saturating_add(footprints)
+            .saturating_add(drawings)
+            .saturating_add(intent_rows)
+    }
+
+    /// Check one pour-keepout edge batch or topology, check one board row, or release one membership entry.
+    fn step(&mut self, project: &Project) -> Result<bool, String> {
+        let board = &project.board;
+        match self.phase {
+            0 => {
+                self.zones.check_count(project)?;
+                if !self.keepouts.step(project)? {
+                    return Ok(false);
+                }
+                // Only the framing runs here; the intent's own rows validate one row per
+                // step in the closing phases so a large catalog stays resumable.
+                if !board.reference_intent.is_empty() {
+                    self.intent_positions = Some(crate::board::reference_intent::framing_positions(board.setup.as_ref())?);
+                }
+                self.copper_order = board.setup.as_ref().map(crate::board::padstack::copper_order);
+                self.advance();
+            }
+            1 => {
+                if let Some(zone) = board.zones.get(self.index).filter(|_| !self.skip_zone_rows) {
+                    self.zones.row(project, zone)?;
+                    self.index += 1;
+                } else {
+                    if board.arcs.len() > crate::board::arc::MAX_ARCS {
+                        return Err(format!("a board can hold at most {} circular arcs", crate::board::arc::MAX_ARCS));
+                    }
+                    self.advance();
+                    if !self.needs_copper_ids(board) {
+                        // Only arc and teardrop checks use copper identities; skip tracks, and skip
+                        // vias too when none are present to carry stitch groups or via protection.
+                        self.phase = if board.vias.is_empty() { 7 } else { 3 };
+                    }
+                }
+            }
+            2 => {
+                if let Some(track) = board.tracks.get(self.index) {
+                    if self.needs_copper_ids(board) {
+                        self.copper_ids.insert(track.id);
+                    }
+                    self.index += 1;
+                } else {
+                    self.advance();
+                }
+            }
+            3 => {
+                let needs_copper_ids = self.needs_copper_ids(board);
+                if let Some(via) = board.vias.get(self.index) {
+                    if needs_copper_ids {
+                        self.copper_ids.insert(via.id);
+                    }
+                    self.has_via_protection |= via.protection.is_some();
+                    if via.stitch_group.is_some() {
+                        if board.setup.is_none() {
+                            return Err("board.json: via stitch groups require a board setup.".into());
+                        }
+                        self.has_stitch_groups = true;
+                        if !needs_copper_ids {
+                            // Copper identities are unused and the stitch-group format is decided.
+                            self.phase = 7;
+                            self.index = 0;
+                            return Ok(false);
+                        }
+                    }
+                    self.index += 1;
+                } else if !needs_copper_ids {
+                    self.phase = 7;
+                    self.index = 0;
+                } else {
+                    self.advance();
+                }
+            }
+            4 => {
+                if let Some(arc) = board.arcs.get(self.index) {
+                    crate::board::arc::validate_row(project, arc, &mut self.copper_ids)?;
+                    self.index += 1;
+                } else {
+                    self.advance();
+                }
+            }
+            5 => {
+                if let Some(intent) = board.teardrops.get(self.index).filter(|_| !self.skip_teardrops) {
+                    if self.index == 0 {
+                        if board.teardrops.len() > crate::board::teardrop::edit::MAX_INTENTS {
+                            return Err("too many or non-unique teardrop identities".into());
+                        }
+                        if !board.arcs.is_empty() {
+                            return Err("teardrop checking does not support boards with circular copper arcs".into());
+                        }
+                    } else if board.teardrops.get(self.index - 1).is_none_or(|previous| previous.id >= intent.id) {
+                        return Err("too many or non-unique teardrop identities".into());
+                    }
+                    let view = project.board_target().and_then(|target| project.board_view(target)).ok_or("teardrops require a physical board")?;
+                    if view.setup().is_none() {
+                        return Err("teardrops require a copper board setup".into());
+                    }
+                    if self.copper_ids.contains(&intent.id) || !self.teardrop_sites.insert((intent.via, intent.track)) {
+                        return Err("duplicate teardrop attachment or copper identity".into());
+                    }
+                    intent.on(view.target).derive(view).map_err(|error| format!("invalid teardrop {}: {error:?}", intent.id))?;
+                    self.index += 1;
+                } else {
+                    self.advance();
+                }
+            }
+            6 => {
+                if self.copper_ids.pop_first().is_none() && self.teardrop_sites.pop_first().is_none() {
+                    self.advance();
+                }
+            }
+            7 => {
+                let next = self.definition_cursor.as_ref().map_or_else(
+                    || board.definitions.first_key_value(),
+                    |key| board.definitions.range((std::ops::Bound::Excluded(key), std::ops::Bound::Unbounded)).next(),
+                );
+                if let Some((key, definition)) = next {
+                    if definition.has_padstacks() {
+                        self.padstack_definitions.insert(key.clone());
+                    }
+                    self.definition_cursor = Some(key.clone());
+                } else {
+                    self.definition_cursor = None;
+                    self.advance();
+                }
+            }
+            8 => {
+                if let Some(footprint) = board.footprints().get(self.index) {
+                    let has_padstacks =
+                        !self.padstack_definitions.is_empty() && footprint.key().is_some_and(|key| self.padstack_definitions.contains(&key));
+                    crate::board::padstack::validate_footprint(board, footprint, self.copper_order.as_deref(), has_padstacks)?;
+                    crate::board::footprint_rule_area::validate_placement(board, footprint, self.copper_order.as_deref().unwrap_or_default())?;
+                    self.placement_format.observe(footprint);
+                    self.index += 1;
+                } else if !self.padstack_definitions.is_empty() {
+                    self.advance();
+                } else {
+                    return Ok(self.after_definitions(board));
+                }
+            }
+            9 => {
+                if self.padstack_definitions.pop_first().is_none() {
+                    return Ok(self.after_definitions(board));
+                }
+            }
+            // One plane-default row per step: the layer must be copper and the net readable.
+            10 => {
+                let intent = &board.reference_intent;
+                if let (Some(positions), Some(row)) = (self.intent_positions.as_ref(), intent.plane_default_row(self.index)) {
+                    intent.validate_plane_default_row(row, positions, &project.net_registry, None)?;
+                    self.index += 1;
+                    return Ok(false);
+                }
+                self.advance();
+            }
+            // One profile signal row per step: the signal layer and its sides resolve, sit on
+            // their side of it, and each side's net is readable.
+            11 => {
+                let intent = &board.reference_intent;
+                if let (Some(positions), Some((profile, signal))) = (self.intent_positions.as_ref(), intent.signal_at(self.index)) {
+                    intent.validate_signal_row(profile, signal, positions, &project.net_registry, None)?;
+                    self.index += 1;
+                    return Ok(false);
+                }
+                self.advance();
+            }
+            // One saved review row per step: it still names a binding the intent carries.
+            12 => {
+                if self.intent_positions.is_some() && self.index < board.reference_intent.review_count() {
+                    board.reference_intent.validate_review_row(self.index)?;
+                    self.index += 1;
+                    return Ok(false);
+                }
+                return Ok(self.enter_drawings(board));
+            }
+            // One drawing per step gathers the write-format facts; the first code settles the
+            // highest header a drawing needs, so the scan stops there.
+            BOARD_DRAWING_CHECK_PHASE => {
+                if let Some(item) = board.drawings.as_ref().and_then(|data| data.items.get(self.index)) {
+                    self.drawing_format.observe(item);
+                    if self.drawing_format.has_code {
+                        return Ok(true);
+                    }
+                    self.index += 1;
+                } else {
+                    return Ok(true);
+                }
+            }
+            _ => return Err("Unexpected board check phase.".into()),
+        }
+        Ok(false)
+    }
+
+    fn advance(&mut self) {
+        self.phase += 1;
+        self.index = 0;
+    }
+
+    /// After the definitions and their pad-stack set: the reference-intent rows when the board
+    /// carries intent, else the drawing scan. Returns whether the pass is complete.
+    fn after_definitions(&mut self, board: &Board) -> bool {
+        if self.intent_positions.is_some() {
+            self.phase = 10;
+            self.index = 0;
+            false
+        } else {
+            self.enter_drawings(board)
+        }
+    }
+
+    /// Start the drawing scan when the board has drawings. Returns whether the pass is complete.
+    fn enter_drawings(&mut self, board: &Board) -> bool {
+        if board.drawings.as_ref().is_some_and(|data| !data.items.is_empty()) {
+            self.phase = BOARD_DRAWING_CHECK_PHASE;
+            self.index = 0;
+            false
+        } else {
+            true
+        }
+    }
+}
+
+/// The native drawing and copper arrays are used both by Save and by the board byte meter.
+#[derive(Default)]
+struct BoardRows {
+    phase: u8,
+    index: usize,
+    test_point_pad: Option<String>,
+    wrote_test_point: bool,
+}
+
+impl BoardRows {
+    /// Lower bound on this pass's steps from list lengths alone: one per graphics layer and item,
+    /// zone, pour keepout, arc, teardrop, track, footprint, via and local-net row plus the delimiters,
+    /// and the reference-intent framing with its plane-default, profile and reviewed-lineage rows.
+    /// Each test-point mark on a footprint pad adds one more step, found only while stepping.
+    fn steps_lower_bound(board: &crate::board::Board) -> usize {
+        let list = |len: usize| if len == 0 { 1 } else { len.saturating_add(2) };
+        let graphics = board.drawings.as_ref().map_or(0, |graphics| graphics.layers.len().saturating_add(graphics.items.len()).saturating_add(2));
+        // The intent object frames its three sibling lists; an absent intent consumes no step.
+        let intent = if board.reference_intent.is_empty() {
+            0
+        } else {
+            list(board.reference_intent.intent().plane_defaults().len())
+                .saturating_add(list(board.reference_intent.intent().profiles().len()))
+                .saturating_add(list(board.reference_intent.reviewed_lineage().len()))
+                .saturating_add(2)
+        };
+        1usize
+            .saturating_add(graphics)
+            .saturating_add(list(board.zones.len()))
+            .saturating_add(list(board.pour_keepouts.len()))
+            .saturating_add(list(board.arcs.len()))
+            .saturating_add(list(board.teardrops.len()))
+            .saturating_add(list(board.tracks.len()))
+            .saturating_add(list(board.vias.len()))
+            .saturating_add(board.footprints().len().saturating_add(1))
+            .saturating_add(board.vias.len().saturating_add(1))
+            .saturating_add(list(board.local_nets.rows().len()))
+            .saturating_add(intent)
+            .saturating_add(1)
+    }
+
+    /// Advance by a single item or delimiter, maintaining the original field order.
+    fn step(&mut self, bytes: &mut impl Write, board: &crate::board::Board) -> Result<bool, String> {
+        match self.phase {
+            0 => {
+                if board.drawings.is_some() {
+                    bytes.write_all(b"  \"graphics\": {\n    \"layers\": [\n").map_err(|error| error.to_string())?;
+                    self.phase = 1;
+                } else {
+                    self.phase = 3;
+                }
+            }
+            1 => {
+                let graphics = board.drawings.as_ref().ok_or("Missing board graphics during encoding.")?;
+                if self.row(bytes, &graphics.layers)? {
+                    bytes.write_all(b"    ],\n    \"items\": [\n").map_err(|error| error.to_string())?;
+                    self.advance();
+                }
+            }
+            2 => {
+                let graphics = board.drawings.as_ref().ok_or("Missing board graphics during encoding.")?;
+                if self.row(bytes, &graphics.items)? {
+                    bytes.write_all(b"    ]\n  },\n").map_err(|error| error.to_string())?;
+                    self.advance();
+                }
+            }
+            3 => self.optional_rows(bytes, b"  \"zones\": [\n", &board.zones)?,
+            4 => self.optional_rows(bytes, b"  \"arcs\": [\n", &board.arcs)?,
+            5 => self.optional_rows(bytes, b"  \"teardrops\": [\n", &board.teardrops)?,
+            6 => self.optional_rows(bytes, b"  \"tracks\": [\n", &board.tracks)?,
+            7 => self.optional_rows(bytes, b"  \"vias\": [\n", &board.vias)?,
+            8 => {
+                use std::ops::Bound::{Excluded, Unbounded};
+                if let Some(footprint) = board.footprints().get(self.index) {
+                    let after = self.test_point_pad.as_deref().map_or(Unbounded, Excluded);
+                    if let Some((pad, &flags)) = footprint.test_points.range::<str, _>((after, Unbounded)).next() {
+                        self.test_point(bytes, crate::board::test_points::Record::pad(footprint.id, pad.clone(), flags))?;
+                        self.test_point_pad = Some(pad.clone());
+                    } else {
+                        self.index += 1;
+                        self.test_point_pad = None;
+                    }
+                } else {
+                    self.advance();
+                }
+            }
+            9 => {
+                if let Some(via) = board.vias.get(self.index) {
+                    if !via.test_points.is_empty() {
+                        self.test_point(bytes, crate::board::test_points::Record::via(via.id, via.test_points))?;
+                    }
+                    self.index += 1;
+                } else {
+                    if self.wrote_test_point {
+                        bytes.write_all(b"  ],\n").map_err(|error| error.to_string())?;
+                    }
+                    self.advance();
+                }
+            }
+            10 => self.optional_rows(bytes, b"  \"pour_keepouts\": [\n", &board.pour_keepouts)?,
+            11 => self.optional_rows(bytes, b"  \"local_nets\": [\n", board.local_nets.rows())?,
+            12 => {
+                if board.reference_intent.is_empty() {
+                    // An absent intent writes no field, so it must not consume a step either.
+                    self.phase = 17;
+                    return self.step(bytes, board);
+                }
+                bytes.write_all(b"  \"reference_intent\": {\n").map_err(|error| error.to_string())?;
+                self.advance();
+            }
+            13 => self.optional_rows_with_end(
+                bytes,
+                b"    \"plane_defaults\": [\n",
+                if board.reference_intent.intent().profiles().is_empty() && board.reference_intent.reviewed_lineage().is_empty() {
+                    b"    ]\n"
+                } else {
+                    b"    ],\n"
+                },
+                board.reference_intent.intent().plane_defaults(),
+            )?,
+            14 => self.optional_rows_with_end(
+                bytes,
+                b"    \"profiles\": [\n",
+                if board.reference_intent.reviewed_lineage().is_empty() { b"    ]\n" } else { b"    ],\n" },
+                board.reference_intent.intent().profiles(),
+            )?,
+            15 => self.optional_rows_with_end(bytes, b"    \"reviewed_lineage\": [\n", b"    ]\n", board.reference_intent.reviewed_lineage())?,
+            16 => {
+                bytes.write_all(b"  },\n").map_err(|error| error.to_string())?;
+                self.advance();
+            }
+            17 => {
+                let open: &[u8] = if board.assignments.is_empty() { b"  \"footprints\": [\n" } else { b"  \"assignments\": [\n" };
+                bytes.write_all(open).map_err(|error| error.to_string())?;
+                return Ok(true);
+            }
+            _ => return Err("Unexpected board array phase.".into()),
+        }
+        Ok(false)
+    }
+
+    /// Open the optional array only at the first mark; even unmarked placements are visited one per step.
+    fn test_point(&mut self, bytes: &mut impl Write, mark: crate::board::test_points::Record) -> Result<(), String> {
+        let mut first = !self.wrote_test_point;
+        if first {
+            bytes.write_all(b"  \"test_points\": [\n").map_err(|error| error.to_string())?;
+        }
+        record(bytes, &mut first, &mark)?;
+        self.wrote_test_point = true;
+        Ok(())
+    }
+
+    /// A row in an always-present list; report when its closing delimiter is next.
+    fn row<T: Serialize>(&mut self, bytes: &mut impl Write, values: &[T]) -> Result<bool, String> {
+        let Some(row) = values.get(self.index) else { return Ok(true) };
+        record(bytes, &mut (self.index == 0), row)?;
+        self.index += 1;
+        Ok(false)
+    }
+
+    /// An optional list adds its native opening delimiter before doing any item work.
+    fn optional_rows<T: Serialize>(&mut self, bytes: &mut impl Write, prefix: &[u8], values: &[T]) -> Result<(), String> {
+        self.optional_rows_with_end(bytes, prefix, b"  ],\n", values)
+    }
+
+    /// Support both top-level and nested lists with the same per-row framing and metering.
+    fn optional_rows_with_end<T: Serialize>(&mut self, bytes: &mut impl Write, prefix: &[u8], end: &[u8], values: &[T]) -> Result<(), String> {
+        if values.is_empty() {
+            self.advance();
+        } else if self.index == 0 {
+            bytes.write_all(prefix).map_err(|error| error.to_string())?;
+            self.index = 1;
+        } else if let Some(row) = values.get(self.index - 1) {
+            record(bytes, &mut (self.index == 1), row)?;
+            self.index += 1;
+        } else {
+            bytes.write_all(end).map_err(|error| error.to_string())?;
+            self.advance();
+        }
+        Ok(())
+    }
+
+    fn advance(&mut self) {
+        self.phase += 1;
+        self.index = 0;
+    }
+}
+
+const RECORD_INDENT: &[u8] = b"    ";
+const RECORD_END: &[u8] = b"\n";
+const RECORD_SEPARATOR: &[u8] = b"\n    ,\n";
+
 /// Keep commas on their own lines so adding a record never rewrites the previous record.
-fn record(bytes: &mut impl Write, first: &mut bool, value: &impl Serialize) -> Result<(), String> {
+fn start_record(bytes: &mut impl Write, first: &mut bool) -> Result<(), String> {
     if !*first {
-        bytes.write_all(b"\n    ,\n").map_err(|error| error.to_string())?;
+        bytes.write_all(RECORD_SEPARATOR).map_err(|error| error.to_string())?;
     }
     *first = false;
-    bytes.write_all(b"    ").map_err(|error| error.to_string())?;
+    bytes.write_all(RECORD_INDENT).map_err(|error| error.to_string())
+}
+
+/// Emit one compact native row between the standard indentation and newline.
+fn record(bytes: &mut impl Write, first: &mut bool, value: &impl Serialize) -> Result<(), String> {
+    #[cfg(test)]
+    BOARD_RECORD_WRITES.with(|count| count.set(count.get().saturating_add(1)));
+    start_record(bytes, first)?;
     serde_json::to_writer(&mut *bytes, value).map_err(|e| e.to_string())?;
-    bytes.write_all(b"\n").map_err(|error| error.to_string())
+    bytes.write_all(RECORD_END).map_err(|error| error.to_string())
 }
 
 /// Serialize a small header field without introducing unstable object ordering.
@@ -2963,14 +6060,6 @@ fn saved_document(bytes: &mut Vec<u8>, definition: &crate::schematic::SymbolDefi
     Ok(())
 }
 
-/// Write the bounded sheet header and return its first incremental record phase. Flat
-/// sheets retain version 1 and bypass hierarchy lists; named anchors add a bounded phase
-/// before those lists in version 3. Explicit field appearance uses version 4, net-name
-/// appearance version 5, mirrored placements version 6, and live generated contact-leg
-/// provenance version 7; wire-end intent uses version 8. Paper uses version 9, a superset of 8
-/// whose generated-leg and wire-end arrays are optional. Every sheet with paper is version 9;
-/// only a sheet decoded from an older version and not yet adopted keeps its earlier version.
-/// Versions 4 through 9 retain all three hierarchy/named arrays, including when empty.
 /// Write a nonempty parameter list as a top-level field, one parameter per line so a changed
 /// value changes one line. An empty list writes nothing.
 fn write_parameters(bytes: &mut Vec<u8>, parameters: &crate::parameters::Parameters) -> Result<(), String> {
@@ -2986,9 +6075,9 @@ fn write_parameters(bytes: &mut Vec<u8>, parameters: &crate::parameters::Paramet
     Ok(())
 }
 
-/// Begin a sheet in the current format, retaining any authored paper and its parameters.
-fn sheet_header(bytes: &mut Vec<u8>, sheet: &crate::sheets::SchematicSheet) -> Result<(), String> {
-    let format = if sheet.labels.iter().any(|label| label.parent_pin.is_some()) { SHEET_PIN_FORMAT } else { CURRENT_SHEET_FORMAT };
+/// Begin a sheet in the selected format, retaining any authored paper and its parameters.
+/// Bus labels use the existing `net_labels` array.
+fn sheet_header(bytes: &mut Vec<u8>, sheet: &crate::sheets::SchematicSheet, format: &str) -> Result<(), String> {
     write!(bytes, "{{\n  \"format\": \"{format}\",\n  \"id\": \"{}\",\n", sheet.sheet_id).map_err(|e| e.to_string())?;
     if let Some(page) = sheet.page {
         writeln!(bytes, "  \"page\": {},", json(&page.record())?).map_err(|e| e.to_string())?;
@@ -2998,4 +6087,935 @@ fn sheet_header(bytes: &mut Vec<u8>, sheet: &crate::sheets::SchematicSheet) -> R
     }
     bytes.extend_from_slice(b"  \"net_labels\": [\n");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DocumentsEncoder;
+    use crate::{Session, board::update::INITIALIZE_BASELINE};
+    use serde_json::json;
+
+    #[test]
+    fn size_preflight_borrows_retained_assets_and_counts_their_actual_sizes() {
+        use std::sync::Arc;
+
+        let mut session = Session::default();
+        session.apply("project.new", &json!({})).unwrap();
+        let mut snapshot = session.snapshot().unwrap();
+        let assets = Arc::make_mut(&mut Arc::make_mut(&mut snapshot).asset_payloads);
+        let (ordinary, _) = crate::persistence::assets::store(assets, vec![1, 2, 3]).unwrap();
+        let model = |digit: &str| format!("assets/{}.step", digit.repeat(64));
+        for digit in ["a", "b", "c"] {
+            assets.insert(model(digit), Arc::from([4, 5]));
+        }
+        let at_assets = |mut encoder: DocumentsEncoder| {
+            encoder.phase = super::ASSET_PAYLOADS;
+            encoder.footprint_steps.insert(model("a"));
+            encoder.embedded_models = Some([(model("b"), 2)].into());
+            encoder
+        };
+        let mut save = at_assets(DocumentsEncoder::new(snapshot.clone()));
+        let saved = save.step(32).unwrap().unwrap();
+        let mut probe = at_assets(DocumentsEncoder::size_preflight(snapshot.clone()));
+        let counted = probe.step(32).unwrap().unwrap();
+        assert!(counted.keys().eq(saved.keys()));
+        assert_eq!(counted.len(), 3);
+        assert!(!counted.contains_key(&model("c")));
+        assert!(counted.values().all(Vec::is_empty));
+        assert_eq!(probe.folder_bytes, saved[&ordinary].len());
+        assert_eq!(probe.folder_bytes, save.folder_bytes);
+
+        let mut over = at_assets(DocumentsEncoder::size_preflight(snapshot));
+        over.folder_bytes = super::MAX_DOCUMENTS_BYTES - 2;
+        assert_eq!(over.step(32).unwrap_err(), "project exceeds the document count or total size limit");
+    }
+
+    /// The first embedded write counts against the board limit before phase 34 finishes.
+    #[test]
+    fn incomplete_baseline_step_checks_board_document_size() {
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"create_board":true})).unwrap();
+        session.apply(INITIALIZE_BASELINE, &json!({"expected_revision":session.revision()})).unwrap();
+        let snapshot = session.snapshot().unwrap();
+        assert!(snapshot.board.baseline.is_some());
+
+        let at_baseline = || {
+            let mut encoder = DocumentsEncoder::new(snapshot.clone());
+            for _ in 0..128 {
+                assert!(encoder.step(1).unwrap().is_none());
+                if encoder.phase == 34 {
+                    break;
+                }
+            }
+            assert_eq!(encoder.phase, 34);
+            encoder
+        };
+        let mut reference = at_baseline();
+        let mut fits = at_baseline();
+        let mut too_large = at_baseline();
+        let board_header_len = reference.bytes.len();
+        let checked = (0..32).any(|_| {
+            assert!(reference.step(1).unwrap().is_none());
+            assert_eq!(reference.phase, 34, "the baseline must still be incomplete");
+            let written = reference.bytes.len();
+            assert!(fits.step_records(1, written).unwrap().is_none());
+            assert_eq!(fits.bytes, reference.bytes);
+            if written == board_header_len {
+                assert!(too_large.step_records(1, written).unwrap().is_none());
+                return false;
+            }
+            assert_eq!(too_large.step_records(1, written - 1).unwrap_err(), "encoded document exceeds its size limit");
+            assert!(too_large.size_limit_exceeded);
+            assert_eq!(too_large.phase, 34);
+            true
+        });
+        assert!(checked, "the empty baseline must start emitting within the step bound");
+    }
+
+    /// Each board relation consumes one encoder step and counts against the board limit before phase 34.
+    #[test]
+    fn incomplete_relations_step_checks_board_document_size() {
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"create_board":true})).unwrap();
+        for x in [0_i64, 10_000_000] {
+            session.apply(crate::PLACE_RESISTOR, &json!({"x_nm":x,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+            let id = *session.project().unwrap().components.keys().next_back().unwrap();
+            let def = crate::board::definition::basic_components("resistor-0402").unwrap();
+            session
+                .apply(
+                    crate::ASSIGN_FOOTPRINT,
+                    &json!({
+                        "component": format!("component-{id}"),
+                        "library": def.library,
+                        "definition": def.id,
+                        "definition_revision": def.revision,
+                        "mapping": {"1": "1", "2": "2"},
+                        "expected_revision": session.revision(),
+                    }),
+                )
+                .unwrap();
+            session
+                .apply(
+                    crate::PLACE_ASSIGNED_FOOTPRINT,
+                    &json!({
+                        "component": format!("component-{id}"),
+                        "x_nm": x + 3_000_000,
+                        "y_nm": 2_000_000 + x / 2,
+                        "expected_revision": session.revision(),
+                    }),
+                )
+                .unwrap();
+        }
+        let fp = |session: &mut Session, index: usize| {
+            let id = session.project().unwrap().board.footprints()[index].id;
+            let features = session.execute(crate::board::relations::commands::FEATURES, &json!({"fp": format!("footprint-{id}")})).unwrap();
+            features["features"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find_map(|item| (item["reference"]["tag"] == "fp.origin").then(|| item["reference"].clone()))
+                .unwrap()
+        };
+        let first_fp = fp(&mut session, 0);
+        let second_fp = fp(&mut session, 1);
+        for kind in ["horizontal", "vertical"] {
+            session
+                .execute(
+                    crate::board::relations::commands::ADD,
+                    &json!({"expected_revision": session.revision(), "relation": {"kind": kind, "refs": [first_fp, second_fp]}}),
+                )
+                .unwrap();
+        }
+        let snapshot = session.snapshot().unwrap();
+        assert_eq!(snapshot.board.relations.as_ref().unwrap().relations.len(), 2);
+
+        let at_relations = || {
+            let mut encoder = DocumentsEncoder::new(snapshot.clone());
+            for _ in 0..128 {
+                assert!(encoder.step(1).unwrap().is_none());
+                if encoder.phase == super::BOARD_RELATIONS {
+                    break;
+                }
+            }
+            assert_eq!(encoder.phase, super::BOARD_RELATIONS);
+            encoder
+        };
+        let mut reference = at_relations();
+        let mut fits = at_relations();
+        let mut too_large = at_relations();
+        assert!(reference.step(1).unwrap().is_none());
+        assert_eq!(reference.phase, super::BOARD_RELATIONS, "second relation must still be pending");
+        let written = reference.bytes.len();
+        assert!(fits.step_records(1, written).unwrap().is_none());
+        assert_eq!(fits.bytes, reference.bytes);
+        assert_eq!(too_large.step_records(1, written - 1).unwrap_err(), "encoded document exceeds its size limit");
+        assert!(too_large.size_limit_exceeded);
+        assert_eq!(too_large.phase, super::BOARD_RELATIONS);
+        assert!(reference.step(1).unwrap().is_none());
+        assert_eq!(reference.phase, super::BOARD_RELATIONS);
+        assert!(reference.step(1).unwrap().is_none());
+        assert_eq!(reference.phase, 34);
+
+        let documents = encode_documents(snapshot.clone()).unwrap();
+        let saved = &documents[&project_board_path(&documents[ENTRY_POINT]).unwrap().unwrap()];
+        let mut whole = BoardSizeCheck::new(true);
+        assert!(whole.step(&snapshot, usize::MAX).unwrap());
+        assert_eq!(whole.byte_count(), saved.len());
+        let final_total = whole.progress(&snapshot).1;
+        let mut check = BoardSizeCheck::new(true);
+        let mut previous_total = 0;
+        let mut steps = 0;
+        assert_progress(check.progress(&snapshot), 0, &mut previous_total, final_total);
+        loop {
+            let _ = take_board_record_writes();
+            let done = check.step(&snapshot, 1).unwrap();
+            assert!(take_board_record_writes() <= 1);
+            if done {
+                break;
+            }
+            steps += 1;
+            assert_progress(check.progress(&snapshot), steps, &mut previous_total, final_total);
+        }
+        assert_eq!(check.progress(&snapshot), (final_total, final_total));
+        assert_eq!(steps, final_total);
+        assert_eq!(check.byte_count(), saved.len());
+    }
+
+    use super::{BoardHeaderSteps, BoardSizeCheck, HEADER_GROUPS, SIZE_BASELINE, SIZE_HEADER, baseline_steps_lower_bound, take_board_record_writes};
+    use super::{ENTRY_POINT, Point, Project, board_metadata_header, check_board_document_size, encode_documents, project_board_path};
+    use crate::board::track::tests::{copper_layers, routed_fixture, view};
+    use crate::board::update::{Baseline, FORMAT as BASELINE_FORMAT, NetState, PartInstanceState, SourceCapture, TerminalKey};
+    use crate::board::zones::{
+        ADD_ZONE, MAX_POINTS, MAX_ZONES, ZONE_VALIDATION_EDGES_PER_UNIT, ZoneValidationSteps, take_zone_edges_stepped, validate as validate_zones,
+    };
+    use std::{collections::BTreeMap, sync::Arc};
+    use uuid::Uuid;
+
+    /// Assert one budget-1 poll: `completed` counts the steps taken, and `total` is a monotonic
+    /// lower bound that never exceeds the finished total.
+    fn assert_progress(progress: (usize, usize), steps: usize, previous_total: &mut usize, final_total: usize) {
+        let (completed, total) = progress;
+        assert_eq!(completed, steps);
+        assert!(completed <= total, "{completed} > {total}");
+        assert!(total >= *previous_total, "total fell from {previous_total} to {total}");
+        assert!(total <= final_total, "{total} > {final_total}");
+        *previous_total = total;
+    }
+
+    /// Polling [`BoardSizeCheck::progress`] across every step of a large baseline, including the
+    /// very first poll, starts from a lower bound computed from list lengths alone and refines it
+    /// as the baseline is stepped, keeping `(completed, total)` monotonic and exact at completion.
+    #[test]
+    fn board_size_check_progress_caches_baseline_total_across_polls() {
+        const COMPONENT_COUNT: usize = 512;
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"create_board": true})).unwrap();
+        let mut project = (*session.snapshot().unwrap()).clone();
+        let target = project.boards().next().unwrap().target;
+
+        let mut components = BTreeMap::new();
+        for id in 1..=(COMPONENT_COUNT as u64) {
+            components.insert(
+                id,
+                PartInstanceState {
+                    library: "starter".into(),
+                    definition: "resistor".into(),
+                    revision: 1,
+                    reference: format!("R{id}"),
+                    value: "10k".into(),
+                    primary_quantity: None,
+                    terminals: vec!["1".into(), "2".into()],
+                    package: None,
+                },
+            );
+        }
+        let mut nets = Vec::with_capacity(COMPONENT_COUNT + 1);
+        nets.push(NetState {
+            display_name: None,
+            terminals: (1..=(COMPONENT_COUNT as u64)).map(|component| TerminalKey { component, terminal: "1".into() }).collect(),
+            names: vec!["WIDE_BUS".into()],
+            origin: None,
+        });
+        for id in 1..=(COMPONENT_COUNT as u64) {
+            nets.push(NetState {
+                display_name: None,
+                terminals: vec![TerminalKey { component: id, terminal: "2".into() }],
+                names: vec![format!("NET_{id}")],
+                origin: None,
+            });
+        }
+        let baseline = Baseline {
+            format: BASELINE_FORMAT.into(),
+            project: target.project,
+            board: target.board,
+            source: SourceCapture { capture_id: Uuid::from_u128(1), content_digest: "0".repeat(64) },
+            components,
+            nets,
+        };
+        let baseline_floor = baseline_steps_lower_bound(&baseline);
+        assert_eq!(baseline_floor, 8 + 2 * COMPONENT_COUNT + 13 * (COMPONENT_COUNT + 1));
+        Arc::make_mut(&mut project.board).baseline = Some(Arc::new(baseline));
+        let saved_documents = encode_documents(Arc::new(project.clone())).unwrap();
+        let saved_board_len = saved_documents[&project_board_path(&saved_documents[ENTRY_POINT]).unwrap().unwrap()].len();
+        check_board_document_size(&project).unwrap();
+
+        let mut whole = BoardSizeCheck::new(true);
+        assert!(whole.step(&project, usize::MAX).unwrap());
+        let (final_total, _) = whole.progress(&project);
+        assert_eq!(whole.progress(&project), (final_total, final_total));
+        assert_eq!(whole.byte_count(), saved_board_len);
+
+        let mut check = BoardSizeCheck::new(true);
+        let (completed, initial_total) = check.progress(&project);
+        assert_eq!(completed, 0);
+        assert!(initial_total >= baseline_floor);
+        assert!(initial_total <= final_total);
+
+        let mut previous_total = initial_total;
+        let mut steps = 0usize;
+        let mut baseline_steps = 0usize;
+        loop {
+            let in_baseline = check.phase == SIZE_BASELINE;
+            let done = check.step(&project, 1).unwrap();
+            baseline_steps += usize::from(in_baseline);
+            if done {
+                break;
+            }
+            steps += 1;
+            assert_progress(check.progress(&project), steps, &mut previous_total, final_total);
+        }
+        assert_eq!(check.progress(&project), (final_total, final_total));
+        assert_eq!(steps, final_total);
+        assert!(baseline_steps >= baseline_floor);
+        assert_eq!(check.byte_count(), saved_board_len);
+    }
+
+    /// Both marks count toward the same native byte limit even when checked a unit at a time.
+    #[test]
+    fn board_size_check_counts_test_points_in_save_order() {
+        let mut session = routed_fixture();
+        session
+            .apply(
+                crate::ADD_VIA,
+                &json!({"at":{"x_nm":0,"y_nm":20_000_000},"via_diameter_nm":600_000,"via_drill_nm":300_000,
+                    "expected_revision":session.revision()}),
+            )
+            .unwrap();
+        let board = view(&session).target.board;
+        let pad = json!({"kind":"pad","footprint":view(&session).footprints().next().unwrap().id,"pad":"1"});
+        let via = json!({"kind":"via","via":view(&session).vias()[0].id});
+        for target in [pad, via] {
+            session
+                .apply(
+                    crate::board::test_points::SET_TEST_POINT,
+                    &json!({"board":board,"target":target,"purpose":"assembly","sides":"top","expected_revision":session.revision()}),
+                )
+                .unwrap();
+        }
+        let project = session.snapshot().unwrap();
+        let documents = encode_documents(project.clone()).unwrap();
+        let saved = &documents[&project_board_path(&documents[ENTRY_POINT]).unwrap().unwrap()];
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(saved).unwrap()["test_points"].as_array().unwrap().len(), 2);
+        let mut check = BoardSizeCheck::new(true);
+        let (_, initial_total) = check.progress(&project);
+        loop {
+            take_board_record_writes();
+            let done = check.step(&project, 1).unwrap();
+            assert!(take_board_record_writes() <= 1);
+            if done {
+                break;
+            }
+        }
+        let (completed, total) = check.progress(&project);
+        assert_eq!(completed, total);
+        // The pad mark is found only while stepping; the via mark rides on the via's own unit.
+        if project.board.baseline.is_none() {
+            assert_eq!(total, initial_total + 1);
+        } else {
+            assert!(total > initial_total);
+        }
+        assert_eq!(check.byte_count(), saved.len());
+    }
+
+    /// Reference-intent validation runs one row per board-check step: the step count grows by
+    /// the plane-default, signal and saved-review rows, and the lower bound counts them before
+    /// the phases run, so a large catalog stays resumable instead of validating in one step.
+    #[test]
+    fn reference_intent_rows_validate_one_step_each() {
+        use super::BoardChecks;
+        use crate::board::reference_intent::StoredReferenceIntent;
+
+        fn steps(project: &Project) -> (usize, usize) {
+            let mut checks = BoardChecks::default();
+            let mut bound = 0usize;
+            let mut count = 0usize;
+            loop {
+                bound = bound.max(checks.steps_lower_bound(project));
+                if checks.step(project).unwrap() {
+                    return (count, bound);
+                }
+                count += 1;
+            }
+        }
+
+        let session = routed_fixture();
+        let layers = copper_layers(&session);
+        let net = session.project().unwrap().net_registry.records.iter().map(|record| record.id).next().unwrap();
+        let plain = session.snapshot().unwrap();
+        let (plain_steps, plain_bound) = steps(&plain);
+        let intent: StoredReferenceIntent = serde_json::from_value(json!({
+            "plane_defaults":[{"layer":layers[0],"net":net}],
+            "profiles":[{"id":uuid::Uuid::from_u128(0x1157),"name":"Return","signals":[
+                {"signal_layer":layers[1],"above":{"layer":layers[0],"net":net}}]}],
+            "reviewed_lineage":[]
+        }))
+        .unwrap();
+        let rows = intent.plane_default_count() + intent.signal_count() + intent.review_count();
+        assert_eq!(rows, 2, "one plane default and one signal row");
+        let mut with_intent = (*plain).clone();
+        Arc::make_mut(&mut with_intent.board).reference_intent = Arc::new(intent);
+        let (intent_steps, intent_bound) = steps(&with_intent);
+        assert!(intent_steps >= plain_steps + rows, "each intent row takes one resumable step: {intent_steps} vs {plain_steps}+{rows}");
+        assert!(intent_steps <= plain_steps + rows + 4, "the phase transitions add only a bounded overhead: {intent_steps} vs {plain_steps}+{rows}");
+        assert_eq!(intent_bound, plain_bound + rows, "the lower bound counts the rows up front");
+
+        // An empty intent stays immediate: no row steps and no bound growth.
+        let mut empty = (*plain).clone();
+        Arc::make_mut(&mut empty.board).reference_intent =
+            Arc::new(serde_json::from_value(json!({"plane_defaults":[],"profiles":[],"reviewed_lineage":[]})).unwrap());
+        assert_eq!(steps(&empty), (plain_steps, plain_bound), "the empty-intent path is immediate");
+    }
+
+    /// The rows estimate counts the local-net list, so writing it does not grow the progress total:
+    /// a board without test-point marks takes exactly the estimated steps, with and without rows.
+    #[test]
+    fn board_rows_estimate_counts_local_net_rows() {
+        use super::BoardRows;
+        use crate::board::local_nets::{LocalNets, Row};
+
+        /// Write the rows into a scratch buffer and count every step, the last one included.
+        fn steps(board: &crate::board::Board) -> usize {
+            let mut rows = BoardRows::default();
+            let mut sink = Vec::<u8>::new();
+            let mut count = 1usize;
+            while !rows.step(&mut sink, board).unwrap() {
+                count += 1;
+            }
+            count
+        }
+
+        let plain = routed_fixture().snapshot().unwrap();
+        let mut named = (*plain).clone();
+        let rows = vec![Row::Net { id: 1, name: "LOCAL_A".into() }, Row::Net { id: 2, name: "LOCAL_B".into() }];
+        let nets = LocalNets::from_rows(rows, &named.board).unwrap();
+        Arc::make_mut(&mut named.board).local_nets = Arc::new(nets);
+        assert_eq!(named.board.local_nets.rows().len(), 2);
+        assert_eq!(steps(&plain.board), BoardRows::steps_lower_bound(&plain.board));
+        assert_eq!(steps(&named.board), BoardRows::steps_lower_bound(&named.board));
+        // An empty list is one step; two rows are an opening, two rows and a closing step.
+        assert_eq!(BoardRows::steps_lower_bound(&named.board), BoardRows::steps_lower_bound(&plain.board) + 3);
+    }
+
+    /// Build a strictly convex `count`-vertex polygon in nanometres for zone validation tests.
+    fn regular_polygon(count: usize, offset_x_nm: i64) -> Vec<Point> {
+        const RADIUS_NM: f64 = 5_000_000.0;
+        (0..count)
+            .map(|index| {
+                let angle = 2.0 * std::f64::consts::PI * (index as f64) / (count as f64);
+                Point { x_nm: offset_x_nm + (RADIUS_NM * angle.cos()).round() as i64, y_nm: (RADIUS_NM * angle.sin()).round() as i64 }
+            })
+            .collect()
+    }
+
+    /// Step `BoardSizeCheck` one unit at a time until it returns an error, asserting every
+    /// intermediate step stays within the per-unit zone-edge budget.
+    fn drain_budget_one_error(project: &Project) -> String {
+        let mut check = BoardSizeCheck::new(true);
+        let limit = check.progress(project).1.saturating_add(4);
+        let _ = take_zone_edges_stepped();
+        for _ in 0..=limit {
+            match check.step(project, 1) {
+                Ok(true) => panic!("expected zone validation error, but BoardSizeCheck completed"),
+                Ok(false) => {
+                    assert!(take_zone_edges_stepped() <= ZONE_VALIDATION_EDGES_PER_UNIT);
+                }
+                Err(error) => return error,
+            }
+        }
+        panic!("BoardSizeCheck did not terminate");
+    }
+
+    /// A board at the maximum total-vertex budget (32 zones x 256 vertices = 8,192 points)
+    /// validates zones in bounded edge batches, cancels cleanly mid-validation, matches saved
+    /// board bytes, and preserves exact limit, duplicate-ID, option, and outline errors.
+    #[test]
+    fn board_size_check_validates_zones_in_bounded_cancellable_batches() {
+        const ZONES: usize = 32;
+        let mut session = routed_fixture();
+        let board = view(&session).target.board;
+        let copper_layer = copper_layers(&session)[0];
+        let nets = session.project().unwrap().inspect_net_registry().unwrap();
+        let square = [
+            Point { x_nm: 0, y_nm: 0 },
+            Point { x_nm: 10_000_000, y_nm: 0 },
+            Point { x_nm: 10_000_000, y_nm: 10_000_000 },
+            Point { x_nm: 0, y_nm: 10_000_000 },
+        ];
+        session
+            .apply(
+                ADD_ZONE,
+                &json!({
+                    "board": board,
+                    "layer": copper_layer,
+                    "target": { "kind": "derived", "anchor": nets["nets"][0]["anchor"] },
+                    "points": square,
+                    "expected_revision": session.revision(),
+                }),
+            )
+            .unwrap();
+
+        let mut base = session.project().unwrap().clone();
+        let template = base.board.zones[0].clone();
+        Arc::make_mut(&mut base.board).zones = (0..ZONES)
+            .map(|index| {
+                let mut zone = template.clone();
+                zone.id = Uuid::from_u128(0x70_0000 + index as u128);
+                zone.points = regular_polygon(MAX_POINTS, (index as i64) * 12_000_000);
+                zone
+            })
+            .collect();
+        let project = Arc::new(base);
+
+        let expected_zone_units = ZONES * MAX_POINTS.div_ceil(ZONE_VALIDATION_EDGES_PER_UNIT);
+        assert_eq!(ZoneValidationSteps::total(&project), expected_zone_units);
+
+        let documents = encode_documents(project.clone()).unwrap();
+        let saved_board = documents[&project_board_path(&documents[ENTRY_POINT]).unwrap().unwrap()].len();
+        let mut whole = BoardSizeCheck::new(true);
+        assert!(whole.step(&project, usize::MAX).unwrap());
+        assert_eq!(whole.byte_count(), saved_board);
+        let (whole_completed, total) = whole.progress(&project);
+        assert_eq!(whole_completed, total);
+
+        // Budget-0 does no work; budget-1 validates at most ZONE_VALIDATION_EDGES_PER_UNIT edges
+        // per step and counts the exact saved board bytes.
+        let mut single = BoardSizeCheck::new(true);
+        let _ = take_zone_edges_stepped();
+        assert!(!single.step(&project, 0).unwrap());
+        assert_eq!(take_zone_edges_stepped(), 0);
+        let (completed, initial_total) = single.progress(&project);
+        assert_eq!(completed, 0);
+        assert!(initial_total <= total);
+
+        let mut steps = 0usize;
+        let mut previous_total = initial_total;
+        let mut total_zone_edges = 0usize;
+        while !single.step(&project, 1).unwrap() {
+            let edges = take_zone_edges_stepped();
+            assert!(edges <= ZONE_VALIDATION_EDGES_PER_UNIT);
+            steps += 1;
+            if steps <= expected_zone_units {
+                assert!(edges > 0);
+            } else {
+                assert_eq!(edges, 0);
+            }
+            total_zone_edges += edges;
+            assert_progress(single.progress(&project), steps, &mut previous_total, total);
+        }
+        assert_eq!(take_zone_edges_stepped(), 0);
+        assert_eq!(total_zone_edges, ZONES * MAX_POINTS);
+        assert_eq!(single.progress(&project), (total, total));
+        assert_eq!(single.byte_count(), saved_board);
+
+        // Dropping mid-validation (mid-first-zone and mid-board) cancels cleanly before any header
+        // bytes are written, and resuming from those boundaries still matches the saved board.
+        for pause_at in [3usize, expected_zone_units / 2] {
+            let mut canceled = BoardSizeCheck::new(true);
+            let mut previous_total = 0usize;
+            let _ = take_zone_edges_stepped();
+            for expected in 1..=pause_at {
+                assert!(!canceled.step(&project, 1).unwrap());
+                assert!(take_zone_edges_stepped() <= ZONE_VALIDATION_EDGES_PER_UNIT);
+                assert_progress(canceled.progress(&project), expected, &mut previous_total, total);
+            }
+            assert_eq!(canceled.byte_count(), 0);
+            drop(canceled);
+
+            let mut resumed = BoardSizeCheck::new(true);
+            for _ in 0..pause_at {
+                assert!(!resumed.step(&project, 1).unwrap());
+            }
+            assert_eq!(resumed.byte_count(), 0);
+            assert_eq!(resumed.progress(&project).0, pause_at);
+            assert!(resumed.step(&project, usize::MAX).unwrap());
+            assert_eq!(resumed.progress(&project), (total, total));
+            assert_eq!(resumed.byte_count(), saved_board);
+        }
+        assert_eq!(encode_documents(project.clone()).unwrap(), documents);
+
+        // Board-wide point limit (8,196 > 8,192).
+        let mut over_points = (*project).clone();
+        let mut extra = template.clone();
+        extra.id = Uuid::from_u128(0x70_ffff);
+        Arc::make_mut(&mut over_points.board).zones.push(extra);
+        let expected = validate_zones(&over_points).unwrap_err();
+        assert_eq!(expected, "Zone resource limit exceeded.");
+        assert_eq!(drain_budget_one_error(&over_points), expected);
+
+        // Board-wide zone count limit (257 > MAX_ZONES).
+        let mut over_zones = (*project).clone();
+        Arc::make_mut(&mut over_zones.board).zones = (0..=MAX_ZONES)
+            .map(|index| {
+                let mut zone = template.clone();
+                zone.id = Uuid::from_u128(0x71_0000 + index as u128);
+                zone
+            })
+            .collect();
+        let expected = validate_zones(&over_zones).unwrap_err();
+        assert_eq!(expected, "Zone resource limit exceeded.");
+        assert_eq!(drain_budget_one_error(&over_zones), expected);
+
+        // Duplicate zone ID across separate validation batches.
+        let mut dup_id = (*project).clone();
+        let first_id = dup_id.board.zones[0].id;
+        Arc::make_mut(&mut dup_id.board).zones[ZONES - 1].id = first_id;
+        let expected = validate_zones(&dup_id).unwrap_err();
+        assert_eq!(expected, "Zone has a duplicate/nil identity or unregistered net.");
+        assert_eq!(drain_budget_one_error(&dup_id), expected);
+
+        // Invalid zone options.
+        let mut bad_options = (*project).clone();
+        Arc::make_mut(&mut bad_options.board).zones[ZONES / 2].options.priority = 1001;
+        let expected = validate_zones(&bad_options).unwrap_err();
+        assert_eq!(drain_budget_one_error(&bad_options), expected);
+
+        // Self-intersecting outline detected in a later edge batch (edge_cursor >= 32).
+        let mut self_intersect = (*project).clone();
+        Arc::make_mut(&mut self_intersect.board).zones[20].points.swap(40, 41);
+        let expected = validate_zones(&self_intersect).unwrap_err();
+        assert_eq!(expected, "Zone outlines cannot intersect or touch themselves.");
+        assert_eq!(drain_budget_one_error(&self_intersect), expected);
+
+        // Zero-area collinear outline.
+        let mut zero_area = (*project).clone();
+        Arc::make_mut(&mut zero_area.board).zones[10].points =
+            vec![Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 1_000_000, y_nm: 0 }, Point { x_nm: 2_000_000, y_nm: 0 }];
+        let expected = validate_zones(&zero_area).unwrap_err();
+        assert_eq!(expected, "A zone must enclose a nonzero area.");
+        assert_eq!(drain_budget_one_error(&zero_area), expected);
+
+        // Too-few-vertices outline.
+        let mut too_few = (*project).clone();
+        Arc::make_mut(&mut too_few.board).zones[5].points.truncate(2);
+        let expected = validate_zones(&too_few).unwrap_err();
+        assert_eq!(expected, "A zone needs 3–256 distinct bounded vertices; closure is implicit.");
+        assert_eq!(drain_budget_one_error(&too_few), expected);
+
+        // Authored zone holes (board format 63): exterior and hole rings step in 32-edge batches,
+        // topology runs in its own unit, cancellation before topology writes zero bytes, counted
+        // bytes match Save, and every hole-related error matches `validate_zones`.
+        let hole_a: Vec<Point> = (0..64)
+            .map(|index| {
+                let angle = 2.0 * std::f64::consts::PI * (index as f64) / 64.0;
+                Point { x_nm: 3_000_000 + (1_000_000.0 * angle.cos()).round() as i64, y_nm: 5_000_000 + (1_000_000.0 * angle.sin()).round() as i64 }
+            })
+            .collect();
+        let hole_b = vec![
+            Point { x_nm: 6_000_000, y_nm: 2_000_000 },
+            Point { x_nm: 8_000_000, y_nm: 2_000_000 },
+            Point { x_nm: 8_000_000, y_nm: 8_000_000 },
+            Point { x_nm: 6_000_000, y_nm: 8_000_000 },
+        ];
+        let mut holed = (*project).clone();
+        let mut holed_zone = template.clone();
+        holed_zone.id = Uuid::from_u128(0x72_0001);
+        holed_zone.points = square.to_vec();
+        holed_zone.holes = vec![hole_a.clone(), hole_b.clone()];
+        Arc::make_mut(&mut holed.board).zones = vec![holed_zone];
+        let holed = Arc::new(holed);
+        let holed_zone_units = 1 + 64usize.div_ceil(ZONE_VALIDATION_EDGES_PER_UNIT) + 1 + 1;
+        assert_eq!(ZoneValidationSteps::total(&holed), holed_zone_units);
+
+        let holed_docs = encode_documents(holed.clone()).unwrap();
+        let holed_board_json = &holed_docs[&project_board_path(&holed_docs[ENTRY_POINT]).unwrap().unwrap()];
+        let header: serde_json::Value = serde_json::from_slice(holed_board_json).unwrap();
+        assert_eq!(header["format"], super::ZONE_HOLES_BOARD_FORMAT);
+        let mut holed_step = BoardSizeCheck::new(true);
+        let _ = take_zone_edges_stepped();
+        let mut holed_edges = 0usize;
+        let mut holed_steps = 0usize;
+        let mut holed_prev_total = holed_step.progress(&holed).1;
+        while !holed_step.step(&holed, 1).unwrap() {
+            let edges = take_zone_edges_stepped();
+            assert!(edges <= ZONE_VALIDATION_EDGES_PER_UNIT);
+            holed_edges += edges;
+            holed_steps += 1;
+            let (done, cur_total) = holed_step.progress(&holed);
+            assert_eq!(done, holed_steps);
+            assert!(cur_total >= holed_prev_total);
+            holed_prev_total = cur_total;
+        }
+        assert_eq!(holed_edges, square.len() + hole_a.len() + hole_b.len());
+        assert_eq!(holed_step.byte_count(), holed_board_json.len());
+
+        // A keepout alongside the holed zone promotes the board header and adds a row.
+        let mut with_keepout = (*holed).clone();
+        Arc::make_mut(&mut with_keepout.board).pour_keepouts.push(crate::board::zones::PourKeepout {
+            name: "No pour".into(),
+            layers: vec![copper_layer],
+            points: square.to_vec(),
+            holes: Vec::new(),
+        });
+        let with_keepout = Arc::new(with_keepout);
+        assert_eq!(super::BoardRows::steps_lower_bound(&with_keepout.board), super::BoardRows::steps_lower_bound(&holed.board) + 2);
+        let docs = encode_documents(with_keepout.clone()).unwrap();
+        let saved = &docs[&project_board_path(&docs[ENTRY_POINT]).unwrap().unwrap()];
+        let header: serde_json::Value = serde_json::from_slice(saved).unwrap();
+        assert_eq!(header["format"], super::POUR_KEEPOUT_BOARD_FORMAT);
+        let mut check = BoardSizeCheck::new(true);
+        while !check.step(&with_keepout, 1).unwrap() {}
+        assert_eq!(check.byte_count(), saved.len());
+
+        let mut holed_cancel = BoardSizeCheck::new(true);
+        for _ in 0..(holed_zone_units - 1) {
+            assert!(!holed_cancel.step(&holed, 1).unwrap());
+        }
+        assert_eq!(holed_cancel.byte_count(), 0);
+        drop(holed_cancel);
+
+        // Hole vertices pushing board-wide vertex count past MAX_TOTAL_POINTS (114 * 72 = 8,208 >
+        // 8,192 while exterior vertices alone are only 456).
+        let mut hole_over_total = (*holed).clone();
+        let holed_template = hole_over_total.board.zones[0].clone();
+        Arc::make_mut(&mut hole_over_total.board).zones = (0..114)
+            .map(|index| {
+                let mut zone = holed_template.clone();
+                zone.id = Uuid::from_u128(0x73_0000 + index as u128);
+                zone
+            })
+            .collect();
+        let expected = validate_zones(&hole_over_total).unwrap_err();
+        assert_eq!(expected, "Zone resource limit exceeded.");
+        assert_eq!(drain_budget_one_error(&hole_over_total), expected);
+
+        // Exterior + hole vertices exceeding MAX_POINTS (258 > 256).
+        let mut hole_over_zone = (*holed).clone();
+        Arc::make_mut(&mut hole_over_zone.board).zones[0].points = regular_polygon(254, 0);
+        Arc::make_mut(&mut hole_over_zone.board).zones[0].holes = vec![vec![
+            Point { x_nm: -1_000_000, y_nm: -1_000_000 },
+            Point { x_nm: 1_000_000, y_nm: -1_000_000 },
+            Point { x_nm: 1_000_000, y_nm: 1_000_000 },
+            Point { x_nm: -1_000_000, y_nm: 1_000_000 },
+        ]];
+        let expected = validate_zones(&hole_over_zone).unwrap_err();
+        assert_eq!(expected, "A zone's exterior and holes may contain up to 256 vertices in total.");
+        assert_eq!(drain_budget_one_error(&hole_over_zone), expected);
+
+        // Hole outside exterior.
+        let mut hole_outside = (*holed).clone();
+        Arc::make_mut(&mut hole_outside.board).zones[0].holes = vec![vec![
+            Point { x_nm: 12_000_000, y_nm: 2_000_000 },
+            Point { x_nm: 14_000_000, y_nm: 2_000_000 },
+            Point { x_nm: 14_000_000, y_nm: 4_000_000 },
+            Point { x_nm: 12_000_000, y_nm: 4_000_000 },
+        ]];
+        let expected = validate_zones(&hole_outside).unwrap_err();
+        assert_eq!(expected, "Zone holes must be strictly inside the exterior.");
+        assert_eq!(drain_budget_one_error(&hole_outside), expected);
+
+        // Nested holes.
+        let mut hole_nested = (*holed).clone();
+        Arc::make_mut(&mut hole_nested.board).zones[0].holes = vec![
+            hole_b.clone(),
+            vec![
+                Point { x_nm: 6_500_000, y_nm: 3_000_000 },
+                Point { x_nm: 7_500_000, y_nm: 3_000_000 },
+                Point { x_nm: 7_500_000, y_nm: 7_000_000 },
+                Point { x_nm: 6_500_000, y_nm: 7_000_000 },
+            ],
+        ];
+        let expected = validate_zones(&hole_nested).unwrap_err();
+        assert_eq!(expected, "Zone holes must be separate and cannot enclose one another.");
+        assert_eq!(drain_budget_one_error(&hole_nested), expected);
+
+        // Self-intersecting hole detected in a later edge batch (edge_cursor >= 32).
+        let mut hole_self_intersect = (*holed).clone();
+        Arc::make_mut(&mut hole_self_intersect.board).zones[0].holes[0].swap(40, 41);
+        let expected = validate_zones(&hole_self_intersect).unwrap_err();
+        assert_eq!(expected, "Zone outlines cannot intersect or touch themselves.");
+        assert_eq!(drain_budget_one_error(&hole_self_intersect), expected);
+    }
+
+    /// Several named layer groups are size-checked one group record per unit: `step(1)` yields
+    /// between groups, progress counts each of them, the stepped header and the whole size check
+    /// match Save byte-for-byte, and a byte cap inside the group list is refused exactly as Save
+    /// refuses it. The copper job's cancellation inside the groups is
+    /// `board::teardrop::tests::regeneration::board_size_check_layer_groups_cancel_without_publishing`.
+    #[test]
+    fn board_size_check_steps_layer_groups_one_record_per_unit() {
+        const GROUPS: usize = 5;
+        let mut session = routed_fixture();
+        let setup = session.project().unwrap().board_setup().unwrap().clone();
+        let copper: Vec<_> = setup.copper_stack().map(|facts| facts.layer).collect();
+        let mut grouped = json!(setup);
+        grouped["stackup"]["layer_groups"] = serde_json::Value::Array(
+            (0..GROUPS).map(|index| json!({"id":crate::fresh_id().unwrap(),"name":format!("Probe group {index}"),"layers":copper})).collect(),
+        );
+        session.apply(crate::SET_BOARD_SETUP, &json!({"setup":grouped,"expected_revision":session.revision()})).unwrap();
+        let project = session.snapshot().unwrap();
+        let stackup = project.board.setup.as_ref().unwrap().stackup();
+        assert_eq!(stackup.layer_groups.len(), GROUPS);
+        let group_ids: Vec<String> = stackup.layer_groups.iter().map(|group| serde_json::to_value(group).unwrap()["id"].to_string()).collect();
+
+        // The stepped header writes one record per step and pauses between consecutive groups.
+        let mut whole_header = Vec::new();
+        board_metadata_header(&mut whole_header, &project, super::CURRENT_BOARD_FORMAT).unwrap();
+        let mut header = BoardHeaderSteps::default();
+        let mut stepped = Vec::new();
+        let mut header_steps = 0usize;
+        let mut group_steps = 0usize;
+        loop {
+            let _ = take_board_record_writes();
+            let done = header.step(&mut stepped, &project, super::CURRENT_BOARD_FORMAT).unwrap();
+            let record_writes = take_board_record_writes();
+            assert!(record_writes <= 1);
+            header_steps += 1;
+            // Entering the group phase need not emit a group, and the last group can exit it.
+            let written = std::str::from_utf8(&stepped).unwrap();
+            let present = group_ids.iter().filter(|id| written.contains(id.as_str())).count();
+            if present != group_steps {
+                group_steps += 1;
+                assert_eq!(present, group_steps, "each group step adds exactly one group record");
+                assert_eq!(record_writes, 1, "a group record counts toward the step budget");
+            }
+            if done {
+                break;
+            }
+        }
+        assert_eq!(group_steps, GROUPS);
+        assert_eq!(header_steps, BoardHeaderSteps::steps(&project));
+        assert_eq!(stepped, whole_header);
+
+        // The size check spends one budget unit per group and counts them in its progress.
+        let documents = encode_documents(project.clone()).unwrap();
+        let saved = &documents[&project_board_path(&documents[ENTRY_POINT]).unwrap().unwrap()];
+        let mut whole = BoardSizeCheck::new(true);
+        assert!(whole.step(&project, usize::MAX).unwrap());
+        let (total, _) = whole.progress(&project);
+        assert_eq!(whole.byte_count(), saved.len());
+
+        let mut check = BoardSizeCheck::new(true);
+        let mut steps = 0usize;
+        let mut previous_total = 0usize;
+        let mut size_header_steps = 0usize;
+        loop {
+            let in_header = check.phase == SIZE_HEADER;
+            let _ = take_board_record_writes();
+            let done = check.step(&project, 1).unwrap();
+            assert!(take_board_record_writes() <= 1);
+            if done {
+                break;
+            }
+            steps += 1;
+            size_header_steps += usize::from(in_header);
+            assert_progress(check.progress(&project), steps, &mut previous_total, total);
+        }
+        assert_eq!(size_header_steps, BoardHeaderSteps::steps(&project));
+        assert_eq!(check.progress(&project), (total, total));
+        assert_eq!(check.byte_count(), saved.len());
+
+        // A byte cap that falls inside the group list is refused at the same byte as Save.
+        let text = std::str::from_utf8(&whole_header).unwrap();
+        let mut group_offsets: Vec<usize> = group_ids.iter().map(|id| text.find(id.as_str()).unwrap()).collect();
+        group_offsets.sort_unstable();
+        // Allow every byte before the second group's identity.
+        let allowed = group_offsets[1];
+        let mut capped = super::BoardByteCounter(super::MAX_DOCUMENT_BYTES - allowed);
+        let mut header = BoardHeaderSteps::default();
+        let error = loop {
+            match header.step(&mut capped, &project, super::CURRENT_BOARD_FORMAT) {
+                Ok(true) => panic!("the capped header must not finish"),
+                Ok(false) => {}
+                Err(error) => break error,
+            }
+        };
+        assert_eq!(header.phase, HEADER_GROUPS, "the cap falls inside the group list");
+        assert_eq!(header.index, 1, "exactly the first group record fit");
+        let mut capped_whole = super::BoardByteCounter(super::MAX_DOCUMENT_BYTES - allowed);
+        assert_eq!(board_metadata_header(&mut capped_whole, &project, super::CURRENT_BOARD_FORMAT).unwrap_err(), error);
+        assert!(error.contains(&format!("{} MiB", super::MAX_DOCUMENT_BYTES / (1024 * 1024))), "{error}");
+    }
+
+    /// In the copper job's size check (not only the Save codec), a saved baseline with many net
+    /// names and many distinct terminals is validated, released and encoded one item per budget
+    /// unit: no unit writes more than one baseline item, the name and seen-terminal releases each
+    /// take at least one unit per entry, and bytes match Save. The copper job's cancellation
+    /// inside this baseline is
+    /// `board::teardrop::tests::regeneration::board_size_check_baseline_names_cancel_without_publishing`.
+    #[test]
+    fn board_size_check_releases_baseline_names_and_seen_terminals_one_per_unit() {
+        const PARTS: u64 = 256;
+        const NAMES: usize = 512;
+        let session = routed_fixture();
+        let mut project = (*session.snapshot().unwrap()).clone();
+        let target = project.boards().next().unwrap().target;
+        let part = PartInstanceState {
+            library: "starter".into(),
+            definition: "resistor".into(),
+            revision: 1,
+            reference: "R1".into(),
+            value: "10k".into(),
+            primary_quantity: None,
+            terminals: vec!["1".into()],
+            package: None,
+        };
+        let baseline = Baseline {
+            format: BASELINE_FORMAT.into(),
+            project: target.project,
+            board: target.board,
+            source: SourceCapture { capture_id: Uuid::from_u128(9), content_digest: "a".repeat(64) },
+            components: (1..=PARTS).map(|id| (id, PartInstanceState { reference: format!("R{id}"), ..part.clone() })).collect(),
+            nets: vec![NetState {
+                display_name: None,
+                terminals: (1..=PARTS).map(|component| TerminalKey { component, terminal: "1".into() }).collect(),
+                names: (0..NAMES).map(|index| format!("SIG_{index:04}")).collect(),
+                origin: None,
+            }],
+        };
+        Arc::make_mut(&mut project.board).baseline = Some(Arc::new(baseline));
+        let project = Arc::new(project);
+        let documents = encode_documents(project.clone()).unwrap();
+        let saved = &documents[&project_board_path(&documents[ENTRY_POINT]).unwrap().unwrap()];
+
+        // Budget-1 stepping inside the baseline: silent validation and release units write no
+        // bytes; an emission unit writes one component, net opening, name or terminal, far less
+        // than the whole name list or terminal list.
+        const UNIT_BYTES: usize = 512;
+        assert!(NAMES * br#","SIG_0000""#.len() > 8 * UNIT_BYTES);
+        assert!(PARTS as usize * br#",{"component":1,"terminal":"1"}"#.len() > 8 * UNIT_BYTES);
+        let mut check = BoardSizeCheck::new(true);
+        let mut silent_units = 0usize;
+        let mut baseline_units = 0usize;
+        loop {
+            let in_baseline = check.phase == SIZE_BASELINE && check.baseline_steps > 0;
+            let before = check.byte_count();
+            let _ = take_board_record_writes();
+            let done = check.step(&project, 1).unwrap();
+            assert!(take_board_record_writes() <= 1);
+            if in_baseline && check.phase == SIZE_BASELINE {
+                baseline_units += 1;
+                let written = check.byte_count() - before;
+                silent_units += usize::from(written == 0);
+                assert!(written <= UNIT_BYTES, "one baseline unit wrote {written} bytes");
+            }
+            if done {
+                break;
+            }
+        }
+        assert_eq!(check.byte_count(), saved.len());
+        // Name validation, name release, terminal validation, seen insert and seen release are
+        // silent, so at least two units per name and three per terminal write nothing.
+        assert!(silent_units >= 2 * NAMES + 3 * PARTS as usize, "{silent_units} silent units");
+        assert!(baseline_units >= 3 * NAMES + 4 * PARTS as usize);
+    }
 }

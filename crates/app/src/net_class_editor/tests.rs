@@ -122,6 +122,34 @@ fn class_form_controls_create_edit_cancel_and_exact_units() {
     }
 }
 
+/// Zone connection rows author sparse class thermal settings through the same update command
+/// MCP uses: an unchecked row has no class opinion, and an out-of-range length cannot be saved.
+#[test]
+fn class_thermal_rows_author_sparse_zone_connection_settings() {
+    let mut h = harness(1200.);
+    h.state_mut().begin_rules();
+    h.run();
+    click(&mut h, "New class");
+    replace(&mut h, "Class name", "Power");
+    assert_eq!(h.get_by_role_and_label(egui::Role::TextInput, "Thermal spoke width value").value().as_deref(), Some("Not specified"));
+    click(&mut h, "Pad connection");
+    click(&mut h, "Thermal spoke width");
+    replace(&mut h, "Thermal spoke width value", "0.25 mm");
+    click(&mut h, "Save class");
+    let class = h.state().session.project().unwrap().net_classes().definitions.first().unwrap().clone();
+    assert_eq!(class.thermal, Thermal { connection: Some(zones::Connection::Thermal), thermal_gap_nm: None, spoke_width_nm: Some(250_000) });
+    assert_eq!(h.state().session.project().unwrap().net_classes().format, net_classes::THERMAL_FORMAT);
+    replace(&mut h, "Thermal spoke width value", "0.001 mm");
+    assert!(h.get_by_role_and_label(egui::Role::Button, "Save class").accesskit_node().is_disabled());
+    replace(&mut h, "Thermal spoke width value", "0.25 mm");
+    click(&mut h, "Thermal spoke width");
+    click(&mut h, "Pad connection");
+    click(&mut h, "Save class");
+    let class = h.state().session.project().unwrap().net_classes().get(class.id).unwrap();
+    assert!(class.thermal.is_empty());
+    assert_eq!(class.revision, 2);
+}
+
 /// A selected wire enters the same page as the global chooser. Assignment is one undoable
 /// transaction, and Apply retains a manually chosen target after the source selection clears.
 #[test]
@@ -501,12 +529,16 @@ fn working_voltage_page_authors_inspects_and_flags_review() {
     assert!(status_shown(&h, "Requirement source: Not declared"));
     click(&mut h, "Declare working voltage");
     replace(&mut h, "Working voltage value", "48");
+    replace(&mut h, "Continuous current", "1.25");
+    replace(&mut h, "Allowed rise", "10");
     let revision = h.state().session.revision();
     click(&mut h, "Save working voltage");
     assert_eq!(h.state().session.revision(), revision + 1);
     let report = h.state().session.project().unwrap().inspect_electrical_intent(&target).unwrap();
     let earth = json!({"magnitude":{"value":"48","unit":"V"},"basis":"dc","reference":{"kind":"earth"}});
     assert_eq!(report["intent"]["working_voltage"], earth);
+    assert_eq!(report["intent"]["maximum_continuous_current"], json!({"value":"1.25","unit":"A"}));
+    assert_eq!(report["intent"]["allowed_temperature_rise"], json!({"value":"10","unit":"K"}));
     assert_eq!(report["requirement"], json!({"source":"authored_on_net","verification":"unverified","review":"current","reasons":[]}));
     assert!(status_shown(&h, "Requirement source: Entered on this net"));
     assert!(status_shown(&h, "Verification: Unverified: no ERC, DRC or solver checks this value yet"));
@@ -531,7 +563,13 @@ fn working_voltage_page_authors_inspects_and_flags_review() {
     app.run(intent::SET, &json!({"version":1,"expected_revision":app.session.revision(),"target":target,"intent":{"working_voltage":declared}}));
     app.run(net_labels::DELETE, &json!({"id":labels[1],"expected_revision":app.session.revision()}));
     assert!(app.message.is_none());
+    let reviewed = app.session.project().unwrap().inspect_electrical_intent(&target).unwrap();
+    assert_eq!(reviewed["requirement"]["reasons"], json!(["reference_retired"]));
+    app.views.active.schematic.selection.net_labels.insert(labels[0].clone());
     app.begin_net_rules();
+    h.run();
+    // Editing the lower sizing fields can leave this scroll area below the tabs.
+    h.get_by_role_and_label(egui::Role::Button, "Working voltage").scroll_to_me();
     h.run();
     h.get_by_role_and_label(egui::Role::Button, "Working voltage").click();
     h.run();
@@ -626,7 +664,7 @@ fn working_voltage_page_distinguishes_resolved_owner_from_removal() {
         symbols: [pins[0]["symbol"].as_str().unwrap().into(), pins[1]["symbol"].as_str().unwrap().into()].into(),
         ..Default::default()
     };
-    app.run(DELETE_ITEMS, &json!({"items":items,"expected_revision":app.session.revision()}));
+    app.run(DELETE_ITEMS, &json!({"items":items,"keep_wires":false,"expected_revision":app.session.revision()}));
     app.run(nets::PROMOTE, &json!({"anchor":pins[2],"expected_revision":app.session.revision()}));
     let project = app.session.project().unwrap();
     let symbol = project.symbols().iter().find(|part| part.id() == pins[2]["symbol"].as_str().unwrap()).unwrap();

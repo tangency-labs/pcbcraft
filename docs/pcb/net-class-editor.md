@@ -4,7 +4,8 @@
 views. Classes belong to the project, so schematic-only authoring does not need
 a physical board, footprint, stackup or material catalog. The form uses the
 [existing catalog](../formats/net-classes.md), [assignments](../formats/net-class-assignments.md) and
-[dimensional resolver](../formats/net-class-consumers.md); it adds no saved vocabulary.
+[dimensional resolver](../formats/net-class-consumers.md). Its only saved vocabulary
+beyond them is the optional [class thermal settings](../formats/net-classes.md#class-thermal-settings).
 
 On **Class definitions**, choose an existing definition or **New class**, enter its
 name, and check the dimensions the class should contribute. Hard limits and routing
@@ -15,6 +16,13 @@ class authors that value. Inputs accept the shared length syntax, including expl
 `mil` and `in` suffixes. Untouched fields retain their exact nanometres even when
 the selected display unit rounds the text. **Save class** creates or updates one
 stable class identity in one undoable transaction.
+
+**Zone connections** sets how pads of the class's nets join zones of their net:
+**Pad connection** (Thermal, Solid or None), **Thermal relief gap** and **Thermal
+spoke width**. As with dimensions, check a row to give the class an opinion; an
+unchecked row reads **Not specified** and leaves each zone's own setting in force.
+Pad and footprint overrides still win over the class. Saving invalidates the
+current pour; zones and their outlines are not changed.
 
 Select a schematic wire or net label, or PCB tracks/vias, and use **Net rules…**
 in Properties to open **Effective net rules**. Alternatively, search the chooser for a
@@ -38,6 +46,10 @@ UUIDs and definition revisions. Equal hard limits are labelled **Matches built-i
 individual source names in the tooltip and Details. They define one bound,
 rather than adding their values. An explicit
 class preference replaces the baseline even when their values match.
+When an assigned class has thermal settings, a **Zone connections** table shows
+the agreed value and the classes it comes from, **Zone setting** where no class
+has an opinion, and **Classes disagree** under a conflict notice where assigned
+classes differ, in which case each zone's own setting applies.
 **Saved assignment origins** shows the net identities retained through topology
 reconciliation. These are the same
 sources available through `nets.inspect_classes`, `net_classes.resolve` and the
@@ -47,8 +59,7 @@ PCB contact query `pcb.route_rules`.
 on a saved net or class. Choose the owner under **Declared on**; a selected net
 with a saved identity is chosen already. Check **Declare working voltage**, then
 enter the value in volts, a **DC** or **Peak AC** basis and an **Earth** or net
-reference, and choose **Save working voltage**. Clearing the check removes the
-requirement. **Status** reports where the value was entered and that nothing has
+reference, and choose **Save working voltage**. Clearing the check removes only the voltage. On the same page, enter maximum **Continuous current** (A) and **Allowed rise** (K) as positive decimals, or leave either blank to clear it. **Save working voltage** saves all three together, even with no voltage declared. **Status** reports where the value was entered and that nothing has
 verified it. When the net or its reference was removed, split or merged, or when
 resolving a split retired its provisional identity, a **Needs review** notice
 names the reason. The original value and reference stay selected until you change
@@ -66,8 +77,8 @@ Bare pins, free unnamed wire/copper groups and selections spanning distinct nets
 cannot provide one assignment target. Conflicting physical copper and accepted
 memberships spanning a pending logical split also refuse selection-based
 assignment. A current net can still be chosen explicitly. Repeated-instance and
-board-transfer qualification belongs to #307; advanced electrical, relationship
-and pour/thermal intent belongs to #304–#306.
+board-transfer qualification belongs to #307; advanced electrical and relationship
+intent belongs to #305–#306, and required/prohibited pour policy to #304.
 
 The Geometry column marks the measured span beside each dimension: copper-to-copper
 and copper-to-edge gaps, track width, radial annular ring, via outside diameter and
@@ -96,3 +107,26 @@ saving, and closing that view expires the form. Successful class/assignment edit
 refresh the form from the same source view. Live MCP mutations are refused while
 a project modal owns input; after dismissal, GUI and MCP share revision checks,
 Undo/Redo and native save/reopen.
+
+## Differential pairs
+
+Open **Analyze → Rules → Differential pairs…** in the schematic or PCB editor.
+For a new pair, enter a name and choose the positive and negative nets explicitly.
+The net pickers list active nets that are not already in another pair; an existing
+pair's own endpoints stay selectable even when retired. If a derived net has no
+persistent ID yet, promote it before pairing. To edit or remove an existing pair,
+select it from the pair picker. Wait for the chooser list to finish preparing,
+then use **Filter choices** to search by name or UUID. A retained member without
+a current name is shown by UUID. On a snapshot without cached net names, an
+active choice shows its assigned net number when available and always shows its
+UUID. A pair that needs review shows its reason. Renaming keeps it. Saving
+with a changed member clears it when both members are then live, and so does
+**Mark reviewed** (enabled only when both members are live). **New pair**
+explains when fewer than two active unpaired nets are available.
+
+**Save pair** and **Remove pair** each apply one edit and close the form. Removal
+leaves both nets intact. Cancel discards the draft, and Undo restores the exact
+previous relationship. The [MCP commands](../automation/board-commands.md#differential-pairs) use the same
+validation and history. This records intent only: no pair classes, suffix
+inference, split/merge repair or differential routing are applied. MCP can route
+a saved pair's tracks with [`pcb.route_pair`](route-planning.md#differential-pairs).

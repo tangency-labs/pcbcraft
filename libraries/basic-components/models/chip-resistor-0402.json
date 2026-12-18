@@ -1,0 +1,19 @@
+{
+  "format": "pcbcraft-model/1",
+  "library": "basic-components",
+  "id": "chip-resistor-0402",
+  "revision": 1,
+  "name": "Resistor 0402 (1005 metric)",
+  "license": "MIT OR Apache-2.0",
+  "source": {
+    "kind": "original",
+    "reference": "PCBcraft",
+    "locator": "scripts/generate-passive-models.py, nominal 1.0 x 0.5 x 0.35 mm"
+  },
+  "redistribution": "allowed",
+  "geometry": {
+    "kind": "step",
+    "sha256": "b083881f246685da416b61e9bce5a6304d15f1417bf17ee43122a906dbd425cc",
+    "size_bytes": 18160
+  }
+}

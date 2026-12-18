@@ -1,6 +1,6 @@
-# Declare a working voltage
+# Declare voltage, current and temperature-rise targets
 
-Record the working DC or peak AC voltage of an existing persistent net or net class, with the Earth or net it is measured against. The declaration describes what the designer entered: assigning a class does not copy it to a net or resolve precedence, and no ERC, DRC or solver checks or uses it yet, so every report calls it unverified. Requirements for current, temperature rise and isolation are outside this first slice.
+Record the working DC or peak AC voltage of an existing persistent net or net class, with the Earth or net it is measured against. The same owner can declare maximum continuous current and allowed temperature rise, with or without voltage. These are unverified targets, not ERC drivers, ampacity checks, terminal requirements or isolation claims. Assigning a class does not copy its declaration to the net. [Minimum track width](../pcb/design-rules.md#current-based-minimum-width) uses the current and rise for an estimate only.
 
 ## In Rules
 
@@ -10,7 +10,7 @@ Record the working DC or peak AC voltage of an existing persistent net or net cl
 
 Use `electrical_intent.inspect` and `electrical_intent.set` through the shared command API, including headless and live MCP. Use `project.inspect` or `nets.inspect_classes` to find persistent net addresses, and `net_classes.inspect` for class UUIDs. A net selector is `{"kind":"net","address":{"project":"…","scope":{"kind":"schematic","id":"…"},"net":"…"}}`; use the returned `board` scope on a physical project. A class selector is `{"kind":"net_class","project":"…","class":"…"}`.
 
-Inspect takes `version: 1` and `target`. Set takes those parameters plus `expected_revision` and `intent`. The version inside `params` identifies this authored-data contract; it is separate from an optional [MCP command API pin](../automation/command-api.md#command-api-version), which sits beside `command`. The intent object has one field, `working_voltage`; an omitted or null value, or an empty `intent`, clears the requirement, and any other field is refused. The target, intent, voltage, reference, magnitude, net address and its scope are objects with named fields; positional arrays are refused. Over MCP, a Set request that repeats a member anywhere in its parameters is refused with `invalid_params`, rather than keeping only its last copy; Inspect requests are not checked for repeated members. This intent declares an explicit zero:
+Inspect takes `version: 1` and `target`. Set takes those parameters plus `expected_revision` and `intent`. The version inside `params` identifies this authored-data contract; it is separate from an optional [MCP command API pin](../automation/command-api.md#command-api-version), which sits beside `command`. Set replaces the whole declaration: omit a field or use null to clear it; `{}` clears everything. Only `working_voltage`, `maximum_continuous_current` and `allowed_temperature_rise` are accepted. Preserve the other fields from Inspect when changing just one. Current and rise each take a strictly positive canonical decimal string with unit `A` and `K` respectively, for example `{"maximum_continuous_current":{"value":"1.25","unit":"A"},"allowed_temperature_rise":{"value":"10","unit":"K"}}`. Either can be stored alone; sizing requires both on one owner. The target, intent, voltage, reference, magnitude, net address and its scope are objects with named fields; positional arrays are refused. Over MCP, a Set request that repeats a member anywhere in its parameters is refused with `invalid_params`, rather than keeping only its last copy; Inspect requests are not checked for repeated members. This intent declares an explicit zero:
 
 ```json
 {
@@ -26,7 +26,7 @@ Use canonical decimal text without rounding (at most 36 digits, including at mos
 
 ## Requirement status
 
-Inspect returns the session `revision`, the authored `intent` and a `requirement` report, which is null when nothing is declared:
+Inspect returns the scoped `target` with source IDs, session `revision`, authored `intent` (unset voltage is null; unset current and rise are omitted) and a `requirement` report, which is null when nothing is declared:
 
 ```json
 {

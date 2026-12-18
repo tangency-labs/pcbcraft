@@ -50,12 +50,14 @@ here.
 | Ctrl+S | Save project | Desktop only, with a project open |
 | Ctrl+Shift+S | Save project as | Desktop only, with a project open; opens the encoding dialog |
 | Ctrl+, | Preferences | Opens the preferences window |
+| Ctrl+K | Search commands | Desktop only (in the browser use the ribbon's Search commands control or File → Search Commands…); finds a live command by name or ID and runs it (see the [editor guide](../editor-guide.md#preferences-and-grid)) |
 | Ctrl+Q | Quit | Desktop only; asks about unsaved changes |
 | Ctrl+Z | Undo | When the undo history has an entry |
 | Ctrl+Y | Redo | When the redo history has an entry |
 | Ctrl+Shift+Z | Redo | Same as Ctrl+Y; never undoes |
 | Ctrl+A | Select all | Idle focused canvas; selects supported items on the current sheet and respects Selection filters |
 | Ctrl+C / Ctrl+X / Ctrl+V | Copy / cut / paste | Canvas owns input; uses the OS clipboard, so fields keep normal editing |
+| Ctrl+Alt+F | Find and replace | Idle focused schematic canvas; opens [Find and Replace](find-and-replace.md) |
 | Ctrl+Shift+V | Paste with options | Reference, named-net and original-position choices |
 | Ctrl+D | Duplicate | Duplicates the selection without replacing the clipboard |
 | N / Shift+N | Finer / coarser grid | Applies to the focused pane's snap spacing |
@@ -125,6 +127,7 @@ listed beside it.
 | Rows | Consumed by | Focused tests |
 | --- | --- | --- |
 | Project keys (Ctrl+N/O/S/Shift+S/,,/Q) | `PcbApp::shortcuts` → `new_project`, `open_project_file`, `save_project_file`, `open_preferences`, `request_project_close` | — |
+| Command search (Ctrl+K) | `PcbApp::shortcuts` → `open_command_search` in [command_search.rs](../../crates/app/src/command_search.rs) | [tests/command_search.rs](../../crates/app/src/tests/command_search.rs) |
 | Undo/Redo (Ctrl+Z/Y, Ctrl+Shift+Z) | `PcbApp::shortcuts` → `session.available` + `run` on `edit.undo`/`edit.redo` | `tests/redo_shortcut.rs` (`ctrl_shift_z_redoes_project_edits`) |
 | Clipboard (Ctrl+C/X/V/Shift+V, Ctrl+D) | `clipboard_shortcuts` → `copy_clipboard`, `request_clipboard`, `duplicate_clipboard` in [clipboard.rs](../../crates/app/src/clipboard.rs) | [clipboard/tests.rs](../../crates/app/src/clipboard/tests.rs): `copy_between_independent_instances_uses_system_clipboard_events` and `paste_options_and_duplicate_share_the_validated_path` cover OS events and handlers/options, rather than physical key chords |
 | Grid (N, Shift+N) | `PcbApp::shortcuts` → `cycle_grid` | `tests/grid_spacing.rs` (`grid_keys_step_through_the_presets`) |
@@ -149,10 +152,11 @@ listed beside it.
 
 ## Notes for contributors
 
-- The in-app Shortcuts page lists the subset of bindings that are stable for
-  users. Some live keys are not listed there — X/Y mirroring, Alt+Backspace,
-  the wire-drafting keys and the clipboard chords — so this page is the fuller
-  inventory.
+- The in-app Shortcuts page is driven by the centralized keymap (plus
+  navigation and modal gesture rows). Some tool-specific schematic keys are not
+  listed there — the wire-drafting keys (`Space`, `Backspace`, `Enter`, and
+  holding `Ctrl` to bypass the wire grid) and double-click actions — so this
+  page is the fuller inventory.
 - Key reuse across workspaces is intentional: **X** routes a track in the board
   editor but mirrors a symbol in the schematic, and **Ctrl+A** selects all in
   the board editor while the schematic offers Select All as a tool action

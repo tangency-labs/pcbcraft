@@ -306,3 +306,96 @@ fn native_window_resizes_to_recording_sizes() {
     .unwrap();
     result.lock().unwrap().take().expect("native window closed without a result").unwrap();
 }
+
+/// Decode a `ui.screenshot` reply's PNG, and save it as evidence when a destination was supplied.
+fn picture(shot: &Value, name: &str) -> Result<image::RgbaImage, String> {
+    use base64::Engine as _;
+    let encoded = shot["png_base64"].as_str().ok_or_else(|| format!("No picture in {name}"))?;
+    let bytes = base64::engine::general_purpose::STANDARD.decode(encoded).map_err(|e| e.to_string())?;
+    if let Some(root) = std::env::var_os("PCBCRAFT_UI_EVIDENCE") {
+        std::fs::write(std::path::PathBuf::from(root).join(format!("native-screenshot-{name}.png")), &bytes).map_err(|e| e.to_string())?;
+    }
+    let image = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png).map_err(|e| e.to_string())?.to_rgba8();
+    if (Some(u64::from(image.width())), Some(u64::from(image.height()))) != (shot["width"].as_u64(), shot["height"].as_u64()) {
+        return Err(format!("The {name} PNG is not the size the reply states"));
+    }
+    // A drawn editor has many colors; a blank or failed readback has one or two.
+    let colors: std::collections::HashSet<[u8; 4]> = image.pixels().map(|pixel| pixel.0).collect();
+    if colors.len() < 16 {
+        return Err(format!("The {name} picture has only {} colors", colors.len()));
+    }
+    Ok(image)
+}
+
+/// A real window answers `ui.screenshot` with the frame it presented: the whole window at its
+/// measured physical size, and the focused view cropped to its canvas.
+#[test]
+#[ignore = "requires isolated X11, a GPU/software adapter and local sockets"]
+fn native_window_screenshots_its_presented_frame() {
+    use winit::platform::x11::EventLoopBuilderExtX11;
+    let result = Arc::new(Mutex::new(None));
+    let outcome = result.clone();
+    let (send, done) = mpsc::sync_channel(1);
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default().with_title("PCBcraft screenshot test").with_inner_size([1280.0, 800.0]).with_active(true),
+        persist_window: false,
+        event_loop_builder: Some(Box::new(|builder| {
+            builder.with_x11().with_any_thread(true);
+        })),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "PCBcraft screenshot test",
+        options,
+        Box::new(move |cc| {
+            pcbcraft_chrome::install(&cc.egui_ctx);
+            let mut app = PcbApp::default();
+            app.session.apply("project.new", &json!({})).map_err(|e| e.to_string())?;
+            app.session
+                .apply(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":app.session.revision()}))
+                .map_err(|e| e.to_string())?;
+            app.views.active.bind_opened_project(&app.session);
+            app.automation.observing = true;
+            let control = crate::live_control::LiveControl::start(&cc.egui_ctx)?;
+            let (port, token) = (control.port(), control.secret().to_owned());
+            app.live_control = Some(control);
+            let view = app.views.active.id().0;
+            std::thread::spawn(move || {
+                let run = || -> Result<(), String> {
+                    let mut remote = Remote::new(port, &token)?;
+                    let mut call = |id: &str, params: Value| {
+                        remote.call("engine.execute", json!({"command":id,"params":params})).map_err(|failure| failure.to_string())
+                    };
+                    let deadline = Instant::now() + Duration::from_secs(10);
+                    let window = loop {
+                        if let Ok(window) = call("ui.window", json!({"window":0})) {
+                            break window;
+                        }
+                        if Instant::now() > deadline {
+                            return Err("Native window geometry did not become ready".into());
+                        }
+                        std::thread::sleep(Duration::from_millis(16));
+                    };
+                    let whole = call("ui.screenshot", json!({"window":0,"max_side":4096}))?;
+                    let scale = window["scale"].as_f64().unwrap_or(1.0);
+                    let physical = |key: &str| window["client"][key].as_f64().map(|points| (points * scale).round() as u32);
+                    let image = picture(&whole, "window")?;
+                    if (Some(image.width()), Some(image.height())) != (physical("width"), physical("height")) {
+                        return Err(format!("The window picture is not the window's physical size: {window}"));
+                    }
+                    let canvas = call("ui.screenshot", json!({"window":0,"view":view}))?;
+                    let cropped = picture(&canvas, "view")?;
+                    // The canvas lies below the ribbon; it can span the window's full width.
+                    if canvas["view"]["id"] != view || cropped.width() > image.width() || cropped.height() >= image.height() {
+                        return Err(format!("The view picture is not its canvas: {}", canvas["view"]));
+                    }
+                    Ok(())
+                };
+                let _ = send.send(run());
+            });
+            Ok(Box::new(Sized { app, done, result: outcome, closing: false }))
+        }),
+    )
+    .unwrap();
+    result.lock().unwrap().take().expect("native window closed without a result").unwrap();
+}
