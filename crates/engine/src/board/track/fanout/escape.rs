@@ -211,8 +211,7 @@ impl Planner<'_> {
                     "beyond_reach",
                     format!(
                         "{name} needs at least {} nm to leave the pad array (max_reach_nm: {}); no other routing layer is available for a via",
-                        minimum_reach,
-                        request.reach_nm
+                        minimum_reach, request.reach_nm
                     ),
                 );
             }
