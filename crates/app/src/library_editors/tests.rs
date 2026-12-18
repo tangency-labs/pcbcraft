@@ -3630,10 +3630,33 @@ fn local_footprint_requires_a_live_component_before_and_after_fork() {
     assert!(!app.can_apply_local_footprint(copy));
 }
 
+/// A reopened snapshot has the same persistent IDs but is not the opening that authorized the draft.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn local_footprint_rejects_another_opening_of_the_same_project() {
+    let (mut app, ctx, _, id) = two_local_footprint_drafts();
+    assert!(app.can_apply_local_footprint(id));
+    let before = app.session.snapshot().unwrap();
+    app.session.open_snapshot(before.clone());
+    assert!(!app.can_apply_local_footprint(id));
+    let revision = app.library_editors.documents[&id].session.revision();
+    let error = app.apply_local_footprint_document(&ctx, id, Some(revision)).unwrap_err();
+    assert!(error.contains("reopened"), "{error}");
+    assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+    assert!(app.library_editors.documents.contains_key(&id));
+}
+
 /// Moving a connected pad leaves the draft open until the displayed loss is approved.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn local_footprint_loose_ends_require_confirmation() {
+    check_local_footprint_review(false);
+    check_local_footprint_review(true);
+}
+
+/// Exercise a cap and an interior contact separately through live and interactive Apply.
+#[cfg(not(target_arch = "wasm32"))]
+fn check_local_footprint_review(shaft: bool) {
     let (mut app, ctx, _, id) = two_local_footprint_drafts();
     let (object, mut pad) = app.library_editors.documents[&id]
         .session
@@ -3652,23 +3675,40 @@ fn local_footprint_loose_ends_require_confirmation() {
         )
         .unwrap();
     let top = app.session.project().unwrap().boards().next().unwrap().layers().into_iter().find(|layer| layer.name == "Top").unwrap().id;
+    let mut start = pad.center;
     let mut end = pad.center;
-    end.y_nm -= 3_000_000;
+    if shaft {
+        start.x_nm -= 3_000_000;
+        end.x_nm += 3_000_000;
+    } else {
+        end.y_nm -= 3_000_000;
+    }
     app.session
         .apply(
             pcbcraft_engine::ADD_TRACKS,
-            &json!({"layer":top,"width_nm":100_000,"points":[pad.center,end],"expected_revision":app.session.revision()}),
+            &json!({"layer":top,"width_nm":100_000,"points":[start,end],"expected_revision":app.session.revision()}),
         )
         .unwrap();
     pad.center.y_nm += 3_000_000;
     let revision = app.library_editors.documents[&id].session.revision();
     app.library_editors.edit(id, revision, Action::Replace { object, primitive: pcbcraft_engine::authoring::Primitive::Pad { pad } }).unwrap();
     let before = app.session.snapshot().unwrap();
+    let revision = app.library_editors.documents[&id].session.revision();
+    let error = pcbcraft_mcp::live::call_editor(
+        &mut crate::live_control::LiveEditor { app: &mut app, ctx: &ctx },
+        &json!({"method":"engine.execute","params":{
+            "command":"app.library_apply_local_footprint","inspect":false,"params":{"document":id,"expected_revision":revision}
+        }}),
+    )
+    .unwrap_err();
+    assert!(format!("{error:?}").contains("Review loose ends"), "{error:?}");
+    assert!(matches!(app.dialog, Dialog::None));
+    assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
     for confirm in [false, true] {
         app.apply_local_footprint_document(&ctx, id, None).unwrap();
         let Dialog::LocalFootprint(review) = std::mem::take(&mut app.dialog) else { panic!("missing loose-end review") };
         assert_eq!(review.rows.len(), 1);
-        assert!(review.rows[0].contains("Pad 1:"));
+        assert!(review.rows[0].contains(if shaft { "Pad 1: track_shaft" } else { "Pad 1: track_start" }));
         assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
         assert!(app.library_editors.documents.contains_key(&id));
         if confirm {

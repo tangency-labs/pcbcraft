@@ -270,11 +270,12 @@ and `pcb.apply_footprint_revision`, naming `pcb.initialize_board_setup`, because
 placed pad stack needs a copper stackup. A geometry-identical revision
 has no pad rows.
 
-A `loose_ends` row means an existing straight or circular track cap or through via touches
-the old pad on shared copper but would no longer touch its same-number
+A `loose_ends` row means a straight track, circular track cap or through via touches
+the old pad on shared copper but would lose that contact with its same-number
 counterpart. Each row labels the copper ID and end (`track_start`, `track_end`,
-`arc_start`, `arc_end` or `via`), its existing board
-position and its track layer, if applicable. `gap_nm` measures separation between
+`arc_start`, `arc_end` or `via`), its existing board position and its track layer,
+if applicable. When neither straight track end touched the old pad, a lost
+`track_shaft` contact instead lists the old pad center and the track layer. `gap_nm` measures separation between
 filled outer contours, not pad center displacement. It is null if the pad is
 removed or no longer shares a copper layer. This native approximation ignores
 bores in pads and vias: a cap inside a bore may count as old contact without
@@ -350,7 +351,8 @@ Footprint Editor's Library menu or Library ribbon tab (or run
 **Edit copy** records the exact source library, footprint ID and revision in the
 `forked_footprint` field of the draft. Preview and Apply reject that draft if the
 instance now uses another footprint, even at the current project revision. The
-draft stays open. Renaming the instance does not invalidate the copy.
+draft stays open. Renaming the instance does not invalidate the copy. Reopening
+the project, even from an identical saved copy, requires a new **Edit copy**.
 If this draft has an unconfirmed external publication, use **Publish** again to
 verify the captured revision before applying the draft to the part instance.
 
@@ -358,7 +360,9 @@ If the part instance was deleted but its footprint is still on the board pending
 **Update PCB**, you can edit a copy but cannot apply it to the deleted instance.
 The editor previews the change before applying. If pads will lose contact with
 routing, review the listed loose ends and choose **Apply anyway** to leave that
-copper disconnected or **Cancel** to keep editing. Preview and Apply both refuse
+copper disconnected or **Cancel** to keep editing. The live window command
+`app.library_apply_local_footprint` refuses edits that need this review without
+opening a dialog. Use the Footprint Editor to review them. Preview and Apply both refuse
 changes that exceed the project's document limit.
 
 On success, **Apply to part instance** closes the draft and leaves Home,

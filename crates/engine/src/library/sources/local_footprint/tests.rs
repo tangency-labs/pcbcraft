@@ -482,11 +482,10 @@ fn fork_reference_distinguishes_revision_prefixes() {
     assert_eq!(fork_reference("lib", "fp", 1, "Fork of lib/fp r10; original"), "Fork of lib/fp r1; Fork of lib/fp r10; original");
 }
 
-/// Preview and apply stay one linear pass on a populated board: 8x the board copper costs
-/// about 8x, never the 64x of a pad-by-track nested scan, and Undo restores the copper in one step.
+/// Preview and Apply build one copper index each, independent of the number of changed pads.
+/// Vary the copper population separately and ensure Undo restores it in one step.
 #[test]
 fn preview_and_apply_scale_linearly_with_board_copper() {
-    let mut fastest = Vec::new();
     for tracks in [1024_usize, 8192] {
         let (mut session, _, first, _) = two_connector_board(false);
         if session.project().unwrap().boards().next().unwrap().setup().is_none() {
@@ -520,30 +519,34 @@ fn preview_and_apply_scale_linearly_with_board_copper() {
             })
             .collect();
         let copper = session.snapshot().unwrap().board.tracks.clone();
-        let draft = serde_json::to_value(forked_widened_footprint(&session, &first, 300_000)).unwrap();
-        let mut best = (std::time::Duration::MAX, std::time::Duration::MAX);
-        for _ in 0..3 {
+        for changed in [1, 2] {
+            let mut draft = forked_widened_footprint(&session, &first, 300_000);
+            if changed == 2 {
+                for primitive in draft.objects.values_mut() {
+                    if let Primitive::Pad { pad } = primitive
+                        && pad.number == "2"
+                    {
+                        pad.width_nm += 300_000;
+                    }
+                }
+            }
             let rev = session.revision();
             let params = json!({"part_instance":first,"item":draft,"expected_revision":rev});
-            let start = std::time::Instant::now();
+            footprint_delta::INDEX_BUILDS.set(0);
             let preview = session.execute(PREVIEW_LOCAL_FOOTPRINT, &params).unwrap();
-            best.0 = best.0.min(start.elapsed());
+            assert_eq!(footprint_delta::INDEX_BUILDS.replace(0), 1);
+            assert_eq!(preview["delta"]["pads"].as_array().unwrap().len(), changed);
             assert_eq!(preview["applied"], false);
-            let start = std::time::Instant::now();
             let applied = session.execute(APPLY_LOCAL_FOOTPRINT, &params).unwrap();
-            best.1 = best.1.min(start.elapsed());
+            assert_eq!(footprint_delta::INDEX_BUILDS.replace(0), 1);
+            assert_eq!(applied["delta"], preview["delta"]);
             assert_eq!(applied["revision"], rev + 1);
             assert_eq!(session.snapshot().unwrap().board.tracks, copper);
             session.apply("edit.undo", &Value::Null).unwrap();
             assert_eq!(session.revision(), rev + 2);
             assert_eq!(session.snapshot().unwrap().board.tracks, copper);
         }
-        eprintln!("local footprint at {tracks} tracks: preview {:?}, apply {:?}", best.0, best.1);
-        fastest.push(best.0 + best.1);
     }
-    let ratio = fastest[1].as_secs_f64() / fastest[0].as_secs_f64().max(1e-9);
-    eprintln!("local footprint 8192/1024 track cost ratio {ratio:.2}");
-    assert!(ratio < 24.0, "8x the copper cost {ratio:.1}x; a nested pad-by-track scan would cost about 64x");
 }
 
 /// A native footprint placed directly with `pcb.place_footprint` (no explicit `board.assignments`

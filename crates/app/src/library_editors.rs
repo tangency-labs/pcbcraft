@@ -77,6 +77,7 @@ fn live_instance(project: &pcbcraft_engine::Project, address: &str) -> bool {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct LocalTarget {
     project: uuid::Uuid,
+    opening: u64,
     part_instance: String,
     reference: String,
     source_footprint: pcbcraft_engine::library::sources::Key,
@@ -930,6 +931,7 @@ impl PcbApp {
                     let footprint = project.board_view(target)?.footprint(id)?;
                     live_instance(&project, &footprint.component).then(|| LocalTarget {
                         project: project.id(),
+                        opening: self.session.history_root_revision(),
                         part_instance: footprint.component,
                         reference: footprint.reference.into_owned(),
                         source_footprint: pcbcraft_engine::library::sources::Key {
@@ -1014,7 +1016,8 @@ impl PcbApp {
                 !doc.pending_any()
                     && doc.session.snapshot().kind == Kind::Footprint
                     && doc.local_target.as_ref().is_some_and(|target| {
-                        self.session.project().is_some_and(|project| project.id() == target.project && live_instance(project, &target.part_instance))
+                        target.opening == self.session.history_root_revision()
+                            && self.session.project().is_some_and(|project| project.id() == target.project && live_instance(project, &target.part_instance))
                     })
             })
     }
@@ -1085,8 +1088,8 @@ impl PcbApp {
         }
         let target = doc.local_target.clone().ok_or("Fork a footprint from the layout with Edit copy before applying a local variant.")?;
         let project = self.session.project().ok_or("Open the original project before applying this local footprint variant.")?;
-        if project.id() != target.project {
-            return Err("Open the original project before applying this local footprint variant.".into());
+        if project.id() != target.project || self.session.history_root_revision() != target.opening {
+            return Err("The project was replaced or reopened. Use Edit copy again in the current project.".into());
         }
         let current_footprint = project.footprint_assignments().into_iter().find_map(|assignment| {
             if assignment["component"].as_str() != Some(target.part_instance.as_str()) {
@@ -1131,6 +1134,10 @@ impl PcbApp {
                 return Err("The project changed. Apply again to review the current connections.".into());
             }
         } else if !rows.is_empty() {
+            // Window commands supply a draft revision but cannot confirm an interactive review.
+            if expected_revision.is_some() {
+                return Err("Review loose ends in the Footprint Editor using Apply to part instance before committing this edit.".into());
+            }
             self.dialog =
                 Dialog::LocalFootprint(LooseEndReview { document: id, draft_revision: doc.session.revision(), project_revision: revision, rows });
             self.repaint_editors(ctx);
