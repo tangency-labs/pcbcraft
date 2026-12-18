@@ -89,13 +89,17 @@ impl Session {
 
     /// Capture the same files and their manifest in one deterministic ZIP without editing.
     pub fn export_assembly_archive(&self, params: &Value) -> Result<Archive, CommandError> {
-        Archive::new(&self.export_assembly(params)?).map_err(CommandError::Unavailable)
+        let (origin, files) = self.assembly(params)?;
+        let mut manifest = Manifest::from_outputs(&files, false);
+        manifest.origin_record = Some(origin.record());
+        Archive::with_manifest(&files, &manifest).map_err(CommandError::Unavailable)
     }
 
     /// Return the file text, the resolved placement origin and the ZIP manifest's member records.
     pub(crate) fn assembly_report(&self, params: &Value) -> Result<Value, CommandError> {
         let (origin, files) = self.assembly(params)?;
-        let manifest = Manifest::from_outputs(&files, false);
+        let mut manifest = Manifest::from_outputs(&files, false);
+        manifest.origin_record = Some(origin.record());
         Ok(json!({"files": files, "origin": origin, "manifest": manifest}))
     }
 

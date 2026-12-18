@@ -11188,6 +11188,117 @@
         "type": "object"
       }
     },
+    "pcb.check_output_origins": {
+      "params": {
+        "additionalProperties": false,
+        "anyOf": [
+          {
+            "required": [
+              "package"
+            ]
+          },
+          {
+            "required": [
+              "recipe"
+            ]
+          },
+          {
+            "required": [
+              "outputs"
+            ]
+          }
+        ],
+        "dependentRequired": {
+          "package_name": [
+            "package"
+          ]
+        },
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "outputs": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "name": {
+                  "maxLength": 1024,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "origin": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "at": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "x_nm": {
+                          "maximum": 987300000,
+                          "minimum": -987300000,
+                          "type": "integer"
+                        },
+                        "y_nm": {
+                          "maximum": 987300000,
+                          "minimum": -987300000,
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "x_nm",
+                        "y_nm"
+                      ],
+                      "type": "object"
+                    },
+                    "kind": {
+                      "enum": [
+                        "board_origin",
+                        "placement_origin",
+                        "drill_origin",
+                        "absolute"
+                      ],
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "at"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "name",
+                "origin"
+              ],
+              "type": "object"
+            },
+            "maxItems": 64,
+            "minItems": 1,
+            "type": "array"
+          },
+          "package": {
+            "maxLength": 11184812,
+            "minLength": 1,
+            "type": "string"
+          },
+          "package_name": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "recipe": {
+            "format": "uuid",
+            "not": {
+              "const": "00000000-0000-0000-0000-000000000000"
+            },
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
     "pcb.check_reference_copper": {
       "params": {
         "additionalProperties": false,
@@ -14129,6 +14240,13 @@
           },
           "notes_layer": {
             "format": "uuid",
+            "type": "string"
+          },
+          "origin": {
+            "enum": [
+              "board_origin",
+              "placement_origin"
+            ],
             "type": "string"
           }
         },

@@ -337,3 +337,18 @@ another package opens; a check still running when another package opens is disca
 rows, in report order. `views[].manufacturing.connectivity` in `inspect_editor`
 holds the report and the session `revision` it checked, and `views[].manufacturing.checking`
 is true while that pane's check runs.
+
+## Check output origins
+
+Every manufacturing output records its canonical coordinate origin (`kind` — `board_origin`,
+`placement_origin`, `drill_origin` or `absolute` — and exact board point `at` in nanometres):
+fabrication and assembly ZIPs carry `origin_record` in `manifest.json` (and in `manifest` of
+`pcb.export_fabrication` / `pcb.export_assembly`), `pcb.export_assembly_drawing` reports `origin`,
+and `pcb.export_ipc2581` reports `ipc2581.origin`.
+
+`pcb.check_output_origins` is a read-only check that compares recorded origins across any
+combination of a manufacturing ZIP `package` (base64, with optional `package_name`), a saved
+output `recipe` UUID on the board, and separately exported `outputs` (`{name, origin}`). It
+returns `origin_check.outputs` and `origin_check.findings`, emitting one `mixed_origins` finding
+for every pair of outputs made from different origins, naming both outputs and both origins, and
+no findings when all outputs share one origin.

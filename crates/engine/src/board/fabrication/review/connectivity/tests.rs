@@ -25,7 +25,7 @@ fn profile(side: i64) -> Layer {
 }
 
 fn package(layers: Vec<Layer>) -> Package {
-    Package { generator_version: String::new(), selected_outputs: false, layers, findings: Vec::new(), bounds: None }
+    Package { generator_version: String::new(), selected_outputs: false, origin_record: None, layers, findings: Vec::new(), bounds: None }
 }
 
 fn pad(reference: &str, pin: &str, marks: std::ops::Range<usize>) -> PadMarks {

@@ -2822,7 +2822,7 @@ fn aperture_exports_preserve_revision_storage_and_history() {
             "origin": direct.origin,
             "drill_chart": direct.drill_chart,
             "outline": direct.outline,
-            "manifest": {"generator_version": env!("CARGO_PKG_VERSION"), "files": records},
+            "manifest": {"generator_version": env!("CARGO_PKG_VERSION"), "origin_record": direct.origin.record(), "files": records},
         })
     );
     assert_eq!(s.revision(), revision);
@@ -3646,7 +3646,10 @@ fn embedded_manifest_matches_every_generated_member() {
     assert!(!read_gerber(&outputs, TOP_COPPER).rounded_flashes.is_empty(), "the archive fixture exercises macros");
     assert_eq!(outputs, session.export_fabrication(&json!({})).unwrap());
     let capture = session.export_fabrication_archive(&json!({})).unwrap();
-    assert_eq!(capture.bytes(), zip(&outputs).unwrap());
+    let expected_origin = view(&session).placement_origin().unwrap().record();
+    let mut expected_manifest = Manifest::from_outputs(&outputs, false);
+    expected_manifest.origin_record = Some(expected_origin);
+    assert_eq!(capture.bytes(), Archive::with_manifest(&outputs, &expected_manifest).unwrap().bytes());
     assert_eq!(capture, session.export_fabrication_archive(&json!({})).unwrap());
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(capture.bytes())).unwrap();
     let names: Vec<_> = archive.file_names().map(|name| name.unwrap().into_owned()).collect();
@@ -3668,7 +3671,10 @@ fn embedded_manifest_matches_every_generated_member() {
         } else {
             assert_eq!(entry.name().unwrap(), "manifest.json");
             assert_eq!(bytes.last(), Some(&b'\n'));
-            assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), json!({"generator_version": env!("CARGO_PKG_VERSION"), "files": records}));
+            assert_eq!(
+                serde_json::from_slice::<Value>(&bytes).unwrap(),
+                json!({"generator_version": env!("CARGO_PKG_VERSION"), "origin_record": expected_origin, "files": records})
+            );
         }
     }
 }
@@ -4217,10 +4223,16 @@ fn configured_archive_is_built_once_and_reviewed_as_saved() {
     let files = s.export_fabrication(&json!({"configuration": configuration})).unwrap();
     let plain = s.export_fabrication_archive(&json!({"configuration": configuration})).unwrap();
     assert_eq!(archive_builds() - before, 4);
-    assert_eq!(plain.bytes(), &zip_selection(&files, true).unwrap()[..]);
+    let expected_origin = view(&s).placement_origin().unwrap().record();
+    let mut expected_plain = Manifest::from_outputs(&files, true);
+    expected_plain.origin_record = Some(expected_origin);
+    assert_eq!(plain.bytes(), Archive::with_manifest(&files, &expected_plain).unwrap().bytes());
     assert!(!review::Package::read(plain.bytes()).unwrap().layers.iter().any(|layer| layer.name.contains("Assembly")));
-    // The default export is the legacy archive, byte for byte.
-    assert_eq!(s.export_fabrication_archive(&json!({})).unwrap().bytes(), &zip(&s.export_fabrication(&json!({})).unwrap()).unwrap()[..]);
+    // The default export carries the same manifest and deterministic bytes.
+    let default_files = s.export_fabrication(&json!({})).unwrap();
+    let mut expected_default = Manifest::from_outputs(&default_files, false);
+    expected_default.origin_record = Some(expected_origin);
+    assert_eq!(s.export_fabrication_archive(&json!({})).unwrap().bytes(), Archive::with_manifest(&default_files, &expected_default).unwrap().bytes());
 }
 
 /// A saved output recipe with assembly layers stamps `.CreationDate` and `.ProjectId` onto its
@@ -4401,7 +4413,8 @@ fn recipe_drill_setting_covers_the_non_plated_drill_file() {
     assert_eq!(zip.len(), files.len() + 1);
     let member =
         |name: &str, contents: &str| json!({"name":name,"size_bytes":contents.len(),"sha256":format!("{:x}", Sha256::digest(contents.as_bytes()))});
-    let manifest = |files: Vec<Value>| json!({"generator_version":env!("CARGO_PKG_VERSION"),"selected_outputs":true,"files":files});
+    let expected_origin = view(&session).placement_origin().unwrap().record();
+    let manifest = |files: Vec<Value>| json!({"generator_version":env!("CARGO_PKG_VERSION"),"selected_outputs":true,"origin_record":expected_origin,"files":files});
     let (mut reported_members, mut archived_members) = (Vec::new(), Vec::new());
     for (index, file) in files.iter().enumerate() {
         let name = file["name"].as_str().unwrap();

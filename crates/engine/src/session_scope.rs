@@ -136,6 +136,7 @@ pub fn is_read_command(id: &str) -> bool {
             | board::specctra::EXPORT_SPECCTRA_DSN
             | board::fabrication::ipc2581::EXPORT_IPC2581
             | board::fabrication::review::connectivity::CHECK_CONNECTIVITY
+            | crate::CHECK_OUTPUT_ORIGINS
             | crate::INSPECT_VARIANTS
             | crate::BOM
             | crate::EXPORT_BOM

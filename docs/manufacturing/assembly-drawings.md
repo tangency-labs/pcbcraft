@@ -2,9 +2,11 @@
 
 `pcb.export_assembly_drawing` draws the addressed board's assembly drawing as one
 vector PDF without editing the project. `execute` returns `file` with the suggested
-`name` (`<project>-Assembly_Drawing.pdf`), `encoding` (`base64`) and `contents`, and
-`sides`, the board sides drawn in page order (`front`, `back`). The caller writes the
-file. The command also runs in a `--read-only` session.
+`name` (`<project>-Assembly_Drawing.pdf`), `encoding` (`base64`) and `contents`,
+`sides`, the board sides drawn in page order (`front`, `back`), and `origin`, the
+recorded coordinate origin (`kind` and `at`, defaulting to `board_origin` at `(0, 0)`,
+or `placement_origin` when requested). The caller writes the file. The command also
+runs in a `--read-only` session.
 
 ## In the editor
 

@@ -9,10 +9,78 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use uuid::Uuid;
 
+pub mod check;
+
+pub use self::check::{CHECK_OUTPUT_ORIGINS, MIXED_ORIGINS_CODE, MixedOriginFinding, OriginCheckReport, OutputOrigin, check_output_origins};
+
 /// Replace the addressed board's placement origin, or restore the built-in one with null.
 pub const SET_PLACEMENT_ORIGIN: &str = "pcb.set_placement_origin";
 /// The saved vocabulary of a placement origin record.
 const FORMAT: &str = "pcbcraft-origin/1";
+
+/// The kind of coordinate origin recorded on a manufacturing output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OriginKind {
+    /// Board coordinate zero (0, 0).
+    BoardOrigin,
+    /// The board's or recipe's placement origin (e.g. outline lower-left or fixed point).
+    PlacementOrigin,
+    /// A drill-file coordinate origin.
+    DrillOrigin,
+    /// Absolute sheet/board coordinate origin.
+    Absolute,
+}
+
+impl OriginKind {
+    /// All serialized spellings of [`OriginKind`].
+    pub const ALL: [&'static str; 4] = ["board_origin", "placement_origin", "drill_origin", "absolute"];
+
+    /// The canonical serialized name of this origin kind.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::BoardOrigin => "board_origin",
+            Self::PlacementOrigin => "placement_origin",
+            Self::DrillOrigin => "drill_origin",
+            Self::Absolute => "absolute",
+        }
+    }
+}
+
+/// Canonical coordinate origin recorded in a manufacturing output's manifest or report.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OriginRecord {
+    /// Which coordinate origin was used.
+    pub kind: OriginKind,
+    /// The origin point in board coordinates (integer nanometres, Y down).
+    pub at: Point,
+}
+
+impl OriginRecord {
+    /// Construct an origin record with the given kind and board point.
+    pub const fn new(kind: OriginKind, at: Point) -> Self {
+        Self { kind, at }
+    }
+
+    /// The canonical board origin at (0, 0).
+    pub const fn board_origin() -> Self {
+        Self { kind: OriginKind::BoardOrigin, at: Point { x_nm: 0, y_nm: 0 } }
+    }
+
+    /// Validate that the recorded origin point lies inside the board coordinate range.
+    pub fn validate(&self) -> Result<(), String> {
+        if !crate::wire::valid_point(&self.at) {
+            return Err("The origin record point must lie inside the board coordinate range.".into());
+        }
+        Ok(())
+    }
+
+    /// Format the origin kind and point in millimetres for human-readable findings.
+    pub(crate) fn describe(self) -> String {
+        format!("{} ({} mm, {} mm)", self.kind.as_str(), super::fabrication::mm(self.at.x_nm, 6), super::fabrication::mm(self.at.y_nm, 6))
+    }
+}
 
 /// Where output coordinates are measured from. Requests and saved files are read through
 /// the same strict path, so both refuse fields an anchor's kind does not use.
@@ -120,6 +188,14 @@ impl Resolved {
     /// The transform from board coordinates to this origin's output frame.
     pub fn frame(self) -> Frame {
         Frame { origin: self.at }
+    }
+
+    /// The canonical origin record for manifests, reports and cross-output origin checks.
+    pub const fn record(self) -> OriginRecord {
+        match self.anchor {
+            Anchor::BoardZero => OriginRecord::board_origin(),
+            Anchor::OutlineLowerLeft | Anchor::Point { .. } => OriginRecord::new(OriginKind::PlacementOrigin, self.at),
+        }
     }
 }
 
@@ -234,6 +310,20 @@ impl<'a> BoardView<'a> {
         };
         Ok(Resolved { anchor, source, at, axes: "x_right_y_up" })
     }
+}
+
+/// JSON Schema for one canonical [`OriginRecord`].
+pub(crate) fn record_schema() -> Value {
+    let coordinate = json!({"type":"integer","minimum":-crate::schematic::MAX_CENTER_NM,"maximum":crate::schematic::MAX_CENTER_NM});
+    json!({
+        "type":"object",
+        "properties":{
+            "kind":{"type":"string","enum":OriginKind::ALL},
+            "at":{"type":"object","properties":{"x_nm":coordinate,"y_nm":coordinate},"required":["x_nm","y_nm"],"additionalProperties":false}
+        },
+        "required":["kind","at"],
+        "additionalProperties":false
+    })
 }
 
 /// The shared catalog accepts one anchor object or null.

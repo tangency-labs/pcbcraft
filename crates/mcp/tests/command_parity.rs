@@ -862,6 +862,11 @@ fn board_cases(coverage: &mut Coverage) {
                 EditReport("outline_corners"),
                 json!({"drawing":drawing,"style":"chamfer","size_nm":2_000_000,"corners":[0],"expected_revision":null}),
             ),
+            (
+                "pcb.check_output_origins",
+                Payload("origin_check"),
+                json!({"outputs":[{"name":"placement.csv","origin":{"kind":"board_origin","at":{"x_nm":0,"y_nm":0}}}]}),
+            ),
             ("pcb.export_assembly_drawing", Payload("file"), json!({})),
             ("pcb.export_fabrication", Payload("fabrication"), json!({})),
             ("pcb.export_ipc2581", Payload("ipc2581"), json!({})),

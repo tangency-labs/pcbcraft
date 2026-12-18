@@ -9,6 +9,7 @@ use crate::{
     Command, CommandError, Param, ParamKind, Session,
     board::{
         fabrication::file_part,
+        origin::OriginRecord,
         placed_point,
         setup::{LayerPurpose, Side},
         view::{BoardView, FootprintView},
@@ -31,7 +32,7 @@ pub const EXPORT_ASSEMBLY_DRAWING: &str = "pcb.export_assembly_drawing";
 pub(crate) const COMMAND: Command = Command {
     id: EXPORT_ASSEMBLY_DRAWING,
     title: "Generate Assembly Drawing",
-    summary: "Draw a board's assembly drawing as one vector PDF without editing the project. It has one page per side with placed parts, top first: the closed Board Outline, that side's footprint fabrication outlines, each part's reference designator at its footprint's assembly label position as searchable text (at the origin, along the part's rotation, for a placement without a pinned definition), and the paths of an optional User layer as notes. The bottom page is the view from below, mirrored left to right, and its title says so. Refused without a closed Board Outline, without placed parts, or when placed parts have duplicate references. Returns the suggested file name, its base64 contents and the sides drawn; the caller writes the file.",
+    summary: "Draw a board's assembly drawing as one vector PDF without editing the project. It has one page per side with placed parts, top first: the closed Board Outline, that side's footprint fabrication outlines, each part's reference designator at its footprint's assembly label position as searchable text (at the origin, along the part's rotation, for a placement without a pinned definition), and the paths of an optional User layer as notes. The bottom page is the view from below, mirrored left to right, and its title says so. Refused without a closed Board Outline, without placed parts, or when placed parts have duplicate references. Returns the suggested file name, its base64 contents, the sides drawn and the recorded coordinate origin; the caller writes the file.",
     params: &[
         crate::BOARD,
         Param {
@@ -39,6 +40,12 @@ pub(crate) const COMMAND: Command = Command {
             required: false,
             summary: "User layer UUID from inspection whose drawings are printed on every page as assembly notes",
             kind: ParamKind::DrawingId,
+        },
+        Param {
+            name: "origin",
+            required: false,
+            summary: "Coordinate origin to record for the drawing: board_origin (default) or placement_origin (the board's placement origin)",
+            kind: ParamKind::AssemblyDrawingOrigin,
         },
     ],
 };
@@ -62,6 +69,8 @@ pub struct AssemblyDrawing {
     pub name: String,
     /// The sides drawn, one page each, in page order.
     pub sides: Vec<Side>,
+    /// The canonical coordinate origin recorded for this drawing.
+    pub origin: OriginRecord,
     /// The PDF document.
     pub bytes: Vec<u8>,
 }
@@ -218,6 +227,12 @@ impl BoardView<'_> {
     /// Refuses a board without a closed Board Outline, without placed parts, or with
     /// ambiguous schematic labels, including footprints pending removal.
     pub fn assembly_drawing(self, notes_layer: Option<Uuid>) -> Result<AssemblyDrawing, CommandError> {
+        self.assembly_drawing_with_origin(notes_layer, OriginRecord::board_origin())
+    }
+
+    /// Draw this board's assembly drawing as one PDF, recording `origin` on the returned drawing.
+    pub fn assembly_drawing_with_origin(self, notes_layer: Option<Uuid>, origin: OriginRecord) -> Result<AssemblyDrawing, CommandError> {
+        origin.validate().map_err(CommandError::InvalidParams)?;
         let notes: Vec<_> = match notes_layer {
             Some(id) if self.layers().iter().any(|layer| layer.id == id && layer.purpose == LayerPurpose::User) => {
                 self.drawings().into_iter().filter(|drawing| drawing.layer == id).map(|drawing| (drawing.points, drawing.closed)).collect()
@@ -299,13 +314,13 @@ impl BoardView<'_> {
         }
         let bookmarks: Vec<_> = titles.iter().map(|title| Bookmark { title, parent: None }).collect();
         let bytes = document.finish(&bookmarks).map_err(pdf)?;
-        Ok(AssemblyDrawing { name: format!("{}-Assembly_Drawing.pdf", file_part(name)), sides, bytes })
+        Ok(AssemblyDrawing { name: format!("{}-Assembly_Drawing.pdf", file_part(name)), sides, origin, bytes })
     }
 }
 
 impl Session {
-    /// Answer [`EXPORT_ASSEMBLY_DRAWING`] for the addressed board with the PDF as base64 and the
-    /// sides drawn. Edits nothing.
+    /// Answer [`EXPORT_ASSEMBLY_DRAWING`] for the addressed board with the PDF as base64, the
+    /// sides drawn and the recorded coordinate origin. Edits nothing.
     pub(crate) fn assembly_drawing_report(&self, params: &Value) -> Result<Value, CommandError> {
         let project = self.open_project()?;
         let target = project.resolve_board(params.get("board").and_then(Value::as_str))?;
@@ -315,9 +330,19 @@ impl Session {
             .map(|value| serde_json::from_value(value.clone()))
             .transpose()
             .map_err(|error| CommandError::InvalidParams(error.to_string()))?;
-        let drawing = view.assembly_drawing(notes)?;
+        let origin = match params.get("origin").and_then(Value::as_str) {
+            None | Some("board_origin") => OriginRecord::board_origin(),
+            Some("placement_origin") => view.placement_origin().map_err(CommandError::Unavailable)?.record(),
+            Some(_) => return Err(CommandError::InvalidParams("`origin` must be board_origin or placement_origin.".into())),
+        };
+        let drawing = view.assembly_drawing_with_origin(notes, origin)?;
         let contents = base64::engine::general_purpose::STANDARD.encode(&drawing.bytes);
-        Ok(json!({"revision": self.revision, "file": {"name": drawing.name, "encoding": "base64", "contents": contents}, "sides": drawing.sides}))
+        Ok(json!({
+            "revision": self.revision,
+            "file": {"name": drawing.name, "encoding": "base64", "contents": contents},
+            "sides": drawing.sides,
+            "origin": drawing.origin,
+        }))
     }
 }
 

@@ -267,6 +267,7 @@ impl CapturedRun {
         let fabrication = view.fabrication_selection(Selection::recipe(recipe, &header, &self.zone_fill), variant)?;
         let mut manifest = Manifest::from_outputs(&fabrication.files, true);
         manifest.variant = variant.map(|build| build.id);
+        manifest.origin_record = Some(fabrication.origin.record());
         let archive = if recipe.content.assembly_layers { Some(super::review_assembly_archive(&fabrication.files, &manifest)?) } else { None };
         let recipe_bytes = serde_json::to_vec(recipe).map_err(|error| error.to_string())?;
         let record = RunRecord {

@@ -5,7 +5,10 @@ mod gerber;
 pub(super) mod test_netlist;
 
 use super::{Artifact, MACHINING_HEADER, Manifest, NPTH_MACHINING_SUFFIX, PTH_MACHINING_SUFFIX, via_schedule};
-use crate::{board::finished_hole::FinishedHole, schematic::Point};
+use crate::{
+    board::{finished_hole::FinishedHole, origin::OriginRecord},
+    schematic::Point,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::{Cursor, Read},
@@ -182,6 +185,8 @@ pub struct Package {
     pub generator_version: String,
     /// The package came from explicitly selected outputs, so the default file set is optional.
     pub selected_outputs: bool,
+    /// Canonical coordinate origin recorded in `manifest.json`, when present.
+    pub origin_record: Option<OriginRecord>,
     pub layers: Vec<Layer>,
     pub findings: Vec<Finding>,
     pub bounds: Option<[Point; 2]>,
@@ -228,6 +233,9 @@ impl Package {
             }
         }
         let manifest = manifest.ok_or("This ZIP has no PCBcraft fabrication manifest.")?;
+        if let Some(origin_record) = manifest.origin_record {
+            origin_record.validate()?;
+        }
         if manifest.files.len() != members.len() || members.is_empty() {
             return Err("Fabrication manifest and ZIP member lists differ.".into());
         }
@@ -318,7 +326,14 @@ impl Package {
         let bounds = layers.iter().flat_map(|layer| layer.marks.iter().map(Mark::bounds)).reduce(merge_bounds);
         let mut findings = preflight(&layers, manifest.selected_outputs);
         findings.extend(unverified);
-        Ok(Self { generator_version: manifest.generator_version, selected_outputs: manifest.selected_outputs, layers, findings, bounds })
+        Ok(Self {
+            generator_version: manifest.generator_version,
+            selected_outputs: manifest.selected_outputs,
+            origin_record: manifest.origin_record,
+            layers,
+            findings,
+            bounds,
+        })
     }
 }
 
