@@ -1061,13 +1061,19 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     // with BOM-only parts.
     let bom_parts_format = project.format == BOM_PARTS_PROJECT_FORMAT;
     let page_reference_format = project.format == PAGE_REFERENCE_PROJECT_FORMAT;
+    let class_thermal_format = project.format == CLASS_THERMAL_PROJECT_FORMAT;
+    let alternates_format = project.format == ALTERNATES_PROJECT_FORMAT;
+    // Checked first, so an earlier header names BOM-only parts or alternates rather than a later rule.
+    match (bom_parts_format, project.components.iter().any(|part| part.bom_parts.is_some())) {
+        (false, true) => return Err(format!("{ENTRY_POINT}: BOM-only parts require {BOM_PARTS_PROJECT_FORMAT}.")),
+        (true, false) => return Err(format!("{ENTRY_POINT}: {BOM_PARTS_PROJECT_FORMAT} holds BOM-only parts, and that format requires them.")),
+        _ => {}
+    }
     let page_references = match (page_reference_format, bom_parts_format, project.page_references.take()) {
         (true, _, Some(settings)) | (_, true, Some(settings)) => Some(settings.validate().map_err(|error| format!("{ENTRY_POINT}: {error}."))?),
         (false, _, None) => None,
         (required, _, _) => check_project_field(&project.format, "page_references", required, !required).map(|()| None)?,
     };
-    let class_thermal_format = project.format == CLASS_THERMAL_PROJECT_FORMAT;
-    let alternates_format = project.format == ALTERNATES_PROJECT_FORMAT;
     let variable_format =
         bom_parts_format || page_reference_format || alternates_format || class_thermal_format || project.format == VARIABLE_NET_PROJECT_FORMAT;
     let setup_format = match (project.format.as_str(), project.simulation_setup) {
@@ -1081,12 +1087,6 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         (format, Some(_)) => return Err(format!("{ENTRY_POINT}: simulation_setup not allowed in {format}.")),
         (_, None) => false,
     };
-    // Checked first, so an earlier header names BOM-only parts or alternates rather than a later rule.
-    match (bom_parts_format, project.components.iter().any(|part| part.bom_parts.is_some())) {
-        (false, true) => return Err(format!("{ENTRY_POINT}: BOM-only parts require {BOM_PARTS_PROJECT_FORMAT}.")),
-        (true, false) => return Err(format!("{ENTRY_POINT}: {BOM_PARTS_PROJECT_FORMAT} holds BOM-only parts, and that format requires them.")),
-        _ => {}
-    }
     match (alternates_format, project.components.iter().any(|part| part.alternates.is_some())) {
         (false, true) if !page_reference_format && !bom_parts_format => {
             return Err(format!("{ENTRY_POINT}: Alternate parts require {ALTERNATES_PROJECT_FORMAT}."));

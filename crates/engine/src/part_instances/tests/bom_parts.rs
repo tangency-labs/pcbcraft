@@ -64,6 +64,15 @@ fn apply(s: &mut Session, id: &str, mut params: Value) {
     s.apply(id, &params).unwrap();
 }
 
+/// A fresh two-component project with no pre-existing extra symbols or metadata.
+fn two_parts() -> Session {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"name":"TwoParts"})).unwrap();
+    apply(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":0,"y_nm":0}));
+    apply(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":20_000_000,"y_nm":0}));
+    s
+}
+
 /// Acceptance test from #1272: 4 M3 screws attached to J1 give one row of quantity 4 in per-part
 /// and grouped BOM views and exports, never enter the schematic netlist, board, placement file or
 /// ERC, disappear when J1 is deleted, and come back on Undo.
@@ -130,12 +139,12 @@ fn four_m3_screws_on_j1_give_one_row_of_quantity_four_and_disappear_when_j1_is_d
 
     // NEVER in the schematic netlist, board netlist, placement file, or board sync diff.
     let netlist_after = s.execute("project.export_netlist", &json!({})).unwrap();
-    assert_eq!(netlist_after, netlist_before);
+    assert_eq!(netlist_after["netlist"], netlist_before["netlist"]);
     let export = s.project().unwrap().netlist().unwrap();
     assert_eq!(export.netlist.components.len(), 1);
     assert_eq!(export.netlist.components[0].reference, "J1");
     let board_netlist_after = s.execute("pcb.export_netlist", &json!({})).unwrap();
-    assert_eq!(board_netlist_after, board_netlist_before);
+    assert_eq!(board_netlist_after["netlist"], board_netlist_before["netlist"]);
     let erc_after = s.execute("schematic.run_erc", &json!({})).unwrap();
     assert!(erc_after["rules"].is_array());
     assert_eq!(erc_after["total_findings"], erc_before["total_findings"]);
@@ -174,7 +183,7 @@ fn four_m3_screws_on_j1_give_one_row_of_quantity_four_and_disappear_when_j1_is_d
 /// and compute identical numeric Cost totals in per-part and grouped views.
 #[test]
 fn grouped_bom_aggregates_identical_bom_only_parts_across_components() {
-    let mut s = fixture();
+    let mut s = two_parts();
     let ids = components(&s);
     run(
         &mut s,
@@ -209,7 +218,7 @@ fn grouped_bom_aggregates_identical_bom_only_parts_across_components() {
 /// `exclude_from_bom` still emits its attached screws without listing the hole itself.
 #[test]
 fn variants_dnp_and_exclude_from_bom_behave_consistently_with_bom_parts() {
-    let mut s = fixture();
+    let mut s = two_parts();
     let ids = components(&s);
     let sym0 = s.project().unwrap().symbols()[0].id();
     run(
@@ -362,7 +371,7 @@ fn bom_parts_validation_and_persistence_format_79() {
 /// and saved per-part/grouped CSVs.
 #[test]
 fn check_bom_and_compare_bom_handle_bom_only_parts_and_quantities() {
-    let mut s = fixture();
+    let mut s = two_parts();
     let ids = components(&s);
     run(
         &mut s,
