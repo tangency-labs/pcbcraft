@@ -1,12 +1,13 @@
-//! Typed decoding of EasyEDA Pro schematic documents: `SYMBOL`, `DEVICE` and `SCH_PAGE`.
+//! Typed decoding of EasyEDA Pro schematic documents: `SYMBOL` and `SCH_PAGE`. `DEVICE`
+//! documents are decoded by [`crate::pcb::device_document`].
 //!
 //! Schematic coordinates are in 0.01 inch units (0.254 mm) with Y pointing down, like the
 //! native canvas; angles are counter-clockwise on screen. A pin's `x`/`y` is its connection
 //! point and its `rotation` points from that point toward the symbol body.
 
+use crate::Error;
 use crate::pcb::{field_number, object, optional_bool, optional_number, optional_string};
 use crate::raw::Document;
-use crate::Error;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 
@@ -27,12 +28,37 @@ pub struct SymbolPin {
 /// A symbol drawing primitive.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SymbolGraphic {
-    Rect { x1: f64, y1: f64, x2: f64, y2: f64, filled: bool },
-    Poly { points: Vec<(f64, f64)>, closed: bool, filled: bool },
-    Circle { x: f64, y: f64, radius: f64, filled: bool },
+    Rect {
+        x1: f64,
+        y1: f64,
+        x2: f64,
+        y2: f64,
+        filled: bool,
+    },
+    Poly {
+        points: Vec<(f64, f64)>,
+        closed: bool,
+        filled: bool,
+    },
+    Circle {
+        x: f64,
+        y: f64,
+        radius: f64,
+        filled: bool,
+    },
     /// A circular arc through three points.
-    Arc { start: (f64, f64), through: (f64, f64), end: (f64, f64) },
-    Text { x: f64, y: f64, rotation: f64, value: String, size: Option<f64> },
+    Arc {
+        start: (f64, f64),
+        through: (f64, f64),
+        end: (f64, f64),
+    },
+    Text {
+        x: f64,
+        y: f64,
+        rotation: f64,
+        value: String,
+        size: Option<f64>,
+    },
 }
 
 /// One part (unit) of a symbol document.
@@ -41,6 +67,8 @@ pub struct SymbolPart {
     pub id: String,
     pub pins: Vec<SymbolPin>,
     pub graphics: Vec<SymbolGraphic>,
+    /// The part's own `ATTR` rows by key: `Designator`, `Symbol`, `Global Net Name`…
+    pub attrs: BTreeMap<String, String>,
     /// Primitive kinds on this part that the decoder does not represent, with counts.
     pub unsupported: BTreeMap<String, usize>,
 }
@@ -66,11 +94,14 @@ pub struct PageComponent {
     pub attrs: BTreeMap<String, String>,
 }
 
+/// One straight wire piece: its start and end points.
+pub type Piece = ((f64, f64), (f64, f64));
+
 /// A wire: straight pieces sharing one `WIRE` group.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PageWire {
     pub id: String,
-    pub pieces: Vec<((f64, f64), (f64, f64))>,
+    pub pieces: Vec<Piece>,
     /// Its `NET` attribute, the net name EasyEDA resolved for it.
     pub net: Option<String>,
 }
@@ -97,16 +128,8 @@ pub struct PageDocument {
     pub unsupported: BTreeMap<String, usize>,
 }
 
-/// A `DEVICE` document's attributes: the designator prefix, name and footprint link.
-#[derive(Debug, Clone, PartialEq)]
-pub struct DeviceDocument {
-    pub uuid: String,
-    pub title: String,
-    pub attributes: BTreeMap<String, String>,
-}
-
 /// The `title` of a document's `META` row, empty when there is none.
-fn meta<'a>(document: &'a Document) -> Option<&'a Map<String, Value>> {
+fn meta(document: &Document) -> Option<&Map<String, Value>> {
     document.rows.iter().find(|row| row.kind == "META").and_then(|row| row.body.as_object())
 }
 
@@ -128,7 +151,7 @@ pub fn symbol_document(document: &Document) -> Result<SymbolDocument, Error> {
         if let Some(index) = parts.iter().position(|part| part.id == id) {
             return index;
         }
-        parts.push(SymbolPart { id: id.to_owned(), pins: Vec::new(), graphics: Vec::new(), unsupported: BTreeMap::new() });
+        parts.push(SymbolPart { id: id.to_owned(), pins: Vec::new(), graphics: Vec::new(), attrs: BTreeMap::new(), unsupported: BTreeMap::new() });
         parts.len() - 1
     };
     // Pin names, numbers and types are `ATTR` rows whose parent is the pin.
@@ -145,7 +168,18 @@ pub fn symbol_document(document: &Document) -> Result<SymbolDocument, Error> {
         }
     }
     for row in &document.rows {
-        if matches!(row.kind.as_str(), "META" | "CANVAS" | "ATTR" | "ELE_PLACEHOLDER" | "PART" | "GROUP" | "OBJ") {
+        if row.kind == "ATTR" {
+            let map = object(&row.body)?;
+            if map.get("parentId").and_then(Value::as_str).unwrap_or_default().is_empty() {
+                let index = part_index(&mut parts, map.get("partId").and_then(Value::as_str).unwrap_or_default());
+                let key = map.get("key").and_then(Value::as_str).unwrap_or_default();
+                if !key.is_empty() {
+                    parts[index].attrs.insert(key.to_owned(), map.get("value").and_then(Value::as_str).unwrap_or_default().to_owned());
+                }
+            }
+            continue;
+        }
+        if row.kind.ends_with("_PLACEHOLDER") || matches!(row.kind.as_str(), "META" | "CANVAS" | "PART" | "GROUP" | "OBJ") {
             continue;
         }
         let map = object(&row.body)?;
@@ -211,18 +245,6 @@ pub fn symbol_document(document: &Document) -> Result<SymbolDocument, Error> {
     Ok(SymbolDocument { uuid: document.uuid.clone(), title, parts })
 }
 
-/// Decode a `DEVICE` document's attributes.
-pub fn device_document(document: &Document) -> DeviceDocument {
-    let map = meta(document);
-    let title = map.and_then(|map| map.get("title")).and_then(Value::as_str).unwrap_or_default().to_owned();
-    let attributes = map
-        .and_then(|map| map.get("attributes"))
-        .and_then(Value::as_object)
-        .map(|attributes| attributes.iter().filter_map(|(key, value)| Some((key.clone(), value.as_str()?.to_owned()))).collect())
-        .unwrap_or_default();
-    DeviceDocument { uuid: document.uuid.clone(), title, attributes }
-}
-
 /// Decode a `SCH_PAGE` document: placed components, wires and free text.
 pub fn page_document(document: &Document) -> Result<PageDocument, Error> {
     let title = meta(document).and_then(|map| map.get("title")).and_then(Value::as_str).unwrap_or_default().to_owned();
@@ -244,7 +266,7 @@ pub fn page_document(document: &Document) -> Result<PageDocument, Error> {
         texts: Vec::new(),
         unsupported: BTreeMap::new(),
     };
-    let mut pieces: BTreeMap<&str, Vec<((f64, f64), (f64, f64))>> = BTreeMap::new();
+    let mut pieces: BTreeMap<&str, Vec<Piece>> = BTreeMap::new();
     for row in document.rows.iter().filter(|row| row.kind == "LINE") {
         let map = object(&row.body)?;
         if let Some(group) = map.get("lineGroup").and_then(Value::as_str).filter(|group| !group.is_empty()) {
@@ -255,7 +277,7 @@ pub fn page_document(document: &Document) -> Result<PageDocument, Error> {
     }
     for row in &document.rows {
         let kind = row.kind.as_str();
-        if matches!(kind, "META" | "CANVAS" | "ATTR" | "ELE_PLACEHOLDER" | "LINE") {
+        if kind.ends_with("_PLACEHOLDER") || matches!(kind, "META" | "CANVAS" | "ATTR" | "LINE") {
             continue;
         }
         let map = object(&row.body)?;
@@ -285,4 +307,89 @@ pub fn page_document(document: &Document) -> Result<PageDocument, Error> {
         }
     }
     Ok(page)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+    use super::*;
+    use crate::read_epru;
+
+    const SYMBOL: &str = concat!(
+        r#"{"type":"DOCHEAD","ticket":1}||{"docType":"SYMBOL","uuid":"sym-res"}|"#,
+        "\n",
+        r#"{"type":"META","ticket":2,"id":"META"}||{"title":"Res"}|"#,
+        "\n",
+        r#"{"type":"PART","ticket":3,"id":"R.1"}||{"BBOX":[-10,-5,10,5],"title":"R.1"}|"#,
+        "\n",
+        r#"{"type":"ATTR","ticket":4,"id":"a0"}||{"partId":"R.1","parentId":"","key":"Global Net Name","value":"GND"}|"#,
+        "\n",
+        r#"{"type":"PIN","ticket":5,"id":"p1"}||{"partId":"R.1","x":-20,"y":0,"length":10,"rotation":0}|"#,
+        "\n",
+        r#"{"type":"ATTR","ticket":6,"id":"a1"}||{"partId":"R.1","parentId":"p1","key":"Pin Number","value":"1"}|"#,
+        "\n",
+        r#"{"type":"ATTR","ticket":7,"id":"a2"}||{"partId":"R.1","parentId":"p1","key":"Pin Name","value":"A"}|"#,
+        "\n",
+        r#"{"type":"RECT","ticket":8,"id":"r"}||{"partId":"R.1","dotX1":-10,"dotY1":5,"dotX2":10,"dotY2":-5,"fillColor":null}|"#,
+        "\n",
+        r#"{"type":"POLY","ticket":9,"id":"q"}||{"partId":"R.1","points":[{"x":0,"y":0},{"x":5,"y":5}],"closed":false}|"#,
+        "\n",
+        r#"{"type":"ELE_PLACEHOLDER","ticket":10,"id":"z"}||[]|"#,
+        "\n",
+        r#"{"type":"IMAGE","ticket":11,"id":"i"}||{"partId":"R.1"}|"#,
+        "\n",
+    );
+
+    #[test]
+    fn symbol_documents_decode_pins_graphics_and_part_attributes() {
+        let project = read_epru(SYMBOL).unwrap();
+        let symbol = symbol_document(&project.documents[0]).unwrap();
+        assert_eq!(symbol.title, "Res");
+        let part = &symbol.parts[0];
+        assert_eq!(part.id, "R.1");
+        assert_eq!(part.attrs.get("Global Net Name").map(String::as_str), Some("GND"));
+        assert_eq!((part.pins[0].number.as_str(), part.pins[0].name.as_str(), part.pins[0].length), ("1", "A", 10.0));
+        assert!(matches!(part.graphics[0], SymbolGraphic::Rect { filled: false, .. }));
+        assert!(matches!(part.graphics[1], SymbolGraphic::Poly { closed: false, .. }));
+        assert_eq!(part.unsupported.get("IMAGE"), Some(&1));
+    }
+
+    #[test]
+    fn page_documents_decode_components_wires_and_text() {
+        let text = concat!(
+            r#"{"type":"DOCHEAD","ticket":1}||{"docType":"SCH_PAGE","uuid":"page"}|"#,
+            "\n",
+            r#"{"type":"META","ticket":2,"id":"META"}||{"title":"Main"}|"#,
+            "\n",
+            r#"{"type":"COMPONENT","ticket":3,"id":"c1"}||{"partId":"R.1","x":100,"y":100,"rotation":90,"isMirror":true}|"#,
+            "\n",
+            r#"{"type":"ATTR","ticket":4,"id":"c1a"}||{"parentId":"c1","key":"Designator","value":"R1"}|"#,
+            "\n",
+            r#"{"type":"WIRE","ticket":5,"id":"w1"}||{}|"#,
+            "\n",
+            r#"{"type":"LINE","ticket":6,"id":"l1"}||{"lineGroup":"w1","startX":0,"startY":0,"endX":10,"endY":0}|"#,
+            "\n",
+            r#"{"type":"ATTR","ticket":7,"id":"w1a"}||{"parentId":"w1","key":"NET","value":"SIG"}|"#,
+            "\n",
+            r#"{"type":"TEXT","ticket":8,"id":"t1"}||{"x":1,"y":2,"value":"note"}|"#,
+            "\n",
+            r#"{"type":"META_PLACEHOLDER","ticket":9,"id":"m"}||[]|"#,
+            "\n",
+            r#"{"type":"RECT","ticket":10,"id":"r1"}||{}|"#,
+            "\n",
+            r#"{"type":"LINE","ticket":11,"id":"l2"}||{"startX":0,"startY":0,"endX":1,"endY":1}|"#,
+            "\n",
+        );
+        let project = read_epru(text).unwrap();
+        let page = page_document(&project.documents[0]).unwrap();
+        assert_eq!(page.title, "Main");
+        let component = &page.components[0];
+        assert_eq!((component.part_id.as_str(), component.rotation, component.mirror), ("R.1", 90.0, true));
+        assert_eq!(component.attrs.get("Designator").map(String::as_str), Some("R1"));
+        assert_eq!(page.wires[0].pieces, vec![((0.0, 0.0), (10.0, 0.0))]);
+        assert_eq!(page.wires[0].net.as_deref(), Some("SIG"));
+        assert_eq!(page.texts[0].value, "note");
+        assert_eq!(page.unsupported.get("RECT"), Some(&1));
+        assert_eq!(page.unsupported.get("LINE"), Some(&1));
+    }
 }

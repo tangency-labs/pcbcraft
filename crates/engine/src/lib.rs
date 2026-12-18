@@ -3355,7 +3355,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: easyeda_import::IMPORT,
         title: "Import EasyEDA Pro Board",
-        summary: "Replace the open project with a new board project converted from an EasyEDA Pro PCB row database (.epru text). Supported pads, tracks, vias, outline, silkscreen and process artwork become native objects; unsupported data is refused with addressed reasons or reported. Undoable. Headless sessions only.",
+        summary: "Replace the open project with a new board project converted from an EasyEDA Pro PCB row database (.epru text), or, when the text has schematic pages and no PCB, a schematic project with one sheet per page. Supported pads, tracks, vias, outline, silkscreen and process artwork, or symbols, wires and power symbols, become native objects; unsupported data is refused with addressed reasons or reported. Undoable. Headless sessions only.",
         params: &[
             NEW_NAME,
             Param { name: "text", kind: ParamKind::EasyedaBoardText, required: true, summary: "The .epru row database UTF-8 text, at most 8 MiB" },

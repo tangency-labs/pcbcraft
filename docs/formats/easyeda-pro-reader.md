@@ -1,4 +1,4 @@
-# EasyEDA Pro board reader and import
+# EasyEDA Pro board and schematic reader and import
 
 `crates/easyeda` (`pcbcraft-easyeda`) reads EasyEDA Pro `.epru` row databases and
 `.epro2` project archives without writing the input. The reader is independent of
@@ -71,6 +71,46 @@ retain their counter-clockwise positive convention.
 - **Deterministic identities**: the import is seeded by the source content and
   record IDs derive from project, kind and record content, so reimporting the same
   source produces the same project identities.
+
+## Schematic import
+
+A file with `SCH_PAGE` documents and no `PCB` document imports as a native schematic
+project, one sheet per page, named after the page. A file with both imports the board
+and reports the schematic pages as left out. Pages, symbols and devices are decoded by
+`pcbcraft_easyeda::sch` (and `pcb::device_document`); the conversion is the engine's
+`easyeda_import::schematic` module, which builds the project in a scratch session through the
+ordinary commands, as the [KiCad schematic import](../schematic/kicad-import.md) does, and
+hands over only the finished project.
+
+- **Frame and units**: schematic coordinates are 0.01 inch (254,000 nm), Y down like the
+  native canvas, angles counter-clockwise on screen. A pin's `x`/`y` is its connection
+  point and its rotation points toward the body (0 right, 90 up, 180 left, 270 down).
+  Each page is shifted as a whole so its top-left content lies 50.8 mm inside the paper.
+- **Symbols**: every `SYMBOL` part a component uses becomes one native symbol in a
+  disposable library source: pins (name, number, `Pin Type`), rectangles, circles,
+  polylines, arcs through three points and single-line text. Closed convex outlines keep
+  their fill. A component names its symbol with its `Symbol` attribute, or by a part id
+  that only one symbol document has. Pins without a number are numbered in file order.
+- **Components**: placed at their origin with the designator from the component or its
+  `DEVICE` (`U?` and other unannotated designators are numbered automatically). Quarter
+  turns and a left-right mirror are imported; a mirror combined with a quarter turn is
+  refused because the order of the two is not known.
+- **Power and net ports**: a one-pin component that names a net, through its own
+  `Global Net Name`, its `Name` or its symbol's `Global Net Name`, becomes a power symbol
+  whose value is the net name, so equal names join across sheets.
+- **Wires**: horizontal and vertical wires, split where another wire ends on them and
+  joined at pins that meet a wire end. A pin under the middle of a wire does not connect,
+  as in EasyEDA. Pins of two parts at one point connect without a wire.
+
+Left out and reported: sheet frames and title blocks (symbols with no pins), page text,
+graphics, images and other page records, symbol primitives with no counterpart, and text
+that is multi-line or longer than 128 characters. Refused: diagonal wires, other than
+quarter-turn rotations, a mirror with a quarter turn, a component with no or an unknown
+symbol, pin numbers the native format cannot hold, and anything the symbol loader refuses.
+
+The connectivity was compared with the file's own geometry on two private multi-page
+projects (72 and 66 nets): every net matched. Those projects are not committed; the tests
+use small synthetic pages.
 
 ## Explicitly reported or refused data
 

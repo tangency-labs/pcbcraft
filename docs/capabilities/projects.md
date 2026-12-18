@@ -127,7 +127,8 @@
   (`project.import_easyeda_board`), `pcbcraft-cli import-easyeda`, desktop Home and
   File import actions, and the live window command `file.import_easyeda`. Supported
   pads, routed copper, outline, silkscreen and process artwork import as a standalone
-  native board with explicit reporting or refusal for unsupported data.
+  native board with explicit reporting or refusal for unsupported data. A file with only
+  schematic pages imports as one sheet per page (symbols, wires, power symbols).
 
 ### Remaining scope
 

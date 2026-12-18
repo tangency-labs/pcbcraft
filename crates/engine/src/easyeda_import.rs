@@ -7,6 +7,7 @@
 //! refused with addressed reasons; non-blocking omissions are listed in [`Report`].
 
 mod geometry;
+mod schematic;
 
 use crate::{
     CommandError, Project, Session,
@@ -45,6 +46,7 @@ pub const IMPORT: &str = "project.import_easyeda_board";
 pub const MAX_TEXT_BYTES: usize = 8 << 20;
 
 const BOARD_REFUSED: &str = "This EasyEDA Pro board can't be imported exactly:";
+const SCHEMATIC_REFUSED: &str = "This EasyEDA Pro schematic can't be imported exactly:";
 const NOT_BLOCKING: &str = "These items don't block the import; they are left out or converted:";
 const NAMED_REFUSALS: usize = 20;
 const LIBRARY_NAME: &str = "easyeda-import";
@@ -114,9 +116,19 @@ impl Refusals {
         self.named.is_empty()
     }
 
+    /// Fail with the refusal error, carrying `report`, when any reason was recorded.
+    fn check(&mut self, header: &str, report: &Report) -> Result<(), CommandError> {
+        if self.is_empty() { Ok(()) } else { Err(std::mem::take(self).into_error_with(header, report)) }
+    }
+
     /// Build the refusal error, appending non-blocking report lines when present.
     fn into_error(self, report: &Report) -> CommandError {
-        let mut lines = vec![BOARD_REFUSED.to_owned()];
+        self.into_error_with(BOARD_REFUSED, report)
+    }
+
+    /// Build the refusal error under `header`, appending non-blocking report lines when present.
+    fn into_error_with(self, header: &str, report: &Report) -> CommandError {
+        let mut lines = vec![header.to_owned()];
         lines.extend(self.named.iter().map(|reason| format!("- {reason}")));
         if !self.more.is_empty() {
             lines.push(format!("- and {} more", self.more.len()));
@@ -201,6 +213,10 @@ fn clip_name(name: &str) -> String {
 
 /// Create the empty native project then convert the decoded EasyEDA project into it.
 fn import_loaded(name: &str, source: &EasyedaProject) -> Result<Imported, CommandError> {
+    let has = |kind: &str| source.documents.iter().any(|document| document.doc_type == kind);
+    if !has("PCB") && has("SCH_PAGE") {
+        return schematic::import(name, source);
+    }
     let mut session = Session::default();
     session.apply("project.new", &serde_json::json!({"name": clip_name(name)}))?;
     let project = session.snapshot().ok_or_else(|| CommandError::NotFound("imported project is missing".into()))?;
@@ -232,6 +248,10 @@ fn convert(mut imported: Imported, source: &EasyedaProject) -> Result<Imported, 
     if !extra.is_empty() {
         imported.report.add("additional EasyEDA PCB documents left out", extra.len());
     }
+    imported.report.add(
+        "EasyEDA schematic pages left out of the board import",
+        source.documents.iter().filter(|document| document.doc_type == "SCH_PAGE").count(),
+    );
     let board_doc =
         pcb::board_document(first).map_err(|error| CommandError::InvalidParams(format!("The EasyEDA PCB document can't be read: {error}")))?;
 

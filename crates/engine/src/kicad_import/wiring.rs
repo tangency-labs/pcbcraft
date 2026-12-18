@@ -10,14 +10,14 @@ use pcbcraft_kicad::Point;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// A straight piece of wire between two distinct points, horizontal or vertical.
-pub(super) type Segment = (Point, Point);
+pub(crate) type Segment = (Point, Point);
 
 /// One native wire to draw: from one point to another through orthogonal bends.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Route {
-    pub(super) from: Point,
-    pub(super) to: Point,
-    pub(super) bends: Vec<Point>,
+pub(crate) struct Route {
+    pub(crate) from: Point,
+    pub(crate) to: Point,
+    pub(crate) bends: Vec<Point>,
 }
 
 /// The straight pieces of KiCad's wires, deduplicated, each ordered from its lesser end.
@@ -25,7 +25,7 @@ pub(super) struct Route {
 /// Native wires can't draw a diagonal piece, so any diagonal piece fails the whole call. The
 /// error lists both ends of every diagonal piece, in file order: wire by wire as the file lists
 /// them, and along each wire from its first point. Zero-length pieces are skipped.
-pub(super) fn segments(wires: &[Vec<Point>]) -> Result<Vec<Segment>, Vec<(Point, Point)>> {
+pub(crate) fn segments(wires: &[Vec<Point>]) -> Result<Vec<Segment>, Vec<(Point, Point)>> {
     let mut out = BTreeSet::new();
     let mut diagonal = Vec::new();
     for wire in wires {
@@ -48,7 +48,7 @@ pub(super) fn segments(wires: &[Vec<Point>]) -> Result<Vec<Segment>, Vec<(Point,
 /// end that does: the pieces connect there in KiCad. Overlapping runs on one line are merged
 /// first, since every point inside them is shared; points are indexed by line, so the work
 /// follows the number of segments and points rather than their product.
-pub(super) fn split(segments: &[Segment], cuts: &BTreeSet<Point>) -> Vec<Segment> {
+pub(crate) fn split(segments: &[Segment], cuts: &BTreeSet<Point>) -> Vec<Segment> {
     let mut on_x: BTreeMap<i64, BTreeSet<i64>> = BTreeMap::new();
     let mut on_y: BTreeMap<i64, BTreeSet<i64>> = BTreeMap::new();
     for p in segments.iter().flat_map(|(a, b)| [*a, *b]).chain(cuts.iter().copied()) {
@@ -98,7 +98,7 @@ fn merged(runs: &mut [(i64, i64)]) -> Vec<(i64, i64)> {
 /// Join pieces into routes. A route ends at every point in `stops` (pins, labels, junction dots
 /// and no-connect marks) and wherever pieces meet other than two at a time; it bends through
 /// the rest. A closed loop with no such point is broken at its least point.
-pub(super) fn plan(pieces: &[Segment], stops: &BTreeSet<Point>) -> Vec<Route> {
+pub(crate) fn plan(pieces: &[Segment], stops: &BTreeSet<Point>) -> Vec<Route> {
     let mut neighbors: BTreeMap<Point, Vec<Point>> = BTreeMap::new();
     for &(a, b) in pieces {
         neighbors.entry(a).or_default().push(b);

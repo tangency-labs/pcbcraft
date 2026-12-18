@@ -1,0 +1,1035 @@
+//! EasyEDA Pro schematic pages as native sheets.
+//!
+//! Each `SCH_PAGE` becomes one sheet. The `SYMBOL` parts its components use become native
+//! `pcbcraft-symbol` documents in a disposable library source, and the sheets are built in a
+//! scratch [`Session`] through the ordinary commands, as the KiCad schematic import does:
+//! placing symbols, setting references, drawing wires and connecting touching pins. The caller
+//! only ever receives the finished project, or a refusal that names what could not be imported
+//! exactly.
+//!
+//! EasyEDA's schematic frame is the native one: units of 0.01 inch, Y down, angles
+//! counter-clockwise on screen, and a pin's `x`/`y` is its connection point. Wires connect
+//! where a wire end meets a pin or another wire's end or interior; a crossing without an end
+//! stays apart. Each page is shifted as a whole so its top-left lies inside the paper.
+
+use super::{Imported, Refusals, Report, clean_label};
+use crate::kicad_import::symbols::{arc, clip, native_id, valid_number};
+use crate::kicad_import::wiring;
+use crate::library::sources::{Kind, LOAD};
+use crate::schematic::legacy_pin_offset;
+use crate::{CONNECT_PINS, CommandError, DRAW_WIRE, MIRROR_SYMBOL, PLACE_SYMBOL, Project, SET_SYMBOL_FIELDS, Session, SheetTarget};
+use pcbcraft_easyeda::Project as EasyedaProject;
+use pcbcraft_easyeda::pcb::{self as pcb_reader, DeviceDocument};
+use pcbcraft_easyeda::sch::{self, PageComponent, PageDocument, SymbolDocument, SymbolGraphic, SymbolPart, SymbolPin};
+use pcbcraft_kicad::Point;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+/// Nanometres per EasyEDA schematic unit (0.01 inch).
+const UNIT_NM: f64 = 254_000.0;
+/// The scratch session's library source registration.
+const SOURCE: &str = "easyeda-schematic-import";
+/// The library identity prefix of the converted symbols.
+const LIBRARY_PREFIX: &str = "easyeda-";
+/// Where a page's top-left content corner is put on the shifted sheet.
+const MARGIN_NM: i64 = 50_800_000;
+/// The stroke used for drawings that name no width.
+const STROKE_NM: i64 = 152_400;
+/// The most placed components this slice imports, for the same reason as the KiCad import.
+const MAX_COMPONENTS: usize = 1000;
+/// The most drawing entries one native symbol unit holds.
+const MAX_DRAWING: usize = 256;
+/// The most points one native polyline holds.
+const MAX_POINTS: usize = 64;
+
+/// One converted symbol part: its native document and where its pins are.
+struct Converted {
+    id: String,
+    text: String,
+    /// `(terminal, symbol-local position in nm)` in the native frame.
+    pins: Vec<(String, (i64, i64))>,
+    /// Whether it is a power symbol, whose placed value names the net.
+    power: bool,
+}
+
+/// Convert EasyEDA nanometres from a schematic unit count.
+fn nm(units: f64) -> i64 {
+    (units * UNIT_NM).round() as i64
+}
+
+/// A native point from EasyEDA units.
+fn native_point(x: f64, y: f64) -> (i64, i64) {
+    (nm(x), nm(y))
+}
+
+/// The pin's body-facing orientation name, or `None` for a rotation off the quarter turns.
+fn orientation(rotation: f64) -> Option<&'static str> {
+    match rotation.rem_euclid(360.0) as i64 {
+        0 => Some("right"),
+        90 => Some("up"),
+        180 => Some("left"),
+        270 => Some("down"),
+        _ => None,
+    }
+}
+
+/// The native electrical type for an EasyEDA `Pin Type`, noting a type with no counterpart.
+fn electrical_type(pin_type: &str, power: bool, report: &mut Report) -> &'static str {
+    if power {
+        return "power_in";
+    }
+    match pin_type.to_ascii_uppercase().as_str() {
+        "IN" | "INPUT" => "input",
+        "OUT" | "OUTPUT" => "output",
+        "BI" | "IO" | "BIDIRECTIONAL" => "bidirectional",
+        "PASSIVE" => "passive",
+        "POWER" => "power_in",
+        "UNDEFINED" | "" => "unspecified",
+        _ => {
+            report.note("pin types with no native counterpart imported as unspecified");
+            "unspecified"
+        }
+    }
+}
+
+/// The reference prefix from a designator such as `U?` or `R12`: its capital letters, `U` when
+/// there are none.
+fn reference_prefix(designator: &str) -> String {
+    let letters: String = designator.chars().filter(char::is_ascii_alphabetic).map(|c| c.to_ascii_uppercase()).take(4).collect();
+    if letters.is_empty() { "U".to_owned() } else { letters }
+}
+
+/// Convert one symbol part into a native symbol document, or say why it can't be.
+fn convert_part(
+    document: &SymbolDocument,
+    part: &SymbolPart,
+    designator: &str,
+    power: bool,
+    id: String,
+    report: &mut Report,
+) -> Result<Converted, String> {
+    let reach = crate::library::MAX_DRAWING_NM;
+    let within =
+        |points: &[(i64, i64)]| points.iter().all(|(x, y)| x.unsigned_abs() <= reach.unsigned_abs() && y.unsigned_abs() <= reach.unsigned_abs());
+    let single = part.pins.len() == 1;
+    let mut terminals = Vec::new();
+    let mut pins_json = Vec::new();
+    let mut pins = Vec::new();
+    let mut numbers = BTreeSet::new();
+    let mut exact = false;
+    let mut shared = false;
+    let mut positions = BTreeSet::new();
+    let mut spare = (1..).map(|n: u32| n.to_string()).filter(|n| !part.pins.iter().any(|pin| &pin.number == n));
+    for pin in &part.pins {
+        let number = if pin.number.is_empty() {
+            if !single {
+                report.note("pins without a number numbered in file order");
+            }
+            spare.next().unwrap_or_default()
+        } else {
+            pin.number.clone()
+        };
+        if !valid_number(&number) {
+            return Err(format!("pin number `{}` isn't 1 to 8 letters, digits, +, - or _", number.chars().take(16).collect::<String>()));
+        }
+        if !numbers.insert(number.clone()) {
+            return Err(format!("pin number {number} appears twice"));
+        }
+        let at = native_point(pin.x, pin.y);
+        if !within(&[at]) {
+            return Err(format!("pin {number} is more than {} mm from the symbol's origin", reach / 1_000_000));
+        }
+        exact |= !legacy_pin_offset(at.0, at.1);
+        shared |= !positions.insert(at);
+        let mut saved = json!({"terminal": number, "at_nm": [at.0, at.1]});
+        if let Some(appearance) = appearance(pin, at, report) {
+            saved["appearance"] = appearance;
+        }
+        pins_json.push(saved);
+        let mut terminal = json!({"id": number, "electrical_type": electrical_type(&pin.pin_type, power, report)});
+        if let Some(name) = clip(&pin.name, 32) {
+            terminal["name"] = json!(name);
+        }
+        terminals.push(terminal);
+        pins.push((number, at));
+    }
+    let mut drawing = Vec::new();
+    for graphic in &part.graphics {
+        if drawing.len() >= MAX_DRAWING {
+            report.note("symbol drawing beyond 256 strokes per unit left out");
+            break;
+        }
+        if let Some(entry) = graphic_entry(graphic, &within, report) {
+            drawing.push(entry);
+        }
+    }
+    for (kind, count) in &part.unsupported {
+        report.add(&format!("EasyEDA symbol primitives of type {kind:?} left out"), *count);
+    }
+    let title = clip(&document.title, 64).unwrap_or_else(|| id.clone());
+    let mut doc = json!({
+        "format": match (shared, exact) {
+            (true, _) => crate::library::SYMBOL_FORMAT_V7,
+            (_, true) => crate::library::SYMBOL_FORMAT_V6,
+            _ => crate::library::SYMBOL_FORMAT_V4,
+        },
+        "id": id,
+        "revision": 1,
+        "name": title,
+        "reference_prefix": reference_prefix(designator),
+        "default_value": title,
+        "terminals": terminals,
+        "units": [{"id": "a", "drawing": drawing, "pins": pins_json}],
+    });
+    if power {
+        let Some((terminal, _)) = pins.first() else { return Err("a power symbol needs a pin".into()) };
+        doc["behavior"] = json!({"type": "power", "terminal": terminal});
+    }
+    Ok(Converted { id, text: doc.to_string(), pins, power })
+}
+
+/// How a pin's lead is drawn, from the connection point toward the body.
+fn appearance(pin: &SymbolPin, at: (i64, i64), report: &mut Report) -> Option<Value> {
+    let length = nm(pin.length);
+    if length == 0 {
+        return None;
+    }
+    let Some(orientation) = orientation(pin.rotation) else {
+        report.note("pin leads at other than a quarter turn drawn without their lead");
+        return None;
+    };
+    if !(100_000..=100_000_000).contains(&length) || at.0.abs() > crate::library::MAX_DRAWING_NM || at.1.abs() > crate::library::MAX_DRAWING_NM {
+        report.note("pin leads shorter than 0.1 mm or reaching beyond 100 mm drawn without their lead");
+        return None;
+    }
+    Some(json!({
+        "orientation": orientation,
+        "length_nm": length,
+        "style": "line",
+        "show_name": !pin.name.is_empty(),
+        "show_number": !pin.number.is_empty(),
+        "name_height_nm": 1_000_000,
+        "number_height_nm": 1_000_000,
+        "name_offset_nm": 508_000,
+    }))
+}
+
+/// Whether every point lies within a symbol's reach.
+type Within<'a> = &'a dyn Fn(&[(i64, i64)]) -> bool;
+
+/// A symbol drawing primitive as a native entry, or `None` with a note when it can't be held.
+fn graphic_entry(graphic: &SymbolGraphic, within: Within<'_>, report: &mut Report) -> Option<Value> {
+    let entry =
+        |geometry: Value, fill: &str| Some(json!({"type": "graphic", "graphic": {"geometry": geometry, "stroke_nm": STROKE_NM, "fill": fill}}));
+    let point = |(x, y): (i64, i64)| json!({"x_nm": x, "y_nm": y});
+    let fill = |filled: bool| if filled { "background" } else { "none" };
+    match graphic {
+        SymbolGraphic::Rect { x1, y1, x2, y2, filled } => {
+            let (a, b) = (native_point(*x1, *y1), native_point(*x2, *y2));
+            if !within(&[a, b]) || a.0 == b.0 || a.1 == b.1 {
+                report.note("symbol drawings that are empty or beyond 100 mm left out");
+                return None;
+            }
+            entry(json!({"type": "rectangle", "min": point((a.0.min(b.0), a.1.min(b.1))), "max": point((a.0.max(b.0), a.1.max(b.1)))}), fill(*filled))
+        }
+        SymbolGraphic::Circle { x, y, radius, filled } => {
+            let (c, r) = (native_point(*x, *y), nm(*radius));
+            if r <= 0 || !within(&[(c.0 - r, c.1 - r), (c.0 + r, c.1 + r)]) {
+                report.note("symbol drawings that are empty or beyond 100 mm left out");
+                return None;
+            }
+            entry(json!({"type": "circle", "center": point(c), "radius_nm": r}), fill(*filled))
+        }
+        SymbolGraphic::Poly { points, closed, filled } => {
+            let mut points: Vec<(i64, i64)> = points.iter().map(|(x, y)| native_point(*x, *y)).collect();
+            points.dedup();
+            let mut closed = *closed;
+            if points.len() > 1 && points.first() == points.last() {
+                points.pop();
+                closed = true;
+            }
+            if points.len() < 2 || points.len() > MAX_POINTS || !within(&points) {
+                report.note("symbol drawings that are empty, beyond 100 mm or with more than 64 points left out");
+                return None;
+            }
+            closed &= points.len() >= 3;
+            let fill = if closed && *filled && convex(&points) {
+                "background"
+            } else {
+                if closed && *filled {
+                    report.note("fills of symbol outlines that aren't convex left out");
+                }
+                "none"
+            };
+            entry(json!({"type": "polyline", "points": points.iter().copied().map(point).collect::<Vec<_>>(), "closed": closed}), fill)
+        }
+        SymbolGraphic::Arc { start, through, end } => {
+            let (a, m, b) = (native_point(start.0, start.1), native_point(through.0, through.1), native_point(end.0, end.1));
+            match arc(a, m, b, crate::library::MAX_DRAWING_NM) {
+                Some((center, radius, start_degrees, sweep_degrees))
+                    if within(&[(center.0 - radius, center.1 - radius), (center.0 + radius, center.1 + radius)]) =>
+                {
+                    entry(
+                        json!({"type": "arc", "center": point(center), "radius_nm": radius, "start_degrees": start_degrees, "sweep_degrees": sweep_degrees}),
+                        "none",
+                    )
+                }
+                _ if within(&[a, b]) && a != b => {
+                    report.note("symbol arcs too flat to draw as arcs drawn as lines");
+                    entry(json!({"type": "line", "from": point(a), "to": point(b)}), "none")
+                }
+                _ => {
+                    report.note("symbol drawings that are empty or beyond 100 mm left out");
+                    None
+                }
+            }
+        }
+        SymbolGraphic::Text { x, y, value, .. } => {
+            let at = native_point(*x, *y);
+            let printable = !value.is_empty() && value.chars().count() <= 128 && !value.chars().any(char::is_control);
+            if !printable || !within(&[at]) {
+                report.note("symbol texts that are multi-line, longer than 128 characters or beyond 100 mm left out");
+                return None;
+            }
+            entry(json!({"type": "text", "at": point(at), "text": value, "height_nm": 1_270_000, "rotation": 0, "align": "start"}), "none")
+        }
+    }
+}
+
+/// Whether a closed outline turns the same way at every corner, so the native renderer can fill it.
+fn convex(points: &[(i64, i64)]) -> bool {
+    let n = points.len();
+    let mut sign = 0i128;
+    for i in 0..n {
+        let (a, b, c) = (points[i], points[(i + 1) % n], points[(i + 2) % n]);
+        let cross = i128::from(b.0 - a.0) * i128::from(c.1 - b.1) - i128::from(b.1 - a.1) * i128::from(c.0 - b.0);
+        if cross != 0 {
+            if sign != 0 && cross.signum() != sign {
+                return false;
+            }
+            sign = cross.signum();
+        }
+    }
+    sign != 0
+}
+
+/// A wire polyline end or pin position, in native nanometres.
+fn point_of(x: f64, y: f64, shift: (i64, i64)) -> Point {
+    let (x, y) = native_point(x, y);
+    Point { x_nm: x + shift.0, y_nm: y + shift.1 }
+}
+
+/// A turned and mirrored pin position, as EasyEDA places it: mirrored left to right first,
+/// then turned counter-clockwise on screen by `rotation` degrees.
+fn pose(at: (i64, i64), rotation: i64, mirror: bool) -> (i64, i64) {
+    let (x, y) = if mirror { (-at.0, at.1) } else { at };
+    match rotation {
+        90 => (y, -x),
+        180 => (-x, -y),
+        270 => (-y, x),
+        _ => (x, y),
+    }
+}
+
+/// One page component placed on a sheet.
+struct Placed {
+    symbol: u64,
+    power: bool,
+    pins: Vec<(String, Point)>,
+}
+
+/// The scratch session and the sheet being built.
+struct Builder {
+    session: Session,
+    sheet: SheetTarget,
+    library: String,
+    high: u64,
+    digests: BTreeMap<String, Value>,
+}
+
+/// Wrap a command error with what the import was doing.
+fn step(what: &str) -> impl Fn(CommandError) -> CommandError + '_ {
+    move |error| CommandError::InvalidParams(format!("{what}: {error}"))
+}
+
+/// The item a command just added, given the highest ordinal before it ran.
+fn newest<T>(items: &[T], ordinal: impl Fn(&T) -> u64, before: u64) -> Option<&T> {
+    items.iter().filter(|item| ordinal(item) > before).max_by_key(|item| ordinal(item))
+}
+
+impl Builder {
+    /// Run one project command at the current revision, scoped to the sheet being built.
+    fn apply(&mut self, id: &str, mut params: Value, what: &str) -> Result<(), CommandError> {
+        params["expected_revision"] = json!(self.session.revision());
+        if crate::sheets::scoped_command(id) {
+            params["sheet"] = json!(self.sheet.id());
+        }
+        self.high = self.session.project().map_or(0, Project::highest_id);
+        self.session.apply(id, &params).map(|_| ()).map_err(step(what))
+    }
+
+    /// The project projected onto the sheet being built.
+    fn project(&self) -> Result<Arc<Project>, CommandError> {
+        let project = self.session.snapshot().ok_or_else(|| CommandError::InvalidParams("the imported project is missing".into()))?;
+        project.for_sheet(self.sheet).map(Arc::new).ok_or_else(|| CommandError::InvalidParams("the imported sheet is missing".into()))
+    }
+}
+
+/// Import the schematic pages of an EasyEDA project as a new native project.
+pub(super) fn import(name: &str, source: &EasyedaProject) -> Result<Imported, CommandError> {
+    let mut report = Report::default();
+    let mut refusals = Refusals::default();
+    let mut symbols = BTreeMap::<String, SymbolDocument>::new();
+    let mut devices = BTreeMap::<String, DeviceDocument>::new();
+    let mut pages = Vec::<PageDocument>::new();
+    for document in &source.documents {
+        match document.doc_type.as_str() {
+            "SYMBOL" => match sch::symbol_document(document) {
+                Ok(symbol) => {
+                    symbols.insert(symbol.uuid.clone(), symbol);
+                }
+                Err(error) => refusals.add(format!("symbol {}: {error}", document.uuid)),
+            },
+            "DEVICE" => {
+                if let Ok(device) = pcb_reader::device_document(document) {
+                    devices.insert(device.uuid.clone(), device);
+                }
+            }
+            "SCH_PAGE" => match sch::page_document(document) {
+                Ok(page) => pages.push(page),
+                Err(error) => refusals.add(format!("schematic page {}: {error}", document.uuid)),
+            },
+            "PCB" | "FOOTPRINT" => {}
+            "SCH" | "BLOB" | "PANEL" | "PANEL_LIB" | "CBB" => {}
+            other => report.note(&format!("EasyEDA documents of type {other:?} left out")),
+        }
+    }
+    refusals.check(super::SCHEMATIC_REFUSED, &report)?;
+    if pages.is_empty() {
+        return Err(CommandError::InvalidParams("The EasyEDA Pro project contains no schematic page.".into()));
+    }
+    if pages.iter().map(|page| page.components.len()).sum::<usize>() > MAX_COMPONENTS {
+        return Err(CommandError::CapExceeded(format!("This EasyEDA schematic has more than {MAX_COMPONENTS} components.")));
+    }
+    if source.documents.iter().any(|document| document.doc_type == "PCB") {
+        report.note("EasyEDA PCB document left out of the schematic import");
+    }
+
+    let mut by_part = BTreeMap::<String, Vec<String>>::new();
+    for symbol in symbols.values() {
+        for part in &symbol.parts {
+            by_part.entry(part.id.clone()).or_default().push(symbol.uuid.clone());
+        }
+    }
+    // Convert each distinct symbol part that a placed component uses.
+    let mut converted = BTreeMap::<(String, String), Converted>::new();
+    for page in &pages {
+        for component in &page.components {
+            let Some(symbol_uuid) = symbol_uuid(component, &by_part) else {
+                refusals.add(format!(
+                    "component {} on page {:?} names no symbol, and no single symbol has part {}",
+                    component.id, page.title, component.part_id
+                ));
+                continue;
+            };
+            let key = variant_key(&symbol_uuid, component, part_of(&symbols, &symbol_uuid, component));
+            if converted.contains_key(&key) {
+                continue;
+            }
+            let Some(document) = symbols.get(&symbol_uuid) else {
+                refusals.add(format!("component {} on page {:?}: symbol {symbol_uuid} is missing", component.id, page.title));
+                continue;
+            };
+            let Some(part) = document.parts.iter().find(|part| part.id == component.part_id) else {
+                refusals.add(format!(
+                    "component {} on page {:?}: part {} is missing from symbol {:?}",
+                    component.id, page.title, component.part_id, document.title
+                ));
+                continue;
+            };
+            if part.pins.is_empty() {
+                continue;
+            }
+            let designator = designator_of(component, &devices);
+            let power = names_net(component, Some(part)) && part.pins.len() == 1;
+            let id =
+                format!("{}-{}", native_id(&document.title), &digest_hex(&[&symbol_uuid, &component.part_id, if power { "p" } else { "s" }])[..8]);
+            match convert_part(document, part, &designator, power, id, &mut report) {
+                Ok(symbol) => {
+                    converted.insert(key, symbol);
+                }
+                Err(why) => refusals.add(format!("symbol `{}`: {why}", document.title)),
+            }
+        }
+    }
+    refusals.check(super::SCHEMATIC_REFUSED, &report)?;
+
+    let mut builder = start(name, &converted)?;
+    let mut references = BTreeSet::new();
+    let mut targets = Vec::new();
+    for (index, page) in pages.iter().enumerate() {
+        builder.open_sheet(index, &clean_label(&page.title, &format!("Page {}", index + 1)))?;
+        targets.push(builder.sheet);
+    }
+    let shifts: Vec<(i64, i64)> = pages.iter().map(page_shift).collect();
+    // Annotated components go first on every sheet, each given its designator at once, so an
+    // automatic reference given to a later one can never hold a designator another still wants.
+    let mut placed: Vec<Vec<Placed>> = pages.iter().map(|_| Vec::new()).collect();
+    for annotated_pass in [true, false] {
+        for (index, page) in pages.iter().enumerate() {
+            builder.sheet = targets[index];
+            let context = Context { converted: &converted, by_part: &by_part, devices: &devices, symbols: &symbols, shift: shifts[index] };
+            let more = place_components(&mut builder, page, &context, annotated_pass, &mut references, &mut refusals, &mut report)?;
+            placed[index].extend(more);
+        }
+    }
+    for (index, page) in pages.iter().enumerate() {
+        builder.sheet = targets[index];
+        wire_page(&mut builder, page, &placed[index], shifts[index], &mut refusals, &mut report)?;
+    }
+    refusals.check(super::SCHEMATIC_REFUSED, &report)?;
+    let project = builder.session.snapshot().ok_or_else(|| CommandError::NotFound("imported project is missing".into()))?;
+    Ok(Imported { project, report })
+}
+
+/// The symbol document a component uses: the one its `Symbol` attribute names, else the one
+/// symbol document that has a part with the component's part id.
+fn symbol_uuid(component: &PageComponent, by_part: &BTreeMap<String, Vec<String>>) -> Option<String> {
+    if let Some(uuid) = component.attrs.get("Symbol").filter(|uuid| !uuid.is_empty()) {
+        return Some(uuid.clone());
+    }
+    match by_part.get(&component.part_id).map(Vec::as_slice) {
+        Some([only]) => Some(only.clone()),
+        _ => None,
+    }
+}
+
+/// The key a converted symbol part is kept under: a component naming a net uses the part as a
+/// power symbol, so the same part used without a net name converts separately.
+fn variant_key(symbol_uuid: &str, component: &PageComponent, part: Option<&SymbolPart>) -> (String, String) {
+    (symbol_uuid.to_owned(), format!("{}{}", component.part_id, if names_net(component, part) { "#net" } else { "" }))
+}
+
+/// The part of a symbol document a component uses.
+fn part_of<'a>(symbols: &'a BTreeMap<String, SymbolDocument>, uuid: &str, component: &PageComponent) -> Option<&'a SymbolPart> {
+    symbols.get(uuid)?.parts.iter().find(|part| part.id == component.part_id)
+}
+
+/// The loader's reason for refusing `file` in this import's source, from `library.list_sources`,
+/// which lists each source's problems as `file: reason` lines.
+fn loader_problem(list: &Value, file: &str) -> Option<String> {
+    let prefix = format!("{file}: ");
+    list.as_array()?
+        .iter()
+        .filter(|entry| entry["source"] == SOURCE)
+        .flat_map(|entry| entry["problems"].as_array().into_iter().flatten())
+        .filter_map(Value::as_str)
+        .find_map(|problem| problem.strip_prefix(&prefix).map(str::to_owned))
+}
+
+/// SHA-256 of the parts, in lowercase hexadecimal.
+fn digest_hex(parts: &[&str]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    for part in parts {
+        hasher.update(part.as_bytes());
+        hasher.update([0]);
+    }
+    format!("{:x}", hasher.finalize())
+}
+
+/// A component's designator: its own `Designator` attribute, else its device's.
+fn designator_of(component: &PageComponent, devices: &BTreeMap<String, DeviceDocument>) -> String {
+    component
+        .attrs
+        .get("Designator")
+        .filter(|designator| !designator.is_empty())
+        .or_else(|| component.attrs.get("Device").and_then(|device| devices.get(device)).and_then(|device| device.attributes.get("Designator")))
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// A scratch session holding a new project and the converted symbols as one library source.
+fn start(name: &str, converted: &BTreeMap<(String, String), Converted>) -> Result<Builder, CommandError> {
+    let mut session = Session::default();
+    let title = clip(name, 64).unwrap_or_else(|| "Imported".to_owned());
+    session.apply("project.new", &json!({"name": title})).map_err(step("creating the project"))?;
+    let mut documents: BTreeMap<String, String> =
+        converted.values().map(|symbol| (format!("symbols/{}.json", symbol.id), symbol.text.clone())).collect();
+    let mut digest_input: Vec<&str> = Vec::new();
+    for (path, text) in &documents {
+        digest_input.push(path);
+        digest_input.push(text);
+    }
+    let library = format!("{LIBRARY_PREFIX}{}", &digest_hex(&digest_input)[..16]);
+    documents.insert(
+        "library.json".to_owned(),
+        json!({"format": "pcbcraft-library/1", "id": library, "name": "Imported from EasyEDA", "license": "NOASSERTION"}).to_string(),
+    );
+    session.execute(LOAD, &json!({"source": SOURCE, "documents": documents})).map_err(step("loading the converted symbols"))?;
+    let digests: BTreeMap<String, Value> = session
+        .libraries()
+        .search("", Some(Kind::Symbol))
+        .into_iter()
+        .filter(|(source, _)| *source == SOURCE)
+        .filter_map(|(_, entry)| {
+            let inspected = entry.inspect();
+            Some((inspected["key"]["id"].as_str()?.to_owned(), inspected["digest"].clone()))
+        })
+        .collect();
+    let mut refusals = Refusals::default();
+    let diagnostics = session.execute(crate::library::sources::LIST, &json!({})).unwrap_or(Value::Null);
+    for symbol in converted.values() {
+        if !digests.contains_key(&symbol.id) {
+            let why =
+                loader_problem(&diagnostics, &format!("symbols/{}.json", symbol.id)).unwrap_or_else(|| "it was refused by the symbol loader".into());
+            refusals.add(format!("symbol {}: {why}", symbol.id));
+        }
+    }
+    refusals.check(super::SCHEMATIC_REFUSED, &Report::default())?;
+    let sheet = session.snapshot().ok_or_else(|| CommandError::InvalidParams("the imported project is missing".into()))?.sheet_target();
+    Ok(Builder { session, sheet, library, high: 0, digests })
+}
+
+impl Builder {
+    /// Make the sheet for page `index` current: the project's first sheet renamed, or a new one.
+    fn open_sheet(&mut self, index: usize, title: &str) -> Result<(), CommandError> {
+        if index == 0 {
+            self.apply(crate::sheets::RENAME_SHEET, json!({"sheet": self.sheet.id(), "name": title}), "naming the first sheet")?;
+            return Ok(());
+        }
+        self.apply(crate::sheets::CREATE_SHEET, json!({"name": title}), "creating a sheet")?;
+        let snapshot = self.session.snapshot().ok_or_else(|| CommandError::InvalidParams("the imported project is missing".into()))?;
+        let last = snapshot.sheets().last().map(|info| info.target).ok_or_else(|| CommandError::NotFound("the new sheet".into()))?;
+        self.sheet = last;
+        Ok(())
+    }
+}
+
+/// What placing components needs besides the builder and the page.
+struct Context<'a> {
+    converted: &'a BTreeMap<(String, String), Converted>,
+    by_part: &'a BTreeMap<String, Vec<String>>,
+    devices: &'a BTreeMap<String, DeviceDocument>,
+    symbols: &'a BTreeMap<String, SymbolDocument>,
+    shift: (i64, i64),
+}
+
+/// How far a page moves so its top-left content lands at the margin inside the paper.
+fn page_shift(page: &PageDocument) -> (i64, i64) {
+    let mut min = (f64::MAX, f64::MAX);
+    let mut include = |x: f64, y: f64| {
+        min = (min.0.min(x), min.1.min(y));
+    };
+    for component in &page.components {
+        include(component.x, component.y);
+    }
+    for wire in &page.wires {
+        for (a, b) in &wire.pieces {
+            include(a.0, a.1);
+            include(b.0, b.1);
+        }
+    }
+    for text in &page.texts {
+        include(text.x, text.y);
+    }
+    if min.0 == f64::MAX { (0, 0) } else { (MARGIN_NM - nm(min.0), MARGIN_NM - nm(min.1)) }
+}
+
+/// The net a power or net-port component names: its `Global Net Name`, else its `Name`.
+fn net_name(component: &PageComponent, part: Option<&SymbolPart>) -> Option<String> {
+    let own = ["Global Net Name", "Name"].iter().filter_map(|key| component.attrs.get(*key));
+    let symbol = part.and_then(|part| part.attrs.get("Global Net Name"));
+    own.chain(symbol).find(|name| !name.trim().is_empty()).cloned()
+}
+
+/// Whether a component names a net, itself or through its symbol, and so acts as a power or
+/// net-port symbol.
+fn names_net(component: &PageComponent, part: Option<&SymbolPart>) -> bool {
+    component.attrs.contains_key("Global Net Name") || part.is_some_and(|part| part.attrs.contains_key("Global Net Name"))
+}
+
+/// Whether a component carries a usable designator of its own.
+fn is_annotated(component: &PageComponent, devices: &BTreeMap<String, DeviceDocument>) -> bool {
+    let designator = designator_of(component, devices);
+    let designator = designator.trim();
+    !designator.is_empty() && !designator.ends_with('?') && !component.attrs.contains_key("Global Net Name")
+}
+
+/// Place the page's annotated components (first pass) or all the others (second pass).
+fn place_components(
+    builder: &mut Builder,
+    page: &PageDocument,
+    context: &Context<'_>,
+    annotated_pass: bool,
+    references: &mut BTreeSet<String>,
+    refusals: &mut Refusals,
+    report: &mut Report,
+) -> Result<Vec<Placed>, CommandError> {
+    let Context { converted, by_part, devices, symbols, shift } = *context;
+    if !annotated_pass {
+        for (kind, count) in &page.unsupported {
+            report.add(&format!("EasyEDA page records of type {kind:?} left out"), *count);
+        }
+    }
+    let mut placed: Vec<Placed> = Vec::new();
+    let mut frames = 0usize;
+    for component in &page.components {
+        let Some(symbol_uuid) = symbol_uuid(component, by_part) else { continue };
+        let Some(symbol) = converted.get(&variant_key(&symbol_uuid, component, part_of(symbols, &symbol_uuid, component))) else {
+            if !annotated_pass {
+                frames += 1;
+            }
+            continue;
+        };
+        if is_annotated(component, devices) != annotated_pass {
+            continue;
+        }
+        let rotation = component.rotation.rem_euclid(360.0);
+        if rotation.fract() != 0.0 || ![0.0, 90.0, 180.0, 270.0].contains(&rotation) {
+            refusals.add(format!("component {} is turned {} degrees; only quarter turns are imported", component.id, component.rotation));
+            continue;
+        }
+        let turns = rotation as i64;
+        if component.mirror && turns % 180 != 0 {
+            refusals.add(format!("component {} is mirrored and turned a quarter; the order of the two isn't known", component.id));
+            continue;
+        }
+        let at = point_of(component.x, component.y, shift);
+        let place_rotation = if component.mirror { (360 - turns) % 360 } else { turns };
+        let digest = builder.digests.get(&symbol.id).cloned().unwrap_or(Value::Null);
+        let mut params = json!({"library": builder.library, "definition": symbol.id, "definition_revision": 1, "definition_digest": digest,
+            "unit": "a", "rotation": place_rotation, "x_nm": at.x_nm, "y_nm": at.y_nm, "auto_heal": false});
+        if symbol.power
+            && let Some(net) = net_name(component, part_of(symbols, &symbol_uuid, component)).and_then(|net| clip(&net, 64))
+        {
+            params["value"] = json!(net);
+        }
+        builder.apply(PLACE_SYMBOL, params, &format!("placing component {}", component.id))?;
+        let project = builder.project()?;
+        let native = newest(project.symbols(), |s| s.ordinal, builder.high)
+            .ok_or_else(|| step("placing a symbol")(CommandError::NotFound("symbol".into())))?;
+        let ordinal = native.ordinal;
+        if component.mirror {
+            builder.apply(MIRROR_SYMBOL, json!({"symbol": crate::schematic::symbol_id(ordinal), "axis": "horizontal"}), "mirroring a symbol")?;
+        }
+        set_reference(builder, component, ordinal, symbol, devices, references, report)?;
+        let pins = symbol.pins.iter().map(|(terminal, local)| {
+            let (dx, dy) = pose(*local, turns, component.mirror);
+            (terminal.clone(), Point { x_nm: at.x_nm + dx, y_nm: at.y_nm + dy })
+        });
+        placed.push(Placed { symbol: ordinal, power: symbol.power, pins: pins.collect() });
+    }
+    if !annotated_pass {
+        report.add("EasyEDA sheet frames and title blocks (symbols without pins) left out", frames);
+        report.add("EasyEDA page text left out", page.texts.len());
+    }
+    Ok(placed)
+}
+
+/// Set a new part's reference from its designator; an unannotated, invalid or repeated
+/// designator keeps the automatic one.
+fn set_reference(
+    builder: &mut Builder,
+    component: &PageComponent,
+    ordinal: u64,
+    symbol: &Converted,
+    devices: &BTreeMap<String, DeviceDocument>,
+    references: &mut BTreeSet<String>,
+    report: &mut Report,
+) -> Result<(), CommandError> {
+    if symbol.power {
+        return Ok(());
+    }
+    let designator = designator_of(component, devices);
+    let wanted = designator.trim().to_owned();
+    let annotated = !wanted.is_empty() && !wanted.ends_with('?');
+    if !annotated {
+        report.note("unannotated references numbered automatically");
+        return Ok(());
+    }
+    if crate::schematic::check_reference(&wanted).is_err() {
+        report.note("references longer than 32 characters or containing spaces numbered automatically");
+        return Ok(());
+    }
+    if !references.insert(wanted.clone()) {
+        report.note("references used by two different parts numbered automatically");
+        return Ok(());
+    }
+    let id = crate::schematic::symbol_id(ordinal);
+    builder.apply(SET_SYMBOL_FIELDS, json!({"symbol": id, "reference": wanted}), &format!("setting the reference of {wanted}"))?;
+    Ok(())
+}
+
+/// Draw the page's wires and connect pins that touch.
+fn wire_page(
+    builder: &mut Builder,
+    page: &PageDocument,
+    placed: &[Placed],
+    shift: (i64, i64),
+    refusals: &mut Refusals,
+    report: &mut Report,
+) -> Result<(), CommandError> {
+    let mut polylines: Vec<Vec<Point>> = Vec::new();
+    for wire in &page.wires {
+        for (a, b) in &wire.pieces {
+            polylines.push(vec![point_of(a.0, a.1, shift), point_of(b.0, b.1, shift)]);
+        }
+    }
+    let segments = match wiring::segments(&polylines) {
+        Ok(segments) => segments,
+        Err(diagonal) => {
+            for (a, b) in diagonal.iter().take(8) {
+                refusals.add(format!(
+                    "page {:?}: a diagonal wire from ({:.2}, {:.2}) to ({:.2}, {:.2}) mm can't be drawn",
+                    page.title,
+                    a.x_nm as f64 / 1e6,
+                    a.y_nm as f64 / 1e6,
+                    b.x_nm as f64 / 1e6,
+                    b.y_nm as f64 / 1e6
+                ));
+            }
+            return Ok(());
+        }
+    };
+    let mut pins_at: BTreeMap<Point, Vec<(u64, String, bool)>> = BTreeMap::new();
+    for p in placed {
+        for (terminal, at) in &p.pins {
+            pins_at.entry(*at).or_default().push((p.symbol, terminal.clone(), p.power));
+        }
+    }
+    // A pin joins a wire only at a wire end; a pin under a wire's interior stays apart.
+    let ends: BTreeSet<Point> = segments.iter().flat_map(|(a, b)| [*a, *b]).collect();
+    let cuts: BTreeSet<Point> = pins_at.keys().filter(|point| ends.contains(point)).copied().collect();
+    let pieces = wiring::split(&segments, &cuts);
+    let routes = wiring::plan(&pieces, &cuts);
+    let mut junctions: BTreeMap<Point, u64> = BTreeMap::new();
+    for route in routes {
+        let anchors: Vec<Value> = [route.from, route.to]
+            .iter()
+            .map(|end| match (pins_at.get(end).and_then(|pins| pins.first()), junctions.get(end)) {
+                (Some((symbol, terminal, _)), _) => json!({"symbol": crate::schematic::symbol_id(*symbol), "terminal": terminal}),
+                (None, Some(junction)) => json!({"junction": format!("junction-{junction}")}),
+                (None, None) => json!({"x_nm": end.x_nm, "y_nm": end.y_nm}),
+            })
+            .collect();
+        let bends: Vec<Value> = route.bends.iter().map(|b| json!({"x_nm": b.x_nm, "y_nm": b.y_nm})).collect();
+        builder.apply(DRAW_WIRE, json!({"from": anchors[0], "to": anchors[1], "bends": bends, "auto_heal": false}), "drawing a wire")?;
+        let project = builder.project()?;
+        let wire = newest(project.wires(), crate::schematic::Wire::ordinal, builder.high)
+            .ok_or_else(|| step("drawing a wire")(CommandError::NotFound("wire".into())))?;
+        for (end, endpoint) in [route.from, route.to].iter().zip(wire.endpoints) {
+            if let crate::schematic::WireEndpoint::Junction(id) = endpoint {
+                junctions.entry(*end).or_insert(id);
+            }
+        }
+    }
+    // Pins of different parts that meet at one point connect without a wire.
+    for here in pins_at.values() {
+        let mut ordinary = here.iter().filter(|(_, _, power)| !power);
+        if let Some((first, first_pin, _)) = ordinary.next() {
+            for (symbol, pin, _) in ordinary.filter(|(symbol, ..)| symbol != first) {
+                let endpoint = |symbol: u64, terminal: &String| json!({"symbol": crate::schematic::symbol_id(symbol), "terminal": terminal});
+                builder.apply(
+                    CONNECT_PINS,
+                    json!({"from": endpoint(*first, first_pin), "to": endpoint(*symbol, pin)}),
+                    "connecting touching pins",
+                )?;
+            }
+        }
+    }
+    let loose = ends.iter().filter(|end| !pins_at.contains_key(end) && !junctions.contains_key(end)).count();
+    let _ = loose;
+    let _ = report;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+    use super::super::import_standalone;
+    use std::collections::BTreeSet;
+
+    /// A two-pin resistor symbol and a one-pin ground symbol that names its own net.
+    const SYMBOLS: &str = concat!(
+        r#"{"type":"DOCHEAD","ticket":1}||{"docType":"SYMBOL","uuid":"sym-res"}|"#,
+        "\n",
+        r#"{"type":"META","ticket":2,"id":"META"}||{"title":"Res"}|"#,
+        "\n",
+        r#"{"type":"PART","ticket":3,"id":"R.1"}||{"title":"R.1"}|"#,
+        "\n",
+        r#"{"type":"PIN","ticket":4,"id":"p1"}||{"partId":"R.1","x":-20,"y":0,"length":10,"rotation":0}|"#,
+        "\n",
+        r#"{"type":"ATTR","ticket":5,"id":"a1"}||{"partId":"R.1","parentId":"p1","key":"Pin Number","value":"1"}|"#,
+        "\n",
+        r#"{"type":"PIN","ticket":6,"id":"p2"}||{"partId":"R.1","x":20,"y":0,"length":10,"rotation":180}|"#,
+        "\n",
+        r#"{"type":"ATTR","ticket":7,"id":"a2"}||{"partId":"R.1","parentId":"p2","key":"Pin Number","value":"2"}|"#,
+        "\n",
+        r#"{"type":"RECT","ticket":8,"id":"r"}||{"partId":"R.1","dotX1":-10,"dotY1":5,"dotX2":10,"dotY2":-5}|"#,
+        "\n",
+        r#"{"type":"DOCHEAD","ticket":10}||{"docType":"SYMBOL","uuid":"sym-gnd"}|"#,
+        "\n",
+        r#"{"type":"META","ticket":11,"id":"META"}||{"title":"Ground"}|"#,
+        "\n",
+        r#"{"type":"PART","ticket":12,"id":"GND.1"}||{"title":"GND.1"}|"#,
+        "\n",
+        r#"{"type":"ATTR","ticket":13,"id":"g0"}||{"partId":"GND.1","parentId":"","key":"Global Net Name","value":"GND"}|"#,
+        "\n",
+        r#"{"type":"PIN","ticket":14,"id":"gp"}||{"partId":"GND.1","x":0,"y":0,"length":10,"rotation":270}|"#,
+        "\n",
+        r#"{"type":"DOCHEAD","ticket":20}||{"docType":"SYMBOL","uuid":"sym-frame"}|"#,
+        "\n",
+        r#"{"type":"META","ticket":21,"id":"META"}||{"title":"Frame"}|"#,
+        "\n",
+        r#"{"type":"PART","ticket":22,"id":"A4.1"}||{"title":"A4.1"}|"#,
+        "\n",
+        r#"{"type":"RECT","ticket":23,"id":"fr"}||{"partId":"A4.1","dotX1":0,"dotY1":0,"dotX2":800,"dotY2":-500}|"#,
+        "\n",
+    );
+
+    /// One page: R1 and R2 joined by a wire, a ground wired to R1's first pin, a title frame.
+    fn page(extra: &str) -> String {
+        let mut text = String::from(SYMBOLS);
+        text.push_str(concat!(
+            r#"{"type":"DOCHEAD","ticket":30}||{"docType":"SCH_PAGE","uuid":"page-1"}|"#,
+            "\n",
+            r#"{"type":"META","ticket":31,"id":"META"}||{"title":"Main"}|"#,
+            "\n",
+            r#"{"type":"COMPONENT","ticket":32,"id":"c1"}||{"partId":"R.1","x":100,"y":100,"rotation":0,"isMirror":false}|"#,
+            "\n",
+            r#"{"type":"ATTR","ticket":33,"id":"c1s"}||{"parentId":"c1","key":"Symbol","value":"sym-res"}|"#,
+            "\n",
+            r#"{"type":"ATTR","ticket":34,"id":"c1d"}||{"parentId":"c1","key":"Designator","value":"R1"}|"#,
+            "\n",
+            r#"{"type":"COMPONENT","ticket":35,"id":"c2"}||{"partId":"R.1","x":160,"y":100,"rotation":0,"isMirror":false}|"#,
+            "\n",
+            r#"{"type":"ATTR","ticket":36,"id":"c2d"}||{"parentId":"c2","key":"Designator","value":"R2"}|"#,
+            "\n",
+            r#"{"type":"COMPONENT","ticket":37,"id":"g1"}||{"partId":"GND.1","x":80,"y":60,"rotation":0,"isMirror":false}|"#,
+            "\n",
+            r#"{"type":"ATTR","ticket":38,"id":"g1s"}||{"parentId":"g1","key":"Symbol","value":"sym-gnd"}|"#,
+            "\n",
+            r#"{"type":"COMPONENT","ticket":39,"id":"f1"}||{"partId":"A4.1","x":0,"y":0,"rotation":0,"isMirror":false}|"#,
+            "\n",
+            r#"{"type":"ATTR","ticket":40,"id":"f1s"}||{"parentId":"f1","key":"Symbol","value":"sym-frame"}|"#,
+            "\n",
+            r#"{"type":"WIRE","ticket":41,"id":"w1"}||{}|"#,
+            "\n",
+            r#"{"type":"LINE","ticket":42,"id":"l1"}||{"lineGroup":"w1","startX":120,"startY":100,"endX":140,"endY":100}|"#,
+            "\n",
+            r#"{"type":"WIRE","ticket":43,"id":"w2"}||{}|"#,
+            "\n",
+            r#"{"type":"LINE","ticket":44,"id":"l2"}||{"lineGroup":"w2","startX":80,"startY":60,"endX":80,"endY":100}|"#,
+            "\n",
+        ));
+        text.push_str(extra);
+        text
+    }
+
+    /// The nets with two or more of the named resistor pins, as sets of `reference.terminal`.
+    fn nets(imported: &super::super::Imported) -> BTreeSet<BTreeSet<String>> {
+        let export = imported.project.netlist().unwrap();
+        export
+            .netlist
+            .nets
+            .iter()
+            .map(|net| {
+                net.terminals
+                    .iter()
+                    .filter_map(|t| {
+                        let component = export.netlist.components.iter().find(|c| c.id == t.part)?;
+                        Some(format!("{}.{}", component.reference, t.terminal))
+                    })
+                    .collect::<BTreeSet<_>>()
+            })
+            .filter(|set| set.len() > 1)
+            .collect()
+    }
+
+    #[test]
+    fn a_page_imports_as_a_sheet_with_symbols_wires_and_nets() {
+        let imported = import_standalone("Demo", &page("")).unwrap();
+        let project = &imported.project;
+        assert_eq!(project.sheets().len(), 1);
+        assert_eq!(project.sheets().next().unwrap().name, "Main");
+        assert_eq!(project.symbols().len(), 3, "two resistors and the ground; the frame has no pins");
+        let nets = nets(&imported);
+        // R1.2 and R2.1 are wired together, and the ground symbol's wire reaches R1's first pin.
+        assert!(nets.iter().any(|set| set.contains("R1.2") && set.contains("R2.1")), "{nets:?}");
+        let notes: Vec<_> = imported.report.notes().map(|(note, _)| note.to_owned()).collect();
+        assert!(notes.iter().any(|note| note.contains("sheet frames and title blocks")), "{notes:?}");
+        let named: Vec<String> = project.netlist().unwrap().netlist.nets.iter().flat_map(|net| net.names.clone()).collect();
+        assert_eq!(named, vec!["GND".to_owned()]);
+    }
+
+    #[test]
+    fn designators_are_kept_and_the_rest_numbered_automatically() {
+        let imported = project_references(&page(""));
+        assert!(imported.contains(&"R1".to_owned()) && imported.contains(&"R2".to_owned()), "{imported:?}");
+    }
+
+    fn project_references(text: &str) -> Vec<String> {
+        let imported = import_standalone("Demo", text).unwrap();
+        imported.project.netlist().unwrap().netlist.components.iter().map(|c| c.reference.clone()).collect()
+    }
+
+    #[test]
+    fn the_same_source_imports_the_same_project() {
+        let first = import_standalone("Demo", &page("")).unwrap();
+        let second = import_standalone("Demo", &page("")).unwrap();
+        assert_eq!(first.project.id(), second.project.id());
+    }
+
+    #[test]
+    fn a_diagonal_wire_is_refused_and_named() {
+        let text = page(concat!(
+            r#"{"type":"WIRE","ticket":50,"id":"w9"}||{}|"#,
+            "\n",
+            r#"{"type":"LINE","ticket":51,"id":"l9"}||{"lineGroup":"w9","startX":0,"startY":0,"endX":10,"endY":10}|"#,
+            "\n",
+        ));
+        let error = import_standalone("Demo", &text).unwrap_err().to_string();
+        assert!(error.contains("schematic can't be imported exactly") && error.contains("diagonal wire"), "{error}");
+    }
+
+    #[test]
+    fn a_mirrored_quarter_turn_is_refused() {
+        let text = page("").replace(
+            r#""partId":"R.1","x":160,"y":100,"rotation":0,"isMirror":false"#,
+            r#""partId":"R.1","x":160,"y":100,"rotation":90,"isMirror":true"#,
+        );
+        let error = import_standalone("Demo", &text).unwrap_err().to_string();
+        assert!(error.contains("mirrored and turned a quarter"), "{error}");
+    }
+
+    #[test]
+    fn a_component_with_no_symbol_is_refused() {
+        let text = page("").replace(r#""parentId":"c1","key":"Symbol","value":"sym-res""#, r#""parentId":"c1","key":"Symbol","value":"missing""#);
+        let error = import_standalone("Demo", &text).unwrap_err().to_string();
+        assert!(error.contains("symbol missing is missing"), "{error}");
+    }
+
+    #[test]
+    fn a_turned_symbol_moves_its_pins_with_it() {
+        // Turning R2 a quarter counter-clockwise puts its pins above and below its origin, so the
+        // wire from R1 no longer reaches it and the two stay apart.
+        let text = page("").replace(
+            r#""partId":"R.1","x":160,"y":100,"rotation":0,"isMirror":false"#,
+            r#""partId":"R.1","x":160,"y":100,"rotation":90,"isMirror":false"#,
+        );
+        let imported = import_standalone("Demo", &text).unwrap();
+        let nets = nets(&imported);
+        assert!(!nets.iter().any(|set| set.contains("R1.2") && set.contains("R2.1")), "{nets:?}");
+    }
+
+    #[test]
+    fn a_schematic_with_a_board_imports_the_board_only() {
+        let text = page(concat!(r#"{"type":"DOCHEAD","ticket":60}||{"docType":"PCB","uuid":"0123456789abcdef"}|"#, "\n",));
+        let imported = import_standalone("Both", &text).unwrap();
+        assert_eq!(imported.project.sheets().len(), 1);
+        let notes: Vec<_> = imported.report.notes().map(|(note, _)| note.to_owned()).collect();
+        assert!(notes.iter().any(|note| note.contains("schematic pages left out")), "{notes:?}");
+    }
+}
