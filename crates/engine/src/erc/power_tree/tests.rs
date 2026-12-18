@@ -824,6 +824,43 @@ fn voltage_only_signal_does_not_hide_its_reference_supply() {
 }
 
 #[test]
+fn unspecified_contact_with_open_power_pins_reports_only_diagnostics() {
+    use ElectricalType::{PowerIn, PowerOut, Unspecified};
+
+    for pins in [
+        vec![pin("1", Unspecified), pin("2", PowerIn)],
+        vec![pin("1", Unspecified), pin("2", PowerOut)],
+        vec![pin("1", Unspecified), pin("2", PowerIn), pin("3", PowerOut)],
+    ] {
+        let mut h = Harness::new();
+        h.register_part("src", "Source", &[pin("1", PowerOut)]);
+        h.register_part("part", "Part", &pins);
+        let source = h.place_part("src", "J1", "Source");
+        let part = h.place_part("part", "U1", "Part");
+        h.connect(&source, "1", &part, "1");
+        let tree = h.session.project().unwrap().power_tree(0).unwrap();
+        assert_eq!(tree.summary.rails, 1);
+        assert_eq!(tree.summary.sources, 1);
+        assert_eq!(tree.summary.loads, 0);
+        assert_eq!(tree.summary.converters, 0);
+        assert_eq!(tree.sources.len(), 1);
+        assert_eq!(tree.sources[0].reference, "J1");
+        assert!(tree.loads.is_empty());
+        assert!(tree.converters.is_empty());
+        let root = &tree.roots[0];
+        assert_eq!(root.sources.len(), 1);
+        assert!(root.loads.is_empty());
+        assert!(root.converters.is_empty());
+        for pin in &pins {
+            let kind = if pin.number == "1" { UnresolvedKind::UnspecifiedPinElectricalType } else { UnresolvedKind::DisconnectedPowerTerminal };
+            assert!(tree.unresolved.iter().any(|item| {
+                item.kind == kind && item.reference.as_deref() == Some("U1") && item.terminal.as_deref() == Some(pin.number)
+            }));
+        }
+    }
+}
+
+#[test]
 fn open_input_is_not_an_independent_source_and_mixed_unknowns_are_visible() {
     let mut h = Harness::new();
     h.register_part("conv", "Converter", &[pin("1", ElectricalType::PowerIn), pin("2", ElectricalType::PowerOut)]);

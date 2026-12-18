@@ -648,6 +648,10 @@ impl Project {
                     });
                 }
             }
+            // Open pins refine a connected component's role, but cannot establish a rail connection.
+            if power.in_pins.is_empty() && power.out_pins.is_empty() {
+                continue;
+            }
             let has_in = !power.in_pins.is_empty() || open_inputs.contains(&ordinal);
             let has_out = !power.out_pins.is_empty() || open_outputs.contains(&ordinal);
 
