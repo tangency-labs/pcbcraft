@@ -38,7 +38,7 @@ pub fn migrate_board_layout(mut documents: Documents, root: &str) -> Result<Docu
     Ok(documents)
 }
 /// Each JSON document is bounded independently; large projects need not fit in one legacy file.
-pub const MAX_DOCUMENT_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_DOCUMENT_BYTES: usize = 18 * 1024 * 1024;
 /// Bound total decoded documents below the packed-file limit, leaving room for ZIP metadata.
 pub const MAX_DOCUMENTS_BYTES: usize = 48 * 1024 * 1024;
 /// Bound directory metadata as well as payload allocation.
@@ -2688,7 +2688,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             if used.insert(path.clone()) {
                 let bytes = documents.get(&path).ok_or_else(|| format!("{path}: missing pinned footprint"))?;
                 let definition = crate::board::definition::read_saved(bytes).or_else(|error| {
-                    refuse_newer_tag(&path, bytes, crate::board::definition::PAD_NET_AREA_FORMAT)?;
+                    refuse_newer_tag(&path, bytes, crate::board::definition::FINISHED_HOLE_FORMAT)?;
                     Err(format!("{path}: {error}"))
                 })?;
                 if definition.key() != key {
@@ -3308,8 +3308,7 @@ pub fn encode_documents(project: Arc<Project>) -> Result<Documents, String> {
 /// Reuses an exact retained net-records proof instead of revalidating unchanged net records,
 /// while falling back to full registry validation when no proof is present.
 pub(crate) fn check_documents_size(project: Arc<Project>) -> Result<(), String> {
-    let mut encoder = DocumentsEncoder::new(project);
-    encoder.registry_check = RegistryCheck::ReuseProof;
+    let mut encoder = DocumentsEncoder::size_preflight(project);
     loop {
         if encoder.step(256)?.is_some() {
             return Ok(());
@@ -3470,6 +3469,8 @@ pub struct DocumentsEncoder {
     bytes: Vec<u8>,
     work_done: usize,
     folder_bytes: usize,
+    /// Size preflights keep asset paths for counting but borrow their bytes from the snapshot.
+    borrow_assets: bool,
     document_cursor: Option<String>,
     phase: u8,
     sheet_cursor: usize,
@@ -3528,6 +3529,7 @@ impl DocumentsEncoder {
             bytes: Vec::new(),
             work_done: 0,
             folder_bytes: 0,
+            borrow_assets: false,
             document_cursor: None,
             phase: 26,
             sheet_cursor: 0,
@@ -3560,6 +3562,10 @@ impl DocumentsEncoder {
         }
     }
 
+    fn size_preflight(project: Arc<Project>) -> Self {
+        Self { registry_check: RegistryCheck::ReuseProof, borrow_assets: true, ..Self::new(project) }
+    }
+
     /// Advance at most `records` row, nested-row or phase-transition units. The board header
     /// includes its independently bounded stackup; large accepted nets and history lists yield
     /// between their members rather than counting their entire collection as a single unit.
@@ -3571,10 +3577,12 @@ impl DocumentsEncoder {
             Err(_) if self.size_limit_exceeded && !self.use_compact_memberships && !self.project.part_group_memberships.is_empty() => {
                 let project = self.project.clone();
                 let registry_check = self.registry_check;
+                let borrow_assets = self.borrow_assets;
                 let work_done = self.work_done;
                 *self = Self::new(project);
                 self.work_done = work_done;
                 self.registry_check = registry_check;
+                self.borrow_assets = borrow_assets;
                 self.use_compact_memberships = true;
                 Ok(None)
             }
@@ -4444,7 +4452,8 @@ impl DocumentsEncoder {
                             || self.footprint_steps.contains(path)
                             || embedded.contains(&(path.clone(), bytes.len()))
                         {
-                            self.documents.insert(path.clone(), bytes.to_vec());
+                            let payload = if self.borrow_assets { Vec::new() } else { bytes.to_vec() };
+                            self.documents.insert(path.clone(), payload);
                         }
                         self.document_cursor = Some(path.clone());
                     } else {
@@ -4458,6 +4467,8 @@ impl DocumentsEncoder {
                         |path| self.documents.range((std::ops::Bound::Excluded(path.clone()), std::ops::Bound::Unbounded)).next(),
                     );
                     if let Some((path, bytes)) = next {
+                        // Resolve placeholders for both the folder total and per-entry validation.
+                        let bytes = if self.borrow_assets && bytes.is_empty() { self.project.asset_payload(path).unwrap_or(bytes) } else { bytes };
                         if self.phase == 32 {
                             if !super::assets::is_model_asset_path(path) {
                                 self.folder_bytes += bytes.len();
@@ -4745,7 +4756,7 @@ impl Write for BoardByteCounter {
     /// Refuse the first excess byte; never return a partial successful write.
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         if bytes.len() > MAX_DOCUMENT_BYTES - self.0 {
-            return Err(std::io::Error::other("board document exceeds the 16 MiB limit"));
+            return Err(std::io::Error::other(format!("board document exceeds the {} MiB limit", MAX_DOCUMENT_BYTES / (1024 * 1024))));
         }
         self.0 += bytes.len();
         Ok(bytes.len())
@@ -6034,6 +6045,41 @@ mod tests {
     use crate::{Session, board::update::INITIALIZE_BASELINE};
     use serde_json::json;
 
+    #[test]
+    fn size_preflight_borrows_retained_assets_and_counts_their_actual_sizes() {
+        use std::sync::Arc;
+
+        let mut session = Session::default();
+        session.apply("project.new", &json!({})).unwrap();
+        let mut snapshot = session.snapshot().unwrap();
+        let assets = Arc::make_mut(&mut Arc::make_mut(&mut snapshot).asset_payloads);
+        let (ordinary, _) = crate::persistence::assets::store(assets, vec![1, 2, 3]).unwrap();
+        let model = |digit: &str| format!("assets/{}.step", digit.repeat(64));
+        for digit in ["a", "b", "c"] {
+            assets.insert(model(digit), Arc::from([4, 5]));
+        }
+        let at_assets = |mut encoder: DocumentsEncoder| {
+            encoder.phase = super::ASSET_PAYLOADS;
+            encoder.footprint_steps.insert(model("a"));
+            encoder.embedded_models = Some([(model("b"), 2)].into());
+            encoder
+        };
+        let mut save = at_assets(DocumentsEncoder::new(snapshot.clone()));
+        let saved = save.step(32).unwrap().unwrap();
+        let mut probe = at_assets(DocumentsEncoder::size_preflight(snapshot.clone()));
+        let counted = probe.step(32).unwrap().unwrap();
+        assert!(counted.keys().eq(saved.keys()));
+        assert_eq!(counted.len(), 3);
+        assert!(!counted.contains_key(&model("c")));
+        assert!(counted.values().all(Vec::is_empty));
+        assert_eq!(probe.folder_bytes, saved[&ordinary].len());
+        assert_eq!(probe.folder_bytes, save.folder_bytes);
+
+        let mut over = at_assets(DocumentsEncoder::size_preflight(snapshot));
+        over.folder_bytes = super::MAX_DOCUMENTS_BYTES - 2;
+        assert_eq!(over.step(32).unwrap_err(), "project exceeds the document count or total size limit");
+    }
+
     /// The first embedded write counts against the board limit before phase 34 finishes.
     #[test]
     fn incomplete_baseline_step_checks_board_document_size() {
@@ -6847,7 +6893,7 @@ mod tests {
         assert_eq!(header.index, 1, "exactly the first group record fit");
         let mut capped_whole = super::BoardByteCounter(super::MAX_DOCUMENT_BYTES - allowed);
         assert_eq!(board_metadata_header(&mut capped_whole, &project, super::CURRENT_BOARD_FORMAT).unwrap_err(), error);
-        assert!(error.contains("16 MiB"), "{error}");
+        assert!(error.contains(&format!("{} MiB", super::MAX_DOCUMENT_BYTES / (1024 * 1024))), "{error}");
     }
 
     /// In the copper job's size check (not only the Save codec), a saved baseline with many net

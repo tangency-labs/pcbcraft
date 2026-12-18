@@ -1590,7 +1590,7 @@ history, Undo clears the lock but keeps that saved metadata. Lock inspection
 always reports a boolean, including false. See [Properties and shared commands](../quickstart.md#designator-locks).
 
 Ordinary Apply validates the model but does not encode the entire native project.
-Adding a lock can push an otherwise valid document over the 16 MiB per-document
+Adding a lock can push an otherwise valid document over the 18 MiB per-document
 or 48 MiB document-set limit. Preview performs both encodes after ordinary command
 validation and refuses if either does not fit, without changing the live project.
 A successful Apply is therefore not a promise that Save will fit: a refused Save
@@ -2290,7 +2290,7 @@ comments. A first save of a manifest-less archive intentionally adds the manifes
 | Bound | Limit |
 |---|---|
 | Legacy single JSON document | 4 MiB |
-| Each split JSON document | 16 MiB |
+| Each split JSON document | 18 MiB |
 | Each binary asset payload | 8 MiB |
 | All split documents and assets combined, apart from model assets | 48 MiB |
 | Each embedded model asset | 64 MiB |
@@ -2300,7 +2300,14 @@ comments. A first save of a manifest-less archive intentionally adds the manifes
 | Packed file | 512 MiB |
 
 These bounds supplement existing symbol, wire, geometry and library-definition
-limits; separating files does not remove those model constraints.
+limits; separating files does not remove those model constraints. A command-built
+regression combines 65,536 tracks, 16,384 vias, 16,384 pads in 4,096 footprints
+and 64 copper layers. It checks that 18 MiB is the smallest whole-MiB per-document
+budget for this fixture, that the total documents and packed file remain within
+their unchanged limits, and that decoding and re-encoding yields identical
+canonical document and archive bytes. This is not a filesystem no-op Save test.
+Documents larger than 16 MiB need a reader with the raised byte limit. No saved
+fields, format versions or model admission limits change.
 
 ## Folder publication and recovery
 
@@ -2449,6 +2456,51 @@ the same overlay, the test opens and re-encodes both projects. At `journal` and
 and all snapshot checkpoints, the affected target must contain either the
 complete old or the complete new project. The other target must be unchanged.
 The driver removes the overlay and stops at the first error or timeout.
+
+## Local history of saved versions
+
+When a desktop Save replaces an existing project, a background writer tries to
+keep the previous saved version in the per-user recovery directory. It does not
+copy unfinished edits, create an entry on the first save, or record an unchanged
+save. Save As does not replace or record the source. The writer can also copy the
+previous `.pc` archive to `<name>.pc.bak` beside it. It creates a new backup only
+at an unused path and rotates it only when its private record matches the
+current backup bytes. The writer checks that the archive is still the file that
+Save published, not a later save with identical bytes. A queued backup keeps a
+temporary `.pcbcraft-backup-*` hard link, not an open archive handle. If the
+filesystem does not support hard links, only the sibling backup is skipped.
+The link is removed when the job finishes or is dropped; abrupt process exit
+can leave one behind. Unrelated or modified backups are left alone.
+Neither the history store nor the backup is needed to finish saving. Pending
+history can be skipped if the app closes, the queue is full, the store is busy,
+or the disk cannot accept another entry.
+
+The store groups versions by project UUID, so copies with the same UUID share a
+list. Folder documents share objects by SHA-256; archive versions keep the
+original package bytes. By default the list retains the newest 20 versions for
+up to 30 days after replacement. Set `PCBCRAFT_HISTORY_VERSIONS` (1–100) or
+`PCBCRAFT_HISTORY_DAYS` (1–365) before starting the app and CLI to change those
+limits. Expired entries are hidden immediately and their unshared objects are
+removed on the next recorded save of that project.
+
+```text
+pcbcraft-cli project.list_history PROJECT_UUID
+pcbcraft-cli project.restore_history PROJECT_UUID VERSION_ID new-copy.pc
+pcbcraft-cli project.export_history PROJECT_UUID VERSION_ID new-folder
+```
+
+Use the UUID from the current project's `project.json` (inside a `.pc` archive
+for packed projects). The list returns JSON with each version's ID, format and
+replacement time (`saved_until`, Unix milliseconds). Each displaced version has
+its own entry, even when earlier versions contain the same bytes. Restore preserves
+archive bytes and the stored folder documents; export always writes a portable
+project folder. For older folders whose contents are normalized on open, history
+retains the normalized documents (for example, the old `project.pc` entry is
+restored as `project.json`), not the original legacy file layout. Use an unused
+destination outside existing project folders, then open the restored copy to
+inspect it. Neither command overwrites a current project or adopts the copy into
+a running editor. History browsing in the app and over MCP is not yet
+available.
 
 ## Unsaved-work recovery store
 
