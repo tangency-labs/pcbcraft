@@ -1,9 +1,6 @@
 //! Convert the shared clearance contour's circular sweep into planar fill material.
 use super::Regions;
-use crate::board::arc::{
-    Direction,
-    geometry::{ArcGeometry, CONTACT_TOLERANCE_NM},
-};
+use crate::board::arc::geometry::{ArcGeometry, CONTACT_TOLERANCE_NM};
 
 /// The integer end point may lie just off the circle defined by the center and start.
 fn end_error_nm(arc: &ArcGeometry) -> f64 {
@@ -36,17 +33,5 @@ pub(super) fn exclusion(arc: &ArcGeometry, margin: i64) -> Result<Regions, Strin
 
 /// Translate native arc direction into a signed analytic stroke and retain fractional widths.
 fn stroke(geometry: &ArcGeometry, expansion: f64) -> Result<Regions, String> {
-    let (x, y) = geometry.center();
-    let direction = match geometry.direction() {
-        Direction::Clockwise => 1.0,
-        Direction::Counterclockwise => -1.0,
-    };
-    Regions::circular_stroke(
-        [x as i64, y as i64],
-        geometry.radius(),
-        geometry.start_angle(),
-        direction * geometry.sweep(),
-        geometry.half_width() + expansion,
-    )
-    .map_err(|err| err.to_string())
+    geometry.stroke_regions(expansion).map_err(|err| err.to_string())
 }

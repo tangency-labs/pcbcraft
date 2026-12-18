@@ -54,14 +54,14 @@ fn moved_via_and_deleted_track_are_the_only_changes() {
     let expected = if track_id < via_id { [expected_track, expected_via] } else { [expected_via, expected_track] };
     assert_eq!(
         serde_json::to_value(&diff).unwrap(),
-        json!({"board":board,"counts":{"added":0,"removed":1,"changed":1},"truncated":false,"changes":expected})
+        json!({"board":board,"counts":{"added":0,"removed":1,"changed":1},"truncated":false,"changes":expected,"also_changed":[]})
     );
     let reopened_before = decode_documents(&before_docs).unwrap();
     let reopened_after = decode_documents(&after_docs).unwrap();
     assert_eq!(compare(&reopened_before, &reopened_after, board, 2).unwrap(), diff);
     let reversed = compare(&after, &before, board, 2).unwrap();
     assert_eq!(reversed.counts, ChangeCounts { added: 1, removed: 0, changed: 1 });
-    assert!(reversed.changes.iter().any(|entry| entry.id == track_id && matches!(entry.change, Change::Added { .. })));
+    assert!(reversed.changes.iter().any(|entry| entry.id == ObjectId::Uuid(track_id) && matches!(entry.change, Change::Added { .. })));
     let same = compare(&after, &reopened_after, board, 0).unwrap();
     assert_eq!(same.counts, ChangeCounts::default());
     assert!(same.changes.is_empty() && !same.truncated);
@@ -98,7 +98,7 @@ fn via_test_point_set_and_clear_report_only_the_mark() {
             serde_json::to_value(diff).unwrap(),
             json!({"board":board,"counts":{"added":0,"removed":0,"changed":1},"truncated":false,"changes":[
                 {"id":via_id,"kind":"via","change":"changed","properties":{"test_point":property}}
-            ]})
+            ],"also_changed":[]})
         );
     }
     assert_eq!(compare(&before, cleared, board, 1).unwrap().counts, ChangeCounts::default());
@@ -148,8 +148,8 @@ fn replacement_and_report_bounds() {
     let replacement = &after.board_view(board).unwrap().vias()[0];
     assert_ne!(replacement.id, via.id);
     assert_eq!(full.counts, ChangeCounts { added: 1, removed: 1, changed: 0 });
-    assert!(full.changes.iter().any(|entry| entry.id == replacement.id && matches!(entry.change, Change::Added { .. })));
-    assert!(full.changes.iter().any(|entry| entry.id == via.id && matches!(entry.change, Change::Removed { .. })));
+    assert!(full.changes.iter().any(|entry| entry.id == ObjectId::Uuid(replacement.id) && matches!(entry.change, Change::Added { .. })));
+    assert!(full.changes.iter().any(|entry| entry.id == ObjectId::Uuid(via.id) && matches!(entry.change, Change::Removed { .. })));
     assert!(!full.truncated);
     for limit in [0, 1] {
         let partial = compare(&before, after, board, limit).unwrap();
@@ -251,36 +251,47 @@ fn drawings_and_zone_outlines_report_authored_properties() {
     );
 }
 
-/// Circular arcs are stored records the comparison cannot yet report, so adding one refuses
-/// the comparison in either order instead of reporting an unchanged board.
+/// An arc is added, changed and removed like any other copper, wherever its record is stored.
 #[test]
-fn boards_with_arc_tracks_are_refused_instead_of_reported_unchanged() {
+fn arcs_are_compared_by_id_in_any_stored_order() {
     let mut session = fixture();
     let before = session.snapshot().unwrap();
     let board = before.board_target().unwrap();
-    let arc = arc::ArcTrack {
-        id: Uuid::from_u128(0xa11c),
-        layer: track::tests::copper_layers(&session)[0],
+    let layer = track::tests::copper_layers(&session)[0];
+    let arc = |id, x_nm| arc::ArcTrack {
+        id: Uuid::from_u128(id),
+        layer,
         width_nm: 250_000,
-        center: Point { x_nm: 0, y_nm: 0 },
-        start: Point { x_nm: 5_000_000, y_nm: 0 },
-        end: Point { x_nm: 0, y_nm: 5_000_000 },
+        center: Point { x_nm, y_nm: 60_000_000 },
+        start: Point { x_nm: x_nm + 5_000_000, y_nm: 60_000_000 },
+        end: Point { x_nm, y_nm: 65_000_000 },
         direction: arc::Direction::Clockwise,
     };
-    edit(&mut session, arc::SET_ARCS, json!({"board":board.board,"arcs":[arc]}));
+    let (first, second) = (arc(0xa11c, 0), arc(0xa11d, 20_000_000));
+    edit(&mut session, arc::SET_ARCS, json!({"board":board.board,"arcs":[first, second]}));
     let after = session.snapshot().unwrap();
-    assert_eq!(after.board_view(board).unwrap().arc_tracks().len(), 1);
-    for (old, new) in [(&before, &after), (&after, &before), (&after, &after)] {
-        assert_eq!(compare(old, new, board, MAX_REPORTED_CHANGES), Err(BoardDiffError::UnsupportedArcs));
-    }
-    assert_eq!(BoardDiffError::UnsupportedArcs.to_string(), arc::UNSUPPORTED);
-    assert_eq!(compare(&before, &before, board, 0).unwrap().counts, ChangeCounts::default());
+    let added = compare(&before, &after, board, MAX_REPORTED_CHANGES).unwrap();
+    assert_eq!(added.counts, ChangeCounts { added: 2, removed: 0, changed: 0 });
+    assert!(added.changes.iter().all(|entry| entry.kind == ObjectKind::Arc));
+    assert_eq!(compare(&after, &before, board, 0).unwrap().counts, ChangeCounts { added: 0, removed: 2, changed: 0 });
+
+    let mut reordered = after.clone();
+    let arcs = &mut Arc::make_mut(&mut Arc::make_mut(&mut reordered).board).arcs;
+    arcs.reverse();
+    assert!(compare(&after, &reordered, board, 2).unwrap().is_empty());
+    let mut widened = after.clone();
+    let arcs = &mut Arc::make_mut(&mut Arc::make_mut(&mut widened).board).arcs;
+    arcs.iter_mut().find(|arc| arc.id == first.id).unwrap().width_nm = 300_000;
+    let diff = compare(&after, &widened, board, 2).unwrap();
+    assert_eq!(
+        serde_json::to_value(&diff.changes).unwrap(),
+        json!([{"id":first.id,"kind":"arc","change":"changed","properties":{"width_nm":{"before":250_000,"after":300_000}}}])
+    );
 }
 
-/// Via teardrops are stored records the comparison does not report, so a revision holding one
-/// is refused in either order with the teardrop error, not the arc error.
+/// A teardrop is compared by the intent that is stored, not by its generated copper.
 #[test]
-fn boards_with_via_teardrops_are_refused_instead_of_reported_unchanged() {
+fn teardrops_report_their_stored_intent() {
     let session = fixture();
     let before = session.snapshot().unwrap();
     let board = before.board_target().unwrap();
@@ -293,10 +304,87 @@ fn boards_with_via_teardrops_are_refused_instead_of_reported_unchanged() {
     };
     let mut after = before.clone();
     Arc::make_mut(&mut Arc::make_mut(&mut after).board).teardrops.push(record);
-    assert_eq!(after.board_view(board).unwrap().teardrops().len(), 1);
-    for (old, new) in [(&before, &after), (&after, &before), (&after, &after)] {
-        assert_eq!(compare(old, new, board, MAX_REPORTED_CHANGES), Err(BoardDiffError::UnsupportedTeardrops));
+    let added = compare(&before, &after, board, 1).unwrap();
+    assert_eq!(added.counts, ChangeCounts { added: 1, removed: 0, changed: 0 });
+    let row = serde_json::to_value(&added.changes[0]).unwrap();
+    assert_eq!((&row["id"], &row["kind"], &row["after"]["via"]), (&json!(record.id), &json!("teardrop"), &json!(record.via)));
+    let mut wider = after.clone();
+    Arc::make_mut(&mut Arc::make_mut(&mut wider).board).teardrops[0].parameters.width_pct = 90;
+    let diff = compare(&after, &wider, board, 1).unwrap();
+    assert_eq!(diff.counts, ChangeCounts { added: 0, removed: 0, changed: 1 });
+    assert!(matches!(&diff.changes[0].change, Change::Changed { properties } if properties.keys().eq(["parameters"])));
+}
+
+/// Moving, turning and flipping a part is one change under its designator, with the old and new
+/// values. Removing a part, and putting it back, reports the whole placement.
+#[test]
+fn placements_report_moves_turns_flips_and_removal() {
+    let mut session = fixture();
+    let before = session.snapshot().unwrap();
+    let board = before.board_target().unwrap();
+    let placed = &before.board.footprints()[0];
+    let (id, reference) = (format!("footprint-{}", placed.id), placed.reference_on(&before).unwrap().to_owned());
+    let (x, y) = (placed.x_nm, placed.y_nm);
+    edit(&mut session, crate::SET_FOOTPRINT_TRANSFORM, json!({"footprint":id,"x_nm":x,"y_nm":y - 20_000_000,"rotation":90,"side":"back"}));
+    let moved = session.snapshot().unwrap();
+    let diff = compare(&before, &moved, board, MAX_REPORTED_CHANGES).unwrap();
+    assert_eq!(diff.counts, ChangeCounts { added: 0, removed: 0, changed: 1 });
+    assert_eq!(diff.also_changed, []);
+    assert_eq!(
+        serde_json::to_value(&diff.changes).unwrap(),
+        json!([{"id":id,"kind":"placement","reference":reference,"change":"changed","properties":{
+            "y_nm":{"before":y,"after":y - 20_000_000},"rotation":{"after":90},"bottom":{"after":true}
+        }}])
+    );
+    let reopened = decode_documents(&encode_documents(moved.clone()).unwrap()).unwrap();
+    assert!(compare(&moved, &reopened, board, 1).unwrap().is_empty());
+
+    edit(&mut session, crate::DELETE_FOOTPRINTS, json!({"footprints":[id]}));
+    let deleted = session.snapshot().unwrap();
+    let removed = compare(&moved, &deleted, board, MAX_REPORTED_CHANGES).unwrap();
+    let row = removed.changes.iter().find(|entry| entry.kind == ObjectKind::Placement).unwrap();
+    assert_eq!((row.id.to_string(), row.reference.as_deref()), (id, Some(reference.as_str())));
+    let Change::Removed { before } = &row.change else { panic!("{row:?}") };
+    assert_eq!(before["component"], json!(format!("component-{}", placed.component)));
+    assert_eq!(before["reference"], json!(reference));
+}
+
+/// Data without rows is named, so a changed rule is not passed over on an otherwise equal board.
+#[test]
+fn other_board_data_is_named_when_it_differs() {
+    let mut session = fixture();
+    let before = session.snapshot().unwrap();
+    let board = before.board_target().unwrap();
+    let rules = crate::board::rules::Values { clearance_nm: 123_000, ..Default::default() };
+    edit(&mut session, crate::SET_RULES, json!({"board":board.board,"rules":rules}));
+    let diff = compare(&before, session.project().unwrap(), board, 1).unwrap();
+    assert_eq!((diff.counts.clone(), diff.also_changed.clone()), (ChangeCounts::default(), vec![BoardData::Rules]));
+    assert!(!diff.is_empty());
+    assert_eq!(serde_json::to_value(&diff).unwrap()["also_changed"], json!(["rules"]));
+}
+
+/// A package chosen for a part that is not placed yet is a difference. Once the part is placed on
+/// one side only, its row accounts for the choice.
+#[test]
+fn a_package_choice_without_a_placement_is_named() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    edit(&mut session, crate::PLACE_RESISTOR, json!({"x_nm":0,"y_nm":0}));
+    let bare = session.snapshot().unwrap();
+    let board = bare.board_target().unwrap();
+    let component = bare.components().next().unwrap().id();
+    let definition = crate::board::definition::basic_components("resistor-0402").unwrap();
+    let choice = json!({"component":component,"library":definition.library,"definition":definition.id,
+        "definition_revision":definition.revision,"mapping":{"1":"1","2":"2"}});
+    edit(&mut session, crate::ASSIGN_FOOTPRINT, choice);
+    let chosen = session.snapshot().unwrap();
+    for (before, after) in [(&bare, &chosen), (&chosen, &bare)] {
+        let diff = compare(before, after, board, 1).unwrap();
+        assert_eq!((diff.counts.clone(), diff.also_changed.clone()), (ChangeCounts::default(), vec![BoardData::PackageChoices]));
+        assert!(!diff.is_empty());
     }
-    assert_eq!(BoardDiffError::UnsupportedTeardrops.to_string(), teardrop::UNSUPPORTED);
-    assert_eq!(compare(&before, &before, board, 0).unwrap().counts, ChangeCounts::default());
+    edit(&mut session, crate::PLACE_ASSIGNED_FOOTPRINT, json!({"component":component,"x_nm":0,"y_nm":0}));
+    let placed = compare(&bare, session.project().unwrap(), board, 1).unwrap();
+    assert_eq!(placed.counts, ChangeCounts { added: 1, removed: 0, changed: 0 });
+    assert!(!placed.also_changed.contains(&BoardData::PackageChoices), "{:?}", placed.also_changed);
 }

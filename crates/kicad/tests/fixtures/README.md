@@ -21,6 +21,12 @@ the schematics and their netlist exports under MIT OR Apache-2.0, at the
 recipient's option. They are committed byte for byte. Keep each schematic and its netlist together, since the
 tests compare the import with KiCad's nets.
 
+Git attributes preserve the schematic and board fixture bytes and the engine's
+`fixture_digests.txt` baseline on every platform. Import identities depend on
+source bytes, so checkout line-ending conversion would change the packed-output
+hashes. Keep those files unchanged rather than regenerating the baseline to
+accommodate a Windows checkout.
+
 | File | What it exercises |
 | --- | --- |
 | `divider.kicad_sch` | KiCad 8 format: two resistors, `+3V3` and `GND` power symbols, a junction, local and global labels, sheet text, and a two-unit symbol with common pins and a no-connect marker |
@@ -43,3 +49,30 @@ CLI 10.0.8 generated the reference files using
 `kicad-cli pcb export gerbers --layers F.SilkS,B.SilkS --output gerber/ board-text.kicad_pcb`.
 The verification uses those outputs to check the direction of the strokes
 relative to their anchors. PCBcraft uses its bundled stroke font.
+
+`board-text-two-problems.kicad_pcb` and `board-text-logos.kicad_pcb` were made for
+PCBcraft by editing `board-text.kicad_pcb` by hand; KiCad didn't save them. The
+first adds two unrelated problems that block an import, a board-only mounting
+hole whose drill is offset from its pad and a via ending on an inner layer the
+board doesn't have, and a text box an import leaves out. The second adds two
+footprints that hold only a silkscreen line: one whose reference no schematic
+part has, and one with an empty reference.
+
+The symbol library fixtures were written for PCBcraft from KiCad's published
+[symbol library format documentation](https://dev-docs.kicad.org/en/file-formats/sexpr-symbol-lib/).
+Their symbols and artwork are original. `symbols-kicad6.kicad_sym` was written
+by hand in KiCad 6 form (file format `20211014`). KiCad CLI 10.0.8 was run as a
+black box to save it as `symbols-kicad10.kicad_sym`, with
+`kicad-cli sym upgrade --force -o symbols-kicad10.kicad_sym symbols-kicad6.kicad_sym`,
+and as the unpacked `symbols-kicad10.kicad_symdir`, by giving an existing
+`.kicad_symdir` folder as the output. Both are committed as KiCad wrote them,
+with CRLF line endings; the hand-written files use LF.
+KiCad refuses to load a library with a broken `extends`, so
+`symbols-broken.kicad_sym` was written by hand and KiCad didn't save it.
+
+| File | What it exercises |
+| --- | --- |
+| `symbols-kicad6.kicad_sym` | A resistor with datasheet, `ki_description`, keywords and footprint filters; a symbol extending it with its own value and footprint, and one extending that with its own keywords; a two-unit gate with shared supply pins in unit 0 and an alternate body that connects alike; a power symbol; a symbol with a hidden power input |
+| `symbols-kicad10.kicad_sym` | The same resaved by KiCad 10: symbols sorted by name, `ki_description` turned into `Description`, the gate's `(body_styles demorgan)` added, and derived symbols' keywords and footprint filters written as their parents' |
+| `symbols-kicad10.kicad_symdir/` | The same as an unpacked library, one file per symbol, with `extends` across files |
+| `symbols-broken.kicad_sym` | A symbol extending one that isn't there, two symbols extending each other, a symbol with an unknown unit item, a name used twice and an unknown top-level item |

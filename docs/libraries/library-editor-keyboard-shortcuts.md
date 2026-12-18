@@ -144,6 +144,24 @@ command carried by the `PointerButton` release event for the same reason —
 a modifier released or arriving later in the batch cannot swap the click's
 meaning.
 
+## Pin table keys
+
+The Symbol Editor's **Pin table** dialog handles its own keys while one of its
+cells is being edited; the editor chords above do not run while it is open.
+
+| Keys | Action |
+| --- | --- |
+| **Tab** / **Shift+Tab** | Next or previous editable cell, skipping read-only cells. |
+| **Enter** | First editable cell of the next row; on the last row, adds a pin and edits it. |
+| **Escape** | Restores the edited cell and ends its edit; the dialog stays open. |
+| Letters, **Up**, **Down** | Pick an option in a dropdown cell. |
+| **Ctrl+Shift+=** or **Ctrl+Plus** | Inserts a pin above the edited row. |
+| **Ctrl+=** | Inserts a pin below the edited row. |
+| **Ctrl+-** | Deletes the edited row. |
+
+While a cell is edited, **Ctrl+=** and **Ctrl+-** do not change the interface
+zoom. See [Edit pins in a table](properties-and-library-editors.md#edit-pins-in-a-table).
+
 ## Pending fields gate
 
 Property fields (name, number, orientation, dimensions) apply atomically.
@@ -176,7 +194,7 @@ so canvas keys do not fire while a field is focused.
 | Ctrl+D | `canvas` → `duplicate` → `start_copy` → `Tool::Paste` | `library_command_chords_use_the_pressed_event_modifiers` (pressed-event modifiers, focus loss), `normalized_clipboard_events_drive_library_copy_and_paste` (same-frame Escape ordering) |
 | Ctrl+C / Ctrl+X / Ctrl+V | `canvas` → `copy` / `cut` (copy + one `Action::Delete`) / `paste` → `Tool::Paste` (normalized `Event::Copy`/`Event::Cut`/`Event::Paste`/`Event::PasteImage`, or the raw key matched at its own modifiers when another modifier bypasses translation) | `native_paste_translation_reaches_the_internal_library_paste` (empty + image-only clipboards, both kinds, single undoable commit), `native_paste_chord_only_arms_the_focused_library_view` (detached-view ownership), `normalized_clipboard_events_drive_library_copy_and_paste` (gates, same-frame Escape ordering, cut + undo, pending refusal), `library_cut_uses_the_pressed_event_modifiers` + `library_copy_uses_the_pressed_event_modifiers` (batched modifier changes, focus loss), `clipboard_translation_tests` in `vendor/egui-winit` (emission) |
 | Workspace boundary | `PcbApp::shortcuts` not invoked; `library_frame` key block | `home_has_no_editor_shortcuts_and_selected_copy_enters_the_workspace` |
-| Parts Library | `library_workspace_frame` → shared project File shortcuts and `COMMAND_COMMA` | `parts_library_file_menu_matches_the_project_state` |
+| Parts Library | `library_workspace_frame` → shared project File shortcuts and `keymap::FILE_PREFERENCES` | `parts_library_file_menu_matches_the_project_state` |
 
 Rows marked `—` have no focused key test; their handlers are exercised through
 the ribbon actions and command path instead.

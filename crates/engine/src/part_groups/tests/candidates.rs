@@ -271,32 +271,47 @@ fn dense_field_preview_refuses_without_partial_memberships() {
     assert_eq!((s.revision(), s.undo.len(), s.redo.len()), history);
 }
 
-/// A sparse result and an empty result fit exactly, then both refuse when one more
-/// UTF-8 byte must be matched. No partial row or edit escapes the refusal.
+/// A full project can query the last standard field, then exhaust the exact worst-case
+/// input budget with 64 maximum-width names and one maximum-width value on every part.
 #[test]
-fn sparse_field_previews_respect_the_input_budget() {
-    let (mut s, parts) = parts(64, false);
-    let prefix = "Ω".repeat(1021);
-    for (idx, part) in parts.iter().enumerate() {
-        let value = format!("{prefix}{}", if idx == 0 { 'a' } else { 'b' });
-        set_fields(&mut s, part, &[("Tag", &value)]);
-    }
-    // Each part costs 1 + (1 + 3) + 2,043 units: 64 parts exhaust the budget exactly.
-    let sparse = json!({"field":"Tag","pattern":"*a"});
-    let none = json!({"field":"Tag","pattern":"*c"});
-    let result = s.execute(FIND_GROUP_CANDIDATES, &sparse).unwrap();
-    assert_eq!(result["candidates"], json!([{"part_instance":parts[0],"value":format!("{prefix}a"),"groups":[]}]));
-    assert_eq!(s.execute(FIND_GROUP_CANDIDATES, &none).unwrap()["candidates"], json!([]));
+fn sparse_field_previews_cover_the_full_project() {
+    use crate::schematic::fields::{Field, Metadata, STANDARD};
 
-    set_fields(&mut s, parts.last().unwrap(), &[("Tag", &format!("{prefix}bb"))]);
-    let before = s.snapshot().unwrap();
-    let history = (s.revision(), s.undo.len(), s.redo.len());
-    for params in [sparse, none] {
-        let err = s.execute(FIND_GROUP_CANDIDATES, &params).unwrap_err();
-        assert!(matches!(err, CapExceeded(ref message) if message.contains("field scan budget")), "{err}");
-        assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
-        assert_eq!((s.revision(), s.undo.len(), s.redo.len()), history);
+    let mut s = maximum_parts(false);
+    let mut project = s.snapshot().unwrap();
+    let mut metadata = Metadata::default();
+    for (key, name) in STANDARD {
+        metadata.fields.insert(key.into(), Field { name: name.into(), value: "ABC-12345678900".into() });
     }
+    metadata.validate().unwrap();
+    let parts = Arc::make_mut(&mut Arc::make_mut(&mut project).components);
+    assert_eq!(parts.len(), crate::schematic::MAX_SYMBOLS);
+    for part in parts.values_mut() {
+        part.metadata = metadata.clone();
+    }
+    let last = parts.values_mut().next_back().unwrap();
+    last.metadata.fields.get_mut("manufacturer_part_number").unwrap().value = "XYZ-12345678900".into();
+    let id = last.id();
+    s.open_snapshot(project);
+    let sparse = json!({"field":"Manufacturer part number","pattern":"XYZ*"});
+    let result = s.execute(FIND_GROUP_CANDIDATES, &sparse).unwrap();
+    assert_eq!(result["candidates"], json!([{"part_instance":id,"value":"XYZ-12345678900","groups":[]}]));
+
+    metadata.fields.clear();
+    for i in 1..=64 {
+        let name = char::from_u32(0x1f600 + i).unwrap().to_string().repeat(64);
+        let value = if i == 64 { "😀".repeat(2048) } else { String::new() };
+        metadata.fields.insert(Uuid::from_u128(u128::from(i)).to_string(), Field { name, value });
+    }
+    metadata.validate().unwrap();
+    let mut project = s.snapshot().unwrap();
+    for part in Arc::make_mut(&mut Arc::make_mut(&mut project).components).values_mut() {
+        part.metadata = metadata.clone();
+    }
+    s.open_snapshot(project);
+    let field = &metadata.fields.values().next_back().unwrap().name;
+    let none = json!({"field":field,"pattern":"*x"});
+    assert_eq!(s.execute(FIND_GROUP_CANDIDATES, &none).unwrap()["candidates"], json!([]));
 }
 
 /// A prefix selects one hundred of a thousand rows; an alternating-star pattern at the length

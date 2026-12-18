@@ -281,6 +281,8 @@ fn a_cat_ref_curved_pad_and_courtyard_public_offering_and_correspondence() {
             width_nm: 3_000_000,
             height_nm: 4_000_000,
             rotation: 0,
+            height_min_nm: None,
+            height_max_nm: None,
         };
         let mut silk = court.clone();
         silk.purpose = GraphicPurpose::Silkscreen;
@@ -319,6 +321,8 @@ fn a_cat_ref_curved_pad_and_courtyard_public_offering_and_correspondence() {
                         stroke_nm: 1000,
                         fill: Fill::None,
                     },
+                    height_min_nm: None,
+                    height_max_nm: None,
                 });
             }
             "duplicate_rect" => d.graphics.push(court),
@@ -677,9 +681,6 @@ fn a_cat_ref_pad_override_loss_refuses_direct_and_previews_atomically() {
     oval.height_nm = oval.width_nm + 200_000;
     oval.corner_radius_nm = 0;
 
-    let mut rotated = default.clone();
-    rotated.rotation = 45;
-
     let mut rounded = default.clone();
     rounded.shape = PadShape::RoundedRectangle;
     rounded.corner_radius_nm = 50_000;
@@ -699,7 +700,7 @@ fn a_cat_ref_pad_override_loss_refuses_direct_and_previews_atomically() {
     };
     polygon.update_polygon_envelope();
     assert!(polygon.valid());
-    for candidate in [&circle, &oval, &rotated, &rounded, &omitted, &polygon] {
+    for candidate in [&circle, &oval, &rounded, &omitted, &polygon] {
         let err = unchanged(&mut s, |s| run(s, SET_PAD_PROPERTIES, json!({"footprint":fp,"pad":"1","properties":candidate})));
         assert!(matches!(err, crate::CommandError::RelationRefused { reason, .. } if reason == "would_lose"), "{err:?}");
     }
@@ -891,7 +892,7 @@ fn a_cat_ref_pad_stack_resolution_and_same_land_correspondence() {
 
     // Distinct opposite copper land makes layer-unqualified pad.edge ambiguous -> direct refusal, preview discloses loss.
     let mut dual_face = view(&s).pad_properties(&fp, "1").unwrap().default.clone();
-    dual_face.opposite_copper = Some(LandGeometry { width_nm: 1_800_000, ..dual_face.land() });
+    dual_face.opposite_copper = Some(Box::new(LandGeometry { width_nm: 1_800_000, ..dual_face.land() }));
     let err = unchanged(&mut s, |s| run(s, SET_PAD_PROPERTIES, json!({"footprint":fp,"pad":"1","properties":dual_face})));
     assert!(matches!(err, crate::CommandError::RelationRefused { reason, .. } if reason == "would_lose"), "{err:?}");
     let preview = reviewed(&mut s, SET_PAD_PROPERTIES, json!({"footprint":fp,"pad":"1","properties":dual_face}));
@@ -911,7 +912,7 @@ fn a_cat_ref_pad_stack_resolution_and_same_land_correspondence() {
     let mut with_opposite = pth.clone();
     with_opposite.format = crate::board::definition::PADSTACK_FORMAT.into();
     with_opposite.revision += 1;
-    with_opposite.pads[0].opposite_copper = Some(LandGeometry { width_nm: 1_800_000, ..with_opposite.pads[0].land() });
+    with_opposite.pads[0].opposite_copper = Some(Box::new(LandGeometry { width_nm: 1_800_000, ..with_opposite.pads[0].land() }));
     assert!(with_opposite.validate().is_ok());
     stage_for_unplaced(&mut s, &component, with_opposite.clone());
     let r1 = eco(&mut s, json!({}));
