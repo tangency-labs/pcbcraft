@@ -1068,8 +1068,9 @@ impl BoardView<'_> {
     /// placement origin, and name that origin. Requires a board setup with copper layers, a
     /// closed Board Outline, a resolvable origin and exportable arcs; returns why when any is
     /// missing. A failure returns no partial outputs.
-    /// The Gerber profile includes closed loops, including those formed by joining open paths
-    /// with footprint outline segments. Paths that remain open after profile resolution are omitted.
+    /// Gerber plots only closed profile loops. Any footprint outline path rules out curves in
+    /// open or closed Board Outline drawings. With open footprint segments, all open outline
+    /// paths must join into closed loops or profile resolution fails.
     /// Refuses teardrops for copper export, and circular tracks whose layer is no longer a copper
     /// layer of the setup. Copper zones are written from
     /// the current fill DRC uses; a removed, pending or failed fill, or a zone left without fill
