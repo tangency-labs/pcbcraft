@@ -168,6 +168,9 @@ pub use epi::*;
 
 pub(crate) mod stopwatch;
 
+/// Web keyboard policy shared with shortcut hints and native simulation tests.
+pub mod web_shortcuts;
+
 // ----------------------------------------------------------------------------
 // When compiling for web
 

@@ -99,6 +99,7 @@ pub struct State {
     /// We keep a copy so we can stamp
     /// it onto per-event `modifiers` fields and emit [`egui::Event::ModifiersChanged`].
     modifiers: egui::Modifiers,
+    alt_graph: bool,
 
     pointer_pos_in_points: Option<egui::Pos2>,
     any_pointer_button_down: bool,
@@ -178,6 +179,7 @@ impl State {
             egui_ctx,
             egui_input,
             modifiers: egui::Modifiers::default(),
+            alt_graph: false,
             pointer_pos_in_points: None,
             any_pointer_button_down: false,
             current_cursor_icon: None,
@@ -459,6 +461,7 @@ impl State {
                 self.egui_input.focused = focused;
                 if !focused {
                     // Avoid sticky modifiers when focus is lost (egui clears its own copy too).
+                    self.alt_graph = false;
                     self.modifiers = egui::Modifiers::default();
                 }
                 self.egui_input.events.push(egui::Event::WindowFocused(focused));
@@ -931,6 +934,20 @@ impl State {
         pressed: bool,
     ) {
         let physical_key = if let winit::keyboard::PhysicalKey::Code(keycode) = *winit_physical_key { key_from_key_code(keycode) } else { None };
+
+        // Do not turn layout text (e.g. Polish ź on physical X) into Cut or a
+        // shortcut. Windows may report Right Alt without an AltGraph name.
+        if physical_key == Some(egui::Key::AltRight) || matches!(winit_logical_key, winit::keyboard::Key::Named(winit::keyboard::NamedKey::AltGraph)) {
+            self.alt_graph = pressed && (cfg!(target_os = "windows") || matches!(winit_logical_key, winit::keyboard::Key::Named(winit::keyboard::NamedKey::AltGraph)));
+        }
+        if self.alt_graph && matches!(winit_logical_key, winit::keyboard::Key::Character(_) | winit::keyboard::Key::Dead(_)) {
+            if pressed && let Some(text) = event_text.or_else(|| winit_logical_key.to_text())
+                && !text.is_empty() && text.chars().all(is_printable_char)
+            {
+                self.egui_input.events.push(egui::Event::Text(text.to_owned()));
+            }
+            return;
+        }
 
         let logical_key = key_from_winit_key(winit_logical_key);
 

@@ -194,6 +194,9 @@ pub(crate) fn on_keydown(event: web_sys::KeyboardEvent, runner: &mut AppRunner) 
     runner.input.set_modifiers(modifiers);
 
     let key = event.key();
+    if crate::web_shortcuts::text_input(event.get_modifier_state("AltGraph"), modifiers, &key) {
+        return;
+    }
     let logical_key = translate_key(&key);
     let physical_key = translate_key(&event.code());
 
@@ -207,11 +210,14 @@ pub(crate) fn on_keydown(event: web_sys::KeyboardEvent, runner: &mut AppRunner) 
             repeat: false, // egui will fill this in for us!
             modifiers,
         };
+        if crate::web_shortcuts::reserved(active_key, modifiers) {
+            return;
+        }
         let should_stop_propagation = (runner.web_options.should_stop_propagation)(&egui_event);
         runner.input.raw.events.push(egui_event);
         runner.needs_repaint.repaint_asap();
 
-        let prevent_default = should_prevent_default_for_key(runner, &modifiers, active_key);
+        let prevent_default = crate::web_shortcuts::prevent_default(active_key, modifiers, runner.text_agent.has_focus());
 
         if false {
             log::debug!(
@@ -230,52 +236,6 @@ pub(crate) fn on_keydown(event: web_sys::KeyboardEvent, runner: &mut AppRunner) 
             event.stop_propagation();
         }
     }
-}
-
-/// If the canvas (or text agent) has focus:
-/// should we prevent the default browser event action when the user presses this key?
-fn should_prevent_default_for_key(
-    runner: &AppRunner,
-    modifiers: &egui::Modifiers,
-    egui_key: egui::Key,
-) -> bool {
-    // NOTE: We never want to prevent:
-    // * F5 / cmd-R (refresh)
-    // * cmd-shift-C (debug tools)
-    // * cmd/ctrl-c/v/x (lest we prevent copy/paste/cut events)
-
-    // Prevent cmd/ctrl plus these keys from triggering the default browser action:
-    let keys = [
-        egui::Key::Comma, // cmd-, opens options on macOS, which egui apps may wanna "steal"
-        egui::Key::O,     // open
-        egui::Key::P,     // print (cmd-P is common for command palette)
-        egui::Key::S,     // save
-    ];
-    for key in keys {
-        if egui_key == key && (modifiers.ctrl || modifiers.command || modifiers.mac_cmd) {
-            return true;
-        }
-    }
-
-    if egui_key == egui::Key::Space && !runner.text_agent.has_focus() {
-        // Space scrolls the web page, but we don't want that while canvas has focus
-        // However, don't prevent it if text agent has focus, or we can't type space!
-        return true;
-    }
-
-    matches!(
-        egui_key,
-        // Prevent browser from focusing the next HTML element.
-        // egui uses Tab to move focus within the egui app.
-        egui::Key::Tab
-
-        // So we don't go back to previous page while canvas has focus
-        | egui::Key::Backspace
-
-        // Don't scroll web page while canvas has focus.
-        // Also, cmd-left is "back" on Mac (https://github.com/emilk/egui/issues/58)
-        | egui::Key::ArrowDown | egui::Key::ArrowLeft | egui::Key::ArrowRight |  egui::Key::ArrowUp
-    )
 }
 
 fn install_keyup(runner_ref: &WebRunner, target: &EventTarget) -> Result<(), JsValue> {

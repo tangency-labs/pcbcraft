@@ -1662,6 +1662,26 @@ pub(crate) fn supplementary_shortcut_rows(
 /// Part 1; interactive rebinding lands in Part 2.
 fn shortcuts_page(ui: &mut Ui, data: &mut PageData<'_>) {
     settings::heading(ui, "Shortcuts", "The keys PCBCraft answers to. They can't be changed yet.");
+    ui.collapsing("Platform defaults and limits", |ui| {
+        ui.label("Windows and Linux use Ctrl. macOS uses Cmd. Browsers accept Ctrl or Cmd when the page receives the key.");
+        ui.label("Use the ribbon for Global Label and Measure in a browser. The address bar and browser profile tools can take those keys.");
+        ui.label("AltGr types characters such as @, € and ł. Layouts, system shortcuts and browser extensions can change delivery.");
+        ui.label("These are simulated defaults, not hardware results. Library Editors means Symbol and Footprint; courtyard is Footprint only.");
+        let defaults = crate::keymap::Keymap::default();
+        for spec in crate::keymap::SHORTCUTS.iter().filter(|spec| !spec.defaults.is_empty()) {
+            let desktop = defaults.labels(spec.id, false, false).collect::<Vec<_>>().join(" / ");
+            let mac = defaults.labels(spec.id, true, false).collect::<Vec<_>>().join(" / ");
+            let web = defaults.labels(spec.id, false, true).collect::<Vec<_>>().join(" / ");
+            let browser = if web.is_empty() {
+                "unavailable"
+            } else if spec.id == crate::keymap::FILE_SAVE {
+                "library export only"
+            } else {
+                "same keys"
+            };
+            ui.label(format!("{} · {} — Windows/Linux: {desktop}; Mac: {mac}; browser: {browser}", spec.section, spec.label));
+        }
+    });
     for &section in crate::keymap::SECTIONS {
         let entries: Vec<_> = crate::keymap::entries_in_section(section).collect();
         let extra = supplementary_shortcut_rows(ui.ctx(), data.preferences.navigation, data.keymap, section);
@@ -1678,7 +1698,8 @@ fn shortcuts_page(ui: &mut Ui, data: &mut PageData<'_>) {
                 }
                 settings::row_with_keywords(ui, spec.label, &keywords, |ui| {
                     if chords.is_empty() {
-                        settings::key_chip(ui, "Unassigned");
+                        let assigned = data.keymap.effective(spec.id).is_some();
+                        settings::key_chip(ui, if assigned { "Unavailable in browser" } else { "Unassigned" });
                     } else {
                         for chord in &chords {
                             settings::key_chip(ui, chord);
