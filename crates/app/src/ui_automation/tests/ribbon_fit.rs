@@ -18,7 +18,7 @@ const LAYOUT: &[(&str, usize, &[&str])] = &[
     ("Route", 3, &["Track", "Via", "Router Settings", "Follow circle", "Radius track", "Pair", "Track group", "Tune"]),
     ("Board", 5, &["Update PCB", "Setup", "Pour copper", "Remove pours", "Output Setup"]),
     ("Clipboard", 2, &["Copy", "Paste", "Cut", "Paste Options…", "Duplicate"]),
-    ("Modify", 3, &["Move", "Rotate", "Flip", "Delete", "Merge Tracks", "Arrange on Circle…"]),
+    ("Modify", 3, &["Move", "Rotate", "Flip", "Delete", "Merge Tracks", "Straighten Tracks…", "Arrange on Circle…"]),
 ];
 
 /// What `ui.handles` lists under a prefix: visible names with their centre's x, and folded

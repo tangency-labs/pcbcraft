@@ -200,9 +200,8 @@ impl Project {
         let wired_nets = self.wired_nets(graph);
         for sheet in self.sheets.iter() {
             let target = SheetTarget { project: self.id(), sheet: sheet.sheet_id };
-            let Some(view) = self.for_sheet(target) else { continue };
-            for symbol in view.symbols() {
-                locations.insert(symbol.ordinal, (target, symbol.clone()));
+            for symbol in sheet.symbols.iter() {
+                locations.insert(symbol.ordinal, (target, symbol));
             }
         }
         let appearances = |component, token: &str| {
@@ -255,17 +254,25 @@ impl Project {
                 }
             }
             for pin in part.definition.pins() {
-                if !part.no_connects.contains_key(&pin.number)
-                    && self.effective_pin(part, pin).1 != ElectricalType::NoConnect
-                    && self.component_terminal(part.ordinal, &pin.number).is_some()
-                    && !connected(part.ordinal, &pin.number)
-                {
-                    let target = Target { part: part.id(), terminal: pin.number.clone() };
-                    report.finding(
-                        "unconnected_pin",
-                        &target,
-                        if report.findings.len() < MAX_FINDINGS { appearances(part.ordinal, &pin.number) } else { Vec::new() },
-                    );
+                if !part.no_connects.contains_key(&pin.number) && self.effective_pin(part, pin).1 != ElectricalType::NoConnect {
+                    let mut placed = false;
+                    let mut pin_connected = false;
+                    for terminal in self.component_terminals(part.ordinal, &pin.number) {
+                        placed = true;
+                        if graph.net_index_for(terminal).is_some_and(|net| wired_nets.contains(&net) || !graph.net_names(net).is_empty()) {
+                            pin_connected = true;
+                            break;
+                        }
+                    }
+                    if placed && !pin_connected {
+                        if report.findings.len() < MAX_FINDINGS {
+                            let target = Target { part: part.id(), terminal: pin.number.clone() };
+                            let positions = appearances(part.ordinal, &pin.number);
+                            report.finding("unconnected_pin", &target, positions);
+                        } else {
+                            report.total_findings += 1;
+                        }
+                    }
                 }
             }
         }

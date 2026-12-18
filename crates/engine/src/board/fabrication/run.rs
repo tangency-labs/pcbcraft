@@ -134,7 +134,7 @@ impl GeneratedRun {
     pub(super) fn into_archive(self) -> Result<Archive, String> {
         match self.archive {
             Some(archive) => Ok(archive),
-            None => super::zip_selection(&self.files, true).map(|bytes| Archive { bytes }),
+            None => super::zip_with_manifest(&self.files, &self.record.manifest).map(|bytes| Archive { bytes }),
         }
     }
 }
@@ -246,6 +246,10 @@ impl CapturedRun {
     /// encodes the selected manufacturing files; it does not read, write or lock a
     /// destination.
     pub fn generate(&self) -> Result<GeneratedRun, String> {
+        self.generate_for_variant(None)
+    }
+
+    pub(super) fn generate_for_variant(&self, variant: Option<&super::Variant>) -> Result<GeneratedRun, String> {
         let recipe =
             self.project.output_recipes().iter().find(|saved| saved.id == self.recipe).ok_or("The captured output recipe is unavailable.")?;
         if recipe.content.units != Units::Mm {
@@ -260,8 +264,10 @@ impl CapturedRun {
         } else {
             super::file_attributes::snapshot_header(&self.project.name, self.project_guid(), self.captured_at_utc(), self.source_revision())?
         };
-        let fabrication = view.fabrication_selection(Selection::recipe(recipe, &header, &self.zone_fill))?;
-        let archive = if recipe.content.assembly_layers { Some(super::review_assembly_archive(&fabrication.files, true)?) } else { None };
+        let fabrication = view.fabrication_selection(Selection::recipe(recipe, &header, &self.zone_fill), variant)?;
+        let mut manifest = Manifest::from_outputs(&fabrication.files, true);
+        manifest.variant = variant.map(|build| build.id);
+        let archive = if recipe.content.assembly_layers { Some(super::review_assembly_archive(&fabrication.files, &manifest)?) } else { None };
         let recipe_bytes = serde_json::to_vec(recipe).map_err(|error| error.to_string())?;
         let record = RunRecord {
             target: self.target,
@@ -274,7 +280,7 @@ impl CapturedRun {
             recipe_sha256: format!("{:x}", Sha256::digest(recipe_bytes)),
             origin: fabrication.origin,
             drc: self.drc,
-            manifest: Manifest::from_outputs(&fabrication.files, true),
+            manifest,
         };
         Ok(GeneratedRun { files: fabrication.files, drill_chart: fabrication.drill_chart, outline: fabrication.outline, record, archive })
     }

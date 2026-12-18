@@ -146,11 +146,11 @@ impl PcbApp {
                         if roomy {
                             ui.columns(2, |columns| {
                                 columns[0].add_enabled_ui(can_edit, |ui| pose_fields(ui, pose, unit, &handle));
-                                footprint_preview(&mut columns[1], footprint.clone(), edit.source, board.setup(), *pose);
+                                footprint_preview(&mut columns[1], footprint.clone(), edit.source, board, *pose);
                             });
                         } else {
                             ui.add_enabled_ui(can_edit, |ui| pose_fields(ui, pose, unit, &handle));
-                            footprint_preview(ui, footprint.clone(), edit.source, board.setup(), *pose);
+                            footprint_preview(ui, footprint.clone(), edit.source, board, *pose);
                         }
                         if !crate::IN_BROWSER {
                             edit_model = pcbcraft_chrome::controls::named_button(
@@ -369,10 +369,10 @@ fn footprint_preview(
     ui: &mut Ui,
     mut footprint: FootprintView<'_>,
     source: ViewInput,
-    setup: Option<&pcbcraft_engine::board::setup::BoardSetup>,
+    board: pcbcraft_engine::board::view::BoardView<'_>,
     pose: Pose,
 ) {
-    crate::board_canvas::preview_footprint(&mut footprint, source, setup, pose.position, pose.rotation, pose.bottom);
+    crate::board_canvas::preview_footprint(&mut footprint, source, board, pose.position, pose.rotation, pose.bottom);
     let points = footprint
         .pads
         .iter()

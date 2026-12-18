@@ -7,6 +7,7 @@ use crate::board::{
 use std::io::Read as _;
 
 mod circular;
+mod hole_tolerance;
 
 /// Two identical lands exercise aperture reuse as their placement rotates and flips.
 fn aperture_fixture(shape: PadShape, width: i64, height: i64, pad_rotation: u16, rotation: u16, bottom: bool) -> Session {
@@ -106,7 +107,7 @@ fn aperture_fixture_with_radii_and_pitch(
 
 /// Build a physical package with an explicit corner radius per pad and optional non-plated
 /// holes through normal editor transactions.
-fn footprint_fixture(
+pub(super) fn footprint_fixture(
     pads: &[(PadShape, i64, i64, u16, i64)],
     (rotation, bottom): (u16, bool),
     (offset, pitch): (Point, Point),
@@ -120,7 +121,7 @@ fn footprint_fixture(
 
 /// Shared footprint-fixture builder supporting explicit pad radii, non-plated holes and
 /// optional authored graphics or pad labels before pinning and placing the library item.
-fn build_footprint_fixture(
+pub(super) fn build_footprint_fixture(
     pads: &[(PadShape, i64, i64, u16, i64)],
     (rotation, bottom): (u16, bool),
     (offset, pitch): (Point, Point),
@@ -543,7 +544,7 @@ fn gerber_x3_omits_dnp_and_uses_generic_placement_rows() {
 /// Author the read-back fixture through shared commands: a rotated bottom part with its own
 /// lands and circular courtyard, a fitted top 0402, and a placed 0402 marked do not populate.
 /// The authored origin is offset from every placement, exercising both axes of the Y-up frame.
-fn round_trip_fixture() -> Result<Session, Box<dyn std::error::Error>> {
+pub(super) fn round_trip_fixture() -> Result<Session, Box<dyn std::error::Error>> {
     use crate::{
         authoring::{Action, Primitive},
         board::definition::Artwork,
@@ -3154,7 +3155,7 @@ fn xnc_nm(pair: &str) -> Point {
 #[test]
 fn drill_hits_follow_any_origin_exactly() {
     use crate::board::definition::CircularNpth;
-    let hole = CircularNpth { center: Point { x_nm: 3_000_437, y_nm: 5_000_250 }, diameter_nm: 800_000, machining: Vec::new() };
+    let hole = CircularNpth { center: Point { x_nm: 3_000_437, y_nm: 5_000_250 }, diameter_nm: 800_000, machining: Vec::new(), finished_hole: None };
     let mut s = drill_fixture(&[hole]);
     let via = Point { x_nm: 14_000_437, y_nm: 18_000_500 };
     s.apply(crate::ADD_VIA, &json!({"at":via,"via_diameter_nm":600_000,"via_drill_nm":300_000,"expected_revision":s.revision()})).unwrap();
@@ -3189,8 +3190,8 @@ fn drill_hits_follow_any_origin_exactly() {
 fn mechanical_holes_use_their_own_drill_file() {
     use crate::board::definition::CircularNpth;
     let holes = [
-        CircularNpth { center: Point { x_nm: 3_000_000, y_nm: 5_000_000 }, diameter_nm: 3_200_000, machining: Vec::new() },
-        CircularNpth { center: Point { x_nm: -4_000_000, y_nm: 6_000_000 }, diameter_nm: 3_200_000, machining: Vec::new() },
+        CircularNpth { center: Point { x_nm: 3_000_000, y_nm: 5_000_000 }, diameter_nm: 3_200_000, machining: Vec::new(), finished_hole: None },
+        CircularNpth { center: Point { x_nm: -4_000_000, y_nm: 6_000_000 }, diameter_nm: 3_200_000, machining: Vec::new(), finished_hole: None },
     ];
     let mut with = drill_fixture(&holes);
     let without = drill_fixture(&[]);
@@ -3335,7 +3336,8 @@ fn read_xnc(text: &str) -> Result<ReadXnc, String> {
 #[test]
 fn plated_drill_file_parses_as_xnc_with_plated_pth_attributes() {
     use crate::board::definition::CircularNpth;
-    let holes = [CircularNpth { center: Point { x_nm: 3_000_000, y_nm: 5_000_000 }, diameter_nm: 3_200_000, machining: Vec::new() }];
+    let holes =
+        [CircularNpth { center: Point { x_nm: 3_000_000, y_nm: 5_000_000 }, diameter_nm: 3_200_000, machining: Vec::new(), finished_hole: None }];
     let s = drill_fixture(&holes);
     let copper = view(&s).setup().unwrap().copper_stack().count();
     assert_eq!(copper, 4, "the plated fixture spans inner copper");
@@ -3381,7 +3383,8 @@ fn plated_drill_file_parses_as_xnc_with_plated_pth_attributes() {
 #[test]
 fn fabrication_same_coordinates_tracks_resolved_export_frame() {
     use crate::board::definition::CircularNpth;
-    let holes = [CircularNpth { center: Point { x_nm: 3_000_000, y_nm: 5_000_000 }, diameter_nm: 3_200_000, machining: Vec::new() }];
+    let holes =
+        [CircularNpth { center: Point { x_nm: 3_000_000, y_nm: 5_000_000 }, diameter_nm: 3_200_000, machining: Vec::new(), finished_hole: None }];
     let mut s = drill_fixture(&holes);
     let extract_ids = |outputs: &[Output]| -> Vec<(String, String)> {
         outputs
@@ -3441,11 +3444,11 @@ fn fabrication_same_coordinates_tracks_resolved_export_frame() {
 fn non_plated_drill_rejects_a_diameter_that_rounds_to_zero() {
     use crate::board::definition::CircularNpth;
     let at = Point { x_nm: 3_000_000, y_nm: 5_000_000 };
-    let minimum = drill_fixture(&[CircularNpth { center: at, diameter_nm: 500, machining: Vec::new() }]);
+    let minimum = drill_fixture(&[CircularNpth { center: at, diameter_nm: 500, machining: Vec::new(), finished_hole: None }]);
     let params = json!({});
     let outputs = minimum.export_fabrication(&params).unwrap();
     assert!(file(&outputs, "-NPTH.drl").contains("T1C0.001\n"));
-    let too_small = drill_fixture(&[CircularNpth { center: at, diameter_nm: 499, machining: Vec::new() }]);
+    let too_small = drill_fixture(&[CircularNpth { center: at, diameter_nm: 499, machining: Vec::new(), finished_hole: None }]);
     assert!(matches!(too_small.export_fabrication_archive(&params), Err(CommandError::Unavailable(message))
         if message.contains("499 nm") && message.contains("rounds to zero")));
 }
@@ -3480,9 +3483,9 @@ fn plated_drill_rejects_a_diameter_that_rounds_to_zero() {
 fn drill_chart_counts_equal_the_drill_file_census() {
     use crate::board::definition::CircularNpth;
     let holes = [
-        CircularNpth { center: Point { x_nm: 3_000_000, y_nm: 5_000_000 }, diameter_nm: 3_200_000, machining: Vec::new() },
-        CircularNpth { center: Point { x_nm: -4_000_000, y_nm: 6_000_000 }, diameter_nm: 3_200_000, machining: Vec::new() },
-        CircularNpth { center: Point { x_nm: 6_000_000, y_nm: -5_000_000 }, diameter_nm: 2_000_000, machining: Vec::new() },
+        CircularNpth { center: Point { x_nm: 3_000_000, y_nm: 5_000_000 }, diameter_nm: 3_200_000, machining: Vec::new(), finished_hole: None },
+        CircularNpth { center: Point { x_nm: -4_000_000, y_nm: 6_000_000 }, diameter_nm: 3_200_000, machining: Vec::new(), finished_hole: None },
+        CircularNpth { center: Point { x_nm: 6_000_000, y_nm: -5_000_000 }, diameter_nm: 2_000_000, machining: Vec::new(), finished_hole: None },
     ];
     let plated = [(DrillPlating::Plated, 1, 300_000, "0.300", 1), (DrillPlating::Plated, 2, 1_000_000, "1.000", 2)];
     let non_plated = [(DrillPlating::NonPlated, 1, 2_000_000, "2.000", 1), (DrillPlating::NonPlated, 2, 3_200_000, "3.200", 2)];
@@ -3505,7 +3508,14 @@ fn drill_chart_counts_equal_the_drill_file_census() {
         assert_eq!(chart, census, "chart rows equal each drill file's tools and hit counts");
         let expected_rows: Vec<_> = expected
             .iter()
-            .map(|&(plating, tool, diameter_nm, size, count)| DrillChartRow { plating, tool, diameter_nm, size_mm: size.into(), count })
+            .map(|&(plating, tool, diameter_nm, size, count)| DrillChartRow {
+                plating,
+                tool,
+                diameter_nm,
+                size_mm: size.into(),
+                finished_hole: None,
+                count,
+            })
             .collect();
         assert_eq!(rows, &expected_rows);
         let revision = s.revision();
@@ -3527,7 +3537,7 @@ fn drill_chart_counts_equal_the_drill_file_census() {
 #[test]
 fn diameters_that_round_to_one_tool_size_share_one_tool() {
     use crate::board::definition::CircularNpth;
-    let hole = |x_nm, diameter_nm| CircularNpth { center: Point { x_nm, y_nm: 5_000_000 }, diameter_nm, machining: Vec::new() };
+    let hole = |x_nm, diameter_nm| CircularNpth { center: Point { x_nm, y_nm: 5_000_000 }, diameter_nm, machining: Vec::new(), finished_hole: None };
     // 3_199_500 rounds up to 3.200 like 3_200_499; 3_200_500 is the next tool, 3.201.
     let holes = [hole(-6_000_000, 3_200_000), hole(-2_000_000, 3_199_500), hole(2_000_000, 3_200_499), hole(6_000_000, 3_200_500)];
     let fabrication = view(&drill_fixture(&holes)).fabrication().unwrap();
@@ -3539,8 +3549,22 @@ fn diameters_that_round_to_one_tool_size_share_one_tool() {
     assert_eq!(
         rows,
         [
-            DrillChartRow { plating: DrillPlating::NonPlated, tool: 1, diameter_nm: 3_200_000, size_mm: "3.200".into(), count: 3 },
-            DrillChartRow { plating: DrillPlating::NonPlated, tool: 2, diameter_nm: 3_201_000, size_mm: "3.201".into(), count: 1 },
+            DrillChartRow {
+                plating: DrillPlating::NonPlated,
+                tool: 1,
+                diameter_nm: 3_200_000,
+                size_mm: "3.200".into(),
+                count: 3,
+                finished_hole: None
+            },
+            DrillChartRow {
+                plating: DrillPlating::NonPlated,
+                tool: 2,
+                diameter_nm: 3_201_000,
+                size_mm: "3.201".into(),
+                count: 1,
+                finished_hole: None
+            },
         ]
     );
 }
@@ -3814,7 +3838,7 @@ fn fabrication_apply_and_execute_share_validation() {
 
 mod connectivity;
 mod test_netlist;
-mod zone_pours;
+pub(super) mod zone_pours;
 
 /// The GUI ZIP, MCP reply and review pane agree about which files a recipe generated.
 #[test]
@@ -4342,7 +4366,8 @@ fn gerber_snapshot_attributes_refuse_invalid_capture_metadata() {
 fn recipe_drill_setting_covers_the_non_plated_drill_file() {
     use crate::board::definition::CircularNpth;
     const RECIPE: Uuid = Uuid::from_u128(0x5256);
-    let holes = [CircularNpth { center: Point { x_nm: 3_000_000, y_nm: 5_000_000 }, diameter_nm: 3_200_000, machining: Vec::new() }];
+    let holes =
+        [CircularNpth { center: Point { x_nm: 3_000_000, y_nm: 5_000_000 }, diameter_nm: 3_200_000, machining: Vec::new(), finished_hole: None }];
     let mut session = drill_fixture(&holes);
     let board = view(&session);
     let copper = board.layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Copper).unwrap().id;
@@ -4424,6 +4449,7 @@ fn captured_recipe_selects_both_drill_kinds_in_its_output_frame() {
         center: Point { x_nm: 3_000_000, y_nm: 5_000_000 },
         diameter_nm: 3_200_000,
         machining: Vec::new(),
+        finished_hole: None,
     }]);
     let board = view(&session);
     let outline = board.layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
@@ -4454,4 +4480,213 @@ fn captured_recipe_selects_both_drill_kinds_in_its_output_frame() {
         without_drill.files()[0].contents.split_once("%FSLAX46Y46*%").unwrap().1,
         with_drill.files()[0].contents.split_once("%FSLAX46Y46*%").unwrap().1
     );
+}
+
+/// A named build changes only X3 population and the manifest, never physical outputs.
+#[test]
+fn fabrication_variant_changes_only_x3_and_manifest() {
+    use crate::{
+        CommandError,
+        authoring::{Action, Primitive},
+        board::definition::Artwork,
+        library_graphics::{Fill, Geometry, Graphic},
+    };
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let mut s = decorated_aperture_fixture(
+        &std::array::from_fn::<_, 2, _>(|_| (PadShape::Circle, 800_000, 800_000, 0)),
+        (0, true),
+        (p(0, 0), p(2_000_000, 0)),
+        p(31_000_001, -21_000_003),
+        Some(0),
+        None,
+        |editor| {
+            for (purpose, geometry) in [
+                (GraphicPurpose::Silkscreen, Geometry::Rectangle { min: p(-700_000, -500_000), max: p(700_000, 500_000) }),
+                (GraphicPurpose::Fabrication, Geometry::Rectangle { min: p(-600_000, -400_000), max: p(600_000, 400_000) }),
+                (GraphicPurpose::Courtyard, Geometry::Circle { center: p(0, 0), radius_nm: 1_000_000 }),
+            ] {
+                let artwork = Artwork::new(purpose, Graphic { geometry, stroke_nm: 150_000, fill: Fill::None });
+                editor.execute(editor.revision(), Action::Insert { primitive: Primitive::Artwork { artwork } }).unwrap();
+            }
+        },
+    );
+    let _r2_symbol = add_assembly_resistor(&mut s, 10_000_000, p(7_000_000, 9_000_000), 0);
+    let r2_component = s.project().unwrap().components().last().unwrap().id();
+    let _r3_symbol = add_assembly_resistor(&mut s, 20_000_000, p(15_000_000, 14_000_000), 90);
+    let r3_component = s.project().unwrap().components().last().unwrap().id();
+    // Add routed copper, a via, and board-level top silkscreen so every bare-board layer has content.
+    let [front, back] = copper_layers(&s)[..] else { panic!("two copper layers") };
+    route_with_vias(&mut s, front, &[p(2_000_000, 2_000_000), p(5_000_000, 2_000_000), p(5_000_000, 5_000_000)], &[(1, back)]).unwrap();
+    let top_silk_layer =
+        view(&s).layers().iter().find(|layer| layer.purpose == LayerPurpose::Silkscreen && layer.side == Some(Side::Front)).unwrap().id;
+    s.apply(
+        crate::ADD_DRAWING,
+        &json!({
+            "layer": top_silk_layer,
+            "points": [p(1_000_000, 1_000_000), p(4_000_000, 1_000_000)],
+            "closed": false,
+            "stroke_nm": 150_000,
+            "expected_revision": s.revision()
+        }),
+    )
+    .unwrap();
+
+    // Capture the exact Base outputs before any variant exists in the project.
+    let base_before_variants = s.export_fabrication(&json!({})).unwrap();
+    let mut cfg = full_recipe(&s, "kit");
+    cfg["assembly_layers"] = json!(true);
+    let base_cfg_before_variants = s.export_fabrication(&json!({"configuration": cfg})).unwrap();
+
+    // Variant A leaves R1 and R3 without explicit choices (follows Base) and explicitly fits R2.
+    let variant_a = Uuid::from_u128(0x1111_2222_3333_4444_5555_6666_7777_0001);
+    let variant_b = Uuid::from_u128(0x1111_2222_3333_4444_5555_6666_7777_0002);
+    let unknown_variant = Uuid::from_u128(0x1111_2222_3333_4444_5555_6666_7777_9999);
+    s.apply(crate::CREATE_VARIANT, &json!({"variant": variant_a, "name": "Variant A", "expected_revision": s.revision()})).unwrap();
+    s.apply(crate::SET_VARIANT_POPULATION, &json!({"variant": variant_a, "population": {&r2_component: true}, "expected_revision": s.revision()}))
+        .unwrap();
+    s.apply(crate::CREATE_VARIANT, &json!({"variant": variant_b, "name": "Variant B", "expected_revision": s.revision()})).unwrap();
+    s.apply(crate::SET_VARIANT_POPULATION, &json!({"variant": variant_b, "population": {&r2_component: false}, "expected_revision": s.revision()}))
+        .unwrap();
+
+    s.apply(
+        crate::SET_VARIANT_OVERRIDES,
+        &json!({
+            "variant": variant_b,
+            "overrides": {&r3_component: {"value": "4k7", "manufacturer": "Acme", "manufacturer_part_number": "X1"}},
+            "expected_revision": s.revision()
+        }),
+    )
+    .unwrap();
+
+    let (revision, snapshot) = (s.revision(), s.snapshot().unwrap());
+    let base = s.export_fabrication(&json!({})).unwrap();
+    let base_null = s.export_fabrication(&json!({"variant": null})).unwrap();
+    let files_a = s.export_fabrication(&json!({"variant": variant_a})).unwrap();
+    let files_b = s.export_fabrication(&json!({"variant": variant_b})).unwrap();
+
+    assert_eq!(base, base_before_variants, "adding variants leaves Base fabrication unchanged");
+    assert_eq!(base_null, base, "variant: null exports Base unchanged");
+    assert_eq!(files_a, base, "Variant A (all parts fitted) matches Base byte-for-byte");
+
+    fn by_name<'a>(files: &'a [Output], suffix: &str) -> &'a Output {
+        files.iter().find(|file| file.name.ends_with(suffix)).unwrap()
+    }
+    assert_eq!(files_b, base, "even silk and paste are identical for an unfitted part");
+
+    // Configured output_recipe + X3 assembly layers honors variant.fitted(part).
+    let cfg_base = s.export_fabrication(&json!({"configuration": cfg})).unwrap();
+    let cfg_null = s.export_fabrication(&json!({"configuration": cfg, "variant": null})).unwrap();
+    let cfg_a = s.export_fabrication(&json!({"configuration": cfg, "variant": variant_a})).unwrap();
+    let cfg_b = s.export_fabrication(&json!({"configuration": cfg, "variant": variant_b})).unwrap();
+    assert_eq!(cfg_base, base_cfg_before_variants);
+    assert_eq!(cfg_null, cfg_base);
+    assert_eq!(cfg_a, cfg_base);
+    let asm_top_base = &by_name(&cfg_base, "-Assembly_Top.gbr").contents;
+    let asm_top_b = &by_name(&cfg_b, "-Assembly_Top.gbr").contents;
+    assert!(asm_top_base.contains("%TO.C,R2*%\n") && asm_top_base.contains("%TO.C,R3*%\n"));
+    assert!(!asm_top_b.contains("R2"), "Variant B omits R2 from X3 top assembly");
+    let assembly = s.export_assembly(&json!({"variant": variant_b})).unwrap();
+    let placement = &by_name(&assembly, "-Placement.csv").contents;
+    let value = placement.lines().find_map(|line| line.strip_prefix("R3,")).unwrap().split(',').next().unwrap();
+    assert_eq!(value, "4k7");
+    let bom = &by_name(&assembly, "-BOM.csv").contents;
+    assert!(bom.lines().any(|line| line.starts_with("R3,") && line.contains(",Acme,X1")));
+    assert!(asm_top_base.contains("%TO.C,R3*%\n%TO.CVal,"));
+    assert!(asm_top_b.contains(&format!("%TO.C,R3*%\n%TO.CMfr,Acme*%\n%TO.CMPN,X1*%\n%TO.CVal,{value}*%\n")));
+    assert_eq!(by_name(&cfg_b, "-Assembly_Bottom.gbr"), by_name(&cfg_base, "-Assembly_Bottom.gbr"));
+    let unchanged = |files: &[Output]| files.iter().filter(|file| !file.name.ends_with("-Assembly_Top.gbr")).cloned().collect::<Vec<_>>();
+    assert_eq!(unchanged(&cfg_b), unchanged(&cfg_base));
+    let archive_b = s.export_fabrication_archive(&json!({"configuration": cfg, "variant": variant_b})).unwrap();
+    assert!(review::Package::read(archive_b.bytes()).is_ok());
+    let report = s.fabrication_report(&json!({"configuration": cfg, "variant": variant_b})).unwrap();
+    assert_eq!(report["manifest"]["variant"], json!(variant_b));
+    assert_eq!(embedded_manifest(&archive_b), report["manifest"]);
+    let default_zip = s.export_fabrication_archive(&json!({})).unwrap();
+    assert!(embedded_manifest(&default_zip).get("variant").is_none());
+    assert_eq!(default_zip.bytes(), s.export_fabrication_archive(&json!({"variant": null})).unwrap().bytes());
+    assert_eq!(embedded_manifest(&s.export_fabrication_archive(&json!({"variant": variant_a})).unwrap())["variant"], json!(variant_a));
+
+    // Unknown variant is refused as InvalidParams.
+    assert!(matches!(s.export_fabrication(&json!({"variant": unknown_variant})), Err(CommandError::InvalidParams(_))));
+    assert!(matches!(s.export_fabrication_archive(&json!({"configuration": cfg, "variant": unknown_variant})), Err(CommandError::InvalidParams(_))));
+    assert_eq!(s.revision(), revision);
+    assert!(std::sync::Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()));
+
+    let recipe = Uuid::from_u128(123);
+    s.apply(crate::board::output_recipe::SET_OUTPUT_RECIPE, &json!({"recipe": recipe, "content": cfg, "expected_revision": s.revision()})).unwrap();
+    let params = json!({"recipe": recipe, "variant": variant_b});
+    let report = s.fabrication_report(&params).unwrap();
+    // RunRecord flattens its manifest alongside the capture provenance.
+    for (field, value) in report["manifest"].as_object().unwrap() {
+        assert_eq!(&report["run"][field], value);
+    }
+    assert_eq!(report["manifest"]["variant"], json!(variant_b));
+    assert_eq!(embedded_manifest(&s.export_fabrication_archive(&params).unwrap())["variant"], json!(variant_b));
+    let saved = s.export_fabrication(&params).unwrap();
+    let top = &by_name(&saved, "-Assembly_Top.gbr").contents;
+    assert!(!top.contains("%TO.C,R2*%") && top.contains("%TO.C,R3*%"));
+
+    // Stale variant (choice referencing a deleted component) is refused as Unavailable.
+    let stale_variant = Uuid::from_u128(0x1111_2222_3333_4444_5555_6666_7777_0003);
+    s.apply(crate::PLACE_RESISTOR, &json!({"x_nm": 30_000_000, "y_nm": 0, "expected_revision": s.revision()})).unwrap();
+    let deleted_component = s.project().unwrap().components().last().unwrap().id();
+    let deleted_symbol = s.project().unwrap().symbols.last().unwrap().id();
+    s.apply(crate::CREATE_VARIANT, &json!({"variant": stale_variant, "name": "Stale", "expected_revision": s.revision()})).unwrap();
+    s.apply(
+        crate::SET_VARIANT_POPULATION,
+        &json!({"variant": stale_variant, "population": {&deleted_component: false}, "expected_revision": s.revision()}),
+    )
+    .unwrap();
+    s.apply(crate::DELETE_SYMBOL, &json!({"symbol": deleted_symbol, "expected_revision": s.revision()})).unwrap();
+    let err = s.export_fabrication(&json!({"variant": stale_variant})).unwrap_err();
+    assert!(matches!(err, CommandError::Unavailable(_)), "expected Unavailable for stale variant, got {err:?}");
+    assert!(err.to_string().contains(&deleted_component), "{err}");
+    assert!(matches!(s.export_fabrication(&json!({"configuration": cfg, "variant": stale_variant})), Err(CommandError::Unavailable(_))));
+}
+
+/// Gerber X3 assembly layers honor `variant.fitted(part)` rather than Base `do_not_populate`
+/// alone: a variant that fits a Base-DNP part includes it in X3 assembly, while an empty
+/// variant inherits Base DNP in X3.
+#[test]
+fn fabrication_variant_assembly_layers_override_base_dnp() {
+    use crate::schematic::fields::{Attributes, Metadata};
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board": true})).unwrap();
+    s.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers": 2, "expected_revision": s.revision()})).unwrap();
+    outline(&mut s);
+    let _r1_symbol = add_assembly_resistor(&mut s, 0, p(5_000_000, 5_000_000), 0);
+    let r2_symbol = add_assembly_resistor(&mut s, 10_000_000, p(12_000_000, 5_000_000), 0);
+    let r2_component = s.project().unwrap().components().last().unwrap().id();
+    let metadata = Metadata { attributes: Attributes { do_not_populate: true, ..Attributes::default() }, ..Metadata::default() };
+    s.apply(
+        crate::SET_SYMBOL_FIELDS,
+        &json!({"symbol": r2_symbol, "reference": "R2", "value": "R", "metadata": metadata, "expected_revision": s.revision()}),
+    )
+    .unwrap();
+
+    let mut cfg = full_recipe(&s, "kit");
+    cfg["assembly_layers"] = json!(true);
+    let base = s.export_fabrication(&json!({"configuration": cfg})).unwrap();
+    fn by_name<'a>(files: &'a [Output], suffix: &str) -> &'a Output {
+        files.iter().find(|file| file.name.ends_with(suffix)).unwrap()
+    }
+    assert!(by_name(&base, "-Assembly_Top.gbr").contents.contains("%TO.C,R1*%\n"));
+    assert!(!by_name(&base, "-Assembly_Top.gbr").contents.contains("R2"), "Base omits DNP part from X3 assembly");
+
+    let fit_r2 = Uuid::from_u128(0x2222_3333_4444_5555_6666_7777_8888_0001);
+    let inherit_dnp = Uuid::from_u128(0x2222_3333_4444_5555_6666_7777_8888_0002);
+    s.apply(crate::CREATE_VARIANT, &json!({"variant": fit_r2, "name": "Fit R2", "expected_revision": s.revision()})).unwrap();
+    s.apply(crate::SET_VARIANT_POPULATION, &json!({"variant": fit_r2, "population": {&r2_component: true}, "expected_revision": s.revision()}))
+        .unwrap();
+    s.apply(crate::CREATE_VARIANT, &json!({"variant": inherit_dnp, "name": "Inherit DNP", "expected_revision": s.revision()})).unwrap();
+
+    let fitted = s.export_fabrication(&json!({"configuration": cfg, "variant": fit_r2})).unwrap();
+    assert!(by_name(&fitted, "-Assembly_Top.gbr").contents.contains("%TO.C,R2*%\n"), "variant fitting a Base-DNP part includes it in X3 assembly");
+    assert_eq!(by_name(&fitted, "-Silkscreen_Top.gbr"), by_name(&base, "-Silkscreen_Top.gbr"));
+    assert_eq!(by_name(&fitted, "-Paste_Top.gbr"), by_name(&base, "-Paste_Top.gbr"));
+
+    let inherited = s.export_fabrication(&json!({"configuration": cfg, "variant": inherit_dnp})).unwrap();
+    assert!(!by_name(&inherited, "-Assembly_Top.gbr").contents.contains("R2"));
+    assert_eq!(inherited, base);
 }

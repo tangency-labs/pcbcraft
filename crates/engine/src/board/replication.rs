@@ -18,6 +18,7 @@
 //! could pair with any matching part on the board, so it is reported as undecided instead of
 //! being paired by footprint order. Separate sub-blocks joined only by shared nets should be
 //! matched in separate calls.
+pub(crate) mod layout;
 #[cfg(test)]
 mod tests;
 

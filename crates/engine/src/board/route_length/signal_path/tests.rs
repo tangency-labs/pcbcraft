@@ -291,6 +291,22 @@ fn a_part_pending_removal_is_never_a_series_part() {
     assert_eq!(found["series_selection"], "automatic");
 }
 
+/// A series part waiting for removal still joins the nets a path can run on, so its copper
+/// stays protected until Update PCB removes it.
+#[test]
+fn chain_nets_keep_a_part_pending_removal() {
+    let Chain { mut session, footprints, from, to, .. } = chain(false);
+    let name = |pad: &Value| format!("{}:{}", pad["footprint"].as_str().unwrap(), pad["pad"].as_str().unwrap());
+    let nets = |session: &Session| super::PlacedFootprints::new(view(session)).chain_nets(&name(&from.0), &name(&to.0)).unwrap();
+    let before = nets(&session);
+    assert_eq!(before.len(), 2, "the two nets either side of the series part: {before:?}");
+    let symbol = session.project().unwrap().symbols[1].id();
+    session.apply(crate::DELETE_SYMBOL, &json!({"symbol":symbol,"expected_revision":session.revision()})).unwrap();
+    assert!(view(&session).footprints().find(|placed| placed.id == footprints[1]).unwrap().pending_removal);
+    let ends = [&footprints[0], &footprints[2]].map(|footprint| netted_pad(&session, footprint).1);
+    assert_eq!(nets(&session), std::collections::BTreeSet::from(ends), "the end nets, joined through the part");
+}
+
 /// A segment whose net awaits a board update cannot match its zones, so
 /// it is `unsupported` with that reason while the other segment is measured.
 #[test]
@@ -523,4 +539,56 @@ fn a_long_unique_chain_is_decided_by_one_bridge_search() {
     let other = super::alternative_chain(&parts, &adjacency, 0, LENGTH, &steps).expect("the detour is a second chain");
     assert_eq!(other.len(), LENGTH + 1);
     assert_eq!(other[LENGTH - 1..].iter().map(|&(part, _)| part).collect::<Vec<_>>(), [LENGTH + 3, LENGTH + 4]);
+}
+
+/// On small graphs of every shape, with parallel parts, loops and dead ends, the parts between
+/// two nets are exactly those that some chain without a repeated net uses.
+#[test]
+fn parts_between_are_those_on_any_chain() {
+    /// Add the parts of every chain from `net` to `to` that continues `chain`.
+    fn walk(pairs: &[(usize, usize)], net: usize, to: usize, crossed: &mut Vec<usize>, chain: &mut Vec<usize>, found: &mut BTreeSet<usize>) {
+        if net == to {
+            found.extend(chain.iter().copied());
+            return;
+        }
+        for (part, &(a, b)) in pairs.iter().enumerate() {
+            let next = if a == net { b } else { a };
+            if (a == net || b == net) && !crossed.contains(&next) {
+                crossed.push(next);
+                chain.push(part);
+                walk(pairs, next, to, crossed, chain, found);
+                chain.pop();
+                crossed.pop();
+            }
+        }
+    }
+    use std::collections::BTreeSet;
+    let mut state = 1_u64;
+    let mut draw = |below: usize| {
+        // A fixed sequence, so a failure repeats.
+        state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        (state >> 33) as usize % below
+    };
+    let mut sizes = BTreeSet::new();
+    for _ in 0..2_000 {
+        let nets = 2 + draw(6);
+        let pairs: Vec<_> = (0..draw(11))
+            .map(|_| {
+                let a = draw(nets);
+                (a, (a + 1 + draw(nets - 1)) % nets)
+            })
+            .collect();
+        let mut expected = BTreeSet::new();
+        walk(&pairs, 0, 1, &mut vec![0], &mut Vec::new(), &mut expected);
+        let between = super::parts_between(&graph_parts(&pairs), 0, 1);
+        sizes.insert(expected.len());
+        assert_eq!(between.len(), expected.len(), "each part is named once: {pairs:?}");
+        assert_eq!(BTreeSet::from_iter(between), expected, "{pairs:?}");
+    }
+    assert!(sizes.len() > 8, "the graphs cover none, one and many chains: {sizes:?}");
+    assert!(super::parts_between(&graph_parts(&[(0, 1)]), 0, 0).is_empty());
+
+    // Every one of many parallel chains counts, not only the first few.
+    let wide: Vec<_> = (2..42).flat_map(|net| [(0, net), (net, 1)]).collect();
+    assert_eq!(super::parts_between(&graph_parts(&wide), 0, 1).len(), 80);
 }
