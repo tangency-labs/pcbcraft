@@ -13,6 +13,7 @@ pub(super) fn install(session: &mut Session) -> Result<(), Box<dyn Error>> {
         ("symbols/tmp102.json", include_str!("../../../../examples/sensor-node-library/symbols/tmp102.json")),
         ("footprints/soic8.json", include_str!("../../../../examples/sensor-node-library/footprints/soic8.json")),
         ("footprints/sot563.json", include_str!("../../../../examples/sensor-node-library/footprints/sot563.json")),
+        ("footprints/sot563-r2.json", include_str!("../../../../examples/sensor-node-library/footprints/sot563-r2.json")),
         ("footprints/header-1x03-254.json", include_str!("../../../../examples/sensor-node-library/footprints/header-1x03-254.json")),
         ("footprints/header-1x04-254.json", include_str!("../../../../examples/sensor-node-library/footprints/header-1x04-254.json")),
     ]

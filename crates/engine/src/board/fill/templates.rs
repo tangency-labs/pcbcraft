@@ -18,7 +18,15 @@ pub(super) struct Memo(Mutex<Profiles>);
 #[derive(Default, Debug)]
 struct Profiles {
     contours: BTreeMap<ContourProfile, Arc<Regions>>,
-    thermals: BTreeMap<ThermalProfile, Arc<Vec<Regions>>>,
+    thermals: BTreeMap<ThermalProfile, Arc<Template>>,
+}
+
+/// A neighborhood's gap cuts and, in the key's pad order, how many spokes reach fill
+/// before island pruning. Both depend only on the relative geometry captured by the key.
+#[derive(Debug)]
+struct Template {
+    shapes: Vec<Regions>,
+    spokes: Vec<usize>,
 }
 
 impl Memo {
@@ -64,10 +72,11 @@ fn relative(p: [i64; 2], origin: [i64; 2]) -> [i64; 2] {
 }
 
 impl ContourPlacement {
-    fn new(contour: &Contour, margin: i64) -> Self {
-        let at = position(contour.core[0]);
-        let core = contour.core.map(|point| relative(position(point), at));
-        Self { profile: ContourProfile { core, radius: (contour.radius + margin as f64).to_bits() }, at }
+    fn new(contour: &Contour, margin: i64) -> Option<Self> {
+        let points = contour.compact_core()?;
+        let at = position(points[0]);
+        let core = points.map(|point| relative(position(point), at));
+        Some(Self { profile: ContourProfile { core, radius: (contour.radius + margin as f64).to_bits() }, at })
     }
 
     fn relative_to(self, origin: [i64; 2]) -> Self {
@@ -92,7 +101,12 @@ pub(super) struct Keepout {
 
 impl Keepout {
     pub(super) fn physical(contour: &Contour, margin: i64, memo: &Memo) -> Result<Self, String> {
-        let placement = ContourPlacement::new(contour, margin);
+        if let Some(arc) = contour.arc_geometry() {
+            return Ok(Self::plane(super::arcs::exclusion(arc, margin)?));
+        }
+        let Some(placement) = ContourPlacement::new(contour, margin) else {
+            return Ok(Self::plane(region(contour, margin)?));
+        };
         let region = placement.build(contour, margin, memo)?;
         Ok(Self { region, placement: Some(placement) })
     }
@@ -109,35 +123,49 @@ struct Spokes {
     at: [i64; 2],
     length: i64,
     width: i64,
+    angle_mdeg: u32,
 }
 
 impl Spokes {
-    fn new(object: &Object, width: i64, gap: i64) -> Self {
+    fn new(object: &Object, width: i64, gap: i64, angle_mdeg: u32) -> Self {
         let [x0, y0, x1, y1] = object.contour.bounds();
         let length = (x1 - x0).max(y1 - y0).ceil() as i64 + gap + width;
-        Self { at: position(object.at), length, width }
+        Self { at: position(object.at), length, width, angle_mdeg }
     }
 
     fn relative_to(self, origin: [i64; 2]) -> Self {
         Self { at: relative(self.at, origin), ..self }
     }
 
+    /// The four spoke rectangles, each starting inside the pad at its center, turned by
+    /// `angle_mdeg` around that center (axis-aligned at zero).
     fn regions(self) -> [Result<Regions, String>; 4] {
-        let Self { at: [x, y], length, width } = self;
+        let Self { at: [x, y], length, width, angle_mdeg } = self;
         let lo = width / 2;
         let hi = width - lo;
-        [
-            [[x - lo, y - lo], [x + length, y - lo], [x + length, y + hi], [x - lo, y + hi]],
-            [[x - length, y - lo], [x + hi, y - lo], [x + hi, y + hi], [x - length, y + hi]],
-            [[x - lo, y - lo], [x + hi, y - lo], [x + hi, y + length], [x - lo, y + length]],
-            [[x - lo, y - length], [x + hi, y - length], [x + hi, y + hi], [x - lo, y + hi]],
-        ]
-        .map(|points| Regions::polygon(&points).map_err(|e| e.to_string()))
+        let shapes = [
+            [[-lo, -lo], [length, -lo], [length, hi], [-lo, hi]],
+            [[-length, -lo], [hi, -lo], [hi, hi], [-length, hi]],
+            [[-lo, -lo], [hi, -lo], [hi, length], [-lo, length]],
+            [[-lo, -length], [hi, -length], [hi, hi], [-lo, hi]],
+        ];
+        let transformed = (angle_mdeg != 0).then(|| (f64::from(angle_mdeg) / 1000.).to_radians().sin_cos());
+        shapes.map(|points| {
+            let points = if let Some((sin, cos)) = transformed {
+                points.map(|[dx, dy]| {
+                    let (dx, dy) = (dx as f64, dy as f64);
+                    [x + (cos * dx + sin * dy).round() as i64, y + (cos * dy - sin * dx).round() as i64]
+                })
+            } else {
+                points.map(|[dx, dy]| [x + dx, y + dy])
+            };
+            Regions::polygon(&points).map_err(|e| e.to_string())
+        })
     }
 
     fn bounds(self) -> [f64; 4] {
         let [x, y] = self.at;
-        let r = self.length;
+        let r = self.length + if self.angle_mdeg == 0 { 0 } else { self.width };
         [(x - r) as f64, (y - r) as f64, (x + r) as f64, (y + r) as f64]
     }
 }
@@ -148,26 +176,54 @@ fn join(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct ThermalPad {
-    gap: ContourPlacement,
+    body: Option<ContourPlacement>,
+    gap: Option<ContourPlacement>,
     spokes: Spokes,
+}
+
+impl ThermalPad {
+    fn relative_to(self, origin: [i64; 2]) -> Self {
+        Self {
+            body: self.body.map(|body| body.relative_to(origin)),
+            gap: self.gap.map(|gap| gap.relative_to(origin)),
+            spokes: self.spokes.relative_to(origin),
+        }
+    }
 }
 
 pub(super) struct Thermal {
     pad: ThermalPad,
+    body: Regions,
     gap: Regions,
     bounds: [f64; 4],
 }
 
 impl Thermal {
-    pub(super) fn new(object: &Object, width: i64, gap: i64, memo: &Memo) -> Result<Self, String> {
+    /// Prepare one pad's copper body, its clearance gap and its four candidate spokes.
+    /// A contour without a compact placement is built in absolute coordinates and never
+    /// uses a local template.
+    pub(super) fn new(object: &Object, width: i64, gap: i64, angle_mdeg: u32, memo: &Memo) -> Result<Self, String> {
         let contour = &object.contour;
         let margin = gap + CLEARANCE_RESERVE_NM;
         let placement = ContourPlacement::new(contour, margin);
-        let gap_shape = placement.build(contour, margin, memo)?;
-        let spokes = Spokes::new(object, width, gap);
+        let gap_shape = match placement {
+            Some(placement) => placement.build(contour, margin, memo)?,
+            None => region(contour, margin)?,
+        };
+        let body = ContourPlacement::new(contour, 0);
+        let body_shape = match body {
+            Some(body) => body.build(contour, 0, memo)?,
+            None => region(contour, 0)?,
+        };
+        let spokes = Spokes::new(object, width, gap, angle_mdeg);
         let bounds = gap_shape.bounds_nm().ok_or("Thermal clearance has no material.")?;
-        Ok(Self { pad: ThermalPad { gap: placement, spokes }, gap: gap_shape, bounds: join(bounds, spokes.bounds()) })
+        Ok(Self { pad: ThermalPad { body, gap: placement, spokes }, body: body_shape, gap: gap_shape, bounds: join(bounds, spokes.bounds()) })
     }
+}
+
+/// Pair every spoke candidate with the index of its pad, four per pad in pad order.
+fn spoke_candidates<'a>(spokes: impl IntoIterator<Item = &'a Spokes>) -> impl Iterator<Item = (usize, Result<Regions, String>)> {
+    spokes.into_iter().enumerate().flat_map(|(pad, spokes)| spokes.regions().map(|spoke| (pad, spoke)))
 }
 
 /// A neighborhood key contains every gap/spoke and every potentially interfering
@@ -179,16 +235,20 @@ struct ThermalProfile {
     foreign: Vec<ContourPlacement>,
 }
 
-fn local_profile(key: &ThermalProfile, memo: &Memo, canceled: Option<&AtomicBool>) -> Option<Arc<Vec<Regions>>> {
+/// Reuse or calculate one neighborhood in its local frame. Any failure returns `None`,
+/// and the caller then calculates the same neighborhood in absolute coordinates.
+fn local_profile(key: &ThermalProfile, memo: &Memo, canceled: Option<&AtomicBool>) -> Option<Arc<Template>> {
     if let Some(result) = memo.profiles().thermals.get(key).cloned() {
         return Some(result);
     }
-    let gaps = key.pads.iter().map(|pad| pad.gap.instantiate(memo)).collect::<Option<Vec<_>>>()?;
+    let gaps = key.pads.iter().map(|pad| pad.gap?.instantiate(memo)).collect::<Option<Vec<_>>>()?;
+    let bodies = key.pads.iter().map(|pad| pad.body?.instantiate(memo)).collect::<Option<Vec<_>>>()?;
     let foreign = Cuts::new(key.foreign.iter().map(|cut| cut.instantiate(memo)).collect::<Option<Vec<_>>>()?);
-    let candidates = key.pads.iter().flat_map(|pad| pad.spokes.regions());
-    let shapes = cuts::thermal_gaps(None, &foreign, gaps, candidates, canceled).ok()?;
+    let candidates = spoke_candidates(key.pads.iter().map(|pad| &pad.spokes));
+    let (shapes, spokes) = cuts::thermal_gaps(None, &foreign, gaps, &bodies, candidates, canceled).ok()?;
     // Drop the temporary prepared bodies and prove that the output can be translated.
-    Some(Arc::new(shapes.iter().map(|region| region.place_profile([0, 0])).collect::<Option<_>>()?))
+    let shapes = shapes.iter().map(|region| region.place_profile([0, 0])).collect::<Option<_>>()?;
+    Some(Arc::new(Template { shapes, spokes }))
 }
 
 fn use_template(
@@ -198,7 +258,7 @@ fn use_template(
     placements: &[Option<ContourPlacement>],
     group: &[&Thermal],
     canceled: Option<&AtomicBool>,
-) -> Option<Vec<Regions>> {
+) -> Option<(Vec<Regions>, Vec<usize>)> {
     if group.len() > THERMAL_PADS_PER_TEMPLATE {
         return None;
     }
@@ -207,33 +267,34 @@ fn use_template(
     if neighbors.len() > FOREIGN_CUTS_PER_TEMPLATE || stock.covers_box(extent).ok() != Some(true) {
         return None;
     }
-    let origin = group.first()?.pad.gap.at;
+    let origin = group.first()?.pad.gap?.at;
     let key = ThermalProfile {
-        pads: group
-            .iter()
-            .map(|thermal| ThermalPad { gap: thermal.pad.gap.relative_to(origin), spokes: thermal.pad.spokes.relative_to(origin) })
-            .collect(),
+        pads: group.iter().map(|thermal| thermal.pad.relative_to(origin)).collect(),
         foreign: neighbors.into_iter().map(|index| placements[index].map(|cut| cut.relative_to(origin))).collect::<Option<_>>()?,
     };
     let profile = local_profile(&key, memo, canceled)?;
-    let result = profile.iter().map(|region| region.place_profile(origin)).collect::<Option<_>>()?;
+    let result = profile.shapes.iter().map(|region| region.place_profile(origin)).collect::<Option<_>>()?;
+    let spokes = profile.spokes.clone();
     let mut entries = memo.profiles();
     if entries.thermals.len() < THERMAL_MEMO_LIMIT {
         entries.thermals.entry(key).or_insert(profile);
     }
-    Some(result)
+    Some((result, spokes))
 }
 
 /// Partition thermals using the envelope of each complete gap and all its spokes.
 /// A spoke can only change its component's gaps. A bounded interior component can
 /// therefore use its local profile even when the rest of the plane changes.
+///
+/// Also returns, in the order of `pads`, how many spokes reach material before pruning.
+/// The local and absolute paths count with the same rule, so reuse never changes a count.
 pub(super) fn thermal_cuts(
     stock: &Regions,
     keepouts: Vec<Keepout>,
-    pads: Vec<Thermal>,
+    pads: &[Thermal],
     memo: &Memo,
     canceled: Option<&AtomicBool>,
-) -> Result<Cuts, String> {
+) -> Result<(Cuts, Vec<usize>), String> {
     let (foreign, placements): (Vec<_>, Vec<_>) =
         keepouts.into_iter().filter(|keepout| !keepout.region.is_empty()).map(|keepout| (keepout.region, keepout.placement)).unzip();
     let foreign = Cuts::new(foreign);
@@ -241,21 +302,76 @@ pub(super) fn thermal_cuts(
     let tree = Tree::new(bounds.clone());
     let ids: Vec<_> = (0..pads.len()).collect();
     let mut cuts = Vec::new();
-    for group in cuts::components(&tree, &bounds, &ids, canceled)? {
+    let mut spokes = vec![0; pads.len()];
+    for members in cuts::components(&tree, &bounds, &ids, canceled)? {
         check_cancel(canceled)?;
-        let group: Vec<_> = group.iter().map(|&i| &pads[i]).collect();
-        if let Some(regions) = use_template(memo, stock, &foreign, &placements, &group, canceled) {
-            cuts.extend(regions);
+        let group: Vec<_> = members.iter().map(|&i| &pads[i]).collect();
+        let (regions, reached) = if let Some(found) = use_template(memo, stock, &foreign, &placements, &group, canceled) {
+            found
         } else {
             check_cancel(canceled)?;
             let gaps = group.iter().map(|pad| pad.gap.clone()).collect();
-            let candidates = group.iter().flat_map(|pad| pad.pad.spokes.regions());
-            cuts.extend(cuts::thermal_gaps(Some(stock), &foreign, gaps, candidates, canceled)?);
+            let bodies: Vec<_> = group.iter().map(|pad| pad.body.clone()).collect();
+            let candidates = spoke_candidates(group.iter().map(|pad| &pad.pad.spokes));
+            cuts::thermal_gaps(Some(stock), &foreign, gaps, &bodies, candidates, canceled)?
+        };
+        cuts.extend(regions);
+        for (&pad, count) in members.iter().zip(reached) {
+            spokes[pad] = count;
         }
     }
     let mut shapes = foreign.shapes;
     shapes.extend(cuts);
-    Ok(Cuts::new(shapes))
+    Ok((Cuts::new(shapes), spokes))
+}
+
+/// A qualifying spoke piece is part of the fill and touches its pad. Dropping whole islands
+/// cannot break that piece unless a dropped island touched the pad. Keep the memoized counts
+/// for all other pads. For affected pads the retained copper is already cleared of foreign
+/// material; clip each direction to it and use the same continuous pad-to-outside-gaps test.
+pub(super) fn recount_retained_spokes(
+    thermals: &[Thermal],
+    pad_indices: &[usize],
+    counts: &mut [usize],
+    removed: &BTreeSet<usize>,
+    retained: &[Island],
+    canceled: Option<&AtomicBool>,
+) -> Result<(), String> {
+    let mut gaps = None;
+    for ((thermal, index), count) in thermals.iter().zip(pad_indices).zip(counts) {
+        check_cancel(canceled)?;
+        if *count == 0 || !removed.contains(index) {
+            continue;
+        }
+        let islands: Vec<_> = retained.iter().filter(|island| island.contacts.contains(index)).map(|island| &island.region).collect();
+        *count = if islands.is_empty() {
+            0
+        } else {
+            let gaps = gaps.get_or_insert_with(|| Cuts::new(thermals.iter().map(|pad| pad.gap.clone()).collect()));
+            retained_spokes(thermal, &islands, gaps, canceled)?
+        };
+    }
+    Ok(())
+}
+
+/// Count each direction at most once, even if its candidate reaches more than one island.
+fn retained_spokes(thermal: &Thermal, islands: &[&Regions], gaps: &Cuts, canceled: Option<&AtomicBool>) -> Result<usize, String> {
+    let mut count = 0;
+    for spoke in thermal.pad.spokes.regions() {
+        check_cancel(canceled)?;
+        let spoke = spoke?;
+        let bounds = spoke.bounds_nm().ok_or("A thermal spoke has no material.")?;
+        for island in islands {
+            check_cancel(canceled)?;
+            if island.may_intersect_box(bounds).map_err(|e| e.to_string())?
+                && cuts::reaches(&clip(&spoke, island, Operation::Intersection)?, &thermal.body, gaps, canceled)?
+            {
+                count += 1;
+                break;
+            }
+        }
+    }
+    Ok(count)
 }
 
 #[cfg(test)]
@@ -277,6 +393,7 @@ mod tests {
             at,
             island: 0,
             net: None,
+            local_clearance_nm: 0,
             mechanical: false,
         }
     }
@@ -291,14 +408,18 @@ mod tests {
             let tracks = [make_track(2_830_000, 2_730_000 + moved), make_track(9_830_000, 2_730_000)];
             let (width, gap, margin) = (260_001, 300_000, 120_002);
             let keepouts = tracks.iter().map(|track| Keepout::physical(track, margin, &memo).unwrap()).collect();
-            let thermals = pads.iter().map(|pad| Thermal::new(pad, width, gap, &memo).unwrap()).collect();
-            let actual = thermal_cuts(&stock, keepouts, thermals, &memo, None).unwrap().subtract(stock.clone(), None).unwrap();
+            let thermals: Vec<_> = pads.iter().map(|pad| Thermal::new(pad, width, gap, 0, &memo).unwrap()).collect();
+            let (found, counts) = thermal_cuts(&stock, keepouts, &thermals, &memo, None).unwrap();
+            let actual = found.subtract(stock.clone(), None).unwrap();
 
             // Compare against one absolute calculation with every gap, spoke and track.
             let raw_gaps = pads.iter().map(|p| region(&p.contour, gap + CLEARANCE_RESERVE_NM).unwrap()).collect();
-            let raw_spokes = pads.iter().flat_map(|p| Spokes::new(p, width, gap).regions());
+            let raw_bodies: Vec<_> = pads.iter().map(|p| region(&p.contour, 0).unwrap()).collect();
+            let raw_spokes: Vec<_> = pads.iter().map(|p| Spokes::new(p, width, gap, 0)).collect();
             let foreign = Cuts::new(tracks.iter().map(|t| region(t, margin).unwrap()).collect());
-            let mut expected_cuts = cuts::thermal_gaps(Some(&stock), &foreign, raw_gaps, raw_spokes, None).unwrap();
+            let (mut expected_cuts, expected_counts) =
+                cuts::thermal_gaps(Some(&stock), &foreign, raw_gaps, &raw_bodies, spoke_candidates(&raw_spokes), None).unwrap();
+            assert_eq!(counts, expected_counts);
             expected_cuts.extend(foreign.shapes);
             let expected = Cuts::new(expected_cuts).subtract(stock.clone(), None).unwrap();
             assert_eq!(actual.region_count(), expected.region_count());
@@ -322,5 +443,76 @@ mod tests {
         let probe = [2_830_000, 3_025_000];
         assert_eq!(before.contains(probe).unwrap(), Some(false));
         assert_eq!(after.contains(probe).unwrap(), Some(true));
+    }
+
+    /// Count the spokes of one round pad at (5, 5) mm hemmed in by the given foreign
+    /// capsules, through the reusable local path (twice, the second time from the memo)
+    /// and through the absolute path. All three counts must agree.
+    fn hemmed_spokes(blocks: &[(Point, Point, f64)]) -> usize {
+        hemmed_spokes_at(0, blocks)
+    }
+
+    /// [`hemmed_spokes`] with the spokes turned by `angle_mdeg` around the pad center.
+    fn hemmed_spokes_at(angle_mdeg: u32, blocks: &[(Point, Point, f64)]) -> usize {
+        let stock = Regions::polygon(&[[0, 0], [10_000_000, 0], [10_000_000, 10_000_000], [0, 10_000_000]]).unwrap();
+        let pad = object(5_000_000, 5_000_000);
+        let (width, gap) = (260_001, 300_000);
+        let contours: Vec<_> = blocks.iter().map(|&(a, b, radius)| Contour::capsule(a, b, radius)).collect();
+        let memo = Memo::default();
+        let local = || {
+            let keepouts = contours.iter().map(|contour| Keepout::physical(contour, 0, &memo).unwrap()).collect();
+            let thermal = Thermal::new(&pad, width, gap, angle_mdeg, &memo).unwrap();
+            thermal_cuts(&stock, keepouts, &[thermal], &memo, None).unwrap().1
+        };
+        let first = local();
+        assert_eq!(memo.profiles().thermals.len(), 1, "the local path must have been used");
+        assert_eq!(local(), first);
+        let foreign = Cuts::new(contours.iter().map(|contour| region(contour, 0).unwrap()).collect());
+        let gaps = vec![region(&pad.contour, gap + CLEARANCE_RESERVE_NM).unwrap()];
+        let bodies = [region(&pad.contour, 0).unwrap()];
+        let spokes = [Spokes::new(&pad, width, gap, angle_mdeg)];
+        let (_, absolute) = cuts::thermal_gaps(Some(&stock), &foreign, gaps, &bodies, spoke_candidates(&spokes), None).unwrap();
+        assert_eq!(absolute, first);
+        assert_eq!(first.len(), 1);
+        first[0]
+    }
+
+    #[test]
+    fn only_spokes_that_reach_the_fill_from_the_pad_are_counted() {
+        let p = |x_mm: f64, y_mm: f64| point((x_mm * 1e6) as i64, (y_mm * 1e6) as i64);
+        // Each block clears one spoke's whole length beyond the gap without touching the pad.
+        let east = (p(5.75, 4.4), p(5.75, 5.6), 300_000.);
+        let north = (p(4.4, 5.75), p(5.6, 5.75), 300_000.);
+        let south = (p(4.4, 4.25), p(5.6, 4.25), 300_000.);
+        assert_eq!(hemmed_spokes(&[]), 4);
+        assert_eq!(hemmed_spokes(&[east, north]), 2);
+        assert_eq!(hemmed_spokes(&[east, north, south]), 1);
+        // A thin cut across the west spoke inside the gap leaves a stub outside the gap.
+        // The fill keeps that stub, but it no longer joins the pad, so it is not counted.
+        let severed = (p(4.65, 4.4), p(4.65, 5.6), 50_000.);
+        assert_eq!(hemmed_spokes(&[east, north, south, severed]), 0);
+    }
+
+    #[test]
+    fn turned_spokes_are_counted_alike_on_the_local_and_absolute_paths() {
+        assert_eq!(hemmed_spokes_at(45_000, &[]), 4);
+    }
+
+    #[test]
+    fn removing_one_landing_island_keeps_only_the_retained_spoke_direction() {
+        let thermal = Thermal::new(&object(5_000_000, 5_000_000), 260_001, 300_000, 0, &Memo::default()).unwrap();
+        let gaps = Cuts::new(vec![thermal.gap.clone()]);
+        let strip = |x0, y0, x1, y1| Regions::polygon(&[[x0, y0], [x1, y0], [x1, y1], [x0, y1]]).unwrap();
+        let west = strip(3_500_000, 4_960_000, 4_900_000, 5_040_000);
+        let east = strip(5_050_000, 5_030_000, 6_500_000, 5_080_000);
+        let second_east = strip(5_050_000, 4_920_000, 6_500_000, 4_970_000);
+        assert_eq!(retained_spokes(&thermal, &[&west, &east, &second_east], &gaps, None).unwrap(), 2);
+
+        // A pad can touch both the dropped and retained material. Discard the west
+        // direction, but count the two retained pieces of the east direction only once.
+        let retained = [east, second_east].map(|region| Island { mesh: region.display_mesh(5_000).unwrap(), region, contacts: vec![7] });
+        let mut counts = [2];
+        recount_retained_spokes(&[thermal], &[7], &mut counts, &BTreeSet::from([7]), &retained, None).unwrap();
+        assert_eq!(counts, [1]);
     }
 }

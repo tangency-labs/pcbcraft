@@ -24,8 +24,8 @@ use std::{
 pub const EXPORT_BOARD_NETLIST: &str = "pcb.export_netlist";
 
 impl BoardView<'_> {
-    /// Build the netlist this board has accepted. A board with no placements and no accepted
-    /// update has an empty accepted state. Fails when placements exist without an accepted
+    /// Build the netlist this board has accepted. A board with only mechanical placements and no
+    /// accepted update has an empty accepted state. Fails when schematic placements exist without an accepted
     /// baseline, whose accepted state is unknown, or when the net registry does not resolve.
     ///
     /// A net keeps the persistent ID of the current schematic net with exactly the same board
@@ -38,14 +38,15 @@ impl BoardView<'_> {
         let project = self.project();
         let accepted = match &project.board.baseline {
             Some(baseline) => Arc::clone(baseline),
-            None if project.board.footprints().is_empty() => {
+            None if project.board.footprints().iter().all(|footprint| footprint.schematic_owner().is_none()) => {
                 let source = capture_source(project).map_err(|error| error.to_string())?;
                 Arc::new(Baseline::empty(self.target.project, self.target.board, source)?)
             }
             None => return Err("Initialize the board's accepted baseline before exporting its netlist; its accepted state is unknown.".into()),
         };
         let mut findings = Vec::new();
-        let placed: BTreeMap<_, _> = project.board.footprints().iter().map(|footprint| (footprint.component, footprint.id)).collect();
+        let placed: BTreeMap<_, _> =
+            project.board.footprints().iter().filter_map(|footprint| Some((footprint.schematic_owner()?, footprint.id))).collect();
         let mut order = BTreeMap::new();
         let mut components = Vec::new();
         for (&id, state) in &accepted.components {

@@ -4,6 +4,8 @@
 use egui::{Align, Align2, Color32, FontId, Galley, Painter, Pos2, Rect, epaint::TextShape};
 use std::sync::Arc;
 
+mod formatted;
+
 // Ordinary overview/working text shares one raster size. Separate small-size buckets would
 // reintroduce cold-font stalls as a smooth zoom crossed each of them; PCB pad text caps at 28 pt.
 const RASTER_SIZES: [f32; 3] = [32., 64., 128.];
@@ -24,7 +26,7 @@ pub fn layout_bounded(painter: &Painter, text: String, mut font: FontId, color: 
     let mut job = egui::text::LayoutJob::simple_singleline(text, font, color);
     job.wrap.max_width = width * (raster / requested);
     job.wrap.max_rows = 1;
-    scaled(painter.layout_job(job), requested / raster, color)
+    scaled(formatted::layout(painter, job), requested / raster, color)
 }
 
 /// Lay out canvas text with explicit line alignment, including multiline pad annotations.
@@ -42,7 +44,7 @@ pub fn layout(painter: &Painter, mut text: String, mut font: FontId, color: Colo
     font.size = raster;
     let mut job = egui::text::LayoutJob::simple(text, font, color, f32::INFINITY);
     job.halign = align;
-    scaled(painter.layout_job(job), requested / raster, color)
+    scaled(formatted::layout(painter, job), requested / raster, color)
 }
 
 /// Lay out one line of canvas text made of differently coloured runs, such as a resolved
@@ -58,7 +60,7 @@ pub fn layout_runs(painter: &Painter, runs: &[(&str, Color32)], mut font: FontId
         job.append(text, 0., egui::TextFormat::simple(font.clone(), *color));
     }
     let color = runs.first().map_or(Color32::PLACEHOLDER, |(_, color)| *color);
-    scaled(painter.layout_job(job), requested / raster, color)
+    scaled(formatted::layout(painter, job), requested / raster, color)
 }
 
 /// The shared raster bucket for a requested size.
@@ -87,6 +89,50 @@ pub fn paint(painter: &Painter, at: Pos2, anchor: Align2, text: String, font: Fo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Markup changes actual glyph meshes and measured ink, including scripts and rotated bars.
+    #[test]
+    fn document_markup_has_visible_bars_scripts_and_matching_bounds() {
+        let ctx = egui::Context::default();
+        crate::install(&ctx);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let plain = layout_no_wrap(ui.painter(), "RESET".into(), FontId::proportional(24.), Color32::WHITE);
+            let barred = layout_no_wrap(ui.painter(), "~{RESET}".into(), FontId::proportional(24.), Color32::WHITE);
+            assert_eq!(barred.job.text, "RESET");
+            assert!(barred.num_vertices > plain.num_vertices);
+            assert!(barred.mesh_bounds.top() < plain.mesh_bounds.top());
+            let scripted = layout_no_wrap(ui.painter(), "V_{out} + V^{2}".into(), FontId::proportional(24.), Color32::WHITE);
+            assert_eq!(scripted.job.text, "Vout + V2");
+            let glyphs = &scripted.rows[0].glyphs;
+            assert!(glyphs[1].pos.y > glyphs[0].pos.y);
+            assert!(glyphs.last().unwrap().pos.y < glyphs[0].pos.y);
+            let shape = TextShape::new(Pos2::new(100., 100.), scripted, Color32::WHITE).with_angle(0.7);
+            assert!(shape.visual_bounding_rect().is_finite());
+            ui.painter().add(shape);
+        });
+        output.textures_delta.clear();
+    }
+
+    /// Empty, multiline and bounded expressions keep finite pick bounds and section colours.
+    #[test]
+    fn markup_layout_preserves_empty_multiline_and_coloured_bounds() {
+        let ctx = egui::Context::default();
+        crate::install(&ctx);
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            for text in ["~{}", "V_{out}\n~{RESET}", "${~{unknown}}", "V^{unfinished"] {
+                let galley = layout(ui.painter(), text.into(), FontId::proportional(20.), Color32::WHITE, Align::Center);
+                assert!(galley.size().is_finite(), "{text}: {:?}", galley.size());
+            }
+            let runs = [("~{", Color32::WHITE), ("RESET", Color32::RED), ("} V_{", Color32::WHITE), ("out", Color32::GREEN), ("}", Color32::WHITE)];
+            let galley = layout_runs(ui.painter(), &runs, FontId::proportional(20.));
+            assert_eq!(galley.job.text, "RESET Vout");
+            assert!(galley.rows.iter().flat_map(|row| &row.visuals.mesh.vertices).any(|vertex| vertex.color == Color32::RED));
+            assert!(galley.rows.iter().flat_map(|row| &row.visuals.mesh.vertices).any(|vertex| vertex.color == Color32::GREEN));
+            let limited = layout_bounded(ui.painter(), "~{RESET} V_{out} lengthy label".into(), FontId::proportional(20.), Color32::WHITE, 80.);
+            assert!(limited.elided && limited.size().is_finite());
+        });
+        output.textures_delta.clear();
+    }
 
     /// Many intermediate camera scales must share warmed glyphs rather than uploading a new
     /// raster atlas each frame. Their layout and visual bounds still scale continuously.

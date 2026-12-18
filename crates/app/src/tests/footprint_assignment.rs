@@ -99,7 +99,7 @@ fn footprint_assignment_invalid_cancel_and_stale_dialog_preserve_state() {
     assert!(matches!(h.state().dialog, Dialog::Footprint(_)));
     assert!(
         h.output().shapes.iter().any(|clipped| matches!(&clipped.shape,
-        egui::Shape::Text(text) if (text.galley.job.text.contains("Map every terminal and pad exactly once") || text.galley.job.text.contains("must map terminal IDs to pad IDs"))
+        egui::Shape::Text(text) if text.galley.job.text.contains("Pad 2 is mapped more than once.")
             && clipped.clip_rect.contains_rect(text.visual_bounding_rect()))),
         "mapping error must be visible after validation"
     );
@@ -248,9 +248,9 @@ fn footprint_browser_filters_and_preview_leave_assignment_untouched() {
     h.get_by_label("No footprints match");
     click(&mut h, "Clear filters");
     h.get_by_label("basic-components / Resistor 0402 (1005 metric) · r4");
-    h.get_by_label("basic-components / SOT-23 (TO-236AB) · r4");
+    h.get_by_label("basic-components / SOT-23 (TO-236AB) · r5");
     click(&mut h, "Match pin count");
-    assert!(h.query_by_label("basic-components / SOT-23 (TO-236AB) · r4").is_none());
+    assert!(h.query_by_label("basic-components / SOT-23 (TO-236AB) · r5").is_none());
     click(&mut h, "All libraries");
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
     click(&mut h, "Close");

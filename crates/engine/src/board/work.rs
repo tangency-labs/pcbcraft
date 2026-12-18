@@ -8,6 +8,7 @@ use std::sync::Arc;
 pub struct Source {
     pub(crate) snapshot: Arc<Project>,
     pub(crate) fill_authority: Arc<()>,
+    pub(crate) fill_slot_stamp: Option<super::fill::SlotStamp>,
     pub(crate) session: Arc<()>,
     pub(crate) opening: u64,
     pub(crate) revision: u64,
@@ -24,25 +25,18 @@ impl Source {
     pub fn revision(&self) -> u64 {
         self.revision
     }
-    /// Reject explicit repour/removal even though it leaves authored revision unchanged.
+    /// Reject explicit repour/removal and, for a Ready reader, replacement of its exact slot.
     pub(crate) fn fill_current(&self) -> bool {
-        Arc::ptr_eq(&self.fill_authority, &self.snapshot.fill_authority())
+        self.snapshot.fill_source_current(self.target, &self.fill_authority, self.fill_slot_stamp.as_ref())
     }
-    /// Allow read-only history on the same board and opening after authored edits, but not
-    /// after an explicit Unfill or repour revokes the captured fill authority.
-    pub fn can_show_check_on(&self, session: &Session, target: Option<BoardTarget>) -> bool {
-        Some(self.target) == target
+    /// Reject a different session, project opening, authored revision or required fill source.
+    pub fn is_current(&self, session: &Session) -> bool {
+        self.fill_current()
             && Arc::ptr_eq(&self.session, &session.clearance_identity)
             && self.opening == session.history_root_revision()
-            && session.project().is_some_and(|p| p.board_view(self.target).is_some())
-            && self.fill_current()
-    }
-
-    /// Reject a different session or opening, changed fill, or a replaced authored snapshot.
-    pub fn is_current(&self, session: &Session) -> bool {
-        self.revision == session.revision()
+            && self.revision == session.revision()
             && session.snapshot().is_some_and(|p| Arc::ptr_eq(&p, &self.snapshot))
-            && self.can_show_check_on(session, Some(self.target))
+            && self.snapshot.board_view(self.target).is_some()
     }
 }
 

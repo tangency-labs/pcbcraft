@@ -1,0 +1,282 @@
+//! `pcb.route_bundle` through the shared command path, on a board authored with the ordinary
+//! commands: two columns of resistors whose facing pads share one net per row.
+use super::*;
+use crate::{
+    ADD_TRACKS, ADD_VIA, CONNECT_PINS, INITIALIZE_BOARD_SETUP, PLACE_RESISTOR, SET_FOOTPRINT_TRANSFORM,
+    board::{
+        assignment::{ASSIGN_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINT},
+        definition::basic_components,
+        drc::{Kind, Rules},
+        track::tests::{copper_layers, view},
+        update::INITIALIZE_BASELINE,
+    },
+};
+use std::sync::Arc;
+
+const MM: i64 = 1_000_000;
+
+/// A point in whole nanometres.
+fn p(x_nm: i64, y_nm: i64) -> Point {
+    Point { x_nm, y_nm }
+}
+
+struct Fixture {
+    s: Session,
+    layers: Vec<Uuid>,
+    /// The right pads of the left column, top to bottom, at (5.525, 5 + row × pitch) mm.
+    starts: Vec<Value>,
+    /// The left pads of the right column, top to bottom, on the same nets.
+    ends: Vec<Value>,
+}
+
+/// Apply one command at the current revision.
+fn apply(s: &mut Session, command: &str, mut params: Value) {
+    params["expected_revision"] = json!(s.revision());
+    s.apply(command, &params).unwrap_or_else(|error| panic!("{command}: {error}"));
+}
+
+/// `rows` nets between a column at x = 5 mm starting at y = 5 mm, `pitch` apart, and one at
+/// `right` with the same pitch.
+fn fixture(rows: usize, pitch: i64, right: Point) -> Fixture {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    let places: Vec<Point> = (0..rows as i64)
+        .map(|row| p(5 * MM, 5 * MM + row * pitch))
+        .chain((0..rows as i64).map(|row| p(right.x_nm, right.y_nm + row * pitch)))
+        .collect();
+    for index in 0..places.len() as i64 {
+        apply(&mut s, PLACE_RESISTOR, json!({"x_nm":index * 10 * MM,"y_nm":0}));
+    }
+    let symbols: Vec<_> = s.project().unwrap().symbols.iter().map(|symbol| (symbol.id(), symbol.component)).collect();
+    let definition = basic_components("resistor-0402").unwrap();
+    for ((_, component), at) in symbols.iter().zip(&places) {
+        let component = format!("component-{component}");
+        apply(
+            &mut s,
+            ASSIGN_FOOTPRINT,
+            json!({"component":component,"library":definition.library,"definition":definition.id,
+                "definition_revision":definition.revision,"mapping":{"1":"1","2":"2"}}),
+        );
+        apply(&mut s, PLACE_ASSIGNED_FOOTPRINT, json!({"component":component,"x_nm":at.x_nm,"y_nm":at.y_nm}));
+    }
+    let terminal = |index: usize, number: &str| json!({"symbol":symbols[index].0,"terminal":number});
+    for row in 0..rows {
+        apply(&mut s, CONNECT_PINS, json!({"from":terminal(row, "2"),"to":terminal(rows + row, "1")}));
+    }
+    apply(&mut s, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2,"resolve_existing_footprints":true}));
+    apply(&mut s, INITIALIZE_BASELINE, json!({}));
+    let pad = |at: &Point, number: &str| {
+        let footprint = view(&s).footprints().find(|footprint| footprint.position == *at).unwrap().id;
+        json!({"footprint":footprint,"pad":number})
+    };
+    let starts = places[..rows].iter().map(|at| pad(at, "2")).collect();
+    let ends = places[rows..].iter().map(|at| pad(at, "1")).collect();
+    let layers = copper_layers(&s);
+    Fixture { s, layers, starts, ends }
+}
+
+/// A request from every start pad at 0.2 mm width and gap.
+fn request(f: &Fixture, centerline: &[Point]) -> Value {
+    json!({"layer":f.layers[0],"starts":f.starts,"centerline":centerline,"width_nm":200_000,"gap_nm":200_000})
+}
+
+/// Run the command at the current revision and return its reply or the refusal text.
+fn route(s: &mut Session, mut params: Value) -> Result<Value, String> {
+    params["expected_revision"] = json!(s.revision());
+    s.execute(ROUTE_BUNDLE, &params).map_err(|error| error.to_string())
+}
+
+/// Run a request that must be refused, check that nothing changed, and return the reason.
+fn refused(f: &mut Fixture, params: Value) -> String {
+    let (before, revision) = (f.s.snapshot().unwrap(), f.s.revision());
+    let error = route(&mut f.s, params).unwrap_err();
+    assert!(Arc::ptr_eq(&before, &f.s.snapshot().unwrap()) && f.s.revision() == revision, "{error}");
+    error
+}
+
+/// Eight nets from one column of pads run together around two corners to another column, keep
+/// the set gap on every parallel part and pass DRC. One Undo removes all eight, and the routed
+/// board saves and reopens unchanged.
+#[test]
+fn eight_nets_route_around_two_corners_in_one_step() {
+    let mut f = fixture(8, 1_200_000, p(30 * MM, 20 * MM));
+    let before = f.s.snapshot().unwrap();
+    let revision = f.s.revision();
+    let centerline = [
+        p(10 * MM, 9_200_000),
+        p(14 * MM, 9_200_000),
+        p(18 * MM, 13_200_000),
+        p(18 * MM, 20_200_000),
+        p(22 * MM, 24_200_000),
+        p(25 * MM, 24_200_000),
+    ];
+    let mut params = request(&f, &centerline);
+    params["ends"] = json!(f.ends);
+    let mut preview = params.clone();
+    preview["dry_run"] = json!(true);
+    let preview = route(&mut f.s, preview).unwrap();
+    assert!(Arc::ptr_eq(&before, &f.s.snapshot().unwrap()), "a dry run changes nothing");
+    let reply = route(&mut f.s, params).unwrap();
+    assert_eq!(f.s.revision(), revision + 1, "one route is one edit");
+    let nets = reply["route_bundle"]["nets"].as_array().unwrap();
+    assert_eq!(nets.len(), 8);
+    let points = |row: &Value| serde_json::from_value::<Vec<Point>>(row["points"].clone()).unwrap();
+    for (row, (net, planned)) in nets.iter().zip(preview["route_bundle"]["nets"].as_array().unwrap()).enumerate() {
+        assert_eq!(net["start"], f.starts[row], "the report keeps the order of the request");
+        assert_eq!(net["lane"], row, "the top pad takes the left lane of a route to the right");
+        assert_eq!(net["points"], planned["points"], "the preview shows the routed tracks");
+        assert_eq!(planned["track_ids"], json!([]));
+    }
+    let capsule = |pair: &[Point]| PadContour::capsule(pair[0], pair[1], 100_000.);
+    for pair in nets.windows(2) {
+        let (left, right) = (points(&pair[0]), points(&pair[1]));
+        // Each track's vertices are its pad, a fan corner, the run's four bends, a fan corner and
+        // its pad. The fans run straight on into the run, so nothing is added where they meet.
+        assert_eq!((left.len(), right.len()), (8, 8));
+        for (a, b) in left[1..7].windows(2).zip(right[1..7].windows(2)) {
+            let gap = capsule(a).gap(&capsule(b));
+            assert!((199_999.9..200_003.).contains(&gap), "{gap}");
+        }
+    }
+    let report = view(&f.s).check_design(Rules::default());
+    for kind in [Kind::Clearance, Kind::Short, Kind::Unconnected] {
+        assert_eq!(report.counts.get(&kind).copied().unwrap_or(0), 0, "{kind:?}");
+    }
+    let saved = crate::persistence::encode_documents(f.s.snapshot().unwrap()).unwrap();
+    assert_eq!(crate::persistence::encode_documents(crate::persistence::decode_documents(&saved).unwrap()).unwrap(), saved);
+    f.s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(f.s.project().unwrap().board.tracks, before.board.tracks, "one Undo removes every track");
+}
+
+/// Starts closer together than the lanes cannot spread at the pads; the 45° legs move to the
+/// bundle instead.
+#[test]
+fn closely_spaced_starts_spread_at_the_bundle() {
+    let mut f = fixture(4, 700_000, p(30 * MM, 5 * MM));
+    let mut params = request(&f, &[p(10 * MM, 6_050_000), p(20 * MM, 6_050_000)]);
+    params["gap_nm"] = json!(900_000);
+    let reply = route(&mut f.s, params).unwrap();
+    let first: Vec<Point> = serde_json::from_value(reply["route_bundle"]["nets"][0]["points"].clone()).unwrap();
+    assert_eq!(first[0].y_nm, first[1].y_nm, "the track leaves its pad straight: {first:?}");
+}
+
+/// A bundle continues from vias and free track ends, in the lane order their places give, not
+/// the order of the request.
+#[test]
+fn bundles_start_from_vias_and_track_ends() {
+    let mut f = fixture(3, 2 * MM, p(30 * MM, 5 * MM));
+    for row in 0..3 {
+        let y_nm = 5 * MM + row * 2 * MM;
+        apply(&mut f.s, ADD_TRACKS, json!({"layer":f.layers[0],"width_nm":200_000,"points":[p(5_525_000, y_nm), p(8 * MM, y_nm)]}));
+    }
+    apply(&mut f.s, ADD_VIA, json!({"at":p(8 * MM, 7 * MM),"via_diameter_nm":600_000,"via_drill_nm":300_000}));
+    let tracks: Vec<Track> = view(&f.s).tracks().to_vec();
+    let end = |y_nm: i64| {
+        let track = tracks.iter().find(|track| track.end == p(8 * MM, y_nm)).unwrap();
+        json!({"track":track.id,"at":"end"})
+    };
+    let via = json!({"via":view(&f.s).vias()[0].id});
+    let mut params = request(&f, &[p(11 * MM, 7 * MM), p(20 * MM, 7 * MM)]);
+    params["starts"] = json!([end(9 * MM), via, end(5 * MM)]);
+    let reply = route(&mut f.s, params.clone()).unwrap();
+    let nets = reply["route_bundle"]["nets"].as_array().unwrap();
+    assert_eq!(nets.iter().map(|net| net["lane"].as_u64().unwrap()).collect::<Vec<_>>(), [2, 1, 0]);
+    assert_eq!(nets[1]["points"][0], json!(p(8 * MM, 7 * MM)));
+    // The other side of the board has none of those tracks, but the via reaches it.
+    params["layer"] = json!(f.layers[1]);
+    assert!(refused(&mut f, params).contains("starts[0]: that copper is not on the route's layer"));
+}
+
+/// Requests that cannot give a clean bundle are refused with the nets or the input at fault,
+/// and the board stays as it was.
+#[test]
+fn refuses_requests_it_cannot_route_cleanly() {
+    let mut f = fixture(3, 2 * MM, p(30 * MM, 5 * MM));
+    let straight = [p(9 * MM, 7 * MM), p(26 * MM, 7 * MM)];
+    let with = |f: &Fixture, key: &str, value: Value| {
+        let mut params = request(f, &straight);
+        params[key] = value;
+        params
+    };
+    let swapped = json!([f.ends[0], f.ends[2], f.ends[1]]);
+    let params = with(&f, "ends", swapped);
+    assert!(refused(&mut f, params).contains("ends[1] is on"), "an end on another net");
+    let params = with(&f, "ends", json!([f.ends[0], f.ends[1]]));
+    assert!(refused(&mut f, params).contains("one entry for each entry of starts"));
+    let params = with(&f, "gap_nm", json!(199_999));
+    let error = refused(&mut f, params);
+    assert!(error.contains("gap_nm 199999 is below the 200000 nm clearance between"), "{error}");
+    let params = with(&f, "gap_nm", json!(150_000));
+    assert!(refused(&mut f, params).contains("below the 200000 nm clearance between"));
+    let params = with(&f, "width_nm", json!(50_000));
+    assert!(refused(&mut f, params).contains("minimum"));
+    let params = with(&f, "starts", json!([f.starts[0], f.ends[0]]));
+    assert!(refused(&mut f, params).contains("are both on"));
+    let params = with(&f, "starts", json!([f.starts[0], f.starts[0]]));
+    assert!(refused(&mut f, params).contains("2 to 32 different"));
+    let params = with(&f, "centerline", json!([p(2 * MM, 7 * MM), p(4 * MM, 7 * MM)]));
+    assert!(refused(&mut f, params).contains("lies behind that end of the centerline"));
+    // Ends in the opposite order across the route would need two nets to cross.
+    let rows: Vec<String> = f.ends.iter().map(|end| end["footprint"].as_str().unwrap().to_owned()).collect();
+    // Through a free column first, as no part may land on another on the way.
+    for x_nm in [45 * MM, 30 * MM] {
+        for (row, footprint) in rows.iter().enumerate() {
+            apply(&mut f.s, SET_FOOTPRINT_TRANSFORM, json!({"footprint":footprint,"x_nm":x_nm,"y_nm":9 * MM - row as i64 * 2 * MM,"rotation":0}));
+        }
+    }
+    let params = with(&f, "ends", json!(f.ends));
+    assert!(refused(&mut f, params).contains("would cross"));
+    // A part in the way is named.
+    apply(&mut f.s, SET_FOOTPRINT_TRANSFORM, json!({"footprint":rows[0],"x_nm":15 * MM,"y_nm":7 * MM,"rotation":0}));
+    let reference = view(&f.s).footprints().find(|footprint| footprint.id == rows[0]).unwrap().reference.to_string();
+    let params = request(&f, &straight);
+    assert!(refused(&mut f, params).contains(&format!("of {reference}")));
+}
+
+/// On a 45° line rounding can give two tracks more than the asked gap. A gap below the clearance
+/// is refused all the same, and a bundle without members is refused instead of planned.
+#[test]
+fn the_plan_compares_the_asked_gap_and_counts_its_members() {
+    let member = |start: Point| Member { start, end: None, width_nm: 200_000 };
+    let line = [p(0, 0), p(10 * MM, 10 * MM)];
+    let members = [member(p(141_422, -141_422)), member(p(-141_421, 141_421))];
+    assert!(plan(&members, &line, 200_000, |_, _| 200_000).is_ok());
+    let refusal = plan(&members, &line, 199_999, |_, _| 200_000).unwrap_err();
+    assert!(matches!(refusal, Refusal::Close { clearance_nm: 200_000, .. }), "{refusal:?}");
+    assert_eq!(plan(&[], &line, 200_000, |_, _| 200_000).unwrap_err(), Refusal::Count(0));
+    assert_eq!(plan(&members[..1], &line, 200_000, |_, _| 200_000).unwrap_err(), Refusal::Count(1));
+}
+
+#[test]
+fn a_clearance_only_candidate_cannot_narrow_the_coupled_run() {
+    let member = |start| Member { start, end: None, width_nm: 200_000 };
+    let members = [member(p(0, -550_000)), member(p(0, 550_000))];
+    let line = [p(0, 0), p(20 * MM, 0), p(20 * MM, 10 * MM), p(4 * MM, 10 * MM), p(4 * MM, 1_550_000), p(15 * MM, 1_550_000)];
+    let refused = plan(&members, &line, 900_000, |_, _| 200_000).unwrap_err();
+    assert!(matches!(refused, Refusal::RunGap { gap_nm, .. } if (gap_nm - 250_000.).abs() < 1.), "{refused:?}");
+    assert!(plan(&members, &line, 500_000, |_, _| 200_000).is_ok());
+}
+
+/// A pad whose copper on the layer lies beside the pad's own point is refused: the track would
+/// start in empty space.
+#[test]
+fn refuses_a_start_whose_copper_is_elsewhere() {
+    use crate::board::{
+        definition::PadShape,
+        padstack::{CopperOverride, CopperSelector, LandGeometry, LayerFeature, OffsetLand, PadStack, SET_PAD_PROPERTIES},
+    };
+    let mut f = fixture(2, 2 * MM, p(30 * MM, 5 * MM));
+    let line = [p(9 * MM, 6 * MM), p(26 * MM, 6 * MM)];
+    let footprint = f.starts[0]["footprint"].as_str().unwrap().to_owned();
+    let mut pad = view(&f.s).pad_properties(&footprint, "2").unwrap().effective.clone();
+    let geometry = LandGeometry { width_nm: 400_000, height_nm: 400_000, rotation: 0, shape: PadShape::Rectangle, corner_radius_nm: 0 };
+    let land = OffsetLand { geometry, offset: p(0, -4 * MM) };
+    pad.pad_stack = Some(Box::new(PadStack {
+        copper: vec![CopperOverride { layer: CopperSelector::Mounting, feature: LayerFeature::Shape { land } }],
+        ..PadStack::default()
+    }));
+    apply(&mut f.s, SET_PAD_PROPERTIES, json!({"footprint":footprint,"pad":"2","properties":pad}));
+    let params = request(&f, &line);
+    let error = refused(&mut f, params);
+    assert!(error.contains("starts[0]: ") && error.contains("beside the pad's own point"), "{error}");
+}

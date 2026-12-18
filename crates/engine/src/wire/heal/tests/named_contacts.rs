@@ -142,11 +142,12 @@ fn declared_contacts_without_one_unique_component_pin_keep_the_marker_identity()
 
 /// A marker already connects an interior route to its coincident pin. An explicit drop can
 /// use that contact without splitting or changing either endpoint of the existing route.
+/// The route stops short of the resistor's other pin, which it would otherwise connect.
 #[test]
 fn marked_interior_contacts_preserve_the_existing_wire() {
     for auto_heal in [false, true] {
         let (mut s, pin, _) = marked_pin();
-        draw(&mut s, p(0, 8), p(20, 8));
+        draw(&mut s, p(0, 8), p(16, 8));
         let target = s.project().unwrap().wires[0].clone();
         draw(&mut s, p(10, -8), p(10, 0));
         let source = s.project().unwrap().wires.last().unwrap().clone();
