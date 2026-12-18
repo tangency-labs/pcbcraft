@@ -40,6 +40,8 @@ Its `rows` list every tool of each returned drill file, plated file first, in
 declaration order: `plating` (`plated` or `non_plated`), the file's `tool` number,
 `diameter_nm` and `size_mm`, the tool's diameter as the declaration writes it (holes that round
 to the same 0.001 mm size share one tool) and the hole `count`.
+A tool for holes with a tolerance or press-fit also has
+[`finished_hole`](../libraries/footprint-schema-v14.md#hole-tolerance-and-press-fit).
 The rows are built from the same holes as the drill files, so their counts always
 match the files' hits. `fabrication.outline` describes the board edge the outline
 file draws, in the same output frame: `contours` lists every closed Board Outline

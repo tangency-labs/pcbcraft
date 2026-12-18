@@ -47,6 +47,7 @@ use super::{
     definition::{GraphicPurpose, PadShape},
     drawing::Drawing,
     fill::CapturedZoneFill,
+    finished_hole::{FinishedHole, Tolerance, exact_mm},
     geometry::ArcEdge,
     origin::{Frame, Resolved, Source as OriginSource},
     output_recipe::{self, Content, Recipe, Units},
@@ -1426,21 +1427,23 @@ impl BoardView<'_> {
         Ok(Fabrication { origin, files, drill_chart, outline: outline_view })
     }
 
-    /// Group via hits, plated pad drills and finished plated slots by written tool diameter.
+    /// Group via hits, plated pad drills and finished plated slots by tool, keyed by written diameter.
     fn plated_drill_hits(self) -> Result<DrillHits, String> {
         let mut holes = DrillHits::new();
         for via in self.vias() {
-            holes.entry(written_drill_nm(via.drill_nm)).or_default().push([via.at; 2]);
+            holes.entry(DrillTool { diameter_nm: written_drill_nm(via.drill_nm), finished: None }).or_default().push([via.at; 2]);
         }
         for pad in self.footprints().flat_map(|footprint| footprint.pads) {
             if let Some(drill) = pad.drill_nm {
                 if drill < DRILL_UNIT_NM / 2 {
                     return Err(format!("Plated drill diameter {drill} nm rounds to zero at the 0.001 mm output resolution."));
                 }
-                holes.entry(written_drill_nm(drill)).or_default().push([pad.center; 2]);
+                let diameter_nm = written_drill_nm(drill);
+                let finished = written_finished(pad.finished_hole, drill, diameter_nm, "Plated drill")?;
+                holes.entry(DrillTool { diameter_nm, finished }).or_default().push([pad.center; 2]);
             }
             if let Some(slot) = pad.plated_slot {
-                add_routed_opening(&mut holes, slot, "Plated")?;
+                add_routed_opening(&mut holes, slot, pad.finished_hole, "Plated")?;
             }
         }
         Ok(holes)
@@ -1460,23 +1463,38 @@ impl BoardView<'_> {
                         hole.diameter_nm, footprint.id
                     ));
                 }
-                holes.entry(written_drill_nm(hole.diameter_nm)).or_default().push([hole.center; 2]);
+                let diameter_nm = written_drill_nm(hole.diameter_nm);
+                let finished = written_finished(hole.finished_hole, hole.diameter_nm, diameter_nm, "Non-plated drill")?;
+                holes.entry(DrillTool { diameter_nm, finished }).or_default().push([hole.center; 2]);
             }
             for (_, slot) in footprint.mechanical_slots(definition) {
-                add_routed_opening(&mut holes, slot, "Non-plated")?;
+                add_routed_opening(&mut holes, slot, None, "Non-plated")?;
             }
         }
         Ok(holes)
     }
 }
 
-/// Written tool diameter mapped to the cap centres of each finished opening. Equal centres are a
-/// drill. Keyed by [`written_drill_nm`], so diameters that round to the same 0.001 mm size share one
-/// tool instead of declaring that size twice.
-type DrillHits = BTreeMap<i64, Vec<[Point; 2]>>;
+/// What one drill tool makes: its written diameter (see [`written_drill_nm`], so diameters that
+/// round to the same 0.001 mm size share a tool) and the requirement its holes meet. Holes of one
+/// diameter that must meet different requirements get a tool each. Tools sort by diameter, the
+/// ordinary holes of a diameter first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct DrillTool {
+    diameter_nm: i64,
+    finished: Option<FinishedHole>,
+}
+
+/// Tool mapped to the cap centres of each finished opening. Equal centres are a drill.
+type DrillHits = BTreeMap<DrillTool, Vec<[Point; 2]>>;
 
 /// Preserve a finished slot, refusing widths or cap centres lost before output.
-fn add_routed_opening(holes: &mut DrillHits, slot: super::slot::ResolvedPlatedSlot, plating: &str) -> Result<(), String> {
+fn add_routed_opening(
+    holes: &mut DrillHits,
+    slot: super::slot::ResolvedPlatedSlot,
+    finished: Option<FinishedHole>,
+    plating: &str,
+) -> Result<(), String> {
     let width = slot.width_nm();
     if width < DRILL_UNIT_NM / 2 {
         return Err(format!("{plating} slot width {width} nm rounds to zero at the 0.001 mm output resolution."));
@@ -1485,8 +1503,28 @@ fn add_routed_opening(holes: &mut DrillHits, slot: super::slot::ResolvedPlatedSl
     if start == end && slot.length_nm() != width {
         return Err(format!("{plating} slot endpoints coincide on the board coordinate grid."));
     }
-    holes.entry(written_drill_nm(width)).or_default().push([start, end]);
+    let diameter_nm = written_drill_nm(width);
+    let finished = written_finished(finished, width, diameter_nm, &format!("{plating} slot"))?;
+    holes.entry(DrillTool { diameter_nm, finished }).or_default().push([start, end]);
     Ok(())
+}
+
+/// The requirements of a hole authored at `authored_nm` as written for its tool of `written_nm`.
+/// A tolerance is measured from the written size, so the finished sizes it allows are exactly the
+/// authored ones; a hole already on the 0.001 mm grid keeps its tolerance unchanged.
+///
+/// # Errors
+/// Refuses a tolerance narrower than the rounding, as the written size would lie outside it.
+fn written_finished(finished: Option<FinishedHole>, authored_nm: i64, written_nm: i64, what: &str) -> Result<Option<FinishedHole>, String> {
+    let Some(FinishedHole { tolerance: Some(Tolerance { plus_nm, minus_nm }), press_fit }) = finished else { return Ok(finished) };
+    let shift = written_nm - authored_nm;
+    let tolerance = Tolerance { plus_nm: plus_nm - shift, minus_nm: minus_nm + shift };
+    if tolerance.plus_nm < 0 || tolerance.minus_nm < 0 {
+        return Err(format!(
+            "{what} size {authored_nm} nm with a tolerance of +{plus_nm}/-{minus_nm} nm cannot be written: the 0.001 mm tool size {written_nm} nm lies outside it."
+        ));
+    }
+    Ok(Some(FinishedHole { tolerance: Some(tolerance), press_fit }))
 }
 
 /// Decimal places of drill tool diameters (0.001 mm). Hole and slot sizes are rounded to this.
@@ -1568,10 +1606,13 @@ fn machining_schedule(frame: Frame, recesses: impl Iterator<Item = super::post_m
 /// Write one Excellon file from resolved through hits using absolute metric coordinates.
 /// Coordinates are exact nanometres (six decimals) and tool diameters are 0.001 mm, so the
 /// written hole centres do not depend on where the output origin is.
-/// Tools are sorted by diameter and hits in board coordinates, independent of the output origin.
+/// Tools are sorted by diameter, then by tolerance and press-fit, and hits in board coordinates,
+/// independent of the output origin.
 /// The header carries X2 file attributes as XNC standard comments (`; #@! `, XNC 2021.11 §4.1):
 /// the generating software, the shared coordinate frame of this export's Gerber layers (Gerber
 /// §5.6.5) and the file function spanning copper layers 1 to `copper_layers` (§5.6.3).
+/// A tool for holes with a tolerance or press-fit also carries the Gerber `.DrillTolerance`
+/// (§5.6.11) and `.AperFunction` attributes as XNC tool attributes, cleared after the tool.
 fn drill_file(frame: Frame, same_coordinates: &str, plating: DrillPlating, copper_layers: usize, mut holes: DrillHits) -> String {
     let (description, kind, function) = match plating {
         DrillPlating::Plated => ("plated", "PLATED", format!("Plated,1,{copper_layers},PTH")),
@@ -1582,8 +1623,18 @@ fn drill_file(frame: Frame, same_coordinates: &str, plating: DrillPlating, coppe
     let _ = writeln!(text, "; #@! TF.SameCoordinates,{same_coordinates}");
     let _ = writeln!(text, "; #@! TF.FileFunction,{function}");
     text.push_str("FMAT,2\nMETRIC\n");
-    for (index, diameter) in holes.keys().enumerate() {
-        let _ = writeln!(text, "T{}C{}", index + 1, mm(*diameter, DRILL_DECIMALS));
+    for (index, tool) in holes.keys().enumerate() {
+        let finished = tool.finished.unwrap_or_default();
+        if finished.press_fit {
+            text.push_str("; #@! TA.AperFunction,ComponentDrill,PressFit\n");
+        }
+        if let Some(Tolerance { plus_nm, minus_nm }) = finished.tolerance {
+            let _ = writeln!(text, "; #@! TA.DrillTolerance,{},{}", exact_mm(plus_nm), exact_mm(minus_nm));
+        }
+        let _ = writeln!(text, "T{}C{}", index + 1, mm(tool.diameter_nm, DRILL_DECIMALS));
+        if tool.finished.is_some() {
+            text.push_str("; #@! TD\n");
+        }
     }
     text.push_str("%\nG90\nG05\n");
     for (index, points) in holes.values_mut().enumerate() {
