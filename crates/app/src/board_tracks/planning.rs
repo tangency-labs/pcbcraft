@@ -378,6 +378,11 @@ impl Planning {
         (path, widths)
     }
 
+    /// Only a reached tail represents copper. Check the retained display, not a newer request.
+    pub(super) fn guide_only(&self, draft: &Draft, width: i64) -> bool {
+        self.displayed(draft, width).is_some_and(|plan| plan.outcome != Outcome::Reached)
+    }
+
     /// A superseded result may still draw a path while replanning but cannot flag old blockers.
     pub(super) fn collisions(&self) -> Option<&BTreeSet<String>> {
         let ready = self.ready.as_ref()?;
@@ -675,6 +680,35 @@ mod tests {
             via_rules: None,
         };
         (s, view, draft)
+    }
+
+    /// A blocked guide can end on the destination without contributing copper to the ratsnest.
+    #[test]
+    fn blocked_guide_keeps_live_ratsnest_at_fixed_head() {
+        let (s, view, mut draft) = fixture();
+        let sizes = (250_000, 600_000, 300_000);
+        let head = Point { x_nm: 1_000_000, y_nm: 0 };
+        let goal = Point { x_nm: 5_000_000, y_nm: 0 };
+        for with_prefix in [false, true] {
+            if with_prefix {
+                draft.points.push(head);
+            }
+            let mut state = State { draft: Some(draft.clone()), width_nm: sizes.0, ..Default::default() };
+            let fixed = with_prefix.then(|| state.live_route_preview().unwrap());
+            state.planning.request(&draft, view.board.target.unwrap(), goal, Bend::default(), sizes, None);
+            for _ in 0..100 {
+                state.planning.poll(&s, view.input(&s), Some(&draft.layer), sizes, None);
+                if state.planning.ready.is_some() {
+                    break;
+                }
+            }
+            assert_eq!(state.live_route_preview().unwrap().tip, goal);
+            // Keep the same points and a reached ready result; only the displayed verdict changes.
+            let last_legal = *draft.points.last().unwrap();
+            state.planning.visible.as_mut().unwrap().plan.outcome = Outcome::Blocked { last_legal };
+            assert_eq!(draft.displayed_route(&state.planning, sizes.0).path.last(), Some(&goal));
+            assert_eq!(state.live_route_preview(), fixed);
+        }
     }
 
     /// Radius alone changes the live cache key; transient arc IDs do not change it on repaint.
