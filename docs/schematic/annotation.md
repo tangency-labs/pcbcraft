@@ -95,7 +95,7 @@ allowed, while BOM and assembly exports refuse outputs that include duplicate
 references and name them until they are repaired. Project inspection reports the groups in `project.duplicate_references`,
 headless MCP startup describes them, live `file.open` includes them in
 `file.last.duplicate_references`, and the editor keeps a notice naming them
-until the duplicates are gone. `pcbcraft-cli mcp --project` also warns on
+(the first eight, then a count) until the duplicates are gone. `pcbcraft-cli mcp --project` also warns on
 stderr. If the warning cannot be written, the MCP session still starts.
 
 Ordinary annotation and **Renumber all unlocked part instances** leave
@@ -111,12 +111,15 @@ to `true`). This leaves every non-duplicate reference unchanged.
 `reset_duplicates` cannot be combined with `renumber_unlocked`.
 
 In each duplicate group intersecting the scope, one part keeps the displayed
-reference and the remaining parts receive the next free references using the
-same prefix, ordering, anchor and per-sheet `start`/`suffix` rules. A locked
+reference and the remaining parts receive the lowest free references with the
+same prefix, counting from 1 or the sheet's `start`, in the chosen order and
+anchor, with the sheet's `suffix`. A locked
 part keeps the reference; if none is locked (and none is fixed outside a
 narrower scope), the first part in the chosen annotation order keeps it. A
 group with two or more locked parts reports `duplicate_locked_reference` with
-all claimants and stays unchanged until all but one are unlocked. Multi-unit
+all claimants. Like any preview error, it blocks **Annotate** for the whole
+preview, so no group is repaired until all but one of those parts are unlocked.
+Multi-unit
 physical parts move as a whole (one rename per part, never per unit).
 
 **Reset duplicates only** lists conflicts outside the selected scope even if
@@ -148,9 +151,11 @@ Preview again before applying.
 All proposed renames publish as one edit and one undo step; empty proposals do
 not change the revision or history. Part instance IDs, placements and native
 file formats are unchanged. Apply writes only display names, leaving the
-internal numbers used to allocate new parts unchanged. Apply does not refuse a
-proposal solely because duplicates existed before it, and still refuses any
-proposal that would leave a duplicate. There is no automatic save. Sheet-set
+internal numbers used to allocate new parts unchanged. Apply refuses any proposal
+whose preview reports errors, including duplicates that existed before it, and
+any edit that would leave a duplicate. With **Reset duplicates only**, a proposal
+that repairs every duplicate group applies even though those duplicates existed
+before it. There is no automatic save. Sheet-set
 scope, repeated block occurrences, ranges and board-position annotation are not
 covered here.
 
@@ -197,8 +202,8 @@ annotation changes a live part's designator, the board shows the new reference
 immediately. No **Update PCB** step is needed for annotation alone. Where
 preview is available, a reference-only change reports no part or net changes
 against the [accepted board baseline](../pcb/single-board-update.md). Other
-pending changes still appear in the preview. Boards with stored circular copper
-or via teardrops do not currently support Update PCB preview. Generated net
+pending changes still appear in the preview. Boards with stored via teardrops
+do not currently support Update PCB preview. Generated net
 numbers, footprint placement and board-local reference text position and style
 are unchanged. Explicitly overridden silkscreen words stay as entered. A
 footprint retained after deleting its source keeps the last visible designator
