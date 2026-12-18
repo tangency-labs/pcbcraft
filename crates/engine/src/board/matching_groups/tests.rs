@@ -740,6 +740,15 @@ fn historical_members_use_canonical_lookup_on_a_large_registry() {
 fn fill_board(session: &Session, slack: usize) -> Arc<crate::Project> {
     use crate::{board::update, persistence::MAX_DOCUMENT_BYTES};
     let mut project = session.project().unwrap().clone();
+    let target = MAX_DOCUMENT_BYTES - slack;
+    let baseline_budget = if target > update::MAX_BASELINE_BYTES - 2 * 1024 * 1024 {
+        crate::board::track::capacity_tests::add_unrouted_board_padding(&mut project, 36);
+        let path = project.board_document_path().unwrap();
+        let base_bytes = encode_documents(Arc::new(project.clone())).unwrap()[&path].len();
+        target - base_bytes
+    } else {
+        target
+    };
     let board = Arc::make_mut(&mut project.board);
     let mut baseline = board.baseline.as_deref().cloned().expect("an accepted baseline");
     baseline.format = update::DISPLAY_FORMAT.into();
@@ -750,7 +759,7 @@ fn fill_board(session: &Session, slack: usize) -> Arc<crate::Project> {
         net.display_name.get_or_insert_with(|| "saved".into());
     }
     let start = 1000;
-    let entries = ((MAX_DOCUMENT_BYTES - slack) / 62_000) as u64;
+    let entries = (baseline_budget / 62_000) as u64;
     for index in start..start + entries {
         baseline.components.insert(
             index,
@@ -797,7 +806,7 @@ fn fill_board(session: &Session, slack: usize) -> Arc<crate::Project> {
 }
 
 /// The job keeps the native board limit exact: a create that brings the board document to one
-/// byte under or exactly to 16 MiB is accepted, one byte over is refused. A dry run reports the
+/// byte under or exactly to 18 MiB is accepted, one byte over is refused. A dry run reports the
 /// same refusal as the real call, and refusals change nothing.
 #[test]
 fn the_board_size_limit_stays_exact_for_group_edits() {
@@ -811,6 +820,7 @@ fn the_board_size_limit_stays_exact_for_group_edits() {
     session.apply("edit.undo", &Value::Null).unwrap();
     assert_eq!(save(&session), without);
 
+    let limit_mib = format!("{} MiB limit", MAX_DOCUMENT_BYTES >> 20);
     for (slack, fits) in [(growth + 1, true), (growth, true), (growth - 1, false)] {
         let padded = fill_board(&session, slack);
         let mut board = Session::default();
@@ -828,7 +838,7 @@ fn the_board_size_limit_stays_exact_for_group_edits() {
             assert_eq!(save(&board)[&path].len(), MAX_DOCUMENT_BYTES - slack + growth, "slack {slack}");
         } else {
             let error = real.unwrap_err();
-            assert!(matches!(&error, CommandError::InvalidParams(message) if message.contains("16 MiB limit")), "{error:?}");
+            assert!(matches!(&error, CommandError::InvalidParams(message) if message.contains(&limit_mib)), "{error:?}");
             assert_eq!(preview.unwrap_err(), error, "a dry run reports the same refusal");
             assert!(Arc::ptr_eq(&opened, &board.snapshot().unwrap()));
             assert_eq!(board.revision(), revision);

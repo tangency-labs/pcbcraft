@@ -94,7 +94,9 @@ pub(in crate::board) mod profile_pieces;
 mod replace_path;
 pub use replace_path::REPLACE_TRACK_PATH;
 pub mod meander;
+mod straighten;
 mod tune;
+pub use straighten::STRAIGHTEN_TRACKS;
 pub use tune::TUNE_TRACK_LENGTH;
 mod tune_pair;
 pub use tune_pair::TUNE_PAIR_LENGTH;
@@ -158,7 +160,7 @@ pub(crate) fn dragged_span(track: &Track, points: &[Point]) -> usize {
 pub(crate) use locks::protect_locked;
 pub use loops::LoopRemovalReport;
 #[cfg(test)]
-mod capacity_tests;
+pub(crate) mod capacity_tests;
 #[cfg(test)]
 mod lock_tests;
 #[cfg(test)]
@@ -1946,6 +1948,23 @@ fn carrying_lands(view: BoardView<'_>, moved: &BTreeSet<String>) -> Vec<(Land, P
 /// group translation and the attached-arc refusal share this overlap policy.
 fn carrier(old: &[(Land, PadContour)], layer: Uuid, width_nm: i64, end: Point) -> Option<&Land> {
     old.iter().find(|(land, contour)| land.layers.contains(&layer) && contour.overlaps_segment(end, end, width_nm as f64 / 2.)).map(|(land, _)| land)
+}
+
+/// The pads of the `moved` footprints that each track end lies on, by footprint and pad name.
+/// Tracks that touch none are left out.
+pub(super) fn touched_pads(view: BoardView<'_>, moved: &BTreeSet<String>) -> BTreeMap<Uuid, [BTreeSet<(String, String)>; 2]> {
+    if view.tracks().is_empty() || moved.is_empty() {
+        return BTreeMap::new();
+    }
+    let pads = carrying_lands(view, moved);
+    let at = |track: &Track, end: Point| {
+        let on = |(land, contour): &&(Land, PadContour)| {
+            land.layers.contains(&track.layer) && contour.overlaps_segment(end, end, track.width_nm as f64 / 2.)
+        };
+        pads.iter().filter(on).map(|(land, _)| land.key.clone()).collect::<BTreeSet<_>>()
+    };
+    let ends = |track: &Track| [at(track, track.start), at(track, track.end)];
+    view.tracks().iter().map(|track| (track.id, ends(track))).filter(|(_, ends)| ends.iter().any(|pads| !pads.is_empty())).collect()
 }
 
 /// Capture which track ends follow selected pads, outside pointer-motion frames.

@@ -59,6 +59,28 @@ class FootprintSchemaTests(unittest.TestCase):
         filled = {"purpose": "silkscreen", "graphic": {"geometry": triangle, "stroke_nm": 0, "fill": "solid"}}
         v24.validate(dict(value, artwork=[filled]))
 
+    def test_format_25_requires_a_hole_tolerance_or_press_fit(self):
+        """Accept a tolerance or press-fit only on holes that can have it, and only in format 25."""
+        schemas = [json.loads((ROOT / f"docs/schemas/footprint-v{n}.schema.json").read_text()) for n in (5, 10, 14, 15, 21, 22, 23, 24, 25)]
+        registry = Registry().with_resources((schema["$id"], Resource.from_contents(schema)) for schema in [self.schema, *schemas])
+        v22 = Draft202012Validator(schemas[-4], registry=registry)
+        v25 = Draft202012Validator(schemas[-1], registry=registry)
+        land = {"center": {"x_nm": 0, "y_nm": 0}, "width_nm": 2000000, "height_nm": 2000000, "rotation": 0, "shape": "circle"}
+        surface = dict(land, number="1", copper="component_side")
+        drilled = dict(land, number="2", copper="all_copper", drill_nm=1000000)
+        fit = {"tolerance": {"plus_nm": 90000, "minus_nm": 60000}, "press_fit": True}
+        base = dict(self.definition, format="pcbcraft-footprint/25")
+        v25.validate(dict(base, pads=[surface, dict(drilled, finished_hole=fit)]))
+        v25.validate(dict(base, pads=[dict(drilled, finished_hole={"press_fit": True})]))
+        self.assertFalse(v25.is_valid(dict(base, pads=[surface, drilled])), "format 25 needs a tolerance or press-fit")
+        self.assertFalse(v22.is_valid(dict(self.definition, format="pcbcraft-footprint/22", pads=[dict(drilled, finished_hole=fit)])))
+        self.assertFalse(v25.is_valid(dict(base, pads=[dict(surface, finished_hole=fit)])), "a surface pad has no hole")
+        for invalid in ({}, {"press_fit": False}, {"tolerance": {"plus_nm": 0, "minus_nm": 0}}, {"tolerance": {"plus_nm": 50000}}):
+            self.assertFalse(v25.is_valid(dict(base, pads=[dict(drilled, finished_hole=invalid)])), invalid)
+        hole = {"center": {"x_nm": 0, "y_nm": 5000000}, "diameter_nm": 2000000, "finished_hole": {"tolerance": {"plus_nm": 50000, "minus_nm": 0}}}
+        v25.validate(dict(base, pads=[drilled], non_plated_holes=[hole]))
+        self.assertFalse(v25.is_valid(dict(base, pads=[drilled], non_plated_holes=[dict(hole, finished_hole=fit)])), "press-fit needs plating")
+
     def test_format_23_requires_filled_closed_silkscreen_artwork(self):
         """Accept solid fill only on closed silkscreen shapes, and only in format 23."""
         schemas = [json.loads((ROOT / f"docs/schemas/footprint-v{n}.schema.json").read_text()) for n in (10, 14, 15, 21, 22, 23)]

@@ -15,6 +15,9 @@ fn live_describe_commands_matches_describe_command_and_reports_per_entry_refusal
     let listed = tool(&mut h, connection, "list_commands", json!({"detail": false}));
     let mut expected_meta = listed["structuredContent"].clone();
     expected_meta.as_object_mut().unwrap().remove("commands");
+    // A continuation belongs to this list, not to the shared catalog metadata.
+    expected_meta.as_object_mut().unwrap().remove("next_cursor");
+    assert_eq!(expected_meta.to_string(), listed["content"][1]["text"]);
     assert!(expected_meta.get("scope").is_none(), "live editor is unscoped: {expected_meta}");
 
     let ids = [SET_SYMBOL_FIELDS, "view.fit", "ui.handles", "view.fit", IMPORT, CHECK, "view.no_such_command", "schematic.nothing"];

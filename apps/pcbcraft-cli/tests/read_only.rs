@@ -83,6 +83,49 @@ fn read_only_cli_leaves_the_archive_unchanged() -> Result<(), Box<dyn std::error
     Ok(())
 }
 
+/// A duplicate warning belongs on stderr. Even if its reader has disconnected, stdout
+/// must still carry the MCP initialization reply with the duplicate and repair instructions.
+#[test]
+fn duplicate_warning_does_not_interrupt_mcp_startup() -> Result<(), Box<dyn std::error::Error>> {
+    use std::process::Stdio;
+
+    use pcbcraft_engine::persistence::{ENTRY_POINT, encode_documents};
+    use serde_json::{Value, json};
+
+    // Simulate a merge that gives both resistors the same displayed reference.
+    let dir = tempfile::tempdir()?;
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/app/tests/fixtures/split/two-resistors");
+    let mut docs = encode_documents(pcbcraft_storage::preview(&fixture)?)?;
+    let mut entry: Value = serde_json::from_slice(&docs[ENTRY_POINT])?;
+    entry["components"][1]["reference"] = json!("R1");
+    docs.insert(ENTRY_POINT.into(), serde_json::to_vec(&entry)?);
+    pcbcraft_storage::save(&dir.path().join("merged"), None, &docs, &mut |_| Ok(()))?;
+
+    let request = dir.path().join("initialize.jsonl");
+    fs::write(&request, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}\n")?;
+    let run = |stderr: Stdio| -> Result<String, Box<dyn std::error::Error>> {
+        let reply = Command::new(env!("CARGO_BIN_EXE_pcbcraft-cli"))
+            .current_dir(dir.path())
+            .args(["mcp", "--read-only", "--project", "merged"])
+            .stdin(File::open(&request)?)
+            .stderr(stderr)
+            .output()?;
+        assert!(reply.status.success(), "{}: {}", reply.status, String::from_utf8_lossy(&reply.stderr));
+        let response: Value = serde_json::from_slice(&reply.stdout)?;
+        assert_eq!(response["id"], 1);
+        let instructions = response["result"]["instructions"].as_str().ok_or("missing MCP instructions")?;
+        assert!(instructions.contains("duplicate references: R1 (") && instructions.contains("reset_duplicates"), "{instructions}");
+        Ok(String::from_utf8(reply.stderr)?)
+    };
+    let warning = run(Stdio::piped())?;
+    assert!(warning.starts_with("pcbcraft-cli: warning: merged has duplicate references: R1 ("), "{warning}");
+    assert!(warning.contains("`annotate.preview` with `options.reset_duplicates: true` and `annotate.apply`"), "{warning}");
+    let (reader, writer) = std::io::pipe()?;
+    drop(reader);
+    run(writer.into())?;
+    Ok(())
+}
+
 /// Headless MCP exposes `pcb.render_snapshot` (including in `--read-only` mode) returning MCP
 /// image content identical to the shared software rasterizer, while `ui.screenshot` remains
 /// refused headlessly and the project archive stays byte-identical.

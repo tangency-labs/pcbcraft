@@ -67,7 +67,7 @@ pub(crate) fn face_land(pad: &RectPad, side: super::user_artwork::LocalSide) -> 
             LayerFeature::Shape { land } => land.place(pad.center, &|p| p),
         },
         None => {
-            let legacy = (side == LocalSide::Opposite).then_some(pad.opposite_copper.as_ref()).flatten();
+            let legacy = (side == LocalSide::Opposite).then_some(pad.opposite_copper.as_deref()).flatten();
             Some(legacy.cloned().unwrap_or_else(|| pad.land()).place(pad.center, &|p| p))
         }
     }
