@@ -1658,7 +1658,7 @@ fn project_switch_discards_automatic_package_and_error_but_not_manual_reads() {
             let docs = pcbcraft_engine::persistence::encode_documents(source.snapshot().unwrap()).unwrap();
             pcbcraft_storage::save(&incoming, None, &docs, &mut |_| Ok(())).unwrap();
             app.files.open_path_for_test(&incoming.join("project.json"), app.session.revision());
-            app.manufacturing_files.wait_for_ready_read();
+            app.manufacturing_files.wait_for_ready_read().unwrap();
             app.project_file_tick(&ctx);
             assert_eq!(app.session.project().unwrap().name, "Incoming");
             let state = inspect_pane(app, view);

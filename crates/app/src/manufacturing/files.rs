@@ -92,13 +92,14 @@ impl Files {
 
     /// Leave a real worker result queued for the same tick as a project open.
     #[cfg(all(test, not(target_arch = "wasm32")))]
-    pub(crate) fn wait_for_ready_read(&mut self) {
-        let job = self.0.as_mut().unwrap();
-        let completion = job.result.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+    pub(crate) fn wait_for_ready_read(&mut self) -> Result<(), &'static str> {
+        let job = self.0.as_mut().ok_or("no pending read")?;
+        let completion = job.result.recv_timeout(std::time::Duration::from_secs(10)).map_err(|_| "reader did not finish")?;
         assert!(matches!(completion, Ok(Some(_))));
         let (send, result) = mpsc::sync_channel(1);
-        send.send(completion).unwrap();
+        send.send(completion).map_err(|_| "could not queue read")?;
         job.result = result;
+        Ok(())
     }
 
     /// Release the slot and deliver at most one result to a live pane. Keep the automatic
