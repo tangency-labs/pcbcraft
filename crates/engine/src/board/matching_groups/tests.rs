@@ -1228,7 +1228,7 @@ fn pair_matching_saves_under_its_own_board_format() {
     let mut args = group(&session, &nets[2..]);
     let id = session.execute(CREATE, &args).unwrap()["matching_group"]["id"].clone();
     let plain = save(&session);
-    assert!(relabel(&plain, "pcbcraft-board/71", "pcbcraft-board/93").contains("pcbcraft-board/93 requires one"));
+    assert!(relabel(&plain, "pcbcraft-board/71", "pcbcraft-board/93").contains("that format requires one"));
 
     args["group"] = id;
     for (field, value) in [("members", json!([pair_member(pair), member(nets[2]), member(nets[3])])), ("max_pair_skew_nm", json!(150_000))] {
