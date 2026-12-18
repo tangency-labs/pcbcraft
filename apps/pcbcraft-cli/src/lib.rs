@@ -75,6 +75,9 @@ const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FO
        pcbcraft-cli import-easyeda SOURCE DESTINATION
                         Import an EasyEDA Pro .epru row database or .epro2 archive board as a new project
                         at DESTINATION and list what was left out or converted.
+       pcbcraft-cli export-easyeda PROJECT OUTPUT.epru
+                        Write the board as an EasyEDA Pro .epru row database to a new file and list what
+                        it leaves out. The project is read without a lock and never changed.
        pcbcraft-cli snapshot PROJECT VIEW OUTPUT.png [--size WIDTHxHEIGHT]
                         Write a PNG of the board in a named 3D view: top, bottom, front, back,
                         left, right, iso or isometric. The project is read without a lock and never changed.
@@ -132,6 +135,7 @@ pub fn run(args: Vec<OsString>) -> ExitCode {
                 Err(error) => Err(error),
             }
         }
+        [command, project, output] if command == "export-easyeda" => checks::export_easyeda(Path::new(project), Path::new(output)),
         [command, project, recipe, output] if command == "export" => checks::export(Path::new(project), recipe, Path::new(output)),
         [command, file] if command == "timing-summary" => timing_summary(Path::new(file)),
         [command, options @ ..] if command == "recovery" => {
@@ -1580,5 +1584,11 @@ mod tests {
         let board = project.boards().next().unwrap();
         assert_eq!(board.tracks().len(), 1);
         assert!(board.outline_bounds().is_some());
+        // The imported board exports again to a new EasyEDA file, and an existing file is not overwritten.
+        let exported = dir.path().join("Exported.epru");
+        checks::export_easyeda(&destination, &exported).unwrap();
+        let text = std::fs::read_to_string(&exported).unwrap();
+        assert!(text.contains(r#""docType":"PCB""#) && text.contains("\"LINE\""), "{text}");
+        assert!(checks::export_easyeda(&destination, &exported).is_err());
     }
 }

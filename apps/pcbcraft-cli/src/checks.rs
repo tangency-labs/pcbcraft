@@ -10,6 +10,7 @@ use std::{
     path::Path,
 };
 
+use pcbcraft_engine::board::easyeda_export::EXPORT_EASYEDA_PRO;
 use pcbcraft_engine::{CHECK_DESIGN, EXPORT_FABRICATION, Project, Session, SessionScope, SheetTarget, erc, schematic::Point};
 use pcbcraft_storage::PreviewFolder;
 use serde_json::{Value, json};
@@ -206,6 +207,25 @@ pub fn export(project: &Path, recipe: &OsStr, output: &Path) -> Result<(), Strin
     let archive = session.export_fabrication_archive(&params).map_err(|error| error.to_string())?;
     destination.write(archive.bytes())?;
     emit(io::stdout().lock(), &format!("Files of recipe {name} written to {}\n", output.display()))
+}
+
+/// Write the project's board as an EasyEDA Pro `.epru` row database to a new file and list what
+/// the file leaves out. The shared `pcb.export_easyeda_pro` command runs in a read-only session;
+/// its refusal says which footprint or pad cannot be written exactly, and nothing is written then.
+pub fn export_easyeda(project: &Path, output: &Path) -> Result<(), String> {
+    let (mut session, folder) = open(project)?;
+    let destination = NewOutput::bind(output, folder.as_ref(), "export output")?;
+    let reply = session.execute(EXPORT_EASYEDA_PRO, &json!({})).map_err(|error| error.to_string())?;
+    let export = &reply["easyeda_pro"];
+    let contents = export["files"][0]["contents"].as_str().ok_or("the export returned no file")?;
+    destination.write(contents.as_bytes())?;
+    let mut text = format!("EasyEDA Pro board written to {}\n", output.display());
+    for finding in export["findings"].as_array().into_iter().flatten() {
+        if let Some(message) = finding["message"].as_str() {
+            text.push_str(&format!("  {message}\n"));
+        }
+    }
+    emit(io::stdout().lock(), &text)
 }
 
 /// Open `path` as a preview in a read-only session, with the split project folder it was read from.

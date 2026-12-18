@@ -253,6 +253,10 @@
   autorouter, with net-class rules as `(class ...)` blocks; content it cannot write is listed in
   its findings. Reading routes back from `.ses` and a GUI entry are not available yet. See
   [Specctra DSN export](../formats/specctra-dsn-export.md).
+- `pcb.export_easyeda_pro` writes the board as an EasyEDA Pro `.epru` row database: outline,
+  top-side footprints with pad nets, tracks and vias; content it cannot write is listed in its
+  findings, and footprints or pads it cannot express exactly refuse the export. See
+  [EasyEDA Pro board export](../formats/easyeda-pro-export.md).
 - Closed outlines use even-odd nesting for cutouts. Meeting outlines form one union component and
   report `ambiguous_outline`, while disjoint cutouts stay cutouts.
 - Native background and browser incremental DRC support cancellation, stage progress, coalesced
