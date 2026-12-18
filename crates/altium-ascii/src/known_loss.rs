@@ -1,13 +1,11 @@
-//! Objects an ASCII save is known to lose, routed to the source that still holds them.
+//! Routes records the caller marks as incomplete to replacement sources.
 //!
-//! The synthetic examples model incomplete objects: a TrueType text with its font name but
-//! no font data, and a board-shape region with its kind but none of its outline vertices.
-//! Such an object is never taken from the ASCII save. [`LossRules`] recognise the records that
-//! hold one, and [`route`] asks each [`ReplacementSource`] in turn for it: the binary board, or
-//! the Gerber X2 or STEP export of it. When no source supplies an object it is reported as
-//! *source lossy*, and a report that holds one cannot be signed off.
+//! The caller supplies [`LossRules`] and handles unmatched records. For each match, [`route`]
+//! asks each [`ReplacementSource`] in order until one supplies a replacement. If none does,
+//! the report marks the object as *source lossy* and cannot be signed off.
 //!
-//! The caller supplies the rules and handles unmatched records as usual.
+//! The tests model TrueType text without font data and board regions without outline vertices.
+//! These are synthetic examples, not verified rules about what Altium Designer exports.
 
 use std::fmt;
 
@@ -16,13 +14,13 @@ use serde::Serialize;
 use crate::framing::Record;
 use crate::values::ValueError;
 
-/// What an ASCII save loses of an object.
+/// The omission a caller's rule assigns to a matching record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LossKind {
-    /// A text in a TrueType font: the save keeps the font's name but none of its glyphs.
+    /// TrueType text the caller treats as missing font data.
     TrueTypeText,
-    /// A board-shape region: the save keeps its kind but none of its outline vertices.
+    /// A board region the caller treats as missing outline vertices.
     RegionWithoutVertices,
 }
 
@@ -77,7 +75,7 @@ impl LossRules {
         self
     }
 
-    /// The loss kind of the first rule `record` passes, or `None` when it holds no lost object.
+    /// The loss kind of the first rule `record` passes, or `None` when no rule matches.
     pub fn classify(&self, record: &Record) -> Result<Option<LossKind>, ValueError> {
         let Some(kind) = record.kind() else {
             return Ok(None);
@@ -98,7 +96,7 @@ impl LossRules {
 /// A lost object, as the ASCII save locates it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct LostObject {
-    /// What the save loses of it.
+    /// The omission identified by the matching rule.
     pub loss: LossKind,
     /// Its 0-based position among the lost objects of the same loss kind, in file order.
     pub ordinal: u64,
@@ -127,7 +125,7 @@ pub enum Replacement {
     Outlines(Vec<Vec<Point>>),
 }
 
-/// A source that still holds what an ASCII save loses: the binary board, or an export of it.
+/// A caller-provided source of replacements for objects flagged by [`LossRules`].
 pub trait ReplacementSource {
     /// The source's name for the report, for example "Gerber X2 export".
     fn name(&self) -> &str;
@@ -148,7 +146,7 @@ pub enum Outcome {
         /// What it supplied.
         replacement: Replacement,
     },
-    /// No source supplied it: the ASCII save is all there is, and it is incomplete.
+    /// None of the supplied sources provided a replacement.
     SourceLossy,
 }
 
