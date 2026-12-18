@@ -1252,11 +1252,6 @@ pub struct NetlistComparisonSource {
 }
 
 impl NetlistComparisonSource {
-    /// Revision captured when preparation started.
-    pub fn revision(&self) -> u64 {
-        self.revision
-    }
-
     /// Reject a different session, project reopening, or any edit/Undo/Redo since capture. This is
     /// deliberately conservative: it applies to file-only `inputs` too, which read no open
     /// project, because every reply reports the revision it was prepared at, so any edit since
@@ -1431,20 +1426,9 @@ impl Session {
     /// Validate scope and parameter shape synchronously and capture an immutable snapshot handle
     /// (when an open project is needed), moving owned parameter strings into a background job
     /// without parsing, exporting or comparing on the caller's thread.
-    pub fn prepare_netlist_comparison_owned(&self, params: Value) -> Result<NetlistComparisonJob, CommandError> {
+    pub fn prepare_netlist_comparison_owned(&self, mut params: Value) -> Result<NetlistComparisonJob, CommandError> {
         self.authorize_command(COMPARE_NETLIST)?;
         self.validate_project_command(COMPARE_NETLIST, &params)?;
-        self.prepare_netlist_comparison_validated(params)
-    }
-
-    /// Borrowed counterpart of [`Self::prepare_netlist_comparison_owned`].
-    pub fn prepare_netlist_comparison(&self, params: &Value) -> Result<NetlistComparisonJob, CommandError> {
-        self.authorize_command(COMPARE_NETLIST)?;
-        self.validate_project_command(COMPARE_NETLIST, params)?;
-        self.prepare_netlist_comparison_validated(params.clone())
-    }
-
-    fn prepare_netlist_comparison_validated(&self, mut params: Value) -> Result<NetlistComparisonJob, CommandError> {
         let detail = Detail::parse(&params["report"])?;
         let object = params.as_object_mut().ok_or_else(|| CommandError::InvalidParams("parameters must be an object".into()))?;
         let (netlist, inputs, pin_map) = (object.remove("netlist"), object.remove("inputs"), object.remove("pin_map"));

@@ -1317,7 +1317,7 @@ fn prepared_comparison_reuses_open_export_pairings_and_honours_cancellation() {
 
     // Cooperative cancellation short-circuits before doing work.
     let canceled = AtomicBool::new(true);
-    let canceled_job = session.prepare_netlist_comparison(&eight_open).unwrap();
+    let canceled_job = session.prepare_netlist_comparison_owned(eight_open).unwrap();
     assert_eq!(canceled_job.run_cancellable(&canceled).unwrap(), None);
 
     // Editing the session invalidates the captured source authority.
