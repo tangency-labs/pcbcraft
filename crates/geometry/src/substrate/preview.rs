@@ -1,63 +1,114 @@
-//! A bounded display triangulation for separated, interior through holes.
+//! A bounded display triangulation for separated, interior through holes and slots.
 use std::collections::{BTreeMap, BTreeSet};
+use std::f64::consts::{FRAC_PI_2, PI};
 
 use spade::{ConstrainedDelaunayTriangulation, Point2, Triangulation};
 
-use super::{BoardMesh, BoardPoint, Region, RoundDrill, contains, segments};
+use super::{BoardMesh, BoardPoint, Region, RoundDrill, SlotDrill, contains, segments};
 
 const MAX_PROFILE_VERTICES: usize = 32_768;
 const MIN_CIRCLE_VERTICES: usize = 12;
 
-/// Classify strictly interior, disjoint drill circles without a planar Boolean. Contacts,
-/// uncertain clearances, exterior drills and larger batches use the general Boolean.
-fn separate_drill_owners(regions: &[Region], drills: &BTreeSet<RoundDrill>) -> Option<Vec<usize>> {
+/// A round drill or a straight slot: a tool path from `ends[0]` to `ends[1]` (equal for a
+/// drill) swept by a tool of `radius` nanometres.
+#[derive(Clone, Copy)]
+struct Opening {
+    ends: [BoardPoint; 2],
+    radius: f64,
+}
+
+impl Opening {
+    fn path(self) -> [[f64; 2]; 2] {
+        self.ends.map(|end| end.0.map(|v| v as f64))
+    }
+
+    /// The smallest X the swept tool reaches.
+    fn min_x(self) -> f64 {
+        self.ends[0].0[0].min(self.ends[1].0[0]) as f64 - self.radius
+    }
+
+    /// The width of the swept tool's envelope along X.
+    fn extent_x(self) -> f64 {
+        (self.ends[0].0[0] - self.ends[1].0[0]).abs() as f64 + 2.0 * self.radius
+    }
+}
+
+/// Classify strictly interior, disjoint drill circles and slots without a planar Boolean.
+/// Contacts, uncertain clearances, exterior openings and larger batches use the general
+/// Boolean. Returns each opening's owning region, in input order.
+fn separate_owners(regions: &[Region], openings: &[Opening]) -> Option<Vec<usize>> {
     const CLEARANCE_NM: f64 = 1_000.0;
-    if drills.len() > MAX_PROFILE_VERTICES / MIN_CIRCLE_VERTICES {
+    if openings.len() > MAX_PROFILE_VERTICES / MIN_CIRCLE_VERTICES {
         return None;
     }
-    let max_radius = drills.iter().map(|drill| drill.diameter_nm).max().unwrap_or_default() as f64 * 0.5;
-    let mut owners = Vec::with_capacity(drills.len());
-    let mut fitted = Vec::<&RoundDrill>::with_capacity(drills.len());
-    for drill in drills {
-        let [x, y] = drill.center.0.map(|v| v as f64);
-        let radius = drill.diameter_nm as f64 * 0.5;
-        // RoundDrill sorts by its center's X coordinate first. Earlier circles outside
-        // this window cannot touch the current one.
-        if fitted.iter().rev().take_while(|other| x - other.center.0[0] as f64 <= radius + max_radius + CLEARANCE_NM).any(|other| {
-            let [ox, oy] = other.center.0.map(|v| v as f64);
-            (x - ox).hypot(y - oy) <= radius + other.diameter_nm as f64 * 0.5 + CLEARANCE_NM
+    // Visit openings by their smallest X. Earlier openings whose envelope starts further left
+    // than the widest envelope plus the clearance cannot touch the current one.
+    let widest = openings.iter().map(|opening| opening.extent_x()).fold(0.0, f64::max);
+    let mut order: Vec<_> = (0..openings.len()).collect();
+    order.sort_by(|&a, &b| openings[a].min_x().total_cmp(&openings[b].min_x()));
+    for (visited, &index) in order.iter().enumerate() {
+        let opening = openings[index];
+        if order[..visited].iter().rev().take_while(|&&other| opening.min_x() - openings[other].min_x() <= widest + CLEARANCE_NM).any(|&other| {
+            let other = openings[other];
+            path_distance(opening.path(), other.path()) <= opening.radius + other.radius + CLEARANCE_NM
         }) {
             return None;
         }
-        let owner = regions
-            .iter()
-            .position(|region| contains(&region.outer, drill.center) && !region.holes.iter().any(|hole| contains(hole, drill.center)))?;
+    }
+    let mut owners = Vec::with_capacity(openings.len());
+    for opening in openings {
+        let inside = |region: &Region, point| contains(&region.outer, point) && !region.holes.iter().any(|hole| contains(hole, point));
+        let owner = regions.iter().position(|region| inside(region, opening.ends[0]))?;
         let region = &regions[owner];
         for contour in std::iter::once(&region.outer).chain(region.holes.iter()) {
             for (a, b) in segments(contour) {
-                let [ax, ay] = a.0.map(|v| v as f64);
-                let [bx, by] = b.0.map(|v| v as f64);
-                let (dx, dy) = (bx - ax, by - ay);
-                let along = (((x - ax) * dx + (y - ay) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
-                if (x - ax - along * dx).hypot(y - ay - along * dy) <= radius + CLEARANCE_NM {
+                if path_distance(opening.path(), [a.0, b.0].map(|p| p.map(|v| v as f64))) <= opening.radius + CLEARANCE_NM {
                     return None;
                 }
             }
         }
-        fitted.push(drill);
         owners.push(owner);
     }
     Some(owners)
 }
 
+/// The distance between two closed segments; either may be a single point. Crossing
+/// segments are zero apart.
+fn path_distance(first: [[f64; 2]; 2], second: [[f64; 2]; 2]) -> f64 {
+    let turn = |[ax, ay]: [f64; 2], [bx, by]: [f64; 2], [px, py]: [f64; 2]| (bx - ax) * (py - ay) - (by - ay) * (px - ax);
+    let [a, b] = first;
+    let [c, d] = second;
+    if turn(a, b, c) * turn(a, b, d) < 0.0 && turn(c, d, a) * turn(c, d, b) < 0.0 {
+        return 0.0;
+    }
+    let to_segment = |[px, py]: [f64; 2], [[ax, ay], [bx, by]]: [[f64; 2]; 2]| {
+        let (dx, dy) = (bx - ax, by - ay);
+        let length = dx * dx + dy * dy;
+        let along = if length > 0.0 { (((px - ax) * dx + (py - ay) * dy) / length).clamp(0.0, 1.0) } else { 0.0 };
+        (px - ax - along * dx).hypot(py - ay - along * dy)
+    };
+    to_segment(a, second).min(to_segment(b, second)).min(to_segment(c, first)).min(to_segment(d, first))
+}
+
 /// Triangulate a bounded set of proven non-crossing profile loops. Refuse any topology
-/// mismatch so callers can fall back to exact solid tessellation.
-pub(super) fn mesh(regions: &[Region], drills: &BTreeSet<RoundDrill>, thickness: i64, chord: i64) -> Option<BoardMesh> {
-    let owners = separate_drill_owners(regions, drills)?;
+/// mismatch, or a slot outside the geometry range, so callers can fall back to exact solid
+/// tessellation.
+pub(super) fn mesh(regions: &[Region], drills: &BTreeSet<RoundDrill>, slots: &[SlotDrill], thickness: i64, chord: i64) -> Option<BoardMesh> {
+    let slots: BTreeSet<_> = slots.iter().copied().collect();
+    if !slots.iter().all(|slot| slot.in_range()) {
+        return None;
+    }
+    let openings: Vec<_> = drills
+        .iter()
+        .map(|drill| Opening { ends: [drill.center; 2], radius: drill.diameter_nm as f64 * 0.5 })
+        .chain(slots.iter().map(|slot| Opening { ends: slot.ends, radius: slot.width_nm as f64 * 0.5 }))
+        .collect();
+    let owners = separate_owners(regions, &openings)?;
     let mut holes: Vec<_> = regions.iter().map(|region| region.holes.clone()).collect();
     let mut count: usize = regions.iter().map(|region| region.outer.len() + region.holes.iter().map(Vec::len).sum::<usize>()).sum();
-    for (owner, drill) in owners.into_iter().zip(drills) {
-        let ring = circle(*drill, chord)?;
+    let rings = drills.iter().map(|drill| circle(*drill, chord)).chain(slots.iter().map(|slot| slot_ring(*slot, chord)));
+    for (owner, ring) in owners.into_iter().zip(rings) {
+        let ring = ring?;
         count += ring.len();
         if count > MAX_PROFILE_VERTICES {
             return None;
@@ -71,12 +122,16 @@ pub(super) fn mesh(regions: &[Region], drills: &BTreeSet<RoundDrill>, thickness:
     (!mesh.triangles.is_empty()).then_some(mesh)
 }
 
+/// The largest angle between two ring vertices on a circle of `radius` that keeps the chord
+/// within the display tolerance, reserving 1 nm for rounding.
+fn chord_step(radius: f64, chord: i64) -> f64 {
+    2.0 * (1.0 - (chord - 1) as f64 / radius).clamp(-1.0, 1.0).acos()
+}
+
 /// Approximate the round opening to the display chord tolerance, reserving 1 nm for rounding.
 fn circle(drill: RoundDrill, chord: i64) -> Option<Vec<BoardPoint>> {
     let radius = drill.diameter_nm as f64 * 0.5;
-    let permitted = (chord - 1) as f64;
-    let angle = (1.0 - permitted / radius).clamp(-1.0, 1.0).acos();
-    let count = (std::f64::consts::PI / angle).ceil().max(MIN_CIRCLE_VERTICES as f64) as usize;
+    let count = (std::f64::consts::TAU / chord_step(radius, chord)).ceil().max(MIN_CIRCLE_VERTICES as f64) as usize;
     if count > 256 {
         return None;
     }
@@ -88,6 +143,29 @@ fn circle(drill: RoundDrill, chord: i64) -> Option<Vec<BoardPoint>> {
             })
             .collect(),
     )
+}
+
+/// Approximate a straight slot to the display chord tolerance: a half circle about each tool
+/// centre, joined by the two straight sides. Both ends of each half circle lie on a side.
+fn slot_ring(slot: SlotDrill, chord: i64) -> Option<Vec<BoardPoint>> {
+    let [start, end] = slot.ends;
+    let radius = slot.width_nm as f64 * 0.5;
+    if start == end {
+        return circle(RoundDrill { center: start, diameter_nm: slot.width_nm }, chord);
+    }
+    let steps = (PI / chord_step(radius, chord)).ceil().max((MIN_CIRCLE_VERTICES / 2) as f64) as usize;
+    if steps > 128 {
+        return None;
+    }
+    let heading = ((end.0[1] - start.0[1]) as f64).atan2((end.0[0] - start.0[0]) as f64);
+    let mut ring = Vec::with_capacity(2 * steps + 2);
+    for (centre, first) in [(end, heading - FRAC_PI_2), (start, heading + FRAC_PI_2)] {
+        for i in 0..=steps {
+            let (sin, cos) = (first + PI * i as f64 / steps as f64).sin_cos();
+            ring.push(BoardPoint([centre.0[0] + (radius * cos).round() as i64, centre.0[1] + (radius * sin).round() as i64]));
+        }
+    }
+    Some(ring)
 }
 
 struct Triangulated {
@@ -211,4 +289,71 @@ fn in_loop(contour: &[BoardPoint], p: Point2<f64>) -> bool {
         let [bx, by] = b.0.map(|v| v as f64);
         inside ^ ((ay > p.y) != (by > p.y) && p.x < ax + (bx - ax) * (p.y - ay) / (by - ay))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MM: i64 = 1_000_000;
+
+    fn board(width: i64, height: i64) -> Vec<Region> {
+        vec![Region { outer: [[0, 0], [width, 0], [width, height], [0, height]].map(BoardPoint).to_vec(), holes: Vec::new() }]
+    }
+
+    /// Whether the top cap covers a point, with the same edge-inclusive test as the board tests.
+    fn top_covers(mesh: &BoardMesh, [x, y]: [i64; 2]) -> bool {
+        let orient = |a: [i64; 3], b: [i64; 3], p: [i64; 2]| {
+            i128::from(b[0] - a[0]) * i128::from(p[1] - a[1]) - i128::from(b[1] - a[1]) * i128::from(p[0] - a[0])
+        };
+        mesh.triangles.iter().any(|triangle| {
+            let [a, b, c] = triangle.map(|i| mesh.positions_nm[i as usize]);
+            let sign = orient(a, b, [c[0], c[1]]).signum();
+            a[2] == 0
+                && b[2] == 0
+                && c[2] == 0
+                && sign != 0
+                && [orient(a, b, [x, y]), orient(b, c, [x, y]), orient(c, a, [x, y])].into_iter().all(|t| sign * t >= 0)
+        })
+    }
+
+    /// A USB-C shell slot beside round drills no longer sends the whole board to the solid
+    /// kernel: the slot and drills are cut by direct triangulation, the slot to its rounded ends.
+    #[test]
+    fn interior_slots_are_triangulated_with_the_drills() {
+        let drills = BTreeSet::from([RoundDrill { center: BoardPoint([2 * MM, 2 * MM]), diameter_nm: 300_000 }]);
+        let slot = SlotDrill { ends: [BoardPoint([5 * MM, 3 * MM]), BoardPoint([5 * MM, 4_400_000])], width_nm: 600_000 };
+        let mesh = mesh(&board(10 * MM, 8 * MM), &drills, &[slot], 1_600_000, 500).unwrap();
+        assert!(!top_covers(&mesh, [2 * MM, 2 * MM]));
+        assert!(top_covers(&mesh, [2_200_000, 2 * MM]));
+        // Inside the slot near both rounded ends and beside its straight side.
+        for open in [[5 * MM, 2_710_000], [5 * MM, 4_690_000], [5_280_000, 3_700_000]] {
+            assert!(!top_covers(&mesh, open), "{open:?} is in the slot");
+        }
+        for solid in [[5 * MM, 2_690_000], [5 * MM, 4_710_000], [5_310_000, 3_700_000]] {
+            assert!(top_covers(&mesh, solid), "{solid:?} is board material");
+        }
+        // The slot's wall joins the top and bottom caps.
+        assert!(mesh.triangles.iter().any(|triangle| {
+            let points = triangle.map(|i| mesh.positions_nm[i as usize]);
+            points.iter().any(|p| p[2] == 0) && points.iter().any(|p| p[2] == -1_600_000) && points.iter().all(|p| (p[0] - 5 * MM).abs() <= 300_000)
+        }));
+    }
+
+    /// Openings that touch each other or come near the outline are left to the exact Boolean.
+    #[test]
+    fn slots_near_other_openings_or_the_edge_use_the_exact_cut() {
+        let slot = SlotDrill { ends: [BoardPoint([5 * MM, 3 * MM]), BoardPoint([5 * MM, 4_400_000])], width_nm: 600_000 };
+        // A drill whose rim meets the slot's straight side.
+        let touching = BTreeSet::from([RoundDrill { center: BoardPoint([5_450_000, 3_700_000]), diameter_nm: 300_000 }]);
+        assert!(mesh(&board(10 * MM, 8 * MM), &touching, &[slot], 1_600_000, 500).is_none());
+        // Two slots crossing each other.
+        let crossing = SlotDrill { ends: [BoardPoint([4 * MM, 3_700_000]), BoardPoint([6 * MM, 3_700_000])], width_nm: 600_000 };
+        assert!(mesh(&board(10 * MM, 8 * MM), &BTreeSet::new(), &[slot, crossing], 1_600_000, 500).is_none());
+        // A slot reaching the board edge.
+        assert!(mesh(&board(5_200_000, 8 * MM), &BTreeSet::new(), &[slot], 1_600_000, 500).is_none());
+        // A slot of no width.
+        let empty = SlotDrill { ends: [BoardPoint([5 * MM, 3 * MM]); 2], width_nm: 0 };
+        assert!(mesh(&board(10 * MM, 8 * MM), &BTreeSet::new(), &[empty], 1_600_000, 500).is_none());
+    }
 }

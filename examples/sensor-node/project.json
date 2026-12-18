@@ -1,60 +1,154 @@
 {
-  "format": "pcbcraft-project/68",
-  "id": "49d1dd8d-efe9-4fe4-b7bf-d28c66cff6d6",
+  "format": "pcbcraft-project/72",
+  "id": "926f050e-0ace-42b9-82f4-c3289d1b69c0",
   "name": "Sensor node · MCU and I²C",
-  "numeric_id_high_water": 171,
+  "numeric_id_high_water": 270,
   "layout_root": ".",
-  "boards": [{"id":"870bbdf6-a063-4bbb-8bba-76b1c182de8c","name":"Board","folder":"board-870bbdf6a063"}],
-  "sheets": [{"id":"774efbd7-cba3-4b0a-bb8c-da307088f546","name":"Main","file":"sheets/774efbd7-cba3-4b0a-bb8c-da307088f546.json"}],
+  "boards": [{"id":"8ef50813-8494-419a-a676-58b6cd28c4e1","name":"Board","folder":"board-8ef508138494"}],
+  "model_storage": {"default":"embed"},
+  "sheets": [{"id":"bade4a25-1e20-4650-b9b9-d614ecaf8c2c","name":"Main","file":"sheets/bade4a25-1e20-4650-b9b9-d614ecaf8c2c.json"}],
   "components": [
-    {"id":2,"library":"sensor-demo","definition":"attiny402","definition_revision":1,"reference_number":1,"reference":"U1","value":"ATtiny402"}
+    {"id":3,"library":"sensor-demo","definition":"stm32g0b1","definition_revision":1,"reference_number":1,"reference":"U1","value":"STM32G0B1KET6","part":{"definition":{"library":"pcbcraft-demos","id":"stm32g0b1","revision":1},"package":"default"},"no_connects":[{"terminal":"1","electrical_type":"bidirectional"},{"terminal":"10","electrical_type":"bidirectional"},{"terminal":"11","electrical_type":"bidirectional"},{"terminal":"12","electrical_type":"bidirectional"},{"terminal":"15","electrical_type":"bidirectional"},{"terminal":"16","electrical_type":"bidirectional"},{"terminal":"17","electrical_type":"bidirectional"},{"terminal":"18","electrical_type":"bidirectional"},{"terminal":"19","electrical_type":"bidirectional"},{"terminal":"2","electrical_type":"bidirectional"},{"terminal":"20","electrical_type":"bidirectional"},{"terminal":"21","electrical_type":"bidirectional"},{"terminal":"26","electrical_type":"bidirectional"},{"terminal":"27","electrical_type":"bidirectional"},{"terminal":"28","electrical_type":"bidirectional"},{"terminal":"29","electrical_type":"bidirectional"},{"terminal":"3","electrical_type":"bidirectional"},{"terminal":"32","electrical_type":"bidirectional"}]}
 
     ,
-    {"id":3,"library":"sensor-demo","definition":"tmp102","definition_revision":1,"reference_number":2,"reference":"U2","value":"TMP102"}
+    {"id":4,"library":"sensor-demo","definition":"bme280","definition_revision":1,"reference_number":2,"reference":"U2","value":"BME280","part":{"definition":{"library":"pcbcraft-demos","id":"bme280","revision":1},"package":"default"}}
 
     ,
-    {"id":4,"library":"basic-components","definition":"connector","definition_revision":4,"reference_number":1,"reference":"J1","value":"3.3 V input"}
+    {"id":5,"library":"sensor-demo","definition":"lp5907","definition_revision":1,"reference_number":3,"reference":"U3","value":"LP5907-3.3","part":{"definition":{"library":"pcbcraft-demos","id":"lp5907","revision":1},"package":"default"},"no_connects":[{"terminal":"4","electrical_type":"passive"}]}
 
     ,
-    {"id":7,"library":"basic-components","definition":"header-4","definition_revision":3,"reference_number":2,"reference":"J2","value":"I²C expansion"}
+    {"id":6,"library":"sensor-demo","definition":"usblc6","definition_revision":1,"reference_number":4,"reference":"U4","value":"USBLC6-2SC6","part":{"definition":{"library":"pcbcraft-demos","id":"usblc6","revision":1},"package":"default"}}
 
     ,
-    {"id":9,"library":"basic-components","definition":"header-3","definition_revision":2,"reference_number":3,"reference":"J3","value":"UPDI"}
+    {"id":7,"library":"sensor-demo","definition":"usb4105","definition_revision":1,"reference_number":1,"reference":"J1","value":"USB-C","part":{"definition":{"library":"pcbcraft-demos","id":"usb4105","revision":1},"package":"default"},"no_connects":[{"terminal":"7","electrical_type":"passive"},{"terminal":"8","electrical_type":"passive"}]}
 
     ,
-    {"id":11,"library":"basic-components","definition":"capacitor","definition_revision":3,"reference_number":1,"reference":"C1","value":"100nF"}
+    {"id":8,"library":"sensor-demo","definition":"gpio","definition_revision":1,"reference_number":2,"reference":"J3","value":"GPIO","part":{"definition":{"library":"pcbcraft-demos","id":"gpio","revision":1},"package":"default"}}
 
     ,
-    {"id":13,"library":"basic-components","definition":"capacitor","definition_revision":3,"reference_number":2,"reference":"C2","value":"100nF"}
+    {"id":10,"library":"sensor-demo","definition":"swd","definition_revision":1,"reference_number":4,"reference":"J4","value":"Cortex SWD","part":{"definition":{"library":"pcbcraft-demos","id":"swd","revision":1},"package":"default"},"no_connects":[{"terminal":"6","electrical_type":"passive"},{"terminal":"7","electrical_type":"passive"},{"terminal":"8","electrical_type":"passive"}]}
 
     ,
-    {"id":15,"library":"basic-components","definition":"capacitor","definition_revision":3,"reference_number":3,"reference":"C3","value":"4.7uF"}
+    {"id":35,"library":"basic-components","definition":"header-4","definition_revision":3,"reference_number":5,"reference":"J2","value":"Qwiic","part":{"definition":{"library":"pcbcraft-demos","id":"header-4","revision":1},"package":"default"}}
 
     ,
-    {"id":17,"library":"power","definition":"3v3","definition_revision":2,"reference_number":1,"reference":"PWR1","value":"+3V3","metadata":{"fields":{},"attributes":{"do_not_populate":false,"exclude_from_bom":true,"exclude_from_board":true,"exclude_from_simulation":false,"exclude_from_position_files":true}}}
+    {"id":37,"library":"basic-components","definition":"resistor-iec","definition_revision":1,"reference_number":1,"reference":"R1","value":"5.1k","part":{"definition":{"library":"pcbcraft-demos","id":"resistor-iec","revision":1},"package":"default"}}
 
     ,
-    {"id":18,"library":"power","definition":"gnd","definition_revision":1,"reference_number":2,"reference":"PWR2","value":"GND","metadata":{"fields":{},"attributes":{"do_not_populate":false,"exclude_from_bom":true,"exclude_from_board":true,"exclude_from_simulation":false,"exclude_from_position_files":true}}}
+    {"id":39,"library":"basic-components","definition":"resistor-iec","definition_revision":1,"reference_number":2,"reference":"R2","value":"5.1k","part":{"definition":{"library":"pcbcraft-demos","id":"resistor-iec","revision":1},"package":"default"}}
 
     ,
-    {"id":35,"library":"basic-components","definition":"led","definition_revision":2,"reference_number":1,"reference":"D1","value":"Status · green"}
+    {"id":41,"library":"basic-components","definition":"resistor-iec","definition_revision":1,"reference_number":3,"reference":"R3","value":"4.7k","part":{"definition":{"library":"pcbcraft-demos","id":"resistor-iec","revision":1},"package":"default"}}
 
     ,
-    {"id":37,"library":"basic-components","definition":"resistor-iec","definition_revision":1,"reference_number":1,"reference":"R1","value":"1k"}
+    {"id":43,"library":"basic-components","definition":"resistor-iec","definition_revision":1,"reference_number":4,"reference":"R4","value":"4.7k","part":{"definition":{"library":"pcbcraft-demos","id":"resistor-iec","revision":1},"package":"default"}}
 
     ,
-    {"id":44,"library":"basic-components","definition":"led","definition_revision":2,"reference_number":2,"reference":"D2","value":"Activity · amber"}
+    {"id":45,"library":"basic-components","definition":"resistor-iec","definition_revision":1,"reference_number":5,"reference":"R5","value":"1k","part":{"definition":{"library":"pcbcraft-demos","id":"resistor-iec","revision":1},"package":"default"}}
 
     ,
-    {"id":46,"library":"basic-components","definition":"resistor-iec","definition_revision":1,"reference_number":2,"reference":"R2","value":"1k"}
+    {"id":47,"library":"basic-components","definition":"resistor-iec","definition_revision":1,"reference_number":6,"reference":"R6","value":"1k","part":{"definition":{"library":"pcbcraft-demos","id":"resistor-iec","revision":1},"package":"default"}}
 
     ,
-    {"id":91,"library":"basic-components","definition":"resistor-iec","definition_revision":1,"reference_number":3,"reference":"R3","value":"4.7k"}
+    {"id":49,"library":"basic-components","definition":"capacitor","definition_revision":3,"reference_number":1,"reference":"C1","value":"1uF","part":{"definition":{"library":"pcbcraft-demos","id":"capacitor","revision":1},"package":"default"}}
 
     ,
-    {"id":99,"library":"basic-components","definition":"resistor-iec","definition_revision":1,"reference_number":4,"reference":"R4","value":"4.7k"}
+    {"id":51,"library":"basic-components","definition":"capacitor","definition_revision":3,"reference_number":2,"reference":"C2","value":"2.2uF","part":{"definition":{"library":"pcbcraft-demos","id":"capacitor","revision":1},"package":"default"}}
 
     ,
-    {"id":107,"library":"basic-components","definition":"resistor-iec","definition_revision":1,"reference_number":5,"reference":"R5","value":"10k"}
+    {"id":53,"library":"basic-components","definition":"capacitor","definition_revision":3,"reference_number":3,"reference":"C3","value":"100nF","part":{"definition":{"library":"pcbcraft-demos","id":"capacitor","revision":1},"package":"default"}}
+
+    ,
+    {"id":55,"library":"basic-components","definition":"capacitor","definition_revision":3,"reference_number":4,"reference":"C5","value":"100nF","part":{"definition":{"library":"pcbcraft-demos","id":"capacitor","revision":1},"package":"default"}}
+
+    ,
+    {"id":57,"library":"basic-components","definition":"capacitor","definition_revision":3,"reference_number":6,"reference":"C6","value":"100nF","part":{"definition":{"library":"pcbcraft-demos","id":"capacitor","revision":1},"package":"default"}}
+
+    ,
+    {"id":59,"library":"basic-components","definition":"capacitor","definition_revision":3,"reference_number":7,"reference":"C7","value":"4.7uF","part":{"definition":{"library":"pcbcraft-demos","id":"capacitor","revision":1},"package":"default"}}
+
+    ,
+    {"id":61,"library":"basic-components","definition":"capacitor","definition_revision":3,"reference_number":8,"reference":"C4","value":"100nF","part":{"definition":{"library":"pcbcraft-demos","id":"capacitor","revision":1},"package":"default"}}
+
+    ,
+    {"id":63,"library":"basic-components","definition":"led","definition_revision":2,"reference_number":1,"reference":"D1","value":"Green","part":{"definition":{"library":"pcbcraft-demos","id":"led","revision":1},"package":"default"}}
+
+    ,
+    {"id":65,"library":"basic-components","definition":"led","definition_revision":2,"reference_number":2,"reference":"D2","value":"Amber","part":{"definition":{"library":"pcbcraft-demos","id":"led","revision":1},"package":"default"}}
+
+    ,
+    {"id":67,"library":"power","definition":"3v3","definition_revision":2,"reference_number":1,"reference":"PWR1","value":"+3V3","metadata":{"fields":{},"attributes":{"do_not_populate":false,"exclude_from_bom":true,"exclude_from_board":true,"exclude_from_simulation":false,"exclude_from_position_files":true}}}
+
+    ,
+    {"id":68,"library":"power","definition":"3v3","definition_revision":2,"reference_number":2,"reference":"PWR2","value":"+3V3","metadata":{"fields":{},"attributes":{"do_not_populate":false,"exclude_from_bom":true,"exclude_from_board":true,"exclude_from_simulation":false,"exclude_from_position_files":true}}}
+
+    ,
+    {"id":69,"library":"power","definition":"3v3","definition_revision":2,"reference_number":3,"reference":"PWR3","value":"+3V3","metadata":{"fields":{},"attributes":{"do_not_populate":false,"exclude_from_bom":true,"exclude_from_board":true,"exclude_from_simulation":false,"exclude_from_position_files":true}}}
+
+    ,
+    {"id":70,"library":"power","definition":"3v3","definition_revision":2,"reference_number":4,"reference":"PWR4","value":"+3V3","metadata":{"fields":{},"attributes":{"do_not_populate":false,"exclude_from_bom":true,"exclude_from_board":true,"exclude_from_simulation":false,"exclude_from_position_files":true}}}
+
+    ,
+    {"id":71,"library":"power","definition":"3v3","definition_revision":2,"reference_number":5,"reference":"PWR24","value":"+3V3","metadata":{"fields":{},"attributes":{"do_not_populate":false,"exclude_from_bom":true,"exclude_from_board":true,"exclude_from_simulation":false,"exclude_from_position_files":true}}}
+
+    ,
+    {"id":73,"library":"power","definition":"gnd","definition_revision":1,"reference_number":6,"reference":"PWR5","value":"GND","metadata":{"fields":{},"attributes":{"do_not_populate":false,"exclude_from_bom":true,"exclude_from_board":true,"exclude_from_simulation":false,"exclude_from_position_files":true}}}
+
+    ,
+    {"id":75,"library":"power","definition":"gnd","definition_revision":1,"reference_number":7,"reference":"PWR6","value":"GND","metadata":{"fields":{},"attributes":{"do_not_populate":false,"exclude_from_bom":true,"exclude_from_board":true,"exclude_from_simulation":false,"exclude_from_position_files":true}}}
+
+    ,
+    {"id":77,"library":"power","definition":"gnd","definition_revision":1,"reference_number":8,"reference":"PWR7","value":"GND","metadata":{"fields":{},"attributes":{"do_not_populate":false,"exclude_from_bom":true,"exclude_from_board":true,"exclude_from_simulation":false,"exclude_from_position_files":true}}}
+
+    ,
+    {"id":79,"library":"power","definition":"gnd","definition_revision":1,"reference_number":9,"reference":"PWR8","value":"GND","metadata":{"fields":{},"attributes":{"do_not_populate":false,"exclude_from_bom":true,"exclude_from_board":true,"exclude_from_simulation":false,"exclude_from_position_files":true}}}
+
+    ,
+    {"id":81,"library":"power","definition":"gnd","definition_revision":1,"reference_number":10,"reference":"PWR9","value":"GND","metadata":{"fields":{},"attributes":{"do_not_populate":false,"exclude_from_bom":true,"exclude_from_board":true,"exclude_from_simulation":false,"exclude_from_position_files":true}}}
+
+    ,
+    {"id":83,"library":"power","definition":"gnd","definition_revision":1,"reference_number":11,"reference":"PWR10","value":"GND","metadata":{"fields":{},"attributes":{"do_not_populate":false,"exclude_from_bom":true,"exclude_from_board":true,"exclude_from_simulation":false,"exclude_from_position_files":true}}}
+
+    ,
+    {"id":85,"library":"power","definition":"gnd","definition_revision":1,"reference_number":12,"reference":"PWR11","value":"GND","metadata":{"fields":{},"attributes":{"do_not_populate":false,"exclude_from_bom":true,"exclude_from_board":true,"exclude_from_simulation":false,"exclude_from_position_files":true}}}
+
+    ,
+    {"id":87,"library":"power","definition":"gnd","definition_revision":1,"reference_number":13,"reference":"PWR12","value":"GND","metadata":{"fields":{},"attributes":{"do_not_populate":false,"exclude_from_bom":true,"exclude_from_board":true,"exclude_from_simulation":false,"exclude_from_position_files":true}}}
+
+    ,
+    {"id":89,"library":"power","definition":"gnd","definition_revision":1,"reference_number":14,"reference":"PWR13","value":"GND","metadata":{"fields":{},"attributes":{"do_not_populate":false,"exclude_from_bom":true,"exclude_from_board":true,"exclude_from_simulation":false,"exclude_from_position_files":true}}}
+
+    ,
+    {"id":91,"library":"power","definition":"gnd","definition_revision":1,"reference_number":15,"reference":"PWR14","value":"GND","metadata":{"fields":{},"attributes":{"do_not_populate":false,"exclude_from_bom":true,"exclude_from_board":true,"exclude_from_simulation":false,"exclude_from_position_files":true}}}
+
+    ,
+    {"id":93,"library":"power","definition":"gnd","definition_revision":1,"reference_number":16,"reference":"PWR15","value":"GND","metadata":{"fields":{},"attributes":{"do_not_populate":false,"exclude_from_bom":true,"exclude_from_board":true,"exclude_from_simulation":false,"exclude_from_position_files":true}}}
+
+    ,
+    {"id":95,"library":"power","definition":"gnd","definition_revision":1,"reference_number":17,"reference":"PWR16","value":"GND","metadata":{"fields":{},"attributes":{"do_not_populate":false,"exclude_from_bom":true,"exclude_from_board":true,"exclude_from_simulation":false,"exclude_from_position_files":true}}}
+
+    ,
+    {"id":97,"library":"power","definition":"gnd","definition_revision":1,"reference_number":18,"reference":"PWR17","value":"GND","metadata":{"fields":{},"attributes":{"do_not_populate":false,"exclude_from_bom":true,"exclude_from_board":true,"exclude_from_simulation":false,"exclude_from_position_files":true}}}
+
+    ,
+    {"id":99,"library":"power","definition":"gnd","definition_revision":1,"reference_number":19,"reference":"PWR18","value":"GND","metadata":{"fields":{},"attributes":{"do_not_populate":false,"exclude_from_bom":true,"exclude_from_board":true,"exclude_from_simulation":false,"exclude_from_position_files":true}}}
+
+    ,
+    {"id":101,"library":"power","definition":"gnd","definition_revision":1,"reference_number":20,"reference":"PWR19","value":"GND","metadata":{"fields":{},"attributes":{"do_not_populate":false,"exclude_from_bom":true,"exclude_from_board":true,"exclude_from_simulation":false,"exclude_from_position_files":true}}}
+
+    ,
+    {"id":103,"library":"power","definition":"gnd","definition_revision":1,"reference_number":21,"reference":"PWR20","value":"GND","metadata":{"fields":{},"attributes":{"do_not_populate":false,"exclude_from_bom":true,"exclude_from_board":true,"exclude_from_simulation":false,"exclude_from_position_files":true}}}
+
+    ,
+    {"id":105,"library":"power","definition":"gnd","definition_revision":1,"reference_number":22,"reference":"PWR21","value":"GND","metadata":{"fields":{},"attributes":{"do_not_populate":false,"exclude_from_bom":true,"exclude_from_board":true,"exclude_from_simulation":false,"exclude_from_position_files":true}}}
+
+    ,
+    {"id":107,"library":"power","definition":"gnd","definition_revision":1,"reference_number":23,"reference":"PWR22","value":"GND","metadata":{"fields":{},"attributes":{"do_not_populate":false,"exclude_from_bom":true,"exclude_from_board":true,"exclude_from_simulation":false,"exclude_from_position_files":true}}}
+
+    ,
+    {"id":109,"library":"power","definition":"gnd","definition_revision":1,"reference_number":25,"reference":"PWR23","value":"GND","metadata":{"fields":{},"attributes":{"do_not_populate":false,"exclude_from_bom":true,"exclude_from_board":true,"exclude_from_simulation":false,"exclude_from_position_files":true}}}
+
+    ,
+    {"id":111,"library":"power","definition":"gnd","definition_revision":1,"reference_number":26,"reference":"PWR25","value":"GND","metadata":{"fields":{},"attributes":{"do_not_populate":false,"exclude_from_bom":true,"exclude_from_board":true,"exclude_from_simulation":false,"exclude_from_position_files":true}}}
   ]
 }

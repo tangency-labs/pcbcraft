@@ -1,5 +1,5 @@
 //! Resumable containment and blocking-edge selection for a moved taper.
-use super::{CommandError, Contour, Outline, Uuid, edge_order, outline_anchors, ray_crosses};
+use super::{CommandError, Contour, Outline, Uuid, contour_edge_crossings, edge_order, outline_anchors};
 
 #[cfg(test)]
 thread_local! { pub(in crate::board) static EDGE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
@@ -11,7 +11,6 @@ pub(in crate::board) struct MoveEdge {
     polygon: usize,
     vertex: usize,
     inside: bool,
-    max_x: i64,
     around: usize,
     // Smallest containing drawing ID in each component for the current anchor.
     drawings: Vec<Option<Uuid>>,
@@ -39,12 +38,19 @@ impl MoveEdge {
         for _ in 0..16 {
             if let Some(point) = (!self.outside).then(|| outline_anchors(contour).nth(self.anchor)).flatten() {
                 if let Some(poly) = outline.polygons.get(self.polygon) {
-                    if let Some(&a) = poly.get(self.vertex) {
+                    if let Some(&edge) = poly.edges.get(self.vertex) {
                         #[cfg(test)]
                         EDGE_VISITS.set(EDGE_VISITS.get() + 1);
-                        self.inside ^= ray_crosses(point, a, poly[(self.vertex + 1) % poly.len()]);
-                        self.max_x = if self.vertex == 0 { a.x_nm } else { self.max_x.max(a.x_nm) };
-                        self.vertex += 1;
+                        match contour_edge_crossings(point, edge, poly.curved) {
+                            Some(hits) => {
+                                self.inside ^= hits % 2 == 1;
+                                self.vertex += 1;
+                            }
+                            None => {
+                                self.inside = false;
+                                self.vertex = poly.edges.len();
+                            }
+                        }
                     } else {
                         // Component numbers are assigned densely in polygon order by MoveOutline.
                         let c = outline.component[self.polygon];
@@ -60,7 +66,7 @@ impl MoveEdge {
                             // Every inner boundary is strictly inside its outer boundary, so its
                             // rightmost x is strictly smaller. Meeting boundaries already share a
                             // component: choose by depth across components and by UUID within one.
-                            let rank = (self.max_x, c);
+                            let rank = (poly.bounds[2], c);
                             self.innermost = Some(self.innermost.map_or(rank, |old| old.min(rank)));
                         }
                         self.polygon += 1;

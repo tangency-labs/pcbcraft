@@ -10,9 +10,7 @@ const MAX_POINTS: usize = 100_000;
 #[derive(Debug)]
 struct Symbol {
     placement: SymbolPlacement,
-    reference: String,
-    value: String,
-    metadata: pcbcraft_engine::schematic::fields::Metadata,
+    fields: Vec<pcbcraft_engine::schematic::fields::Drawn>,
 }
 
 /// Disposable geometry from a saved snapshot, with no session, selection, camera or undo state.
@@ -56,17 +54,15 @@ impl Thumbnail {
             }
             bounds = bounds
                 .union(grid_bounds(symbol.unit_definition(), symbol.turns(), symbol.is_mirrored()).translate(grid_pos(symbol.position).to_vec2()));
-            let metadata = project.component(symbol)?.metadata.clone();
-            points += metadata.fields.values().map(|f| f.value.len()).sum::<usize>();
+            let component = project.component(symbol)?;
+            let reference = symbol.display_reference(component.reference());
+            let fields =
+                pcbcraft_engine::schematic::fields::drawn_resolved(project, symbol, &reference, &component.display_value(), &component.metadata);
+            points += fields.iter().map(|field| field.text.len()).sum::<usize>();
             if points > MAX_POINTS {
                 return None;
             }
-            symbols.push(Symbol {
-                placement: symbol.clone(),
-                reference: project.reference(symbol),
-                value: project.display_value(symbol).into_owned(),
-                metadata,
-            });
+            symbols.push(Symbol { placement: symbol.clone(), fields });
         }
         let mut wires = Vec::new();
         for wire in project.wires() {
@@ -82,7 +78,8 @@ impl Thumbnail {
             wires.push(path);
         }
         let ends = wires::junction_ends(project);
-        let junctions = project.junctions().filter(|(id, _)| ends.get(id).is_some_and(|ends| *ends >= 3)).map(|(_, at)| grid_pos(at)).collect();
+        let junctions =
+            project.junctions().filter(|(id, _)| ends.get(id).is_some_and(|(count, _)| *count >= 3)).map(|(_, at)| grid_pos(at)).collect();
         let attached = crate::net_labels::attached(project);
         let mut net_labels = Vec::new();
         for label in project.net_labels() {
@@ -91,7 +88,9 @@ impl Thumbnail {
                 return None;
             }
             bounds = bounds.union(Rect::from_pos(grid_pos(label.at)));
-            net_labels.push((label.clone(), attached.contains(&label.id)));
+            let mut resolved = label.clone();
+            resolved.name = project.resolved_net_name(&label.name).into_owned();
+            net_labels.push((resolved, attached.contains(&label.id)));
         }
         let blocks = project
             .sheet_symbols()
@@ -110,7 +109,7 @@ impl Thumbnail {
             .map(|label| {
                 let at = grid_pos(label.at);
                 bounds = bounds.union(Rect::from_pos(at));
-                (at, label.name.clone(), label.direction, label.orientation())
+                (at, project.resolved_net_name(&label.name).into_owned(), label.direction, label.orientation())
             })
             .collect();
         let paper = project.page().zip(project.frame()).map(|(page, frame)| {
@@ -131,6 +130,7 @@ impl Thumbnail {
     /// Fit saved geometry and paper in the card using the resolved personal appearance, like
     /// the canvas. Canvas labels follow
     /// the existing zoom threshold; library strokes, rotations and wire corners use the same data.
+    #[cfg(any(test, not(target_arch = "wasm32")))]
     pub(crate) fn paint(&self, painter: &Painter, rect: Rect, appearance: pcbcraft_chrome::paper::Appearance) {
         self.paint_frame(painter, rect, appearance, self.bounds, &[], false);
     }
@@ -197,8 +197,8 @@ impl Thumbnail {
     }
 
     /// Paint the part of the drawing inside `frame`, in grid steps, fitted to `rect`.
-    /// Junction dots scale with the drawing. Net labels follow the canvas zoom threshold for
-    /// label text, so a card that fits a whole sheet stays free of unreadable names; with
+    /// Junction dots are sized relative to the fixed preview wire stroke. Net labels follow the
+    /// canvas zoom threshold for label text so a whole-sheet card stays free of unreadable names. With
     /// `markers`, a label below that threshold is drawn as a small diamond on its anchor.
     fn paint_frame(
         &self,
@@ -212,10 +212,11 @@ impl Thumbnail {
         if self.is_empty() || !rect.is_positive() {
             return;
         }
-        let t = Tokens::get();
+        let t = Tokens::drawing();
         let (step, screen) = fit(rect, frame);
         let painter = painter.with_clip_rect(painter.clip_rect().intersect(rect));
-        painter.rect_filled(rect, 0, appearance.canvas);
+        // A sheet with paper sits on its surround, as in the editor; one without is all canvas.
+        painter.rect_filled(rect, 0, if self.paper.is_some() { appearance.surround } else { appearance.canvas });
         if let Some((sheet, lines)) = &self.paper {
             let paper = pcbcraft_chrome::paper::Paper {
                 sheet: Rect::from_min_max(screen(sheet.min), screen(sheet.max)),
@@ -262,18 +263,13 @@ impl Thumbnail {
                 Stroke::new(theme::SCHEMATIC_PREVIEW_STROKE, t.text),
                 if self.paper.as_ref().is_some_and(|(sheet, _)| sheet.contains(grid_pos(placement.position))) {
                     appearance.fill()
+                } else if self.paper.is_some() {
+                    appearance.surround
                 } else {
                     appearance.canvas
                 },
             );
-            fields::paint_labels(
-                &painter,
-                placement,
-                fields::Content { reference: &symbol.reference, value: &symbol.value, metadata: &symbol.metadata },
-                screen(grid_pos(placement.position)),
-                step,
-                t.text,
-            );
+            fields::paint_drawn(&painter, placement, symbol.fields.clone(), screen(grid_pos(placement.position)), step, t.text);
         }
         for route in emphasized {
             painter.add(egui::Shape::line(
@@ -282,7 +278,7 @@ impl Thumbnail {
             ));
         }
         // Dots go on top so a junction on an emphasized route stays visible.
-        let dot = (theme::SCHEMATIC_JUNCTION_RADIUS * step / theme::SCHEMATIC_GRID_SPACING).max(theme::SCHEMATIC_PREVIEW_STROKE);
+        let dot = theme::SCHEMATIC_PREVIEW_STROKE * theme::SCHEMATIC_JUNCTION_RADIUS_RATIO;
         for at in &self.junctions {
             painter.circle_filled(screen(*at), dot, t.schematic_wire);
         }
@@ -303,7 +299,7 @@ const LABEL_MARKER: f32 = 4.0;
 /// Fit `frame`, in grid steps, into the card `rect`: the screen points per grid step and the
 /// mapping from a grid position to the screen.
 fn fit(rect: Rect, frame: Rect) -> (f32, impl Fn(Pos2) -> Pos2 + Copy) {
-    let target = rect.shrink(Tokens::get().space_8);
+    let target = rect.shrink(Tokens::drawing().space_8);
     let bounds = frame.expand(theme::SCHEMATIC_FIT_MARGIN / theme::SCHEMATIC_GRID_SPACING);
     let step = (target.width() / bounds.width()).min(target.height() / bounds.height()).min(theme::SCHEMATIC_PREVIEW_MAX_STEP);
     (step, move |point: Pos2| target.center() + (point - bounds.center()) * step)

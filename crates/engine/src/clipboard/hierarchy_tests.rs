@@ -514,7 +514,10 @@ fn subtree_paste_enforces_net_label_limit_per_sheet() {
     let revision_before = target.revision();
     let history_before = (target.undo.len(), target.redo.len());
     let err = target.apply(PASTE, &paste(&target, &subtree, dest_main)).unwrap_err();
-    assert!(matches!(err, crate::CommandError::CapExceeded(ref reason) if reason == "pasted objects exceed project limits"));
+    assert!(
+        matches!(err, crate::CommandError::CapExceeded(ref reason) if reason == &format!("paste exceeds the limit of {MAX_LABELS} named labels per sheet: the sheet has {MAX_LABELS} and the paste adds 1")),
+        "{err}"
+    );
     assert!(Arc::ptr_eq(&after, &target.snapshot().unwrap()));
     assert_eq!(target.revision(), revision_before);
     assert_eq!((target.undo.len(), target.redo.len()), history_before);

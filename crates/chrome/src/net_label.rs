@@ -87,6 +87,32 @@ pub fn name_ink(painter: &Painter, at: Pos2, name: &str, style: Style, rotation:
     draw(painter, at, name, style, rotation, step, Tokens::get().text, false, false, text).name
 }
 
+/// The middle of a global tag's far end, where text that follows the label starts.
+pub fn tag_end(painter: &Painter, at: Pos2, name: &str, rotation: u16, step: f32) -> Pos2 {
+    let scale = tag_scale(step);
+    at + turned(vec2(tag_width(painter, name, scale, Tokens::get().text), 0.), rotation) * scale
+}
+
+/// Glyphs are drawn in tenths of a grid step, down to a readable minimum.
+fn tag_scale(step: f32) -> f32 {
+    (step / 10.0).max(0.4)
+}
+
+/// A label-space vector turned to the label's rotation in screen axes.
+fn turned(v: Vec2, rotation: u16) -> Vec2 {
+    match rotation {
+        90 => vec2(v.y, -v.x),
+        180 => -v,
+        270 => vec2(-v.y, v.x),
+        _ => v,
+    }
+}
+
+/// Length of a global tag in unscaled label space.
+fn tag_width(painter: &Painter, name: &str, scale: f32, color: Color32) -> f32 {
+    crate::canvas_text::layout_no_wrap(painter, name.into(), FontId::proportional(Tokens::get().font_label * scale), color).size().x / scale + 14.
+}
+
 /// Keep text measurement and painted geometry aligned for hit testing.
 #[allow(clippy::too_many_arguments)]
 fn draw(
@@ -102,16 +128,8 @@ fn draw(
     text: Option<&Text>,
 ) -> Ink {
     let mut name_ink = None;
-    let scale = (step / 10.0).max(0.4);
-    let transform = |v: Vec2| {
-        let v = match rotation {
-            90 => vec2(v.y, -v.x),
-            180 => -v,
-            270 => vec2(-v.y, v.x),
-            _ => v,
-        };
-        at + v * scale
-    };
+    let scale = tag_scale(step);
+    let transform = |v: Vec2| at + turned(v, rotation) * scale;
     let stroke = Stroke::new(theme::SCHEMATIC_SYMBOL_STROKE, color);
     let mut bounds = Rect::from_center_size(at, vec2(8., 8.));
     let mut line = |a, b| {
@@ -136,10 +154,7 @@ fn draw(
             vec2(4., -10.)
         }
         Style::Global(shape) => {
-            let width =
-                crate::canvas_text::layout_no_wrap(painter, name.into(), FontId::proportional(Tokens::get().font_label * scale), color).size().x
-                    / scale
-                    + 14.;
+            let width = tag_width(painter, name, scale, color);
             let tag = global_tag(shape, width);
             for pair in tag.outline.windows(2) {
                 line(pair[0], pair[1]);

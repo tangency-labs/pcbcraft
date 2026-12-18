@@ -2,7 +2,7 @@
 //! placement outputs; stage 3 may update relation records, never native geometry.
 
 use super::{
-    Kind, MAX_WITNESS_NM, Reference, State, Witness,
+    Kind, MAX_PERPENDICULAR_NM, MAX_WITNESS_NM, Reference, State, Witness,
     catalog::{self, Measure},
 };
 use crate::{CommandError, Project, Session, board::view::BoardTarget};
@@ -231,6 +231,9 @@ pub(super) fn pick_literal(kind: Kind, measure: Measure) -> Result<(Option<i64>,
         (Kind::AlignH | Kind::AlignV, _) => Err(CommandError::InvalidParams("Align requires a zero pick projection.".into())),
         (Kind::Aligned, Measure::Aligned { distance_nm, .. }) if distance_nm > 0. => Ok((None, None)),
         (_, Measure::Projection { signed_nm, .. }) if signed_nm != 0 && signed_nm.abs() <= 2 * MAX_WITNESS_NM => {
+            Ok((Some(signed_nm.abs()), Some(signed_nm.signum() as i8)))
+        }
+        (_, Measure::Perpendicular { signed_nm, .. }) if signed_nm != 0 && signed_nm.abs() <= MAX_PERPENDICULAR_NM => {
             Ok((Some(signed_nm.abs()), Some(signed_nm.signum() as i8)))
         }
         _ => Err(error()),

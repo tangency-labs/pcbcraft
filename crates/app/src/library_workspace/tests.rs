@@ -7,6 +7,7 @@ use egui_kittest::{
 use pcbcraft_engine::library::{parts::PartLink, sources};
 use std::sync::Arc;
 mod browser;
+mod comparison;
 mod project;
 
 /// Real native records exercise browsing independently of starter identities.
@@ -34,6 +35,7 @@ fn fixture(width: f32) -> Harness<'static, PcbApp> {
 #[allow(clippy::unwrap_used)]
 fn browser_tree_lists_item_names_under_kind_rows() {
     let mut h = fixture(1800.);
+    let initial_kind = h.state().views.active.library.as_ref().unwrap().kind;
     h.state_mut().views.active.library.as_mut().unwrap().opened.insert("example-parts".into());
     h.state_mut().automation.observing = true;
     h.run();
@@ -51,7 +53,7 @@ fn browser_tree_lists_item_names_under_kind_rows() {
         h.run();
     }
     let state = h.state().views.active.library.as_ref().unwrap();
-    assert_eq!(state.kind, 0, "the arrow folds without selecting the kind");
+    assert_eq!(state.kind, initial_kind, "the arrow folds without selecting the kind");
     assert_eq!(state.inspect()["tree_open_kinds"], json!([{"source":"example-parts","kind":"symbol"}]));
     let names: Vec<String> = h
         .get_all_by_role(egui::accesskit::Role::Button)
@@ -345,19 +347,27 @@ fn check_library_ribbon_displays_duplicate_pad_without_edits() {
     assert_eq!(fs::read_to_string(root.path().join(path)).unwrap(), native);
 }
 
-/// Install a source with a renamed second revision (or only the first) and place its first
+/// Install a source with a renamed and redrawn second revision (or only the first) and place its first
 /// revision; returns the placed instance's checkbox label and its original name.
 #[allow(clippy::unwrap_used)]
 fn place_reviewable_symbol(app: &mut PcbApp, renamed: bool) -> (String, String) {
-    use pcbcraft_engine::authoring::{
-        Item as Draft, Kind as DraftKind,
-        publishing::{new_library, prepare},
+    use pcbcraft_engine::{
+        authoring::{
+            Action, Item as Draft, Kind as DraftKind, Primitive, Session as Editor,
+            publishing::{new_library, prepare},
+        },
+        library_graphics::{Fill, Geometry, Graphic},
+        schematic::Point,
     };
     let manifest = new_library("review-demo", "Review demo", "MIT OR Apache-2.0").unwrap();
     let first = prepare(Arc::new(Draft::new(DraftKind::Symbol).unwrap()), &manifest, 0, None, false).unwrap();
     let mut documents = first.documents().clone();
     if renamed {
-        let mut next = first.item().as_ref().clone();
+        let mut editor = Editor::new(first.item().as_ref().clone(), false).unwrap();
+        let body = Geometry::Circle { center: Point { x_nm: 0, y_nm: 0 }, radius_nm: 1_000_000 };
+        let primitive = Primitive::Graphic { graphic: Graphic { geometry: body, stroke_nm: 120_000, fill: Fill::None } };
+        editor.execute(0, Action::Insert { primitive }).unwrap();
+        let mut next = editor.snapshot().as_ref().clone();
         next.name = "GUI renamed symbol".into();
         let later = prepare(Arc::new(next), &manifest, 1, Some(1), false).unwrap();
         documents.extend(later.documents().clone());
@@ -401,6 +411,19 @@ fn adoption_fixture() -> Harness<'static, PcbApp> {
     h
 }
 
+/// Browse into a pane that shows an Updates review replaces the review with the selected
+/// item at once, without **Back to Parts Library** first (#619).
+#[test]
+fn showing_an_item_replaces_an_open_updates_review() {
+    let (mut h, _, _) = adoption_review(false);
+    let key =
+        h.state().session.libraries().source_items("review-demo").iter().find(|item| item.key.kind == sources::Kind::Symbol).unwrap().key.clone();
+    h.state_mut().views.active.library.as_mut().unwrap().show_item(Some("review-demo".into()), Some(key.clone()));
+    h.run();
+    assert!(h.query_by_label("Available library revisions").is_none());
+    assert_eq!(h.state().views.active.library.as_ref().unwrap().selected_key(), Some(&key));
+}
+
 /// The list state: one supported instance, nothing selected, and Preview unavailable.
 #[test]
 fn adoption_review_lists_instances_with_preview_disabled_until_selection() {
@@ -423,6 +446,7 @@ fn adoption_preview_shows_the_exact_changes_before_apply() {
     click(&mut h, "Preview selected updates");
     h.get_by_label("Review selected updates");
     h.get_by_label(&format!("name: {name} → GUI renamed symbol"));
+    h.get_by_label("Drawing changed; pins and connection points stay the same.");
     assert!(!h.get_by_label("Apply reviewed updates").accesskit_node().is_disabled());
     assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
 }
@@ -788,6 +812,10 @@ fn mcp_mixed_views_detach_and_source_protection() {
     app.run_window_command(&ctx, "app.set_workspace", &json!({"view":other.0,"workspace":"symbol_editor"})).unwrap();
     assert!(app.views.view(other).unwrap().definition.is_some());
     assert!(app.views.view(root).unwrap().library.is_some());
+    let chips = app.view_chips();
+    assert_eq!(chips.len(), 2);
+    assert!(chips.iter().any(|chip| chip.id == root.0 && chip.title == "Parts Library"));
+    assert!(chips.iter().any(|chip| chip.id == other.0 && chip.active));
     app.run_window_command(&ctx, "view.detach", &json!({"view":root.0})).unwrap();
     assert_ne!(app.views.owner(root).unwrap(), app.views.main);
     app.run_window_command(&ctx, "view.dock", &json!({"view":root.0})).unwrap();
@@ -1046,20 +1074,24 @@ fn preview_reserves_space_and_preserves_live_drag() {
 }
 
 /// Library content cannot paint over the shared pane tab, even though its background
-/// fills the pane. Closing uses the same host action as schematic/PCB panes.
+/// fills the pane. With the library open in both halves of a split, no rectangle filled with the
+/// workspace backdrop and narrower than the window (a docked card's frame, not the full-window
+/// fill) may cover the centre of either pane's tab header. Closing one pane uses the same host
+/// action as schematic/PCB panes and leaves the view unsplit.
 #[test]
 fn split_library_keeps_shared_headers_visible_and_usable() {
     let mut h = fixture(1800.);
     let id = h.state().views.active.id();
     h.state_mut().views.open_beside(id).unwrap();
     h.run();
+    crate::tests::hover_focused_header(&mut h);
     let headers: Vec<_> = h.query_all_by_label("Close view Parts Library").map(|n| n.rect()).collect();
     assert_eq!(headers.len(), 2);
     for header in headers {
         for s in &h.output().shapes {
             if let egui::Shape::Rect(r) = &s.shape {
                 assert!(
-                    !(r.fill == pcbcraft_chrome::Tokens::get().canvas
+                    !(r.fill == pcbcraft_chrome::Tokens::get().backdrop
                         && r.rect.width() < 1000.
                         && r.rect.intersect(s.clip_rect).contains(header.center())),
                     "workspace fill covers tab"
@@ -1549,7 +1581,13 @@ fn delete_footprint_tooltip_names_the_refusal() {
     let footprint = pcbcraft_engine::library::parts::Reference { library: key.library.clone(), id: key.id.clone(), revision: 1 };
     part.packages.insert(
         "default".into(),
-        pcbcraft_engine::library::parts::Package { name: "Default".into(), footprint, mapping: Default::default(), unconnected_pads: Vec::new() },
+        pcbcraft_engine::library::parts::Package {
+            name: "Default".into(),
+            footprint,
+            mapping: Default::default(),
+            unconnected_pads: Vec::new(),
+            model: None,
+        },
     );
     let draft = app.library_editors.open_part(record, false, None).unwrap();
     assert!(app.delete_item_refusal(DeleteTool::Footprint, true, true).unwrap().contains("part drafts"));
@@ -1586,7 +1624,7 @@ fn ribbon_new_and_item_tools_open_their_documents() {
     assert_eq!((message, kind), (None, Some(pcbcraft_engine::authoring::Kind::Footprint)));
     let (message, _, _, parts) = opened("New generic part");
     assert_eq!((message, parts), (None, 1));
-    let (message, kind, published, _) = opened("Edit published item");
+    let (message, kind, published, _) = opened("Edit library item");
     assert_eq!((message, kind), (None, Some(pcbcraft_engine::authoring::Kind::Symbol)));
     assert!(published.is_some(), "Edit keeps the published identity");
     let (message, kind, published, _) = opened("Edit a copy under a new identity");
@@ -1610,4 +1648,138 @@ fn direct_library_navigation_replaces_an_old_library_notice() {
     assert!(h.state().views.active.library.is_some());
     assert_eq!(h.state().library_editors.notice(), None);
     assert!(h.query_by_label("Old library notice").is_none());
+}
+
+/// A live client names the folder for new, add and relocate, so no picker opens. The form's
+/// ID rules and the folder picker's rule still apply: a new or empty folder becomes the library itself
+/// and an occupied one is refused with nothing written. Calls without `path` keep the picker flow.
+#[test]
+fn library_source_path_creates_adds_and_relocates_without_a_picker() {
+    use pcbcraft_engine::authoring::publishing;
+    use std::time::{Duration, Instant};
+    let ctx = egui::Context::default();
+    let mut app = PcbApp::default();
+    app.run("project.new", &json!({}));
+    app.place_library_workspace(&ctx, Placement::Here).unwrap();
+    let view = app.views.active.id().0;
+    let temp = tempfile::tempdir().unwrap();
+    let wait = |app: &mut PcbApp| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while (app.library_editors.publisher.busy() || app.library_sources.busy()) && Instant::now() < deadline {
+            app.poll_library_publication(&ctx);
+            app.poll_library_sources(&ctx);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(!app.library_editors.publisher.busy() && !app.library_sources.busy(), "library worker did not finish");
+    };
+    let source_at = |app: &PcbApp, path: &std::path::Path| {
+        app.library_sources.registered.iter().find(|r| r.path == path.to_str().unwrap()).map(|r| r.source.clone())
+    };
+    let run = |app: &mut PcbApp, params: Value| app.run_window_command(&ctx, "app.library_source", &params);
+
+    // New: an existing empty folder becomes the library root, with no subfolder. The name
+    // defaults to the folder name and the ID follows it, as the form does.
+    let made = temp.path().join("Agent Parts");
+    std::fs::create_dir(&made).unwrap();
+    run(&mut app, json!({"view":view,"action":"new","path":made.to_str().unwrap(),"license":"CC0-1.0"})).unwrap();
+    wait(&mut app);
+    assert!(matches!(app.dialog, Dialog::None));
+    let made_source = source_at(&app, &made).expect("new library is registered");
+    let loaded = app.session.libraries().inspect();
+    let entry = loaded.as_array().unwrap().iter().find(|s| s["source"] == made_source.as_str()).unwrap();
+    assert_eq!((entry["library"].as_str(), entry["name"].as_str()), (Some("agent-parts"), Some("Agent Parts")));
+    let manifest = std::fs::read(made.join("library.json")).unwrap();
+
+    // New: a path that does not exist yet is created and becomes the library root.
+    let fresh = temp.path().join("fresh");
+    run(&mut app, json!({"view":view,"action":"new","path":fresh.to_str().unwrap(),"name":"Fresh parts","library_id":"fresh"})).unwrap();
+    wait(&mut app);
+    assert!(matches!(app.dialog, Dialog::None));
+    assert!(source_at(&app, &fresh).is_some());
+    assert!(fresh.join("library.json").is_file());
+
+    // The form's rules: a bad or taken ID writes nothing; an occupied folder is refused unchanged.
+    let other = temp.path().join("other");
+    assert!(run(&mut app, json!({"view":view,"action":"new","path":other.to_str().unwrap(),"library_id":"Bad ID"})).is_err());
+    assert!(run(&mut app, json!({"view":view,"action":"new","path":other.to_str().unwrap(),"library_id":"agent-parts"})).is_err());
+    assert!(!other.exists());
+    run(&mut app, json!({"view":view,"action":"new","path":made.to_str().unwrap(),"library_id":"again"})).unwrap();
+    wait(&mut app);
+    assert!(app.library_editors.notice.is_some());
+    assert_eq!(std::fs::read(made.join("library.json")).unwrap(), manifest);
+    assert_eq!(app.library_sources.registered.len(), 2);
+    let occupied = temp.path().join("occupied");
+    std::fs::create_dir(&occupied).unwrap();
+    std::fs::write(occupied.join("notes.txt"), "keep").unwrap();
+    app.library_editors.notice = None;
+    run(&mut app, json!({"view":view,"action":"new","path":occupied.to_str().unwrap(),"library_id":"occupied"})).unwrap();
+    wait(&mut app);
+    assert!(app.library_editors.notice.is_some());
+    let left: Vec<_> = std::fs::read_dir(&occupied).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+    assert_eq!(left, ["notes.txt"]);
+    assert_eq!(std::fs::read_to_string(occupied.join("notes.txt")).unwrap(), "keep");
+    assert!(source_at(&app, &occupied).is_none());
+    assert_eq!(app.library_sources.registered.len(), 2);
+
+    // Add registers an existing library folder named by path.
+    let shelf = temp.path().join("shelf");
+    pcbcraft_storage::library::publishing::create(&shelf, &publishing::new_library("shelf", "Shelf", "MIT OR Apache-2.0").unwrap()).unwrap();
+    run(&mut app, json!({"view":view,"action":"add","path":shelf.to_str().unwrap()})).unwrap();
+    wait(&mut app);
+    assert!(matches!(app.dialog, Dialog::None));
+    assert!(source_at(&app, &shelf).is_some());
+
+    // Add with a path naming an empty folder keeps the load error: no Create library here
+    // form opens for a live client, and nothing is written or registered.
+    let empty = temp.path().join("empty");
+    std::fs::create_dir(&empty).unwrap();
+    run(&mut app, json!({"view":view,"action":"add","path":empty.to_str().unwrap()})).unwrap();
+    wait(&mut app);
+    assert!(matches!(app.dialog, Dialog::None));
+    assert_eq!(std::fs::read_dir(&empty).unwrap().count(), 0);
+    assert!(source_at(&app, &empty).is_none());
+
+    // Relocate points the same registration at a moved copy.
+    let moved = temp.path().join("moved");
+    pcbcraft_storage::library::publishing::create(&moved, &String::from_utf8(manifest).unwrap()).unwrap();
+    run(&mut app, json!({"view":view,"action":"relocate","source":made_source,"path":moved.to_str().unwrap()})).unwrap();
+    wait(&mut app);
+    assert_eq!(source_at(&app, &moved), Some(made_source.clone()));
+    assert!(source_at(&app, &made).is_none());
+
+    // Path rules: absolute only, only for new/add/relocate; metadata only for new with a path.
+    let count = app.library_sources.registered.len();
+    for params in [
+        json!({"view":view,"action":"add","path":"relative/folder"}),
+        json!({"view":view,"action":"refresh","source":made_source,"path":moved.to_str().unwrap()}),
+        json!({"view":view,"action":"new","name":"No path"}),
+        json!({"view":view,"action":"add","path":shelf.to_str().unwrap(),"license":"MIT"}),
+    ] {
+        assert!(run(&mut app, params.clone()).is_err(), "{params}");
+    }
+    assert_eq!(app.library_sources.registered.len(), count);
+
+    // Without path the picker flow is unchanged.
+    run(&mut app, json!({"view":view,"action":"new"})).unwrap();
+    assert!(matches!(app.dialog, Dialog::NewLibrary(_)));
+    app.dialog = Dialog::None;
+    run(&mut app, json!({"view":view,"action":"add"})).unwrap();
+    assert!(matches!(app.dialog, Dialog::AddLibrary(None)));
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn basic_components_starts_with_complete_chip_parts() {
+    let mut h = fixture(1800.);
+    assert_eq!(h.state().views.active.library.as_ref().unwrap().kind, kind_index(Kind::Part));
+    for family in ["resistor", "capacitor"] {
+        for size in ["0402", "0603", "0805", "1206"] {
+            h.get_by_label(&format!("Generic part basic-components/smd-{family}-{size} r1"));
+        }
+    }
+    click(&mut h, "Native Parts Demo");
+    assert_eq!(h.state().views.active.library.as_ref().unwrap().kind, 0);
+    click(&mut h, "Built-in");
+    click(&mut h, "Basic components");
+    assert_eq!(h.state().views.active.library.as_ref().unwrap().kind, kind_index(Kind::Part));
 }

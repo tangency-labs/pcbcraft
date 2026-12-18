@@ -84,6 +84,14 @@ impl Target {
         if self.baseline.encoding() == Encoding::Zip { "archive" } else { "folder" }
     }
 
+    /// Replace this location's baseline with `failed`'s, the target a failed save handed back
+    /// for its retry. A target for another location is ignored.
+    pub(super) fn adopt_retry(&mut self, failed: Target) {
+        if failed.path() == self.path() {
+            self.baseline = failed.baseline;
+        }
+    }
+
     /// Tell the editor whether this save added the archive's first manifest.
     pub(super) fn added_manifest(&self) -> bool {
         self.added_manifest
@@ -139,6 +147,17 @@ pub(super) fn pick_project_file(directory: Option<&Path>) -> Option<PathBuf> {
         None => dialog,
     };
     dialog.pick_file()
+}
+
+/// Open the native picker for the project a new one starts from.
+#[cfg(not(test))]
+pub(super) fn pick_template_file(directory: Option<&Path>) -> Option<PathBuf> {
+    let dialog = rfd::FileDialog::new().set_title("New from Template").add_filter("PCBCraft project", &["pc", "json", "zip"]);
+    match directory {
+        Some(path) => dialog.set_directory(path),
+        None => dialog,
+    }
+    .pick_file()
 }
 
 /// Choose one interchange entry point. The file type determines the import scope.
@@ -297,7 +316,10 @@ fn name_for(snapshot: &Project, saved_before: bool, path: &Path) -> Option<Proje
 /// unchanged documents keep their bytes, and a folder or archive changed on disk since
 /// `target` was read or saved is refused and left as it was. The first save prepares a
 /// board-folder migration even for an unchanged flat snapshot; the captured snapshot is
-/// returned for metadata adoption only after successful publication.
+/// returned for metadata adoption only after successful publication. A folder save that fails
+/// after publishing its recovery journal returns [`Outcome::SaveFailed`] with the target to
+/// keep, so the next Save accepts this session's own recovered write (#1046); other failures
+/// are errors and the editor keeps its target.
 fn save_target(
     snapshot: Arc<Project>,
     previous: Option<&Arc<Project>>,
@@ -307,7 +329,14 @@ fn save_target(
     let original = snapshot.clone();
     // Only archives can lack a manifest, and their save always adds it.
     let added_manifest = target.baseline.needs_manifest();
-    let (snapshot, baseline) = target.baseline.save(snapshot, previous, checkpoint)?;
+    let (snapshot, baseline) = match target.baseline.save(snapshot, previous, checkpoint) {
+        Ok(saved) => saved,
+        Err(error) => {
+            let (error, retry) = error.into_parts();
+            let Some(baseline) = retry else { return Err(error) };
+            return Ok(Outcome::SaveFailed { error, target: Target { baseline, ..target } });
+        }
+    };
     let target = Target { baseline, shown: target.shown, added_manifest, archive_cleanup: target.archive_cleanup };
     Ok(Outcome::Saved(Saved { snapshot, opened: None, upgrades: Upgrades::default(), target }, original))
 }
@@ -324,6 +353,8 @@ fn normalize(path: &Path) -> Result<(PathBuf, PathBuf), String> {
     pcbcraft_storage::canonical_target(parent, name).map_err(|error| error.to_string())
 }
 
+#[cfg(test)]
+mod interruption_tests;
 #[cfg(test)]
 mod split_tests;
 #[cfg(test)]

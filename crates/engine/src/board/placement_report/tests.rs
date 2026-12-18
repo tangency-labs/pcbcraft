@@ -1,5 +1,6 @@
 use super::*;
-use crate::{CONNECT_PINS, PLACE_RESISTOR, SET_FOOTPRINT_TRANSFORM, Session, error_codes::ErrorCode};
+use crate::schematic::ElectricalType;
+use crate::{CONNECT_PINS, PLACE_RESISTOR, PLACE_SYMBOL, SET_FOOTPRINT_TRANSFORM, Session, error_codes::ErrorCode};
 use serde_json::json;
 
 /// Two resistors, R2 directly above R1, with pin 1 joined to pin 1 and pin 2 to pin 2, placed
@@ -229,9 +230,9 @@ fn report_marks_crossings_incomplete_when_the_budget_runs_out() {
     transform(&mut session, &upper, 4_000_000, 180);
     let project = session.project().unwrap();
     let view = project.board_view(project.resolve_board(None).unwrap()).unwrap();
-    let complete = view.placement_report_within(None, DEFAULT_LIMIT, 1).unwrap();
+    let complete = view.placement_report_within(None, DEFAULT_LIMIT, 1, &|_| None).unwrap();
     assert_eq!((complete.crossings, complete.crossings_complete, complete.crossings_incomplete_reason.as_deref()), (1, true, None));
-    let cut = view.placement_report_within(None, DEFAULT_LIMIT, 0).unwrap();
+    let cut = view.placement_report_within(None, DEFAULT_LIMIT, 0, &|_| None).unwrap();
     assert_eq!((cut.crossings, cut.crossings_complete), (0, false));
     assert!(cut.crossings_incomplete_reason.as_deref().is_some_and(|reason| reason.contains("lower bound")));
     assert_eq!((cut.airwires, cut.length_nm), (complete.airwires, complete.length_nm));
@@ -260,4 +261,275 @@ fn tied_net_pairs_rank_by_name_not_index() {
     let ranked: Vec<_> = rows.iter().map(|row| (row.nets.clone(), row.crossings)).collect();
     let pair = |a: &str, b: &str| [a.to_owned(), b.to_owned()];
     assert_eq!(ranked, [(pair("Z", "Z"), 5), (pair("A", "M"), 2), (pair("A", "Z"), 2), (pair("M", "Z"), 2)]);
+}
+
+/// An op-amp U1 whose supply pins V+ and V- sit on SOIC-8 pads 8 and 4, two 0402 capacitors
+/// across V+ and V- in line with pad 8, and a third capacitor between the signal pins + and
+/// OUT, placed and accepted through the shared production commands.
+fn decoupled_amplifier() -> Session {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    for (index, definition) in ["op-amp", "capacitor", "capacitor", "capacitor"].into_iter().enumerate() {
+        session
+            .apply(PLACE_SYMBOL, &json!({"definition":definition,"x_nm":index as i64 * 25_400_000,"y_nm":0,"expected_revision":session.revision()}))
+            .unwrap();
+    }
+    let symbols: Vec<_> = session.project().unwrap().symbols.iter().map(|symbol| (symbol.id(), symbol.component)).collect();
+    let soic = super::super::definition::basic_components("soic8").unwrap();
+    let chip = super::super::definition::basic_components("capacitor-0402").unwrap();
+    let pins = json!({"1":"1","2":"2"});
+    let parts = [
+        (&soic, json!({"+":"3","-":"2","OUT":"1","V+":"8","V-":"4"}), json!(["5", "6", "7"]), (0, 0)),
+        (&chip, pins.clone(), json!([]), (5_000_000, -1_905_000)),
+        (&chip, pins.clone(), json!([]), (10_000_000, -1_905_000)),
+        (&chip, pins, json!([]), (0, 10_000_000)),
+    ];
+    for ((_, component), (definition, mapping, unconnected, (x_nm, y_nm))) in symbols.iter().zip(parts) {
+        session
+            .apply(
+                super::super::assignment::ASSIGN_FOOTPRINT,
+                &json!({"component":format!("component-{component}"),"library":definition.library,"definition":definition.id,
+                "definition_revision":definition.revision,"mapping":mapping,"unconnected_pads":unconnected,"expected_revision":session.revision()}),
+            )
+            .unwrap();
+        session
+            .apply(
+                super::super::assignment::PLACE_ASSIGNED_FOOTPRINT,
+                &json!({"component":format!("component-{component}"),"x_nm":x_nm,"y_nm":y_nm,"expected_revision":session.revision()}),
+            )
+            .unwrap();
+    }
+    for (capacitor, terminal, pin) in [(1, "1", "V+"), (2, "1", "V+"), (1, "2", "V-"), (2, "2", "V-"), (3, "1", "+"), (3, "2", "OUT")] {
+        session
+            .apply(
+                CONNECT_PINS,
+                &json!({"from":{"symbol":symbols[capacitor].0,"terminal":terminal},"to":{"symbol":symbols[0].0,"terminal":pin},
+                "expected_revision":session.revision()}),
+            )
+            .unwrap();
+    }
+    session.apply(super::super::update::INITIALIZE_BASELINE, &json!({"expected_revision":session.revision()})).unwrap();
+    session
+}
+
+/// Every capacitor pad on a net that reaches an IC supply pin is listed with its straight
+/// distance to the nearest pad of that IC on the same net, worst first. A capacitor between
+/// signal pins is not listed; `limit` and `footprints` cut the list like the other rankings.
+#[test]
+fn decoupling_lists_capacitor_pads_on_supply_nets_by_distance_to_each_ic() {
+    let mut session = decoupled_amplifier();
+    let reply = report(&mut session, json!({}));
+    assert!(reply["decoupling"].is_object(), "no decoupling section: {reply}");
+    let rows = reply["decoupling"]["rows"].as_array().unwrap();
+    let summary: Vec<_> = rows
+        .iter()
+        .map(|row| {
+            let end = |side: &str| format!("{}.{}", row[side]["reference"].as_str().unwrap(), row[side]["pad"].as_str().unwrap());
+            (end("capacitor"), end("ic"), row["distance_nm"].as_i64().unwrap())
+        })
+        .collect();
+    let far = |dx: f64, dy: f64| dx.hypot(dy).round() as i64;
+    let row = |capacitor: &str, ic: &str, distance_nm| (capacitor.to_owned(), ic.to_owned(), distance_nm);
+    assert_eq!(
+        summary,
+        [
+            row("C2.2", "U1.4", far(13_100_000., 3_810_000.)),
+            row("C1.2", "U1.4", far(8_100_000., 3_810_000.)),
+            row("C2.1", "U1.8", 6_900_000),
+            row("C1.1", "U1.8", 1_900_000),
+        ]
+    );
+    assert_eq!(reply["decoupling"]["omitted"], 0);
+    assert_eq!(rows[2]["net"], rows[3]["net"]);
+    assert_ne!(rows[0]["net"], rows[2]["net"]);
+    assert_eq!(report(&mut session, json!({})), reply);
+    let first = report(&mut session, json!({"limit":1}));
+    assert_eq!((first["decoupling"]["rows"][0].clone(), first["decoupling"]["omitted"].clone()), (rows[0].clone(), json!(3)));
+    let near = rows[3]["capacitor"]["footprint"].clone();
+    let scoped = report(&mut session, json!({"footprints":[near]}));
+    let scoped: Vec<_> = scoped["decoupling"]["rows"].as_array().unwrap().iter().map(|row| row["capacitor"]["reference"].clone()).collect();
+    assert_eq!(scoped, [json!("C1"), json!("C1")]);
+}
+
+/// Deleting a capacitor's or an IC's symbol after the baseline is accepted keeps its footprint
+/// and airwires until Update PCB accepts the removal, so its decoupling rows stay too.
+#[test]
+fn a_part_retired_from_the_schematic_keeps_its_decoupling_rows_until_update_pcb() {
+    for reference in ["C1", "U1"] {
+        let mut session = decoupled_amplifier();
+        let before = report(&mut session, json!({}))["decoupling"].clone();
+        let symbol = {
+            let project = session.project().unwrap();
+            project.symbols.iter().find(|symbol| project.reference(symbol) == reference).unwrap().id()
+        };
+        session.apply(crate::DELETE_SYMBOL, &json!({"symbol":symbol,"expected_revision":session.revision()})).unwrap();
+        assert_eq!(report(&mut session, json!({}))["decoupling"], before, "after deleting {reference}");
+        let revision = session.revision();
+        let review = session.execute(crate::board::update::PREVIEW_UPDATE, &json!({"expected_revision":revision})).unwrap();
+        let token = review["board_update_preview"]["plan_token"].clone();
+        session.apply(crate::board::update::APPLY_UPDATE, &json!({"plan_token":token,"expected_revision":revision})).unwrap();
+        let after = report(&mut session, json!({}))["decoupling"].clone();
+        let listed: Vec<_> =
+            after["rows"].as_array().unwrap().iter().flat_map(|row| [&row["capacitor"]["reference"], &row["ic"]["reference"]]).collect();
+        assert!(!listed.contains(&&json!(reference)), "{reference} is still listed after Update PCB: {after}");
+    }
+}
+
+/// Publishes and places a one-pin symbol with the given primary type and an `ALT` function
+/// of the given alternate type. Returns the placed symbol ID.
+fn switchable_supply_part(session: &mut Session, primary: ElectricalType, alternate: ElectricalType) -> String {
+    use crate::authoring::{Action, Item, Kind, Primitive};
+    let item = Item::new(Kind::Symbol).unwrap();
+    let mut primitive = item.objects[&1].clone();
+    let Primitive::Pin { name, electrical_type, alternates, .. } = &mut primitive else { panic!("expected starter pin") };
+    *name = Some("IN".into());
+    *electrical_type = primary;
+    *alternates = vec![crate::schematic::AlternatePinFunction { name: "ALT".into(), electrical_type: alternate }];
+    let mut editor = crate::authoring::Session::new(item, false).unwrap();
+    editor.execute(0, Action::Replace { object: 1, primitive }).unwrap();
+    let manifest = crate::authoring::publishing::new_library("synthetic", "Synthetic", "MIT OR Apache-2.0").unwrap();
+    let published = crate::authoring::publishing::prepare_copy(editor.snapshot(), &manifest).unwrap();
+    let item = published.item();
+    let mut documents = published.documents().clone();
+    documents.insert("library.json".into(), manifest);
+    session.execute("library.load_source", &json!({"source":"supply","documents":documents})).unwrap();
+    let definition = session.libraries.symbol(&item.library, &item.id, item.revision).unwrap();
+    let digest = crate::library::sources::symbol_digest(&definition).unwrap();
+    session
+        .apply(
+            PLACE_SYMBOL,
+            &json!({"library":item.library,"definition":item.id,"definition_revision":item.revision,"definition_digest":digest,
+            "x_nm":0,"y_nm":0,"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    session.project().unwrap().symbols().last().unwrap().id()
+}
+
+/// Connects a capacitor to a part with the given primary and alternate pin types. Selects
+/// `ALT` before accepting the baseline and returns the session and the part's symbol ID.
+fn switched_supply_pair(primary: ElectricalType, alternate: ElectricalType) -> (Session, String) {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    let ic = switchable_supply_part(&mut session, primary, alternate);
+    session.apply(PLACE_SYMBOL, &json!({"definition":"capacitor","x_nm":25_400_000,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+    let symbols: Vec<_> = session.project().unwrap().symbols.iter().map(|symbol| (symbol.id(), symbol.component)).collect();
+    let chip = super::super::definition::basic_components("capacitor-0402").unwrap();
+    for ((_, component), (mapping, unconnected, x_nm)) in
+        symbols.iter().zip([(json!({"1":"1","2":"2"}), json!([]), 0), (json!({"1":"1","2":"2"}), json!([]), 3_000_000)])
+    {
+        session
+            .apply(
+                super::super::assignment::ASSIGN_FOOTPRINT,
+                &json!({"component":format!("component-{component}"),"library":chip.library,"definition":chip.id,
+                "definition_revision":chip.revision,"mapping":mapping,"unconnected_pads":unconnected,"expected_revision":session.revision()}),
+            )
+            .unwrap();
+        session
+            .apply(
+                super::super::assignment::PLACE_ASSIGNED_FOOTPRINT,
+                &json!({"component":format!("component-{component}"),"x_nm":x_nm,"y_nm":0,"expected_revision":session.revision()}),
+            )
+            .unwrap();
+    }
+    session
+        .apply(
+            CONNECT_PINS,
+            &json!({"from":{"symbol":symbols[1].0,"terminal":"1"},"to":{"symbol":ic,"terminal":"1"},"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    let part = session.project().unwrap().symbols().iter().find(|symbol| symbol.id() == ic).unwrap().component_id();
+    session
+        .apply(crate::pin_functions::SET, &json!({"target":{"part":part,"terminal":"1"},"function":"ALT","expected_revision":session.revision()}))
+        .unwrap();
+    session.apply(super::super::update::INITIALIZE_BASELINE, &json!({"expected_revision":session.revision()})).unwrap();
+    (session, ic)
+}
+
+/// A part whose pin is an input by default but is switched to its power-input alternate
+/// before the baseline is accepted counts as an IC on that supply net.
+#[test]
+fn a_selected_power_input_alternate_makes_the_part_an_ic() {
+    let (mut session, _) = switched_supply_pair(ElectricalType::Input, ElectricalType::PowerIn);
+    let reply = report(&mut session, json!({}));
+    assert_eq!(reply["decoupling"]["rows"].as_array().map(Vec::len), Some(1), "{reply}");
+    assert_eq!((reply["decoupling_complete"].as_bool(), reply["decoupling_incomplete_reason"].is_null()), (Some(true), true));
+}
+
+/// A pin that defaults to power input but has its signal alternate selected is no supply pin;
+/// deleting the part's symbol must not turn it into one by falling back to the primary type.
+/// The report leaves the pin out of the rows and says it could not classify it.
+#[test]
+fn a_retired_pin_with_a_selected_signal_alternate_is_not_promoted_to_a_supply_pin() {
+    let (mut session, ic) = switched_supply_pair(ElectricalType::PowerIn, ElectricalType::Input);
+    let live = report(&mut session, json!({}));
+    assert_eq!((live["decoupling"]["rows"].as_array().map(Vec::len), live["decoupling_complete"].as_bool()), (Some(0), Some(true)), "{live}");
+    session.apply(crate::DELETE_SYMBOL, &json!({"symbol":ic,"expected_revision":session.revision()})).unwrap();
+    let retired = report(&mut session, json!({}));
+    assert_eq!(
+        (retired["decoupling"]["rows"].as_array().map(Vec::len), retired["decoupling_complete"].as_bool()),
+        (Some(0), Some(false)),
+        "{retired}"
+    );
+}
+
+/// Every function on the retired pin has the same supply role, so its row stays available.
+#[test]
+fn a_retired_pin_with_only_power_input_functions_keeps_its_decoupling_row() {
+    let (mut session, ic) = switched_supply_pair(ElectricalType::PowerIn, ElectricalType::PowerIn);
+    let before = report(&mut session, json!({}))["decoupling"].clone();
+    assert_eq!(before["rows"].as_array().map(Vec::len), Some(1), "{before}");
+    session.apply(crate::DELETE_SYMBOL, &json!({"symbol":ic,"expected_revision":session.revision()})).unwrap();
+    let retired = report(&mut session, json!({}));
+    assert_eq!(retired["decoupling"], before);
+    assert_eq!(retired["decoupling_complete"], true);
+    assert!(retired["decoupling_incomplete_reason"].is_null());
+}
+
+/// A capacitor renamed away from the `C` prefix whose symbol is deleted and whose definition is
+/// no longer loaded cannot be told from an IC, so the report must not call itself complete.
+#[test]
+fn an_unclassifiable_retired_part_not_named_like_a_capacitor_still_flags_the_report() {
+    let (mut session, _) = switched_supply_pair(ElectricalType::Input, ElectricalType::PowerIn);
+    let symbol = {
+        let project = session.project().unwrap();
+        project.symbols.iter().find(|symbol| project.reference(symbol) == "C1").unwrap().id()
+    };
+    session.apply(crate::SET_SYMBOL_FIELDS, &json!({"symbol":symbol,"reference":"X1","expected_revision":session.revision()})).unwrap();
+    let revision = session.revision();
+    let review = session.execute(crate::board::update::PREVIEW_UPDATE, &json!({"expected_revision":revision})).unwrap();
+    let token = review["board_update_preview"]["plan_token"].clone();
+    session.apply(crate::board::update::APPLY_UPDATE, &json!({"plan_token":token,"expected_revision":revision})).unwrap();
+    session.apply(crate::DELETE_SYMBOL, &json!({"symbol":symbol,"expected_revision":session.revision()})).unwrap();
+    let resolved = report(&mut session, json!({}));
+    assert_eq!(resolved["decoupling"]["rows"][0]["capacitor"]["reference"], "X1");
+    let project = session.project().unwrap();
+    let view = project.board_view(project.resolve_board(None).unwrap()).unwrap();
+    let report = view.placement_report_within(None, DEFAULT_LIMIT, MAX_CROSSING_CANDIDATES, &|_| None).unwrap();
+    assert!(!report.decoupling_complete, "{report:?}");
+    assert!(report.decoupling.rows.is_empty(), "{report:?}");
+}
+
+/// A part whose symbol was deleted keeps no pin function choice, so a pin whose supply role
+/// depends on that choice cannot be classified: the report says its decoupling rows may be
+/// missing instead of passing for a complete report. A part that classifies cleanly, or a
+/// symbol the catalog still holds with a fixed pin type, leaves the report complete.
+#[test]
+fn decoupling_says_so_when_a_retired_part_cannot_be_classified() {
+    let (mut session, ic) = switched_supply_pair(ElectricalType::Input, ElectricalType::PowerIn);
+    session.apply(crate::DELETE_SYMBOL, &json!({"symbol":ic,"expected_revision":session.revision()})).unwrap();
+    let reply = report(&mut session, json!({}));
+    assert_eq!(reply["decoupling_complete"], false, "{reply}");
+    assert!(reply["decoupling_incomplete_reason"].as_str().is_some_and(|reason| reason.contains("Update PCB")), "{reply}");
+
+    let mut session = decoupled_amplifier();
+    let symbol = {
+        let project = session.project().unwrap();
+        project.symbols.iter().find(|symbol| project.reference(symbol) == "U1").unwrap().id()
+    };
+    session.apply(crate::DELETE_SYMBOL, &json!({"symbol":symbol,"expected_revision":session.revision()})).unwrap();
+    assert_eq!(report(&mut session, json!({}))["decoupling_complete"], true);
+    let project = session.project().unwrap();
+    let view = project.board_view(project.resolve_board(None).unwrap()).unwrap();
+    let report = view.placement_report_within(None, DEFAULT_LIMIT, MAX_CROSSING_CANDIDATES, &|_| None).unwrap();
+    assert!(!report.decoupling_complete && report.decoupling.rows.is_empty(), "{report:?}");
 }
