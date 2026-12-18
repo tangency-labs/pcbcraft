@@ -12,6 +12,147 @@ fn close(actual: f64, expected: f64) -> bool {
     (actual - expected).abs() <= expected.abs() * TOLERANCE
 }
 
+/// Exercise the report independently of the solver: a branch can carry more
+/// current relative to capacity in the thick-plating run than in the thin one.
+#[test]
+fn via_utilization_keeps_the_plating_run_in_rows_and_findings() {
+    use voltage_drop::graph::{EdgeKind, GraphEdge, RoutedGraph};
+
+    let object = Uuid::from_u128(1);
+    let graph = RoutedGraph {
+        node_count: 2,
+        edges: vec![GraphEdge {
+            from: 0,
+            to: 1,
+            pessimistic_ohm: 0.002,
+            optimistic_ohm: 0.001,
+            object,
+            kind: EdgeKind::ViaBarrel,
+            layer: Uuid::from_u128(2),
+            barrel_to: Some(Uuid::from_u128(3)),
+        }],
+        pads: BTreeMap::new(),
+        via_drills_nm: BTreeMap::from([(object, 300_000)]),
+        refusals: vec![],
+        reasons: vec![],
+    };
+    let voltage_drop::BarrelCapacity::Range { pessimistic_a, optimistic_a } = voltage_drop::via_barrel_capacity_bounds_a(300_000, 10.0) else {
+        panic!("expected a feasible barrel");
+    };
+    let flow = |amps| voltage_drop::Flow { edge_currents_a: vec![amps], load_drops_v: vec![] };
+    for (ratio, status) in [(0.8, "straddles"), (1.1, "exceeded")] {
+        let (rows, findings) = build_via_current_table(&graph, &flow(pessimistic_a * ratio), &flow(optimistic_a * 1.5), 10.0);
+        assert_eq!(rows[0]["status"], status);
+        let utilization = &rows[0]["utilization"];
+        assert!(close(utilization["optimistic"].as_f64().unwrap(), 1.5));
+        assert!(close(utilization["pessimistic"].as_f64().unwrap(), ratio));
+        assert_eq!(&findings[0]["detail"]["utilization"], utilization);
+        assert!(findings[0]["message"].as_str().unwrap().contains("150% of optimistic"));
+    }
+}
+
+/// The middle contact feeds both ends. Two lower barrels compete with a
+/// fixed-resistance bypass, so only the thick run peaks on the lower segment.
+#[test]
+fn via_peak_moves_between_transitions_with_plating() {
+    use voltage_drop::graph::{EdgeKind, GraphEdge, RoutedGraph};
+    use voltage_drop::{Load, NetworkEdge, solve_network};
+
+    let via = Uuid::from_u128(1);
+    let other = Uuid::from_u128(2);
+    let layers = [3, 4, 5].map(Uuid::from_u128);
+    let barrel = |object, from: usize, to: usize| GraphEdge {
+        from,
+        to,
+        object,
+        kind: EdgeKind::ViaBarrel,
+        layer: layers[from],
+        barrel_to: Some(layers[to]),
+        pessimistic_ohm: 1.,
+        optimistic_ohm: 20. * 280. / (35. * 265.),
+    };
+    let graph = RoutedGraph {
+        node_count: 3,
+        edges: vec![
+            barrel(via, 0, 1),
+            barrel(via, 1, 2),
+            barrel(other, 1, 2),
+            GraphEdge {
+                from: 1,
+                to: 2,
+                object: Uuid::from_u128(6),
+                kind: EdgeKind::Track,
+                layer: layers[1],
+                barrel_to: None,
+                pessimistic_ohm: 0.5,
+                optimistic_ohm: 0.5,
+            },
+        ],
+        pads: BTreeMap::new(),
+        via_drills_nm: BTreeMap::from([(via, 300_000), (other, 300_000)]),
+        refusals: vec![],
+        reasons: vec![],
+    };
+    let solve = |thin: bool| {
+        let edges: Vec<_> = graph
+            .edges
+            .iter()
+            .map(|edge| NetworkEdge {
+                from: edge.from,
+                to: edge.to,
+                is_via: edge.kind == EdgeKind::ViaBarrel,
+                resistance_ohm: if thin { edge.pessimistic_ohm } else { edge.optimistic_ohm },
+            })
+            .collect();
+        solve_network(3, &edges, 1, &[Load { node: 0, current_a: 1.98 }, Load { node: 2, current_a: 7.8 }]).unwrap()
+    };
+    let (rows, findings) = build_via_current_table(&graph, &solve(true), &solve(false), 10.);
+    let row = rows.iter().find(|row| row["object"] == json!(via)).unwrap();
+    assert_eq!(row["status"], "exceeded");
+    assert_eq!(row["from_layer"], json!(layers[0]));
+    assert_eq!(row["parallel_vias"], 1);
+    assert_eq!(row["optimistic_transition"], json!({"from_layer": layers[1], "to_layer": layers[2], "parallel_vias": 2}));
+    assert_eq!(row["share"], json!({"optimistic": 0.5, "pessimistic": 1.0}));
+    let detail = &findings.iter().find(|f| f["items"][0] == json!(via)).unwrap()["detail"];
+    assert!(close(detail["current_a"]["pessimistic"].as_f64().unwrap(), 1.98));
+    assert!(close(detail["current_a"]["optimistic"].as_f64().unwrap(), 2.43));
+    assert_eq!(detail["optimistic_transition"], row["optimistic_transition"]);
+}
+
+/// Equal barrels in series with unequal tracks push more current through
+/// the shorter track as plating thickens. Its optimistic drop is larger.
+#[test]
+fn unequal_track_paths_keep_each_edge_drop_with_its_current() {
+    use voltage_drop::graph::{EdgeKind, GraphEdge};
+    use voltage_drop::{Load, NetworkEdge, solve_network};
+
+    let track = GraphEdge {
+        from: 0,
+        to: 1,
+        object: Uuid::from_u128(1),
+        kind: EdgeKind::Track,
+        layer: Uuid::from_u128(2),
+        barrel_to: None,
+        pessimistic_ohm: 0.002,
+        optimistic_ohm: 0.002,
+    };
+    let solve = |barrel| {
+        let edges = [
+            NetworkEdge { from: 0, to: 1, resistance_ohm: 0.002, is_via: false },
+            NetworkEdge { from: 0, to: 2, resistance_ohm: 0.004, is_via: false },
+            NetworkEdge { from: 1, to: 3, resistance_ohm: barrel, is_via: true },
+            NetworkEdge { from: 2, to: 3, resistance_ohm: barrel, is_via: true },
+        ];
+        solve_network(4, &edges, 0, &[Load { node: 3, current_a: 1. }]).unwrap().edge_currents_a[0]
+    };
+    let row = edge_row(&track, solve(0.002), solve(0.001));
+    for (run, expected) in [("pessimistic", 0.6), ("optimistic", 0.625)] {
+        let value = |field: &str| row[field][run]["value"].as_str().unwrap().parse::<f64>().unwrap();
+        assert!((value("current_a") - expected).abs() < 1e-12);
+        assert!((value("drop_v") - expected * 0.002).abs() < 1e-12);
+    }
+}
+
 /// A 0.5 mm wide, 35 µm thick outer trace at a 10 K rise carries about
 /// 1.447 A: area ≈ 27.125 mil², 10^0.44 ≈ 2.7542, 27.125^0.725 ≈ 10.945.
 #[test]
@@ -719,7 +860,7 @@ pub(crate) mod command {
             session.apply(arc::SET_ARCS, &json!({"board":board,"arcs":[arc_track],"expected_revision":session.revision()})).unwrap();
             for id in [json!(straight), arc_track["id"].clone()] {
                 let error = session.execute(VOLTAGE_DROP_CONTEXT, &json!({"board":board,"track":id})).unwrap_err();
-                assert!(matches!(error, crate::CommandError::Unavailable(ref reason) if reason.contains("circular copper arcs")));
+                assert!(matches!(error, crate::CommandError::Unavailable(ref reason) if reason == arc::UNSUPPORTED));
             }
             assert_eq!(drop_query(&mut session, &target, &source, &[(load, "0.5")]).unwrap()["voltage_drop"]["status"], "calculated");
         }

@@ -470,6 +470,7 @@ fn captured_fabrication_run_freezes_zone_fill_across_repour_and_unfill() {
     let silk = view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Silkscreen && layer.side == Some(Side::Front)).unwrap().id;
     let outline_layer = view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
     content["gerber_layers"] = json!([front]);
+    content["test_netlist"] = json!(true);
     set_recipe(&mut s, &content);
     let target = {
         let board = view(&s);
@@ -495,7 +496,7 @@ fn captured_fabrication_run_freezes_zone_fill_across_repour_and_unfill() {
     let captured = s.capture_fabrication_run_with_clock(RECIPE, revision, Some(&completed), fixed_clock).unwrap();
     let reference = captured.generate().unwrap();
     assert_eq!(reference.record.drc, DrcFreshness::Failed { checked_revision: revision, violation_count: violations, uses_rule_overrides: false });
-    assert_eq!(reference.files.len(), 1);
+    assert_eq!(reference.files.len(), 2, "the copper and the test netlist");
     assert!(reference.files[0].contents.contains("G36*"));
     assert!(reference.files[0].contents.contains("%TF.CreationDate,2000-02-29T12:34:56Z*%"));
     assert!(reference.files[0].contents.contains(&format!(
@@ -537,6 +538,7 @@ fn captured_fabrication_run_freezes_zone_fill_across_repour_and_unfill() {
     assert_eq!(s.execute(UNFILL_ZONES, &json!({})).unwrap()["zone_fill"]["result"]["state"], "unfilled");
     assert_eq!(captured.generate().unwrap(), reference);
     content["gerber_layers"] = json!([outline_layer]);
+    content["test_netlist"] = json!(false);
     set_recipe(&mut s, &content);
     let outline_only = s.capture_fabrication_run_with_clock(RECIPE, s.revision(), Some(&completed), fixed_clock).unwrap().generate().unwrap();
     assert_eq!(outline_only.files.len(), 1);

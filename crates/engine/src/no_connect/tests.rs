@@ -427,6 +427,7 @@ fn detailed_report_is_bounded_and_over_budget_paste_is_atomic() {
     let report = p.check_no_connects(s.revision());
     assert_eq!(report.total_markers, MAX_MARKERS);
     assert_eq!(report.total_findings, MAX_MARKERS + 66);
+    assert_eq!(report.total_errors, MAX_MARKERS, "the 66 open pins are warnings, counted past the listed findings");
     assert_eq!(report.markers.len(), MAX_FINDINGS);
     assert_eq!(report.findings.len(), MAX_FINDINGS);
     assert!(report.truncated);

@@ -133,6 +133,13 @@ pub(super) fn visit(
                     }
                     continue;
                 }
+                if drawing.code.is_some() {
+                    let ink = SilkInk { stock: &stock, drills: &drills, max_drill, z: silk_z, side, layer: drawing.layer, chord_nm };
+                    for square in board.drawing_code_ink(drawing) {
+                        visit_filled_silk(&square.corners(), &ink, FillOwner::Board, &mut emit)?;
+                    }
+                    continue;
+                }
                 if drawing.filled {
                     let ink = SilkInk { stock: &stock, drills: &drills, max_drill, z: silk_z, side, layer: drawing.layer, chord_nm };
                     visit_filled_silk(&drawing.points, &ink, FillOwner::Board, &mut emit)?;

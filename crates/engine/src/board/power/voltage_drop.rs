@@ -140,12 +140,14 @@ pub(crate) struct Flow {
     pub load_drops_v: Vec<f64>,
 }
 
-/// Why a net's graph cannot be solved by tree accumulation.
+/// Why a net's branch currents cannot be solved.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FlowError {
     /// The graph contains a cycle: parallel copper paths share current, and a spanning
     /// tree would silently ignore that sharing.
     ParallelPaths,
+    /// Invalid resistance, ambiguous zero-ohm split or numerical failure.
+    DegenerateNetwork,
     /// A load node is not reachable from the source.
     UnreachableLoad,
 }
@@ -264,7 +266,7 @@ pub(crate) fn solve_network(node_count: usize, edges: &[NetworkEdge], source: us
             return Err(FlowError::UnreachableLoad);
         }
         if !edge.resistance_ohm.is_finite() || edge.resistance_ohm < 0.0 {
-            return Err(FlowError::ParallelPaths);
+            return Err(FlowError::DegenerateNetwork);
         }
         adjacency[edge.from].push((edge.to, index));
         if edge.from != edge.to {
@@ -303,7 +305,7 @@ pub(crate) fn solve_network(node_count: usize, edges: &[NetworkEdge], source: us
                 continue;
             }
             if edge.from == edge.to {
-                return Err(FlowError::ParallelPaths);
+                return Err(FlowError::DegenerateNetwork);
             }
             let ra = uf_find(&mut non_via_parent, edge.from);
             let rb = uf_find(&mut non_via_parent, edge.to);
@@ -363,7 +365,7 @@ pub(crate) fn solve_network(node_count: usize, edges: &[NetworkEdge], source: us
         let ra = uf_find(&mut zero_parent, edge.from);
         let rb = uf_find(&mut zero_parent, edge.to);
         if ra == rb {
-            return Err(FlowError::ParallelPaths);
+            return Err(FlowError::DegenerateNetwork);
         }
         zero_parent[rb] = ra;
         zero_edges.push(index);
@@ -429,7 +431,7 @@ pub(crate) fn solve_network(node_count: usize, edges: &[NetworkEdge], source: us
 
         while elim_order.len() < m {
             let Some(Reverse((deg, k))) = heap.pop() else {
-                return Err(FlowError::ParallelPaths);
+                return Err(FlowError::DegenerateNetwork);
             };
             if eliminated[k] || deg != adj[k].len() {
                 continue;
@@ -438,7 +440,7 @@ pub(crate) fn solve_network(node_count: usize, edges: &[NetworkEdge], source: us
             elim_order.push(k);
             let piv = diag[k];
             if !(piv > 0.0 && piv.is_finite()) {
-                return Err(FlowError::ParallelPaths);
+                return Err(FlowError::DegenerateNetwork);
             }
             d_vals[k] = piv;
             let nbrs: Vec<(usize, f64)> = std::mem::take(&mut adj[k]).into_iter().collect();
@@ -474,7 +476,7 @@ pub(crate) fn solve_network(node_count: usize, edges: &[NetworkEdge], source: us
                 val -= ljk * x[j];
             }
             if !val.is_finite() {
-                return Err(FlowError::ParallelPaths);
+                return Err(FlowError::DegenerateNetwork);
             }
             x[k] = val;
         }

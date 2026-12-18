@@ -39,6 +39,8 @@ pub(super) fn import<'a>(
     report: &mut Report,
     refusals: &mut crate::kicad_import::Refusals,
     refused_routes: usize,
+    record_ids: &mut super::record_ids::RecordIds,
+    progress: &mut dyn FnMut(super::super::Progress),
 ) -> Result<(), CommandError> {
     if routes.is_empty() && refused_routes == 0 && (source_nets.is_some() || pad_nets.is_empty()) {
         return Ok(());
@@ -51,17 +53,28 @@ pub(super) fn import<'a>(
     let mut tracks = Vec::new();
     let mut arcs = Vec::new();
     let mut vias = Vec::new();
-    for route in routes {
+    for (done, route) in routes.iter().enumerate() {
+        progress(super::super::Progress::Routes(done, routes.len()));
         let converted = (|| -> Result<(), CommandError> {
             let bad = |why: &str| routing_error(route, why);
             let id = match route.uuid.as_deref() {
                 Some(raw) if !written_ids.insert(raw) => return Err(bad("duplicate routing identifier")),
                 Some(raw) => match Uuid::parse_str(raw) {
                     Ok(id) => id,
-                    Err(_) if raw.len() == 8 && raw.bytes().all(|digit| digit.is_ascii_hexdigit()) => crate::fresh_id()?,
+                    Err(_) if raw.len() == 8 && raw.bytes().all(|digit| digit.is_ascii_hexdigit()) => record_ids.timestamp("route", raw)?,
                     Err(_) => return Err(bad("invalid routing identifier")),
                 },
-                None => crate::fresh_id()?,
+                None => match &route.geometry {
+                    RouteGeometry::Track { layer, width_nm, start, end } => {
+                        record_ids.id("track", &(layer, width_nm, local(*start, false), local(*end, false)))?
+                    }
+                    RouteGeometry::Arc { layer, width_nm, start, mid, end } => {
+                        record_ids.id("arc", &(layer, width_nm, [*start, *mid, *end].map(|point| local(point, false))))?
+                    }
+                    RouteGeometry::Via { layers, at, diameter_nm, drill_nm } => {
+                        record_ids.id("via", &(layers, local(*at, false), diameter_nm, drill_nm))?
+                    }
+                },
             };
             if id.is_nil() || !ids.insert(id) {
                 return Err(bad("nil or duplicate routing identifier"));
@@ -123,6 +136,7 @@ pub(super) fn import<'a>(
             Err(error) => refusals.add(error.to_string()),
         }
     }
+    progress(super::super::Progress::CheckCopper);
     if !refusals.is_empty() {
         refusals.skip_check("routed copper as a whole and its contacts with pads");
         return Ok(());

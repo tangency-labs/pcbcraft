@@ -73,7 +73,9 @@ fn killed_snapshot_publications_reopen_without_touching_saved_archive() {
         let work = tempfile::tempdir().unwrap();
         let saved = work.path().join(SAVED);
         fs::write(&saved, &bytes).unwrap();
+        let spawning = crate::spawning();
         save_kill::kill_at(TEST, work.path(), index, phase, delay);
+        drop(spawning);
         let store = work.path().join("recovery");
         let (claim, recovered) = offer::recover(&store, ENTRY).unwrap_or_else(|err| panic!("{phase}, {delay:?}: {err}"));
         if recovered.documents == old && index == 0 {

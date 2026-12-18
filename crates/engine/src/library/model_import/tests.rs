@@ -164,6 +164,7 @@ fn a_derived_id_that_already_exists_is_refused() {
 fn the_prepare_command_returns_the_record_and_asset_without_the_bytes() {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     let mut session = crate::Session::default();
+    let before = session.libraries().inspect();
     let encoded = STANDARD.encode(BOX);
     let params = json!({"documents":{"library.json":manifest()},"metadata":metadata(json!({})),"step_base64":encoded});
     let result = session.execute(PREPARE_MODEL_IMPORT, &params).unwrap();
@@ -174,7 +175,7 @@ fn the_prepare_command_returns_the_record_and_asset_without_the_bytes() {
     let record = ModelRecord::read(result["documents"]["models/box-body-r1.json"].as_str().unwrap()).unwrap();
     assert_eq!(record.geometry.sha256, sha);
     assert!(!result.to_string().contains(&encoded[..64]));
-    assert!(session.libraries().search("", Some(Kind::Model)).is_empty());
+    assert_eq!(session.libraries().inspect(), before);
     assert!(crate::headless_only(PREPARE_MODEL_IMPORT));
 
     let mut invalid = params.clone();
