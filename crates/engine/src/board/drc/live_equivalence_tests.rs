@@ -229,8 +229,8 @@ fn compare_reports(label: &str, live: &Report, expected: &Report) -> Result<(), 
     if live.stale != expected.stale {
         return Err(format!("{label}: stale differs (live={:?}, expected={:?})", live.stale, expected.stale));
     }
-    if live.next.is_some() != expected.next.is_some() {
-        return Err(format!("{label}: next cursor presence differs (live={}, expected={})", live.next.is_some(), expected.next.is_some()));
+    if live.next != expected.next {
+        return Err(format!("{label}: next cursor differs (live={:?}, expected={:?})", live.next, expected.next));
     }
     compare_violations(label, &live.violations, &expected.violations)
 }
@@ -1160,7 +1160,15 @@ fn over_cap_multi_page_live_results_match_full_drc_across_edits() {
     assert_eq!(harness.copper.as_ref().unwrap().report().violations.len(), MAX_LISTED);
     assert_eq!(harness.placement.report().total, 1_081);
     assert_eq!(harness.placement.report().violations.len(), MAX_LISTED);
-    assert!(harness.placement.report().next.is_some());
+    // A present cursor can still point one finding too early. Change only that key.
+    let first = harness.placement.report();
+    let shorter = harness.placement.report_page(Page { limit: MAX_LISTED - 1, ..Page::default() }).unwrap();
+    assert!(first.next.is_some() && shorter.next.is_some());
+    assert_ne!(first.next, shorter.next);
+    let mut altered = first.clone();
+    altered.next = shorter.next;
+    let err = compare_reports("wrong continuation", &altered, first).expect_err("must reject a different cursor key");
+    assert!(err.contains("next cursor differs"), "{err}");
 
     // Edit while above cap (delete 1 via -> 46 * 45 / 2 = 1,035, still > 1,000).
     harness.step("delete one via above cap", DELETE_TRACKS, json!({"vias": [vias[46]]}), false);
