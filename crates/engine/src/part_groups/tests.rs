@@ -724,6 +724,7 @@ fn part_groups_round_trip_with_every_project_23_record() {
                 assert!(records.get("compact_part_group_memberships").is_none());
                 assert_eq!(records["net_registry"], home["net_registry"]);
             }
+            crate::design_rules::tests::rules_ride_along(&mut s);
         }
     }
 }

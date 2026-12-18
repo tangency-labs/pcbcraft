@@ -1898,6 +1898,7 @@ fn capture_strips_board_output_recipes_project_metadata_and_lifecycle() {
         json!({"profile":Uuid::from_u128(0x456),"content":{"name":"Line A","revision":1,"provenance":{"kind":"authored"}}}),
     );
     apply(&mut source, crate::net_classes::CREATE, json!({"name":"Power","rules":{"min_track_width_nm":400_000}}));
+    crate::design_rules::tests::add_scoped_rules(&mut source);
     apply(&mut source, crate::parameters::SET, json!({"scope":"project","name":"Customer","value":"SecretCo"}));
     // A project assembly variant with a choice for every source part, captured or not.
     apply(&mut source, crate::CREATE_VARIANT, json!({"variant":Uuid::from_u128(0x789),"name":"Secret Lite"}));
@@ -1928,6 +1929,7 @@ fn capture_strips_board_output_recipes_project_metadata_and_lifecycle() {
     assert!(source_entry["output_recipes"].is_array());
     assert!(source_entry["assembly_profiles"].is_object());
     assert!(source_entry["net_classes"].is_object());
+    assert!(source_entry["design_rules"].is_object());
     assert!(source_entry["parameters"].is_object());
     assert_eq!(source_entry["assembly_variants"], json!([Uuid::from_u128(0x789)]));
     assert!(source_saved.keys().any(|path| path.starts_with("variants/")));
@@ -1965,6 +1967,7 @@ fn capture_strips_board_output_recipes_project_metadata_and_lifecycle() {
         assert!(entry.get("output_recipes").is_none(), "{label} leaked output_recipes");
         assert!(entry.get("assembly_profiles").is_none(), "{label} leaked assembly_profiles");
         assert!(entry.get("net_classes").is_none(), "{label} leaked net_classes");
+        assert!(entry.get("design_rules").is_none(), "{label} leaked design_rules");
         assert!(entry.get("parameters").is_none(), "{label} leaked parameters");
         assert!(entry.get("assembly_variants").is_none(), "{label} leaked assembly_variants");
         assert!(!documents.keys().any(|path| path.starts_with("variants/")), "{label} leaked variant documents");
@@ -2054,6 +2057,7 @@ fn insert_rejects_block_carrying_project_metadata_layout_root_net_registry_or_li
                 s.open_snapshot(Arc::new(project));
             }),
         ),
+        ("design_rules", tamper(&crate::design_rules::tests::add_project_rule)),
         (
             "net_classes",
             tamper(&|s| {
