@@ -146,6 +146,8 @@ fn a_picture_paints_what_the_editor_paints() {
                 &Default::default(),
                 enabled,
                 enabled,
+                &mut crate::nav_mode::NavToggleState::default(),
+                false,
                 Default::default(),
                 0,
                 Default::default(),

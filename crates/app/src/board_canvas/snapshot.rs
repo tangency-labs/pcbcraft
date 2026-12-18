@@ -150,6 +150,8 @@ fn paint(ui: &mut Ui, board: BoardView<'_>, camera: &mut Camera, state: &mut Boa
         &Default::default(),
         false,
         false,
+        &mut crate::nav_mode::NavToggleState::default(),
+        false,
         Default::default(),
         0,
         Default::default(),
