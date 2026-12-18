@@ -1992,9 +1992,22 @@ impl Session {
                         if probe.remove(omitted).is_err() {
                             continue;
                         }
-                        for id in &retry {
-                            if id != omitted && !viable.contains_key(id) && probe.validate_git(&deferred[id]).is_ok() {
-                                viable.insert(id.clone(), deferred[id].clone());
+                        // A rejected provider can make a rival look usable for one round.
+                        // Remove failures together, then recheck even standalone successes
+                        // until no remaining source depends on a discarded definition.
+                        let mut remaining = retry.clone();
+                        remaining.remove(omitted);
+                        while !remaining.is_empty() {
+                            let failed: Vec<_> = remaining.iter().filter(|id| probe.validate_git(&deferred[*id]).is_err()).cloned().collect();
+                            if failed.is_empty() {
+                                viable.extend(remaining.into_iter().map(|id| (id.clone(), deferred[&id].clone())));
+                                break;
+                            }
+                            if failed.iter().any(|id| probe.remove(id).is_err()) {
+                                break;
+                            }
+                            for id in failed {
+                                remaining.remove(&id);
                             }
                         }
                     }
