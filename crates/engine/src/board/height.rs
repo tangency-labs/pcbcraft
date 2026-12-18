@@ -28,8 +28,8 @@ pub(crate) fn validate_heights(value: &Value) -> Result<(), &'static str> {
 }
 
 pub(crate) fn validate_area(value: &Value) -> Result<(), &'static str> {
-    if !value.as_object().is_some_and(|map| map.len() == 2) {
-        return Err("must contain min and max points");
+    if !value.as_object().is_some_and(|map| map.len() == 2) || !value["min"].is_object() || !value["max"].is_object() {
+        return Err("must contain min and max point objects");
     }
     ParamKind::Point.validate(&value["min"])?;
     ParamKind::Point.validate(&value["max"])
@@ -145,6 +145,19 @@ mod tests {
     use serde_json::json;
 
     const LIMIT: HeightRule = HeightRule { max_nm: 2_000_000, group: None, area: None, side: None };
+
+    #[test]
+    fn command_requires_object_corners_for_height_area() {
+        let mut session = routed_fixture();
+        let valid = json!({"max_nm":1,"heights":{},"area":{"min":{"x_nm":0,"y_nm":0},"max":{"x_nm":1,"y_nm":1}}});
+        session.execute(CHECK_HEIGHTS, &valid).unwrap();
+        for (corner, point) in [("min", json!([0, 0])), ("max", json!([1, 1]))] {
+            let mut bad = valid.clone();
+            bad["area"][corner] = point;
+            assert!(matches!(session.execute(CHECK_HEIGHTS, &bad), Err(CommandError::InvalidParams(_))));
+            assert!(matches!(session.apply(CHECK_HEIGHTS, &bad), Err(CommandError::InvalidParams(_))));
+        }
+    }
 
     #[test]
     fn command_reports_known_and_unknown_heights_without_editing() {
