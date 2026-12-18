@@ -248,7 +248,12 @@ impl State {
             && (row_focused || !ui.ctx().egui_wants_keyboard_input())
             && !egui::Popup::is_any_open(ui.ctx())
         {
-            for forward in ui.input_mut(consume_vertical_steps) {
+            let steps = ui.input_mut(consume_vertical_steps);
+            if !steps.is_empty() {
+                // egui queues navigation before we consume the keys, even on a newly focused row.
+                ui.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
+            }
+            for forward in steps {
                 stepped |= self.step(forward);
             }
         }
@@ -462,6 +467,27 @@ pub(crate) mod tests {
         h.key_press(Key::ArrowUp);
         h.run();
         assert_eq!(h.state().active_highlight(), Some(dummy_row(3).key));
+    }
+
+    #[test]
+    fn pour_inspector_consecutive_arrows_keep_focus_on_highlight() {
+        let mut h = inspector_card();
+        h.run();
+        h.get_by_label_contains("Pour NET_1 on").focus();
+        h.run();
+        h.key_press(Key::Enter);
+        h.run();
+        assert_eq!(h.state().active_highlight(), Some(dummy_row(1).key));
+
+        for (key, index) in [(Key::ArrowDown, 2), (Key::ArrowDown, 3), (Key::ArrowUp, 2), (Key::ArrowUp, 1)] {
+            for pressed in [true, false] {
+                h.input_mut().events.push(Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE });
+            }
+            // Advance exactly one frame so the new row has no idle frame to lock focus.
+            h.step();
+            assert_eq!(h.state().active_highlight(), Some(dummy_row(index).key));
+            assert!(h.get_by_label_contains(&format!("Pour NET_{index} on")).is_focused());
+        }
     }
 
     #[test]
