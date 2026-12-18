@@ -147,10 +147,16 @@ mod tests {
         let session = routed_fixture();
         let mut board = view(&session);
         let p = Point { x_nm: 0, y_nm: 0 };
+        let mut requests = 0;
+        let mut resolve = |_: BoardTarget, _: &str| {
+            requests += 1;
+            None
+        };
         for rule in [HeightRule { group: Some(Uuid::nil()), ..LIMIT }, HeightRule { area: Some((p, p)), ..LIMIT }] {
-            assert!(board.check_height(rule, |_, _| unreachable!()).is_err());
+            assert!(board.check_height(rule, &mut resolve).is_err());
         }
         board.target.board = Uuid::nil();
-        assert!(board.check_height(LIMIT, |_, _| unreachable!()).is_err());
+        assert!(board.check_height(LIMIT, resolve).is_err());
+        assert_eq!(requests, 0);
     }
 }
