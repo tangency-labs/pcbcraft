@@ -477,10 +477,50 @@ fn convert(mut imported: Imported, source: &EasyedaProject) -> Result<Imported, 
             refusals.add(format!("component {designator:?}: footprint {fp_uuid} is missing or was refused"));
             continue;
         }
-        let file_key = format!("footprint:{fp_uuid}");
+        let bottom = match component.layer {
+            1 => false,
+            2 => true,
+            other => {
+                refusals.add(format!("component {designator:?}: placement on unsupported EasyEDA layer {other}"));
+                continue;
+            }
+        };
+        // Board mask and paste rules are per physical side. A footprint is built with the top
+        // rules, so a bottom placement uses a second definition built with the sides swapped
+        // (its mounting side is the board bottom). Pad-level overrides stay as authored.
+        let rules = &board_doc.rules;
+        let sides_differ = rules.solder_mask_top != rules.solder_mask_bottom || rules.paste_top != rules.paste_bottom;
+        let variant = if bottom && sides_differ { format!("{fp_uuid}\u{1}bottom") } else { fp_uuid.clone() };
+        if variant != fp_uuid && !definitions.contains_key(&variant) {
+            let Some(source_fp) = footprints.get(&fp_uuid) else { continue };
+            let swapped = Rules {
+                solder_mask_top: rules.solder_mask_bottom,
+                solder_mask_bottom: rules.solder_mask_top,
+                paste_top: rules.paste_bottom,
+                paste_bottom: rules.paste_top,
+            };
+            match build_footprint_definition(source_fp, &variant, &board_doc, &swapped, &mut imported.report, &mut record_ids) {
+                Ok(built) => {
+                    if let Some(other) = definition_owners.insert(built.definition.id.clone(), variant.clone()) {
+                        refusals.add(format!("footprints {other:?} and {variant:?} map to the same native definition id {:?}", built.definition.id));
+                        continue;
+                    }
+                    definition_pad_ids.insert(format!("footprint:{variant}"), built.pad_ids);
+                    definition_layer4.insert(format!("footprint:{variant}"), built.layer4);
+                    definitions.insert(variant.clone(), built.definition);
+                }
+                Err(reasons) => {
+                    for reason in reasons {
+                        refusals.add(reason);
+                    }
+                    continue;
+                }
+            }
+        }
+        let file_key = format!("footprint:{variant}");
         let Some(pad_ids) = definition_pad_ids.get(&file_key) else { continue };
-        insert_shared_definition(&mut board, &definitions, &fp_uuid);
-        let Some(definition) = definitions.get(&fp_uuid) else { continue };
+        insert_shared_definition(&mut board, &definitions, &variant);
+        let Some(definition) = definitions.get(&variant) else { continue };
         let origin = match geometry::point(SourcePoint { x: component.x, y: component.y }) {
             Ok(point) => point,
             Err(why) => {
@@ -495,22 +535,6 @@ fn convert(mut imported: Imported, source: &EasyedaProject) -> Result<Imported, 
                 continue;
             }
         };
-        let bottom = match component.layer {
-            1 => false,
-            2 => true,
-            other => {
-                refusals.add(format!("component {designator:?}: placement on unsupported EasyEDA layer {other}"));
-                continue;
-            }
-        };
-        // Each definition is built once from board-side (top/bottom) mask and paste rules. A
-        // bottom placement would need those reversed per placement, which the native pad
-        // stack cannot express here, so refuse when the rules differ by side.
-        let rules = &board_doc.rules;
-        if bottom && (rules.solder_mask_top != rules.solder_mask_bottom || rules.paste_top != rules.paste_bottom) {
-            refusals.add(format!("component {designator:?}: bottom placement with different top and bottom mask or paste rules is unsupported"));
-            continue;
-        }
         let next_id = next_identity(&mut next)?;
         let reference = reference_styles.remove(&component.id).or_else(|| {
             let attrs = attrs_by_parent.get(&component.id);
