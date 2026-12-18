@@ -249,6 +249,30 @@ fn bom_export_picks_base_or_a_variant() {
     assert_eq!(archive, lite);
 }
 
+#[test]
+fn bom_export_requires_explicit_base_after_variant_deletion() {
+    let mut h = live_harness();
+    let base = mcp_archive(&mut h);
+    let id = "00000000-0000-0000-0000-000000000084";
+    edit(&mut h, pcbcraft_engine::CREATE_VARIANT, json!({"variant":id,"name":"Lite"}));
+    click_tab(&mut h, "Analyze");
+    live_click(&mut h, "toolbar:Reports:BOM");
+    live_click(&mut h, "dialog:bom:build");
+    live_click(&mut h, &format!("dialog:bom:build:{id}"));
+    edit(&mut h, pcbcraft_engine::DELETE_VARIANT, json!({"variant":id}));
+    h.run();
+
+    assert!(matches!(&h.state().dialog, Dialog::Bom(table) if table.placement_preview_csv.is_empty()));
+    live_click(&mut h, "dialog:bom:assembly");
+    assert!(h.state().fabrication_exports.captured.is_none());
+    assert!(h.state().message.as_deref().is_some_and(|message| message.contains(id)), "{:?}", h.state().message);
+    h.state_mut().message = None;
+    live_click(&mut h, "dialog:bom:build");
+    live_click(&mut h, "dialog:bom:build:");
+    live_click(&mut h, "dialog:bom:assembly");
+    assert_eq!(captured(&h).1, base);
+}
+
 /// A choice for a deleted part blocks that variant's BOM with the engine's refusal; the table
 /// names it and clears it in one step, after which the variant exports again.
 #[test]
@@ -405,7 +429,7 @@ fn bom_table_columns_fit_the_dialog() {
 }
 
 /// Closing and reopening the BOM table keeps its Rows, Format and Build choices for the
-/// session; a Build whose variant was deleted falls back to Base.
+/// session; a deleted variant stays visibly missing until the user chooses another build.
 #[test]
 fn bom_table_remembers_its_choices_when_reopened() {
     let mut h = schematic_harness();
@@ -436,7 +460,7 @@ fn bom_table_remembers_its_choices_when_reopened() {
 
     edit(&mut h, pcbcraft_engine::DELETE_VARIANT, json!({"variant":lite}));
     live_click(&mut h, "toolbar:Reports:BOM");
-    assert_eq!(choice(&h, "Build").as_deref(), Some("Base"), "a deleted variant falls back to Base");
+    assert_eq!(choice(&h, "Build").as_deref(), Some("Missing variant"));
     assert_eq!((choice(&h, "Rows").as_deref(), choice(&h, "Format").as_deref()), (Some("Grouped"), Some("Excel (XLSX)")));
 }
 

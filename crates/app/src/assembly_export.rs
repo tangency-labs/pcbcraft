@@ -227,7 +227,8 @@ impl Table {
     /// Parameters for `pcb.export_assembly`, shared identically by live dry-run preview and ZIP
     /// export.
     fn assembly_params(&self, board: BoardTarget, project: &Project, dry_run: bool) -> Value {
-        let variant = project.assembly_variants().iter().find(|variant| variant.id.to_string() == self.build).map(|_| self.build.as_str());
+        // Only an explicit Base selection is null. Let the engine reject a deleted variant.
+        let variant = (!self.build.is_empty()).then_some(&self.build);
         let mut params = json!({"board": board.board, "variant": variant});
         let saved_recipe = (!self.recipe.is_empty()).then(|| find_recipe(project, board, &self.recipe)).flatten();
         if let Some(recipe) = saved_recipe {
@@ -409,7 +410,7 @@ impl PcbApp {
         let mut builds = vec![(String::new(), "Base".to_owned())];
         builds.extend(project.assembly_variants().iter().map(|variant| (variant.id.to_string(), variant.name.clone())));
         if !builds.iter().any(|(id, _)| *id == table.build) {
-            table.build.clear();
+            builds.push((table.build.clone(), "Missing variant".to_owned()));
         }
         let recipes = recipe_choices(&project, bom_board);
         if !recipes.iter().any(|(id, _)| *id == table.recipe) {

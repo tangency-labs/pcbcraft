@@ -25,9 +25,10 @@ least one custom field is numeric, the summary below the table shows grand total
 in both layouts, and **By prefix** also includes a **Total** row. Categories apply
 only to **Per part** and **Grouped** rows, not to problems or comparisons.
 Closed and opened again in the same session, the table keeps its build, rows,
-categories, format, recipe, profile, placement columns and sort. A build whose
-variant was deleted goes back to Base, a deleted recipe goes back to None, and a
-profile the board no longer adopts goes back to None.
+categories, format, recipe, profile, placement columns and sort. If the selected
+variant was deleted, **Build** shows **Missing variant**. Choose **Base** or
+another variant to preview and export again. A deleted recipe or a profile the
+board no longer adopts goes back to None.
 
 **Export file** suggests `<project>-BOM.<format>` (`<project>-BOM_Grouped.<format>`
 when grouped, with `-<variant>` after the project name for a variant). In file names
