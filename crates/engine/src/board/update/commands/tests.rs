@@ -976,6 +976,84 @@ fn selective_apply_explains_mixed_legacy_singleton_origins() {
     assert!(plan(&mut session)["change_choices"].as_array().unwrap().is_empty());
 }
 
+/// Moving pin 2 does not invalidate pin 1's pad-only net on either side of a wire edit.
+#[test]
+fn unrelated_mapping_and_multiland_net_replacement_are_independent() {
+    for (initially_wired, defer_wire, staged) in [(false, true, false), (false, false, true), (true, false, false), (true, true, true)] {
+        let mut session = initialized();
+        let project = session.project().unwrap();
+        let first = project.symbols[0].id();
+        let second = project.symbols[1].id();
+        let r1 = format!("component-{}", project.board.footprints()[0].component);
+        let r2 = format!("component-{}", project.board.footprints()[1].component);
+        let header = crate::board::definition::basic_components("header-1x04-254").unwrap();
+        let assign = |session: &mut Session, pad: &str, unused: &str| {
+            edit(
+                session,
+                ASSIGN_FOOTPRINT,
+                json!({"component":r1,"library":header.library,"definition":header.id,"definition_revision":header.revision,
+                    "mapping":{"1":["1","2"],"2":pad},"unconnected_pads":[unused]}),
+            );
+        };
+        let connect = |session: &mut Session| {
+            edit(session, CONNECT_PINS, json!({"from":{"symbol":first,"terminal":"1"},"to":{"symbol":second,"terminal":"1"}}));
+        };
+        assign(&mut session, "3", "4");
+        if initially_wired {
+            connect(&mut session);
+        }
+        let initial = plan(&mut session);
+        edit(&mut session, APPLY_UPDATE, json!({"plan_token":initial["plan_token"]}));
+        assign(&mut session, "4", "3");
+        if initially_wired {
+            let wires: Vec<_> = session.project().unwrap().wires().iter().map(|wire| wire.id()).collect();
+            for wire in wires {
+                edit(&mut session, crate::DELETE_WIRE, json!({"wire":wire}));
+            }
+        } else {
+            connect(&mut session);
+        }
+        let report = plan(&mut session);
+        let choices = report["change_choices"].as_array().unwrap();
+        assert_eq!(choices.len(), 3);
+        assert_ne!(choices[0]["id"], choices[1]["id"]);
+        assert_eq!(choices[1]["id"], choices[2]["id"]);
+        let skip = &choices[usize::from(defer_wire)]["id"];
+        let revision = session.revision();
+        if staged {
+            let subset = session.execute(PREVIEW_UPDATE, &json!({"expected_revision":revision,"exclude_changes":[skip]})).unwrap();
+            edit(&mut session, APPLY_UPDATE, json!({"plan_token":subset["board_update_preview"]["plan_token"]}));
+        } else {
+            edit(&mut session, APPLY_UPDATE, json!({"plan_token":report["plan_token"],"exclude_changes":[skip]}));
+        }
+        assert_eq!(session.revision(), revision + 1);
+        let check = |project: &crate::Project, wired: bool, remapped: bool| {
+            let board = project.boards().next().unwrap();
+            let fp1 = board.footprints().find(|fp| fp.component == r1).unwrap();
+            let fp2 = board.footprints().find(|fp| fp.component == r2).unwrap();
+            let pad = |fp: &crate::board::view::FootprintView<'_>, n: &str| fp.pads.iter().find(|p| p.number == n).unwrap().net_membership;
+            let shared = pad(&fp1, "1").unwrap();
+            assert_eq!(pad(&fp1, "2"), Some(shared));
+            assert_eq!(pad(&fp2, "1"), wired.then_some(shared));
+            let footprint = &project.board.footprints()[0];
+            assert_eq!(footprint.unconnected_pads, [if remapped { "3" } else { "4" }]);
+        };
+        check(session.project().unwrap(), initially_wired == defer_wire, defer_wire);
+        let bytes = encode_documents(session.snapshot().unwrap()).unwrap();
+        session.open_snapshot(decode_documents(&bytes).unwrap());
+        check(session.project().unwrap(), initially_wired == defer_wire, defer_wire);
+        let remaining = plan(&mut session);
+        let changes = &session.cached_board_update().unwrap().changes;
+        assert_eq!(changes.components.len(), usize::from(!defer_wire));
+        assert_eq!(changes.removed_nets.len(), usize::from(defer_wire));
+        assert_eq!(changes.added_nets.len(), usize::from(defer_wire));
+        edit(&mut session, APPLY_UPDATE, json!({"plan_token":remaining["plan_token"]}));
+        check(session.project().unwrap(), !initially_wired, true);
+        let _ = plan(&mut session);
+        assert!(session.cached_board_update().unwrap().changes.is_noop());
+    }
+}
+
 /// Multi-land package replacements stay coupled with a net change whenever separating
 /// them would leave a multi-land terminal without any accepted net.
 #[test]

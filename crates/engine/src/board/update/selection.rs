@@ -58,10 +58,11 @@ impl Selection {
                             .and_then(|package| package.mapping.get(&key.terminal))
                             .is_some_and(|pads| pads.pads().len() > 1)
                     };
-                    // An unnamed singleton exists only for a multi-land pin, and a
-                    // multi-land pin cannot remain without any accepted net.
+                    // A removed singleton may stay with the new package, or an added
+                    // one with the old package, if that pin still has multiple lands.
+                    let opposite = if row < added_start { after } else { before };
                     if has_terminal(before) != has_terminal(after)
-                        || (net.terminals.len() == 1 && net.names.is_empty())
+                        || (net.terminals.len() == 1 && net.names.is_empty() && !multi_land(opposite))
                         || (multi_land(after) && !before_nets.contains(key))
                         || (multi_land(before) && !after_nets.contains(key))
                     {
