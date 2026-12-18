@@ -172,6 +172,13 @@ and `test_points.files` with two named UTF-8 outputs: the marked pads and vias C
 and a structured JSON file with the same header, rows, and findings. `dry_run: true`
 returns the same header, file names, and findings without file text. Neither mode
 writes files or advances project history, so a read-only session can run both.
+File names start with the sanitized project name, board name and purpose. When
+these names are long, the prefix is shortened and ends with an eight-digit hash of
+the full names, so every returned name fits in 255 bytes.
+
+The CSV holds only the probe rows and their per-row gaps. The board revision,
+origin metadata and finding records, including optional density findings, are only
+in the JSON file and the command result. Save the JSON file when you need them.
 
 The test-point columns are `net_index,net,kind,object,reference,pad,side,x_mm,y_mm,width_mm,height_mm,under_part,nearest_part_gap_mm,nearest_probe_gap_mm`.
 Pads are ordered by footprint identity and pad label (string order, e.g. `1`,
@@ -214,17 +221,27 @@ clearance are checked against the configured whole-nanometre limits before
 rounding distances for display. A gap just below a limit can therefore display
 as equal to it and still trigger a finding; exact equality does not.
 
-The report header records `purpose`, `units` (`mm`), `origin`, `board_revision`
-(current session revision), and a canonical `board_digest` (SHA-256 of board
-inputs) so positions can be reproduced and staleness can be checked both
-in-session and across saves (`header.stale: true` once the board revision
-advances or board inputs change).
+The report header records `purpose`, `units` (`mm`), `origin`, `opening` (an
+opaque identity of the session's current opening of the project), `board_revision`
+(current session revision) and a canonical `board_digest` (SHA-256 of board
+inputs), so positions can be reproduced and staleness can be checked.
+
+An exported report always has `header.stale: false`. Editing the board does not
+update a saved report or reply, so the saved flag alone does not show that a
+report is current. Callers must run `Session::check_test_point_report_staleness`
+on the saved JSON or reply; it sets `header.stale` in the value it is given. In
+the opening that exported the report, any later revision makes it stale. In any
+other opening, including another session or a reopening of the same file, only
+changed board inputs make it stale, so revisions spent on other projects do not
+matter.
 
 The one-based `net_index` distinguishes accepted nets that happen to have
 identical names and is local to the accepted snapshot. A point without a
-resolved net still appears, with both net fields blank. A via's net comes from
-physical copper contact with accepted pads; an explicit via net assignment alone
-is not used. A via connected to several accepted nets is reported as
+resolved net still appears, with both net fields blank. A pad with no accepted
+terminal of its own takes the net of its internal jumper group when that group
+has exactly one accepted net. A via's net comes from physical copper contact with
+accepted pads, including such jumper pads; an explicit via net assignment alone
+is not used, and a via that touches no pad with an accepted net stays blank. A via connected to several accepted nets is reported as
 `ambiguous_via_net` with its net fields left blank. Pending schematic
 connections are not used. A board with placements and no accepted baseline, or
 with an unresolved placement origin, cannot produce the report. When a marked

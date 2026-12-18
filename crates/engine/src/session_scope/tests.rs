@@ -267,7 +267,16 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
                 // A read: both hosts give the same report or the same refusal, never a scope
                 // refusal. The read-only report of marked points is in board::test_point_report::tests.
                 let params = json!({"board":board,"purpose":"assembly"});
-                let outcome = |result: Result<Value, CommandError>| result.map_err(|error| (error.code(), error.to_string()));
+                // Each session has its own report opening identity; compare everything else.
+                let outcome = |result: Result<Value, CommandError>| {
+                    result
+                        .map(|reply| {
+                            let text = reply.to_string();
+                            let opening = reply["test_points"]["header"]["opening"].as_str().unwrap_or("<opening>");
+                            serde_json::from_str::<Value>(&text.replace(opening, "<opening>")).unwrap()
+                        })
+                        .map_err(|error| (error.code(), error.to_string()))
+                };
                 let expected = outcome(control.execute(id, &params));
                 assert_eq!(outcome(reader.execute(id, &params)), expected, "{id}");
                 let applied = reader.apply(id, &params).map_err(|error| (error.code(), error.to_string()));
