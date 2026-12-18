@@ -57,6 +57,7 @@ here.
 | Ctrl+Shift+Z | Redo | Same as Ctrl+Y; never undoes |
 | Ctrl+A | Select all | Idle focused canvas; selects supported items on the current sheet and respects Selection filters |
 | Ctrl+C / Ctrl+X / Ctrl+V | Copy / cut / paste | Canvas owns input; uses the OS clipboard, so fields keep normal editing |
+| Ctrl+Alt+F | Find and replace | Idle focused schematic canvas; opens [Find and Replace](find-and-replace.md) |
 | Ctrl+Shift+V | Paste with options | Reference, named-net and original-position choices |
 | Ctrl+D | Duplicate | Duplicates the selection without replacing the clipboard |
 | N / Shift+N | Finer / coarser grid | Applies to the focused pane's snap spacing |
