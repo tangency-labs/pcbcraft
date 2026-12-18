@@ -155,6 +155,36 @@ impl EditorViews {
     }
 }
 
+impl crate::PcbApp {
+    /// Replace only the addressed pane's selection, keeping pad inspection separate from
+    /// destructive footprint edits. Refuse rather than silently dropping locked copper.
+    pub(super) fn select_connectivity(&mut self, id: ViewId, target: pcbcraft_engine::board::connectivity_selection::Target) -> Result<(), String> {
+        use pcbcraft_engine::board::correspondence::{PadTarget, Source};
+        if !self.straight_track_view_idle(id) {
+            return Err("Return to an idle PCB Layout pane before selecting connectivity.".into());
+        }
+        let view = self.views.view_mut(id).ok_or("The source pane is unavailable.")?;
+        let board = view.board.target.and_then(|target| self.session.project()?.board_view(target)).ok_or("Board unavailable.")?;
+        let selection = board.resolve_connectivity(target)?;
+        let mut copper = crate::board_clipboard::copper(&selection.items);
+        if !view.filters.include_locked {
+            let count = copper.len();
+            view.filters.retain_unlocked_copper(board, &mut copper);
+            if count != copper.len() {
+                return Err("Enable locked items in selection filters to select this net.".into());
+            }
+        }
+        view.board.selection.clear();
+        view.board.reference = Default::default();
+        view.board.drawing.select(None);
+        view.board.zones.select_many(selection.items.zones);
+        view.board.tracks.selected = copper;
+        view.inspection = selection.pads.into_iter().map(|pad| Source::Pad(PadTarget { board: board.target, pad })).collect();
+        self.views.inspection_changed(id, &self.session, self.preferences.selection_follow);
+        Ok(())
+    }
+}
+
 /// Enumerate the real wire spans and point-like endpoints on the addressed sheet.
 pub(super) fn schematic_segments<'a>(project: &'a Project, members: &'a BTreeSet<WireEndpoint>) -> impl Iterator<Item = [Point; 2]> + 'a {
     let wires = project.wires().iter().filter(|wire| members.contains(&wire.endpoints()[0])).flat_map(|wire| {
@@ -167,7 +197,7 @@ pub(super) fn schematic_segments<'a>(project: &'a Project, members: &'a BTreeSet
 /// Follow visible board pads, tracks and vias using the same membership and layer visibility
 /// as the canvas. An unresolved copper calculation still permits visible pad anchors.
 pub(super) fn reveal_board(view: &mut EditorView, board: BoardView<'_>, member: usize, source: ViewInput, appearance: &Appearance) {
-    let connectivity = view.board.copper_connectivity(board, Some(source), false).ok();
+    let connectivity = view.board.copper_connectivity(board, Some(source), !board.zones().is_empty()).ok();
     let belongs = |id| connectivity.as_ref().is_some_and(|data| data.copper_membership(id) == Some(member));
     let colors = FootprintColors::new(appearance, board, view.board.active_layer.as_deref(), &view.board.hidden_layers);
     let pads = board
@@ -181,7 +211,20 @@ pub(super) fn reveal_board(view: &mut EditorView, board: BoardView<'_>, member: 
         .filter(|track| belongs(&track.id) && !view.board.hidden_layers.contains(&track.layer.to_string()))
         .map(|track| [track.start, track.end]);
     let vias = board.vias().iter().filter(|via| belongs(&via.id)).map(|via| [via.at; 2]);
-    view.camera.reveal_net_segments(pads.chain(tracks).chain(vias));
+    let arcs = board
+        .arc_tracks()
+        .iter()
+        .filter(|arc| belongs(&arc.id) && !view.board.hidden_layers.contains(&arc.layer.to_string()))
+        .map(|arc| [arc.start, arc.end]);
+    let zones = board
+        .zones()
+        .iter()
+        .filter(|zone| {
+            connectivity.as_ref().and_then(|data| data.zone_nets.get(&zone.net)) == Some(&member)
+                && zone.layers.iter().any(|layer| !view.board.hidden_layers.contains(&layer.to_string()))
+        })
+        .flat_map(|zone| zone.points.iter().zip(zone.points.iter().cycle().skip(1)).map(|(&a, &b)| [a, b]));
+    view.camera.reveal_net_segments(pads.chain(tracks).chain(arcs).chain(vias).chain(zones));
 }
 
 /// Address a probe by objects from project inspection. Indices are scoped to the source
@@ -250,8 +293,12 @@ impl Request {
             }
             (Self::Copper { id }, DocumentTarget::Board(target)) => {
                 let board = project.board_view(target).ok_or("The source board is unavailable.")?;
-                let copper = board.copper_presentation(false)?;
-                let index = copper.copper.island_for(&id).ok_or("Unknown track or via in this pane.")?;
+                let zone = board.zones().iter().find(|zone| zone.id == id);
+                let copper = board.copper_presentation(zone.is_some())?;
+                if let Some(zone) = zone {
+                    return Ok(Some(Source::Board(copper.zone_membership(zone.net).ok_or("No active zone net.")?)));
+                }
+                let index = copper.copper.island_for(&id).ok_or("Unknown copper in this pane.")?;
                 Source::Board(copper.net_memberships.get(index).copied().flatten().ok_or("No unambiguous net at the source copper.")?)
             }
             _ => return Err("The net source belongs to a different workspace.".into()),

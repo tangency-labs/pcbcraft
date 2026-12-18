@@ -297,6 +297,7 @@ pub(super) fn paint(
     appearance: &crate::board_appearance::Appearance,
     palette: Option<&std::collections::BTreeMap<uuid::Uuid, egui::Color32>>,
     pass: Pass,
+    focus: Option<crate::board_appearance::CopperFocus<'_>>,
 ) {
     let Pass { active, on_active, dim_inactive } = pass;
     let Some(Ok(fill)) = view.filled_zones() else { return };
@@ -307,8 +308,9 @@ pub(super) fn paint(
             continue;
         }
         let Some(layer) = layers.iter().find(|l| l.id == zone.layer) else { continue };
-        let color = palette.and_then(|palette| palette.get(&zone.net)).copied().unwrap_or_else(|| appearance.color(view, layer)).gamma_multiply(0.32);
-        let color = pcbcraft_chrome::board::copper_emphasis(color, (dim_inactive && !on && active.is_some()).then_some(false));
+        let color = palette.and_then(|palette| palette.get(&zone.net)).copied().unwrap_or_else(|| appearance.color(view, layer));
+        let emphasis = focus.map(|focus| focus.contains_zone(zone.net)).or((dim_inactive && !on && active.is_some()).then_some(false));
+        let color = pcbcraft_chrome::board::copper_emphasis(color, emphasis).gamma_multiply(0.32);
         for island in &zone.islands {
             let mut mesh = egui::Mesh::default();
             mesh.vertices = island

@@ -967,6 +967,7 @@ pub(super) fn paint(
     hidden: &BTreeSet<String>,
     appearance: &crate::board_appearance::Appearance,
     palette: Option<&std::collections::BTreeMap<uuid::Uuid, egui::Color32>>,
+    focus: Option<crate::board_appearance::CopperFocus<'_>>,
 ) -> Option<Drawing> {
     let layers = view.layers();
     let mut visible_fills = BTreeSet::new();
@@ -993,8 +994,9 @@ pub(super) fn paint(
         {
             dimensioned = Some(drawing.clone());
         }
+        let zone = (palette.is_some() || focus.is_some()).then(|| view.zones().iter().find(|zone| zone.id == drawing.id)).flatten();
         let net_color = palette.and_then(|palette| {
-            let zone = view.zones().iter().find(|zone| zone.id == drawing.id)?;
+            let zone = zone?;
             (view.zone_net_state(zone.net) == "active").then(|| palette.get(&zone.net)).flatten().copied()
         });
         let color = net_color.unwrap_or_else(|| {
@@ -1003,6 +1005,7 @@ pub(super) fn paint(
                 .find(|layer| layer.id == drawing.layer)
                 .map_or(pcbcraft_chrome::canvas_scheme::active().text, |layer| appearance.color(view, layer))
         });
+        let color = pcbcraft_chrome::board::copper_emphasis(color, focus.map(|focus| zone.is_some_and(|zone| focus.contains_zone(zone.net))));
         if let Some(width) = drawing.stroke_nm.filter(|_| drawing.text.is_some()) {
             let width = width as f32 * camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32;
             let color = if selected { pcbcraft_chrome::canvas_scheme::active().selection } else { color };

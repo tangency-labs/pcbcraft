@@ -377,6 +377,7 @@ mod live {
         /// Qualified terminal/pad addresses, distinct from editable owner selections.
         Inspection,
         NetHighlight,
+        ConnectivityTarget,
         /// A list of distinct footprint IDs.
         Footprints,
         /// Persistent document/object UUID, resolved against the addressed view before acting.
@@ -529,6 +530,7 @@ mod live {
                     json!({"type": "object", "properties": {"x_nm": coordinate, "y_nm": coordinate}, "required": ["x_nm", "y_nm"], "additionalProperties": false})
                 }
                 Self::NetHighlight => crate::net_highlight::Request::schema(),
+                Self::ConnectivityTarget => pcbcraft_engine::board::connectivity_selection::Target::schema(),
                 Self::Inspection => {
                     json!({"type":"array","maxItems":crate::inspection_selection::MAX_TARGETS,"uniqueItems":true,"items":pcbcraft_engine::board::correspondence::Source::schema()})
                 }
@@ -601,6 +603,7 @@ mod live {
                 }
                 Self::Inspection => crate::inspection_selection::parse(value).is_ok(),
                 Self::NetHighlight => return crate::net_highlight::Request::parse(value).map(|_| ()),
+                Self::ConnectivityTarget => pcbcraft_engine::board::connectivity_selection::Target::parse(value).is_ok(),
                 Self::Selection => Selection::parse(value).is_some(),
                 Self::Footprints => footprints(value).is_some(),
             };
@@ -647,6 +650,7 @@ mod live {
                 Self::Point => "must be a point with whole-nanometre x_nm and y_nm within the schematic bounds".to_owned(),
                 Self::Inspection => "must be a bounded list of distinct qualified terminal or pad addresses".into(),
                 Self::NetHighlight => "must specify one net source or clear".into(),
+                Self::ConnectivityTarget => "must specify one board pad, copper UUID or net index".into(),
                 Self::Selection => "must contain unique symbol, wire and optional named-net anchor or drawing ID lists".to_owned(),
                 Self::Footprints => "must be a list of distinct footprint IDs".to_owned(),
             })
@@ -1725,6 +1729,27 @@ mod live {
                 Param {
                     name: "history_root_revision",
                     summary: "Current editor project opening",
+                    required: true,
+                    kind: Kind::Integer { min: 0, max: i64::MAX, step: 1 },
+                },
+            ],
+        },
+        WindowCommand {
+            id: "view.select_connectivity",
+            title: "Select Connected Copper",
+            summary: "Replace a PCB pane's edit selection with tracks, arcs, vias and zones on a net and inspect its pads without selecting whole footprints.",
+            params: &[
+                VIEW,
+                Param { name: "target", summary: "Board pad, copper UUID or net membership", required: true, kind: Kind::ConnectivityTarget },
+                Param {
+                    name: "expected_revision",
+                    summary: "Current project revision",
+                    required: true,
+                    kind: Kind::Integer { min: 0, max: i64::MAX, step: 1 },
+                },
+                Param {
+                    name: "history_root_revision",
+                    summary: "Current project opening",
                     required: true,
                     kind: Kind::Integer { min: 0, max: i64::MAX, step: 1 },
                 },
@@ -2922,6 +2947,14 @@ mod live {
                         params["history_root_revision"].as_u64().ok_or("The project opening is required.")?,
                         params["expected_revision"].as_u64().ok_or("The result revision is required.")?,
                     )?;
+                }
+                ("view.select_connectivity", Some((id, _)), _) => {
+                    if params["expected_revision"].as_u64() != Some(self.session.revision())
+                        || params["history_root_revision"].as_u64() != Some(self.session.history_root_revision())
+                    {
+                        return Err("Connectivity selection requires the current project revision and opening.".into());
+                    }
+                    self.select_connectivity(id, pcbcraft_engine::board::connectivity_selection::Target::parse(&params["target"])?)?;
                 }
                 ("view.highlight_net", Some((id, _)), _) => {
                     if params["expected_revision"].as_u64() != Some(self.session.revision())

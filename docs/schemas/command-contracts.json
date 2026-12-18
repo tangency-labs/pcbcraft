@@ -20481,6 +20481,24 @@
         "type": "object"
       }
     },
+    "pcb.resolve_connectivity": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {"format": "uuid", "type": "string"},
+          "expected_revision": {"minimum": 0, "type": "integer"},
+          "target": {
+            "oneOf": [
+              {"additionalProperties": false, "properties": {"index": {"maximum": 4294967295, "minimum": 0, "type": "integer"}, "kind": {"const": "net"}}, "required": ["kind", "index"], "type": "object"},
+              {"additionalProperties": false, "properties": {"footprint": {"maxLength": 64, "type": "string"}, "kind": {"const": "pad"}, "pad": {"maxLength": 64, "type": "string"}}, "required": ["kind", "footprint", "pad"], "type": "object"},
+              {"additionalProperties": false, "properties": {"id": {"format": "uuid", "type": "string"}, "kind": {"const": "copper"}}, "required": ["kind", "id"], "type": "object"}
+            ]
+          }
+        },
+        "required": ["target"],
+        "type": "object"
+      }
+    },
     "pcb.round_track_corners": {
       "params": {
         "additionalProperties": false,
@@ -38360,6 +38378,25 @@
         "type": "object"
       },
       "scope": "window"
+    },
+    "view.select_connectivity": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_revision": {"maximum": 9223372036854775807, "minimum": 0, "multipleOf": 1, "type": "integer"},
+          "history_root_revision": {"maximum": 9223372036854775807, "minimum": 0, "multipleOf": 1, "type": "integer"},
+          "target": {
+            "oneOf": [
+              {"additionalProperties": false, "properties": {"index": {"maximum": 4294967295, "minimum": 0, "type": "integer"}, "kind": {"const": "net"}}, "required": ["kind", "index"], "type": "object"},
+              {"additionalProperties": false, "properties": {"footprint": {"maxLength": 64, "type": "string"}, "kind": {"const": "pad"}, "pad": {"maxLength": 64, "type": "string"}}, "required": ["kind", "footprint", "pad"], "type": "object"},
+              {"additionalProperties": false, "properties": {"id": {"format": "uuid", "type": "string"}, "kind": {"const": "copper"}}, "required": ["kind", "id"], "type": "object"}
+            ]
+          },
+          "view": {"minimum": 0, "type": "integer"}
+        },
+        "required": ["view", "target", "expected_revision", "history_root_revision"],
+        "type": "object"
+      }
     },
     "view.select_footprints": {
       "params": {

@@ -376,6 +376,8 @@ enum ParamKind {
     RegionKinds,
     /// One track, arc or via UUID, or a placed footprint ID.
     MatchObject,
+    /// A board pad, copper UUID or membership index.
+    ConnectivityTarget,
     /// Unique properties two board objects can share.
     MatchProperties,
     /// Unique item kinds of a schematic sheet inspection.
@@ -785,6 +787,7 @@ impl ParamKind {
             Self::RegionKinds => {
                 json!({"type":"array","minItems":1,"maxItems":board::region::KINDS.len(),"uniqueItems":true,"items":{"enum":board::region::KINDS}})
             }
+            Self::ConnectivityTarget => board::connectivity_selection::Target::schema(),
             Self::MatchObject => json!({"anyOf":[Self::DrawingId.schema(),Self::FootprintId.schema()]}),
             Self::MatchProperties => {
                 let names = board::matching_objects::Property::ALL.map(board::matching_objects::Property::as_str);
@@ -1559,6 +1562,7 @@ impl ParamKind {
                 })
                 .map(|_| ())
                 .ok_or("must list unique kinds from footprints, pads, tracks, arcs, vias and zones"),
+            Self::ConnectivityTarget => board::connectivity_selection::Target::parse(value).map(|_| ()),
             Self::MatchObject => [Self::DrawingId, Self::FootprintId]
                 .iter()
                 .any(|kind| kind.validate(value).is_ok())
@@ -5669,6 +5673,16 @@ const CATALOG: &[Command] = &[
         ],
     },
     Command {
+        id: board::connectivity_selection::RESOLVE,
+        title: "Resolve Board Connectivity",
+        summary: "List pads, tracks, arcs, vias and zones on a board net without changing the project or view selection.",
+        params: &[
+            BOARD,
+            Param { required: false, ..EXPECTED_REVISION },
+            Param { name: "target", required: true, summary: "Board pad, copper UUID or net membership", kind: ParamKind::ConnectivityTarget },
+        ],
+    },
+    Command {
         id: board::via_nets::INSPECT_VIA_CONTACTS,
         title: "Inspect Physical Via Contacts",
         summary: "Report pad contact for selected vias using copper clipped to the Board Outline and the current Ready zone fill, without editing or refilling.",
@@ -8093,6 +8107,7 @@ impl Session {
             | board::plane_zone::APPLY_PLANE_ZONE
             | board::replication::MATCH_BLOCK_TARGETS
             | board::class_rules::ROUTE_RULES
+            | board::connectivity_selection::RESOLVE
             | board::via_nets::INSPECT_VIA_CONTACTS
             | board::circular_guide::INSPECT_GUIDES
             | board::region::INSPECT_REGION
@@ -8615,6 +8630,10 @@ impl Session {
         if id == board::matching_objects::FIND_MATCHING {
             self.validate_project_command(id, params)?;
             return self.matching_objects(params);
+        }
+        if id == board::connectivity_selection::RESOLVE {
+            self.validate_project_command(id, params)?;
+            return self.connectivity_selection(params);
         }
         if id == board::via_nets::INSPECT_VIA_CONTACTS {
             self.validate_project_command(id, params)?;
@@ -9321,6 +9340,7 @@ impl Session {
                     | board::reference_check::CHECK
                     // Reads model bytes only, never copper, so arcs and teardrops never block it.
                     | board::model_states::INSPECT_MODEL_STATES
+                    | board::connectivity_selection::RESOLVE
                     | board::via_nets::INSPECT_VIA_CONTACTS
                     | board::circular_guide::INSPECT_GUIDES
                     | board::fabrication::review::connectivity::CHECK_CONNECTIVITY
@@ -9409,6 +9429,7 @@ impl Session {
                 | board::plane_zone::APPLY_PLANE_ZONE
                 | board::replication::MATCH_BLOCK_TARGETS
                 | board::class_rules::ROUTE_RULES
+                | board::connectivity_selection::RESOLVE
                 | board::via_nets::INSPECT_VIA_CONTACTS
                 | board::circular_guide::INSPECT_GUIDES
                 | board::region::INSPECT_REGION
@@ -9995,6 +10016,9 @@ impl Session {
             }
             board::matching_objects::FIND_MATCHING => {
                 self.matching_objects(params)?;
+            }
+            board::connectivity_selection::RESOLVE => {
+                self.connectivity_selection(params)?;
             }
             board::via_nets::INSPECT_VIA_CONTACTS => {
                 self.inspect_via_contacts(params)?;

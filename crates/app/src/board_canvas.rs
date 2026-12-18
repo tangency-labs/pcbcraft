@@ -168,6 +168,7 @@ pub(super) struct Interaction {
     pub(super) reference_pick: Option<String>,
     pub(super) placement: Option<Placement>,
     pub(super) net_probe: Option<Option<usize>>,
+    pub(super) connected: Option<pcbcraft_engine::board::connectivity_selection::Target>,
     pub(super) dimension: Option<crate::board_dimension::Click>,
 }
 
@@ -894,7 +895,13 @@ pub(super) fn show(
         || live_moving
         || highlighted_net.is_some()
         || state.tracks.route_contact().is_some())
-    .then(|| state.copper_connectivity(project, source, palette.is_some() || style_airwires))
+    .then(|| {
+        state.copper_connectivity(
+            project,
+            source,
+            palette.is_some() || style_airwires || (!project.zones().is_empty() && (requested || highlighted_net.is_some())),
+        )
+    })
     .transpose();
     let connectivity = match connectivity {
         Ok(value) => value,
@@ -922,7 +929,8 @@ pub(super) fn show(
     // then the active fill, active tracks and the remaining pads.
     let dim_inactive = state.dim_inactive_layers();
     let fill_pass = |on_active| crate::board_fills::Pass { active: active_copper, on_active, dim_inactive };
-    crate::board_fills::paint(&context, rect, camera, project, &state.hidden_layers, appearance, palette, fill_pass(false));
+    let zone_painter = if focus.is_some() { &p } else { &context };
+    crate::board_fills::paint(zone_painter, rect, camera, project, &state.hidden_layers, appearance, palette, fill_pass(false), focus);
     // A transform committed in this frame is painted at its new pose. The engine applies it after
     // this pass, so painting the stored pose here would make the footprint spring back for a frame.
     // Tracks on its pads are painted where the move carries them.
@@ -1000,9 +1008,20 @@ pub(super) fn show(
             &mut pad_outlines,
             &mut track_labels,
         );
-        crate::board_fills::paint(&context, rect, camera, project, &state.hidden_layers, appearance, palette, fill_pass(true));
+        crate::board_fills::paint(zone_painter, rect, camera, project, &state.hidden_layers, appearance, palette, fill_pass(true), focus);
     }
-    crate::board_drawing::paint(&context, rect, camera, project, &mut state.zones, state.tracks.width_nm, &state.hidden_layers, appearance, palette);
+    crate::board_drawing::paint(
+        zone_painter,
+        rect,
+        camera,
+        project,
+        &mut state.zones,
+        state.tracks.width_nm,
+        &state.hidden_layers,
+        appearance,
+        palette,
+        focus,
+    );
     let dimensioned = crate::board_drawing::paint(
         &context,
         rect,
@@ -1012,6 +1031,7 @@ pub(super) fn show(
         state.tracks.width_nm,
         &state.hidden_layers,
         appearance,
+        None,
         None,
     );
     if let Some(preview) = outline_preview {
@@ -1341,6 +1361,23 @@ pub(super) fn show(
                     .filter(|(_, selectable)| *selectable)
                     .find_map(|(outline, _)| crate::board_drawing::vertex_menu(outline, project, &state.hidden_layers, pointer, camera, rect, source))
             };
+            use pcbcraft_engine::board::connectivity_selection::Target;
+            let layers = (&state.hidden_layers, &colors);
+            let pad = crate::inspection_selection::pads_at(project, footprints, &hit_bounds, camera, rect, pointer, layers).next();
+            let target = pad
+                .map(|pad| Target::Pad {
+                    footprint: pad.inspect()["footprint"].as_str().unwrap().to_owned(),
+                    pad: pad.inspect()["pad"].as_str().unwrap().to_owned(),
+                })
+                .or_else(|| {
+                    crate::board_tracks::copper_at(pointer, camera, rect, project, layers.0, copper_kinds, state.active_layer.as_deref())
+                        .map(|id| Target::Copper { id })
+                })
+                .or_else(|| {
+                    crate::board_drawing::edge_choices(&state.zones, project, layers.0, pointer, camera, rect).next().map(|id| Target::Copper { id })
+                })
+                .or_else(|| highlighted_net.map(|index| Target::Net { index }));
+            state.connectivity_menu = target.map(|target| (source, target));
             state.ratsnest_menu = None;
             if ratsnest.is_some()
                 && let Ok(connectivity) = state.copper_connectivity(project, Some(source), true)
@@ -1406,6 +1443,13 @@ pub(super) fn show(
                     }
                 }
                 pcbcraft_chrome::menu::separator(ui);
+            }
+            if let Some((owner, target)) = &state.connectivity_menu
+                && *owner == source
+                && MenuItem::new("Select Connected Copper").show(ui)
+            {
+                out.connected = Some(target.clone());
+                return;
             }
             if let Some((owner, target)) = &state.ratsnest_menu
                 && *owner == source
