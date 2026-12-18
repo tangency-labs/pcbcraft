@@ -1560,7 +1560,8 @@ fn tied_plane_refuses_rounded_board_outline_corners() {
 
     let (mut s, layer, _, _) = fixture();
     let board = view(&s).target.board;
-    let outline_id = drawing(&mut s, &STOCK, true);
+    drawing(&mut s, &STOCK, true);
+    let outline_id = view(&s).drawings()[0].id;
 
     let mut args = params(&s, layer, Options::default());
     args["pullback_nm"] = json!(500_000);
