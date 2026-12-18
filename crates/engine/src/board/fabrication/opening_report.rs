@@ -66,15 +66,36 @@ pub(super) fn resolved_openings<'a>(
 }
 
 /// Describe one resolved opening before the Gerber writer snaps coordinates to its grid.
-fn geometry_of(land: &PadLand) -> Value {
-    json!({
+fn geometry_of(land: &PadLand) -> Result<Value, String> {
+    use pcbcraft_geometry::planar::Edge;
+    let mut geometry = json!({
         "shape": land.shape,
         "center": land.center,
         "width_nm": land.size_nm.0,
         "height_nm": land.size_nm.1,
         "corner_radius_nm": land.corner_radius_nm,
         "bounds": land.bounds_points(),
-    })
+    });
+    if let Some(material) = &land.analytic {
+        let edges = |ring: Vec<Edge>| {
+            ring.into_iter()
+                .map(|edge| match edge {
+                    Edge::Line { start_nm } => json!({"start_nm":start_nm}),
+                    Edge::Arc { start_nm, center_nm, radius_nm, sweep_rad } => {
+                        json!({"start_nm":start_nm,"center_nm":center_nm,"radius_nm":radius_nm,"sweep_rad":sweep_rad})
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+        let boundaries = material.regions.boundaries().map_err(|_| "Could not resolve pad opening boundaries.")?;
+        geometry["boundaries"] = Value::Array(
+            boundaries
+                .into_iter()
+                .map(|region| json!({"outer":edges(region.outer),"holes":region.holes.into_iter().map(edges).collect::<Vec<_>>()}))
+                .collect(),
+        );
+    }
+    Ok(geometry)
 }
 
 fn face_feature(stack: Option<&PadStack>, mounting: bool, paste: bool) -> Option<&LayerFeature> {
@@ -112,21 +133,21 @@ struct ProvenanceContext<'a> {
 }
 
 fn resolve_provenance(resolved: &ResolvedOpenings<'_>, paste: bool, ctx: &ProvenanceContext<'_>) -> Provenance {
-    if ctx.copper_land.is_none() {
+    if ctx.copper_land.is_none() && resolved.is_empty() {
         return Provenance { mode: None, source: None, applicable: false };
     }
     let effective_stack = ctx.board_override.or(ctx.default_pad).and_then(|pad| pad.pad_stack.as_deref());
     let default_stack = ctx.default_pad.and_then(|pad| pad.pad_stack.as_deref());
 
+    let feature = face_feature(effective_stack, ctx.mounting, paste);
+    let from_override = ctx.board_override.is_some()
+        && (feature != face_feature(default_stack, ctx.mounting, paste)
+            || face_windows(effective_stack, ctx.mounting, paste) != face_windows(default_stack, ctx.mounting, paste));
     if matches!(resolved, ResolvedOpenings::Windows(_)) {
-        let from_override =
-            ctx.board_override.is_some() && face_windows(effective_stack, ctx.mounting, true) != face_windows(default_stack, ctx.mounting, true);
         return Provenance { mode: Some("windows"), source: Some(if from_override { "board_override" } else { "pad_stack" }), applicable: true };
     }
 
-    if let Some(feature) = face_feature(effective_stack, ctx.mounting, paste) {
-        let from_override =
-            ctx.board_override.is_some() && face_feature(effective_stack, ctx.mounting, paste) != face_feature(default_stack, ctx.mounting, paste);
+    if let Some(feature) = feature {
         let mode = match (feature, resolved) {
             (LayerFeature::Omitted, _) | (_, ResolvedOpenings::Empty) => "omitted",
             (LayerFeature::Shape { .. }, _) => "shape",
@@ -155,10 +176,17 @@ fn resolve_provenance(resolved: &ResolvedOpenings<'_>, paste: bool, ctx: &Proven
             pad_process.mask_margin_nm.is_some()
         };
         let mode = if resolved.is_empty() { "omitted" } else { "expansion" };
-        return Provenance { mode: Some(mode), source: Some(if from_pad { "pad_process" } else { "footprint_process" }), applicable: true };
+        let source = if from_override {
+            "board_override"
+        } else if from_pad {
+            "pad_process"
+        } else {
+            "footprint_process"
+        };
+        return Provenance { mode: Some(mode), source: Some(source), applicable: true };
     }
 
-    Provenance { mode: Some("default"), source: Some("default"), applicable: true }
+    Provenance { mode: Some("default"), source: Some(if from_override { "board_override" } else { "default" }), applicable: true }
 }
 
 /// Summarize one face's resolved openings (0, 1, or 2–64 elements) and exact total area.
@@ -167,7 +195,7 @@ fn summarize(provenance: Provenance, resolved: &ResolvedOpenings<'_>) -> Result<
     let mut openings = Vec::with_capacity(resolved.lands().len());
     for land in resolved.lands() {
         total = total.checked_add(Area::of(land)?)?;
-        openings.push(geometry_of(land));
+        openings.push(geometry_of(land)?);
     }
     Ok((
         json!({
@@ -242,6 +270,10 @@ impl Session {
                 .map(|land| Area::of(land).and_then(|copper| paste_area.coverage_ppm(copper)))
                 .transpose()
                 .map_err(CommandError::Unavailable)?
+                .map(|ppm| match u64::try_from(ppm) {
+                    Ok(value) => Value::from(value),
+                    Err(_) => json!({"status":"overflow","decimal":ppm.to_string()}),
+                })
         } else {
             None
         };
@@ -293,6 +325,75 @@ mod tests {
         let board = s.project().unwrap().board_target().unwrap();
         let footprint = s.project().unwrap().board_view(board).unwrap().footprint_ids().next().unwrap().to_owned();
         (s, board.board, footprint)
+    }
+
+    fn square(size: i64, x_nm: i64) -> OffsetLand {
+        OffsetLand {
+            geometry: LandGeometry { width_nm: size, height_nm: size, rotation: 0, shape: PadShape::Rectangle, corner_radius_nm: 0 },
+            offset: Point { x_nm, y_nm: 0 },
+        }
+    }
+
+    #[test]
+    fn oversized_coverage_preserves_geometry_and_copperless_shapes_keep_provenance() {
+        let mut definition = (*basic_components("resistor-0402").unwrap()).clone();
+        definition.library = "coverage-fixture".into();
+        definition.id = "tiny-land".into();
+        definition.format = crate::board::definition::LAYER_PADSTACK_FORMAT.into();
+        let pad = &mut definition.pads[0];
+        pad.width_nm = 10;
+        pad.height_nm = 10;
+        pad.shape = PadShape::Rectangle;
+        pad.corner_radius_nm = 0;
+        pad.pad_stack = Some(Box::new(PadStack {
+            mounting_paste: Some(LayerFeature::Shape { land: square(50_000_000, 0) }),
+            opposite_mask: Some(LayerFeature::Shape { land: square(500_000, 0) }),
+            opposite_paste: Some(LayerFeature::Shape { land: square(400_000, 0) }),
+            ..PadStack::default()
+        }));
+        let (mut s, board, footprint) = session_with_definition(definition, 2);
+        let mut inspect = |side: &str| {
+            s.execute(INSPECT_PAD_OPENINGS, &json!({"board":board,"target":{"footprint":footprint,"pad":"1"},"side":side})).unwrap()["openings"]
+                .clone()
+        };
+        let front = inspect("front");
+        assert_eq!(front["mask"]["area_nm2"], 100);
+        assert_eq!(front["paste"]["area_nm2"], 2_500_000_000_000_000u64);
+        assert_eq!(front["paste_coverage_ppm"], json!({"status":"overflow","decimal":"25000000000000000000"}));
+        let back = inspect("back");
+        for kind in ["mask", "paste"] {
+            assert_eq!(back[kind]["mode"], "shape");
+            assert_eq!(back[kind]["source"], "pad_stack");
+            assert_eq!(back[kind]["openings"][0]["shape"], "rectangle");
+        }
+        assert!(back["paste_coverage_ppm"].is_null());
+    }
+
+    #[test]
+    fn board_removing_omission_or_windows_restores_default_paste() {
+        let mut definition = (*basic_components("resistor-0402").unwrap()).clone();
+        definition.library = "removal-fixture".into();
+        definition.id = "restore-paste".into();
+        definition.format = crate::board::definition::WINDOWED_PASTE_FORMAT.into();
+        definition.pads[0].pad_stack = Some(Box::new(PadStack { mounting_paste: Some(LayerFeature::Omitted), ..PadStack::default() }));
+        definition.pads[1].pad_stack =
+            Some(Box::new(PadStack { mounting_paste_openings: vec![square(100_000, -100_000), square(100_000, 100_000)], ..PadStack::default() }));
+        let (mut s, board, footprint) = session_with_definition(definition.clone(), 2);
+        for mut pad in definition.pads {
+            pad.pad_stack = None;
+            s.apply(
+                crate::board::padstack::SET_PAD_PROPERTIES,
+                &json!({"board":board,"footprint":footprint,"pad":pad.number,"properties":pad,"expected_revision":s.revision()}),
+            )
+            .unwrap();
+            let result =
+                s.execute(INSPECT_PAD_OPENINGS, &json!({"board":board,"target":{"footprint":footprint,"pad":pad.number},"side":"front"})).unwrap();
+            let report = &result["openings"];
+            assert_eq!(report["paste"]["mode"], "default");
+            assert_eq!(report["paste"]["source"], "board_override");
+            assert_eq!(report["mask"]["source"], "default");
+            assert_eq!(report["paste_coverage_ppm"], 1_000_000);
+        }
     }
 
     #[test]
