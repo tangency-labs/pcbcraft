@@ -161,13 +161,12 @@ impl PcbApp {
             crate::component_table::click(&mut table.selected, &mut table.anchor, &keys, index, modifiers);
         }
         if export {
-            let directory = self.files.project_directory(&self.session).map(std::path::Path::to_owned);
-            table.error = project
-                .variant_matrix_csv()
+            let command = pcbcraft_engine::EXPORT_VARIANT_MATRIX;
+            table.error = self
+                .session
+                .execute(command, &json!({}))
                 .map_err(|error| error.to_string())
-                .and_then(|csv| {
-                    self.fabrication_exports.start_file(ctx, crate::board_outputs::Kind::Matrix, "Variants.csv".into(), csv.into_bytes(), directory)
-                })
+                .and_then(|reply| self.save_searched_file(ctx, command, &reply))
                 .err();
         }
         let name = table.name.trim().to_owned();

@@ -2748,12 +2748,7 @@ impl PcbApp {
                         }
                     }
                     if let Some(project) = snapshot.as_deref() {
-                        let canvas = ui.available_rect_before_wrap();
-                        let paint_variant = |ui: &Ui, view: &editor_view::EditorView| {
-                            schematic_canvas::variant_preview::paint(ui, canvas, project, &view.camera, &view.schematic.variant_preview);
-                        };
                         if self.schematic_clipboard_canvas(ui, project, &label, input_enabled) {
-                            paint_variant(ui, &self.views.active);
                             return None;
                         }
                         let highlight = self.views.schematic_paint_highlight(self.views.active.id(), &self.session);
@@ -2819,7 +2814,6 @@ impl PcbApp {
                             flow.paint(ui, project, &self.views.active.camera, flow_rect, self.session.revision());
                         }
                         self.show_inline_text(ui, project);
-                        paint_variant(ui, &self.views.active);
                         #[cfg(not(target_arch = "wasm32"))]
                         self.commit_simulation_setup(project);
                         return click;

@@ -711,7 +711,11 @@ impl EditorViews {
                     view.schematic.selected_hierarchy = None;
                     view.schematic.selected_bus = None;
                     view.schematic.selected_leg = None;
-                    view.camera.reveal_selection(&current, &local, &[]);
+                    // Frame a real unit after layout, not empty space between distant units.
+                    if let Some(id) = local.symbols.iter().next() {
+                        let bounds = view.camera.selection_bounds(&current, &Selection::one_symbol(id.clone()));
+                        view.camera.request_frame(bounds);
+                    }
                     view.schematic.selection = local;
                 }
                 Some(DocumentTarget::Board(target)) => {
@@ -2309,6 +2313,13 @@ impl PcbApp {
                             }
                         });
                     });
+                }
+                if let Some(view) = self.views.view(id)
+                    && view.workspace == Workspace::Schematic
+                    && !view.schematic.variant_preview.is_empty()
+                    && let Some(project) = view.snapshot(&self.session)
+                {
+                    schematic_canvas::variant_preview::paint(ui, canvas, uncovered, &project, &view.camera, &view.schematic.variant_preview);
                 }
                 if let Some(bar) = &navigation
                     && let Some(view) = self.views.view(id)

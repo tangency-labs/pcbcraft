@@ -30488,6 +30488,14 @@
         "type": "object"
       }
     },
+    "project.export_variant_matrix": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {},
+        "required": [],
+        "type": "object"
+      }
+    },
     "project.import_kicad_schematic": {
       "params": {
         "additionalProperties": false,

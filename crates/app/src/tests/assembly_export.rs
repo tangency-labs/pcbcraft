@@ -231,6 +231,8 @@ fn variant_matrix_navigation_and_preview_are_read_only() {
     let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
     let revision = h.state().session.revision();
     let csv = h.state().session.project().unwrap().variant_matrix_csv().unwrap();
+    let matrix = command(&mut h, pcbcraft_engine::EXPORT_VARIANT_MATRIX, json!({})).unwrap();
+    assert_eq!(matrix["file"], json!({"name":"Variants.csv","encoding":"utf-8","contents":csv}));
     assert!(csv.contains("\"Full, edition\""));
     assert!(csv.contains("Not fitted") && csv.contains("Fitted (Base)"));
     let outputs = |h: &mut Harness<'_, PcbApp>| {
@@ -259,6 +261,22 @@ fn variant_matrix_navigation_and_preview_are_read_only() {
     let painted =
         |h: &Harness<'_, PcbApp>, label: &str| h.output().shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == label));
     assert!(painted(&h, "Variant preview: Lite") && painted(&h, "Not fitted"));
+    let schematic = h.state().views.active.id();
+    h.state_mut().activate_editor(&ctx, board);
+    h.run();
+    assert_eq!(h.state().views.active.id(), board);
+    assert!(painted(&h, "Variant preview: Lite") && painted(&h, "Not fitted"));
+    assert!(h.state().views.active.schematic.variant_preview.is_empty());
+    h.state_mut().activate_editor(&ctx, schematic);
+    h.state_mut().browser.open = true;
+    h.run();
+    let browser = h.state().browser.rect();
+    assert!(browser.is_positive());
+    let badge = h.output().shapes.iter().find_map(|shape| match &shape.shape {
+        egui::Shape::Text(t) if t.galley.text() == "Variant preview: Lite" => Some(egui::Rect::from_min_size(t.pos, t.galley.size()).expand(3.)),
+        _ => None,
+    });
+    assert!(!browser.intersects(badge.unwrap()));
     assert_eq!(outputs(&mut h), expected);
     assert_eq!(h.state().session.project().unwrap().variant_matrix_csv().unwrap(), csv);
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);

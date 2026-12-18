@@ -10,6 +10,18 @@ pub struct Matrix {
     pub rows: Vec<(String, Vec<String>)>,
 }
 
+/// Export the complete assembly comparison as a CSV file.
+pub const EXPORT_VARIANT_MATRIX: &str = "project.export_variant_matrix";
+
+impl crate::Session {
+    /// Return one UTF-8 file, refusing a closed project or any stale build.
+    pub(crate) fn export_variant_matrix(&self) -> Result<serde_json::Value, crate::CommandError> {
+        let contents = self.open_project()?.variant_matrix_csv()?;
+        Ok(json!({"revision":self.revision(),"file":{"name":"Variants.csv","encoding":"utf-8","contents":contents}}))
+    }
+}
+
+/// Display the effective population, independent of output exclusions.
 fn fitted(value: bool) -> &'static str {
     if value { "Fitted" } else { "Not fitted" }
 }
@@ -45,7 +57,15 @@ impl Project {
                     cell.push_str(" (Base)");
                 }
                 if let Some(fields) = build.overrides.get(&part.ordinal) {
-                    for (name, value) in fields.iter() {
+                    for (id, value) in fields.iter() {
+                        let name = match id.as_str() {
+                            "value" => "Value",
+                            key => crate::schematic::fields::STANDARD
+                                .iter()
+                                .find_map(|&(field, label)| (key == field).then_some(label))
+                                .or_else(|| part.metadata.fields.get(key).map(|field| field.name.as_str()))
+                                .unwrap_or(key),
+                        };
                         cell.push_str(&format!("; {name}={value}"));
                     }
                 }
