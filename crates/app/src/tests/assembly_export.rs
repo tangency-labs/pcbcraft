@@ -571,6 +571,104 @@ fn bom_export_applies_the_chosen_assembly_profile() {
     assert_eq!(captured(&h).1, corrected);
 }
 
+/// Opening a project with two placed R5s keeps native save and duplicate repair available, while
+/// both the editor BOM/assembly export flow and live MCP refuse naming R5 before repair and
+/// succeed with distinct references afterward.
+#[test]
+fn assembly_export_refuses_duplicate_references_before_repair_and_succeeds_after() {
+    let mut base = pcbcraft_engine::Session::default();
+    base.apply("project.new", &json!({"create_board":true})).unwrap();
+    let package = base.project().unwrap().footprint_catalog().into_iter().find(|definition| definition.id == "resistor-0402").unwrap();
+    for (index, (reference, board_x)) in [("R5", 2_000_000_i64), ("R6", 8_000_000_i64)].into_iter().enumerate() {
+        let rev = base.revision();
+        base.apply(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm":index as i64 * 10_000_000,"y_nm":0,"expected_revision":rev})).unwrap();
+        let symbol = base.project().unwrap().symbols().last().unwrap().id();
+        let rev = base.revision();
+        base.apply(pcbcraft_engine::SET_SYMBOL_FIELDS, &json!({"symbol":symbol,"reference":reference,"value":"10k","expected_revision":rev}))
+            .unwrap();
+        let component = base.project().unwrap().symbols().last().unwrap().component_id();
+        let rev = base.revision();
+        base.apply(
+            pcbcraft_engine::ASSIGN_FOOTPRINT,
+            &json!({"component":component,"library":package.library,"definition":package.id,
+                "definition_revision":package.revision,"mapping":{"1":"1","2":"2"},"expected_revision":rev}),
+        )
+        .unwrap();
+        let preview =
+            base.execute(pcbcraft_engine::PREVIEW_UPDATE, &json!({"expected_revision":base.revision()})).unwrap()["board_update_preview"].clone();
+        base.apply(pcbcraft_engine::APPLY_UPDATE, &json!({"plan_token":preview["plan_token"],"expected_revision":base.revision()})).unwrap();
+        let rev = base.revision();
+        base.apply(pcbcraft_engine::PLACE_ASSIGNED_FOOTPRINT, &json!({"component":component,"x_nm":board_x,"y_nm":0,"expected_revision":rev}))
+            .unwrap();
+    }
+    let mut docs = encode_documents(base.snapshot().unwrap()).unwrap();
+    let mut entry: Value = serde_json::from_slice(&docs[pcbcraft_engine::persistence::ENTRY_POINT]).unwrap();
+    entry["components"][1]["reference"] = json!("R5");
+    docs.insert(pcbcraft_engine::persistence::ENTRY_POINT.into(), serde_json::to_vec(&entry).unwrap());
+    let loaded = pcbcraft_engine::persistence::decode_documents(&docs).unwrap();
+
+    let mut h = harness();
+    h.set_size(egui::vec2(1400.0, 900.0));
+    {
+        let app = h.state_mut();
+        app.home = false;
+        app.browser.open = false;
+        app.session.open_snapshot(loaded);
+        app.views.sync(&app.session);
+    }
+    let ctx = h.ctx.clone();
+    h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    h.state_mut().automation.observing = true;
+    h.run();
+
+    // Native save still succeeds before repair.
+    let saved_before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let reopened_before = pcbcraft_engine::persistence::decode_documents(&saved_before).unwrap();
+    assert_eq!(reopened_before.duplicate_references().len(), 1);
+
+    // Live MCP refuses assembly and grouped BOM export before repair, naming R5.
+    let mcp_err = command(&mut h, EXPORT_ASSEMBLY, json!({})).unwrap_err();
+    assert!(mcp_err.contains("R5"), "{mcp_err}");
+    let bom_err = command(&mut h, pcbcraft_engine::EXPORT_BOM, json!({"format":"csv","grouped":true})).unwrap_err();
+    assert!(bom_err.contains("R5"), "{bom_err}");
+
+    // Editor BOM dialog shows the refusal, disables BOM file export, and refuses the assembly ZIP.
+    click_tab(&mut h, "Analyze");
+    live_click(&mut h, "toolbar:Reports:BOM");
+    assert!(matches!(h.state().dialog, Dialog::Bom(_)), "{:?}", h.state().dialog);
+    assert!(
+        h.query_by_label_contains("Duplicate references in the selected output: R5").is_some(),
+        "the BOM dialog shows the duplicate-reference refusal"
+    );
+    assert!(h.get_by_label("Export file").accesskit_node().is_disabled());
+    live_click(&mut h, "dialog:bom:assembly");
+    assert!(h.state().fabrication_exports.captured.is_none());
+    assert!(h.state().message.as_deref().is_some_and(|message| message.contains("R5")), "{:?}", h.state().message);
+    h.state_mut().message = None;
+    live_click(&mut h, "dialog:bom:close");
+
+    // Repair duplicates through the editor's duplicate notice (Reset duplicates only).
+    click(&mut h, "Repair duplicates…");
+    click(&mut h, "Annotate");
+    click(&mut h, "Close");
+    assert!(h.state().session.project().unwrap().duplicate_references().is_empty());
+
+    // After repair, both live MCP and the editor BOM/assembly exports succeed with distinct references.
+    let mcp_after = command(&mut h, EXPORT_ASSEMBLY, json!({})).unwrap();
+    let files = mcp_after["assembly"]["files"].as_array().unwrap();
+    let grouped = files.iter().find(|file| file["name"].as_str().unwrap().ends_with("-BOM_Grouped.csv")).unwrap()["contents"].as_str().unwrap();
+    let placement = files.iter().find(|file| file["name"].as_str().unwrap().ends_with("-Placement.csv")).unwrap()["contents"].as_str().unwrap();
+    assert!(!grouped.contains("R5,R5") && grouped.contains("\"R1,R5\""), "{grouped}");
+    assert!(placement.contains("R1,10k,") && placement.contains("R5,10k,"), "{placement}");
+    let expected = mcp_archive(&mut h);
+
+    live_click(&mut h, "toolbar:Reports:BOM");
+    assert!(!h.get_by_label("Export file").accesskit_node().is_disabled());
+    live_click(&mut h, "dialog:bom:assembly");
+    assert_eq!(h.state().message, None);
+    assert_eq!(captured(&h).1, expected);
+}
+
 /// **Problems** in the BOM table lists what `project.check_bom` finds, each rule can be switched
 /// off, required fields are checked by name, and choosing a problem selects its part.
 #[test]
