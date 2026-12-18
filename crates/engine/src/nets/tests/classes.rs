@@ -1,4 +1,5 @@
 //! Classification acceptance exercises the existing net/command fixtures and native codecs.
+mod candidates;
 use super::*;
 use crate::{
     net_classes,
