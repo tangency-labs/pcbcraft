@@ -163,6 +163,7 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
         let id = command.id;
         // These are independent expectations, not derived from the production access policy.
         let params = match id {
+            board::height::CHECK_HEIGHTS => json!({"board":board,"max_nm":2_000_000,"heights":{}}),
             netlist::EXPORT_BOARD_NETLIST
             | CHECK_ASSEMBLY
             | board::fill::INSPECT_FILL
@@ -197,6 +198,8 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             | netlist::EXPORT_NETLIST
             | CHECK_DESIGN
             | net_classes::INSPECT
+            | design_rules::INSPECT
+            | design_rules::KINDS
             | nets::INSPECT_CLASSES
             | nets::SHEET_OVERVIEW
             | part_groups::INSPECT

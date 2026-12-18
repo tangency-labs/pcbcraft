@@ -8,6 +8,7 @@ use std::io::Read as _;
 
 mod circular;
 mod hole_tolerance;
+mod outline_arcs;
 
 /// Two identical lands exercise aperture reuse as their placement rotates and flips.
 fn aperture_fixture(shape: PadShape, width: i64, height: i64, pad_rotation: u16, rotation: u16, bottom: bool) -> Session {
@@ -903,7 +904,7 @@ struct ReadAperture {
 }
 
 /// One decoded Gerber arc in the file's Y-up frame.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ReadArc {
     start: Point,
     end: Point,

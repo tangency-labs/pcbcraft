@@ -3,7 +3,7 @@
 use crate::{
     CANCEL_BOARD_SETUP_PREVIEW, CANCEL_UPDATE, CHECK_ASSEMBLY, CHECK_DESIGN, CommandError, EXPORT_ASSEMBLY, EXPORT_FABRICATION, INSPECT_JUNCTION,
     INSPECT_LAYER_GROUPS, INSPECT_PAD_OPENINGS, PREVIEW_ASSEMBLY_PROFILE, PREVIEW_BOARD_SETUP, PREVIEW_UPDATE, Session, annotation, board, clipboard,
-    clipboard_text, command, erc,
+    clipboard_text, command, design_rules, erc,
     library::{check, sources},
     net_classes, netlist, nets, no_connect, parameters, part_groups, part_instances, sheet_split, sheets,
 };
@@ -127,6 +127,7 @@ pub fn is_read_command(id: &str) -> bool {
             | board::reference_check::CHECK
             | board::plane_zone::PREVIEW_PLANE_ZONE
             | CHECK_ASSEMBLY
+            | board::height::CHECK_HEIGHTS
             | board::drc::capability::CHECK_CAPABILITY
             | EXPORT_FABRICATION
             | INSPECT_PAD_OPENINGS
@@ -141,6 +142,8 @@ pub fn is_read_command(id: &str) -> bool {
             | crate::CHECK_BOM
             | crate::COMPARE_BOM
             | net_classes::INSPECT
+            | design_rules::INSPECT
+            | design_rules::KINDS
             | net_classes::RESOLVE
             | nets::INSPECT_CLASSES
             | nets::FIND_CLASS_CANDIDATES
