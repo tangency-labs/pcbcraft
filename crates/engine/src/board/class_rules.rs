@@ -422,7 +422,16 @@ impl NetRules {
             let policy = result.resolve_ids(project, &ids)?.ok_or_else(|| CommandError::InvalidParams("Missing net rule policy.".into()))?;
             result.clearances.insert(member, (policy.clearance_nm()?, policy.resolution.classes));
         }
+        // Unassigned classes cannot occur on a probe or obstacle in this projection.
+        if result.has_pairs() {
+            let active: BTreeSet<_> = result.clearances.values().flat_map(|entry| entry.1.iter().copied()).collect();
+            std::sync::Arc::make_mut(&mut result.pairs.0).retain(|(a, b), _| active.contains(a) && active.contains(b));
+        }
         Ok(Some(result))
+    }
+
+    pub(super) fn has_pairs(&self) -> bool {
+        !self.pairs.0.is_empty()
     }
 
     /// Resolve only spacing for probe/overlay memberships without recomputing all dimensions.
@@ -440,7 +449,7 @@ impl NetRules {
 
     pub(super) fn between(&self, left: &[usize], right: &[usize]) -> i64 {
         let mut floor = self.clearance(left).max(self.clearance(right));
-        if !self.pairs.0.is_empty() {
+        if self.has_pairs() {
             for (_, a) in left.iter().filter_map(|member| self.clearances.get(member)) {
                 for (_, b) in right.iter().filter_map(|member| self.clearances.get(member)) {
                     floor = self.pairs.between(a, b, floor);
@@ -458,7 +467,11 @@ impl NetRules {
     /// Free at most `budget` captured memberships, returning the unused budget. A long-running
     /// job calls this after its last query, so finishing it releases no whole table at once.
     pub(super) fn release(&mut self, mut budget: usize) -> usize {
-        while budget > 0 && (self.by_membership.pop_first().is_some() || self.clearances.pop_first().is_some()) {
+        while budget > 0
+            && (self.by_membership.pop_first().is_some()
+                || self.clearances.pop_first().is_some()
+                || std::sync::Arc::get_mut(&mut self.pairs.0).is_some_and(|pairs| pairs.pop_first().is_some()))
+        {
             budget -= 1;
         }
         budget

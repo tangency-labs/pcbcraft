@@ -607,6 +607,26 @@ fn pending_board_split_refuses_selection_assignment() {
     assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
 }
 
+/// Pair-only classes must not take the empty-class shortcut in track preparation.
+#[test]
+fn class_pair_spacing_survives_track_preparation_without_unary_rules() {
+    let mut s = routed_fixture();
+    let a = class(&mut s, "A", json!({}));
+    let b = class(&mut s, "B", json!({}));
+    assign(&mut s, 0, "1", &[a]);
+    assign(&mut s, 1, "2", &[b]);
+    apply(&mut s, net_classes::UPDATE, json!({"class":a,"name":"A","rules":{},"clearance_to":{(b.to_string()):6_000_000}}));
+    let (name, at) = pad(&s, 0, "1");
+    let end = Point { y_nm: at.y_nm + 2_000_000, ..at };
+    let params = json!({"board":view(&s).target.board,"layer":copper_layers(&s)[0],"points":[at,end],"expected_revision":s.revision()});
+    let mut job = s.prepare_copper_edit(crate::ADD_TRACKS, &params).unwrap();
+    while !job.step(7) {}
+    let edit = job.take_result().unwrap().unwrap();
+    let context = edit.class_rules().unwrap();
+    assert_eq!(context.rules_for(&name).unwrap().resolution.classes, [a]);
+    assert_eq!(context.max_clearance(200_000), 6_000_000);
+}
+
 /// Two isolated, explicitly assigned vias give exact integer gaps independently of pad shapes.
 #[test]
 fn class_pair_spacing_agrees_for_routes_queries_and_checks() {
