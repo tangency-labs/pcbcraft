@@ -66,6 +66,25 @@ fn read_only_session_reviews_pair_suggestions() {
     assert_eq!(encode_documents(reader.snapshot().unwrap()).unwrap(), documents);
 }
 
+#[test]
+fn proposal_resolves_global_names_on_the_declaring_page() {
+    let (mut session, _) = circuit(0, false);
+    let root = session.project().unwrap().sheet_target();
+    apply(&mut session, crate::sheets::CREATE_SHEET, json!({"name":"Second sheet"}));
+    let other = session.project().unwrap().sheets().nth(1).unwrap().target;
+    for (sheet, names) in [(root, ["SER_${#}_P", "CLK_2_P", "${UNKNOWN}_P"]), (other, ["SER_${#}_N", "CLK_${#}_N", "${UNKNOWN}_N"])] {
+        for (i, name) in names.into_iter().enumerate() {
+            apply(&mut session, net_labels::ADD, json!({"sheet":sheet.id(),"name":name,"style":"global","x_nm":i*2_540_000,"y_nm":0}));
+        }
+    }
+    let report = session.execute(PROPOSE_PAIRS, &json!({"expected_revision":session.revision()})).unwrap();
+    let pairs = report["pair_proposal"]["pairs"].as_array().unwrap();
+    assert_eq!(pairs.iter().map(|row| row["name"].as_str().unwrap()).collect::<Vec<_>>(), ["${UNKNOWN}", "CLK_2"]);
+    let skipped = report["pair_proposal"]["skipped"].as_array().unwrap();
+    assert_eq!(skipped.iter().map(|row| row["name"].as_str().unwrap()).collect::<Vec<_>>(), ["SER_1_P", "SER_2_N"]);
+    assert!(skipped.iter().all(|row| row["reason"] == "missing_partner"));
+}
+
 /// Local declarations match within an occurrence. A redundant local spelling on a global
 /// net does not suppress its unique global partner or hide a distinct local competitor.
 #[test]

@@ -226,9 +226,9 @@ impl ReviewState {
                         (Some(id), _) if owned.contains(&id) => PairSkipReason::AlreadyPaired,
                         (None, _) => PairSkipReason::NeedsPersistentId,
                         _ if found.ambiguous => PairSkipReason::AmbiguousMatch,
+                        (Some(_), Some(partner)) if partner_ambiguous(partner) => PairSkipReason::AmbiguousMatch,
                         _ if !valid_text(&hit.stem) => PairSkipReason::InvalidPairName,
                         (_, None) => PairSkipReason::MissingPartner,
-                        (Some(_), Some(partner)) if partner_ambiguous(partner) => PairSkipReason::AmbiguousMatch,
                         (Some(_), Some(partner)) if partner_id(partner).is_none() => PairSkipReason::PartnerNeedsPersistentId,
                         (Some(_), Some(partner)) if partner_id(partner).is_some_and(|id| owned.contains(&id)) => PairSkipReason::PartnerAlreadyPaired,
                         (Some(id), Some(partner)) => {
@@ -393,6 +393,7 @@ impl PairProposalJob {
                 }
                 ProposalPhase::CollectNames { graph, ids, owned, mut names, mut sheet_index, mut substep, mut item_index } => {
                     let mut finished = false;
+                    let mut declaring = crate::Project::clone(project);
                     while remaining > 0 {
                         remaining -= 1;
                         self.visited += 1;
@@ -401,10 +402,11 @@ impl PairProposalJob {
                             break;
                         };
                         let target = SheetTarget { project: project.id, sheet: sheet.sheet_id };
+                        declaring.sheet_index = sheet_index;
                         let local = Namespace::Local(project.occurrence_id(sheet));
                         let mut add = |endpoint, namespace, name: &str| {
                             if let Some(found) = graph.endpoint_network(target, endpoint).and_then(|index| names.get_mut(index)) {
-                                found.insert((namespace, name.to_owned()));
+                                found.insert((namespace, declaring.resolved_net_name(name).into_owned()));
                             }
                         };
                         match substep {
@@ -598,6 +600,19 @@ mod tests {
             assert_eq!(report.pairs.len(), 1);
             assert_eq!(Some(report.pairs[0].positive), ids[0]);
             assert_eq!(Some(report.pairs[0].negative), ids[1]);
+        }
+    }
+
+    #[test]
+    fn partner_ambiguity_precedes_empty_stem() {
+        let ids = [Some(Uuid::from_u128(1)), Some(Uuid::from_u128(2))];
+        for (negative, expected) in [(vec!["_N", "ALT_N"], PairSkipReason::AmbiguousMatch), (vec!["_N"], PairSkipReason::InvalidPairName)] {
+            let rows = [named_network(1, &["_P"]), named_network(2, &negative)];
+            let names: Vec<ScopedNames> = rows.iter().map(|row| row.names.iter().map(|name| (Namespace::Global, name.clone())).collect()).collect();
+            let report = review(&rows, &names, &ids, &BTreeSet::new(), None).unwrap();
+            assert!(report.pairs.is_empty());
+            assert_eq!(report.skipped.len(), 2);
+            assert!(report.skipped.iter().all(|row| row.reason == expected));
         }
     }
 
