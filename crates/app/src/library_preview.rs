@@ -147,7 +147,12 @@ fn footprint_projection(rect: egui::Rect, definition: &FootprintDefinition, path
 
 /// Draw the pinned physical geometry and return the projection for any selection overlay.
 fn paint_footprint(painter: &egui::Painter, rect: egui::Rect, definition: &FootprintDefinition, zoom: f32, pan: egui::Vec2) -> FootprintProjection {
-    let paths: Vec<_> = user_artwork::paths(&definition.layer_artwork, &definition.fields, None, |_| true).map(|(_, path)| path).collect();
+    let mut artwork = std::borrow::Cow::Borrowed(definition.layer_artwork.as_slice());
+    let mut fields = std::borrow::Cow::Borrowed(definition.fields.as_slice());
+    if definition.source.kind == "kicad-board" && definition.library.starts_with("kicad-") {
+        pcbcraft_engine::library::sources::inventory::upright_import_labels(artwork.to_mut(), fields.to_mut());
+    }
+    let paths: Vec<_> = user_artwork::paths(&artwork, &fields, None, |_| true).map(|(_, path)| path).collect();
     let projection = footprint_projection(rect, definition, &paths, zoom, pan);
     let scale = projection.scale;
     let at = |point| projection.at(point);
@@ -355,7 +360,7 @@ mod tests {
         definition.graphics.clear();
         definition.artwork.clear();
         let center = Point { x_nm: 8_000_000, y_nm: 0 };
-        definition.non_plated_holes.push(CircularNpth { center, diameter_nm: 4_000_000, machining: Vec::new() });
+        definition.non_plated_holes.push(CircularNpth { center, diameter_nm: 4_000_000, machining: Vec::new(), finished_hole: None });
         let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(200., 200.));
         let projection = footprint_projection(rect, &definition, &[], 1., egui::Vec2::ZERO);
         let edge = projection.at(center).x + 2_000_000. * projection.scale;
