@@ -185,7 +185,7 @@ fn finding_text(finding: &Value) -> String {
     };
     let text = |field| subject[field].as_str().unwrap_or_default();
     let target = if subject["kind"] == "hole" {
-        format!("{} · hole {}", identity("footprint"), subject["hole"])
+        format!("{} · hole {} · pad {}", identity("footprint"), subject["hole"], text("number"))
     } else if subject["footprint"].is_object() {
         subject["number"].as_str().map_or_else(|| identity("footprint"), |number| format!("{} · pad {number}", identity("footprint")))
     } else if subject["symbol"].is_object() {
@@ -448,14 +448,14 @@ mod tests {
         let hole = json!({
             "rule": "hole.annular_ring.non_plated",
             "severity": "warning",
-            "subject": {"kind":"hole","footprint":fp,"hole":2,"source":src},
+            "subject": {"kind":"hole","footprint":fp,"hole":2,"number":"4","source":src},
             "measured": {"value":100_000,"unit":"nm"},
             "limit": {"value":150_000,"unit":"nm","comparator":"min"},
             "basis": {"kind":"standard","doc":"IPC-2221A","edition":"2003","clause":"9.1.2","table":"9-2","condition":"external layer, unsupported (non-plated) hole"}
         });
         assert_eq!(
             finding_text(&hole),
-            "warning · hole.annular_ring.non_plated: acme/fp r1 · hole 2 (0.100 mm, min 0.150 mm · IPC-2221A 9.1.2 Table 9-2)"
+            "warning · hole.annular_ring.non_plated: acme/fp r1 · hole 2 · pad 4 (0.100 mm, min 0.150 mm · IPC-2221A 9.1.2 Table 9-2)"
         );
         let paste = json!({
             "rule": "pad.paste.area_ratio",

@@ -2412,6 +2412,7 @@ fn ring_around_a_non_plated_hole_follows_land_rotation() {
     assert_eq!(measured(&report, RuleId::HoleAnnularRingNonPlated), [(first.to_string(), 100_000), (third.to_string(), 100_000)]);
     let finding = report.findings().iter().find(|finding| finding.rule == RuleId::HoleAnnularRingNonPlated).unwrap();
     assert_eq!(finding.limit, Limit { value: 150_000, unit: Unit::Nm, comparator: Comparator::Min });
+    assert!(matches!(&finding.subject, Subject::Hole { number, .. } if number == "4"));
     assert_eq!(finding.occurrences.len(), 1, "the finding names the land around the hole");
     assert!(matches!(finding.basis, Basis::Standard { doc: "IPC-2221A", clause: "9.1.2", table: Some("9-2"), .. }));
     assert_eq!(report.findings().len(), 2, "no other rule fires: {:?}", report.findings());

@@ -582,7 +582,7 @@ the authored footprint: reordering holes can change which measurement is listed
 first. Each finding has `rule`, its `severity` in this run, a
 `subject` (`kind` is `footprint`, `pad`, `terminal`, `package_pad`, `hole` or `contact`, with its exact
 footprint, part or symbol reference and a `source` whose `kind` is `document` with its
-`path`, `draft` or `catalog`; a `hole` has its authored index; a `contact` also has the symbol `unit`, the shared
+`path`, `draft` or `catalog`; a `hole` has its authored index and the surrounding pad `number`; a `contact` also has the symbol `unit`, the shared
 position `at_nm` and the `terminals` there, each with its pin number `terminal`, its
 `name` (or null) and its `electrical_type`),
 the authored pad `occurrences` it involves (`index` and 1-based `ordinal`), the

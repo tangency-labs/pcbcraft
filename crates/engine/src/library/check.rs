@@ -474,7 +474,7 @@ pub enum Subject {
     Pad { footprint: Reference, number: String, source: CaptureSource },
     Terminal { part: Reference, package: String, terminal: String, source: CaptureSource },
     PackagePad { part: Reference, package: String, number: String, source: CaptureSource },
-    Hole { footprint: Reference, hole: u64, source: CaptureSource },
+    Hole { footprint: Reference, hole: u64, number: String, source: CaptureSource },
     Contact { symbol: Reference, unit: String, at_nm: [i64; 2], terminals: Vec<ContactTerminal>, source: CaptureSource },
 }
 
@@ -1353,7 +1353,8 @@ fn geometry_findings(footprint: &FootprintCapture, work: &Budget, listing: &mut 
         if bounded_lands.is_empty() {
             continue;
         }
-        let hole_bytes = Budget::hole_finding_bytes(&footprint.reference, &footprint.source, 1);
+        // Include the hole index in addition to the surrounding pad number.
+        let hole_bytes = pad_bytes.saturating_add(32);
         for hole in &valid_holes {
             work.checkpoint()?;
             let (hx, hy) = (hole.hole.center.x_nm as f64, hole.hole.center.y_nm as f64);
@@ -1364,9 +1365,15 @@ fn geometry_findings(footprint: &FootprintCapture, work: &Budget, listing: &mut 
                 .filter_map(|(land, _)| undersized_ring_nm(land, hole.hole.center, hole.hole.diameter_nm, MIN_NON_PLATED_RING_NM))
                 .min();
             if let Some(ring) = ring {
-                let key = SubjectKey::Hole { footprint: &footprint.reference, hole: hole.index, source: &footprint.source };
+                let key =
+                    SubjectKey::Hole { footprint: &footprint.reference, hole: hole.index, number: &occurrence.number, source: &footprint.source };
                 listing.offer(RuleId::HoleAnnularRingNonPlated, key, Some(&occ_ref), hole_bytes, || {
-                    let subject = Subject::Hole { footprint: footprint.reference.clone(), hole: hole.index, source: footprint.source.clone() };
+                    let subject = Subject::Hole {
+                        footprint: footprint.reference.clone(),
+                        hole: hole.index,
+                        number: occurrence.number.clone(),
+                        source: footprint.source.clone(),
+                    };
                     Finding::measured(RuleId::HoleAnnularRingNonPlated, subject, ring, vec![occ_ref])
                 })?;
             }

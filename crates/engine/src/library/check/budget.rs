@@ -133,12 +133,6 @@ impl Budget {
         .into_iter()
         .fold(0, usize::saturating_add)
     }
-
-    /// Estimated compact bytes of one listed non-plated hole finding, reserving fixed overhead
-    /// for its numeric hole index and standard-clause basis.
-    pub(super) fn hole_finding_bytes(reference: &Reference, source: &CaptureSource, occurrences: usize) -> usize {
-        Self::finding_bytes(reference, source, None, "", occurrences).saturating_add(32)
-    }
 }
 
 /// Work units, or estimated report bytes, for one string: per-entry overhead plus six per byte.
