@@ -43,12 +43,13 @@ pub(super) enum NetScope {
 pub(super) fn findings<C, F>(
     project: &Project,
     rule: &str,
-    limit: usize,
     scope: NetScope,
-    classify: impl Fn(&BTreeMap<Order, LogicalPin<'_>>) -> Option<C>,
+    mut classify: impl FnMut(&BTreeMap<Order, LogicalPin<'_>>) -> Option<C>,
     include: impl Fn(&C, ElectricalType) -> bool,
     build: impl Fn(C, Net) -> F,
-) -> Vec<F> {
+) -> (Vec<F>, usize) {
+    use super::undriven_input::{MAX_FINDINGS, MAX_PINS_PER_FINDING};
+
     let electrical = project.borrowed_electrical_connectivity();
     let wired = match scope {
         NetScope::All => None,
@@ -63,25 +64,9 @@ pub(super) fn findings<C, F>(
             pins.insert((part.ordinal, pin.number.as_str()), (part, index, pin));
         }
     }
-    let mut owners = BTreeMap::new();
-    let mut locations: BTreeMap<_, Vec<(SheetTarget, u64, no_connect::Appearance)>> = BTreeMap::new();
-    for sheet in project.sheets() {
-        let Some(view) = project.for_sheet(sheet.target) else { continue };
-        for symbol in view.symbols() {
-            owners.insert(symbol.ordinal, symbol.component);
-            for (pin, at) in symbol.unit_definition().pins().iter().zip(symbol.pins()) {
-                let Some(&(_, index, _)) = pins.get(&(symbol.component, pin.number.as_str())) else { continue };
-                let appearance = no_connect::Appearance { sheet: sheet.target, symbol: symbol.id(), at };
-                locations.entry((symbol.component, index)).or_default().push((sheet.target, symbol.ordinal, appearance));
-            }
-        }
-    }
-
-    for items in locations.values_mut() {
-        items.sort_by_key(|(sheet, symbol, _)| (sheet.id(), *symbol));
-    }
-
-    let mut ranked: Vec<(Order, String, F)> = Vec::new();
+    let owners: BTreeMap<_, _> = project.all_symbols().map(|symbol| (symbol.ordinal, symbol.component)).collect();
+    let mut total_findings = 0;
+    let mut ranked = BTreeMap::new();
     for (index, terminals) in electrical.nets.iter().enumerate() {
         // Shared contacts alone form a net, but no_connect still treats them as unwired.
         if wired.as_ref().is_some_and(|nets| !nets.contains(&index) && electrical.net_names(index).is_empty()) {
@@ -106,19 +91,56 @@ pub(super) fn findings<C, F>(
             Some(id) => format!("{rule}/net/{id}"),
             None => format!("{rule}/{}/{}", first_pin.part.id(), first_pin.pin_number),
         };
-        let total = entries.clone().count();
-        let pins = entries
-            .take(limit)
-            .map(|(&order, pin)| NetPin {
+        total_findings += 1;
+        // The net index preserves the old stable sort's tie break. Keep only borrowed
+        // pin data while a later net can still displace the last candidate.
+        let rank = (first_order, key, index);
+        if ranked.len() == MAX_FINDINGS {
+            if ranked.last_key_value().is_some_and(|(last, _)| last <= &rank) {
+                continue;
+            }
+            ranked.pop_last();
+        }
+        let total = entries.count();
+        let selected = logical_pins.into_iter().filter(|(_, pin)| include(&class, pin.electrical_type)).take(MAX_PINS_PER_FINDING).collect::<Vec<_>>();
+        ranked.insert(rank, (class, total, selected));
+    }
+
+    let mut locations: BTreeMap<Order, Vec<(SheetTarget, u64, no_connect::Appearance)>> = BTreeMap::new();
+    for (_, _, selected) in ranked.values() {
+        for (order, _) in selected {
+            locations.entry(*order).or_default();
+        }
+    }
+    for sheet in project.sheets() {
+        let Some(view) = project.for_sheet(sheet.target) else { continue };
+        for symbol in view.symbols() {
+            for (pin, at) in symbol.unit_definition().pins().iter().zip(symbol.pins()) {
+                let Some(&(_, index, _)) = pins.get(&(symbol.component, pin.number.as_str())) else { continue };
+                let Some(items) = locations.get_mut(&(symbol.component, index)) else { continue };
+                let appearance = no_connect::Appearance { sheet: sheet.target, symbol: symbol.id(), at };
+                items.push((sheet.target, symbol.ordinal, appearance));
+            }
+        }
+    }
+    for items in locations.values_mut() {
+        items.sort_by_key(|(sheet, symbol, _)| (sheet.id(), *symbol));
+    }
+
+    let mut findings = Vec::with_capacity(ranked.len());
+    for ((_, key, index), (class, total, selected)) in ranked {
+        let pins = selected
+            .into_iter()
+            .map(|(order, pin)| NetPin {
                 target: no_connect::Target { part: pin.part.id(), terminal: pin.pin_number.to_owned() },
                 reference: pin.part.reference().to_owned(),
                 electrical_type: pin.electrical_type,
                 appearances: locations.get(&order).into_iter().flatten().map(|(_, _, appearance)| appearance.clone()).collect(),
             })
             .collect();
-        let net = Net { key: key.clone(), id: net_id, name: electrical.net_name(index), names: electrical.net_names(index).to_vec(), pins, total };
-        ranked.push((first_order, key, build(class, net)));
+        let id = net_ids.get(index).copied().flatten();
+        let net = Net { key, id, name: electrical.net_name(index), names: electrical.net_names(index).to_vec(), pins, total };
+        findings.push(build(class, net));
     }
-    ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    ranked.into_iter().map(|(_, _, finding)| finding).collect()
+    (findings, total_findings)
 }

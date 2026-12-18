@@ -65,10 +65,9 @@ pub struct Report {
 
 /// Evaluate the undriven-input rule over hierarchy-resolved connectivity without editing the project.
 pub fn check(project: &Project, revision: u64) -> Report {
-    let ranked = super::net_pins::findings(
+    let (findings, total_findings) = super::net_pins::findings(
         project,
         RULE_ID,
-        MAX_PINS_PER_FINDING,
         super::net_pins::NetScope::WiredOrNamed,
         |pins| (!pins.values().any(|pin| is_driver(pin.electrical_type))).then_some(()),
         |(), kind| is_receiver(kind),
@@ -84,9 +83,7 @@ pub fn check(project: &Project, revision: u64) -> Report {
             receivers_truncated: net.total > MAX_PINS_PER_FINDING,
         },
     );
-    let total_findings = ranked.len();
     let truncated = total_findings > MAX_FINDINGS;
-    let findings = ranked.into_iter().take(MAX_FINDINGS).collect();
 
     Report { project: project.id(), revision, findings, total_findings, truncated }
 }

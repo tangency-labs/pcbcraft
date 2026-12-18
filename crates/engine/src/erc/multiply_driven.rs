@@ -70,12 +70,16 @@ fn contention(table: &ConflictTable, pins: impl Iterator<Item = ElectricalType>)
 /// Count only physical drivers involved in a non-OK table cell. Interfaces join nets but do not drive them.
 pub fn check(project: &Project, revision: u64) -> Report {
     let table = ConflictTable::defaults();
-    let mut findings = net_pins::findings(
+    let mut total_errors = 0;
+    let (findings, total_findings) = net_pins::findings(
         project,
         RULE_ID,
-        MAX_PINS_PER_FINDING,
         net_pins::NetScope::All,
-        |pins| contention(&table, pins.values().map(|pin| pin.electrical_type)),
+        |pins| {
+            let conflict = contention(&table, pins.values().map(|pin| pin.electrical_type))?;
+            total_errors += usize::from(conflict.severity == ConflictSeverity::Error);
+            Some(conflict)
+        },
         |conflict, kind| conflict.involved[ConnectionKind::Pin(kind).index()],
         |conflict, net| Finding {
             key: net.key,
@@ -90,8 +94,5 @@ pub fn check(project: &Project, revision: u64) -> Report {
             drivers_truncated: net.total > MAX_PINS_PER_FINDING,
         },
     );
-    let total_findings = findings.len();
-    let total_errors = findings.iter().filter(|finding| finding.severity == ConflictSeverity::Error).count();
-    findings.truncate(MAX_FINDINGS);
     Report { project: project.id(), revision, findings, total_findings, total_errors, truncated: total_findings > MAX_FINDINGS }
 }
