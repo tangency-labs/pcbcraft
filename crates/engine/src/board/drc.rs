@@ -387,10 +387,13 @@ impl Findings {
         if violation.kind == Kind::AmbiguousOutline && !self.ambiguous_outlines.insert(violation.items.clone()) {
             return;
         }
-        // Bridges arrive in item/discovery order across both faces. Their ordinal is
-        // therefore sufficient at equal coordinates, even for thousands of exposed items.
-        let items = if violation.kind == Kind::SolderMaskBridge { Vec::new() } else { violation.items.clone() };
-        let key = (violation.kind, violation.at.x_nm, violation.at.y_nm, items, self.total);
+        self.push_ordered(violation, self.total);
+    }
+
+    /// Bridges use the component's stable index so a compact cursor can recover the
+    /// item tie-breaker from that component before streaming the rest of the board.
+    fn push_ordered(&mut self, violation: Violation, ordinal: usize) {
+        let key = (violation.kind, violation.at.x_nm, violation.at.y_nm, violation.items.clone(), ordinal);
         self.fingerprint.add(&violation);
         *self.counts.entry(violation.kind).or_default() += 1;
         self.total += 1;
@@ -420,7 +423,13 @@ impl Findings {
         let listed: Vec<_> = self.listed.into_iter().skip(skip).take(limit).collect();
         let end = offset.saturating_add(listed.len());
         let more = end < self.total;
-        let next = listed.last().filter(|_| more).map(|(key, _)| Cursor(key.clone()));
+        let next = listed.last().filter(|_| more).map(|(key, _)| {
+            let mut key = key.clone();
+            if key.0 == Kind::SolderMaskBridge {
+                key.3.clear();
+            }
+            Cursor(key)
+        });
         Report {
             rules: effective.values,
             hole_spacing: effective.hole_spacing,

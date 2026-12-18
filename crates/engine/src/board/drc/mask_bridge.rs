@@ -180,12 +180,17 @@ impl NetExposure {
 struct Component {
     nets: BTreeMap<usize, NetExposure>,
     items: BTreeSet<Arc<str>>,
+    /// Non-pad copper is local only under the placed tie's own pad apertures.
+    nonlocal: bool,
 }
 
 impl Component {
     /// Two or more nets are exempt only when one valid placed net-tie group owns an exposed pad
     /// for every exposed net in this opening.
     fn is_authorized_net_tie(&self) -> bool {
+        if self.nonlocal {
+            return false;
+        }
         let mut iter = self.nets.values();
         let Some(first) = iter.next() else { return false };
         first.tie_groups.iter().any(|group| iter.clone().all(|exposure| exposure.tie_groups.contains(group)))
@@ -194,10 +199,11 @@ impl Component {
 
 enum Stage {
     MergeOpenings { index: usize, cursor: Option<CandidateCursor> },
-    ExposeCopper { index: usize, cursor: Option<CandidateCursor> },
-    ExposeZones { index: usize, cursor: Option<CandidateCursor> },
-    AttachOpenings { index: usize, roots: Vec<usize> },
-    Emit { roots: Vec<usize>, offset: usize },
+    Group { index: usize },
+    Next,
+    ExposeCopper { cursor: Option<CandidateCursor> },
+    ExposeZones { cursor: Option<CandidateCursor> },
+    Emit,
     Done,
 }
 
@@ -210,7 +216,11 @@ struct FaceCheck {
     zones: Vec<ZoneEntry>,
     zone_tree: Tree,
     dsu: Dsu,
-    components: BTreeMap<usize, Component>,
+    // Membership is linear in openings. Only the active root accumulates exposure detail.
+    groups: BTreeMap<usize, Vec<usize>>,
+    root: usize,
+    offset: usize,
+    component: Component,
     reported_unmeasurable: BTreeSet<usize>,
     stage: Stage,
 }
@@ -226,7 +236,10 @@ impl FaceCheck {
             zones: Vec::new(),
             zone_tree: Tree::new(Vec::new()),
             dsu: Dsu::new(0),
-            components: BTreeMap::new(),
+            groups: BTreeMap::new(),
+            root: 0,
+            offset: 0,
+            component: Component::default(),
             reported_unmeasurable: BTreeSet::new(),
             stage: Stage::Done,
         }
@@ -294,7 +307,10 @@ impl FaceCheck {
             zones,
             zone_tree: Tree::new(zone_bounds),
             dsu,
-            components: BTreeMap::new(),
+            groups: BTreeMap::new(),
+            root: 0,
+            offset: 0,
+            component: Component::default(),
             reported_unmeasurable: BTreeSet::new(),
             stage: Stage::MergeOpenings { index: 0, cursor: None },
         }
@@ -316,15 +332,11 @@ impl FaceCheck {
     }
 }
 
-/// Order components across both faces by complete item set, then original discovery.
-/// Moving the sets rather than copying them keeps one copy until emission. At equal
-/// marker coordinates the emission ordinal now encodes the full canonical tie order.
-type Pending = BTreeMap<(BTreeSet<Arc<str>>, usize), (usize, Component)>;
-
 /// Resumable solder-mask bridge check shared by synchronous DRC and [`super::CheckJob`].
 pub(super) struct Check {
     faces: [FaceCheck; 2],
-    pending: Pending,
+    /// Replay just the cursor root to recover its sorted items before ordinary emission.
+    resume: Option<(usize, usize)>,
     active: usize,
     total: usize,
     done: usize,
@@ -350,7 +362,7 @@ impl Check {
         if copper == [None; 2] {
             return Self {
                 faces: [FaceCheck::empty(0, front_openings), FaceCheck::empty(1, back_openings)],
-                pending: Pending::default(),
+                resume: None,
                 active: 2,
                 total: 0,
                 done: 0,
@@ -368,7 +380,13 @@ impl Check {
             FaceCheck::new(1, copper[1], back_openings, geometry, fill, intent.as_ref()),
         ];
         let total = faces.iter().map(FaceCheck::total_work).sum();
-        Self { faces, pending: Pending::default(), active: 0, total, done: 0, intent, incomplete }
+        let resume = found.page.after.as_ref().and_then(|cursor| {
+            let (kind, _, _, _, ordinal) = &cursor.0;
+            let side = usize::from(*ordinal >= faces[0].openings.len());
+            let root = if side == 0 { *ordinal } else { *ordinal - faces[0].openings.len() };
+            (*kind == Kind::SolderMaskBridge && root < faces[side].openings.len()).then_some((side, root))
+        });
+        Self { faces, resume, active: 0, total, done: 0, intent, incomplete }
     }
 
     /// Release the captured openings and unresolved-opening reasons intact once the bridge pass
@@ -406,11 +424,12 @@ impl Check {
         }
         let mut remaining = budget;
         while self.active < self.faces.len() && remaining > 0 {
-            let face = &mut self.faces[self.active];
+            let front_len = self.faces[0].openings.len();
+            let face = &mut self.faces[self.resume.map_or(self.active, |(side, _)| side)];
             match &mut face.stage {
                 Stage::MergeOpenings { index, cursor } => {
                     if *index >= face.openings.len() {
-                        face.stage = Stage::ExposeCopper { index: 0, cursor: None };
+                        face.stage = Stage::Group { index: 0 };
                         continue;
                     }
                     let current = *index;
@@ -438,26 +457,51 @@ impl Check {
                         self.done = self.done.saturating_add(1);
                     }
                 }
-                Stage::ExposeCopper { index, cursor } => {
-                    if *index >= face.openings.len() {
-                        face.stage = if face.zones.is_empty() {
-                            Stage::AttachOpenings { index: 0, roots: Vec::new() }
-                        } else {
-                            Stage::ExposeZones { index: 0, cursor: None }
-                        };
+                Stage::Group { index } => {
+                    let root = face.dsu.find(*index);
+                    face.groups.entry(root).or_default().push(*index);
+                    remaining -= 1;
+                    self.done += 1;
+                    *index += 1;
+                    if *index == face.openings.len() {
+                        face.stage = Stage::Next;
+                    }
+                }
+                Stage::Next => {
+                    if let Some((_, root)) = self.resume {
+                        if !face.groups.contains_key(&root) {
+                            self.resume = None;
+                            continue;
+                        }
+                        face.root = root;
+                    } else if let Some((&root, _)) = face.groups.first_key_value() {
+                        face.root = root;
+                    } else {
+                        face.stage = Stage::Done;
                         continue;
                     }
-                    let current = *index;
+                    face.offset = 0;
+                    face.stage = Stage::ExposeCopper { cursor: None };
+                }
+                Stage::ExposeCopper { cursor } => {
+                    let members = &face.groups[&face.root];
+                    let current = members[face.offset];
                     let active_cursor = cursor.get_or_insert_with(|| CandidateCursor::new(&face.copper_tree));
                     let contour = face.openings[current].contour();
                     let mut unmeasurable = false;
                     if let Some(pos) = active_cursor.visit(&face.copper_tree, contour.bounds(), CONTACT_TOLERANCE_NM, &mut remaining) {
-                        let root = face.dsu.find(current);
                         let entry = &face.copper[pos];
                         let item = &geometry.items[entry.geom_index];
                         match contours_touch(face.openings[current].contour(), &item.contour) {
                             Ok(true) => {
-                                let component = face.components.entry(root).or_default();
+                                let component = &mut face.component;
+                                // A routed lead may enter the pad aperture, but neither that lead's
+                                // remote end nor an unrelated pad inherits the tie's permission.
+                                if entry.tie_group.is_none()
+                                    && (item.kind == ObjectKind::Pad || geometry.net_tie_group(face.openings[current].item()).is_none())
+                                {
+                                    component.nonlocal = true;
+                                }
                                 component.items.insert(Arc::from(item.name.as_str()));
                                 let pad_name = (item.kind == ObjectKind::Pad).then_some(item.name.as_str());
                                 component.nets.entry(entry.net).or_default().record(&face.openings[current], pad_name, entry.tie_group);
@@ -467,35 +511,37 @@ impl Check {
                         }
                     }
                     let finished = active_cursor.stack.is_empty();
-                    if unmeasurable {
+                    if unmeasurable && self.resume.is_none() {
                         FaceCheck::record_unmeasurable(&mut face.reported_unmeasurable, &face.openings, current, found);
                     }
                     if finished {
+                        face.component.items.insert(Arc::clone(face.openings[current].item()));
                         *cursor = None;
-                        *index += 1;
-                        self.done = self.done.saturating_add(1);
+                        face.offset += 1;
+                        self.done += usize::from(self.resume.is_none());
+                        if face.offset == members.len() {
+                            face.offset = 0;
+                            face.stage = if face.zones.is_empty() { Stage::Emit } else { Stage::ExposeZones { cursor: None } };
+                        }
                     }
                 }
-                Stage::ExposeZones { index, cursor } => {
+                Stage::ExposeZones { cursor } => {
                     let Some(fill) = fill else {
-                        face.stage = Stage::AttachOpenings { index: 0, roots: Vec::new() };
+                        face.stage = Stage::Emit;
                         continue;
                     };
-                    if *index >= face.openings.len() {
-                        face.stage = Stage::AttachOpenings { index: 0, roots: Vec::new() };
-                        continue;
-                    }
-                    let current = *index;
+                    let members = &face.groups[&face.root];
+                    let current = members[face.offset];
                     let active_cursor = cursor.get_or_insert_with(|| CandidateCursor::new(&face.zone_tree));
                     let contour = face.openings[current].contour();
                     let mut unmeasurable = false;
                     if let Some(pos) = active_cursor.visit(&face.zone_tree, contour.bounds(), CONTACT_TOLERANCE_NM, &mut remaining) {
-                        let root = face.dsu.find(current);
                         let entry = &face.zones[pos];
                         let island = &fill.zones[entry.zone_index].islands[entry.island_index];
                         match face.openings[current].contour().gap_to_region(&island.region) {
                             Ok(gap) if gap <= CONTACT_TOLERANCE_NM => {
-                                let component = face.components.entry(root).or_default();
+                                let component = &mut face.component;
+                                component.nonlocal |= geometry.net_tie_group(face.openings[current].item()).is_none();
                                 component.items.insert(Arc::clone(&entry.item));
                                 component.nets.entry(entry.net).or_default().record(&face.openings[current], None, None);
                             }
@@ -504,73 +550,43 @@ impl Check {
                         }
                     }
                     let finished = active_cursor.stack.is_empty();
-                    if unmeasurable {
+                    if unmeasurable && self.resume.is_none() {
                         FaceCheck::record_unmeasurable(&mut face.reported_unmeasurable, &face.openings, current, found);
                     }
                     if finished {
                         *cursor = None;
-                        *index += 1;
-                        self.done = self.done.saturating_add(1);
-                    }
-                }
-                Stage::AttachOpenings { index, roots } => {
-                    let take = remaining.min(face.openings.len() - *index);
-                    for current in *index..*index + take {
-                        let root = face.dsu.find(current);
-                        if let Some(component) = face.components.get_mut(&root)
-                            && component.nets.len() >= 2
-                        {
-                            component.items.insert(Arc::clone(face.openings[current].item()));
-                            if root == current {
-                                roots.push(current);
-                            }
+                        face.offset += 1;
+                        self.done += usize::from(self.resume.is_none());
+                        if face.offset == members.len() {
+                            face.stage = Stage::Emit;
                         }
                     }
-                    *index += take;
-                    remaining -= take;
-                    self.done = self.done.saturating_add(take);
-                    if *index >= face.openings.len() {
-                        let roots = std::mem::take(roots);
-                        face.stage = Stage::Emit { roots, offset: 0 };
-                    }
                 }
-                Stage::Emit { roots, offset } => {
-                    let take = remaining.min(roots.len() - *offset);
-                    let end = *offset + take;
-                    let side = face.side;
-                    for &root in &roots[*offset..end] {
-                        let Some(mut component) = face.components.remove(&root) else { continue };
-                        if component.nets.len() < 2 || component.is_authorized_net_tie() {
-                            continue;
+                Stage::Emit => {
+                    remaining -= 1;
+                    let component = std::mem::take(&mut face.component);
+                    face.stage = Stage::Next;
+                    if self.resume.take().is_some() {
+                        if let Some(after) = &mut found.page.after {
+                            after.0.3 = component.items.into_iter().map(|item| item.to_string()).collect();
                         }
-                        let key = (std::mem::take(&mut component.items), self.pending.len());
-                        self.pending.insert(key, (side, component));
+                        continue;
                     }
-                    *offset = end;
-                    remaining -= take;
-                    if *offset >= roots.len() {
-                        face.stage = Stage::Done;
+                    face.groups.remove(&face.root);
+                    if component.nets.len() >= 2 && !component.is_authorized_net_tie() {
+                        let ordinal = face.side * front_len + face.root;
+                        let intent = self.intent.get_or_insert_with(|| view.project().board_intent_memberships());
+                        found.push_ordered(bridge_violation(view, intent, face.side, component), ordinal);
                     }
                 }
                 Stage::Done => {
-                    self.active += 1;
+                    if self.resume.take().is_none() {
+                        self.active += 1;
+                    }
                 }
             }
         }
-        while self.active < self.faces.len() && matches!(self.faces[self.active].stage, Stage::Done) {
-            self.active += 1;
-        }
-        if self.active < self.faces.len() {
-            return false;
-        }
-        while remaining > 0 {
-            let Some(((items, _), (side, mut component))) = self.pending.pop_first() else { break };
-            component.items = items;
-            let intent = self.intent.get_or_insert_with(|| view.project().board_intent_memberships());
-            found.push(bridge_violation(view, intent, side, component));
-            remaining -= 1;
-        }
-        self.pending.is_empty()
+        self.active == self.faces.len()
     }
 }
 

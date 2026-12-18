@@ -274,6 +274,49 @@ fn dense_bridge_query_visits_one_box_per_unit_and_pages_past_large_item_sets() {
     assert!(second.next.is_none());
 }
 
+#[test]
+fn streams_disjoint_strips_and_resumes_equal_markers_across_faces() {
+    let mut s = resistors_board(2, 2, 4 * MM, false);
+    let front = copper_layers(&s)[0];
+    let [a, b] = [0, 1].map(|i| pad_info(&s, i, 0).2);
+    let [left, right] = [a, b].map(|p| Point { y_nm: 8 * MM, ..p });
+    for (pad, at) in [(a, left), (b, right)] {
+        add_track(&mut s, front, pad, at);
+        s.apply(ADD_VIA, &json!({"at":at,"via_diameter_nm":600_000,"via_drill_nm":300_000,"expected_revision":s.revision()})).unwrap();
+    }
+    let board = view(&s);
+    let geometry = BoardGeometry::new(board);
+    let run = |page: Page| {
+        let mut strips = vec![strip(100, left, right, 10_000.0)];
+        for i in 1..=32 {
+            let y_nm = (i as i64 + 10) * 100_000;
+            strips.push(strip(i, Point { y_nm, ..left }, Point { y_nm, ..right }, 10_000.0));
+        }
+        let openings = silkscreen::Openings { faces: [strips, vec![strip(0, left, right, 10_000.0)]], incomplete: Vec::new() };
+        let mut found = Findings::new(page);
+        let mut check = mask_bridge::Check::new(board, openings, &geometry, None, &mut found);
+        let mut streamed = false;
+        while !check.step(board, &geometry, None, 1, &mut found) {
+            streamed |= found.total > 0 && check.done() < check.len();
+            assert!(found.listed.len() <= found.page.retained());
+        }
+        assert!(streamed);
+        found.finish(board, board.effective_rules(), None)
+    };
+    let full = run(Page::default());
+    assert_eq!(full.total, 34);
+    let pair = &full.violations[32..];
+    assert_eq!(pair[0].at, pair[1].at);
+    assert!(pair[0].items < pair[1].items);
+    assert!(pair[0].message.starts_with("Back"));
+    let first = run(Page { offset: 32, limit: 1, ..Page::default() });
+    assert_eq!(first.violations, pair[..1]);
+    let second = run(Page { after: first.next, limit: 1, ..Page::default() });
+    assert_eq!(second.violations, pair[1..]);
+    assert_eq!(second.offset, 33);
+    assert_eq!(second.fingerprint, full.fingerprint);
+}
+
 /// Transitive chains of touching openings and three-net bridges report one component finding
 /// listing every involved net and opening.
 #[test]
@@ -524,7 +567,8 @@ fn authorized_net_tie_is_exempt_while_third_net_or_remote_bridge_still_flags() {
     remote.open_snapshot(s.snapshot().unwrap());
     add_track(&mut remote, front, p_tie_1, Point { x_nm: p_tie_1.x_nm - 2 * MM, y_nm: 5 * MM });
     add_track(&mut remote, front, p_tie_2, Point { x_nm: p_tie_2.x_nm + 2 * MM, y_nm: 5 * MM });
-    add_mask_strip(
+    assert!(bridges(&remote).is_empty(), "routed leads under the tie's own apertures are local");
+    let remote_strip = add_mask_strip(
         &mut remote,
         Side::Front,
         Point { x_nm: p_tie_1.x_nm - 2 * MM, y_nm: 5 * MM },
@@ -534,6 +578,13 @@ fn authorized_net_tie_is_exempt_while_third_net_or_remote_bridge_still_flags() {
     let remote_found = bridges(&remote);
     assert_eq!(remote_found.len(), 1, "remote mask bridge of tied nets must still flag: {remote_found:#?}");
     assert_eq!(remote_found[0].nets.len(), 2);
+
+    let link = add_mask_strip(&mut remote, Side::Front, p_tie_1, Point { x_nm: p_tie_1.x_nm - 2 * MM, y_nm: 5 * MM }, 400_000);
+    let joined = bridges(&remote);
+    assert_eq!(joined.len(), 1, "joining the remote bridge to the tie must not hide it");
+    assert_eq!(joined[0].nets.len(), 2);
+    assert!(joined[0].items.contains(&link));
+    assert!(joined[0].items.contains(&remote_strip));
 
     // Exposing a third net (footprint-2 pad 1) in the same opening as the net tie still flags.
     add_mask_strip(&mut s, Side::Front, p_tie_1, p_third, 400_000);
