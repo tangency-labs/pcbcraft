@@ -1809,18 +1809,27 @@ fn browser_owned(key: &str, web: bool) -> bool {
         return true;
     }
     let cycle_tab = matches!(key, "Ctrl+PageUp" | "Ctrl+PageDown" | "Ctrl+Alt+Left" | "Ctrl+Alt+Right");
+    let move_tab = matches!(key, "Ctrl+Shift+PageUp" | "Ctrl+Shift+PageDown");
     // Shifted brackets can arrive as braces depending on the browser's logical key translation.
     let brackets = key
         .strip_prefix("Ctrl+Shift+")
         .is_some_and(|name| ["[", "]", "{", "}"].into_iter().filter_map(egui::Key::from_name).any(|key| key.name() == name));
     let select_tab = matches!(key, "Ctrl+1" | "Ctrl+2" | "Ctrl+3" | "Ctrl+4" | "Ctrl+5" | "Ctrl+6" | "Ctrl+7" | "Ctrl+8" | "Ctrl+9");
-    let windows = matches!(key, "Ctrl+N" | "Ctrl+Shift+N" | "Ctrl+Q" | "Ctrl+Shift+Q" | "Alt+F4");
-    let search = matches!(key, "Ctrl+K" | "Ctrl+E" | "Ctrl+L" | "Alt+D" | "Ctrl+F" | "Ctrl+G" | "Ctrl+Shift+G" | "F3" | "Shift+F3");
+    let windows = matches!(key, "Ctrl+N" | "Ctrl+Shift+N" | "Ctrl+Q" | "Ctrl+Shift+Q" | "Alt+F4" | "Ctrl+H" | "Ctrl+Alt+H" | "Ctrl+M");
+    let full_screen = matches!(key, "Ctrl+Cmd+F" | "F11");
+    let pages = matches!(key, "Ctrl+J" | "Ctrl+Shift+B" | "Ctrl+Shift+O" | "Ctrl+Alt+B" | "Ctrl+Shift+D" | "Ctrl+Shift+Delete" | "F1");
+    let mac_pages = matches!(key, "Ctrl+Alt+U" | "Ctrl+Alt+P" | "Ctrl+Alt+N" | "Alt+Shift+N" | "Ctrl+Alt+Up" | "Ctrl+Alt+Down");
+    let menus = matches!(key, "F6" | "Ctrl+F6" | "F7" | "F10" | "Shift+Escape" | "Alt+F" | "Alt+E" | "Alt+Shift+T");
+    let dialogs = matches!(key, "Alt+Shift+I" | "Ctrl+Alt+Shift+I" | "Alt+Shift+A" | "Ctrl+Alt+Shift+A");
+    let search = matches!(key, "Ctrl+K" | "Ctrl+E" | "Ctrl+L" | "Alt+D" | "Ctrl+F" | "Ctrl+Alt+F" | "Ctrl+G" | "Ctrl+Shift+G" | "F3" | "Shift+F3");
     let reload = matches!(key, "F5" | "Ctrl+F5" | "Shift+F5" | "Ctrl+Shift+F5" | "Ctrl+R" | "Ctrl+Shift+R");
+    let zoom = matches!(key, "Ctrl+Plus" | "Ctrl+Shift+Plus" | "Ctrl+Equals" | "Ctrl+Shift+Equals" | "Ctrl+Minus" | "Ctrl+0");
     let tools = matches!(key, "F12" | "Ctrl+Shift+C" | "Ctrl+Shift+I" | "Ctrl+Shift+J" | "Ctrl+Shift+K");
     let mac_tools = matches!(key, "Ctrl+Alt+C" | "Ctrl+Alt+I" | "Ctrl+Alt+J" | "Ctrl+Alt+K");
     let clipboard = matches!(key, "Ctrl+C" | "Ctrl+X" | "Ctrl+V" | "Ctrl+Shift+V");
-    tabs || cycle_tab || brackets || select_tab || windows || search || key == "F6" || reload || tools || mac_tools || clipboard
+    let tab_keys = tabs || cycle_tab || move_tab || brackets || select_tab;
+    let window_keys = windows || full_screen || pages || mac_pages || menus || dialogs;
+    tab_keys || window_keys || search || reload || zoom || tools || mac_tools || clipboard
 }
 
 /// Whether `key` (in canonical form) is reserved and cannot be bound on this platform.
@@ -2517,25 +2526,41 @@ mod tests {
             assert!(browser_owned(key, true));
             assert!(!browser_owned(key, false));
         }
+        for key in ["Ctrl+H", "Ctrl+J", "Ctrl+M", "Ctrl+Alt+H", "Ctrl+Cmd+F", "F11", "Ctrl+Shift+PageUp", "Ctrl+Shift+PageDown"] {
+            assert!(browser_owned(key, true), "expected web refusal for {key}");
+            assert!(!browser_owned(key, false), "expected desktop allow for {key}");
+        }
+        for key in ["Ctrl+Shift+B", "Ctrl+Shift+O", "Ctrl+Alt+B", "Ctrl+Shift+D", "Ctrl+Shift+Delete", "Ctrl+Alt+F", "Ctrl+Plus", "Ctrl+0"] {
+            assert!(browser_owned(key, true), "expected web refusal for {key}");
+            assert!(!browser_owned(key, false), "expected desktop allow for {key}");
+        }
+        for key in ["F1", "F7", "F10", "Ctrl+F6", "Shift+Escape", "Alt+F", "Alt+E", "Ctrl+Minus"] {
+            assert!(browser_owned(key, true), "expected web refusal for {key}");
+            assert!(!browser_owned(key, false), "expected desktop allow for {key}");
+        }
         for key in ["R", "Shift+V", "Ctrl+Alt+V", "Ctrl+S"] {
             assert!(!browser_owned(key, true));
         }
     }
 
-    /// Simulate web Command/Option and Shift chords, history, home and address-bar focus. Refuse them
-    /// before conflict resolution, identify the browser, and leave desktop binding intact.
+    /// Simulate web Command/Option and Shift chords, history, home, hide/minimize and address-bar
+    /// focus. Refuse them before conflict resolution, identify the browser, and leave desktop
+    /// binding intact.
     #[test]
     fn browser_shortcuts_cover_mac_tab_and_tool_chords_and_address_focus() {
         use egui::{Key, Modifiers};
         let command = Modifiers { command: true, mac_cmd: true, ..Modifiers::NONE };
+        let control_command = Modifiers { ctrl: true, ..command };
         let option = Modifiers { alt: true, ..command };
         let shift = Modifiers { shift: true, ..command };
-        let mut chords = [Key::C, Key::I, Key::J, Key::K, Key::ArrowLeft, Key::ArrowRight].map(|key| key_name(key, option)).to_vec();
-        chords.push(key_name(Key::H, shift));
-        chords.extend([Key::OpenBracket, Key::CloseBracket].map(|key| key_name(key, command)));
-        chords.extend([Key::OpenBracket, Key::CloseBracket].map(|key| key_name(key, shift)));
+        let mut chords = [Key::C, Key::I, Key::J, Key::K, Key::H, Key::B, Key::F, Key::N, Key::U, Key::P].map(|key| key_name(key, option)).to_vec();
+        chords.extend([Key::ArrowLeft, Key::ArrowRight, Key::ArrowUp, Key::ArrowDown].map(|key| key_name(key, option)));
+        chords.extend([Key::H, Key::J, Key::M, Key::OpenBracket, Key::CloseBracket].map(|key| key_name(key, command)));
+        chords.extend([Key::H, Key::B, Key::D, Key::PageUp, Key::PageDown, Key::OpenBracket, Key::CloseBracket].map(|key| key_name(key, shift)));
         chords.extend(["{", "}"].into_iter().filter_map(Key::from_name).map(|key| key_name(key, shift)));
+        chords.push(key_name(Key::F, control_command));
         chords.push(key_name(Key::F6, Modifiers::NONE));
+        chords.push(key_name(Key::F11, Modifiers::NONE));
         for key in chords {
             let mut km = Keymap::default();
             let error = BindError::BrowserOwned(key.clone());
@@ -2546,30 +2571,68 @@ mod tests {
             }
             assert_eq!(km.bind_at_on(SCHEMATIC_DRAW_WIRE, Some(0), &key, true, false), Ok(()));
         }
+        // Explicit Command string aliases normalize to canonical Ctrl+ chords before browser checks.
+        for (alias, canonical) in [("Cmd+H", "Ctrl+H"), ("Cmd+J", "Ctrl+J"), ("Cmd+M", "Ctrl+M")] {
+            let mut km = Keymap::default();
+            let error = BindError::BrowserOwned(canonical.to_owned());
+            for replace in [false, true] {
+                assert_eq!(km.bind_at_on(SCHEMATIC_DRAW_WIRE, Some(0), alias, replace, true), Err(error.clone()));
+                assert!(km.custom.is_empty());
+            }
+            assert_eq!(km.bind_at_on(SCHEMATIC_DRAW_WIRE, Some(0), alias, true, false), Ok(()));
+            assert_eq!(km.keys(SCHEMATIC_DRAW_WIRE), vec![canonical]);
+        }
+        // Ctrl+Shift+Delete is browser-owned on web and reserved as a clipboard alias on Windows.
+        let mut km = Keymap::default();
+        let del = key_name(Key::Delete, shift);
+        for replace in [false, true] {
+            assert_eq!(km.bind_at_on(SCHEMATIC_DRAW_WIRE, Some(0), &del, replace, true), Err(BindError::BrowserOwned(del.clone())));
+            assert!(km.custom.is_empty());
+        }
+        let desktop_expected = if WINDOWS { Err(BindError::Reserved(del.clone())) } else { Ok(()) };
+        assert_eq!(km.bind_at_on(SCHEMATIC_DRAW_WIRE, Some(0), &del, true, false), desktop_expected);
     }
 
-    /// A letter before Ctrl or Home before Alt can reach the recorder without triggering the browser.
-    /// Refuse the settled chord even on a Move retry, but allow the same assignment on desktop.
+    /// A letter before Ctrl, Home before Alt, or PageUp/PageDown before Ctrl+Shift can reach the
+    /// recorder without triggering the browser. Refuse the settled chord even on a Move retry,
+    /// while keeping desktop assignments working.
     #[test]
     fn browser_shortcuts_recorded_key_first_cannot_move_or_override() -> Result<(), String> {
         use egui::{Key, Modifiers};
-        for first in [Key::W, Key::K, Key::T, Key::N, Key::Q, Key::F, Key::Home] {
-            let (mods, prefix) = if first == Key::Home { (Modifiers::ALT, "Alt") } else { (CTRL, "Ctrl") };
+        let ctrl_shift = Modifiers { shift: true, ..CTRL };
+        let cases = [
+            (Key::W, CTRL, "Ctrl+W"),
+            (Key::K, CTRL, "Ctrl+K"),
+            (Key::T, CTRL, "Ctrl+T"),
+            (Key::N, CTRL, "Ctrl+N"),
+            (Key::Q, CTRL, "Ctrl+Q"),
+            (Key::F, CTRL, "Ctrl+F"),
+            (Key::H, CTRL, "Ctrl+H"),
+            (Key::J, CTRL, "Ctrl+J"),
+            (Key::M, CTRL, "Ctrl+M"),
+            (Key::Home, Modifiers::ALT, "Alt+Home"),
+            (Key::PageUp, ctrl_shift, "Ctrl+Shift+PageUp"),
+            (Key::PageDown, ctrl_shift, "Ctrl+Shift+PageDown"),
+            (Key::F11, Modifiers::NONE, "F11"),
+        ];
+        for (first, mods, expected) in cases {
             let mut rec = Recorder::default();
             let mut input = input_with(vec![pressed(first, Modifiers::NONE)]);
             input.keys_down.insert(first);
             assert_eq!(rec.update_on(&input, false, false), Recording::Waiting);
-            input.events = vec![egui::Event::ModifiersChanged(mods)];
-            input.modifiers = mods;
-            assert_eq!(rec.update_on(&input, false, false), Recording::Waiting);
+            if !mods.is_none() {
+                input.events = vec![egui::Event::ModifiersChanged(mods)];
+                input.modifiers = mods;
+                assert_eq!(rec.update_on(&input, false, false), Recording::Waiting);
+            }
             let mut released = input_with(Vec::new());
             released.time = 2.0;
             assert_eq!(rec.update_on(&released, false, false), Recording::Waiting);
             released.time += RECORD_SETTLE_SECONDS;
             let Recording::Complete(key) = rec.update_on(&released, false, false) else {
-                return Err(format!("expected a settled {prefix}+{first:?}"));
+                return Err(format!("expected a settled {expected}"));
             };
-            assert_eq!(key, format!("{prefix}+{first:?}"));
+            assert_eq!(key, expected);
             let mut km = Keymap::default();
             for replace in [false, true] {
                 assert_eq!(km.bind_at_on(SCHEMATIC_DRAW_WIRE, Some(0), &key, replace, true), Err(BindError::BrowserOwned(key.clone())));
