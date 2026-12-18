@@ -424,6 +424,76 @@ fn routing_job_report_measures_only_reviewed_additions_and_rechecks_authority() 
 }
 
 #[test]
+fn routing_job_report_distinguishes_blocked_and_exhausted_searches() {
+    let mut fixture = routing_fixture();
+    let target = fixture.session.project().unwrap().board_target().unwrap();
+    let query = fixture.session.clearance_query(target, 200_000).unwrap();
+    let before = fixture.session.snapshot().unwrap();
+    let revision = fixture.session.revision();
+    for (reason, label) in [(UnresolvedReason::Blocked, "blocked"), (UnresolvedReason::BudgetExhausted, "budget_exhausted")] {
+        let unresolved = UnresolvedConnection { net: "signal".into(), from: "R1.1".into(), to: "R2.1".into(), reason };
+        let proposal = build_five_track_proposal(&fixture, &query);
+        let run = example_run(RoutingJobOutcome::Incomplete(vec![unresolved]));
+        let report = fixture.session.routing_job_report(proposal, run).unwrap();
+        let value = json!(report);
+        assert_eq!(value["run"]["outcome"]["incomplete"], json!([{"net":"signal","from":"R1.1","to":"R2.1","reason":label}]));
+        assert_eq!(value["added_through_vias"], 2);
+        assert!(value["within_reference"].is_null());
+        assert!(value.get("proposal").is_none());
+        assert!(report.drc().is_none());
+        assert!(matches!(report.apply(&mut fixture.session), Err(CommandError::Unavailable(_))));
+        assert_eq!(fixture.session.revision(), revision);
+        assert!(Arc::ptr_eq(&before, &fixture.session.snapshot().unwrap()));
+    }
+}
+
+#[test]
+fn routing_job_report_accepts_clean_candidate_despite_paginated_baseline() {
+    use crate::board::drc::{Cursor, MAX_LISTED};
+    use base64::Engine as _;
+
+    let mut fixture = routing_fixture();
+    let target = fixture.session.project().unwrap().board_target().unwrap();
+    let query = fixture.session.clearance_query(target, 200_000).unwrap();
+    let proposal = build_five_track_proposal(&fixture, &query);
+    let mut drc = proposal.check_drc().unwrap();
+    assert_eq!(drc.candidate.total, 0);
+    // Simulate a truncated listing without building a thousand extra board objects.
+    let key = serde_json::to_vec(&(Kind::Unconnected, 0, 0, ["pad"], 0)).unwrap();
+    drc.baseline.next = Some(Cursor::parse(&base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key)).unwrap());
+    drc.baseline.total = MAX_LISTED + 1;
+    drc.baseline.counts.insert(Kind::Unconnected, MAX_LISTED + 1);
+    assert!(drc.checks_complete());
+    assert!(drc.introduces_no_new_findings());
+    let mut nonempty = drc.clone();
+    nonempty.candidate.total = 1;
+    nonempty.candidate.counts.insert(Kind::Unconnected, 1);
+    assert!(!nonempty.introduces_no_new_findings());
+    nonempty.baseline.counts.insert(Kind::UnconnectedUnavailable, 1);
+    assert!(!nonempty.checks_complete());
+    let run = example_run(RoutingJobOutcome::Finished);
+    let report = fixture.session.assemble_routing_job_report(proposal, run, Some(drc)).unwrap();
+    let value = json!(report);
+    assert_eq!(value["unrouted_before_after"], json!([1, 0]));
+    assert_eq!(value["within_reference"], true);
+    let revision = fixture.session.revision();
+    assert_eq!(report.apply(&mut fixture.session).unwrap(), revision + 1);
+}
+
+#[test]
+fn routing_job_report_refuses_floating_track_on_unassigned_pad() {
+    let mut fixture = routing_fixture();
+    let target = fixture.session.project().unwrap().board_target().unwrap();
+    let query = fixture.session.clearance_query(target, 200_000).unwrap();
+    let mut proposal = build_five_track_proposal(&fixture, &query);
+    let tip = Point { x_nm: fixture.pad_a_other.x_nm, y_nm: -4_000_000 };
+    proposal.add_track(segment(fixture.front, fixture.pad_a_other, tip), None, None).unwrap();
+    let result = fixture.session.routing_job_report(proposal.clone(), example_run(RoutingJobOutcome::Finished));
+    assert!(matches!(result, Err(CommandError::InvalidParams(message)) if message.contains("contacts unassigned pad")));
+    assert_refused(&mut fixture.session, &proposal);
+}
+
+#[test]
 fn routing_job_report_does_not_certify_missing_terminals() {
     let mut fixture = routing_fixture();
     let session = &mut fixture.session;
