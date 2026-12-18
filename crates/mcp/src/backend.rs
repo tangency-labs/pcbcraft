@@ -833,6 +833,7 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::PREVIEW_ASSEMBLY_PROFILE
                 | pcbcraft_engine::PREVIEW_BOARD_SETUP
                 | pcbcraft_engine::INSPECT_LAYER_GROUPS
+                | pcbcraft_engine::board::impedance::CALCULATE_IMPEDANCE
                 | pcbcraft_engine::COMPLETE_PACKAGES
                 | pcbcraft_engine::part_instances::SET_FIELDS
                 | pcbcraft_engine::JOIN_WIRES

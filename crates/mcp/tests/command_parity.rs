@@ -770,8 +770,26 @@ fn board_cases(coverage: &mut Coverage) {
     s.execute("project.new", &json!({"create_board":true})).unwrap();
     let state = seed(&mut s, "pcb.initialize_board_setup", json!({"copper_layers":2}));
     let board = &state["project"]["boards"][0]["id"];
+    let copper_stack: Vec<_> = s.project().unwrap().board_setup().unwrap().copper_stack().map(|facts| facts.layer).collect();
     // Before any footprints are placed, the board has a well-defined empty accepted netlist.
-    coverage.run(&s, &[("pcb.export_netlist", Payload("netlist"), json!({"board":board,"dry_run":true}))]);
+    coverage.run(
+        &s,
+        &[
+            ("pcb.export_netlist", Payload("netlist"), json!({"board":board,"dry_run":true})),
+            (
+                "pcb.calculate_impedance",
+                Payload("impedance"),
+                json!({
+                    "board": board,
+                    "signal_layer": copper_stack[0],
+                    "reference_layers": [copper_stack[1]],
+                    "topology": "surface_microstrip",
+                    "mode": "forward",
+                    "width_nm": 300_000,
+                }),
+            ),
+        ],
+    );
     let layers = state["project"]["boards"][0]["layers"].as_array().unwrap();
     let outline = &layers.iter().find(|l| l["purpose"] == "outline").unwrap()["id"];
     let copper = &layers.iter().find(|l| l["purpose"] == "copper").unwrap()["id"];

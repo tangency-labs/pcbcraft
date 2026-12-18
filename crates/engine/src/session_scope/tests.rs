@@ -153,7 +153,8 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
     let revision = reader.revision();
     let symbol = &project.symbols()[0];
     let setup = project.board_setup().unwrap();
-    let layer = setup.layers().iter().find(|layer| layer.purpose == board::setup::LayerPurpose::Copper).unwrap().id;
+    let copper: Vec<_> = setup.copper_stack().map(|facts| facts.layer).collect();
+    let layer = copper[0];
     let where_used = symbol_where_used(&project);
     let netlist_text = control.execute(netlist::EXPORT_NETLIST, &json!({})).unwrap()["netlist"]["files"][0]["contents"].clone();
     let net = json!({"kind":"derived","anchor":project.inspect_net_registry().unwrap()["nets"][0]["anchor"]});
@@ -165,6 +166,14 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             netlist::EXPORT_BOARD_NETLIST | CHECK_ASSEMBLY | board::fill::INSPECT_FILL | board::specctra::EXPORT_SPECCTRA_DSN => {
                 json!({"board":board})
             }
+            board::impedance::CALCULATE_IMPEDANCE => json!({
+                "board": board,
+                "signal_layer": copper[0],
+                "reference_layers": [copper[1]],
+                "topology": "surface_microstrip",
+                "mode": "forward",
+                "width_nm": 200_000,
+            }),
             netlist::COMPARE_NETLIST => json!({"netlist":netlist_text}),
             board::drc::capability::CHECK_CAPABILITY => {
                 json!({"board":board,"profile":{"format":"pcbcraft-fabrication-profile/1","id":"00000000-0000-0000-0000-000000000007","revision":1,"name":"Any",

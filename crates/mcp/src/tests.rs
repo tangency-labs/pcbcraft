@@ -7,6 +7,8 @@ mod catalog_cache;
 mod command_api;
 mod compact_list;
 #[cfg(not(target_arch = "wasm32"))]
+mod impedance;
+#[cfg(not(target_arch = "wasm32"))]
 mod library_updates;
 mod pin_contacts;
 

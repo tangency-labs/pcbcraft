@@ -95,6 +95,7 @@ use schematic::{
     MAX_CENTER_NM, MAX_SYMBOLS, PartInstance, Point, SymbolDefinition, SymbolPlacement, Terminal, Wire, WireEndpoint,
     wiring::{Connectivity, MAX_WIRES},
 };
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 /// Undo steps kept. The oldest is dropped past this.
@@ -499,6 +500,16 @@ enum ParamKind {
     /// An earlier design-check report's `next` cursor, passed back unchanged.
     FindingCursor,
     BoardRules,
+    ImpedanceSelector,
+    ImpedanceTopology,
+    ImpedanceMode,
+    ImpedanceSignalLayer,
+    ImpedanceReferenceLayers,
+    ImpedanceLength,
+    ImpedanceTargetMilliohm,
+    ImpedanceCrossSection,
+    ImpedanceCoverHeight,
+    ImpedanceCoverDk,
     HoleSpacing,
     SolderMask,
     ParallelRuns,
@@ -905,6 +916,31 @@ impl ParamKind {
             Self::SchematicGrid => json!({"type":"integer","minimum":schematic::align::MIN_GRID_NM,"maximum":schematic::align::MAX_GRID_NM}),
             Self::BoardSide => json!({"type":"string","enum":["front","back"]}),
             Self::BoardRules => board::rules::schema(),
+            Self::ImpedanceTopology => json!({"type":"string","enum":board::impedance::Topology::ALL}),
+            Self::ImpedanceMode => json!({"type":"string","enum":board::impedance::CalculationMode::ALL}),
+            Self::ImpedanceSignalLayer => non_nil_uuid_schema(),
+            Self::ImpedanceReferenceLayers => {
+                let mut item = non_nil_uuid_schema();
+                item["pattern"] = json!("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![\\s\\S])");
+                json!({"type":"array","minItems":1,"maxItems":2,"uniqueItems":true,"items":item})
+            }
+            Self::ImpedanceLength => json!({"type":"integer","minimum":1,"maximum":MAX_CENTER_NM}),
+            Self::ImpedanceTargetMilliohm => json!({"type":"integer","minimum":1,"maximum":u64::MAX}),
+            Self::ImpedanceCrossSection => board::impedance::cross_section_schema(),
+            Self::ImpedanceCoverHeight => json!({"type":"integer","minimum":1,"maximum":100_000_000}),
+            Self::ImpedanceCoverDk => json!({"type":"integer","exclusiveMinimum":1_000_000,"maximum":1_000_000_000}),
+            Self::ImpedanceSelector => json!({
+                "type":"object",
+                "properties":{
+                    "frequency_hz":{"type":"integer","minimum":1,"maximum":u64::MAX},
+                    "value_kind":{"type":"string","enum":["test","design"]},
+                    "axis":{"type":"string","enum":["x","y","z"]},
+                    "method":{"type":"string"},
+                    "basis":{"type":"string","enum":["typical","minimum","maximum","measured"]},
+                    "report_index":{"type":"integer","minimum":0,"maximum":u32::MAX}
+                },
+                "additionalProperties":false
+            }),
             Self::HoleSpacing => board::rules::hole_spacing_schema(),
             Self::SolderMask => board::rules::solder_mask_schema(),
             Self::ParallelRuns => board::rules::parallel_runs_schema(),
@@ -1706,6 +1742,39 @@ impl ParamKind {
                 .ok_or("must identify a class by non-nil UUID"),
             Self::BoardRules if value.is_null() || serde_json::from_value::<board::rules::Values>(value.clone()).is_ok() => Ok(()),
             Self::BoardRules => Err("must contain complete board rule values or null to reset"),
+            Self::ImpedanceTopology if value.is_string() && board::impedance::Topology::deserialize(value).is_ok() => Ok(()),
+            Self::ImpedanceTopology => Err("must name a transmission-line topology"),
+            Self::ImpedanceMode if value.is_string() && board::impedance::CalculationMode::deserialize(value).is_ok() => Ok(()),
+            Self::ImpedanceMode => Err("must be forward, inverse_width or inverse_gap"),
+            Self::ImpedanceSignalLayer if value.as_str().is_some_and(|v| uuid::Uuid::parse_str(v).is_ok_and(|id| !id.is_nil())) => Ok(()),
+            Self::ImpedanceSignalLayer => Err("must identify a signal copper layer by non-nil UUID"),
+            Self::ImpedanceReferenceLayers => value
+                .as_array()
+                .filter(|ids| (1..=2).contains(&ids.len()))
+                .and_then(|ids| {
+                    ids.iter()
+                        .map(|item| {
+                            let text = item.as_str()?;
+                            let id = uuid::Uuid::parse_str(text).ok()?;
+                            (!id.is_nil() && id.hyphenated().to_string() == text).then_some(id)
+                        })
+                        .collect::<Option<Vec<_>>>()
+                })
+                .filter(|ids| ids.len() == 1 || ids[0] != ids[1])
+                .map(|_| ())
+                .ok_or("must contain one or two distinct canonical non-nil reference layer UUIDs"),
+            Self::ImpedanceLength if value.as_i64().is_some_and(|n| (1..=MAX_CENTER_NM).contains(&n)) => Ok(()),
+            Self::ImpedanceLength => Err("must be a positive length within the board coordinate range"),
+            Self::ImpedanceTargetMilliohm => value.as_u64().filter(|target| *target > 0).map(|_| ()).ok_or("must be a positive integer in milliohms"),
+            Self::ImpedanceCrossSection => board::impedance::check_cross_section_param(value),
+            Self::ImpedanceCoverHeight if value.as_i64().is_some_and(|n| (1..=100_000_000).contains(&n)) => Ok(()),
+            Self::ImpedanceCoverHeight => Err("must be a positive whole number of nanometers, at most 100 mm"),
+            Self::ImpedanceCoverDk if value.as_u64().is_some_and(|dk| dk > 1_000_000 && dk <= 1_000_000_000) => Ok(()),
+            Self::ImpedanceCoverDk => Err("must be above 1 and at most 1000, in whole millionths"),
+            Self::ImpedanceSelector => {
+                board::impedance::check_selector_shape(value)?;
+                board::impedance::DielectricSelector::deserialize(value).map(|_| ()).map_err(|_| "must be a dielectric report selector object")
+            }
             Self::HoleSpacing if serde_json::from_value::<board::rules::HoleSpacing>(value.clone()).is_ok_and(|s| s.validate().is_ok()) => Ok(()),
             Self::HoleSpacing => Err("must be an object of optional hole_to_hole_nm and hole_to_copper_nm lengths"),
             Self::SolderMask
@@ -2252,6 +2321,8 @@ impl Command {
     /// `add_length_nm` alone, `target_length_nm` alone, or `group` with `member`.
     /// `pcb.route_pair` takes both end pads or neither.
     /// `pcb.estimate_impedance` takes either `track` alone or `side` with `width_nm`.
+    /// `pcb.calculate_impedance` takes either a `cross_section` without the stackup inputs, or
+    /// `signal_layer`, `reference_layers` and `topology` without a `cross_section`.
     fn parameter_schema(&self, omit: Option<&str>) -> Value {
         let included = || self.params.iter().filter(|p| Some(p.name) != omit);
         let mut params: Map<String, Value> = included()
@@ -2290,6 +2361,12 @@ impl Command {
                 {"required":["track"],"properties":{"side":false,"width_nm":false}},
                 {"required":["side","width_nm"],"properties":{"track":false}}
             ]);
+        }
+        if self.id == board::impedance::CALCULATE_IMPEDANCE {
+            // A confirmed cross-section alone, or the stack inputs to resolve one; the handler refuses
+            // a mix, naming the stack input given with the cross-section.
+            schema["oneOf"] = board::impedance::request_forms();
+            schema["allOf"] = json!([board::impedance::trial_schema()]);
         }
         if self.id == board::zones::ADD_ZONE {
             schema["oneOf"] = board::zones::add_layer_selector();
@@ -4238,6 +4315,89 @@ const CATALOG: &[Command] = &[
         title: "Inspect Layer Groups",
         summary: "Read computed physical/role groups and authored named groups in physical order.",
         params: &[BOARD],
+    },
+    Command {
+        id: board::impedance::CALCULATE_IMPEDANCE,
+        title: "Calculate Track Impedance",
+        summary: "Evaluate stackup impedance inputs without editing. Resolves a typed cross_section once (or takes one back) and \
+evaluates one width or gap trial; returns one status, the method block, the cover used and its sources.",
+        params: &[
+            BOARD,
+            Param {
+                name: "signal_layer",
+                required: false,
+                summary: "Signal copper layer UUID from board setup; required unless cross_section is given",
+                kind: ParamKind::ImpedanceSignalLayer,
+            },
+            Param {
+                name: "reference_layers",
+                required: false,
+                summary: "Required unless cross_section is given: one reference UUID for microstrip or two for stripline, all distinct from signal_layer",
+                kind: ParamKind::ImpedanceReferenceLayers,
+            },
+            Param {
+                name: "topology",
+                required: false,
+                summary: "Transmission-line topology identifier; required unless cross_section is given",
+                kind: ParamKind::ImpedanceTopology,
+            },
+            Param { name: "mode", required: true, summary: "forward, inverse_width or inverse_gap", kind: ParamKind::ImpedanceMode },
+            Param { name: "width_nm", required: false, summary: "Positive trace width in integer nanometers", kind: ParamKind::ImpedanceLength },
+            Param {
+                name: "gap_nm",
+                required: false,
+                summary: "Positive differential spacing in integer nanometers",
+                kind: ParamKind::ImpedanceLength,
+            },
+            Param {
+                name: "target_z0_milliohm",
+                required: false,
+                summary: "Positive single-ended impedance target in milliohms",
+                kind: ParamKind::ImpedanceTargetMilliohm,
+            },
+            Param {
+                name: "target_zdiff_milliohm",
+                required: false,
+                summary: "Positive differential impedance target in milliohms",
+                kind: ParamKind::ImpedanceTargetMilliohm,
+            },
+            Param {
+                name: "selector",
+                required: false,
+                summary: "Select a dielectric report for stackup Dk; omit when reusing cross_section",
+                kind: ParamKind::ImpedanceSelector,
+            },
+            Param {
+                name: "model",
+                required: false,
+                summary: "Optional caller model preference; reported as requested_model without selecting a solver",
+                kind: ParamKind::Text,
+            },
+            Param {
+                name: "cross_section",
+                required: false,
+                summary: "Reuse a confirmed section for a new trial; symmetric_stripline requires equal front and back span heights",
+                kind: ParamKind::ImpedanceCrossSection,
+            },
+            Param {
+                name: "cover_height_nm",
+                required: false,
+                summary: "Cover height over a surface signal; replaces the stackup solder mask thickness",
+                kind: ParamKind::ImpedanceCoverHeight,
+            },
+            Param {
+                name: "cover_dk_millionths",
+                required: false,
+                summary: "Cover Dk over a surface signal in millionths; replaces the stackup solder mask Dk",
+                kind: ParamKind::ImpedanceCoverDk,
+            },
+            Param {
+                name: "uncoated",
+                required: false,
+                summary: "Declare a surface signal uncoated; excludes the cover values",
+                kind: ParamKind::Flag,
+            },
+        ],
     },
     Command {
         id: PREVIEW_BOARD_SETUP,
@@ -8156,6 +8316,7 @@ impl Session {
             | board::plane_zone::APPLY_PLANE_ZONE
             | board::replication::MATCH_BLOCK_TARGETS
             | board::class_rules::ROUTE_RULES
+            | board::impedance::CALCULATE_IMPEDANCE
             | board::via_nets::INSPECT_VIA_CONTACTS
             | board::circular_guide::INSPECT_GUIDES
             | board::region::INSPECT_REGION
@@ -8605,6 +8766,10 @@ impl Session {
             self.validate_project_command(id, params)?;
             let setup = self.open_project()?.board_setup().ok_or_else(|| CommandError::Unavailable("initialize board setup first".into()))?;
             return Ok(json!({"revision":self.revision,"layer_groups":setup.layer_groups()}));
+        }
+        if id == board::impedance::CALCULATE_IMPEDANCE {
+            self.validate_project_command(id, params)?;
+            return self.board_calculate_impedance(params);
         }
         if id == netlist::EXPORT_NETLIST {
             self.validate_project_command(id, params)?;
@@ -9363,9 +9528,10 @@ impl Session {
     /// or changing the session. Layer-group inspection, output-recipe edits and reference-rename previews
     /// read or store only metadata and identity, the assembly check does not interpret stored copper arcs or teardrops (it
     /// reads package definitions with their orientation statements, the board's silkscreen
-    /// settings, and placements with their references and positions), and block matching reads
-    /// only accepted parts, pins, nets and baseline references, so they can run regardless
-    /// of copper geometry. On a board with circular tracks only the commands named by
+    /// settings, and placements with their references and positions), block matching reads
+    /// only accepted parts, pins, nets and baseline references, and the impedance query uses only
+    /// stackup and material data, so they can run regardless of copper geometry.
+    /// On a board with circular tracks only the commands named by
     /// [`board::arc::lacks_support`] are refused; every other command runs there, and its own checks
     /// must see the arcs. Copper commands other than the copper edits refuse active teardrops.
     /// Track merge and unroute refuse active
@@ -9399,6 +9565,7 @@ impl Session {
                     | board::circular_guide::INSPECT_GUIDES
                     | board::fabrication::review::connectivity::CHECK_CONNECTIVITY
                     | board::replication::MATCH_BLOCK_TARGETS
+                    | board::impedance::CALCULATE_IMPEDANCE
                     // Reads the stackup and one track record only, never arc or teardrop copper.
                     | board::impedance::ESTIMATE_IMPEDANCE
                     // Adds board drawings only, and refuses outlines on teardrop boards itself.
@@ -9453,6 +9620,7 @@ impl Session {
                 | PREVIEW_BOARD_SETUP
                 | CANCEL_BOARD_SETUP_PREVIEW
                 | INSPECT_LAYER_GROUPS
+                | board::impedance::CALCULATE_IMPEDANCE
                 | SET_RULES
                 | SET_PLACEMENT_ORIGIN
                 | PREVIEW_ASSEMBLY_PROFILE
@@ -9984,6 +10152,9 @@ impl Session {
             INITIALIZE_BOARD_SETUP => self.initialize_board_setup(params)?,
             INSPECT_LAYER_GROUPS => {
                 self.execute(id, params)?;
+            }
+            board::impedance::CALCULATE_IMPEDANCE => {
+                self.board_calculate_impedance(params)?;
             }
             CANCEL_BOARD_SETUP_PREVIEW => self.cancel_board_setup_preview(params)?,
             SET_RULES => self.set_rules(params)?,
