@@ -44,7 +44,7 @@ Other outcomes return an empty array.
 
 Start with the per-load results and the **Via current** table. On a tree, a drop
 interval that crosses the budget is inconclusive. On a network with loops, the
-card shows two uniform plating scenarios without a budget verdict. When the net changes layers through vias, the **Via current** table lists each via's solved current, share of parallel layer-change vias, IPC-2221 barrel capacity range, utilization, and status (`Within limit`, `Straddles limit`, or `Over limit`), and lets you sort by utilization or by current. If more than 1,000 vias qualify,
+card shows two uniform plating scenarios without a budget verdict. When the net changes layers through vias, the **Via current** table lists each via's solved current, share of parallel layer-change vias, IPC-2221 barrel capacity range, utilization, and status (a limit verdict for trees or observed overloads for loops), and lets you sort by utilization or by current. If more than 1,000 vias qualify,
 **Sort listed vias** sorts only the 1,000 highest-utilization rows. The via
 carrying the most current may be omitted. Choose a
 listed straight track to center and select it, edit **Properties → Width**, then
@@ -79,13 +79,20 @@ bound each load's drop. In a loop, mixed plating can redistribute current and
 move a load's drop outside both results. The report then sets
 `uniform_plating_scenarios_only` to `true`: load `drop_v.optimistic` and
 `drop_v.pessimistic` are the lower and higher scenario results, not bounds.
-There is no `voltage_drop` finding or budget verdict in this case. Each via barrel's solved current is also checked
+There is no `voltage_drop` finding or budget verdict in this case.
+
+Each via barrel's solved current in each run is also checked
 against the IPC-2221 external-layer ampacity relationship
 `I = 0.048 · ΔT^0.44 · A_mil^0.725` over its annular copper cross-section
-`A = π · t · (d − t)` across the same 20–35 µm plating range, reporting
-`within`, `straddles`, or `exceeded` status and emitting a `via_current` finding
-when either plating run's current exceeds its own barrel capacity. One run over
-its limit means `straddles`; both over means `exceeded`. For a via with
+`A = π · t · (d − t)` at that run's plating thickness. A `via_current` finding
+identifies an overload observed in either run. On trees, zero, one or two runs
+above capacity mean `within`, `straddles` or `exceeded`, respectively.
+On loops the corresponding statuses are `no_observed_overload`, `over_one_scenario`
+and `over_both_scenarios`. These describe only the two uniform runs. Current,
+share and utilization are scenario values, not bounds. Mixed plating can overload
+a via even when neither run produces a finding for it.
+
+For a via with
 intermediate contacts, each run uses its own highest-current segment and that
 segment's share of its transition. For shares, consecutive segments count as
 one transition if the intervening copper connects only those two ends and has
@@ -197,7 +204,7 @@ biggest drop segment is directly readable — a `vias` table sorted by
 utilization (then current) with each via's solved current, share of parallel
 layer-change vias, barrel ampacity range, utilization and status, and findings
 when a tree's **optimistic** drop bound exceeds `max_drop` (`voltage_drop`) or a via
-exceeds its barrel current limit (`via_current`). Segment rows and findings share
+exceeds its barrel current limit in a simulated run (`via_current`). Segment rows and findings share
 one listing budget with totals and omitted counts, matching the capacity
 report's truncation contract, and `vias` carries its own `via_total` and
 `vias_omitted` counts. The command is read-only: it changes no revision, history

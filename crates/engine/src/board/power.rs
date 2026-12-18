@@ -879,12 +879,15 @@ fn build_via_current_table(
         let u_pess = best.thin.amps / cap_pess;
         let util_low = u_opt.min(u_pess);
         let util_high = u_opt.max(u_pess);
-        let status = if util_low > 1.0 {
-            "exceeded"
-        } else if util_high > 1.0 {
-            "straddles"
-        } else {
-            "within"
+        // On loops, mixed plating can move utilization outside both runs.
+        // Report observed overloads without asserting a verdict for the range.
+        let status = match pessimistic.has_cycle {
+            true if util_low > 1.0 => "over_both_scenarios",
+            true if util_high > 1.0 => "over_one_scenario",
+            true => "no_observed_overload",
+            false if util_low > 1.0 => "exceeded",
+            false if util_high > 1.0 => "straddles",
+            false => "within",
         };
         records.push(ViaRecord {
             id,
@@ -929,8 +932,15 @@ fn build_via_current_table(
             } else {
                 ("pessimistic", rec.i_pess, rec.cap_pess, rec.u_pess)
             };
+            let scenario = if !pessimistic.has_cycle {
+                ""
+            } else if rec.u_opt > 1.0 {
+                "In the uniform 35 µm scenario, "
+            } else {
+                "In the uniform 20 µm scenario, "
+            };
             let message = format!(
-                "Via {} carries {current:.3} A ({:.0}% of {bound} {capacity:.3} A barrel limit at {rise_k:.0} K rise).",
+                "{scenario}Via {} carries {current:.3} A ({:.0}% of {bound} {capacity:.3} A barrel limit at {rise_k:.0} K rise).",
                 rec.id,
                 utilization * 100.0,
             );

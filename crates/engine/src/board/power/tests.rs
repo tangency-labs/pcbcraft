@@ -52,6 +52,60 @@ fn via_utilization_keeps_the_plating_run_in_rows_and_findings() {
 }
 
 #[test]
+fn mixed_plating_can_overload_a_via_below_limit_in_both_uniform_scenarios() {
+    use voltage_drop::graph::{EdgeKind, GraphEdge, RoutedGraph};
+    use voltage_drop::{Barrel, BarrelCapacity, Load, NetworkEdge, solve_network};
+
+    let [small, large, top, bottom] = [1, 2, 3, 4].map(Uuid::from_u128);
+    let drills = BTreeMap::from([(small, 300_000), (large, 1_140_000)]);
+    let mut edges = Vec::new();
+    for (&object, &drill) in &drills {
+        let Barrel::Range { pessimistic_ohm, optimistic_ohm } = voltage_drop::via_barrel_bounds_ohm(drill, 1_600_000, 10.) else {
+            panic!("expected a feasible barrel");
+        };
+        edges.push(GraphEdge {
+            from: 0,
+            to: 1,
+            object,
+            kind: EdgeKind::ViaBarrel,
+            layer: top,
+            barrel_to: Some(bottom),
+            pessimistic_ohm,
+            optimistic_ohm,
+        });
+    }
+    let graph = RoutedGraph { node_count: 2, edges, pads: BTreeMap::new(), via_drills_nm: drills, refusals: vec![], reasons: vec![] };
+    let BarrelCapacity::Range { pessimistic_a, optimistic_a } = voltage_drop::via_barrel_capacity_bounds_a(300_000, 10.) else {
+        panic!("expected a feasible barrel");
+    };
+    // At 20 µm the small via carries 1/5 of the total. Set it just below its limit.
+    let solve = |small_thick: bool, large_thick: bool, ratio: f64| {
+        let mut branches = Vec::new();
+        for (edge, thick) in graph.edges.iter().zip([small_thick, large_thick]) {
+            let resistance_ohm = if thick { edge.optimistic_ohm } else { edge.pessimistic_ohm };
+            branches.push(NetworkEdge { from: 0, to: 1, is_via: true, resistance_ohm });
+        }
+        solve_network(2, &branches, 0, &[Load { node: 1, current_a: 5. * pessimistic_a * ratio }]).unwrap()
+    };
+    assert!(solve(true, false, 0.99).edge_currents_a[0] > optimistic_a);
+    for (ratio, status) in [(0.99, "no_observed_overload"), (1.1, "over_one_scenario"), (2., "over_both_scenarios")] {
+        let thin = solve(false, false, ratio);
+        let thick = solve(true, true, ratio);
+        let (rows, findings) = build_via_current_table(&graph, &thin, &thick, 10., [0, 1]);
+        let row = rows.iter().find(|row| row["object"] == json!(small)).unwrap();
+        assert_eq!(row["status"], status);
+        let finding = findings.iter().find(|f| f["items"][0] == json!(small));
+        if ratio < 1. {
+            assert!(finding.is_none());
+        } else {
+            let finding = finding.unwrap();
+            assert_eq!(finding["detail"]["status"], status);
+            assert!(finding["message"].as_str().unwrap().contains("scenario"));
+        }
+    }
+}
+
+#[test]
 fn unloaded_inner_stub_preserves_parallel_share_but_a_load_splits_the_transition() {
     use voltage_drop::graph::{EdgeKind, GraphEdge, RoutedGraph};
     let [via, other, stub, top, inner, bottom] = [1, 2, 3, 4, 5, 6].map(Uuid::from_u128);
@@ -98,7 +152,7 @@ fn unloaded_inner_stub_preserves_parallel_share_but_a_load_splits_the_transition
     let tapped = rows.iter().find(|row| row["object"] == json!(via)).unwrap();
     assert_eq!(tapped["parallel_vias"], 1);
     assert_eq!(tapped["to_layer"], json!(inner));
-    assert_eq!(tapped["status"], "exceeded");
+    assert_eq!(tapped["status"], "over_both_scenarios");
 }
 
 /// The middle contact feeds both ends. Two lower barrels compete with a
@@ -158,7 +212,7 @@ fn via_peak_moves_between_transitions_with_plating() {
     };
     let (rows, findings) = build_via_current_table(&graph, &solve(true), &solve(false), 10., [0, 1, 2]);
     let row = rows.iter().find(|row| row["object"] == json!(via)).unwrap();
-    assert_eq!(row["status"], "exceeded");
+    assert_eq!(row["status"], "over_both_scenarios");
     assert_eq!(row["from_layer"], json!(layers[0]));
     assert_eq!(row["parallel_vias"], 1);
     assert_eq!(row["optimistic_transition"], json!({"from_layer": layers[1], "to_layer": layers[2], "parallel_vias": 2}));
@@ -2078,7 +2132,7 @@ pub(crate) mod command {
             assert!((sum_2a - 2.0).abs() < 1e-6, "sum was {sum_2a}");
             assert!((share_sum_2a - 1.0).abs() < 1e-9, "share sum was {share_sum_2a}");
 
-            // Done test part 1: 10 A through 4 equal 0.8 mm vias -> 2.5 A +/- 2% each, within limits.
+            // Done test part 1: 10 A through 4 equal 0.8 mm vias -> 2.5 A +/- 2% each, no overload in either run.
             let reply_10a = drop_query(&mut session, &target, &source, &[(load.clone(), "10")]).unwrap();
             assert_eq!(session.revision(), rev_before);
             let report_10a = &reply_10a["voltage_drop"];
@@ -2097,7 +2151,7 @@ pub(crate) mod command {
                 assert!((opt - 2.5).abs() <= 2.5 * 0.02, "optimistic current was {opt}");
                 assert_eq!(via["parallel_vias"], 4);
                 assert!((via["share"]["pessimistic"].as_f64().unwrap() - 0.25).abs() < 1e-6);
-                assert_eq!(via["status"], "within");
+                assert_eq!(via["status"], "no_observed_overload");
             }
             let via_findings_4: Vec<_> = report_10a["findings"].as_array().unwrap().iter().filter(|f| f["kind"] == "via_current").collect();
             assert!(via_findings_4.is_empty(), "4 equal 0.8 mm vias at 2.5 A should not be flagged: {via_findings_4:?}");

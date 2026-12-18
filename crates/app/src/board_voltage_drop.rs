@@ -360,6 +360,9 @@ enum ViaStatus {
     Within,
     Straddles,
     Exceeded,
+    NoObservedOverload,
+    OverOneScenario,
+    OverBothScenarios,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1133,7 +1136,10 @@ fn results(
         let exceeded = report.vias.iter().filter(|row| row.status == ViaStatus::Exceeded).count();
         let straddles = report.vias.iter().filter(|row| row.status == ViaStatus::Straddles).count();
         let listed = report.vias.len();
-        if exceeded > 0 {
+        if report.uniform_plating_scenarios_only {
+            ui.label(shell::dim(format!("{listed} listed via(s) · current, share and utilization are scenarios, not bounds")));
+            ui.label(shell::dim("Uniform 20 µm and 35 µm plating only · mixed plating not evaluated"));
+        } else if exceeded > 0 {
             ui.label(shell::error(format!("{listed} listed via(s) · {exceeded} over barrel limit")));
         } else if straddles > 0 {
             ui.label(shell::dim(format!("{listed} listed via(s) · {straddles} straddle plating limit")));
@@ -1158,6 +1164,9 @@ fn results(
                 ViaStatus::Exceeded => ui.label(shell::error(format!("{detail} · Over limit"))),
                 ViaStatus::Straddles => ui.label(shell::dim(format!("{detail} · Straddles limit"))),
                 ViaStatus::Within => ui.label(shell::dim(format!("{detail} · Within limit"))),
+                ViaStatus::NoObservedOverload => ui.label(shell::dim(format!("{detail} · No overload in either scenario"))),
+                ViaStatus::OverOneScenario => ui.label(shell::error(format!("{detail} · Over limit in one scenario"))),
+                ViaStatus::OverBothScenarios => ui.label(shell::error(format!("{detail} · Over limit in both scenarios"))),
             };
         }
     }
