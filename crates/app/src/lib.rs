@@ -2416,10 +2416,10 @@ impl PcbApp {
                         ui.label(dim(status));
                     }
                     if !empty {
-                        ui.label(dim(self.views.active.board.drc.status(self.views.active.board.target, self.session.revision())));
+                        ui.label(dim(self.views.active.board.drc.status(self.views.active.board.target, &self.session)));
                         if let Some(hint) = self.views.active.board.drc.collapsed_focus_hint(
                             self.views.active.board.target,
-                            self.session.revision(),
+                            &self.session,
                             self.views.active.camera.has_pending_frame(),
                         ) {
                             ui.label(dim(hint));
