@@ -1802,9 +1802,14 @@ fn browser_owned(key: &str, web: bool) -> bool {
         return false;
     }
     let tabs = matches!(key, "Ctrl+T" | "Ctrl+Shift+T" | "Ctrl+W" | "Ctrl+Shift+W" | "Ctrl+Tab" | "Ctrl+Shift+Tab" | "Ctrl+F4");
-    // Web Command and Option become Ctrl and Alt in canonical chords. Shifted brackets
-    // can arrive as braces depending on the browser's logical key translation.
+    // Command+[ and Command+] navigate history. Web Command and Option become Ctrl and Alt.
+    let primary = key.strip_prefix("Ctrl+");
+    let history = primary == Some(egui::Key::OpenBracket.name()) || primary == Some(egui::Key::CloseBracket.name());
+    if history || matches!(key, "Alt+Home" | "Ctrl+Shift+H") {
+        return true;
+    }
     let cycle_tab = matches!(key, "Ctrl+PageUp" | "Ctrl+PageDown" | "Ctrl+Alt+Left" | "Ctrl+Alt+Right");
+    // Shifted brackets can arrive as braces depending on the browser's logical key translation.
     let brackets = key
         .strip_prefix("Ctrl+Shift+")
         .is_some_and(|name| ["[", "]", "{", "}"].into_iter().filter_map(egui::Key::from_name).any(|key| key.name() == name));
@@ -2517,7 +2522,7 @@ mod tests {
         }
     }
 
-    /// Simulate web Command/Option and Shift chords and address-bar focus. Refuse them
+    /// Simulate web Command/Option and Shift chords, history, home and address-bar focus. Refuse them
     /// before conflict resolution, identify the browser, and leave desktop binding intact.
     #[test]
     fn browser_shortcuts_cover_mac_tab_and_tool_chords_and_address_focus() {
@@ -2526,6 +2531,8 @@ mod tests {
         let option = Modifiers { alt: true, ..command };
         let shift = Modifiers { shift: true, ..command };
         let mut chords = [Key::C, Key::I, Key::J, Key::K, Key::ArrowLeft, Key::ArrowRight].map(|key| key_name(key, option)).to_vec();
+        chords.push(key_name(Key::H, shift));
+        chords.extend([Key::OpenBracket, Key::CloseBracket].map(|key| key_name(key, command)));
         chords.extend([Key::OpenBracket, Key::CloseBracket].map(|key| key_name(key, shift)));
         chords.extend(["{", "}"].into_iter().filter_map(Key::from_name).map(|key| key_name(key, shift)));
         chords.push(key_name(Key::F6, Modifiers::NONE));
@@ -2541,26 +2548,28 @@ mod tests {
         }
     }
 
-    /// A letter pressed before Ctrl can reach the recorder without triggering the browser.
+    /// A letter before Ctrl or Home before Alt can reach the recorder without triggering the browser.
     /// Refuse the settled chord even on a Move retry, but allow the same assignment on desktop.
     #[test]
-    fn browser_shortcuts_recorded_letter_first_cannot_move_or_override() -> Result<(), String> {
-        for letter in [egui::Key::W, egui::Key::K, egui::Key::T, egui::Key::N, egui::Key::Q, egui::Key::F] {
+    fn browser_shortcuts_recorded_key_first_cannot_move_or_override() -> Result<(), String> {
+        use egui::{Key, Modifiers};
+        for first in [Key::W, Key::K, Key::T, Key::N, Key::Q, Key::F, Key::Home] {
+            let (mods, prefix) = if first == Key::Home { (Modifiers::ALT, "Alt") } else { (CTRL, "Ctrl") };
             let mut rec = Recorder::default();
-            let mut input = input_with(vec![pressed(letter, egui::Modifiers::NONE)]);
-            input.keys_down.insert(letter);
+            let mut input = input_with(vec![pressed(first, Modifiers::NONE)]);
+            input.keys_down.insert(first);
             assert_eq!(rec.update_on(&input, false, false), Recording::Waiting);
-            input.events = vec![egui::Event::ModifiersChanged(CTRL)];
-            input.modifiers = CTRL;
+            input.events = vec![egui::Event::ModifiersChanged(mods)];
+            input.modifiers = mods;
             assert_eq!(rec.update_on(&input, false, false), Recording::Waiting);
             let mut released = input_with(Vec::new());
             released.time = 2.0;
             assert_eq!(rec.update_on(&released, false, false), Recording::Waiting);
             released.time += RECORD_SETTLE_SECONDS;
             let Recording::Complete(key) = rec.update_on(&released, false, false) else {
-                return Err(format!("expected a settled Ctrl+{letter:?}"));
+                return Err(format!("expected a settled {prefix}+{first:?}"));
             };
-            assert_eq!(key, format!("Ctrl+{letter:?}"));
+            assert_eq!(key, format!("{prefix}+{first:?}"));
             let mut km = Keymap::default();
             for replace in [false, true] {
                 assert_eq!(km.bind_at_on(SCHEMATIC_DRAW_WIRE, Some(0), &key, replace, true), Err(BindError::BrowserOwned(key.clone())));
