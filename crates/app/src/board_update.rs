@@ -6,9 +6,7 @@ use pcbcraft_chrome::{pcb_update as form, shell};
 use pcbcraft_engine::{
     APPLY_UPDATE, CANCEL_UPDATE, PREVIEW_UPDATE, Project,
     board::{
-        update::{
-            Baseline, Blocker, BoardUpdatePreview, ChangeChoice, ComponentChange, NetOrigin, NetPromotion, NetState, Package, TerminalKey,
-        },
+        update::{Baseline, Blocker, BoardUpdatePreview, ChangeChoice, ComponentChange, NetOrigin, NetPromotion, NetState, Package, TerminalKey},
         view::BoardTarget,
     },
 };
@@ -597,7 +595,10 @@ fn report_entries(preview: &BoardUpdatePreview<'_>) -> Vec<ReportRow> {
         }
     }
     for net in &preview.changes.promoted_nets {
-        rows.push(ReportRow::new(form::Kind::Info, promotion_label(preview, net), net.terminals.iter().map(|terminal| terminal.component), None));
+        rows.push(
+            ReportRow::new(form::Kind::Action, promotion_label(preview, net), net.terminals.iter().map(|terminal| terminal.component), None)
+                .with_choice(choices.next()),
+        );
     }
     if rows.is_empty() {
         rows.push(ReportRow::new(form::Kind::Info, "PCB is up to date.".into(), [], None));

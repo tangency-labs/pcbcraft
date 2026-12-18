@@ -4,7 +4,7 @@ use super::{Baseline, NetState, Preview};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// One entry per component change, removed net and added net, in that order.
+/// One entry per component change, removed net, added net and promoted net, in that order.
 /// Entries with the same ID are one indivisible change: selecting just one could
 /// leave duplicate connections, missing terminals or an invalid pin mapping.
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -28,7 +28,7 @@ impl Selection {
     pub(super) fn new(before: &Baseline, after: &Baseline, changes: &Preview) -> Result<Self, String> {
         let removed_start = changes.components.len();
         let added_start = removed_start + changes.removed_nets.len();
-        let count = added_start + changes.added_nets.len();
+        let count = added_start + changes.added_nets.len() + changes.promoted_nets.len();
         let mut groups = Groups((0..count).collect());
         let mut parts = BTreeMap::new();
         for (row, change) in changes.components.iter().enumerate() {
@@ -129,13 +129,29 @@ impl Selection {
             changes.removed_nets.iter().enumerate().filter(|(row, _)| included(removed_start + row)).map(|(_, net)| net).collect();
         next.nets.retain(|net| !removed.contains(net));
         next.nets.extend(changes.added_nets.iter().enumerate().filter(|(row, _)| included(added_start + row)).map(|(_, net)| net.clone()));
+        let promotion_start = added_start + changes.added_nets.len();
+        let promotions: BTreeMap<_, _> =
+            changes.promoted_nets.iter().enumerate().map(|(row, net)| (net.terminals.as_slice(), included(promotion_start + row))).collect();
+        // A legacy record whose shown name and origin already match has no review row.
+        // Use its exact proposed encoding only when recording names for a selected net.
+        // Never upgrade a deferred removal, replacement or promotion this way.
+        if promotions.values().any(|&chosen| chosen) || next.nets.iter().any(|net| net.display_name.is_some()) {
+            let proposed: BTreeMap<_, _> = after.nets.iter().map(|net| (net.terminals.as_slice(), net)).collect();
+            let ordinary: BTreeSet<_> = changes.removed_nets.iter().map(|net| net.terminals.as_slice()).collect();
+            for net in &mut next.nets {
+                let key = net.terminals.as_slice();
+                if promotions.get(key).copied().unwrap_or_else(|| net.display_name.is_none() && !ordinary.contains(key)) {
+                    *net = (*proposed.get(key).ok_or("Missing proposed net for board update")?).clone();
+                }
+            }
+        }
         next.nets.sort_by(|left, right| left.terminals.cmp(&right.terminals));
         if next.nets.iter().any(|net| net.display_name.is_some()) && next.nets.iter().any(|net| net.display_name.is_none()) {
-            return Err("Resolve blocked changes and apply the whole update once to record net names, then select changes".into());
+            return Err("Choose all legacy net renames and replacements with new nets, or defer those rows together. Resolve blocked changes before upgrading net names.".into());
         }
         let format = super::baseline_format(&next.components, &next.nets);
         if format == super::NET_ORIGIN_FORMAT && next.nets.iter().any(|net| net.needs_origin() && net.origin.is_none()) {
-            return Err("Check all changes, resolve any blockers, and apply the whole update once to record net origins, then select changes".into());
+            return Err("Choose all legacy net origin updates and singleton replacements with new singleton nets, or defer those rows together. Resolve any blockers and apply the whole update once to record net origins, then select changes".into());
         }
         next.format = format.into();
         Ok(Some(next))

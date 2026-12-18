@@ -28,7 +28,7 @@ earlier accepted state. Cancelling a later preview does not undo either action.
 
 The dialog has an Options section above one scrollable **Changes to Be Applied**
 report. Errors, warnings, actions and infos have independent Show filters;
-unfiltered totals remain visible even when errors are hidden. Uncheck a change
+unfiltered totals remain visible even when errors are hidden. Legacy net renames and origin updates start checked like other changes. Uncheck a change
 to leave it for the next review. Rows that would leave invalid connections or
 mappings if separated share a checkbox choice. Missing packages and pad-override
 conflicts skip the affected changes without blocking independent checked changes;
@@ -90,7 +90,7 @@ uses `inspect:false`.
 Ordinary project inspection includes a smaller cached-preview summary.
 `can_apply` means the entire preview is unblocked, including for a no-op.
 `change_choices` parallels `changes.components`, then `changes.removed_nets`, then
-`changes.added_nets`. Each entry has a positive `id` valid only within this plan;
+`changes.added_nets`, then `changes.promoted_nets` (when present). Each entry has a positive `id` valid only within this plan;
 rows with the same ID are one choice. A `blocked_by` component ID links to a
 blocker in the report, such as a missing package or pad-override conflict.
 When `exclude_changes` is passed to `pcb.preview_update` with unique choice IDs,
@@ -141,7 +141,11 @@ accepted capture identity or revision.
 A partial Apply can be refused on an older board if it would mix net records
 with and without saved display names, or keep an unnamed one-pin net with no
 recorded origin while adding another with an origin. The board is unchanged.
-Resolve blockers, check all changes and apply the whole update once to record
+Choose legacy net renames together with any net replacements and additions that
+require stored names, or defer those rows together. The same rule applies to
+origin updates and new unnamed singleton nets. Independent footprint changes
+can still be applied separately. To upgrade everything at once, resolve
+blockers, check all changes and apply the whole update once to record
 net names or origins before selecting individual changes again. For MCP, omit
 `exclude_changes` to apply the whole update.
 

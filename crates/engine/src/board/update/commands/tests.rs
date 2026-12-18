@@ -542,22 +542,110 @@ fn selective_apply_respects_pad_overrides_on_package_replacement() {
     assert_eq!(remaining["changes"]["blockers"], expected_blockers);
 }
 
-/// Adding a net by partial Apply on a pre-display-name baseline is refused cleanly until a full Apply upgrades it.
-#[test]
-fn selective_apply_refuses_adding_net_to_legacy_baseline_until_full_apply() {
+/// Reopen one or two accepted connections without their generated display names.
+fn legacy_connections(two: bool) -> Session {
     let mut session = initialized();
-    let symbols = &session.project().unwrap().symbols;
-    let (first, second) = (symbols[0].id(), symbols[1].id());
-    edit(&mut session, CONNECT_PINS, json!({"from":{"symbol":first,"terminal":"1"},"to":{"symbol":second,"terminal":"1"}}));
+    if two {
+        stage_parts(&mut session, 2, true);
+    }
+    for pair in 0..if two { 2 } else { 1 } {
+        let symbols = &session.project().unwrap().symbols;
+        let (first, second) = (symbols[pair * 2].id(), symbols[pair * 2 + 1].id());
+        edit(&mut session, CONNECT_PINS, json!({"from":{"symbol":first,"terminal":"1"},"to":{"symbol":second,"terminal":"1"}}));
+    }
     let report = plan(&mut session);
     edit(&mut session, APPLY_UPDATE, json!({"plan_token":report["plan_token"]}));
     let mut legacy = session.project().unwrap().clone();
     let baseline = Arc::make_mut(Arc::make_mut(&mut legacy.board).baseline.as_mut().unwrap());
     baseline.format = super::super::FORMAT.into();
-    baseline.nets[0].display_name = None;
+    for net in &mut baseline.nets {
+        net.display_name = None;
+    }
     let bytes = encode_documents(Arc::new(legacy)).unwrap();
     session.open_snapshot(decode_documents(&bytes).unwrap());
+    session
+}
 
+/// An explicit empty selection filter accepts the same promotion as an omitted filter.
+#[test]
+fn promotion_only_can_be_deferred_then_accepted() {
+    for explicit in [false, true] {
+        let mut session = legacy_connections(false);
+        let revision = session.revision();
+        let report = plan(&mut session);
+        assert_eq!(report["changes"]["promoted_nets"].as_array().unwrap().len(), 1);
+        assert_eq!(report["change_choices"].as_array().unwrap().len(), 1);
+        let id = &report["change_choices"][0]["id"];
+        edit(&mut session, APPLY_UPDATE, json!({"plan_token":report["plan_token"],"exclude_changes":[id]}));
+        assert_eq!(session.revision(), revision);
+        assert!(session.project().unwrap().board.baseline.as_ref().unwrap().nets[0].display_name.is_none());
+        let mut params = json!({"expected_revision":revision});
+        if explicit {
+            params["exclude_changes"] = json!([]);
+        }
+        let next = session.execute(PREVIEW_UPDATE, &params).unwrap();
+        let preview = &next["board_update_preview"];
+        assert_eq!(preview["change_choices"], report["change_choices"]);
+        params["plan_token"] = preview["plan_token"].clone();
+        edit(&mut session, APPLY_UPDATE, params);
+        assert_eq!(session.revision(), revision + 1);
+        assert!(session.project().unwrap().board.baseline.as_ref().unwrap().nets[0].display_name.is_some());
+        assert_eq!(plan(&mut session)["change_choices"], json!([]));
+    }
+}
+
+/// Independent part changes can go ahead of a rename or wait until after it.
+#[test]
+fn promotion_and_part_can_be_selected_independently() {
+    for defer_promotion in [false, true] {
+        let mut session = legacy_connections(false);
+        let part = stage_parts(&mut session, 1, true)[0];
+        let report = plan(&mut session);
+        let choices = report["change_choices"].as_array().unwrap();
+        assert_eq!(choices.len(), 2);
+        let skip = &choices[usize::from(defer_promotion)]["id"];
+        let revision = session.revision();
+        let subset = session.execute(PREVIEW_UPDATE, &json!({"expected_revision":revision,"exclude_changes":[skip]})).unwrap();
+        edit(&mut session, APPLY_UPDATE, json!({"plan_token":subset["board_update_preview"]["plan_token"]}));
+        assert_eq!(session.revision(), revision + 1);
+        let bytes = encode_documents(session.snapshot().unwrap()).unwrap();
+        session.open_snapshot(decode_documents(&bytes).unwrap());
+        let baseline = session.project().unwrap().board.baseline.as_ref().unwrap();
+        assert_eq!(baseline.components.contains_key(&part), defer_promotion);
+        assert_eq!(baseline.nets[0].display_name.is_none(), defer_promotion);
+        let remaining = plan(&mut session);
+        assert_eq!(remaining["change_choices"].as_array().unwrap().len(), 1);
+        assert_eq!(remaining["changes"]["promoted_nets"].is_array(), defer_promotion);
+    }
+}
+
+/// A split legacy upgrade is refused by both preview and direct Apply without publication.
+#[test]
+fn split_promotions_are_atomic() {
+    let mut session = legacy_connections(true);
+    let report = plan(&mut session);
+    assert_eq!(report["changes"]["promoted_nets"].as_array().unwrap().len(), 2);
+    let choices = report["change_choices"].as_array().unwrap();
+    assert_ne!(choices[0]["id"], choices[1]["id"]);
+    let snapshot = session.snapshot().unwrap();
+    let revision = session.revision();
+    for choice in choices {
+        let mut params = json!({"expected_revision":revision,"exclude_changes":[choice["id"]]});
+        let error = session.execute(PREVIEW_UPDATE, &params).unwrap_err();
+        assert!(error.to_string().contains("legacy net renames"), "{error}");
+        params["plan_token"] = report["plan_token"].clone();
+        let error = session.apply(APPLY_UPDATE, &params).unwrap_err();
+        assert!(error.to_string().contains("legacy net renames"), "{error}");
+        assert_eq!(session.revision(), revision);
+        assert!(Arc::ptr_eq(&snapshot, &session.snapshot().unwrap()));
+        assert_eq!(session.board_update_report().unwrap(), report);
+    }
+}
+
+/// Adding a net by partial Apply on a pre-display-name baseline is refused cleanly until a full Apply upgrades it.
+#[test]
+fn selective_apply_refuses_adding_net_to_legacy_baseline_until_full_apply() {
+    let mut session = legacy_connections(false);
     stage_parts(&mut session, 2, true);
     let symbols = &session.project().unwrap().symbols;
     let (third, fourth) = (symbols[2].id(), symbols[3].id());
@@ -567,13 +655,15 @@ fn selective_apply_refuses_adding_net_to_legacy_baseline_until_full_apply() {
     let revision = session.revision();
     let before = encode_documents(snapshot.clone()).unwrap();
     let report = plan(&mut session);
-    let legacy_net_index = report["changes"]["components"].as_array().unwrap().len();
-    let excluded = &report["change_choices"][legacy_net_index]["id"];
+    assert_eq!(report["changes"]["promoted_nets"].as_array().unwrap().len(), 1);
+    let excluded = &report["change_choices"].as_array().unwrap().last().unwrap()["id"];
+    let error = session.execute(PREVIEW_UPDATE, &json!({"expected_revision":revision,"exclude_changes":[excluded]})).unwrap_err();
+    assert!(error.to_string().contains("legacy net renames"), "{error}");
     let error = session
         .apply(APPLY_UPDATE, &json!({"plan_token":report["plan_token"],"exclude_changes":[excluded],"expected_revision":revision}))
         .unwrap_err();
     assert!(
-        error.to_string().contains("Resolve blocked changes and apply the whole update once to record net names, then select changes"),
+        error.to_string().contains("Choose all legacy net renames and replacements with new nets, or defer those rows together. Resolve blocked changes before upgrading net names."),
         "{error}"
     );
     assert_eq!(session.revision(), revision);
@@ -623,7 +713,7 @@ fn selective_apply_refuses_adding_net_to_legacy_baseline_with_blocker() {
     let error =
         session.apply(APPLY_UPDATE, &json!({"plan_token":report["plan_token"],"exclude_changes":[],"expected_revision":revision})).unwrap_err();
     assert!(
-        error.to_string().contains("Resolve blocked changes and apply the whole update once to record net names, then select changes"),
+        error.to_string().contains("Choose all legacy net renames and replacements with new nets, or defer those rows together. Resolve blocked changes before upgrading net names."),
         "{error}"
     );
     assert_eq!(session.revision(), revision);
@@ -669,18 +759,17 @@ fn selective_apply_explains_mixed_legacy_singleton_origins() {
     let report = plan(&mut session);
     let preview = session.cached_board_update().unwrap();
     assert_eq!(preview.changes.components.len(), 1);
-    assert_eq!(preview.changes.removed_nets.len(), 1);
-    assert_eq!(preview.changes.added_nets.len(), 2);
+    assert!(preview.changes.removed_nets.is_empty());
+    assert_eq!(preview.changes.added_nets.len(), 1);
     assert!(preview.changes.blockers.is_empty());
-    let retained = &preview.changes.removed_nets[0];
-    assert_eq!(retained.terminals[0].component, old);
-    assert!(retained.display_name.is_some() && retained.origin.is_none());
-    assert!(preview.changes.added_nets.iter().all(|net| net.needs_origin() && net.origin.is_some() && net.display_name.is_some()));
-    let removal_row = preview.changes.components.len();
-    let addition_start = removal_row + preview.changes.removed_nets.len();
-    let new_row = preview.changes.added_nets.iter().position(|net| net.terminals[0].component == new).unwrap() + addition_start;
-    let excluded = preview.change_choices[removal_row].id;
-    assert_ne!(excluded, preview.change_choices[new_row].id);
+    assert_eq!(preview.changes.promoted_nets.len(), 1);
+    assert_eq!(preview.changes.promoted_nets[0].terminals[0].component, old);
+    assert!(preview.changes.promoted_nets[0].records_origin.is_some());
+    let added = &preview.changes.added_nets[0];
+    assert_eq!(added.terminals[0].component, new);
+    assert!(added.needs_origin() && added.origin.is_some() && added.display_name.is_some());
+    let excluded = preview.change_choices[2].id;
+    assert_ne!(excluded, preview.change_choices[1].id);
 
     let snapshot = session.snapshot().unwrap();
     let revision = session.revision();

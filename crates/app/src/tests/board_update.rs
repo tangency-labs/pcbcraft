@@ -1091,6 +1091,29 @@ fn selective_apply_applied_skipped_label_state() {
     h.get_by_label("1 footprint ready to place");
 }
 
+/// A rename alone is checked by default, and deferring it disables Apply.
+#[test]
+fn selective_apply_legacy_rename_checkbox() {
+    let mut h = super::board_tracks::routable();
+    edit_board_json(&mut h, |board| {
+        board["baseline"]["format"] = json!("pcbcraft-board-baseline/3");
+        board["baseline"]["nets"][0].as_object_mut().unwrap().remove("display_name");
+    });
+    let app = h.state_mut();
+    app.begin_board_update(app.views.active.id()).unwrap();
+    h.run();
+    let row = "Rename net R1.1 → Net-0001 — R1.1, R2.1.";
+    let revision = h.state().session.revision();
+    assert_eq!(h.get_by_label(row).accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
+    assert!(!h.get_by_label("Update PCB").accesskit_node().is_disabled());
+    click(&mut h, row);
+    assert!(h.get_by_label("Update PCB").accesskit_node().is_disabled());
+    assert_eq!(h.state().session.revision(), revision);
+    click(&mut h, row);
+    click(&mut h, "Update PCB");
+    assert_eq!(h.state().session.revision(), revision + 1);
+}
+
 /// Stop on the dialog error when a legacy baseline with a blocker refuses adding a net.
 #[test]
 fn selective_apply_legacy_baseline_refusal_state() {
@@ -1133,7 +1156,7 @@ fn selective_apply_legacy_baseline_refusal_state() {
     edit(&mut h, pcbcraft_engine::CONNECT_PINS, json!({"from":{"symbol":third,"terminal":"1"},"to":{"symbol":fourth,"terminal":"1"}}));
     open(&mut h);
     click(&mut h, "Update PCB");
-    h.get_by_label("Resolve blocked changes and apply the whole update once to record net names, then select changes");
+    h.get_by_label("Choose all legacy net renames and replacements with new nets, or defer those rows together. Resolve blocked changes before upgrading net names.");
     assert!(matches!(h.state().dialog, Dialog::BoardUpdate(_)));
 }
 

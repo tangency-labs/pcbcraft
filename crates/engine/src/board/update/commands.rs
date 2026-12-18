@@ -69,7 +69,7 @@ pub struct BoardUpdatePreview<'a> {
     pub source: &'a SourceCapture,
     /// Complete validated changes; a view may group these without creating another plan.
     pub changes: &'a Preview,
-    /// Choices aligned with component changes, removed nets and added nets, in that order.
+    /// Choices aligned with component changes, removed nets, added nets and promoted nets, in that order.
     pub change_choices: &'a [ChangeChoice],
     /// True when no package choice or placed-pad override blocks the update,
     /// including a no-op. Views use `changes.is_noop()`
