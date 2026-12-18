@@ -414,7 +414,7 @@ impl CliHeadless {
         let project = self.inner.project().ok_or_else(|| Failure::new(ErrorCode::Unavailable, "no project is open"))?;
         let target = picture_board(&project, &params)?;
         let board = project.board_view(target).ok_or_else(|| Failure::new(ErrorCode::NotFound, "the addressed board is unavailable"))?;
-        let snapshot = if let Some(path) = params.get("compare_to") {
+        let snapshot = if let Some(path) = params.get("compare_to").filter(|value| !value.is_null()) {
             if self.scope() != Some(SessionScope::Edit) {
                 return Err(pcbcraft_engine::CommandError::OutOfScope { command: RENDER_LAYOUT_COMMAND }.into());
             }
@@ -1198,6 +1198,16 @@ mod tests {
         let mut reader =
             CliHeadless::new(headless(SessionScope::ReadOnly, Some(&entry), Some(load_project(&entry, SessionScope::ReadOnly).unwrap())));
         assert_eq!(error_code(&pcbcraft_mcp::call_tool(&mut reader, "execute", &request, None)), "out_of_scope");
+        // A null optional path requests the ordinary layout in either scope.
+        let ordinary = json!({"command": RENDER_LAYOUT_COMMAND, "params": {"compare_to": null, "width": 160, "height": 160,
+            "region": {"min": min, "max": max}}});
+        for (client, expected) in [(&mut reader, &empty), (&mut cli, &plain)] {
+            let reply = pcbcraft_mcp::call_tool(client, "execute", &ordinary, None);
+            assert_eq!(
+                reply["content"].as_array().and_then(|items| items.first()).and_then(|item| item.get("data")),
+                Some(&json!(expected.image.to_png_base64().unwrap()))
+            );
+        }
         assert_eq!(files(&root), before);
     }
 

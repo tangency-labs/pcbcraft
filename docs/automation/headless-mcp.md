@@ -865,8 +865,8 @@ For example, to see changes including unsaved edits, call `execute` with:
 
 This draws the [board comparison](../pcb/board-object-diff.md) over the current
 layout without saving either copy. The view still fits the current board; use
-`region` to include old positions outside it. Omit `compare_to` for an ordinary
-layout picture, also available in `--read-only` sessions.
+`region` to include old positions outside it. Omit `compare_to` or set it to `null`
+for an ordinary layout picture, also available in `--read-only` sessions.
 
 The shown copper layer nearest to the viewer is drawn in front; the result names
 it as `active_layer` and lists the shown `layers`. Zones are filled for the
