@@ -256,6 +256,10 @@ landings and connectivity changes; a move that joins, splits or renames a net ne
 `allow_connectivity_change: true`. See
 [align and distribute symbols](schematic/align-distribute.md).
 
+`schematic.replace_text` replaces text in labels, notes and part fields on one sheet or all of
+them. `dry_run: true` lists every change and the nets that would join or split. See
+[find and replace text](schematic/find-and-replace.md).
+
 `schematic.place_fields` moves reference and value text that covers something to the first
 clear spot around its symbol, for the given `symbols` or the whole sheet, and lists text it
 cannot clear. `dry_run: true` previews it. See [place symbol fields](schematic/place-fields.md).
