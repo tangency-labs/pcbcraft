@@ -1848,10 +1848,11 @@ fn a_net_eco_local_split_short_and_disconnected_control() {
 }
 
 /// Check that existing contracts differ from the retained base only in the compatibility
-/// cases below, including the additive `segment_widths_nm` guard on `pcb.add_tracks` and the
-/// optional net-class clearances. The fixture starts at the `076617f63e8d` pre-relations
-/// snapshot and includes the API version 2 update and `annotate.preview.options`. The zone
-/// layer selectors (#1062) raise the version to 3.
+/// cases below, including optional net-class clearances. For `pcb.add_tracks`, allow the
+/// `segment_widths_nm` guard and the optional `remove_loops`, `remove_vias` and `dry_run`
+/// booleans, but no other parameter drift.
+/// The fixture starts at the `076617f63e8d` pre-relations snapshot and includes the API version 2
+/// update and `annotate.preview.options`. The zone layer selectors (#1062) raise the version to 3.
 #[test]
 fn a_eco_compat_exact_base_command_contracts() {
     use sha2::{Digest, Sha256};
@@ -1920,10 +1921,11 @@ fn a_eco_compat_exact_base_command_contracts() {
                 assert!(props.remove("confirm_remaps").is_some());
             }
             board::track::ADD_TRACKS => {
-                assert!(props.remove("remove_loops").is_some());
+                for flag in ["remove_loops", "remove_vias", "dry_run"] {
+                    assert_eq!(props.remove(flag), Some(json!({"type": "boolean"})), "{flag}");
+                }
                 // The optional corner radius of a new route (#910).
                 assert_eq!(props.remove("corner_radius_nm"), Some(json!({"type": "integer", "minimum": 1, "maximum": 100_000_000})));
-                assert!(props.remove("dry_run").is_some());
             }
             board::clipboard::COPY | board::clipboard::CUT | board::clipboard::DELETE | board::movement::MOVE_ITEMS => {
                 assert!(props["items"]["properties"].as_object_mut().unwrap().remove("arcs").is_some());
@@ -1950,6 +1952,7 @@ fn a_eco_compat_exact_base_command_contracts() {
                 assert!(props.remove("parallel_runs").is_some());
             }
             board::fabrication::EXPORT_FABRICATION => {
+                assert!(props.remove("variant").is_some());
                 assert!(props.remove("recipe").is_some());
                 // The optional bare-board test netlist (#1425) adds one switch to the export settings.
                 let configuration = props["configuration"]["oneOf"][1]["properties"].as_object_mut().unwrap();
@@ -2028,10 +2031,12 @@ fn a_eco_compat_exact_base_command_contracts() {
                 let shape = json!({"enum": ["input", "output", "bidirectional", "tri_state", "passive", null]});
                 assert_eq!(props.remove("shape"), Some(shape), "{name}");
             }
-            // Optional part-instance scope (#45): a unique list of part IDs; nothing else changes.
+            // Optional part-instance scope and duplicate-repair mode (#45): nothing else changes.
             crate::annotation::PREVIEW => {
                 let parts = json!({"type":"array","minItems":1,"maxItems":4096,"uniqueItems":true,"items":{"type":"string","pattern":"^component-[1-9][0-9]*$"}});
                 assert_eq!(props.remove("part_instances"), Some(parts), "{name}");
+                let options = props["options"]["properties"].as_object_mut().unwrap();
+                assert_eq!(options.remove("reset_duplicates"), Some(json!({"type":"boolean","default":false})), "{name}");
             }
             // Independent Simulation source settings are optional (#1265). Compare every
             // pre-existing field and the original required list below.
