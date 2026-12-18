@@ -1630,7 +1630,7 @@ impl Catalog {
         let mut observed = self.observed.get(id).map(|history| (**history).clone()).unwrap_or_default();
         for (key, hex) in &source.git_history.items {
             let mut digest = sha2::digest::Output::<Sha256>::default();
-            for (byte, pair) in digest.iter_mut().zip(hex.as_bytes().chunks_exact(2)) {
+            for (byte, pair) in digest.iter_mut().zip(hex.as_bytes().as_chunks::<2>().0) {
                 *byte = std::str::from_utf8(pair)
                     .ok()
                     .and_then(|s| u8::from_str_radix(s, 16).ok())
