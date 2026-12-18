@@ -791,9 +791,8 @@ impl Validation {
                 None => source_positions.get(item),
             };
             self.final_displaced.push(id.is_some_and(|id| self.origins.contains_key(&id) || self.joints.contains(&id)));
-            self.final_joint.push(id.is_some_and(|id| {
-                self.joints.contains(&id) || self.origins.get(&id).is_some_and(|origin| self.joints.contains(origin))
-            }));
+            self.final_joint
+                .push(id.is_some_and(|id| self.joints.contains(&id) || self.origins.get(&id).is_some_and(|origin| self.joints.contains(origin))));
             if let Some(index) = inherited {
                 let original = &source.objects()[index];
                 self.final_origins.push(Some(index));

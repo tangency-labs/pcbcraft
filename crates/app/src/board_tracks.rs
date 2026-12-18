@@ -2201,6 +2201,7 @@ pub(super) fn interact(
             let snapped = state.snap_route_target(candidate, pointer, camera, rect, layer);
             let at = snapped.point;
             let remove_loops_modifier = routing.modifier_loop_removal && routing.remove_loops_modifier.matches(click_modifiers);
+            let bend = state.bend();
             if let Some(draft) = &mut state.draft
                 && draft.points.last() != Some(&at)
             {
@@ -2214,7 +2215,7 @@ pub(super) fn interact(
                     draft,
                     view.target,
                     at,
-                    state.bend(),
+                    bend,
                     (state.width_nm, state.via_diameter_nm, state.via_drill_nm),
                     Some(planning::Action::Vertex { finish: true, remove_loops_modifier }),
                 );
@@ -3321,11 +3322,8 @@ pub(super) fn prepare_preview(
                 params["corner_radius_nm"] = json!(radius_nm);
             }
             let remove_loops_modifier = routing.modifier_loop_removal && response.ctx.input(|i| routing.remove_loops_modifier.matches(i.modifiers));
-            let net_override = draft
-                .route_net
-                .net_id
-                .or(hover_net_id)
-                .map_or(NetLoopOverride::Default, |net| appearance.net_loop_override(view.target, net));
+            let net_override =
+                draft.route_net.net_id.or(hover_net_id).map_or(NetLoopOverride::Default, |net| appearance.net_loop_override(view.target, net));
             let (remove_loops, remove_vias) = effective_loop_removal(routing, net_override, remove_loops_modifier);
             apply_loop_params(&mut params, remove_loops, remove_vias);
             if state
@@ -3542,8 +3540,7 @@ pub(super) fn paint_draft(
         let (at, contacted) = state.preview_target.filter(|_| state.draft.is_some()).unwrap_or_else(|| {
             let snap_to_grid = !painter.ctx().input(|input| input.modifiers.ctrl);
             let active_net = state.draft.as_ref().map(|d| d.route_net.clone());
-            let candidate =
-                route_target(pointer, camera, rect, view, &layer, snap_to_grid, state.draft.is_none(), active_net.as_ref(), connectivity);
+            let candidate = route_target(pointer, camera, rect, view, &layer, snap_to_grid, state.draft.is_none(), active_net.as_ref(), connectivity);
             let snapped = state.snap_route_target(candidate, pointer, camera, rect, &layer);
             (snapped.point, snapped.contact.is_some())
         });

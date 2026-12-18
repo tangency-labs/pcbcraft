@@ -364,10 +364,8 @@ impl CustomShortcut {
     /// board and global actions, or the fixed routing keys).
     pub fn conflict_warning(self, keymap: &crate::keymap::Keymap) -> Option<String> {
         let chord = self.chord();
-        if let Some(id) = keymap
-            .commands_for(&chord)
-            .into_iter()
-            .find(|id| crate::keymap::scopes_clash(crate::keymap::scope(id), crate::keymap::Scope::Board))
+        if let Some(id) =
+            keymap.commands_for(&chord).into_iter().find(|id| crate::keymap::scopes_clash(crate::keymap::scope(id), crate::keymap::Scope::Board))
         {
             let label = crate::keymap::find_spec(id).map_or(id, |spec| spec.label);
             return Some(format!("Conflicts with {chord} ({label})."));
@@ -2166,11 +2164,7 @@ pub(crate) fn supplementary_shortcut_rows(
                 (None, None) => "Unassigned".to_owned(),
             };
             let mac = ctx.os() == egui::os::OperatingSystem::Mac;
-            let finish = if routing.auto_finish_on_contact {
-                "Click a same-net contact, double-click or Enter"
-            } else {
-                "Double-click or Enter"
-            };
+            let finish = if routing.auto_finish_on_contact { "Click a same-net contact, double-click or Enter" } else { "Double-click or Enter" };
             let mut rows = vec![
                 ("Delete selected items", "Del or Backspace".to_owned()),
                 ("Cancel placement", "Esc or right click".to_owned()),
@@ -2199,11 +2193,7 @@ pub(crate) fn supplementary_shortcut_rows(
 /// The keys PCBCraft answers to, driven directly from [`crate::keymap::Keymap`]. Read-only in
 /// Part 1; interactive rebinding lands in Part 2.
 fn shortcuts_page(ui: &mut Ui, data: &mut PageData<'_>) {
-    settings::heading(
-        ui,
-        "Shortcuts",
-        "The keys PCBCraft answers to. Only \"Remove loops from last route\" can be changed here yet.",
-    );
+    settings::heading(ui, "Shortcuts", "The keys PCBCraft answers to. Only \"Remove loops from last route\" can be changed here yet.");
     for &section in crate::keymap::SECTIONS {
         let entries: Vec<_> = crate::keymap::entries_in_section(section).collect();
         let extra = supplementary_shortcut_rows(ui.ctx(), data.preferences.navigation, data.preferences.routing, data.keymap, section);

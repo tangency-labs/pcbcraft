@@ -831,7 +831,14 @@ mod tests {
         let mut p = Planning::default();
         let sizes = (250_000, 600_000, 300_000);
         let target = Point { x_nm: 5_000_000, y_nm: 0 };
-        p.request(&draft, view.board.target.unwrap(), target, Bend::default(), sizes, Some(Action::Vertex { finish: true, remove_loops_modifier: false }));
+        p.request(
+            &draft,
+            view.board.target.unwrap(),
+            target,
+            Bend::default(),
+            sizes,
+            Some(Action::Vertex { finish: true, remove_loops_modifier: false }),
+        );
         for _ in 0..100 {
             assert!(p.poll(&s, view.input(&s), Some(&draft.layer), sizes, None).is_none());
         }
@@ -1177,7 +1184,14 @@ mod tests {
             let first_end = ready.plan.points[1];
 
             // Finish track on this blocked preview is refused.
-            p.request(&draft, view.board.target.unwrap(), goal, Bend::default(), sizes, Some(Action::Vertex { finish: true, remove_loops_modifier: false }));
+            p.request(
+                &draft,
+                view.board.target.unwrap(),
+                goal,
+                Bend::default(),
+                sizes,
+                Some(Action::Vertex { finish: true, remove_loops_modifier: false }),
+            );
             p.finish_pending_vertex(false);
             assert!(p.poll(&s, view.input(&s), Some(&draft.layer), sizes, None).unwrap().is_err());
             assert!(!p.committing());
@@ -1215,7 +1229,14 @@ mod tests {
             }
         }
         let first_end = p.ready.as_ref().unwrap().plan.points[1];
-        p.request(&draft, view.board.target.unwrap(), goal, Bend::default(), sizes, Some(Action::Vertex { finish: true, remove_loops_modifier: false }));
+        p.request(
+            &draft,
+            view.board.target.unwrap(),
+            goal,
+            Bend::default(),
+            sizes,
+            Some(Action::Vertex { finish: true, remove_loops_modifier: false }),
+        );
         p.finish_pending_vertex(false);
         assert!(p.poll(&s, view.input(&s), Some(&draft.layer), sizes, None).unwrap().is_err());
 
@@ -1279,7 +1300,14 @@ mod tests {
         assert!(!p.committing());
 
         // After refusal, a normal click at the same target may still adopt the bent route.
-        p.request(&draft, view.board.target.unwrap(), first_end, Bend::default(), sizes, Some(Action::Vertex { finish: false, remove_loops_modifier: false }));
+        p.request(
+            &draft,
+            view.board.target.unwrap(),
+            first_end,
+            Bend::default(),
+            sizes,
+            Some(Action::Vertex { finish: false, remove_loops_modifier: false }),
+        );
         assert!(p.current_ready());
         p.mark_preparation_requested();
         let adopted = p.poll(&s, view.input(&s), Some(&draft.layer), sizes, Some(Ok(()))).unwrap().unwrap();

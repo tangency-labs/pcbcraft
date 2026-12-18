@@ -390,7 +390,8 @@ impl PcbApp {
                                         }
                                         if active_net {
                                             let mut mode = self.board_appearance.net_loop_override(target.target, zone.net);
-                                            if net_loop_override_row(ui, &mut mode, &format!("board_properties:{}:zone:net_loop_override", view_id.0)) {
+                                            if net_loop_override_row(ui, &mut mode, &format!("board_properties:{}:zone:net_loop_override", view_id.0))
+                                            {
                                                 net_loop_change = Some((zone.net, mode));
                                             }
                                         }

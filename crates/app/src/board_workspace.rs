@@ -1569,6 +1569,10 @@ impl PcbApp {
                 })
             })
             .inner;
+        let pair = &mut view.board.tracks.pair;
+        if pair.fixed_count() > fixed && pair.notice.take().is_some_and(|notice| self.message.as_ref() == Some(&notice)) {
+            self.message = None;
+        }
         if pick.toggle_auto_remove_loops && owner_enabled {
             self.preferences.routing.auto_remove_loops = !self.preferences.routing.auto_remove_loops;
             self.loop_notice = Some(if self.preferences.routing.auto_remove_loops {
@@ -1581,10 +1585,6 @@ impl PcbApp {
         if pick.toggle_remove_loops_with_vias && owner_enabled {
             self.preferences.routing.remove_loops_with_vias = !self.preferences.routing.remove_loops_with_vias;
             self.repaint_editors(ui.ctx());
-        }
-        let pair = &mut view.board.tracks.pair;
-        if pair.fixed_count() > fixed && pair.notice.take().is_some_and(|notice| self.message.as_ref() == Some(&notice)) {
-            self.message = None;
         }
         if let Some(net) = pick.net_probe
             && source.is_some_and(|source| self.views.active.accepts(source, &self.session))

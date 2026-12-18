@@ -169,9 +169,7 @@ impl Preparation {
     pub(super) fn stop_target(&self, sizes: (i64, i64, i64), remove_loops: bool, remove_vias: bool) -> Option<(i64, i64)> {
         let wanted = self.wanted.as_ref().filter(|wanted| wanted.key.sizes == sizes)?;
         match &wanted.key.cursor {
-            Some(RequestCursor::Stop(cursor))
-                if cursor.remove_loops == remove_loops && (!remove_loops || cursor.remove_vias == remove_vias) =>
-            {
+            Some(RequestCursor::Stop(cursor)) if cursor.remove_loops == remove_loops && (!remove_loops || cursor.remove_vias == remove_vias) => {
                 Some(cursor.target)
             }
             _ => None,
@@ -517,8 +515,7 @@ impl PcbApp {
                                         // A circular route prefix is published without loop removal.
                                         tracks.prepare_circle_entry(original, draft)
                                     } else {
-                                        let remove_loops_modifier =
-                                            matches!(action, planning::Action::Vertex { remove_loops_modifier: true, .. });
+                                        let remove_loops_modifier = matches!(action, planning::Action::Vertex { remove_loops_modifier: true, .. });
                                         let net_override = target
                                             .zip(draft.route_net.net_id)
                                             .map_or(NetLoopOverride::Default, |(board, net)| self.board_appearance.net_loop_override(board, net));

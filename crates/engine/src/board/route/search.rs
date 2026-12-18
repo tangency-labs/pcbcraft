@@ -116,9 +116,8 @@ impl Search {
     ) -> Self {
         let progress = Arc::new(AtomicUsize::new(0));
         let counter = progress.clone();
-        let future = Box::pin(async move {
-            shove::drag(&query, ends, mode, cursor_drag, merge_same_net, mode.default_probe_budget(), counter).await
-        });
+        let future =
+            Box::pin(async move { shove::drag(&query, ends, mode, cursor_drag, merge_same_net, mode.default_probe_budget(), counter).await });
         Self { future, progress }
     }
     /// Exact probes completed so far, independent of host scheduling frequency.
