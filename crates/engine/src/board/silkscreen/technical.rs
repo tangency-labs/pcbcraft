@@ -84,7 +84,8 @@ pub(crate) fn stroke_glyph(c: char) -> Option<StrokeGlyph> {
 }
 
 /// Lay out smooth proportional strokes at nominal capital height. Round glyphs retain their
-/// optical overshoot and descenders; ink spacing is at least one sixth of text height. Missing
+/// optical overshoot and descenders. Scripts shift from a common baseline and scale the
+/// ink gap with their height. Overbars add strokes, and invalid markup stays literal. Missing
 /// characters use the font's question mark, preserving a visible indication rather than omission.
 pub(crate) fn lettering(text: &str, top: i64, style: Settings) -> Vec<Vec<Point>> {
     let Some(font) = font() else {
@@ -95,22 +96,38 @@ pub(crate) fn lettering(text: &str, top: i64, style: Settings) -> Vec<Vec<Point>
     let mut pen = 0.;
     let mut right: Option<f64> = None;
     let mut paths = Vec::new();
-    for glyph in text.chars().filter_map(stroke_glyph) {
-        let bounds = glyph.paths.iter().flatten().fold((f64::INFINITY, f64::NEG_INFINITY), |(left, right), p| (left.min(p[0]), right.max(p[0])));
-        if bounds.0.is_finite()
-            && let Some(previous) = right
-        {
-            pen = f64::max(pen, previous + gap - bounds.0 * scale);
+    let plain = pcbcraft_text::Run { text, format: Default::default() };
+    let formatted = pcbcraft_text::has_markup(text).then(|| pcbcraft_text::runs(text));
+    for run in formatted.as_deref().unwrap_or(std::slice::from_ref(&plain)) {
+        let run_start = pen;
+        let glyph_scale = scale * f64::from(run.format.scale);
+        for glyph in run.text.chars().filter_map(stroke_glyph) {
+            let bounds = glyph.paths.iter().flatten().fold((f64::INFINITY, f64::NEG_INFINITY), |(left, right), p| (left.min(p[0]), right.max(p[0])));
+            if bounds.0.is_finite()
+                && let Some(previous) = right
+            {
+                pen = f64::max(pen, previous + gap * f64::from(run.format.scale) - bounds.0 * glyph_scale);
+            }
+            paths.extend(glyph.paths.iter().map(|path| {
+                path.iter()
+                    .map(|p| {
+                        [
+                            pen + p[0] * glyph_scale,
+                            top as f64 + style.stroke_width_nm as f64 / 2. + (font.cap_height - p[1] * f64::from(run.format.scale)) * scale
+                                - f64::from(run.format.rise) * style.text_height_nm as f64,
+                        ]
+                    })
+                    .collect::<Vec<_>>()
+            }));
+            if bounds.1.is_finite() {
+                right = Some(pen + bounds.1 * glyph_scale);
+            }
+            pen += glyph.advance * glyph_scale;
         }
-        paths.extend(glyph.paths.iter().map(|path| {
-            path.iter()
-                .map(|p| [pen + p[0] * scale, top as f64 + style.stroke_width_nm as f64 / 2. + (font.cap_height - p[1]) * scale])
-                .collect::<Vec<_>>()
-        }));
-        if bounds.1.is_finite() {
-            right = Some(pen + bounds.1 * scale);
+        if let Some(height) = run.format.overbar.filter(|_| pen > run_start) {
+            let y = top as f64 + style.stroke_width_nm as f64 / 2. + font.cap_height * scale - f64::from(height) * style.text_height_nm as f64;
+            paths.push(vec![[run_start, y], [pen, y]]);
         }
-        pen += glyph.advance * scale;
     }
     let (left, right) = paths.iter().flatten().fold((f64::INFINITY, f64::NEG_INFINITY), |(left, right), p| (left.min(p[0]), right.max(p[0])));
     if !left.is_finite() {
@@ -139,5 +156,25 @@ mod tests {
             assert!(glyph.advance.is_finite() && glyph.advance >= 0.);
             assert!(glyph.paths.iter().all(|path| path.len() >= 2 && path.len() < 2048 && path.iter().flatten().all(|v| v.is_finite())));
         }
+    }
+}
+
+#[cfg(test)]
+mod expression_tests {
+    use super::*;
+
+    /// Physical output removes delimiters and raises/lowers script ink, including overbars.
+    #[test]
+    fn markup_changes_physical_strokes_without_printing_delimiters() {
+        let style = Settings::default();
+        let plain = lettering("RESET", 0, style);
+        let barred = lettering("~{RESET}", 0, style);
+        assert_eq!(barred.len(), plain.len() + 1);
+        let bounds = |paths: &[Vec<Point>]| paths.iter().flatten().fold((i64::MAX, i64::MIN), |(lo, hi), p| (lo.min(p.y_nm), hi.max(p.y_nm)));
+        assert!(bounds(&barred).0 < bounds(&plain).0);
+        let raised = lettering("V^{2}", 0, style);
+        let lowered = lettering("V_{2}", 0, style);
+        assert!(bounds(&raised).0 < bounds(&lowered).0);
+        assert!(bounds(&raised).1 < bounds(&lowered).1);
     }
 }

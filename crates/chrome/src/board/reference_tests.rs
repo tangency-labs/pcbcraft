@@ -16,7 +16,12 @@ fn text_rects(shapes: &[ClippedShape], text: &str) -> Vec<Rect> {
     shapes
         .iter()
         .filter_map(|clipped| match &clipped.shape {
-            egui::Shape::Text(shape) if shape.galley.text() == text => Some(shape.galley.rect.translate(shape.pos.to_vec2())),
+            egui::Shape::Text(shape) if shape.galley.text() == text => {
+                let rotation = egui::emath::Rot2::from_angle(shape.angle);
+                let rect = shape.galley.rect;
+                let corners = [rect.left_top(), rect.right_top(), rect.left_bottom(), rect.right_bottom()];
+                Some(Rect::from_points(&corners.map(|point| shape.pos + rotation * point.to_vec2())))
+            }
             _ => None,
         })
         .collect()
@@ -28,19 +33,21 @@ fn text_rects(shapes: &[ClippedShape], text: &str) -> Vec<Rect> {
 fn reference_hit_bounds_follow_the_painted_label_at_every_size() {
     let body = Rect::from_min_size(pos2(300., 300.), vec2(60., 30.));
     for size in [12., 18., 27.] {
-        let reference = EditorReference { text: "R20", shift: vec2(5., -3.), size };
-        let mut hit = Rect::NOTHING;
-        let shapes = painted(|p| {
-            hit = footprint_reference_bounds(p, body, reference);
-            footprint_in_bounds(p, &[], &[], reference, body.center(), copper_color(Some(true)), false, false, false, body, None, None);
-        });
-        let drawn = text_rects(&shapes, "R20");
-        assert_eq!(drawn.len(), 1, "size {size}: one reference label");
-        let drawn = drawn[0];
-        for (actual, expected) in [(hit.min, drawn.min), (hit.max, drawn.max)] {
-            assert!((actual - expected).length() < 0.01, "size {size}: hit {hit:?} vs drawn {drawn:?}");
+        for angle in [0., std::f32::consts::FRAC_PI_2, -std::f32::consts::FRAC_PI_2, 0.6] {
+            let reference = EditorReference { text: "R20", shift: vec2(5., -3.), size, angle };
+            let mut hit = Rect::NOTHING;
+            let shapes = painted(|p| {
+                hit = footprint_reference_bounds(p, body, reference);
+                footprint_in_bounds(p, &[], &[], reference, body.center(), copper_color(Some(true)), false, false, false, body, None, None);
+            });
+            let drawn = text_rects(&shapes, "R20");
+            assert_eq!(drawn.len(), 1, "size {size}: one reference label");
+            let drawn = drawn[0];
+            for (actual, expected) in [(hit.min, drawn.min), (hit.max, drawn.max)] {
+                assert!((actual - expected).length() < 0.01, "size {size}: hit {hit:?} vs drawn {drawn:?}");
+            }
+            assert!(hit.height() >= size, "size {size}: the label must grow with its font, got {hit:?}");
         }
-        assert!(hit.height() >= size, "size {size}: the label must grow with its font, got {hit:?}");
     }
 }
 
