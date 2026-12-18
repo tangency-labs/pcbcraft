@@ -348,10 +348,19 @@ accepted findings or release authorization.
 
 ### Publishing a captured run as a folder
 
-On supported local Linux filesystems, a file worker can call `publish_package_folder`
-with a generated run and a dedicated destination outside the project. The folder contains
-the generated members and their complete capture record as `manifest.json`, including the
-`selected_outputs: true` marker. This API does not change editor, CLI, MCP or ZIP export.
+On Linux, **Output Setup → Publish as folder…** requires a saved, unmodified recipe.
+For a new or edited recipe, the tooltip says “Save the recipe first.” The app captures
+one run and uses the existing export worker to call `publish_package_folder` in `Create`
+mode at `<chosen folder>/<file stem>` outside the project. If an existing package blocks
+creation, the app shows the error and offers **Replace**. Confirmation retries with the
+same captured run and destination in `Replace` mode. The folder contains the generated
+members and their complete capture record as `manifest.json`, including the
+`selected_outputs: true` marker.
+
+Other native builds, including Windows and macOS, disable the action with this tooltip:
+“Fabrication package folders are unavailable: this platform has no supported permission-safe
+atomic directory publication. Use the fabrication ZIP instead.” The web build omits the
+action. CLI, MCP and ZIP export are unchanged.
 
 Use a trusted parent owned by the caller and not writable by others. A nonblocking
 parent-directory lock coordinates package publishers; the caller must exclude external
