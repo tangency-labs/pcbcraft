@@ -137,6 +137,10 @@ is a metadata-only edit and is never refused as `affected_short`.
 [Native storage](../formats/native-project-storage.md#test-point-records)
 describes the saved records and compatibility.
 
+`pcb.choose_test_points` marks points for many nets in one step. It picks from the
+pads and vias that meet the given probe limits and lists the nets it could not
+serve. See [choosing test points](../pcb/test-points.md).
+
 ## Via protection
 
 Use `pcb.set_via_protection` with the board UUID, `expected_revision`, a
@@ -239,6 +243,21 @@ The rules, in this order, are:
   parent sheet-symbol placement. Findings name the label and give its sheet path and
   position. The result includes at most 256 detailed findings, with the exact
   `total_findings` and a `truncated` flag.
+
+- `undriven_input`: `result.undriven_input_check` warns once per wired or named net
+  with an `input` but no `output`, `bidirectional`, `tri_state`, `open_collector`,
+  `open_emitter` or `power_out` driver. The selected function determines the
+  type, falling back to the primary type. Each finding names the net and
+  lists up to 64 receiving terminals with sheet positions, `total_receivers`
+  and `receivers_truncated`. The report keeps up to 256 findings with exact
+  totals. Pins sharing a contact without a wire or name stay in the no-connect check.
+- `multiply_driven`: `result.multiply_driven_check` checks the same six physical
+  driver types against the [default conflict table](../schematic/erc-pin-conflict-table.md).
+  A net gets one finding at the highest non-OK severity, with `conflicting_pairs`
+  listing the type pairs. Sheet interfaces connect nets without adding drivers.
+  Each finding lists up to 64 involved `drivers` with sheet positions,
+  `total_drivers` and `drivers_truncated`. The report keeps up to 256 findings
+  with exact `total_findings` and `total_errors`.
 
 Two runs on one revision return identical bytes.
 
@@ -420,15 +439,20 @@ check's report order (by `at` point, then `items`) and stops at the first 256
 entries in that order, with `count` and `truncated` as for `dragged_tracks`. A move that
 changes nothing reports `count: 0`.
 
+[`pcb.copy_block_layout`](../pcb/match-repeated-blocks.md#copy-the-layout) moves parts
+without their tracks, because it brings its own copper: `dragged_tracks` is empty, and
+tracks left behind are listed in `block_layout.detached_copper`.
+
 With the default `inspect: true`, `dragged_tracks` and `courtyard_overlaps` are
 added beside the project inspection. With `inspect: false` the result is only
 `revision`, `dragged_tracks` and `courtyard_overlaps`, plus `placement` for
-`pcb.place_near_pad` and `pcb.arrange_on_circle`. Undo restores the tracks with
-the footprints in one step.
+`pcb.place_near_pad` and `pcb.arrange_on_circle`, and `block_layout` for
+`pcb.copy_block_layout`. Undo restores the tracks with the footprints in one step.
 
-For `pcb.set_footprint_transform`, `pcb.align_footprints`, `pcb.swap_footprints` and
-`pcb.arrange_on_circle`, `dry_run: true` plans the move and refuses it exactly as
-the edit would (a stale revision, a locked footprint or a new short), then returns `revision`,
+For `pcb.set_footprint_transform`, `pcb.align_footprints`, `pcb.swap_footprints`,
+`pcb.arrange_on_circle` and `pcb.copy_block_layout`, `dry_run: true` plans the move and
+refuses it exactly as the edit would (a stale revision, a locked footprint or a new short),
+then returns `revision`,
 `"dry_run": true`, `dragged_tracks` and `courtyard_overlaps` without the
 project inspection. The project, revision and Undo/Redo do not change.
 
@@ -647,8 +671,8 @@ The project netlist and `effective_fields` stay in project inspection.
 
 `pcb.edit_outline_corners` takes a closed `drawing` UUID, `expected_revision`,
 `style` and a positive integer `size_nm`. For `"chamfer"` the size is the
-distance along each line. For `"round"` it is the tangent arc radius on
-Board Outline. Supply an optional `board` UUID and zero-based `corners` array
+distance along each line. For `"fillet"` (also accepted as `"round"`) it is
+the tangent arc radius on Board Outline. The response echoes the supplied style. Supply an optional `board` UUID and zero-based `corners` array
 or omit the array to edit every join between straight edges.
 
 With `dry_run: true` the command previews the edit without changing history.
