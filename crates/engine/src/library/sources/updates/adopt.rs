@@ -1,5 +1,5 @@
 //! Prepare one all-or-nothing edit for a selection of library updates that keep every connection.
-use super::{Catalog, Inventory, Key, Kind, inspect_revision, latest_key};
+use super::{Catalog, Inventory, Key, Kind, inspect_revision};
 use crate::{CommandError, Project, Session, board::assignment::component_ids, part_instances::Selection, schematic::SymbolDefinition};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -38,6 +38,7 @@ pub(in crate::library::sources) fn run(session: &mut Session, params: &Value, ap
 /// Derive an immutable replacement plan before touching even a candidate snapshot. Reject the
 /// entire batch if a selection cannot be adopted or if its final project pins disagree.
 fn prepare(project: &Project, catalog: &Catalog, mut ids: Vec<u64>) -> Result<(Project, Vec<Value>), String> {
+    let catalog = &*project.library_updates(catalog)?;
     let inventory = Inventory::from_project(project)?;
     let mut replacements = BTreeMap::new();
     let mut changes = Vec::new();
@@ -64,7 +65,7 @@ fn prepare(project: &Project, catalog: &Catalog, mut ids: Vec<u64>) -> Result<(P
         if discovery["status"] != "Update available" {
             return Err(invalid(discovery["diagnostic"].as_str().or_else(|| discovery["status"].as_str()).unwrap_or("No update available.")));
         }
-        let target = latest_key(&key, catalog).ok_or("No loaded revision to adopt.")?;
+        let target = inventory.latest_key(&key, catalog).ok_or("No loaded revision to adopt.")?;
         let loaded = catalog.item(target)?;
         if let Some(existing) = inventory.item(target)
             && existing.canonical != loaded.canonical

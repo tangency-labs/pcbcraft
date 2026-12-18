@@ -680,6 +680,12 @@ flipped up. Existing copper, zones, holes and pads it cannot write are listed in
 the same board, and keeps its reply with `inspect: false`; see
 [Specctra DSN export](formats/specctra-dsn-export.md).
 
+`pcb.export_ipc2581` writes the board as one IPC-2581 revision C file with its
+layers, stackup, copper, mask, paste, legend, holes, nets, placements and BOM,
+for Base or the assembly variant `variant` names. It is refused where the Gerber
+or BOM export is, edits nothing and lists what the file renames or leaves out in
+`findings`. Save the returned `contents` under its `name`; see [IPC-2581 export](manufacturing/ipc-2581.md).
+
 `pcb.check_capability` checks the board against the limits of a fabrication profile, without
 using or changing the board's rules; see
 [Check a board against a fabrication profile](manufacturing/fabrication-profile-check.md).
@@ -808,6 +814,22 @@ open. The `:review` action loads a snapshot for `:copy` or `:export`.
 Export opens the native file picker. The `:clear` action stays disabled during
 live automation.
 
+KiCad import and native project open can read linked STEP files under
+host-configured model directories, including network shares. This also applies
+to CLI and live imports with embedding off. Before opening an untrusted design,
+check the model roots in KiCad settings and the environment. On reopen, size
+and digest checks protect against using changed geometry, but the file lookup
+can already have contacted the share.
+
+For a KiCad import, follow the same `operation` across `file.import_kicad`
+events. WARN records the failed stage, error category, input kind, model
+mode and elapsed time. INFO adds stage transitions, source byte counts,
+sheet counts and the number of distinct conversion notes. A converted
+result means the worker completed conversion. The editor still checks
+whether the project changed before adopting it. Some entries identify the file or
+record. Others, including unresolved models, give only counts. Review
+**Copy report** in the import dialog separately before sharing.
+
 The event log uses catalog names, stable error codes and numeric IDs. It
 omits prompts, credentials, project contents, paths and raw arguments.
 Review the snapshot before sharing it.
@@ -877,6 +899,7 @@ pcbcraft-cli timing-summary mcp-timing.jsonl
 - [Generate fabrication files and review a ZIP](manufacturing/fabrication-mcp.md)
 - [Check a fabrication package's connectivity against the schematic](manufacturing/fabrication-mcp.md#check-connectivity-against-the-schematic)
 - [Generate BOM and placement files](manufacturing/bom-and-placement.md)
+- [Export a board as IPC-2581](manufacturing/ipc-2581.md)
 - [Export a Specctra design for an external autorouter](formats/specctra-dsn-export.md)
 - [Check a board against a fabrication profile](manufacturing/fabrication-profile-check.md)
 

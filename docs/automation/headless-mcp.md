@@ -672,6 +672,29 @@ their `route` points, so the next join can target the piece that covers its
 point without reading the project back. The first piece of a split wire usually
 keeps its ID, but healing can merge it into a neighbouring wire and drop that
 ID, so use the IDs the reply returns.
+`schematic.inspect_junction` is read-only. Given a `junction`, it returns the
+`revision`, the `junction` ID, its point `at`, and `branches`: one entry per wire
+end there with its `wire`, which `end` (`from` or `to`), the `heading` from the
+junction (`left`, `right`, `up`, `down`, or null), the wire's `far_end` reference,
+its point `far_at` and a readable `far_label`. If you also supply `wire` and
+another net identity is needed but the net registry is full, inspection returns
+an error without `branches`. Retry without `wire` to list the branches.
+A successful inspection with `wire` adds
+`detach_preview` with that `wire`, the `new_end` junction ID that
+`schematic.detach_junction_branch` will create, `still_connected` when another
+route still joins the branch to the junction (including authored contact markers,
+symbol-declared shared contacts, multi-unit terminal aliases and named or
+cross-sheet links), and two sides, `stays` (what remains connected at the
+junction) and `separates` (what the branch takes with it). Each side lists this
+sheet's `wires`, part-pin `terminals`, `interfaces` (net labels, hierarchical
+labels and sheet pins), junction and free-end IDs in `junctions`, and short
+`names` of the pins and labels reached.
+The edit takes `junction`, `wire` and `expected_revision`, needs two or more wire
+ends at the junction, moves nothing and is one undo step. In multi-sheet projects,
+pass the junction's `sheet` ID to both commands. Use the inspection's `revision_exact`
+decimal string as `expected_revision` to avoid rounding in JSON clients. Both commands
+also accept the exact integer `revision`; the check is optional on inspection.
+If a save changes resolved electrical names, inspect again before detaching.
 `schematic.place_symbol` also accepts an optional `rotation` of 0, 90, 180 or 270
 counterclockwise degrees, defaulting to 0.
 

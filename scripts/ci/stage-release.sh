@@ -45,6 +45,7 @@ else
     if [[ "$RELEASE_VERSION" == *-rc.* ]]; then
         prerelease=(--prerelease)
     fi
+    notes="$(python3 "$(dirname "$0")/release_notes.py" "$GITHUB_REPOSITORY" "$RELEASE_VERSION")"
     gh release create "$tag" --repo "$GITHUB_REPOSITORY" "${target[@]}" \
-        --draft "${prerelease[@]}" --title "PCBcraft $tag" --generate-notes release/*
+        --draft "${prerelease[@]}" --title "PCBcraft $tag" --notes "$notes" release/*
 fi
