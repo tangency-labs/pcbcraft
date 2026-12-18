@@ -1416,12 +1416,12 @@ pub(crate) mod command {
             // belongs to it once, even though it has two layer contacts.
             let reply = drop_query(&mut session, &target, &pads[1].1, &[(load, "0.5")]).unwrap();
             let islands = reply["voltage_drop"]["islands"].as_array().unwrap();
-            assert_eq!(islands.len(), 1);
+            assert_eq!(islands.len(), 2);
             let board = view(&session);
             let mut objects: Vec<_> = board.tracks().iter().map(|track| track.id).collect();
             objects.extend(board.vias().iter().map(|via| via.id));
             objects.sort();
-            assert_eq!(islands[0]["objects"], json!(objects));
+            assert_eq!(islands[1]["objects"], json!(objects));
         }
 
         /// A load with no copper path from the source is unsupported, not zero.
@@ -1433,21 +1433,20 @@ pub(crate) mod command {
             assert_eq!(report["status"], "unsupported");
             assert!(report["reasons"][0].as_str().unwrap().contains("not reachable"));
             let pin = |pad: &Value| format!("{}:{}", pad["footprint"].as_str().unwrap(), pad["pad"].as_str().unwrap());
-            assert_eq!(report["islands"], json!([{"pins":[pin(&spare)],"objects":[],"fills":[]}]));
-
-            // Reverse the trial: the unrequested outer pin belongs to the same U-shaped island.
-            let reply = drop_query(&mut session, &target, &spare, &[(source, "0.5")]).unwrap();
-            let islands = reply["voltage_drop"]["islands"].as_array().unwrap();
-            assert_eq!(islands.len(), 1);
+            // The unrequested outer pin belongs to the same U-shaped island.
             let (_, pads, _) = net_pads(&session);
             let mut pins = [pin(&pads[0].1), pin(&pads[2].1)];
             pins.sort();
             let objects: std::collections::BTreeSet<_> = view(&session).tracks().iter().map(|track| track.id).collect();
-            assert_eq!(islands[0]["pins"], json!(pins));
-            assert_eq!(islands[0]["objects"], json!(objects));
+            let routed = |source: bool| json!({"source":source,"pins":pins,"objects":objects,"fills":[]});
+            let isolated = |source: bool| json!({"source":source,"pins":[pin(&spare)],"objects":[],"fills":[]});
+            assert_eq!(report["islands"], json!([routed(true), isolated(false)]));
+
+            let reply = drop_query(&mut session, &target, &spare, &[(source, "0.5")]).unwrap();
+            assert_eq!(reply["voltage_drop"]["islands"], json!([isolated(true), routed(false)]));
         }
 
-        /// Report even an island with no requested load, excluding the source itself.
+        /// Include the source, the load and the island with no requested load.
         #[test]
         fn disconnected_unrequested_pad_is_also_reported() {
             let mut session = routed_fixture();
@@ -1456,10 +1455,10 @@ pub(crate) mod command {
             let (_, pads, target) = net_pads(&session);
             let reply = drop_query(&mut session, &target, &pads[0].1, &[(pads[1].1.clone(), "0.5")]).unwrap();
             let islands = reply["voltage_drop"]["islands"].as_array().unwrap();
-            assert_eq!(islands.len(), 2);
-            for (_, pad, _) in &pads[1..] {
+            assert_eq!(islands.len(), 3);
+            for (index, (_, pad, _)) in pads.iter().enumerate() {
                 let pin = format!("{}:{}", pad["footprint"].as_str().unwrap(), pad["pad"].as_str().unwrap());
-                assert!(islands.iter().any(|island| island["pins"] == json!([pin])));
+                assert!(islands.iter().any(|island| island["pins"] == json!([pin]) && island["source"] == (index == 0)));
             }
         }
 
@@ -1588,9 +1587,11 @@ pub(crate) mod command {
             pins.sort();
 
             let reply = drop_query(&mut session, &target, &isolated, &[(left.clone(), "0.5")]).unwrap();
-            assert_eq!(reply["voltage_drop"]["islands"], json!([{"pins":pins,"objects":zones,"fills":fills}]));
+            let strips = |source: bool| json!({"source":source,"pins":pins,"objects":zones,"fills":fills});
+            let spare = |source: bool| json!({"source":source,"pins":[pin(&isolated)],"objects":[],"fills":[]});
+            assert_eq!(reply["voltage_drop"]["islands"], json!([spare(true), strips(false)]));
             let reply = drop_query(&mut session, &target, &left, &[(isolated.clone(), "0.5")]).unwrap();
-            assert_eq!(reply["voltage_drop"]["islands"], json!([{"pins":[pin(&isolated)],"objects":[],"fills":[]}]));
+            assert_eq!(reply["voltage_drop"]["islands"], json!([strips(true), spare(false)]));
             let reply = drop_query(&mut session, &target, &left, &[(middle.clone(), "0.5")]).unwrap();
             assert_eq!(reply["voltage_drop"]["status"], "calculated");
         }

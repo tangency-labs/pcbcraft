@@ -285,6 +285,7 @@ pub(crate) struct Topology {
 /// A physical component. A single zone UUID may contribute distinct fill islands.
 #[derive(Default, serde::Serialize)]
 pub(crate) struct Island {
+    source: bool,
     pins: Vec<String>,
     objects: BTreeSet<Uuid>,
     fills: Vec<(Uuid, Uuid, usize)>,
@@ -292,7 +293,7 @@ pub(crate) struct Island {
 
 impl Topology {
     /// Consume the original junctions only on an unreachable-load refusal. Join
-    /// resistive spans as well as contacts, before discarding the source component.
+    /// resistive spans as well as contacts, and list the source component first.
     /// Compacted edges alone miss shorted tracks, single-contact vias and fill.
     pub(crate) fn disconnected(mut self, source: &str) -> Vec<Island> {
         for edge in self.edges {
@@ -327,8 +328,9 @@ impl Topology {
                 NodeKey::Point { .. } => {}
             }
         }
-        groups.remove(&source);
-        groups.into_values().collect()
+        let mut source_island = groups.remove(&source).expect("the source pad belongs to its component");
+        source_island.source = true;
+        std::iter::once(source_island).chain(groups.into_values()).collect()
     }
 
     /// Model refusals found while placing contacts; see [`RoutedGraph::refusals`].

@@ -97,16 +97,21 @@ fn disconnected_island_overlay_follows_trial_lifetime() {
     draft.loads.push(Load { pad: load, current: "500 mA".into() });
     card.run(&mut app.session);
     let islands = card.current_islands(target, root, revision);
-    assert_eq!(islands.len(), 1, "{card:?}");
-    assert_eq!(islands[0].objects, [track]);
+    assert_eq!(islands.len(), 2, "{card:?}");
+    assert!(islands[0].source);
+    assert!(!islands[1].source);
+    assert_eq!(islands[1].objects, [track]);
     let board = app.session.project().unwrap().board_view(target).unwrap();
     let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1550., 1000.));
     let mut output = egui::Context::default().run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
         card.paint_islands(ui.painter(), rect, &view.camera, board, &BTreeSet::new(), root, revision);
     });
     output.textures_delta.clear();
-    assert!(output.shapes.iter().any(|item| matches!(&item.shape, egui::Shape::LineSegment { stroke, .. } if stroke.color == island_color(0))));
-    assert!(output.shapes.iter().any(|item| matches!(&item.shape, egui::Shape::Circle(circle) if circle.stroke.color == island_color(0))));
+    assert!(output.shapes.iter().any(|item| matches!(&item.shape, egui::Shape::LineSegment { stroke, .. } if stroke.color == island_color(1))));
+    for index in 0..2 {
+        let color = island_color(index);
+        assert!(output.shapes.iter().any(|item| matches!(&item.shape, egui::Shape::Circle(circle) if circle.stroke.color == color)));
+    }
     assert!(card.current_islands(target, root, revision + 1).is_empty());
     assert!(card.current_islands(target, root + 1, revision).is_empty());
     card.open = false;

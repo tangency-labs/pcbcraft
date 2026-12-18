@@ -31,13 +31,15 @@ resistivity assumption, not a thermal prediction. The voltage budget is
 optional; without one the check does not make a pass/fail judgment.
 
 If a load cannot reach the source, the trial is **Unsupported**. The card lists
-all islands outside the source component, even those with no requested load.
-Match the legend colors to visible copper and pin rings on Layout. Hover over
+every island, starting with the one marked **(source)** and including islands
+with no requested load. Match the legend colors to visible tracks, via rings
+and pin rings on Layout. Hover over
 an island to see its pins. Closing the card or changing the board removes the
 highlight; run again after an edit.
 
 On this refusal, `voltage_drop.islands` contains one entry per disconnected
-component: `pins` (footprint:pad names), `objects` (unique track, arc, via and
+component: `source` (true only for the first entry, which contains the source
+pad), `pins` (footprint:pad names), `objects` (unique track, arc, via and
 zone UUIDs), and `fills` (zone UUID, layer UUID and zero-based retained island
 index triples). A zone can contribute separate pieces to different components.
 Other outcomes return an empty array.

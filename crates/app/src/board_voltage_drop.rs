@@ -511,9 +511,10 @@ struct EdgeWire {
 
 #[derive(Debug, Deserialize)]
 struct Island {
+    #[serde(default)]
+    source: bool,
     pins: Vec<String>,
     objects: Vec<Uuid>,
-    fills: Vec<(Uuid, Uuid, usize)>,
 }
 
 /// Match the numbered legend to the board without changing selection or layer colors.
@@ -743,11 +744,9 @@ impl Card {
         let mut objects = BTreeMap::new();
         let mut pins = BTreeMap::new();
         let mut owners = BTreeSet::new();
-        let mut fills = BTreeMap::new();
         for (index, island) in islands.iter().enumerate() {
             let color = island_color(index);
             objects.extend(island.objects.iter().map(|id| (*id, color)));
-            fills.extend(island.fills.iter().map(|key| (*key, color)));
             for pin in &island.pins {
                 if let Some((owner, number)) = pin.split_once(':') {
                     owners.insert(owner.to_owned());
@@ -755,33 +754,12 @@ impl Card {
                 }
             }
         }
-        if !fills.is_empty()
-            && let Some(Ok(fill)) = board.filled_zones()
-        {
-            for zone in &fill.zones {
-                if hidden.contains(&zone.layer.to_string()) {
-                    continue;
-                }
-                for (index, island) in zone.islands.iter().enumerate() {
-                    if let Some(color) = fills.get(&(zone.id, zone.layer, index)) {
-                        crate::board_fills::paint_island(p, rect, camera, island, color.gamma_multiply(0.45));
-                    }
-                }
-            }
-        }
+        // The Layout trial context excludes boards with arcs and nets with zones.
         for track in board.tracks() {
             if let Some(&color) = objects.get(&track.id)
                 && !hidden.contains(&track.layer.to_string())
             {
                 p.line_segment([camera.screen(track.start, rect), camera.screen(track.end, rect)], (4., color));
-            }
-        }
-        let mut labels = pcbcraft_chrome::board::TrackLabels::new(p.clone());
-        for arc in board.arc_tracks() {
-            if let Some(&color) = objects.get(&arc.id)
-                && !hidden.contains(&arc.layer.to_string())
-            {
-                crate::board_tracks::paint_arc(p, camera, rect, arc, color, &mut labels);
             }
         }
         if board
@@ -1089,10 +1067,11 @@ fn results(
             ui.label(reason);
         }
         if !report.islands.is_empty() {
-            ui.strong(format!("Disconnected islands: {}", report.islands.len()));
+            ui.strong(format!("Islands: {}", report.islands.len()));
             pager(ui, page, report.islands.len(), scope);
             for (index, island) in report.islands.iter().enumerate().skip(*page * PAGE).take(PAGE) {
-                let label = format!("Island {} · {} pin(s) · {} object(s)", index + 1, island.pins.len(), island.objects.len());
+                let source = if island.source { " (source)" } else { "" };
+                let label = format!("Island {}{source} · {} pin(s) · {} object(s)", index + 1, island.pins.len(), island.objects.len());
                 ui.colored_label(island_color(index), label).on_hover_ui(|ui| {
                     for pin in &island.pins {
                         if let Some((footprint, pad)) = pin.split_once(':') {
