@@ -4,6 +4,8 @@ mod deletion;
 mod export;
 pub mod inventory;
 pub mod lifecycle;
+mod model_assets;
+pub use model_assets::ModelAssetError;
 mod read_symbol;
 mod reference_images;
 mod updates;
@@ -11,6 +13,7 @@ pub mod where_used;
 use super::parts::{Category, ManufacturerPart, ModelRecord, PartDefinition, Reference};
 use super::{parse_manifest, parse_symbol, saved_copy};
 use crate::{Command, CommandError, Param, ParamKind, Session, board::definition::FootprintDefinition, schematic::SymbolDefinition};
+pub use compare::compare as compare_parts;
 pub use deletion::ItemRemoval;
 pub use export::Export;
 use serde::{Deserialize, Serialize};
@@ -44,9 +47,10 @@ pub const LIST: &str = "library.list_sources";
 pub const SEARCH: &str = "library.search";
 /// Inspect later loaded revisions without changing project pins or history.
 pub const AVAILABLE_REVISIONS: &str = "library.available_revisions";
-/// Review selected instances' non-geometric updates without editing the project.
+/// Review selected instances' updates that keep every connection, without editing the project.
 pub const PREVIEW_ADOPTION: &str = "library.preview_adoption";
 /// Advance selected instances' immutable pins in one revision-checked edit.
+pub const SAVE_PROJECT_ITEM: &str = "library.save_project_item";
 pub const APPLY_ADOPTION: &str = "library.apply_adoption";
 
 const ADOPTION_INSTANCES: Param =
@@ -65,7 +69,7 @@ pub const REVIEW_PACKAGE_MAP: &str = "library.review_package_map";
 pub const READ_SYMBOL: &str = "library.read_symbol";
 /// Normalize typed quantity input into the canonical base-unit representation.
 pub const PARSE_QUANTITY: &str = "library.parse_quantity";
-/// Compare two loaded candidates of one category: values, packages and typed requirement findings.
+/// Compare two loaded candidates of one category or of different ones: values, packages and typed requirement findings.
 pub const COMPARE_PARTS: &str = "library.compare_parts";
 /// Prepare validated native revision documents; only a host can confirm a durable publication.
 pub const PREPARE_PART_PUBLICATION: &str = "library.prepare_part_publication";
@@ -79,6 +83,8 @@ pub const PREVIEW_PIN_REMAP: &str = "library.preview_pin_remap";
 pub const PREVIEW_PIN_TABLE: &str = "library.preview_pin_table";
 /// Compare a footprint's surface pads against IPC-7351 lands computed from package dimensions.
 pub const CHECK_LAND_PATTERN_DEVIATION: &str = "library.check_land_pattern_deviation";
+/// Generate a new footprint draft from IPC-7351 lands computed from package dimensions.
+pub const GENERATE_LAND_PATTERN_FOOTPRINT: &str = "library.generate_land_pattern_footprint";
 
 /// Accept missing legacy attribution only when every definition field otherwise matches.
 /// Complete source definitions still compare their full content, including provenance.
@@ -111,7 +117,7 @@ const SOURCE: Param = Param {
     required: true,
     kind: ParamKind::LibrarySource,
 };
-pub(crate) const COMMANDS: [Command; 21] = [
+pub(crate) const COMMANDS: [Command; 23] = [
     Command {
         id: PREVIEW_PIN_REMAP,
         title: "Preview symbol pin remap",
@@ -282,13 +288,27 @@ pub(crate) const COMMANDS: [Command; 21] = [
     Command {
         id: PREVIEW_ADOPTION,
         title: "Preview library adoption",
-        summary: "Review name and default-value changes for selected instances; no project edit.",
+        summary: "Review drawing, name and default-value changes for selected instances; changed connections are refused. No project edit.",
         params: &[ADOPTION_INSTANCES, crate::EXPECTED_REVISION],
+    },
+    Command {
+        id: SAVE_PROJECT_ITEM,
+        title: "Save project library item",
+        summary: "Save a new item or revision to the imported project library without changing placed instances.",
+        params: &[
+            crate::EXPECTED_REVISION,
+            Param {
+                name: "draft",
+                summary: "Project UUID (owner), optional exact base key, kind and native body",
+                required: true,
+                kind: ParamKind::ProjectLibraryDraft,
+            },
+        ],
     },
     Command {
         id: APPLY_ADOPTION,
         title: "Apply library adoption",
-        summary: "Adopt the selected text-only updates in one project transaction.",
+        summary: "Adopt the reviewed updates in one project transaction.",
         params: &[
             ADOPTION_INSTANCES,
             crate::EXPECTED_REVISION,
@@ -327,7 +347,7 @@ pub(crate) const COMMANDS: [Command; 21] = [
     Command {
         id: COMPARE_PARTS,
         title: "Compare native candidates",
-        summary: "Show two loaded parts or manufacturer parts of one category side by side: canonical values, packages and typed requirement findings. Missing values stay unknown. No project edit.",
+        summary: "Show two loaded parts or manufacturer parts side by side, of one category or of different ones: canonical values, packages and typed requirement findings. Each category's own fields show on its side. Missing values stay unknown. No project edit.",
         params: &[
             Param {
                 name: "candidates",
@@ -340,6 +360,12 @@ pub(crate) const COMMANDS: [Command; 21] = [
                 summary: "Typed requirements keyed by category field ID",
                 required: false,
                 kind: ParamKind::CompareRequirements,
+            },
+            Param {
+                name: "present",
+                summary: "Category field IDs that must have a value; a missing value stays unknown",
+                required: false,
+                kind: ParamKind::CompareFields,
             },
         ],
     },
@@ -463,6 +489,25 @@ pub(crate) const COMMANDS: [Command; 21] = [
                 summary: "Optional non-negative maximum allowed deviation (nm) to evaluate `within_tolerance`",
                 required: false,
                 kind: ParamKind::LandPatternTolerance,
+            },
+        ],
+    },
+    Command {
+        id: GENERATE_LAND_PATTERN_FOOTPRINT,
+        title: "Generate footprint from land pattern",
+        summary: "Create a footprint draft from IPC-7351 lands. Builds pads, fabrication outline, courtyard and silkscreen from package dimensions. Returns an unsaved authoring item; changes no library, document or project.",
+        params: &[
+            Param {
+                name: "input",
+                summary: "IPC-7351 package family, density level, dimension limits (nm) and fabrication/placement tolerances (nm); gull-wing needs body_width",
+                required: true,
+                kind: ParamKind::LandPatternInput,
+            },
+            Param {
+                name: "footprint",
+                summary: "New footprint id and display name, gull-wing body_length limits (nm), optional reference_prefix (at most 4 UTF-8 bytes) and default_value (at most 256 UTF-8 bytes)",
+                required: true,
+                kind: ParamKind::LandPatternFootprint,
             },
         ],
     },
@@ -594,6 +639,15 @@ impl Item {
             _ => None,
         }
     }
+    /// Whether this is a symbol with the content a project pins, judged as [`inventory::Inventory::status`]
+    /// does: missing legacy attribution in `pinned` is accepted when everything else is equal.
+    pub fn matches_symbol(&self, pinned: &SymbolDefinition) -> bool {
+        self.symbol().is_some_and(|source| matches_pinned(pinned, &source))
+    }
+    /// Whether this is a footprint whose saved form equals the one a project pins.
+    pub fn matches_footprint(&self, pinned: &FootprintDefinition) -> bool {
+        self.footprint().is_some_and(|source| *source == *pinned || serde_json::to_value(pinned).is_ok_and(|value| value == self.canonical))
+    }
     /// Inspect a parsed generic part without assuming that its dependencies are available.
     pub fn part(&self) -> Option<Arc<PartDefinition>> {
         match &self.definition {
@@ -651,6 +705,8 @@ pub struct NativeSource {
     /// The original text, kept so the whole library can be exported unchanged.
     documents: Documents,
     reference_images: BTreeMap<String, Arc<[u8]>>,
+    /// Where Embed reads this library's model bytes; none for sources loaded from documents.
+    model_reader: Option<model_assets::ModelReader>,
 }
 impl NativeSource {
     /// Stable manifest identity, including for sources with no valid item documents.
@@ -697,6 +753,7 @@ impl NativeSource {
             rejected: Vec::new(),
             documents: documents.clone(),
             reference_images: BTreeMap::new(),
+            model_reader: None,
         };
         for (path, text) in documents.iter().filter(|(path, _)| path.as_str() != "library.json") {
             if path.starts_with("lifecycle-assertions/") {
@@ -937,6 +994,9 @@ pub struct Catalog {
     assertions: BTreeMap<Reference, Arc<lifecycle::Assertion>>,
     /// Exact available definitions are indexed once per source generation.
     index: BTreeMap<Key, (String, usize)>,
+    /// Before a project overlay adds dependency pins, retain the actual registrations
+    /// for update discovery. Synthetic records may resolve dependencies only.
+    registered_index: Option<BTreeMap<Key, (String, usize)>>,
     field_conflicts: BTreeSet<String>,
     /// Read-only resolution is cached by exact identity and invalidated on every catalog mutation.
     resolved_parts: BTreeMap<Key, OnceLock<Result<ResolvedPart, String>>>,
@@ -1272,7 +1332,18 @@ impl Catalog {
                 rejected: Vec::new(),
                 documents: Documents::new(),
                 reference_images: BTreeMap::new(),
+                model_reader: None,
             });
+            let source = if super::bundled_files::MODELS.iter().any(|(library, _, _)| *library == id) {
+                source.with_model_reader(move |record| {
+                    super::bundled_model_bytes(record)
+                        .filter(|_| record.library == id)
+                        .map(|bytes| bytes.to_vec())
+                        .ok_or_else(|| "Model is not bundled with this library.".to_owned())
+                })
+            } else {
+                source
+            };
             // Embedded registrations are bounded by this repository's delivery adapter.
             let source_id = format!("bundled-{id}");
             catalog.builtin.insert(source_id.clone());
@@ -1690,7 +1761,7 @@ impl Session {
         Arc::make_mut(&mut self.libraries).mark_unavailable(id);
     }
 
-    /// Execute validated library commands. Adoption alone can edit the project and history.
+    /// Execute validated library commands. Adoption and local saves can edit the project and history.
     /// Revision discovery treats the saved dependency closure as input, so inconsistent pins
     /// are InvalidParams even when the command has no parameter fields.
     pub(crate) fn library_command(&mut self, id: &str, params: &Value) -> Result<Value, CommandError> {
@@ -1700,6 +1771,9 @@ impl Session {
             PREVIEW_PIN_TABLE => crate::authoring::pin_table::preview_from_params(params).map_err(CommandError::InvalidParams),
             CHECK_LAND_PATTERN_DEVIATION => {
                 crate::board::land_pattern::deviation::check_from_params(params, &self.libraries).map_err(CommandError::InvalidParams)
+            }
+            GENERATE_LAND_PATTERN_FOOTPRINT => {
+                crate::board::land_pattern::generate::generate_from_params(params).map_err(CommandError::InvalidParams)
             }
             PREVIEW_PIN_REMAP => {
                 let fail = CommandError::InvalidParams;
@@ -1795,6 +1869,20 @@ impl Session {
                 let project = self.project.as_ref().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
                 updates::inspect(project, &self.libraries, self.revision()).map_err(CommandError::InvalidParams)
             }
+            SAVE_PROJECT_ITEM => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Draft {
+                    owner: uuid::Uuid,
+                    base: Option<Key>,
+                    kind: Kind,
+                    body: Value,
+                }
+                self.check_revision(params)?;
+                let draft: Draft = serde_json::from_value(params["draft"].clone()).map_err(|e| CommandError::InvalidParams(e.to_string()))?;
+                let key = self.commit_import_item(draft.owner, draft.base.as_ref(), draft.kind, draft.body).map_err(CommandError::InvalidParams)?;
+                Ok(json!({"revision":self.revision(),"key":key}))
+            }
             PREVIEW_ADOPTION | APPLY_ADOPTION => updates::adopt::run(self, params, id == APPLY_ADOPTION),
             WHERE_USED => {
                 let kind = serde_json::from_value(params["kind"].clone()).map_err(|error| CommandError::InvalidParams(error.to_string()))?;
@@ -1875,7 +1963,11 @@ impl Session {
                     Some(requirements) => serde_json::from_value(requirements.clone()).map_err(invalid)?,
                     None => BTreeMap::new(),
                 };
-                compare::compare(&self.libraries, &keys, &requirements).map_err(CommandError::InvalidParams)
+                let present = match params.get("present") {
+                    Some(present) => serde_json::from_value(present.clone()).map_err(invalid)?,
+                    None => BTreeSet::new(),
+                };
+                compare::compare(&self.libraries, &keys, &requirements, &present).map_err(CommandError::InvalidParams)
             }
             SEARCH => {
                 let query = params["query"].as_str().unwrap_or_default().trim().to_lowercase();

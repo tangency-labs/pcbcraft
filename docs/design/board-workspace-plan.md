@@ -434,8 +434,12 @@ following use resolved board coordinates through a separate geometry adapter.
 Distinguish unassigned footprints, assigned but unplaced footprints, unresolved
 mappings and targets removed since selection. Represent one-to-many matches or
 reject unsupported mappings explicitly. The [complete counterpart resolver](../formats/pin-pad-correspondence.md)
-now supplies these model/query results through the engine and read-only MCP;
-individual canvas selection and exact counterpart presentation remain #397/#398.
+now supplies these model/query results through the engine and read-only MCP.
+Individual canvas selection shipped for #397. For #398, an inspected pin or pad
+paints its exact counterparts in the other visible views and names unavailable
+states in the status bar. Reveal and Follow selection frame those exact lands or
+pins through the same one-shot reveal handlers as footprints, changing sheet like
+a footprint does; detached hosts and live MCP highlight reporting remain #398.
 Net highlights use membership from a
 specific revision and invalidate after connectivity changes; names or list
 positions cannot preserve identity through arbitrary net splits and merges.

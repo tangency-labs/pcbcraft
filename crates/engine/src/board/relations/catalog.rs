@@ -325,10 +325,21 @@ impl Witness {
 /// Measure on native board axes, always second pick minus first; winding plays no role.
 /// Callers must go through this live-resolution entry; saved witnesses are not accepted.
 pub(super) fn measure(resolver: &Resolver<'_>, kind: Kind, refs: &[Reference; 2]) -> Option<Measure> {
+    measure_posed(resolver, kind, refs, |_, witness| witness)
+}
+
+/// [`measure`] after `pose` maps each resolved witness, for a display-only pose of the board; the
+/// edge checks and the value all use the mapped geometry.
+pub(super) fn measure_posed(
+    resolver: &Resolver<'_>,
+    kind: Kind,
+    refs: &[Reference; 2],
+    pose: impl Fn(&Reference, Witness) -> Witness,
+) -> Option<Measure> {
     if !kind.accepts(refs) {
         return None;
     }
-    let witnesses = [resolve(resolver, &refs[0])?, resolve(resolver, &refs[1])?];
+    let witnesses = [pose(&refs[0], resolve(resolver, &refs[0])?), pose(&refs[1], resolve(resolver, &refs[1])?)];
     let axis = match kind {
         Kind::Horizontal | Kind::AlignV => Axis::X,
         Kind::Vertical | Kind::AlignH => Axis::Y,

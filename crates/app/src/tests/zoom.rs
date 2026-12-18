@@ -409,7 +409,7 @@ fn zoom_to_selection_fits_a_long_label_name_and_a_sheet_symbol() {
     click(&mut h, "Zoom to selection");
     let canvas = h.get_by_label("Schematic canvas").rect();
     let camera = &h.state().views.active.camera;
-    let name = crate::net_labels::bounds(&h.ctx.debug_painter(), camera, canvas, label);
+    let name = crate::net_labels::bounds(&sheet, &h.ctx.debug_painter(), camera, canvas, label);
     assert!(camera.zoom() < 8.0, "a long name needs a wider view than the selection limit: {}", camera.zoom());
     assert!(canvas.contains_rect(name), "{name:?} inside {canvas:?}");
     assert!(name.width() > canvas.width() / 3.0, "the name fills the view: {name:?}");
@@ -501,7 +501,7 @@ fn zoom_to_selection_keeps_a_wire_and_a_long_global_label_in_view() {
         h.run();
         // Canvas-relative, as the usable region clear of the cards is.
         let camera = &h.state().views.active.camera;
-        let label = crate::net_labels::bounds(&h.ctx.debug_painter(), camera, egui::Rect::ZERO, &sheet.net_labels()[0]);
+        let label = crate::net_labels::bounds(&sheet, &h.ctx.debug_painter(), camera, egui::Rect::ZERO, &sheet.net_labels()[0]);
         let path = sheet.wire_path(&sheet.wires()[0]);
         let ends = [path[0], path[1]].map(|point| camera.screen(point, egui::Rect::ZERO));
         assert!(camera.shows(label), "from {start}: label {label:?} clear of the cards");

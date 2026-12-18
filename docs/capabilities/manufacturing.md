@@ -20,6 +20,15 @@
   and coordinate frame of the Gerber X2 and Excellon files, listed in the ZIP manifest, and
   reviewed in Manufacturing as **Top assembly** and **Bottom assembly** next to the bare-board
   files. See [fabrication through MCP](../manufacturing/fabrication-mcp.md#generate-fabrication-files).
+- **Bare-board test netlist** (IPC-D-356A) as an option of the same recipe and configuration: one
+  record per pad, via and unplated hole with its net, position, size, side and mask state. It is
+  refused while the board and schematic differ. See
+  [Bare-board test netlist](../manufacturing/test-netlist.md).
+- **IPC-2581 revision C** through [`pcb.export_ipc2581`](../manufacturing/ipc-2581.md): one XML file
+  with the board's layers, drilling, nets, placements and bill of materials, for Base or one
+  assembly variant. There is no Output Setup entry for it yet.
+- **Fabrication profile check** through [`pcb.check_capability`](../manufacturing/fabrication-profile-check.md):
+  a board against one fabricator's limits, without using or changing the board's rules.
 - **Assembly drawings** from **Output Setup** and through [`pcb.export_assembly_drawing`](../manufacturing/assembly-drawings.md):
   one vector PDF with a page per side with parts, showing the board outline, that side's fabrication
   outlines, reference designators as searchable text and notes from one chosen User layer. The bottom
@@ -29,13 +38,21 @@
   pads they connect with the board's accepted nets. It reports opens, shorts and pads missing
   from the copper, or incomplete evidence when a required file is missing, the schematic and
   board are out of sync, or the geometry is unsupported. Electrical contact comes from the
-  geometry; Gerber X2 pin attributes only identify the pads. MCP only for now.
+  geometry; Gerber X2 pin attributes only identify the pads. The desktop app's Manufacturing
+  workspace runs the same check on an open package with **Check connectivity**; the browser
+  disables it.
 - The embedded manifest records member byte sizes and SHA-256. Desktop saves one ZIP and the browser
   requests one download. [Fabrication through MCP](../manufacturing/fabrication-mcp.md) returns file
   text, the resolved origin and member integrity metadata.
 - **BOM table** from **Analyze → Reports → BOM** in both design workspaces, with or without a
   board: per part or grouped, for Base or a variant, sortable, and saved as CSV, TSV, XLSX or
   HTML; agents read the same rows with `project.bom` and the files with `project.export_bom`.
+  Ranked [alternate parts](../automation/part-commands.md#alternate-parts) of a component get
+  their own columns after its MPN.
+  **Compare** lists what changed since another build or a BOM file saved earlier, with
+  quantities, changed parts and renumbered designators apart (`project.compare_bom`).
+  **Problems** lists missing and conflicting part numbers, wrong footprints and empty required
+  fields, and goes to the part (`project.check_bom`).
   See [BOM and placement files](../manufacturing/bom-and-placement.md).
 - **BOM and placement ZIP** from the BOM table's **Export assembly ZIP**
   and [`pcb.export_assembly`](../manufacturing/bom-and-placement.md): a per-part BOM, a grouped
@@ -65,8 +82,8 @@
   non-plated slot whose footprint enables a mask opening is drawn slot-shaped in Gerber solder
   mask; a plated slot gets its pad's mask aperture on each face where the pad opens mask, and that aperture can be smaller than the slot. The Outline (Profile)
   file carries only the board outline, not slot contours. Third-party archives and release
-  comparison are outside this slice. Manufacturing has no action for the connectivity check
-  yet, and the check treats every plated hole as a through hole.
+  comparison are outside this slice. The connectivity check treats every plated hole as a
+  through hole.
   A profile management UI, and variant choices other than fitted or not fitted (such as a
   substituted value or part) remain open.
 
@@ -75,7 +92,8 @@
 PCB Draw tools operate on the active visible layer: copper linework uses the
 validated conductive-segment path, while non-copper graphics preserve physical
 strokes through saves and clipboard operations. Standalone silkscreen text,
-including text from KiCad import, uses the same strokes in Layout and Gerbers.
+including text from KiCad import, uses the same strokes in Layout and Gerbers, and
+[QR codes](../pcb/qr-codes.md) print the same squares in both.
 Silkscreen, mask and paste artwork is included in the matching fabrication layer; documentation-layer
 graphics remain native board content. [Gerber X2 copper exports](../editor-guide.md#pcb-layout)
 include net and component ownership attributes and identify pins on outer copper.
@@ -101,5 +119,6 @@ inspected and undone through the shared command set. Output Setup can generate a
 Gerber and drill package from unsaved settings or from a saved recipe. Run a saved recipe from
 **Manufacture › Fabrication**, from Output Setup, or by passing its UUID to
 `pcb.export_fabrication` as `recipe`. [Captured recipe runs](../design/multiboard-assembly-and-outputs.md#captured-fabrication-recipe-runs)
-identify the captured project and creation time in their Gerber headers. The
+identify the captured project and creation time in their Gerber headers and record
+provenance and DRC freshness (`clean`, `failed`, or `stale`) metadata. The
 Manufacturing reviewer recognizes packages with selected outputs and checks the files they include.

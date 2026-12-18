@@ -3,7 +3,7 @@ use crate::{
     SessionScope,
     board::{
         clipboard::{BoardFragment, BoardPasteOptions, BoardSelection},
-        diff::{Change, MAX_REPORTED_CHANGES, ObjectKind, compare},
+        diff::{Change, MAX_REPORTED_CHANGES, ObjectId, ObjectKind, compare},
         track::tests::{routed_fixture, view},
     },
     persistence::{
@@ -720,7 +720,7 @@ fn stitch_groups_coexist_with_curved_drawings() {
 /// the via member. Every earlier header refuses the member (including the reference-intent
 /// headers 83 and 84; the curved-drawing header 85 is checked with a drawing arc in
 /// `stitch_groups_coexist_with_curved_drawings`), format 86 refuses a board without a group,
-/// format 87 refuses a grouped board without a slanted dimension witness, and a header above 87
+/// format 87 refuses a grouped board without a slanted dimension witness, and a header above 93
 /// is reported as newer.
 #[test]
 fn grouped_boards_use_a_header_above_format_85() {
@@ -753,8 +753,8 @@ fn grouped_boards_use_a_header_above_format_85() {
         Err(error) if error.contains("relation witnesses on slanted edges require pcbcraft-board/87")
     ));
     assert!(matches!(
-        relabel(&grouped, "pcbcraft-board/88"),
-        Err(error) if error.contains("saved by a newer PCBCraft in format pcbcraft-board/88; this version reads formats up to pcbcraft-board/87")
+        relabel(&grouped, "pcbcraft-board/94"),
+        Err(error) if error.contains("saved by a newer PCBCraft in format pcbcraft-board/94; this version reads formats up to pcbcraft-board/93")
     ));
 }
 
@@ -1235,7 +1235,7 @@ fn board_diff_reports_stitch_group_changes() {
     let diff = compare(&before, &grouped, target, MAX_REPORTED_CHANGES).unwrap();
     assert_eq!(diff.counts.changed, 1);
     assert_eq!(diff.changes[0].kind, ObjectKind::Via);
-    assert_eq!(diff.changes[0].id, vias[0]);
+    assert_eq!(diff.changes[0].id, ObjectId::Uuid(vias[0]));
     match &diff.changes[0].change {
         Change::Changed { properties } => {
             assert_eq!(properties["stitch_group"].before, None);
@@ -1248,7 +1248,7 @@ fn board_diff_reports_stitch_group_changes() {
     let removed = s.snapshot().unwrap();
     let remove_diff = compare(&grouped, &removed, target, MAX_REPORTED_CHANGES).unwrap();
     assert_eq!(remove_diff.counts.removed, 1);
-    assert_eq!(remove_diff.changes[0].id, vias[0]);
+    assert_eq!(remove_diff.changes[0].id, ObjectId::Uuid(vias[0]));
 }
 
 /// Multiple large stitch groups round-trip and remove independently without touching siblings.

@@ -2,7 +2,7 @@ use super::{INSPECT_SHEET, KINDS, RECORD_KINDS};
 use crate::{
     CONNECT_PINS, CommandError, DRAW_WIRE, PLACE_RESISTOR, Session, SessionScope, buses, hierarchy, net_labels,
     schematic::{GRID_NM as G, Point},
-    sheet_text, sheets,
+    sheet_graphics, sheet_text, sheets,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -42,7 +42,7 @@ fn sheet_ids(s: &Session) -> Vec<Uuid> {
 }
 
 /// A root sheet with two connected resistors, an L-shaped free wire, a local label, a text, a
-/// bus with one entry and a child sheet symbol; the child holds one hierarchical label and a
+/// rectangle, a bus with one entry and a child sheet symbol; the child holds one hierarchical label and a
 /// third sheet stays empty.
 fn fixture() -> Session {
     let mut s = Session::default();
@@ -54,6 +54,7 @@ fn fixture() -> Session {
     apply(&mut s, DRAW_WIRE, json!({"from":p(0, 10),"to":p(10, 20),"bends":[p(10, 10)],"auto_heal":false}));
     apply(&mut s, net_labels::ADD, json!({"name":"SIG","style":"local","x_nm":30 * G,"y_nm":30 * G}));
     apply(&mut s, sheet_text::ADD, json!({"text":"Note","x_nm":-20 * G,"y_nm":-20 * G}));
+    apply(&mut s, sheet_graphics::ADD, json!({"shape":{"kind":"rectangle","start":p(-40, -40),"end":p(-30, -30)}}));
     apply(&mut s, buses::DRAW, json!({"points":[p(0, -20), p(20, -20)]}));
     apply(&mut s, buses::PLACE_ENTRY, json!({"x_nm":4 * G,"y_nm":-20 * G,"direction":"down_right"}));
     let root = sheet_ids(&s)[0];
@@ -133,6 +134,15 @@ fn selects_inside_and_crossing_items_with_bounds_and_kind_filters() {
     assert_eq!(objects(&text).iter().map(|o| o["kind"].clone()).collect::<Vec<_>>(), [json!("text")]);
     let block = query(&mut s, json!({"sheet":root,"bounds":bounds(p(40, 0), p(40, 0)),"kinds":["sheet_symbols"]})).unwrap();
     assert_eq!(objects(&block).len(), 1);
+
+    // A rectangle is met by its outline, not by the empty area inside it.
+    let drawing = query(&mut s, json!({"sheet":root,"bounds":bounds(p(-41, -36), p(-39, -34)),"kinds":["graphics"]})).unwrap();
+    assert_eq!(
+        objects(&drawing).iter().map(|o| (o["kind"].clone(), o["relation"].clone())).collect::<Vec<_>>(),
+        [(json!("graphic"), json!("crossing"))]
+    );
+    let hollow = query(&mut s, json!({"sheet":root,"bounds":bounds(p(-36, -36), p(-34, -34))})).unwrap();
+    assert!(objects(&hollow).is_empty(), "{hollow}");
 
     // Without bounds: every item of the requested kinds, without a relation, in kind order.
     let whole = query(&mut s, json!({"sheet":root,"kinds":["texts","symbols"]})).unwrap();

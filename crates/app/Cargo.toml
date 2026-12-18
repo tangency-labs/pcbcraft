@@ -31,6 +31,10 @@ name = "board_perf_window"
 required-features = ["performance-harness"]
 
 [dependencies]
+# Binary exports and screenshots travel inline in command replies.
+base64 = "=0.22.1"
+cad-values = { workspace = true }
+solidcraft-sketch = { workspace = true }
 pcbcraft-chrome = { workspace = true }
 pcbcraft-engine = { workspace = true }
 pcbcraft-geometry = { path = "../geometry" }
@@ -42,8 +46,12 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 uuid = { version = "=1.29.0", features = ["serde"] }
 sha2 = { version = "=0.10.9", optional = true }
+# Command search runs through the live dispatcher in every build, the browser's too.
+pcbcraft-mcp = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+pcbcraft-simulation = { path = "../simulation" }
+faer = { version = "=0.24.4", default-features = false, features = ["std", "sparse-linalg"] }
 semver = "=1.0.28"
 sha2 = "=0.10.9"
 pcbcraft-board-solid = { path = "../board-solid" }
@@ -51,13 +59,11 @@ solidcraft-geom = { workspace = true }
 solidcraft-gpu = { workspace = true }
 solidcraft-render = { workspace = true }
 image = { version = "=0.25.10", default-features = false, features = ["hdr"] }
-# `ui.screenshot` returns its PNG inline in the live JSON reply.
-base64 = "=0.22.1"
 solidcraft-viewport = { workspace = true }
 solidcraft-viewport-egui = { workspace = true }
 solidcraft-viewport-gpu = { workspace = true }
-# The viewport uses the Vec3 type from its own SolidCraft revision.
-solidcore-record = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "de3c68956eebed3aa0ac0ba26e91492fa6adaea8" }
+# Geometry and the viewport share the same SolidCraft release and record types.
+solidcore-record = { workspace = true }
 craft-agents = { path = "../craft-agents" }
 # Model endpoints in the Assistant, as SolidCraft's agent chat does: HTTPS with rustls and the
 # operating system's certificates, and API keys in the system keychain (Keychain on macOS,
@@ -66,7 +72,6 @@ ureq = { version = "=3.4.2", default-features = false, features = ["rustls-no-pr
 rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 keyring = { version = "=3.6.3", default-features = false, features = ["apple-native", "windows-native", "async-secret-service", "async-io", "crypto-rust"] }
 craft-control = { path = "../craft-control" }
-pcbcraft-mcp = { workspace = true }
 eframe = { workspace = true, features = ["wayland", "x11"] }
 rfd = "=0.17.2"
 tempfile = "=3.27.0"

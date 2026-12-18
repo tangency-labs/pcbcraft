@@ -352,6 +352,7 @@ fn disabled_no_connect_canvas_returns_focus_loss_cancellation() {
         result = show(
             ui,
             &project,
+            &Default::default(),
             session.revision(),
             crate::editor_view::ViewId(1),
             &mut camera,
@@ -366,6 +367,7 @@ fn disabled_no_connect_canvas_returns_focus_loss_cancellation() {
             &Selection::default(),
             None,
             &[],
+            &[],
             Default::default(),
             false,
             false,
@@ -378,6 +380,7 @@ fn disabled_no_connect_canvas_returns_focus_loss_cancellation() {
             "Schematic canvas",
             None,
             &crate::keymap::Keymap::default(),
+            None,
         );
     });
     output.textures_delta.clear();

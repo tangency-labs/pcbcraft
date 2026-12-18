@@ -6,7 +6,7 @@ use pcbcraft_engine::{
     library::sources,
 };
 #[cfg(all(test, not(target_arch = "wasm32")))]
-mod tests;
+pub(super) mod tests;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::{
     Arc,
@@ -151,11 +151,21 @@ pub(crate) enum Completion {
     ModelPicked(std::path::PathBuf),
 }
 
+/// Capture the originating draft before opening the native file picker.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+struct PackageTarget {
+    document: u64,
+    revision: u64,
+    package: Option<String>,
+}
+
 /// The Import 3D model form: a picked STEP file, its destination and the record metadata that
 /// `app.library_import_model` needs. The record stores only the file name, never the path.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug)]
 pub(crate) struct ModelImport {
+    package: Option<PackageTarget>,
     path: std::path::PathBuf,
     source: String,
     name: String,
@@ -196,6 +206,11 @@ pub(crate) struct Publisher {
     pub(crate) recovery: Option<Request>,
     #[cfg(not(target_arch = "wasm32"))]
     resume: Option<Box<Draft>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    package: Option<PackageTarget>,
+    /// Held separately so other picker jobs cannot consume a pending assignment.
+    #[cfg(not(target_arch = "wasm32"))]
+    recovery_target: Option<PackageTarget>,
     /// A model form whose file was picked while another dialog was open.
     #[cfg(not(target_arch = "wasm32"))]
     resume_model: Option<Box<ModelImport>>,
@@ -236,6 +251,7 @@ impl Publisher {
         #[cfg(not(target_arch = "wasm32"))]
         if self.unconfirmed() == Some(document) {
             self.recovery = None;
+            self.recovery_target = None;
         }
         #[cfg(target_arch = "wasm32")]
         let _ = document;
@@ -296,20 +312,7 @@ impl PcbApp {
     }
     /// Only available, registered native folders with nonreserved identities advertise publication.
     pub(crate) fn writable_libraries(&self) -> Vec<(String, String)> {
-        let loaded = self.session.libraries().inspect();
-        self.library_sources
-            .registered
-            .iter()
-            .filter_map(|registration| {
-                let source = loaded
-                    .as_array()?
-                    .iter()
-                    .find(|source| source["source"] == registration.source && source["available"] == true && source["builtin"] == false)?;
-                let library = source["library"].as_str()?;
-                (registration.writable && !registration.path.is_empty() && !engine::reserved_destination(library))
-                    .then(|| (registration.source.clone(), source["name"].as_str().unwrap_or(library).to_owned()))
-            })
-            .collect()
+        self.library_access().writable()
     }
 
     /// New items inherit the explicitly selected writable collection; this is a suggestion,
@@ -323,6 +326,11 @@ impl PcbApp {
 
     /// Open one destination picker for ordinary publication and explicit Save As copies.
     pub(crate) fn begin_library_publish(&mut self, document: u64) -> Result<(), String> {
+        if self.library_editors.parts.get(&document).is_some_and(|d| d.local.is_some())
+            || self.library_editors.documents.get(&document).is_some_and(|d| d.local.is_some())
+        {
+            return self.save_import_draft(document);
+        }
         if self.library_editors.parts.contains_key(&document) {
             return self.begin_part_publish(document);
         }
@@ -383,6 +391,7 @@ impl PcbApp {
         let needs_confirmation = !copy && latest > 0 && base.is_none_or(|base| latest > base);
         let changed = doc.is_some_and(|doc| doc.session.publication_dirty());
         let verifying = self.library_editors.publisher.unconfirmed() == Some(draft.document);
+        let origin = self.library_editors.origin(draft.document);
         let title = format!("Publish {}", item.as_ref().map(|item| item.name.as_str()).unwrap_or("library item"));
         let scope = format!("library_publish:{}", draft.document);
         let mut create = false;
@@ -437,6 +446,13 @@ impl PcbApp {
                             ctx.request_repaint();
                         }
                     }
+                }
+                // A part opened from a placed part names who sees the revision and what the part keeps.
+                if !copy
+                    && let Some((origin, _)) = origin
+                    && let Some((_, name)) = destinations.iter().find(|(id, _)| *id == draft.source)
+                {
+                    ui.add(egui::Label::new(origin.publish_effect(name)).wrap());
                 }
                 if needs_confirmation {
                     properties::section(ui, "Newer revision available");
@@ -757,6 +773,39 @@ impl PcbApp {
         result
     }
 
+    /// The selected pane may change while picking or publishing. Only edit the captured draft.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn import_package_step(&mut self, ctx: &Context, document: u64) -> Result<(), String> {
+        let doc = self.library_editors.parts.get(&document).ok_or("Part closed.")?;
+        if doc.has_unapplied() {
+            return Err("Apply or reset the pending fields before importing a model.".into());
+        }
+        if self.writable_libraries().is_empty() {
+            return Err("Create a writable library with New → Library before importing a STEP file.".into());
+        }
+        if self.library_editors.publisher.recovery.is_some() {
+            return Err("Verify the previous publication before importing a model.".into());
+        }
+        let package = doc.package.clone().ok_or("Choose a package first.")?;
+        let target = PackageTarget { document, revision: doc.session.revision(), package: Some(package) };
+        self.pick_model_import(ctx)?;
+        self.library_editors.publisher.package = Some(target);
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn import_footprint_step(&mut self, ctx: &Context, document: u64, revision: u64) -> Result<(), String> {
+        if self.writable_libraries().is_empty() {
+            return Err("Create a writable library with New → Library before importing a STEP file.".into());
+        }
+        if self.library_editors.publisher.recovery.is_some() {
+            return Err("Verify the previous publication before importing a model.".into());
+        }
+        self.pick_model_import(ctx)?;
+        self.library_editors.publisher.package = Some(PackageTarget { document, revision, package: None });
+        Ok(())
+    }
+
     /// Import 3D model…: pick a STEP file on the publication worker, then open the import form.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn pick_model_import(&mut self, ctx: &Context) -> Result<(), String> {
@@ -811,6 +860,8 @@ impl PcbApp {
             if let Err(error) = self.import_library_model(ctx, &params) {
                 draft.error = Some(error);
                 self.dialog = Dialog::ModelImport(draft);
+            } else {
+                self.library_editors.publisher.package = draft.package;
             }
         } else if !action.close {
             self.dialog = Dialog::ModelImport(draft);
@@ -935,6 +986,12 @@ impl PcbApp {
                 }
                 Err(TryRecvError::Disconnected) => {
                     self.library_editors.publisher.pending = None;
+                    let publisher = &mut self.library_editors.publisher;
+                    if matches!(publisher.recovery.as_ref().map(|r| &r.prepared), Some(Capture::Model(_))) && publisher.package.is_some() {
+                        publisher.recovery_target = publisher.package.take();
+                    } else {
+                        publisher.package = None;
+                    }
                     self.library_editors.notice_written = true;
                     self.library_editors.notice =
                         Some("Library publisher stopped unexpectedly. Publish again to verify the captured revision before retrying.".into());
@@ -942,6 +999,7 @@ impl PcbApp {
                 }
             };
             self.library_editors.publisher.pending = None;
+            let package = self.library_editors.publisher.package.take();
             // Like a save or export result, the publication outcome replaces a shown open error
             // (see `adopt_opened_library`); a cancelled publication writes no notice and keeps it.
             self.library_editors.notice_written = true;
@@ -951,8 +1009,17 @@ impl PcbApp {
                     self.library_editors.notice = None;
                     let file = model_path_text(path.file_name());
                     let name = model_path_text(path.file_stem());
-                    let source = self.preferred_library_source().or_else(|| self.writable_libraries().into_iter().next().map(|(id, _)| id));
+                    let source = package
+                        .as_ref()
+                        .and_then(|target| match target.package {
+                            Some(_) => self.library_editors.parts.get(&target.document).and_then(|doc| doc.source.clone()),
+                            None => self.library_editors.documents.get(&target.document).and_then(|doc| doc.publish_source.clone()),
+                        })
+                        .filter(|id| self.writable_libraries().iter().any(|(source, _)| source == id))
+                        .or_else(|| self.preferred_library_source())
+                        .or_else(|| self.writable_libraries().into_iter().next().map(|(id, _)| id));
                     let draft = Box::new(ModelImport {
+                        package,
                         path,
                         source: source.unwrap_or_default(),
                         name,
@@ -980,6 +1047,7 @@ impl PcbApp {
                 }
                 Ok(Completion::NotWritten(error)) => {
                     self.library_editors.publisher.recovery = None;
+                    self.library_editors.publisher.recovery_target = None;
                     error
                 }
                 Err(error) => error,
@@ -989,6 +1057,9 @@ impl PcbApp {
                     } else {
                         "Publish again"
                     };
+                    if package.is_some() {
+                        self.library_editors.publisher.recovery_target = package;
+                    }
                     self.library_editors.publisher.recovery = Some(request);
                     format!("{error}. {again} to verify this same revision without writing another.")
                 }
@@ -1000,6 +1071,7 @@ impl PcbApp {
                     }
                     self.confirm_part_publication(request.document, &request.prepared);
                     self.library_editors.publisher.recovery = None;
+                    let package = package.or(self.library_editors.publisher.recovery_target.take());
                     // Confirm with the display name rather than the item ID and revision (#618).
                     let saved = format!(
                         "Saved {} to the library",
@@ -1014,8 +1086,26 @@ impl PcbApp {
                             if let Capture::Drawing(prepared) = &request.prepared {
                                 self.queue_part_dependency_updates(prepared);
                             }
-                            format!("{saved}.")
+                            if let (Some(target), Capture::Model(prepared)) = (package, &request.prepared) {
+                                if let Some(package) = target.package {
+                                    let field = pcbcraft_engine::part_authoring::ReferenceField::Model { package };
+                                    match self.choose_part_reference(target.document, target.revision, &field, Some(prepared.reference())) {
+                                        Ok(()) => format!("{saved} and assigned it to the package."),
+                                        Err(error) => format!("{saved}. Package unchanged. {error} Use Browse to select the saved model."),
+                                    }
+                                } else {
+                                    match self.assign_footprint_model(target.document, target.revision, Some((prepared.reference(), None))) {
+                                        Ok(()) => format!("{saved} and assigned it to the footprint."),
+                                        Err(error) => format!("{saved}. Footprint unchanged. {error}"),
+                                    }
+                                }
+                            } else {
+                                format!("{saved}.")
+                            }
                         }
+                        Err(error) if package.is_some() => format!(
+                            "{saved}. Refresh failed: {error}. The model was not attached. Refresh the source and use Browse to select the saved model."
+                        ),
                         Err(error) => format!("{saved}. Refresh failed: {error}. The revision is saved; refresh the source without republishing."),
                     }
                 }
@@ -1097,7 +1187,8 @@ impl PcbApp {
         if project.is_some() && project != self.session.project().map(|project| project.id()) {
             return Err("This project selection is no longer current.".into());
         }
-        if !copy && !state.source_id().is_some_and(|source| self.writable_libraries().iter().any(|(id, _)| id == source)) {
+        let local = self.import_draft(project, key, copy)?;
+        if !copy && local.is_none() && !state.source_id().is_some_and(|source| self.writable_libraries().iter().any(|(id, _)| id == source)) {
             return Err("This library is read-only; use Edit copy instead.".into());
         }
         // A conflicting catalog revision is refused before anything is shown, including an
@@ -1108,6 +1199,9 @@ impl PcbApp {
         }
         let selected_revision = key.revision;
         if !copy && let Some(id) = self.library_editors.open_definition_with_key(key) {
+            if self.library_editors.documents.get(&id).and_then(|d| d.local.as_ref()).map(|d| d.owner) != local.as_ref().map(|d| d.owner) {
+                return Err("Close the other library draft first.".into());
+            }
             return self.switch_to_open_definition(ctx, id, selected_revision);
         }
         let catalog = self.session.libraries();
@@ -1135,12 +1229,34 @@ impl PcbApp {
             }
             _ => return Err("This editor supports symbols and footprints.".into()),
         };
-        let id = self.library_editors.open(item, !copy)?;
-        self.library_editors.suggest_destination(id, preferred);
-        if !copy {
-            self.library_editors.documents.get_mut(&id).ok_or("Missing library document.")?.session.bind_published(published_symbol);
-        }
+        let id = if copy {
+            let id = self.library_editors.open(item, false)?;
+            self.library_editors.suggest_destination(id, preferred);
+            id
+        } else {
+            let id = self.open_published_definition(item, published_symbol, preferred, None)?;
+            if let Some(doc) = self.library_editors.documents.get_mut(&id) {
+                doc.local = local;
+            }
+            id
+        };
         self.place_library_document(ctx, id, pcbcraft_chrome::workspace::Placement::Here)
+    }
+
+    /// Open a published revision under its own identity, without placing it in a pane. `symbol`
+    /// is the exact native body of a symbol revision, and `destination` the suggested source.
+    /// The caller closes the document `replacing` on success, which frees its place in the limit.
+    pub(super) fn open_published_definition(
+        &mut self,
+        item: Item,
+        symbol: Option<std::sync::Arc<pcbcraft_engine::schematic::SymbolDefinition>>,
+        destination: Option<String>,
+        replacing: Option<u64>,
+    ) -> Result<u64, String> {
+        let id = self.library_editors.open_replacing(item, true, replacing)?;
+        self.library_editors.suggest_destination(id, destination);
+        self.library_editors.documents.get_mut(&id).ok_or("Missing library document.")?.session.bind_published(symbol);
+        Ok(id)
     }
 
     /// Show the already open definition for a Parts Library Edit instead of refusing it. The
@@ -1149,21 +1265,27 @@ impl PcbApp {
     /// export or publication result, the notice replaces a shown failed-open error (see
     /// `adopt_opened_library`); the live command path does not clear the shell message itself.
     fn switch_to_open_definition(&mut self, ctx: &Context, id: u64, selected_revision: u32) -> Result<(), String> {
+        let notice = self.open_definition_notice(id, selected_revision)?;
+        self.library_editors.focus(Some(id))?;
+        self.library_editors.notice_written = true;
+        self.library_editors.notice = Some(notice);
+        self.place_library_document(ctx, id, pcbcraft_chrome::workspace::Placement::Here)
+    }
+
+    /// Say that an open definition was shown instead of opened again, naming the revision it
+    /// was opened from when that differs from `selected_revision`.
+    pub(super) fn open_definition_notice(&self, id: u64, selected_revision: u32) -> Result<String, String> {
         let doc = self.library_editors.documents.get(&id).ok_or("Missing library document.")?;
         let snapshot = doc.session.snapshot();
         let noun = if snapshot.kind == Kind::Symbol { "symbol" } else { "footprint" };
         // An edit draft carries the next revision number; the revision it was opened from is its
         // published base, which is what the selected catalog revision is compared with.
         let open_revision = doc.session.published().map_or(snapshot.revision, |address| address.revision);
-        let notice = if open_revision == selected_revision {
+        Ok(if open_revision == selected_revision {
             format!("Switched to the open {noun}; its edits were kept.")
         } else {
             format!("Switched to the open {noun}, open at revision {}; its edits were kept.", open_revision)
-        };
-        self.library_editors.focus(Some(id))?;
-        self.library_editors.notice_written = true;
-        self.library_editors.notice = Some(notice);
-        self.place_library_document(ctx, id, pcbcraft_chrome::workspace::Placement::Here)
+        })
     }
 
     /// Explicit editor forks retain unfinished geometry but receive a fresh native item identity.

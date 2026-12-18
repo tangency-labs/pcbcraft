@@ -893,17 +893,17 @@ fn zone_minimum_width_enables_edits_and_undoes() {
     let revision = h.state().session.revision();
     let width = |h: &Harness<'_, PcbApp>| h.state().session.project().unwrap().boards().next().unwrap().zones()[0].options.min_width_nm;
     assert_eq!(width(&h), 0);
-    h.get_by_role_and_label(Role::CheckBox, "Minimum width").scroll_to_me();
+    h.get_by_role_and_label(Role::CheckBox, "Minimum copper width").scroll_to_me();
     h.run();
-    h.get_by_role_and_label(Role::CheckBox, "Minimum width").click();
+    h.get_by_role_and_label(Role::CheckBox, "Minimum copper width").click();
     h.run();
     assert_eq!(h.state().session.revision(), revision + 1);
     assert_eq!(width(&h), 100_000);
-    h.get_by_role_and_label(Role::TextInput, "Minimum width").scroll_to_me();
+    h.get_by_role_and_label(Role::TextInput, "Minimum copper width").scroll_to_me();
     h.run();
-    h.get_by_role_and_label(Role::TextInput, "Minimum width").click();
+    h.get_by_role_and_label(Role::TextInput, "Minimum copper width").click();
     h.run();
-    h.get_by_role_and_label(Role::TextInput, "Minimum width").type_text("0.15 mm");
+    h.get_by_role_and_label(Role::TextInput, "Minimum copper width").type_text("0.15 mm");
     h.run();
     h.key_press(Key::Enter);
     h.run();
@@ -912,9 +912,9 @@ fn zone_minimum_width_enables_edits_and_undoes() {
     assert_eq!(h.state().session.revision(), revision + 2);
     let warning = pcbcraft_engine::board::zones::SettingWarning::MinWidthExceedsSpokeWidth.message();
     assert!(h.query_by_label(warning).is_none(), "0.15 mm keeps the 0.3 mm spokes");
-    h.get_by_role_and_label(Role::TextInput, "Minimum width").click();
+    h.get_by_role_and_label(Role::TextInput, "Minimum copper width").click();
     h.run();
-    h.get_by_role_and_label(Role::TextInput, "Minimum width").type_text("0.4 mm");
+    h.get_by_role_and_label(Role::TextInput, "Minimum copper width").type_text("0.4 mm");
     h.run();
     h.key_press(Key::Enter);
     h.run();
@@ -926,4 +926,213 @@ fn zone_minimum_width_enables_edits_and_undoes() {
     }
     assert_eq!(width(&h), 0);
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
+/// Open the canvas context menu at a canvas position.
+fn zone_menu(h: &mut Harness<'_, PcbApp>, at: egui::Pos2) {
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed, modifiers: Modifiers::NONE });
+        h.run();
+    }
+}
+
+fn zones(h: &Harness<'_, PcbApp>) -> Vec<pcbcraft_engine::board::zones::Zone> {
+    h.state().session.project().unwrap().boards().next().unwrap().zones().to_vec()
+}
+
+/// A line drawn after Split zone divides the selected zone in one undoable edit and leaves the tool.
+#[test]
+fn split_zone_divides_along_the_drawn_line() {
+    let mut h = fixture();
+    draw(&mut h, true);
+    let edge = at(&h, 5_080_000, 0);
+    click_canvas_at(&mut h, edge);
+    let before = zones(&h);
+    let revision = h.state().session.revision();
+    zone_menu(&mut h, edge);
+    click(&mut h, "Split zone");
+    assert_eq!(h.state().session.revision(), revision, "choosing the tool changes nothing");
+    for (x, y) in [(5_080_000, -2_540_000), (5_080_000, 12_700_000)] {
+        let p = at(&h, x, y);
+        click_canvas_at(&mut h, p);
+    }
+    h.key_press(Key::Enter);
+    h.run();
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    assert_eq!(h.state().session.revision(), revision + 1);
+    let after = zones(&h);
+    assert_eq!(after.len(), 2);
+    assert!(after.iter().any(|zone| zone.id == before[0].id));
+    assert!(after.iter().all(|zone| zone.net == before[0].net && zone.options == before[0].options));
+    assert!(h.state().views.active.board.zones.tool.is_none() && h.state().views.active.board.zones.reshape().is_none());
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    h.run();
+    assert_eq!(zones(&h), before);
+}
+
+/// A zone in view can be split while the active layer is another, hidden one. Hiding the zone's
+/// own layer leaves the tool.
+#[test]
+fn split_zone_needs_the_zone_in_view_not_the_active_layer() {
+    let mut h = fixture();
+    draw(&mut h, true);
+    let edge = at(&h, 5_080_000, 0);
+    click_canvas_at(&mut h, edge);
+    let before = zones(&h);
+    let own = before[0].layers[0];
+    let other = {
+        let view = h.state().session.project().unwrap().boards().next().unwrap();
+        view.setup().unwrap().copper_stack().map(|copper| copper.layer).find(|layer| *layer != own).unwrap()
+    };
+    let board = &mut h.state_mut().views.active.board;
+    board.active_layer = Some(other.to_string());
+    board.hidden_layers.insert(other.to_string());
+    h.run();
+    for hide in [true, false] {
+        zone_menu(&mut h, edge);
+        click(&mut h, "Split zone");
+        for (x, y) in [(5_080_000, -2_540_000), (5_080_000, 12_700_000)] {
+            let p = at(&h, x, y);
+            click_canvas_at(&mut h, p);
+        }
+        assert!(h.state().views.active.board.zones.reshape().is_some());
+        if hide {
+            h.state_mut().views.active.board.hidden_layers.insert(own.to_string());
+            h.run();
+            assert!(h.state().views.active.board.zones.reshape().is_none());
+            h.state_mut().views.active.board.hidden_layers.remove(&own.to_string());
+            h.run();
+            click_canvas_at(&mut h, edge);
+        }
+    }
+    h.key_press(Key::Enter);
+    h.run();
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    assert_eq!(zones(&h).len(), 2);
+}
+
+/// Subtract shape from zone closes the drawn corners, and a refused shape stays on the canvas.
+#[test]
+fn subtract_shape_removes_the_drawn_area() {
+    let mut h = fixture();
+    draw(&mut h, true);
+    let edge = at(&h, 5_080_000, 0);
+    click_canvas_at(&mut h, edge);
+    let before = zones(&h);
+    zone_menu(&mut h, edge);
+    click(&mut h, "Subtract shape from zone");
+    for (x, y) in [(2_540_000, 2_540_000), (7_620_000, 2_540_000), (7_620_000, 7_620_000)] {
+        let p = at(&h, x, y);
+        click_canvas_at(&mut h, p);
+    }
+    h.key_press(Key::Enter);
+    h.run();
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    let after = zones(&h);
+    assert_eq!((after.len(), after[0].id, after[0].holes.len()), (1, before[0].id, 1));
+
+    let edge = at(&h, 5_080_000, 0);
+    click_canvas_at(&mut h, edge);
+    zone_menu(&mut h, edge);
+    click(&mut h, "Subtract shape from zone");
+    for (x, y) in [(-10_160_000, 2_540_000), (-5_080_000, 2_540_000), (-5_080_000, 7_620_000)] {
+        let p = at(&h, x, y);
+        click_canvas_at(&mut h, p);
+    }
+    h.key_press(Key::Enter);
+    h.run();
+    assert!(h.state().message.as_ref().is_some_and(|message| message.contains("does not overlap")), "{:?}", h.state().message);
+    assert_eq!(zones(&h), after);
+    assert!(h.state().views.active.board.zones.reshape().is_some(), "the shape can still be corrected");
+}
+
+/// Escape leaves the reshape tool without changing the zone, so the next zone drawn is a new one.
+#[test]
+fn escape_leaves_the_zone_shape_tool() {
+    let mut h = fixture();
+    draw(&mut h, true);
+    let edge = at(&h, 5_080_000, 0);
+    click_canvas_at(&mut h, edge);
+    let before = zones(&h);
+    zone_menu(&mut h, edge);
+    click(&mut h, "Split zone");
+    h.key_press(Key::Escape);
+    h.run();
+    assert!(h.state().views.active.board.zones.reshape().is_none());
+    assert_eq!(zones(&h), before);
+}
+
+/// A zone can be copied to another copper layer and a zone on several layers taken apart.
+#[test]
+fn zones_copy_to_a_layer_and_split_by_layer() {
+    let mut h = fixture();
+    draw(&mut h, true);
+    let copper: Vec<_> = {
+        let view = h.state().session.project().unwrap().boards().next().unwrap();
+        view.setup().unwrap().copper_stack().map(|copper| copper.layer).collect()
+    };
+    let edge = at(&h, 5_080_000, 0);
+    click_canvas_at(&mut h, edge);
+    let before = zones(&h);
+    let other = *copper.iter().find(|layer| !before[0].on_layer(**layer)).unwrap();
+    zone_menu(&mut h, edge);
+    assert!(h.query_by_label("Split zone by layer").is_none());
+    click(&mut h, "Copy zone to layer");
+    let name = {
+        let view = h.state().session.project().unwrap().boards().next().unwrap();
+        view.layers().into_iter().find(|layer| layer.id == other).unwrap().name.clone()
+    };
+    h.get_all_by_label(&name).last().unwrap().click();
+    h.run();
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    let copies = zones(&h);
+    assert_eq!(copies.len(), 2);
+    let copy = copies.iter().find(|zone| zone.id != before[0].id).unwrap();
+    assert_eq!((&copy.layers, &copy.points, copy.net), (&vec![other], &before[0].points, before[0].net));
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    h.run();
+    assert_eq!(zones(&h), before);
+
+    run(&mut h, pcbcraft_engine::board::zones::SET_ZONE, json!({"zone":before[0].id,"layers":copper}));
+    h.run();
+    click_canvas_at(&mut h, edge);
+    zone_menu(&mut h, edge);
+    click(&mut h, "Split zone by layer");
+    let split = zones(&h);
+    assert_eq!(split.len(), 2);
+    assert!(split.iter().all(|zone| zone.layers.len() == 1 && zone.points == before[0].points));
+}
+
+/// Touching zones merge at once when their settings agree; otherwise the menu asks which to keep.
+#[test]
+fn merge_zones_asks_only_when_settings_differ() {
+    for differing in [false, true] {
+        let mut h = two_zones();
+        let [one, two] = [zones(&h)[0].clone(), zones(&h)[1].clone()];
+        // Two rectangles that share an edge: one spans 0–10.16 mm, the other ends where it starts.
+        let left = if one.points.iter().any(|p| p.x_nm < 0) { one } else { two };
+        let points: Vec<_> = left.points.iter().map(|p| Point { x_nm: p.x_nm + 10_160_000, y_nm: p.y_nm }).collect();
+        run(&mut h, pcbcraft_engine::board::zones::SET_ZONE, json!({"zone":left.id,"points":points}));
+        if differing {
+            let mut options = serde_json::to_value(&left.options).unwrap();
+            options["priority"] = json!(3);
+            run(&mut h, pcbcraft_engine::board::zones::SET_ZONE, json!({"zone":left.id,"options":options}));
+        }
+        h.run();
+        let (a, b) = (at(&h, -5_080_000, 0), at(&h, 5_080_000, 0));
+        zone_click(&mut h, a, Modifiers::NONE);
+        zone_click(&mut h, b, Modifiers::CTRL);
+        let revision = h.state().session.revision();
+        zone_menu(&mut h, b);
+        click(&mut h, "Merge zones");
+        if differing {
+            assert_eq!(h.state().session.revision(), revision, "the settings to keep are chosen first");
+            click(&mut h, "Keep priority 3");
+        }
+        assert!(h.state().message.is_none(), "{:?}", h.state().message);
+        assert_eq!(h.state().session.revision(), revision + 1);
+        let merged = zones(&h);
+        assert_eq!((merged.len(), merged[0].points.len()), (1, 4));
+        assert_eq!(merged[0].options.priority, if differing { 3 } else { 0 });
+    }
 }

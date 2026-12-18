@@ -7,14 +7,19 @@ pub(super) mod editing;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod export_tests;
 mod form;
+pub(super) use form::parse_mdeg;
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) mod footprint_model;
 mod io;
 pub(super) mod land_pattern;
 pub(super) mod pin_list;
 pub(super) mod pin_table;
 mod pin_type_labels;
+pub(crate) mod placed;
 pub(super) mod publishing;
 mod reference_images;
 pub(super) mod remap;
+pub(super) mod simulation_model;
 #[cfg(test)]
 mod tests;
 mod views;
@@ -59,6 +64,9 @@ type ReferencePaths = std::sync::Arc<[Vec<pcbcraft_engine::schematic::Point>]>;
 struct Document {
     session: Session,
     publish_source: Option<String>,
+    /// The placed part this document was opened from, if any (#1310).
+    local: Option<ProjectDraft>,
+    origin: Option<placed::Origin>,
     /// The library reference preview is derived once per authoring revision: the unclipped
     /// strokes and whether the default pad clearance trims them (#613).
     reference_preview: Option<(u64, ReferencePaths, bool)>,
@@ -76,6 +84,8 @@ struct Document {
     drawing_fill: pcbcraft_engine::library_graphics::Fill,
     array_requested: bool,
     courtyard_requested: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    model_requested: Option<bool>,
     land_pattern_requested: bool,
     details_requested: bool,
     show_courtyard: bool,
@@ -96,6 +106,8 @@ struct Document {
     navigation_bar: Option<pcbcraft_chrome::canvas_navigation::BarLayout>,
     /// What the pane's window floats over it this frame (the Assistant), which the bar avoids.
     host_cards: Vec<egui::Rect>,
+    /// The pin the open Pin table points at.
+    pin_highlight: Option<canvas::PinHighlight>,
 }
 impl Editors {
     /// Published drawing identity is enough for used-by inspection and creating a part association.
@@ -218,6 +230,20 @@ impl Editors {
             doc.publish_source = source;
         }
     }
+    /// Record that document `id` was opened from the placed part `origin`, replacing an earlier one.
+    pub(crate) fn set_origin(&mut self, id: u64, origin: placed::Origin) {
+        if let Some(doc) = self.documents.get_mut(&id) {
+            doc.origin = Some(origin);
+        }
+    }
+    /// The placed part document `id` was opened from, with the source it publishes to. `None`
+    /// once the document edits another item, as after publishing a copy under a new identity.
+    pub(crate) fn origin(&self, id: u64) -> Option<(&placed::Origin, Option<&str>)> {
+        let doc = self.documents.get(&id)?;
+        let origin = doc.origin.as_ref()?;
+        let item = doc.session.snapshot();
+        origin.edits(&item.library, &item.id).then_some((origin, doc.publish_source.as_deref()))
+    }
     /// Shared service notices remain visible when creation finishes in the Parts Library workspace.
     pub(crate) fn notice(&self) -> Option<&str> {
         self.notice.as_deref()
@@ -235,6 +261,11 @@ impl Editors {
         self.publisher.unconfirmed() == Some(id)
             || self.parts.get(&id).is_some_and(crate::part_documents::Document::dirty)
             || self.documents.get(&id).is_some_and(Document::unsaved)
+    }
+    /// Whether closing this document would lose work: unsaved edits, unapplied fields, an
+    /// unconfirmed publication, or a drawing saved only as a draft and never published.
+    fn has_unpublished_work(&self, id: u64) -> bool {
+        self.document_unsaved(id) || self.documents.get(&id).is_some_and(|doc| doc.session.publication_dirty())
     }
     /// Unpublished geometry and unapplied fields both prevent deleting their origin library.
     pub(crate) fn unpublished_in(&self, library: &str) -> bool {
@@ -339,7 +370,7 @@ impl Editors {
                         "unit_count": staged.plan.units.len(),
                     })
                 });
-                let mut entry = json!({"document":id,"publish_source":doc.publish_source,"state":doc.session.inspect(),"staged_pin_table":staged_pin_table,"selected":doc.selected,"selection":doc.selection,"pending_fields":doc.pending(),"view":{"ribbon_tab":(["draw","library","view"][doc.ribbon_tab]),"browser":!doc.collapsed[0],"properties":!doc.collapsed[1],"zoom_percent":(doc.camera.zoom()*100.0).round(),"center":doc.camera.center(),"grid_spacing_nm":doc.camera.snap_nm()}});
+                let mut entry = json!({"document":id,"publish_source":doc.publish_source,"opened_from":self.origin(*id).map(|(origin, _)| json!({"reference":origin.reference,"library":origin.key.library,"id":origin.key.id,"revision":origin.key.revision})),"state":doc.session.inspect(),"staged_pin_table":staged_pin_table,"selected":doc.selected,"selection":doc.selection,"pending_fields":doc.pending(),"view":{"ribbon_tab":(["draw","library","view"][doc.ribbon_tab]),"browser":!doc.collapsed[0],"properties":!doc.collapsed[1],"zoom_percent":(doc.camera.zoom()*100.0).round(),"center":doc.camera.center(),"grid_spacing_nm":doc.camera.snap_nm()}});
                 if let Some(change) = &doc.last_change
                     && let Some(object) = entry.as_object_mut()
                 {
@@ -353,7 +384,14 @@ impl Editors {
     /// Admit a validated item with fresh runtime identity; duplicate portable IDs never replace
     /// unsaved open documents. Opening files and forks use this same ownership boundary.
     fn open(&mut self, item: Item, saved: bool) -> Result<u64, String> {
-        if self.documents.len() >= 4 || self.documents.len() + self.parts.len() >= 8 {
+        self.open_replacing(item, saved, None)
+    }
+    /// [`Self::open`] for an item that takes the place of the document `replacing`. The caller
+    /// closes that document right after this succeeds, so it does not count towards the limit.
+    fn open_replacing(&mut self, item: Item, saved: bool, replacing: Option<u64>) -> Result<u64, String> {
+        let documents = self.documents.keys().filter(|id| Some(**id) != replacing).count();
+        let parts = self.parts.keys().filter(|id| Some(**id) != replacing).count();
+        if documents >= 4 || documents + parts >= 8 {
             return Err("Close a library document before opening another (maximum four).".into());
         }
         if self.open_definition_with(&item).is_some() {
@@ -373,6 +411,8 @@ impl Editors {
                 assembly_label_preview: None,
                 session: Session::new(item, saved)?,
                 publish_source: None,
+                local: None,
+                origin: None,
                 bound_view: None,
                 presentations: BTreeMap::new(),
                 selected: None,
@@ -383,6 +423,8 @@ impl Editors {
                 drawing_fill: Default::default(),
                 array_requested: false,
                 courtyard_requested: false,
+                #[cfg(not(target_arch = "wasm32"))]
+                model_requested: None,
                 land_pattern_requested: false,
                 details_requested: false,
                 show_courtyard: true,
@@ -391,13 +433,15 @@ impl Editors {
                 draft: None,
                 staged_pin_table: None,
                 camera,
-                collapsed: [false, false],
+                // A symbol's Pin table finds pins better than the Browser's list of objects (#1438).
+                collapsed: [kind == Kind::Symbol, false],
                 tool: canvas::Tool::Select,
                 ribbon_tab: 0,
                 error: None,
                 last_change: None,
                 navigation_bar: None,
                 host_cards: Vec::new(),
+                pin_highlight: None,
             },
         );
         self.next_id = id;
@@ -690,6 +734,10 @@ impl Document {
             self.courtyard_summary_section(ui);
             ui.add_space(pcbcraft_chrome::Tokens::get().space_8);
             self.land_pattern_summary_section(ui, &scope);
+            #[cfg(not(target_arch = "wasm32"))]
+            if !expanded {
+                self.model_section(ui, &scope);
+            }
             ui.add_space(pcbcraft_chrome::Tokens::get().space_4);
         }
         let (mut apply, mut reset) = (false, false);
@@ -799,13 +847,20 @@ impl Document {
 impl PcbApp {
     /// Create a definition document without requiring or modifying a project.
     pub(super) fn new_library_item(&mut self, kind: Kind) {
-        let preferred = self.preferred_library_source();
-        self.message = Item::new(kind)
-            .and_then(|item| self.library_editors.open(item, false))
-            .inspect(|id| self.library_editors.suggest_destination(*id, preferred))
-            .and_then(|id| self.place_library_document(&Context::default(), id, pcbcraft_chrome::workspace::Placement::Here))
-            .err();
+        self.message = self.create_library_definition(&Context::default(), kind).err();
     }
+
+    fn create_library_definition(&mut self, ctx: &Context, kind: Kind) -> Result<(), String> {
+        let preferred = self.preferred_library_source();
+        let local = self.new_import_draft();
+        let document = self.library_editors.open(Item::new(kind)?, false)?;
+        self.library_editors.suggest_destination(document, preferred);
+        if let Some(doc) = self.library_editors.documents.get_mut(&document) {
+            doc.local = local;
+        }
+        self.place_library_document(ctx, document, pcbcraft_chrome::workspace::Placement::Here)
+    }
+
     /// Resolve the selected placement's exact definition for both the command and its ribbon action.
     pub(crate) fn selected_footprint_definition<'a>(
         &self,
@@ -866,6 +921,7 @@ impl PcbApp {
             && (main || !self.home);
         let active = self.library_editors.active;
         let available = active.and_then(|id| self.library_editors.documents.get(&id));
+        let local = available.is_some_and(|doc| doc.local.is_some());
         let can_save = available.is_some_and(|doc| !doc.pending_any()) && !self.library_editors.busy();
         let can_undo = available.is_some_and(|doc| !doc.pending() && doc.session.can_undo());
         let can_redo = available.is_some_and(|doc| !doc.pending() && doc.session.can_redo());
@@ -905,6 +961,8 @@ impl PcbApp {
         let publish_shortcut = self.keymap.display_or_empty(crate::keymap::FILE_SAVE);
         let undo_shortcut = self.keymap.display_or_empty(crate::keymap::EDIT_UNDO);
         let redo_shortcut = self.keymap.display_or_empty(crate::keymap::EDIT_REDO);
+        let draw_views = self.view_controls();
+        let mut strip = None;
         shell::app_bar(
             ui,
             title.as_ref().map(|(name, dirty)| (name.as_str(), *dirty)),
@@ -960,7 +1018,11 @@ impl PcbApp {
                     {
                         intents.borrow_mut().push(Intent::LandPattern);
                     }
-                    if pcbcraft_chrome::MenuItem::new("Publish…").named("definition_library:publish").enabled(can_save && !IN_BROWSER).show(ui) {
+                    if pcbcraft_chrome::MenuItem::new(if local { "Save to project" } else { "Publish…" })
+                        .named("definition_library:publish")
+                        .enabled(can_save && !IN_BROWSER)
+                        .show(ui)
+                    {
                         intents.borrow_mut().push(Intent::Publish);
                     }
                     if pcbcraft_chrome::MenuItem::new("Edit copy").named("definition_library:edit_copy").enabled(can_save).show(ui) {
@@ -970,7 +1032,13 @@ impl PcbApp {
                 if menu::quick_action(
                     ui,
                     MenuIcon::Save,
-                    if IN_BROWSER { "Download Library Item" } else { "Publish Library Item" },
+                    if IN_BROWSER {
+                        "Download Library Item"
+                    } else if local {
+                        "Save to project"
+                    } else {
+                        "Publish Library Item"
+                    },
                     &publish_shortcut,
                     can_save,
                 )
@@ -1001,9 +1069,13 @@ impl PcbApp {
                         });
                     pcbcraft_chrome::automation::publish(ui, &response.response, "definition_file:documents");
                 }
+                strip = draw_views(ui);
             },
             |ui, width| picked = crate::utilities(ui, width, assistant, update.as_deref(), &preferences_shortcut, &assistant_shortcut),
         );
+        if let Some(action) = strip {
+            self.strip_action(ui.ctx(), action);
+        }
         self.apply_utilities(&ctx, picked);
         // Like the project workspaces, Assistant focus withholds editing keys but not Preferences.
         let shortcut_focus = || !ctx.egui_wants_keyboard_input() || pcbcraft_chrome::workspace::browser_has_keyboard_focus(&ctx);
@@ -1034,6 +1106,8 @@ impl PcbApp {
             }
         }
         for intent in intents.into_inner() {
+            // A strip action or an earlier Documents choice may have changed focus this frame.
+            let active = self.library_editors.active;
             // Every intent is a user's menu choice or shortcut; it replaces older messages.
             self.message = None;
             self.library_editors.notice = None;
@@ -1088,7 +1162,7 @@ impl PcbApp {
             .add_enabled_ui(enabled, |ui| {
                 // Messages live in the painted status bar, as in the schematic and board; the band
                 // under the ribbon has no surface of its own.
-                let publication = active.and_then(|id| self.library_publication_status(id));
+                let publication = self.library_editors.active.and_then(|id| self.library_publication_status(id));
                 let (message, notice) = (self.message.as_deref(), self.library_editors.notice.as_deref());
                 if publication.is_some() || message.is_some() || notice.is_some() {
                     shell::status_bar(
@@ -1162,6 +1236,7 @@ impl PcbApp {
         let title = if kind == Kind::Symbol { "Symbol Editor" } else { "Footprint Editor" };
         let mut tab = doc.ribbon_tab;
         let mut file_action = None;
+        let mut edit_simulation = false;
         let mut browse = false;
         // Other windows may show this document; they repaint when a display toggle changes.
         let display_before = (doc.show_pin_types, doc.show_courtyard);
@@ -1170,7 +1245,7 @@ impl PcbApp {
             title,
             &["Draw", "Library", "View"],
             &mut tab,
-            workspace::Workspaces { entries: &entries, search: search.as_deref(), ..crate::WORKSPACES },
+            workspace::Workspaces { entries: &entries, search: Some(&search), ..crate::WORKSPACES },
             &[],
             |ui, shown| match shown {
                 0 => doc.tools(ui),
@@ -1178,7 +1253,11 @@ impl PcbApp {
                     let tools = [
                         (ToolIcon::Sheet, "New", "New definition", true),
                         (ToolIcon::Browser, "Open", "Open library item", !self.library_editors.files.busy()),
-                        (ToolIcon::Shared("save"), "Publish", "Publish item to a native library", can_save && !IN_BROWSER),
+                        if doc.local.is_some() {
+                            (ToolIcon::Shared("save"), "Save to project", "Save a project library revision", can_save)
+                        } else {
+                            (ToolIcon::Shared("save"), "Publish", "Publish item to a native library", can_save && !IN_BROWSER)
+                        },
                         (ToolIcon::Shared("copy"), "Edit copy", "Edit under a new item identity", can_save),
                         (ToolIcon::Sheet, "Save copy", "Save unfinished draft; does not publish to the catalog", can_save),
                         (ToolIcon::Sheet, "Export", "Export native definition", can_save),
@@ -1198,6 +1277,20 @@ impl PcbApp {
                         menu_check: None,
                     });
                     file_action = workspace::ribbon_group(ui, "Definition", &tools);
+                    if kind == Kind::Symbol {
+                        workspace::ribbon_separator(ui);
+                        let has_model = doc.session.snapshot().simulation.as_ref().is_some_and(|binding| binding.model.semiconductor().is_some());
+                        let tool = RibbonTool {
+                            icon: ToolIcon::Settings,
+                            label: "Simulation model",
+                            description: "Edit the symbol's SPICE semiconductor parameters",
+                            shortcut: "",
+                            enabled: can_save && has_model,
+                            active: false,
+                            menu_check: None,
+                        };
+                        edit_simulation = workspace::ribbon_group(ui, "Simulation", &[tool]).is_some();
+                    }
                     workspace::ribbon_separator(ui);
                     let browse_tool = [RibbonTool {
                         icon: ToolIcon::Shared("library"),
@@ -1229,12 +1322,14 @@ impl PcbApp {
                 _ => self.queue_view_action(ui.ctx(), self.views.active.id(), crate::editor_windows::ViewAction::OpenWindow),
             }
         }
-        #[cfg(not(target_arch = "wasm32"))]
         if response.search {
             self.open_command_search(ui.ctx());
         }
         if let Some(pick) = response.workspace {
             self.pick_workspace(ui.ctx(), pick);
+        } else if edit_simulation {
+            self.message = None;
+            self.library_editors.notice = self.begin_library_simulation_model(id).err();
         } else if browse {
             self.message = None;
             self.library_editors.notice = self.browse_library_beside(ui.ctx(), self.views.active.id()).err();
@@ -1350,13 +1445,7 @@ impl PcbApp {
                 self.bind_editor_host(self.views.main);
                 result?;
             }
-            "app.library_new" => {
-                let preferred = self.preferred_library_source();
-                let item = Item::new(kind())?;
-                let document = self.library_editors.open(item, false)?;
-                self.library_editors.suggest_destination(document, preferred);
-                self.place_library_document(ctx, document, pcbcraft_chrome::workspace::Placement::Here)?;
-            }
+            "app.library_new" => self.create_library_definition(ctx, kind())?,
             "app.library_fork_selected" => {
                 let view = crate::ViewId(params["view"].as_u64().ok_or("A source view ID is required.")?);
                 let host = self.views.owner(view).ok_or("Unknown source view ID.")?;
@@ -1369,6 +1458,11 @@ impl PcbApp {
                 let result = self.fork_library_selection(kind());
                 self.bind_editor_host(previous);
                 result?;
+            }
+            "app.library_edit_selected" => {
+                let view = crate::ViewId(params["view"].as_u64().ok_or("A source view ID is required.")?);
+                let placed = self.selected_placed_item(view, kind())?;
+                self.edit_placed_library_item(ctx, view, &placed)?;
             }
             "app.library_edit" => {
                 let revision = params["expected_revision"].as_u64().ok_or("A library revision is required.")?;
@@ -1539,4 +1633,80 @@ fn is_coordinate_only_vertex_edit(old_pts: &[pcbcraft_engine::schematic::Point],
         return old_pts.iter().zip(new_pts).all(|(a, b)| b.x_nm.checked_sub(a.x_nm) == Some(dx) && b.y_nm.checked_sub(a.y_nm) == Some(dy));
     }
     false
+}
+
+/// Destination captured when opening a draft, independent of later pane navigation.
+#[derive(Clone, Debug)]
+pub(crate) struct ProjectDraft {
+    pub(crate) owner: uuid::Uuid,
+    pub(crate) revision: u64,
+    pub(crate) base_digest: Option<String>,
+    pub(crate) base: Option<pcbcraft_engine::library::sources::Key>,
+}
+
+impl PcbApp {
+    pub(crate) fn new_import_draft(&self) -> Option<ProjectDraft> {
+        let owner = self.views.active.library.as_ref()?.import_owner()?;
+        Some(ProjectDraft { owner, revision: self.session.revision(), base_digest: None, base: None })
+    }
+
+    pub(crate) fn import_draft(
+        &self,
+        project: Option<uuid::Uuid>,
+        key: &pcbcraft_engine::library::sources::Key,
+        copy: bool,
+    ) -> Result<Option<ProjectDraft>, String> {
+        if !copy
+            && let Some(owner) = project
+            && self.project_library_inventory()?.editable_import(key)
+        {
+            return Ok(Some(ProjectDraft {
+                owner,
+                revision: self.session.revision(),
+                base_digest: self.project_library_inventory()?.item_digest(key),
+                base: Some(key.clone()),
+            }));
+        }
+        Ok(None)
+    }
+
+    /// Commit only applied editor state and retain the document on any validation failure.
+    fn save_import_draft(&mut self, id: u64) -> Result<(), String> {
+        use pcbcraft_engine::library::sources::Kind as Sort;
+        if self.library_editors.busy() || self.library_sources.busy() || self.library_mutation_busy() {
+            return Err("Finish the current library operation first.".into());
+        }
+        let (target, kind, body) = if let Some(doc) = self.library_editors.parts.get(&id) {
+            if doc.has_unapplied() {
+                return Err("Apply or reset part fields before saving.".into());
+            }
+            let record = doc.session.record();
+            (doc.local.as_ref(), record.kind(), serde_json::to_value(record).map_err(|e| e.to_string())?)
+        } else {
+            let doc = self.library_editors.documents.get(&id).ok_or("Unknown library document.")?;
+            if doc.pending_any() {
+                return Err("Apply or reset property fields before saving.".into());
+            }
+            let item = doc.session.snapshot();
+            let kind = match item.kind {
+                Kind::Symbol => Sort::Symbol,
+                Kind::Footprint => Sort::Footprint,
+            };
+            (doc.local.as_ref(), kind, item.native()?)
+        };
+        let target = target.ok_or("Missing project library destination.")?;
+        let current = self.session.revision();
+        if current != target.revision
+            && let Some(base) = &target.base
+            && (target.base_digest.is_none() || self.project_library_inventory()?.item_digest(base) != target.base_digest)
+        {
+            return Err("The original definition changed. Your draft remains open.".into());
+        }
+        let key = self.session.save_import_item(target.owner, current, target.base.as_ref(), kind, body)?;
+        self.library_editors.close(id, true)?;
+        self.file_notice = None;
+        self.views.sync(&self.session);
+        self.library_editors.notice = Some(format!("Saved {} r{} to the project library.", key.id, key.revision));
+        Ok(())
+    }
 }
