@@ -65,6 +65,17 @@ Board Outline requires a closed loop, and selecting copper uses the board's
 current zone fill. Only requested files are returned, with an empty drill chart
 or a null outline when those outputs were left out.
 
+Pass optional `variant` (an [assembly variant](bom-and-placement.md#assembly-variants)
+UUID from `project.inspect_variants`) to export fabrication outputs for that build.
+Absent or `null` exports Base, byte-identical to a variant-free export. An unknown
+variant is refused as `invalid_params`, and a variant with choices for deleted parts
+as unavailable, naming them. Parts without an explicit choice in the variant follow
+Base. The selection applies to this run, including when using a saved `recipe`.
+The report and ZIP manifest record the selected UUID as `variant` even when no
+assembly layers are requested. Base omits this field. Only Gerber X3 assembly
+layers omit unfitted parts. Silkscreen (including reference designators), paste
+openings, copper, solder mask, outline and drill files stay unchanged.
+
 With `assembly_layers: true`, the package also carries one Gerber X3 component
 layer per side that has a populated placement: `<stem>-Assembly_Top.gbr` and
 `<stem>-Assembly_Bottom.gbr`, after the drill files and in the same integrity
@@ -72,8 +83,15 @@ manifest. They are written from the same board snapshot, origin and coordinate
 frame as the Gerber X2 and Excellon files, so every file shares one
 `.SameCoordinates` identity. Each layer flashes a main outline and the pins of
 every placed part with a schematic owner, draws the pinned footprint's closed
-body and courtyard contours, and omits parts marked do not populate; a side
-without such parts has no file. The switch is additive: the recipe still selects
+body and courtyard contours, and omits parts that are not fitted (Base do not
+populate, or the selected `variant`'s choice); a side without such parts has no file.
+X3 values follow the same substitutions and field overrides as the BOM and placement
+CSV. X3 includes the package name only if the selected build's package matches
+the placed footprint. A variant can override the manufacturer, the manufacturer
+part number (MPN), or both, even on a generic part. For each field without an
+override, X3 uses the selected manufacturer record only if it is compatible
+and the package matches the placed footprint.
+The switch is additive: the recipe still selects
 at least one Gerber layer or drill, and a recipe that pins an `assembly_profile`
 is refused as before. If an assembly layer cannot be generated, for example when
 two placements share a reference or a placed, populated component has no

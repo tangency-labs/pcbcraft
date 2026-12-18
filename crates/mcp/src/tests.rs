@@ -4,6 +4,8 @@ mod arcs;
 use std::io::Cursor;
 
 mod catalog_cache;
+#[cfg(not(target_arch = "wasm32"))]
+mod census;
 mod command_api;
 mod compact_list;
 #[cfg(not(target_arch = "wasm32"))]
@@ -4970,6 +4972,124 @@ fn rerouting_with_loop_removal_over_mcp_returns_the_diff() {
     assert_eq!(undone["project"]["boards"][0]["tracks"], before["project"]["boards"][0]["tracks"]);
 }
 
+/// Re-routing mid-segment over MCP returns `split_tracks` and round-trips undo/redo in one step,
+/// and passing `remove_vias: false` keeps via-containing old loops and reports `kept_vias`.
+#[test]
+fn rerouting_mid_segment_split_and_remove_vias_over_mcp() {
+    let mut setup = Session::default();
+    setup.apply("project.new", &json!({"create_board":true})).unwrap();
+    setup.apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":setup.revision()})).unwrap();
+    let board = setup.project().unwrap().board_target().unwrap();
+    let copper_layers: Vec<_> = setup
+        .project()
+        .unwrap()
+        .board_view(board)
+        .unwrap()
+        .layers()
+        .into_iter()
+        .filter(|layer| layer.purpose == pcbcraft_engine::board::setup::LayerPurpose::Copper)
+        .map(|layer| layer.id)
+        .collect();
+    let front = copper_layers[0];
+
+    // 1) Mid-segment A -> B on a single straight segment.
+    setup
+        .apply(
+            pcbcraft_engine::ADD_TRACKS,
+            &json!({"board":board.board,"layer":front,"width_nm":250_000,"points":[{"x_nm":0,"y_nm":0},{"x_nm":20_000_000,"y_nm":0}],"expected_revision":setup.revision()}),
+        )
+        .unwrap();
+    let orig_id = setup.project().unwrap().board_view(board).unwrap().tracks()[0].id;
+    let mut server = Server::new(Box::new(Headless::with_project(setup.snapshot().unwrap())));
+    let before = body(&call(&mut server, "inspect_project", json!({})));
+    let applied = call(
+        &mut server,
+        "execute",
+        json!({
+            "command": pcbcraft_engine::ADD_TRACKS,
+            "params": {
+                "board": board.board,
+                "layer": front,
+                "width_nm": 250_000,
+                "points": [{"x_nm":4_000_000,"y_nm":0},{"x_nm":4_000_000,"y_nm":5_000_000},{"x_nm":16_000_000,"y_nm":5_000_000},{"x_nm":16_000_000,"y_nm":0}],
+                "remove_loops": true,
+                "expected_revision": before["revision"],
+            }
+        }),
+    );
+    assert_ne!(applied["isError"], true, "{applied}");
+    let applied = body(&applied);
+    assert_eq!(applied["loop_removal"]["changed"], true);
+    assert_eq!(applied["loop_removal"]["removed_tracks"], json!([orig_id]));
+    assert_eq!(applied["loop_removal"]["split_tracks"].as_array().unwrap().len(), 1);
+    assert_eq!(applied["loop_removal"]["split_tracks"][0]["original"], json!(orig_id));
+    assert_eq!(applied["loop_removal"]["split_tracks"][0]["kept_tracks"].as_array().unwrap().len(), 2);
+
+    let after = body(&call(&mut server, "inspect_project", json!({})));
+    assert_eq!(after["project"]["boards"][0]["tracks"].as_array().unwrap().len(), 5);
+    let undone = body(&call(&mut server, "execute", json!({"command":"edit.undo","params":{}})));
+    assert_eq!(undone["project"]["boards"][0]["tracks"], before["project"]["boards"][0]["tracks"]);
+    let redone = body(&call(&mut server, "execute", json!({"command":"edit.redo","params":{}})));
+    assert_eq!(redone["project"]["boards"][0]["tracks"], after["project"]["boards"][0]["tracks"]);
+
+    // 2) `remove_vias: false` keeps via-containing old loops and reports `kept_vias`.
+    let mut via_setup = Session::default();
+    via_setup.apply("project.new", &json!({"create_board":true})).unwrap();
+    via_setup.apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":via_setup.revision()})).unwrap();
+    let vboard = via_setup.project().unwrap().board_target().unwrap();
+    let vlayers: Vec<_> = via_setup
+        .project()
+        .unwrap()
+        .board_view(vboard)
+        .unwrap()
+        .layers()
+        .into_iter()
+        .filter(|layer| layer.purpose == pcbcraft_engine::board::setup::LayerPurpose::Copper)
+        .map(|layer| layer.id)
+        .collect();
+    let (vfront, vback) = (vlayers[0], vlayers[1]);
+    let mid_via = json!({"x_nm":5_000_000,"y_nm":5_000_000});
+    let end_via = json!({"x_nm":10_000_000,"y_nm":0});
+    via_setup
+        .apply(
+            pcbcraft_engine::ADD_TRACKS,
+            &json!({"board":vboard.board,"layer":vfront,"width_nm":250_000,"points":[{"x_nm":0,"y_nm":0},{"x_nm":0,"y_nm":5_000_000},mid_via],"expected_revision":via_setup.revision()}),
+        )
+        .unwrap();
+    via_setup.apply(pcbcraft_engine::ADD_VIA, &json!({"board":vboard.board,"at":mid_via,"expected_revision":via_setup.revision()})).unwrap();
+    let mid_via_id = via_setup.project().unwrap().board_view(vboard).unwrap().vias()[0].id;
+    via_setup.apply(pcbcraft_engine::ADD_VIA, &json!({"board":vboard.board,"at":end_via,"expected_revision":via_setup.revision()})).unwrap();
+    via_setup
+        .apply(
+            pcbcraft_engine::ADD_TRACKS,
+            &json!({"board":vboard.board,"layer":vback,"width_nm":250_000,"points":[mid_via,{"x_nm":10_000_000,"y_nm":5_000_000},end_via],"expected_revision":via_setup.revision()}),
+        )
+        .unwrap();
+    let mut via_server = Server::new(Box::new(Headless::with_project(via_setup.snapshot().unwrap())));
+    let vbefore = body(&call(&mut via_server, "inspect_project", json!({})));
+    let kept = call(
+        &mut via_server,
+        "execute",
+        json!({
+            "command": pcbcraft_engine::ADD_TRACKS,
+            "params": {
+                "board": vboard.board,
+                "layer": vfront,
+                "width_nm": 250_000,
+                "points": [{"x_nm":0,"y_nm":0},end_via],
+                "remove_loops": true,
+                "remove_vias": false,
+                "expected_revision": vbefore["revision"],
+            }
+        }),
+    );
+    assert_ne!(kept["isError"], true, "{kept}");
+    let kept = body(&kept);
+    assert_eq!(kept["loop_removal"]["changed"], false);
+    assert_eq!(kept["loop_removal"]["kept_vias"], json!([mid_via_id]));
+    assert_eq!(kept["loop_removal"]["removed_vias"], json!([]));
+}
+
 /// Headless and live dispatch both list `pcb.replace_track_path` and answer it with the same
 /// removed/added report when inspection is suppressed; one Undo restores the original run.
 #[cfg(not(target_arch = "wasm32"))]
@@ -5402,6 +5522,69 @@ fn unroute_preview_returns_its_diff_with_inspection_disabled() {
     assert_eq!(error["structuredContent"]["error"]["code"], "stale_revision");
     assert_eq!(error["structuredContent"]["error"]["details"], json!({"current_revision":before["revision"]}));
     assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);
+}
+
+/// Reusable block commands run in headless MCP (returning payload and dry-run previews even with
+/// `inspect: false`), while an open editor omits them from its catalog and refuses them before
+/// touching the session or any dialog refusal.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn reusable_block_commands_are_headless_only() {
+    use crate::{
+        Backend, Failure,
+        live::{Editor, call_editor},
+    };
+    use pcbcraft_engine::clipboard::blocks::{CAPTURE, INSERT};
+
+    struct BusyNoSessionEditor;
+    impl Editor for BusyNoSessionEditor {
+        fn session(&mut self) -> &mut Session {
+            panic!("block requests must never access the editor session")
+        }
+        fn refusal(&self, _command: &str) -> Option<String> {
+            Some("Finish the current dialog".to_owned())
+        }
+        fn window_commands(&self) -> Vec<Value> {
+            Vec::new()
+        }
+        fn inspect(&self) -> Value {
+            Value::Null
+        }
+        fn run_window_command(&mut self, _id: &str, _params: &Value) -> Result<(), Failure> {
+            panic!("block requests must never run window commands")
+        }
+    }
+
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    session.apply(PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+    let mut headless = Headless::with_project(session.snapshot().unwrap());
+    let revision = headless.call("project.inspect", json!({})).unwrap()["revision"].as_u64().unwrap();
+    let mut live = BusyNoSessionEditor;
+    let live_commands = call_editor(&mut live, &json!({"method":"engine.commands"})).unwrap();
+    let headless_commands = headless.call("engine.commands", json!({})).unwrap();
+    for id in [CAPTURE, INSERT] {
+        assert!(headless_commands.as_array().unwrap().iter().any(|command| command["id"] == id), "{id}");
+        assert!(!live_commands.as_array().unwrap().iter().any(|command| command["id"] == id), "{id}");
+    }
+    let capture = json!({"command":CAPTURE,"params":{"name":"Spare resistor","expected_revision":revision},"inspect":false});
+    let text = headless.call("engine.execute", capture.clone()).unwrap()["block"].clone();
+    let plan =
+        json!({"command":INSERT,"params":{"text":text,"x_nm":10_000_000,"y_nm":0,"expected_revision":revision,"dry_run":true},"inspect":false});
+    let preview = headless.call("engine.execute", plan.clone()).unwrap();
+    assert_eq!(preview["block_preview"]["references"], json!(["R2"]));
+    assert_eq!(preview["block_preview"]["name"], json!("Spare resistor"));
+    assert!(preview["block_preview"].get("electrical").is_none());
+    assert_eq!(preview["revision"], revision);
+    let mut insert = plan.clone();
+    insert["params"]["dry_run"] = json!(false);
+    let applied = headless.call("engine.execute", insert.clone()).unwrap();
+    assert_ne!(applied["revision"], revision);
+    for params in [capture, plan, insert] {
+        let error = call_editor(&mut live, &json!({"method":"engine.execute","params":params})).unwrap_err();
+        assert_eq!(error.code(), "unavailable");
+        assert!(error.message().contains("headless"), "{}", error.message());
+    }
 }
 
 const DIVIDER: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../kicad/tests/fixtures/divider.kicad_sch"));
