@@ -306,7 +306,7 @@ fn stale_source_suppresses_canvas_preview_after_live_edit() {
 
 /// A single round leaves the other sharp joins available for later edits.
 #[test]
-fn context_round_then_properties_round_remaining_corners() {
+fn context_fillet_then_properties_round_remaining_corners() {
     let (mut h, id) = board_with_outline(&[(0, 0), (20_000_000, 0), (20_000_000, 10_000_000), (0, 10_000_000)], true);
     h.state_mut().preferences.units = Unit::Mm;
     h.state_mut().views.active.board.drawing.select(Some(id.to_string()));
@@ -317,11 +317,21 @@ fn context_round_then_properties_round_remaining_corners() {
         h.run();
     }
     click(&mut h, "Round corner…");
+    assert!(h.query_by_label("Fillet").is_some());
+    h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Corner radius").click();
+    h.run();
+    h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    h.run();
+    h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Corner radius").type_text("2.5");
+    h.run();
+    assert!(matches!(&h.state().dialog, Dialog::OutlineCorners(edit) if edit.canvas_preview().is_some()));
     click(&mut h, "Apply");
     let arcs = |h: &Harness<'_, PcbApp>| h.state().session.project().unwrap().boards().next().unwrap().drawings()[0].arcs.clone();
     let first = arcs(&h);
     assert_eq!(first.len(), 1);
+    assert_eq!(first[0].center, Point { x_nm: 2_500_000, y_nm: 2_500_000 });
     click(&mut h, "Round corners…");
+    assert_eq!(h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Corner radius").value().as_deref(), Some("2.5 mm"));
     click(&mut h, "Apply");
     assert_eq!(arcs(&h).len(), 4);
     assert_eq!(arcs(&h)[0], first[0]);
