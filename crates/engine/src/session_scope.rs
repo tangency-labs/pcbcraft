@@ -143,6 +143,7 @@ pub fn is_read_command(id: &str) -> bool {
             | crate::COMPARE_BOM
             | net_classes::INSPECT
             | design_rules::INSPECT
+            | design_rules::KINDS
             | net_classes::RESOLVE
             | nets::INSPECT_CLASSES
             | nets::FIND_CLASS_CANDIDATES

@@ -31511,6 +31511,14 @@
         "type": "object"
       }
     },
+    "rules.kinds": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {},
+        "required": [],
+        "type": "object"
+      }
+    },
     "rules.remove": {
       "params": {
         "additionalProperties": false,

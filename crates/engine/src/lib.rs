@@ -5980,6 +5980,12 @@ evaluates one width or gap trial; returns one status, the method block, the cove
         ],
     },
     Command {
+        id: design_rules::KINDS,
+        title: "List Rule Kinds",
+        summary: "List rule kinds and their owners. Describes authoring support without evaluating a design.",
+        params: &[],
+    },
+    Command {
         id: design_rules::INSPECT,
         title: "Inspect Scoped Rules",
         summary: "List the project's design rules. Returns the revision without changing history.",
@@ -8600,6 +8606,7 @@ impl Session {
             | design_rules::UPDATE
             | design_rules::REMOVE
             | design_rules::INSPECT
+            | design_rules::KINDS
             | nets::CREATE_PAIR
             | nets::UPDATE_PAIR
             | nets::REMOVE_PAIR
@@ -9348,6 +9355,13 @@ impl Session {
         if id == board::fill::INSPECT_FILL {
             self.validate_project_command(id, params)?;
             return self.inspect_zone_fill(params);
+        }
+        if id == design_rules::KINDS {
+            self.validate_project_command(id, params)?;
+            self.open_project()?;
+            let mut catalogue = design_rules::catalogue();
+            catalogue["revision"] = json!(self.revision());
+            return Ok(catalogue);
         }
         if id == design_rules::INSPECT {
             self.validate_project_command(id, params)?;
@@ -10226,6 +10240,7 @@ impl Session {
                 | design_rules::UPDATE
                 | design_rules::REMOVE
                 | design_rules::INSPECT
+                | design_rules::KINDS
                 | net_classes::RESOLVE
                 | nets::CREATE_PAIR
                 | nets::UPDATE_PAIR
@@ -10651,6 +10666,9 @@ impl Session {
             CANCEL_BOARD_SETUP_PREVIEW => self.cancel_board_setup_preview(params)?,
             SET_RULES => self.set_rules(params)?,
             design_rules::CREATE | design_rules::UPDATE | design_rules::REMOVE => self.edit_design_rule(id, params)?,
+            design_rules::KINDS => {
+                self.open_project()?;
+            }
             design_rules::INSPECT => {
                 self.design_rule_query()?;
             }
