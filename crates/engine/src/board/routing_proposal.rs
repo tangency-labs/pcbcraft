@@ -72,6 +72,7 @@ pub struct ProposalDrcReport {
     pub baseline: DrcReport,
     pub candidate: DrcReport,
     pub new_violations: Vec<DrcViolation>,
+    connectivity_before_after: [Option<super::drc::ConnectivityCounts>; 2],
 }
 
 impl ProposalDrcReport {
@@ -277,6 +278,7 @@ impl RoutingProposal {
                 }
             });
         }
+        self.check_pour_authority()?;
         let mut overlay = query.overlay();
         for entry in &self.tracks {
             let contour = Contour::segment(entry.track.start, entry.track.end, entry.track.width_nm)?;
@@ -293,6 +295,7 @@ impl RoutingProposal {
     }
 
     /// Project every proposed track and via into the shared [`Overlay`] and check clearance.
+    /// Returns [`CommandError::CapExceeded`] rather than a partial report above 65,536 decisions.
     pub fn check_overlay(&self, query: &ClearanceQuery) -> Result<ProposalOverlayReport, CommandError> {
         let overlay = self.populate_overlay(query)?;
         let results = if self.is_empty() {
@@ -323,10 +326,15 @@ impl RoutingProposal {
 
     fn baseline(&self) -> Result<Project, CommandError> {
         let detached = self.authority.snapshot().routing_snapshot();
+        self.check_pour_authority()?;
+        Ok(detached)
+    }
+
+    fn check_pour_authority(&self) -> Result<(), CommandError> {
         if !self.authority.fill_is_current() {
             return Err(CommandError::Unavailable("Pour policy changed since routing capture.".into()));
         }
-        Ok(detached)
+        Ok(())
     }
 
     fn additions(&self, baseline: &Project) -> Result<(Project, BTreeSet<Uuid>), CommandError> {
@@ -441,12 +449,12 @@ impl RoutingProposal {
         let project = self.build_candidate(&source)?;
         let check = |snapshot: &Project| {
             let view = snapshot.board_view(self.authority.target()).ok_or_else(|| CommandError::NotFound("board unavailable".into()))?;
-            Ok::<_, CommandError>(view.check_design_resolved(self.authority.rules().clone(), Page::default()))
+            Ok::<_, CommandError>(view.check_design_with_connectivity(self.authority.rules().clone(), Page::default()))
         };
-        let baseline = check(&source)?;
-        let candidate = check(&project)?;
+        let (baseline, before) = check(&source)?;
+        let (candidate, after) = check(&project)?;
         let new_violations = diff_new_violations(&baseline.violations, &candidate.violations);
-        Ok((project, ProposalDrcReport { baseline, candidate, new_violations }))
+        Ok((project, ProposalDrcReport { baseline, candidate, new_violations, connectivity_before_after: [before, after] }))
     }
 
     /// DRC exempts same-island pairs. Test against the original pads before a new contact
@@ -497,8 +505,12 @@ fn diff_new_violations(baseline: &[DrcViolation], candidate: &[DrcViolation]) ->
     added
 }
 
-/// Canonical string key comparing DRC findings by kind, location, items, nets and message.
+/// Clearance messages include mutable display names and rounded distances. Compare the
+/// canonical object pair and the exact measured and required distances instead.
 fn violation_key(violation: &DrcViolation) -> String {
+    if let Some(measurement) = violation.clearance {
+        return format!("Clearance|{:?}|{}|{}", violation.items, measurement.gap_nm_bits, measurement.required_nm);
+    }
     format!("{:?}|{},{}|{:?}|{:?}|{}", violation.kind, violation.at.x_nm, violation.at.y_nm, violation.items, violation.nets, violation.message)
 }
 

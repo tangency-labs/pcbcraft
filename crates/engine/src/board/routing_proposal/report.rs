@@ -113,10 +113,11 @@ impl Session {
     pub fn routing_job_report(&self, proposal: RoutingProposal, run: RoutingRun) -> Result<RoutingJobReport, CommandError> {
         self.routing_proposal_source(&proposal)?;
         let drc = matches!(run.outcome, RoutingJobOutcome::Finished).then(|| proposal.check_drc()).transpose()?;
-        let unrouted_before_after = drc
-            .as_ref()
-            .filter(|report| report.checks_complete())
-            .map(|report| [&report.baseline, &report.candidate].map(|result| result.counts.get(&Kind::Unconnected).copied().unwrap_or_default()));
+        let unrouted_before_after = drc.as_ref().filter(|report| report.checks_complete()).and_then(|report| {
+            let [before, after] = report.connectivity_before_after;
+            let (before, after) = (before?, after?);
+            (before.missing == 0 && after.missing == 0).then_some([before.airwires, after.airwires])
+        });
         let added_through_vias = proposal.vias.len();
         let added_length_nm = proposal.tracks().map(|track| track.length_nm() as u64).sum();
         let within_reference = (|| {

@@ -424,6 +424,56 @@ fn routing_job_report_measures_only_reviewed_additions_and_rechecks_authority() 
 }
 
 #[test]
+fn routing_job_report_does_not_certify_missing_terminals() {
+    let mut fixture = routing_fixture();
+    let session = &mut fixture.session;
+    let project = session.project().unwrap();
+    let target = project.board_target().unwrap();
+    let id = project.board_view(target).unwrap().footprints().next().unwrap().id;
+    session.apply(crate::DELETE_FOOTPRINTS, &json!({"footprints":[id],"expected_revision":session.revision()})).unwrap();
+    let proposal = RoutingProposal::new(&session.clearance_query(target, 200_000).unwrap());
+    let report = session.routing_job_report(proposal, example_run(RoutingJobOutcome::Finished)).unwrap();
+    assert!(report.drc().unwrap().checks_complete());
+    assert_eq!(report.drc().unwrap().candidate.total, 0);
+    let value = json!(report);
+    for index in 0..2 {
+        let counts = &value["drc"]["connectivity_before_after"][index];
+        assert_eq!(counts["airwires"], 0);
+        assert!(counts["missing"].as_u64().unwrap() > 0);
+    }
+    assert!(value["unrouted_before_after"].is_null());
+    assert!(value["within_reference"].is_null());
+}
+
+#[test]
+fn routing_job_report_keeps_orphan_vias_out_of_airwire_counts() {
+    let mut fixture = routing_fixture();
+    let project = fixture.session.project().unwrap();
+    let target = project.board_target().unwrap();
+    let initial = fixture.session.clearance_query(target, 200_000).unwrap();
+    let pad = &initial.objects()[RoutingProposal::source_index_at(&initial, fixture.front, fixture.pad_a).unwrap()];
+    let net = project.board_view(target).unwrap().net_class_target_for_copper(&pad.name).unwrap().unwrap();
+    let (promoted, address) = project.with_via_target(&json!(net)).unwrap();
+    fixture.session.change(promoted).unwrap();
+    let query = fixture.session.clearance_query(target, 200_000).unwrap();
+    let mut proposal = build_five_track_proposal(&fixture, &query);
+    let mut orphan = proposal.vias().next().unwrap().clone();
+    orphan.id = fresh_id().unwrap();
+    orphan.at = Point { x_nm: 18_000_000, y_nm: 8_000_000 };
+    orphan.net_assignment = Some(address);
+    proposal.add_via(orphan, None, None).unwrap();
+    let mut run = example_run(RoutingJobOutcome::Finished);
+    run.reference.as_mut().unwrap().max_through_vias = 3;
+    let report = fixture.session.routing_job_report(proposal, run).unwrap();
+    let candidate = &report.drc().unwrap().candidate;
+    assert_eq!(candidate.total, 1);
+    assert_eq!(candidate.violations[0].kind, Kind::Unconnected);
+    let value = json!(report);
+    assert_eq!(value["unrouted_before_after"], json!([1, 0]));
+    assert_eq!(value["within_reference"], false);
+}
+
+#[test]
 fn routing_job_report_refuses_diagnostic_rules_and_aborted_results() {
     let mut fixture = routing_fixture();
     let target = fixture.session.project().unwrap().board_target().unwrap();
@@ -668,6 +718,91 @@ fn assigned_via_carries_intent_with_or_without_a_source() {
 
 fn segment(layer: Uuid, start: Point, end: Point) -> Track {
     Track { id: fresh_id().unwrap(), locked: false, layer, width_nm: DEFAULT_WIDTH_NM, start, end }
+}
+
+#[test]
+fn floating_route_clearance_distinguishes_completed_islands() {
+    let fixture = routing_fixture();
+    let target = fixture.session.project().unwrap().board_target().unwrap();
+    let query = fixture.session.clearance_query(target, 200_000).unwrap();
+    let mut proposal = RoutingProposal::new(&query);
+    let start = Point { x_nm: 4_000_000, y_nm: 5_000_000 };
+    let join = Point { x_nm: 5_000_000, ..start };
+    let end = Point { x_nm: 6_000_000, ..start };
+    for (a, b) in [(start, join), (join, end)] {
+        proposal.add_track(segment(fixture.front, a, b), None, None).unwrap();
+    }
+    let report = proposal.check_overlay(&query).unwrap();
+    assert!(report.is_clean());
+    assert!(report.results.iter().all(|(_, result)| result.decisions.iter().any(|d| d.touches)));
+    assert!(proposal.check_drc().unwrap().introduces_no_new_findings());
+
+    let near = Point { x_nm: end.x_nm + DEFAULT_WIDTH_NM + 100_000, ..end };
+    let other = segment(fixture.front, near, Point { x_nm: near.x_nm + 1_000_000, ..near });
+    let id = other.id;
+    proposal.add_track(other, None, None).unwrap();
+    let report = proposal.check_overlay(&query).unwrap();
+    assert!(report.findings.iter().any(|f| f.decision.obstacle == ObstacleId::Added(id) && f.decision.clearance_violation));
+}
+
+#[test]
+fn dense_preview_refuses_instead_of_returning_a_partial_clean_report() {
+    let fixture = routing_fixture();
+    let target = fixture.session.project().unwrap().board_target().unwrap();
+    let query = fixture.session.clearance_query(target, 200_000).unwrap();
+    let mut proposal = RoutingProposal::new(&query);
+    let start = Point { x_nm: 4_000_000, y_nm: 5_000_000 };
+    let end = Point { x_nm: 6_000_000, ..start };
+    for i in 1..=257 {
+        let track = Track { id: Uuid::from_u128(i), locked: false, layer: fixture.front, width_nm: DEFAULT_WIDTH_NM, start, end };
+        proposal.add_track(track, None, None).unwrap();
+        if i == 256 {
+            let report = proposal.check_overlay(&query).unwrap();
+            assert_eq!(report.results.len(), 256);
+            assert!(report.results.iter().all(|(_, result)| result.decisions.len() == 255));
+        }
+    }
+    assert!(matches!(proposal.check_overlay(&query), Err(CommandError::CapExceeded(message)) if message.contains("decision")));
+}
+
+#[test]
+fn naming_a_floating_stub_preserves_its_existing_clearance_finding() {
+    let mut f = build_routing_fixture(true);
+    let target = f.session.project().unwrap().board_target().unwrap();
+    let initial = f.session.clearance_query(target, 200_000).unwrap();
+    let pad = &initial.objects()[RoutingProposal::source_index_at(&initial, f.front, f.pad_a_other).unwrap()];
+    let x_nm = pad.contour.bounds()[2] as i64 + DEFAULT_WIDTH_NM / 2 + 150_000;
+    let start = Point { x_nm, y_nm: f.pad_a_other.y_nm };
+    let end = Point { x_nm, y_nm: 3_000_000 };
+    let mut project = f.session.project().unwrap().clone();
+    let stub = segment(f.front, start, end);
+    Arc::make_mut(&mut project.board).tracks.push(stub);
+    f.session.open_snapshot(Arc::new(project));
+    let query = f.session.clearance_query(target, 200_000).unwrap();
+    let mut proposal = RoutingProposal::new(&query);
+    let corner = Point { x_nm: f.pad_a.x_nm, ..end };
+    for (start, end) in [(f.pad_a, corner), (corner, end)] {
+        proposal.add_track(segment(f.front, start, end), None, None).unwrap();
+    }
+    let report = proposal.check_drc().unwrap();
+    let before = report.baseline.violations.iter().find(|v| v.kind == Kind::Clearance).unwrap();
+    let after = report.candidate.violations.iter().find(|v| v.kind == Kind::Clearance).unwrap();
+    assert!(!before.message.contains("between nets"));
+    assert!(after.message.contains("between nets"));
+    assert!(report.introduces_no_new_findings());
+    f.session.apply_routing_proposal(&proposal).unwrap();
+
+    // Even differences too small to affect the formatted message must count.
+    let mut changed_pair = after.clone();
+    changed_pair.items[0] = fresh_id().unwrap().to_string();
+    let mut smaller_gap = after.clone();
+    let gap = &mut smaller_gap.clearance.as_mut().unwrap().gap_nm_bits;
+    *gap = (f64::from_bits(*gap) - 1.0).to_bits();
+    let mut stricter = after.clone();
+    stricter.clearance.as_mut().unwrap().required_nm += 1;
+    for changed in [changed_pair, smaller_gap, stricter] {
+        assert_eq!(diff_new_violations(std::slice::from_ref(before), std::slice::from_ref(&changed)), vec![changed]);
+    }
 }
 
 #[test]
@@ -1254,6 +1389,7 @@ fn recovery_observes_only_committed_proposals_and_history() {
         assert_eq!(events.len(), 1);
         let edit = &events[0];
         assert_eq!(edit.command, "pcb.apply_routing_proposal");
+        assert!(crate::command(&edit.command).is_none());
         assert_eq!(edit.revision, revision);
         assert!(Arc::ptr_eq(&edit.project, &session.snapshot().unwrap()));
         assert_eq!(edit.params["target"], json!(target));
@@ -1267,6 +1403,7 @@ fn recovery_observes_only_committed_proposals_and_history() {
         assert_eq!(events.len(), index + 2);
         let edit = events.last().unwrap();
         assert_eq!(edit.command, command);
+        assert!(crate::command(&edit.command).is_some());
         assert_eq!(edit.revision, session.revision());
         assert!(Arc::ptr_eq(&edit.project, &session.snapshot().unwrap()));
     }
@@ -1325,9 +1462,12 @@ fn preview_refuses_revoked_pour_authority_even_after_refill() {
     let query = session.clearance_query(board.target, 200_000).unwrap();
     let proposal = RoutingProposal::new(&query);
     proposal.check_drc().unwrap();
+    assert!(proposal.check_overlay(&query).unwrap().is_clean());
     for command in [fill::UNFILL_ZONES, fill::REFILL_ZONES] {
         session.execute(command, &json!({})).unwrap();
         let before = view(&session).completed_zone_fill();
+        assert!(matches!(proposal.populate_overlay(&query), Err(CommandError::Unavailable(_))));
+        assert!(matches!(proposal.check_overlay(&query), Err(CommandError::Unavailable(_))));
         assert!(matches!(proposal.check_drc(), Err(CommandError::Unavailable(_))));
         assert!(matches!(proposal.candidate_project(), Err(CommandError::Unavailable(_))));
         let after = view(&session).completed_zone_fill();
