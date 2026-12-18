@@ -27,7 +27,9 @@ pub(crate) use documents::{
     POUR_KEEPOUT_BOARD_FORMAT, READABLE_TEXT_BOARD_FORMAT, STITCH_GROUP_BOARD_FORMAT, VIA_PROTECTION_BOARD_FORMAT, WINDOWED_PASTE_BOARD_FORMAT,
     ZONE_HOLES_BOARD_FORMAT, ZONE_MIN_WIDTH_BOARD_FORMAT, historical_documents, take_board_record_writes,
 };
-pub(crate) use documents::{BoardSizeCheck, PairDocumentBudget, PairDocumentProbe, check_board_document_size, document_row_framing_bytes};
+pub(crate) use documents::{
+    BoardSizeCheck, PairDocumentBudget, PairDocumentProbe, check_board_document_size, check_documents_size, document_row_framing_bytes,
+};
 pub mod layout;
 mod part_group_storage;
 pub use documents::{
