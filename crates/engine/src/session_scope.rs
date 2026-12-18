@@ -127,6 +127,7 @@ pub fn is_read_command(id: &str) -> bool {
             | board::reference_check::CHECK
             | board::plane_zone::PREVIEW_PLANE_ZONE
             | CHECK_ASSEMBLY
+            | board::height::CHECK_HEIGHTS
             | board::drc::capability::CHECK_CAPABILITY
             | EXPORT_FABRICATION
             | INSPECT_PAD_OPENINGS
@@ -142,6 +143,7 @@ pub fn is_read_command(id: &str) -> bool {
             | crate::COMPARE_BOM
             | net_classes::INSPECT
             | design_rules::INSPECT
+            | design_rules::KINDS
             | net_classes::RESOLVE
             | nets::INSPECT_CLASSES
             | nets::FIND_CLASS_CANDIDATES
@@ -158,6 +160,7 @@ pub fn is_read_command(id: &str) -> bool {
             | board::matching_groups::INSPECT
             | board::matching_groups::report::REPORT
             | part_instances::INSPECT_FIELDS
+            | part_groups::FIND_GROUP_CANDIDATES
             | sources::LIST
             | sources::SEARCH
             | sources::AVAILABLE_REVISIONS

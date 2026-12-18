@@ -71,6 +71,7 @@ pub use board::drawing::{ADD_DRAWING, DELETE_DRAWING, EDIT_OUTLINE_CORNERS, SET_
 pub use board::drc::CHECK_DESIGN;
 pub use board::fabrication::{EXPORT_FABRICATION, INSPECT_PAD_OPENINGS};
 pub use board::fill::{REFILL_ZONES, UNFILL_ZONES};
+pub use board::height::CHECK_HEIGHTS;
 pub use board::orientation::CHECK_ASSEMBLY;
 pub use board::origin::SET_PLACEMENT_ORIGIN;
 pub use board::output_recipe::SET_OUTPUT_RECIPE;
@@ -319,6 +320,8 @@ enum ParamKind {
     Text,
     /// Whole-name `*`/`?` glob pattern: 1–200 characters without control characters.
     GlobPattern,
+    /// Optional part-field name: 1–64 trimmed characters without control characters.
+    PartFieldName,
     SymbolDefinition,
     SymbolId,
     FootprintDefinition,
@@ -503,6 +506,8 @@ enum ParamKind {
     /// Schematic snap spacing for arranging symbols, within the editor's grid range.
     SchematicGrid,
     BoardSide,
+    HeightArea,
+    InstalledHeights,
     RuleLength,
     /// Positive distance between the edges of two tracks.
     CopperGap,
@@ -937,6 +942,12 @@ impl ParamKind {
             Self::CircleFacing => json!({"type":"string","enum":["keep","center","outward"]}),
             Self::CircleOrder => json!({"type":"string","enum":["given","reference","current"]}),
             Self::FootprintPitch => json!({"type":"integer","minimum":1,"maximum":board::transform::MAX_FOOTPRINT_PITCH_NM}),
+            Self::HeightArea => {
+                json!({"type":"object","properties":{"min":point_schema(),"max":point_schema()},"required":["min","max"],"additionalProperties":false})
+            }
+            Self::InstalledHeights => {
+                json!({"type":"object","maxProperties":board::height::MAX_HEIGHTS,"additionalProperties":Self::RuleLength.schema()})
+            }
             Self::SymbolIds => json!({"type":"array","minItems":1,"maxItems":MAX_SYMBOLS,"uniqueItems":true,"items":Self::SymbolId.schema()}),
             Self::SymbolAxis => json!({"type":"string","enum":schematic::align::AXES}),
             Self::SymbolAlignAnchor => json!({"type":"string","enum":schematic::align::ALIGN_ANCHORS}),
@@ -1140,6 +1151,19 @@ impl ParamKind {
                 "maxLength": glob::MAX_PATTERN_CHARS,
                 "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]+(?![\\s\\S])",
             }),
+            Self::PartFieldName => {
+                // Rust trim uses Unicode White_Space; ECMAScript \s also includes U+FEFF.
+                // Use an absolute end check in both ECMAScript and Python's JSON Schema validator.
+                let controls = r"\u0000-\u001f\u007f-\u009f";
+                let spaces = r"\u0020\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000";
+                let edge = format!("[^{controls}{spaces}]");
+                json!({
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": part_groups::MAX_FIELD_NAME_CHARS,
+                    "pattern": format!("^{edge}(?:[^{controls}]*{edge})?(?![\\s\\S])"),
+                })
+            }
             Self::BoardRotation => json!({"type":"integer", "minimum":0, "maximum":359}),
             Self::FootprintId => json!({"type":"string", "pattern":"^footprint-[1-9][0-9]*$"}),
             Self::PartIds => {
@@ -1952,6 +1976,8 @@ impl ParamKind {
             Self::AssemblyProfileRevision => Err("must be a positive content revision or null"),
             Self::RuleLength if value.as_i64().is_some_and(|n| (0..=MAX_CENTER_NM).contains(&n)) => Ok(()),
             Self::RuleLength => Err("must be a length from 0 to the board coordinate range"),
+            Self::HeightArea => board::height::validate_area(value),
+            Self::InstalledHeights => board::height::validate_heights(value),
             Self::CopperGap if value.as_i64().is_some_and(|n| (1..=MAX_CENTER_NM).contains(&n)) => Ok(()),
             Self::CopperGap => Err("must be a length above 0, within the board coordinate range; the tracks may not touch"),
             Self::FindingOffset if value.as_u64().is_some_and(|n| n <= board::drc::MAX_PAGE_OFFSET) => Ok(()),
@@ -2227,6 +2253,7 @@ impl ParamKind {
             Self::LineStyle if serde_json::from_value::<sheet_graphics::LineStyle>(value.clone()).is_ok() => Ok(()),
             Self::Name | Self::Text if value.is_string() => Ok(()),
             Self::GlobPattern if value.as_str().is_some_and(|s| glob::validate_pattern(s).is_ok()) => Ok(()),
+            Self::PartFieldName if value.as_str().is_some_and(|s| part_groups::validate_field(s).is_ok()) => Ok(()),
             Self::SymbolId if value.as_str().and_then(schematic::parse_symbol_id).is_some() => Ok(()),
             Self::SymbolDefinition if value.as_str().is_some_and(board::definition::valid_id) => Ok(()),
             Self::Coordinate if value.as_i64().is_some_and(|n| (-MAX_CENTER_NM..=MAX_CENTER_NM).contains(&n)) => Ok(()),
@@ -2300,6 +2327,7 @@ impl ParamKind {
             Self::LineStyle => Err("must be solid, dashed or dotted"),
             Self::Name | Self::Text => Err("must be a string"),
             Self::GlobPattern => Err("must contain 1–200 characters without control characters"),
+            Self::PartFieldName => Err("must contain 1–64 trimmed characters without control characters"),
             Self::SymbolId => Err("must identify a placed symbol"),
             Self::SymbolDefinition => Err("must identify a native symbol"),
             Self::Coordinate => Err("must be a whole number of nanometers within the schematic bounds"),
@@ -6010,6 +6038,12 @@ evaluates one width or gap trial; returns one status, the method block, the cove
         ],
     },
     Command {
+        id: design_rules::KINDS,
+        title: "List Rule Kinds",
+        summary: "List rule kinds and their owners. Describes authoring support without evaluating a design.",
+        params: &[],
+    },
+    Command {
         id: design_rules::INSPECT,
         title: "Inspect Scoped Rules",
         summary: "List the project's design rules. Returns the revision without changing history.",
@@ -6679,6 +6713,24 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 summary: "Request-local minimum strip of solder mask between two plotted openings on one face; unchecked unless given here or saved, and cannot weaken a saved value",
                 kind: ParamKind::RuleLength,
             },
+        ],
+    },
+    Command {
+        id: CHECK_HEIGHTS,
+        title: "Check Placement Heights",
+        summary: "Compare caller-supplied installed heights with a limit. Missing heights are unknown. Edits nothing; execute returns matching placements.",
+        params: &[
+            BOARD,
+            Param { name: "max_nm", required: true, summary: "Maximum installed height from the mounting face in nm", kind: ParamKind::RuleLength },
+            Param {
+                name: "heights",
+                required: true,
+                summary: "Up to 4096 footprint IDs mapped to installed heights in nm",
+                kind: ParamKind::InstalledHeights,
+            },
+            Param { name: "group", required: false, summary: "Part-group UUID from inspection", kind: ParamKind::ClassId },
+            Param { name: "area", required: false, summary: "Inclusive rectangle selecting footprint origins", kind: ParamKind::HeightArea },
+            Param { name: "side", required: false, summary: "Mounting side", kind: ParamKind::BoardSide },
         ],
     },
     Command {
@@ -7473,6 +7525,25 @@ evaluates one width or gap trial; returns one status, the method block, the cove
             required: false,
             summary: "Optional part-instance ID; omit to list every part instance that belongs to a group",
         }],
+    },
+    Command {
+        id: part_groups::FIND_GROUP_CANDIDATES,
+        title: "Find Part-Group Candidates",
+        summary: "Preview part-group candidates by field value. Match a named optional part field with a case-sensitive `*`/`?` pattern and return addresses and complete group sets for part_instances.set_groups. Saves nothing.",
+        params: &[
+            Param {
+                name: "field",
+                kind: ParamKind::PartFieldName,
+                required: true,
+                summary: "Exact, case-sensitive part-field name of 1–64 trimmed characters",
+            },
+            Param {
+                name: "pattern",
+                kind: ParamKind::GlobPattern,
+                required: true,
+                summary: "Whole-value pattern of 1–200 characters; `*` matches any run and `?` one character",
+            },
+        ],
     },
     Command {
         id: board::matching_groups::CREATE,
@@ -8612,6 +8683,7 @@ impl Session {
             | design_rules::UPDATE
             | design_rules::REMOVE
             | design_rules::INSPECT
+            | design_rules::KINDS
             | nets::CREATE_PAIR
             | nets::UPDATE_PAIR
             | nets::REMOVE_PAIR
@@ -8634,6 +8706,7 @@ impl Session {
             | part_groups::INSPECT
             | part_groups::SET_GROUPS
             | part_groups::INSPECT_GROUPS
+            | part_groups::FIND_GROUP_CANDIDATES
             | nets::PROMOTE
             | nets::RESOLVE_AMBIGUITY
             | PLACE_RESISTOR
@@ -8719,6 +8792,7 @@ impl Session {
             | COPY_BLOCK_LAYOUT
             | CHECK_DESIGN
             | CHECK_ASSEMBLY
+            | CHECK_HEIGHTS
             | board::drc::capability::CHECK_CAPABILITY
             | REFILL_ZONES
             | UNFILL_ZONES
@@ -9334,6 +9408,10 @@ impl Session {
             self.validate_project_command(id, params)?;
             return self.route_plan_query(params);
         }
+        if id == CHECK_HEIGHTS {
+            self.validate_project_command(id, params)?;
+            return self.height_check(params);
+        }
         if id == board::route_quality::ROUTE_QUALITY {
             self.validate_project_command(id, params)?;
             return self.route_quality_query(params);
@@ -9357,6 +9435,13 @@ impl Session {
             self.validate_project_command(id, params)?;
             return self.inspect_zone_fill(params);
         }
+        if id == design_rules::KINDS {
+            self.validate_project_command(id, params)?;
+            self.open_project()?;
+            let mut catalogue = design_rules::catalogue();
+            catalogue["revision"] = json!(self.revision());
+            return Ok(catalogue);
+        }
         if id == design_rules::INSPECT {
             self.validate_project_command(id, params)?;
             return self.design_rule_query();
@@ -9372,6 +9457,10 @@ impl Session {
         if matches!(id, part_groups::INSPECT | part_groups::INSPECT_GROUPS) {
             self.validate_project_command(id, params)?;
             return self.part_group_query(id, params);
+        }
+        if id == part_groups::FIND_GROUP_CANDIDATES {
+            self.validate_project_command(id, params)?;
+            return self.find_part_group_candidates(params);
         }
         if id == board::matching_groups::INSPECT {
             self.validate_project_command(id, params)?;
@@ -10034,6 +10123,7 @@ impl Session {
                 INSPECT_LAYER_GROUPS
                     | SET_OUTPUT_RECIPE
                     | CHECK_ASSEMBLY
+                    | CHECK_HEIGHTS
                     | board::drc::capability::CHECK_CAPABILITY
                     | EXPORT_FABRICATION
                     | INSPECT_PAD_OPENINGS
@@ -10129,6 +10219,7 @@ impl Session {
                 | COPY_BLOCK_LAYOUT
                 | CHECK_DESIGN
                 | CHECK_ASSEMBLY
+                | CHECK_HEIGHTS
                 | board::drc::capability::CHECK_CAPABILITY
                 | REFILL_ZONES
                 | UNFILL_ZONES
@@ -10242,6 +10333,7 @@ impl Session {
                 | design_rules::UPDATE
                 | design_rules::REMOVE
                 | design_rules::INSPECT
+                | design_rules::KINDS
                 | net_classes::RESOLVE
                 | nets::CREATE_PAIR
                 | nets::UPDATE_PAIR
@@ -10273,6 +10365,7 @@ impl Session {
                 | part_groups::INSPECT
                 | part_groups::SET_GROUPS
                 | part_groups::INSPECT_GROUPS
+                | part_groups::FIND_GROUP_CANDIDATES
                 | board::matching_groups::CREATE
                 | board::matching_groups::UPDATE
                 | board::matching_groups::REMOVE
@@ -10480,6 +10573,9 @@ impl Session {
             part_instances::INSPECT_FIELDS => {
                 self.inspect_part_fields()?;
             }
+            part_groups::FIND_GROUP_CANDIDATES => {
+                self.find_part_group_candidates(params)?;
+            }
             nets::PROMOTE => self.promote_net(params)?,
             nets::RESOLVE_AMBIGUITY => self.resolve_net_ambiguity(params)?,
             sheets::CREATE_SHEET | sheets::RENAME_SHEET | sheets::DELETE_SHEET => self.edit_sheet(id, params)?,
@@ -10667,6 +10763,9 @@ impl Session {
             CANCEL_BOARD_SETUP_PREVIEW => self.cancel_board_setup_preview(params)?,
             SET_RULES => self.set_rules(params)?,
             design_rules::CREATE | design_rules::UPDATE | design_rules::REMOVE => self.edit_design_rule(id, params)?,
+            design_rules::KINDS => {
+                self.open_project()?;
+            }
             design_rules::INSPECT => {
                 self.design_rule_query()?;
             }
@@ -10792,6 +10891,9 @@ impl Session {
             }
             board::route::PLAN_ROUTE => {
                 self.route_plan_query(params)?;
+            }
+            CHECK_HEIGHTS => {
+                self.height_check(params)?;
             }
             board::route_quality::ROUTE_QUALITY => {
                 self.route_quality_query(params)?;

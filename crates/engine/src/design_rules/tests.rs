@@ -373,6 +373,54 @@ fn the_first_rule_adopts_storage_in_a_historical_project() {
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), documents);
 }
 
+/// One owner per kind; specialist targets must not become scalar design-rule fields.
+#[test]
+fn kinds_have_unique_owners_and_discovery_does_not_edit_or_evaluate() {
+    let mut author = Session::default();
+    author.apply("project.new", &json!({})).unwrap();
+    let mut reader = Session::with_scope(crate::SessionScope::ReadOnly);
+    reader.open_snapshot(author.snapshot().unwrap());
+    let before = reader.revision();
+    let reply = reader.execute(KINDS, &json!({})).unwrap();
+    assert_eq!(reply["format"], "pcbcraft-rule-kinds/1");
+    assert_eq!(reply["evaluation"], "not_evaluated");
+    assert_eq!(reply["revision"], before);
+    let mut owners = std::collections::BTreeMap::new();
+    for row in reply["kinds"].as_array().unwrap() {
+        let kind = row["kind"].as_str().unwrap();
+        let owner = row["owner"].as_str().unwrap();
+        assert!(owners.insert(kind, owner).is_none(), "duplicate {kind}");
+        let expected = match owner {
+            "design_rule" => json!(CREATE),
+            "matching_group" => json!(crate::board::matching_groups::CREATE),
+            "electrical_intent" if kind == "working_voltage" => json!(crate::nets::intent::SET),
+            "electrical_intent" | "routing_policy" | "pair_class" => Value::Null,
+            _ => panic!("unknown owner for {kind}"),
+        };
+        assert_eq!(row.get("authoring_command"), Some(&expected));
+        if let Some(command) = expected.as_str() {
+            assert!(crate::command(command).is_some());
+        }
+    }
+    for property in Property::ALL {
+        assert_eq!(owners.remove(property.as_str()), Some("design_rule"));
+    }
+    for (owner, kinds) in [
+        ("matching_group", &["tolerance", "max_pair_skew_nm"][..]),
+        ("electrical_intent", &["working_voltage", "impedance_target", "impedance_tolerance", "max_length_nm", "max_delay_ps"]),
+        ("routing_policy", &["allowed_layers", "allowed_vias", "reference_net"]),
+        ("pair_class", &["pair_gap_nm", "pair_width_nm", "max_uncoupled_length_nm", "max_skew_nm"]),
+    ] {
+        for kind in kinds {
+            assert_eq!(owners.remove(kind), Some(owner), "{kind}");
+        }
+    }
+    assert!(owners.is_empty());
+    assert!(reader.execute(KINDS, &json!({"kind":"clearance_nm"})).is_err());
+    assert_eq!(reader.execute(KINDS, &json!({})).unwrap(), reply);
+    assert_eq!(reader.revision(), before);
+}
+
 /// A read-only session may inspect rules but not edit them.
 #[test]
 fn read_only_sessions_inspect_but_do_not_edit_rules() {
