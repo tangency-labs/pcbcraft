@@ -424,15 +424,20 @@ check's report order (by `at` point, then `items`) and stops at the first 256
 entries in that order, with `count` and `truncated` as for `dragged_tracks`. A move that
 changes nothing reports `count: 0`.
 
+[`pcb.copy_block_layout`](../pcb/match-repeated-blocks.md#copy-the-layout) moves parts
+without their tracks, because it brings its own copper: `dragged_tracks` is empty, and
+tracks left behind are listed in `block_layout.detached_copper`.
+
 With the default `inspect: true`, `dragged_tracks` and `courtyard_overlaps` are
 added beside the project inspection. With `inspect: false` the result is only
 `revision`, `dragged_tracks` and `courtyard_overlaps`, plus `placement` for
-`pcb.place_near_pad` and `pcb.arrange_on_circle`. Undo restores the tracks with
-the footprints in one step.
+`pcb.place_near_pad` and `pcb.arrange_on_circle`, and `block_layout` for
+`pcb.copy_block_layout`. Undo restores the tracks with the footprints in one step.
 
-For `pcb.set_footprint_transform`, `pcb.align_footprints`, `pcb.swap_footprints` and
-`pcb.arrange_on_circle`, `dry_run: true` plans the move and refuses it exactly as
-the edit would (a stale revision, a locked footprint or a new short), then returns `revision`,
+For `pcb.set_footprint_transform`, `pcb.align_footprints`, `pcb.swap_footprints`,
+`pcb.arrange_on_circle` and `pcb.copy_block_layout`, `dry_run: true` plans the move and
+refuses it exactly as the edit would (a stale revision, a locked footprint or a new short),
+then returns `revision`,
 `"dry_run": true`, `dragged_tracks` and `courtyard_overlaps` without the
 project inspection. The project, revision and Undo/Redo do not change.
 
