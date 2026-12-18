@@ -472,7 +472,7 @@ and the in-app Assistant do not offer the synchronous command.
 
 In the desktop **Parts Library**, open **Manage**, select a registered native
 folder, and choose **Check library**. The report lists the rule, exact item and
-pad, hole, terminal or symbol contact, measured value, limit and standard clause when present. Hover over a clipped row for its
+pad, fabrication item, hole, terminal or symbol contact, measured value, limit and standard clause when present. Hover over a clipped row for its
 full text. The desktop reads the folder on a worker and uses the same checker
 with default options. **Cancel check** discards the result and stops between
 bounded operations; an OS file read already in progress must return first. A
@@ -587,7 +587,10 @@ footprint, part or symbol reference and a `source` whose `kind` is `document` wi
 `path`, `draft` or `catalog`; a `hole` has its authored index and the surrounding pad `number`; a `contact` also has the symbol `unit`, the shared
 position `at_nm` and the `terminals` there, each with its pin number `terminal`, its
 `name` (or null) and its `electrical_type`),
-the authored pad `occurrences` it involves (`index` and 1-based `ordinal`), the
+the authored pad `occurrences` it involves (`index` and 1-based `ordinal`), any
+protruding `fabrication` items (`kind` is `graphic` or `artwork`; `index` is the
+zero-based position in `graphics` or `artwork`, respectively, counting all purposes;
+for drafts, count outlines or artwork separately in primitive-ID order), the
 `measured` value, the `limit` (`value`, `unit` and `comparator`: `min` for an
 inclusive minimum, `max` for an inclusive maximum or `exclusive_min` for a
 strict minimum) and its `basis`. Units are `count`, `nm` or `per_mille` (thousandths). A
@@ -607,7 +610,7 @@ the `condition` the limit applies to.
 | `hole.annular_ring.non_plated` | A land whose copper contains the centre of a non-plated hole leaves less than 0.150 mm around it (IPC-2221A 2003, 9.1.2, Table 9-2, external unsupported hole). |
 | `pad.paste.area_ratio` | A resolved paste aperture has an area ratio of 0.66 or less, including an explicit paste override or windowed paste opening on either side of a pad (IPC-7525 May 2000, 3.2.1.1). |
 | `footprint.courtyard.missing` | A footprint with pads has no closed, positive-area courtyard outline, whether or not `courtyard_required` is set (IPC-7351 2005, 3.1.5.4). |
-| `footprint.courtyard.enclosure` | A nominal external copper land or fabrication outline protrudes beyond the courtyard (IPC-7351 2005, 3.1.5.4). |
+| `footprint.courtyard.enclosure` | A nominal external copper land or fabrication outline protrudes beyond the courtyard. One finding lists the affected pads and fabrication items with their worst signed margin (IPC-7351 2005, 3.1.5.4). |
 | `pad.silkscreen.overlap` | A nominal solderable land overlaps footprint silkscreen ink on the mounting side (IPC-2221A 2003, 4.6). |
 | `footprint.pin1.missing` | A footprint with at least three pads and a unique pin `1` or `A1` has neither a distinct land shape nor an unambiguous orientation mark (IPC-2221A 2003, 10.2.4). |
 
@@ -644,7 +647,7 @@ outlines the measured margin is an estimate. Silkscreen uses each artwork's
 stroke and fill, and a nominal 0.15 mm stroke where a legacy path or rectangle
 has no authored width. Curved and text strokes use the drawing paths. The
 checker does not use a board's manufacturing expansions. Pin-1 marks are
-inferred from a distinct land shape or a local silkscreen or fabrication mark
+inferred from a distinct mounting land shape (after copper overrides; omitted lands do not establish distinctness) or a local silkscreen or fabrication mark
 nearest to pin 1; this does not recognize a symbol, glyph or annotation as pin
 1 by its spelling.
 

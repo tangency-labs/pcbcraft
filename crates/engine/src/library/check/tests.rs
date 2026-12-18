@@ -196,6 +196,7 @@ fn repeated_pad_three_and_unmapped_terminal_give_two_findings() {
                 source: CaptureSource::Document { path: fixture.footprint_path.clone() },
             },
             occurrences: vec![PadOccurrenceRef { index: 2, ordinal: 1 }, PadOccurrenceRef { index: 3, ordinal: 2 }],
+            fabrication: Vec::new(),
             measured: Quantity { value: 2, unit: Unit::Count },
             limit: Limit { value: 1, unit: Unit::Count, comparator: Comparator::Max },
             basis: Basis::ProjectRule { doc: "docs/libraries/footprint-schema.md", section: "Semantic validation" },
@@ -208,6 +209,7 @@ fn repeated_pad_three_and_unmapped_terminal_give_two_findings() {
             severity: Severity::Error,
             subject: Subject::Terminal { part: record.reference(), package: "main".into(), terminal: "4".into(), source: CaptureSource::Draft },
             occurrences: Vec::new(),
+            fabrication: Vec::new(),
             measured: Quantity { value: 0, unit: Unit::Count },
             limit: Limit { value: 1, unit: Unit::Count, comparator: Comparator::Min },
             basis: Basis::ProjectRule { doc: "docs/libraries/part-schema.md", section: "Package maps" },
@@ -2911,6 +2913,7 @@ fn courtyard_enclosure_is_exact_at_the_boundary() {
     assert_eq!(rules(&report), [RuleId::FootprintCourtyardEnclosure]);
     assert_eq!(report.findings()[0].measured, Quantity { value: -1, unit: Unit::Nm });
     assert!(report.findings()[0].occurrences.is_empty(), "only the fabrication outline protrudes");
+    assert_eq!(report.findings()[0].fabrication, [FabricationRef::Graphic { index: 0 }]);
 
     // Shrink further so pad 2 protrudes outside a shifted courtyard while pad 1 stays inside.
     let mut pad_protrudes = base_item();
@@ -2927,7 +2930,25 @@ fn courtyard_enclosure_is_exact_at_the_boundary() {
     let report = check(&Capture::from_item(&pad_protrudes.snapshot()).unwrap());
     assert_eq!(rules(&report), [RuleId::FootprintCourtyardEnclosure]);
     assert_eq!(report.findings()[0].measured.value, -300_000);
-    assert_eq!(report.findings()[0].occurrences.len(), 1, "only pad 2 protrudes: {:?}", report.findings()[0].occurrences);
+    assert_eq!(report.findings()[0].occurrences, [PadOccurrenceRef { index: 2, ordinal: 1 }]);
+    assert_eq!(report.findings()[0].fabrication, [FabricationRef::Graphic { index: 0 }]);
+
+    let artwork = Artwork {
+        height_min_nm: None,
+        height_max_nm: None,
+        purpose: GraphicPurpose::Fabrication,
+        graphic: Graphic {
+            geometry: Geometry::Line { from: Point { x_nm: 900_000, y_nm: 0 }, to: Point { x_nm: 900_000, y_nm: 100_000 } },
+            stroke_nm: 100_000,
+            fill: Fill::None,
+        },
+    };
+    pad_protrudes.execute(pad_protrudes.revision(), Action::Insert { primitive: Primitive::Artwork { artwork } }).unwrap();
+    let report = check(&Capture::from_item(&pad_protrudes.snapshot()).unwrap());
+    assert_eq!(rules(&report), [RuleId::FootprintCourtyardEnclosure]);
+    assert_eq!(report.findings()[0].measured.value, -400_000);
+    assert_eq!(report.findings()[0].occurrences, [PadOccurrenceRef { index: 2, ordinal: 1 }]);
+    assert_eq!(report.findings()[0].fabrication, [FabricationRef::Graphic { index: 0 }, FabricationRef::Artwork { index: 0 }]);
 
     // A 90-degree rotated courtyard of 800_000 x 1_600_000 encloses the same 1_600_000 x 800_000 bounds cleanly.
     let mut rotated = base_item();
@@ -3098,6 +3119,22 @@ fn pin_one_marker_requires_distinct_land_or_unambiguous_mark_on_multi_pad_footpr
     pad.corner_radius_nm = 0;
     distinct_land.execute(distinct_land.revision(), Action::Replace { object: 1, primitive: Primitive::Pad { pad } }).unwrap();
     assert!(check(&Capture::from_item(&distinct_land.snapshot()).unwrap()).is_clean());
+
+    // Only the resolved mounting face can provide evidence of a distinct land.
+    use crate::board::padstack::{CopperOverride, CopperSelector, PadStack};
+    let overridden = |item: &Item, feature| {
+        let mut item = item.clone();
+        let Some(Primitive::Pad { pad }) = item.objects.get_mut(&1) else { panic!("pad expected") };
+        pad.pad_stack = Some(Box::new(PadStack { copper: vec![CopperOverride { layer: CopperSelector::Mounting, feature }], ..PadStack::default() }));
+        rules(&check(&Capture::from_item(&item).unwrap())).contains(&RuleId::FootprintPin1Missing)
+    };
+    let mounting = |item: &Item| {
+        let Primitive::Pad { pad } = &item.objects[&1] else { panic!("pad expected") };
+        LayerFeature::Shape { land: pad.mounting_land().unwrap() }
+    };
+    assert!(overridden(&distinct_land.snapshot(), mounting(&unmarked.snapshot())));
+    assert!(!overridden(&unmarked.snapshot(), mounting(&distinct_land.snapshot())));
+    assert!(overridden(&distinct_land.snapshot(), LayerFeature::Omitted));
 }
 
 /// Exceeding the native format limits for graphics, artwork or silkscreen is a capture error.
@@ -4185,6 +4222,7 @@ fn differently_named_terminals_on_one_contact_are_a_warning() {
                 source: CaptureSource::Document { path: path.clone() },
             },
             occurrences: Vec::new(),
+            fabrication: Vec::new(),
             measured: Quantity { value: 2, unit: Unit::Count },
             limit: Limit { value: 1, unit: Unit::Count, comparator: Comparator::Max },
             basis: Basis::ProjectRule { doc: "docs/libraries/symbol-schema.md", section: "Identity and ownership" },

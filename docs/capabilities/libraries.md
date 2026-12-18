@@ -193,7 +193,8 @@ rings below the IPC-2221A minimums, resolved paste apertures with an area ratio
 of 0.66 or less (IPC-7525), missing or non-enclosing courtyards, silkscreen over
 mounting lands and missing pin-1 markers, in transported library documents, a
 footprint draft or a part draft. Each finding names its rule, exact subject, authored pad
-occurrences, measured value, limit and basis, with the standard clause for
+occurrences, protruding fabrication rectangle or artwork indices when applicable,
+measured value, limit and basis, with the standard clause for
 measured rules. On desktop, **Check library** in the Parts Library checks the
 selected native folder on a worker. Automation uses headless MCP, including
 read-only sessions and `inspect: false`; the command is not offered through live

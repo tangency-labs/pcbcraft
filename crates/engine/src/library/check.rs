@@ -617,6 +617,14 @@ pub enum Basis {
     },
 }
 
+/// Zero-based position in the footprint's authored graphics or artwork sequence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum FabricationRef {
+    Graphic { index: usize },
+    Artwork { index: usize },
+}
+
 /// One defect with its measured value, limit and basis.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Finding {
@@ -626,6 +634,9 @@ pub struct Finding {
     pub subject: Subject,
     /// Every footprint occurrence involved, in authored order; empty when none exists.
     pub occurrences: Vec<PadOccurrenceRef>,
+    /// Fabrication items outside the courtyard, grouped by authored sequence.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub fabrication: Vec<FabricationRef>,
     pub measured: Quantity,
     pub limit: Limit,
     pub basis: Basis,
@@ -641,7 +652,16 @@ impl Finding {
     /// severity starts as an error and the run sets it from its resolved rule.
     fn measured(rule: RuleId, subject: Subject, value: i64, occurrences: Vec<PadOccurrenceRef>) -> Self {
         let limit = rule.limit();
-        Self { rule, severity: Severity::Error, subject, occurrences, measured: Quantity { value, unit: limit.unit }, limit, basis: rule.basis() }
+        Self {
+            rule,
+            severity: Severity::Error,
+            subject,
+            occurrences,
+            fabrication: Vec::new(),
+            measured: Quantity { value, unit: limit.unit },
+            limit,
+            basis: rule.basis(),
+        }
     }
 }
 
@@ -2462,12 +2482,13 @@ fn offer_footprint_finding(
     rule: RuleId,
     value: i64,
     occurrences: &[PadOccurrenceRef],
+    fabrication: Vec<FabricationRef>,
 ) -> Result<(), CheckError> {
     let key = SubjectKey::Footprint { footprint: &footprint.reference, source: &footprint.source };
-    let bytes = Budget::finding_bytes(&footprint.reference, &footprint.source, None, "", occurrences.len());
+    let bytes = Budget::finding_bytes(&footprint.reference, &footprint.source, None, "", occurrences.len() + fabrication.len());
     listing.offer(rule, key, occurrences.first(), bytes, || {
         let subject = Subject::Footprint { footprint: footprint.reference.clone(), source: footprint.source.clone() };
-        Finding::measured(rule, subject, value, occurrences.to_vec())
+        Finding { fabrication, ..Finding::measured(rule, subject, value, occurrences.to_vec()) }
     })
 }
 
@@ -2477,7 +2498,7 @@ fn courtyard_findings(footprint: &FootprintCapture, work: &mut Budget, listing: 
         if footprint.pads.is_empty() {
             return Ok(());
         }
-        return offer_footprint_finding(footprint, listing, RuleId::FootprintCourtyardMissing, 0, &[]);
+        return offer_footprint_finding(footprint, listing, RuleId::FootprintCourtyardMissing, 0, &[], Vec::new());
     }
     let mut shape_edges = Vec::new();
     for shape in &shapes {
@@ -2515,16 +2536,25 @@ fn courtyard_findings(footprint: &FootprintCapture, work: &mut Budget, listing: 
             worst_margin = Some(worst_margin.map_or(occurrence_margin, |current| current.min(occurrence_margin)));
         }
     }
-    for rect in &footprint.graphics {
+    let mut fabrication = Vec::new();
+    let mut record = |item, margin: f64| {
+        if RuleId::FootprintCourtyardEnclosure.limit().broken_by(margin) {
+            worst_margin = Some(worst_margin.map_or(margin, |current| current.min(margin)));
+            if fabrication.last() != Some(&item) {
+                fabrication.push(item);
+            }
+        }
+    };
+    for (index, rect) in footprint.graphics.iter().enumerate() {
         if rect.purpose == GraphicPurpose::Fabrication && rect.width_nm > 0 && rect.height_nm > 0 {
             let [c0, c1, c2, c3] = rect_corners(rect);
             for (a, b) in [(c0, c1), (c1, c2), (c2, c3), (c3, c0)] {
                 let margin = segment_courtyard_margin(&shapes, &exposed, a, b, work)?;
-                worst_margin = Some(worst_margin.map_or(margin, |current| current.min(margin)));
+                record(FabricationRef::Graphic { index }, margin);
             }
         }
     }
-    for artwork in &footprint.artwork {
+    for (index, artwork) in footprint.artwork.iter().enumerate() {
         if artwork.purpose == GraphicPurpose::Fabrication {
             work.charge(graphic_work(&artwork.graphic.geometry))?;
             let closed = matches!(artwork.graphic.geometry, Geometry::Rectangle { .. } | Geometry::Polyline { closed: true, .. });
@@ -2532,13 +2562,13 @@ fn courtyard_findings(footprint: &FootprintCapture, work: &mut Budget, listing: 
                 if let [only] = path.as_slice() {
                     work.charge(shapes.iter().map(ClosedRegion::scan_units).sum())?;
                     let margin = union_courtyard_margin(&shapes, (only.x_nm as f64, only.y_nm as f64));
-                    worst_margin = Some(worst_margin.map_or(margin, |current| current.min(margin)));
+                    record(FabricationRef::Artwork { index }, margin);
                 }
                 for pair in path.windows(2) {
                     if let [a, b] = pair {
                         let margin =
                             segment_courtyard_margin(&shapes, &exposed, (a.x_nm as f64, a.y_nm as f64), (b.x_nm as f64, b.y_nm as f64), work)?;
-                        worst_margin = Some(worst_margin.map_or(margin, |current| current.min(margin)));
+                        record(FabricationRef::Artwork { index }, margin);
                     }
                 }
                 if closed
@@ -2552,7 +2582,7 @@ fn courtyard_findings(footprint: &FootprintCapture, work: &mut Budget, listing: 
                         (first.x_nm as f64, first.y_nm as f64),
                         work,
                     )?;
-                    worst_margin = Some(worst_margin.map_or(margin, |current| current.min(margin)));
+                    record(FabricationRef::Artwork { index }, margin);
                 }
             }
         }
@@ -2560,7 +2590,7 @@ fn courtyard_findings(footprint: &FootprintCapture, work: &mut Budget, listing: 
     if let Some(margin) = worst_margin {
         let measured = margin.floor() as i64;
         if RuleId::FootprintCourtyardEnclosure.limit().broken_by(margin) {
-            offer_footprint_finding(footprint, listing, RuleId::FootprintCourtyardEnclosure, measured, &protruding_pads)?;
+            offer_footprint_finding(footprint, listing, RuleId::FootprintCourtyardEnclosure, measured, &protruding_pads, fabrication)?;
         }
     }
     Ok(())
@@ -2890,9 +2920,10 @@ fn pin1_findings(footprint: &FootprintCapture, work: &mut Budget, listing: &mut 
     let Some((pin1_pos, pin1)) = find_unique("1").or_else(|| find_unique("A1")) else {
         return Ok(());
     };
-    let pin1_style = (&pin1.pad.shape, pin1.pad.corner_radius_nm);
-    let distinct_land =
-        footprint.pads.iter().enumerate().all(|(pos, pad)| pos == pin1_pos || (&pad.pad.shape, pad.pad.corner_radius_nm) != pin1_style);
+    let style = |pad: &RectPad| pad.mounting_land().map(|land| (land.geometry.shape, land.geometry.corner_radius_nm));
+    let distinct_land = style(&pin1.pad).is_some_and(|pin1_style| {
+        footprint.pads.iter().enumerate().all(|(pos, pad)| pos == pin1_pos || style(&pad.pad).is_some_and(|other| other != pin1_style))
+    });
     if distinct_land {
         return Ok(());
     }
@@ -2966,6 +2997,7 @@ fn pin1_findings(footprint: &FootprintCapture, work: &mut Budget, listing: &mut 
             RuleId::FootprintPin1Missing,
             0,
             &[PadOccurrenceRef { index: pin1.index, ordinal: pin1.ordinal }],
+            Vec::new(),
         )?;
     }
     Ok(())

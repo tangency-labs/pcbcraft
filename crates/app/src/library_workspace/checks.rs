@@ -184,7 +184,7 @@ fn finding_text(finding: &Value) -> String {
         format!("{}/{} r{}", item["library"].as_str().unwrap_or_default(), item["id"].as_str().unwrap_or_default(), item["revision"])
     };
     let text = |field| subject[field].as_str().unwrap_or_default();
-    let target = if subject["kind"] == "hole" {
+    let mut target = if subject["kind"] == "hole" {
         format!("{} · hole {} · pad {}", identity("footprint"), subject["hole"], text("number"))
     } else if subject["footprint"].is_object() {
         subject["number"].as_str().map_or_else(|| identity("footprint"), |number| format!("{} · pad {number}", identity("footprint")))
@@ -207,6 +207,15 @@ fn finding_text(finding: &Value) -> String {
         let pad_or_terminal = subject["terminal"].as_str().map_or_else(|| format!("pad {}", text("number")), |n| format!("terminal {n}"));
         format!("{} · {} · {}", identity("part"), text("package"), pad_or_terminal)
     };
+    if finding["rule"] == "footprint.courtyard.enclosure" {
+        use std::fmt::Write as _;
+        for pad in finding["occurrences"].as_array().into_iter().flatten() {
+            let _ = write!(target, " · pad index {}", pad["index"]);
+        }
+        for item in finding["fabrication"].as_array().into_iter().flatten() {
+            let _ = write!(target, " · fabrication {} index {}", item["kind"].as_str().unwrap_or_default(), item["index"]);
+        }
+    }
     let comparator = match finding["limit"]["comparator"].as_str().unwrap_or_default() {
         "exclusive_min" => ">",
         other => other,
@@ -466,13 +475,18 @@ mod tests {
         );
         let courtyard = json!({
             "rule": "footprint.courtyard.enclosure",
+            "occurrences": [{"index":2,"ordinal":1}],
+            "fabrication": [{"kind":"graphic","index":0},{"kind":"artwork","index":4}],
             "severity": "warning",
             "subject": {"kind":"footprint","footprint":fp,"source":src},
             "measured": {"value":-1,"unit":"nm"},
             "limit": {"value":0,"unit":"nm","comparator":"min"},
             "basis": {"kind":"standard","doc":"IPC-7351","edition":"2005","clause":"3.1.5.4"}
         });
-        assert_eq!(finding_text(&courtyard), "warning · footprint.courtyard.enclosure: acme/fp r1 (-0.000001 mm, min 0.000 mm · IPC-7351 3.1.5.4)");
+        assert_eq!(
+            finding_text(&courtyard),
+            "warning · footprint.courtyard.enclosure: acme/fp r1 · pad index 2 · fabrication graphic index 0 · fabrication artwork index 4 (-0.000001 mm, min 0.000 mm · IPC-7351 3.1.5.4)"
+        );
         let paste = json!({
             "rule": "pad.paste.area_ratio",
             "severity": "warning",
