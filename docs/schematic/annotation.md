@@ -111,16 +111,18 @@ to `true`). This leaves every non-duplicate reference unchanged.
 `reset_duplicates` cannot be combined with `renumber_unlocked`.
 
 In each duplicate group intersecting the scope, one part keeps the displayed
-reference and the remaining parts receive the lowest free references with the
-same prefix, counting from 1 or the sheet's `start`, in the chosen order and
-anchor, with the sheet's `suffix`. A locked
-part keeps the reference; if none is locked (and none is fixed outside a
+reference. The planner assigns the remaining parts new references in the
+chosen order using the selected anchor. Each new reference uses the prefix
+from the part's definition rather than from the duplicated reference. The
+planner picks the lowest free number starting at 1 or the sheet's `start`
+and appends the sheet's `suffix`.
+
+A locked part keeps the reference; if none is locked (and none is fixed outside a
 narrower scope), the first part in the chosen annotation order keeps it. A
 group with two or more locked parts reports `duplicate_locked_reference` with
 all claimants. Like any preview error, it blocks **Annotate** for the whole
 preview, so no group is repaired until all but one of those parts are unlocked.
-Multi-unit
-physical parts move as a whole (one rename per part, never per unit).
+Multi-unit physical parts move as a whole (one rename per part, never per unit).
 
 **Reset duplicates only** lists conflicts outside the selected scope even if
 no renames are proposed, but never proposes edits outside it. A part
