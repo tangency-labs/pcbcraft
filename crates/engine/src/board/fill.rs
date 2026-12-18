@@ -809,6 +809,31 @@ pub(in crate::board) fn compute_cancellable(
     Ok(Arc::new(fill))
 }
 
+/// Reuse the displayed pour during a drag. Object indices and roots refer to the new pose,
+/// so rebuild contacts rather than inheriting any old pad or carried-track connections.
+pub(super) fn preview_copper(view: BoardView<'_>, ready: &Fill) -> Result<Copper, String> {
+    let (geometry, copper, members) = BoardGeometry::try_with_physical_islands(view)?;
+    // Direct pad contacts need no persistent zone-net lookup on a zero-zone fill.
+    let membership = if ready.zones.is_empty() { BTreeMap::new() } else { persistent_memberships(view)? };
+    let mut fill = Fill { board: view.target, zones: ready.zones.clone(), problems: Vec::new(), copper, members, island_components: Vec::new() };
+    for zone in &mut fill.zones {
+        for island in &mut zone.islands {
+            island.contacts.clear();
+            for (node, object) in geometry.items.iter().enumerate() {
+                if let [net] = geometry.fill_intended_nets(node)
+                    && membership.get(net) == Some(&Some(zone.net))
+                    && object.layers.contains(&zone.layer)
+                    && island_contacts_copper(&island.region, object)?
+                {
+                    island.contacts.push(node);
+                }
+            }
+        }
+    }
+    join_contacts(&geometry.members, |node| geometry.items[node].island, &mut fill, None)?;
+    Ok(fill.copper)
+}
+
 /// Merge physical roots through actual retained fill regions, including overlaps between
 /// zones. Each region is its own node; sharing a zone UUID alone never joins disconnected islands.
 fn join_contacts(members: &[Vec<usize>], island_of: impl Fn(usize) -> usize, fill: &mut Fill, canceled: Option<&AtomicBool>) -> Result<(), String> {

@@ -1848,8 +1848,10 @@ fn a_net_eco_local_split_short_and_disconnected_control() {
 }
 
 /// Check that existing contracts differ from the retained base only in the compatibility
-/// cases below, including the additive `segment_widths_nm` guard on `pcb.add_tracks`. The
-/// fixture starts at the `076617f63e8d` pre-relations snapshot and includes the API version 2
+/// cases below, including optional net-class clearances. For `pcb.add_tracks`, allow the
+/// `segment_widths_nm` guard and the optional `remove_loops`, `remove_vias` and `dry_run`
+/// booleans, but no other parameter drift.
+/// The fixture starts at the `076617f63e8d` pre-relations snapshot and includes the API version 2
 /// update and `annotate.preview.options`. The zone layer selectors (#1062) raise the version to 3.
 #[test]
 fn a_eco_compat_exact_base_command_contracts() {
@@ -1919,10 +1921,11 @@ fn a_eco_compat_exact_base_command_contracts() {
                 assert!(props.remove("confirm_remaps").is_some());
             }
             board::track::ADD_TRACKS => {
-                assert!(props.remove("remove_loops").is_some());
+                for flag in ["remove_loops", "remove_vias", "dry_run"] {
+                    assert_eq!(props.remove(flag), Some(json!({"type": "boolean"})), "{flag}");
+                }
                 // The optional corner radius of a new route (#910).
                 assert_eq!(props.remove("corner_radius_nm"), Some(json!({"type": "integer", "minimum": 1, "maximum": 100_000_000})));
-                assert!(props.remove("dry_run").is_some());
             }
             board::clipboard::COPY | board::clipboard::CUT | board::clipboard::DELETE | board::movement::MOVE_ITEMS => {
                 assert!(props["items"]["properties"].as_object_mut().unwrap().remove("arcs").is_some());
@@ -1949,6 +1952,7 @@ fn a_eco_compat_exact_base_command_contracts() {
                 assert!(props.remove("parallel_runs").is_some());
             }
             board::fabrication::EXPORT_FABRICATION => {
+                assert!(props.remove("variant").is_some());
                 assert!(props.remove("recipe").is_some());
                 // The optional bare-board test netlist (#1425) adds one switch to the export settings.
                 let configuration = props["configuration"]["oneOf"][1]["properties"].as_object_mut().unwrap();
@@ -1962,12 +1966,19 @@ fn a_eco_compat_exact_base_command_contracts() {
                 let content = props["content"]["oneOf"][1]["properties"].as_object_mut().unwrap();
                 assert_eq!(content.remove("test_netlist"), Some(json!({"type": "boolean"})));
             }
-            // Optional solder mask entries added to the shared stackup schema (#907). Reference
+            // Optional solder mask entries added to the shared stackup schema (#907) and optional
+            // silkscreen text_readability added to the shared silkscreen schema (#1274). Reference
             // intent ships as optional ECO inputs on the two setup commands.
             board::identity::CREATE_BOARD | crate::INITIALIZE_BOARD_SETUP => {
                 let stackup = props["setup"]["properties"]["stackup"]["properties"].as_object_mut().unwrap();
                 assert!(stackup.remove("front_solder_mask").is_some());
                 assert!(stackup.remove("back_solder_mask").is_some());
+                let silkscreen = props["silkscreen"]["properties"].as_object_mut().unwrap();
+                assert_eq!(
+                    silkscreen.remove("text_readability"),
+                    Some(json!({"type": "string", "enum": ["off", "bottom_or_right", "bottom_or_left"], "default": "off"})),
+                    "{name}"
+                );
             }
             crate::PREVIEW_BOARD_SETUP | crate::SET_BOARD_SETUP => {
                 assert!(props.remove("reference_intent").is_some());
@@ -1975,6 +1986,20 @@ fn a_eco_compat_exact_base_command_contracts() {
                 let stackup = props["setup"]["properties"]["stackup"]["properties"].as_object_mut().unwrap();
                 assert!(stackup.remove("front_solder_mask").is_some());
                 assert!(stackup.remove("back_solder_mask").is_some());
+                let silkscreen = props["silkscreen"]["properties"].as_object_mut().unwrap();
+                assert_eq!(
+                    silkscreen.remove("text_readability"),
+                    Some(json!({"type": "string", "enum": ["off", "bottom_or_right", "bottom_or_left"], "default": "off"})),
+                    "{name}"
+                );
+            }
+            crate::SET_SILKSCREEN => {
+                let settings = props["settings"]["properties"].as_object_mut().unwrap();
+                assert_eq!(
+                    settings.remove("text_readability"),
+                    Some(json!({"type": "string", "enum": ["off", "bottom_or_right", "bottom_or_left"], "default": "off"})),
+                    "{name}"
+                );
             }
             board::arc::SET_ARCS => {
                 // Inspection-only arc fields are accepted and ignored on replacement (#925). The
@@ -2041,6 +2066,7 @@ fn a_eco_compat_exact_base_command_contracts() {
             }
             // Optional zone connection settings of a net class (#304).
             crate::net_classes::CREATE | crate::net_classes::UPDATE => {
+                assert!(props.remove("clearance_to").is_some());
                 let length = json!({"type": "integer", "minimum": 10_000, "maximum": 10_000_000});
                 let thermal = json!({
                     "type": "object",

@@ -511,6 +511,16 @@ fn stage_snapshot(dir: &Path, base: &Documents, packed: &[u8]) -> Result<(tempfi
     let metadata = frame(&serde_json::to_vec(&header).map_err(|e| e.to_string())?)?;
     staged.write_all(MAGIC).and_then(|()| staged.write_all(&metadata)).and_then(|()| staged.write_all(packed)).map_err(|e| e.to_string())?;
     let size = MAGIC.len().saturating_add(metadata.len()).saturating_add(packed.len());
+    // Load the actual staged envelope through the restart decoder before replacing the
+    // last usable pair. Even a well-formed archive may describe the wrong project.
+    let bytes = read_bounded(staged.path(), MAX_ARCHIVE_BYTES + SNAPSHOT_OVERHEAD_BYTES)?;
+    if bytes.len() != size || !bytes.ends_with(packed) {
+        return Err("The staged recovery archive differs from the one written.".to_owned());
+    }
+    let (loaded, documents) = decode_snapshot(&bytes)?;
+    if loaded.generation != header.generation || &documents != base {
+        return Err("The staged recovery snapshot does not match the intended state.".to_owned());
+    }
     Ok((staged, header, u64::try_from(size).unwrap_or(u64::MAX)))
 }
 

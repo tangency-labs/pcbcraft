@@ -148,7 +148,7 @@ fn reference_format_preserves_a_board_local_windowed_paste_override() {
     let mut ambiguous = combined.clone();
     ambiguous.insert(path, serde_json::to_vec(&combined_doc).unwrap());
     assert!(
-        decode_documents(&ambiguous).unwrap_err().contains("reference_intent requires board format 83, 84, 85, 86, 87, 88, 89, 90, 91, 92 or 93")
+        decode_documents(&ambiguous).unwrap_err().contains("reference_intent requires board format 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93 or 94")
     );
     combined_doc.as_object_mut().unwrap().remove("reference_intent");
     assert_eq!(combined_doc, stock_doc);

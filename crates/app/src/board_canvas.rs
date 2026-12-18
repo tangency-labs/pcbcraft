@@ -211,6 +211,8 @@ pub(super) struct Overlays<'a> {
     pub(super) counterparts: &'a [pcbcraft_engine::board::correspondence::Source],
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) reference: Option<crate::board_reference_check::Location>,
+    /// The new routes of an open Straighten Tracks review.
+    pub(super) straighten: Option<&'a crate::board_straighten::Edit>,
     /// Changes since an earlier version of the board.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) compare: Option<crate::board_compare::Overlay>,
@@ -882,15 +884,19 @@ pub(super) fn show(
     let ratsnest = state.ratsnest(project, source);
     let requested = std::mem::take(&mut state.net_highlight_requested) && enabled;
     let palette = appearance.net_palette(project.target, state.net_colors_visible());
-    // The per-net ratsnest filter resolves each airwire's persistent net through these IDs.
-    let filter_airwires = ratsnest.is_some() && !state.ratsnest_nets.is_default();
+    // Per-net and per-class ratsnest filters and class colours resolve each airwire's persistent net.
+    let style_airwires = ratsnest.is_some() && (!state.ratsnest_nets.is_default() || !state.ratsnest_classes.is_default());
+    let live_routing = ratsnest.is_some() && state.tracks.routing();
+    let live_moving = ratsnest.is_some() && (state.draft.is_some() || out.edit.is_some());
     let connectivity = (!state.hidden_layers.contains(crate::editor_view::NET_NAMES_KEY)
         || requested
         || palette.is_some()
-        || filter_airwires
+        || style_airwires
+        || live_routing
+        || live_moving
         || highlighted_net.is_some()
         || state.tracks.route_contact().is_some())
-    .then(|| state.copper_connectivity(project, source, palette.is_some() || filter_airwires))
+    .then(|| state.copper_connectivity(project, source, palette.is_some() || style_airwires))
     .transpose();
     let connectivity = match connectivity {
         Ok(value) => value,
@@ -959,7 +965,7 @@ pub(super) fn show(
     let selected_reference = out.reference_pick.clone().or_else(|| out.selection.is_none().then(|| state.reference.selected.clone()).flatten());
     // Without IDs every net is unknown, which hides airwires only while the view shows chosen nets.
     let airwire_nets = match (&ratsnest, &connectivity) {
-        (Some(ratsnest), Some(connectivity)) if filter_airwires => Some(state.airwire_nets.get(ratsnest, connectivity)),
+        (Some(ratsnest), Some(connectivity)) if style_airwires => Some(state.airwire_nets.get(ratsnest, connectivity)),
         _ => None,
     };
     let inspected_pads = crate::inspection_selection::pad_numbers(project.target, inspection.iter().chain(overlays.counterparts));
@@ -1019,28 +1025,152 @@ pub(super) fn show(
     {
         let draft = shown.and_then(|draft| footprints.iter().find(|footprint| footprint.id == draft.footprint).map(|footprint| (draft, footprint)));
         let overlay = !state.hidden_layers.contains(crate::editor_view::RATSNEST_KEY);
+        let catalog = project.net_classes();
+        let has_class_style = !state.ratsnest_classes.is_default();
+        let has_class_filter = state.ratsnest_classes.has_hidden_filter();
+        let mut class_cache = BTreeMap::<uuid::Uuid, Vec<uuid::Uuid>>::new();
+        // Selected references always draw their own footprint's airwires even when hidden or when
+        // the Ratsnest overlay is off, so live preview builds must not skip those nets.
+        let selected_reference_nets: Option<Option<BTreeSet<usize>>> = selected_reference.as_deref().map(|ref_id| {
+            footprints.iter().find(|fp| fp.id == ref_id).map(|ref_fp| {
+                let mut nets = BTreeSet::new();
+                nets.extend(ref_fp.pads.iter().filter_map(|pad| pad.net_membership));
+                if let Some(conn) = connectivity.as_deref() {
+                    nets.extend(ref_fp.pads.iter().filter_map(|pad| conn.pad_membership(ref_id, &pad.number)));
+                }
+                nets.extend(ratsnest.lines.iter().filter(|line| line.from.footprint == ref_id || line.to.footprint == ref_id).map(|line| line.net));
+                nets
+            })
+        });
+        let net_needs_live_build = |net_idx: usize,
+                                    ratsnest_nets: &crate::editor_view::RatsnestNets,
+                                    ratsnest_classes: &crate::editor_view::RatsnestClasses,
+                                    class_cache: &mut BTreeMap<uuid::Uuid, Vec<uuid::Uuid>>|
+         -> bool {
+            let needed_by_selected = match &selected_reference_nets {
+                None => false,
+                Some(Some(nets)) => nets.contains(&net_idx),
+                Some(None) => true,
+            };
+            if needed_by_selected {
+                return true;
+            }
+            if !overlay {
+                return false;
+            }
+            if !style_airwires {
+                return true;
+            }
+            let net_id = connectivity.as_deref().and_then(|conn| conn.membership_net(net_idx));
+            if ratsnest_nets.hides(net_id) {
+                return false;
+            }
+            if has_class_filter {
+                let classes = net_id.map(|id| class_cache.entry(id).or_insert_with(|| project.net_class_ids(id)).as_slice()).unwrap_or(&[]);
+                if ratsnest_classes.hides(classes) {
+                    return false;
+                }
+            }
+            true
+        };
+
+        // Build live airwire overrides when routing a track or dragging a footprint so MST
+        // topology updates immediately before the edit is committed. Only substitute live route
+        // airwires when the track painter will actually paint the draft on this frame.
+        let route_draft_visible = route.consumed && state.tracks.route_draft_visible(&response);
+        let live_route_lines = if route_draft_visible && let (Some(preview), Some(conn)) = (state.tracks.live_route_preview(), connectivity.as_ref())
+        {
+            // Opposite-side pads can share a centre. Keep the layer-aware snap's identity.
+            let routed_net = match state.tracks.route_contact() {
+                Some(crate::board_appearance::RouteContact::Copper(id)) => conn.copper_membership(id),
+                Some(crate::board_appearance::RouteContact::Pad { membership, footprint, number, .. }) => {
+                    membership.or_else(|| conn.pad_membership(footprint, number))
+                }
+                None => None,
+            };
+            routed_net
+                .filter(|&net_idx| net_needs_live_build(net_idx, &state.ratsnest_nets, &state.ratsnest_classes, &mut class_cache))
+                .and_then(|net_idx| state.live_ratsnest_cache.route_lines(project, source, conn, net_idx, preview).map(|lines| (net_idx, lines)))
+        } else {
+            state.live_ratsnest_cache.clear_route();
+            None
+        };
+
+        let live_move_lines = if let Some((draft, footprint)) = draft {
+            let affected_nets = state.live_ratsnest_cache.move_affected_nets(project, source, connectivity.as_ref(), footprint, draft, ratsnest);
+            let visible_nets: Vec<usize> = affected_nets
+                .iter()
+                .copied()
+                .filter(|&net_idx| net_needs_live_build(net_idx, &state.ratsnest_nets, &state.ratsnest_classes, &mut class_cache))
+                .collect();
+            if visible_nets.is_empty() {
+                None
+            } else {
+                state
+                    .live_ratsnest_cache
+                    .move_lines(project, source, connectivity.as_ref(), &footprint.id, draft, &visible_nets)
+                    .map(|lines| (visible_nets, lines))
+            }
+        } else {
+            state.live_ratsnest_cache.clear_move();
+            None
+        };
+
+        let mut paint_line =
+            |line: &pcbcraft_engine::board::ratsnest::Airwire, net_id: Option<uuid::Uuid>, transform_draft: bool, emphasized: bool| {
+                let selected = airwire_selected(line, selected_reference.as_deref());
+                let classes = if has_class_style {
+                    net_id.map(|id| class_cache.entry(id).or_insert_with(|| project.net_class_ids(id)).as_slice()).unwrap_or(&[])
+                } else {
+                    &[]
+                };
+                let hidden = || style_airwires && (state.ratsnest_nets.hides(net_id) || (has_class_filter && state.ratsnest_classes.hides(classes)));
+                if !airwire_drawn(overlay, selected, hidden) {
+                    return;
+                }
+                let at = |endpoint: &pcbcraft_engine::board::ratsnest::Endpoint| {
+                    let point = match draft {
+                        Some((draft, footprint)) if transform_draft && endpoint.footprint == footprint.id => {
+                            preview_point(endpoint.position, footprint.position, footprint.rotation, footprint.bottom, draft)
+                        }
+                        _ => endpoint.position,
+                    };
+                    camera.screen(point, rect)
+                };
+                if selected {
+                    let painter = if drag_ends.is_some() { &context } else { &p };
+                    board::selected_airwire(painter, at(&line.from), at(&line.to));
+                } else {
+                    let class_color = if has_class_style { state.ratsnest_classes.color(classes, catalog) } else { None };
+                    let painter = if emphasized { &p } else { &context };
+                    board::airwire_with_color(painter, at(&line.from), at(&line.to), class_color);
+                }
+            };
+
         for (index, line) in ratsnest.lines.iter().enumerate() {
-            let selected = airwire_selected(line, selected_reference.as_deref());
-            let hidden = || filter_airwires && state.ratsnest_nets.hides(airwire_nets.as_ref().and_then(|nets| nets.get(index).copied().flatten()));
-            if !airwire_drawn(overlay, selected, hidden) {
+            if live_route_lines.as_ref().is_some_and(|(net_idx, _)| line.net == *net_idx) {
                 continue;
             }
-            let at = |endpoint: &pcbcraft_engine::board::ratsnest::Endpoint| {
-                let point = match draft {
-                    Some((draft, footprint)) if endpoint.footprint == footprint.id => {
-                        preview_point(endpoint.position, footprint.position, footprint.rotation, footprint.bottom, draft)
-                    }
-                    _ => endpoint.position,
-                };
-                camera.screen(point, rect)
-            };
-            if selected {
-                let painter = if drag_ends.is_some() { &context } else { &p };
-                board::selected_airwire(painter, at(&line.from), at(&line.to));
-            } else {
-                board::airwire(&context, at(&line.from), at(&line.to));
+            if live_move_lines.as_ref().is_some_and(|(nets, _)| nets.binary_search(&line.net).is_ok()) {
+                continue;
+            }
+            let net_id = airwire_nets.as_ref().and_then(|nets| nets.get(index).copied().flatten());
+            paint_line(line, net_id, live_move_lines.is_none(), false);
+        }
+        if let Some((_, lines)) = &live_route_lines {
+            for line in lines.iter() {
+                let net_id = connectivity.as_deref().and_then(|conn| conn.airwire_net(line));
+                paint_line(line, net_id, false, true);
             }
         }
+        if let Some((_, lines)) = &live_move_lines {
+            for line in lines.iter() {
+                let net_id = connectivity.as_deref().and_then(|conn| conn.airwire_net(line));
+                paint_line(line, net_id, false, false);
+            }
+        }
+    } else {
+        state.live_ratsnest_cache.clear();
     }
     let (mut openings, mut slots) = (Vec::new(), Vec::new());
     let marquee = state.box_drag.as_ref().and_then(|drag| {
@@ -1057,7 +1187,9 @@ pub(super) fn show(
         let reference = state.reference_drag.as_ref().or(out.reference_edit.as_ref()).filter(|draft| draft.footprint == footprint.id);
         let mut footprint = std::borrow::Cow::Borrowed(footprint);
         if let Some(draft) = pose {
-            preview(footprint.to_mut(), draft, project.setup());
+            let footprint = footprint.to_mut();
+            preview(footprint, draft, project.setup());
+            refresh_preview_readability(footprint, project, reference.is_none());
         }
         if let Some(draft) = reference {
             let footprint = footprint.to_mut();
@@ -1077,7 +1209,7 @@ pub(super) fn show(
         } else {
             (projected_pads, projected_graphics, projected_bounds)
         };
-        let editor_label = editor_reference(&footprint, camera, rect);
+        let editor_label = editor_reference(&footprint, camera, rect, project.silkscreen().text_readability);
         let label_visible = rect.intersects(bounds)
             || if footprint.physical_reference {
                 graphics.iter().any(|graphic| graphic.reference && rect.intersects(graphic.bounds()))
@@ -1109,7 +1241,7 @@ pub(super) fn show(
             }
         }
         let reference_overview = if pose.is_none() && reference.is_none() {
-            overview_reference(&p, &footprint, &graphics, camera, selected_footprint || emphasized)
+            overview_reference(&p, &footprint, &graphics, camera, selected_footprint || emphasized, project.silkscreen().text_readability)
         } else {
             None
         };
@@ -1144,6 +1276,9 @@ pub(super) fn show(
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(location) = overlays.reference {
         paint_reference_location(&p, camera, rect, project, location);
+    }
+    if let Some(review) = overlays.straighten {
+        review.paint_canvas(&p, rect, camera, &state.hidden_layers);
     }
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(compare) = &overlays.compare {
@@ -1231,7 +1366,7 @@ pub(super) fn show(
                     pointer,
                     (&state.hidden_layers, &colors),
                     state.active_layer.as_deref(),
-                    (&*connectivity, drawn, &state.ratsnest_nets),
+                    (&*connectivity, drawn, &state.ratsnest_nets, &state.ratsnest_classes),
                 );
                 state.ratsnest_menu = target.map(|target| (source, target));
             }
@@ -1282,7 +1417,7 @@ pub(super) fn show(
             if let Some((owner, target)) = &state.ratsnest_menu
                 && *owner == source
             {
-                ratsnest_change = ratsnest_menu(ui, source.view(), target, &state.ratsnest_nets);
+                ratsnest_change = ratsnest_menu(ui, source.view(), target, &state.ratsnest_nets, &state.ratsnest_classes);
                 if ratsnest_change.is_some() {
                     return;
                 }
@@ -1331,8 +1466,14 @@ pub(super) fn show(
         });
         // The same view-local handler as the Net Inspector and `view.set_ratsnest_net`.
         if let Some(change) = ratsnest_change {
+            let show_all = matches!(change, crate::editor_view::RatsnestChange::All);
             match state.ratsnest_nets.apply(change) {
-                Ok(_) => out.clears_message = Some(source),
+                Ok(_) => {
+                    if show_all {
+                        state.ratsnest_classes.show_all();
+                    }
+                    out.clears_message = Some(source);
+                }
                 Err(error) => out.error = Some((source, error)),
             }
         }
@@ -1363,6 +1504,7 @@ fn overview_reference(
     graphics: &[board::GraphicDrawing],
     camera: &Camera,
     emphasized: bool,
+    readability: pcbcraft_engine::board::silkscreen::TextReadability,
 ) -> Option<egui::Shape> {
     let appearance = &footprint.reference_appearance;
     let height = camera.unit_step() * appearance.size.height_nm as f32 / pcbcraft_engine::schematic::GRID_NM as f32;
@@ -1382,12 +1524,26 @@ fn overview_reference(
     let bounds = lettering.fold(first.bounds(), |bounds, graphic| bounds.union(graphic.bounds()));
     let base = first.color.unwrap_or_else(|| board::graphic_color(first.style));
     let color = base;
-    let view_rotation = f32::from(footprint.rotation) * if camera.mirrored() { 1. } else { -1. };
-    let angle = (view_rotation - f32::from(appearance.rotation)).to_radians();
+    let angle = overview_reference_angle(footprint.rotation, camera.mirrored(), appearance.rotation, footprint.bottom, readability);
     let font = egui::FontId::monospace(height.round().max(5.));
     let galley = pcbcraft_chrome::canvas_text::layout_no_wrap(painter, appearance.text.clone(), font, color);
     let at = bounds.center() - galley.rect.center().to_vec2();
     Some(egui::epaint::TextShape::new(at, galley, color).with_angle_and_anchor(angle, egui::Align2::CENTER_CENTER).into())
+}
+
+/// Screen angle (radians, egui clockwise) of overview reference text: the part's turn as seen
+/// through the camera, less the text's local turn, plus a half turn when the board's text
+/// readability setting flips this designator, exactly as Gerber and assembly drawings do.
+fn overview_reference_angle(
+    footprint_rotation: u16,
+    mirrored: bool,
+    local_rotation: u16,
+    bottom: bool,
+    readability: pcbcraft_engine::board::silkscreen::TextReadability,
+) -> f32 {
+    let view_rotation = f32::from(footprint_rotation) * if mirrored { 1. } else { -1. };
+    let flip = if readability.flips_footprint_text(footprint_rotation, bottom, local_rotation) { 180. } else { 0. };
+    (view_rotation - f32::from(local_rotation) + flip).to_radians()
 }
 
 /// Preview a new group using engine-resolved geometry. Until a click commits, cancellation,
@@ -1467,6 +1623,7 @@ fn place_group(
             }
             footprint.position = transform(footprint.position);
             footprint.rotation = placement.rotation;
+            refresh_preview_readability(&mut footprint, board, true);
             let (mut pads, graphics) = drawing(&footprint, camera, response.rect, visible, &colors);
             if state.hidden_layers.contains(crate::editor_view::NET_NAMES_KEY) {
                 for pad in &mut pads {
@@ -1481,7 +1638,7 @@ fn place_group(
                 ui.painter(),
                 &pads,
                 &graphics,
-                editor_reference(&footprint, camera, response.rect),
+                editor_reference(&footprint, camera, response.rect, board.silkscreen().text_readability),
                 camera.screen(footprint.position, response.rect),
                 color,
                 true,
@@ -1666,6 +1823,7 @@ pub(super) struct RatsnestTarget {
     pub(super) net: uuid::Uuid,
     /// The accepted net name shown in the menu rows.
     pub(super) name: String,
+    class_ids: Vec<uuid::Uuid>,
 }
 
 /// How close, in screen points, a right click must be to an airwire to pick its net.
@@ -1718,12 +1876,18 @@ fn ratsnest_target(
     pointer: Pos2,
     layers: (&BTreeSet<String>, &FootprintColors),
     active: Option<&str>,
-    (connectivity, drawn, filter): (&crate::board_appearance::Connectivity, DrawnAirwires<'_>, &crate::editor_view::RatsnestNets),
+    (connectivity, drawn, filter, classes): (
+        &crate::board_appearance::Connectivity,
+        DrawnAirwires<'_>,
+        &crate::editor_view::RatsnestNets,
+        &crate::editor_view::RatsnestClasses,
+    ),
 ) -> Option<RatsnestTarget> {
     let pad = crate::inspection_selection::pads_at(project, footprints, bounds, camera, rect, pointer, layers).find_map(|pad| {
         let address = pad.inspect();
         connectivity.pad_identity(address["footprint"].as_str()?, address["pad"].as_str()?)
     });
+    let mut class_hidden = classes.net_filter(project);
     let (net, membership) = pad
         .or_else(|| {
             crate::board_tracks::copper_choices(pointer, camera, rect, project, layers.0, crate::board_tracks::Kinds::ALL, active)
@@ -1734,7 +1898,12 @@ fn ratsnest_target(
                 .ratsnest?
                 .lines
                 .iter()
-                .filter(|line| airwire_drawn(drawn.overlay, airwire_selected(line, drawn.selected), || filter.hides(connectivity.airwire_net(line))))
+                .filter(|line| {
+                    airwire_drawn(drawn.overlay, airwire_selected(line, drawn.selected), || {
+                        let net = connectivity.airwire_net(line);
+                        filter.hides(net) || class_hidden(net)
+                    })
+                })
                 .map(|line| (segment_distance(pointer, camera.screen(line.from.position, rect), camera.screen(line.to.position, rect)), line))
                 .filter(|(distance, _)| *distance <= AIRWIRE_PICK_PX)
                 // An airwire without a net identity offers no actions, so it never shadows a
@@ -1744,37 +1913,47 @@ fn ratsnest_target(
                 .map(|(_, identity)| identity)
         })?;
     let name = project.net_membership_name(membership).unwrap_or_else(|| crate::board_appearance::unnamed_net(net));
-    Some(RatsnestTarget { net, name })
+    Some(RatsnestTarget { net, name, class_ids: project.net_class_ids(net) })
 }
 
 /// Offer hide or show, show-only and show-all for one net, with stable live handles under
-/// `canvas_menu:{view}:board:ratsnest:*`. Returns the chosen change; the caller applies it.
+/// `canvas_menu:{view}:board:ratsnest:*`. If a class filter blocks the net, explain why
+/// and offer only the global reset. Returns the chosen change; the caller applies it.
 fn ratsnest_menu(
     ui: &mut Ui,
     view: crate::ViewId,
     target: &RatsnestTarget,
     filter: &crate::editor_view::RatsnestNets,
+    classes: &crate::editor_view::RatsnestClasses,
 ) -> Option<crate::editor_view::RatsnestChange> {
     use crate::editor_view::RatsnestChange;
     use pcbcraft_chrome::menu::MenuItem;
-    let hidden = filter.hides(Some(target.net));
-    let (label, handle, change) = if hidden {
-        (format!("Show ratsnest for {}", target.name), "show", RatsnestChange::Show(target.net))
-    } else {
-        (format!("Hide ratsnest for {}", target.name), "hide", RatsnestChange::Hide(target.net))
-    };
     let scope = format!("canvas_menu:{}:board:ratsnest", view.0);
-    let toggle = format!("{scope}:{handle}");
-    if MenuItem::new(&label).named(&toggle).show(ui) {
-        return Some(change);
-    }
-    let only = format!("Show only ratsnest for {}", target.name);
-    let only_handle = format!("{scope}:only");
-    if MenuItem::new(&only).named(&only_handle).show(ui) {
-        return Some(RatsnestChange::Only(target.net));
+    if classes.hides(&target.class_ids) {
+        MenuItem::new(&format!("Ratsnest for {} hidden by class filter", target.name)).enabled(false).show(ui);
+    } else {
+        let hidden = filter.hides(Some(target.net));
+        let (label, handle, change) = if hidden {
+            (format!("Show ratsnest for {}", target.name), "show", RatsnestChange::Show(target.net))
+        } else {
+            (format!("Hide ratsnest for {}", target.name), "hide", RatsnestChange::Hide(target.net))
+        };
+        let toggle = format!("{scope}:{handle}");
+        if MenuItem::new(&label).named(&toggle).show(ui) {
+            return Some(change);
+        }
+        let only = format!("Show only ratsnest for {}", target.name);
+        let only_handle = format!("{scope}:only");
+        if MenuItem::new(&only).named(&only_handle).show(ui) {
+            return Some(RatsnestChange::Only(target.net));
+        }
     }
     let all_handle = format!("{scope}:all");
-    MenuItem::new("Show all ratsnest").named(&all_handle).enabled(!filter.is_default()).show(ui).then_some(RatsnestChange::All)
+    MenuItem::new("Show all ratsnest")
+        .named(&all_handle)
+        .enabled(!filter.is_default() || classes.has_hidden_filter())
+        .show(ui)
+        .then_some(RatsnestChange::All)
 }
 
 enum Pick {
@@ -1860,7 +2039,7 @@ fn reference_bounds(
 ) -> Rect {
     if !footprint.physical_reference {
         return if bounds.is_finite() {
-            board::footprint_reference_bounds(painter, bounds, editor_reference(footprint, camera, rect))
+            board::footprint_reference_bounds(painter, bounds, editor_reference(footprint, camera, rect, project.silkscreen().text_readability))
         } else {
             Rect::NOTHING
         };
@@ -1910,12 +2089,24 @@ fn reference_shift(footprint: &FootprintView<'_>, camera: &Camera, rect: Rect) -
 /// Its painter, hit bounds and visibility cull all take this value, so they agree at every zoom.
 /// Footprints with generated silkscreen lettering get empty text: their physical lettering is
 /// the visible reference and the editor label is not painted.
-fn editor_reference<'a>(footprint: &'a FootprintView<'_>, camera: &Camera, rect: Rect) -> board::EditorReference<'a> {
+fn editor_reference<'a>(
+    footprint: &'a FootprintView<'_>,
+    camera: &Camera,
+    rect: Rect,
+    readability: pcbcraft_engine::board::silkscreen::TextReadability,
+) -> board::EditorReference<'a> {
     let px_per_mm = camera.unit_step() * 1_000_000.0 / pcbcraft_engine::schematic::GRID_NM as f32;
     board::EditorReference {
         text: if footprint.physical_reference { "" } else { &footprint.reference },
         shift: reference_shift(footprint, camera, rect),
         size: board::editor_reference_size(px_per_mm),
+        // Editor labels are never mirrored ink: read them as on the part's assembly page,
+        // even when the camera is looking through the board from the opposite face.
+        angle: if readability.is_default() || footprint.physical_reference {
+            0.
+        } else {
+            overview_reference_angle(footprint.rotation, footprint.bottom, 0, footprint.bottom, readability)
+        },
     }
 }
 
@@ -1969,11 +2160,24 @@ fn move_reference(
     (true, None)
 }
 
+/// Refresh previewed reference lettering and placed layer artwork when readability is active.
+fn refresh_preview_readability(footprint: &mut FootprintView<'_>, board: BoardView<'_>, refresh_reference: bool) {
+    if board.silkscreen().text_readability.is_default() {
+        return;
+    }
+    if refresh_reference && footprint.physical_reference {
+        let reference = board.reference_preview(footprint, footprint.reference_offset);
+        footprint.graphics.retain(|graphic| !graphic.reference);
+        footprint.graphics.extend(reference);
+    }
+    footprint.user_graphics = board.user_graphics_preview(footprint);
+}
+
 /// Project a footprint form draft through the same geometry transform as a canvas move.
 pub(super) fn preview_footprint(
     footprint: &mut FootprintView<'_>,
     source: ViewInput,
-    setup: Option<&pcbcraft_engine::board::setup::BoardSetup>,
+    board: BoardView<'_>,
     position: Point,
     rotation: u16,
     bottom: bool,
@@ -1988,7 +2192,8 @@ pub(super) fn preview_footprint(
         anchor: footprint.position,
         drag: false,
     };
-    preview(footprint, &draft, setup);
+    preview(footprint, &draft, board.setup());
+    refresh_preview_readability(footprint, board, true);
 }
 
 /// Transform resolved pads and openings only for painting; authored snapshots stay intact.
@@ -2685,6 +2890,49 @@ fn combine_box(
 }
 
 #[cfg(test)]
+mod overview_reference_tests {
+    use pcbcraft_engine::board::silkscreen::TextReadability;
+
+    /// Screen direction (egui, Y down) the overview designator's baseline runs along.
+    fn direction(rotation: u16, bottom: bool, local: u16, readability: TextReadability) -> (i32, i32) {
+        // The overview label is drawn only when the camera looks at the part's own side.
+        let angle = super::overview_reference_angle(rotation, bottom, local, bottom, readability);
+        let (sin, cos) = angle.sin_cos();
+        (cos.round() as i32, sin.round() as i32)
+    }
+
+    const RIGHT: (i32, i32) = (1, 0);
+    const LEFT: (i32, i32) = (-1, 0);
+    const UP: (i32, i32) = (0, -1);
+    const DOWN: (i32, i32) = (0, 1);
+
+    /// At overview zoom the atlas label follows the board's readability setting like the
+    /// physical strokes, Gerber silkscreen and assembly drawing: 180 degree parts read from
+    /// the bottom, 90 degree parts from the right (or the left with the option), on both faces.
+    #[test]
+    fn overview_label_obeys_text_readability_on_both_faces() {
+        for bottom in [false, true] {
+            // Off keeps today's drawing: the label follows the part's turn.
+            assert_eq!(direction(0, bottom, 0, TextReadability::Off), RIGHT);
+            assert_eq!(direction(180, bottom, 0, TextReadability::Off), LEFT);
+            for readability in [TextReadability::BottomOrRight, TextReadability::BottomOrLeft] {
+                assert_eq!(direction(0, bottom, 0, readability), RIGHT, "{readability:?} bottom={bottom}");
+                assert_eq!(direction(180, bottom, 0, readability), RIGHT, "{readability:?} bottom={bottom}");
+                // A stored 180 degree text turn on a 0 degree part is also kept readable.
+                assert_eq!(direction(0, bottom, 180, readability), RIGHT, "{readability:?} bottom={bottom}");
+            }
+            for rotation in [90, 270] {
+                assert_eq!(direction(rotation, bottom, 0, TextReadability::BottomOrRight), UP, "right rotation={rotation} bottom={bottom}");
+                assert_eq!(direction(rotation, bottom, 0, TextReadability::BottomOrLeft), DOWN, "left rotation={rotation} bottom={bottom}");
+            }
+        }
+        // Off on the front: 90 degrees counterclockwise runs up the screen, 270 runs down.
+        assert_eq!(direction(90, false, 0, TextReadability::Off), UP);
+        assert_eq!(direction(270, false, 0, TextReadability::Off), DOWN);
+    }
+}
+
+#[cfg(test)]
 mod clipboard_geometry_tests {
     use super::*;
     /// A diagonal crossing is a stroke hit only where the segment actually enters the window.
@@ -2840,7 +3088,7 @@ mod tests {
     }
 
     const OFFSET_HOLE: CircularNpth =
-        CircularNpth { center: Point { x_nm: 8_000_000, y_nm: -9_000_000 }, diameter_nm: 3_000_000, machining: Vec::new() };
+        CircularNpth { center: Point { x_nm: 8_000_000, y_nm: -9_000_000 }, diameter_nm: 3_000_000, machining: Vec::new(), finished_hole: None };
 
     /// Publish and place a footprint with a hole; optionally center a later footprint's pad over it.
     fn offset_hole_fixture(overlap: bool) -> pcbcraft_engine::Session {
@@ -3183,7 +3431,7 @@ mod tests {
         let width = user.stroke_nm;
         assert_eq!(user.points, GUIDE_POINTS);
         let destination = Point { x_nm: 3_000_000, y_nm: -2_000_000 };
-        preview_footprint(&mut preview, source, board.setup(), destination, 90, true);
+        preview_footprint(&mut preview, source, board, destination, 90, true);
         assert_eq!(session.project().unwrap().boards().next().unwrap().footprints().next().unwrap().user_graphics[0].points, GUIDE_POINTS);
 
         session
@@ -3200,6 +3448,67 @@ mod tests {
         assert_eq!(actual.points, committed.user_graphics[0].points);
         assert_ne!(actual.points, GUIDE_POINTS);
         assert_eq!((actual.layer, actual.stroke_nm, actual.closed), (layer, width, false));
+    }
+
+    /// A pose preview with text readability enabled matches the committed live Fabrication
+    /// Reference strokes across 180° and 90° turns on both front and back faces.
+    #[test]
+    fn footprint_live_reference_artwork_pose_preview_matches_commit() {
+        use crate::editor_view::{EditorView, ViewId};
+        use pcbcraft_engine::board::silkscreen::{Settings, TextReadability};
+        use serde_json::json;
+
+        let schematic = r#"(kicad_sch (version 20231120)
+            (lib_symbols (symbol "Test:Guide" (property "Reference" "U")
+                (symbol "Guide_1_1"
+                    (pin passive line (at -2.54 0 0) (length 1.27) (name "~") (number "1")))))
+            (symbol (lib_id "Test:Guide") (at 20 20 0) (unit 1) (property "Reference" "U1")))"#;
+        let board_sexpr = r#"(kicad_pcb (version 20260206)
+            (footprint "Test:Guide" (layer "F.Cu") (at 0 0)
+                (property "Reference" "U1" (at 0 1.5 0) (layer "F.Fab") (effects (font (size 1 1) (thickness 0.15))))
+                (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu" "F.Mask"))))"#;
+        let imported = pcbcraft_engine::kicad_import::import(schematic, "Fab ref preview").unwrap();
+        let imported = pcbcraft_engine::kicad_import::board::import(imported, board_sexpr).unwrap();
+        let mut session = pcbcraft_engine::Session::default();
+        session.open_snapshot(imported.project);
+        assert!(
+            !session.project().unwrap().boards().next().unwrap().footprints().next().unwrap().user_graphics.is_empty(),
+            "visible F.Fab Reference property should project into user_graphics"
+        );
+
+        let destination = Point { x_nm: 3_000_000, y_nm: -2_000_000 };
+        for mode in [TextReadability::BottomOrRight, TextReadability::BottomOrLeft] {
+            let settings = Settings { text_readability: mode, ..Settings::default() };
+            session.apply(pcbcraft_engine::SET_SILKSCREEN, &json!({"settings": settings, "expected_revision": session.revision()})).unwrap();
+            for (rotation, bottom) in [(180, false), (90, false), (180, true), (90, true)] {
+                let mut editor = EditorView::new(ViewId(1));
+                editor.sync(&session);
+                let source = editor.input(&session).unwrap();
+                let board = session.project().unwrap().boards().next().unwrap();
+                let mut preview = board.footprints().next().unwrap().into_owned();
+                preview_footprint(&mut preview, source, board, destination, rotation, bottom);
+
+                let side = if bottom { "back" } else { "front" };
+                session
+                    .apply(
+                        pcbcraft_engine::SET_FOOTPRINT_TRANSFORM,
+                        &json!({
+                            "footprint": preview.id,
+                            "x_nm": destination.x_nm,
+                            "y_nm": destination.y_nm,
+                            "rotation": rotation,
+                            "side": side,
+                            "expected_revision": session.revision()
+                        }),
+                    )
+                    .unwrap();
+                let committed = session.project().unwrap().boards().next().unwrap().footprints().next().unwrap();
+                let preview_points: Vec<_> = preview.user_graphics.iter().map(|g| (g.layer, g.points.as_slice())).collect();
+                let committed_points: Vec<_> = committed.user_graphics.iter().map(|g| (g.layer, g.points.as_slice())).collect();
+                assert_eq!(preview_points, committed_points, "pose preview mismatch for {mode:?} rot={rotation} bottom={bottom}");
+                assert!(!preview_points.is_empty());
+            }
+        }
     }
 
     /// The placement painter draws the imported guide at its rotated group destination.

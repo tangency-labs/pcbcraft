@@ -5543,6 +5543,7 @@ fn reusable_block_commands_have_live_and_headless_parity() {
     lp.as_object_mut().unwrap().remove("id");
     assert_eq!(lp, hp, "live and headless block_preview must match completely");
     assert_eq!(hp["name"], json!("Filter block"));
+    assert!(hp.get("electrical").is_none());
     assert_eq!(hp["counts"]["symbols"], 3);
     assert_eq!(hp["counts"]["wires"], 1);
     assert_eq!(hp["counts"]["net_labels"], 2);

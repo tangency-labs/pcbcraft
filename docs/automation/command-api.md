@@ -201,6 +201,14 @@ meaning still needs review, and it cannot tell whether a raise was the right
 decision; a review must still read
 every change to `command-contracts.json`.
 
+For [class-to-class clearance](../formats/net-classes.md#class-to-class-clearance),
+`net_classes.create` and `net_classes.update` accept optional `clearance_to`,
+and pair results include `class_pairs` only when an entry applies.
+`net_classes.remove` refuses to remove a class named by another class's
+`clearance_to` even with `rebind`, which rebinds net assignments and parallel run limits. Because
+the refusal applies only to these new references, the command API
+version does not change.
+
 A field added to a command's result is compatible: clients ignore result
 fields they do not know, and existing fields keep their meaning. For example,
 `pcb.add_tracks` returns `track_ids` (the route's segments in path order),

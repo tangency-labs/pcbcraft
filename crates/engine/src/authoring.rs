@@ -58,6 +58,9 @@ const FILLED_SILK_ITEM_FORMAT: &str = "pcbcraft-library-item/16";
 /// Library item format 13 plus rule areas that let the nets of named pads through, which it
 /// requires. Filled silkscreen artwork is optional here.
 const PAD_NET_AREA_ITEM_FORMAT: &str = "pcbcraft-library-item/17";
+/// Library item format 13 plus a finished-hole tolerance or press-fit, which it requires. Filled
+/// silkscreen artwork and rule areas that allow pad nets are optional here.
+const FINISHED_HOLE_ITEM_FORMAT: &str = "pcbcraft-library-item/18";
 const HISTORY: usize = 64;
 
 /// Explain why a chosen file that failed to decode as an editor item cannot be opened. The
@@ -738,6 +741,7 @@ impl Item {
                             opposite_copper: None,
                             pad_stack: None,
                             process: None,
+                            finished_hole: None,
                         },
                     },
                 );
@@ -964,11 +968,19 @@ impl Item {
 
     /// Select the lowest editor format preserving all hole and pad-stack primitives in the draft.
     /// Choose the authoring format that can retain the complete definition, including analytic lands and pad groups.
+    /// A hole tolerance or press-fit selects format 18, which keeps every other feature.
     /// A rule area that allows pad nets selects format 17, which keeps every other feature.
     /// Filled silkscreen artwork selects format 16, which keeps every format 13 feature. Courtyard height content
     /// selects format 13 (keeping every format 11 feature); separate paste openings select format 11 (keeping every
     /// format 10 feature), so drafts without any of them keep their existing format and bytes.
     fn footprint_format(&self) -> &'static str {
+        if self.objects.values().any(|object| match object {
+            Primitive::Pad { pad } => pad.finished_hole.is_some(),
+            Primitive::NonPlatedHole { hole } => hole.finished_hole.is_some(),
+            _ => false,
+        }) {
+            return FINISHED_HOLE_ITEM_FORMAT;
+        }
         if self.rule_areas.iter().any(|area| !area.allow_pad_nets.is_empty()) {
             return PAD_NET_AREA_ITEM_FORMAT;
         }
@@ -1146,15 +1158,16 @@ impl Item {
                 }
             }
             // Upgrade any legacy opposite-face land into a per-layer pad stack before writing
-            // format 22 to 24; an invalid pad carrying both representations stays untouched for validation.
+            // format 22 to 25; an invalid pad carrying both representations stays untouched for validation.
             for pad in &mut pads {
                 pad.adopt_legacy_stack();
             }
             let definition = footprint::FootprintDefinition {
                 // Every footprint the editor writes is a new revision in the current format, including
                 // a fork of a footprint saved in an earlier one: format 23 when it has filled
-                // artwork, format 24 when a rule area allows pad nets, otherwise format 22. Existing files keep their format.
-                format: footprint::write_format(&artwork, &self.rule_areas).into(),
+                // artwork, format 24 when a rule area allows pad nets, format 25 when a hole has a
+                // tolerance or press-fit, otherwise format 22. Existing files keep their format.
+                format: footprint::write_format(&pads, &non_plated_holes, &artwork, &self.rule_areas).into(),
                 library: self.library.clone(),
                 id: self.id.clone(),
                 revision: self.revision,
@@ -1248,6 +1261,7 @@ impl Item {
                 | COURTYARD_HEIGHT_ITEM_FORMAT
                 | FILLED_SILK_ITEM_FORMAT
                 | PAD_NET_AREA_ITEM_FORMAT
+                | FINISHED_HOLE_ITEM_FORMAT
         ) || (self.kind == Kind::Footprint && self.format != self.footprint_format())
             || (self.kind == Kind::Symbol
                 && self.original_source.is_some()
@@ -1265,6 +1279,7 @@ impl Item {
                         | COURTYARD_HEIGHT_ITEM_FORMAT
                         | FILLED_SILK_ITEM_FORMAT
                         | PAD_NET_AREA_ITEM_FORMAT
+                        | FINISHED_HOLE_ITEM_FORMAT
                 ))
             || (self.kind != Kind::Footprint
                 && (!self.user_layers.is_empty()
@@ -1383,7 +1398,8 @@ impl Item {
         let scope = footprint::HeightKeyScope::enter();
         let mut item: Self = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
         // Formats that keep courtyard heights; earlier ones do not know the keys at all.
-        let heights = [COURTYARD_HEIGHT_ITEM_FORMAT, FILLED_SILK_ITEM_FORMAT, PAD_NET_AREA_ITEM_FORMAT].contains(&item.format.as_str());
+        let heights = [COURTYARD_HEIGHT_ITEM_FORMAT, FILLED_SILK_ITEM_FORMAT, PAD_NET_AREA_ITEM_FORMAT, FINISHED_HOLE_ITEM_FORMAT]
+            .contains(&item.format.as_str());
         if scope.saw_null() && (item.kind != Kind::Footprint || !heights) {
             return Err("Invalid or oversized native library item.".into());
         }
@@ -2256,7 +2272,7 @@ mod tests {
         let definition = footprint::basic_components("header-1x02-254").unwrap();
         let mut draft = Item::from_footprint(&definition).unwrap();
         let Primitive::Pad { pad: legacy } = draft.objects.get_mut(&1).unwrap() else { panic!("expected pad") };
-        legacy.opposite_copper = Some(crate::board::padstack::LandGeometry { width_nm: legacy.width_nm + 30_000, ..legacy.land() });
+        legacy.opposite_copper = Some(Box::new(crate::board::padstack::LandGeometry { width_nm: legacy.width_nm + 30_000, ..legacy.land() }));
         let Primitive::Pad { pad: current } = draft.objects.get_mut(&2).unwrap() else { panic!("expected pad") };
         let stack = PadStack { mounting_mask: Some(LayerFeature::Omitted), ..PadStack::default() };
         current.pad_stack = Some(Box::new(stack.clone()));

@@ -31,6 +31,7 @@ pub enum CornerStyle {
     /// Replace each chosen corner with a straight diagonal cut at `size_nm` along both adjoining edges.
     Chamfer,
     /// Trim the adjoining lines to an arc of radius `size_nm`.
+    #[serde(alias = "fillet")]
     Round,
 }
 
@@ -47,7 +48,7 @@ impl CornerStyle {
     pub fn parse(value: &str) -> Option<Self> {
         match value {
             "chamfer" => Some(Self::Chamfer),
-            "round" => Some(Self::Round),
+            "round" | "fillet" => Some(Self::Round),
             _ => None,
         }
     }
@@ -784,7 +785,7 @@ impl Session {
         let style_str =
             params["style"].as_str().ok_or_else(|| CommandError::InvalidParams("`style` must be a supported corner style string.".into()))?;
         let style = CornerStyle::parse(style_str)
-            .ok_or_else(|| CommandError::InvalidParams(format!("Unsupported corner style `{style_str}`; supported: chamfer, round.")))?;
+            .ok_or_else(|| CommandError::InvalidParams(format!("Unsupported corner style `{style_str}`; supported: chamfer, round, fillet.")))?;
         let size_nm =
             params["size_nm"].as_i64().ok_or_else(|| CommandError::InvalidParams("`size_nm` must be a positive integer in nanometers.".into()))?;
         let corners = parse_corners_param(params)?;
@@ -805,7 +806,7 @@ impl Session {
             "revision": self.revision,
             "outline_corners": {
                 "drawing": plan.drawing,
-                "style": plan.style.as_str(),
+                "style": style_str,
                 "size_nm": plan.size_nm,
                 "corners": plan.corners,
                 "dry_run": dry_run,

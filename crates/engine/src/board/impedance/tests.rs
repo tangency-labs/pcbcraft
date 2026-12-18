@@ -1,5 +1,7 @@
 //! Tests for the pure impedance calculation interface, explicit Dk selection and provenance.
 
+mod stripline;
+
 use super::*;
 use crate::{
     INITIALIZE_BOARD_SETUP, SET_BOARD_SETUP,

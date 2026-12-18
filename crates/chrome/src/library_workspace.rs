@@ -456,15 +456,32 @@ pub fn weighted_sortable_table(
                 true
             });
             for (index, entry) in rows.iter().enumerate() {
+                let mut fold = false;
                 let response = table.row_visible(ui, &entry.key, entry.selected, false, |row| {
-                    for cell in &entry.cells {
+                    for (column, cell) in entry.cells.iter().enumerate() {
                         row.cell(|ui| {
                             crate::theme::selected_row_text(ui, entry.selected);
-                            ui.add(egui::Label::new(cell.as_str()).selectable(false).truncate().show_tooltip_when_elided(false)).on_hover_text(cell);
+                            if column == 0 {
+                                if entry.nested {
+                                    ui.add_space(t.space_16);
+                                }
+                                if let Some(open) = entry.branch {
+                                    let (_, rect) = ui.allocate_space(vec2(t.space_16, t.control_height));
+                                    fold = kit::panel_disclosure_button_at(
+                                        ui,
+                                        rect,
+                                        open,
+                                        &format!("{} {}", if open { "Collapse" } else { "Expand" }, cell),
+                                    )
+                                    .clicked();
+                                }
+                            }
+                            let text = if entry.branch.is_some() { RichText::new(cell).strong() } else { RichText::new(cell) };
+                            ui.add(egui::Label::new(text).selectable(false).truncate().show_tooltip_when_elided(false)).on_hover_text(cell);
                         });
                     }
                 });
-                if response.clicked() {
+                if response.clicked() || fold {
                     clicked = Some(index);
                 }
             }
