@@ -10,7 +10,14 @@ pub enum ObstacleId {
     Added(Uuid),
 }
 
-/// Exact decision against an addressed overlay obstacle, without a legacy island exemption.
+#[derive(Clone, Copy)]
+struct CompletedProbe<'a> {
+    ties: &'a TieClearance,
+    route: &'a Object,
+    routes: &'a BTreeMap<Uuid, &'a Object>,
+}
+
+/// Exact decision against an addressed obstacle. Only completed routes have island proof.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OverlayDecision {
     pub obstacle: ObstacleId,
@@ -219,7 +226,7 @@ impl Overlay<'_> {
         let mut remaining = 65_536;
         ids.map(|id| {
             let route = *routes.get(&id).ok_or_else(|| CommandError::NotFound("missing candidate route".into()))?;
-            let completed = Some((geometry.tie_clearance.as_ref(), route));
+            let completed = Some(CompletedProbe { ties: &geometry.tie_clearance, route, routes: &routes });
             let probe = self.probe_inner(&route.contour, &route.layers, Some(ObstacleId::Added(id)), completed, remaining)?;
             remaining -= probe.decisions.len();
             Ok((id, probe))
@@ -253,8 +260,8 @@ impl Overlay<'_> {
                 nets.extend(&declared);
                 nets.sort_unstable();
                 nets.dedup();
+                physical.insert(id, item);
                 if let Some(added) = self.added.get_mut(&id) {
-                    physical.insert(id, item);
                     added.intended_nets = nets;
                 } else if let Some(&index) = sources.get(&id) {
                     let original = &self.query.objects()[index];
@@ -320,7 +327,7 @@ impl Overlay<'_> {
         contour: &Contour,
         layers: &[Uuid],
         intended_from: Option<ObstacleId>,
-        completed: Option<(&TieClearance, &Object)>,
+        completed: Option<CompletedProbe<'_>>,
         remaining: usize,
     ) -> Result<OverlayResults, CommandError> {
         let unchanged = |id| matches!(id, ObstacleId::Source(index) if !self.changed.contains_key(&index));
@@ -387,8 +394,20 @@ impl Overlay<'_> {
             .map(|(id, item, gap)| {
                 let required = policy_query.obstacle_clearance(&connected, item);
                 let gap = contour.clearance_gap(&item.contour, gap, required as f64);
-                let mut d = decision(None, 0, gap, &connected, self.query.probe_contact_nets(item), false, required);
-                if let Some((ties, route)) = completed {
+                // Compare only candidate route islands. Source ordinals can change and a
+                // newly contacted unassigned pad must remain an independent obstacle.
+                let same_island = completed.is_some_and(|probe| {
+                    let other = match id {
+                        ObstacleId::Added(uuid) => probe.routes.get(&uuid),
+                        ObstacleId::Source(_) if matches!(item.kind, ObjectKind::Track | ObjectKind::Via) => {
+                            Uuid::parse_str(&item.name).ok().and_then(|uuid| probe.routes.get(&uuid))
+                        }
+                        ObstacleId::Source(_) => None,
+                    };
+                    other.is_some_and(|other| other.island == probe.route.island)
+                });
+                let mut d = decision(None, 0, gap, &connected, self.query.probe_contact_nets(item), same_island, required);
+                if let Some(CompletedProbe { ties, route, .. }) = completed {
                     // Only the exact bridge pair gets an exemption. Never clear conflicts
                     // discovered from declarations or other contacts on this island.
                     if d.touches
