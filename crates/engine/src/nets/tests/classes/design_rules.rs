@@ -71,8 +71,8 @@ fn unrelated_paste_preserves_net_rule_and_winner_after_reopen() {
     check(&mut reopened);
 }
 
-/// A net-scoped rule needs the newer record vocabulary, so a build that predates it refuses the
-/// record by its format. Once no rule names a net, the earlier vocabulary and bytes return.
+/// A net-scoped rule needs the newer record vocabulary, and each label must match its content.
+/// Once no rule names a net, the earlier vocabulary and bytes return.
 #[test]
 fn net_scopes_select_the_newer_rule_vocabulary_only_while_present() {
     let (mut s, pins) = circuit(2, true);
