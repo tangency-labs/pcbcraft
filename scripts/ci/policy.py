@@ -7,14 +7,14 @@ from pathlib import Path, PurePosixPath
 import re
 import subprocess
 
-OUTPUTS = ("native", "windows", "windows_full", "web", "wasi", "licenses")
+OUTPUTS = ("native", "windows", "windows_full", "macos", "web", "wasi", "licenses")
 APPROVAL = "approved-for-ci"
 LIGHT_ROOT = frozenset({"README.md", "CONTRIBUTING.md", "VISION.md", "AGENTS.md",
                         "ATTRIBUTION.md", "CHANGELOG.md", "LICENSE-MIT", "LICENSE-APACHE"})
 
 
 def full() -> dict[str, bool]:
-    """Every check, including the complete Windows suite, for qualification or uncertainty."""
+    """Every platform check for qualification or uncertainty."""
     return dict.fromkeys(OUTPUTS, True)
 
 
@@ -46,7 +46,7 @@ def plan(event: str, payload: dict, paths: list[str] | None) -> dict[str, str]:
     Drafts do no compilation. Unrelated label events carry only an approved native pass for the
     same head, instead of repeating builds or accepting skipped qualification jobs.
     """
-    selected = select(event, paths)
+    selected = full() if event == "push" and payload.get("ref") == "refs/heads/release" else select(event, paths)
     mode = "full" if any(selected.values()) else "docs"
     quick = False
     if event == "pull_request":

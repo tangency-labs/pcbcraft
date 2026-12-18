@@ -232,7 +232,7 @@ fn native_power_roundtrips_with_schematic_only_package_choices() {
     .unwrap();
     let saved = encode_documents(s.snapshot().unwrap()).unwrap();
     let entry: Value = serde_json::from_slice(&saved["project.json"]).unwrap();
-    assert_eq!(entry["format"], "pcbcraft-project/23");
+    assert_eq!(entry["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
     assert!(!saved.contains_key("board.json"));
     let reopened = decode_documents(&saved).unwrap();
     assert_eq!(encode_documents(reopened.clone()).unwrap(), saved);
@@ -388,4 +388,29 @@ fn corrected_native_glyphs_keep_clear_numbering_coils_and_straight_leads() {
             assert_eq!(pin.appearance.as_ref().unwrap().orientation, direction);
         }
     }
+}
+
+#[test]
+fn basic_chip_parts_place_with_their_symbol_pads_and_step_geometry() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    let mut x = 0;
+    for kind in ["resistor", "capacitor"] {
+        for size in ["0402", "0603", "0805", "1206"] {
+            let id = format!("smd-{kind}-{size}");
+            let reference = parts::Reference { library: "basic-components".into(), id: id.clone(), revision: 1 };
+            let resolved = s.libraries().resolve_part(&reference).unwrap();
+            assert_eq!(resolved.schematic_symbol().unwrap().id, kind);
+            assert_eq!(resolved.footprints[size].id, format!("{kind}-{size}"));
+            let record = resolved.models.values().next().unwrap();
+            assert_eq!(record.id, format!("chip-{kind}-{size}"));
+            assert!(s.libraries().model_asset(record).is_ok());
+            let digest = sources::part_digest(resolved);
+            s.apply(crate::part_instances::PLACE_PART,&json!({"library":"basic-components","definition":id,"definition_revision":1,"package":size,"definition_digest":digest,"x_nm":x,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+            let component = s.project().unwrap().components().last().unwrap().id();
+            s.apply(crate::PLACE_ASSIGNED_FOOTPRINT, &json!({"component":component,"x_nm":x,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+            x += 10_000_000;
+        }
+    }
+    assert_eq!(s.project().unwrap().placed_models().len(), 8);
 }

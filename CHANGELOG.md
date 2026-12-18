@@ -1,255 +1,87 @@
 # Release notes
 
-## 0.1.0 (unreleased)
+## Unreleased
 
-Pane headers support explicit up/down and left/right splits, with previews and
-saved orientation. Dragging between panes moves the existing view and collapses
-its old slot. Splitting a pane itself opens another view. Separate Split window
-up/down targets move the existing pane across the full window, and live commands
-expose both placement scopes.
+### 0.3.0 highlights
 
-- Live MCP can size a native window for a recording: `ui.resize` requests a client size in logical points and `ui.window` reports the measured size, scale and maximized/fullscreen state, with the request shown as applied, pending or constrained. See [UI automation](docs/ui-automation.md#size-a-window-for-recording).
-- Resolve complete pin/pad counterpart sets through the engine and the read-only `resolve_counterparts` MCP tool, including shared symbol-unit appearances, multiple lands per terminal and explicit unavailable states. Existing singular `cross_probe` responses are unchanged; exact cross-view pin/pad highlighting remains a follow-up.
+PCBcraft 0.3.0 brings interactive SPICE simulation to the desktop schematic and adds curved traces, differential-pair routing and length tuning to PCB Layout. The new split workspace lets you keep the schematic, board and populated 3D view open together.
 
-Pins and Pads can now be selected for inspection through their per-view filters,
-canvas and Browser rows, or the live `view.select_inspection` command. Inspection
-has its own highlight and read-only Properties label without selecting an owner
-for editing. These filters start off to preserve existing picking defaults;
-project edits and reopened documents do not restore stale inspection selections.
+#### Interactive SPICE simulation with Dune
 
-`list_commands` adds the command API version, a catalog revision and the
-optional protocol features the build offers, so an agent can tell when the
-commands it was written for may no longer work and when its cached discovery
-data is out of date. Existing replies keep their fields; see
-[command API version](docs/mcp.md#command-api-version). MCP `execute` now
-accepts an optional pin to that API version, refusing a different version with
-`version_mismatch`. Discovery can mark deprecated commands and parameters;
-successful calls that use them add warnings without changing the ordinary result.
-See [stating a version](docs/mcp.md#stating-a-version).
+- Run a DC operating point, DC sweep, AC response or transient analysis on the open sheet in the desktop [Simulation workspace](docs/schematic/simulation.md). The bundled Simulation library includes voltage and current sources, diodes and NPN and PNP transistors.
+- Place voltage, differential voltage and current probes directly on the schematic. Watch current flow along the wires as you play back a transient, or scrub to a point on the waveform to see the readings at that instant.
+- Save probes, playback speed and analysis settings with the project, or export a separate `.pcsim` setup for the same sheet.
 
-Agents can plan a route before adding it: `pcb.plan_route` returns H/V/45° points
-on one copper layer that go round existing pads, tracks and vias, locked or not,
-keeping the effective track width, net-class clearances and board-edge clearance.
-A route that cannot get through stops at its last legal point and names what
-blocked it. Planning never edits the board; the points go to `pcb.add_tracks` as
-one undo step. The route tool now uses the same planner with bounded search,
-magnetic target hysteresis and full-path validation before fixing a clicked
-vertex or placing a through via (#246).
+#### Interface and workspace updates
 
-Placing a via at the current fixed route head now validates that exact location,
-even when an earlier, longer route preview remains visible, so invalid vias are
-rejected before changing layers.
+- Open workspaces in tabs or split the window to work on a schematic, layout and 3D view side by side. Follow a schematic pin to its matching pads on the board or go back from a pad to its pin.
+- The ribbon folds commands into menus as the window narrows. Dialogs can be dragged by their title bars, and the Layers panel keeps its controls readable in narrow panes.
+- The refreshed dark theme and shared themes extend to schematic drawings and icons. Import and export custom color schemes for PCB and footprint canvases. Schematic text stays more legible when zoomed out.
+- Start from a project template or explore the new STM32 LED Controller example. All three bundled examples include embedded 3D components.
+- Compare the current board with an earlier copy of the project and see the changes on the canvas.
+- Save PCB view presets, dim inactive layers and hide individual nets’ airwires independently in each pane. Length fields accept expressions such as `1/16 in` and `1 in + 2 mm`.
+- Desktop recovery can restore edits too large for a single journal entry. New diagnostic logs help investigate editor stalls, saves and MCP requests.
 
-Failed MCP calls and live editor replies now carry a stable error code, such
-as `stale_revision`, `not_found` or `cap_exceeded`, with machine-readable
-details, so an agent can act on a failure without parsing its message. The
-codes are published in [error codes](docs/mcp.md#error-codes) and are never
-renamed or reused. Messages are unchanged, except that `ui.` commands now
-refuse unknown keys, missing required keys and non-null scalar or array
-parameter lists with the same wording as window commands. Omitted or null
-parameters retain their empty-map behavior. A stale `expected_revision` now
-precedes other edit parameter problems. Read-only route planning keeps its
-`stale` plan outcome.
+#### Schematic editing
 
-Preferences → Appearance → **Panel style** switches the workspace shell
-between **Floating** cards and a **Compact** layout, following SolidCraft. In
-Compact the ribbon, workspace tile, Browser, Net Inspector, docked panels and
-the Parts Library columns lose their gaps, shadows and outlines and join the
-window edge and each other with single dividers and tighter padding; cards
-docked in the same column stack directly beneath each other. The Symbol and
-Footprint editors no longer show a dark strip between the ribbon and the
-canvas. The choice is remembered with your settings and available
-through `app.set_preferences`; each view keeps its saved dock side and floating
-positions, and project data and history are unchanged.
+- Draw buses and bus entries, follow page references beside labels and sheet pins, or merge a child sheet back into its parent. Annotation supports per-sheet numbering and configurable ordering.
+- Align and distribute symbols, add multiline notes, lines and rectangles, and export schematic PDFs with print styles independent of the editor theme.
+- Wire drags reuse nearby geometry, and labels follow wires as they stretch. Deleting a symbol keeps its wires by default. The editor warns when an edit removes a named net’s last label.
+- Run electrical checks from Analyze to find pin conflicts, unmatched hierarchical labels and no-connect errors.
 
-Part instances can be collected into named part groups shared by the schematic
-and the board. `part_groups.create`, `update`, `remove` and `inspect`
-manage the catalog, and `part_instances.set_groups` and
-`part_instances.inspect_groups` set and read a part instance's groups by its
-stable ID, so annotation does not change membership. A group that still has
-members cannot be removed. Projects with part groups use project/24 (expanded
-memberships) or project/39 (compact) unless profiles, pairs or a designator lock
-select project/36, /45 or /51. Board instance documents use instances/5 or /7
-for the two representations, or instances/8 when pairs are present. The compact
-UUID dictionary keeps dense memberships within the existing size limits without
-dropping supported membership. Earlier files
-keep the expanded representation while it fits, and compact files keep their
-encoding after reopening. Unchanged saves preserve canonical encoder bytes;
-accepted noncanonical input may normalize. Copy/Cut leave part groups in their
-owning project, so duplicated parts start ungrouped; projects without groups
-keep their format and canonical encoder bytes.
+#### Curved traces, differential pairs and length tuning
 
-Nets share readable names across schematic browsing, Rules and PCB inspection.
-Unnamed signals use net-owned numbers such as `Net-0001`, which survive component
-reference edits and deletion on a surviving net. Split/merge reconciliation and
-Undo/Redo retain the corresponding identity decisions. PCB pads, vias and wide
-tracks show fitted labels through the view-local **Layers → Net names** toggle.
-Accepted PCB names remain at their reviewed baseline until Update PCB accepts
-schematic changes; native baseline format 4 preserves that presentation.
+- Route single tracks and differential pairs with rounded bends, adjust the radius as you route or switch between 45° and 90° corners. Select and edit existing arcs or round a sharp corner into a tangent arc.
+- Choose where two traces leave their pads and start running as a pair. Shift the pair sideways, switch layers with paired vias or route from both ends and meet in the middle.
+- Route a group of nets side by side. The canvas highlights valid destination pads and lets you finish on the group’s open track ends.
+- Measure routed length between pads and tune a track with a meander. Length-matching groups can span series components and set skew limits for differential pairs.
+- Walkaround routing can narrow a track through a tight pad gap within the board and net-class limits. Dragging a via stretches its connected tracks, and rerouting can remove redundant loops.
 
-PCB views now remember their own snap spacing and presets separately from
-schematic views. Choosing a board grid no longer replaces the schematic startup
-spacing, and switching workspaces restores each editor's choice. Schematic views
-start at 50 mil and PCB views at a finer 10 mil (0.254 mm); previously saved
-schematic spacings still apply to schematic views, and saved board choices,
-including an explicit 50 mil, are kept.
+#### Board layout and placement
 
-Intentional no-connect crosses can be placed on schematic pins with Q or Capture
-and removed through pin context menus. A focused check reports unmarked pins and
-connected, missing or incompatible marker targets. Marker-bearing projects use
-project/19; projects without markers retain their existing low-level encoding.
+- When footprints overlap, selection favors the active side. Track edits stay visible through pads, and **Select matching** helps select similar objects across the board.
+- Import SVG or DXF artwork and outlines, resize board edges and curves on the canvas, and chamfer or round corners. Add QR codes to silkscreen.
+- Place reference dimensions or use driving dimensions to keep footprints spaced as you move and rotate a group. You can also swap two parts or arrange footprints in a circle.
 
-DRC runs against an immutable snapshot while the editor remains interactive, with
-stage progress, cancellation and replacement by the latest rerun. Native workers
-and browser batches use the same checker. Edits, rule changes and project/view
-transitions discard unfinished reports; live MCP checks wait without blocking
-editor input. Completed findings retain their source revision.
+#### Copper and design checks
 
-- Pin immutable assembly output profile revisions with `pcb.set_assembly_profile`, then review changed corrections and actual placement values with `pcb.preview_assembly_profile` before explicitly accepting them with `pcb.adopt_assembly_profile`. Profiles hold bottom-side conventions and per-definition rotation and centroid corrections; vendor identity is optional metadata, not a behaviour selector. Pinning a revision does not change existing board adoptions, and retirement preserves adopted content and Undo/Redo. Issued profile revisions remain reserved after Undo and Save/Open, so a branching edit cannot replace their content. Project format 36 pins the revisions; adoptions require at least board format 22, stack fields 23, explicit via assignments 24, material reports 25, arcs 26 and footprint locks 34 (35 when both arcs and locks are present). Generic rows and other profiles are unchanged. No placement file is written yet.
-- Measure fabrication outputs from a named placement origin with `pcb.set_placement_origin`: board zero, the Board Outline's lower-left corner or a fixed point. Gerber and Excellon use the resolved placement-origin frame, Y up; Excellon coordinates are rounded to 0.001 mm, and the export result names the origin used. Arc-bearing boards do not yet support fabrication output. Boards with an origin require at least board format 21; profile adoptions require 22, stack fields 23, explicit via assignments 24, material reports 25, arcs 26 and footprint locks 34 (35 when both arcs and locks are present). Clearing the origin selects the format required by the remaining board data. Excellon millimetres are now rounded from integer nanometres with halves going up, so a value ending in exactly half a micrometre may be written 0.001 mm higher than before, and values just below zero are written `0.000` instead of `-0.000`; all other output bytes are unchanged.
-- Save board dimensional limits and routing preferences through Analyze → Rules and `pcb.set_rules`; routing, DRC and captured clearance queries share effective values and provenance. Authored rules require at least board format 19; a placement origin, profile adoptions, stack fields, via intent, material reports, arcs or footprint locks select the required format without dropping rules. Boards without rules keep the format required by their other content.
+- Create a full-board plane for a chosen net, fill one zone on several layers, and split, merge, copy or subtract zones. Dense pours refill faster and respond sooner to cancellation.
+- Set pad connections by net class, trim thin copper during refill and limit the area of isolated copper islands. Place via arrays and remove stitched vias as a group.
+- Check plated-pad annular rings, hole spacing, solder mask slivers, silkscreen clearance around open vias and courtyard overlaps at different heights. Select a finding to frame the affected objects.
+- Limit how far two nets run side by side, inspect reference copper under a track and estimate outer-layer microstrip impedance.
 
-Board setup stores an optional role and base copper for each copper layer, a
-tolerance and basis for its finished thickness, and the declared finished board
-thickness, through `pcb.set_board_setup`. Embedded setup with these fields requires
-at least board format 23. Standalone setup profiles use version 2 for these
-extensions without material reports, or version 3 with reports. Older builds
-that do not support these formats refuse them. Explicit via assignments require
-at least board format 24, material reports at least 25, and arcs or footprint locks
-select 26 or 34, respectively (35 when both are present).
+#### Parts, libraries and 3D
 
-Materials take sourced thermal conductivity, thermal expansion, dielectric
-strength and CTI reports, each with its unit in the field name, its test
-conditions and a required source; a CTI given with a material group must lie in
-that group's IEC 60664-1 band. Reports require at least board format 25, and
-formats 26, 34 and 35 can retain them. Standalone setup profiles with reports
-use version 3. Removing reports leaves the format required by the remaining data.
+- Filter the Parts Catalog by manufacturer or package and compare two parts side by side. Inspect pins in the Symbol Editor table and resize a symbol body with its attached pins.
+- Generate IPC-7351 land-pattern drafts, compare existing footprint pads against the calculated pattern and create circular pad arrays.
+- Import STEP models into the desktop Parts Library and align them to footprints and packages. The 3D view loads components progressively and displays model colors on both sides of the board.
+- Compare bills of materials, flag missing or conflicting part data and rank alternate parts. Assembly variants retain field overrides and pinned substitutes for offline use.
 
-Overlapping schematic symbol drawings show a placement warning and compact amber
-count badges, with affected references on hover. Placement remains allowed.
-Right-click and use Select symbol
-to choose a hidden part; a subsequent drag moves the chosen symbol. Warnings
-follow the current sheet and stay outside project files and undo history.
+#### Import and manufacturing
 
-Schematic symbols can now be mirrored horizontally (**X**) or vertically (**Y**)
-about their center from the canvas, context menu, Capture ribbon, or the shared
-`schematic.mirror_symbol` command. Reflections compose with the stored quarter
-turn, keep terminal, field and pin-to-pad identities, carry attached wires to the
-transformed pins and leave reference/value text upright. Applying the same axis
-twice restores the original pose; undo, clipboard, multi-unit sheets and
-folder/archive reopen preserve the transform. Mirrored sheets use sheet/6 with an
-optional `mirrored` flag and return to the earlier encoding when the last mirror
-is removed; older readers reject sheet/6 rather than dropping the reflection.
-Connecting legs drawn to retain an offset named contact record their wire
-identity, endpoints and bends in sheet/7, so a later mirror removes only that
-generated leg after reopen and never an authored route. Edited legs become
-authored routes again, and removing the last live record returns the sheet to
-the earlier encoding.
+- KiCad imports show progress and diagnostics, preserve multiline silkscreen labels and zone minimum thickness, and recognize project revision variables. Small board edits retain the generated board ID on reimport with the same schematic.
+- [KiCad board and project imports](docs/schematic/kicad-import.md#step-models) link STEP files by default. Choose **Embed STEP models** on desktop to keep a copy with the project for offline use.
+- The read-only Altium ASCII schematic reader can identify net membership on a single sheet. It does not import binary Altium projects.
+- Check boards against portable fabrication profiles and capture output recipes with project and pour information. Export Specctra DSN designs, assembly drawings and IPC-D-356A test netlists.
+- Gerber export preserves circular tracks as arcs. In Manufacturing, compare exported Gerber and drill connectivity with the schematic to find opens and shorts.
 
-Default and Power library sources are marked Built-in and cannot be removed or
-replaced through the Sources dialog or shared library commands. External library
-registrations remain removable without changing pinned project definitions.
+#### Command line and MCP
 
-Tracks and vias can be locked together in Properties or through
-`pcb.set_copper_locked`. Locked copper stays selectable and refuses geometry,
-size and deletion changes, including indirect changes from footprint transforms
-and segment dragging. Mixed edits fail atomically. Clipboard copies retain locks;
-Cut refuses protected copper. Locks persist with board format 18 or a later
-supported format, and board-kind clipboard format 3 (4 with explicit via intent),
-which older builds refuse. Without active copper locks, the remaining authored
-fields determine the board format. Undo/redo preserves geometry and copper lock
-intent.
+- Run ERC, DRC and output recipes from the command line. The bundled CLI shares the desktop engine, so keep both executables together when moving a portable installation.
+- Headless MCP clients can render schematic, layout and 3D views to PNG and save a project in place or as a new copy.
+- Automate schematic wire routing, move overlapping reference and value text, or tune both tracks of a differential pair together. `pcb.place_assigned_footprint` accepts rotation and board side and rejects placements that would short different nets.
 
-Placed-footprint lock metadata survives native split-document and packed-archive
-round trips and is visible in inspection and typed board views. Active footprint
-locks use board format 34 without arcs, or format 35 when both are present. Both
-formats can carry reports and compatible earlier extensions. Removing locks
-restores the format required by the remaining content. Fresh canonical encoding
-omits false; Native Save can retain
-an unchanged board document verbatim.
-This is storage only: no footprint lock command, GUI toggle or edit protection yet.
-Clipboard and diagnostic single-file codecs explicitly refuse active footprint locks.
+**Compatibility.** Projects saved with newer features may require 0.3.0 or later to reopen.
+Keep a copy before upgrading if you still use 0.2.0. The [command API](docs/automation/command-api.md)
+has moved from version 1 to 4. Clients that pin the version should review the current command schemas before updating.
 
-DRC measures copper and board-edge clearance against the same rounded pad
-contours as connectivity, avoiding false findings at empty bounding corners.
-Exact clearance equality still passes, including half-nanometer radii. A reusable
-engine clearance query now captures board/snapshot/revision authority and separates
-conservative obstacle candidates from contour decisions; conflicting intended
-memberships remain visible even at zero clearance.
+## 0.2.0 · 2026-12-05
 
-Projects now use a fixed `project.json` entry point inside their working folder,
-and packed projects use `<project-name>.pc`, a ZIP archive of the same documents.
-The archive retains `manifest.json` with document sizes and SHA-256 hashes, using
-`pcbcraft-container/3`. Working folders remain the form to commit to Git; project
-locations and the first-save location workflow are unchanged.
+- Schematic and PCB editing share a project and Undo history, with pinned footprints and a review step for board updates.
+- PCB routing adds connected-track dragging with collision, clearance, and shove policies. Copper pours support circular tracks, and DRC names unconnected nets and explains refused fills.
+- Fabrication output supports filled-zone Gerbers, optional Gerber X3 assembly layers, drill charts, and named placement origins. Boards and component models can be exported as a STEP assembly.
+- Native libraries support revision-specific lifecycle assertions. KiCad import produces repeatable project files and preserves sheet text and text boxes.
+- Home includes two example projects that open as unsaved copies. The desktop editor adds command search with **Ctrl+K** and clearer feedback when selection filters exclude objects.
+- MCP adds read-only command discovery, compact catalogs, live editor screenshots and input, and structured results for commands.
 
-Existing `project.pc` split folders and container-v2 `.pc.zip` archives open
-without rewriting their files; their first Save upgrades them automatically.
-Recent-project previews also accept these layouts. The explicit `pcbcraft-cli convert SOURCE DESTINATION` command optionally converts
-previous split folders and container-v2 archives to a new folder or `.pc` package,
-leaving the source unchanged. Renaming an old archive alone does not convert it.
-Historical power, power-bar and ground annotations migrate to pinned native power
-symbols, retaining names, positions, rotations and wire connections. Those sheets
-and project metadata are updated on Save; unrelated payloads retain their bytes.
-Standalone JSON/container-v1 projects remain unsupported.
-
-New and converted projects use project/16 with a registered board folder, including
-single-board projects. Supported flat `project.json` projects open unchanged and
-migrate on first Save without requiring design edits. The journal moves the board
-and updates its registry together, preserving board identity and physical bytes.
-Successful layout adoption remains across Undo/Redo; subsequent unchanged saves
-produce no diff. Foreign physical-data directories select an unused persisted
-namespace rather than being claimed by the project.
-
-
-Native libraries now support reusable part and category records, canonical typed
-quantities and manufacturer/MPN records alongside symbols and footprints. Parts
-Catalog placement pins the complete part dependency set, with optional package
-and manufacturer selection. The part form edits typed requirements and reports
-when a retained MPN no longer meets them. Symbol-only instances can also choose
-external native footprints through the assignment form. Sources remain separate
-from pinned project data, including after relocation or removal.
-
-Multi-unit symbols share one logical part, reference and physical package across
-sheets. Project format 15 carries native part selections, board format 17
-preserves multi-pad/explicitly unconnected-pad mappings, and accepted baseline
-format 2 retains those maps. Older builds reject these new formats. Existing
-single-unit/native records keep their low-level encoding when unchanged; the
-ordinary first-save board-folder migration remains in effect. These additions
-remain within the unreleased 0.1.0 version. High-pin-count devices, KiCad import,
-vendor APIs and general pad stacks remain separate work.
-
-Each sheet now has a stable occurrence UUID, with one shared circuit use for the
-existing hierarchy. Board projects store these records in `instances.json` beside
-`board.json`; schematic-only projects keep them in `project.json`. Opening an
-older project leaves it unchanged, and first Save persists deterministic
-compatibility IDs without changing component references, values, package choices
-or accepted board state. Creating the first board moves the same records in one
-undoable action. Repeated sheet instances remain future work.
-
-Named and explicitly promoted nets now have independent persistent UUIDs in a
-sparse registry. Ordinary continuations retain their IDs, splits and merges
-record lineage, and unresolved splits can be resolved through the shared
-revision-checked `nets.promote` and `nets.resolve_ambiguity` commands in headless
-or live MCP. Undo, reopen and first-board creation preserve the decisions. The
-first record selects project/17 and board instances/2 in the existing folder/ZIP
-layout; reading an older project does not promote its nets. There is no new UI,
-and net classes and zones remain separate work.
-
-On desktop, `pcbcraft <path>` opens a project folder, its `project.json` or a
-`.pc` archive as the app starts, without a picker; the opened project enters the
-workspace and joins recent projects. The path may be a symlink to a project
-folder or archive; recent projects record its target. A startup open that fails reports the error
-in the status bar, keeps Home usable and writes the same line once to stderr
-when available. Windows GUI release builds need stderr redirection to capture
-diagnostics. The launcher takes no options and at most one path, so a
-usage error prints one line and exits before any window opens.
-
-Equivalent loose units of a multi-unit part can now be fitted into open slots of
-one package with `schematic.complete_packages` through headless or live MCP. It
-changes nothing unless `scope` is `sheet` or `project`, and `dry_run` reports the
-same transfers without editing. Connectivity, saved net and sheet identities and
-authored wire routes are kept. Parts with a locked designator, no-connect intent
-or a footprint that board review cannot yet retire are skipped. Applying is one
-undo step. Read-only sessions refuse the command. Placement does not complete
-packages, and automatic annotation remains in #45.
+[Downloads and release notes](https://github.com/tangency-labs/pcbcraft/releases/tag/v0.2.0) · [Detailed changelog at the v0.2.0 tag](https://github.com/tangency-labs/pcbcraft/blob/v0.2.0/CHANGELOG.md)

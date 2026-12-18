@@ -47,7 +47,22 @@ plus the copy chord and the shifted-chord raw-key path. Application tests drive
 the same seams to feed real translated events into the editor harness; they do
 not need a `Window`, an event loop or an OS clipboard.
 
+## SolidCraft's egui
+
+The workspace takes egui itself from SolidCraft's vendored copy (see
+`Cargo.toml`), whose `ViewportBuilder` has an extra `native_owner` field.
+`create_winit_window_attributes` names it as `native_owner: _`, exactly as
+SolidCraft's own egui-winit does: the WGPU backend applies it when it creates an
+owned window, and PCBcraft sets no owner. This is a compile fix only; no window
+attribute changes.
+
 ## Maintenance
+
+The SolidCraft v0.61.0 migration carries its `TitlebarButtonsHidden` viewport
+command handler from `vendor/egui/crates/egui-winit/src/lib.rs` at
+`4779e45a4dc7e81bded1b43a708281fc55cd3988` (MIT OR Apache-2.0). It delegates
+to the pinned winit macOS extension and is a no-op on other platforms. The
+clipboard completion change and test seams above remain local patches.
 
 Keep this dependency patch separate from document and workspace models. Reassess
 it when updating egui-winit, comparing `src/lib.rs` and `src/clipboard.rs` with

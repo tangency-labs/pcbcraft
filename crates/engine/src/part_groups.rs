@@ -29,7 +29,7 @@ pub const MAX_GROUPS: usize = crate::net_classes::MAX_CLASSES;
 /// Every part instance may belong to every group, and no more.
 pub const MAX_MEMBERSHIPS: usize = crate::schematic::MAX_SYMBOLS * MAX_GROUPS;
 /// The published address prefix of a part instance. The legacy word stays because saved
-/// projects, commands and reports already use these addresses (see docs/part-schema.md).
+/// projects, commands and reports already use these addresses (see docs/libraries/part-schema.md).
 const PART_INSTANCE_ADDRESS_PREFIX: &str = "component-";
 
 /// One independently revisioned part group, addressed by UUID rather than display name.
@@ -179,6 +179,11 @@ impl Memberships {
     /// Whether no part instance belongs to any group.
     pub fn is_empty(&self) -> bool {
         self.by_part_instance.is_empty()
+    }
+
+    /// The grouped row at a stable index for the incremental folder writer.
+    pub(crate) fn grouped_row(&self, index: usize) -> Option<(PartInstanceKey, &[Uuid])> {
+        self.by_part_instance.get(index).map(|(part_instance, groups)| (*part_instance, groups.as_ref()))
     }
 
     /// Every grouped part instance, in key order.

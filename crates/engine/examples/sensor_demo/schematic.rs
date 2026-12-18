@@ -1,73 +1,174 @@
-//! An original 3.3 V controller with a temperature sensor, expansion and programming headers.
+//! USB data flows left to right through the protector, MCU and sensor bus.
 use super::{
     demo_support::{Demo, point},
     library,
 };
+use serde_json::json;
 use std::error::Error;
+type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-/// Compose the circuit in functional groups, leaving straight wire space at capacitor contacts.
-/// Local labels connect separated functional groups without hiding terminal identities.
-pub(super) fn build() -> Result<Demo, Box<dyn Error>> {
+/// Mark intentionally unused package pins on the sheet.
+fn unused(d: &mut Demo, r: &str, pins: &[u32]) -> Result<()> {
+    for &n in pins {
+        let p = d.session.project().ok_or("missing project")?;
+        let s = p.symbols().iter().find(|s| s.id() == d.symbols[r]).ok_or("missing symbol")?;
+        let pin = s.terminals().into_iter().find(|t| t.number() == n.to_string()).ok_or("missing pin")?;
+        let target = p.no_connect_target(pin).ok_or("missing target")?;
+        d.session.apply(pcbcraft_engine::no_connect::SET, &json!({"target":target,"marked":true,"expected_revision":d.session.revision()}))?;
+    }
+    Ok(())
+}
+
+/// Keep power symbols close to each circuit and draw the data paths explicitly.
+pub(super) fn build() -> Result<Demo> {
     let mut d = Demo::new("Sensor node · MCU and I²C")?;
     library::install(&mut d.session)?;
-    d.place("U1", "sensor-demo", "attiny402", "ATtiny402", (-4, 4, 0, false))?;
-    d.place("U2", "sensor-demo", "tmp102", "TMP102", (30, 2, 0, false))?;
-    d.place("J1", "basic-components", "connector", "3.3 V input", (-52, -20, 0, true))?;
-    d.place("J2", "basic-components", "header-4", "I²C expansion", (54, -15, 0, false))?;
-    d.place("J3", "basic-components", "header-3", "UPDI", (54, 16, 0, false))?;
-    for (c, x, value) in [("C1", -45, "100nF"), ("C2", -35, "100nF"), ("C3", -25, "4.7uF")] {
-        d.place(c, "basic-components", "capacitor", value, (x, -12, 270, false))?;
+    super::demo_support::models::install(&mut d.session, "sensor-node")?;
+    for (r, id, value, x, y) in [
+        ("U1", "stm32g0b1", "STM32G0B1KET6", 0, 4),
+        ("U2", "bme280", "BME280", 48, -5),
+        ("U3", "lp5907", "LP5907-3.3", -50, -27),
+        ("U4", "usblc6", "USBLC6-2SC6", -47, 1),
+        ("J1", "usb4105", "USB-C", -82, 3),
+        ("J3", "gpio", "GPIO", -37, 18),
+        ("J4", "swd", "Cortex SWD", 18, 36),
+    ] {
+        d.place(r, "sensor-demo", id, value, (x, y, 0, false))?;
     }
-    d.place("PWR1", "power", "3v3", "+3V3", (-35, -20, 0, false))?;
-    d.place("PWR2", "power", "gnd", "GND", (-35, -4, 0, false))?;
-    for (c, x) in [("C1", -45), ("C2", -35), ("C3", -25)] {
-        d.wire(d.pin(c, "1")?, point(x, -20), &[])?;
-        d.wire(d.pin(c, "2")?, point(x, -4), &[])?;
+    unused(&mut d, "U1", &[1, 2, 3, 10, 11, 12, 15, 16, 17, 18, 19, 20, 21, 26, 27, 28, 29, 32])?;
+    unused(&mut d, "J4", &[6, 7, 8])?;
+    unused(&mut d, "U3", &[4])?;
+    unused(&mut d, "J1", &[7, 8])?;
+    d.place("J2", "basic-components", "header-4", "Qwiic", (82, -17, 0, false))?;
+    for (r, x, y, value, rotation) in [
+        ("R1", -55, 17, "5.1k", 270),
+        ("R2", -65, 17, "5.1k", 270),
+        ("R3", 21, -18, "4.7k", 270),
+        ("R4", 31, -18, "4.7k", 270),
+        ("R5", 31, 16, "1k", 0),
+        ("R6", 31, 27, "1k", 0),
+    ] {
+        d.place(r, "basic-components", "resistor-iec", value, (x, y, rotation, false))?;
     }
-    d.wire(point(-45, -20), point(-25, -20), &[])?;
-    d.wire(point(-45, -4), point(-25, -4), &[])?;
-    d.wire(d.pin("J1", "1")?, point(-45, -20), &[(-45, -21)])?;
-    d.wire(d.pin("J1", "2")?, point(-45, -4), &[(-48, -19), (-48, -4)])?;
-    for (led, r, y, pin, color) in [("D1", "R1", 8, "2", "Status · green"), ("D2", "R2", 20, "3", "Activity · amber")] {
-        d.place(led, "basic-components", "led", color, (-44, y, 0, false))?;
-        d.place(r, "basic-components", "resistor-iec", "1k", (-32, y, 180, false))?;
-        d.wire(d.pin(led, "1")?, point(-51, y), &[])?;
-        d.label("+3V3", -51, y)?;
-        d.wire(d.pin(led, "2")?, d.pin(r, "2")?, &[])?;
-        let bends = if led == "D1" { vec![(-22, 8), (-22, 0)] } else { vec![(-18, 20), (-18, 8)] };
-        d.wire(d.pin(r, "1")?, d.pin("U1", pin)?, &bends)?;
+    for (c, x, y, value) in [
+        ("C1", -65, -22, "1uF"),
+        ("C2", -38, -22, "2.2uF"),
+        ("C3", -30, -22, "100nF"),
+        ("C5", 39, -23, "100nF"),
+        ("C6", 62, -23, "100nF"),
+        ("C7", -22, -22, "4.7uF"),
+    ] {
+        d.place(c, "basic-components", "capacitor", value, (x, y, 270, false))?;
     }
-    d.label("STATUS_N", -22, 0)?;
-    d.label("ACTIVITY_N", -18, 20)?;
-    d.label("LED_A", -40, 8)?;
-    d.label("LED_B", -40, 20)?;
-    for (pin, net, x, y) in
-        [("1", "+3V3", -4, -13), ("8", "GND", -4, 20), ("4", "SDA", 10, -2), ("5", "SCL", 10, 2), ("6", "UPDI", 10, 6), ("7", "ALERT_N", 10, 10)]
-    {
-        d.wire(d.pin("U1", pin)?, point(x, y), &[])?;
-        d.label(net, x, y)?;
+    d.place("C4", "basic-components", "capacitor", "100nF", (-24, 8, 180, false))?;
+    for (i, y, color) in [("D1", 16, "Green"), ("D2", 27, "Amber")] {
+        d.place(i, "basic-components", "led", color, (44, y, 0, false))?;
     }
-    for (pin, net, x, y) in [("1", "SCL", 16, -2), ("6", "SDA", 16, 2), ("3", "ALERT_N", 16, 6), ("5", "+3V3", 30, -15)] {
-        d.wire(d.pin("U2", pin)?, point(x, y), &[])?;
-        d.label(net, x, y)?;
+    for (r, x, y) in [("PWR1", -30, -33), ("PWR2", 31, -33), ("PWR3", 72, -25), ("PWR4", 36, 34), ("PWR24", -44, 13)] {
+        d.place(r, "power", "3v3", "+3V3", (x, y, 0, false))?;
     }
-    d.wire(d.pin("U2", "2")?, point(30, 18), &[])?;
-    d.wire(d.pin("U2", "4")?, point(30, 18), &[(42, 6), (42, 18)])?;
-    d.label("GND", 34, 18)?;
-    for (r, x, net) in [("R3", 6, "SDA"), ("R4", 16, "SCL"), ("R5", 26, "ALERT_N")] {
-        d.place(r, "basic-components", "resistor-iec", if r == "R5" { "10k" } else { "4.7k" }, (x, -25, 270, false))?;
-        d.wire(d.pin(r, "1")?, point(x, -32), &[])?;
-        d.label("+3V3", x, -32)?;
-        d.wire(d.pin(r, "2")?, point(x, -18), &[])?;
-        d.label(net, x, -18)?;
+    for (r, x, y) in [
+        ("PWR5", -82, 21),
+        ("PWR6", -55, 25),
+        ("PWR7", -65, 25),
+        ("PWR8", -65, -16),
+        ("PWR9", -50, -16),
+        ("PWR10", -38, -16),
+        ("PWR11", -30, -16),
+        ("PWR12", -22, -16),
+        ("PWR13", -49, 13),
+        ("PWR14", -21, -6),
+        ("PWR15", -30, 10),
+        ("PWR16", 39, -16),
+        ("PWR17", 62, -16),
+        ("PWR18", 44, 7),
+        ("PWR19", 56, 7),
+        ("PWR20", 65, -13),
+        ("PWR21", 53, 20),
+        ("PWR22", 53, 31),
+        ("PWR23", 18, 47),
+        ("PWR25", -47, 24),
+    ] {
+        d.place(r, "power", "gnd", "GND", (x, y, 0, false))?;
     }
-    for (pin, net, y) in [("1", "+3V3", -18), ("2", "GND", -16), ("3", "SDA", -14), ("4", "SCL", -12)] {
-        d.wire(d.pin("J2", pin)?, point(44, y), &[])?;
-        d.label(net, 44, y)?;
+    // Power from the connector to the LDO, with EN strapped to VBUS.
+    d.wire(d.pin("J1", "1")?, d.pin("U3", "1")?, &[(-69, -5), (-69, -29)])?;
+    d.wire(d.pin("U3", "3")?, point(-61, -29), &[(-61, -25)])?;
+    d.label("VBUS", -66, -29)?;
+    d.wire(d.pin("U3", "5")?, point(-17, -29), &[])?;
+    d.wire(d.pin("PWR1", "1")?, point(-30, -29), &[])?;
+    for (r, x, y, ground) in [("C1", -65, -29, "PWR8"), ("C2", -38, -29, "PWR10"), ("C3", -30, -29, "PWR11"), ("C7", -22, -29, "PWR12")] {
+        d.wire(d.pin(r, "1")?, point(x, y), &[])?;
+        d.wire(d.pin(r, "2")?, d.pin(ground, "1")?, &[])?;
     }
-    for (pin, net, y) in [("1", "+3V3", 14), ("2", "UPDI", 16), ("3", "GND", 18)] {
-        d.wire(d.pin("J3", pin)?, point(44, y), &[])?;
-        d.label(net, 44, y)?;
+    d.wire(d.pin("U1", "4")?, point(-17, -29), &[(-17, -11)])?;
+    d.wire(d.pin("U1", "5")?, d.pin("PWR14", "1")?, &[(-21, -8)])?;
+    d.wire(d.pin("U3", "2")?, d.pin("PWR9", "1")?, &[])?;
+    // Separate Type-C CC pull-downs and a flow-through USB protection array.
+    for (j, a, b, m, y, net) in [("2", "6", "1", "23", -1, "USB_DP"), ("3", "4", "3", "22", 2, "USB_DM")] {
+        d.wire(d.pin("J1", j)?, d.pin("U4", a)?, &[])?;
+        d.wire(d.pin("U4", b)?, d.pin("U1", m)?, &[])?;
+        d.label(net, -33, y)?;
+    }
+    d.wire(d.pin("U4", "5")?, point(-51, -10), &[])?;
+    d.label("VBUS", -51, -10)?;
+    d.wire(d.pin("U4", "2")?, d.pin("PWR13", "1")?, &[(-47, 11), (-49, 11)])?;
+    d.wire(d.pin("J1", "6")?, d.pin("PWR5", "1")?, &[])?;
+    for (pin, r, x, y, g) in [("4", "R1", -55, 6, "PWR6"), ("5", "R2", -65, 10, "PWR7")] {
+        d.wire(d.pin("J1", pin)?, d.pin(r, "1")?, &[(x, y)])?;
+        d.wire(d.pin(r, "2")?, d.pin(g, "1")?, &[])?;
+    }
+    // Sensor supply, address strap, bus pull-ups and expansion port.
+    d.wire(point(21, -29), point(62, -29), &[])?;
+    d.wire(d.pin("PWR2", "1")?, point(31, -29), &[])?;
+    for (c, x, g) in [("C5", 39, "PWR16"), ("C6", 62, "PWR17")] {
+        d.wire(d.pin(c, "1")?, point(x, -29), &[])?;
+        d.wire(d.pin(c, "2")?, d.pin(g, "1")?, &[])?;
+    }
+    d.wire(d.pin("U2", "6")?, point(35, -29), &[(35, -11)])?;
+    d.wire(d.pin("U2", "8")?, point(59, -29), &[(59, -11)])?;
+    d.wire(d.pin("U2", "2")?, point(59, -11), &[(59, -9)])?;
+    d.wire(d.pin("U2", "1")?, d.pin("PWR18", "1")?, &[])?;
+    d.wire(d.pin("U2", "7")?, d.pin("PWR19", "1")?, &[(51, 5), (56, 5)])?;
+    d.wire(d.pin("U2", "5")?, point(56, 5), &[(60, -1), (60, 5)])?;
+    for (pin, t, r, x, y, name, h, hy) in [("31", "3", "R3", 21, -7, "SDA", "3", -16), ("30", "4", "R4", 31, -3, "SCL", "4", -14)] {
+        d.wire(d.pin("U1", pin)?, d.pin("U2", t)?, &[])?;
+        d.wire(d.pin(r, "1")?, point(x, -29), &[])?;
+        d.wire(d.pin(r, "2")?, point(x, y), &[])?;
+        d.label(name, 15, y)?;
+        d.wire(d.pin("J2", h)?, point(67, hy), &[])?;
+        d.label(name, 67, hy)?;
+    }
+    d.wire(d.pin("J2", "2")?, d.pin("PWR3", "1")?, &[(72, -18)])?;
+    d.wire(d.pin("J2", "1")?, d.pin("PWR20", "1")?, &[(65, -20)])?;
+    // Active-high status indicators and debug signals.
+    for (pin, r, led, y, x, g) in [("13", "R5", "D1", 16, 25, "PWR21"), ("14", "R6", "D2", 27, 23, "PWR22")] {
+        d.wire(d.pin("U1", pin)?, d.pin(r, "1")?, &[(x, if y == 16 { 7 } else { 12 }), (x, y)])?;
+        d.wire(d.pin(r, "2")?, d.pin(led, "1")?, &[])?;
+        d.wire(d.pin(led, "2")?, d.pin(g, "1")?, &[(53, y)])?;
+    }
+    d.wire(d.pin("U1", "6")?, point(-18, 12), &[])?;
+    d.wire(d.pin("C4", "1")?, point(-18, 12), &[(-18, 8)])?;
+    d.wire(d.pin("C4", "2")?, d.pin("PWR15", "1")?, &[(-30, 8)])?;
+    d.label("NRST", -18, 12)?;
+    // Break out three adjacent GPIOs directly from the MCU.
+    d.wire(d.pin("J3", "1")?, d.pin("PWR24", "1")?, &[])?;
+    d.wire(d.pin("J3", "2")?, d.pin("PWR25", "1")?, &[(-47, 20)])?;
+    for (pin, gpio, name, y) in [("7", "3", "PA0", 16), ("8", "4", "PA1", 18), ("9", "5", "PA2", 20)] {
+        d.wire(d.pin("J3", gpio)?, d.pin("U1", pin)?, &[])?;
+        d.label(name, -22, y)?;
+    }
+    // Cortex 10-pin SWD. Ground detect shares the local ground return.
+    d.wire(d.pin("J4", "1")?, d.pin("PWR4", "1")?, &[(30, 31), (30, 36), (36, 36)])?;
+    d.wire(d.pin("J4", "5")?, d.pin("PWR23", "1")?, &[])?;
+    for (pin, x) in [("3", 14), ("9", 22)] {
+        d.wire(d.pin("J4", pin)?, point(18, 46), &[(x, 46)])?;
+    }
+    d.wire(d.pin("J4", "2")?, d.pin("U1", "24")?, &[(-4, 37)])?;
+    d.wire(d.pin("J4", "4")?, d.pin("U1", "25")?, &[(4, 35)])?;
+    d.wire(d.pin("J4", "10")?, point(5, 40), &[])?;
+    for (n, y) in [("SWDIO", 37), ("SWCLK", 35), ("NRST", 40)] {
+        d.label(n, 5, y)?;
     }
     Ok(d)
 }

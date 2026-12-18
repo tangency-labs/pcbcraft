@@ -11,6 +11,9 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+cad-geom = { workspace = true }
+cad-values = { workspace = true }
+cavalier_contours = "=0.9.0"
 log = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -19,6 +22,7 @@ solidcore = { workspace = true }
 solidcore-convert = { workspace = true }
 solidcore-record = { workspace = true }
 solidcore-tess = { workspace = true }
+spade = "=2.15.1"
 
 [features]
 # Enable 3D and STEP on wasm32 for qualification. Browser fills use the planar adapter.

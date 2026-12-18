@@ -7,6 +7,8 @@ use std::{
     process::{Command, Stdio},
 };
 
+pub(super) mod snapshot_kills;
+
 /// Set in the child process of the kill test to the folder it works in.
 const CHILD: &str = "PCBCRAFT_RECOVERY_TEST_CHILD";
 const KILL_TEST: &str = "recovery::tests::ten_edits_survive_a_kill";
@@ -93,6 +95,7 @@ fn ten_edits_survive_a_kill() {
         return;
     }
     let work = tempfile::tempdir().unwrap();
+    let spawning = crate::spawning();
     let mut process = Command::new(std::env::current_exe().unwrap())
         .args([KILL_TEST, "--exact", "--nocapture", "--test-threads=1"])
         .env(CHILD, work.path())
@@ -109,6 +112,7 @@ fn ten_edits_survive_a_kill() {
     let ready = receiver.recv_timeout(CHILD_LIMIT).unwrap_or(false);
     process.kill().unwrap();
     assert!(!process.wait().unwrap().success());
+    drop(spawning);
     assert!(ready, "the child did not journal its edits within {CHILD_LIMIT:?}");
 
     let project = work.path().join("project");
@@ -128,6 +132,203 @@ fn ten_edits_survive_a_kill() {
     assert_eq!(decode_documents(&saved).unwrap().name, "Kill");
     assert_eq!(tree(&project), saved_files);
     assert!(saved_files.keys().all(|path| !path.to_string_lossy().contains("kill-test")));
+}
+
+/// A variant's field overrides and pinned substitution are recorded and recovered with the
+/// project: the committed overrides and substitution, Base renames made after them and a timed
+/// snapshot are all recovered, the recovered documents equal what Save writes (including the
+/// substitute's pinned part record), and a session without the source library inspects and exports
+/// the recovered variant offline.
+#[test]
+fn base_edits_are_recovered_while_a_variant_holds_an_override() {
+    use pcbcraft_engine::{
+        BOM, CREATE_VARIANT, INSPECT_VARIANTS, SET_SYMBOL_FIELDS, SET_VARIANT_OVERRIDES, SET_VARIANT_SUBSTITUTION, library::sources,
+        part_instances::PLACE_PART, persistence::encode_documents,
+    };
+    use sha2::{Digest, Sha256};
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    let base_part = include_str!("../../../../examples/native-parts/parts/resistor.json");
+    let mut alt_part: Value = serde_json::from_str(base_part).unwrap();
+    alt_part["id"] = json!("resistor-alt");
+    alt_part["name"] = json!("Resistor resistor-alt");
+    // The unselected package is the only reference to this packaged artwork.
+    let artwork = b"alternate package artwork".to_vec();
+    let hash = format!("{:x}", Sha256::digest(&artwork));
+    let path = format!("assets/{hash}");
+    let mut seed = encode_documents(session.snapshot().unwrap()).unwrap();
+    seed.insert(path.clone(), artwork.clone());
+    session.open_snapshot(pcbcraft_engine::persistence::decode_documents(&seed).unwrap());
+    let mut extra: Value = serde_json::from_str(include_str!("../../../../examples/native-parts/footprints/resistor-0603.json")).unwrap();
+    extra["id"] = json!("resistor-extra");
+    extra["format"] = json!("pcbcraft-footprint/14");
+    extra["assets"] = json!([{"id":"drawing","sha256":hash,"media_type":"image/png","storage":"packaged","path":path}]);
+    alt_part["packages"]["extra"] = alt_part["packages"]["0603"].clone();
+    alt_part["packages"]["extra"]["footprint"]["id"] = json!("resistor-extra");
+    let documents: BTreeMap<String, String> = [
+        ("footprints/resistor-extra.json", extra.to_string()),
+        ("library.json", include_str!("../../../../examples/native-parts/library.json").to_owned()),
+        ("symbols/resistor.json", include_str!("../../../../examples/native-parts/symbols/resistor.json").to_owned()),
+        ("footprints/resistor-0603.json", include_str!("../../../../examples/native-parts/footprints/resistor-0603.json").to_owned()),
+        ("categories/resistor.json", include_str!("../../../../examples/native-parts/categories/resistor.json").to_owned()),
+        ("parts/resistor.json", base_part.to_owned()),
+        ("parts/resistor-alt.json", alt_part.to_string()),
+    ]
+    .into_iter()
+    .map(|(path, text)| (path.into(), text))
+    .collect();
+    session.execute(sources::LOAD, &json!({"source":"native-parts","documents":documents})).unwrap();
+    let digest = |session: &mut Session, id: &str| {
+        let part = session.execute(sources::RESOLVE_PART, &json!({"library":"parts-demo","definition":id,"definition_revision":1})).unwrap();
+        part["digest"].as_str().unwrap().to_owned()
+    };
+    let base_digest = digest(&mut session, "resistor");
+    let alt_digest = digest(&mut session, "resistor-alt");
+    let place = json!({
+        "library": "parts-demo",
+        "definition": "resistor",
+        "definition_revision": 1,
+        "definition_digest": base_digest,
+        "x_nm": 0,
+        "y_nm": 0,
+        "expected_revision": session.revision(),
+    });
+    session.apply(PLACE_PART, &place).unwrap();
+    let symbol = last_symbol(&session);
+    let component = session.project().unwrap().components().next().unwrap().id();
+    let recorder = Arc::new(JournalRecorder::start(dir.path().to_owned(), "entry".to_owned()).unwrap());
+    session.observe_edits(Some(recorder.clone()));
+    let variant = "11111111-0000-4000-8000-000000000001";
+    session.apply(CREATE_VARIANT, &json!({"variant":variant,"name":"Lite","expected_revision":session.revision()})).unwrap();
+    let fields = json!({"value":"1 kOhm","description":"Lite build"});
+    let overrides = json!({"variant":variant,"overrides":{component.clone():fields},"expected_revision":session.revision()});
+    session.apply(SET_VARIANT_OVERRIDES, &overrides).unwrap();
+    let substitute =
+        json!({"library":"parts-demo","definition":"resistor-alt","definition_revision":1,"definition_digest":alt_digest,"package":"0603"});
+    let params = json!({"variant":variant,"component":component,"substitute":substitute,"expected_revision":session.revision()});
+    session.apply(SET_VARIANT_SUBSTITUTION, &params).unwrap();
+    assert!(encode_documents(session.snapshot().unwrap()).is_ok(), "Save keeps the override and substitution");
+    session.apply(SET_SYMBOL_FIELDS, &json!({"symbol":symbol,"reference":"R7","expected_revision":session.revision()})).unwrap();
+    recorder.sync().unwrap();
+    assert_eq!(recorder.fault(), None);
+    recorder.snapshot(session.snapshot().unwrap());
+    recorder.sync().unwrap();
+    assert_eq!(recorder.fault(), None);
+    session.apply(SET_SYMBOL_FIELDS, &json!({"symbol":symbol,"reference":"R8","expected_revision":session.revision()})).unwrap();
+    recorder.sync().unwrap();
+    assert_eq!(recorder.fault(), None);
+    session.observe_edits(None);
+    Arc::try_unwrap(recorder).unwrap().finish().unwrap();
+
+    let expected_variants = session.execute(INSPECT_VARIANTS, &json!({})).unwrap()["variants"].clone();
+    let expected_bom = session.execute(BOM, &json!({"variant":variant})).unwrap();
+    let recovered = recover(dir.path(), "entry").unwrap();
+    assert_eq!(recovered.stop, None);
+    assert_eq!(recovered.documents, encode_documents(session.snapshot().unwrap()).unwrap());
+    assert!(recovered.documents.contains_key("library/parts/parts-demo/resistor-alt.r1.json"));
+    assert!(recovered.documents.contains_key("library/footprints/parts-demo/resistor-extra.r1.json"));
+    assert_eq!(recovered.documents[&path], artwork);
+    let folder = dir.path().join("offline");
+    crate::save(&folder, None, &recovered.documents, &mut |_| Ok(())).unwrap();
+    assert_eq!(encode_documents(crate::open(&folder).unwrap()).unwrap(), recovered.documents);
+    assert_eq!(recovered.project.components().next().unwrap().reference(), "R8");
+    let variants = recovered.project.assembly_variants();
+    assert_eq!((variants.len(), variants[0].name.as_str()), (1, "Lite"));
+    assert_eq!(variants[0].overrides, session.project().unwrap().assembly_variants()[0].overrides, "the overrides are recovered");
+    assert_eq!(variants[0].overrides.len(), 1);
+    assert_eq!(variants[0].substitutions, session.project().unwrap().assembly_variants()[0].substitutions, "the substitution is recovered");
+    assert_eq!(variants[0].substitutions.len(), 1);
+
+    let mut reopened = Session::default();
+    reopened.open_snapshot(recovered.project);
+    assert_eq!(reopened.execute(INSPECT_VARIANTS, &json!({})).unwrap()["variants"], expected_variants);
+    let reopened_bom = reopened.execute(BOM, &json!({"variant":variant})).unwrap();
+    assert_eq!((&reopened_bom["columns"], &reopened_bom["rows"]), (&expected_bom["columns"], &expected_bom["rows"]));
+}
+
+/// A variant substitution whose pinned library record collides with a record already pinned in
+/// the project is refused on both dry run and apply without mutating the project or faulting
+/// recovery, so subsequent edits journal and recover cleanly.
+#[test]
+fn colliding_variant_substitution_is_refused_without_faulting_recovery() {
+    use pcbcraft_engine::{
+        CREATE_VARIANT, SET_SYMBOL_FIELDS, SET_VARIANT_SUBSTITUTION, library::sources, part_instances::PLACE_PART, persistence::encode_documents,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    let base_part = include_str!("../../../../examples/native-parts/parts/resistor.json");
+    let mut alt_part: Value = serde_json::from_str(base_part).unwrap();
+    alt_part["id"] = json!("resistor-alt");
+    alt_part["name"] = json!("Resistor resistor-alt");
+    let mut documents: BTreeMap<String, String> = [
+        ("library.json", include_str!("../../../../examples/native-parts/library.json").to_owned()),
+        ("symbols/resistor.json", include_str!("../../../../examples/native-parts/symbols/resistor.json").to_owned()),
+        ("footprints/resistor-0603.json", include_str!("../../../../examples/native-parts/footprints/resistor-0603.json").to_owned()),
+        ("categories/resistor.json", include_str!("../../../../examples/native-parts/categories/resistor.json").to_owned()),
+        ("parts/resistor.json", base_part.to_owned()),
+        ("parts/resistor-alt.json", alt_part.to_string()),
+    ]
+    .into_iter()
+    .map(|(path, text)| (path.into(), text))
+    .collect();
+    session.execute(sources::LOAD, &json!({"source":"native-parts","documents":documents})).unwrap();
+    let digest = |session: &mut Session, id: &str| {
+        let part = session.execute(sources::RESOLVE_PART, &json!({"library":"parts-demo","definition":id,"definition_revision":1})).unwrap();
+        part["digest"].as_str().unwrap().to_owned()
+    };
+    let base_digest = digest(&mut session, "resistor");
+    let place = json!({
+        "library": "parts-demo",
+        "definition": "resistor",
+        "definition_revision": 1,
+        "definition_digest": base_digest,
+        "x_nm": 0,
+        "y_nm": 0,
+        "expected_revision": session.revision(),
+    });
+    session.apply(PLACE_PART, &place).unwrap();
+    let symbol = last_symbol(&session);
+    let component = session.project().unwrap().components().next().unwrap().id();
+    let recorder = Arc::new(JournalRecorder::start(dir.path().to_owned(), "entry".to_owned()).unwrap());
+    session.observe_edits(Some(recorder.clone()));
+    let variant = "11111111-0000-4000-8000-000000000001";
+    session.apply(CREATE_VARIANT, &json!({"variant":variant,"name":"Lite","expected_revision":session.revision()})).unwrap();
+
+    // Reload the source with a different category body at the same revision 1 so resistor-alt
+    // passes mapping checks but collides with the placed part's pinned category record.
+    let mut category: Value = serde_json::from_str(&documents["categories/resistor.json"]).unwrap();
+    category["name"] = json!("Changed resistor category");
+    documents.insert("categories/resistor.json".into(), category.to_string());
+    session.execute(sources::REMOVE, &json!({"source":"native-parts"})).unwrap();
+    session.execute(sources::LOAD, &json!({"source":"native-parts","documents":documents})).unwrap();
+    let alt_digest = digest(&mut session, "resistor-alt");
+
+    let revision = session.revision();
+    let substitute = json!({"library":"parts-demo","definition":"resistor-alt","definition_revision":1,"definition_digest":alt_digest});
+    let dry = json!({"variant":variant,"component":component,"substitute":substitute,"dry_run":true,"expected_revision":revision});
+    let dry_error = session.execute(SET_VARIANT_SUBSTITUTION, &dry).unwrap_err().to_string();
+    assert!(dry_error.contains("Conflicting pinned definition"), "{dry_error}");
+    let live = json!({"variant":variant,"component":component,"substitute":substitute,"expected_revision":revision});
+    let live_error = session.apply(SET_VARIANT_SUBSTITUTION, &live).unwrap_err().to_string();
+    assert_eq!(live_error, dry_error);
+    assert_eq!(session.revision(), revision);
+    assert!(session.project().unwrap().assembly_variants()[0].substitutions.is_empty());
+    recorder.sync().unwrap();
+    assert_eq!(recorder.fault(), None);
+
+    session.apply(SET_SYMBOL_FIELDS, &json!({"symbol":symbol,"reference":"R9","expected_revision":session.revision()})).unwrap();
+    recorder.sync().unwrap();
+    assert_eq!(recorder.fault(), None);
+    session.observe_edits(None);
+    Arc::try_unwrap(recorder).unwrap().finish().unwrap();
+
+    let recovered = recover(dir.path(), "entry").unwrap();
+    assert_eq!(recovered.stop, None);
+    assert_eq!(recovered.project.components().next().unwrap().reference(), "R9");
+    assert!(recovered.project.assembly_variants()[0].substitutions.is_empty());
+    assert_eq!(recovered.documents, encode_documents(session.snapshot().unwrap()).unwrap());
 }
 
 /// Tokenized board setup Apply recovers its document changes without recording spent authority.
@@ -160,6 +361,186 @@ fn setup_preview_token_does_not_enter_recovery_records() {
     assert_eq!(recovered.documents, encode_documents(session.snapshot().unwrap()).unwrap());
 }
 
+/// A checked Cut writes one native patch; recovery reads its lost display witness from
+/// F1 bytes and never replays preview authority, clipboard adoption or placement edits.
+/// A subsequent advisory is read-only and does not veto an ordinary native folder Save.
+#[test]
+fn checked_relation_cut_recovers_lost_witness_and_exact_native_documents() {
+    use pcbcraft_engine::{PLACE_FOOTPRINT, persistence::encode_documents};
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Session::default();
+    let run = |s: &mut Session, id: &str, mut args: Value| {
+        if pcbcraft_engine::command(id).unwrap().params.iter().any(|p| p.name == "expected_revision") {
+            args["expected_revision"] = json!(s.revision());
+        }
+        s.execute(id, &args)
+    };
+    run(&mut s, "project.new", json!({"create_board":true})).unwrap();
+    run(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":0,"y_nm":0})).unwrap();
+    let symbol = last_symbol(&s);
+    run(&mut s, PLACE_FOOTPRINT, json!({"symbol":symbol,"definition":"generic-through-hole-2","pin_1_pad":1,"x_nm":5_000_000,"y_nm":1_000_000}))
+        .unwrap();
+    let project = s.project().unwrap();
+    let fp = project.board_view(project.board_target().unwrap()).unwrap().footprint_ids().next().unwrap();
+    let feature = run(&mut s, "pcb.feature_catalog", json!({"fp":fp})).unwrap()["features"][0]["reference"].clone();
+    let row = run(&mut s, "pcb.add_relation", json!({"relation":{"kind":"horizontal","refs":[{"tag":"board.origin"},feature]}})).unwrap();
+    let live = run(&mut s, "pcb.relations", json!({})).unwrap();
+    let live = live["relations"].as_array().unwrap().iter().find(|r| r["id"] == row["id"]).expect("added relation is listed");
+    let witness = live["measure"]["witnesses"].clone();
+    assert_eq!(witness.as_array().map(Vec::len), Some(2), "{live}");
+    let recorder = Arc::new(JournalRecorder::start(dir.path().to_owned(), "entry".to_owned()).unwrap());
+    s.observe_edits(Some(recorder.clone()));
+    let args = json!({"items":{"footprints":[fp]}});
+    assert!(run(&mut s, "pcb.cut", args.clone()).is_err());
+    let report = run(&mut s, "pcb.preview_relation", json!({"intent":{"command":"pcb.cut","params":args}})).unwrap();
+    let preview = &report["relation_preview"];
+    let approval = json!({"token":preview["token"],"accept_loss":[row["id"]],"confirm_remaps":[]});
+    let result = run(&mut s, "pcb.apply_relation_preview", approval.clone()).unwrap();
+    assert!(result["clipboard"].is_string());
+    assert!(run(&mut s, "pcb.apply_relation_preview", approval).is_err());
+    s.observe_edits(None);
+    Arc::try_unwrap(recorder).unwrap().finish().unwrap();
+    let recovered = recover(dir.path(), "entry").unwrap();
+    assert!(recovered.stop.is_none());
+    assert_eq!(recovered.commands, ["pcb.cut"]);
+    assert_eq!(recovered.documents, encode_documents(s.snapshot().unwrap()).unwrap());
+    let mut opened = Session::default();
+    opened.open_snapshot(recovered.project);
+    let findings = run(&mut opened, "pcb.relations", json!({})).unwrap();
+    let lost = findings["relations"].as_array().unwrap().iter().find(|r| r["id"] == row["id"]).expect("recovered relation is listed");
+    assert_eq!(lost["status"], "lost");
+    assert_eq!(lost.get("last_resolved"), Some(&witness), "{lost}");
+    assert!(lost.get("measure").is_none());
+    let project = opened.project().unwrap();
+    assert_eq!(project.board_view(project.board_target().unwrap()).unwrap().footprint_ids().len(), 0);
+    let captured = opened.snapshot().unwrap();
+    let revision = opened.revision();
+    let advisory = run(&mut opened, pcbcraft_engine::CHECK_DESIGN, json!({})).unwrap();
+    assert_eq!(advisory["design_check"]["relations"], findings["relations"]);
+    assert!(Arc::ptr_eq(&captured, &opened.snapshot().unwrap()));
+    assert_eq!(opened.revision(), revision);
+    let save = encode_documents(opened.snapshot().unwrap()).unwrap();
+    assert_eq!(save, recovered.documents);
+    let folder = dir.path().join("after-check");
+    crate::save(&folder, None, &save, &mut |_| Ok(())).unwrap();
+    assert_eq!(crate::load(&folder).unwrap(), save);
+    opened.open_snapshot(crate::open(&folder).unwrap());
+    assert_eq!(run(&mut opened, pcbcraft_engine::CHECK_DESIGN, json!({})).unwrap()["design_check"]["relations"], findings["relations"]);
+}
+
+/// The normal storage editing-open, unlike raw decode, normalizes the proven bundled pin.
+#[test]
+fn native_folder_open_normalizes_exact_relation_pins_then_saves_without_motion() {
+    use pcbcraft_engine::{library::sources::symbol_digest, persistence::encode_documents};
+    let dir = tempfile::tempdir().unwrap();
+    let source_folder = dir.path().join("before");
+    let saved_folder = dir.path().join("after");
+    let run = |s: &mut Session, id: &str, mut args: Value| {
+        if pcbcraft_engine::command(id).unwrap().params.iter().any(|p| p.name == "expected_revision") {
+            args["expected_revision"] = json!(s.revision());
+        }
+        s.execute(id, &args).unwrap()
+    };
+    let mut s = Session::default();
+    run(&mut s, "project.new", json!({"create_board":true}));
+    let source = "bundled-starter";
+    let items = s.libraries().source_items(source);
+    let symbol = items.iter().filter(|i| i.key.id == "connector").max_by_key(|i| i.key.revision).unwrap().symbol().unwrap();
+    let footprint = items.iter().filter(|i| i.key.id == "header-1x02-254").max_by_key(|i| i.key.revision).unwrap().footprint().unwrap();
+    run(
+        &mut s,
+        "schematic.place_symbol",
+        json!({"library":"starter","definition":"connector","definition_revision":symbol.revision(),"definition_digest":symbol_digest(&symbol).unwrap(),"x_nm":0,"y_nm":0}),
+    );
+    let component = s.project().unwrap().components().next().unwrap().id();
+    let mapping = s.project().unwrap().default_footprint_mapping(&component, &footprint).unwrap();
+    run(
+        &mut s,
+        "pcb.assign_footprint",
+        json!({"component":component,"library":"starter","definition":footprint.id,"definition_revision":footprint.revision,"mapping":mapping}),
+    );
+    run(&mut s, "pcb.place_assigned_footprint", json!({"component":component,"x_nm":5_000_000,"y_nm":1_000_000}));
+    let pose = |s: &Session| {
+        let p = s.project().unwrap();
+        let view = p.board_view(p.board_target().unwrap()).unwrap().footprints().next().unwrap();
+        (view.id, view.position, view.rotation, view.bottom)
+    };
+    let placed = pose(&s);
+    let features = run(&mut s, "pcb.feature_catalog", json!({"fp":placed.0}));
+    let catalog = features["features"].as_array().unwrap();
+    for tag in ["fp.origin", "pad.center"] {
+        let reference = &catalog.iter().find(|r| r["reference"]["tag"] == tag).unwrap()["reference"];
+        assert_eq!(reference["def"]["library"], "starter");
+        run(&mut s, "pcb.add_relation", json!({"relation":{"kind":"horizontal","refs":[{"tag":"board.origin"},reference]}}));
+    }
+    let list = |s: &mut Session| run(s, "pcb.relations", json!({}))["relations"].as_array().unwrap().clone();
+    let before = list(&mut s);
+    let original = encode_documents(s.snapshot().unwrap()).unwrap();
+    crate::save(&source_folder, None, &original, &mut |_| Ok(())).unwrap();
+    s.open_snapshot(crate::open(&source_folder).unwrap());
+    let opened = list(&mut s);
+    assert_eq!(opened.len(), 2);
+    for (old, next) in before.iter().zip(&opened) {
+        assert_eq!(next["id"], old["id"]);
+        assert_eq!(next["status"], "reference");
+        assert_eq!(next["measure"], old["measure"]);
+        let mut expected = old["refs"].clone();
+        expected[1]["def"]["library"] = json!("basic-components");
+        assert_eq!(next["refs"], expected);
+    }
+    assert_eq!(pose(&s), placed);
+    let label = json!({"x_nm":2_000_000,"y_nm":3_000_000});
+    run(&mut s, "pcb.edit_relation", json!({"id":opened[0]["id"],"edit":{"label":label}}));
+    let edited = list(&mut s);
+    assert_eq!(edited[0]["label"], label);
+    assert_eq!(edited[0]["measure"], before[0]["measure"]);
+    let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+    crate::save(&saved_folder, None, &saved, &mut |_| Ok(())).unwrap();
+    s.open_snapshot(crate::open(&saved_folder).unwrap());
+    assert_eq!(list(&mut s), edited);
+    assert_eq!(pose(&s), placed);
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), saved);
+    assert_eq!(crate::load(&source_folder).unwrap(), original);
+}
+
+/// Retain the annotation edit and its documents, but never journal the session-local token.
+#[test]
+fn annotation_apply_recovers_rename_without_recording_the_token() {
+    use pcbcraft_engine::{
+        SET_SYMBOL_FIELDS,
+        annotation::{APPLY, PREVIEW},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    session.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+    let symbol = last_symbol(&session);
+    session.apply(SET_SYMBOL_FIELDS, &json!({"symbol":symbol,"reference":"R?","value":"fixture","expected_revision":session.revision()})).unwrap();
+    let before = encode_documents(session.snapshot().unwrap()).unwrap();
+    let recorder = Arc::new(JournalRecorder::start(dir.path().to_owned(), "entry".to_owned()).unwrap());
+    session.observe_edits(Some(recorder.clone()));
+    let review = session.execute(PREVIEW, &json!({})).unwrap();
+    assert_eq!(review["annotation_preview"]["rows"][0]["proposed"], "R1");
+    let revision = session.revision();
+    assert_eq!(session.execute(APPLY, &json!({"token":review["token"]})).unwrap()["revision"], revision + 1);
+    session.observe_edits(None);
+    Arc::try_unwrap(recorder).unwrap().finish().unwrap();
+
+    let bytes = fs::read(entry_file(dir.path(), "entry", "journal")).unwrap();
+    let mut frames = bytes.strip_prefix(MAGIC).unwrap();
+    read_frame(&mut frames).unwrap().unwrap();
+    let (record, _) = decode_record(&read_frame(&mut frames).unwrap().unwrap()).unwrap();
+    assert_eq!(record.command, APPLY);
+    assert_eq!(record.params, json!({}));
+    assert!(read_frame(&mut frames).unwrap().is_none());
+    let recovered = recover(dir.path(), "entry").unwrap();
+    assert_eq!(recovered.stop, None);
+    assert_eq!(recovered.commands, [APPLY]);
+    assert_ne!(recovered.documents, before);
+    assert_eq!(recovered.documents, encode_documents(session.snapshot().unwrap()).unwrap());
+    assert_eq!(recovered.project.components().next().unwrap().reference(), "R1");
+}
+
 /// A journal with the given edits applied on top of a new project, and the documents after each.
 fn journal_with(dir: &Path, edits: usize) -> (EditJournal, Vec<Documents>) {
     let mut session = Session::default();
@@ -176,6 +557,32 @@ fn journal_with(dir: &Path, edits: usize) -> (EditJournal, Vec<Documents>) {
         states.push(documents);
     }
     (journal, states)
+}
+
+/// Packing and matching checksums alone do not prove a project will open on restart.
+#[test]
+fn only_loadable_matching_snapshots_replace_the_recorded_pair() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut journal, states) = journal_with(dir.path(), 1);
+    let snapshot = entry_file(dir.path(), "entry", "pc");
+    let log = entry_file(dir.path(), "entry", "journal");
+    let original = (fs::read(&snapshot).unwrap(), fs::read(&log).unwrap());
+    let mut invalid = states[1].clone();
+    invalid.insert(pcbcraft_engine::persistence::ENTRY_POINT.to_owned(), b"{}".to_vec());
+    let packed = encode_packed_documents(invalid.clone()).unwrap();
+    assert!(journal.rebase_packed(invalid, &packed).is_err());
+    let valid = encode_packed_documents(states[1].clone()).unwrap();
+    assert!(journal.rebase_packed(states[0].clone(), &valid).is_err());
+    assert!(journal.rebase_packed(states[1].clone(), &valid[..valid.len() / 2]).is_err());
+    assert_eq!((fs::read(&snapshot).unwrap(), fs::read(&log).unwrap()), original);
+    let recovered = recover(dir.path(), "entry").unwrap();
+    assert_eq!(recovered.documents, states[1]);
+    assert_eq!(recovered.commands.len(), 1);
+
+    journal.rebase_packed(states[1].clone(), &valid).unwrap();
+    let recovered = recover(dir.path(), "entry").unwrap();
+    assert_eq!(recovered.documents, states[1]);
+    assert!(recovered.commands.is_empty());
 }
 
 /// A record cut short by a crash is dropped and the edits before it are kept.
@@ -217,8 +624,12 @@ fn a_record_from_another_state_stops_replay() {
     let (mut journal, states) = journal_with(dir.path(), 2);
     let edit =
         CommittedEdit { command: "project.rename".to_owned(), params: json!({}), revision: 99, project: decode_documents(&states[0]).unwrap() };
-    let foreign =
-        frame(&encode_record(&edit, &states[0], &documents_sha256(&states[0]), &states[1], &documents_sha256(&states[1])).unwrap()).unwrap();
+    let foreign = frame(
+        &encode_record(&edit, &states[0], &documents_sha256(&states[0]), &states[1], &documents_sha256(&states[1]), MAX_FRAME_BYTES)
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
     let file = journal.file.as_mut().unwrap();
     file.seek(SeekFrom::End(0)).unwrap();
     file.write_all(&foreign).unwrap();
@@ -435,6 +846,81 @@ fn journal_len(dir: &Path) -> u64 {
     fs::metadata(entry_file(dir, "entry", "journal")).unwrap().len()
 }
 
+/// At the exact frame limit an edit stays in the journal. One byte less must snapshot
+/// the edit immediately, including when only the metadata pushes it over the limit.
+#[test]
+fn a_single_oversized_edit_is_recoverable_before_and_after_the_next_edit() {
+    for fits in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut journal, states) = journal_with(dir.path(), 2);
+        let undo = CommittedEdit { command: "edit.undo".into(), params: json!({}), revision: 4, project: decode_documents(&states[1]).unwrap() };
+        let payload = encode_record(&undo, &states[2], &journal.sha256, &states[1], &documents_sha256(&states[1]), MAX_FRAME_BYTES).unwrap().unwrap();
+        let limit = if fits { payload.len() } else { payload.len() - 1 };
+        journal.append_with_frame_limit(&undo, states[1].clone(), limit).unwrap();
+        let recovered = recover(dir.path(), "entry").unwrap();
+        assert_eq!(recovered.documents, states[1]);
+        assert_eq!(recovered.commands.len(), if fits { 3 } else { 0 });
+        assert_eq!(recovered.stop, None);
+
+        let redo = CommittedEdit { command: "edit.redo".into(), params: json!({}), revision: 5, project: decode_documents(&states[2]).unwrap() };
+        journal.append(&redo, states[2].clone()).unwrap();
+        let recovered = recover(dir.path(), "entry").unwrap();
+        assert_eq!(recovered.documents, states[2]);
+        assert_eq!(recovered.commands.len(), if fits { 4 } else { 1 });
+        assert_eq!(recovered.stop, None);
+    }
+}
+
+/// A failed staging attempt leaves the last flushed pair available for a smaller delta.
+#[test]
+fn failed_oversized_snapshot_keeps_the_append_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut journal, states) = journal_with(dir.path(), 2);
+    let undo = CommittedEdit { command: "edit.undo".into(), params: json!({}), revision: 4, project: decode_documents(&states[0]).unwrap() };
+    faults::arm(dir.path(), Fault::Publish, 1);
+    assert_eq!(journal.append_with_frame_limit(&undo, states[0].clone(), 4).unwrap_err(), "The recovery file could not be staged.");
+    assert_eq!(recover(dir.path(), "entry").unwrap().documents, states[2]);
+
+    let redo = CommittedEdit { command: "edit.redo".into(), params: json!({}), revision: 5, project: decode_documents(&states[1]).unwrap() };
+    journal.append(&redo, states[1].clone()).unwrap();
+    let recovered = recover(dir.path(), "entry").unwrap();
+    assert_eq!(recovered.documents, states[1]);
+    assert_eq!(recovered.commands.len(), 3);
+    assert_eq!(recovered.stop, None);
+}
+
+/// A no-op cannot repair the warning. A successful oversized retry clears the live
+/// fault while sync still reports the earlier failed publication once.
+#[test]
+fn committed_snapshot_repairs_the_live_fault() {
+    let dir = tempfile::tempdir().unwrap();
+    let recorder = JournalRecorder::start(dir.path().to_path_buf(), "entry".to_owned()).unwrap();
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"name":"Before"})).unwrap();
+    let base = session.snapshot().unwrap();
+    recorder.opened(base.clone());
+    recorder.sync().unwrap();
+    session.apply("project.rename", &json!({"name":"After"})).unwrap();
+    let edit =
+        || CommittedEdit { command: "project.rename".into(), params: json!({"name":"After"}), revision: 2, project: session.snapshot().unwrap() };
+    faults::arm(dir.path(), Fault::Oversize, 1);
+    faults::arm(dir.path(), Fault::Publish, 1);
+    recorder.committed(edit());
+    assert!(recorder.sync().is_err());
+    assert!(recorder.fault().is_some());
+    recorder.committed(CommittedEdit { command: "edit.undo".into(), params: json!({}), revision: 3, project: base });
+    recorder.sync().unwrap();
+    assert!(recorder.fault().is_some());
+    faults::arm(dir.path(), Fault::Oversize, 1);
+    recorder.committed(edit());
+    recorder.sync().unwrap();
+    assert!(recorder.fault().is_none());
+    recorder.finish().unwrap();
+    let recovered = recover(dir.path(), "entry").unwrap();
+    assert_eq!(recovered.project.name, "After");
+    assert!(recovered.commands.is_empty());
+}
+
 /// The journal has a size limit: the edit that takes it past the limit becomes a new snapshot
 /// with an empty journal, and the recovered state is the same before and after the switch.
 #[test]
@@ -597,6 +1083,28 @@ fn a_snapshot_can_restore_the_base_when_the_journal_records_later_edits() {
 
 /// A recorder's snapshot holds the session's current state with an empty journal after it, the
 /// saved project is untouched, and discarding the recorder deletes the entry.
+/// A test that runs a child process holds the lock interlock until the child is reaped. A
+/// discard in another test meanwhile must still remove its entry within its own deadline.
+#[test]
+fn discard_removes_the_entry_while_a_test_runs_a_child() {
+    let work = tempfile::tempdir().unwrap();
+    let dir = work.path().join("recovery");
+    let recorder = Arc::new(JournalRecorder::start(dir.clone(), "entry".to_owned()).unwrap());
+    let mut session = Session::default();
+    session.observe_edits(Some(recorder.clone()));
+    session.apply("project.new", &json!({"name":"Discarded"})).unwrap();
+    recorder.sync().unwrap();
+    session.observe_edits(None);
+    assert!(entry_file(&dir, "entry", "lock").exists());
+
+    let spawning = crate::spawning();
+    let discarded = Arc::into_inner(recorder).unwrap().discard();
+    drop(spawning);
+    discarded.unwrap();
+    let left: Vec<_> = fs::read_dir(&dir).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+    assert_eq!(left, vec![std::ffi::OsString::from(".entries.lock")], "only the folder gate stays after discarding");
+}
+
 #[test]
 fn a_recorder_snapshot_holds_the_current_state() {
     let work = tempfile::tempdir().unwrap();
@@ -1155,6 +1663,8 @@ fn a_failed_first_flush_is_reported_and_later_edits_are_recovered() {
         let second = EditJournal::create(dir.path(), "entry", Documents::new()).unwrap_err();
         assert_eq!(second, "Recovery entry `entry` is in use by another session.", "flush {nth}");
         session.apply("project.rename", &json!({"name":"Recreated"})).unwrap();
+        recorder.sync().unwrap();
+        assert!(recorder.fault().is_none(), "the closed journal was successfully replaced");
         session.apply("project.rename", &json!({"name":"After"})).unwrap();
         session.observe_edits(None);
         Arc::into_inner(recorder).unwrap().finish().unwrap();
@@ -1243,6 +1753,36 @@ fn reopening_the_unchanged_project_drops_its_edits() {
         let (next, result) = place_and_append(&mut session, &mut journal);
         result.unwrap();
         assert_eq!(recover(dir.path(), "entry").unwrap().documents, next);
+    }
+}
+
+/// Snapshot replacement and its journal publish are independent of the saved project.
+/// Exercise all four existing failure switches through the startup reader after releasing the
+/// writer lock, and compare both recovered states and the original saved archive bytes.
+#[test]
+fn interrupted_snapshot_publication_keeps_saved_project_and_reopens_recovery() {
+    for (fault, nth, snapshot_replaced) in [(Fault::Publish, 1, false), (Fault::Flush, 1, true), (Fault::Publish, 2, true), (Fault::Flush, 2, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("recovery");
+        let (mut session, mut writer) = limited_journal(&store, u64::MAX / 2);
+        let original = encode_documents(session.snapshot().unwrap()).unwrap();
+        let bytes = encode_packed_documents(original.clone()).unwrap();
+        let saved = dir.path().join("saved.pc");
+        fs::write(&saved, &bytes).unwrap();
+        let (old, appended) = place_and_append(&mut session, &mut writer);
+        appended.unwrap();
+        session.apply("project.rename", &json!({"name":"Snapshot to publish"})).unwrap();
+        let new = encode_documents(session.snapshot().unwrap()).unwrap();
+        assert_ne!(old, new);
+        faults::arm(&store, fault, nth);
+        let error = writer.snapshot(new.clone()).unwrap_err();
+        let reason = if fault == Fault::Publish { "The recovery file could not be staged." } else { "The recovery folder could not be flushed." };
+        assert_eq!(error, reason);
+        drop(writer);
+        let (_claim, recovered) = offer::recover(&store, "entry").unwrap();
+        assert_eq!(recovered.documents, if snapshot_replaced { new } else { old });
+        assert_eq!(fs::read(&saved).unwrap(), bytes);
+        assert_eq!(encode_documents(crate::open(&saved).unwrap()).unwrap(), original);
     }
 }
 
@@ -1612,11 +2152,11 @@ fn pruning_holds_at_most_one_entry_lock_at_a_time() {
         |current| {
             scanned += 1;
             let current_lock = open_entry_lock(&entry_file(dir.path(), current, "lock"), false).unwrap();
-            assert!(current_lock.try_lock().is_err(), "{current} should be locked while scanned");
+            assert!(crate::try_lock(&current_lock).is_err(), "{current} should be locked while scanned");
             for other in ids {
                 if other != current {
                     let other_lock = open_entry_lock(&entry_file(dir.path(), other, "lock"), false).unwrap();
-                    assert!(other_lock.try_lock().is_ok(), "{other} should not remain locked while scanning {current}");
+                    assert!(crate::try_lock(&other_lock).is_ok(), "{other} should not remain locked while scanning {current}");
                 }
             }
         },

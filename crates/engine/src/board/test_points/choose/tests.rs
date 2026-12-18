@@ -1,0 +1,285 @@
+//! Choosing test points on the routed three-resistor fixture: two-pad surface parts on the top.
+use super::*;
+use crate::{
+    ADD_VIA, SET_TEST_POINT, SET_VIA_PROTECTION,
+    board::track::tests::{routed_fixture, view},
+};
+
+/// The parameters of a permissive request: nothing but solder mask and parts can refuse.
+fn request(session: &Session, purpose: &str, side: &str, extra: Value) -> Value {
+    let mut params = json!({"purpose":purpose,"side":side,"spacing_nm":100_000,"land_nm":100_000,"expected_revision":session.revision()});
+    params.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+    params
+}
+
+/// Run a request and return its `test_points` report.
+fn choose(session: &mut Session, purpose: &str, side: &str, extra: Value) -> Value {
+    let params = request(session, purpose, side, extra);
+    session.execute(CHOOSE_TEST_POINTS, &params).unwrap()["test_points"].take()
+}
+
+/// Every mark on the board as `(purpose and faces, centre)` in board order.
+fn marks(session: &Session) -> Vec<(Flags, Point)> {
+    let board = view(session);
+    let pads = board.footprints().flat_map(|footprint| {
+        let marked = board.placement(&footprint.id).unwrap().test_points.clone();
+        footprint.pads.into_iter().filter_map(move |pad| Some((*marked.get(pad.number.as_str())?, pad.center)))
+    });
+    let vias = board.vias().iter().filter(|via| !via.test_points.is_empty()).map(|via| (via.test_points, via.at));
+    pads.chain(vias).collect()
+}
+
+/// Add an open via at `at` on the net of the copper there.
+fn open_via(session: &mut Session, at: Point) -> uuid::Uuid {
+    let before: Vec<_> = view(session).vias().iter().map(|via| via.id).collect();
+    session.apply(ADD_VIA, &json!({"at":at,"via_diameter_nm":600_000,"via_drill_nm":300_000,"expected_revision":session.revision()})).unwrap();
+    let via = view(session).vias().iter().find(|via| !before.contains(&via.id)).unwrap().id;
+    let board = view(session).target.board;
+    session.apply(SET_VIA_PROTECTION, &json!({"board":board,"vias":[via],"protection":"open","expected_revision":session.revision()})).unwrap();
+    via
+}
+
+/// The center and net name of the first pad on a net with several pads.
+fn shared_pad(session: &Session) -> (Point, String) {
+    let names = covered(view(session), &json!({})).unwrap();
+    let (member, name) = names.iter().next().unwrap();
+    let pad = view(session).footprints().flat_map(|footprint| footprint.pads).find(|pad| pad.net_membership == Some(*member)).unwrap();
+    (pad.center, name.clone())
+}
+
+/// A bare board has no parts in the way: each net with two or more pads gets one pad, in one
+/// undo step, and a second run changes nothing.
+#[test]
+fn every_connected_net_gets_one_point_and_a_second_run_adds_none() {
+    let mut session = routed_fixture();
+    let names = covered(view(&session), &json!({})).unwrap();
+    assert!(names.len() >= 2, "{names:?}");
+    let before = session.revision();
+
+    let report = choose(&mut session, "fabrication", "top", json!({}));
+    assert_eq!(report["added"].as_array().unwrap().len(), names.len(), "{report:#}");
+    assert_eq!((&report["kept"], &report["short"]), (&json!(0), &json!([])), "{report:#}");
+    assert_eq!(session.revision(), before + 1);
+    let chosen = marks(&session);
+    assert_eq!(chosen.len(), names.len());
+    assert!(chosen.iter().all(|(flags, _)| *flags == Flags { assembly: None, fabrication: Some(Sides::Top) }), "{chosen:?}");
+
+    let again = choose(&mut session, "fabrication", "top", json!({}));
+    assert_eq!((&again["kept"], &again["added"], &again["short"]), (&json!(names.len()), &json!([]), &json!([])), "{again:#}");
+    assert_eq!(session.revision(), before + 1);
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert!(marks(&session).is_empty());
+}
+
+/// A preview reports the same points as the edit and leaves the board alone.
+#[test]
+fn a_dry_run_reports_the_choice_without_an_edit() {
+    let mut session = routed_fixture();
+    let params = request(&session, "fabrication", "top", json!({"dry_run":true}));
+    let preview = session.execute(CHOOSE_TEST_POINTS, &params).unwrap();
+    assert_eq!(preview["dry_run"], true);
+    assert_eq!(preview["revision"], json!(session.revision()));
+    assert!(marks(&session).is_empty());
+    assert_eq!(choose(&mut session, "fabrication", "top", json!({})), preview["test_points"]);
+}
+
+/// Surface pads sit under their own parts on an assembled board, and have no copper on the other
+/// side, so each net is listed with that reason. An open via serves from the bottom.
+#[test]
+fn an_assembled_board_is_probed_through_vias_and_lists_the_rest() {
+    let mut session = routed_fixture();
+    let top = choose(&mut session, "assembly", "top", json!({}));
+    assert_eq!(top["added"], json!([]), "{top:#}");
+    assert!(top["short"].as_array().unwrap().iter().all(|net| net["refused"][0]["reason"] == "under_own_part"), "{top:#}");
+
+    let (at, name) = shared_pad(&session);
+    let via = open_via(&mut session, at);
+    let bottom = choose(&mut session, "assembly", "bottom", json!({}));
+    assert_eq!(bottom["added"].as_array().unwrap().len(), 1, "{bottom:#}");
+    assert_eq!(bottom["added"][0]["target"], json!({"kind":"via","via":via}));
+    assert_eq!(bottom["added"][0]["net"], json!(name));
+    assert!(bottom["short"].as_array().unwrap().iter().all(|net| net["net"] != json!(name) && net["refused"][0]["reason"] == "covered"));
+
+    // The mark on the bottom counts when the top is filled in afterwards.
+    let rest = choose(&mut session, "assembly", "top", json!({"nets":[name]}));
+    assert_eq!((&rest["kept"], &rest["added"], &rest["short"]), (&json!(1), &json!([]), &json!([])), "{rest:#}");
+}
+
+/// A kept mark whose mask opening was moved off its copper leaves nothing to probe, so it does
+/// not count and its net gets another point.
+#[test]
+fn a_mark_whose_mask_opening_misses_the_copper_does_not_count() {
+    use crate::board::{
+        definition::PadShape,
+        padstack::{LandGeometry, LayerFeature, OffsetLand, PadStack, SET_PAD_PROPERTIES},
+    };
+    let mut session = routed_fixture();
+    let names = covered(view(&session), &json!({})).unwrap();
+    choose(&mut session, "fabrication", "top", json!({}));
+    let (footprint, number) = view(&session)
+        .footprints()
+        .find_map(|footprint| {
+            let marked = view(&session).placement(&footprint.id)?.test_points.keys().next()?.to_string();
+            Some((footprint.id, marked))
+        })
+        .unwrap();
+    let mut properties = view(&session).pad_properties(&footprint, &number).unwrap().effective.clone();
+    let geometry = LandGeometry { width_nm: 100_000, height_nm: 100_000, rotation: 0, shape: PadShape::Circle, corner_radius_nm: 0 };
+    let aside = OffsetLand { geometry, offset: Point { x_nm: 3_000_000, y_nm: 0 } };
+    properties.pad_stack = Some(Box::new(PadStack { mounting_mask: Some(LayerFeature::Shape { land: aside }), ..PadStack::default() }));
+    session
+        .apply(SET_PAD_PROPERTIES, &json!({"footprint":footprint,"pad":number,"properties":properties,"expected_revision":session.revision()}))
+        .unwrap();
+
+    let again = choose(&mut session, "fabrication", "top", json!({"dry_run":true}));
+    assert_eq!(again["kept"], json!(names.len() - 1), "{again:#}");
+    assert_eq!(again["added"].as_array().unwrap().len(), 1, "{again:#}");
+}
+
+/// A tented via, a land smaller than the probe and a point off the edge limit are all refused,
+/// each under its own reason.
+#[test]
+fn mask_land_and_edge_limits_name_their_reason() {
+    let mut session = routed_fixture();
+    let (at, name) = shared_pad(&session);
+    let via = open_via(&mut session, at);
+    let only = |session: &mut Session, extra: Value| {
+        let mut extra = extra;
+        extra["nets"] = json!([name]);
+        extra["dry_run"] = json!(true);
+        choose(session, "fabrication", "bottom", extra)
+    };
+    assert_eq!(only(&mut session, json!({}))["added"][0]["land_nm"], 600_000);
+    let small = only(&mut session, json!({"land_nm":600_001}));
+    assert!(small["short"][0]["refused"].as_array().unwrap().contains(&json!({"reason":"land_too_small","count":1})), "{small:#}");
+
+    let board = view(&session).target.board;
+    session.apply(SET_VIA_PROTECTION, &json!({"board":board,"vias":[via],"protection":"tented","expected_revision":session.revision()})).unwrap();
+    let tented = only(&mut session, json!({}));
+    assert_eq!(tented["short"][0]["refused"][0]["reason"], "covered", "{tented:#}");
+    assert_eq!(tented["short"][0]["refused"].as_array().unwrap().len(), 1, "{tented:#}");
+}
+
+/// No two points on a face are closer than the spacing, counting marks on nets outside the
+/// request, and the nets that lose out say so.
+#[test]
+fn the_spacing_holds_between_every_pair_and_to_existing_marks() {
+    let mut session = routed_fixture();
+    let (at, name) = shared_pad(&session);
+    let pad = view(&session)
+        .footprints()
+        .find_map(|footprint| {
+            footprint.pads.iter().find(|pad| pad.center == at).map(|pad| json!({"kind":"pad","footprint":footprint.id,"pad":pad.number}))
+        })
+        .unwrap();
+    let board = view(&session).target.board;
+    session
+        .apply(SET_TEST_POINT, &json!({"board":board,"target":pad,"purpose":"fabrication","sides":"top","expected_revision":session.revision()}))
+        .unwrap();
+    let spacing = 5_000_000;
+    let report = choose(&mut session, "fabrication", "top", json!({"spacing_nm":spacing,"per_net":3}));
+    let points: Vec<Point> = marks(&session).into_iter().map(|(_, at)| at).collect();
+    assert!(points.contains(&at) && points.len() >= 2, "{report:#}");
+    for (index, a) in points.iter().enumerate() {
+        assert!(points[..index].iter().all(|b| !too_close(*a, *b, spacing)), "{points:?}");
+    }
+    let short = report["short"].as_array().unwrap();
+    assert!(short.iter().any(|net| net["refused"].as_array().unwrap().iter().any(|why| why["reason"] == "near_test_point")), "{report:#}");
+
+    // A request no other point can satisfy keeps what is there.
+    let kept =
+        report["kept"].as_u64().unwrap() + report["added"].as_array().unwrap().iter().filter(|point| point["net"] == json!(name)).count() as u64;
+    let far = choose(&mut session, "fabrication", "top", json!({"spacing_nm":100_000_000,"nets":[name],"per_net":100}));
+    assert_eq!((&far["kept"], &far["added"]), (&json!(kept), &json!([])), "{far:#}");
+}
+
+/// A net whose only candidate is taken moves the blocking pick to another pad of its own net.
+#[test]
+fn a_blocked_net_moves_the_pick_in_its_way() {
+    let point = |x_nm| Point { x_nm, y_nm: 0 };
+    let candidate = |x_nm| Candidate { target: Target::Via(uuid::Uuid::from_u128(x_nm as u128 + 1)), at: point(x_nm), rank: Rank::Via, land_nm: 1 };
+    let net = |points: &[i64]| Net { candidates: points.iter().map(|x| candidate(*x)).collect(), ..Net::default() };
+    let survey = Survey { nets: BTreeMap::from([(1, net(&[0, 100])), (2, net(&[5, 6]))]), occupied: vec![] };
+    let request = Request { purpose: Purpose::Assembly, side: Side::Front, per_net: 1, spacing_nm: 10, land_nm: 0, part_nm: 0, edge_nm: 0 };
+    let picks = survey.pick(&[1, 2], &request);
+    let chosen: BTreeSet<(usize, i64)> = picks.iter().map(|pick| (pick.net, survey.candidate(*pick).unwrap().at.x_nm)).collect();
+    assert_eq!(chosen, BTreeSet::from([(1, 100), (2, 5)]));
+
+    // With nowhere to move to, the first net keeps its point and the second goes without.
+    let survey = Survey { nets: BTreeMap::from([(1, net(&[0])), (2, net(&[5]))]), occupied: vec![] };
+    assert_eq!(survey.pick(&[1, 2], &request).len(), 1);
+}
+
+/// A pick that moves can free a place for a net that had to go without, so that net is tried
+/// again and a second request finds nothing to add.
+#[test]
+fn a_moved_pick_makes_room_for_a_net_that_went_without() {
+    let net = |points: &[(i64, i64)]| Net {
+        candidates: points
+            .iter()
+            .map(|&(x_nm, y_nm)| Candidate {
+                target: Target::Via(uuid::Uuid::from_u128((x_nm * 1_000 + y_nm + 1) as u128)),
+                at: Point { x_nm, y_nm },
+                rank: Rank::Via,
+                land_nm: 1,
+            })
+            .collect(),
+        ..Net::default()
+    };
+    let nets = || BTreeMap::from([(1, net(&[(10, 10), (20, 0), (0, 0)])), (2, net(&[(11, 10), (40, 10), (0, 20)]))]);
+    let request = Request { purpose: Purpose::Assembly, side: Side::Front, per_net: 2, spacing_nm: 20, land_nm: 0, part_nm: 0, edge_nm: 0 };
+    let survey = Survey { nets: nets(), occupied: vec![] };
+    let picks = survey.pick(&[1, 2], &request);
+    let places: Vec<Point> = picks.iter().map(|pick| survey.candidate(*pick).unwrap().at).collect();
+    assert_eq!(picks.iter().filter(|pick| pick.net == 1).count(), 2, "{places:?}");
+    assert_eq!(picks.len(), 4);
+    assert!(places.iter().enumerate().all(|(index, at)| places[..index].iter().all(|other| !too_close(*at, *other, 20))));
+    let marked = Survey { nets: nets(), occupied: places };
+    assert!(marked.pick(&[1, 2], &request).is_empty());
+}
+
+/// A connector can have more nets than a fan-out filter takes, and the form names all of them.
+#[test]
+fn many_nets_can_be_named() {
+    let mut session = routed_fixture();
+    let nets: Vec<_> = (0..MAX_NETS).map(|index| format!("N{index}")).collect();
+    let params = request(&session, "fabrication", "top", json!({"nets":nets}));
+    let error = session.execute(CHOOSE_TEST_POINTS, &params).unwrap_err().to_string();
+    assert!(error.contains("no placed pad is on a net named N0"), "{error}");
+}
+
+/// A report at the limit passes and a longer one is refused with advice.
+#[test]
+fn a_report_that_is_too_long_is_refused() {
+    let report = json!({"added":[{"net":"SUPPLY"}]});
+    let size = report.to_string().len();
+    assert!(check_size(&report, size).is_ok());
+    let error = check_size(&report, size - 1).unwrap_err();
+    assert!(matches!(&error, CommandError::CapExceeded(_)) && error.to_string().contains("fewer nets"), "{error}");
+}
+
+/// Unknown nets, missing limits and stale revisions are refused before anything changes.
+#[test]
+fn malformed_requests_are_refused() {
+    let mut session = routed_fixture();
+    let before = session.revision();
+    for (field, value) in [
+        ("nets", json!(["NO SUCH NET"])),
+        ("nets", json!([])),
+        ("nets", json!((0..=MAX_NETS).map(|index| format!("N{index}")).collect::<Vec<_>>())),
+        ("side", json!("both")),
+        ("purpose", json!("probe")),
+        ("spacing_nm", json!(-1)),
+        ("per_net", json!(0)),
+        ("per_net", json!(101)),
+        ("expected_revision", json!(before + 1)),
+    ] {
+        let mut params = request(&session, "fabrication", "top", json!({}));
+        params[field] = value.clone();
+        assert!(session.execute(CHOOSE_TEST_POINTS, &params).is_err(), "{field} = {value}");
+    }
+    let mut params = request(&session, "fabrication", "top", json!({}));
+    params.as_object_mut().unwrap().remove("land_nm");
+    assert!(session.execute(CHOOSE_TEST_POINTS, &params).is_err());
+    assert_eq!(session.revision(), before);
+}

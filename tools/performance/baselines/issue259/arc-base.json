@@ -1,0 +1,22 @@
+{
+  "arc_count": 272,
+  "clearance_and_drc": "refused by base revision",
+  "fixture_sha256": "d90408e8960a0307bc93b0f48de8cfaae37c21f4cba29dcb6b732013ad1dd8f2",
+  "iterations": 10,
+  "revision": "e0a886aed92e290d5f24f5348f007d4ca625281e",
+  "samples_ms": {
+    "arc.bounds": [
+      0.01594,
+      0.011892,
+      0.011612,
+      0.011622,
+      0.011592,
+      0.011661999999999999,
+      0.011612,
+      0.011632,
+      0.011612,
+      0.011652
+    ]
+  },
+  "schema": "pcbcraft-arc-clearance-performance/1"
+}

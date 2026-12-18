@@ -89,7 +89,7 @@ fn legacy_unnumbered_identities_adopt_without_renumbering_other_nets() {
         connect(&mut session, &pins[a], &pins[b]);
     }
     let mut legacy = session.snapshot().unwrap().as_ref().clone();
-    for record in &mut Arc::make_mut(&mut legacy.net_registry).records {
+    for record in Arc::make_mut(&mut Arc::make_mut(&mut legacy.net_registry).records) {
         record.generated_number = None;
     }
     legacy.named_graph = Arc::default();
@@ -97,7 +97,7 @@ fn legacy_unnumbered_identities_adopt_without_renumbering_other_nets() {
         sheet.connectivity = Arc::default();
     }
     let docs = encode_documents(Arc::new(legacy)).unwrap();
-    assert_eq!(serde_json::from_slice::<Value>(&docs[ENTRY_POINT]).unwrap()["format"], "pcbcraft-project/17");
+    assert_eq!(serde_json::from_slice::<Value>(&docs[ENTRY_POINT]).unwrap()["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
     session.open_snapshot(decode_documents(&docs).unwrap());
     let a = name_at(&session, &pins[1]);
     let b = name_at(&session, &pins[4]);
@@ -167,7 +167,7 @@ fn number_exhaustion_is_atomic() {
     let (mut session, pins) = circuit(4, false);
     connect(&mut session, &pins[0], &pins[1]);
     let mut project = session.snapshot().unwrap().as_ref().clone();
-    Arc::make_mut(&mut project.net_registry).records[0].generated_number = Some(u32::MAX);
+    Arc::make_mut(&mut Arc::make_mut(&mut project.net_registry).records)[0].generated_number = Some(u32::MAX);
     project.named_graph = Arc::default();
     for sheet in Arc::make_mut(&mut project.sheets) {
         sheet.connectivity = Arc::default();
@@ -205,7 +205,7 @@ fn inspection_indexes_active_networks_without_retired_identities() {
     assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
 }
 
-/// Format 23 combines optional project parameters with generated net numbers, for both
+/// Project parameters coexist with generated net numbers in both
 /// schematic-owned and board-owned registries, without changing format 22's parameter contract.
 #[test]
 fn numbered_nets_and_project_parameters_round_trip_together() {
@@ -216,7 +216,7 @@ fn numbered_nets_and_project_parameters_round_trip_together() {
         apply(&mut session, crate::parameters::SET, json!({"scope":"project","name":"Revision","value":"B"}));
         let docs = encode_documents(session.snapshot().unwrap()).unwrap();
         let entry: Value = serde_json::from_slice(&docs[ENTRY_POINT]).unwrap();
-        assert_eq!(entry["format"], "pcbcraft-project/23");
+        assert_eq!(entry["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
         assert_eq!(entry["parameters"], json!({"Revision":"B"}));
         let reopened = decode_documents(&docs).unwrap();
         assert_eq!(reopened.parameters().get("Revision").map(String::as_str), Some("B"));

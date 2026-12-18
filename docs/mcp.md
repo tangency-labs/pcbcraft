@@ -4,7 +4,7 @@ PCBCraft offers an in-app Assistant and a live MCP connection on desktop.
 The CLI can also run a separate headless session. Project edits use the
 same engine commands and undo history within each session.
 
-`pcb.preview_board_setup` returns the [setup change review](board-materials.md#review-a-setup-edit)
+`pcb.preview_board_setup` returns the [setup change review](pcb/board-materials.md#review-a-setup-edit)
 with affected object IDs, consent/refusal and a session-local token, even with
 `inspect: false`. `pcb.set_board_setup` optionally consumes that token;
 `pcb.cancel_board_setup_preview` revokes it without an authored edit.
@@ -16,7 +16,7 @@ Omitting `stackup.layer_groups` in a setup request preserves existing named grou
 (pruning memberships only for removed copper); pass an explicit `[]` to clear them.
 Mixed copper belongs to plane and signal. Preview reports
 members of removed copper by proposed group UUID, even for newly added groups.
-See [layer groups](board-materials.md#layer-groups).
+See [layer groups](pcb/board-materials.md#layer-groups).
 
 The built-in Assistant instructions and the server instructions sent to external
 MCP clients ask agents working in a live editor to keep the area they are editing
@@ -27,19 +27,67 @@ whole-document overview. Requests to keep the camera fixed take precedence,
 and unrelated panes should be left alone. This is guidance for the agent;
 the editor does not automatically move the camera when an agent edits.
 
+When discovering commands, browse the catalog with `list_commands`
+(`{"detail": false}`), which stays within 40,000 characters by listing the most
+used commands with their opening summary sentences, less common ones by title,
+and folding the rest into lines such as `"12 more pcb commands: use search"`
+that a `filter` search reaches, and use `describe_commands` (`{"commands": [...]}`) when
+inspecting multiple commands so their full descriptors are fetched in one round
+trip (up to 64 IDs per call; keep batches small — around 8–10 commands, or fewer
+for large schemas — in clients that cap tool output, such as the built-in API
+Assistant's 20,000-character limit); keep `describe_command` for single-ID
+lookups.
+
+For all summaries, collect entries with both `id` and `summary`. While
+`structuredContent.next_cursor` is present, pass it back as
+`{"detail":false,"cursor":"..."}`. Each page stays within the same text
+budget. Continuations expand title-only previews before folded commands.
+On `catalog_changed` (revision, scope or eligible command order changed),
+omit both `cursor` and `if_none_match` to restart from the first page.
+Otherwise, a matching revision can give `unchanged` instead of commands.
+A malformed cursor gives `invalid_params`.
+
+A client that already holds the catalog passes its `catalog_revision` to
+`list_commands` as `if_none_match`; while the catalog is unchanged the reply
+is only `{"unchanged": true, "catalog_revision": "..."}` (with `scope` in a
+headless session) instead of every command again; a call with a non-empty
+`filter` always returns its search hits. With a live editor the MCP
+bridge also caches the catalog by revision, so repeated discovery calls reuse
+it until the editor's revision, the session scope or the connection changes; see
+[the command API](automation/command-api.md).
+`describe_commands` reads the catalog once, preserves the requested order, keeps
+the same `"allowed": false` annotations and API/scope metadata, and reports
+unknown, headless-only or live-only IDs per entry (`{"id", "error"}`) without
+failing unrelated valid IDs.
+
+For a new design, the MCP resource `pcbcraft://guides/schematic-to-pcb` is a short
+Markdown guide from parts to a checked board: placing parts, wiring, footprint
+assignment, board setup, the board update, placement, routing and checks. Each step
+names its usual commands, and the guide ends with the `describe_commands` calls that
+fetch their parameters: as few calls as keep each reply within the 40,000-character
+list budget. The server instructions and the built-in Assistant instructions point
+agents to it. Its command IDs come from the engine catalog, and a test fails if one
+of them is renamed or removed.
+
 Projects from the previous split layout can be copied into the current format
 with `pcbcraft-cli convert SOURCE DESTINATION` before starting MCP. A `.pc`
 destination creates a ZIP; other destinations create a new working folder. See
-[conversion support and limits](native-project-storage.md#convert-a-previous-split-project).
+[conversion support and limits](formats/native-project-storage.md#convert-a-previous-split-project).
 
 ## Assistant in the desktop editor
 
 Open **Assistant** from the chat icon next to Preferences or press
 **Ctrl+Shift+A** (**Cmd+Shift+A** on Mac). Drag the title to switch sides,
 drag the inside edge to resize, or use **Pop out Assistant** to move the chat
-into its own window. **Dock Assistant** returns it to the workspace.
+into its own window. **Dock Assistant** returns it to the workspace. The minimized strip shows
+when the agent is working or waiting for your approval.
 Minimize folds the panel into the bottom-right strip. Close hides the panel
 and keeps the conversation available when you reopen it.
+
+Right-click the draft to cut or copy selected text, or paste at the cursor.
+Right-click a message or reply to copy its full text, including Markdown formatting.
+
+[![The native Assistant panel with the agent chooser and Connect button.](book/images/assistant.png)](book/images/assistant.png)
 
 The Assistant talks to a coding agent you already have, over the
 [Agent Client Protocol](https://agentclientprotocol.com) (ACP), as SolidCraft's agent chat does.
@@ -54,7 +102,8 @@ dropdown when it lists them, and the chosen model is remembered for that agent.
 The agent works on the open project through its own live MCP connection, which PCBCraft starts
 for the chat and revokes when it disconnects. It runs the same commands as the menus and any MCP
 client (see [Live MCP](#live-mcp-in-the-desktop-editor)), so every edit shows at once and is one
-**Undo**; the conversation notes each edit. Its own shell and file tools are turned off where
+**Undo** step. Expand a group of completed actions to inspect each tool call and edit. Failed calls
+show a short reason when the agent supplies one. The agent’s shell and file tools are turned off where
 the agent allows it. `pcbcraft-cli` must be beside the PCBCraft program (as in `target/debug`)
 for the agent to reach the project. The agent starts it as
 `pcbcraft-cli mcp --connect PORT --token-file FILE --wait 300`: the endpoint's credential stays in a
@@ -96,6 +145,81 @@ isn't on your PATH, set its command to the full path of the binary in
 `target/debug`. Close the setup dialog before editing. The copied configuration
 grants access to this window until you disable the connection or close the app.
 
+The editor answers most requests within two seconds. Work it runs on a background
+worker while the window keeps responding gets up to ten minutes: `pcb.check_design`,
+prepared copper edits, `pcb.apply_footprint_revision` and `schematic.complete_packages`.
+The copied configuration passes `--wait 630`, so the client outlasts that wait. If such a job
+has not started applying its result when the wait ends, the reply is `cancelled` with the wait
+in `details.wait_s`, and nothing changed. A job that was already applying its result when the
+wait ended is allowed to finish, so a later `no_reply` from the client does not mean nothing
+changed: inspect the project before retrying. Any other request that runs out of time closes
+without a reply, which the client reports as `no_reply`, because it may already have run.
+When you start the bridge yourself, with `--connect` or `--connection-file`, pass
+`--wait 630` too: with a shorter wait, a long design check can end in `no_reply` before the
+editor answers.
+
+If a successful live edit would exceed the 16 MiB reply limit because of the
+project inspection, the editor returns the revision and command results
+(including created IDs) with `inspection_omitted: true`. **Do not repeat the
+edit.** Use `pcb.inspect_region` or `schematic.inspect_sheet` to check the
+affected area. Pass `inspect: false` up front to skip building the inspection.
+
+If the remaining reply is still too large, the editor drops warnings first
+(`warnings_omitted: true`). If the command report alone cannot fit, it returns
+the revision with `inspection_omitted: true` and `report_omitted: true`.
+Commands that check the limit before applying an edit can still refuse it
+with `cap_exceeded`.
+
+The editor also answers while its window is minimized, hidden or fully covered, when it
+paints nothing. `ui.*` commands need a painted window, so they are refused at once as
+`unavailable` with `details.blocker` set to `window_not_visible`; show the window and retry.
+
+Large Board Setup Preview and Apply requests work with an updated native editor and
+CLI. The CLI switches automatically when the complete request does not fit the
+legacy 64 KiB first frame. For these requests, pass `inspect: false` and inspect
+separately after Apply. The editor authenticates the small first frame before
+accepting a body of at most 16 MiB, with one large Setup request in progress per
+app. Preview and Apply still use their ordinary revision and review-token
+checks, and Apply is one Undo step. Older editors refuse this transfer; use an
+updated editor or a headless session. The CLI never retries an edit after a lost
+reply.
+
+Every other live request, token included, must fit that 64 KiB (65,536-byte) first
+frame. A larger request is refused before it reaches the editor with
+`connection_failed`, and the message gives the request's size and the limit in bytes.
+Split the work into smaller requests, for example one `schematic.paste` per part.
+
+### Start a local connection from the command line
+
+For a script that needs the desktop editor, reserve a new connection file path
+in a private local directory. With `MCP_CONNECTION` set to that path, launch the
+editor.
+
+```sh
+pcbcraft --live-mcp-connection-file "$MCP_CONNECTION" path/to/project.pc
+```
+
+Once the file appears, start the CLI bridge in a separate process with its
+standard input and output connected to your MCP client.
+
+```sh
+pcbcraft-cli mcp --connection-file "$MCP_CONNECTION"
+```
+
+The editor waits for the requested project to open before publishing the file.
+Omit the project path to connect to the Home window.
+If opening the project or creating the private file fails, the connection stays
+off. PCBcraft never replaces an existing connection file.
+
+The file contains the ephemeral loopback port and a credential that allows local
+clients to inspect and edit the project and control editor windows. The flag
+applies only to the current launch. **Help (?) → Connect AI assistants… →
+Disable connection** revokes the credential and removes the file. Closing the
+editor normally does the same. If a crash leaves a stale file, remove it before
+reusing the path.
+
+### Editing through live MCP
+
 For a quick check, open `crates/app/tests/fixtures/split/two-resistors/project.json`. Use
 `inspect_project` to get R1's symbol ID and the current revision. Call `execute`
 with `schematic.move_symbol` and pass the ID as `symbol`, coordinates as integer
@@ -111,10 +235,58 @@ the screen's `horizontal` (left-to-right) or `vertical` (top-to-bottom) axis,
 composes with its quarter-turn rotation, keeps attached wires on their terminals,
 and is one undoable revision-checked edit. Applying the same axis twice restores
 the original pose; inspection publishes `mirrored` on each affected symbol.
+`schematic.mirror_items` mirrors an `items` selection (the shape `schematic.move_items`
+takes) across `axis` as one revision-checked undo step. The pivot is the center of
+the selected symbol origins, net-label anchors and wire vertices, snapped so grid
+points stay on the grid; mirroring twice on the same axis restores the group. An
+empty selection, an unknown ID or an item on another sheet is refused unchanged.
+`schematic.move_symbol`, `schematic.rotate_symbol`, `schematic.mirror_symbol`,
+`schematic.move_items` and `schematic.mirror_items` add a `net_changes` report of
+the nets they split, join or rename and the persistent net IDs they retire or add, at most
+64 KiB with total counts and a `truncated` flag. `dry_run: true` returns that report without changing the project.
+See [net changes from schematic moves](automation/headless-mcp.md#net-changes-from-schematic-moves).
+`schematic.align_symbols` lines `symbols` up on one coordinate (`anchor` or `at_nm`) and
+`schematic.distribute_symbols` spaces them along `axis` by `pitch_nm` or `span_nm`, in one
+undo step. Targets are on the grid (`grid_nm`, default 1.27 mm; the editor's menu sends
+its active schematic grid), except that an off-grid anchor symbol keeps its
+exact coordinate: alignment to `first`, `last`, `min` or `max` uses it, and distribution
+leaves its `min` or `max` anchor in place. Ground stubs move with their symbols, T-junctions slide
+along their rail and other wires stretch. `dry_run: true` reports planned positions,
+landings and connectivity changes; a move that joins, splits or renames a net needs
+`allow_connectivity_change: true`. See
+[align and distribute symbols](schematic/align-distribute.md).
 
-`schematic.set_symbol_fields` applies reference, value and optional `rotation`,
-`x_nm` and `y_nm` together as one revision-checked undo step, matching the schematic
-Properties inspector. Omitted placement fields retain their values. Coordinates
+`schematic.replace_text` replaces text in labels, notes and part fields on one sheet or all of
+them. `dry_run: true` lists every change and the nets that would join or split. See
+[find and replace text](schematic/find-and-replace.md).
+
+`schematic.place_fields` moves reference and value text that covers something to the first
+clear spot around its symbol, for the given `symbols` or the whole sheet, and lists text it
+cannot clear. `dry_run: true` previews it. See [place symbol fields](schematic/place-fields.md).
+
+`schematic.label_pins` adds a short wire and a local, global or hierarchical label to the pins of
+one symbol, named from the pins or a given list, and lists the pins it leaves alone and names
+that join nets. `dry_run: true` previews it. See [label pins](schematic/label-pins.md).
+
+`schematic.route_wire` joins two pins with a new wire routed on the grid around symbol
+bodies, labels, other pins and wires, and reports every crossing and whether two named nets
+join; `dry_run` previews it. See
+[headless MCP](automation/headless-mcp.md) for the reply and refusals.
+
+`schematic.preview_wire_cleanup` and `schematic.clean_up_wires` redraw selected wires
+between their endpoints; see [wire cleanup](schematic/wire-cleanup.md). Cleanup never
+leaves the selection's weighted cost of crossings, bends and length higher than drawn,
+except to move a wire out of a symbol, sheet symbol, label glyph or off a pin. Both replies
+carry `wire_cleanup.obstructed`, the selected wires that still pass through or along a
+symbol body or over a pin, each with the wire `id`, the `symbol` and its `reference`, and the
+`pin` number for a pin. Apply reports the same list as the preview at that revision.
+
+`schematic.set_symbol_fields` applies `reference`, `value`, `rotation`, `x_nm`
+and `y_nm` together as one revision-checked undo step, matching the schematic
+Properties inspector. Each is optional and an omitted one retains its value, so
+`{symbol, value, expected_revision}` changes only the value. A request that names
+none of `reference`, `value`, `designator_locked`, `metadata`, `field_layout`,
+`rotation`, `x_nm` or `y_nm` is refused with `invalid_params`. Coordinates
 are integer nanometres; GUI unit suffixes are converted before the same command
 validation runs. Position changes retain attached wires and use the ordinary
 exact-contact rules, with optional `auto_heal`. A failed field or contact check
@@ -122,7 +294,14 @@ leaves the whole project and history unchanged. Optional `metadata` replaces the
 component's standard/custom fields and attributes; optional `field_layout`
 replaces only the addressed unit's text appearance. Omission preserves either
 map. Inspection publishes component metadata and each symbol's field layout;
-positions remain symbol-local nanometres. Optional `designator_locked` sets the
+positions remain symbol-local nanometres. With the `inspect_project` option
+`effective_fields: true`, each symbol also reports `effective_fields`: every
+drawn field (hidden or empty text is left out) with its `text`, sheet anchor
+`x_nm`/`y_nm`, `rotation`, justification `align` (`start`, `middle`, `end`) and
+`vertical_align` (`top`, `center`, `bottom`) before that rotation, `height_nm`,
+and `automatic` when the field uses the default placement. The editor draws with
+the same rule: reference above and value below a horizontal body, both to the
+right of a quarter-turned one. Optional `designator_locked` sets the
 lock for the entire part instance; omitting it retains the current lock.
 `dry_run: true` previews the full changed native documents without applying the
 edit or adding an undo step. See [designator locks and previews](quickstart.md#designator-locks)
@@ -130,7 +309,8 @@ for the response, revision requirements, and limits.
 
 `schematic.place_net_label` and
 `schematic.set_net_label` accept optional `text` with the same appearance schema;
-omission preserves a marker's existing appearance. The strict schemas appear in the shared
+omission preserves a marker's existing appearance. They also accept an optional
+global label [`shape`](schematic/net-labels.md#global-label-shapes), or null to clear it. The strict schemas appear in the shared
 command catalog, and dangling field layouts or invalid values reject the entire
 transaction.
 
@@ -140,10 +320,26 @@ single-sheet projects; ambiguous and unknown targets are refused. `sheet.create`
 `sheet.rename` and `sheet.delete` use the same project-wide undo history as edits.
 `sheet.set_page` sets a sheet's `paper` (`a4` to `a0`) and `orientation`
 (`landscape` or `portrait`), keeping the paper's top-left corner unless `at` moves
-it; each inspected sheet reports its `page`.
+it; each inspected sheet reports its `page`. Sheet coordinates have no top-left
+origin: `page.at_nm` is the paper's top-left corner. When `schematic.place_symbol`,
+`schematic.place_part`, `schematic.place_unit` or `schematic.place_resistor` puts a
+symbol's centre outside the paper (with `units`, only the anchor `x_nm`/`y_nm` is
+checked), the placement is kept and the reply carries `off_sheet` with that point and
+the paper's `top_left_nm` and `bottom_right_nm`.
 `sheet.set_template` gives a sheet a frame template (`template`
 `{library, name, revision}` from `template.list`) or a plain border (`template:
 null`); the paper stays put. `template.list` needs no open project.
+`simulation.set_setup` replaces one sheet’s saved Simulation settings in both
+desktop and headless sessions. Pass the sheet UUID, the current
+`expected_revision` and a `configuration` object containing `setup`, `probes`
+and `playback_speed` as needed. Omitted fields use defaults. For example,
+`"configuration": {"playback_speed": 2.0}` stores double-speed playback with
+the default analysis and no probes. An empty configuration clears the saved setup.
+To change one field while keeping the others, read the sheet's entry from
+`project.inspect` at `project.simulation_setups[<sheet UUID>]`, edit the returned
+configuration, and send it back with the revision from that inspection. Sheets
+with default settings have no entry.
+
 `parameter.set` sets, renames or removes (`value: null`) a project or sheet
 parameter, with `scope` `project` or `sheet`; a `rename` keeps the value unless
 `value` gives a new one, and refuses `value: null`; `parameter.list` returns a list's own
@@ -156,15 +352,58 @@ Inspection includes each sheet's own schematic, while the legacy top-level
 The live connection runs every project command in `list_commands`, such as
 `schematic.delete_wire` or `edit.undo`, in the window's own session, so the
 editor and the agent share one undo history and the status bar names each edit
-(for example **Delete Wire through MCP**). `project.new` waits until the open
-project's unsaved changes are saved or discarded in the editor. Commands normally
+(for example **Delete Wire through MCP**). An edit whose reply carries
+`net_names_lost` also shows the editor's
+[last-label warning](schematic/net-labels.md#removing-the-last-label) there.
+`project.new` waits until the open
+project's unsaved changes are saved or discarded in the editor. Headless-only
+commands, such as the [KiCad schematic import](schematic/kicad-import.md), are not in the
+live `list_commands` and fail with `unavailable` there. Commands normally
 wait while an inline text edit, dialog or file operation is open. Addressed
 `app.library_pin_remap` apply/cancel may resolve its own remap dialog; a new live
 preview and other gated document/presentation commands still refuse that dialog.
 Inspection remains available; separate `ui.*` automation uses its own input lifecycle.
-`file.abandon` can release a stalled open without waiting for the file job.
+`file.abandon` can release a stalled open, KiCad import or template copy without waiting for the file job.
 `inspect_editor` reports `text_editing`, `dialog_open` and `file_operation` so
-clients can identify the state holding input. Its `file` object gives
+clients can identify the state holding input. Its `dialog` field is null when no
+dialog is open, otherwise `{"kind", "title", "window", "dismiss"}`: a stable
+snake_case `kind` (such as `rename_project`, `preferences` or `save_as`), the
+dialog's `title` when it is fixed, the `window` ID (as in `windows[].id`) that
+draws it, and `dismiss`, a named UI target that cancels or closes the dialog
+without applying it. `title` is omitted for dialogs whose heading depends on their
+state. Every dialog reports `dismiss` except `add_library`, an anchored action menu
+that Escape (`ui.key`) or a click outside closes, `kicad_import` while it loads and
+`project_template` while it makes the copy: UI input or the form's Cancel waits for the
+file job, so those reports give `abandon_operation`, the `file.operation.id` to pass to
+`file.abandon` instead, and `project_template` reports `dismiss` again once the form is
+editable. The target exists only while
+the dialog is drawn; the completed and failed import reports name
+`file:import:kicad:close` and also give `close_command`, `file.close_import_report`, which
+closes them without UI input when the editor window lacks the focus `ui.click` needs. Simple app-owned dialogs, such as Rename Project, About, the paste
+options, Rules, Board Rules and Board setup, name their buttons
+`dialog:<kind>:<action>` (for example `dialog:rename_project:cancel` and
+`dialog:rename_project:ok`) beside the generic `button:<label>` names. Dialogs bound
+to a view, sheet, board object or library document report their own scoped Cancel,
+such as `sheet_edit:<view>:<command>:<sheet>:cancel`, `routing_size:<view>:width:cancel`
+or `pin_remap:<document>:cancel`, so the target is unique while it is drawn. A few
+dismiss targets do more than close: `copper_pour`'s cancels the running pour and
+removes derived copper until the next explicit pour, as **Remove Pours** does
+(outlines, revision and history are unchanged),
+`board_color` and `agent` return to the Rules or Preferences dialog they came from,
+and `library_pin_table` reports `pin_table:<document>:discard` while its
+discard question replaces the footer. The Add agent form keeps its fields and Save
+disabled for automated input; only its Cancel accepts it. A command refused while the
+editor is held fails with `unavailable`, a message naming the blocker and
+`details.blocker`: `dialog` (with `details.dialog`, the same object as
+inspection), `file_operation` or `project_action` (a save decision or project
+close in progress). A refusal for another reason that comes first, such as an
+inline text edit in progress, has its own message and no `details.blocker`, even
+while a dialog is open. To recover from a dialog, `ui.click` its `dismiss` target, or
+find the dialog's controls with `ui.handles` for `window`, then retry the command. The
+refusal for the Add library menu says to press Escape in its window, and the refusal
+for a loading import or a template copy names `file.abandon` with its operation ID; the refusal for a finished
+import report also names `file.close_import_report`.
+Its `file` object gives
 the open project's saved `location` (`path` and `format`), the
 running `operation` (`id`, `kind` and known `destination`) and the `last`
 result (`id`, `operation`, `status` `succeeded`/`failed`/`cancelled`/`abandoned`, `path`,
@@ -173,6 +412,13 @@ means a later job replaced its result. `location` is null until the project has 
 opened from or saved to a location, whatever its name: a renamed project that was
 never saved has none, while a saved `Untitled.pc` has one. Use `file.save` when
 `location` is present and `file.save_as` when it is null.
+
+`file.archive_folder` takes the absolute `path` for a new compressed `.pc`
+outside the active folder. It starts a save job, verifies the archive, and
+switches to it. The original folder stays by default. Pass `trash_source: true`
+to request system Trash after verification. If the archive is saved and only
+the source move fails, `file.last.status` is `failed`, its `error` explains why,
+and `file.location` reports the new archive.
 
 For pin remapping, normal live execution/`inspect_editor` exposes the captured
 token and report at `library_editors.pin_remap`; apply/cancel uses its string
@@ -183,7 +429,7 @@ complete prospective inspection reply against the existing 16 MiB JSON limit
 before publishing a new capture/modal; oversize refusal preserves the previous
 capture. No report rows are silently truncated. This bounds encoded reply bytes,
 not peak heap. All report routes enforce the common 4 MiB report budget. The
-[editor guide](properties-and-library-editors.md#review-pin-renumbering) describes
+[editor guide](libraries/properties-and-library-editors.md#review-pin-renumbering) describes
 conservative graph-input and path-text admission, which runs only for a
 connectivity lookup on an associated, placed terminal.
 A failed form refresh keeps its old token/map owned by the form, so its visible Cancel
@@ -203,6 +449,22 @@ inspection is too large, use visible Cancel or send an addressed Cancel with kno
 routing fields and `inspect:false`. Disconnect does not roll back a captured review
 or an applied edit, and cannot guarantee delivery of a returned error.
 
+`library.read_symbol` reads one symbol definition's pins, drawings and default
+field placement, either from a loaded library record or from a placed symbol's
+definition pinned in the open project. It keeps its reply with `inspect:false`
+and changes nothing; see
+[reading a symbol definition](libraries/native-library-sources.md#reading-a-symbol-definition).
+
+`library.prepare_model_import` prepares a 3D model record and its asset
+identity from STEP bytes sent as `step_base64` (at most 8 MiB decoded). It
+keeps its reply with `inspect:false`, never echoes the bytes and writes nothing.
+It is headless only; an open editor refuses it as `unavailable` and names the
+window command `app.library_import_model`, which imports a file of up to 64 MiB
+by path, publishes it to a writable library on a worker thread and reports the
+result in `library_editors.notice`. Headless MCP answers that command with
+`needs_live_editor`; see
+[importing a 3D model](libraries/native-library-sources.md#importing-a-3d-model).
+
 It also lists presentation commands, marked `"scope": "window"`, which run through
 the same handlers as the editor's own controls without editing the project, its
 revision or undo history. `file.save` and `file.save_as` change the unsaved
@@ -210,53 +472,77 @@ state, and a completed save can also adopt project metadata without advancing th
 revision: the first Save As of an Untitled project takes the destination's name,
 and the session and its undo history adopt that name, the storage layout and sheet
 occurrence IDs. Inspect the project again after every successful save, even when
-the revision is unchanged. `file.open` replaces the project. The separate
+the revision is unchanged. `file.open` replaces the project and `file.close`
+unloads it, ending its undo history. The separate
 `ui.` input commands described below can invoke authored edits. Call `inspect_editor` for the window,
 view and arrangement IDs they take, with each view's workspace, selection, zoom, center and grid:
 
 | Commands | Matching control |
 |---|---|
-| `view.focus`, `view.split`, `view.open_beside`, `view.close`, `view.open_window`, `view.detach`, `view.dock` | Project and definition pane headers and **View → Split / Detach / New window**. `view.open_beside` takes optional `beside` and `side` to open source `view` inside a destination pane. `view.dock` accepts source `view`, destination `beside` and optional `side` (`top`, `bottom`, `left`, `right`) for an explicit move within or across windows; `scope: "window"` splits the entire destination window. |
-| `view.fit`, `view.center`, `view.zoom` | **Fit**, Browser centering and wheel zoom |
+| `view.focus`, `view.split`, `view.open_beside`, `view.close`, `view.open_window`, `view.detach`, `view.dock` | Project and definition pane headers and **View → Split / Detach / New window**. `view.open_beside` takes optional `beside` and `side` to open source `view` inside a destination pane. `view.open_window` opens a new window laid out like the one holding `view`, with the same panes, split and cameras as independent views, focused on `view`'s pane or on the window's focused pane when `view` is a cached document; a pane header's **Open in new window** opens that pane alone. `view.dock` accepts source `view`, destination `beside` and optional `side` (`top`, `bottom`, `left`, `right`) for an explicit move within or across windows; `scope: "window"` splits the entire destination window. |
+| `view.fit`, `view.center`, `view.zoom` | **Fit** works in 3D Render and keeps the current orientation. Centering and percentage zoom apply to 2D canvases. |
+| `view.zoom_to_selection` | **View → Zoom to selection**: frames the view's selected schematic or board objects; fails when the view has nothing selected |
 | `view.open_sheet` | A sheet row in the Browser; takes the view ID and sheet UUID |
-| `app.set_workspace` | Choose Schematic, PCB layout, Symbol Editor or Footprint Editor in an addressed pane, here/beside/in a native window; definition workspaces resume their last document |
+| `app.set_workspace` | Choose a workspace in an addressed pane, here, beside it or in a native window. Use `render` for the desktop board preview. |
+| `app.set_render_board` | **Browse…** in 3D Render. Takes the view ID and a board UUID from the open project. |
+| `view.set_render_orientation` | Set the compass to `isometric`, `top`, `bottom`, `front`, `back`, `left` or `right`. Call `view.fit` afterwards to reframe the board. |
+| `view.set_render_card` | Collapse or expand the `browser`, `layers` or `visibility_filters` card in the addressed render pane. |
+| `view.set_layer`, `view.set_render_visibility` | Show or hide a board layer by UUID, or set the render pane's substrate, geometry filters and layout copper color option. In 3D Render, `view.set_layer` takes `visible` and refuses drawing-layer activation. |
+| `app.board_image` | Enable GPU ray tracing (`render`) or return to the raster preview (`preview` or `cancel`). `inspect_editor` reports the pane's `ray_tracing` status and current `ray_tracing_progress` message. Wait for `ready` before capturing a ray-traced frame. |
 | `view.set_workspace` | Project view placement: schematic or PCB layout, here, beside or in a new window |
-| `app.library_new`, `app.library_fork_selected`, `app.library_edit`, `app.library_focus`, `app.library_view`, `app.library_open`, `app.library_save`, `app.library_close` | Definition creation/forking, revision-checked edits, document focus, per-pane authoring ribbon/panels/navigation and open/save/export/close |
+| `app.library_new`, `app.library_fork_selected`, `app.library_edit_selected`, `app.library_edit`, `app.library_focus`, `app.library_view`, `app.library_open`, `app.library_save`, `app.library_close` | Definition creation/forking, editing the library item of a selected placed part, revision-checked edits, document focus, per-pane authoring ribbon/panels/navigation and open/save/export/close |
 | `app.library_pin_remap` | Library **Remap pins…**: preview explicit numbers/current pinned evidence, then apply/cancel the captured review; definition-only, no placed adoption |
-| `pcb.align_footprints` | Align by bounds (`left`, `right`, `top`, `bottom`, `center_x`, `center_y`) or distribute along X or Y (`distribute_x`, `distribute_y`). Omit `pitch_nm` for equal gaps by bounds; supply it for exact origin spacing. See [set-pitch distribution](pcb-layout-workflow.md#set-pitch-distribution). Track ends follow moving pads in the same undo step |
-| `pcb.set_footprint_transform` | Set a footprint center, whole-degree orientation and optional `side` (`front` or `back`) through the same atomic command used by the PCB canvas; inspection reports each footprint's `side`. Track ends follow the pads that move on their layer. Edits that join two nets are refused |
+| `pcb.choose_test_points` | Mark existing pads and vias as test points for `purpose` (`assembly` or `fabrication`) on one `side`, so that each net has `per_net` of them (default 1). `spacing_nm` and `land_nm` are required; `part_clearance_nm`, `edge_clearance_nm` and `nets` are optional. Existing marks are kept. One undo step; the result has `test_points` with the added points and the nets left short with reasons. `dry_run: true` changes nothing. See [choosing test points](pcb/test-points.md) |
+| `pcb.align_footprints` | Align by bounds (`left`, `right`, `top`, `bottom`, `center_x`, `center_y`) or distribute along X or Y (`distribute_x`, `distribute_y`). Omit `pitch_nm` for equal gaps by bounds with the physical outermost footprints and span fixed; supply it for exact origin spacing. See [set-pitch distribution](pcb/set-pitch-distribution.md#set-pitch-distribution) and [fixed reference alignment](pcb/align-to-reference-footprint.md). Track ends follow moving pads in the same undo step; without `pitch_nm` the result lists them in `dragged_tracks` and lists courtyard overlaps with neighbours as warnings in `courtyard_overlaps`. `dry_run: true` returns those reports, also with `pitch_nm`, without changing anything |
+| `pcb.arrange_on_circle` | Place 2 to 512 `footprints` at even angles around `center` at `radius_nm`, over the full circle or `step_mdeg` apart from `start_mdeg`, and with `facing` turn them to the center or outward. See [arrange footprints on a circle](pcb/arrange-on-circle.md#through-mcp). One undo step; `dry_run: true` returns the places, dragged tracks and courtyard overlaps without changing anything |
+| `pcb.swap_footprints` | Exchange the position, rotation and side of the two `footprints`. Track ends follow moving pads in the same undo step and are listed in `dragged_tracks`; courtyard overlaps with neighbours are warnings in `courtyard_overlaps`. A locked part or a new short is refused. `dry_run: true` returns the reports without changing anything |
+| `pcb.match_block_targets` | Read-only. Give the placed `footprints` of a source block (at most 256). Returns other copies of that block on the board by matching accepted parts and connectivity. A target includes decided source-to-target pairs, `undecided` source footprints without distinguishing connectivity (for example an unconnected part or a decoupling capacitor on shared rails) with a `suggested` counterpart where the copy is drawn alike in the schematic, and groups of pairs the connectivity could exchange (for example two equal resistors in parallel). Needs accepted board connectivity. See [matching repeated blocks](pcb/match-repeated-blocks.md) |
+| `pcb.copy_block_layout` | Place and route matching blocks like a source block, in one undo step. `items` holds the source footprints and the tracks, vias and arcs to copy; each of the `targets` pairs source and target `parts`, with an optional `at` and `rotation`. `replace_routing: true` first deletes copper on nets that only the target uses. Returns `block_layout` with moved parts, added, removed, skipped and detached copper, and clearance findings; parts that differ and copper that would join two nets are refused. `dry_run: true` returns the report without changing anything. See [copying the layout](pcb/match-repeated-blocks.md#copy-the-layout) |
+| `pcb.place_near_pad` | Move a footprint next to a pad of another footprint: its courtyard sits `gap_nm` beyond the anchor footprint's courtyard `left`, `right`, `above` or `below`, or the nearest free side with `auto`, with its pad in the anchor pad's net membership (or its origin when no pad shares it) level with the anchor pad. Refused with each direction's reason when the spot overlaps another same-side courtyard, a footprint rule area or the board edge. One undo step; the result adds `placement` and, like other moves, `dragged_tracks` and `courtyard_overlaps`. See [placing next to a pad](automation/board-commands.md#placing-a-footprint-next-to-a-pad) |
+| `pcb.set_footprint_transform` | Set a footprint center, whole-degree orientation and optional `side` (`front` or `back`) through the same atomic command used by the PCB canvas; inspection reports each footprint's `side`. Track ends follow the pads that move on their layer, and the result lists those tracks in `dragged_tracks` and courtyard overlaps with neighbours in `courtyard_overlaps`, also with `inspect: false` ([footprint moves](automation/board-commands.md#footprint-moves-and-dragged-tracks)). `dry_run: true` returns those reports without changing anything. A live reply over the 16 MiB limit is refused with `cap_exceeded` before the move; retry with `inspect: false`. Edits that join two nets are refused |
 | `pcb.set_footprint_reference_offset` | Move the reference of a placed footprint. `offset` is a local `{x_nm, y_nm}` displacement from the library default. A zero offset restores that default |
+| `pcb.tidy_footprint_references` | Move each addressed footprint's default reference that covers a pad, another reference or the board edge to the first clear side of the footprint (above, below, left, right as seen on the board), in one undo step. Clear, hidden and, unless `include_moved` is true, already-offset references stay put. See [Tidy reference text](pcb/tidy-reference-text.md) |
 | `pcb.set_footprint_reference_text` | Set sparse placement-local `appearance` fields for printed text, font, paired size/stroke, local rotation, alignment and visibility, with an optional `offset`. Null appearance resets inheritance. The component's reference and schematic use the separate shared reference edit |
 | `pcb.delete_footprints` | Delete the addressed board placements atomically; retain schematic components and pinned physical assignments for re-placement |
-| `view.set_grid`, `view.select`, `view.select_footprints` | Status-bar grid spacing, remembered separately for schematic and PCB views; click and box selection in a schematic; footprint and Browser selection in a PCB view; optional `element: "reference"` selects one placement's text and Properties |
+| `view.set_grid`, `view.select`, `view.select_footprints` | Status-bar grid spacing (`spacing_nm`) and snapping (`snap`; `false` places at the exact pointer position, while pins, pads, track ends and vias still attract), remembered separately for schematic and PCB views and reported per view as `grid_spacing_nm` and `grid_snap`; click and box selection in a schematic; footprint and Browser selection in a PCB view; optional `element: "reference"` selects one placement's text and Properties |
 | `view.set_selection_filters` | Per-view Selection filters checkboxes, `collapsed` and `open` card state. On PCB views, optional `include_locked: false` excludes locked footprints, tracks and vias from selection (default: `true`); project inspection is unchanged. Selection commands refuse disabled targets |
 | `view.set_panel_position` | `panel`: `layers`, `properties` or `selection_filters`; `position`: `left`, `right` or `floating`, with optional logical `x`/`y` offsets when floating. `inspect_editor` reports each view's `panel_positions`. Properties also supports definition panes. |
 | `arrangement.select`, `arrangement.create`, `arrangement.rename`, `arrangement.delete` | **File → Layouts**: **Activate**, **New arrangement**, **Duplicate…**, **Rename…** and **Delete…** |
-| `window.set_panel`, `window.set_ribbon_tab`, `window.close` | Browser/Parts/Nets toggles, ribbon tabs (Capture, Sheets, Analyze, Libraries and View for schematics; Layout, Draw, Analyze, Manufacture, Libraries and View for PCB; `manage` remains an alias for `sheets`, and PCB `route` remains an alias for `layout`), closing a non-last window |
-| `app.set_preferences`, `app.set_home` | **Preferences** (theme, scale, units, panel style, grid opacity, PCB grid style, schematic grid outside paper, paper background mode, per-theme sheet/canvas colours, selection following, navigation, recovery snapshot and save-to-project intervals) and **Home**. Explicit grid visibility takes precedence over an accompanying Off style or zero opacity |
+| `window.set_panel`, `window.set_ribbon_tab`, `window.close` | Browser/Parts/Nets toggles and card collapse (`open`, `collapsed` or both; `collapsed` folds the focused view's Browser, Properties, Net Inspector or Selection filters card to its header as the card's header button does, and `inspect_editor` reports each window's `panels_collapsed`; the Parts Catalog has no card to collapse), ribbon tabs (Capture, Sheets, Analyze, Libraries and View for schematics; Layout, Draw, Analyze, Manufacture, Libraries and View for PCB; `manage` remains an alias for `sheets`, and PCB `route` remains an alias for `layout`), closing a non-last window |
+| `app.set_preferences`, `app.set_home` | **Preferences** (theme, scale, units, panel style, grid opacity, PCB grid style, schematic grid outside paper, paper background mode, per-theme sheet/canvas colours, PCB canvas colour schemes, selection following, navigation, recovery snapshot and save-to-project intervals) and **Home**. Explicit grid visibility takes precedence over an accompanying Off style or zero opacity |
 | `file.save` | **File → Save** for a project that already has a location |
+| `file.close` | **Close Project** returns to Home. If the project is dirty, the editor asks the user whether to save, discard, or cancel. Use `inspect_editor` to check the result. |
 | `file.save_as`, `file.open` | **File → Save As** and **File → Open** with an absolute `path` instead of the picker. Save As takes `format` `folder` or `archive` (`.pc` is added when missing) and refuses an existing file or project folder, while an empty folder becomes the project folder; an Untitled project takes the destination's name. Open accepts a project folder, its entry point or a `.pc` archive and is refused while the project has unsaved changes. Both run in the background through the editor's file workers: keep the `file.operation.id` the reply reports and follow `inspect_editor` until `file.last.id` is at least that ID. Read `file.last.status` only when the IDs are equal; a greater `file.last.id` means a later job replaced the result, so report it as unavailable rather than taking that job's outcome as yours. A failed or abandoned job keeps the current design, unsaved state and history. An unavailable result says nothing about the outcome: the earlier job may have saved or opened, and that is not undone, so inspect the project and `file.location` before going on |
-| `file.abandon` | **Stop waiting** in the Close Project wait: releases the editor from a running open, such as one stalled on an unresponsive disk. Pass the observed `file.operation.id` as `operation`; a different running job is left alone. Other commands wait while a file job runs, but this one does not. The late result is discarded, the current project is unchanged and `file.last` reports `abandoned`. Saves are refused because they may still be writing; the editor's Close Project wait always offers **Close without waiting**, which warns that unsaved edits are lost and that a first save may leave nothing on disk. At most four abandoned opens may still be running before abandoning is refused |
+| `file.open_example` | **Home → Example projects**: open a fresh copy of the bundled example named by its stable `example` ID, `sensor-node`, `dual-led` or `stm32-led-controller`. The copy is unsaved and has no location, like an Untitled project: `file.save` is refused until `file.save_as` gives it one, and the bundled example never changes. Opening the same example again starts from the original. Refuses to replace a project with unsaved changes. Track the background result by `file.operation.id` as with `file.open`; `file.last.operation` is `open_example` and its `path` is `example:<id>`. The Home cards are also the live targets `home:example:sensor-node` and `home:example:dual-led` |
+| `file.new_from_template` | **File → New from Template…**: start a new unsaved project from the project at the absolute `path`, called `name`. The copy has its own project ID and empty Revision and Date; everything else is as in the template, whose files are only read. Set other title block values with `parameter.set`. Refuses to replace a project with unsaved changes. Track the background result by `file.operation.id` as with `file.open`. The form opened by the editor has the live targets `project_template:name`, `project_template:revision`, `project_template:date`, `project_template:company`, `project_template:drawn_by`, `project_template:create` and `project_template:cancel` |
+| `file.import_kicad` | Import an absolute `path` to a `.kicad_pro` with its companions, or to a root `.kicad_sch` and its child sheets, as a new unsaved project. An optional absolute `board` path selects the matching `.kicad_pcb`. Refuses to replace a project with unsaved changes. Track the background result by `file.operation.id` as with `file.open`. The desktop shows the conversion report when the import succeeds |
+| `file.abandon` | **Stop waiting** in the Close Project wait: releases the editor from a running open, KiCad import or New from Template job, such as one stalled on an unresponsive disk. Pass the observed `file.operation.id` as `operation`; a different running job is left alone. Other commands wait while a file job runs, but this one does not. The late result is discarded, the current project is unchanged and `file.last` reports `abandoned`. Saves are refused because they may still be writing; the editor's Close Project wait always offers **Close without waiting**, which warns that unsaved edits are lost and that a first save may leave nothing on disk. At most four abandoned jobs, counting opens, imports and New from Template reads and copies, may still be running before abandoning is refused |
+| `file.close_import_report` | The KiCad import report's **Close**, without UI input or window focus: closes the completed or failed report so other commands can run. The imported project, revision and history are unchanged. Refused when no import report is open; a loading import is stopped with `file.abandon` instead |
+
+Use `view.highlight_net` with a view ID, its `history_root_revision`, the
+current `expected_revision`, and a `target` from the addressed document.
+A schematic target is `{"kind":"wire","wire":"wire-5"}` or
+`{"kind":"net","index":0}` using the sheet's inspected net order. A PCB
+target is `{"kind":"pad","footprint":"footprint-4","pad":"1"}` or
+`{"kind":"copper","id":"<track or via UUID>"}`. Use `{"kind":"clear"}`
+to clear the probe. `inspect_editor.views[].highlighted_net` reports the
+source view, display name, and counterpart state for panes showing the net.
+The command uses the same probe handler and **Follow selection** preference as
+the canvas. It preserves zoom, focus, edit selection, revision and history.
 
 Closing the last window stays in the editor, which asks about unsaved changes.
-Headless sessions refuse window commands with a reason.
+Headless sessions refuse window commands with a reason. The exceptions are
+`file.save`, which an editable `pcbcraft-cli mcp --project` session runs to write
+its snapshot back to that project, and `file.save_as`, which writes it as a new
+project; see [saving a headless session](automation/headless-mcp.md#save-a-headless-session).
 
 The native live connection also exposes `ui.handles`, `ui.at`, `ui.project`,
-`ui.window`, `ui.resize` and queued pointer, keyboard, text and wheel input
-through `execute`. See [UI automation](ui-automation.md) for named targets,
-window-local coordinates, window sizes, completion tickets and cancellation.
+`ui.window`, `ui.resize`, `ui.screenshot` and queued pointer, keyboard, text and
+wheel input through `execute`. `ui.screenshot` returns a PNG of the main window or one
+of its views as MCP image content. See [UI automation](automation/ui-automation.md) for named targets,
+window-local coordinates, window sizes, screenshots, completion tickets and cancellation.
 These calls interact with ordinary controls, including dialogs, and may author
 edits or reach file controls. Headless sessions cannot run them.
-
-To review a PCBcraft fabrication ZIP, use `app.set_workspace` with
-`workspace: "manufacturing"` and the desired pane placement, then call
-`app.open_fabrication_package` with that view ID and an absolute ZIP path.
-The `last_fabrication_export` field in `inspect_editor` reports the last
-successful desktop export path for the current project opening.
-Inspect `views[].manufacturing` for the pending read, verified layer and drill-tool
-details, preflight findings, or an error. A failed read preserves the previous
-package. Use `app.set_fabrication_layer` with the exact member filename to set
-visibility in that pane, and `view.fit` to frame the package.
 
 ### Preferences and external updates
 
@@ -267,687 +553,376 @@ during the call. Enabling `save_to_project_minutes` lets the editor later save
 an eligible dirty project to its existing location on that schedule without
 another command.
 
-## Command API version
+## Net wire appearance
 
-`list_commands` keeps returning the command array as its first text part. A
-second text part, also given as the result's `structuredContent`, reads
-`{"command_api_version": 1, "catalog_revision": "<64 hex digits>", "capabilities": ["command_api", "error_codes", "version_check", "deprecation_warnings"]}`.
-These are three separate things:
+`nets.inspect_appearance` reports a logical net’s effective schematic wire
+override and identity status. It is a query, so a `--read-only` session can run it. `nets.set_appearance` takes `expected_revision`,
+a net `target` and an `appearance` patch. Send an RGB `color` array or a
+`width_cp` integer from 50 to 800 hundredths of a point at 100% drawing zoom to
+set those channels. Wire widths scale with zoom and retain a minimum visible
+stroke in an overview. Clearing the width uses the 0.96-point default, matching
+a standard 120 µm pin lead at the nominal drawing scale.
+Use a nonempty `clear` array naming `color` or `width_cp` to remove individual
+overrides, or use `{}` or `null` to reset both.
 
-- `command_api_version` is one number for the whole public command contract,
-  `COMMAND_API_VERSION` in `crates/engine/src/command_api.rs`. It rises only
-  when a published change breaks existing callers, by an explicit decision, and
-  never falls. There is no version per command.
-- `catalog_revision` is the SHA-256 of every command this session describes,
-  sorted by id, with object keys sorted and titles, summaries and descriptions
-  included. It changes whenever a command is added or removed or a description
-  changes, so a client can drop cached discovery data; a new revision alone
-  does not mean existing callers are incompatible. It covers the whole catalog
-  whatever `filter` keeps. A live editor (project, window and `ui.` commands)
-  and a headless session (project commands) describe different catalogs, and
-  builds differ, so each reports its own revision; it is computed when asked,
-  not stored.
-- `capabilities` names the optional protocol features this build offers; a
-  feature added later is appended and none is removed. Command schemas from
-  `list_commands` and `describe_command` say which commands and parameters the
-  running build supports.
+The edit promotes an eligible derived net in the same Undo step and rejects stale
+revisions. The commands work in live and headless sessions and share the command
+path used by schematic Properties. The overrides are persisted against the
+[logical net registry](formats/native-project-storage.md#net-wire-appearance).
+These are additions to command API version 1.
 
-None of them is the MCP `protocolVersion` negotiated by `initialize`,
-`serverInfo.version` (the build's version) or a native file-format version,
-and none is saved in projects.
+Use `nets.set_properties` to edit up to 64 distinct current logical nets in one
+Undo step. Send `targets`, `expected_revision` and a `changes` object with an
+optional `appearance` patch, `add_classes` and `remove_classes`. Omitted fields
+keep their values on each net. Class lists update assignments to existing rule
+definitions. An invalid or repeated electrical target rejects the entire edit.
 
-[`docs/schemas/command-contracts.json`](schemas/command-contracts.json) is a
-snapshot of every command's contract: `command_api_version`, then one line per
-command in `commands` (project commands) and `window_commands` (window and
-`ui.` commands), each the description without its `id` and without the
-`title`, `summary`, `description` and deprecation annotations of the command
-and its schemas, with object keys sorted (values of `const`, `default`, `enum` and `examples` are
-kept whole). The engine and app tests compare the described commands with it
-and label detected differences. If either parameter schema contains `$ref`,
-`$dynamicRef` or `$recursiveRef`, every difference in it is conservatively
-breaking: an unchanged reference may reach any target, including a property
-or array item used under `not` elsewhere. The classifier does not resolve
-reference targets or their polarity. The same conservative treatment applies
-if either schema contains `unevaluatedProperties` or `unevaluatedItems`, even
-nested: a locally looser alternative can stop evaluating a property or item,
-so an unchanged outer restriction can refuse a formerly valid call. Both
-scans also include data values, which can cause extra breaking labels. If
-unequal schemas in these guarded contexts produce no child diagnostic (for
-example, removing an empty map), the whole schema is reported as breaking.
-Without references or unevaluated keywords, the rules are:
+## Track current capacity
 
-- compatible, when every call the old schema accepted is still accepted: a
-  command added, an optional parameter added to an object that refuses
-  unknown names (`additionalProperties: false` and no `patternProperties`,
-  as every command's top-level parameters are), a required parameter made
-  optional, enum values added, a type widened (`integer` to `number`
-  included), a bound loosened, a `pattern`, `format`, `const`, `multipleOf`
-  or `uniqueItems` dropped, `additionalProperties` or `items` loosened,
-  `anyOf` alternatives appended, a `$defs` or `definitions` entry added,
-  `examples` changed, or an equal-length `prefixItems` child loosened;
-- breaking otherwise: a command or parameter removed, a parameter newly
-  required, enum values removed, a type narrowed or added, a bound tightened or
-  added, a `pattern`, `format`, `const` or `multipleOf` added or changed, a
-  `default` added, changed or dropped (also by replacing a schema that
-  carries one with one that accepts anything), a `$defs` or `definitions`
-  entry removed or changed in any way (a definition may be used under `not`,
-  where loosening it refuses calls), a property added to an object that
-  accepted unknown names (a call may already pass that name with another
-  value), a changed `prefixItems` length or a tightened child, any `oneOf`
-  change (a value may then match two alternatives), any
-  change under a keyword compared as a whole (`not`, `allOf`, `$ref`, `if`,
-  `then`, `else`, `patternProperties`, `dependentRequired`,
-  `dependentSchemas`, `dependencies`), and any change under a keyword without
-  a rule.
+`pcb.analyze_track_capacity` checks every routed track of one addressed net
+against a requested current and an allowed temperature rise with the published
+IPC-2221 relationship. The request takes a scoped net target, persistent or
+derived as the net-class chooser accepts, a current in exact amperes and a
+temperature rise in exact kelvin. The versioned reply reports one row per segment — width, finished
+copper thickness with basis, outer or inner class, typed capacity and status —
+plus command-local findings for exceeded segments, with request provenance on
+the inputs, named method sources, and totals and omitted counts when the
+shared segment-and-finding listing budget truncates a very large net. Vias, pads and zone copper are
+named as not checked, unknown copper thickness stays unknown, and branch
+currents are not resolved, so every segment is checked against the full
+requested current. The command is read-only, works headless and live, and
+keeps its report with `inspect: false`. See
+[Track current capacity](pcb/track-capacity.md) for the method, sources and
+net resolution.
 
-The rules apply at every depth of a schema. Against an unchanged snapshot,
-a detected breaking difference fails the tests until `COMMAND_API_VERSION`
-is raised. After the raise, or for other detected differences, the failing
-test prints the section to copy into the snapshot. Rewriting a snapshot in
-the same commit instead needs comparison with a retained prior snapshot.
-The snapshot drops a removed command; an id that comes back later is an
-addition.
+`pcb.analyze_voltage_drop` accumulates the DC drop from a source pad to load
+pads over one addressed net's routed tree, with request-local currents and
+temperature rise, via barrels bounded by the published plating range, zones as
+ideal nodes, and branch currents resolved under both bounds. Parallel copper,
+zone crossings, mid-arc contacts and unspecified thickness are explicit
+statuses with reasons; the read-only, versioned report is identical headless
+and live. See [DC voltage drop](pcb/voltage-drop.md) for the method, sources
+and net resolution.
 
-The tests see only the described parameter schemas. Changed units, a changed
-result or meaning, and a stricter check the schema does not express need the
-same explicit decision with no failing test to prompt it; and they cannot tell
-whether a new default keeps the old behaviour. They also compare the code with
-the snapshot in the same commit, so a breaking change committed together with
-a rewritten snapshot passes them. When the pull request’s target commit has a snapshot, CI on
-a pull request also compares that `command-contracts.json` with the pull
-request's checked-out merge result, with the same classifier (the `command_contracts_against_base`
-example of `pcbcraft-engine`, run as `cargo run -p pcbcraft-engine --example
-command_contracts_against_base -- BASE.json HEAD.json`): it fails when the
-classifier detects a breaking difference in either section without a raised
-`command_api_version`, or when the version falls. If the target commit has no
-snapshot, the workspace tests check the first snapshot against discovery
-instead. The cross-revision check sees only recorded contracts, so a changed
-meaning still needs review, and it cannot tell whether a raise was the right
-decision; a review must still read
-every change to `command-contracts.json`.
+`pcb.route_quality_report` reviews routed copper for problems DRC does not
+flag: a detour ratio of routed length to the pads' minimum spanning distance,
+closed loops, acute and non-45° corners, dangling ends, vias whose tracks stay
+on one layer and via pairs that hop to another layer and back. Each finding
+names the track, arc or via IDs and a location. An optional net target and
+region narrow it, and `limit` bounds the findings and net rows with totals
+reported. The read-only report is identical headless and live and kept with
+`inspect: false`; see [Route quality report](pcb/route-quality.md).
 
-### Stating a version
+`pcb.measure_routes` reports one addressed net's routed length: total and per
+copper layer, track, arc and via counts, and via barrel lengths per layer pair
+from the stackup. Given `from` and `to` pads of the net, it also reports the
+routed path between them with its per-layer lengths, the vias it crosses and
+the stubs that leave it. A track ending inside a pad is measured from its own
+end, arcs by swept length, and barrels separately with a `with_vias_nm` total.
+Parallel routes and pads joined through a pour are `ambiguous`, unrouted pads
+`not_connected`. The read-only report is identical headless and live and kept
+with `inspect: false`; see [Route length](pcb/route-length.md).
 
-Pass optional `version` to `execute` to pin the `command_api_version` from
-`list_commands`. There is no per-command version. Omitting `version` runs
-against the session’s current API. The MCP tool accepts a positive JSON
-integer (for example `1`, not `1.0`, `"1"` or `null`). Check the serving
-session’s `version_check` capability before pinning. Legacy MCP backends that
-do not implement pinning refuse a pin without dispatching; unpinned calls
-still work.
+`pcb.round_track_corners` replaces corners between selected straight segments
+with tangent arcs of `radius_nm` or `radius_widths`, concentric for both
+conductors of a differential pair, in one undo step. It is refused unchanged,
+naming the corner, when the radius does not fit or clearance would break, and
+`dry_run: true` previews the report. The report is kept with `inspect: false`;
+see [Round track corners](pcb/round-corners.md).
 
-The MCP bridge and raw live clients that need a guarantee across editor versions
-use `engine.execute_versioned` with a required non-null `params.version` beside
-`params.command`. Use the `command_api_version` reported by the serving
-editor's command discovery (`list_commands` over MCP, `engine.commands` on the
-raw live endpoint). For example, if the editor reports version 1:
+`pcb.matching_group_report` evaluates a board's
+[length-matching groups](formats/matching-groups.md#evaluating-groups), or one
+`group`, against routed lengths: each member net's routed length between its
+two pads, a path member's length through its series parts, or a differential
+pair member's mean side length with its intra-pair skew, the target (the longest member, or the reference), each member's
+deviation and whether it is within tolerance, each pair's skew against the
+group's optional `max_pair_skew_nm`, and the group's `pass`, `fail` or
+`incomplete` status. Members that cannot be measured keep a status and reasons.
+The read-only report is identical headless and live for the same board and
+zone fill state, and kept with `inspect: false`. Zone contacts come from the
+current fill, so check that `pcb.inspect_zone_fill` reports `ready` first; see
+[Evaluating groups](formats/matching-groups.md#evaluating-groups).
 
-```json
-{"method":"engine.execute_versioned","params":{"command":"edit.undo","version":1}}
-```
+`pcb.measure_signal_path` measures a path from a `from` pad to a `to` pad on
+another net through two-pad series parts, such as a termination resistor. It
+reports each net's segment as `pcb.measure_routes` reports a path, each series
+part's pad-centre to pad-centre span, and the total. The parts come from
+`through` (footprint IDs) or from the only chain of two-pad parts between the
+end nets; a second chain of any length, or a found chain crossing a net that
+joins other pads (a possible shunt), is `ambiguous`, and a branching `through` list `unsupported`. See
+[Signal paths](pcb/route-length.md#signal-paths-through-series-parts).
 
-A missing or null pin on that method is `invalid_request`; an older editor
-rejects the method rather than executing the command. Use plain `engine.execute`
-for unpinned requests. A current editor also checks a non-null `version` on
-plain `engine.execute` (omitted or `null` means unpinned), but a legacy editor
-ignores it and may execute the command. A malformed pin on a known command
-that reaches the version check returns `invalid_params` on the live endpoint.
+`pcb.estimate_impedance` estimates one outer-layer trace's characteristic
+impedance, effective Dk and delay per millimetre, bare or under solder mask. The
+trace is a `track` or a `side` with `width_nm`; height, Dk and copper thickness
+come from the stackup unless `section` overrides them, and the cover from
+`cover` or the stackup mask by a stated rule. Each input reports its source.
+Unknown inputs are `missing_input`, and inner layers and sections outside the
+validated scope `unsupported`, each with reasons and no impedance. With `target`
+and an explicit `error_bound_millionths`, `band.decision` is `keep`, `change` or
+`too_close_to_call`. The read-only report is identical headless and live and
+kept with `inspect: false`; see [Impedance estimate](pcb/impedance.md).
 
-A known, routable project, window or `ui.` command with a different API version
-returns `version_mismatch` without running. Refresh the catalog and adapt the
-call. Unknown commands and a missing live editor keep their existing refusals.
-Outer admission checks still run first, including assistant approval, ordinary
-project/window editor refusal and deferred-job expiry, busy and editor refusal.
-The `ui.` handler's own checks, such as busy or native focus, run only after a
-matching or omitted pin.
+`pcb.tune_track_length` replaces one straight track segment with a meander of
+45° corners that adds `add_length_nm`, or brings the net or a pad-to-pad path
+to `target_length_nm`, or a matching-group `member` to its `group`'s target as
+`pcb.matching_group_report` computes it, in one undo step through `pcb.replace_track_path`.
+`side` is seen looking from the segment's start point to its end point on
+screen, and `from_nm`/`to_nm` keep the bumps within part of the segment. Bumps
+that would break clearance, the spacing to same-net copper the segment does not
+already touch, or the board edge clearance, or that would reach into a pad or via
+the segment already joins, are
+refused, naming what the bump would reach; [Length tuning](pcb/length-tuning.md)
+lists each refusal and what it reports. A segment or range too short and a length outside the amplitude
+limits are refused with a reason too. The reply reports the bumps, the
+length added and the error; see [Length tuning](pcb/length-tuning.md).
 
-### Deprecated commands and parameters
+`pcb.tune_pair_length` meanders both tracks of one straight run of a saved
+differential pair together, keeping the pair's gap through every corner, to add
+`add_length_nm`, bring the pair's mean length to `target_length_nm`, or bring
+the pair's matching-group `member` to its `group`'s target, in one undo step.
+The two tracks must be parallel segments of the pair's nets on one layer at one
+width; a symmetric meander adds no skew, and the reply gives each track's added
+length, the added skew and, for a target, both sides' lengths and skew before
+and after. Refusals match `pcb.tune_track_length`; see
+[Length tuning](pcb/length-tuning.md#differential-pairs).
 
-Mark a command or top-level parameter deprecated for at least one release
-before removing it. Discovery annotates the command or its schema under
-`params.properties` with `"deprecated": true` and
-`"x-deprecation": {"since": "0.2.0", "replacement": "new_name"}`. The
-replacement is a command id or parameter name, or `null` when there is none.
-Marking a deprecation changes discovery and its catalog revision, not the
-command contract snapshot or the API version.
+`pcb.export_specctra_dsn` writes the board as a Specctra `.dsn` design for an
+external autorouter: copper layers, the outline as the boundary, placed
+footprints with their pads as padstacks, nets, the default rules and one
+`(class ...)` block per distinct set of net-class rules, in micrometres with Y
+flipped up. Existing copper, zones, holes and pads it cannot write are listed in
+`findings`, never dropped silently. It edits nothing, gives the same bytes for
+the same board, and keeps its reply with `inspect: false`; see
+[Specctra DSN export](formats/specctra-dsn-export.md).
 
-A successful call that uses something deprecated still returns its ordinary
-result as the first MCP text part. A second text part, also given as
-`structuredContent`, carries `{"warnings": [...]}`. Each entry has `code`
-(`deprecated`), `command`, `parameter` (`null` for a whole command), `since`,
-`replacement` and a human-readable `message`. Passing a deprecated parameter
-explicitly counts as use even when its value is `null` and the command accepts
-it. The live endpoint puts `warnings` beside `result`; failures and successes
-without warnings keep their previous execution reply shape. The
-`deprecation_warnings` capability indicates support. No production command or
-parameter is deprecated yet.
+`pcb.export_ipc2581` writes the board as one IPC-2581 revision C file with its
+layers, stackup, copper, mask, paste, legend, holes, nets, placements and BOM,
+for Base or the assembly variant `variant` names. It is refused where the Gerber
+or BOM export is, edits nothing and lists what the file renames or leaves out in
+`findings`. Save the returned `contents` under its `name`; see [IPC-2581 export](manufacturing/ipc-2581.md).
 
-## Error codes
+`pcb.check_capability` checks the board against the limits of a fabrication profile, without
+using or changing the board's rules; see
+[Check a board against a fabrication profile](manufacturing/fabrication-profile-check.md).
 
-A tool call that fails after its arguments were accepted is still a result with
-`isError: true` whose first text part is the message, as before. (Argument
-faults caught by the MCP tool validator, such as a missing `command`, remain a
-JSON-RPC `invalid params` error without a PCBCraft code.) A second text part, also given as the result's
-`structuredContent`, reads
-`{"error": {"code": "stale_revision", "message": "...", "details": {"current_revision": 12}}}`.
-Branch on `code`, never on the message: messages may be reworded, codes are
-not. `details` is an object, empty unless the table says otherwise; its keys are
-only ever added. The live editor endpoint answers a failed request with
-`{"error": message, "code": ..., "details": {...}}`; a reply without a code, from
-an older editor, reads as `unavailable`. A well-formed code from a newer editor
-that this list does not have yet is passed through unchanged; treat a code you
-do not know like `unavailable`. Missing or non-object details in a live reply
-read as an empty object. The table describes failures produced by this build;
-a malformed reply from another editor may omit the facts it describes.
+`pcb.route_pair` routes both tracks of a saved differential pair along one
+centerline at multiples of 45°, `width_nm` wide and `gap_nm` apart edge to edge,
+fanning each in from `start_positive`/`start_negative` and optionally out to
+`end_positive`/`end_negative`, in one undo step. Bends are mitred so the gap
+stays constant, or with `corner_radius_nm` become arcs about one centre,
+and pad and via steps can use smaller arcs or stay sharp when space is tight.
+Pair-side convergence keeps the pad fan sharp. A segment listed
+in `sideways_steps` may have any angle: its second point says how far ahead and to the side
+the route goes, and the bends are worked out. Optional `layer_changes` (as for `pcb.add_tracks`) put a through
+via pair on a centerline vertex and continue on another copper layer. Pads off
+the pair's nets, a gap below the clearance between the nets, a bend too tight
+for the pitch, a via pair without room for its pitch or on a layer no via spans,
+and copper or board edge within clearance are refused, naming the cause. The
+reply reports both paths, coupled and fan-in lengths, the via pairs, lengths
+with via barrels and each net's routed length; see
+[Differential pairs](pcb/route-planning.md#differential-pairs).
 
-| Code | Meaning |
-| --- | --- |
-| `unknown_command` | No command has the requested id. |
-| `invalid_params` | The parameters are a non-null scalar or array, name a parameter the command does not describe, leave out a required one, have the wrong type or range, or fail the command's own checks. |
-| `unavailable` | The command cannot run in the current state: no project is open, nothing to undo, a dialog or file operation is open in the editor, and similar. |
-| `stale_revision` | `expected_revision` is not the current revision. `details.current_revision` gives the current one; inspect it and retry. |
-| `not_found` | An ID names nothing in the project, such as a deleted wire, symbol, net label, sheet or footprint. Some commands report an ID that is not of the expected form the same way, others as `invalid_params`. |
-| `cap_exceeded` | The edit would pass a fixed limit, such as 256 net labels on a sheet, the sheet or wire limit, bends on a wire, or the project's object IDs, or a live `schematic.complete_packages` report would exceed the 16 MiB reply limit (nothing is edited). |
-| `needs_live_editor` | A window or `ui.` command, or `inspect_editor`, in a session without an open editor. |
-| `denied` | The person declined the request in the editor's assistant. |
-| `cancelled` | The request was stopped, timed out or lost its connection before it finished; nothing changed. |
-| `busy` | The editor is already running a request of the same kind, such as a design check, or has reached a worker or request capacity limit; retry later. |
-| `no_reply` | No usable reply came back from the editor, so the command may have run; inspect before retrying an edit. |
-| `connection_failed` | Connecting or sending the request failed. A failed send may still have delivered a complete request; inspect before retrying an edit. |
-| `invalid_request` | The request to the live editor is malformed: an unknown method, a missing command id or a missing required version pin. |
-| `version_mismatch` | The stated command API version is older or newer than the one this session serves; the command did not run. `details` gives `command`, `stated_version` and `current_version`. |
-| `out_of_scope` | A known command is not allowed in the read-only session. `details.command` names it and `details.scope` is `read_only`. The check precedes revision and command parameter validation. |
+`pcb.route_bundle` routes 2 to 32 nets side by side along one centerline, `gap_nm`
+apart, in one undo step. `starts` lists a pad, via or track end for each net and
+`ends` optionally the matching far ends. Tracks keep the order of their starts; an
+order that would make two nets cross is refused and names them. See
+[Several nets side by side](pcb/route-planning.md#several-nets-side-by-side).
 
-A version pin is checked before the command’s parameters, including
-`expected_revision`. Once that pin matches or is omitted, the read-only scope is checked.
-After that, project commands that take `expected_revision` check it before
-their other parameters. A stale
-edit reports `stale_revision`; a malformed revision is `invalid_params`. The read-only [`pcb.plan_route`](route-planning.md#command)
-query keeps its existing `stale` plan outcome for otherwise valid requests. The
-part and library document revisions that some window commands take are reported
-as `unavailable` when stale, for now.
-At direct command and live control dispatch, catalog validation treats omitted
-or null parameters as an empty map; required keys still apply. Other non-object
-parameter values reaching that validation are `invalid_params`. At the outer
-MCP `execute` boundary, omit `arguments.params` to use the same empty-map
-behavior; a supplied `arguments.params: null` is a JSON-RPC `invalid params`
-error. Deferred work can be cancelled or refused by capacity or live host policy
-before engine validation. Once admitted, deferred copper checks stale revision,
-then catalog parameters, then board identity like headless execution.
-After live host policy permits a window request, its catalog reports
-`unknown_command` for an unknown id and `invalid_params` for unknown keys,
-missing required keys or invalid value types. A host-policy refusal remains
-`unavailable`, before that classification. UI commands use their separate
-input lifecycle: their catalog checks ids, parameter names and required keys;
-other handler refusals, including UI value checks, are `unavailable` for now.
-The list is locked in
-[`docs/schemas/error-codes-v1.json`](schemas/error-codes-v1.json): codes are
-only appended, never renamed, removed or reused; the engine tests fail when the
-lock and the code disagree. A code that is no longer produced stays listed. A failure may move to a more
-specific code in a later version: some lookups and limits still report
-`invalid_params`, and some state checks `unavailable`, so treat those two as
-the general cases they are. The capability
-`error_codes` says a build reports them.
+## Board regions
 
-## Headless MCP
+`pcb.inspect_region` lists the footprints, pads, tracks, arcs, vias and zones of
+one board that meet a rectangle, with their IDs, nets and geometry, optionally
+on one copper layer and of chosen kinds. Use it to plan or check a local edit
+without reading the whole project inspection. Pages are bounded by records and
+bytes (by default 200 records and 32,000 bytes), and a continuation carries the
+revision it belongs to, so a page from an older revision is refused with
+`stale_revision`. The command is read-only, works headless and live, and keeps
+its result with `inspect: false`. See
+[region inspection](automation/board-commands.md#region-inspection).
 
-`nets.promote` and `nets.resolve_ambiguity` use the shared revision-checked
-transactions in headless and live sessions. Both take `expected_revision` and
-an `anchor`, using an existing terminal/label/port endpoint or a complete typed
-anchor from `project.net_registry.nets`. Address `sheet` when multiple sheets
-exist; an optional `board` must match the current owner. Resolution also takes
-the ambiguous source UUID as `net` and assigns it to the selected current
-candidate branch. Promotion of an already persistent network is a no-op.
-Bare pins and unnamed one-pin stubs cannot be promoted. Inspection reports saved
-IDs, anchors, lineage and decisions only when a registry exists, and never
-creates records. See the [storage and command contract](net-registry-storage.md)
-for scope and version details. There are no new editor controls in this slice.
+## Sheet inspection
 
-`pcb.add_zone`, `pcb.set_zone` and `pcb.delete_zones` edit
-[zone outlines](copper-zone-outlines.md#shared-commands) through the same revision-checked
-transactions as PCB Layout. A derived typed net target is promoted in the same
-undo step as creation; inspection reports authored zone records and current net
-identity state. These commands do not create conductive fill.
+`schematic.inspect_sheet` lists one schematic sheet's symbols, wires,
+junctions, net labels, hierarchical labels, sheet symbols, buses, bus entries,
+texts and drawings, optionally only those meeting a rectangle and of chosen kinds. Each
+object carries, unchanged as `record`, the record project inspection reports
+for that sheet, beside its `kind` and, with `bounds`, its `relation`. Use it to work on one sheet without reading
+every sheet's schematic. Pages and continuations follow the same rules as
+`pcb.inspect_region`. A symbol record's `id` can be passed to
+`library.read_symbol` for its definition. The command is read-only, works
+headless and live, and keeps its result with `inspect: false`. See
+[sheet inspection](automation/board-commands.md#sheet-inspection).
 
-`pcb.move_items` takes `board`, `expected_revision`, a mixed `items` selection
-and integer `dx_nm`/`dy_nm` displacements. It translates the complete selection in
-one transaction, preserving identities and carrying unselected track ends on moved
-pads. Explicitly selected tracks translate once. Unknown/locked objects, stale
-revisions, out-of-range geometry or a new physical short refuse the complete move.
+## Placement report
 
-`pcb.delete_items` also accepts zone UUIDs in `items.zones` and deletes mixed
-board selections in one transaction. Copy, Cut and Duplicate refuse a selection
-containing zones until zone clipboard support is available; they never omit the
-zones and operate on a subset.
+`pcb.placement_report` sums up the airwires the ratsnest draws: total airwire
+length and count, crossings between airwires overall and per pair of nets, and
+per-net and per-footprint lengths with the longest airwires and their pads, and the
+distance from each capacitor pad on a supply net to the nearest same-net pad of each IC. An
+optional `footprints` list limits it to airwires touching those parts, and
+`limit` caps the rows of every ranked list. A dense board can leave crossings as a lower bound,
+flagged by `crossings_complete: false`. It is read-only, runs headless and live, and keeps its
+report with `inspect: false`. See [Placement report](pcb/board-ratsnest.md#placement-report).
 
-`pcb.add_drawing`, `pcb.set_drawing` and `pcb.delete_drawing` use the same
-transactions as canvas Board Outline editing. Each takes `board` and
-`expected_revision`; creation also takes a `layer` UUID, ordered `points`
-(`x_nm`, `y_nm` integers) and `closed`. Updating takes `drawing`, `points` and
-`closed`; deleting takes `drawing`. Inspection exposes layer metadata and drawing
-identities at `project.boards[].layers` and `.drawings`. Paths contain 2–256
-vertices (at least three when closed), without a repeated closing vertex. Only
-Board Outline layers accept these graphics in this slice. Open paths are allowed,
-without a manufacturing or clearance claim.
+## Desktop diagnostic logs
 
-`pcb.add_tracks` and `pcb.delete_tracks` use the same transactions as the PCB
-route tool. Each takes `board` and `expected_revision`. Routing also takes a copper
-`layer` UUID from `project.boards[].layers`, optional `width_nm` (10,000 to 10,000,000) and
-2–256 ordered `points`; each neighboring pair becomes one straight segment, all in
-one undo step. Optional `layer_changes`, a list of `{at, layer}` in increasing
-vertex order after the first, places a through via at `points[at]` and continues on
-that copper layer; a change at the last vertex ends the route on a via. Omitted
-width, via diameter and drill use the board routing preferences, including layer
-changes; explicit drills must be smaller than their pads.
+Open **Report a bug → Local diagnostics** and set **Log file** to **INFO**
+before reproducing a problem. Choose **Review / refresh** to read the latest
+events, then **Copy log** or **Export log** to share that snapshot. Logs stay
+separate from the GitHub draft. While live MCP is enabled or the Assistant
+is connected, the dialog only shows retained events from this desktop
+session, including archived events, and disables **Clear**. This also applies
+when the Assistant can chat without project access.
 
-`pcb.unroute_connection` takes `board`, `expected_revision`, and `from` and `to`
-addresses such as `{"footprint":"footprint-7","pad":"2"}`. Pick `from` on the
-arm to remove and `to` on the retained side. `execute` returns `revision`,
-`dry_run`, `removed` (sorted `tracks` and `vias` UUID lists), `requested` (the
-input pair), and `unrouted` (new ratsnest edges from the change to authored
-copper, as pairs of pad addresses), even with project inspection disabled. An
-edge may end at a different pad on the retained side than the requested `to`.
-Refilled zones can reconnect the pads and clear those edges. Without accepted
-connectivity there are no edges to report. Set `dry_run: true` to get the same
-report without changing copper, revision or undo. A stale revision returns `stale_revision` with `current_revision` in
-`details`; a missing copper endpoint returns `not_found`. See
-[Unroute one connection](pcb-layout-workflow.md#unroute-one-connection) for the
-behavior and other refusal cases.
+Disable live MCP and disconnect the Assistant to review earlier sessions.
+**Clear** asks for confirmation. If the logs change or a new connection
+attempt starts before the worker commits the deletion, review the logs
+again before confirming. Once deletion starts, wait for it to finish before
+connecting to live MCP or the Assistant. A connection attempt during deletion
+returns a busy error immediately.
 
-`pcb.check_design` checks the addressed board without editing it; `execute` returns
-`design_check` with the `rules` used, `violations` (each with a `kind`, `message`,
-representative `at` point and `items`), `counts` per kind and the `total`, listing at
-most 1000 findings. Saved board defaults apply unless a request supplies a
-supported hard-limit override; authored minimums can only tighten upward and
-maximums downward. The report includes per-property `sources`. Kinds are `short`,
-`clearance`, `track_width`, `via_diameter`, `via_drill`, `annular_ring`, `unconnected`,
-`no_outline`, `ambiguous_outline`, `outside_board`, `edge_clearance` and `courtyard_overlap`.
-Closed Board Outline drawings whose boundaries cross, touch or share an edge are grouped into one
-union component and reported as `ambiguous_outline` (listing those drawings' UUIDs), while
-disjoint closed outlines still nest by even-odd parity so a cut-out away from an overlap remains
-a cut-out. An `outside_board` finding for a copper item or
-non-plated hole inside a cut-out also lists the cut-out drawing's UUID after that item. A
-`courtyard_overlap` lists both footprints and marks a point inside the overlap; touching
-courtyards pass. When unsupported courtyard geometry (circles, arcs, open paths) decided
-the finding by bounds, its message says the comparison is conservative.
+Recording continues until the worker applies **OFF** or you quit.
+If a file write or a redirected stderr stream stalls, the dialog shows that
+settings, review or deletion are pending. The editor can still accept edits.
 
-`pcb.export_fabrication` generates the addressed board's fabrication files without
-editing it; `execute` returns `fabrication.files`, each with a `name` and text `contents`,
-and `fabrication.origin`, the placement origin every coordinate is measured from:
-Gerber X2 copper per layer, mask, paste and silkscreen for both sides, and the outline,
-plus one Excellon plated drill file. Boards with placed circular non-plated holes also get
-a separate non-plated drill file. It needs a board setup, a closed Board Outline and a
-resolvable placement origin. Boards with copper zones or non-plated holes whose
-diameters round to zero in the drill file are refused before any output is returned.
-File names are deterministic and unique after portable-name sanitization,
-including case-insensitive collisions with fixed-purpose output names. `apply`
-validates board and file generation, not ZIP construction; `execute` also returns
-`fabrication.manifest` for the same captured files. Neither operation writes files
-or changes the project or revision; `execute` does not build or return a ZIP.
-
-The manifest matches the `manifest.json` embedded in the fabrication ZIP for the
-same capture: `generator_version` and ordered `files` records with `name`,
-`size_bytes` and lowercase hexadecimal `sha256` of the uncompressed UTF-8 bytes.
-It lists only the generated files, not itself. Clients that used
-`fabrication.manifest.archive` must adapt: the outer ZIP name, size and digest are
-no longer reported. Member records are independent of the ZIP filename. They
-support byte checks, not source identity, configuration or check freshness. See
-[desktop/browser publication limits](editor-guide.md).
-
-`project.export_netlist` generates the project's netlist without editing it;
-`execute` returns `netlist.files`, one `<project name>-netlist.json` (the project name made portable as for the
-fabrication files) with its `name`
-and text `contents`, and `netlist.findings` for unplaced units and nets without a
-persistent ID. `dry_run: true` returns only the file name and the findings. The
-document lists every component with its logical terminals and every net across all
-sheets with its persistent UUID and joined terminals; see the
-[netlist format](netlist-format.md). Exporting an unchanged project gives the same bytes.
-
-`pcb.export_netlist` takes `board` and `dry_run` and returns the same shape for
-one board: `<project name>-<board name>-netlist.json`, format `pcbcraft-netlist/2` with `basis: accepted`, the
-components, packages, terminal pads and nets the board accepted at its last
-reviewed update. Findings report nets and components the schematic has changed
-since (`pending_net`, `pending_removal`) and a `pending_update` summary matching
-`pcb.preview_update` when comparison is available, or `update_unavailable` otherwise.
-It fails for a board with footprints but no accepted baseline. `dry_run: true`
-returns the filename and findings without rendering the file text. If the full
-reply exceeds the live editor's 16 MiB frame limit, save the project and use the
-headless command for the full export.
-
-`project.compare_netlist` takes a netlist file's text as `netlist` and compares
-it with what the open project exports now, the project netlist or, for a board
-file, that board's accepted netlist, without editing anything. `execute` returns
-`comparison`: `matches`, `identical`, the counts on both sides, `differences`
-such as a terminal on another net (named with its net in the design and the
-file's net it is on), and `notes` for renamed nets and other changes that leave connectivity
-alone. Terminals are matched by part and terminal, never by net name or
-position; see [comparing a file with the design](netlist-format.md#comparing-a-file-with-the-design).
-
-`pcb.set_copper_locked` requires an explicit `board` UUID, `expected_revision`,
-`locked` boolean and at least one of `tracks`/`vias` (unique UUID arrays). It locks
-or unlocks the whole selection in one undo step, with no geometry or connectivity
-change. `project.boards[].tracks[]` and `.vias[]` always report `locked`, including
-false; the typed board snapshot exposes the same flag. Geometry, size and deletion
-commands refuse the whole edit when they would modify existing locked copper,
-including indirect footprint/segment transforms. No-op operations remain no-ops.
-Copy/paste preserve locks on new identities; Cut of protected copper is refused.
-
-`pcb.add_via` places one standalone through via from `at`, with optional `via_diameter_nm` and
-`via_drill_nm`, in one undo step, refusing a second via at the same position or a pad
-that would join two nets. `pcb.move_tracks` moves `tracks` and/or `vias` by `dx_nm` and
-`dy_nm`, keeping sizes and layers. `pcb.reshape_tracks` sets new `start` and `end` points for each listed `track` at once,
-keeping layers and widths; a collapsed segment is refused. `pcb.set_track_width` gives
-`tracks` one `width_nm`,
-and `pcb.set_via_size` gives `vias` one `via_diameter_nm` and `via_drill_nm`. Each is one
-undo step, checks shorts for the copper it changes, and is not an edit when nothing
-changes. Deleting takes `tracks` and/or `vias`, unique UUIDs from `project.boards[].tracks`
-and `.vias`; at least one item is required, and deleting a via keeps its tracks. A route is refused whole when a point is out of range,
-neighbors repeat, the layer is not copper in the board setup, or its copper would
-join pads on two different nets (the error names both). Only copper the new route
-touches is checked, so a short left by an earlier edit does not block unrelated routes.
-Copper connects where it overlaps on a shared layer, a via joins the copper it overlaps
-on every layer, and the board ratsnest drops airwires between terminals already joined
-by tracks. Routing does not check clearance; use `pcb.check_design` for that.
-
-`pcb.plan_route` plans a route without editing: `from`, `to` and a copper `layer`, with
-optional `width_nm`, `posture` (`diagonal` or `orthogonal`), `flipped`, `previous`,
-`budget` and `expected_revision`. `execute` returns `route_plan` with the resolved
-width, `points`, an `outcome` (`reached`, `blocked` with `last_legal`, `incomplete`,
-`canceled` or `stale`), any `blocker` and the `probes` charged, also with
-`inspect: false`. The points go round existing copper with the effective width,
-pair clearances and board-edge clearance. Check that there are at least two points
-before passing them to `pcb.add_tracks` with the same `layer` and `width_nm`;
-`from` equal to `to` produces a one-point `reached` plan with nothing to add.
-For track-only shove use `mode: "shove"`. Use `"shove_vias"` to move through
-vias and their attached track ends. Submit the reached plan's `replacements`
-and `via_moves` together with the route and its captured revision. For a
-connected drag, `pcb.reshape_tracks` accepts the same shove modes and computes
-the displacements during preparation. A shove drag accepts up to 256 directly
-dragged segments. If the board has an authored zone, `pcb.plan_route` keeps vias
-fixed in `shove_vias` mode and `pcb.reshape_tracks` rejects both shove modes. See the
-[route planning and drag contract](route-planning.md#through-vias-and-connected-segment-drags).
-
-Live `view.set_layer` uses the same Layers handler for `active` and `visible` changes on an addressed view; those
-presentation changes do not alter project revision or undo.
-`view.set_board_flipped` takes `view` and `flipped` and shows that board view from below
-or above through the same handler as **Design → Flip view**, keeping the centered point
-and zoom; `inspect_editor` reports `board.flipped` per view. It changes no project data.
-`view.set_layer_visibility` takes `view` and `mode` (`all` or `active`) through the
-same handler as Show all / Isolate active. Isolation reveals the active layer,
-hides the others and cancels unfinished drawing in that view.
-`view.set_layer_color` takes `view`, `layer` (a layer UUID) and `color`
-(`#RRGGBB`, or null to reset). It uses the swatch form's handler and shares the
-personal board/layer palette across all views. `inspect_editor` reports effective
-`board.layer_colors` per view, including whether each value is overridden.
-The earlier `board.copper_colors` subset remains for compatibility.
-`view.set_net_color` takes `view`, an active persistent `net` UUID and `color`
-(`#RRGGBB`, or null to use the layer palette). The shared personal color applies
-across layers. `view.set_net_colors_visibility` switches the addressed view
-between net and layer colors. `inspect_editor` exposes the saved overrides in
-`board.net_colors` and the display setting in `board.net_colors_visible`.
-Effective net and layer color changes enter the live editor’s Undo and Redo
-sequence. They persist locally and leave the project revision and files
-unchanged. Physical pad inspection also exposes `pins[].copper_layers`: `resolved` includes the
-binding and stack-ordered layer UUIDs; `unconfigured` retains the explicit library
-binding without invented layers. Marker-only pins omit physical membership.
-`view.navigate_layer` takes `view` and `direction` (`next`, `previous`, `front`,
-`back`) through the keyboard's handler. Next/previous wrap in picker order across
-technical and hidden layers; front/back resolve physical copper side metadata.
-It preserves visibility, project revision and undo, and rejects unknown views or
-unavailable copper sides before changing anything.
-
-To start the MCP server from the repository root, run
-`cargo run --locked -p pcbcraft-cli -- mcp`. To connect an MCP client, point it
-at `pcbcraft-cli mcp`. Pass
-`--project path/to/project.json` (or a folder or `.pc`) after `mcp` to start with a saved snapshot. The
-headless session is separate from the app window. Send `inspect: false` with
-`execute` to omit inspection and return the revision for ordinary edits.
-Commands that return their own data, such as exports, clipboard queries and
-[schematic annotation preview](annotation.md), retain that data. In particular,
-`schematic.set_symbol_fields` with `dry_run: true` still returns the full preview,
-including the changed native documents. Use `inspect_project` to read
-the project, or `cross_probe` to look up a linked terminal or pad. The additive
-read-only `resolve_counterparts` tool returns complete pin/pad sets and explicit
-unavailable states at a captured revision; see [pin/pad correspondence](pin-pad-correspondence.md)
-for qualified addresses and the versioned response. `cross_probe` retains its
-singular compatibility response.
-
-To give a reviewer only command-level read access, start a separate headless process:
+For startup problems, launch the desktop with `pcbcraft --log-level warn --log-file info`.
+The first option sets stderr verbosity. The second sets the level for the rotating
+file in the desktop data directory. Each option overrides its corresponding
+environment variable for this launch. When an agent launches PCBcraft, you can
+also set the environment on the desktop process. For example, on Linux or macOS run
 
 ```sh
-pcbcraft-cli mcp --read-only --project path/to/project.pc
+PCBCRAFT_LOG_FILE=info PCBCRAFT_LOG_STDERR=warn pcbcraft
 ```
 
-The host sets this scope at startup; no MCP request can widen it. `inspect_project`
-reports `scope: "read_only"`. `describe_command` and `list_commands` report it
-in `structuredContent` and the second text part. The first text part keeps the
-unchanged command descriptor or catalog list.
-Queries, data exports and transient previews remain available; project edits,
-Undo/Redo, Cut and library-source changes return `out_of_scope` without changing
-the snapshot or the file. Startup does not recover an interrupted folder save;
-if recovery is needed, have the owner open the project normally first. A command
-added to the catalog must be explicitly classified as a read before a read-only
-session can run it.
+Both settings accept `off`, `error`, `warn`, `info`, `debug` or `trace`.
+The file defaults to off and stderr to warn. Each level includes more severe events.
+WARN covers interrupted sessions, missed heartbeats and recovery, failed commands,
+timeouts, disconnects, dropped events and failed saves. INFO adds session and
+display details, live MCP requests, editor wait times, replies, project renames
+and save progress. DEBUG adds successful MCP answers and TRACE adds the end
+of synchronous editor dispatch. Diagnostic events never go to
+stdout. The dialog shows the path under the desktop data directory. Two
+128 KiB segments hold recent events and up to 256 KiB from the preceding
+logged session is retained. Only one desktop at a time can write there.
+If file logging fails, check stderr or the dialog. A full queue drops events
+so a slow filesystem cannot block editing.
 
-This setting confines the command interface of that process, not the client's
-filesystem permissions. It does not grant read-only access to a live editor:
-`--read-only` cannot be combined with `--connect`.
+Timestamps are Unix milliseconds. Match `session` and `request` across MCP
+and editor events, then follow `operation` from the save request to the
+file worker result. A reply acknowledges starting a save. If the editor exits
+before it observes completion, it records `outcome=unknown`. A timeout alone
+also leaves the outcome unknown. A later `mcp.cancelled` for the same request
+confirms the editor cancelled the request, even if it queued its reply just
+after the socket stopped listening. For folder archives, `file.save` records publication
+and `file.archive_cleanup` records the separate attempt to move the source to Trash.
+Check the saved project before retrying. A missing shutdown marker leaves
+the cause unknown. A late heartbeat means a paint or background logic callback
+has run for at least five seconds. The focus flag records the window state
+when that work began. A suspended desktop can also delay a callback. Idle
+windows do not schedule redraws for diagnostics.
 
-An MCP client can use `schematic.connect_pins` to join two terminals from
-`inspect_project`. Describe the command for its input shape, and send the current
-project revision with the two endpoints. Project inspection returns the wires,
-connected terminal groups and unconnected pins. `schematic.draw_wire` accepts
-terminal references, `{"junction":"junction-N"}` references from inspection, or
-new free points as `{"x_nm":0,"y_nm":0}`, plus an ordered `bends` array and
-`expected_revision`. Every leg must be horizontal or vertical. One complete route
-is one undo step; `schematic.delete_wire` removes an inspected wire ID.
-`schematic.place_symbol` also accepts an optional `rotation` of 0, 90, 180 or 270
-counterclockwise degrees, defaulting to 0.
+With the report dialog open, use `ui.handles` with the prefix
+`dialog:report_issue:diagnostics`. Click that handle to expand the section.
+The `:stderr` and `:file` menus expose choices such as `:stderr:warn` while
+open. The `:review` action loads a snapshot for `:copy` or `:export`.
+Export opens the native file picker. The `:clear` action stays disabled during
+live automation.
 
-`schematic.move_items` and `schematic.delete_items` perform the same atomic group
-edits as the editor. Both accept `items: {"symbols": ["symbol-2"], "wires": []}`
-and `expected_revision`; moving also takes `dx_nm` and `dy_nm`. Obtain IDs from
-inspection. Missing IDs, stale revisions and invalid geometry reject the complete
-operation. Selecting a group and the live rectangle remain window state.
+KiCad import and native project open can read linked STEP files under
+host-configured model directories, including network shares. This also applies
+to CLI and live imports with embedding off. Before opening an untrusted design,
+check the model roots in KiCad settings and the environment. On reopen, size
+and digest checks protect against using changed geometry, but the file lookup
+can already have contacted the share.
 
-Library authoring actions now include atomic `replace_many`, group `transform`,
-`duplicate`, typed-primitives `paste` and rectangular `array`, alongside the
-existing insert/replace/delete/history operations. They all require the current
-library document revision. Array row/column vectors and transform pivot/offset
-use integer-nanometre `Point` objects; copies allocate unused terminal/pad
-numbers. `app.library_view` can set a distinct `selected_objects` ID array instead
-of scalar `selected`; per-pane inspection reports `selection`. These are live
-editor contracts; headless project sessions do not host authoring documents.
+For a KiCad import, follow the same `operation` across `file.import_kicad`
+events. WARN records the failed stage, error category, input kind, model
+mode and elapsed time. INFO adds stage transitions, source byte counts,
+sheet counts and the number of distinct conversion notes. A converted
+result means the worker completed conversion. The editor still checks
+whether the project changed before adopting it. Some entries identify the file or
+record. Others, including unresolved models, give only counts. Review
+**Copy report** in the import dialog separately before sharing.
 
-### Placing an accepted footprint group
+The event log uses catalog names, stable error codes and numeric IDs. It
+omits prompts, credentials, project contents, paths and raw arguments.
+Review the snapshot before sharing it.
 
-`pcb.place_assigned_footprints` places a specified list of assigned, accepted
-`components` at `x_nm`/`y_nm`, with optional quarter-turn `rotation`, explicit
-`board` and the current `expected_revision`. Packages use pinned definitions and
-mappings; initial spacing follows their resolved geometry. Existing placements
-stay fixed, and the entire group is one undo step. Duplicate/unknown, already
-placed, excluded or pending assignments refuse the whole command. The native
-Update PCB cursor handoff commits through this same command. Inspect and describe
-the command before supplying IDs or coordinates; spacing is not a DRC result.
+## Per-phase call timing
 
-## Native part definitions and quantities
+Per-phase call timing is off by default and changes no MCP tool result, error
+shape or command catalog entry. To record where agent calls spend their time,
+set `PCBCRAFT_MCP_TIMING` to a JSON Lines output file path before starting
+`pcbcraft-cli mcp` (headless or live) or the desktop `pcbcraft` editor:
 
-`library.search` accepts `kind: "part"` or `"category"` alongside symbols and
-footprints. `library.resolve_part` takes an exact `library`, `definition` and
-`definition_revision`, validates category values and every package map, and
-returns native dependency documents. It never fetches or substitutes definitions.
-`library.parse_quantity` takes a declared `quantity` and input `value`; for
-example, resistance `100 mΩ` produces
-`{"type":"quantity","value":"0.1","unit":"Ohm"}`. Both operations are read-only
-and work without an open project. [The native contracts](part-schema.md)
-distinguish part definitions from placed part instances. `schematic.place_part`
-pins the full native dependency set; `part.set_selection` edits package, MPN and
-typed requirements through the same revision-checked command path as the GUI.
+```sh
+PCBCRAFT_MCP_TIMING=mcp-timing.jsonl pcbcraft-cli mcp --project path/to/project.pc
+```
 
-`schematic.place_symbol` accepts an optional `unit` for a new part, while
-`schematic.place_unit` adds an unplaced unit to an existing `component-…` part
-using its project-pinned definition. Supply `component`, `unit`, `x_nm`, `y_nm`,
-`expected_revision` and `sheet` when the project contains multiple sheets.
-Schematic inspection reports `available_units` and `display_reference`; the
-base `reference` stays shared by the part. The library authoring transaction
-accepts `select_unit` and `add_unit` actions. See the
-[multi-unit contract](symbol-schema.md#multiple-schematic-units).
+For a live session, setting `PCBCRAFT_MCP_TIMING` on `pcbcraft-cli mcp --connect`
+(or `--connection-file`) automatically collects both the bridge phases and the
+live editor's internal phases in one record per MCP call. Setting
+`PCBCRAFT_MCP_TIMING` on `pcbcraft` itself also records direct loopback requests
+that do not ask for inline timing (without duplicating records for MCP clients
+that already record them).
 
-`schematic.complete_packages` requires `expected_revision`. Set `scope` to
-`"sheet"` (include the addressed `sheet` UUID when several sheets exist) or
-`"project"` to opt in; omission or `"none"` does nothing. Set `dry_run: true` to
-validate the same plan without editing. Both modes return `{revision, changes,
-skipped}`, even with `inspect: false`. Each change names `sheet`, `symbol`,
-`from_part`, `from_unit`, `to_part`, `to_unit` and `remapped_terminals` (changed
-pin numbers as an old-to-new map). A source part in `changes` is retired; its
-symbol is retained. Skipped entries name `part` and `reason`. Authored
-no-connect markers or selected alternate pin functions report `terminal_intent`.
-A read-only session refuses the command with `out_of_scope`, even for a dry run, because the
-same command applies the transfer. In the live editor, Preview and Apply prepare
-the plan off the editor thread, so the canvas stays responsive; just before
-publishing, the editor re-checks the revision, open dialogs, the request deadline
-and the connection. If the report would exceed the 16 MiB live reply limit,
-Preview and Apply both return `cap_exceeded` and nothing is edited; use `"sheet"`
-scope or headless MCP for very large projects. For a live Apply, the editor
-checks its request deadline after preparing the transfer and does not publish if
-the deadline or an observed disconnect wins. Once publication is authorized, that server
-deadline no longer ends the reply wait. A client timeout or transport failure can
-still lose the reply to a committed edit; inspect before retrying. See [package
-completion](symbol-schema.md#complete-loose-packages) for the matching and
-electrical restrictions.
+Each completed call appends one JSON object with:
 
-## Placement origin
+- `record_version`, `run_id` and `started_at`: the record format version (1;
+  the format is versioned so a future exporter can tell layouts apart), one id
+  shared by every record of a process, and the call's start time in UTC RFC 3339
+  from the system clock
+- `method`, optional `tool` and `command`, `session` (`headless`, `live` or
+  `live_editor`), `ok`, `total_ns`, `request_bytes` and `reply_bytes`
+- `phases`: the four top-level phase totals in nanoseconds:
+  - `transport_ns`: stdio framing, and on the live path loopback connect,
+    authentication, send and receive
+  - `dispatch_ns`: JSON-RPC/request parsing, argument checks, and on the live
+    path socket-to-UI wait until the editor thread takes the request
+  - `command_execution_ns`: engine or window command execution, including a
+    deferred background job's queue wait and run time
+  - `response_preparation_ns`: post-edit project inspection, reply-size checks,
+    catalog revision hashing and response serialization
+- `details`: the granular sub-phase breakdown, including separate
+  `deferred_queue_wait_ns` and `deferred_run_ns` values for deferred background
+  jobs (`pcb.check_design`, prepared copper edits, footprint revisions, pair
+  edits, `schematic.complete_packages` and `ui.screenshot`).
+- `clamped_ns`: nanoseconds by which the measured sub-phases exceeded
+  `total_ns` and were scaled down to fit. Phases are disjoint, so this is 0
+  unless two of them overlapped; `timing-summary` reports any such calls.
 
-`pcb.set_placement_origin` requires an explicit `board`, `expected_revision` and
-`origin`: `{"kind":"board_zero"}`, `{"kind":"outline_lower_left"}` (the lower-left
-corner of the Board Outline's bounds, following later outline edits), or
-`{"kind":"point","x_nm":...,"y_nm":...}` in board coordinates. `null` removes the saved
-origin. It is one undo step, keeps the origin's UUID while its anchor changes, and
-ignores a repeat of the current value. Board inspection reports `placement_origin`
-with the `authored` record and the `effective` origin outputs use, which is null when
-an outline-attached origin has no outline yet.
+A direct request to the editor that ends without a reply (it outlived its wait,
+the client closed, or the editor stopped) is still recorded once, with `ok`
+false and `reply_bytes` 0.
 
-Fabrication outputs shift every coordinate to this origin and write Y up, as seen
-from the top; rotations are unchanged. The export result's `fabrication.origin` names
-the `anchor`, its `source` (`{"kind":"builtin"}` without a saved origin, otherwise
-`{"kind":"board","origin":"<uuid>"}`), the resolved `at` point in board coordinates, and `axes: "x_right_y_up"`. Without a saved origin, outputs
-are measured from board zero. Gerber writes exact nanometres; Excellon rounds each
-millimetre value to three decimals from integer nanometres with halves going up, so
-moving the origin by whole micrometres shifts every written value by exactly that amount.
+Summarize a recorded run into per-method/command and per-phase call counts and
+totals with:
 
-## Assembly output profiles
+```sh
+pcbcraft-cli timing-summary mcp-timing.jsonl
+```
 
-`pcb.set_assembly_profile` pins immutable project-owned content. It requires
-`expected_revision` and `content`. Omit `profile` to create a UUID, or supply an
-existing or portable profile UUID. Content has a positive 32-bit `revision`, a
-`name`, and `provenance: {"kind":"authored"}` or
-`{"kind":"imported","source":"<human source hint>"}`. The optional `vendor` is
-metadata, never a behaviour selector. Names, source hints and vendor metadata
-have 1–64 characters without surrounding whitespace or controls; available
-profiles have unique names. `bottom_side` defaults to `viewed_from_top`, or is
-`viewed_from_bottom`. The schema version (`pcbcraft-assembly-profile/1`) is
-independent of content revisions. The command currently requires a project with a
-board; it is unavailable in schematic-only projects even though the catalog is
-project-owned.
+## MCP reference
 
-Optional `corrections` has one entry per `library` and footprint `definition`,
-with a `rotation` (0–359 whole degrees, counterclockwise from the component side)
-and/or a nonzero `centroid` (`x_nm`, `y_nm` in library footprint coordinates, Y
-down, each within 100 mm). Each entry must change something. Commands sort entries
-and omit zero rotation; an empty array is refused. Integer-valued numbers already
-parsed by serde_json are accepted without further rounding. Digits beyond what
-the JSON parser keeps are not preserved. Corrections apply across definition revisions; legacy
-markers never match. See [placement conventions](footprint-schema.md#placement-output-conventions).
+- <a name="command-api-version"></a>[Command API version](automation/command-api.md#command-api-version),
+  <a name="stating-a-version"></a>[version pins](automation/command-api.md#stating-a-version) and
+  <a name="error-codes"></a>[error codes](automation/command-api.md#error-codes)
+- <a name="headless-mcp"></a>[Headless MCP](automation/headless-mcp.md)
+- <a name="native-part-definitions-and-quantities"></a>[Native part and quantity commands](automation/part-commands.md)
+- [Board and connectivity commands](automation/board-commands.md)
+- [Generate fabrication files and review a ZIP](manufacturing/fabrication-mcp.md)
+- [Check a fabrication package's connectivity against the schematic](manufacturing/fabrication-mcp.md#check-connectivity-against-the-schematic)
+- [Generate BOM and placement files](manufacturing/bom-and-placement.md)
+- [Export a board as IPC-2581](manufacturing/ipc-2581.md)
+- [Export a Specctra design for an external autorouter](formats/specctra-dsn-export.md)
+- [Check a board against a fabrication profile](manufacturing/fabrication-profile-check.md)
 
-An existing ID and content revision is a no-op only for identical content;
-different content is a conflict. New content must exceed that identity's revision
-watermark. `content: null` retires the named identity without changing existing
-adoptions. Reusing an already cleaned revision is refused, even with identical
-content; choose a greater revision instead. Undo/Redo also retain issued revision watermarks. An undone pin whose payload is no longer present cannot reuse that revision, even after Save/Open; a higher revision is required. This reservation is local to the saved project lineage, not a global registry across independently edited copies.
-
-`pcb.preview_assembly_profile` requires `board`, `expected_revision`, `profile`
-and `revision` (a pinned content revision, or null to clear that board's adoption).
-It returns the old/new adoption, changed corrections, bottom convention and actual
-affected placement rows before and after, plus an `acceptance` digest. It edits
-nothing. `pcb.adopt_assembly_profile` accepts the same parameters and that digest,
-recomputing the preview atomically. A stale revision or altered review is refused.
-Pinning is not adoption; only explicit adoption changes which profile revision the
-board's rows use.
-Each edit is one undo step and repeated unchanged adoptions are no-ops. Pinning on
-a supported older project adopts the folder, occurrence and allocation metadata
-required by the catalog's saved format in that same undo step; existing project,
-board and object identities and registered storage roots are preserved. Undo restores profile choices but keeps revision reservations and the storage metadata needed to save them.
-
-Inspection exposes project `assembly_profiles` (identity watermarks and pinned
-revisions) and board `assembly_profiles` (explicit revision adoptions), sorted by
-identity. Limits are 64 identities including retired and watermark-only ones, 128 retained revisions
-and 4096 corrections across retained revisions. Cleanup on edits releases only
-unadopted superseded or retired payloads; adopted revisions survive retirement,
-offline save/reopen and Undo/Redo. Undo shares immutable payloads. Profiles change
-no board geometry or fabrication output. No placement exporter, import/export
-wrapper or profile-management UI is provided here.
-
-## Saved board defaults
-
-`pcb.set_rules` requires an explicit `board`, `expected_revision` and complete
-`rules` values, or `rules: null` to restore built-in defaults. Board inspection
-reports authored records and effective values with stable rule IDs and per-field
-provenance. DRC resolves saved limits; request overrides can tighten authored
-minimums/maximums but cannot weaken them or persist a change. It also reports via
-diameter and drill bounds. Omitted dimensions on track/via creation use the same
-preferred sizes as the GUI. See [board-rules.md](board-rules.md) for the full
-property, precedence, compatibility and undo contract.
-
-## Intentional no-connect targets
-
-`schematic.set_no_connect` uses `target: {"part":"component-N","terminal":"1"}`
-for a logical pin, or `target: {"junction":"junction-N"}` for a physical open
-wire end, plus `marked` and `expected_revision`. Both forms use the same edits
-as Q and the Capture tool. `schematic.check_no_connects` returns a read-only,
-revision-qualified report even with `inspect:false`; its `markers`/`findings`
-arrays describe pins and `wire_markers`/`wire_findings` describe wire ends.
-Totals and truncation cover both. These markers record intent without changing
-the real netlist or physical DRC. See the [contract](no-connect-markers.md).
-
-Schematic selections may include an optional `no_connects` array of the same
-pin/wire target objects. `view.select` exposes marker selection and
-`view.set_selection_filters` accepts `no_connects`. Passing these targets to
-`schematic.delete_items` removes only the selected markers, or combines them
-with ordinary owner deletion in one undoable transaction. Target validation is
-sheet-scoped and revision-checked. Copy/group-move selections must include each selected marker's owner; standalone
-marker geometry is not persisted. A direct wire-end X drag uses the existing
-`schematic.move_junction` command and preserves marker identity.
-
-A placed no-connect mark blocks new wire attachments at that point. Shared
-wire drawing, pin connection and endpoint attachment commands reject the edit
-atomically with “Remove the no-connect marker before connecting a wire.” This
-also covers coordinate and wire/at aliases. Remove the mark through the same
-commands or Delete before connecting; saved conflicts from older projects are
-preserved and remain reportable.
-
-
-## Explicit net-class rules
-
-`net_classes.create`, `net_classes.update` and `net_classes.remove` author the
-project catalog with `expected_revision`, without creating a physical board.
-`net_classes.inspect` reads that catalog, while `net_classes.resolve` combines
-explicit `classes` and optional `other_classes` UUID sets with built-ins or an
-explicitly addressed `board`. Both queries return their data with `inspect: false`.
-See the [property, conflict and storage contract](net-classes.md) for examples
-and precedence. `nets.inspect_classes` discovers current typed targets without
-promotion; with a target it returns bindings, origins and conflicts.
-`nets.set_classes` replaces the full class set with revision checking and promotes
-an eligible derived target in the same history step. The assignment query retains
-its payload with `inspect: false`. See the [assignment contract](net-class-assignments.md)
-for target shapes and protected removal/rebind. `pcb.route_rules` inspects effective
-sizes, clearance and conflicts at an addressed copper contact without mutation,
-including with `inspect: false`. Omitted routing sizes use that contact's class
-preferences; explicit changed copper must satisfy applicable hard dimensions.
-Queries and DRC retain per-object class IDs, revisions and assignment origins.
-See the [consumer contract](net-class-consumers.md) for parameters, provenance,
-stale authority and operation-specific conflict behavior.
-
-Standalone via net intent uses `pcb.add_via` with optional `target`, or
-`pcb.set_via_net` with `vias` and either `target` or `automatic: true`. Both share
-revision-checked GUI transactions. See [via net assignments](via-net-assignments.md)
-for target qualification, inspection and unresolved-state behavior.
+`pcb.add_drawing` and `pcb.set_drawing` accept `arcs`, an optional array of
+exact circular-arc edges with `edge`, `center` and `direction`. MCP rejects
+repeated `arcs` arguments and repeated members of an arc or its center, in both
+single requests and JSON-RPC batches. A closed path
+without arcs needs at least three vertices; a closed curved path needs at least
+two. `pcb.export_fabrication` refuses boards containing curved drawings rather
+than exporting straight chords.

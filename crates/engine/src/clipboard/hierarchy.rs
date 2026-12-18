@@ -25,7 +25,7 @@ pub(crate) fn hierarchy_objects(value: Option<&Value>) -> Option<BTreeSet<String
 
 /// Follow only the selected block roots. Unrelated root documents and siblings never enter a
 /// clipboard; the native single-parent/cycle rules remain authoritative.
-fn descendants(project: &Project, blocks: &[model::SheetSymbol]) -> Result<BTreeSet<Uuid>, CommandError> {
+pub(super) fn descendants(project: &Project, blocks: &[model::SheetSymbol]) -> Result<BTreeSet<Uuid>, CommandError> {
     let mut todo: Vec<_> = blocks.iter().map(|b| b.child).collect();
     let mut included = BTreeSet::new();
     while let Some(id) = todo.pop() {
@@ -82,6 +82,8 @@ impl Fragment {
         root.occurrence_id = project.sheet_occurrence(project.sheet_target()).map(|record| record.id);
         root.symbols = Arc::new(project.symbols().iter().filter(|s| items.symbols.contains(&s.id())).cloned().collect());
         root.net_labels = Arc::new(project.net_labels().iter().filter(|l| items.net_labels.contains(&l.object_id())).cloned().collect());
+        root.texts = Arc::new(project.texts().iter().filter(|t| items.texts.contains(&t.object_id())).cloned().collect());
+        root.graphics = Arc::new(project.graphics().iter().filter(|g| items.graphics.contains(&g.object_id())).cloned().collect());
         root.subsheets = Arc::new(blocks);
         root.labels = Arc::new(labels);
         let symbols: BTreeSet<_> = root.symbols.iter().map(|s| s.ordinal).collect();
@@ -123,7 +125,7 @@ impl Fragment {
             Arc::new(project.no_connect_ends.iter().filter_map(|id| detached.get(&WireEndpoint::Junction(*id)).copied()).collect());
         let mut sheets = vec![root];
         sheets.extend(project.sheets.iter().filter(|s| included.contains(&s.sheet_id)).cloned());
-        let fragment = Self::captured(project, sheets, cursor, cut_sheets, IntentScope::SelectedUnits)?;
+        let fragment = Self::captured(project, sheets, cursor, cut_sheets, IntentScope::SelectedUnits, None)?;
         fragment.validate_scope(true)?;
         Ok(fragment)
     }
@@ -136,7 +138,13 @@ impl Fragment {
         }
         if p.board_target().is_some()
             || self.has_hierarchy() != extended
-            || p.symbols().is_empty() && p.wires().is_empty() && p.net_labels().is_empty() && p.labels.is_empty() && p.subsheets.is_empty()
+            || p.symbols().is_empty()
+                && p.wires().is_empty()
+                && p.net_labels().is_empty()
+                && p.labels.is_empty()
+                && p.subsheets.is_empty()
+                && p.texts().is_empty()
+                && p.graphics().is_empty()
             || self.cut_sheets && p.subsheets.is_empty()
         {
             return Err(invalid("clipboard must contain a nonempty schematic fragment of the declared version"));
@@ -154,12 +162,14 @@ impl Fragment {
     /// endpoints are rebound by wire order before validation, retaining exact shared connectivity.
     /// Duplicated sheets receive new occurrence IDs in the destination use; Cut reuse keeps IDs.
     /// If any new owner carries a lock, adopt storage metadata on the completed hierarchy.
+    /// Standalone blocks also retain child paper, parameters and graphical bus drawings.
     pub(super) fn placed_hierarchy(
         &self,
         destination: &Project,
         at: Point,
         first_id: u64,
         options: &PasteOptions,
+        standalone_block: bool,
     ) -> Result<(Project, Selection), CommandError> {
         if options.net_name_suffix.len() > 200 || options.net_name_suffix.chars().any(char::is_control) {
             return Err(invalid("invalid net-name suffix"));
@@ -200,7 +210,21 @@ impl Fragment {
             for source in sources.iter().skip(1) {
                 let id = crate::fresh_id()?;
                 sheet_map.insert(source.sheet_id, id);
-                let sheet = next.new_sheet_record(id, unique_sheet_name(&source.sheet_name, &mut names)?)?;
+                let mut sheet = next.new_sheet_record(id, unique_sheet_name(&source.sheet_name, &mut names)?)?;
+                if standalone_block {
+                    sheet.page = source.page;
+                    sheet.parameters = source.parameters.clone();
+                    // Child coordinates are unchanged. Allocate here, before the flat selection
+                    // can skip a sheet whose only objects are buses or entries.
+                    sheet.buses = source.buses.clone();
+                    for bus in Arc::make_mut(&mut sheet.buses) {
+                        bus.id = allocate(&mut cursor)?;
+                    }
+                    sheet.bus_entries = source.bus_entries.clone();
+                    for entry in Arc::make_mut(&mut sheet.bus_entries) {
+                        entry.id = allocate(&mut cursor)?;
+                    }
+                }
                 Arc::make_mut(&mut next.sheets).push(sheet);
             }
         }
@@ -218,11 +242,11 @@ impl Fragment {
                 if index == 0 {
                     copy.at = transformed(source.at, self.anchor, at, options.quarter_turns)?;
                     let occupied = &next.sheets[dest_index].labels;
-                    copy.slot = (0..model::MAX_LABELS as u8)
-                        .find(|slot| !occupied.iter().any(|l| l.direction.right() == copy.direction.right() && l.slot == *slot))
+                    copy.slot = model::available_pin_slot(occupied.iter(), copy.direction, copy.parent_pin.is_some())
                         .ok_or_else(|| CommandError::CapExceeded("no free parent pin slot".into()))?;
                 }
                 copy.name.push_str(&options.net_name_suffix);
+                copy.imported_aliases.clear();
                 Arc::make_mut(&mut Arc::make_mut(&mut next.sheets)[dest_index].labels).push(copy);
             }
             for source in source.subsheets.iter() {
@@ -258,6 +282,8 @@ impl Fragment {
                 symbols: projection.symbols().iter().map(|s| s.id()).collect(),
                 wires: projection.wires().iter().map(|w| w.id()).collect(),
                 net_labels: projection.net_labels().iter().map(|l| l.object_id()).collect(),
+                texts: projection.texts().iter().map(|t| t.object_id()).collect(),
+                graphics: projection.graphics().iter().map(|g| g.object_id()).collect(),
                 ..Default::default()
             };
             if items.is_empty() {
@@ -277,6 +303,21 @@ impl Fragment {
             let position = if index == 0 { transformed(flat.anchor(), self.anchor, at, options.quarter_turns)? } else { flat.anchor() };
             let (mut candidate, added, copied_lock) = flat.placed_with_parts(&destination, position, cursor, &policy, &mut shared_parts)?;
             introduced_lock |= copied_lock;
+            if source.labels.iter().any(|label| !label.imported_aliases.is_empty()) {
+                let aliases: BTreeMap<_, _> = source
+                    .net_labels
+                    .iter()
+                    .zip(candidate.net_labels().iter().skip(destination.net_labels().len()))
+                    .map(|(old, new)| (old.id, new.id))
+                    .collect();
+                let ports: BTreeMap<_, _> = source.labels.iter().map(|label| (labels[&label.id], label)).collect();
+                for label in Arc::make_mut(&mut candidate.sheet_mut().labels) {
+                    if let Some(original) = ports.get(&label.id) {
+                        label.imported_aliases = original.imported_aliases.iter().filter_map(|id| aliases.get(id).copied()).collect();
+                        label.imported_aliases.sort_unstable();
+                    }
+                }
+            }
             for (offset, source) in source.wires.iter().enumerate() {
                 for (end, original) in source.endpoints.iter().enumerate() {
                     let replacement = match original {
@@ -314,9 +355,9 @@ impl Fragment {
     }
 }
 
-/// Retain source names when free, otherwise allocate an independent bounded copy name. Names
-/// are presentation only; UUID mapping above is the sole source of ownership identity.
-fn unique_sheet_name(source: &str, used: &mut BTreeSet<String>) -> Result<String, CommandError> {
+/// Reserve the source name when free, otherwise a bounded copy name. UUIDs determine
+/// ownership, but `${SHEETNAME}` can also use the chosen name in electrical labels.
+pub(super) fn unique_sheet_name(source: &str, used: &mut BTreeSet<String>) -> Result<String, CommandError> {
     if used.insert(source.to_lowercase()) {
         return Ok(source.into());
     }
@@ -384,6 +425,8 @@ impl Session {
         let sheet = &mut Arc::make_mut(&mut next.sheets)[root];
         Arc::make_mut(&mut sheet.symbols).retain(|s| !items.symbols.contains(&s.id()));
         Arc::make_mut(&mut sheet.net_labels).retain(|l| !items.net_labels.contains(&l.object_id()));
+        Arc::make_mut(&mut sheet.texts).retain(|t| !items.texts.contains(&t.object_id()));
+        Arc::make_mut(&mut sheet.graphics).retain(|g| !items.graphics.contains(&g.object_id()));
         Arc::make_mut(&mut sheet.labels).retain(|l| !label_ids.contains(&l.id));
         let block_ids: BTreeSet<_> = blocks.iter().map(|b| b.id).collect();
         Arc::make_mut(&mut sheet.subsheets).retain(|b| !block_ids.contains(&b.id));

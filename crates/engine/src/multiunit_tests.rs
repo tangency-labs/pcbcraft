@@ -438,6 +438,8 @@ fn authoring_preserves_non_alphabetic_default_unit_order() {
         editor.execute(editor.revision(), Action::SelectUnit { unit: unit.into() }).unwrap();
         let reopened = Item::decode(&editor.snapshot().encode().unwrap()).unwrap();
         let native = library::parse_symbol(&reopened.export_native().unwrap().to_string()).unwrap();
+        assert_eq!(native.format(), library::SYMBOL_FORMAT_V5);
+        assert_eq!(native.units, definition.units);
         assert_eq!(native.units[0].unit_id(), "z");
         assert_eq!(native.units[1].unit_id(), "a");
     }
@@ -497,4 +499,19 @@ fn hierarchy_relocation_keeps_current_package_of_a_retained_root_part() {
     assert_eq!(encode_documents(decode_documents(&docs).unwrap()).unwrap(), docs);
     session.apply("edit.undo", &Value::Null).unwrap();
     crate::assert_same_content(&changed, &session.snapshot().unwrap());
+}
+
+/// A unit placed as if (0, 0) were the paper corner can land off the sheet (#1497). The unit is
+/// kept and its reply names the paper's corners, as for `schematic.place_symbol`.
+#[test]
+fn placing_a_unit_off_the_paper_is_kept_and_reported() {
+    let mut session = session();
+    let part = session.project().unwrap().symbols()[0].component_id();
+    let params = json!({"component":part,"unit":"b","x_nm":300_000_000,"y_nm":200_000_000,"expected_revision":session.revision()});
+    let reply = session.execute(PLACE_UNIT, &params).unwrap();
+    let [top_left, bottom_right] = session.project().unwrap().page().unwrap().corners();
+    assert_eq!(reply["off_sheet"]["x_nm"], 300_000_000, "{reply}");
+    assert_eq!(reply["off_sheet"]["paper"]["top_left_nm"], json!([top_left.x_nm, top_left.y_nm]));
+    assert_eq!(reply["off_sheet"]["paper"]["bottom_right_nm"], json!([bottom_right.x_nm, bottom_right.y_nm]));
+    assert_eq!(session.project().unwrap().symbols().len(), 2, "the off-sheet unit is kept");
 }

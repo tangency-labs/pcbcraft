@@ -1,14 +1,16 @@
-# Dual LED flasher (second demo)
+# Dual LED flasher
 
 This example is a complete two-transistor astable circuit with 14 physical
-components, eight named nets and a routed 40 × 30 mm, two-layer board. Both
+components, eight named nets and a routed 40 × 30 mm two-layer board with 2 mm chamfers. Both
 transistors participate in the cross-coupled timing network. Supply decoupling,
 a power header and a collector probe header give the circuit useful connection
 points, with no deliberately floating terminals.
 
 The folder and archive carry their exact symbol definitions, physical footprints,
 terminal mappings and board geometry, so they open offline. The project,
-generator and original library records use MIT OR Apache-2.0.
+generator and original library records use MIT OR Apache-2.0. The five
+[embedded STEP models](../ATTRIBUTION.md#example-project-component-models)
+retain their own licenses and supply all 14 components in **3D render** on desktop.
 
 | References | Role | Package |
 | --- | --- | --- |
@@ -25,15 +27,19 @@ The board contains 82 track segments and 11 through vias, using front copper for
 local connections and back copper for the timing and probe links. References
 and original package silkscreen remain visible alongside the copper. The current
 board checker reports no clearance, short, unrouted, outline or courtyard findings
-with its default rules. [Footprint sources and dimensions](../docs/footprint-library.md)
+with its default rules. [Footprint sources and dimensions](../docs/libraries/footprint-library.md)
 record the package definitions and their qualification scope.
 
+[![The completed LED flasher PCB in PCB Layout with red top copper, blue bottom copper, and the board summary.](../docs/book/images/board-view.png)](../docs/book/images/board-view.png)
+
 ## Open a copy
+
+[![Open Project presents Project file or archive and Project folder choices.](../docs/book/images/open-project.png)](../docs/book/images/open-project.png)
 
 On desktop, choose **Open Project → Project file or archive…** and open
 [`dual-led/project.json`](dual-led/project.json). Use **File → Save As… → Project
 folder…** before editing the checkout's copy. In the browser, upload
-[`dual-led.pc`](dual-led.pc), which contains the same project and dependencies. The [sensor node](README.md) is the primary demo.
+[`dual-led.pc`](dual-led.pc), which contains the same project and dependencies.
 Share the complete folder or archive rather than `project.json` alone.
 
 **Fit schematic** frames the circuit. **G** or held dragging moves a symbol with
@@ -71,6 +77,10 @@ MCP, launch `pcbcraft-cli mcp --project examples/dual-led/project.json`; the
 [AI and MCP guide](../docs/mcp.md) covers both headless and live editor sessions.
 
 ## Regenerate and verify
+
+The generator reads the pinned part and model records from `dual-led/library/`
+and verifies STEP files by hash from `dual-led/assets/`. Keep those inputs
+in place while generating a new copy.
 
 The [generator](../crates/engine/examples/indicator_demo.rs) composes separate
 schematic, placement and routing modules through revision-checked native commands.

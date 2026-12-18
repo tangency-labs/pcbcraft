@@ -4,28 +4,55 @@
 //! Each copper layer, the top and bottom solder mask, paste and silkscreen, and the
 //! Board Outline get one Gerber file in millimeters with nanometer resolution (format 4.6).
 //! Plated holes (vias and through-hole pads) go in one Excellon file. Circular non-plated
-//! footprint holes, when present, go in a separate non-plated Excellon file. Each drill file
+//! footprint holes and non-plated slots, when present, go in a separate non-plated Excellon file. Each drill file
 //! names its content in XNC standard-comment file attributes (`Plated,1,N,PTH` or
-//! `NonPlated,1,N,NPTH` over all N copper layers). Every coordinate
+//! `NonPlated,1,N,NPTH` over all N copper layers). A drill chart lists every tool of those
+//! files with its hole count, from the same hole census. An outline view gives the closed
+//! outline contours and the board's overall dimensions. Every coordinate
 //! is written in the board's output frame: measured from its placement origin with Y up, seen
 //! from the top.
 //! Openings use the pad exporter without process expansion: mask includes pads on the outer
 //! copper layer, while paste excludes through-hole pads. Rounded pad macros use circular
 //! primitives; exceptional snapped contours and obround strokes retain their existing fallbacks.
-//! Vias receive no automatic mask opening; authored mask artwork can still open them.
+//! Vias receive no automatic mask opening unless their stated protection opens that face (open
+//! vias and the uncovered face of a one-sided tent), at the via pad diameter; authored mask
+//! artwork can still open any via. A via protection schedule lists every via with a stated
+//! protection beside the drill files; see [`via_schedule`].
 //! Mounting-side pads follow the placement side; silkscreen follows the top or bottom legend.
 //! X2 aperture functions describe the emitted features without changing their geometry.
 //! Copper object attributes describe intended nets and component pins.
-//! Track and Board Outline strokes remain linear. Export refuses boards with copper zones.
+//! Circular tracks use native Gerber arcs; routed net attributes are omitted on boards with arcs. Each island of the board's current copper
+//! zone fill is a dark region on its copper layer, with its zone's net; see [`pours`] for the
+//! contour form and its error bound. Export refuses a board whose pours were removed, are
+//! still being poured or failed, rather than writing stale or missing copper.
+mod drill_chart;
+mod file_attributes;
+pub mod ipc2581;
 mod object_attributes;
+mod opening_area;
+mod opening_report;
+mod outline_view;
+mod plot;
+mod pours;
+mod run;
+mod test_netlist;
+mod via_schedule;
+pub(super) use pours::{check_island as check_pour_island, min_width_advice};
 
+pub use self::drill_chart::{DrillChart, DrillChartRow};
 use self::object_attributes::{Object, RoutedNets};
+pub use self::outline_view::OutlineView;
+pub use self::run::{CapturedRun, DrcFreshness, GeneratedRun, RunRecord};
 use super::{
+    arc::{ArcTrack, Direction},
+    assembly::variants::Variant,
     definition::{GraphicPurpose, PadShape},
-    geometry::Contour,
-    origin::{Frame, Resolved},
-    setup::{LayerPurpose, Side, Stratum},
-    view::{BoardView, CopperLayers, PadView},
+    fill::CapturedZoneFill,
+    finished_hole::{FinishedHole, Tolerance, exact_mm},
+    origin::{Frame, Resolved, Source as OriginSource},
+    output_recipe::{self, Content, Recipe, Units},
+    setup::{Layer, LayerPurpose, Side, Stratum},
+    view::{BoardView, PadLand},
 };
 use crate::{CommandError, Session, schematic::Point};
 use serde::{Deserialize, Serialize};
@@ -36,18 +63,23 @@ use std::{
     fmt::Write as _,
     io::Write as _,
 };
+use uuid::Uuid;
 
 mod part_layers;
 pub mod review;
 
 /// Generate the board's fabrication files; returns them without editing anything.
 pub const EXPORT_FABRICATION: &str = "pcb.export_fabrication";
+/// Report the resolved mask and paste openings for one placed pad and board side.
+pub const INSPECT_PAD_OPENINGS: &str = "pcb.inspect_pad_openings";
 /// Silkscreen strokes without an authored width use 0.12 mm.
-const DEFAULT_SILK_NM: i64 = 120_000;
+pub(super) const DEFAULT_SILK_NM: i64 = 120_000;
 /// The outline is drawn with a thin 0.1 mm line, the conventional profile width.
-const OUTLINE_NM: i64 = 100_000;
+pub(super) const OUTLINE_NM: i64 = 100_000;
 /// Segments per corner for rounded pads that cannot use a macro.
 const CORNER_SEGMENTS: usize = 6;
+/// Conservative minimum endpoint separation for Gerber arcs (Ucamco 2026.05 §4.7.2).
+pub(super) const MIN_ARC_CHORD_NM: i64 = 2_000;
 /// Allow 1 nm of radius error when comparing the emitted and authored diameters.
 const ROUNDED_DIAMETER_TOLERANCE_NM: u64 = 2;
 /// Two coordinates can move toward each other by 1 µm under Gerber §4.14.2.
@@ -56,7 +88,7 @@ const OUTLINE_CLEARANCE_NM: i64 = 1_000;
 const SIZE_TOLERANCE_NM: i64 = OUTLINE_CLEARANCE_NM / 2;
 
 /// One generated file: a portable name and its text.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Output {
     pub name: String,
     pub contents: String,
@@ -69,7 +101,14 @@ pub struct Fabrication {
     pub origin: Resolved,
     /// The files in a fixed order with unique portable names.
     pub files: Vec<Output>,
+    /// Every tool of the drill files among `files`, with its hole count; empty without drill files.
+    pub drill_chart: DrillChart,
+    /// The closed outline contours of the profile file and the board's overall dimensions;
+    /// `None` for outputs that do not draw the board edge, such as assembly layers.
+    pub outline: Option<OutlineView>,
 }
+
+const OUTLINE_REQUIRED: &str = "Draw a closed Board Outline before generating fabrication outputs.";
 
 /// Integrity of the exact bytes of one generated artifact, not a design-state identity.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -91,13 +130,26 @@ impl Artifact {
 pub struct Manifest {
     pub generator_version: String,
     pub files: Vec<Artifact>,
+    /// The member list was explicitly configured and may describe a partial package.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub selected_outputs: bool,
+    /// Named build selected for this export. Base retains the legacy manifest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variant: Option<Uuid>,
+}
+
+/// Omit the selection marker from legacy default manifests.
+fn is_false(value: &bool) -> bool {
+    !value
 }
 
 impl Manifest {
     /// Describe the exact uncompressed bytes that are passed to the ZIP writer.
-    fn from_outputs(outputs: &[Output]) -> Self {
+    pub(super) fn from_outputs(outputs: &[Output], selected_outputs: bool) -> Self {
         Self {
             generator_version: env!("CARGO_PKG_VERSION").into(),
+            selected_outputs,
+            variant: None,
             files: outputs.iter().map(|output| Artifact::new(output.name.clone(), output.contents.as_bytes())).collect(),
         }
     }
@@ -115,10 +167,25 @@ impl Archive {
         Ok(Self { bytes: zip(outputs)? })
     }
 
+    /// Keep exactly these archive bytes once the Manufacturing reader, `Package::read`, accepts
+    /// them, so what a caller saves is what the review saw. Returns the reader's reason otherwise.
+    pub(crate) fn reviewed(bytes: Vec<u8>) -> Result<Self, String> {
+        review::Package::read(&bytes)?;
+        Ok(Self { bytes })
+    }
+
     /// The complete deterministic ZIP, independent of its destination filename.
     pub fn bytes(&self) -> &[u8] {
         &self.bytes
     }
+}
+
+/// The files of one export and, for a package with assembly layers, the archive the Manufacturing
+/// reader accepted, exactly as a caller saves it.
+struct Captured {
+    fabrication: Fabrication,
+    manifest: Manifest,
+    archive: Option<Archive>,
 }
 
 /// The suggested archive name, using the same portable project-name rules as its members.
@@ -127,7 +194,7 @@ pub fn archive_name(project: &str) -> String {
 }
 
 /// Shape and geometry of an aperture, independent of its use.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Aperture {
     Circle(i64),
     Rectangle(i64, i64),
@@ -137,6 +204,11 @@ enum Aperture {
     Rounded {
         diameter: i64,
         core: RoundedCore,
+        fill: RoundedFill,
+    },
+    Polygon {
+        vertices: Box<[MacroPoint]>,
+        stroke_nm: i64,
         fill: RoundedFill,
     },
 }
@@ -149,6 +221,7 @@ enum ApertureFunction {
     ThroughHolePad,
     ViaPad,
     Conductor,
+    EtchedComponent,
     Material,
     Profile,
     /// A flash marking the placed part's reference point, independent of its pads.
@@ -168,6 +241,7 @@ impl ApertureFunction {
             Self::ThroughHolePad => "ComponentPad",
             Self::ViaPad => "ViaPad",
             Self::Conductor => "Conductor",
+            Self::EtchedComponent => "EtchedComponent",
             Self::Material => "Material",
             Self::Profile => "Profile",
             Self::PartMain => "ComponentMain",
@@ -222,11 +296,27 @@ struct Gerber {
     body: String,
     current: Option<usize>,
     frame: Frame,
+    has_arcs: bool,
+    /// What was drawn, for a format that describes shapes itself; `None` in a Gerber-only export.
+    record: Option<plot::Record>,
 }
 
 impl Gerber {
+    /// Start a linear plot with no selected aperture in the supplied output frame.
     fn new(frame: Frame) -> Self {
-        Self { apertures: BTreeMap::new(), body: String::new(), current: None, frame }
+        Self { apertures: BTreeMap::new(), body: String::new(), current: None, frame, has_arcs: false, record: None }
+    }
+
+    /// Like [`Self::new`], also keeping what is drawn when `record` is set.
+    fn recording(frame: Frame, record: bool) -> Self {
+        Self { record: record.then(plot::Record::default), ..Self::new(frame) }
+    }
+
+    /// Keep one drawn shape, when this plot records them.
+    fn keep(&mut self, function: Option<ApertureFunction>, ink: impl FnOnce(Frame) -> plot::Ink) {
+        if let Some(record) = &mut self.record {
+            record.push(function, ink(self.frame));
+        }
     }
 
     /// Select an aperture by shape, size and function. Untagged geometry does not share
@@ -245,8 +335,14 @@ impl Gerber {
     /// Returns what `draw` returns, so a refused pad still stops the export.
     fn object<T>(&mut self, attributes: Object<'_>, draw: impl FnOnce(&mut Self) -> T) -> T {
         attributes.set(&mut self.body);
+        if let Some(record) = &mut self.record {
+            record.owner = plot::Owner::new(&attributes);
+        }
         let drawn = draw(self);
         attributes.clear(&mut self.body);
+        if let Some(record) = &mut self.record {
+            record.owner = plot::Owner::default();
+        }
         drawn
     }
 
@@ -254,6 +350,7 @@ impl Gerber {
     fn stroke(&mut self, points: &[Point], width_nm: i64, function: Option<ApertureFunction>) {
         self.aperture(Aperture::Circle(width_nm.max(1)), function);
         let Some(first) = points.first() else { return };
+        self.keep(function, |frame| plot::Ink::stroke(points, width_nm.max(1), frame));
         if points.len() == 1 {
             let _ = writeln!(self.body, "{}D03*", xy(self.frame, *first));
             return;
@@ -264,11 +361,45 @@ impl Gerber {
         }
     }
 
+    /// Stroke a validated circular track with its exact endpoints and start-relative center.
+    /// Split near-full sweeps into native circular plots; refuse instead of flattening if a
+    /// plotted segment's endpoints remain too close for stable interpolation.
+    fn arc(&mut self, track: &ArcTrack) -> Result<(), String> {
+        self.has_arcs = true;
+        self.aperture(Aperture::Circle(track.width_nm), Some(ApertureFunction::Conductor));
+        if !plottable_arc(track) {
+            return Err(format!("Cannot export circular track {}: plot endpoints are less than 2 µm apart.", track.id));
+        }
+        self.keep(Some(ApertureFunction::Conductor), |frame| plot::Ink::Arc {
+            ends: [frame.to_output(track.start), frame.to_output(track.end)],
+            center: frame.to_output(track.center),
+            clockwise: track.direction == Direction::Clockwise,
+            width_nm: track.width_nm,
+        });
+        let mut start = self.frame.to_output(track.start);
+        let center = self.frame.to_output(track.center);
+        // Board clockwise from +X goes towards board +Y, i.e. toward Gerber -Y.
+        let mode = match track.direction {
+            Direction::Clockwise => "G02",
+            Direction::Counterclockwise => "G03",
+        };
+        let _ = writeln!(self.body, "X{}Y{}D02*\n{mode}*", start.x_nm, start.y_nm);
+        for endpoint in near_full_arc_split(track).into_iter().chain(std::iter::once(track.end)) {
+            let end = self.frame.to_output(endpoint);
+            let (i, j) = (center.x_nm - start.x_nm, center.y_nm - start.y_nm);
+            let _ = writeln!(self.body, "X{}Y{}I{i}J{j}D01*", end.x_nm, end.y_nm);
+            start = end;
+        }
+        self.body.push_str("G01*\n");
+        Ok(())
+    }
+
     /// Emit a closed region path. A collapsed pad can produce a retraced, zero-area path.
     /// Regions capture aperture attributes from the dictionary, not the selected D-code
     /// (Ucamco Gerber 2026.05 §5.3.1). Leave the dictionary clear between regions.
     fn region(&mut self, polygon: &[Point], function: ApertureFunction) {
         let Some(first) = polygon.first() else { return };
+        self.keep(Some(function), |frame| plot::Ink::polygon(polygon, frame));
         function.set(&mut self.body);
         self.body.push_str("G36*\n");
         let _ = writeln!(self.body, "{}D02*", xy(self.frame, *first));
@@ -286,10 +417,14 @@ impl Gerber {
     /// A drawn copper obround is deliberately not identified as a fabrication pad (§§5.6.10, 6.4).
     /// Rounded rectangles flash their rounded land core when the macro can represent it and
     /// its emitted radius is within 1 nm of the authored radius; otherwise keep the resolved region.
-    fn pad(&mut self, pad: &PadView, cardinal: bool, function: ApertureFunction) -> Result<(), String> {
-        let Some(corners) = pad.copper else { return Ok(()) };
+    fn pad(&mut self, pad: impl std::borrow::Borrow<PadLand>, cardinal: bool, function: ApertureFunction) -> Result<(), String> {
+        let pad = pad.borrow();
+        if let Some(material) = pad.analytic_material() {
+            return pours::write_material(self, material, function);
+        }
+        let corners = pad.corners;
         if pad.shape == PadShape::RoundedRectangle {
-            let contour = Contour::pad(pad.center, corners, pad.shape, pad.corner_radius_nm, pad.size_nm);
+            let contour = pad.contour();
             // Snapping rotated corners can shorten a side and clamp a maximum radius. Compare
             // the emitted grid diameter, not the unrounded projection, to the authored diameter.
             let diameter = (2. * contour.radius).round() as i64;
@@ -329,7 +464,33 @@ impl Gerber {
         }
         let side = |a: Point, b: Point| (((b.x_nm - a.x_nm) as f64).hypot((b.y_nm - a.y_nm) as f64)).round() as i64;
         let (w, h) = (side(corners[0], corners[1]), side(corners[1], corners[2]));
-        match pad.shape {
+        match &pad.shape {
+            PadShape::Compound { .. } | PadShape::ChamferedRectangle { .. } | PadShape::Trapezoid { .. } => {
+                return Err("Pad material could not be resolved for fabrication.".into());
+            }
+            PadShape::Polygon { points, stroke_nm } => {
+                let relative: Vec<_> = points.iter().map(|p| Point { x_nm: p.x_nm - pad.center.x_nm, y_nm: pad.center.y_nm - p.y_nm }).collect();
+                if !PadShape::valid_polygon(&relative, *stroke_nm) {
+                    return Err(format!(
+                        "Cannot export polygon pad at ({}, {}) mm: its projected outline is not strictly convex.",
+                        mm(pad.center.x_nm, 6),
+                        mm(pad.center.y_nm, 6)
+                    ));
+                }
+                let vertices: Box<_> = relative.into_iter().map(|p| (p.x_nm, p.y_nm)).collect();
+                let fill = if polygon_outline_is_robust(&vertices) {
+                    RoundedFill::Outline
+                } else if strips_cover_core(&vertices, *stroke_nm) {
+                    RoundedFill::StripsOnly
+                } else {
+                    return Err(format!(
+                        "Cannot export polygon pad at ({}, {}) mm: its outline is too narrow for Gerber and its stroke cannot cover the core.",
+                        mm(pad.center.x_nm, 6),
+                        mm(pad.center.y_nm, 6)
+                    ));
+                };
+                self.flash(pad.center, Aperture::Polygon { vertices, stroke_nm: *stroke_nm, fill }, function);
+            }
             PadShape::Rectangle => self.region(&corners, function),
             PadShape::RoundedRectangle => self.region(&rounded(&corners, pad.corner_radius_nm.min(w.min(h) / 2)), function),
             PadShape::Circle => self.stroke(&[pad.center], w.min(h), Some(function)),
@@ -357,19 +518,24 @@ impl Gerber {
 
     /// Select the pad's tagged aperture and flash at an absolute board point.
     fn flash(&mut self, point: Point, aperture: Aperture, function: ApertureFunction) {
+        self.keep(Some(function), |frame| plot::Ink::Flash { at: frame.to_output(point), aperture: aperture.clone() });
         self.aperture(aperture, Some(function));
         let _ = writeln!(self.body, "{}D03*", xy(self.frame, point));
     }
 
     /// Finish a layer in the existing bare-board export, which writes all layers in one frame.
-    fn finish(self, function: &str, polarity: &str, same_coordinates: &str) -> String {
-        self.finish_in_frame(function, polarity, Some(same_coordinates))
+    /// An empty `snapshot_header` omits capture metadata.
+    fn finish(self, function: &str, polarity: &str, same_coordinates: &str, snapshot_header: &str) -> String {
+        self.finish_in_frame(function, polarity, Some(same_coordinates), snapshot_header)
     }
 
     /// Wrap one layer in a Gerber header and footer. Only a coordinated export supplies a frame
-    /// identity (§5.6.5). Tagged AD commands capture the current dictionary entry, then TD clears
-    /// it so later untagged apertures stay untagged (§§5.3, 5.5).
-    fn finish_in_frame(self, function: &str, polarity: &str, same_coordinates: Option<&str>) -> String {
+    /// identity (§5.6.5). Add the pre-encoded capture header; an empty header omits it. Tagged AD
+    /// commands capture the current dictionary entry, then TD clears it so later untagged
+    /// apertures stay untagged (§§5.3, 5.5).
+    /// Enable multi-quadrant mode after aperture definitions only for files that contain circular
+    /// strokes.
+    fn finish_in_frame(self, function: &str, polarity: &str, same_coordinates: Option<&str>, snapshot_header: &str) -> String {
         let mut text = String::new();
         let _ = writeln!(text, "G04 PCBcraft fabrication output*");
         let _ = writeln!(text, "%TF.GenerationSoftware,PCBcraft,PCBcraft,{}*%", env!("CARGO_PKG_VERSION"));
@@ -378,11 +544,14 @@ impl Gerber {
         }
         let _ = writeln!(text, "%TF.FileFunction,{function}*%");
         let _ = writeln!(text, "%TF.FilePolarity,{polarity}*%");
+        text.push_str(snapshot_header);
         text.push_str("%FSLAX46Y46*%\n%MOMM*%\n%LPD*%\nG01*\n");
         for ((aperture, aperture_function), code) in &self.apertures {
             // Define a macro template first, so the function attribute directly precedes its AD.
-            if let Aperture::Rounded { diameter, core, fill } = *aperture {
-                write_rounded_macro(&mut text, *code, diameter, core, fill);
+            match aperture {
+                Aperture::Rounded { diameter, core, fill } => write_rounded_macro(&mut text, *code, *diameter, *core, *fill),
+                Aperture::Polygon { vertices, stroke_nm, fill } => write_polygon_macro(&mut text, *code, vertices, *stroke_nm, *fill),
+                _ => {}
             }
             if let Some(function) = aperture_function {
                 function.set(&mut text);
@@ -401,15 +570,119 @@ impl Gerber {
                 Aperture::Rounded { .. } => {
                     let _ = writeln!(text, "%ADD{code}RoundRect{code}*%");
                 }
+                Aperture::Polygon { .. } => {
+                    let _ = writeln!(text, "%ADD{code}PolyPad{code}*%");
+                }
             }
             if aperture_function.is_some() {
                 text.push_str(DELETE_APERTURE_FUNCTION);
             }
         }
+        if self.has_arcs {
+            text.push_str("G75*\n");
+        }
         text.push_str(&self.body);
         text.push_str("M02*\n");
         text
     }
+}
+
+/// Escape a Gerber field without changing its text (Ucamco Gerber 2026.05 §§3.4.3–4).
+fn field(text: &mut String, value: &str) {
+    for c in value.chars() {
+        if matches!(c, ',' | '%' | '*' | '\\') || c.is_control() {
+            let _ = write!(text, "\\u{:04X}", u32::from(c));
+        } else {
+            text.push(c);
+        }
+    }
+}
+
+/// Check that each vertex stays clear of every nonincident edge under Gerber §4.14.2.
+fn polygon_outline_is_robust(vertices: &[MacroPoint]) -> bool {
+    vertices.iter().enumerate().all(|(i, &vertex)| {
+        vertices
+            .iter()
+            .copied()
+            .zip(vertices.iter().copied().cycle().skip(1))
+            .enumerate()
+            .all(|(j, (a, b))| i == j || i == (j + 1) % vertices.len() || perturbed_edges_separate(vertex, vertex, a, b))
+    })
+}
+
+/// Flash the proven fill and the optional round stroke as one macro.
+fn write_polygon_macro(text: &mut String, code: usize, vertices: &[MacroPoint], stroke_nm: i64, fill: RoundedFill) {
+    let _ = writeln!(text, "%AMPolyPad{code}*");
+    let pair = |(x, y)| format!("{},{}", mm(x, 6), mm(y, 6));
+    if fill == RoundedFill::Outline {
+        let _ = write!(text, "4,1,{}", vertices.len());
+        for &point in vertices.iter().chain(&vertices[..1]) {
+            let _ = write!(text, ",{}", pair(point));
+        }
+        text.push_str(",0*\n");
+    }
+    if stroke_nm > 0 {
+        let diameter = mm(stroke_nm, 6);
+        for (&a, &b) in vertices.iter().zip(vertices.iter().cycle().skip(1)) {
+            let _ = writeln!(text, "20,1,{diameter},{},{},0*", pair(a), pair(b));
+            let _ = writeln!(text, "1,1,{diameter},{},0*", pair(a));
+        }
+    }
+    text.push_str("%\n");
+}
+
+/// Split a directed sweep greater than 270° at the exact antipode of the start. This leaves a
+/// semicircle and a sweep in (90°, 180°), avoiding the near-full instability described by Ucamco
+/// Gerber 2026.05 §4.7.2. With bounded board points and origin, even the transformed antipode
+/// stays within ±4 m, inside the four-integer-digit millimetre output range.
+fn near_full_arc_split(track: &ArcTrack) -> Option<Point> {
+    let radial = |point: Point| (i128::from(point.x_nm - track.center.x_nm), i128::from(point.y_nm - track.center.y_nm));
+    let ((sx, sy), (ex, ey)) = (radial(track.start), radial(track.end));
+    let cross = sx * ey - sy * ex;
+    // In board coordinates positive cross product turns toward +Y (clockwise).
+    let major = match track.direction {
+        Direction::Clockwise => cross < 0,
+        Direction::Counterclockwise => cross > 0,
+    };
+    (major && sx * ex + sy * ey > 0)
+        .then_some(Point { x_nm: 2 * track.center.x_nm - track.start.x_nm, y_nm: 2 * track.center.y_nm - track.start.y_nm })
+}
+
+/// Whether the Gerber writer can plot this arc: both ends of every plotted sweep are at least
+/// [`MIN_ARC_CHORD_NM`] apart. Output coordinates only shift and flip board ones, so the board
+/// distances decide. Edits that create arcs use it to refuse one that would block export.
+pub(super) fn plottable_arc(track: &ArcTrack) -> bool {
+    let mut start = track.start;
+    near_full_arc_split(track).into_iter().chain(std::iter::once(track.end)).all(|end| {
+        let (dx, dy) = (i128::from(end.x_nm - start.x_nm), i128::from(end.y_nm - start.y_nm));
+        start = end;
+        dx * dx + dy * dy >= i128::from(MIN_ARC_CHORD_NM).pow(2)
+    })
+}
+
+// Test-only count of arc partition and emission visits on this thread, so a test can pin that one
+// export groups circular tracks once across all copper layers rather than rescanning per layer.
+#[cfg(test)]
+thread_local! {
+    static ARC_EXPORT_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Return and reset the arc export visit count recorded on this thread.
+#[cfg(test)]
+fn take_arc_export_visits() -> usize {
+    ARC_EXPORT_VISITS.with(|count| count.replace(0))
+}
+
+/// Partition UUID-ordered circular tracks by copper layer once per export, preserving per-layer
+/// UUID order so copper emission never rescans all arcs for each selected layer.
+fn group_arcs_by_layer(arcs: &[ArcTrack]) -> BTreeMap<Uuid, Vec<&ArcTrack>> {
+    let mut by_layer: BTreeMap<Uuid, Vec<&ArcTrack>> = BTreeMap::new();
+    for arc in arcs {
+        #[cfg(test)]
+        ARC_EXPORT_VISITS.with(|count| count.set(count.get() + 1));
+        by_layer.entry(arc.layer).or_default().push(arc);
+    }
+    by_layer
 }
 
 /// Add a strip along each edge and a circle at each vertex, and fill the inner polygon unless
@@ -483,13 +756,12 @@ fn perturbed_edges_separate(a: MacroPoint, b: MacroPoint, c: MacroPoint, d: Macr
 /// They do when every vertex stays strictly within the reduced diameter of some edge's line even
 /// after opposite edges move apart by the full perturbation box projection: each interior point is
 /// then still within half a reduced diameter of its nearest edge, with no gap between opposite strips.
-fn strips_cover_core(points: &[MacroPoint; 4], diameter: i64) -> bool {
+fn strips_cover_core(points: &[MacroPoint], diameter: i64) -> bool {
     let Some(effective_diameter) = diameter.checked_sub(SIZE_TOLERANCE_NM) else {
         return false;
     };
     effective_diameter > OUTLINE_CLEARANCE_NM
-        && (0..4).any(|i| {
-            let (a, b) = (points[i], points[(i + 1) % 4]);
+        && points.iter().copied().zip(points.iter().copied().cycle().skip(1)).any(|(a, b)| {
             let (dx, dy) = (i128::from(b.0 - a.0), i128::from(b.1 - a.1));
             let margin = i128::from(OUTLINE_CLEARANCE_NM) * (dx.abs() + dy.abs());
             let limit = i128::from(effective_diameter).pow(2) * (dx * dx + dy * dy);
@@ -532,7 +804,7 @@ fn xy(frame: Frame, point: Point) -> String {
 /// Rounds in integers, with halves going up, so the rounding does not depend on where the
 /// origin is: shifting every point by a whole number of output units shifts every written
 /// value by exactly that amount. Zero is written without a sign.
-fn mm(nm: i64, decimals: usize) -> String {
+pub(super) fn mm(nm: i64, decimals: usize) -> String {
     let decimals = decimals.min(6) as u32;
     let unit = 10_i64.pow(6 - decimals);
     let scale = 10_u64.pow(decimals);
@@ -570,20 +842,70 @@ fn rounded(corners: &[Point; 4], radius: i64) -> Vec<Point> {
 
 /// Add explicit board artwork to its manufacturing surface. Documentation-only layers
 /// stay in the native board; copper is already represented by validated conductive tracks.
-fn board_graphics(gerber: &mut Gerber, view: BoardView<'_>, purpose: LayerPurpose, side: Option<Side>) {
+/// Plot authored artwork only from the selected source layers for this side and purpose.
+fn board_graphics(gerber: &mut Gerber, view: BoardView<'_>, purpose: LayerPurpose, side: Option<Side>, selection: Selection<'_>) {
     let layers = view.layers();
-    for drawing in view
-        .drawings()
-        .into_iter()
-        .filter(|drawing| layers.iter().any(|layer| layer.id == drawing.layer && layer.purpose == purpose && layer.side == side))
-    {
+    for drawing in view.drawings().into_iter().filter(|drawing| {
+        layers.iter().any(|layer| layer.id == drawing.layer && layer.purpose == purpose && layer.side == side && selection.layer(layer.id))
+    }) {
+        if drawing.text.is_some() {
+            if let Some(width) = drawing.stroke_nm {
+                for path in view.drawing_text_paths(&drawing) {
+                    gerber.stroke(&path, width, Some(ApertureFunction::Material));
+                }
+            }
+            continue;
+        }
+        if drawing.code.is_some() {
+            for rect in view.drawing_code_ink(&drawing) {
+                gerber.region(&rect.corners(), ApertureFunction::Material);
+            }
+            continue;
+        }
         let mut points = drawing.points;
+        if drawing.filled {
+            gerber.region(&points, ApertureFunction::Material);
+            if drawing.stroke_nm.is_none() {
+                continue;
+            }
+        }
         if drawing.closed
             && let Some(first) = points.first().copied()
         {
             points.push(first);
         }
         gerber.stroke(&points, drawing.stroke_nm.unwrap_or(OUTLINE_NM), Some(ApertureFunction::Material));
+    }
+}
+
+/// Plot both the boundary stroke and filled interior of an explicit process graphic.
+fn footprint_process_graphics(
+    gerber: &mut Gerber,
+    graphics: &[super::view::UserGraphicView],
+    layers: &[Layer],
+    purpose: LayerPurpose,
+    side: Side,
+    selection: Selection<'_>,
+) {
+    if graphics.is_empty() {
+        return;
+    }
+    let included: BTreeSet<_> = layers
+        .iter()
+        .filter(|layer| layer.purpose == purpose && layer.side == Some(side) && selection.layer(layer.id))
+        .map(|layer| layer.id)
+        .collect();
+    for graphic in graphics.iter().filter(|graphic| included.contains(&graphic.layer)) {
+        if !graphic.triangles.is_empty() {
+            gerber.region(&graphic.points, ApertureFunction::Material);
+        }
+        if graphic.stroke_nm > 0 {
+            let mut points = graphic.points.clone();
+            if graphic.closed && points.first() != points.last() {
+                points.extend(graphic.points.first().copied());
+            }
+            gerber.stroke(&points, graphic.stroke_nm, Some(ApertureFunction::Material));
+        }
     }
 }
 
@@ -613,31 +935,162 @@ fn unique_file_names(files: &mut [Output], copper_count: usize) {
     }
 }
 
+/// Whether a physical board layer is supported by the bare-board Gerber writer.
+pub fn supports_gerber_layer(layer: &Layer) -> bool {
+    matches!(
+        layer.purpose,
+        LayerPurpose::Copper | LayerPurpose::Mask | LayerPurpose::Paste | LayerPurpose::Adhesive | LayerPurpose::Silkscreen | LayerPurpose::Outline
+    )
+}
+
+/// Copper used to derive mask and paste apertures on the two outside faces.
+pub(super) fn aperture_copper_faces(setup: &super::setup::BoardSetup) -> [Option<Uuid>; 2] {
+    let mut copper = setup.copper_stack().map(|layer| layer.layer);
+    let front = copper.next();
+    [front, copper.last()]
+}
+
+/// Explicit selection parameters for Output Setup or a captured saved recipe.
+#[derive(Clone, Copy)]
+struct ConfiguredSelection<'a> {
+    content: &'a Content,
+    origin_source: OriginSource,
+    snapshot_header: &'a str,
+    zone_fill: Option<&'a CapturedZoneFill>,
+}
+
+/// A validated request against one board, or the legacy set of fabrication outputs.
+#[derive(Clone, Copy, Default)]
+struct Selection<'a>(Option<ConfiguredSelection<'a>>);
+
+impl<'a> Selection<'a> {
+    /// Ad-hoc Output Setup configuration using the live board pour state.
+    fn output_setup(content: Option<&'a Content>) -> Self {
+        Self(content.map(|content| ConfiguredSelection { content, origin_source: OriginSource::OutputSetup, snapshot_header: "", zone_fill: None }))
+    }
+
+    /// Saved recipe run with recipe-qualified origin provenance, Gerber snapshot header and
+    /// frozen pour state.
+    fn recipe(recipe: &'a Recipe, snapshot_header: &'a str, zone_fill: &'a CapturedZoneFill) -> Self {
+        Self(Some(ConfiguredSelection {
+            content: &recipe.content,
+            origin_source: OriginSource::Recipe { recipe: recipe.id },
+            snapshot_header,
+            zone_fill: Some(zone_fill),
+        }))
+    }
+
+    fn content(self) -> Option<&'a Content> {
+        self.0.map(|configured| configured.content)
+    }
+
+    fn snapshot_header(self) -> &'a str {
+        self.0.map_or("", |configured| configured.snapshot_header)
+    }
+
+    /// Default exports synthesize the standard surface files even if no such layer was authored.
+    fn purpose(self, layers: &[Layer], purpose: LayerPurpose, side: Option<Side>) -> bool {
+        self.0.is_none() || layers.iter().any(|layer| layer.purpose == purpose && layer.side == side && self.layer(layer.id))
+    }
+
+    /// A configured run includes only explicitly selected layer IDs.
+    fn layer(self, id: Uuid) -> bool {
+        self.content().is_none_or(|content| content.gerber_layers.contains(&id))
+    }
+
+    /// The drill choice includes plated and applicable non-plated files.
+    fn drill(self) -> bool {
+        self.content().is_none_or(|content| content.drill)
+    }
+
+    /// Only a configured run can add the bare-board test netlist.
+    fn test_netlist(self) -> bool {
+        self.content().is_some_and(|content| content.test_netlist)
+    }
+
+    /// Only a configured run can add Gerber X3 assembly layers, and only after the drill files.
+    fn assembly_layers(self) -> bool {
+        self.content().is_some_and(|content| content.assembly_layers)
+    }
+}
+
 impl BoardView<'_> {
     /// Build every fabrication file for this board, in a fixed order. See [`Self::fabrication`].
     pub fn fabrication_outputs(self) -> Result<Vec<Output>, String> {
-        self.require_linear_copper()?;
         self.fabrication().map(|fabrication| fabrication.files)
     }
 
     /// Build every fabrication file for this board, in a fixed order, measured from the board's
-    /// placement origin, and name that origin. Requires a board setup with copper layers and a
-    /// closed Board Outline; returns why when either is missing or the origin cannot be resolved.
-    /// Refuses circular copper and copper zones before generating any output files.
-    /// Outputs include an independent non-plated drill file only when the board has such holes.
+    /// placement origin, and name that origin. Requires a board setup with copper layers, a
+    /// closed Board Outline, a resolvable origin and exportable arcs; returns why when any is
+    /// missing. A failure returns no partial outputs.
+    /// The Gerber profile includes the closed outline loops and omits open outline paths.
+    /// Refuses teardrops for copper export, and circular tracks whose layer is no longer a copper
+    /// layer of the setup. Copper zones are written from
+    /// the current fill DRC uses; a removed, pending or failed fill, or a zone left without fill
+    /// because its net is unavailable, is refused before any output file is generated.
+    /// Outputs include an independent non-plated drill file only when the board has circular
+    /// non-plated holes or non-plated slots.
     /// Returns an error if a plated or non-plated drill diameter rounds to zero at the output resolution.
+    /// Refuses boards containing curved drawings until native arc Gerber output is supported.
     /// Sanitized layer names are disambiguated against all outputs, preserving fixed file names.
     /// X2 attributes describe pad, track and via functions and intended copper membership.
-    /// Ambiguous routed copper does not acquire an arbitrary net name.
-    /// A placed slot is refused until the plated machining output can preserve its geometry.
+    /// Ambiguous routed copper and routed copper on boards with circular tracks omit .N rather
+    /// than acquiring an arbitrary or incomplete net name.
+    /// Straight slots are routed in the drill file for their plating.
     pub fn fabrication(self) -> Result<Fabrication, String> {
-        self.require_linear_copper()?;
-        if !self.zones().is_empty() {
-            return Err("Fabrication export is unavailable on boards with copper zones.".into());
+        self.fabrication_selection(Selection::default(), None)
+    }
+
+    /// Produce exactly the selected output kinds, with a consistent coordinate frame.
+    /// Resolve layer IDs at generation time so stale selections cannot silently omit files.
+    /// A configuration or recipe that selects assembly layers appends one Gerber X3 component
+    /// layer per populated side, in this frame and under the configuration's file stem. One that
+    /// selects the test netlist adds it after the drill files and schedules. When such
+    /// a file cannot be generated the whole set is refused and no file is returned. Reading the
+    /// package back, once it is a ZIP, runs through [`review_assembly_archive`] before files are
+    /// returned.
+    /// Any curved drawing on the board refuses the whole set, including a drawing on a layer
+    /// the selection leaves out, until native arc Gerber output is supported.
+    fn fabrication_selection(self, selection: Selection<'_>, variant: Option<&Variant>) -> Result<Fabrication, String> {
+        self.plotted_fabrication(selection, variant, None)
+    }
+
+    /// [`Self::fabrication_selection`], also adding what each Gerber layer draws to `plots`, so
+    /// another format can describe the same shapes.
+    fn plotted_fabrication(
+        self,
+        selection: Selection<'_>,
+        variant: Option<&Variant>,
+        mut plots: Option<&mut Vec<plot::Plot>>,
+    ) -> Result<Fabrication, String> {
+        let recording = plots.is_some();
+        self.require_post_machining_support()?;
+        let layers = self.layers();
+        if let Some(content) = selection.content() {
+            if content.units != Units::Mm {
+                return Err("Gerber and drill generation currently supports millimeters. Choose Millimeters to generate this recipe.".into());
+            }
+            if content.assembly_profile.is_some() {
+                return Err(
+                    "Assembly profiles apply to assembly outputs. Clear the profile to generate Gerber and drill files from this recipe.".into()
+                );
+            }
+            for id in &content.gerber_layers {
+                let layer = layers.iter().find(|layer| layer.id == *id).ok_or_else(|| format!("The recipe's Gerber layer {id} is unavailable."))?;
+                if !supports_gerber_layer(layer) {
+                    return Err(format!("Gerber generation does not support the {} layer.", layer.name));
+                }
+            }
         }
+        let has_copper = layers.iter().any(|layer| layer.purpose == LayerPurpose::Copper && selection.layer(layer.id));
+        if selection.0.is_none() || has_copper {
+            self.require_no_teardrops()?;
+        }
+        let etched_copper = if has_copper { self.etched_footprint_copper()? } else { Vec::new() };
         let board = &self.project().board;
-        if board.footprints().iter().filter_map(|footprint| board.definition_for(footprint)).any(|definition| definition.has_plated_slots()) {
-            return Err("Fabrication output cannot yet machine plated slots; no files were generated.".into());
+        if self.drawings().iter().any(|drawing| !drawing.arcs.is_empty()) {
+            return Err("Fabrication output does not yet support curved drawings; no manufacturing files were generated.".into());
         }
         let setup = self.setup().ok_or("Initialize the board setup before generating fabrication outputs.")?;
         let copper: Vec<_> = setup.layers().iter().filter(|layer| layer.purpose == LayerPurpose::Copper).collect();
@@ -648,61 +1101,123 @@ impl BoardView<'_> {
             .iter()
             .filter_map(|stratum| if let Stratum::Copper { layer, .. } = stratum { Some(*layer) } else { None })
             .collect();
-        let layers = self.layers();
-        let outline: Vec<_> = self
-            .drawings()
-            .into_iter()
-            .filter(|drawing| layers.iter().any(|layer| layer.id == drawing.layer && layer.purpose == LayerPurpose::Outline))
-            .collect();
-        if !outline.iter().any(|drawing| drawing.closed) {
-            return Err("Draw a closed Board Outline before generating fabrication outputs.".into());
+        // Copper export visits only the setup's copper layers. Edits and open keep arcs on them;
+        // should a snapshot still hold an arc elsewhere, refuse rather than silently drop it.
+        if has_copper {
+            let emitted: BTreeSet<Uuid> = order.iter().copied().filter(|id| copper.iter().any(|layer| layer.id == *id)).collect();
+            if let Some(arc) = self.arc_tracks().iter().find(|arc| !emitted.contains(&arc.layer)) {
+                return Err(format!(
+                    "Cannot export circular track {}: its layer {} is not a copper layer of the board setup; no files were generated.",
+                    arc.id, arc.layer
+                ));
+            }
         }
-        let origin = self.placement_origin()?;
+        let profile_selected = selection.purpose(&layers, LayerPurpose::Outline, None);
+        let closed_outline: Vec<_> =
+            self.profile_drawings()?.into_iter().filter(|drawing| drawing.closed && selection.layer(drawing.layer)).collect();
+        if profile_selected && closed_outline.is_empty() {
+            return Err(OUTLINE_REQUIRED.into());
+        }
+        let origin = match selection.0.and_then(|configured| configured.content.origin.map(|anchor| (anchor, configured.origin_source))) {
+            Some((anchor, source)) => self.resolve_output_origin(anchor, source)?,
+            None => self.placement_origin()?,
+        };
         let frame = origin.frame();
-        let plated = self.plated_drill_hits()?;
+        let outline_view = if profile_selected {
+            Some(OutlineView::new(frame, closed_outline.iter().map(|drawing| (drawing.points.as_slice(), drawing.closed))).ok_or(OUTLINE_REQUIRED)?)
+        } else {
+            None
+        };
+        let (plated, non_plated) =
+            if selection.drill() { (self.plated_drill_hits()?, self.non_plated_drill_hits()?) } else { (BTreeMap::new(), BTreeMap::new()) };
         let frame_id = same_coordinates_id(origin);
-        let non_plated = self.non_plated_drill_hits()?;
-        let base = file_part(&self.project().name);
-        let routed_nets = RoutedNets::new(self);
+        let base = selection.content().map_or_else(|| file_part(&self.project().name), |content| content.file_stem.clone());
+        let snapshot_header = selection.snapshot_header();
+        let routed_nets = if has_copper { RoutedNets::new(self) } else { RoutedNets::default() };
         let nets = &routed_nets;
-        let pads: Vec<_> = self
-            .footprints()
-            .flat_map(|footprint| {
-                let placement = self.placement(&footprint.id);
-                let definition = placement.and_then(|placed| self.project().board.definition_for(placed));
-                let unconnected: BTreeSet<_> = placement.into_iter().flat_map(|placed| &placed.unconnected_pads).map(String::as_str).collect();
-                let reference = footprint.reference;
-                let cardinal_pads: BTreeSet<_> = definition
-                    .into_iter()
-                    .flat_map(|d| &d.pads)
-                    .filter(|pad| pad.rotation.is_multiple_of(90))
-                    .map(|pad| pad.number.as_str())
-                    .collect();
-                let placed_cardinal = footprint.rotation.is_multiple_of(90);
-                footprint.pads.into_iter().filter_map(move |pad| {
-                    pad.copper?;
-                    let cardinal = placed_cardinal && cardinal_pads.contains(pad.number.as_str());
-                    let has_pin = !unconnected.contains(pad.number.as_str());
-                    let net = nets.pad_name(&footprint.id, &pad.number);
-                    Some((pad, cardinal, reference.clone(), has_pin, net))
+        let zone_fill = selection.0.and_then(|configured| configured.zone_fill).cloned().unwrap_or_else(|| self.capture_zone_fill());
+        let pours = if has_copper {
+            pours::Pours::new(self, zone_fill.clone(), frame, recording, |net, layer| {
+                let layer = copper.iter().find(|candidate| candidate.id == layer).map_or("an unknown layer", |layer| layer.name.as_str());
+                match nets.zone(net).net.filter(|name| !name.is_empty()) {
+                    Some(net) => format!("copper zone of net {net} on {layer}"),
+                    None => format!("copper zone on {layer}"),
+                }
+            })?
+        } else {
+            pours::Pours::default()
+        };
+        let needs_pads = selection.0.is_none()
+            || layers
+                .iter()
+                .any(|layer| selection.layer(layer.id) && matches!(layer.purpose, LayerPurpose::Copper | LayerPurpose::Mask | LayerPurpose::Paste));
+        let pads: Vec<_> = if needs_pads {
+            self.footprints()
+                .flat_map(|footprint| {
+                    let placement = self.placement(&footprint.id);
+                    let unconnected: BTreeSet<_> = placement.into_iter().flat_map(|placed| &placed.unconnected_pads).map(String::as_str).collect();
+                    let reference = placement.and_then(super::Footprint::schematic_owner).map(|_| footprint.reference);
+                    let placed_cardinal = footprint.rotation.is_multiple_of(90);
+                    footprint.pads.into_iter().filter_map(move |pad| {
+                        pad.copper?;
+                        let has_pin = !unconnected.contains(pad.number.as_str());
+                        let net = nets.pad_name(&footprint.id, &pad.number);
+                        Some((pad, placed_cardinal, reference.clone(), has_pin, net))
+                    })
                 })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if let Some(message) = pads.iter().find_map(|(pad, ..)| pad.aperture_error()) {
+            return Err(format!("Cannot resolve pad process opening: {message}"));
+        }
+        let process_graphics: Vec<_> = if board.definitions.values().any(|definition| {
+            definition.layer_artwork.iter().any(|item| {
+                matches!(
+                    item.layer(),
+                    super::user_artwork::LayerRef::Technical {
+                        purpose: super::user_artwork::TechnicalPurpose::Mask
+                            | super::user_artwork::TechnicalPurpose::Paste
+                            | super::user_artwork::TechnicalPurpose::Adhesive,
+                        ..
+                    }
+                )
             })
-            .collect();
-        let on =
-            |pad: &PadView, layer: uuid::Uuid| matches!(&pad.copper_layers, Some(CopperLayers::Resolved { layers, .. }) if layers.contains(&layer));
+        }) {
+            self.footprints().flat_map(|footprint| footprint.user_graphics).collect()
+        } else {
+            Vec::new()
+        };
+        let arcs_by_layer = if has_copper { group_arcs_by_layer(self.arc_tracks()) } else { BTreeMap::new() };
         let mut files = Vec::new();
 
         for (index, layer_id) in order.iter().enumerate() {
+            if !selection.layer(*layer_id) {
+                continue;
+            }
             let Some(layer) = copper.iter().find(|layer| layer.id == *layer_id) else { continue };
-            let mut gerber = Gerber::new(frame);
+            let mut gerber = Gerber::recording(frame, recording);
             let outer = index == 0 || index + 1 == order.len();
-            for (pad, cardinal, reference, has_pin, net) in pads.iter().filter(|(pad, ..)| on(pad, layer.id)) {
+            for (pad, placed_cardinal, reference, has_pin, net) in &pads {
+                let Some(land) = pad.copper_land_on(layer.id) else { continue };
                 // Plated through-hole lands keep their function on inner copper, but .P describes
                 // part pins on outer copper, not inner plated lands (§5.6.14). The pad-derived
                 // mask opening does not shrink the mounting-side copper land (CuDef).
                 let function = if pad.through_hole { ApertureFunction::ThroughHolePad } else { ApertureFunction::SmdPad };
-                let pin = outer.then_some(if *has_pin { pad.number.as_str() } else { "" });
-                gerber.object(Object { net: Some(net), component: Some((reference, pin)) }, |gerber| gerber.pad(pad, *cardinal, function))?;
+                let number = if *has_pin { pad.number.as_str() } else { "" };
+                let pin = outer.then_some(number);
+                gerber.object(Object { net: Some(net), component: reference.as_ref().map(|reference| (reference.as_ref(), pin)) }, |gerber| {
+                    if let Some(record) = &mut gerber.record {
+                        record.set_pin(number);
+                    }
+                    gerber.pad(&land, *placed_cardinal && land.cardinal, function)
+                })?;
+            }
+            for (reference, path) in etched_copper.iter().filter(|(_, path)| path.layer == *layer_id) {
+                gerber.object(Object { net: None, component: Some((reference, None)) }, |gerber| {
+                    gerber.region(&path.points, ApertureFunction::EtchedComponent);
+                });
             }
             let mut tracks: Vec<_> = self.tracks().iter().filter(|track| track.layer == layer.id).collect();
             tracks.sort_by_key(|track| (track.width_nm, track.id));
@@ -711,44 +1226,125 @@ impl BoardView<'_> {
                     gerber.stroke(&[track.start, track.end], track.width_nm, Some(ApertureFunction::Conductor));
                 });
             }
+            for &arc in arcs_by_layer.get(&layer.id).into_iter().flatten() {
+                #[cfg(test)]
+                ARC_EXPORT_VISITS.with(|count| count.set(count.get() + 1));
+                gerber.object(routed_nets.object(arc.id), |gerber| gerber.arc(arc))?;
+            }
             for via in self.vias() {
                 gerber.object(routed_nets.object(via.id), |gerber| gerber.stroke(&[via.at], via.diameter_nm, Some(ApertureFunction::ViaPad)));
             }
+            pours.write(&mut gerber, layer.id, nets);
             let position = match (index, layer.side) {
                 (_, Some(Side::Front)) => "Top",
                 (_, Some(Side::Back)) => "Bot",
                 _ => "Inr",
             };
+            plot::keep(&mut plots, plot::Surface::Copper(layer.id), &mut gerber);
             files.push(Output {
                 name: format!("{base}-{}.gbr", file_part(&layer.name)),
-                contents: gerber.finish(&format!("Copper,L{},{position}", index + 1), "Positive", &frame_id),
+                contents: gerber.finish(&format!("Copper,L{},{position}", index + 1), "Positive", &frame_id, snapshot_header),
             });
         }
 
         let copper_count = files.len();
-        let front = order.first().copied();
-        let back = order.last().copied().filter(|_| order.len() > 1);
+        let [front, back] = aperture_copper_faces(setup);
         for (side, label, layer) in [("Top", "Mask_Top", front), ("Bot", "Mask_Bottom", back)] {
-            let mut gerber = Gerber::new(frame);
-            for (pad, cardinal, ..) in pads.iter().filter(|(pad, ..)| layer.is_some_and(|layer| on(pad, layer))) {
-                gerber.pad(pad, *cardinal, ApertureFunction::Material)?;
+            let surface = if side == "Top" { Side::Front } else { Side::Back };
+            if !selection.purpose(&layers, LayerPurpose::Mask, Some(surface)) {
+                continue;
             }
-            board_graphics(&mut gerber, self, LayerPurpose::Mask, Some(if side == "Top" { Side::Front } else { Side::Back }));
-            files.push(Output { name: format!("{base}-{label}.gbr"), contents: gerber.finish(&format!("Soldermask,{side}"), "Negative", &frame_id) });
+            let mut gerber = Gerber::recording(frame, recording);
+            for (pad, placed_cardinal, ..) in &pads {
+                let openings = opening_report::resolved_openings(pad, surface, layer, false)
+                    .map_err(|message| format!("Cannot generate fabrication outputs: {message}."))?;
+                for land in openings.lands() {
+                    gerber.pad(land, *placed_cardinal && land.cardinal, ApertureFunction::Material)?;
+                }
+            }
+            for via in self.vias() {
+                if self.via_protection(via).is_some_and(|protection| protection.opens_mask(surface == Side::Back)) {
+                    gerber.stroke(&[via.at], via.diameter_nm, Some(ApertureFunction::Material));
+                }
+            }
+            for footprint in board.footprints() {
+                let Some(definition) = board.definition_for(footprint) else { continue };
+                let mounting = (surface == Side::Back) == footprint.bottom;
+                for slot in &definition.mechanical_slots {
+                    let open = if mounting { slot.mounting_mask } else { slot.opposite_mask };
+                    if open && let Some(placed) = slot.resolve(footprint.point(slot.center), footprint.rotation, footprint.bottom) {
+                        let ends = placed.cap_centres();
+                        let points = if ends[0] == ends[1] { &ends[..1] } else { &ends[..] };
+                        gerber.stroke(points, placed.width_nm(), Some(ApertureFunction::Material));
+                    }
+                }
+            }
+            board_graphics(&mut gerber, self, LayerPurpose::Mask, Some(surface), selection);
+            footprint_process_graphics(&mut gerber, &process_graphics, &layers, LayerPurpose::Mask, surface, selection);
+            plot::keep(&mut plots, plot::Surface::Mask(surface), &mut gerber);
+            files.push(Output {
+                name: format!("{base}-{label}.gbr"),
+                contents: gerber.finish(&format!("Soldermask,{side}"), "Negative", &frame_id, snapshot_header),
+            });
         }
         for (side, label, layer) in [("Top", "Paste_Top", front), ("Bot", "Paste_Bottom", back)] {
-            let mut gerber = Gerber::new(frame);
-            for (pad, cardinal, ..) in pads.iter().filter(|(pad, ..)| !pad.through_hole && layer.is_some_and(|layer| on(pad, layer))) {
-                gerber.pad(pad, *cardinal, ApertureFunction::Material)?;
+            let surface = if side == "Top" { Side::Front } else { Side::Back };
+            if !selection.purpose(&layers, LayerPurpose::Paste, Some(surface)) {
+                continue;
             }
-            board_graphics(&mut gerber, self, LayerPurpose::Paste, Some(if side == "Top" { Side::Front } else { Side::Back }));
-            files.push(Output { name: format!("{base}-{label}.gbr"), contents: gerber.finish(&format!("Paste,{side}"), "Positive", &frame_id) });
+            let mut gerber = Gerber::recording(frame, recording);
+            for (pad, placed_cardinal, ..) in &pads {
+                let openings = opening_report::resolved_openings(pad, surface, layer, true)
+                    .map_err(|message| format!("Cannot generate fabrication outputs: {message}."))?;
+                for land in openings.lands() {
+                    gerber.pad(land, *placed_cardinal && land.cardinal, ApertureFunction::Material)?;
+                }
+            }
+            board_graphics(&mut gerber, self, LayerPurpose::Paste, Some(surface), selection);
+            footprint_process_graphics(&mut gerber, &process_graphics, &layers, LayerPurpose::Paste, surface, selection);
+            plot::keep(&mut plots, plot::Surface::Paste(surface), &mut gerber);
+            files.push(Output {
+                name: format!("{base}-{label}.gbr"),
+                contents: gerber.finish(&format!("Paste,{side}"), "Positive", &frame_id, snapshot_header),
+            });
+        }
+
+        // Ucamco Gerber 2026.05 §5.6.3 assigns glue spots to their own positive layer.
+        for (side, position, label) in [(Side::Front, "Top", "Adhesive_Top"), (Side::Back, "Bot", "Adhesive_Bottom")] {
+            if !selection.purpose(&layers, LayerPurpose::Adhesive, Some(side)) {
+                continue;
+            }
+            let mut glue = Gerber::recording(frame, recording);
+            board_graphics(&mut glue, self, LayerPurpose::Adhesive, Some(side), selection);
+            footprint_process_graphics(&mut glue, &process_graphics, &layers, LayerPurpose::Adhesive, side, selection);
+            plot::keep(&mut plots, plot::Surface::Adhesive(side), &mut glue);
+            if selection.0.is_some() || !glue.body.is_empty() {
+                files.push(Output {
+                    name: format!("{base}-{label}.gbr"),
+                    contents: glue.finish(&format!("Glue,{position}"), "Positive", &frame_id, snapshot_header),
+                });
+            }
         }
 
         for (side, position, label) in [(Side::Front, "Top", "Silkscreen_Top"), (Side::Back, "Bot", "Silkscreen_Bottom")] {
-            let mut silk = Gerber::new(frame);
+            if !selection.purpose(&layers, LayerPurpose::Silkscreen, Some(side)) {
+                continue;
+            }
+            let mut silk = Gerber::recording(frame, recording);
             for footprint in self.footprints() {
                 for graphic in footprint.graphics.iter().filter(|graphic| graphic.purpose == GraphicPurpose::Silkscreen && graphic.side == side) {
+                    // Filled artwork is a region, like a filled board drawing, with its outline
+                    // stroked only when it has a width.
+                    if !graphic.triangles.is_empty() {
+                        let outline = match graphic.points.as_slice() {
+                            [first, .., last] if first == last => &graphic.points[..graphic.points.len() - 1],
+                            points => points,
+                        };
+                        silk.region(outline, ApertureFunction::Material);
+                        if graphic.stroke_nm.is_some_and(|width| width <= 0) {
+                            continue;
+                        }
+                    }
                     let mut points = graphic.points.clone();
                     if graphic.closed && points.len() > 2 {
                         points.push(points[0]);
@@ -756,46 +1352,76 @@ impl BoardView<'_> {
                     silk.stroke(&points, graphic.stroke_nm.unwrap_or(DEFAULT_SILK_NM), Some(ApertureFunction::Material));
                 }
             }
-            board_graphics(&mut silk, self, LayerPurpose::Silkscreen, Some(side));
-            files.push(Output { name: format!("{base}-{label}.gbr"), contents: silk.finish(&format!("Legend,{position}"), "Positive", &frame_id) });
+            board_graphics(&mut silk, self, LayerPurpose::Silkscreen, Some(side), selection);
+            plot::keep(&mut plots, plot::Surface::Silkscreen(side), &mut silk);
+            files.push(Output {
+                name: format!("{base}-{label}.gbr"),
+                contents: silk.finish(&format!("Legend,{position}"), "Positive", &frame_id, snapshot_header),
+            });
         }
 
-        let mut profile = Gerber::new(frame);
-        for drawing in &outline {
-            let mut points = drawing.points.clone();
-            if drawing.closed {
-                points.push(points[0]);
+        // Gerber 2026.05 §§5.6.3 and 6.5 reserve the Profile file for the physical outline.
+        if profile_selected {
+            let mut profile = Gerber::new(frame);
+            for drawing in closed_outline {
+                let mut points = drawing.points;
+                let Some(first) = points.first().copied() else { continue };
+                points.push(first);
+                profile.stroke(&points, drawing.stroke_nm.unwrap_or(OUTLINE_NM), Some(ApertureFunction::Profile));
             }
-            // Keep legacy artwork in the output, but do not identify an open drawing as
-            // the board's physical edge (§§5.6.10, 6.5).
-            let function = drawing.closed.then_some(ApertureFunction::Profile);
-            profile.stroke(&points, drawing.stroke_nm.unwrap_or(OUTLINE_NM), function);
-        }
-        files.push(Output { name: format!("{base}-Outline.gbr"), contents: profile.finish("Profile,NP", "Positive", &frame_id) });
-
-        let span = order.len();
-        files.push(Output { name: format!("{base}-PTH.drl"), contents: drill_file(frame, &frame_id, DrillPlating::Plated, span, plated) });
-        if !non_plated.is_empty() {
             files
-                .push(Output { name: format!("{base}-NPTH.drl"), contents: drill_file(frame, &frame_id, DrillPlating::NonPlated, span, non_plated) });
+                .push(Output { name: format!("{base}-Outline.gbr"), contents: profile.finish("Profile,NP", "Positive", &frame_id, snapshot_header) });
+        }
+        let span = order.len();
+        let drill_chart = DrillChart::new(&plated, &non_plated);
+        if selection.drill() {
+            files.push(Output { name: format!("{base}-PTH.drl"), contents: drill_file(frame, &frame_id, DrillPlating::Plated, span, plated) });
+            if !non_plated.is_empty() {
+                files.push(Output {
+                    name: format!("{base}-NPTH.drl"),
+                    contents: drill_file(frame, &frame_id, DrillPlating::NonPlated, span, non_plated),
+                });
+            }
+        }
+        if selection.drill() {
+            for (plated, suffix) in [(false, NPTH_MACHINING_SUFFIX), (true, PTH_MACHINING_SUFFIX)] {
+                if let Some(contents) = machining_schedule(frame, self.machined_recesses_for(Some(plated))) {
+                    files.push(Output { name: format!("{base}{suffix}"), contents });
+                }
+            }
+            if let Some(contents) = via_schedule::schedule(self, frame)? {
+                files.push(Output { name: format!("{base}{}", via_schedule::SUFFIX), contents });
+            }
+        }
+        if selection.test_netlist() {
+            files.push(Output { name: format!("{base}{}", test_netlist::SUFFIX), contents: self.test_netlist(frame, &frame_id, zone_fill.clone())? });
+        }
+        if selection.assembly_layers() {
+            // Same snapshot, origin and frame identity as the files above, so one package reads
+            // back registered; a refusal here discards the whole set.
+            files.extend(self.part_layers_in(origin, base, Some(&frame_id), true, snapshot_header, variant)?.files);
         }
         unique_file_names(&mut files, copper_count);
-        Ok(Fabrication { origin, files })
+        Ok(Fabrication { origin, files, drill_chart, outline: outline_view })
     }
 
-    /// Group via and plated pad drill hits by diameter.
-    /// A plated pad drill below half the output unit returns an error because its tool size would round to zero.
-    fn plated_drill_hits(self) -> Result<BTreeMap<i64, Vec<Point>>, String> {
-        let mut holes: BTreeMap<i64, Vec<Point>> = BTreeMap::new();
+    /// Group via hits, plated pad drills and finished plated slots by tool, keyed by written diameter.
+    fn plated_drill_hits(self) -> Result<DrillHits, String> {
+        let mut holes = DrillHits::new();
         for via in self.vias() {
-            holes.entry(via.drill_nm).or_default().push(via.at);
+            holes.entry(DrillTool { diameter_nm: written_drill_nm(via.drill_nm), finished: None }).or_default().push([via.at; 2]);
         }
         for pad in self.footprints().flat_map(|footprint| footprint.pads) {
             if let Some(drill) = pad.drill_nm {
                 if drill < DRILL_UNIT_NM / 2 {
                     return Err(format!("Plated drill diameter {drill} nm rounds to zero at the 0.001 mm output resolution."));
                 }
-                holes.entry(drill).or_default().push(pad.center);
+                let diameter_nm = written_drill_nm(drill);
+                let finished = written_finished(pad.finished_hole, drill, diameter_nm, "Plated drill")?;
+                holes.entry(DrillTool { diameter_nm, finished }).or_default().push([pad.center; 2]);
+            }
+            if let Some(slot) = pad.plated_slot {
+                add_routed_opening(&mut holes, slot, pad.finished_hole, "Plated")?;
             }
         }
         Ok(holes)
@@ -803,9 +1429,9 @@ impl BoardView<'_> {
 
     /// Resolve mechanical openings from the pinned footprint with no copper or pad projection.
     /// A diameter below half the output unit would write an unusable zero tool size.
-    fn non_plated_drill_hits(self) -> Result<BTreeMap<i64, Vec<Point>>, String> {
+    fn non_plated_drill_hits(self) -> Result<DrillHits, String> {
         let board = &self.project().board;
-        let mut holes: BTreeMap<i64, Vec<Point>> = BTreeMap::new();
+        let mut holes = DrillHits::new();
         for footprint in board.footprints() {
             let Some(definition) = board.definition_for(footprint) else { continue };
             for hole in footprint.non_plated_holes(definition) {
@@ -815,17 +1441,87 @@ impl BoardView<'_> {
                         hole.diameter_nm, footprint.id
                     ));
                 }
-                holes.entry(hole.diameter_nm).or_default().push(hole.center);
+                let diameter_nm = written_drill_nm(hole.diameter_nm);
+                let finished = written_finished(hole.finished_hole, hole.diameter_nm, diameter_nm, "Non-plated drill")?;
+                holes.entry(DrillTool { diameter_nm, finished }).or_default().push([hole.center; 2]);
+            }
+            for (_, slot) in footprint.mechanical_slots(definition) {
+                add_routed_opening(&mut holes, slot, None, "Non-plated")?;
             }
         }
         Ok(holes)
     }
 }
 
+/// What one drill tool makes: its written diameter (see [`written_drill_nm`], so diameters that
+/// round to the same 0.001 mm size share a tool) and the requirement its holes meet. Holes of one
+/// diameter that must meet different requirements get a tool each. Tools sort by diameter, the
+/// ordinary holes of a diameter first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct DrillTool {
+    diameter_nm: i64,
+    finished: Option<FinishedHole>,
+}
+
+/// Tool mapped to the cap centres of each finished opening. Equal centres are a drill.
+type DrillHits = BTreeMap<DrillTool, Vec<[Point; 2]>>;
+
+/// Preserve a finished slot, refusing widths or cap centres lost before output.
+fn add_routed_opening(
+    holes: &mut DrillHits,
+    slot: super::slot::ResolvedPlatedSlot,
+    finished: Option<FinishedHole>,
+    plating: &str,
+) -> Result<(), String> {
+    let width = slot.width_nm();
+    if width < DRILL_UNIT_NM / 2 {
+        return Err(format!("{plating} slot width {width} nm rounds to zero at the 0.001 mm output resolution."));
+    }
+    let [start, end] = slot.cap_centres();
+    if start == end && slot.length_nm() != width {
+        return Err(format!("{plating} slot endpoints coincide on the board coordinate grid."));
+    }
+    let diameter_nm = written_drill_nm(width);
+    let finished = written_finished(finished, width, diameter_nm, &format!("{plating} slot"))?;
+    holes.entry(DrillTool { diameter_nm, finished }).or_default().push([start, end]);
+    Ok(())
+}
+
+/// The requirements of a hole authored at `authored_nm` as written for its tool of `written_nm`.
+/// A tolerance is measured from the written size, so the finished sizes it allows are exactly the
+/// authored ones; a hole already on the 0.001 mm grid keeps its tolerance unchanged.
+///
+/// # Errors
+/// Refuses a tolerance narrower than the rounding, as the written size would lie outside it.
+fn written_finished(finished: Option<FinishedHole>, authored_nm: i64, written_nm: i64, what: &str) -> Result<Option<FinishedHole>, String> {
+    let Some(FinishedHole { tolerance: Some(Tolerance { plus_nm, minus_nm }), press_fit }) = finished else { return Ok(finished) };
+    let shift = written_nm - authored_nm;
+    let tolerance = Tolerance { plus_nm: plus_nm - shift, minus_nm: minus_nm + shift };
+    if tolerance.plus_nm < 0 || tolerance.minus_nm < 0 {
+        return Err(format!(
+            "{what} size {authored_nm} nm with a tolerance of +{plus_nm}/-{minus_nm} nm cannot be written: the 0.001 mm tool size {written_nm} nm lies outside it."
+        ));
+    }
+    Ok(Some(FinishedHole { tolerance: Some(tolerance), press_fit }))
+}
+
+/// Decimal places of drill tool diameters (0.001 mm). Hole and slot sizes are rounded to this.
 const DRILL_DECIMALS: usize = 3;
 const DRILL_UNIT_NM: i64 = 10_i64.pow(6 - DRILL_DECIMALS as u32);
+/// Decimal places of drill and machining coordinates: whole nanometres, the same resolution as
+/// the Gerber layers (format 4.6), so a hole centre is written exactly in any output frame and
+/// stays aligned with the Gerber features cut around it (XNC 2021.11 §2.6).
+const DRILL_COORDINATE_DECIMALS: usize = 6;
 
-enum DrillPlating {
+/// Match the through-drill tool diameter written to both Excellon and the machining schedule.
+pub(super) fn written_drill_nm(nm: i64) -> i64 {
+    (nm + DRILL_UNIT_NM / 2).div_euclid(DRILL_UNIT_NM) * DRILL_UNIT_NM
+}
+
+/// Which drill file a hole is written to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DrillPlating {
     Plated,
     NonPlated,
 }
@@ -850,12 +1546,52 @@ fn same_coordinates_id(origin: Resolved) -> String {
     uuid::Uuid::from_bytes(bytes).hyphenated().to_string()
 }
 
+const NPTH_MACHINING_SUFFIX: &str = "-NPTH-Machining.csv";
+const PTH_MACHINING_SUFFIX: &str = "-PTH-Post-Plating.csv";
+const MACHINING_HEADER: &str =
+    "pilot_x_mm,pilot_y_mm,board_face,operation,pilot_diameter_mm,opening_diameter_mm,depth_from_face_mm,included_angle_deg";
+
+/// Supplement through-drill output with stock-removal operations for the fabricator.
+fn machining_schedule(frame: Frame, recesses: impl Iterator<Item = super::post_machining::ResolvedRecess>) -> Option<String> {
+    use super::post_machining::Operation;
+    let mut recesses: Vec<_> = recesses.collect();
+    if recesses.is_empty() {
+        return None;
+    }
+    recesses.sort_by_key(|r| (r.center.x_nm, r.center.y_nm, r.from_bottom, r.pilot_nm));
+    let mut csv = format!("{MACHINING_HEADER}\n");
+    for r in recesses {
+        let at = frame.to_output(r.center);
+        let face = if r.from_bottom { "bottom" } else { "top" };
+        let (operation, diameter, depth, angle) = match r.operation {
+            Operation::Counterbore { diameter_nm, depth_nm, .. } => ("counterbore", diameter_nm, mm(depth_nm, 6), String::new()),
+            Operation::Countersink { diameter_nm, angle_mdeg, .. } => {
+                ("countersink", diameter_nm, String::new(), mm(i64::from(angle_mdeg) * 1000, 3))
+            }
+        };
+        let _ = writeln!(
+            csv,
+            "{},{},{face},{operation},{},{},{depth},{angle}",
+            mm(at.x_nm, DRILL_COORDINATE_DECIMALS),
+            mm(at.y_nm, DRILL_COORDINATE_DECIMALS),
+            mm(r.pilot_nm, DRILL_DECIMALS),
+            mm(diameter, 6)
+        );
+    }
+    Some(csv)
+}
+
 /// Write one Excellon file from resolved through hits using absolute metric coordinates.
-/// Tools are sorted by diameter and hits in board coordinates, independent of the output origin.
+/// Coordinates are exact nanometres (six decimals) and tool diameters are 0.001 mm, so the
+/// written hole centres do not depend on where the output origin is.
+/// Tools are sorted by diameter, then by tolerance and press-fit, and hits in board coordinates,
+/// independent of the output origin.
 /// The header carries X2 file attributes as XNC standard comments (`; #@! `, XNC 2021.11 §4.1):
 /// the generating software, the shared coordinate frame of this export's Gerber layers (Gerber
 /// §5.6.5) and the file function spanning copper layers 1 to `copper_layers` (§5.6.3).
-fn drill_file(frame: Frame, same_coordinates: &str, plating: DrillPlating, copper_layers: usize, mut holes: BTreeMap<i64, Vec<Point>>) -> String {
+/// A tool for holes with a tolerance or press-fit also carries the Gerber `.DrillTolerance`
+/// (§5.6.11) and `.AperFunction` attributes as XNC tool attributes, cleared after the tool.
+fn drill_file(frame: Frame, same_coordinates: &str, plating: DrillPlating, copper_layers: usize, mut holes: DrillHits) -> String {
     let (description, kind, function) = match plating {
         DrillPlating::Plated => ("plated", "PLATED", format!("Plated,1,{copper_layers},PTH")),
         DrillPlating::NonPlated => ("non-plated", "NON_PLATED", format!("NonPlated,1,{copper_layers},NPTH")),
@@ -865,15 +1601,36 @@ fn drill_file(frame: Frame, same_coordinates: &str, plating: DrillPlating, coppe
     let _ = writeln!(text, "; #@! TF.SameCoordinates,{same_coordinates}");
     let _ = writeln!(text, "; #@! TF.FileFunction,{function}");
     text.push_str("FMAT,2\nMETRIC\n");
-    for (index, diameter) in holes.keys().enumerate() {
-        let _ = writeln!(text, "T{}C{}", index + 1, mm(*diameter, DRILL_DECIMALS));
+    for (index, tool) in holes.keys().enumerate() {
+        let finished = tool.finished.unwrap_or_default();
+        if finished.press_fit {
+            text.push_str("; #@! TA.AperFunction,ComponentDrill,PressFit\n");
+        }
+        if let Some(Tolerance { plus_nm, minus_nm }) = finished.tolerance {
+            let _ = writeln!(text, "; #@! TA.DrillTolerance,{},{}", exact_mm(plus_nm), exact_mm(minus_nm));
+        }
+        let _ = writeln!(text, "T{}C{}", index + 1, mm(tool.diameter_nm, DRILL_DECIMALS));
+        if tool.finished.is_some() {
+            text.push_str("; #@! TD\n");
+        }
     }
     text.push_str("%\nG90\nG05\n");
     for (index, points) in holes.values_mut().enumerate() {
-        points.sort_by_key(|point| (point.x_nm, point.y_nm));
+        points.sort_by_key(|[a, b]| (a.x_nm, a.y_nm, b.x_nm, b.y_nm));
         let _ = writeln!(text, "T{}", index + 1);
-        for point in points.iter().map(|point| frame.to_output(*point)) {
-            let _ = writeln!(text, "X{}Y{}", mm(point.x_nm, DRILL_DECIMALS), mm(point.y_nm, DRILL_DECIMALS));
+        for [a, b] in points {
+            let xy = |point| {
+                let point = frame.to_output(point);
+                format!("X{}Y{}", mm(point.x_nm, DRILL_COORDINATE_DECIMALS), mm(point.y_nm, DRILL_COORDINATE_DECIMALS))
+            };
+            let start = xy(*a);
+            if a == b {
+                let _ = writeln!(text, "{start}");
+            } else {
+                let end = xy(*b);
+                // Ucamco XNC 2021.11 §§3.6–3.12. Use the finished width, after plating for PTH.
+                let _ = writeln!(text, "G00{start}\nM15\nG01{end}\nM16\nG05");
+            }
         }
     }
     text.push_str("M30\n");
@@ -883,12 +1640,36 @@ fn drill_file(frame: Frame, same_coordinates: &str, plating: DrillPlating, coppe
 /// Pack the outputs and their `manifest.json` with fixed timestamps and Unix file metadata.
 /// The same outputs give the same bytes. A reserved member name or encoding failure is an error.
 pub fn zip(outputs: &[Output]) -> Result<Vec<u8>, String> {
+    zip_selection(outputs, false)
+}
+
+// Test-only count of the archives compressed on this thread, so a test can pin that one export
+// builds its package once.
+#[cfg(test)]
+thread_local! {
+    static ARCHIVE_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Archives compressed on this thread so far.
+#[cfg(test)]
+pub(crate) fn archive_builds() -> usize {
+    ARCHIVE_BUILDS.with(std::cell::Cell::get)
+}
+
+/// Pack outputs with the same member integrity records and an optional selection marker.
+fn zip_selection(outputs: &[Output], selected_outputs: bool) -> Result<Vec<u8>, String> {
+    zip_with_manifest(outputs, &Manifest::from_outputs(outputs, selected_outputs))
+}
+
+fn zip_with_manifest(outputs: &[Output], manifest: &Manifest) -> Result<Vec<u8>, String> {
+    #[cfg(test)]
+    ARCHIVE_BUILDS.with(|count| count.set(count.get() + 1));
     use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
     const MANIFEST_NAME: &str = "manifest.json";
     if outputs.iter().any(|output| output.name.eq_ignore_ascii_case(MANIFEST_NAME)) {
         return Err(format!("{MANIFEST_NAME} is reserved for fabrication integrity records"));
     }
-    let manifest = serde_json::to_string_pretty(&Manifest::from_outputs(outputs)).map_err(|error| error.to_string())?;
+    let manifest = serde_json::to_string_pretty(manifest).map_err(|error| error.to_string())?;
     let mut writer = ZipWriter::new(std::io::Cursor::new(Vec::new()));
     let options = SimpleFileOptions::default()
         .system(zip::System::Unix)
@@ -904,32 +1685,180 @@ pub fn zip(outputs: &[Output]) -> Result<Vec<u8>, String> {
     writer.finish().map(|cursor| cursor.into_inner()).map_err(|e| e.to_string())
 }
 
+/// Pack and verify a package that includes assembly layers through Manufacturing's reader,
+/// returning the accepted archive bytes so an archive caller compresses and checks once.
+fn review_assembly_archive(files: &[Output], manifest: &Manifest) -> Result<Archive, String> {
+    let bytes = zip_with_manifest(files, manifest)?;
+    Archive::reviewed(bytes).map_err(|error| format!("Manufacturing cannot open this package, so no files were generated: {error}"))
+}
+
 impl Session {
-    /// Generate the addressed board's fabrication files without editing anything.
+    /// Generate the addressed board's fabrication files without editing anything. This is the
+    /// command path: in a read-only session a zone fill not yet calculated is poured in memory
+    /// first, as [`Self::check_design`] does, without changing the revision, history or
+    /// documents. An edit session refuses a pending fill, as Output Setup does.
     pub fn export_fabrication(&self, params: &Value) -> Result<Vec<Output>, CommandError> {
-        self.fabrication(params).map(|fabrication| fabrication.files)
+        if let Some(recipe) = requested_recipe(params)? {
+            return self.generate_fabrication_recipe(params, recipe, true).map(|run| run.into_parts().0);
+        }
+        self.fabrication(params, true).map(|captured| captured.fabrication.files)
+    }
+
+    /// Validate a typed export command as in `execute`, capturing its ZIP directly for
+    /// an interactive save instead of generating a second copy from the JSON report.
+    pub fn export_board_archive(&self, id: &str, params: &Value) -> Result<Archive, CommandError> {
+        self.authorize_command(id)?;
+        let capture = match id {
+            EXPORT_FABRICATION => Self::export_fabrication_archive,
+            crate::EXPORT_ASSEMBLY => Self::export_assembly_archive,
+            _ => return Err(CommandError::Unknown(id.to_owned())),
+        };
+        self.validate_project_command(id, params)?;
+        capture(self, params)
     }
 
     /// Capture the addressed board's outputs and their manifest in one ZIP without editing.
+    /// A package with assembly layers is returned as the exact bytes its read-back accepted, so
+    /// that archive is built and reviewed once. Interactive hosts call this from the UI, so it
+    /// never pours: a pending zone fill is refused and left to the host's Pour copper job.
     pub fn export_fabrication_archive(&self, params: &Value) -> Result<Archive, CommandError> {
-        let fabrication = self.fabrication(params)?;
-        Archive::new(&fabrication.files).map_err(CommandError::Unavailable)
+        if let Some(recipe) = requested_recipe(params)? {
+            return self.generate_fabrication_recipe(params, recipe, false)?.into_archive().map_err(CommandError::Unavailable);
+        }
+        let captured = self.fabrication(params, false)?;
+        match captured.archive {
+            Some(archive) => Ok(archive),
+            None => {
+                zip_with_manifest(&captured.fabrication.files, &captured.manifest).map(|bytes| Archive { bytes }).map_err(CommandError::Unavailable)
+            }
+        }
     }
 
-    /// Generate the addressed board's fabrication files and the origin they use, without editing.
-    fn fabrication(&self, params: &Value) -> Result<Fabrication, CommandError> {
+    /// Capture and run one saved output recipe for the addressed board. With `pour_missing` in a
+    /// read-only session, a zone fill not yet calculated is poured in memory before the capture,
+    /// as [`Self::fabrication`] does for a supplied configuration.
+    fn generate_fabrication_recipe(&self, params: &Value, recipe: Uuid, pour_missing: bool) -> Result<GeneratedRun, CommandError> {
         let project = self.open_project()?;
         let target = project.resolve_board(params.get("board").and_then(Value::as_str))?;
-        let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
-        view.fabrication().map_err(CommandError::Unavailable)
+        if pour_missing {
+            let saved = project.output_recipes().iter().find(|saved| saved.id == recipe && saved.content.board == target.board);
+            if let (Some(saved), Some(view)) = (saved, project.board_view(target)) {
+                self.pour_missing_fill(view, Selection::output_setup(Some(&saved.content)))?;
+            }
+        }
+        let capture = self.capture_fabrication_run(recipe, self.revision(), None)?;
+        if capture.target() != target {
+            return Err(CommandError::InvalidParams("The output recipe belongs to a different board.".into()));
+        }
+        capture.generate_for_variant(project.selected_variant(params)?).map_err(CommandError::Unavailable)
     }
 
-    /// Return file text, resolved origin and the same member records as the ZIP manifest.
-    pub(crate) fn fabrication_report(&self, params: &Value) -> Result<Value, CommandError> {
-        let fabrication = self.fabrication(params)?;
-        let manifest = Manifest::from_outputs(&fabrication.files);
-        Ok(json!({"files": fabrication.files, "origin": fabrication.origin, "manifest": manifest}))
+    /// Generate the addressed board's files and the origin they use, without editing. A package
+    /// with assembly layers is built once, as the ZIP a caller would save, and read back through
+    /// `Package::read` before anything is returned: Manufacturing parses a whole package under
+    /// one shared budget, and one it could not open is refused here with the reader's reason. That
+    /// archive is kept, so the caller saves the bytes the review accepted. With `pour_missing`
+    /// in a read-only session, a board whose zone fill has not been calculated is poured in
+    /// memory first; otherwise a pending fill is refused.
+    fn fabrication(&self, params: &Value, pour_missing: bool) -> Result<Captured, CommandError> {
+        let project = self.open_project()?;
+        let content = params.get("configuration").map(output_recipe::parse).transpose().map_err(CommandError::InvalidParams)?.flatten();
+        let board = params.get("board").and_then(Value::as_str);
+        let configured_board = content.as_ref().map(|content| content.board.to_string());
+        let target = project.resolve_board(board.or(configured_board.as_deref()))?;
+        if content.as_ref().is_some_and(|content| content.board != target.board) {
+            return Err(CommandError::InvalidParams("The output configuration belongs to a different board.".into()));
+        }
+        let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
+        let variant = project.selected_variant(params)?;
+        let selection = Selection::output_setup(content.as_ref());
+        if pour_missing {
+            self.pour_missing_fill(view, selection)?;
+        }
+        let fabrication = view.fabrication_selection(selection, variant).map_err(CommandError::Unavailable)?;
+        let mut manifest = Manifest::from_outputs(&fabrication.files, has_selection(params));
+        manifest.variant = variant.map(|build| build.id);
+        let archive = match content.as_ref().filter(|content| content.assembly_layers) {
+            Some(_) => Some(review_assembly_archive(&fabrication.files, &manifest).map_err(CommandError::Unavailable)?),
+            None => None,
+        };
+        Ok(Captured { fabrication, manifest, archive })
     }
+
+    /// Return file text, resolved origin, the drill chart, the outline view and the same member
+    /// records as the ZIP manifest. Saved recipe runs also return their captured run record.
+    pub(crate) fn fabrication_report(&self, params: &Value) -> Result<Value, CommandError> {
+        if let Some(recipe) = requested_recipe(params)? {
+            let generated = self.generate_fabrication_recipe(params, recipe, true)?;
+            let record = generated.record();
+            return Ok(json!({
+                "files": generated.files(),
+                "origin": record.origin,
+                "drill_chart": generated.drill_chart(),
+                "outline": generated.outline(),
+                "manifest": record.manifest,
+                "run": record,
+            }));
+        }
+        let Captured { fabrication, manifest, .. } = self.fabrication(params, true)?;
+        Ok(json!({
+            "files": fabrication.files,
+            "origin": fabrication.origin,
+            "drill_chart": fabrication.drill_chart,
+            "outline": fabrication.outline,
+            "manifest": manifest,
+        }))
+    }
+
+    /// In a read-only session, pour the board's zones in memory when `selection` writes copper or
+    /// the test netlist and no fill has been calculated for the current source, through the same
+    /// derived fill slot `pcb.check_design` uses (#1111). Edit sessions keep the pending-fill
+    /// refusal. It changes no revision, history or project documents. It does nothing for a
+    /// board without zones, for removed pours or for a fill that already completed, so exporting
+    /// a poured board adds no work. A failed fill is left for `Pours::new` to refuse with its Pour
+    /// copper retry hint, except in a read-only session, which cannot run Pour copper: there the
+    /// failure is refused here with its reason only.
+    fn pour_missing_fill(&self, view: BoardView<'_>, selection: Selection<'_>) -> Result<(), CommandError> {
+        // Only a read-only session pours here. An edit session (headless or the live editor) can
+        // run Pour copper, which the editor does off its thread; pouring synchronously here would
+        // block a live editor until the fill finished.
+        if self.scope() != crate::SessionScope::ReadOnly || view.zones().is_empty() || !view.zone_fill_enabled() {
+            return Ok(());
+        }
+        let current = view.filled_zones();
+        let needed = selection.test_netlist() || view.layers().iter().any(|layer| layer.purpose == LayerPurpose::Copper && selection.layer(layer.id));
+        if matches!(current, Some(Ok(_))) || !needed {
+            return Ok(());
+        }
+        let failure = match current {
+            Some(Err(message)) => message,
+            _ => match view.fill_for_check() {
+                Ok(_) => return Ok(()),
+                Err(message) => message,
+            },
+        };
+        Err(CommandError::Unavailable(format!("Copper zones could not be poured: {failure} No fabrication files were generated.")))
+    }
+}
+
+/// Extract an explicit recipe ID, refusing combinations with an inline configuration.
+fn requested_recipe(params: &Value) -> Result<Option<Uuid>, CommandError> {
+    let Some(value) = params.get("recipe") else {
+        return Ok(None);
+    };
+    if has_selection(params) {
+        return Err(CommandError::InvalidParams("Specify either recipe or configuration, not both.".into()));
+    }
+    serde_json::from_value::<Uuid>(value.clone())
+        .ok()
+        .filter(|id| !id.is_nil())
+        .map(Some)
+        .ok_or_else(|| CommandError::InvalidParams("recipe must identify an output recipe by non-nil UUID".into()))
+}
+
+/// A non-null configuration marks outputs as explicitly selected in the manifest.
+fn has_selection(params: &Value) -> bool {
+    params.get("configuration").is_some_and(|configuration| !configuration.is_null())
 }
 
 #[cfg(test)]

@@ -1,0 +1,32 @@
+(kicad_symbol_lib (version 20251024) (generator "pcbcraft_fixture") (generator_version "10.0")
+  (symbol "SOLID"
+    (property "Reference" "J" (at 0 2.54 0) (effects (font (size 1.27 1.27))))
+    (property "Value" "SOLID" (at 0 -2.54 0) (effects (font (size 1.27 1.27))))
+    (symbol "SOLID_1_1"
+      (pin passive line (at -2.54 0 0) (length 2.54) (name "P" (effects (font (size 1.27 1.27)))) (number "1" (effects (font (size 1.27 1.27)))))
+    )
+  )
+  (symbol "ORPHAN" (extends "NOT_HERE")
+    (property "Reference" "J" (at 0 2.54 0) (effects (font (size 1.27 1.27))))
+    (property "Value" "ORPHAN" (at 0 -2.54 0) (effects (font (size 1.27 1.27))))
+  )
+  (symbol "LOOP_A" (extends "LOOP_B")
+    (property "Value" "LOOP_A" (at 0 0 0) (effects (font (size 1.27 1.27))))
+  )
+  (symbol "LOOP_B" (extends "LOOP_A")
+    (property "Value" "LOOP_B" (at 0 0 0) (effects (font (size 1.27 1.27))))
+  )
+  (symbol "ODD_UNIT"
+    (property "Reference" "J" (at 0 2.54 0) (effects (font (size 1.27 1.27))))
+    (property "Value" "ODD_UNIT" (at 0 -2.54 0) (effects (font (size 1.27 1.27))))
+    (symbol "ODD_UNIT_1_1"
+      (pin passive line (at -2.54 0 0) (length 2.54) (name "P" (effects (font (size 1.27 1.27)))) (number "1" (effects (font (size 1.27 1.27)))))
+      (wobble 1)
+    )
+  )
+  (symbol "SOLID"
+    (property "Reference" "J" (at 0 2.54 0) (effects (font (size 1.27 1.27))))
+    (property "Value" "SOLID twice" (at 0 -2.54 0) (effects (font (size 1.27 1.27))))
+  )
+  (sticker "unknown top-level item")
+)

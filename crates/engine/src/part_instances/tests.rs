@@ -8,10 +8,18 @@ use crate::{
 };
 use serde_json::json;
 
+mod alternates;
 mod capacity;
+mod fields;
+mod library_fields;
 mod metadata;
+mod model_storage;
+mod models;
 mod retained;
 mod supply_range;
+mod table;
+mod tolerance;
+mod units;
 mod voltage_rating;
 
 /// Inventory mirrors native Save's complete pinned closure and remains authoritative offline.
@@ -42,6 +50,7 @@ fn project_inventory_matches_native_dependency_closure_and_deduplicates_uses() {
                     sources::Kind::Part => "parts",
                     sources::Kind::Category => "categories",
                     sources::Kind::ManufacturerPart => "manufacturer-parts",
+                    sources::Kind::Model => "models",
                 };
                 format!("library/{kind}/{}/{}.r{}.json", key.library, key.id, key.revision)
             })
@@ -121,15 +130,13 @@ fn native_part_selection_is_atomic_offline_and_shared_by_its_package() {
         assert_eq!(project.footprint_assignments().len(), 1);
         let docs = encode_documents(project.clone()).unwrap();
         let header: Json = serde_json::from_slice(&docs[crate::persistence::ENTRY_POINT]).unwrap();
-        assert_eq!(header["format"], "pcbcraft-project/16");
+        assert_eq!(header["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
         // Isolate the older vocabulary: remove occurrence records through the historical codec
         // before forging the format header, so only native part selections cause this rejection.
-        let mut reserved_format = encode_documents(crate::persistence::diagnostic_snapshot(project.clone())).unwrap();
-        let mut reserved: Json = serde_json::from_slice(&reserved_format[crate::persistence::ENTRY_POINT]).unwrap();
-        reserved["format"] = json!("pcbcraft-project/14");
-        reserved_format.insert(crate::persistence::ENTRY_POINT.into(), serde_json::to_vec(&reserved).unwrap());
+        let reserved_format =
+            crate::persistence::historical_documents(crate::persistence::diagnostic_snapshot(project.clone()), "pcbcraft-project/14");
         let error = decode_documents(&reserved_format).unwrap_err();
-        assert!(error.contains("Pinned part selections require project format"), "unexpected rejection: {error}");
+        assert!(error.contains("pinned part selections are not allowed in pcbcraft-project/14"), "unexpected rejection: {error}");
         assert!(docs.keys().any(|path| path.starts_with("library/parts/")));
         assert!(docs.keys().any(|path| path.starts_with("library/categories/")));
         assert!(docs.keys().any(|path| path.starts_with("library/manufacturer-parts/")));
@@ -149,6 +156,86 @@ fn native_part_selection_is_atomic_offline_and_shared_by_its_package() {
             assert_eq!(encode_documents(decode_documents(&docs).unwrap()).unwrap(), docs);
         }
     }
+}
+
+/// Part placement and package edits use their real native inner assignments, not a second relation preparation.
+#[test]
+fn a_nest_native_part_placement_and_package_edit_prepare_only_outer() {
+    use crate::board::{
+        relations::{
+            commands::LIST,
+            probes::trace,
+            tests::{Observe, add, assert_stage, origin, pick, run},
+        },
+        update,
+    };
+    use std::sync::Arc;
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    let mut docs = documents();
+    let mut alternate: Json = serde_json::from_str(&docs["footprints/resistor-0603.json"]).unwrap();
+    alternate["id"] = json!("resistor-alt");
+    docs.insert("footprints/resistor-alt.json".into(), alternate.to_string());
+    let mut part: Json = serde_json::from_str(&docs["parts/resistor.json"]).unwrap();
+    part["packages"]["alternate"] = part["packages"]["0603"].clone();
+    part["packages"]["alternate"]["footprint"]["id"] = json!("resistor-alt");
+    part["packages"]["alternate"]["mapping"] = json!({"1":["2"],"2":["1"]});
+    docs.insert("parts/resistor.json".into(), part.to_string());
+    s.execute(sources::LOAD, &json!({"source":"native-parts","documents":docs})).unwrap();
+    let mut params = placement(&s, false);
+    params["package"] = json!("0603");
+    apply(&mut s, PLACE_PART, params.clone());
+    let id = s.project().unwrap().components().next().unwrap().id();
+    apply(&mut s, crate::PLACE_ASSIGNED_FOOTPRINT, json!({"component":id,"x_nm":3_000_000,"y_nm":0}));
+    let reference = pick(&mut s, 0, "pad.center", Some("1"));
+    add(&mut s, "horizontal", origin(), reference);
+    params["x_nm"] = json!(10_000_000);
+    let observer: Arc<Observe> = Arc::default();
+    s.observe_edits(Some(observer.clone()));
+    let history = s.undo.len();
+    let (_, ops) = trace(|| run(&mut s, PLACE_PART, params).unwrap());
+    // Part placement is a sheet command: its symbol and package steps and the sheet
+    // transaction each stage raw once, and only the project change prepares the outer stage.
+    assert_stage(&ops, 3, 1, 1);
+    assert_eq!(s.undo.len(), history + 1);
+    run(&mut s, update::INITIALIZE_BASELINE, json!({})).unwrap();
+    observer.0.lock().unwrap().clear();
+    let pose = s.project().unwrap().board.footprints().to_vec();
+    let history = s.undo.len();
+    let (_, ops) = trace(|| run(&mut s, SET_PART, json!({"component":id,"package":"alternate"})).unwrap());
+    assert_stage(&ops, 1, 1, 1);
+    assert_eq!(s.undo.len(), history + 1);
+    assert_eq!(observer.0.lock().unwrap()[0].command, SET_PART);
+    assert_eq!(observer.0.lock().unwrap().len(), 1);
+    assert_eq!(s.project().unwrap().board.footprints(), pose);
+    assert_eq!(run(&mut s, LIST, json!({})).unwrap()["relations"][0]["status"], "reference");
+    let (r, ops) = trace(|| run(&mut s, update::PREVIEW_UPDATE, json!({})).unwrap()["board_update_preview"].clone());
+    assert_stage(&ops, 0, 1, 0);
+    let loss = &r["relation_detail"]["losses"][0]["id"];
+    assert!(loss.is_string());
+    let (_, ops) =
+        trace(|| run(&mut s, update::APPLY_UPDATE, json!({"plan_token":r["plan_token"],"accept_loss":[loss],"confirm_remaps":[]})).unwrap());
+    assert_stage(&ops, 0, 0, 1);
+    assert_eq!(run(&mut s, LIST, json!({})).unwrap()["relations"][0]["status"], "lost");
+}
+
+/// A complete map for another footprint on a placed native part is refused with the reason, the
+/// part's selected package, instead of a mapping error (#840). The project stays unchanged.
+#[test]
+fn placed_native_part_package_change_names_its_selected_package() {
+    let mut session = fixture(true);
+    let params = placement(&session, true);
+    apply(&mut session, PLACE_PART, params);
+    let component = session.project().unwrap().components().next().unwrap().id();
+    apply(&mut session, crate::PLACE_ASSIGNED_FOOTPRINT, json!({"component":component,"x_nm":0,"y_nm":0}));
+    apply(&mut session, crate::INITIALIZE_UPDATE_BASELINE, json!({}));
+    let before = session.snapshot().unwrap();
+    let change = json!({"component":component, "library":"basic-components", "definition":"resistor-0402",
+        "definition_revision":4, "mapping":{"1":"1","2":"2"}, "expected_revision":session.revision()});
+    let error = session.apply(crate::ASSIGN_FOOTPRINT, &change).unwrap_err().to_string();
+    assert!(error.contains("selected package `0603`"), "{error}");
+    assert!(error.contains("part.set_selection"), "{error}");
+    assert!(std::sync::Arc::ptr_eq(&before, &session.snapshot().unwrap()));
 }
 
 /// Requirement edits retain the chosen MPN and expose incompatibility; choosing an unsuitable MPN is refused.
@@ -284,6 +371,29 @@ fn displayed_primary_value_survives_history_and_reopen() {
     assert_eq!(shown(&session), "4.7 kΩ");
 }
 
+/// Inspection reports the SI value drawn on the schematic symbol, the component and its board
+/// footprint next to the stored canonical value, so MCP clients can check the shown text (#844).
+#[test]
+fn inspection_reports_displayed_primary_value_beside_stored_value() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    session.execute(sources::LOAD, &json!({"source":"native-parts","documents":documents()})).unwrap();
+    let params = placement(&session, false);
+    apply(&mut session, PLACE_PART, params);
+    let (symbol, component) = {
+        let project = session.project().unwrap();
+        (project.symbols()[0].id(), project.components().next().unwrap().id())
+    };
+    apply(&mut session, crate::SET_SYMBOL_FIELDS, json!({"symbol":symbol,"reference":"R1","value":"4.7k"}));
+    apply(&mut session, crate::PLACE_ASSIGNED_FOOTPRINT, json!({"component":component,"x_nm":0,"y_nm":0}));
+    let project = session.project().unwrap();
+    let inspected = project.inspect_schematic();
+    assert_eq!((&inspected["symbols"][0]["value"], &inspected["symbols"][0]["display_value"]), (&json!("4700 Ohm"), &json!("4.7 kΩ")));
+    let part = project.components().next().unwrap().inspect();
+    assert_eq!((&part["value"], &part["display_value"]), (&json!("4700 Ohm"), &json!("4.7 kΩ")));
+    assert_eq!(project.board.footprints()[0].inspect(project)["display_value"], "4.7 kΩ");
+}
+
 /// Every mapped land participates in accepted copper connectivity, including a terminal with no wire.
 #[test]
 fn multipad_and_nc_packages_are_versioned_and_preserved_offline() {
@@ -335,10 +445,10 @@ fn multipad_and_nc_packages_are_versioned_and_preserved_offline() {
     let text = fragment.to_text().unwrap();
     assert_eq!(crate::board::clipboard::BoardFragment::from_text(&text).unwrap().to_text().unwrap(), text);
     let docs = encode_documents(project.clone()).unwrap();
-    let board_path = docs.iter().find(|(_, bytes)| String::from_utf8_lossy(bytes).contains("pcbcraft-board/17")).unwrap().0;
+    let board_path = docs.iter().find(|(_, bytes)| String::from_utf8_lossy(bytes).contains(crate::persistence::CURRENT_BOARD_FORMAT)).unwrap().0;
     assert_eq!(encode_documents(decode_documents(&docs).unwrap()).unwrap(), docs);
     let mut old = docs.clone();
-    let text = String::from_utf8(old[board_path].clone()).unwrap().replace("pcbcraft-board/17", "pcbcraft-board/16");
+    let text = String::from_utf8(old[board_path].clone()).unwrap().replace(crate::persistence::CURRENT_BOARD_FORMAT, "pcbcraft-board/16");
     old.insert(board_path.clone(), text.into_bytes());
     assert!(decode_documents(&old).is_err());
     let mut old_baseline = baseline.as_ref().clone();
@@ -414,6 +524,80 @@ fn native_part_clipboard_is_portable() {
     assert!(before.components().next().is_none());
 }
 
+/// A native destination can insert a `.pcblock` without its source catalog. Save and reopen
+/// retain the existing schematic and all new pins, fields, and package choices.
+#[test]
+fn offline_reusable_block_survives_native_save_and_reopen() {
+    use crate::{
+        clipboard::blocks::{CAPTURE, INSERT},
+        persistence::{MAX_DOCUMENT_BYTES, MAX_DOCUMENTS, MAX_DOCUMENTS_BYTES},
+    };
+
+    let mut source = fixture(false);
+    for x in [0, 25_400_000] {
+        let mut params = placement(&source, true);
+        params["x_nm"] = json!(x);
+        apply(&mut source, PLACE_PART, params);
+    }
+    let first = source.project().unwrap().symbols()[0].id();
+    let second = source.project().unwrap().symbols()[1].id();
+    apply(&mut source, crate::CONNECT_PINS, json!({"from":{"symbol":first,"terminal":"1"},"to":{"symbol":second,"terminal":"1"}}));
+    let request = json!({"name":"Native resistor pair","expected_revision":source.revision()});
+    let result = source.execute(CAPTURE, &request).unwrap();
+    let text = result["block"].as_str().unwrap();
+    assert!(text.len() <= crate::clipboard::MAX_BYTES);
+    let original = source.snapshot().unwrap();
+    let original_part = original.components().next().unwrap();
+    let original_assignment = original.package_assignments().get(&original_part.ordinal).unwrap();
+    drop(source);
+
+    let mut destination = Session::default();
+    destination.apply("project.new", &json!({"create_board":false})).unwrap();
+    for x in [0, 25_400_000] {
+        apply(&mut destination, crate::PLACE_RESISTOR, json!({"x_nm":x,"y_nm":0}));
+    }
+    let first = destination.project().unwrap().symbols()[0].id();
+    let second = destination.project().unwrap().symbols()[1].id();
+    apply(&mut destination, crate::CONNECT_PINS, json!({"from":{"symbol":first,"terminal":"1"},"to":{"symbol":second,"terminal":"1"}}));
+    let destination_docs = encode_documents(destination.snapshot().unwrap()).unwrap();
+    let mut offline = Session { libraries: Arc::new(sources::Catalog::default()), ..Session::default() };
+    offline.open_snapshot(decode_documents(&destination_docs).unwrap());
+    let before = offline.snapshot().unwrap();
+    let highest = before.allocation_high_water();
+    let old_symbols: Vec<_> = before.symbols().iter().map(|sym| (sym.id(), before.reference(sym), before.value(sym))).collect();
+    let old_wires: Vec<_> = before.wires().iter().map(|wire| wire.id()).collect();
+    apply(&mut offline, INSERT, json!({"text":text,"x_nm":0,"y_nm":25_400_000}));
+    let saved = encode_documents(offline.snapshot().unwrap()).unwrap();
+    assert!(saved.len() <= MAX_DOCUMENTS);
+    assert!(saved.values().all(|document| document.len() <= MAX_DOCUMENT_BYTES));
+    assert!(saved.values().map(Vec::len).sum::<usize>() <= MAX_DOCUMENTS_BYTES);
+    offline.open_snapshot(decode_documents(&saved).unwrap());
+    let reopened = offline.snapshot().unwrap();
+    assert_eq!(encode_documents(reopened.clone()).unwrap(), saved);
+    assert_eq!(reopened.symbols().iter().map(|sym| (sym.id(), reopened.reference(sym), reopened.value(sym))).collect::<Vec<_>>(), old_symbols);
+    assert_eq!(reopened.wires().iter().map(|wire| wire.id()).collect::<Vec<_>>(), old_wires);
+    let placed: Vec<_> = reopened.all_symbols().filter(|symbol| symbol.definition.library == "parts-demo").collect();
+    assert_eq!(placed.len(), 2);
+    let mut references = std::collections::BTreeSet::new();
+    for symbol in &placed {
+        let component = reopened.component(symbol).unwrap();
+        assert!(component.ordinal > highest);
+        assert!(references.insert(component.reference()));
+        assert!(!old_symbols.iter().any(|(_, reference, _)| reference == component.reference()));
+        assert_eq!(component.value(), original_part.value());
+        assert_eq!(component.definition, original_part.definition);
+        let part = component.part.as_ref().unwrap();
+        assert_eq!(part.package, original_part.part.as_ref().unwrap().package);
+        assert_eq!(part.manufacturer.as_ref().unwrap().mpn, "TEST-R100M-0603");
+        let assignment = &reopened.package_assignments()[&component.ordinal];
+        assert_eq!(assignment.key(), original_assignment.key());
+        assert_eq!(assignment.mapping, original_assignment.mapping);
+        assert!(reopened.assignment_definition(&assignment.key()).is_some());
+    }
+    let connectivity = reopened.electrical_connectivity();
+    assert_eq!(connectivity.net_index_for(placed[0].terminals()[0]).unwrap(), connectivity.net_index_for(placed[1].terminals()[0]).unwrap());
+}
+
 /// Native selections preserve a legacy flat layout until first-save migration, then retain every pinned record.
 #[test]
 fn native_part_selection_survives_first_save_storage_migration() {
@@ -422,12 +606,12 @@ fn native_part_selection_survives_first_save_storage_migration() {
         // Project the original command-created circuit into the supported historical flat encoding.
         let mut flat = crate::Project::clone(&crate::persistence::diagnostic_snapshot(session.snapshot().unwrap()));
         flat.layout = None;
-        let old = encode_documents(Arc::new(flat)).unwrap();
+        let old = crate::persistence::historical_documents(Arc::new(flat), "pcbcraft-project/9");
         session.open_snapshot(decode_documents(&old).unwrap());
         let params = placement(&session, true);
         apply(&mut session, PLACE_PART, params);
         let before = session.snapshot().unwrap();
-        let docs = encode_documents(before.clone()).unwrap();
+        let docs = crate::persistence::historical_documents(before.clone(), "pcbcraft-project/15");
         let migrated = crate::persistence::migrate_board_layout(docs.clone(), "electronics").unwrap();
         let reopened = decode_documents(&migrated).unwrap();
         assert_eq!(reopened.layout_root(), Some("electronics"));
@@ -454,7 +638,7 @@ fn native_part_without_package_adopts_legacy_allocation_watermark() {
     historical.layout = None;
     historical.numeric_id_high_water = None;
     Arc::make_mut(&mut historical.board).ownership = crate::board::identity::Ownership::Legacy;
-    let documents = encode_documents(Arc::new(historical)).unwrap();
+    let documents = crate::persistence::historical_documents(Arc::new(historical), "pcbcraft-project/6");
     session = Session { libraries: session.libraries.clone(), ..Default::default() };
     session.open_snapshot(decode_documents(&documents).unwrap());
     assert!(session.project().unwrap().numeric_id_high_water.is_none());

@@ -3,7 +3,7 @@ use crate::{
     authoring::publishing::{self, Publication},
     board::definition::Source,
     library::{
-        parts::{ManufacturerPart, PartDefinition, Reference},
+        parts::{CURRENT_PART_FORMAT, ManufacturerPart, ModelBinding, PartDefinition, Reference},
         sources::{Catalog, Documents, Kind, MAX_FILE_BYTES, NativeSource},
     },
 };
@@ -22,7 +22,7 @@ impl Record {
     /// Create a generic draft with an optional exact symbol; geometry can be associated later.
     pub fn new_part(symbol: impl Into<Option<Reference>>) -> Result<Self, String> {
         Ok(Self::Part(PartDefinition {
-            format: crate::library::parts::PART_FORMAT.into(),
+            format: CURRENT_PART_FORMAT.into(),
             library: "user".into(),
             id: format!("part-{}", new_identity()?),
             revision: 1,
@@ -95,20 +95,28 @@ impl Record {
             }
         }
     }
-    /// Complete validation resolves all declared packages and rejects unavailable/conflicting data.
+    /// Complete validation resolves all declared packages and bound model records, and rejects
+    /// unavailable/conflicting data. Model geometry bytes are not read.
     pub fn validate(&self, catalog: &Catalog) -> Result<(), String> {
         match self {
             Self::Part(p) => {
                 catalog.validate_part(Arc::new(p.clone()))?;
+                for (id, package) in &p.packages {
+                    if let Some(r) = package.model.as_ref().and_then(|model| model.definition()) {
+                        let key =
+                            crate::library::sources::Key { library: r.library.clone(), id: r.id.clone(), revision: r.revision, kind: Kind::Model };
+                        catalog.item(&key).map_err(|error| format!("Package {id} 3D model: {error}"))?;
+                    }
+                }
             }
             Self::Orderable(p) => p.validate_part(catalog.resolve_part(&p.part)?)?,
         }
         Ok(())
     }
-    /// Keep session drafts and the publication preview on the same lazy native envelope.
-    fn select_format(&mut self) {
+    /// Give a generic draft the format its writer uses: format 7 with a model binding, otherwise format 6.
+    fn use_current_format(&mut self) {
         if let Self::Part(part) = self {
-            part.select_format();
+            part.use_authored_format();
         }
     }
     /// A derivative retains the original record's licence and portable provenance.
@@ -117,6 +125,7 @@ impl Record {
         let reference = self.reference();
         let address = Reference { library: "user".into(), id: format!("part-{}", new_identity()?), revision: 1 };
         copy.rebind(&address);
+        copy.use_current_format();
         let source = match &mut copy {
             Self::Part(p) => &mut p.source,
             Self::Orderable(p) => &mut p.source,
@@ -151,10 +160,10 @@ impl Record {
         Ok(())
     }
 }
-/// Generate portable identities using the engine's already qualified randomness source.
+/// Generate portable identities using the engine's identity entropy source.
 fn new_identity() -> Result<uuid::Uuid, String> {
     let mut bytes = [0u8; 16];
-    getrandom::fill(&mut bytes).map_err(|e| e.to_string())?;
+    crate::id_entropy::fill(&mut bytes).map_err(|e| e.to_string())?;
     Ok(uuid::Builder::from_random_bytes(bytes).into_uuid())
 }
 /// New authored records carry original provenance rather than an invented provider address.
@@ -175,7 +184,7 @@ impl Session {
     /// Admit a bounded draft or already published record without allocating a content revision.
     pub fn new(mut record: Record, published: bool) -> Result<Self, String> {
         if !published {
-            record.select_format();
+            record.use_current_format();
         }
         record.bounded()?;
         Ok(Self { saved: published.then(|| record.clone()), record, revision: 1, undo: Vec::new(), redo: Vec::new() })
@@ -211,7 +220,10 @@ impl Session {
             }
             require_supply_range_reentry(new)?;
         }
-        record.select_format();
+        if record == self.record {
+            return Ok(());
+        }
+        record.use_current_format();
         record.bounded()?;
         if record == self.record {
             return Ok(());
@@ -270,6 +282,7 @@ impl Session {
         };
         for record in self.undo.iter_mut().chain(self.redo.iter_mut()).chain(std::iter::once(&mut self.record)) {
             record.rebind(&address);
+            record.use_current_format();
             let source = match record {
                 Record::Part(p) => &mut p.source,
                 Record::Orderable(p) => &mut p.source,
@@ -308,6 +321,16 @@ impl Prepared {
     /// Return native documents for a host to write, without claiming a completed save.
     pub fn inspect(&self) -> Value {
         json!({"record":self.published,"documents":self.documents,"saved":false})
+    }
+    /// Choose the record's file name against the destination's current contents: reuse the stem
+    /// of an earlier revision of this record, or add a suffix when another record uses the name
+    /// stem (#618). Contents, identity and validation are unchanged.
+    pub fn in_library(mut self, destination: &NativeSource) -> Result<Self, String> {
+        let reference = self.published.reference();
+        let path =
+            crate::library::file_names::path(Some(destination), self.published.kind(), &reference.id, self.published.name(), reference.revision)?;
+        self.documents = self.documents.into_values().map(|text| (path.clone(), text)).collect();
+        Ok(self)
     }
 }
 impl Publication for Prepared {
@@ -348,14 +371,15 @@ pub fn prepare_record(
     let mut published = if copy { record.copy()? } else { record.clone() };
     let next = if copy { 1 } else { latest.checked_add(1).ok_or("Library revision limit reached.")? };
     published.rebind(&Reference { library, id: published.reference().id, revision: next });
-    published.select_format();
+    published.use_current_format();
     published.validate(catalog)?;
-    let (directory, text) = match &published {
-        Record::Part(p) => ("parts", p.encode()?),
-        Record::Orderable(p) => ("manufacturer-parts", p.encode()?),
+    let text = match &published {
+        Record::Part(p) => p.encode()?,
+        Record::Orderable(p) => p.encode()?,
     };
     let reference = published.reference();
-    let documents = Documents::from([(format!("{directory}/{}-r{}.json", reference.id, reference.revision), text)]);
+    let path = crate::library::file_names::path(None, published.kind(), &reference.id, published.name(), reference.revision)?;
+    let documents = Documents::from([(path, text)]);
     let mut complete = documents.clone();
     complete.insert("library.json".into(), manifest.into());
     let source = NativeSource::load(&complete)?;
@@ -394,6 +418,7 @@ impl Record {
         if !changed {
             return Err("The part does not reference this exact earlier definition.".into());
         }
+        part.use_authored_format();
         Ok(Self::Part(part))
     }
 }
@@ -421,8 +446,16 @@ mod tests;
 #[serde(tag = "field", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ReferenceField {
     Symbol,
-    Footprint { package: String },
-    NewPackage { package: String },
+    Footprint {
+        package: String,
+    },
+    NewPackage {
+        package: String,
+    },
+    /// The 3D model bound to one package. Clearing it leaves the package unbound.
+    Model {
+        package: String,
+    },
     Category,
     Part,
 }
@@ -432,6 +465,7 @@ impl ReferenceField {
         match self {
             Self::Symbol => Kind::Symbol,
             Self::Footprint { .. } | Self::NewPackage { .. } => Kind::Footprint,
+            Self::Model { .. } => Kind::Model,
             Self::Category => Kind::Category,
             Self::Part => Kind::Part,
         }
@@ -453,12 +487,18 @@ impl Record {
             (Self::Part(p), ReferenceField::Footprint { package }) => {
                 p.packages.get(package).map(|p| Some(p.footprint.clone())).ok_or("The package no longer exists.".into())
             }
+            (Self::Part(p), ReferenceField::Model { package }) => p
+                .packages
+                .get(package)
+                .map(|p| p.model.as_ref().and_then(|model| model.definition()).cloned())
+                .ok_or("The package no longer exists.".into()),
             (Self::Orderable(p), ReferenceField::Part) => Ok(Some(p.part.clone())),
             _ => Err("This reference field does not belong to the part document.".into()),
         }
     }
     /// Validate an explicitly chosen exact definition, then clear only values owned by the
     /// changed association. Geometry/mappings are never inferred; publication validates the draft.
+    /// A package's model field may be cleared, which leaves the package unbound.
     pub fn select_reference(&self, field: &ReferenceField, reference: Option<Reference>, catalog: &Catalog) -> Result<Self, String> {
         let current = self.reference_field(field)?;
         if let Some(r) = &reference {
@@ -473,10 +513,13 @@ impl Record {
                 }
                 _ => {}
             }
-        } else if !matches!(field, ReferenceField::Category | ReferenceField::Symbol) {
+        } else if !matches!(field, ReferenceField::Category | ReferenceField::Symbol | ReferenceField::Model { .. }) {
             return Err("Choose an exact library definition.".into());
         }
-        if current == reference {
+        // A package with no body reports no reference, yet clearing it still makes the package unbound.
+        let no_body = matches!((self, field), (Self::Part(p), ReferenceField::Model { package })
+            if p.packages.get(package).is_some_and(|package| package.model == Some(ModelBinding::NoBody {})));
+        if current == reference && !no_body {
             return Ok(self.clone());
         }
         let mut candidate = self.clone();
@@ -494,7 +537,6 @@ impl Record {
                         package.unconnected_pads.clear();
                     }
                 }
-                p.select_format();
             }
             (Self::Part(p), ReferenceField::Category, r) => {
                 p.category = r.map(|definition| crate::library::parts::CategoryBinding { definition, primary_value: None });
@@ -509,6 +551,7 @@ impl Record {
                         footprint: r,
                         mapping: BTreeMap::new(),
                         unconnected_pads: Vec::new(),
+                        model: None,
                     },
                 );
             }
@@ -518,6 +561,17 @@ impl Record {
                 package.mapping.clear();
                 package.unconnected_pads.clear();
             }
+            (Self::Part(p), ReferenceField::Model { package }, reference) => {
+                let package = p.packages.get_mut(package).ok_or("The package no longer exists.")?;
+                // A new revision of the same model keeps the authored alignment; another model starts aligned at zero.
+                let alignment = match (&package.model, &reference) {
+                    (Some(ModelBinding::Library { definition, alignment }), Some(r)) if definition.library == r.library && definition.id == r.id => {
+                        *alignment
+                    }
+                    _ => None,
+                };
+                package.model = reference.map(|definition| ModelBinding::Library { definition, alignment });
+            }
             (Self::Orderable(p), ReferenceField::Part, Some(r)) => {
                 p.part = r;
                 p.package.clear();
@@ -525,6 +579,7 @@ impl Record {
             }
             _ => return Err("This reference field does not belong to the part document.".into()),
         }
+        candidate.use_current_format();
         candidate.bounded()?;
         Ok(candidate)
     }

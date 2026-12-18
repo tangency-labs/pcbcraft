@@ -1,11 +1,11 @@
 use super::*;
 use crate::{
-    ASSIGN_FOOTPRINT, CommandError, PLACE_SYMBOL, Session,
+    ASSIGN_FOOTPRINT, CONNECT_PINS, CommandError, PLACE_SYMBOL, Session,
     authoring::{
         Item as Draft, Kind as DraftKind,
         publishing::{new_library, prepare},
     },
-    library::sources::{AVAILABLE_REVISIONS, Documents, LOAD, REMOVE, symbol_digest},
+    library::sources::{APPLY_ADOPTION, AVAILABLE_REVISIONS, Documents, LOAD, PREVIEW_ADOPTION, REMOVE, symbol_digest},
     persistence::{decode_documents, encode_documents},
 };
 use std::sync::Arc;
@@ -16,6 +16,7 @@ fn symbols(last: u32) -> (Documents, Key) {
     let first = prepare(Arc::new(Draft::new(DraftKind::Symbol).unwrap()), &manifest, 0, None, false).unwrap();
     let mut draft = first.item().as_ref().clone();
     draft.name = "Later drawing".into();
+    draft.default_value = "New library default".into();
     let later = prepare(Arc::new(draft), &manifest, 1, Some(1), false).unwrap();
     let mut documents = first.documents().clone();
     // Publication reserves headroom for future edits. Source reading has no such authoring
@@ -89,6 +90,70 @@ fn available_revisions_lists_exactly_two_of_three_without_editing() {
     assert_eq!(session.inspect()["project"]["name"], "Temporary name");
     session.apply("edit.undo", &Value::Null).unwrap();
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), bytes);
+}
+
+/// Keep a selected batch in one history step; its pins and unit drawings survive offline Save.
+#[test]
+fn adoption_updates_selected_symbol_text_in_one_undo_step() {
+    let (mut session, _, mut key) = fixture(2);
+    place(&mut session, &key);
+    place(&mut session, &key);
+    key.revision = 2;
+    place(&mut session, &key);
+    let before = session.snapshot().unwrap();
+    let original = encode_documents(before.clone()).unwrap();
+    let ids: Vec<_> = before.components().take(2).map(|component| component.id()).collect();
+    let revision = session.revision();
+    let params = json!({"instances":ids,"expected_revision":revision});
+    let preview = session.execute(PREVIEW_ADOPTION, &params).unwrap();
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    assert_eq!(preview["applied"], false);
+    assert_eq!(preview["changes"].as_array().unwrap().len(), 2);
+    assert_eq!(preview["changes"][0]["fields"][0]["after"], "Later drawing");
+    assert_eq!(preview["changes"][0]["drawing_changed"], false);
+    assert_eq!(preview["changes"][0]["fields"][1]["after"], "New library default");
+    let mut apply = params;
+    apply["preview"] = preview["preview"].clone();
+    let applied = session.execute(APPLY_ADOPTION, &apply).unwrap();
+    assert_eq!(applied["changes"], preview["changes"]);
+    assert_eq!(applied["applied"], true);
+    assert_eq!(session.revision(), revision + 1);
+    let after = session.snapshot().unwrap();
+    for (old, new) in before.components().zip(after.components()) {
+        assert_eq!(old.id(), new.id());
+        assert_eq!(old.value(), new.value());
+        assert_eq!(old.reference(), new.reference());
+        assert_eq!(new.definition.revision(), 2);
+    }
+    for (old, new) in before.symbols().iter().zip(after.symbols()) {
+        assert_eq!(old.position, new.position);
+        assert_eq!(new.definition.revision(), 2);
+    }
+    let saved = encode_documents(after).unwrap();
+    let offline = decode_documents(&saved).unwrap();
+    assert!(offline.components().all(|instance| instance.definition.revision() == 2));
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), original);
+    session.apply("edit.redo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), saved);
+}
+
+/// A mixed selection with an ineligible component cannot update even its first valid member.
+#[test]
+fn adoption_refuses_entire_batch_when_any_selected_root_cannot_advance() {
+    let (mut session, _, mut key) = fixture(2);
+    place(&mut session, &key);
+    key.revision = 2;
+    place(&mut session, &key);
+    let before = session.snapshot().unwrap();
+    let ids: Vec<_> = before.components().map(|component| component.id()).collect();
+    let revision = session.revision();
+    let mut params = json!({"instances":ids,"expected_revision":revision});
+    assert!(matches!(session.execute(PREVIEW_ADOPTION, &params), Err(CommandError::InvalidParams(_))));
+    params["preview"] = json!("0".repeat(64));
+    assert!(matches!(session.execute(APPLY_ADOPTION, &params), Err(CommandError::InvalidParams(_))));
+    assert_eq!(session.revision(), revision);
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
 }
 
 /// Missing, unavailable and older-only sources are unknown, not evidence of being current;
@@ -204,6 +269,267 @@ fn pinned_part_fixture() -> (Session, Documents, Key, PartDefinition) {
         )
         .unwrap();
     (session, documents, key, part)
+}
+
+/// A text-only generic update preserves its exact symbol dependency and instance values.
+#[test]
+fn adoption_advances_generic_part_name_with_the_exact_same_dependencies() {
+    let (mut session, mut documents, _, mut part) = pinned_part_fixture();
+    part.name = "New generic title".into();
+    part.revision = 2;
+    documents.insert("parts/owned-r2.json".into(), part.encode().unwrap());
+    session.execute(LOAD, &json!({"source":"demo","documents":documents})).unwrap();
+    let before = session.snapshot().unwrap();
+    let old = before.components().next().unwrap();
+    let mut params = json!({"instances":[old.id()],"expected_revision":session.revision()});
+    let preview = session.execute(PREVIEW_ADOPTION, &params).unwrap();
+    assert_eq!(preview["changes"][0]["fields"][0]["after"], part.name);
+    params["preview"] = preview["preview"].clone();
+    session.execute(APPLY_ADOPTION, &params).unwrap();
+    let after = session.snapshot().unwrap();
+    let new = after.components().next().unwrap();
+    assert!(Arc::ptr_eq(&old.definition, &new.definition));
+    assert_eq!(old.value(), new.value());
+    assert_eq!(new.part.as_ref().unwrap().resolved.definition.revision, 2);
+}
+
+/// The example resistor with integrated pin leads, so its pins carry an appearance of their own.
+fn resistor() -> Value {
+    let raw = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/native-library/symbols/resistor.json"));
+    let mut symbol: Value = serde_json::from_str(raw).unwrap();
+    symbol["format"] = json!("pcbcraft-symbol/4");
+    for (pin, orientation) in ["right", "left"].into_iter().enumerate() {
+        symbol["terminals"][pin]["name"] = json!(["IN", "OUT"][pin]);
+        symbol["units"][0]["pins"][pin]["appearance"] = json!({"orientation":orientation,"length_nm":1_905_000,"style":"line",
+            "show_name":true,"show_number":true,"name_height_nm":1_000_000,"number_height_nm":800_000});
+    }
+    symbol
+}
+
+/// Place `count` copies of [`resistor`] at revision 2, with `edit`'s result loaded as revision 3.
+/// Returns the session and the instance IDs.
+fn redrawn(count: i64, edit: impl FnOnce(&mut Value)) -> (Session, Vec<String>) {
+    redrawn_from(|_| {}, count, edit)
+}
+
+/// Like [`redrawn`], with `prepare_first` applied to both revisions before `edit`.
+fn redrawn_from(prepare_first: impl FnOnce(&mut Value), count: i64, edit: impl FnOnce(&mut Value)) -> (Session, Vec<String>) {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    let mut first = resistor();
+    prepare_first(&mut first);
+    let mut later = first.clone();
+    later["revision"] = json!(3);
+    edit(&mut later);
+    let manifest = new_library("shape-demo", "Shape demo", "MIT OR Apache-2.0").unwrap();
+    let docs = Documents::from([
+        ("library.json".into(), manifest),
+        ("symbols/r2.json".into(), first.to_string()),
+        ("symbols/r3.json".into(), later.to_string()),
+    ]);
+    session.execute(LOAD, &json!({"source":"shape-demo","documents":docs})).unwrap();
+    let symbol = session.libraries().symbol("shape-demo", "resistor", 2).unwrap();
+    for index in 0..count {
+        session
+            .apply(
+                PLACE_SYMBOL,
+                &json!({"library":"shape-demo","definition":"resistor","definition_revision":2,
+                "definition_digest":symbol_digest(&symbol).unwrap(),"x_nm":index * 25_400_000,"y_nm":0,"expected_revision":session.revision()}),
+            )
+            .unwrap();
+    }
+    let instances = session.snapshot().unwrap().components().map(|instance| instance.id()).collect();
+    (session, instances)
+}
+
+/// Preview and apply an update for `instances`, returning the reviewed changes.
+fn adopt(session: &mut Session, instances: &[String]) -> Value {
+    let mut params = json!({"instances":instances,"expected_revision":session.revision()});
+    let preview = session.execute(PREVIEW_ADOPTION, &params).unwrap();
+    params["preview"] = preview["preview"].clone();
+    let applied = session.execute(APPLY_ADOPTION, &params).unwrap();
+    assert_eq!(applied["changes"], preview["changes"]);
+    preview["changes"].clone()
+}
+
+/// A redrawn body reaches one wired instance, in a newer symbol format: its wire, position and
+/// terminals stay, the other instance keeps its drawing, and Undo and Save restore exact bytes.
+#[test]
+fn adoption_takes_a_redrawn_symbol_and_keeps_its_wiring() {
+    let (mut session, instances) = redrawn(2, |later| {
+        later["format"] = json!("pcbcraft-symbol/8");
+        later["units"][0]["drawing"][2]["points_nm"][1][1] = json!(-2_000_000);
+    });
+    let symbols: Vec<_> = session.snapshot().unwrap().symbols().iter().map(|symbol| symbol.id()).collect();
+    session
+        .apply(
+            CONNECT_PINS,
+            &json!({"from":{"symbol":symbols[0],"terminal":"2"},"to":{"symbol":symbols[1],"terminal":"1"},"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    let before = session.snapshot().unwrap();
+    let original = encode_documents(before.clone()).unwrap();
+    let changes = adopt(&mut session, &instances[..1]);
+    assert_eq!(changes[0]["drawing_changed"], true);
+    assert_eq!(changes[0]["fields"], json!([]));
+    let after = session.snapshot().unwrap();
+    assert_eq!(after.symbols()[0].definition.revision(), 3);
+    assert_ne!(after.symbols()[0].unit_definition().drawing, before.symbols()[0].unit_definition().drawing);
+    assert_eq!(after.symbols()[0].pins(), before.symbols()[0].pins());
+    assert_eq!(after.symbols()[1], before.symbols()[1]);
+    assert_eq!(after.wires(), before.wires());
+    let (old, new) = (before.netlist().unwrap(), after.netlist().unwrap());
+    assert_eq!(new.netlist.nets, old.netlist.nets);
+    assert_eq!(new.netlist.nets.len(), 1);
+    assert_eq!(new.findings, old.findings);
+    let saved = encode_documents(after).unwrap();
+    assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), original);
+}
+
+/// Moving a pin's name text, or marking it as inverted, changes only how the pin is drawn.
+#[test]
+fn adoption_takes_a_changed_pin_appearance() {
+    let (mut session, instances) = redrawn(1, |later| {
+        later["units"][0]["pins"][0]["appearance"]["name_offset_nm"] = json!(500_000);
+        later["units"][0]["pins"][1]["appearance"]["style"] = json!("inverted");
+    });
+    assert_eq!(adopt(&mut session, &instances)[0]["drawing_changed"], true);
+    assert_eq!(session.snapshot().unwrap().symbols()[0].definition.revision(), 3);
+}
+
+/// Every placed unit of the part takes the new definition, and a pin that moves only in a later
+/// unit is still noticed, although the part's own terminal table keeps its first position.
+#[test]
+fn adoption_checks_and_updates_every_placed_unit() {
+    let second_unit = |symbol: &mut Value| {
+        let mut unit = symbol["units"][0].clone();
+        unit["id"] = json!("second");
+        unit["pins"].as_array_mut().unwrap().remove(0);
+        symbol["units"].as_array_mut().unwrap().push(unit);
+    };
+    let (mut session, instances) = redrawn_from(second_unit, 1, |later| later["units"][1]["drawing"][0]["to_nm"][0] = json!(-3_000_000));
+    session
+        .apply(
+            crate::PLACE_UNIT,
+            &json!({"component":instances[0],"unit":"second","x_nm":0,"y_nm":25_400_000,"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    assert_eq!(adopt(&mut session, &instances)[0]["drawing_changed"], true);
+    let project = session.snapshot().unwrap();
+    assert_eq!(project.symbols().len(), 2);
+    assert!(project.symbols().iter().all(|symbol| symbol.definition.revision() == 3));
+    assert_eq!(project.symbols()[1].unit_definition().unit_id(), "second");
+
+    let (mut session, instances) = redrawn_from(second_unit, 1, |later| later["units"][1]["pins"][0]["at_nm"] = json!([5_080_000, 1_270_000]));
+    let error = session.execute(PREVIEW_ADOPTION, &json!({"instances":instances,"expected_revision":session.revision()})).unwrap_err();
+    assert!(error.to_string().contains("pin 2 moves to another connection point"), "{error}");
+}
+
+/// A symbol that becomes a power symbol would name its net globally, so it is refused.
+#[test]
+fn adoption_refuses_a_changed_power_behavior() {
+    let one_pin = |symbol: &mut Value| {
+        symbol["terminals"].as_array_mut().unwrap().truncate(1);
+        symbol["terminals"][0]["electrical_type"] = json!("power_in");
+        symbol["units"][0]["pins"].as_array_mut().unwrap().truncate(1);
+    };
+    let (mut session, instances) = redrawn_from(one_pin, 1, |later| later["behavior"] = json!({"type":"power","terminal":"1"}));
+    let error = session.execute(PREVIEW_ADOPTION, &json!({"instances":instances,"expected_revision":session.revision()})).unwrap_err();
+    assert!(error.to_string().contains("the power behavior changes"), "{error}");
+}
+
+/// Two alternate functions for the first terminal, in the given order.
+fn alternates(symbol: &mut Value, names: &[&str]) {
+    symbol["format"] = json!("pcbcraft-symbol/5");
+    symbol["terminals"][0]["alternates"] = names.iter().map(|name| json!({"name":name,"electrical_type":"output"})).collect();
+}
+
+/// Alternate functions are found by name: another order is accepted and keeps the chosen one,
+/// while a missing or retyped function is refused.
+#[test]
+fn adoption_compares_alternate_functions_by_name() {
+    let (mut session, instances) = redrawn_from(|symbol| alternates(symbol, &["SDA", "TX"]), 1, |later| alternates(later, &["TX", "SDA"]));
+    let part = session.snapshot().unwrap().symbols()[0].component_id();
+    session
+        .apply(crate::pin_functions::SET, &json!({"target":{"part":part,"terminal":"1"},"function":"TX","expected_revision":session.revision()}))
+        .unwrap();
+    adopt(&mut session, &instances);
+    let project = session.snapshot().unwrap();
+    let part = project.components().next().unwrap();
+    assert_eq!(part.definition.revision(), 3);
+    assert_eq!(project.effective_pin(part, &part.definition.pins()[0]).0, Some("TX"));
+
+    let removed = |later: &mut Value| alternates(later, &["SDA"]);
+    let retyped = |later: &mut Value| later["terminals"][0]["alternates"][1]["electrical_type"] = json!("input");
+    for edit in [&removed as &dyn Fn(&mut Value), &retyped] {
+        let (mut session, instances) = redrawn_from(|symbol| alternates(symbol, &["SDA", "TX"]), 1, edit);
+        let error = session.execute(PREVIEW_ADOPTION, &json!({"instances":instances,"expected_revision":session.revision()})).unwrap_err();
+        assert!(error.to_string().contains("pin 1 changes its alternate functions"), "{error}");
+    }
+}
+
+/// Anything a wire, the netlist or ERC relies on is refused with its reason, and so is metadata
+/// outside this update. Neither leaves a partial edit.
+#[test]
+fn adoption_refuses_changed_connections_and_metadata() {
+    type Edit = fn(&mut Value);
+    let cases: [(&str, Edit); 9] = [
+        ("pin 1 moves to another connection point", |later| later["units"][0]["pins"][0]["at_nm"] = json!([-5_080_000, 1_270_000])),
+        ("pin 2 changes its electrical type", |later| later["terminals"][1]["electrical_type"] = json!("output")),
+        ("pin 1 changes its alternate functions", |later| {
+            later["format"] = json!("pcbcraft-symbol/5");
+            later["terminals"][0]["alternates"] = json!([{"name":"CLK","electrical_type":"input"}]);
+        }),
+        ("pins are added, removed, renumbered or reordered", |later| {
+            later["terminals"].as_array_mut().unwrap().push(json!({"id":"3","electrical_type":"passive"}));
+            let mut pin = later["units"][0]["pins"][0].clone();
+            pin["terminal"] = json!("3");
+            pin["at_nm"] = json!([-5_080_000, 2_540_000]);
+            later["units"][0]["pins"].as_array_mut().unwrap().push(pin);
+        }),
+        ("units are added, removed, renamed or reordered", |later| later["units"][0]["id"] = json!("other")),
+        ("changes pin names;", |later| later["terminals"][0]["name"] = json!("A")),
+        ("changes the reference prefix;", |later| later["reference_prefix"] = json!("X")),
+        ("changes the simulation model;", |later| {
+            later["format"] = json!("pcbcraft-symbol/10");
+            later["simulation"] = json!({"model":"resistor","terminals":["1","2"]});
+        }),
+        ("changes the attribution;", |later| {
+            later["format"] = json!("pcbcraft-symbol/9");
+            later["source"] = json!({"kind":"datasheet","reference":"example","locator":"page 2"});
+        }),
+    ];
+    for (reason, edit) in cases {
+        let (mut session, instances) = redrawn(1, edit);
+        let before = session.snapshot().unwrap();
+        let error = session.execute(PREVIEW_ADOPTION, &json!({"instances":instances,"expected_revision":session.revision()})).unwrap_err();
+        assert!(error.to_string().contains(reason), "{reason}: {error}");
+        assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    }
+}
+
+/// A project opened from an older file format, which cannot hold this symbol format itself,
+/// still saves and reopens after taking the redrawn symbol.
+#[test]
+fn adoption_of_a_newer_symbol_format_survives_saving_a_legacy_project() {
+    let (session, instances) = redrawn(1, |later| {
+        later["format"] = json!("pcbcraft-symbol/8");
+        later["units"][0]["drawing"][0]["to_nm"][0] = json!(-3_000_000);
+    });
+    let mut historical = Project::clone(&crate::persistence::diagnostic_snapshot(session.snapshot().unwrap()));
+    historical.layout = None;
+    historical.numeric_id_high_water = None;
+    Arc::make_mut(&mut historical.board).ownership = crate::board::identity::Ownership::Legacy;
+    let documents = crate::persistence::historical_documents(Arc::new(historical), "pcbcraft-project/6");
+    let mut session = Session { libraries: session.libraries.clone(), ..Default::default() };
+    session.open_snapshot(decode_documents(&documents).unwrap());
+    assert!(session.project().unwrap().layout.is_none());
+    adopt(&mut session, &instances);
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    let reopened = decode_documents(&saved).unwrap();
+    assert_eq!(reopened.symbols()[0].definition.revision(), 3);
 }
 
 /// A replacement can resolve normally in the catalog but conflict with a saved dependency.
@@ -499,4 +825,201 @@ fn available_revisions_validates_command_inputs_and_empty_projects() {
     let report = session.execute(AVAILABLE_REVISIONS, &Value::Null).unwrap();
     assert_eq!(report["instances"], json!([]));
     assert_eq!(report["outdated_instances"], json!([]));
+}
+
+/// A real confirmation goes stale when a newer candidate loads at the same project revision:
+/// Apply refuses it and leaves the snapshot, its saved bytes and both history directions alone.
+#[test]
+fn adoption_refuses_a_real_preview_after_a_newer_candidate_loads() {
+    let (mut session, documents, key) = fixture(2);
+    place(&mut session, &key);
+    let before = session.snapshot().unwrap();
+    let bytes = encode_documents(before.clone()).unwrap();
+    let instance = before.components().next().unwrap().id();
+    let revision = session.revision();
+    let mut params = json!({"instances":[instance],"expected_revision":revision});
+    let preview = session.execute(PREVIEW_ADOPTION, &params).unwrap();
+    assert_eq!(preview["changes"][0]["to"]["revision"], 2);
+    // Reload the same source with a third revision: the project revision does not move.
+    let mut newer = documents.clone();
+    let mut third: Value = serde_json::from_str(&newer["symbols/later-r2.json"]).unwrap();
+    third["revision"] = json!(3);
+    third["name"] = json!("Third drawing");
+    newer.insert("symbols/later-r3.json".into(), third.to_string());
+    session.execute(LOAD, &json!({"source":"demo","documents":newer})).unwrap();
+    assert_eq!(session.revision(), revision);
+    let (undo, redo) = (session.undo.len(), session.redo.len());
+    params["preview"] = preview["preview"].clone();
+    let error = session.execute(APPLY_ADOPTION, &params).unwrap_err();
+    assert!(matches!(error, CommandError::InvalidParams(_)));
+    assert!(error.to_string().contains("no longer matches the reviewed changes"), "{error}");
+    assert_eq!(session.revision(), revision);
+    assert_eq!((session.undo.len(), session.redo.len()), (undo, redo));
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), bytes);
+    params.as_object_mut().unwrap().remove("preview");
+    let fresh = session.execute(PREVIEW_ADOPTION, &params).unwrap();
+    assert_eq!(fresh["changes"][0]["to"]["revision"], 3);
+    assert_ne!(fresh["preview"], preview["preview"]);
+}
+
+/// Adopting one of two instances leaves the other on its original revision, also after Save,
+/// reopen and a fresh query; Undo restores both.
+#[test]
+fn adoption_of_one_instance_keeps_the_other_on_its_original_revision() {
+    let (mut session, _, key) = fixture(2);
+    place(&mut session, &key);
+    place(&mut session, &key);
+    let before = session.snapshot().unwrap();
+    let original = encode_documents(before.clone()).unwrap();
+    let ids: Vec<_> = before.components().map(|component| component.id()).collect();
+    let mut params = json!({"instances":[ids[0]],"expected_revision":session.revision()});
+    let preview = session.execute(PREVIEW_ADOPTION, &params).unwrap();
+    assert_eq!(preview["changes"].as_array().unwrap().len(), 1);
+    params["preview"] = preview["preview"].clone();
+    session.execute(APPLY_ADOPTION, &params).unwrap();
+    let revisions = |project: &Project| project.components().map(|component| component.definition.revision()).collect::<Vec<_>>();
+    assert_eq!(revisions(&session.snapshot().unwrap()), [2, 1]);
+    let report = session.execute(AVAILABLE_REVISIONS, &json!({})).unwrap();
+    assert_eq!(report["outdated_instances"], json!([ids[1]]));
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    let mut reopened = Session::default();
+    reopened.open_snapshot(decode_documents(&saved).unwrap());
+    assert_eq!(revisions(&reopened.snapshot().unwrap()), [2, 1]);
+    assert_eq!(encode_documents(reopened.snapshot().unwrap()).unwrap(), saved);
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), original);
+}
+
+/// Any part change beyond its name, here a newer exact symbol dependency, is refused whole.
+#[test]
+fn adoption_refuses_a_generic_part_whose_dependencies_change() {
+    let (mut session, mut documents, key, mut part) = pinned_part_fixture();
+    part.revision = 2;
+    part.symbol = Some(Reference { library: key.library.clone(), id: key.id.clone(), revision: 2 });
+    documents.insert("parts/owned-r2.json".into(), part.encode().unwrap());
+    session.execute(LOAD, &json!({"source":"demo","documents":documents})).unwrap();
+    let before = session.snapshot().unwrap();
+    let instance = before.components().next().unwrap().id();
+    let report = session.execute(AVAILABLE_REVISIONS, &json!({})).unwrap();
+    assert_eq!(report["outdated_instances"], json!([instance]));
+    let error = session.execute(PREVIEW_ADOPTION, &json!({"instances":[instance],"expected_revision":session.revision()})).unwrap_err();
+    assert!(error.to_string().contains("changes part semantics or exact dependencies"), "{error}");
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+}
+
+/// An orderable selection pins the old generic part, so even a name-only update is refused.
+#[test]
+fn adoption_refuses_an_instance_with_a_manufacturer_selection() {
+    use crate::{
+        library::sources::{manufacturer_digest, part_digest},
+        part_instances::PLACE_PART,
+    };
+    let mut documents: Documents = [
+        ("library.json", include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/native-parts/library.json"))),
+        ("symbols/resistor.json", include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/native-parts/symbols/resistor.json"))),
+        (
+            "footprints/resistor-0603.json",
+            include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/native-parts/footprints/resistor-0603.json")),
+        ),
+        ("categories/resistor.json", include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/native-parts/categories/resistor.json"))),
+        ("parts/resistor.json", include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/native-parts/parts/resistor.json"))),
+        (
+            "manufacturer-parts/test-resistor-100m.json",
+            include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/native-parts/manufacturer-parts/test-resistor-100m.json")),
+        ),
+    ]
+    .into_iter()
+    .map(|(path, text)| (path.into(), text.into()))
+    .collect();
+    let mut part: Value = serde_json::from_str(&documents["parts/resistor.json"]).unwrap();
+    part["fixed_parameters"] = json!({"pcbcraft:resistance":{"type":"quantity","value":"0.1","unit":"Ohm"}});
+    documents.insert("parts/resistor.json".into(), part.to_string());
+    part["revision"] = json!(2);
+    part["name"] = json!("Renamed generic resistor");
+    documents.insert("parts/resistor-r2.json".into(), part.to_string());
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    session.execute(LOAD, &json!({"source":"native-parts","documents":documents})).unwrap();
+    let reference = Reference { library: "parts-demo".into(), id: "resistor".into(), revision: 1 };
+    let digest = part_digest(session.libraries().resolve_part(&reference).unwrap());
+    let record = session.libraries().manufacturers_for(&reference).pop().unwrap();
+    session
+        .apply(
+            PLACE_PART,
+            &json!({"library":"parts-demo","definition":"resistor","definition_revision":1,"definition_digest":digest,
+        "manufacturer":record.reference(),"manufacturer_digest":manufacturer_digest(&record),"x_nm":0,"y_nm":0,
+        "expected_revision":session.revision()}),
+        )
+        .unwrap();
+    let before = session.snapshot().unwrap();
+    let instance = before.components().next().unwrap();
+    assert!(instance.part.as_ref().unwrap().manufacturer.is_some());
+    let instance = instance.id();
+    let report = session.execute(AVAILABLE_REVISIONS, &json!({})).unwrap();
+    assert_eq!(report["outdated_instances"], json!([instance]));
+    let error = session.execute(PREVIEW_ADOPTION, &json!({"instances":[instance],"expected_revision":session.revision()})).unwrap_err();
+    assert!(error.to_string().contains("orderable selection names the old exact generic part revision"), "{error}");
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+}
+
+/// Preview is a read: a read-only session gets the same changes, while Apply stays out of scope.
+#[test]
+fn read_only_sessions_preview_adoption_but_cannot_apply() {
+    let (mut session, documents, key) = fixture(2);
+    place(&mut session, &key);
+    let project = session.snapshot().unwrap();
+    let instance = project.components().next().unwrap().id();
+    let expected = session.execute(PREVIEW_ADOPTION, &json!({"instances":[instance],"expected_revision":session.revision()})).unwrap();
+    let mut reader = Session::with_scope(crate::SessionScope::ReadOnly);
+    reader.open_snapshot(project.clone());
+    reader.install_library_source("demo", Arc::new(crate::library::sources::NativeSource::load(&documents).unwrap())).unwrap();
+    let mut params = json!({"instances":[instance],"expected_revision":reader.revision()});
+    let preview = reader.execute(PREVIEW_ADOPTION, &params).unwrap();
+    assert_eq!(preview["changes"], expected["changes"]);
+    assert_eq!(reader.apply(PREVIEW_ADOPTION, &params).unwrap(), reader.revision());
+    params["preview"] = preview["preview"].clone();
+    let error = reader.execute(APPLY_ADOPTION, &params).unwrap_err();
+    assert_eq!(error.code(), crate::error_codes::ErrorCode::OutOfScope, "{error}");
+    assert!(Arc::ptr_eq(&project, &reader.snapshot().unwrap()));
+}
+
+#[test]
+fn local_edits_do_not_supply_a_removed_native_source_or_take_external_part_revisions() {
+    let (mut session, _, key) = fixture(2);
+    let project = crate::kicad_import::import(
+        r#"(kicad_sch (version 20231120)
+        (lib_symbols (symbol "Test:R" (property "Reference" "R") (property "Value" "R")
+            (symbol "R_1_1" (pin passive line (at -2.54 0 0) (length 1.27) (name "~") (number "1")))))
+        (symbol (lib_id "Test:R") (at 20 20 0) (unit 1) (property "Reference" "R1")))"#,
+        "Mixed",
+    )
+    .unwrap()
+    .project;
+    session.open_snapshot(project.clone());
+    place(&mut session, &key);
+    session.execute(REMOVE, &json!({"source":"demo"})).unwrap();
+    let imported = Inventory::from_project(&project).unwrap();
+    let symbol = &imported.entries().next().unwrap().item.key;
+    let draft =
+        crate::part_authoring::Record::new_part(Reference { library: symbol.library.clone(), id: symbol.id.clone(), revision: symbol.revision })
+            .unwrap();
+    let local = session.save_import_item(project.id(), session.revision(), None, Kind::Part, serde_json::to_value(draft).unwrap()).unwrap();
+    let report = session.execute(AVAILABLE_REVISIONS, &json!({})).unwrap();
+    let native = report["instances"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|row| row["items"].as_array().unwrap())
+        .find(|item| item["pinned"]["library"] == key.library)
+        .unwrap();
+    assert_eq!(native["status"], "Source unavailable");
+    assert!(native["latest"].is_null());
+
+    let saved = session.snapshot().unwrap();
+    let pins = Inventory::from_project(&saved).unwrap();
+    let registered = Catalog::default();
+    let mut overlay = saved.library_updates(&registered).unwrap().into_owned();
+    overlay.index.insert(Key { revision: 3, ..local.clone() }, ("external".into(), 0));
+    assert_eq!(pins.latest_key(&local, &overlay), Some(&local));
 }
