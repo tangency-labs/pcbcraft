@@ -902,9 +902,13 @@ fn build_stroke_band(points: &[Pos2], r: f32, closed: bool, fill: Color32) -> St
         let mut end_cap_arc = Vec::with_capacity(CAP_STEPS + 1);
         let d_end = legs[leg_count - 1].0;
         let a_end = (-vec2(-d_end.y, d_end.x)).angle();
-        end_cap_arc.push(*minus.last().unwrap());
+        if let Some(&last) = minus.last() {
+            end_cap_arc.push(last);
+        }
         push_arc(&mut end_cap_arc, points[n - 1], a_end, std::f32::consts::PI, r);
-        end_cap_arc.push(*plus.last().unwrap());
+        if let Some(&last) = plus.last() {
+            end_cap_arc.push(last);
+        }
         add_fan(&mut mesh, points[n - 1], &end_cap_arc);
 
         let mut start_cap_arc = Vec::with_capacity(CAP_STEPS + 1);
