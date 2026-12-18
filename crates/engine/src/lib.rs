@@ -336,6 +336,14 @@ enum ParamKind {
     FanoutPads,
     /// Which way a fan-out via may leave its pad.
     FanoutDirection,
+    /// Text to find on schematic sheets: one line, not empty.
+    FindText,
+    /// Text put in place of found text: one line, possibly empty.
+    ReplacementText,
+    /// Kinds of schematic text to search.
+    TextKinds,
+    /// Texts a replacement is limited to.
+    TextAddresses,
     /// Pins of one symbol to label, each with an optional name.
     LabelPins,
     /// Local, global or hierarchical labels for `schematic.label_pins`.
@@ -1160,6 +1168,10 @@ impl ParamKind {
             Self::PadAddress => board::track::pad_address_schema(),
             Self::FanoutPads => board::track::fanout::pads_schema(),
             Self::FanoutDirection => board::track::fanout::direction_schema(),
+            Self::FindText => schematic::replace_text::text_schema(false),
+            Self::ReplacementText => schematic::replace_text::text_schema(true),
+            Self::TextKinds => schematic::replace_text::kinds_schema(),
+            Self::TextAddresses => schematic::replace_text::items_schema(),
             Self::FanoutNets => board::track::fanout::nets_schema(board::track::fanout::MAX_NET_FILTER),
             Self::TestPointNets => board::track::fanout::nets_schema(board::test_points::choose::MAX_NETS),
             Self::LabelPins => schematic::label_pins::pins_schema(),
@@ -2164,6 +2176,10 @@ impl ParamKind {
             Self::FanoutPads => board::track::fanout::validate_pads(value),
             Self::SidewaysSteps => board::track::validate_sideways_steps(value),
             Self::FanoutDirection => board::track::fanout::validate_direction(value),
+            Self::FindText => schematic::replace_text::validate_text(value, false),
+            Self::ReplacementText => schematic::replace_text::validate_text(value, true),
+            Self::TextKinds => schematic::replace_text::validate_kinds(value),
+            Self::TextAddresses => schematic::replace_text::validate_items(value),
             Self::LabelPins => schematic::label_pins::validate_pins(value),
             Self::LabelPinStyle if serde_json::from_value::<schematic::label_pins::Kind>(value.clone()).is_ok() => Ok(()),
             Self::LabelPinStyle => Err("must be local, global or hierarchical"),
@@ -4202,6 +4218,37 @@ const CATALOG: &[Command] = &[
         title: "Mirror Selected Items",
         summary: "Mirror the selection across a horizontal or vertical axis. Reflects symbols, named-net anchors and wire routes about the selection center and snaps the axis so grid points stay on the grid. Symbols compose the reflection with their rotation; attached wires follow their pins. Nets the mirror splits, joins or renames are reported. One undoable edit.",
         params: &[TRANSFORMED_ITEMS, MIRROR_AXIS, EXPECTED_REVISION, SCHEMATIC_MOVE_DRY_RUN],
+    },
+    Command {
+        id: schematic::replace_text::REPLACE_TEXT,
+        title: "Find and Replace Text",
+        summary: "Replace text in net labels, hierarchical labels and their sheet pins, text notes, part values and component fields, on every sheet or a chosen one. The reply lists each change with its sheet, old and new text, and the nets that the new names join or split. dry_run gives the same list without editing. One text that cannot take its new content refuses the whole edit. One undoable edit.",
+        params: &[
+            Param { required: true, name: "find", summary: "Text to find", kind: ParamKind::FindText },
+            Param {
+                required: true,
+                name: "replace",
+                summary: "Text to put in its place; empty removes the found text",
+                kind: ParamKind::ReplacementText,
+            },
+            Param {
+                required: false,
+                name: "kinds",
+                summary: "Any of net_labels, hierarchical_labels, notes and fields; omitted searches all. A hierarchical label is also its sheet symbol's pin",
+                kind: ParamKind::TextKinds,
+            },
+            Param { required: false, name: "match_case", summary: "Match upper and lower case exactly, the default", kind: ParamKind::Flag },
+            Param { required: false, name: "whole", summary: "Match only texts that equal `find` from end to end", kind: ParamKind::Flag },
+            Param { required: false, name: "sheet", summary: "Search only this sheet UUID; omitted searches every sheet", kind: ParamKind::SheetId },
+            Param {
+                required: false,
+                name: "items",
+                summary: "Change only these texts, each {id, field}, as listed by a dry run. A part without field stands for all its fields",
+                kind: ParamKind::TextAddresses,
+            },
+            Param { required: false, name: "dry_run", summary: "List the changes without editing the project or history", kind: ParamKind::Flag },
+            EXPECTED_REVISION,
+        ],
     },
     Command {
         id: schematic::label_pins::LABEL_PINS,
@@ -8687,6 +8734,7 @@ impl Session {
             | SLICE_WIRE
             | JOIN_WIRES
             | schematic::place_fields::PLACE_FIELDS
+            | schematic::replace_text::REPLACE_TEXT
             | schematic::label_pins::LABEL_PINS
             | wire::route::ROUTE_WIRE
             | BREAK_WIRE
@@ -8960,6 +9008,9 @@ impl Session {
         }
         if id == part_instances::SET_FIELDS {
             return self.set_part_fields(params);
+        }
+        if id == schematic::replace_text::REPLACE_TEXT {
+            return self.replace_text(params);
         }
         if id == part_instances::INSPECT_FIELDS {
             self.validate_project_command(id, params)?;
@@ -9703,6 +9754,10 @@ impl Session {
             self.set_part_fields(params)?;
             return Ok(self.revision);
         }
+        if id == schematic::replace_text::REPLACE_TEXT {
+            self.replace_text(params)?;
+            return Ok(self.revision);
+        }
         if id == JOIN_WIRES {
             self.join_wires(params)?;
             return Ok(self.revision);
@@ -10220,6 +10275,7 @@ impl Session {
                 | SLICE_WIRE
                 | JOIN_WIRES
                 | schematic::place_fields::PLACE_FIELDS
+                | schematic::replace_text::REPLACE_TEXT
                 | schematic::label_pins::LABEL_PINS
                 | wire::route::ROUTE_WIRE
                 | BREAK_WIRE
