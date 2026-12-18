@@ -6861,6 +6861,12 @@ evaluates one width or gap trial; returns one status, the method block, the cove
         params: &[BOARD],
     },
     Command {
+        id: board::easyeda_export::EXPORT_EASYEDA_PRO,
+        title: "Export EasyEDA Pro board",
+        summary: "Generate an EasyEDA Pro .epru row database of the board: outline, copper layers, top-side placed footprints with their pads and pad nets, tracks and vias. Content the file leaves out, such as artwork, zones and stackup thicknesses, is listed in findings; footprints or pads it cannot express exactly refuse the export. Edits nothing; execute returns the file's name and text.",
+        params: &[BOARD],
+    },
+    Command {
         id: board::fabrication::ipc2581::EXPORT_IPC2581,
         title: "Export IPC-2581",
         summary: "Generate the board as one IPC-2581 revision C XML file: layers, stackup, copper, mask, paste, legend, holes, nets, placements and the bill of materials of Base or one assembly variant. Refused when the Gerber files or the BOM would be. Renamed objects and content the file leaves out are listed in findings. Edits nothing; execute returns the file's name and text.",
@@ -8654,6 +8660,7 @@ impl Session {
             | board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING
             | netlist::EXPORT_BOARD_NETLIST
             | board::specctra::EXPORT_SPECCTRA_DSN
+            | board::easyeda_export::EXPORT_EASYEDA_PRO
             | board::fabrication::ipc2581::EXPORT_IPC2581
             | board::fabrication::review::connectivity::CHECK_CONNECTIVITY
             | ADD_TRACKS
@@ -9130,6 +9137,10 @@ impl Session {
         if id == board::specctra::EXPORT_SPECCTRA_DSN {
             self.validate_project_command(id, params)?;
             return self.specctra_dsn_report(params);
+        }
+        if id == board::easyeda_export::EXPORT_EASYEDA_PRO {
+            self.validate_project_command(id, params)?;
+            return self.easyeda_pro_report(params);
         }
         if id == board::fabrication::ipc2581::EXPORT_IPC2581 {
             self.validate_project_command(id, params)?;
@@ -9948,6 +9959,7 @@ impl Session {
                     | EXPORT_ASSEMBLY
                     | board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING
                     | board::specctra::EXPORT_SPECCTRA_DSN
+                    | board::easyeda_export::EXPORT_EASYEDA_PRO
                     | board::fabrication::ipc2581::EXPORT_IPC2581
                     | PREVIEW_REFERENCE_RENAME
                     | board::reference_check::CHECK
@@ -10065,6 +10077,7 @@ impl Session {
                 | board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING
                 | netlist::EXPORT_BOARD_NETLIST
                 | board::specctra::EXPORT_SPECCTRA_DSN
+                | board::easyeda_export::EXPORT_EASYEDA_PRO
                 | board::fabrication::ipc2581::EXPORT_IPC2581
                 | board::fabrication::review::connectivity::CHECK_CONNECTIVITY
                 | ADD_TRACKS
@@ -10712,6 +10725,9 @@ impl Session {
             }
             board::specctra::EXPORT_SPECCTRA_DSN => {
                 self.specctra_dsn_report(params)?;
+            }
+            board::easyeda_export::EXPORT_EASYEDA_PRO => {
+                self.easyeda_pro_report(params)?;
             }
             board::fabrication::ipc2581::EXPORT_IPC2581 => {
                 self.ipc2581_report(params)?;
