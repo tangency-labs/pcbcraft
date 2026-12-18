@@ -1266,6 +1266,7 @@ impl CopperEditJob {
         if !matches!(
             self.command,
             ADD_TRACKS
+                | PLAN_EDGE_ROUTE
                 | ADD_VIA
                 | ADD_VIA_ARRAY
                 | MOVE_TRACKS

@@ -170,6 +170,32 @@ fn straight_edge_route_preserves_gap_with_drc_and_one_undo() {
 }
 
 #[test]
+fn edge_route_checks_existing_circular_copper_without_editing_it() {
+    // The proposed centerline is at -19.4 mm. The nearer arc leaves only 50 µm between copper edges.
+    for start_y in [-12_000_000, -19_150_000] {
+        let (mut session, mut params) = fixture();
+        let arc = json!({"id":Uuid::from_u128(0xa11c),"layer":params["layer"],"width_nm":200_000,"direction":"clockwise",
+            "start":p(-5_000_000,start_y),"center":p(-5_000_000,start_y+1_000_000),"end":p(-4_000_000,start_y+1_000_000)});
+        let request = json!({"board":params["board"],"arcs":[arc],"expected_revision":session.revision()});
+        session.apply(crate::board::arc::SET_ARCS, &request).unwrap();
+        params["expected_revision"] = json!(session.revision());
+        let arcs = view(&session).arc_tracks().to_vec();
+        let before = session.snapshot().unwrap();
+        let state = (session.revision(), session.undo.len(), session.redo.len());
+        let result = session.execute(PLAN, &params);
+        assert!(std::sync::Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+        assert_eq!((session.revision(), session.undo.len(), session.redo.len()), state);
+        if start_y == -19_150_000 {
+            assert!(matches!(result, Err(CommandError::InvalidParams(msg)) if msg.contains("copper clearance")));
+        } else {
+            session.apply(ADD_TRACKS, &result.unwrap()["edge_route_plan"]["placement"]).unwrap();
+            assert_eq!(view(&session).tracks().len(), 1);
+            assert_eq!(view(&session).arc_tracks(), arcs);
+        }
+    }
+}
+
+#[test]
 fn edge_route_refuses_wrong_side_short_gap_and_obstacle() {
     let (mut session, params) = fixture();
     for (name, value) in [("side", json!("right")), ("offset_nm", json!(0)), ("from", json!(p(-10_000_000, -20_000_001))), ("edge_index", json!(4))] {
