@@ -118,6 +118,7 @@ pub(crate) enum Action {
         template: Option<TemplateRef>,
     },
     UpdatePcb,
+    RenumberReferences,
 }
 
 impl Action {
@@ -136,7 +137,8 @@ impl Action {
             | Self::ManageSheet { .. }
             | Self::SetPage { .. }
             | Self::SetTemplate { .. }
-            | Self::UpdatePcb => None,
+            | Self::UpdatePcb
+            | Self::RenumberReferences => None,
         }
     }
 
@@ -152,7 +154,12 @@ impl Action {
             Self::Footprint { board, .. } | Self::HighlightNet { board, .. } | Self::ActivateLayer { board, .. } => {
                 Some(DocumentTarget::Board(*board))
             }
-            Self::CloseProject | Self::ManageSheet { .. } | Self::SetPage { .. } | Self::SetTemplate { .. } | Self::UpdatePcb => None,
+            Self::CloseProject
+            | Self::ManageSheet { .. }
+            | Self::SetPage { .. }
+            | Self::SetTemplate { .. }
+            | Self::UpdatePcb
+            | Self::RenumberReferences => None,
         }
     }
 
@@ -810,6 +817,14 @@ impl Tree<'_> {
                     && MenuItem::new("Update PCB from schematic…").tool_icon(ToolIcon::Sync).named(&format!("{menu}:update_pcb")).show(ui)
                 {
                     self.picked = Some(Action::UpdatePcb);
+                }
+                if matches!(node, Node::Board(_))
+                    && MenuItem::new("Renumber by position…")
+                        .tool_icon(ToolIcon::Annotate)
+                        .named(&format!("{menu}:renumber_references"))
+                        .show(ui)
+                {
+                    self.picked = Some(Action::RenumberReferences);
                 }
                 if matches!(node, Node::Sheets | Node::Sheet(_))
                     && MenuItem::new("New Sheet…")

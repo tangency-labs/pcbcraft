@@ -382,6 +382,10 @@ const DISMISS_OPENERS: &[(&str, Opener)] = &[
         let app = h.state_mut();
         app.begin_board_update(app.views.active.id()).unwrap();
     }),
+    ("board_renumber", |h| {
+        let app = h.state_mut();
+        app.begin_board_renumber(app.views.active.id()).unwrap();
+    }),
     // Last: Board setup opens from the PCB workspace, so this leaves the view on the board.
     ("board_setup", |h| {
         let app = h.state_mut();

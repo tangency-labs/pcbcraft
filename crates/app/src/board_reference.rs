@@ -33,15 +33,12 @@ struct Edit {
     stroke: String,
     unit: Unit,
     dirty: bool,
-    batch: Option<serde_json::Value>,
     rename: Option<String>,
     rename_preview: Option<String>,
     error: Option<String>,
 }
 
 pub(super) enum Action {
-    PreviewBatch { source: ViewInput },
-    ApplyBatch { source: ViewInput, token: String },
     Appearance { source: ViewInput, footprint: String, appearance: Option<Text>, offset: Point },
     Rename { source: ViewInput, component: String, reference: String },
     PreviewRename { source: ViewInput, footprint: String, reference: String },
@@ -61,7 +58,6 @@ impl Edit {
             stroke: units::edit_label(footprint.reference_appearance.size.stroke_width_nm, unit),
             unit,
             dirty: false,
-            batch: None,
             rename: None,
             rename_preview: None,
             error: None,
@@ -132,9 +128,8 @@ impl State {
         enabled: bool,
         body_height: f32,
     ) -> Option<Action> {
-        let replace = self.draft.as_ref().is_none_or(|edit| {
-            edit.footprint != footprint.id || (edit.source != source && !edit.dirty && edit.rename.is_none() && edit.batch.is_none())
-        });
+        let replace =
+            self.draft.as_ref().is_none_or(|edit| edit.footprint != footprint.id || (edit.source != source && !edit.dirty && edit.rename.is_none()));
         if replace {
             self.draft = Some(Edit::new(footprint, source, unit));
         }
@@ -145,7 +140,6 @@ impl State {
             ui.label(footprint.reference.as_ref());
             if !edit.component.is_empty()
                 && edit.rename.is_none()
-                && edit.batch.is_none()
                 && ui
                     .add_enabled(enabled && !edit.dirty && edit.source == source, egui::Button::new("Rename…").small())
                     .on_hover_text("Rename the component in the schematic, PCB and outputs. Apply or reset pending silkscreen edits first.")
@@ -193,33 +187,6 @@ impl State {
                     }
                 })
                 .inner;
-        }
-        if let Some(batch) = &edit.batch {
-            let rows = batch["changes"].as_array()?;
-            ui.strong(format!("{} reference changes", rows.len()));
-            egui::ScrollArea::vertical().id_salt("batch_review").max_height(body_height * 0.6).show(ui, |ui| {
-                for row in rows {
-                    ui.label(format!("{} → {}", row["before"].as_str().unwrap_or_default(), row["after"].as_str().unwrap_or_default()));
-                    ui.label(format!("{} · {}", row["part_instance"].as_str().unwrap_or_default(), row["footprint"].as_str().unwrap_or_default()));
-                    for object in row["symbols"].as_array().into_iter().flatten() {
-                        ui.label(format!("{} · {}", object["sheet"].as_str().unwrap_or_default(), object["symbol"].as_str().unwrap_or_default()));
-                    }
-                }
-            });
-            if ui.add_enabled(enabled && !rows.is_empty(), egui::Button::new("Apply renumbering")).clicked() {
-                return Some(Action::ApplyBatch { source, token: batch["token"].as_str()?.to_owned() });
-            }
-            if ui.button("Cancel renumbering").clicked() {
-                edit.batch = None;
-                edit.error = None;
-            }
-            if let Some(error) = &edit.error {
-                ui.label(error);
-            }
-            return None;
-        }
-        if ui.add_enabled(enabled && !edit.dirty, egui::Button::new("Renumber by position…")).clicked() {
-            return Some(Action::PreviewBatch { source });
         }
         let mut action = None;
         ui.add_enabled_ui(enabled, |ui| {
@@ -344,35 +311,13 @@ impl PcbApp {
     /// Validate form authority before running an appearance edit, rename or read-only preview.
     pub(super) fn apply_reference_action(&mut self, action: Action) {
         let source = match &action {
-            Action::PreviewBatch { source }
-            | Action::ApplyBatch { source, .. }
-            | Action::Appearance { source, .. }
-            | Action::Rename { source, .. }
-            | Action::PreviewRename { source, .. } => *source,
+            Action::Appearance { source, .. } | Action::Rename { source, .. } | Action::PreviewRename { source, .. } => *source,
         };
         if !self.views.active.accepts(source, &self.session) {
             self.views.active.board.reference.completed(Some("View or board changed; reload properties to continue.".into()));
             return;
         }
         match action {
-            Action::PreviewBatch { .. } => {
-                let Some(target) = self.views.active.board.target else { return };
-                let result = self
-                    .session
-                    .execute(pcbcraft_engine::PREVIEW_REFERENCE_RENUMBER, &json!({"board":target.board,"expected_revision":source.revision}));
-                if let Some(edit) = &mut self.views.active.board.reference.draft {
-                    edit.error = None;
-                    match result {
-                        Ok(mut report) => edit.batch = Some(report["back_annotation_preview"].take()),
-                        Err(error) => edit.error = Some(error.to_string()),
-                    }
-                }
-                return;
-            }
-            Action::ApplyBatch { token, .. } => {
-                let Some(target) = self.views.active.board.target else { return };
-                self.run(pcbcraft_engine::APPLY_REFERENCE_RENAME, &json!({"board":target.board,"token":token,"expected_revision":source.revision}));
-            }
             Action::Appearance { footprint, appearance, offset, .. } => {
                 if let Some(target) = self.views.active.board.target {
                     self.run(pcbcraft_engine::SET_FOOTPRINT_REFERENCE_TEXT, &json!({"board":target.board,"footprint":footprint,"appearance":appearance,"offset":offset,"expected_revision":source.revision}));

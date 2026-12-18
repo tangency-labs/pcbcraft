@@ -251,11 +251,14 @@ to inspect the accepted physical state.
 
 ## Renumber by board position
 
-Select a placed reference and choose **Renumber by position…** in Properties.
-Review each old and new reference, part, footprint and sheet/symbol ID. **Cancel
-renumbering** discards the review. **Apply renumbering** changes shared references
-in one undo step. The separate **Rename…** action still edits one part directly.
-Moving printed text or overriding it does not change a part reference.
+Open **Layout → Board → Renumber by position…** from the PCB workspace, or
+**Renumber by position…** from the board's Project Browser context menu. A
+separate **Renumber by Position** preview lists one row per change in aligned
+**Before** and **After** columns, with internal component, footprint, sheet and
+symbol IDs collapsed under **Details**. **Cancel** discards the preview without
+changing the design. **Apply** updates shared references in one undo step.
+Editing a single placed reference in Properties (including **Rename…**) remains
+separate. Moving printed text or overriding it does not change a part reference.
 
 Numbering starts at 1 for each symbol definition's reference prefix and continues
 across both sides. Top precedes bottom. On each side, sort footprint origins by
