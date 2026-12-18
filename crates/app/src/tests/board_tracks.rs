@@ -3465,7 +3465,10 @@ fn drc_kind_filter_and_keyboard_step_use_the_visible_rows() {
     click(&mut h, "Run again");
     finish_drc(&mut h);
     assert_eq!(report(&h), expected);
-    h.get_by_role_and_label(Role::TextInput, "Net").click();
+    click(&mut h, "Collapse Properties");
+    h.get_by_role_and_label(Role::TextInput, "Net").scroll_to_me();
+    h.run();
+    h.get_by_role_and_label(Role::TextInput, "Net").focus();
     h.run();
     h.get_by_role_and_label(Role::TextInput, "Net").type_text("missing");
     h.run();

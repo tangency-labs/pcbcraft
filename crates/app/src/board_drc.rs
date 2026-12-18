@@ -46,6 +46,7 @@ pub(super) struct Drc {
     net: String,
     /// A global position to focus after the requested cursor page arrives.
     destination: Option<usize>,
+    reset_scroll: bool,
     queue: jobs::Queue,
     generation: u64,
     waiting: bool,
@@ -69,6 +70,7 @@ impl Default for Drc {
             draft: Filter::default(),
             net: String::new(),
             destination: None,
+            reset_scroll: false,
             queue: Default::default(),
             generation: 0,
             waiting: false,
@@ -305,6 +307,7 @@ impl Drc {
                 match completion.report {
                     Ok(Some(report)) => {
                         self.destination = destination.filter(|&index| index < report.total);
+                        self.reset_scroll = true;
                         let trail = std::mem::take(&mut self.requested);
                         self.result = Some(Ran { source: completion.source, outdated: false, report, trail });
                         self.notice = None;
@@ -639,8 +642,13 @@ impl Drc {
                     }
                 });
             });
-            // Each page keeps its own scroll position, so a new page starts at its first row.
-            egui::ScrollArea::vertical().id_salt(("board_drc_list", report.offset)).max_height(320.).show(ui, |ui| {
+            // Manual page turns and new filters start at the first row, even after
+            // stepping backwards scrolled this page to its last finding.
+            let mut list = egui::ScrollArea::vertical().id_salt("board_drc_list").max_height(320.);
+            if std::mem::take(&mut self.reset_scroll) {
+                list = list.vertical_scroll_offset(0.);
+            }
+            list.show(ui, |ui| {
                 for (position, violation) in report.violations.iter().enumerate() {
                     let index = report.offset + position;
                     let text = format!("{} · {}", label(violation.kind), violation.message);
