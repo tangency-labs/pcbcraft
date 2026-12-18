@@ -201,8 +201,8 @@ fn native_component_axes_follow_both_board_faces() {
         placement.bottom = bottom;
         placement.rotation = rotation;
         let transform = pose(placement, 1_600_000, center);
-        let check = |point, expected| {
-            let delta = transform(point) - expected;
+        let check = |point: Vec3, expected: Vec3| {
+            let delta: Vec3 = transform(point) - expected;
             assert!(delta.dot(delta) < 1e-12, "{bottom:?}: {delta:?}");
         };
         check(Vec3::ZERO, origin);
