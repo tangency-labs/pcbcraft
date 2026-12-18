@@ -437,8 +437,10 @@ fn a_eco_locked_removal_previews_with_relations_and_remap_choices_and_applies_re
     // 3. Undo and exclude both the locked removal and the remapped package: the independent
     // addition applies with no relation decisions needed.
     s.apply("edit.undo", &Value::Null).unwrap();
-    let again = preview(&mut s, json!({}), &CHECKED);
+    let again = preview(&mut s, json!({"remap_choices":[{"relation":rel_0,"pick":1,"choice":{"kind":"keep_lost"}}]}), &CHECKED);
+    let relations = s.project().unwrap().board.relations.clone();
     run(&mut s, update::APPLY_UPDATE, json!({"plan_token":again["plan_token"],"exclude_changes":[locked_choice, changed_choice]})).unwrap();
+    assert_eq!(s.project().unwrap().board.relations, relations);
     let project = s.project().unwrap();
     assert!(project.board.footprints().iter().any(|fp| fp.id == locked_fp && fp.locked));
     assert_eq!(project.board.footprints()[0].definition, "resistor-0402");

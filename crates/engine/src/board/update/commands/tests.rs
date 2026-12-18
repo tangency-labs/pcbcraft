@@ -254,6 +254,26 @@ fn selective_apply_leaves_one_of_five_pending() {
     assert_eq!(residual["can_apply"], true);
 }
 
+/// JSON Schema integer IDs can arrive as whole-number floats in both commands.
+#[test]
+fn selective_apply_accepts_integral_floats_and_applies_two_of_five() {
+    let mut session = initialized();
+    let ids = stage_parts(&mut session, 5, true);
+    let report = plan(&mut session);
+    let choice = |index: usize| report["change_choices"][index]["id"].as_f64().unwrap();
+    let params = json!({"expected_revision":session.revision(),"exclude_changes":[choice(0),choice(2)]});
+    let subset = session.execute(PREVIEW_UPDATE, &params).unwrap();
+    let token = &subset["board_update_preview"]["plan_token"];
+    edit(&mut session, APPLY_UPDATE, json!({"plan_token":token,"exclude_changes":[choice(4)]}));
+    let accepted = session.project().unwrap().board.baseline.as_ref().unwrap();
+    for (index, id) in ids.iter().enumerate() {
+        assert_eq!(accepted.components.contains_key(id), matches!(index, 1 | 3));
+    }
+    let pending = plan(&mut session);
+    let expected = [0, 2, 4].map(|i| json!({"kind":"added","component":ids[i]}));
+    assert_eq!(pending["changes"]["components"], json!(expected));
+}
+
 /// Reject invalid and replaced selections without touching history; excluding all is a no-op.
 #[test]
 fn selective_apply_validates_ids_and_preserves_noop_bytes() {
@@ -267,6 +287,10 @@ fn selective_apply_validates_ids_and_preserves_noop_bytes() {
     for (token, excluded, reason) in [
         (&old["plan_token"], json!([id]), "unknown or replaced board update preview"),
         (&report["plan_token"], json!([id, id]), "unique positive board update change IDs"),
+        (&report["plan_token"], json!([1, 1.0]), "unique positive board update change IDs"),
+        (&report["plan_token"], json!([1.5]), "unique positive board update change IDs"),
+        (&report["plan_token"], json!([0.0]), "unique positive board update change IDs"),
+        (&report["plan_token"], json!([4294967296.0]), "unique positive board update change IDs"),
         (&report["plan_token"], json!([2]), "must belong to the current board update preview"),
     ] {
         let error = session.apply(APPLY_UPDATE, &json!({"plan_token":token,"exclude_changes":excluded,"expected_revision":revision})).unwrap_err();

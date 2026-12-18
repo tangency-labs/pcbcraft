@@ -644,7 +644,8 @@ the review to see what is still pending. The PCB opens with accepted new footpri
 click to place the group, **R**/**Shift+R** to rotate or **Esc**/right-click to cancel.
 Cancellation retains accepted assignments; reopen Update PCB and choose
 **Place footprints** to resume. Package assignment returns to the review; if
-changes were unchecked, choose **Review again** and reselect them before applying.
+changes were unchecked, choose **Review again**. This checks unblocked rows again,
+so uncheck any changes you still want to defer before applying.
 Compatible pad mappings are preselected, including named terminals. The starter
 LED defaults to terminal 1 (Anode) → pad 2 and terminal 2 (Cathode) → pad 1 from
 revision-qualified library data. Saved package mappings take precedence, and

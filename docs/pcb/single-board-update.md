@@ -42,7 +42,8 @@ including hidden categories. Closing the dialog cancels the preview without
 authoring changes.
 
 Assigning a package returns to the review. If you had unchecked any changes,
-choose **Review again** and reselect them before applying the refreshed plan.
+choose **Review again**. This checks unblocked rows again, so uncheck any changes
+you still want to defer before applying the refreshed plan.
 Compatible terminal and pad numbers are preselected, including named terminals;
 revision-qualified library data handles known alternative numbering. Existing mappings for the
 selected package take precedence, and every default remains editable. Terminal
@@ -94,9 +95,12 @@ Ordinary project inspection includes a smaller cached-preview summary.
 rows with the same ID are one choice. A `blocked_by` component ID links to a
 blocker in the report, such as a missing package or pad-override conflict.
 When `exclude_changes` is passed to `pcb.preview_update` with unique choice IDs,
-the preview still reports the full `changes` and `change_choices`, while
-preparing relation disclosures (`relation_detail`), `candidate_digest`, and
-`intent_digest` for the unblocked subset that omits those choices.
+the preview still reports the full `changes` and `change_choices`. A checked
+candidate can include `candidate_digest` and `intent_digest` for the selected
+subset. The preview omits `relation_detail` when there is nothing to disclose.
+A board without relations or remap choices can defer preparation until Apply;
+that preview and a no-op preview excluding every choice include neither relation
+details nor digests.
 Nets compare by membership, authored names, origin and the name the board shows.
 A baseline saved before `/4` shows each net under its smallest authored name, so a
 named net whose membership is unchanged is not proposed again after reopening.
@@ -119,7 +123,9 @@ with its matching baseline in one undo step. Unchanged footprint IDs, positions,
 rotations, setup and board graphics survive. Added parts remain unplaced with
 accepted assignments. Omitting `exclude_changes` and passing `[]` are equivalent.
 Preview selects all unblocked choices by default and discloses their relation
-effects. Apply accepts the previewed selection, including any subset already
+effects when available. If a blocker exists and the default subset fails relation
+checks, the report stays available so you can defer more rows. Apply accepts
+the previewed selection when valid, including any subset already
 bound to the token. If every change is blocked, default Apply refuses and
 keeps the report open. Pass unique choice IDs to exclude more rows. Apply adds
 these exclusions to the preview's exclusions; repeating an ID from the preview
@@ -129,7 +135,7 @@ and changes nothing. Unknown IDs are
 refused. On a board with relations, a partial Apply requires `accept_loss` and
 `confirm_remaps` matching the subset's losses and remaps when that subset has
 relation effects; it accepts matching IDs already disclosed by the current
-preview (including any `remap_choices` staged on that preview), and refuses if
+preview (a staged `keep_lost` no longer applies if the reference is unchanged), and refuses if
 the subset introduces undisclosed relation losses or remaps so the caller can
 preview that subset with `pcb.preview_update` (`exclude_changes` and any
 `remap_choices`) and apply with its disclosed consent IDs. Any accepted removal

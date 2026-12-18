@@ -25,6 +25,8 @@ pub(crate) enum RelationStage {
 #[derive(Debug, Default)]
 pub(crate) struct RelationInput {
     pub(crate) review: bool,
+    /// Applying fewer changes than the ECO preview that supplied these choices.
+    pub(crate) narrowed: bool,
     pub(crate) choices: Vec<Choice>,
     pub(crate) explicit_poses: BTreeSet<u64>,
 }
@@ -334,6 +336,9 @@ pub(crate) fn verify_final_with_contacts(
                     (None, Some(RemapChoice::Correspond)) => {
                         return Err(CommandError::InvalidParams("that correspondence is no longer offered".into()));
                     }
+                    // A deferred package change can restore the original pick. Its staged
+                    // loss no longer applies; fresh previews still reject redundant choices.
+                    (Some(new), Some(RemapChoice::KeepLost)) if input.narrowed && &new == old_ref => Some(new),
                     // Automatic address equality is not pair compatibility. An explicit re-pick
                     // may fix the ordered pair on the candidate even when this old pick resolves.
                     (Some(new), Some(RemapChoice::Correspond | RemapChoice::KeepLost)) if &new == old_ref => {

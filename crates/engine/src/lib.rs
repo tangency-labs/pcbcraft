@@ -2047,17 +2047,7 @@ impl ParamKind {
                 Ok(())
             }
             Self::PartIds if board::assignment::component_ids(value).is_some() => Ok(()),
-            Self::BoardUpdateChangeIds
-                if value.as_array().is_some_and(|ids| {
-                    ids.iter()
-                        .filter_map(|id| id.as_u64().filter(|&n| n > 0).and_then(|n| u32::try_from(n).ok()))
-                        .collect::<std::collections::BTreeSet<_>>()
-                        .len()
-                        == ids.len()
-                }) =>
-            {
-                Ok(())
-            }
+            Self::BoardUpdateChangeIds if board::update::parse_exclude_changes(value).is_ok() => Ok(()),
             Self::ResolveExistingFootprints if value.is_boolean() => Ok(()),
             Self::PadNumber if matches!(value.as_u64(), Some(1 | 2)) => Ok(()),
             Self::PadAddress if board::track::pad_address(value).is_some() => Ok(()),

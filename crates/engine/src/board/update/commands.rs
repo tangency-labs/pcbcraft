@@ -301,8 +301,12 @@ impl Session {
                     } else {
                         apply_selected_candidate_for_preview(&snapshot, &accepted, selected).map_err(CommandError::InvalidParams)?
                     };
-                    let prepared = self.prepare_with(next, &RelationInput { review: true, choices: choices.clone(), ..RelationInput::default() })?;
-                    Payload::Checked { prepared, intent_digest: format!("{:x}", Sha256::digest(intent)) }
+                    let input = RelationInput { review: true, choices: choices.clone(), ..RelationInput::default() };
+                    match self.prepare_with(next, &input) {
+                        Ok(prepared) => Payload::Checked { prepared, intent_digest: format!("{:x}", Sha256::digest(intent)) },
+                        Err(error) if excluded.is_empty() => Payload::Blocked(error.to_string()),
+                        Err(error) => return Err(error),
+                    }
                 }
             };
             let plan_target = match selected.ok().flatten() {
@@ -376,7 +380,7 @@ impl Session {
                         };
                         let prepared = self.prepare_with_board_check(
                             next,
-                            &RelationInput { choices: plan.remap_choices.clone(), ..RelationInput::default() },
+                            &RelationInput { narrowed: true, choices: plan.remap_choices.clone(), ..RelationInput::default() },
                             false,
                         )?;
                         prepared.disclosure.consent_from_preview(plan.preview_disclosure(), params)?;
@@ -464,9 +468,15 @@ fn plan_token(params: &Value) -> Result<Uuid, CommandError> {
 }
 
 /// Validate an explicit list of unique positive preview-local choice IDs.
-fn parse_exclude_changes(value: &Value) -> Result<BTreeSet<u32>, CommandError> {
+pub(crate) fn parse_exclude_changes(value: &Value) -> Result<BTreeSet<u32>, CommandError> {
     let ids = value.as_array().ok_or_else(|| CommandError::InvalidParams("expected a board update exclusion list".into()))?;
-    let excluded = ids.iter().filter_map(|id| id.as_u64().filter(|&n| n > 0).and_then(|n| u32::try_from(n).ok())).collect::<BTreeSet<_>>();
+    // JSON Schema integers include 1.0. The entire u32 range is exact in f64.
+    let excluded = ids
+        .iter()
+        .filter_map(Value::as_f64)
+        .filter(|n| n.fract() == 0.0 && (1.0..=f64::from(u32::MAX)).contains(n))
+        .map(|n| n as u32)
+        .collect::<BTreeSet<_>>();
     if excluded.len() != ids.len() {
         return Err(CommandError::InvalidParams("excluded change IDs must be unique positive integers".into()));
     }

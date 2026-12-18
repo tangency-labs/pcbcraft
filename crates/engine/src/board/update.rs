@@ -26,10 +26,10 @@ pub const INITIALIZE_BASELINE: &str = "pcb.initialize_update_baseline";
 mod codec;
 mod commands;
 pub(crate) use codec::BaselineEncoding;
-pub(crate) use commands::CachedPlan;
 #[cfg(test)]
 pub(crate) use commands::MAX_PREVIEW_BYTES;
 pub use commands::{APPLY_UPDATE, BoardUpdatePreview, CANCEL_UPDATE, PREVIEW_UPDATE};
+pub(crate) use commands::{CachedPlan, parse_exclude_changes};
 mod selection;
 pub use selection::ChangeChoice;
 
