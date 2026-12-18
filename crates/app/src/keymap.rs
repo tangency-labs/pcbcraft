@@ -1777,10 +1777,10 @@ mod tests {
         }
         let mut value = String::new();
         let mut field = |ui: &mut egui::Ui| ui.text_edit_singleline(&mut value).request_focus();
-        let _ = ctx.run_ui(egui::RawInput::default(), &mut field);
+        ctx.run_ui(egui::RawInput::default(), &mut field).textures_delta.clear();
         let input = state.egui_input().clone();
         assert!(input.events.iter().all(|e| matches!(e, egui::Event::Text(_) | egui::Event::Key { key: egui::Key::AltRight, .. })));
-        let _ = ctx.run_ui(egui::RawInput { focused: true, ..input }, field);
+        ctx.run_ui(egui::RawInput { focused: true, ..input }, field).textures_delta.clear();
         assert_eq!(value, "@€łź");
     }
 
