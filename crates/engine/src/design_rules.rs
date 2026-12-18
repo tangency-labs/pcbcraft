@@ -117,11 +117,6 @@ impl Scope {
         }
     }
 
-    /// Whether this scope names the board.
-    pub fn names_board(&self, board: Uuid) -> bool {
-        self.boards.as_ref().is_some_and(|boards| boards.contains(&board))
-    }
-
     /// Whether this scope names the class, so the class cannot be removed silently.
     pub fn names_class(&self, class: Uuid) -> bool {
         self.net_classes.as_ref().is_some_and(|classes| classes.contains(&class))

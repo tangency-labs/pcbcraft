@@ -50,6 +50,20 @@ fn create(session: &mut Session, definition: Value) -> Uuid {
     rules(session).iter().find(|rule| !before.contains(&rule.id)).unwrap().id
 }
 
+/// Project metadata that must not travel with a clipboard selection or reusable block.
+pub(crate) fn add_scoped_rules(session: &mut Session) {
+    let board = board_id(session);
+    let class = class(session, "Clipboard class");
+    create(session, definition("Board clearance", "clearance_nm", json!({"boards":[board]}), 150_000));
+    create(session, definition("Class clearance", "clearance_nm", json!({"net_classes":[class]}), 200_000));
+    add_project_rule(session);
+}
+
+/// A valid rule even in a fragment with no board or class catalog.
+pub(crate) fn add_project_rule(session: &mut Session) {
+    create(session, definition("Project clearance", "clearance_nm", json!({}), 100_000));
+}
+
 /// The rules as reported by the shared read command.
 fn inspect(session: &mut Session) -> Value {
     session.execute(INSPECT, &json!({})).unwrap()["rules"].clone()
@@ -301,11 +315,20 @@ fn the_first_rule_adopts_storage_in_a_historical_project() {
     let before = session.snapshot().unwrap();
     assert!(before.layout.is_none() && before.numeric_id_high_water.is_none() && !before.has_sheet_occurrences());
     let revision = session.revision();
-    let rule = create(&mut session, definition("Clearance", "clearance_nm", json!({}), 150_000));
+    let board = board_id(&session);
+    let rule = create(&mut session, definition(&board.to_string(), "clearance_nm", json!({"boards":[board]}), 150_000));
     assert_eq!(session.revision(), revision + 1);
     let adopted = session.snapshot().unwrap();
     assert!(adopted.layout.is_some() && adopted.numeric_id_high_water.is_some() && adopted.has_sheet_occurrences());
-    let documents = encode_documents(adopted).unwrap();
+    let documents = encode_documents(adopted.clone()).unwrap();
+    let copy = crate::persistence::start_from_template(&adopted, "Copy", &crate::parameters::Parameters::new()).unwrap();
+    let copied_board = copy.board_target().unwrap().board;
+    assert_ne!(copied_board, board);
+    let mut expected = owned(&adopted);
+    expected[0].scope.boards = Some(vec![copied_board]);
+    let reopened = decode_documents(&encode_documents(copy).unwrap()).unwrap();
+    assert_eq!(owned(&reopened), expected);
+    assert_eq!(encode_documents(adopted).unwrap(), documents);
     assert_eq!(format_of(&documents), CURRENT_PROJECT_FORMAT);
     assert_eq!(reopen(&session).iter().map(|rule| rule.id).collect::<Vec<_>>(), vec![rule]);
     session.apply("edit.undo", &Value::Null).unwrap();
