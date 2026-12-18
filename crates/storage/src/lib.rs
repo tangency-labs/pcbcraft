@@ -588,7 +588,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("oversized");
         save(&root, None, &encode_documents(project()).unwrap(), &mut |_| Ok(())).unwrap();
-        fs::write(root.join("board.json"), vec![b' '; 17 * 1024 * 1024]).unwrap();
+        fs::write(root.join("board.json"), vec![b' '; pcbcraft_engine::persistence::MAX_DOCUMENT_BYTES + 1]).unwrap();
         let error = open(&root).unwrap_err();
         assert!(error.ends_with("board.json: exceeds size limit"), "{error}");
         assert!(!error.contains(r"\\?\"), "{error}");

@@ -38,7 +38,7 @@ pub fn migrate_board_layout(mut documents: Documents, root: &str) -> Result<Docu
     Ok(documents)
 }
 /// Each JSON document is bounded independently; large projects need not fit in one legacy file.
-pub const MAX_DOCUMENT_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_DOCUMENT_BYTES: usize = 18 * 1024 * 1024;
 /// Bound total decoded documents below the packed-file limit, leaving room for ZIP metadata.
 pub const MAX_DOCUMENTS_BYTES: usize = 48 * 1024 * 1024;
 /// Bound directory metadata as well as payload allocation.
@@ -4694,7 +4694,7 @@ impl Write for BoardByteCounter {
     /// Refuse the first excess byte; never return a partial successful write.
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         if bytes.len() > MAX_DOCUMENT_BYTES - self.0 {
-            return Err(std::io::Error::other("board document exceeds the 16 MiB limit"));
+            return Err(std::io::Error::other(format!("board document exceeds the {} MiB limit", MAX_DOCUMENT_BYTES / (1024 * 1024))));
         }
         self.0 += bytes.len();
         Ok(bytes.len())
@@ -6796,7 +6796,7 @@ mod tests {
         assert_eq!(header.index, 1, "exactly the first group record fit");
         let mut capped_whole = super::BoardByteCounter(super::MAX_DOCUMENT_BYTES - allowed);
         assert_eq!(board_metadata_header(&mut capped_whole, &project, super::CURRENT_BOARD_FORMAT).unwrap_err(), error);
-        assert!(error.contains("16 MiB"), "{error}");
+        assert!(error.contains(&format!("{} MiB", super::MAX_DOCUMENT_BYTES / (1024 * 1024))), "{error}");
     }
 
     /// In the copper job's size check (not only the Save codec), a saved baseline with many net
