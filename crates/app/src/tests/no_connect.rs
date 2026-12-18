@@ -1281,6 +1281,8 @@ fn a_waiver_is_refused_after_a_save_changes_net_names() {
     let saved = Arc::new(original.renamed("Saved copy").unwrap());
     assert!(h.state_mut().session.adopt_saved_name(&original, &saved));
     assert!(h.state().session.erc_report().is_none(), "the renamed label drops the check");
+    // The dialog behind the form redraws without the report, so publish the new handles first.
+    h.run();
     live_click(&mut h, "dialog:waive_erc_finding:waive");
     assert!(h.query_by_label_contains("The check results changed since this finding was listed").is_some());
     assert_eq!(h.state().session.revision(), revision);
