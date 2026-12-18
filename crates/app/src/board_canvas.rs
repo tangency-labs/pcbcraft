@@ -2845,7 +2845,7 @@ mod tests {
     }
 
     const OFFSET_HOLE: CircularNpth =
-        CircularNpth { center: Point { x_nm: 8_000_000, y_nm: -9_000_000 }, diameter_nm: 3_000_000, machining: Vec::new() };
+        CircularNpth { center: Point { x_nm: 8_000_000, y_nm: -9_000_000 }, diameter_nm: 3_000_000, machining: Vec::new(), finished_hole: None };
 
     /// Publish and place a footprint with a hole; optionally center a later footprint's pad over it.
     fn offset_hole_fixture(overlap: bool) -> pcbcraft_engine::Session {

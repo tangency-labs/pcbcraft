@@ -1114,7 +1114,15 @@ fn replication_cases(coverage: &mut Coverage) {
     let expected = s.execute("pcb.match_block_targets", &params).unwrap();
     assert_eq!(expected["block"]["targets"].as_array().unwrap().len(), 1);
     assert_eq!(expected["block"]["targets"][0]["parts"].as_array().unwrap().len(), 2);
-    coverage.run(&s, &[("pcb.match_block_targets", Payload("block"), params)]);
+    let target = &expected["block"]["targets"][0]["parts"];
+    let copy = json!({"items":{"footprints":[footprints[0], footprints[1]]},"targets":[{"parts":target,"at":{"x_nm":10_000_000,"y_nm":5_000_000}}],"expected_revision":null});
+    coverage.run(
+        &s,
+        &[
+            ("pcb.match_block_targets", Payload("block"), params),
+            ("pcb.copy_block_layout", EditWith(&["dragged_tracks", "courtyard_overlaps", "block_layout"]), copy),
+        ],
+    );
 }
 
 /// Compare circular arc transforms on a seeded arc board without affecting straight-copper cases.
