@@ -61,8 +61,10 @@ before treating an older plan as implemented behavior.
 | Explicit via nets | [Placement, Properties and storage](pcb/via-net-assignments.md) · [Track current capacity](pcb/track-capacity.md) · [DC voltage drop](pcb/voltage-drop.md) |
 | Group stitching vias and remove them together | [Stitch groups](pcb/stitch-groups.md) |
 | Tented, plugged or filled vias | [Via protection](pcb/via-protection.md): Properties, `pcb.set_via_protection`, mask openings and the fabrication schedule |
+| Choose test points for nets | [Choose test points](pcb/test-points.md) |
 | QR codes on silkscreen | [QR codes](pcb/qr-codes.md) |
 | Routed length per net, between two pads or through series parts | [Route length](pcb/route-length.md) · [Signal paths](pcb/route-length.md#signal-paths-through-series-parts) |
+| Remove detours and needless corners from routes | [Straighten tracks](pcb/straighten-tracks.md) |
 | Lengthen a net with a meander on one segment | [Length tuning](pcb/length-tuning.md) |
 | Lengthen a differential pair, both tracks together | [Length tuning: differential pairs](pcb/length-tuning.md#differential-pairs) |
 | Route both tracks of a differential pair along one centerline | [Differential pairs](pcb/route-planning.md#differential-pairs) |
@@ -107,6 +109,7 @@ supported versions and deferred work before extending a format or consumer.
 | Board revision comparison | [Compare two versions of a board](pcb/board-object-diff.md) in PCB Layout or over headless MCP |
 | Pin/pad correspondence | [Complete counterparts and unavailable states](formats/pin-pad-correspondence.md) |
 | Dimensional net classes | [Catalog and resolver](formats/net-classes.md) · [Assignments and topology reconciliation](formats/net-class-assignments.md) · [Routing and checking consumers](formats/net-class-consumers.md) · [Authored electrical intent](formats/electrical-intent.md) |
+| Insulation spacing tables | [User-supplied spacing tables](formats/spacing-tables.md) |
 | Part groups | [Catalog, membership and storage](formats/part-groups.md) |
 | Library records | [Symbol schema](libraries/symbol-schema.md) · [Footprint and placement schema](libraries/footprint-schema.md) · [Parts, categories and manufacturer records](libraries/part-schema.md), with [format-5 descriptive metadata](libraries/part-schema.md#descriptive-metadata-and-search) · [Machine-readable schemas](schemas/) |
 | Typed quantities | [Quantities and units](formats/quantity-units.md) |

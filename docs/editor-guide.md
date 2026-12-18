@@ -1244,9 +1244,9 @@ include these graphics, while DRC reports a missing closed outline and copper
 outside it, inside a cut-out or too close to an edge. Routing and teardrops treat a
 cut-out edge like the outer board edge. To edit a closed outer contour
 or cutout, choose **Draw → Corners → Round** or **Chamfer**. You can also
-right-click a corner to edit just that join. Round fits a tangent arc of the
-entered radius between two straight edges. Chamfer cuts back both edges by
-the entered distance. Preview the selected corners before applying them in
+right-click a corner to edit just that join. In the dialog, **Fillet** fits a
+tangent arc of the entered radius between two straight edges. **Chamfer** cuts
+back both edges by the entered distance. Preview the selected corners before applying them in
 one undo step. Leave some straight length between adjacent edits.
 
 Click a rounded corner and edit its radius on the canvas to move both tangent
@@ -1582,6 +1582,17 @@ MCP; both join the selected segments that lie on one line with the same layer an
 width into one segment per run, in one undo step. Two segments join only at an
 end where no other track ends and no via or pad touches, so junctions and
 connections stay where they are; locked segments are left alone.
+
+When parts have moved, a route can keep corners and detours it no longer needs.
+Select its tracks (**U** extends the selection along the route) and choose
+**Layout → Modify → Straighten Tracks…**. The dialog lists the length and the
+corners of each net before and after, and the canvas shows the new routes.
+**Straighten** applies them in one undo step; **Cancel** changes nothing. Widths,
+layers and 45° corners stay, and so does every connection to a pad, via, branch
+or zone. Other nets and parts never move. Locked tracks, differential pairs and
+length-matched nets are left alone, and the dialog says so. A net that you tuned
+by hand without a matching group is straightened like any other, so lock its
+tracks first. See [Straighten tracks](pcb/straighten-tracks.md).
 
 When re-routing an existing connection through `pcb.add_tracks`, passing
 `remove_loops: true` deletes the redundant old segments, arcs included (and any now-redundant
