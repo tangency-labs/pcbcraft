@@ -231,7 +231,7 @@ pub fn inactive_in_definition_editors() -> Vec<&'static str> {
 /// run in a workspace without such an editor (3D Render, Parts Library catalog). Passed as the
 /// ignore list there so their bindings never block a modifier-tolerant application shortcut.
 pub fn inactive_outside_editors() -> Vec<&'static str> {
-    SHORTCUTS.iter().filter(|spec| spec.scope != Scope::Everywhere).map(|spec| spec.id).collect()
+    SHORTCUTS.iter().filter(|spec| spec.scope_on(cfg!(target_arch = "wasm32")) != Scope::Everywhere).map(|spec| spec.id).collect()
 }
 
 /// Editable action ids that a Symbol/Footprint definition editor can run.
@@ -243,11 +243,8 @@ pub fn active_in_definition_editors() -> Vec<&'static str> {
 /// Editable action ids that can run in a workspace of `scope` (that scope and `Everywhere`)
 /// on the current target. Desktop-only actions cannot claim browser key events.
 pub fn active_in(scope: Scope) -> Vec<&'static str> {
-    SHORTCUTS
-        .iter()
-        .filter(|spec| spec.editable && scopes_clash(spec.scope, scope) && !(cfg!(target_arch = "wasm32") && spec.desktop_only))
-        .map(|spec| spec.id)
-        .collect()
+    let web = cfg!(target_arch = "wasm32");
+    SHORTCUTS.iter().filter(|spec| spec.editable && scopes_clash(spec.scope_on(web), scope) && spec.available_on(web)).map(|spec| spec.id).collect()
 }
 
 const WINDOWS: bool = cfg!(target_os = "windows");
@@ -331,7 +328,7 @@ pub const SHORTCUTS: &[ShortcutSpec] = &[
     // File
     desktop(FILE_NEW, "File", "New project", &["Ctrl+N"], Scope::Everywhere),
     desktop(FILE_OPEN, "File", "Open project", &["Ctrl+O"], Scope::Everywhere),
-    desktop(FILE_SAVE, "File", "Save / Publish", &["Ctrl+S"], Scope::Everywhere),
+    spec(FILE_SAVE, "File", "Save / Publish", &["Ctrl+S"], Scope::Everywhere),
     desktop(FILE_SAVE_AS, "File", "Save project as", &["Ctrl+Shift+S"], Scope::Everywhere),
     spec(FILE_PREFERENCES, "File", "Preferences", &["Ctrl+Comma"], Scope::Everywhere),
     desktop(FILE_COMMAND_SEARCH, "File", "Search commands", &["Ctrl+K"], Scope::Everywhere),
@@ -430,12 +427,27 @@ pub fn entries_in_section(section: &str) -> impl Iterator<Item = &'static Shortc
 
 /// Iterator over catalog entries in `section`, omitting desktop-only entries when `in_browser`.
 pub fn entries_in_section_for_browser(section: &str, in_browser: bool) -> impl Iterator<Item = &'static ShortcutSpec> {
-    SHORTCUTS.iter().filter(move |spec| spec.section == section && (!in_browser || !spec.desktop_only))
+    SHORTCUTS.iter().filter(move |spec| spec.section == section && spec.available_on(in_browser))
+}
+
+impl ShortcutSpec {
+    // On web only the Symbol and Footprint editors dispatch Save (Download Library Item).
+    fn scope_on(&self, web: bool) -> Scope {
+        if web && self.id == FILE_SAVE { Scope::LibraryEditor } else { self.scope }
+    }
+
+    fn available_on(&self, web: bool) -> bool {
+        !web || !self.desktop_only
+    }
 }
 
 /// Workspace scope of `id`, defaulting to `Scope::Everywhere` for unknown ids.
 pub fn scope(id: &str) -> Scope {
-    find_spec(id).map_or(Scope::Everywhere, |spec| spec.scope)
+    scope_on(id, cfg!(target_arch = "wasm32"))
+}
+
+fn scope_on(id: &str, web: bool) -> Scope {
+    find_spec(id).map_or(Scope::Everywhere, |spec| spec.scope_on(web))
 }
 
 /// Whether two workspace scopes conflict if assigned the same chord.
@@ -755,6 +767,10 @@ impl Keymap {
     /// that action on that platform. `""` or `[]` saves an unassigned action. The kept overrides
     /// then pass through [`Self::drop_conflicting_overrides`].
     fn load_on(value: &Value, windows: bool) -> Self {
+        Self::load_for_target(value, windows, cfg!(target_arch = "wasm32"))
+    }
+
+    fn load_for_target(value: &Value, windows: bool, web: bool) -> Self {
         let mut keymap = Self::default();
         let Some(object) = value.as_object() else {
             return keymap;
@@ -763,10 +779,10 @@ impl Keymap {
             let Some(spec) = find_spec(id) else {
                 continue;
             };
-            if !spec.editable {
+            if !spec.editable || !spec.available_on(web) {
                 continue;
             }
-            let Some(keys) = saved_keys(spec, entry, windows) else {
+            let Some(keys) = saved_keys(spec.scope_on(web), entry, windows) else {
                 continue;
             };
             keymap.set_keys(spec, keys);
@@ -777,7 +793,7 @@ impl Keymap {
             let defaults = keymap.keys(id);
             if !keymap.custom.contains_key(id)
                 && SHORTCUTS.iter().any(|spec| {
-                    scopes_clash(spec.scope, Scope::Board)
+                    scopes_clash(spec.scope_on(web), Scope::Board)
                         && keymap.custom.get(spec.id).is_some_and(|keys| keys.iter().any(|key| defaults.contains(key)))
                 })
             {
@@ -785,10 +801,10 @@ impl Keymap {
                 keymap.custom.insert(id.to_owned(), Vec::new());
             }
         }
-        keymap.drop_conflicting_overrides();
+        keymap.drop_conflicting_overrides(web);
         for id in suppressed {
             keymap.custom.remove(id);
-            if keymap.first_conflict().is_some() {
+            if keymap.first_conflict(web).is_some() {
                 keymap.custom.insert(id.to_owned(), Vec::new());
             }
         }
@@ -796,14 +812,15 @@ impl Keymap {
     }
 
     /// The first pair of clashing actions (catalog order) sharing an exact chord, if any.
-    fn first_conflict(&self) -> Option<(&'static str, &'static str)> {
+    fn first_conflict(&self, web: bool) -> Option<(&'static str, &'static str)> {
         for (i, a) in SHORTCUTS.iter().enumerate() {
             let a_keys = self.keys_slice(a);
-            if a_keys.is_empty() {
+            if !a.available_on(web) || a_keys.is_empty() {
                 continue;
             }
+            let a_scope = a.scope_on(web);
             for b in &SHORTCUTS[i + 1..] {
-                if scopes_clash(a.scope, b.scope) && self.keys_slice(b).iter().any(|key| a_keys.contains(key)) {
+                if b.available_on(web) && scopes_clash(a_scope, b.scope_on(web)) && self.keys_slice(b).iter().any(|key| a_keys.contains(key)) {
                     return Some((a.id, b.id));
                 }
             }
@@ -815,8 +832,8 @@ impl Keymap {
     /// the later catalog entry's override is dropped first, else the earlier one's. Each pass
     /// removes one override, so this ends after at most `custom.len()` passes; the defaults alone
     /// never clash (checked by the catalog test).
-    fn drop_conflicting_overrides(&mut self) {
-        while let Some((a, b)) = self.first_conflict() {
+    fn drop_conflicting_overrides(&mut self, web: bool) {
+        while let Some((a, b)) = self.first_conflict(web) {
             let victim = if self.custom.contains_key(b) {
                 b
             } else if self.custom.contains_key(a) {
@@ -883,16 +900,13 @@ impl Keymap {
         self.keys(id).into_iter().map(|key| pcbcraft_chrome::chord_label_for_platform(&key, mac)).collect()
     }
 
-    /// Action IDs currently bound to canonical chord `key`.
+    /// Action IDs available on this target and bound to canonical chord `key`.
     pub fn commands_for(&self, key: &str) -> Vec<&'static str> {
-        SHORTCUTS
-            .iter()
-            .filter(|spec| {
-                let effective = self.keys_slice(spec);
-                effective.contains(&key)
-            })
-            .map(|spec| spec.id)
-            .collect()
+        self.commands_for_on(key, cfg!(target_arch = "wasm32"))
+    }
+
+    fn commands_for_on(&self, key: &str, web: bool) -> Vec<&'static str> {
+        SHORTCUTS.iter().filter(|spec| spec.available_on(web) && self.keys_slice(spec).contains(&key)).map(|spec| spec.id).collect()
     }
 
     fn keys_slice<'a>(&'a self, spec: &'static ShortcutSpec) -> Vec<&'a str> {
@@ -1280,7 +1294,7 @@ impl Keymap {
     /// Validate the completed chord for the target before offering a conflict or moving a binding.
     fn bind_at_on(&mut self, id: &str, slot: Option<usize>, key: &str, replace: bool, web: bool) -> Result<(), BindError> {
         let spec = find_spec(id).ok_or_else(|| BindError::UnknownAction(id.to_owned()))?;
-        if !spec.editable {
+        if !spec.editable || !spec.available_on(web) {
             return Err(BindError::ReadOnly(spec.id));
         }
         let canonical = if key.is_empty() { String::new() } else { canonical_key(key).ok_or_else(|| BindError::InvalidKey(key.to_owned()))? };
@@ -1288,7 +1302,7 @@ impl Keymap {
         if browser_owned(key, web) {
             return Err(BindError::BrowserOwned(canonical));
         }
-        if !key.is_empty() && reserved_for(spec, key, WINDOWS) {
+        if !key.is_empty() && reserved_for(spec.scope_on(web), key, WINDOWS) {
             return Err(BindError::Reserved(canonical));
         }
         let mut list = self.keys(spec.id);
@@ -1296,7 +1310,11 @@ impl Keymap {
             return Err(BindError::TooManyKeys { id: spec.id, max: MAX_KEYS });
         }
         if !key.is_empty() {
-            let holders: Vec<&'static str> = self.commands_for(key).into_iter().filter(|other| *other != spec.id && clash(other, spec.id)).collect();
+            let holders: Vec<_> = self
+                .commands_for_on(key, web)
+                .into_iter()
+                .filter(|other| *other != spec.id && scopes_clash(scope_on(other, web), spec.scope_on(web)))
+                .collect();
             if !holders.is_empty() {
                 if !replace || holders.iter().any(|holder| find_spec(holder).is_some_and(|s| !s.editable)) {
                     return Err(BindError::Conflict { key: canonical, holders });
@@ -1874,8 +1892,8 @@ fn browser_owned(key: &str, web: bool) -> bool {
     let search = matches!(key, "Ctrl+K" | "Ctrl+E" | "Ctrl+L" | "Alt+D" | "Ctrl+F" | "Ctrl+Alt+F" | "Ctrl+G" | "Ctrl+Shift+G" | "F3" | "Shift+F3");
     let reload = matches!(key, "F5" | "Ctrl+F5" | "Shift+F5" | "Ctrl+Shift+F5" | "Ctrl+R" | "Ctrl+Shift+R");
     let zoom = matches!(key, "Ctrl+Plus" | "Ctrl+Shift+Plus" | "Ctrl+Equals" | "Ctrl+Shift+Equals" | "Ctrl+Minus" | "Ctrl+0");
-    let tools = matches!(key, "F12" | "Ctrl+Shift+C" | "Ctrl+Shift+I" | "Ctrl+Shift+J" | "Ctrl+Shift+K");
-    let mac_tools = matches!(key, "Ctrl+Alt+C" | "Ctrl+Alt+I" | "Ctrl+Alt+J" | "Ctrl+Alt+K");
+    let tools = matches!(key, "F12" | "Ctrl+Shift+C" | "Ctrl+Shift+E" | "Ctrl+Shift+I" | "Ctrl+Shift+J" | "Ctrl+Shift+K");
+    let mac_tools = matches!(key, "Ctrl+Alt+C" | "Ctrl+Alt+E" | "Ctrl+Alt+I" | "Ctrl+Alt+J" | "Ctrl+Alt+K");
     let clipboard = matches!(key, "Ctrl+C" | "Ctrl+X" | "Ctrl+V" | "Ctrl+Shift+V");
     let tab_keys = tabs || cycle_tab || move_tab || brackets || select_tab;
     let window_keys = windows || full_screen || pages || mac_pages || menus || dialogs;
@@ -1892,10 +1910,11 @@ pub fn is_reserved_on(key: &str, windows: bool) -> bool {
     RESERVED.contains(&key) || (windows && (WINDOWS_RESERVED.contains(&key) || is_windows_clipboard_alias(key)))
 }
 
-/// Whether `spec` cannot be bound to `key`: a reserved chord, or a fixed schematic zoom chord
-/// for an action that can run on a schematic sheet.
-fn reserved_for(spec: &ShortcutSpec, key: &str, windows: bool) -> bool {
-    is_reserved_on(key, windows) || (matches!(spec.scope, Scope::Schematic | Scope::Everywhere) && SCHEMATIC_ZOOM.contains(&key))
+/// Protect fixed canvas gestures only in scopes where they can run.
+fn reserved_for(scope: Scope, key: &str, windows: bool) -> bool {
+    is_reserved_on(key, windows)
+        || (scopes_clash(scope, Scope::Schematic) && SCHEMATIC_ZOOM.contains(&key))
+        || (scopes_clash(scope, Scope::Board) && key == "Shift+Space")
 }
 
 fn keys_match_defaults(keys: &[String], defaults: &[&str]) -> bool {
@@ -1912,7 +1931,7 @@ fn keys_value(keys: &[String]) -> Value {
 }
 
 /// Decode one persisted override value (`""`, a single chord string, or an array of chords).
-fn saved_keys(spec: &ShortcutSpec, v: &Value, windows: bool) -> Option<Vec<String>> {
+fn saved_keys(scope: Scope, v: &Value, windows: bool) -> Option<Vec<String>> {
     let raw: Vec<&str> = match v {
         Value::String(key) => vec![key.as_str()],
         Value::Array(keys) => keys.iter().filter_map(Value::as_str).filter(|k| !k.is_empty()).take(MAX_KEYS).collect(),
@@ -1927,7 +1946,7 @@ fn saved_keys(spec: &ShortcutSpec, v: &Value, windows: bool) -> Option<Vec<Strin
     }
     let mut keys = Vec::new();
     for key in raw.into_iter().filter(|key| !key.is_empty()) {
-        let Some(canonical) = canonical_key(key).filter(|k| !reserved_for(spec, k, windows)) else {
+        let Some(canonical) = canonical_key(key).filter(|k| !reserved_for(scope, k, windows)) else {
             log::warn!("keymap: invalid or reserved saved shortcut ignored");
             continue;
         };
@@ -2279,6 +2298,70 @@ mod tests {
     }
 
     #[test]
+    fn board_overlap_gesture_is_reserved_only_where_it_can_run() {
+        let key = "Shift+Space";
+        for id in [BOARD_MOVE, EDIT_UNDO] {
+            let mut km = Keymap::default();
+            for replace in [false, true] {
+                assert_eq!(km.bind(id, key, replace), Err(BindError::Reserved(key.to_owned())));
+                assert!(km.custom.is_empty());
+            }
+            assert!(Keymap::load(&json!({ id: key })).custom.is_empty());
+        }
+        let mut km = Keymap::default();
+        for id in [SCHEMATIC_MOVE, LIBRARY_MOVE] {
+            assert_eq!(km.bind(id, key, false), Ok(()));
+            assert_eq!(Keymap::load(&km.prefs()).keys(id), vec![key]);
+        }
+    }
+
+    #[test]
+    fn web_save_still_owns_its_chord_in_library_editors() {
+        assert!(entries_in_section_for_browser("File", true).any(|spec| spec.id == FILE_SAVE));
+        let key = "Ctrl+S";
+        let mut board = Keymap::default();
+        assert_eq!(board.bind_at_on(BOARD_MOVE, None, key, false, true), Ok(()));
+        assert_eq!(Keymap::load_for_target(&board.prefs(), false, true).prefs(), json!({ BOARD_MOVE: key }));
+        for id in [LIBRARY_PLACE_LINE, EDIT_UNDO] {
+            let mut web = Keymap::default();
+            let conflict = BindError::Conflict { key: key.to_owned(), holders: vec![FILE_SAVE] };
+            assert_eq!(web.bind_at_on(id, None, key, false, true), Err(conflict));
+            assert!(web.custom.is_empty());
+            assert!(Keymap::load_for_target(&json!({ id: key }), false, true).custom.is_empty());
+            assert_eq!(web.bind_at_on(id, None, key, true, true), Ok(()));
+            let moved = json!({ FILE_SAVE: "", id: key });
+            assert_eq!(web.prefs(), moved);
+            let mut restored = Keymap::load_for_target(&moved, false, true);
+            assert_eq!(restored.prefs(), moved);
+            assert_eq!(restored.bind_at_on(FILE_SAVE, None, key, true, true), Ok(()));
+            assert_eq!(restored.prefs(), json!({ id: "" }));
+        }
+    }
+
+    #[test]
+    fn web_conflicts_and_reload_ignore_desktop_only_holders() {
+        let mut web = Keymap::default();
+        let wire = SCHEMATIC_DRAW_WIRE;
+        let key = "Ctrl+S";
+        assert_eq!(web.bind_at_on(FILE_OPEN, None, "", true, true), Err(BindError::ReadOnly(FILE_OPEN)));
+        assert_eq!(web.bind_at_on(wire, None, key, false, true), Ok(()));
+        assert_eq!(web.prefs(), json!({ wire: key }));
+        assert_eq!(Keymap::load_for_target(&json!({ FILE_OPEN: "", wire: key }), false, true).prefs(), web.prefs());
+        assert_eq!(web.bind_at_on(SCHEMATIC_MOVE, None, key, true, true), Ok(()));
+        assert_eq!(web.prefs(), json!({ wire: "", SCHEMATIC_MOVE: key }));
+        assert_eq!(Keymap::load_for_target(&web.prefs(), false, true).prefs(), web.prefs());
+
+        let mut desktop = Keymap::default();
+        let conflict = BindError::Conflict { key: key.to_owned(), holders: vec![FILE_SAVE] };
+        assert_eq!(desktop.bind_at_on(wire, None, key, false, false), Err(conflict));
+        assert!(Keymap::load_for_target(&json!({ wire: key }), false, false).custom.is_empty());
+        assert_eq!(desktop.bind_at_on(wire, None, key, true, false), Ok(()));
+        let saved = json!({ FILE_SAVE: "", wire: key });
+        assert_eq!(desktop.prefs(), saved);
+        assert_eq!(Keymap::load_for_target(&saved, false, false).prefs(), saved);
+    }
+
+    #[test]
     fn scope_clash_matrix_and_replace_transfer() {
         // Distinct workspace scopes may share keys.
         assert!(!clash(SCHEMATIC_MIRROR_X, BOARD_ROUTE));
@@ -2556,7 +2639,7 @@ mod tests {
         // fixed schematic zoom chord.
         for spec in SHORTCUTS.iter().filter(|spec| spec.editable) {
             for key in spec.defaults {
-                assert!(!reserved_for(spec, key, true), "editable default {} is reserved for it: {key}", spec.id);
+                assert!(!reserved_for(spec.scope, key, true), "editable default {} is reserved for it: {key}", spec.id);
             }
         }
         // wasm32 omits desktop-only entries cleanly.
@@ -2664,6 +2747,8 @@ mod tests {
             (Key::U, CTRL, "Ctrl+U"),
             (Key::D, CTRL, "Ctrl+D"),
             (Key::Y, CTRL, "Ctrl+Y"),
+            (Key::E, ctrl_shift, "Ctrl+Shift+E"),
+            (Key::E, Modifiers { alt: true, mac_cmd: true, command: true, ..Modifiers::NONE }, "Ctrl+Alt+E"),
             (Key::M, ctrl_shift, "Ctrl+Shift+M"),
             (Key::A, ctrl_shift, "Ctrl+Shift+A"),
             (Key::F6, Modifiers::SHIFT, "Shift+F6"),
