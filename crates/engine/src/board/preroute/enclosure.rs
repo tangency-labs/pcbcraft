@@ -31,19 +31,16 @@ struct Barrier<'a> {
 /// only when every tile lies strictly inside a foreign land's expanded anchor disk.
 /// Failure to cover a tile says nothing about whether a via can actually be placed.
 fn excludes_vias(pad: &CheckedPad, neighbors: &[&Land<'_>], [x0, y0, x1, y1]: [i64; 4]) -> bool {
-    let intervals = |lo: i64, hi: i64| {
-        let at = move |i: i64| lo as f64 + (hi - lo) as f64 * i as f64 / 4.;
-        (0..4).map(move |i| (at(i), at(i + 1)))
-    };
-    intervals(x0, x1).all(|(left, right)| {
-        intervals(y0, y1).all(|(top, bottom)| {
-            neighbors.iter().any(|other| {
-                let anchor = other.shape.core[0];
-                let dx = (left - anchor.x_nm as f64).abs().max((right - anchor.x_nm as f64).abs());
-                let dy = (top - anchor.y_nm as f64).abs().max((bottom - anchor.y_nm as f64).abs());
-                let clearance = pair_clearance(pad.clearance_nm, other.pad.clearance_nm);
-                dx.hypot(dy) < other.shape.radius + pad.min_via_nm as f64 / 2. + clearance as f64
-            })
+    // Fan eight triangles out from the centre. A disk containing all three vertices
+    // covers the whole triangle, including the boundary shared with the next tile.
+    let (cx, cy) = (x0.midpoint(x1), y0.midpoint(y1));
+    let rim = [(x0, y0), (cx, y0), (x1, y0), (x1, cy), (x1, y1), (cx, y1), (x0, y1), (x0, cy), (x0, y0)];
+    rim.windows(2).all(|side| {
+        neighbors.iter().any(|other| {
+            let anchor = other.shape.core[0];
+            let clearance = pair_clearance(pad.clearance_nm, other.pad.clearance_nm);
+            let radius = other.shape.radius + pad.min_via_nm as f64 / 2. + clearance as f64;
+            [(cx, cy), side[0], side[1]].into_iter().all(|(x, y)| ((x - anchor.x_nm) as f64).hypot((y - anchor.y_nm) as f64) < radius)
         })
     })
 }

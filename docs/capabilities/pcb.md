@@ -35,7 +35,7 @@
   A closed barrier of foreign pads on every occupied land layer is evaluated using minimum
   legal trace width, not preferred width. If other copper layers exist, this is only a
   `pad.layer_enclosed` warning unless foreign copper excludes even the minimum legal via
-  on each enclosed layer. The check splits the barrier bounding box into 16 tiles and requires
+  on each enclosed layer. The check splits the barrier bounding box into eight triangles and requires
   each tile to lie strictly inside one via exclusion disk. It does not validate via escapes
   inside the barrier (including dog-bones or vias in pads). Otherwise, enclosure on all
   board layers or proven via exclusion yields a `pad.unreachable` error. The reported gap
