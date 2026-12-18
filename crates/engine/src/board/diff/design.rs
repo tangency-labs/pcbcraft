@@ -10,8 +10,8 @@ use serde::Serialize;
 use crate::{
     Project,
     board::{
-        update::{Baseline, NetState, Package, PartInstanceState, SourceCapture},
         library_migration::migrate_components,
+        update::{Baseline, NetState, Package, PartInstanceState, SourceCapture},
         view::BoardTarget,
     },
     library::compatibility::migration,
