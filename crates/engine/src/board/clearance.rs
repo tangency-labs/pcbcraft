@@ -454,7 +454,8 @@ impl ClearanceQuery {
     /// of different nets is a gap of zero. `None` when no such pair exists.
     ///
     /// Objects of the largest group that shares a net or island only meet each other exempt, so
-    /// the search starts from all the others. It widens from a small radius and stops once the
+    /// the search starts from all the others, skipping those whose layers each hold a single
+    /// group, since they have no pair to measure. It widens from a small radius and stops once the
     /// closest pair lies inside it. A pair is only measured when its bounds come as near as the
     /// best pair found so far.
     pub(super) fn smallest_clearance(&self) -> Option<(f64, Point, [String; 2])> {
@@ -472,7 +473,19 @@ impl ClearanceQuery {
             *sizes.entry(group(&items[index])).or_insert(0_usize) += 1;
         }
         let largest = sizes.into_iter().max_by_key(|&(_, count)| count)?.0;
-        let others: Vec<_> = (0..items.len()).filter(copper).filter(|&index| group(&items[index]) != largest).collect();
+        // A pair needs two groups on one layer. Record each layer's first group and whether a
+        // second one appears, counting spanning objects on every layer they occupy.
+        let mut layer_groups = std::collections::BTreeMap::<Uuid, (Group, bool)>::new();
+        for index in (0..items.len()).filter(copper) {
+            let own = group(&items[index]);
+            for layer in &items[index].layers {
+                let (first, mixed) = layer_groups.entry(*layer).or_insert((own, false));
+                *mixed |= *first != own;
+            }
+        }
+        let shares_a_mixed_layer = |item: &Object| item.layers.iter().any(|layer| layer_groups.get(layer).is_some_and(|&(_, mixed)| mixed));
+        let others: Vec<_> =
+            (0..items.len()).filter(copper).filter(|&index| group(&items[index]) != largest && shares_a_mixed_layer(&items[index])).collect();
         let reach = items
             .iter()
             .map(|item| item.contour.bounds())

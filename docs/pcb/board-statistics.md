@@ -26,7 +26,8 @@ millimetres and square millimetres.
 `value`. When the figure cannot be derived, `value` is `null` and `unavailable`
 gives the reason, and the other figures are still reported. A `null` without a
 reason means the board has nothing of that kind. On a board with teardrops, only
-the clearance is unavailable.
+the clearance is unavailable. Before board setup, drilled pads have no copper
+layers, so the annular ring is unavailable with that reason.
 
 ## How the figures are derived
 
@@ -41,9 +42,9 @@ the clearance is unavailable.
 | `smallest.track_width` | Narrowest straight or arc track. |
 | `smallest.drill` | Smallest finished hole diameter or slot width, plated or not. |
 | `smallest.annular_ring` | Least copper around a plated hole on any layer that keeps a land. Negative where the hole breaks out of its land. |
-| `smallest.clearance` | Least spacing between copper of different nets on one layer: tracks, arcs, vias and pads. Zone copper is left out. |
+| `smallest.clearance` | Smallest gap that clearance applies to between tracks, arcs, vias and pads on one layer. Copper of one net or one connected island and allowed net ties are skipped, so different-net copper that already touches within an island is not reported here; design checks report the short. Zone copper is left out. |
 
 Each smallest feature has its `value_nm`, the board point `at` and the `items`
 that make it: track, arc or via IDs, `footprint-N:PAD` for a pad, or
-`footprint-N` for a hole in a footprint without a pad. Equal features report
-the first one found.
+`footprint-N:npth:I` and `footprint-N:np_slot:I` for the footprint's non-plated
+hole or slot, counted from 1. Equal features report the first one found.

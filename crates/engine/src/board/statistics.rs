@@ -5,7 +5,12 @@
 //! clearances from the prepared clearance query and the outline from the one design checks
 //! read. The report states facts. Limits stay with design rules and fabrication profiles.
 
-use super::{clearance::ClearanceQuery, fabrication::DrillPlating, setup::LayerPurpose, view::BoardView};
+use super::{
+    clearance::ClearanceQuery,
+    fabrication::DrillPlating,
+    setup::LayerPurpose,
+    view::{BoardView, CopperLayers},
+};
 use crate::{CommandError, Session, schematic::Point};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -16,6 +21,9 @@ pub const STATISTICS: &str = "pcb.board_statistics";
 
 /// Format version of the `statistics` object.
 pub const REPORT_VERSION: u32 = 1;
+
+/// Why the annular ring is absent when a drilled or slotted pad was placed before board setup.
+pub const UNCONFIGURED_COPPER: &str = "The board's copper layers are not set up, so drilled pads have no copper to measure.";
 
 /// A value that may be missing for a stated reason, so one unavailable figure leaves the rest.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -83,7 +91,8 @@ pub struct Counts {
 pub struct Feature {
     pub value_nm: f64,
     pub at: Point,
-    /// Track, arc or via IDs, or `footprint-N:PAD` and `footprint-N` for footprint features.
+    /// Track, arc or via IDs, `footprint-N:PAD` for a pad, or `footprint-N:npth:I` and
+    /// `footprint-N:np_slot:I` (1-based) for a non-plated hole or slot.
     pub items: Vec<String>,
 }
 
@@ -371,11 +380,12 @@ impl BoardView<'_> {
                     offer(&mut best, slot.width_nm() as f64, midpoint(slot.cap_centres()), item);
                 }
             }
-            for hole in &footprint.non_plated_holes {
-                offer(&mut best, hole.diameter_nm as f64, hole.center, || vec![footprint.id.clone()]);
+            // The 1-based opening index lets the camera frame that opening, not the footprint.
+            for (index, hole) in footprint.non_plated_holes.iter().enumerate() {
+                offer(&mut best, hole.diameter_nm as f64, hole.center, || vec![format!("{}:npth:{}", footprint.id, index + 1)]);
             }
-            for slot in &footprint.mechanical_slots {
-                offer(&mut best, slot.width_nm() as f64, midpoint(slot.cap_centres()), || vec![footprint.id.clone()]);
+            for (index, slot) in footprint.mechanical_slots.iter().enumerate() {
+                offer(&mut best, slot.width_nm() as f64, midpoint(slot.cap_centres()), || vec![format!("{}:np_slot:{}", footprint.id, index + 1)]);
             }
         }
         best
@@ -384,6 +394,11 @@ impl BoardView<'_> {
     /// The smallest copper left around a plated hole, over vias, drilled and slotted pads on
     /// every layer that keeps a land, and the mouths of plated recesses. It can be negative
     /// where the hole breaks out of its land.
+    ///
+    /// # Errors
+    ///
+    /// [`UNCONFIGURED_COPPER`] when a drilled or slotted pad has no copper layers because the
+    /// board is not set up, and the plated recess census's reason when it fails.
     fn smallest_ring(self) -> Result<Option<Feature>, String> {
         let mut best = None;
         for via in self.vias() {
@@ -393,6 +408,10 @@ impl BoardView<'_> {
             for pad in footprint.pads {
                 if pad.drill_nm.is_none() && pad.plated_slot.is_none() {
                     continue;
+                }
+                // Before board setup the pad has no copper layers, so no land to measure.
+                if matches!(pad.copper_layers, Some(CopperLayers::Unconfigured { .. })) {
+                    return Err(UNCONFIGURED_COPPER.into());
                 }
                 let (center, drill, slot) = (pad.center, pad.drill_nm, pad.plated_slot);
                 let item = format!("{}:{}", footprint.id, pad.number);
@@ -419,19 +438,26 @@ impl BoardView<'_> {
 
 impl Session {
     /// Answer [`STATISTICS`] without changing revision, history or saved bytes. Figures that
-    /// cannot be derived carry their reason; an unknown board is refused.
+    /// cannot be derived carry their reason; an unknown board is refused. A requested file is
+    /// written from the same report, which is derived once.
     pub(crate) fn statistics_query(&self, params: &Value) -> Result<Value, CommandError> {
         let target = self.open_project()?.resolve_board(params.get("board").and_then(Value::as_str))?;
         let statistics = self.board_statistics(target)?;
-        let mut value = serde_json::to_value(&statistics).map_err(|error| CommandError::Unavailable(error.to_string()))?;
-        value["version"] = json!(REPORT_VERSION);
-        value["board"] = json!(target.board);
-        let mut reply = json!({"revision": self.revision(), "statistics": value});
+        let mut reply = self.statistics_reply(target, &statistics)?;
         if let Some(format) = params.get("format").and_then(Value::as_str) {
-            let (name, contents) = self.statistics_file(target, format)?;
+            let (name, contents) = self.write_statistics_file(target, &statistics, format)?;
             reply["file"] = json!({"name": name, "encoding": "utf-8", "contents": contents});
         }
         Ok(reply)
+    }
+
+    /// The [`STATISTICS`] reply for one derived report: the revision and the report, with its
+    /// format version and board ID.
+    fn statistics_reply(&self, target: super::view::BoardTarget, statistics: &Statistics) -> Result<Value, CommandError> {
+        let mut value = serde_json::to_value(statistics).map_err(|error| CommandError::Unavailable(error.to_string()))?;
+        value["version"] = json!(REPORT_VERSION);
+        value["board"] = json!(target.board);
+        Ok(json!({"revision": self.revision(), "statistics": value}))
     }
 
     /// The suggested name and text of the report file in one of [`FORMATS`]. The JSON file holds
@@ -441,19 +467,36 @@ impl Session {
     ///
     /// As [`Self::board_statistics`], and [`CommandError::InvalidParams`] for another format.
     pub fn statistics_file(&self, target: super::view::BoardTarget, format: &str) -> Result<(String, String), CommandError> {
-        let project = self.open_project()?;
-        // The JSON branch resolves only the board ID, which a foreign target could share.
-        if project.board_view(target).is_none() {
+        // The JSON reply resolves only the board ID, which a foreign target could share.
+        if self.open_project()?.board_view(target).is_none() {
             return Err(CommandError::NotFound("unknown board target".into()));
         }
-        let name = format!("{}-Statistics.{format}", super::fabrication::file_part(&project.name));
+        if !FORMATS.contains(&format) {
+            return Err(format_error());
+        }
+        self.write_statistics_file(target, &self.board_statistics(target)?, format)
+    }
+
+    /// Name and write the file of an already derived report.
+    ///
+    /// # Errors
+    ///
+    /// [`CommandError::Unavailable`] when no project is open or the report cannot be serialized,
+    /// and [`CommandError::InvalidParams`] for a format outside [`FORMATS`].
+    fn write_statistics_file(
+        &self,
+        target: super::view::BoardTarget,
+        statistics: &Statistics,
+        format: &str,
+    ) -> Result<(String, String), CommandError> {
+        let name = format!("{}-Statistics.{format}", super::fabrication::file_part(&self.open_project()?.name));
         let contents = match format {
-            "csv" => self.board_statistics(target)?.csv(self.revision()),
+            "csv" => statistics.csv(self.revision()),
             "json" => {
-                let reply = self.statistics_query(&json!({"board": target.board}))?;
+                let reply = self.statistics_reply(target, statistics)?;
                 serde_json::to_string_pretty(&reply).map_err(|error| CommandError::Unavailable(error.to_string()))? + "\n"
             }
-            _ => return Err(CommandError::InvalidParams("`format` must be csv or json".into())),
+            _ => return Err(format_error()),
         };
         Ok((name, contents))
     }
@@ -469,6 +512,11 @@ impl Session {
         let query = self.clearance_query_with_rules(target, &json!({})).map_err(|error| error.to_string());
         Ok(view.statistics(query.as_ref().map_err(Clone::clone)))
     }
+}
+
+/// The refusal of a file format outside [`FORMATS`].
+fn format_error() -> CommandError {
+    CommandError::InvalidParams("`format` must be csv or json".into())
 }
 
 #[cfg(test)]
