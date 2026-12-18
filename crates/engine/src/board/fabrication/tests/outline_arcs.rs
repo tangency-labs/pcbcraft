@@ -340,8 +340,7 @@ fn outline_lower_left_ignores_open_arcs_outside_the_profile() {
     assert_eq!(after.files, before.files);
 }
 
-#[test]
-fn outline_lower_left_uses_only_the_recipe_profile_layers() {
+fn two_profile_board() -> (Session, Value) {
     let mut s = blank_board();
     outline(&mut s);
     let selected = outline_layer(&s);
@@ -373,8 +372,33 @@ fn outline_lower_left_uses_only_the_recipe_profile_layers() {
     s.apply(SET_PLACEMENT_ORIGIN, &json!({"board":board,"expected_revision":s.revision(),"origin":anchor})).unwrap();
     let saved = view(&s).placement_origin().unwrap();
     assert_eq!(saved.at, pt(-24_000_000, 44_000_000));
+    let content = json!({"board":board,"name":"Profile","units":"mm","file_stem":"selected","gerber_layers":[selected],"drill":true});
+    (s, content)
+}
+
+#[test]
+fn placement_registers_with_the_selected_gerber_profile() {
+    let (mut s, mut content) = two_profile_board();
+    add_assembly_resistor(&mut s, 0, pt(7_000_000, 9_000_000), 0);
+    content["assembly_layers"] = json!(true);
+    let params = json!({"configuration":content});
+    let gerbers = s.export_fabrication(&params).unwrap();
+    assert!(file(&gerbers, OUTLINE_FILE.0).contains("X0Y0D01*"));
+    assert!(file(&gerbers, "-Assembly_Top.gbr").contains("X12000000Y26000000D03*"));
+    let report = s.execute(crate::EXPORT_ASSEMBLY, &params).unwrap();
+    assert_eq!(report["assembly"]["origin"]["at"], pt_json(-5_000_000, 35_000_000));
+    let files: Vec<Output> = serde_json::from_value(report["assembly"]["files"].clone()).unwrap();
+    assert!(file(&files, "-Placement.csv").contains(",12.0000,26.0000,0,top,"));
+    let default = s.export_assembly(&json!({})).unwrap();
+    assert!(file(&default, "-Placement.csv").contains(",31.0000,35.0000,0,top,"));
+}
+
+#[test]
+fn outline_lower_left_uses_only_the_recipe_profile_layers() {
+    let (mut s, mut content) = two_profile_board();
+    let saved = view(&s).placement_origin().unwrap();
+    let anchor = json!({"kind":"outline_lower_left"});
     let recipe = Uuid::from_u128(0x123);
-    let mut content = json!({"board":board,"name":"Profile","units":"mm","file_stem":"selected","gerber_layers":[selected],"drill":true});
     let mut run = |content: &Value| {
         s.apply(crate::board::output_recipe::SET_OUTPUT_RECIPE, &json!({"recipe":recipe,"expected_revision":s.revision(),"content":content}))
             .unwrap();

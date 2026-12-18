@@ -1100,17 +1100,16 @@ impl BoardView<'_> {
         self.plotted_fabrication(selection, variant, None)
     }
 
-    /// [`Self::fabrication_selection`], also adding what each Gerber layer draws to `plots`, so
-    /// another format can describe the same shapes.
-    fn plotted_fabrication(
-        self,
-        selection: Selection<'_>,
-        variant: Option<&Variant>,
-        mut plots: Option<&mut Vec<plot::Plot>>,
-    ) -> Result<Fabrication, String> {
-        let recording = plots.is_some();
-        self.require_post_machining_support()?;
+    /// Resolve the same frame for a separate placement file without generating the Gerbers.
+    pub(super) fn assembly_origin(self, content: Option<&Content>) -> Result<Resolved, String> {
+        let Some(content) = content else { return self.placement_origin() };
+        let selection = Selection::output_setup(Some(content));
         let layers = self.layers();
+        Self::validate_selection(selection, &layers)?;
+        self.selected_profile(selection, &layers).map(|(origin, _)| origin)
+    }
+
+    fn validate_selection(selection: Selection<'_>, layers: &[Layer]) -> Result<(), String> {
         if let Some(content) = selection.content() {
             if content.units != Units::Mm {
                 return Err("Gerber and drill generation currently supports millimeters. Choose Millimeters to generate this recipe.".into());
@@ -1127,6 +1126,35 @@ impl BoardView<'_> {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Only the closed contours plotted in the profile file can move its lower-left anchor.
+    fn selected_profile(self, selection: Selection<'_>, layers: &[Layer]) -> Result<(Resolved, Option<Vec<Drawing>>), String> {
+        let selected = selection.purpose(layers, LayerPurpose::Outline, None);
+        let mut profile = self.profile_drawings()?;
+        profile.retain(|drawing| drawing.closed && selection.layer(drawing.layer));
+        if selected && profile.is_empty() {
+            return Err(OUTLINE_REQUIRED.into());
+        }
+        let profile = selected.then_some(profile);
+        let configured_origin = selection.0.and_then(|configured| configured.content.origin.map(|anchor| (anchor, configured.origin_source)));
+        let origin = self.resolve_output_origin(configured_origin, profile.as_deref())?;
+        Ok((origin, profile))
+    }
+
+    /// [`Self::fabrication_selection`], also adding what each Gerber layer draws to `plots`, so
+    /// another format can describe the same shapes.
+    fn plotted_fabrication(
+        self,
+        selection: Selection<'_>,
+        variant: Option<&Variant>,
+        mut plots: Option<&mut Vec<plot::Plot>>,
+    ) -> Result<Fabrication, String> {
+        let recording = plots.is_some();
+        self.require_post_machining_support()?;
+        let layers = self.layers();
+        Self::validate_selection(selection, &layers)?;
         let has_copper = layers.iter().any(|layer| layer.purpose == LayerPurpose::Copper && selection.layer(layer.id));
         if selection.0.is_none() || has_copper {
             self.require_no_teardrops()?;
@@ -1153,16 +1181,9 @@ impl BoardView<'_> {
                 ));
             }
         }
-        let profile_selected = selection.purpose(&layers, LayerPurpose::Outline, None);
-        let closed_outline: Vec<_> =
-            self.profile_drawings()?.into_iter().filter(|drawing| drawing.closed && selection.layer(drawing.layer)).collect();
-        if profile_selected && closed_outline.is_empty() {
-            return Err(OUTLINE_REQUIRED.into());
-        }
-        let configured_origin = selection.0.and_then(|configured| configured.content.origin.map(|anchor| (anchor, configured.origin_source)));
-        let origin = self.resolve_output_origin(configured_origin, profile_selected.then_some(closed_outline.as_slice()))?;
+        let (origin, closed_outline) = self.selected_profile(selection, &layers)?;
         let frame = origin.frame();
-        let outline_view = if profile_selected { Some(OutlineView::new(frame, &closed_outline).ok_or(OUTLINE_REQUIRED)?) } else { None };
+        let outline_view = closed_outline.as_deref().map(|profile| OutlineView::new(frame, profile).ok_or(OUTLINE_REQUIRED)).transpose()?;
         let (plated, non_plated) =
             if selection.drill() { (self.plated_drill_hits()?, self.non_plated_drill_hits()?) } else { (BTreeMap::new(), BTreeMap::new()) };
         let frame_id = same_coordinates_id(origin);
@@ -1397,7 +1418,7 @@ impl BoardView<'_> {
         }
 
         // Gerber 2026.05 §§5.6.3 and 6.5 reserve the Profile file for the physical outline.
-        if profile_selected {
+        if let Some(closed_outline) = closed_outline {
             let mut profile = Gerber::new(frame);
             for drawing in closed_outline {
                 profile.stroke_drawing(drawing, ApertureFunction::Profile)?;
@@ -1786,14 +1807,8 @@ impl Session {
         capture.generate_for_variant(project.selected_variant(params)?).map_err(CommandError::Unavailable)
     }
 
-    /// Generate the addressed board's files and the origin they use, without editing. A package
-    /// with assembly layers is built once, as the ZIP a caller would save, and read back through
-    /// `Package::read` before anything is returned: Manufacturing parses a whole package under
-    /// one shared budget, and one it could not open is refused here with the reader's reason. That
-    /// archive is kept, so the caller saves the bytes the review accepted. With `pour_missing`
-    /// in a read-only session, a board whose zone fill has not been calculated is poured in
-    /// memory first; otherwise a pending fill is refused.
-    fn fabrication(&self, params: &Value, pour_missing: bool) -> Result<Captured, CommandError> {
+    /// An inline output configuration can select the board, but cannot override an explicit board ID.
+    pub(super) fn output_board(&self, params: &Value) -> Result<(BoardView<'_>, Option<Content>), CommandError> {
         let project = self.open_project()?;
         let content = params.get("configuration").map(output_recipe::parse).transpose().map_err(CommandError::InvalidParams)?.flatten();
         let board = params.get("board").and_then(Value::as_str);
@@ -1803,6 +1818,19 @@ impl Session {
             return Err(CommandError::InvalidParams("The output configuration belongs to a different board.".into()));
         }
         let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
+        Ok((view, content))
+    }
+
+    /// Generate the addressed board's files and the origin they use, without editing. A package
+    /// with assembly layers is built once, as the ZIP a caller would save, and read back through
+    /// `Package::read` before anything is returned: Manufacturing parses a whole package under
+    /// one shared budget, and one it could not open is refused here with the reader's reason. That
+    /// archive is kept, so the caller saves the bytes the review accepted. With `pour_missing`
+    /// in a read-only session, a board whose zone fill has not been calculated is poured in
+    /// memory first; otherwise a pending fill is refused.
+    fn fabrication(&self, params: &Value, pour_missing: bool) -> Result<Captured, CommandError> {
+        let project = self.open_project()?;
+        let (view, content) = self.output_board(params)?;
         let variant = project.selected_variant(params)?;
         let selection = Selection::output_setup(content.as_ref());
         if pour_missing {

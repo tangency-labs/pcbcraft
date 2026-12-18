@@ -15,6 +15,9 @@ gives the board nonnegative coordinates, set
 the closed contours on the selected outline layers. Omitted open paths and unselected
 layers do not shift the output. If no outline layer is selected, the corner follows
 the board-wide profile. A configured `origin` always takes precedence for that run.
+Pass the same `configuration` to [`pcb.export_assembly`](bom-and-placement.md)
+to measure `Placement.csv` from the same corner or configured origin. Without it,
+assembly uses the board-wide placement origin.
 The default set contains Gerber X2 copper per layer, mask, paste and silkscreen for both sides, and the
 outline, plus one Excellon plated drill file. Boards with placed circular non-plated
 holes also get a separate non-plated drill file. When drill files are selected and a

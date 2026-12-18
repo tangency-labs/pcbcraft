@@ -358,6 +358,15 @@ could not be compared. It is a read command too.
 `before` and `after`, and a renumbered one `renamed`. An optional `format` adds the list as a
 `file`, as `project.export_bom` returns it. It is a read command too.
 
+To register `Placement.csv` with a configured Gerber export, pass the same
+`configuration` object to `pcb.export_assembly` and `pcb.export_fabrication` on
+the same board revision. For a saved fabrication recipe, pass its content as
+`configuration`. This selects the board and coordinate frame, not the CSV file
+names or columns. With a saved `outline_lower_left` origin and no override,
+only the selected profile layers determine the corner. If no outline layer is
+selected, the corner follows the board-wide profile. Omitting `configuration`
+keeps the board's usual placement origin.
+
 `pcb.export_assembly` takes an optional `board` and an optional `variant`, the
 variant ID; absent or `null` exports Base. An unknown variant is refused as
 `invalid_params`, and a variant with choices for deleted parts as unavailable,
