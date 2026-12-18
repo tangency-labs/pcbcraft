@@ -869,7 +869,7 @@ fn pdf_paths(objects: &[&str], page: usize) -> Vec<(Vec<[f64; 2]>, bool)> {
         match line.split_whitespace().collect::<Vec<_>>().as_slice() {
             [x, y, "m" | "l"] => current.push([x.parse::<f64>().unwrap(), y.parse::<f64>().unwrap()]),
             ["h"] => closed = true,
-            ["S" | "B"] => paths.push((std::mem::take(&mut current), std::mem::replace(&mut closed, false))),
+            ["S" | "B"] => paths.push((std::mem::take(&mut current), std::mem::take(&mut closed))),
             _ => {}
         }
     }
@@ -906,9 +906,9 @@ fn the_drawing_prints_the_origin_it_records() {
             assert!(texts.iter().any(|text| text == legend), "{legend} in {texts:?}");
             let paths = pdf_paths(&objects, page);
             let (outline, closed) = &paths[0];
-            assert!(closed, "the Board Outline is drawn first");
+            assert!(*closed, "the Board Outline is drawn first");
             let (cross, closed) = paths.last().unwrap();
-            assert!(!closed && cross.len() == 5, "the datum cross is the last stroke: {cross:?}");
+            assert!(!*closed && cross.len() == 5, "the datum cross is the last stroke: {cross:?}");
             let [left, right] = [outline.iter().map(|p| p[0]).fold(f64::MAX, f64::min), outline.iter().map(|p| p[0]).fold(f64::MIN, f64::max)];
             let [bottom, top] = [outline.iter().map(|p| p[1]).fold(f64::MAX, f64::min), outline.iter().map(|p| p[1]).fold(f64::MIN, f64::max)];
             let expected = [left + fx * (right - left), bottom + fy * (top - bottom)];
