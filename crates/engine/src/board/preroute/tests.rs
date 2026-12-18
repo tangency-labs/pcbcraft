@@ -370,7 +370,7 @@ fn bga_layer_enclosure_is_only_an_error_when_vias_cannot_fit() {
 fn through_hole_omitted_inner_lands_keep_plated_barrels_for_contacts_and_obstacles() {
     use crate::board::{
         definition::{CopperBinding, LAYER_PADSTACK_FORMAT, PadShape, RectPad, write_saved},
-        padstack::{CopperOverride, CopperSelector, LayerFeature, PadStack},
+        padstack::{CopperOverride, CopperSelector, LayerFeature, PadStack, copper_order},
         rules::{SET_RULES, Values},
     };
 
@@ -480,11 +480,13 @@ fn through_hole_omitted_inner_lands_keep_plated_barrels_for_contacts_and_obstacl
     let target = project.board_target().unwrap();
     let view = project.board_view(target).unwrap();
     let outline = view.layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
-    let subject = view.footprints().next().unwrap().pads.into_iter().find(|pad| pad.number == "5").unwrap();
-    let copper: Vec<_> = view.layers().into_iter().filter(|layer| layer.purpose == LayerPurpose::Copper).map(|layer| layer.id).collect();
+    let subject = view.footprints().flat_map(|footprint| footprint.pads).find(|pad| pad.number == "5").unwrap();
+    let copper = copper_order(view.setup().unwrap());
     assert_eq!(copper.len(), 4);
+    assert!(subject.copper_land_on(copper[0]).is_some());
     assert!(subject.copper_land_on(copper[1]).is_none());
     assert!(subject.copper_land_on(copper[2]).is_none());
+    assert!(subject.copper_land_on(copper[3]).is_some());
     let resolved = resolved_lands(&subject);
     assert_eq!(resolved.len(), 4);
     let barrel = Contour::capsule(subject.center, subject.center, 100_000.);
