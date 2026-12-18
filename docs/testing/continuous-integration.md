@@ -123,6 +123,30 @@ Custom Windows builds must be x64 MSVC executables compatible with the presentin
 `windows-latest` desktop. `CI_BUILD_JOBS` defaults to four on Linux, and
 `CI_BUILD_JOBS_WINDOWS` and `CI_BUILD_JOBS_MACOS` default to two.
 
+## Scheduled fuzzing
+
+The separate `Fuzz` workflow fuzzes the Altium ASCII reader
+(`crates/altium-ascii`) for one hour each week, and for a chosen number of seconds
+when started by hand. It never runs on pull requests. The harness in
+`crates/altium-ascii/fuzz` has its own Cargo workspace and needs nightly Rust and
+`cargo-fuzz`. Main workspace commands do not build the fuzz package, and the main
+lock file is unchanged. `cargo test --workspace` now runs the reader's regression
+tests in `crates/altium-ascii/tests/fuzz_regressions.rs`.
+
+A fuzz run fails on a panic, a broken reader property, an input that takes over 10 seconds, a single
+allocation over 256 MiB or more than 2 GiB in use, and uploads the failing input.
+The seed corpus is synthetic. Failing inputs belong in
+`crates/altium-ascii/fuzz/regressions`, where the ordinary test run checks them
+with the same property, together with the seeds and their cut and changed copies.
+Locally, from `crates/altium-ascii`:
+
+```sh
+mkdir -p fuzz/corpus/ascii_reader
+cargo +nightly fuzz run ascii_reader fuzz/corpus/ascii_reader fuzz/seeds
+```
+
+New inputs go to the first, ignored, directory.
+
 ## Evidence and scope
 
 The previous [baseline run](https://github.com/tangency-labs/pcbcraft/actions/runs/44153702095)

@@ -140,17 +140,19 @@ fn set_metadata(session: &mut Session, symbol: &str, metadata: &Metadata) {
 /// Build a project close to the native document limit, without retaining large undo snapshots.
 fn near_document_limit() -> (Session, String, usize) {
     let mut session = fixture(false);
-    for index in 2..32 {
+    // Full-metadata symbols leave less than one more full set under the document cap.
+    let filled = persistence::MAX_DOCUMENT_BYTES / (64 * 8192) - 1;
+    for index in 2..=filled as i64 {
         edit(&mut session, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":index*25_400_000i64,"y_nm":0}));
     }
     let symbols: Vec<_> = session.project().unwrap().symbols().iter().map(|symbol| symbol.id()).collect();
-    for symbol in &symbols[..31] {
+    for symbol in &symbols[..filled] {
         set_metadata(&mut session, symbol, &metadata(64 * 8192));
         let mut fresh = Session { libraries: session.libraries.clone(), ..Session::default() };
         fresh.open_snapshot(session.snapshot().unwrap());
         session = fresh;
     }
-    let last = symbols[31].clone();
+    let last = symbols[filled].clone();
     set_metadata(&mut session, &last, &metadata(0));
     let base_length = documents(&session)[persistence::ENTRY_POINT].len();
     (session, last, base_length)
@@ -166,7 +168,7 @@ fn bulk_field_edit_cannot_publish_an_unsaveable_project() {
     assert_eq!(field.value, "");
     set_metadata(&mut session, &last, &last_metadata);
     assert_eq!(documents(&session)[persistence::ENTRY_POINT].len(), persistence::MAX_DOCUMENT_BYTES);
-    let component = session.project().unwrap().symbols()[31].component_id();
+    let component = session.project().unwrap().symbols().iter().find(|symbol| symbol.id() == last).unwrap().component_id();
     let before = session.snapshot().unwrap();
     let history = (session.revision(), session.undo.len(), session.redo.len());
     for dry_run in [true, false] {
