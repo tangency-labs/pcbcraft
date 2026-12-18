@@ -26,11 +26,30 @@ pub struct ReferenceLimits {
     pub max_peak_memory_bytes: u64,
 }
 
+/// Why the runner stopped searching for a specific connection.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnresolvedReason {
+    Blocked,
+    BudgetExhausted,
+}
+
+/// Runner-supplied net and endpoint identifiers in the captured board.
+#[derive(Clone, Debug, Serialize)]
+pub struct UnresolvedConnection {
+    pub net: String,
+    pub from: String,
+    pub to: String,
+    pub reason: UnresolvedReason,
+}
+
 /// Finishing the search does not imply that all connections were routed.
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RoutingJobOutcome {
     Finished,
+    /// Partial proposal for diagnosis only, even if its geometry passes DRC.
+    Incomplete(Vec<UnresolvedConnection>),
     Canceled,
     Failed(String),
 }
@@ -67,24 +86,23 @@ impl ProposalDrcReport {
     /// Count maps include unavailable checks even beyond the listed page.
     pub fn checks_complete(&self) -> bool {
         [&self.baseline, &self.candidate].into_iter().all(|result| {
-            result.next.is_none()
-                && !result.counts.keys().any(|kind| {
-                    matches!(
-                        kind,
-                        Kind::NoOutline
-                            | Kind::AmbiguousOutline
-                            | Kind::UnsupportedGeometry
-                            | Kind::UnsupportedNetClasses
-                            | Kind::NetClassConflict
-                            | Kind::ZoneFillUnavailable
-                            | Kind::ZoneNetUnavailable
-                            | Kind::ViaNetUnresolved
-                            | Kind::UnconnectedUnavailable
-                            | Kind::SilkscreenUnavailable
-                            | Kind::MaskSliverUnavailable
-                            | Kind::ParallelRunUnavailable
-                    )
-                })
+            !result.counts.keys().any(|kind| {
+                matches!(
+                    kind,
+                    Kind::NoOutline
+                        | Kind::AmbiguousOutline
+                        | Kind::UnsupportedGeometry
+                        | Kind::UnsupportedNetClasses
+                        | Kind::NetClassConflict
+                        | Kind::ZoneFillUnavailable
+                        | Kind::ZoneNetUnavailable
+                        | Kind::ViaNetUnresolved
+                        | Kind::UnconnectedUnavailable
+                        | Kind::SilkscreenUnavailable
+                        | Kind::MaskSliverUnavailable
+                        | Kind::ParallelRunUnavailable
+                )
+            })
         })
     }
 }
@@ -108,11 +126,27 @@ impl Session {
         Ok(source)
     }
 
-    /// Review without editing history. Failed and canceled jobs retain diagnostics only;
+    /// Review without editing history. Incomplete, failed and canceled jobs retain diagnostics only;
     /// their partial copper is neither checked as a finished route nor eligible for apply.
     pub fn routing_job_report(&self, proposal: RoutingProposal, run: RoutingRun) -> Result<RoutingJobReport, CommandError> {
-        self.routing_proposal_source(&proposal)?;
-        let drc = matches!(run.outcome, RoutingJobOutcome::Finished).then(|| proposal.check_drc()).transpose()?;
+        let source = self.routing_proposal_source(&proposal)?;
+        let drc = if matches!(run.outcome, RoutingJobOutcome::Finished) {
+            if !proposal.is_empty() {
+                proposal.refuse_unassigned_contacts(&source)?;
+            }
+            Some(proposal.check_drc()?)
+        } else {
+            None
+        };
+        self.assemble_routing_job_report(proposal, run, drc)
+    }
+
+    pub(super) fn assemble_routing_job_report(
+        &self,
+        proposal: RoutingProposal,
+        run: RoutingRun,
+        drc: Option<ProposalDrcReport>,
+    ) -> Result<RoutingJobReport, CommandError> {
         let unrouted_before_after = drc.as_ref().filter(|report| report.checks_complete()).and_then(|report| {
             let [before, after] = report.connectivity_before_after;
             let (before, after) = (before?, after?);
@@ -169,7 +203,7 @@ impl RoutingJobReport {
     /// Recheck authority and all ordinary publication gates; never accept substitute copper.
     pub fn apply(&self, session: &mut Session) -> Result<u64, CommandError> {
         if !matches!(self.run.outcome, RoutingJobOutcome::Finished) {
-            return Err(CommandError::Unavailable("Cannot apply a canceled or failed routing job.".into()));
+            return Err(CommandError::Unavailable("Cannot apply an incomplete, canceled or failed routing job.".into()));
         }
         session.apply_routing_proposal(&self.proposal)
     }

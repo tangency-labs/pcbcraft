@@ -23,7 +23,7 @@ use super::{
 use crate::{ADD_TRACKS, CommandError, Project, Session, schematic::Point};
 
 mod report;
-pub use report::{ReferenceLimits, RoutingJobOutcome, RoutingJobReport, RoutingRun, RoutingWorkload};
+pub use report::{ReferenceLimits, RoutingJobOutcome, RoutingJobReport, RoutingRun, RoutingWorkload, UnresolvedConnection, UnresolvedReason};
 
 #[cfg(test)]
 mod tests;
@@ -78,10 +78,12 @@ pub struct ProposalDrcReport {
 impl ProposalDrcReport {
     /// True when the proposal introduces zero DRC findings beyond the captured baseline.
     ///
-    /// Fails closed when either report is truncated past the single-page listing limit or when
-    /// any per-kind count exceeds the baseline count, so a new finding past the listed page
-    /// cannot be reported as clean.
+    /// A clean candidate needs no baseline listing. Otherwise require both full listings
+    /// and compare per-kind counts so a new finding past the page cannot pass.
     pub fn introduces_no_new_findings(&self) -> bool {
+        if self.candidate.total == 0 {
+            return true;
+        }
         self.new_violations.is_empty()
             && self.baseline.next.is_none()
             && self.candidate.next.is_none()

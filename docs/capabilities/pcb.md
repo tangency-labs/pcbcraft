@@ -131,8 +131,13 @@
   length in nanometres. `drc.connectivity_before_after` records airwire and missing-terminal
   counts for each snapshot (null if its ratsnest is unavailable). Isolated assigned vias are
   DRC findings, not airwires. Missing terminals or incomplete checks on either snapshot leave
-  `unrouted_before_after` and the reference comparison null. Canceled
-  and failed runs can report partial geometry counts but cannot apply. Only the live report
+  `unrouted_before_after` and the reference comparison null. DRC totals cover every page.
+  A clean candidate needs no full baseline listing; comparing nonzero findings for apply
+  requires both listings to fit on one page each. Finished reports reject proposed copper
+  touching an unassigned pad. An `incomplete` outcome lists unresolved connections by net
+  and endpoints, distinguishing `blocked` from `budget_exhausted` (search stopped before
+  determining feasibility). Incomplete, canceled and failed runs retain partial geometry
+  counts for diagnosis but cannot match reference limits or apply. Only the live report
   handle can apply its reviewed proposal; a serialized report cannot authorize edits.
   The caller supplies run time, optional peak memory, workload details and reviewed limits.
   `within_reference` is null without a complete comparison, configuration, measurements or
