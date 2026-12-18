@@ -59,6 +59,7 @@ fn desktop_entry_points_import_single_and_nested_sheets_and_save_as() {
             assert_handle(&mut h, "file:import");
             click_handle(&mut h, "file:import");
         }
+        click_handle(&mut h, "file:import:kicad:choose");
         finish_file(&mut h);
         assert!(matches!(h.state().dialog, Dialog::KiCadImport(crate::kicad_import_ui::Status::Imported(_))));
         let project = h.state().session.project().unwrap();
@@ -87,6 +88,7 @@ fn canceled_failed_and_stale_imports_preserve_the_open_project() {
     let path = source(dir.path(), false);
     let mut h = harness();
     new_project(&mut h);
+    h.state_mut().automation.observing = true;
     let before = h.state().session.snapshot().unwrap();
     let ctx = h.ctx.clone();
 
@@ -100,6 +102,7 @@ fn canceled_failed_and_stale_imports_preserve_the_open_project() {
     h.run();
     h.state_mut().files.kicad_import_source = Some(dir.path().join("Missing.kicad_sch"));
     click(&mut h, "Don't Save");
+    click_handle(&mut h, "file:import:kicad:choose");
 
     finish_file(&mut h);
     assert!(matches!(&h.state().dialog, Dialog::KiCadImport(crate::kicad_import_ui::Status::Failed(error)) if error.contains("Missing.kicad_sch")));
@@ -191,6 +194,7 @@ fn desktop_project_import_discovers_board_and_applies_rules() {
     h.state_mut().show_home();
     h.run();
     click_handle(&mut h, "home:import_kicad");
+    click_handle(&mut h, "file:import:kicad:choose");
     finish_file(&mut h);
     assert!(matches!(h.state().dialog, Dialog::KiCadImport(crate::kicad_import_ui::Status::Imported(_))), "{:?}", h.state().dialog);
     let snapshot = h.state().session.snapshot().unwrap();
@@ -235,6 +239,7 @@ fn desktop_imports_standalone_boards_into_layout() {
             click(&mut h, "File");
             click_handle(&mut h, "file:import");
         }
+        click_handle(&mut h, "file:import:kicad:choose");
         finish_file(&mut h);
         assert!(matches!(h.state().dialog, Dialog::KiCadImport(crate::kicad_import_ui::Status::Imported(_))), "{:?}", h.state().dialog);
         let snapshot = h.state().session.snapshot().unwrap();
@@ -275,14 +280,16 @@ fn desktop_locates_a_missing_project_schematic() {
     let mut h = harness();
     let ctx = h.ctx.clone();
     h.state_mut().files.kicad_import_source = Some(manifest.clone());
-    h.state_mut().begin_kicad_import(project_files::KiCadInput::Picker, &ctx).unwrap();
+    h.state_mut().begin_kicad_import(project_files::KiCadInput::Picker(None, Some("chosen".into())), &ctx).unwrap();
     finish_file(&mut h);
     assert_eq!(h.state().files.inspect(&h.state().session)["last"]["status"], "cancelled");
 
+    assert!(h.state().preferences.kicad_step_directory.is_empty());
     h.state_mut().files.kicad_import_source = Some(manifest);
     h.state_mut().files.kicad_import_schematic = Some(schematic);
-    h.state_mut().begin_kicad_import(project_files::KiCadInput::Picker, &ctx).unwrap();
+    h.state_mut().begin_kicad_import(project_files::KiCadInput::Picker(None, Some("chosen".into())), &ctx).unwrap();
     finish_file(&mut h);
+    assert_eq!(h.state().preferences.kicad_step_directory, "chosen");
     assert_eq!(h.state().session.project().unwrap().name, "Divider");
     assert!(matches!(h.state().dialog, Dialog::KiCadImport(crate::kicad_import_ui::Status::Imported(_))));
 }
@@ -297,7 +304,7 @@ fn canceling_the_picker_or_refusing_board_keeps_the_open_project() {
     new_project(&mut h);
     let before = h.state().session.snapshot().unwrap();
     let ctx = h.ctx.clone();
-    h.state_mut().begin_kicad_import(project_files::KiCadInput::Picker, &ctx).unwrap();
+    h.state_mut().begin_kicad_import(project_files::KiCadInput::Picker(None, None), &ctx).unwrap();
     finish_file(&mut h);
     assert_eq!(h.state().files.inspect(&h.state().session)["last"]["status"], "cancelled");
     assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
@@ -306,4 +313,133 @@ fn canceling_the_picker_or_refusing_board_keeps_the_open_project() {
     finish_file(&mut h);
     assert!(matches!(&h.state().dialog, Dialog::KiCadImport(crate::kicad_import_ui::Status::Failed(error)) if error.contains("Invalid.kicad_pcb")));
     assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+}
+
+#[test]
+fn automatic_model_folder_keeps_the_import_dialog_compact() {
+    let mut h = harness();
+    h.state_mut().automation.observing = true;
+    h.state_mut().preferences.kicad_step_directory.clear();
+    h.state_mut().pick_kicad_source();
+    h.run();
+    let rect = shell::dialog_rect(&h.ctx, "kicad_import").unwrap();
+    click_handle(&mut h, "file:import:kicad:embed");
+    h.run();
+    assert_eq!(shell::dialog_rect(&h.ctx, "kicad_import"), Some(rect));
+    assert_handle(&mut h, "file:import:kicad:browse");
+    click_handle(&mut h, "file:import:kicad:cancel");
+    assert!(h.state().preferences.kicad_step_directory.is_empty());
+}
+
+/// Remember a folder independently from permission to copy models.
+#[test]
+fn desktop_embeds_step_only_for_the_selected_import() {
+    let source = tempfile::tempdir().unwrap();
+    let board = source.path().join("Board.kicad_pcb");
+    std::fs::write(source.path().join("body.step"), include_bytes!("../../../geometry/tests/fixtures/step/box.step")).unwrap();
+    std::fs::write(
+        &board,
+        r#"(kicad_pcb (version 20260206)
+        (footprint "Demo:Body" (layer "F.Cu") (at 10 10) (attr board_only) (property "Reference" "H1")
+          (pad "1" smd circle (at 0 0) (size 0.4 0.4) (layers "F.Cu"))
+          (model "${KICAD10_3DMODEL_DIR}/body.step")))"#,
+    )
+    .unwrap();
+    // Use the same stock override without opting in to copying.
+    let mut linked = harness();
+    linked.state_mut().automation.observing = true;
+    linked.state_mut().preferences.kicad_step_directory = source.path().display().to_string();
+    linked.state_mut().files.kicad_import_source = Some(board.clone());
+    linked.state_mut().pick_kicad_source();
+    linked.run();
+    assert_handle(&mut linked, "file:import:kicad:browse");
+    click_handle(&mut linked, "file:import:kicad:choose");
+    finish_file(&mut linked);
+    let inventory = linked.state().project_library_inventory().unwrap();
+    let entry = inventory.entries().find(|entry| entry.item.model().is_some()).unwrap();
+    assert!(linked.state().session.project().unwrap().linked_step_bytes(&entry.item.model().unwrap()).is_some());
+    let project = linked.state().session.snapshot().unwrap();
+    assert!(!project.placed_models()[0].is_embedded());
+    let output = source.path().join("Linked.pc");
+    std::fs::write(&output, pcbcraft_engine::persistence::encode_packed(project).unwrap()).unwrap();
+    let mut reopened = harness();
+    let ctx = reopened.ctx.clone();
+    let revision = reopened.state().session.revision();
+    reopened.state_mut().files.model_directory = source.path().display().to_string();
+    reopened.state_mut().files.open_startup_path(output, revision, &ctx).unwrap();
+    finish_file(&mut reopened);
+    assert_eq!(reopened.state().session.project().unwrap().placed_models().len(), 1);
+    let mut h = harness();
+    h.state_mut().automation.observing = true;
+    h.state_mut().preferences.kicad_step_directory = source.path().display().to_string();
+    h.state_mut().files.kicad_import_source = Some(board);
+    h.state_mut().pick_kicad_source();
+    h.run();
+    let rect = shell::dialog_rect(&h.ctx, "kicad_import").unwrap();
+    let ctx = h.ctx.clone();
+    let position = |h: &mut Harness<'_, PcbApp>| {
+        ["file:import:kicad:embed", "file:import:kicad:choose", "file:import:kicad:cancel"].map(|handle| {
+            let point = h.state_mut().automation_command(&ctx, "ui.at", &json!({"window":0,"handle":handle})).unwrap();
+            (point["x"].as_f64().unwrap(), point["y"].as_f64().unwrap())
+        })
+    };
+    let before = position(&mut h);
+    assert!(rect.height() < 360., "Import options should fit their contents: {rect:?}");
+    assert!((f64::from(rect.bottom()) - before[1].1).abs() < 50., "Choose file belongs at the bottom");
+    for _ in 0..3 {
+        click_handle(&mut h, "file:import:kicad:embed");
+        h.run();
+        assert_eq!(shell::dialog_rect(&h.ctx, "kicad_import"), Some(rect));
+        assert_eq!(position(&mut h), before);
+    }
+    assert_handle(&mut h, "file:import:kicad:browse");
+    click_handle(&mut h, "file:import:kicad:choose");
+    finish_file(&mut h);
+    assert_eq!(h.state().session.project().unwrap().placed_models().len(), 1);
+    let inventory = h.state().project_library_inventory().unwrap();
+    let entry = inventory.entries().find(|entry| entry.item.model().is_some()).unwrap();
+    assert_eq!(entry.item.name, "body.step");
+    assert!(entry.used_by.contains("H1"));
+    assert_eq!(inventory.project_collection(&entry.item.key.library), "KiCad import");
+    let model = entry.item.model().unwrap();
+    assert!(h.state().session.project().unwrap().embedded_model_bytes(&model).is_some());
+    h.state_mut().pick_kicad_source();
+    assert!(matches!(h.state().dialog, Dialog::KiCadImport(crate::kicad_import_ui::Status::Options { embed: false, .. })));
+}
+
+#[test]
+fn copy_and_expand_include_the_entire_import_report() {
+    use crate::kicad_import_ui::Status;
+    let mut h = harness();
+    let mut report = pcbcraft_engine::kicad_import::Report::default();
+    for index in 0..60 {
+        report.note(&format!("Item {index:02}"));
+    }
+    report.note("Item 59");
+    h.state_mut().dialog = Dialog::KiCadImport(Status::Imported(report));
+    h.run();
+    let compact = shell::dialog_rect(&h.ctx, "kicad_import").unwrap();
+    h.get_by_label("Copy report").click();
+    let mut copied = None;
+    for _ in 0..3 {
+        h.step();
+        for command in &h.output().platform_output.commands {
+            if let egui::OutputCommand::CopyText(text) = command {
+                copied = Some(text.clone());
+            }
+        }
+    }
+    let copied = copied.unwrap();
+    assert_eq!(copied.lines().count(), 62);
+    assert!(copied.ends_with("Item 59 (2×)"));
+    h.get_by_label("Expand").click();
+    h.run();
+    let large = shell::dialog_rect(&h.ctx, "kicad_import").unwrap();
+    assert!(large.width() > compact.width() && large.height() > compact.height(), "{large:?} {compact:?}");
+    h.get_by_label("Restore").click();
+    h.run();
+    assert_eq!(shell::dialog_rect(&h.ctx, "kicad_import").unwrap().size(), compact.size());
+    h.get_by_label("Close").click();
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::None));
 }

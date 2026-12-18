@@ -635,12 +635,13 @@ fn unguard(cell: String) -> String {
 impl Session {
     /// Compare the build `params["variant"]` with the one `before_variant` names, or with the
     /// saved BOM text in `before_bom`. Fails when no project is open, a variant is unknown or has
-    /// stale choices, both earlier sides are given, or the text is not a BOM.
+    /// stale choices, a fitted BOM part in either project build has an ambiguous reference,
+    /// both earlier sides are given, or the text is not a BOM.
     pub fn compare_bom(&self, params: &Value) -> Result<Comparison, CommandError> {
         let project = self.open_project()?;
         let tables = |variant: &Value| Tables::new(project, project.selected_variant(&json!({"variant": variant}))?);
         let side = |tables: &Tables<'_>| {
-            let side = Side::new(tables.grid(false), tables.contents());
+            let side = Side::new(tables.comparison_grid()?, tables.contents());
             side.map_err(|reason| CommandError::Unavailable(format!("Could not compare this BOM. {reason}")))
         };
         let later = tables(&params["variant"])?;
@@ -672,7 +673,7 @@ impl Session {
         let project = self.open_project()?;
         let variant = project.selected_variant(params)?;
         let (header, rows) = comparison.table();
-        Grid { header, rows }.file(format!("{}-BOM_Changes", stem(&project.name, variant.map(|variant| variant.name.as_str()))), params, 3)
+        Grid { header, rows }.file(format!("{}-BOM_Changes", stem(project, variant)), params, 3)
     }
 
     /// Answer [`COMPARE_BOM`].
