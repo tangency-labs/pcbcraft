@@ -1972,7 +1972,7 @@ impl Session {
         // against the surviving catalog, then stage the viable subset together so a tie
         // between incompatible revisions is never decided by registration order.
         if retry.len() > 1 {
-            let viable: BTreeMap<_, _> = retry
+            let mut viable: BTreeMap<_, _> = retry
                 .iter()
                 .filter(|id| {
                     let source = &deferred[*id];
@@ -1981,6 +1981,25 @@ impl Session {
                 })
                 .map(|id| (id.clone(), deferred[id].clone()))
                 .collect();
+            // A split library cannot pass a standalone probe. Try omitting each suspect
+            // from the provisional group, without publishing any probe. Union the results
+            // before normal batch validation so rival viable groups cannot win by order.
+            if retry.len() > 2 && viable.len() < retry.len() {
+                let mut group = (*self.libraries).clone();
+                if retry.iter().all(|id| group.install_inner(id, deferred[id].clone()).is_ok()) {
+                    for omitted in &retry {
+                        let mut probe = group.clone();
+                        if probe.remove(omitted).is_err() {
+                            continue;
+                        }
+                        for id in &retry {
+                            if id != omitted && !viable.contains_key(id) && probe.validate_git(&deferred[id]).is_ok() {
+                                viable.insert(id.clone(), deferred[id].clone());
+                            }
+                        }
+                    }
+                }
+            }
             for id in viable.keys() {
                 retry.remove(id);
                 errors.remove(id);
