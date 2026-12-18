@@ -84,9 +84,11 @@ every placed part with a schematic owner, draws the pinned footprint's closed
 body and courtyard contours, and omits parts that are not fitted (Base do not
 populate, or the selected `variant`'s choice); a side without such parts has no file.
 X3 values follow the same substitutions and field overrides as the BOM and placement
-CSV. Package and manufacturer attributes use the selected build's part, with explicit
-manufacturer and MPN overrides taking precedence. The package must still match the
-placed footprint, and manufacturer details require a compatible manufacturer record.
+CSV. X3 includes the package name only if the selected build's package matches
+the placed footprint. A variant can override the manufacturer, the manufacturer
+part number (MPN), or both, even on a generic part. For each field without an
+override, X3 uses the selected manufacturer record only if it is compatible
+and the package matches the placed footprint.
 The switch is additive: the recipe still selects
 at least one Gerber layer or drill, and a recipe that pins an `assembly_profile`
 is refused as before. If an assembly layer cannot be generated, for example when
