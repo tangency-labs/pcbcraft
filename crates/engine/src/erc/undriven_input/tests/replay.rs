@@ -24,6 +24,7 @@ fn many_nets(count: usize) -> Project {
     for (i, (a, b)) in left.into_iter().zip(right).enumerate().rev() {
         wires.push(Wire { ordinal: 100 + i as u64, endpoints: [WireEndpoint::Terminal(a), WireEndpoint::Terminal(b)], bends: None, locked: false });
     }
+    Session::invalidate_derived(None, &mut project);
     project.reconcile_nets(None).unwrap();
     project
 }
@@ -65,7 +66,8 @@ fn matched_erc_replay() {
             times.remove(0);
             times.sort();
             let status = std::fs::read_to_string("/proc/self/status").unwrap();
-            writeln!(std::io::stderr(), "{case} us={times:?} {totals:?} {:?}", status.lines().find(|l| l.starts_with("VmHWM"))).unwrap();
+            let peak = status.lines().find(|l| l.starts_with("VmHWM")).unwrap().split_whitespace().nth(1).unwrap();
+            write!(std::io::stderr(), "{case} us={} KiB={peak} {totals:?};", (times[4]+times[5]) as f64 / 2.0).unwrap();
             return;
     }
     let mut data = String::new();
