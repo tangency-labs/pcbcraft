@@ -212,10 +212,7 @@ impl PcbApp {
             return;
         }
         if apply && can_apply && let Some(preview) = &edit.preview {
-            self.run(
-                APPLY_REFERENCE_RENAME,
-                &json!({"board": edit.board.board, "token": preview.token, "expected_revision": edit.source.revision}),
-            );
+            self.run(APPLY_REFERENCE_RENAME, &json!({"board": edit.board.board, "token": preview.token, "expected_revision": edit.source.revision}));
             edit.error = self.message.take();
             self.repaint_editors(ctx);
             if edit.error.is_none() {

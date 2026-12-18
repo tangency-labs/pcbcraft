@@ -635,13 +635,21 @@ fn board_batch_properties_and_mcp_accept_the_same_proposal() {
     h.get_by_label("Renumber by Position");
     h.get_by_label("2 reference changes");
 
-    // Aligned Before and After columns, one row per change, with Apply and Cancel together.
-    let before_hdr = h.get_by_label("Before").rect();
-    let after_hdr = h.get_by_label("After").rect();
-    let r9 = h.get_by_label("R9").rect();
-    let r1 = h.get_by_label("R1").rect();
-    let r8 = h.get_by_label("R8").rect();
-    let r2 = h.get_by_label("R2").rect();
+    // Aligned Before and After columns inside the separate modal, one row per change,
+    // with Apply and Cancel together.
+    let dialog_rect = pcbcraft_chrome::shell::dialog_rect(&h.ctx, "board_renumber_dialog").unwrap();
+    let in_dialog = |label: &str| {
+        h.query_all_by_label(label)
+            .find(|node| dialog_rect.contains_rect(node.rect()))
+            .unwrap_or_else(|| panic!("expected `{label}` inside {dialog_rect:?}"))
+            .rect()
+    };
+    let before_hdr = in_dialog("Before");
+    let after_hdr = in_dialog("After");
+    let r9 = in_dialog("R9");
+    let r1 = in_dialog("R1");
+    let r8 = in_dialog("R8");
+    let r2 = in_dialog("R2");
     assert!((before_hdr.left() - r9.left()).abs() <= 1.0 && (before_hdr.left() - r8.left()).abs() <= 1.0);
     assert!((after_hdr.left() - r1.left()).abs() <= 1.0 && (after_hdr.left() - r2.left()).abs() <= 1.0);
     assert!(after_hdr.left() > before_hdr.right());
@@ -649,8 +657,8 @@ fn board_batch_properties_and_mcp_accept_the_same_proposal() {
     assert!((r8.center().y - r2.center().y).abs() <= 2.0);
     assert!(r8.top() > r9.bottom());
 
-    let apply_btn = h.get_by_label("Apply").rect();
-    let cancel_btn = h.get_by_label("Cancel").rect();
+    let apply_btn = in_dialog("Apply");
+    let cancel_btn = in_dialog("Cancel");
     assert!((apply_btn.center().y - cancel_btn.center().y).abs() <= 2.0);
 
     // Internal IDs stay hidden behind Details until expanded.
