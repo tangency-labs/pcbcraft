@@ -48,6 +48,7 @@ pub use board::drawing::{ADD_DRAWING, DELETE_DRAWING, SET_DRAWING};
 pub use board::drc::CHECK_DESIGN;
 pub use board::fabrication::EXPORT_FABRICATION;
 pub use board::fill::{REFILL_ZONES, UNFILL_ZONES};
+pub use board::height::CHECK_HEIGHTS;
 pub use board::orientation::CHECK_ASSEMBLY;
 pub use board::origin::SET_PLACEMENT_ORIGIN;
 pub use board::output_recipe::SET_OUTPUT_RECIPE;
@@ -193,6 +194,8 @@ enum ParamKind {
     AlignMode,
     FootprintPitch,
     BoardSide,
+    HeightArea,
+    InstalledHeights,
     RuleLength,
     BoardRules,
     PlacementOrigin,
@@ -362,6 +365,12 @@ impl ParamKind {
             }
             Self::AlignMode => json!({"type":"string","enum":ALIGN_MODES}),
             Self::FootprintPitch => json!({"type":"integer","minimum":1,"maximum":board::transform::MAX_FOOTPRINT_PITCH_NM}),
+            Self::HeightArea => {
+                json!({"type":"object","properties":{"min":point_schema(),"max":point_schema()},"required":["min","max"],"additionalProperties":false})
+            }
+            Self::InstalledHeights => {
+                json!({"type":"object","maxProperties":board::height::MAX_HEIGHTS,"additionalProperties":Self::RuleLength.schema()})
+            }
             Self::BoardSide => json!({"type":"string","enum":["front","back"]}),
             Self::BoardRules => board::rules::schema(),
             Self::PlacementOrigin => board::origin::schema(),
@@ -793,6 +802,8 @@ impl ParamKind {
             Self::AssemblyProfileRevision => Err("must be a positive content revision or null"),
             Self::RuleLength if value.as_i64().is_some_and(|n| (0..=MAX_CENTER_NM).contains(&n)) => Ok(()),
             Self::RuleLength => Err("must be a length from 0 to the board coordinate range"),
+            Self::HeightArea => board::height::validate_area(value),
+            Self::InstalledHeights => board::height::validate_heights(value),
             Self::BoardSide if matches!(value.as_str(), Some("front" | "back")) => Ok(()),
             Self::BoardSide => Err("must be front or back"),
             Self::ViaMoves => {
@@ -2781,6 +2792,24 @@ const CATALOG: &[Command] = &[
         ],
     },
     Command {
+        id: CHECK_HEIGHTS,
+        title: "Check Placement Heights",
+        summary: "Compare caller-supplied installed heights with a limit. Missing heights are unknown. Edits nothing; execute returns matching placements.",
+        params: &[
+            BOARD,
+            Param { name: "max_nm", required: true, summary: "Maximum installed height from the mounting face in nm", kind: ParamKind::RuleLength },
+            Param {
+                name: "heights",
+                required: true,
+                summary: "Up to 4096 footprint IDs mapped to installed heights in nm",
+                kind: ParamKind::InstalledHeights,
+            },
+            Param { name: "group", required: false, summary: "Part-group UUID from inspection", kind: ParamKind::ClassId },
+            Param { name: "area", required: false, summary: "Inclusive rectangle selecting footprint origins", kind: ParamKind::HeightArea },
+            Param { name: "side", required: false, summary: "Mounting side", kind: ParamKind::BoardSide },
+        ],
+    },
+    Command {
         id: CHECK_ASSEMBLY,
         title: "Check Assembly Orientation",
         summary: "Warn about each polarized package on the board that shows no pin 1 or polarity mark and states no zero orientation. Edits nothing; execute returns the findings.",
@@ -3935,6 +3964,7 @@ impl Session {
             | ALIGN_FOOTPRINTS
             | CHECK_DESIGN
             | CHECK_ASSEMBLY
+            | CHECK_HEIGHTS
             | REFILL_ZONES
             | UNFILL_ZONES
             | board::fill::INSPECT_FILL
@@ -4198,6 +4228,10 @@ impl Session {
             self.validate_project_command(id, params)?;
             return self.route_plan_query(params);
         }
+        if id == CHECK_HEIGHTS {
+            self.validate_project_command(id, params)?;
+            return self.height_check(params);
+        }
         if id == CHECK_ASSEMBLY {
             self.validate_project_command(id, params)?;
             return self.assembly_check(params);
@@ -4365,7 +4399,8 @@ impl Session {
     fn validate_project_command(&self, id: &str, params: &Value) -> Result<(), CommandError> {
         let command = command(id).ok_or_else(|| CommandError::Unknown(id.to_owned()))?;
         check_params(command, params)?;
-        let check_copper_geometry = id.starts_with("pcb.") && !matches!(id, INSPECT_LAYER_GROUPS | SET_OUTPUT_RECIPE | CHECK_ASSEMBLY);
+        let check_copper_geometry =
+            id.starts_with("pcb.") && !matches!(id, INSPECT_LAYER_GROUPS | SET_OUTPUT_RECIPE | CHECK_ASSEMBLY | CHECK_HEIGHTS);
         if check_copper_geometry
             && id != board::arc::SET_ARCS
             && let Some(project) = self.project().filter(|p| !p.board.arcs.is_empty())
@@ -4415,6 +4450,7 @@ impl Session {
                 | ALIGN_FOOTPRINTS
                 | CHECK_DESIGN
                 | CHECK_ASSEMBLY
+                | CHECK_HEIGHTS
                 | REFILL_ZONES
                 | UNFILL_ZONES
                 | board::fill::INSPECT_FILL
@@ -4786,6 +4822,9 @@ impl Session {
             }
             board::route::PLAN_ROUTE => {
                 self.route_plan_query(params)?;
+            }
+            CHECK_HEIGHTS => {
+                self.height_check(params)?;
             }
             CHECK_ASSEMBLY => {
                 self.assembly_check(params)?;

@@ -226,6 +226,7 @@ fn serve_session(session: &mut Session, method: &str, params: &Value, api_versio
                         | pcbcraft_engine::pin_functions::SET
                         | pcbcraft_engine::CHECK_DESIGN
                         | pcbcraft_engine::CHECK_ASSEMBLY
+                        | pcbcraft_engine::CHECK_HEIGHTS
                         | pcbcraft_engine::REFILL_ZONES
                         | pcbcraft_engine::UNFILL_ZONES
                         | pcbcraft_engine::board::fill::INSPECT_FILL

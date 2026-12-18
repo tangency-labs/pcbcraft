@@ -83,6 +83,7 @@ pub fn is_read_command(id: &str) -> bool {
             | board::fill::INSPECT_FILL
             | CHECK_DESIGN
             | CHECK_ASSEMBLY
+            | board::height::CHECK_HEIGHTS
             | EXPORT_FABRICATION
             | net_classes::INSPECT
             | net_classes::RESOLVE

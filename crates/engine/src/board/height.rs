@@ -7,8 +7,63 @@ use super::{
     setup::Side,
     view::{BoardTarget, BoardView},
 };
-use crate::schematic::Point;
+use crate::{CommandError, ParamKind, Session, schematic::Point};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use uuid::Uuid;
+
+/// Read-only command comparing installed heights supplied by the caller.
+pub const CHECK_HEIGHTS: &str = "pcb.check_heights";
+pub(crate) const MAX_HEIGHTS: usize = 4096;
+
+pub(crate) fn validate_heights(value: &Value) -> Result<(), &'static str> {
+    let heights = value.as_object().filter(|map| map.len() <= MAX_HEIGHTS).ok_or("must map at most 4096 footprint IDs to heights")?;
+    for (id, height) in heights {
+        if id.len() > 30 || crate::schematic::wiring::parse_id(id, "footprint-").is_none() {
+            return Err("must use footprint IDs as keys");
+        }
+        ParamKind::RuleLength.validate(height)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_area(value: &Value) -> Result<(), &'static str> {
+    if !value.as_object().is_some_and(|map| map.len() == 2) {
+        return Err("must contain min and max points");
+    }
+    ParamKind::Point.validate(&value["min"])?;
+    ParamKind::Point.validate(&value["max"])
+}
+
+#[derive(Deserialize)]
+struct Area {
+    min: Point,
+    max: Point,
+}
+
+#[derive(Deserialize)]
+struct Request {
+    max_nm: u64,
+    group: Option<Uuid>,
+    area: Option<Area>,
+    side: Option<Side>,
+}
+
+impl Session {
+    pub(crate) fn height_check(&self, params: &Value) -> Result<Value, CommandError> {
+        let project = self.open_project()?;
+        let target = project.resolve_board(params.get("board").and_then(Value::as_str))?;
+        let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
+        let request = Request::deserialize(params).map_err(|err| CommandError::InvalidParams(err.to_string()))?;
+        let heights = params["heights"].as_object().ok_or_else(|| CommandError::InvalidParams("expected installed heights".into()))?;
+        if heights.keys().any(|id| view.placement(id).is_none()) {
+            return Err(CommandError::NotFound("unknown footprint in heights".into()));
+        }
+        let rule = HeightRule { max_nm: request.max_nm, group: request.group, area: request.area.map(|a| (a.min, a.max)), side: request.side };
+        let rows = view.check_height(rule, |_, id| heights.get(id).and_then(Value::as_u64)).map_err(CommandError::InvalidParams)?;
+        Ok(json!({"revision":self.revision(),"height_check":{"board":target,"max_nm":rule.max_nm,"rows":rows}}))
+    }
+}
 
 /// Maximum installed height in nanometers. Omitted selectors impose no restriction;
 /// when combined, group, area and mounting side must all match.
@@ -22,7 +77,8 @@ pub struct HeightRule {
 }
 
 /// An unknown height is neither a violation nor a successful clearance check.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum Outcome {
     WithinLimit { height_nm: u64 },
     ExceedsLimit { height_nm: u64 },
@@ -30,12 +86,13 @@ pub enum Outcome {
 }
 
 /// One matching placement, with its current board address and mounting surface.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct HeightCheck {
     pub board: BoardTarget,
     pub footprint: String,
     pub origin: Point,
     pub side: Side,
+    #[serde(flatten)]
     pub outcome: Outcome,
 }
 
@@ -88,6 +145,33 @@ mod tests {
     use serde_json::json;
 
     const LIMIT: HeightRule = HeightRule { max_nm: 2_000_000, group: None, area: None, side: None };
+
+    #[test]
+    fn command_reports_known_and_unknown_heights_without_editing() {
+        let mut session = routed_fixture();
+        let before = session.inspect();
+        let board = view(&session).target.board;
+        let ids: Vec<_> = view(&session).footprint_ids().collect();
+        let params = json!({"board":board,"max_nm":2_000_000,"heights":{(ids[0].clone()):2_000_000,(ids[1].clone()):2_000_001}});
+        let report = session.execute(CHECK_HEIGHTS, &params).unwrap();
+        let rows = report["height_check"]["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0]["outcome"], "within_limit");
+        assert_eq!(rows[1]["outcome"], "exceeds_limit");
+        assert_eq!(rows[1]["height_nm"], 2_000_001);
+        assert_eq!(rows[2]["outcome"], "unknown");
+        assert!(rows[2].get("height_nm").is_none());
+        assert_eq!(session.apply(CHECK_HEIGHTS, &params).unwrap(), session.revision());
+        let oversized: serde_json::Map<_, _> = (1..=MAX_HEIGHTS + 1).map(|n| (format!("footprint-{n}"), json!(0))).collect();
+        for bad in [
+            json!({"max_nm":0,"heights":oversized}),
+            json!({"max_nm":0,"heights":{"footprint-1":-1}}),
+            json!({"max_nm":0,"heights":{},"area":{"min":{"x_nm":0,"y_nm":0},"max":{"x_nm":0,"y_nm":1}}}),
+        ] {
+            assert!(matches!(session.execute(CHECK_HEIGHTS, &bad), Err(CommandError::InvalidParams(_))));
+        }
+        assert_eq!(session.inspect(), before);
+    }
 
     #[test]
     fn distinguishes_equal_excess_and_missing_on_the_addressed_board() {
