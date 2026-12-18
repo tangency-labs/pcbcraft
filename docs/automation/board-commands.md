@@ -198,8 +198,9 @@ connections are not used. A board with placements and no accepted baseline, or
 with an unresolved placement origin, cannot produce the report. When a marked
 via needs net resolution, both export and dry run refuse boards with more than
 256 total pads, tracks and vias (legacy placeholders and zero-pad footprints
-count as one per placement). This bounds the report's synchronous connectivity
-work; pad-only reports do not apply that copper limit. All reports (pad-only,
+count as one per placement). The same 256-object limit also applies to the sum
+of projected copper lands, tracks and vias: layer overrides can split one pad
+into several lands. Pad-only reports skip both limits. All reports (pad-only,
 via-only, and mixed, in both export and dry run) enforce a synchronous cap of at
 most 8,192 marked test points and a deterministic probe-access work budget
 (8,000,000 units across part-outline projection and spatial clearance/spacing

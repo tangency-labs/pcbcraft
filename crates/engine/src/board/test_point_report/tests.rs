@@ -27,9 +27,13 @@ const NET_NAMES: [&str; 5] = ["ONE", "TWO", "THREE", "FOUR", "FIVE"];
 
 /// Five named physical nets, one per resistor, with unmapped-to-net second terminals.
 fn five_nets(names: [&str; 5]) -> Session {
+    five_nets_with_footprint(names, "resistor-0402")
+}
+
+fn five_nets_with_footprint(names: [&str; 5], footprint: &str) -> Session {
     let mut session = Session::default();
     session.apply("project.new", &json!({"create_board":true})).unwrap();
-    let definition = basic_components("resistor-0402").unwrap();
+    let definition = basic_components(footprint).unwrap();
     for (offset, name) in names.into_iter().enumerate() {
         let x = offset as i64 * 10_000_000;
         apply(&mut session, PLACE_RESISTOR, json!({"x_nm":x,"y_nm":0}));
@@ -266,6 +270,56 @@ fn test_point_report_enforces_the_via_workload_limit() {
         assert!(error.to_string().contains("at most 256 copper objects"));
     }
     session.execute(EXPORT_TEST_POINTS, &json!({"board":board,"purpose":"fabrication"})).unwrap();
+}
+
+/// One split pad makes the projected count exceed the physical count by one.
+#[test]
+fn test_point_report_counts_split_lands_before_the_via_walk() {
+    use crate::board::definition::PadShape;
+    use crate::board::padstack::{CopperOverride, CopperSelector, LandGeometry, LayerFeature, OffsetLand, PadStack, SET_PAD_PROPERTIES};
+
+    let mut session = five_nets_with_footprint(NET_NAMES, "header-1x02-254");
+    let board = view(&session).target.board;
+    let footprint = view(&session).footprint_ids().next().unwrap();
+    let mut props = view(&session).pad_properties(&footprint, "1").unwrap().default.clone();
+    props.pad_stack = Some(Box::new(PadStack {
+        copper: vec![CopperOverride {
+            layer: CopperSelector::Opposite,
+            feature: LayerFeature::Shape {
+                land: OffsetLand {
+                    geometry: LandGeometry {
+                        width_nm: 1_900_000,
+                        height_nm: 1_900_000,
+                        rotation: 0,
+                        shape: PadShape::Circle,
+                        corner_radius_nm: 0,
+                    },
+                    offset: Point { x_nm: 0, y_nm: 0 },
+                },
+            },
+        }],
+        ..PadStack::default()
+    }));
+    apply(&mut session, SET_PAD_PROPERTIES, json!({"footprint":footprint,"pad":"1","properties":props}));
+    assert_eq!(track::lands(view(&session)).len(), 11);
+    mark(&mut session, json!({"kind":"pad","footprint":footprint,"pad":"2"}), "fabrication", "top");
+    let front = copper_layers(&session)[0];
+    let points: Vec<_> = (0..=MAX_VIA_REPORT_OBJECTS - 12).map(|i| Point { x_nm: i as i64 * 200_000, y_nm: 20_000_000 }).collect();
+    route(&mut session, front, &points).unwrap();
+    let at = *points.last().unwrap();
+    apply(&mut session, ADD_VIA, json!({"at":at,"via_diameter_nm":600_000,"via_drill_nm":300_000}));
+    let via = view(&session).vias()[0].id;
+    mark(&mut session, json!({"kind":"via","via":via}), "assembly", "top");
+    for dry_run in [false, true] {
+        session.execute(EXPORT_TEST_POINTS, &json!({"board":board,"purpose":"assembly","dry_run":dry_run})).unwrap();
+    }
+    let next = Point { x_nm: at.x_nm + 200_000, y_nm: at.y_nm };
+    route(&mut session, front, &[at, next]).unwrap();
+    for dry_run in [false, true] {
+        let error = session.execute(EXPORT_TEST_POINTS, &json!({"board":board,"purpose":"assembly","dry_run":dry_run})).unwrap_err();
+        assert!(error.to_string().contains("at most 256 projected lands"));
+        session.execute(EXPORT_TEST_POINTS, &json!({"board":board,"purpose":"fabrication","dry_run":dry_run})).unwrap();
+    }
 }
 
 /// Mark one real pad for fabrication and a via only for assembly before adding unsupported copper.

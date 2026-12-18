@@ -29,7 +29,7 @@ use uuid::Uuid;
 pub const EXPORT_TEST_POINTS: &str = "pcb.export_test_points";
 
 // The copper walk runs on the command caller, including the live editor. Limit its
-// pair count to at most 256 * 255 / 2 before resolving any geometry.
+// distinct candidate pairs to at most 256 * 255 / 2 before the island sweep.
 const MAX_VIA_REPORT_OBJECTS: usize = 256;
 // Synchronous reporting runs on the command caller, including the live editor. Cap total
 // marked test points so pad-only and no-baseline via boards stay bounded in time and memory.
@@ -446,8 +446,12 @@ fn check_via_workload(board: &Board) -> Result<(), String> {
 
 /// Resolve copper islands only when needed for marked vias. Compare accepted net indices,
 /// not labels: a short must not resolve to whichever named pad happens to come first.
-fn via_nets(view: BoardView<'_>, pad_net: impl Fn(Pad) -> Option<usize>) -> BTreeMap<Uuid, ViaNet> {
+fn via_nets(view: BoardView<'_>, pad_net: impl Fn(Pad) -> Option<usize>) -> Result<BTreeMap<Uuid, ViaNet>, String> {
     let lands = track::lands(view);
+    // Layer overrides can split one physical pad into several nodes in the sweep.
+    if lands.len() + view.tracks().len() + view.vias().len() > MAX_VIA_REPORT_OBJECTS {
+        return Err(format!("Via resolution supports at most {MAX_VIA_REPORT_OBJECTS} projected lands, tracks and vias combined."));
+    }
     let (copper, members) = track::islands(&lands, view.tracks(), view.vias());
     let via_start = lands.len() + view.tracks().len();
     let nets: Vec<_> = lands.iter().map(|land| Pad::parse(&land.key.0, &land.key.1).and_then(&pad_net)).collect();
@@ -460,7 +464,7 @@ fn via_nets(view: BoardView<'_>, pad_net: impl Fn(Pad) -> Option<usize>) -> BTre
             result.insert(via.id, net);
         }
     }
-    result
+    Ok(result)
 }
 
 /// Keep closed polygons exact. Open paths can be clipped pieces of one outline,
@@ -1098,7 +1102,7 @@ pub fn evaluate_probe_access(view: BoardView<'_>, purpose: Purpose, frame: Frame
         // Circular copper has no supported contour yet; a straight-only walk could miss its joins.
         view.require_linear_copper()?;
         check_via_workload(board)?;
-        via_nets(view, pad_net)
+        via_nets(view, pad_net)?
     } else {
         BTreeMap::new()
     };
