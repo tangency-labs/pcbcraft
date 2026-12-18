@@ -557,8 +557,9 @@ impl State {
                                     }
                                 }
                             };
-                            if overview_shown_height > 0.0 {
-                                let rows_max_height = (area.height() - overview_shown_height - 160.0).max(72.0);
+                            let rows_max_height = (area.height() - overview_shown_height - 160.0).max(72.0);
+                            let rows_needed = self.rows.len() as f32 * 26.0 + 4.0;
+                            if overview_shown_height > 0.0 && rows_needed > rows_max_height {
                                 egui::ScrollArea::vertical()
                                     .id_salt(("pour_inspector_rows", view_id.0))
                                     .max_height(rows_max_height)
@@ -1603,8 +1604,12 @@ pub(crate) mod tests {
         let dirty_before = h.state().files.dirty(&h.state().session);
         let docs_before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
 
-        // Open Pour Inspector: overview renders with no selection and no zoomed-in viewport box after Fit.
+        // Open Pour Inspector and Fit board to the uncovered canvas: overview renders with no
+        // selection and omits the viewport box while the full board fits in view.
         h.state_mut().views.active.board.pour_inspector.set_open(true);
+        h.run();
+        h.query_all_by_label("Fit board").next().unwrap().click();
+        h.run();
         h.run();
         assert!(h.state().views.active.board.pour_inspector.overview_rect.is_positive());
         assert_eq!(h.get_by_label("Board overview: no pour selected").rect(), h.state().views.active.board.pour_inspector.overview_rect);
