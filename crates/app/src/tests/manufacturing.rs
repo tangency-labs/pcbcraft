@@ -1410,13 +1410,16 @@ fn automatic_review_reuses_parked_manufacturing() {
     let editor = h.state().views.active.id();
     h.state_mut().place_manufacturing(&ctx, pcbcraft_chrome::workspace::Placement::Beside).unwrap();
     let pane = h.state().views.active.id();
+    let host = h.state().views.host;
+    let original = h.state().views.hosts[&host].layout.views();
     h.state_mut().activate_editor(&ctx, editor);
     h.state_mut().split_editors(&ctx, false);
     assert!(h.state().views.owner(pane).is_none());
     deliver_canvas_export(&mut h, dir.path());
     h.run_steps(3);
     assert_eq!(h.state().views.active.id(), pane);
-    assert_eq!(h.state().views.hosts[&h.state().views.host].layout.views().len(), 2);
+    assert_eq!(h.state().views.hosts[&host].layout.views(), original);
+    assert_eq!(h.state().views.hosts[&host].layout.visible_views().len(), 2);
     assert_canvas_review(&mut h, editor);
 }
 

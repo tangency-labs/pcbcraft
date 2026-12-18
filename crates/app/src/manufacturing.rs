@@ -554,7 +554,7 @@ mod tests {
             let busy = !events.is_empty();
             let mut raw = egui::RawInput { viewport_id, events, ..Default::default() };
             raw.viewports.entry(viewport_id).or_default();
-            let _ = ctx.run_ui(raw, |_| {});
+            ctx.run_ui(raw, |_| {}).textures_delta.clear();
             assert_eq!(app.automatic_review_blocked(&ctx, true), busy);
             assert!(!app.automatic_review_blocked(&ctx, false));
         }
