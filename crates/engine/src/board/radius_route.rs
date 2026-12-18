@@ -26,11 +26,6 @@ pub struct Spec {
     pub width_nm: i64,
 }
 
-/// Format a finite nanometre value without trailing `.0` when it is an exact integer.
-fn format_nm(value: f64) -> String {
-    if value.fract() == 0. { format!("{value:.0}") } else { format!("{value:.1}") }
-}
-
 /// Convert a finite nanometre value to JSON as an exact integer when possible.
 fn nm_json(value: f64) -> Value {
     if value.fract() == 0. && value >= i64::MIN as f64 && value <= i64::MAX as f64 { json!(value as i64) } else { json!(value) }
@@ -63,9 +58,7 @@ pub fn check_centerline_radius(width_nm: i64, radius_nm: f64) -> Result<(), Comm
         let min_radius_nm = width_nm as f64 / 2.;
         return Err(CommandError::RadiusTooSmall {
             message: format!(
-                "Radius route blocked: centerline radius {} nm is less than half the {width_nm} nm track width; use at least {} nm.",
-                format_nm(radius_nm),
-                format_nm(min_radius_nm),
+                "Radius route blocked: centerline radius {radius_nm} nm is less than half the {width_nm} nm track width; use at least {min_radius_nm} nm.",
             ),
             details: json!({
                 "reason": "radius_too_small",

@@ -328,15 +328,19 @@ pub(super) fn interact(ui: &mut Ui, response: &Response, camera: &Camera, state:
         layer: Uuid::parse_str(layer).unwrap_or_default(),
         width_nm: state.width_nm,
     };
-    if (contact.is_none() || guide.approaching) && (guide.from.is_none() || guide.approaching) {
+    if guide.from.is_none() || guide.approaching {
+        let snapped = contact.is_some() && !guide.approaching;
         match circular_guide::pointer_pickup(circle, &spec, camera.unsnapped(pointer, response.rect)) {
-            Ok(point) => spec.to = point,
+            // Snapped starts keep the copper contact, not the projected pointer position.
+            Ok(point) if !snapped => spec.to = point,
+            Ok(_) => {}
+            Err(error) if snapped && !matches!(error, pcbcraft_engine::CommandError::RadiusTooSmall { .. }) => {}
             Err(error) => {
                 guide.preview = None;
+                state.preview_target = None;
+                state.planning.cancel();
                 state.preparation.cancel();
-                if clicked {
-                    out.error = Some(error.to_string());
-                }
+                out.error = geometry_refusal(response, error, clicked);
                 return out;
             }
         }
@@ -389,10 +393,11 @@ pub(super) fn interact(ui: &mut Ui, response: &Response, camera: &Camera, state:
         }
         Err(error) => {
             guide.preview = None;
+            guide.landing = None;
+            guide.next_start = None;
+            state.preview_target = None;
             state.preparation.cancel();
-            if clicked {
-                out.error = Some(error.to_string());
-            }
+            out.error = geometry_refusal(response, error, clicked);
             return out;
         }
     }
@@ -464,6 +469,77 @@ pub(super) fn paint(p: &egui::Painter, response: &Response, camera: &Camera, vie
 mod tests {
     use super::*;
     use crate::editor_view::{EditorView, ViewId, Workspace};
+
+    #[test]
+    fn tight_radius_hover_shows_a_transient_refusal_without_clicking() {
+        let mut s = pcbcraft_engine::Session::default();
+        s.apply("project.new", &json!({"create_board":true})).unwrap();
+        s.apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":s.revision()})).unwrap();
+        let mut editor = EditorView::new(ViewId(780));
+        editor.bind_opened_project(&s);
+        editor.switch(Workspace::Board, &s);
+        let source = editor.input(&s).unwrap();
+        let view = s.project().unwrap().board_view(editor.board.target.unwrap()).unwrap();
+        let layer = view.layers().into_iter().find(|l| l.purpose == LayerPurpose::Copper).unwrap().id.to_string();
+        let hidden = BTreeSet::new();
+        let input = Input { view, active: Some(&layer), hidden: &hidden, source: Some(source), enabled: true, popup_suspended: false };
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(1000., 800.));
+        let camera = Camera::default();
+        let center = Point { x_nm: 0, y_nm: 0 };
+        let start = Point { x_nm: 250_000, y_nm: 0 };
+        for (guided, sweep) in [(false, true), (true, false), (true, true)] {
+            let mut state = State::default();
+            state.radius.active = true;
+            state.radius.guided = guided;
+            if guided {
+                let guide = &mut state.radius.guide;
+                guide.inside = true;
+                guide.select(
+                    source,
+                    &layer,
+                    Circle {
+                        board: view.target,
+                        address: circular_guide::Address::Drawing { drawing: Uuid::from_u128(1) },
+                        center,
+                        radius_nm: 850_000.,
+                        physical_hole: false,
+                        material_inside: None,
+                        label: String::new(),
+                        layer: None,
+                    },
+                );
+                guide.from = sweep.then_some(start);
+            } else {
+                state.radius.start = Some((source, layer.clone(), center));
+                state.radius.tangent = Some(start);
+                state.radius.text = "0.15 mm".into();
+            }
+            let ctx = egui::Context::default();
+            let hover = |state: &mut State| {
+                let events = vec![egui::Event::PointerMoved(egui::pos2(600., 500.))];
+                let output = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), events, ..Default::default() }, |ui| {
+                    let response = ui.allocate_rect(rect, egui::Sense::click());
+                    let result = super::super::interact(ui, &response, &camera, state, input);
+                    assert!(result.error.is_none());
+                });
+                assert!(!state.preparation.committing());
+                output.shapes.iter().any(|shape| {
+                    matches!(&shape.shape, egui::Shape::Text(text) if ["blocked", "150000", "400000", "200000"].iter().all(|s| text.galley.text().contains(*s)))
+                })
+            };
+            state.width_nm = 400_000;
+            hover(&mut state); // Establish the canvas hit target.
+            assert!(hover(&mut state), "guided={guided}, sweep={sweep}");
+            assert!(state.radius.landing().is_none());
+            state.width_nm = 200_000;
+            assert!(!hover(&mut state));
+            assert_eq!(state.radius.landing().is_some(), sweep);
+            state.width_nm = 400_000;
+            assert!(hover(&mut state));
+            state.radius.reset();
+            assert!(!hover(&mut state));
+        }
+    }
 
     /// Automatic pickup skips a nearer circle with no room at the head; manual selection
     /// continues to choose by pointer distance without imposing an existing route head.

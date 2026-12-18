@@ -565,6 +565,41 @@ fn circular_prefix_does_not_authorize_mid_sweep_rejoins() {
     }
 }
 
+#[test]
+fn fractional_drawing_radius_is_not_displayed_as_the_allowed_minimum() {
+    let mut s = crate::Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    s.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":s.revision()})).unwrap();
+    let view = s.project().unwrap().boards().next().unwrap();
+    let target = view.target;
+    let silk = view.layers().into_iter().find(|l| l.purpose == super::super::setup::LayerPurpose::Silkscreen).unwrap().id;
+    s.apply(
+        super::super::drawing::ADD_DRAWING,
+        &json!({
+            "board":target.board, "layer":silk, "closed":true, "stroke_nm":100_000,
+            "points":[point(-399_999,-894),point(399_999,894)],
+            "arcs":[{"edge":0,"center":point(0,0),"direction":"clockwise"},{"edge":1,"center":point(0,0),"direction":"clockwise"}],
+            "expected_revision":s.revision()
+        }),
+    )
+    .unwrap();
+    let circle = circles(s.project().unwrap().board_view(target).unwrap()).remove(0);
+    let spec = Spec {
+        from: point(200_000, 0),
+        to: point(-200_000, 0),
+        clearance_nm: 0,
+        inside: true,
+        clockwise: true,
+        layer: Uuid::nil(),
+        width_nm: 400_000,
+    };
+    let error = pointer_pickup(&circle, &spec, spec.to).unwrap_err();
+    let radius = circle.radius_nm - 200_000.;
+    assert!((199_999.99..200_000.).contains(&radius));
+    assert!(error.to_string().contains(&format!("centerline radius {radius} nm")), "{error}");
+    assert!(error.to_string().contains("at least 200000 nm"), "{error}");
+}
+
 /// An inside guide offset whose centerline radius drops below half the track width returns
 /// a blocked refusal naming width, radius and minimum radius across command and pointer paths.
 #[test]
