@@ -18,12 +18,13 @@
 
 use std::collections::BTreeMap;
 
-use pcbcraft_engine::SessionScope;
+use pcbcraft_engine::{SessionScope, error_codes::ErrorCode};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::{
-    Catalog,
-    tools::{about, brief, listing, mark_refused},
+    Catalog, Failure,
+    tools::{about, brief, failure, listing, mark_refused},
 };
 
 /// The most characters the compact `list_commands` reply's text parts (the list and the metadata
@@ -56,8 +57,81 @@ pub(crate) fn compact_list_admitted(
     budget: usize,
 ) -> Value {
     let metadata = chars(&about(catalog, scope));
-    let listed = budgeted(catalog, admits, allowed_only, budget.saturating_sub(metadata));
-    listing(Value::Array(listed), catalog, scope)
+    let commands = ranked(catalog, admits, allowed_only);
+    let listed = budgeted(&commands, admits, budget.saturating_sub(metadata));
+    // Only tier 1 has delivered summaries. Title-only previews must still be expanded.
+    let next = listed.iter().take_while(|entry| entry.get("id").is_some() && entry.get("summary").is_some()).count();
+    page(listed, catalog, scope, allowed_only, (next < commands.len()).then(|| (next, order_digest(&commands))))
+}
+
+/// The catalog revision sorts by ID, but rank ties follow discovery order. Bind the
+/// offset to the eligible IDs in walk order, with lengths to delimit adjacent IDs.
+fn order_digest(commands: &[&Value]) -> String {
+    let mut hash = Sha256::new();
+    for command in commands {
+        let id = command["id"].as_str().unwrap_or_default();
+        hash.update((id.len() as u64).to_be_bytes());
+        hash.update(id.as_bytes());
+    }
+    format!("{:x}", hash.finalize())
+}
+
+/// Keep the ranked overview's two text parts byte-for-byte intact. The continuation
+/// token is transport metadata, not part of either budgeted text block.
+fn page(entries: Vec<Value>, catalog: &Catalog, scope: Option<SessionScope>, allowed_only: bool, next: Option<(usize, String)>) -> Value {
+    let mut reply = listing(Value::Array(entries), catalog, scope);
+    if let Some((offset, order)) = next {
+        let cursor = json!([catalog.revision(), scope.map(SessionScope::as_str), allowed_only, offset, order]);
+        reply["structuredContent"]["next_cursor"] = Value::String(cursor.to_string());
+    }
+    reply
+}
+
+pub(crate) fn continuation(catalog: &Catalog, scope: Option<SessionScope>, admits: &dyn Fn(&str) -> bool, args: &Value) -> Value {
+    let invalid = || failure(&Failure::new(ErrorCode::InvalidParams, "Invalid compact list cursor or incompatible arguments"));
+    let Some(token) = args["cursor"].as_str().filter(|token| token.len() <= 192) else {
+        return invalid();
+    };
+    type Cursor = (String, Option<String>, bool, usize, String);
+    let Ok((revision, saved_scope, allowed_only, offset, order)) = serde_json::from_str::<Cursor>(token) else {
+        return invalid();
+    };
+    let valid_digest = |s: &str| s.len() == 64 && s.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase());
+    if !valid_digest(&revision)
+        || !valid_digest(&order)
+        || !matches!(saved_scope.as_deref(), None | Some("read_only" | "edit"))
+        || args["detail"] == true
+        || args["filter"].as_str().is_some_and(|filter| !filter.trim().is_empty())
+        || args["allowed_only"].as_bool().is_some_and(|requested| requested != allowed_only)
+    {
+        return invalid();
+    }
+    let commands = ranked(catalog, admits, allowed_only);
+    if revision != catalog.revision() || saved_scope.as_deref() != scope.map(SessionScope::as_str) || order != order_digest(&commands) {
+        let changed = json!({"catalog_changed": true, "catalog_revision": catalog.revision(), "message": "Catalog, command order or scope changed; omit both `cursor` and `if_none_match` to restart from the first page."});
+        return json!({"content": [{"type": "text", "text": changed.to_string()}], "structuredContent": changed});
+    }
+    if offset >= commands.len() {
+        return invalid();
+    }
+    let budget = COMPACT_LIST_BUDGET.saturating_sub(chars(&about(catalog, scope)));
+    let mut entries = Vec::new();
+    let mut used = 0;
+    for command in &commands[offset..] {
+        let mut entry = brief(command);
+        mark_refused(&mut entry, admits);
+        let size = chars(&entry);
+        if array_chars(used + size, entries.len() + 1) > budget {
+            break;
+        }
+        used += size;
+        entries.push(entry);
+    }
+    if entries.is_empty() {
+        return failure(&Failure::new(ErrorCode::Unavailable, "Command summary exceeds the compact list budget"));
+    }
+    let next = offset + entries.len();
+    page(entries, catalog, scope, allowed_only, (next < commands.len()).then_some((next, order)))
 }
 
 /// Characters of `value` as compact JSON text.
@@ -173,13 +247,15 @@ struct Plan<'a> {
     chars: usize,
 }
 
-/// The listed entries of every admitted command, most used first, within `budget` characters
-/// of JSON array text.
-fn budgeted(catalog: &Catalog, admits: &dyn Fn(&str) -> bool, allowed_only: bool, budget: usize) -> Vec<Value> {
+fn ranked<'a>(catalog: &'a Catalog, admits: &dyn Fn(&str) -> bool, allowed_only: bool) -> Vec<&'a Value> {
     let commands = catalog.commands();
     let refused = |command: &Value| command["id"].as_str().is_some_and(|id| !admits(id));
-    let listed: Vec<&Value> =
-        catalog.by_rank().iter().map(|&position| &commands[position]).filter(|command| !allowed_only || !refused(command)).collect();
+    catalog.by_rank().iter().map(|&position| &commands[position]).filter(|command| !allowed_only || !refused(command)).collect()
+}
+
+/// The listed entries of every admitted command, most used first, within `budget` characters
+/// of JSON array text.
+fn budgeted(listed: &[&Value], admits: &dyn Fn(&str) -> bool, budget: usize) -> Vec<Value> {
     let marked = |mut entry: Value| {
         mark_refused(&mut entry, admits);
         entry

@@ -37,6 +37,16 @@ trip (up to 64 IDs per call; keep batches small — around 8–10 commands, or f
 for large schemas — in clients that cap tool output, such as the built-in API
 Assistant's 20,000-character limit); keep `describe_command` for single-ID
 lookups.
+
+For all summaries, collect entries with both `id` and `summary`. While
+`structuredContent.next_cursor` is present, pass it back as
+`{"detail":false,"cursor":"..."}`. Each page stays within the same text
+budget. Continuations expand title-only previews before folded commands.
+On `catalog_changed` (revision, scope or eligible command order changed),
+omit both `cursor` and `if_none_match` to restart from the first page.
+Otherwise, a matching revision can give `unchanged` instead of commands.
+A malformed cursor gives `invalid_params`.
+
 A client that already holds the catalog passes its `catalog_revision` to
 `list_commands` as `if_none_match`; while the catalog is unchanged the reply
 is only `{"unchanged": true, "catalog_revision": "..."}` (with `scope` in a
@@ -478,6 +488,7 @@ view and arrangement IDs they take, with each view's workspace, selection, zoom,
 | `view.set_workspace` | Project view placement: schematic or PCB layout, here, beside or in a new window |
 | `app.library_new`, `app.library_fork_selected`, `app.library_edit_selected`, `app.library_edit`, `app.library_focus`, `app.library_view`, `app.library_open`, `app.library_save`, `app.library_close` | Definition creation/forking, editing the library item of a selected placed part, revision-checked edits, document focus, per-pane authoring ribbon/panels/navigation and open/save/export/close |
 | `app.library_pin_remap` | Library **Remap pins…**: preview explicit numbers/current pinned evidence, then apply/cancel the captured review; definition-only, no placed adoption |
+| `pcb.choose_test_points` | Mark existing pads and vias as test points for `purpose` (`assembly` or `fabrication`) on one `side`, so that each net has `per_net` of them (default 1). `spacing_nm` and `land_nm` are required; `part_clearance_nm`, `edge_clearance_nm` and `nets` are optional. Existing marks are kept. One undo step; the result has `test_points` with the added points and the nets left short with reasons. `dry_run: true` changes nothing. See [choosing test points](pcb/test-points.md) |
 | `pcb.align_footprints` | Align by bounds (`left`, `right`, `top`, `bottom`, `center_x`, `center_y`) or distribute along X or Y (`distribute_x`, `distribute_y`). Omit `pitch_nm` for equal gaps by bounds with the physical outermost footprints and span fixed; supply it for exact origin spacing. See [set-pitch distribution](pcb/set-pitch-distribution.md#set-pitch-distribution) and [fixed reference alignment](pcb/align-to-reference-footprint.md). Track ends follow moving pads in the same undo step; without `pitch_nm` the result lists them in `dragged_tracks` and lists courtyard overlaps with neighbours as warnings in `courtyard_overlaps`. `dry_run: true` returns those reports, also with `pitch_nm`, without changing anything |
 | `pcb.arrange_on_circle` | Place 2 to 512 `footprints` at even angles around `center` at `radius_nm`, over the full circle or `step_mdeg` apart from `start_mdeg`, and with `facing` turn them to the center or outward. See [arrange footprints on a circle](pcb/arrange-on-circle.md#through-mcp). One undo step; `dry_run: true` returns the places, dragged tracks and courtyard overlaps without changing anything |
 | `pcb.swap_footprints` | Exchange the position, rotation and side of the two `footprints`. Track ends follow moving pads in the same undo step and are listed in `dragged_tracks`; courtyard overlaps with neighbours are warnings in `courtyard_overlaps`. A locked part or a new short is refused. `dry_run: true` returns the reports without changing anything |
@@ -679,6 +690,12 @@ flipped up. Existing copper, zones, holes and pads it cannot write are listed in
 `findings`, never dropped silently. It edits nothing, gives the same bytes for
 the same board, and keeps its reply with `inspect: false`; see
 [Specctra DSN export](formats/specctra-dsn-export.md).
+
+`pcb.export_ipc2581` writes the board as one IPC-2581 revision C file with its
+layers, stackup, copper, mask, paste, legend, holes, nets, placements and BOM,
+for Base or the assembly variant `variant` names. It is refused where the Gerber
+or BOM export is, edits nothing and lists what the file renames or leaves out in
+`findings`. Save the returned `contents` under its `name`; see [IPC-2581 export](manufacturing/ipc-2581.md).
 
 `pcb.check_capability` checks the board against the limits of a fabrication profile, without
 using or changing the board's rules; see
@@ -893,6 +910,7 @@ pcbcraft-cli timing-summary mcp-timing.jsonl
 - [Generate fabrication files and review a ZIP](manufacturing/fabrication-mcp.md)
 - [Check a fabrication package's connectivity against the schematic](manufacturing/fabrication-mcp.md#check-connectivity-against-the-schematic)
 - [Generate BOM and placement files](manufacturing/bom-and-placement.md)
+- [Export a board as IPC-2581](manufacturing/ipc-2581.md)
 - [Export a Specctra design for an external autorouter](formats/specctra-dsn-export.md)
 - [Check a board against a fabrication profile](manufacturing/fabrication-profile-check.md)
 

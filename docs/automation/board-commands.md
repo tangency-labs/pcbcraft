@@ -137,6 +137,10 @@ is a metadata-only edit and is never refused as `affected_short`.
 [Native storage](../formats/native-project-storage.md#test-point-records)
 describes the saved records and compatibility.
 
+`pcb.choose_test_points` marks points for many nets in one step. It picks from the
+pads and vias that meet the given probe limits and lists the nets it could not
+serve. See [choosing test points](../pcb/test-points.md).
+
 ## Via protection
 
 Use `pcb.set_via_protection` with the board UUID, `expected_revision`, a

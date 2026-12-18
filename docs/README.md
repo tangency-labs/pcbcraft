@@ -18,7 +18,7 @@ user and developer guides locally.
 | Check a board or write outputs in CI | [Checks and outputs from the command line](automation/command-line-checks.md) |
 | Connect an AI agent | [Assistant and MCP](mcp.md) · [Headless MCP](automation/headless-mcp.md) · [UI automation](automation/ui-automation.md) |
 | Share a schematic as a PDF | [Schematic PDF](manufacturing/schematic-pdf.md) |
-| Review or export manufacturing files | [Fabrication drill files](manufacturing/drill-files.md) · [Bare-board test netlist](manufacturing/test-netlist.md) · [Generate files or review a ZIP through MCP](manufacturing/fabrication-mcp.md) · [Check a package's connectivity against the schematic](manufacturing/fabrication-mcp.md#check-connectivity-against-the-schematic) · [Assembly drawings](manufacturing/assembly-drawings.md) · [Check against a fabrication profile](manufacturing/fabrication-profile-check.md) |
+| Review or export manufacturing files | [Fabrication drill files](manufacturing/drill-files.md) · [Bare-board test netlist](manufacturing/test-netlist.md) · [IPC-2581 export](manufacturing/ipc-2581.md) · [Generate files or review a ZIP through MCP](manufacturing/fabrication-mcp.md) · [Check a package's connectivity against the schematic](manufacturing/fabrication-mcp.md#check-connectivity-against-the-schematic) · [Assembly drawings](manufacturing/assembly-drawings.md) · [Check against a fabrication profile](manufacturing/fabrication-profile-check.md) |
 | Contribute code or documentation | [Contributing](../CONTRIBUTING.md), [agent instructions](../AGENTS.md) and [Vision](../VISION.md) |
 | Change project data or library formats | [Native project storage](formats/native-project-storage.md), then the applicable [format reference](#reference-and-formats) |
 | Measure a changed interaction or engine path | [Performance testing](testing/performance-testing.md), [coverage](testing/performance-coverage.md) and the applicable saved workload |
@@ -61,8 +61,10 @@ before treating an older plan as implemented behavior.
 | Explicit via nets | [Placement, Properties and storage](pcb/via-net-assignments.md) · [Track current capacity](pcb/track-capacity.md) · [DC voltage drop](pcb/voltage-drop.md) |
 | Group stitching vias and remove them together | [Stitch groups](pcb/stitch-groups.md) |
 | Tented, plugged or filled vias | [Via protection](pcb/via-protection.md): Properties, `pcb.set_via_protection`, mask openings and the fabrication schedule |
+| Choose test points for nets | [Choose test points](pcb/test-points.md) |
 | QR codes on silkscreen | [QR codes](pcb/qr-codes.md) |
 | Routed length per net, between two pads or through series parts | [Route length](pcb/route-length.md) · [Signal paths](pcb/route-length.md#signal-paths-through-series-parts) |
+| Remove detours and needless corners from routes | [Straighten tracks](pcb/straighten-tracks.md) |
 | Lengthen a net with a meander on one segment | [Length tuning](pcb/length-tuning.md) |
 | Lengthen a differential pair, both tracks together | [Length tuning: differential pairs](pcb/length-tuning.md#differential-pairs) |
 | Route both tracks of a differential pair along one centerline | [Differential pairs](pcb/route-planning.md#differential-pairs) |
@@ -134,6 +136,7 @@ availability by themselves.
 | --- | --- |
 | PCB hosting and physical representation | [Board workspace plan](design/board-workspace-plan.md) · [PCB representation and shared rules](design/pcb-representation.md) · [PCB layout design plan](design/pcb-layout-gaps.md) |
 | Library/provider architecture | [Library sources model](design/library-sources.md); native source behavior is documented in the guide above |
+| Component model libraries | [Standard packages, community libraries and manufacturer generators](design/library-sources.md#component-model-libraries), including proposed Git delivery |
 | Team catalog and supplier data | [Read-only team catalog and provider records](design/team-catalog.md), a proposal for [#94](https://github.com/tangency-labs/pcbcraft/issues/94) |
 | Net identity policy | [Persistent net identity](design/net-identity.md), including broader multiboard requirements |
 | Earlier net-registry rollout | [Path to the registry](design/net-registry-path.md), retained as a planning record; implemented slices are linked under Reference and formats |

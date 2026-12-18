@@ -30,6 +30,7 @@ pub fn is_copper_edit(command: &str) -> bool {
             | MOVE_TRACKS
             | RESHAPE_TRACKS
             | REPLACE_TRACK_PATH
+            | super::straighten::STRAIGHTEN_TRACKS
             | super::tune::TUNE_TRACK_LENGTH
             | super::tune_pair::TUNE_PAIR_LENGTH
             | super::pair_route::ROUTE_PAIR
@@ -54,6 +55,15 @@ fn reject_short(defer: bool, deferred: &mut Option<CommandError>, error: Command
         Ok(())
     } else {
         Err(error)
+    }
+}
+
+/// Refuse an edit that would lose or remap a board relation, in the words of its command.
+fn refuse_relation_loss(command: &str, disclosure: &crate::board::relations::Disclosure) -> Result<(), CommandError> {
+    match command {
+        MERGE_TRACKS => disclosure.refuse_decisions(merge::WOULD_LOSE, merge::REMAP_REQUIRED),
+        super::straighten::STRAIGHTEN_TRACKS => disclosure.refuse_decisions(super::straighten::WOULD_LOSE, super::straighten::REMAP_REQUIRED),
+        _ => disclosure.require_no_decisions(),
     }
 }
 
@@ -617,6 +627,7 @@ impl CopperEditJob {
             self.command,
             ESCAPE_PADS
                 | REPLACE_TRACK_PATH
+                | super::straighten::STRAIGHTEN_TRACKS
                 | super::pair_route::ROUTE_PAIR
                 | super::bundle_route::ROUTE_BUNDLE
                 | crate::board::radius_route::ROUTE_RADIUS
@@ -701,6 +712,17 @@ impl CopperEditJob {
     fn advance_merge(&mut self, budget: usize) -> Result<bool, CommandError> {
         let source = &self.context.source;
         let report_budget = self.merge_report_budget;
+        if self.merge.is_none() && self.command == super::straighten::STRAIGHTEN_TRACKS {
+            let query = match self.context.replacement_source.try_lock() {
+                Ok(mut pending) => pending.step(budget)?,
+                Err(TryLockError::WouldBlock) => return Ok(false),
+                Err(TryLockError::Poisoned(_)) => return Err(CommandError::Unavailable("Track obstacle preparation failed.".into())),
+            };
+            let Some(query) = query else { return Ok(false) };
+            self.merge =
+                Some(merge::Planner::straighten(source.snapshot.clone(), source.target(), query, self.params.clone(), self.canceled.clone()));
+            return Ok(false);
+        }
         let planner = self.merge.get_or_insert_with(|| {
             merge::Planner::new(source.snapshot.clone(), source.target(), source.revision(), self.params.clone(), report_budget)
         });
@@ -779,6 +801,9 @@ impl CopperEditJob {
     }
     /// Report work progress without treating partial validation as a valid candidate.
     pub fn progress(&self) -> Progress {
+        if self.command == super::straighten::STRAIGHTEN_TRACKS && self.phase == 0 {
+            return Progress { stage: "Straightening tracks", completed: self.work, total: self.work.saturating_add(1) };
+        }
         if self.command == MERGE_TRACKS && self.phase == 0 {
             return Progress { stage: "Planning track merge", completed: self.work, total: self.work.saturating_add(1) };
         }
@@ -1032,7 +1057,7 @@ impl CopperEditJob {
                 .as_deref()
                 .zip(relation_groups.as_deref())
                 .map(|(lands, groups)| crate::board::relations::islands::Contacts { lands, groups });
-            let is_merge = self.command == MERGE_TRACKS;
+            let command = self.command;
             let (prepared, highest) = Session::prepare_change_from_snapshot_with_contacts(
                 Some(&self.context.source.snapshot),
                 self.context.source.revision(),
@@ -1040,9 +1065,7 @@ impl CopperEditJob {
                 self.relation_stage,
                 Arc::unwrap_or_clone(project),
                 Project::reconcile_nets,
-                |disclosure| {
-                    if is_merge { disclosure.refuse_decisions(merge::WOULD_LOSE, merge::REMAP_REQUIRED) } else { disclosure.require_no_decisions() }
-                },
+                |disclosure| refuse_relation_loss(command, disclosure),
                 contacts,
             )?;
             candidate = Some(Arc::new(prepared));
@@ -1217,6 +1240,7 @@ impl CopperEditJob {
                 | SET_VIA_SIZE
                 | super::super::via_nets::SET_VIA_NET
                 | DELETE_TRACKS
+                | super::straighten::STRAIGHTEN_TRACKS
                 | super::pair_route::ROUTE_PAIR
                 | super::bundle_route::ROUTE_BUNDLE
                 | fanout::FANOUT_PADS
@@ -1471,7 +1495,7 @@ impl CopperEditJob {
         if self.command == unroute::UNROUTE_CONNECTION && self.phase == 0 {
             return self.advance_unroute(budget);
         }
-        if self.command == MERGE_TRACKS && self.phase == 0 {
+        if matches!(self.command, MERGE_TRACKS | super::straighten::STRAIGHTEN_TRACKS) && self.phase == 0 {
             return self.advance_merge(budget);
         }
         if matches!(self.command, fanout::FANOUT_PADS | ESCAPE_PADS) && self.phase == 0 {
@@ -2069,11 +2093,7 @@ impl CopperEditJob {
                         contacts,
                         true,
                     )?;
-                    if self.command == MERGE_TRACKS {
-                        disclosure.refuse_decisions(merge::WOULD_LOSE, merge::REMAP_REQUIRED)?;
-                    } else {
-                        disclosure.require_no_decisions()?;
-                    }
+                    refuse_relation_loss(self.command, &disclosure)?;
                 }
                 let final_check = if Session::needs_board_size_check(Some(&source.snapshot), &next) {
                     // Regeneration already checked every surviving teardrop invariant and derivation.
