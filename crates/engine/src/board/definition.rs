@@ -1173,6 +1173,27 @@ impl FootprintDefinition {
         self.reference_layout(text, style, offset, appearance, pads).0
     }
 
+    /// Resolve reference strokes in local coordinates for a placed footprint, applying the board's
+    /// keep-readable turn in place around the text box so pad clearance is preserved.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn reference_paths_placed<'a>(
+        &self,
+        text: &str,
+        style: super::silkscreen::Settings,
+        offset: Point,
+        appearance: Option<&super::reference::Text>,
+        pads: impl Iterator<Item = &'a RectPad> + Clone,
+        footprint_rotation: u16,
+        bottom: bool,
+    ) -> Vec<Vec<Point>> {
+        let local_rotation = super::reference::Resolved::new(Some(self), text, style, appearance).rotation;
+        let mut paths = self.reference_layout(text, style, offset, appearance, pads).0;
+        if style.text_readability.flips_footprint_text(footprint_rotation, bottom, local_rotation) {
+            flip_paths_in_place(&mut paths);
+        }
+        paths
+    }
+
     /// Resolve the complete library preview and flag potential clearance concerns against
     /// conservative unplaced pad bounds. Board DRC uses the actual installed mask openings.
     pub fn reference_preview(&self, text: &str, style: super::silkscreen::Settings, offset: Point) -> (Vec<Vec<Point>>, bool) {
@@ -1363,8 +1384,12 @@ impl FootprintDefinition {
         if text.is_empty() || self.assembly_label.is_some_and(|label| label.validate().is_err()) {
             return Vec::new();
         }
-        let style =
-            super::silkscreen::Settings { text_height_nm: label.size.height_nm, stroke_width_nm: label.size.stroke_width_nm, pad_clearance_nm: 0 };
+        let style = super::silkscreen::Settings {
+            text_height_nm: label.size.height_nm,
+            stroke_width_nm: label.size.stroke_width_nm,
+            pad_clearance_nm: 0,
+            ..Default::default()
+        };
         let lettering =
             if self.reference.as_deref() == Some("pcbcraft-stroke-1") { super::silkscreen::legacy_lettering } else { super::silkscreen::lettering };
         let mut paths = lettering(text, 0, style);
@@ -1673,6 +1698,19 @@ impl FootprintDefinition {
                 .map_err(|why| format!("pad {} process opening: {why}", pad.number))?;
         }
         Ok(())
+    }
+}
+
+/// Rotate stroked lettering 180 degrees around its own bounding-box centre so it stays inside
+/// the exact same clearance envelope relative to the footprint's pads and silkscreen body.
+pub(crate) fn flip_paths_in_place(paths: &mut [Vec<Point>]) {
+    let mut points = paths.iter().flatten();
+    let Some(first) = points.next() else { return };
+    let (left, top, right, bottom) =
+        points.fold((first.x_nm, first.y_nm, first.x_nm, first.y_nm), |(l, t, r, b), p| (l.min(p.x_nm), t.min(p.y_nm), r.max(p.x_nm), b.max(p.y_nm)));
+    for point in paths.iter_mut().flatten() {
+        point.x_nm = left.saturating_add(right).saturating_sub(point.x_nm);
+        point.y_nm = top.saturating_add(bottom).saturating_sub(point.y_nm);
     }
 }
 
