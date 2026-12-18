@@ -799,6 +799,7 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
         && !matches!(
             id,
             pcbcraft_engine::nets::INSPECT_CLASSES
+                | pcbcraft_engine::design_rules::INSPECT
                 | pcbcraft_engine::nets::FIND_CLASS_CANDIDATES
                 | pcbcraft_engine::nets::intent::INSPECT
                 | pcbcraft_engine::nets::SHEET_OVERVIEW

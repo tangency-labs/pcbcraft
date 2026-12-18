@@ -21,7 +21,8 @@
 //! Mounting-side pads follow the placement side; silkscreen follows the top or bottom legend.
 //! X2 aperture functions describe the emitted features without changing their geometry.
 //! Copper object attributes describe intended nets and component pins.
-//! Circular tracks use native Gerber arcs; routed net attributes are omitted on boards with arcs. Each island of the board's current copper
+//! Circular tracks and curved drawings use native Gerber arcs. Routed net attributes are
+//! omitted on boards with circular tracks. Each island of the board's current copper
 //! zone fill is a dark region on its copper layer, with its zone's net; see [`pours`] for the
 //! contour form and its error bound. Export refuses a board whose pours were removed, are
 //! still being poured or failed, rather than writing stale or missing copper.
@@ -47,8 +48,10 @@ use super::{
     arc::{ArcTrack, Direction},
     assembly::variants::Variant,
     definition::{GraphicPurpose, PadShape},
+    drawing::Drawing,
     fill::CapturedZoneFill,
     finished_hole::{FinishedHole, Tolerance, exact_mm},
+    geometry::ArcEdge,
     origin::{Frame, Resolved, Source as OriginSource},
     output_recipe::{self, Content, Recipe, Units},
     setup::{Layer, LayerPurpose, Side, Stratum},
@@ -365,32 +368,68 @@ impl Gerber {
     /// Split near-full sweeps into native circular plots; refuse instead of flattening if a
     /// plotted segment's endpoints remain too close for stable interpolation.
     fn arc(&mut self, track: &ArcTrack) -> Result<(), String> {
-        self.has_arcs = true;
         self.aperture(Aperture::Circle(track.width_nm), Some(ApertureFunction::Conductor));
-        if !plottable_arc(track) {
-            return Err(format!("Cannot export circular track {}: plot endpoints are less than 2 µm apart.", track.id));
+        let _ = writeln!(self.body, "{}D02*", xy(self.frame, track.start));
+        self.arc_segments(track_edge(track), track.width_nm, ApertureFunction::Conductor, format_args!("circular track {}", track.id))
+    }
+
+    /// Continue from the current point, then restore linear interpolation for the next edge.
+    fn arc_segments(&mut self, edge: ArcEdge, width_nm: i64, function: ApertureFunction, label: std::fmt::Arguments<'_>) -> Result<(), String> {
+        if !plottable_edge(edge) {
+            return Err(format!("Cannot export {label}: plot endpoints are less than 2 µm apart."));
         }
-        self.keep(Some(ApertureFunction::Conductor), |frame| plot::Ink::Arc {
-            ends: [frame.to_output(track.start), frame.to_output(track.end)],
-            center: frame.to_output(track.center),
-            clockwise: track.direction == Direction::Clockwise,
-            width_nm: track.width_nm,
+        self.has_arcs = true;
+        self.keep(Some(function), |frame| plot::Ink::Arc {
+            ends: [frame.to_output(edge.start), frame.to_output(edge.end)],
+            center: frame.to_output(edge.center),
+            clockwise: edge.direction == Direction::Clockwise,
+            width_nm,
         });
-        let mut start = self.frame.to_output(track.start);
-        let center = self.frame.to_output(track.center);
+        let mut start = self.frame.to_output(edge.start);
+        let center = self.frame.to_output(edge.center);
         // Board clockwise from +X goes towards board +Y, i.e. toward Gerber -Y.
-        let mode = match track.direction {
+        let mode = match edge.direction {
             Direction::Clockwise => "G02",
             Direction::Counterclockwise => "G03",
         };
-        let _ = writeln!(self.body, "X{}Y{}D02*\n{mode}*", start.x_nm, start.y_nm);
-        for endpoint in near_full_arc_split(track).into_iter().chain(std::iter::once(track.end)) {
+        let _ = writeln!(self.body, "{mode}*");
+        for endpoint in near_full_arc_split(edge).into_iter().chain(std::iter::once(edge.end)) {
             let end = self.frame.to_output(endpoint);
             let (i, j) = (center.x_nm - start.x_nm, center.y_nm - start.y_nm);
             let _ = writeln!(self.body, "X{}Y{}I{i}J{j}D01*", end.x_nm, end.y_nm);
             start = end;
         }
         self.body.push_str("G01*\n");
+        Ok(())
+    }
+
+    /// Preserve the original straight-only stroke path and walk mixed edges in contour order.
+    fn stroke_drawing(&mut self, mut drawing: Drawing, function: ApertureFunction) -> Result<(), String> {
+        let width = drawing.stroke_nm.unwrap_or(OUTLINE_NM);
+        let Some(&first) = drawing.points.first() else { return Ok(()) };
+        if drawing.arcs.is_empty() {
+            if drawing.closed {
+                drawing.points.push(first);
+            }
+            self.stroke(&drawing.points, width, Some(function));
+            return Ok(());
+        }
+        self.aperture(Aperture::Circle(width.max(1)), Some(function));
+        let _ = writeln!(self.body, "{}D02*", xy(self.frame, first));
+        drawing.arcs.sort_unstable_by_key(|arc| arc.edge);
+        let mut arcs = drawing.arcs.iter().peekable();
+        let count = if drawing.closed { drawing.points.len() } else { drawing.points.len() - 1 };
+        for edge in 0..count {
+            let start = drawing.points[edge];
+            let end = drawing.points[(edge + 1) % drawing.points.len()];
+            if let Some(arc) = arcs.next_if(|arc| arc.edge == edge) {
+                let curve = ArcEdge { center: arc.center, start, end, direction: arc.direction };
+                self.arc_segments(curve, width.max(1), function, format_args!("curved drawing {}", drawing.id))?;
+            } else {
+                self.keep(Some(function), |frame| plot::Ink::stroke(&[start, end], width.max(1), frame));
+                let _ = writeln!(self.body, "{}D01*", xy(self.frame, end));
+            }
+        }
         Ok(())
     }
 
@@ -635,7 +674,7 @@ fn write_polygon_macro(text: &mut String, code: usize, vertices: &[MacroPoint], 
 /// semicircle and a sweep in (90°, 180°), avoiding the near-full instability described by Ucamco
 /// Gerber 2026.05 §4.7.2. With bounded board points and origin, even the transformed antipode
 /// stays within ±4 m, inside the four-integer-digit millimetre output range.
-fn near_full_arc_split(track: &ArcTrack) -> Option<Point> {
+fn near_full_arc_split(track: ArcEdge) -> Option<Point> {
     let radial = |point: Point| (i128::from(point.x_nm - track.center.x_nm), i128::from(point.y_nm - track.center.y_nm));
     let ((sx, sy), (ex, ey)) = (radial(track.start), radial(track.end));
     let cross = sx * ey - sy * ex;
@@ -652,6 +691,14 @@ fn near_full_arc_split(track: &ArcTrack) -> Option<Point> {
 /// [`MIN_ARC_CHORD_NM`] apart. Output coordinates only shift and flip board ones, so the board
 /// distances decide. Edits that create arcs use it to refuse one that would block export.
 pub(super) fn plottable_arc(track: &ArcTrack) -> bool {
+    plottable_edge(track_edge(track))
+}
+
+fn track_edge(track: &ArcTrack) -> ArcEdge {
+    ArcEdge { center: track.center, start: track.start, end: track.end, direction: track.direction }
+}
+
+fn plottable_edge(track: ArcEdge) -> bool {
     let mut start = track.start;
     near_full_arc_split(track).into_iter().chain(std::iter::once(track.end)).all(|end| {
         let (dx, dy) = (i128::from(end.x_nm - start.x_nm), i128::from(end.y_nm - start.y_nm));
@@ -843,7 +890,13 @@ fn rounded(corners: &[Point; 4], radius: i64) -> Vec<Point> {
 /// Add explicit board artwork to its manufacturing surface. Documentation-only layers
 /// stay in the native board; copper is already represented by validated conductive tracks.
 /// Plot authored artwork only from the selected source layers for this side and purpose.
-fn board_graphics(gerber: &mut Gerber, view: BoardView<'_>, purpose: LayerPurpose, side: Option<Side>, selection: Selection<'_>) {
+fn board_graphics(
+    gerber: &mut Gerber,
+    view: BoardView<'_>,
+    purpose: LayerPurpose,
+    side: Option<Side>,
+    selection: Selection<'_>,
+) -> Result<(), String> {
     let layers = view.layers();
     for drawing in view.drawings().into_iter().filter(|drawing| {
         layers.iter().any(|layer| layer.id == drawing.layer && layer.purpose == purpose && layer.side == side && selection.layer(layer.id))
@@ -862,20 +915,15 @@ fn board_graphics(gerber: &mut Gerber, view: BoardView<'_>, purpose: LayerPurpos
             }
             continue;
         }
-        let mut points = drawing.points;
         if drawing.filled {
-            gerber.region(&points, ApertureFunction::Material);
+            gerber.region(&drawing.points, ApertureFunction::Material);
             if drawing.stroke_nm.is_none() {
                 continue;
             }
         }
-        if drawing.closed
-            && let Some(first) = points.first().copied()
-        {
-            points.push(first);
-        }
-        gerber.stroke(&points, drawing.stroke_nm.unwrap_or(OUTLINE_NM), Some(ApertureFunction::Material));
+        gerber.stroke_drawing(drawing, ApertureFunction::Material)?;
     }
+    Ok(())
 }
 
 /// Plot both the boundary stroke and filled interior of an explicit process graphic.
@@ -1024,7 +1072,9 @@ impl BoardView<'_> {
     /// placement origin, and name that origin. Requires a board setup with copper layers, a
     /// closed Board Outline, a resolvable origin and exportable arcs; returns why when any is
     /// missing. A failure returns no partial outputs.
-    /// The Gerber profile includes the closed outline loops and omits open outline paths.
+    /// Gerber plots only closed profile loops. Any footprint outline path rules out curves in
+    /// open or closed Board Outline drawings. With open footprint segments, all open outline
+    /// paths must join into closed loops or profile resolution fails.
     /// Refuses teardrops for copper export, and circular tracks whose layer is no longer a copper
     /// layer of the setup. Copper zones are written from
     /// the current fill DRC uses; a removed, pending or failed fill, or a zone left without fill
@@ -1032,7 +1082,7 @@ impl BoardView<'_> {
     /// Outputs include an independent non-plated drill file only when the board has circular
     /// non-plated holes or non-plated slots.
     /// Returns an error if a plated or non-plated drill diameter rounds to zero at the output resolution.
-    /// Refuses boards containing curved drawings until native arc Gerber output is supported.
+    /// Emits selected curved drawings as native arcs, refusing plots with endpoints less than 2 µm apart.
     /// Sanitized layer names are disambiguated against all outputs, preserving fixed file names.
     /// X2 attributes describe pad, track and via functions and intended copper membership.
     /// Ambiguous routed copper and routed copper on boards with circular tracks omit .N rather
@@ -1050,23 +1100,20 @@ impl BoardView<'_> {
     /// a file cannot be generated the whole set is refused and no file is returned. Reading the
     /// package back, once it is a ZIP, runs through [`review_assembly_archive`] before files are
     /// returned.
-    /// Any curved drawing on the board refuses the whole set, including a drawing on a layer
-    /// the selection leaves out, until native arc Gerber output is supported.
     fn fabrication_selection(self, selection: Selection<'_>, variant: Option<&Variant>) -> Result<Fabrication, String> {
         self.plotted_fabrication(selection, variant, None)
     }
 
-    /// [`Self::fabrication_selection`], also adding what each Gerber layer draws to `plots`, so
-    /// another format can describe the same shapes.
-    fn plotted_fabrication(
-        self,
-        selection: Selection<'_>,
-        variant: Option<&Variant>,
-        mut plots: Option<&mut Vec<plot::Plot>>,
-    ) -> Result<Fabrication, String> {
-        let recording = plots.is_some();
-        self.require_post_machining_support()?;
+    /// Resolve the same frame for a separate placement file without generating the Gerbers.
+    pub(super) fn assembly_origin(self, content: Option<&Content>) -> Result<Resolved, String> {
+        let Some(content) = content else { return self.placement_origin() };
+        let selection = Selection::output_setup(Some(content));
         let layers = self.layers();
+        Self::validate_selection(selection, &layers)?;
+        self.selected_profile(selection, &layers).map(|(origin, _)| origin)
+    }
+
+    fn validate_selection(selection: Selection<'_>, layers: &[Layer]) -> Result<(), String> {
         if let Some(content) = selection.content() {
             if content.units != Units::Mm {
                 return Err("Gerber and drill generation currently supports millimeters. Choose Millimeters to generate this recipe.".into());
@@ -1083,15 +1130,41 @@ impl BoardView<'_> {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Only the closed contours plotted in the profile file can move its lower-left anchor.
+    fn selected_profile(self, selection: Selection<'_>, layers: &[Layer]) -> Result<(Resolved, Option<Vec<Drawing>>), String> {
+        let selected = selection.purpose(layers, LayerPurpose::Outline, None);
+        let mut profile = self.profile_drawings()?;
+        profile.retain(|drawing| drawing.closed && selection.layer(drawing.layer));
+        if selected && profile.is_empty() {
+            return Err(OUTLINE_REQUIRED.into());
+        }
+        let profile = selected.then_some(profile);
+        let configured_origin = selection.0.and_then(|configured| configured.content.origin.map(|anchor| (anchor, configured.origin_source)));
+        let origin = self.resolve_output_origin(configured_origin, profile.as_deref())?;
+        Ok((origin, profile))
+    }
+
+    /// [`Self::fabrication_selection`], also adding what each Gerber layer draws to `plots`, so
+    /// another format can describe the same shapes.
+    fn plotted_fabrication(
+        self,
+        selection: Selection<'_>,
+        variant: Option<&Variant>,
+        mut plots: Option<&mut Vec<plot::Plot>>,
+    ) -> Result<Fabrication, String> {
+        let recording = plots.is_some();
+        self.require_post_machining_support()?;
+        let layers = self.layers();
+        Self::validate_selection(selection, &layers)?;
         let has_copper = layers.iter().any(|layer| layer.purpose == LayerPurpose::Copper && selection.layer(layer.id));
         if selection.0.is_none() || has_copper {
             self.require_no_teardrops()?;
         }
         let etched_copper = if has_copper { self.etched_footprint_copper()? } else { Vec::new() };
         let board = &self.project().board;
-        if self.drawings().iter().any(|drawing| !drawing.arcs.is_empty()) {
-            return Err("Fabrication output does not yet support curved drawings; no manufacturing files were generated.".into());
-        }
         let setup = self.setup().ok_or("Initialize the board setup before generating fabrication outputs.")?;
         let copper: Vec<_> = setup.layers().iter().filter(|layer| layer.purpose == LayerPurpose::Copper).collect();
         // Copper layers in physical stack order, top first.
@@ -1112,22 +1185,9 @@ impl BoardView<'_> {
                 ));
             }
         }
-        let profile_selected = selection.purpose(&layers, LayerPurpose::Outline, None);
-        let closed_outline: Vec<_> =
-            self.profile_drawings()?.into_iter().filter(|drawing| drawing.closed && selection.layer(drawing.layer)).collect();
-        if profile_selected && closed_outline.is_empty() {
-            return Err(OUTLINE_REQUIRED.into());
-        }
-        let origin = match selection.0.and_then(|configured| configured.content.origin.map(|anchor| (anchor, configured.origin_source))) {
-            Some((anchor, source)) => self.resolve_output_origin(anchor, source)?,
-            None => self.placement_origin()?,
-        };
+        let (origin, closed_outline) = self.selected_profile(selection, &layers)?;
         let frame = origin.frame();
-        let outline_view = if profile_selected {
-            Some(OutlineView::new(frame, closed_outline.iter().map(|drawing| (drawing.points.as_slice(), drawing.closed))).ok_or(OUTLINE_REQUIRED)?)
-        } else {
-            None
-        };
+        let outline_view = closed_outline.as_deref().map(|profile| OutlineView::new(frame, profile).ok_or(OUTLINE_REQUIRED)).transpose()?;
         let (plated, non_plated) =
             if selection.drill() { (self.plated_drill_hits()?, self.non_plated_drill_hits()?) } else { (BTreeMap::new(), BTreeMap::new()) };
         let frame_id = same_coordinates_id(origin);
@@ -1279,7 +1339,7 @@ impl BoardView<'_> {
                     }
                 }
             }
-            board_graphics(&mut gerber, self, LayerPurpose::Mask, Some(surface), selection);
+            board_graphics(&mut gerber, self, LayerPurpose::Mask, Some(surface), selection)?;
             footprint_process_graphics(&mut gerber, &process_graphics, &layers, LayerPurpose::Mask, surface, selection);
             plot::keep(&mut plots, plot::Surface::Mask(surface), &mut gerber);
             files.push(Output {
@@ -1300,7 +1360,7 @@ impl BoardView<'_> {
                     gerber.pad(land, *placed_cardinal && land.cardinal, ApertureFunction::Material)?;
                 }
             }
-            board_graphics(&mut gerber, self, LayerPurpose::Paste, Some(surface), selection);
+            board_graphics(&mut gerber, self, LayerPurpose::Paste, Some(surface), selection)?;
             footprint_process_graphics(&mut gerber, &process_graphics, &layers, LayerPurpose::Paste, surface, selection);
             plot::keep(&mut plots, plot::Surface::Paste(surface), &mut gerber);
             files.push(Output {
@@ -1315,7 +1375,7 @@ impl BoardView<'_> {
                 continue;
             }
             let mut glue = Gerber::recording(frame, recording);
-            board_graphics(&mut glue, self, LayerPurpose::Adhesive, Some(side), selection);
+            board_graphics(&mut glue, self, LayerPurpose::Adhesive, Some(side), selection)?;
             footprint_process_graphics(&mut glue, &process_graphics, &layers, LayerPurpose::Adhesive, side, selection);
             plot::keep(&mut plots, plot::Surface::Adhesive(side), &mut glue);
             if selection.0.is_some() || !glue.body.is_empty() {
@@ -1352,7 +1412,7 @@ impl BoardView<'_> {
                     silk.stroke(&points, graphic.stroke_nm.unwrap_or(DEFAULT_SILK_NM), Some(ApertureFunction::Material));
                 }
             }
-            board_graphics(&mut silk, self, LayerPurpose::Silkscreen, Some(side), selection);
+            board_graphics(&mut silk, self, LayerPurpose::Silkscreen, Some(side), selection)?;
             plot::keep(&mut plots, plot::Surface::Silkscreen(side), &mut silk);
             files.push(Output {
                 name: format!("{base}-{label}.gbr"),
@@ -1361,13 +1421,10 @@ impl BoardView<'_> {
         }
 
         // Gerber 2026.05 §§5.6.3 and 6.5 reserve the Profile file for the physical outline.
-        if profile_selected {
+        if let Some(closed_outline) = closed_outline {
             let mut profile = Gerber::new(frame);
             for drawing in closed_outline {
-                let mut points = drawing.points;
-                let Some(first) = points.first().copied() else { continue };
-                points.push(first);
-                profile.stroke(&points, drawing.stroke_nm.unwrap_or(OUTLINE_NM), Some(ApertureFunction::Profile));
+                profile.stroke_drawing(drawing, ApertureFunction::Profile)?;
             }
             files
                 .push(Output { name: format!("{base}-Outline.gbr"), contents: profile.finish("Profile,NP", "Positive", &frame_id, snapshot_header) });
@@ -1753,14 +1810,8 @@ impl Session {
         capture.generate_for_variant(project.selected_variant(params)?).map_err(CommandError::Unavailable)
     }
 
-    /// Generate the addressed board's files and the origin they use, without editing. A package
-    /// with assembly layers is built once, as the ZIP a caller would save, and read back through
-    /// `Package::read` before anything is returned: Manufacturing parses a whole package under
-    /// one shared budget, and one it could not open is refused here with the reader's reason. That
-    /// archive is kept, so the caller saves the bytes the review accepted. With `pour_missing`
-    /// in a read-only session, a board whose zone fill has not been calculated is poured in
-    /// memory first; otherwise a pending fill is refused.
-    fn fabrication(&self, params: &Value, pour_missing: bool) -> Result<Captured, CommandError> {
+    /// An inline output configuration can select the board, but cannot override an explicit board ID.
+    pub(super) fn output_board(&self, params: &Value) -> Result<(BoardView<'_>, Option<Content>), CommandError> {
         let project = self.open_project()?;
         let content = params.get("configuration").map(output_recipe::parse).transpose().map_err(CommandError::InvalidParams)?.flatten();
         let board = params.get("board").and_then(Value::as_str);
@@ -1770,6 +1821,19 @@ impl Session {
             return Err(CommandError::InvalidParams("The output configuration belongs to a different board.".into()));
         }
         let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
+        Ok((view, content))
+    }
+
+    /// Generate the addressed board's files and the origin they use, without editing. A package
+    /// with assembly layers is built once, as the ZIP a caller would save, and read back through
+    /// `Package::read` before anything is returned: Manufacturing parses a whole package under
+    /// one shared budget, and one it could not open is refused here with the reader's reason. That
+    /// archive is kept, so the caller saves the bytes the review accepted. With `pour_missing`
+    /// in a read-only session, a board whose zone fill has not been calculated is poured in
+    /// memory first; otherwise a pending fill is refused.
+    fn fabrication(&self, params: &Value, pour_missing: bool) -> Result<Captured, CommandError> {
+        let project = self.open_project()?;
+        let (view, content) = self.output_board(params)?;
         let variant = project.selected_variant(params)?;
         let selection = Selection::output_setup(content.as_ref());
         if pour_missing {
