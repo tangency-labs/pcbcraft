@@ -2321,14 +2321,7 @@ fn exposed_union_boundaries(shapes: &[ClosedRegion], shape_edges: &[Vec<Edge>], 
                 continue;
             }
             let (nx, ny) = (-dy / len, dx / len);
-            let len2 = len * len;
             let mut ts = vec![0., 1.];
-            let project_if_on = |p: (f64, f64), out: &mut Vec<f64>| {
-                let t = ((p.0 - a.0) * dx + (p.1 - a.1) * dy) / len2;
-                if t > 0. && t < 1. && (p.0 - (a.0 + t * dx)).hypot(p.1 - (a.1 + t * dy)) <= 1e-6 {
-                    out.push(t);
-                }
-            };
             for (j, other) in shapes.iter().enumerate() {
                 if j == i {
                     continue;
@@ -2338,11 +2331,7 @@ fn exposed_union_boundaries(shapes: &[ClosedRegion], shape_edges: &[Vec<Edge>], 
                     segment_circle_crossings(a, b, center, radius, &mut ts);
                 } else if let Some(other_edges) = shape_edges.get(j) {
                     for &(c, d) in other_edges {
-                        if let Some(t) = segment_crossing_t(a, b, c, d) {
-                            ts.push(t);
-                        }
-                        project_if_on(c, &mut ts);
-                        project_if_on(d, &mut ts);
+                        segment_line_cuts(a, b, c, d, &mut ts);
                     }
                 }
             }
@@ -2464,6 +2453,24 @@ fn segment_crossing_t(a: (f64, f64), b: (f64, f64), c: (f64, f64), d: (f64, f64)
     let t = (qx * sy - qy * sx) / denom;
     let u = (qx * ry - qy * rx) / denom;
     (t > 0. && t < 1. && (0. ..=1.).contains(&u)).then_some(t)
+}
+
+/// Split at crossings and at the ends of shared boundary spans, including collinear edges.
+fn segment_line_cuts(a: (f64, f64), b: (f64, f64), c: (f64, f64), d: (f64, f64), out: &mut Vec<f64>) {
+    if let Some(t) = segment_crossing_t(a, b, c, d) {
+        out.push(t);
+    }
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let len2 = dx * dx + dy * dy;
+    if len2 == 0. {
+        return;
+    }
+    for p in [c, d] {
+        let t = ((p.0 - a.0) * dx + (p.1 - a.1) * dy) / len2;
+        if t > 0. && t < 1. && (p.0 - (a.0 + t * dx)).hypot(p.1 - (a.1 + t * dy)) <= 1e-6 {
+            out.push(t);
+        }
+    }
 }
 
 /// Minimum signed courtyard margin along a finite fabrication segment `(a, b)`, evaluating both
@@ -2727,11 +2734,7 @@ fn signed_dist_segment_to_analytic(
     let mut arc_ts = Vec::new();
     for &edge in all_edges {
         match edge {
-            LandBoundaryEdge::Line(c, d) => {
-                if let Some(t) = segment_crossing_t(a, b, c, d) {
-                    ts.push(t);
-                }
-            }
+            LandBoundaryEdge::Line(c, d) => segment_line_cuts(a, b, c, d, &mut ts),
             LandBoundaryEdge::Arc { center, radius, start_angle, sweep } => {
                 arc_ts.clear();
                 segment_circle_crossings(a, b, center, radius, &mut arc_ts);
@@ -2757,18 +2760,28 @@ fn signed_dist_segment_to_analytic(
         }
     }
     if best < 0. {
-        Ok(best)
-    } else if all_edges
-        .iter()
-        .any(|edge| matches!(*edge, LandBoundaryEdge::Line(c, d) if point_to_segment_dist(a, c, d) <= 1e-6 && point_to_segment_dist(b, c, d) <= 1e-6))
-    {
-        // The planar mm-to-nm conversion can put a coincident line a few ulps into copper.
-        Ok(0.)
-    } else if regions.segment_penetrates([a.0, a.1], [b.0, b.1]).unwrap_or(false) {
-        Ok(-1.)
-    } else {
-        Ok(0.)
+        return Ok(best);
     }
+    // The planar mm-to-nm conversion can put a shared edge a few ulps into copper.
+    // Exempt only that span: the same segment can enter another part of a compound land.
+    for pair in ts.windows(2) {
+        let &[t0, t1] = pair else { continue };
+        if t0 == t1 {
+            continue;
+        }
+        work.charge(all_edges.len().max(1))?;
+        let (p, q) = (at(t0), at(t1));
+        if all_edges.iter().any(
+            |edge| matches!(*edge, LandBoundaryEdge::Line(c, d) if point_to_segment_dist(p, c, d) <= 1e-6 && point_to_segment_dist(q, c, d) <= 1e-6),
+        ) {
+            continue;
+        }
+        work.charge(all_edges.len().max(1))?;
+        if regions.segment_penetrates([p.0, p.1], [q.0, q.1]).unwrap_or(false) {
+            return Ok(-1.);
+        }
+    }
+    Ok(0.)
 }
 
 /// Exact signed distance from a footprint-local line segment to a measurable land (negative when

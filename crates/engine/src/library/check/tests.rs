@@ -3334,6 +3334,38 @@ fn filled_silkscreen_distinguishes_coincident_lands_from_shared_edges() {
     assert_eq!(overlaps(frame, solid(corners(-3, -3, 3, 3))), 0);
 }
 
+#[test]
+fn extended_edges_touch_translated_analytic_lands_without_penetrating() {
+    // The right edge is 0.1 + 0.2 mm in the planar kernel, versus 0.3 mm in the artwork.
+    let shape = PadShape::ChamferedRectangle { rounding_ppm: 0, chamfer_ppm: 200_000, chamfered: [true, false, false, true], offset_nm: 0 };
+    let pad = land("1", 100_000, (400_000, 400_000), shape, None);
+    let mut item = Item::new(Kind::Footprint).unwrap();
+    item.objects.clear();
+    item.objects.insert(1, Primitive::Pad { pad });
+    let pt = |x_nm, y_nm| Point { x_nm, y_nm };
+    let courtyard = |left, right| {
+        let points = vec![pt(left, -400_000), pt(right, -400_000), pt(right, 400_000), pt(left, 400_000)];
+        let graphic = Graphic { geometry: Geometry::Polyline { points, closed: true }, stroke_nm: 10_000, fill: Fill::None };
+        Primitive::Artwork { artwork: Artwork { height_min_nm: None, height_max_nm: None, purpose: GraphicPurpose::Courtyard, graphic } }
+    };
+    let silk = |left| {
+        let geometry = Geometry::Rectangle { min: pt(left, -400_000), max: pt(600_000, 400_000) };
+        let graphic = Graphic { geometry, stroke_nm: 0, fill: Fill::Solid };
+        Primitive::Artwork { artwork: Artwork { height_min_nm: None, height_max_nm: None, purpose: GraphicPurpose::Silkscreen, graphic } }
+    };
+    let count = |item: &Item, rule| check(&Capture::from_item(item).unwrap()).findings().iter().filter(|f| f.rule == rule).count();
+    item.objects.insert(2, courtyard(-200_000, 300_000));
+    item.objects.insert(3, silk(300_000));
+    assert_eq!(count(&item, RuleId::FootprintCourtyardEnclosure), 0);
+    assert_eq!(count(&item, RuleId::PadSilkscreenOverlap), 0);
+    item.objects.insert(3, silk(299_999));
+    assert_eq!(count(&item, RuleId::PadSilkscreenOverlap), 1);
+    item.objects.insert(4, courtyard(-400_000, 0));
+    assert_eq!(count(&item, RuleId::FootprintCourtyardEnclosure), 0);
+    item.objects.insert(2, courtyard(-200_000, 299_999));
+    assert_eq!(count(&item, RuleId::FootprintCourtyardEnclosure), 1);
+}
+
 /// Non-rectangular and multi-shape courtyards catch protrusions that corner or angular sampling
 /// would miss: a gap between two courtyard rectangles under a pad, an L-shaped concave polyline
 /// whose inner reflex vertex enters a pad whose four corners stay inside, and a circular pad
