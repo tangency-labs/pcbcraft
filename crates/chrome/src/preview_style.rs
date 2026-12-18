@@ -912,6 +912,37 @@ fn stroke_cap(points: &[Pos2], r: f32, start: bool, minus: &mut [Pos2], plus: &m
     (center, arc)
 }
 
+/// Collapse a terminal straight run to its swept interval when the bend is one
+/// endpoint. Keep the bend attached: a run spanning both sides cannot be
+/// replaced by a single leg without moving the join.
+fn simplify_terminal_run(points: &mut Vec<Pos2>) {
+    let n = points.len();
+    if n < 3 {
+        return;
+    }
+    let end = points[n - 1];
+    let axis = (points[n - 2] - end).normalized();
+    let normal = vec2(-axis.y, axis.x);
+    let mut start = n - 2;
+    while start > 0 && (points[start - 1] - end).dot(normal).abs() <= 1e-4 {
+        start -= 1;
+    }
+    if start == n - 2 {
+        return;
+    }
+    let bend = points[start];
+    let mut tip = end;
+    for &p in &points[start + 1..] {
+        if p.distance_sq(bend) > tip.distance_sq(bend) {
+            tip = p;
+        }
+    }
+    if points[start + 1..].iter().all(|&p| point_segment_distance_sq(p, bend, tip) <= 1e-8) {
+        points.truncate(start + 1);
+        points.push(tip);
+    }
+}
+
 /// Build constant-width band geometry (mesh, continuous exterior outline, and genuine hole if any)
 /// for an open or closed polyline of half-width `r`.
 fn build_stroke_band(points: &[Pos2], r: f32, closed: bool, fill: Color32) -> StrokeBand {
@@ -948,6 +979,10 @@ fn build_stroke_band(points: &[Pos2], r: f32, closed: bool, fill: Color32) -> St
             }
             corners.push(point);
         }
+        simplify_terminal_run(&mut corners);
+        corners.reverse();
+        simplify_terminal_run(&mut corners);
+        corners.reverse();
         corners.as_slice()
     };
     let n = points.len();
@@ -1738,6 +1773,21 @@ mod tests {
             assert_eq!(band.outer, straight.outer);
             assert_eq!(band.mesh.vertices, straight.mesh.vertices);
             assert_eq!(band.mesh.indices, straight.mesh.indices);
+        }
+    }
+
+    #[test]
+    fn retraced_terminal_runs_match_the_bent_band_in_both_directions() {
+        let (a, b, c, d) = (pos2(20., 10.), pos2(20., 50.), pos2(80., 50.), pos2(50., 50.));
+        for mut path in [vec![a, b, c, d], vec![a, b, c, d, pos2(70., 50.), b], vec![pos2(20., 30.), a, b, c, d]] {
+            for expected in [[a, b, c], [c, b, a]] {
+                let bent = build_stroke_band(&expected, 10., false, Color32::WHITE);
+                let band = build_stroke_band(&path, 10., false, Color32::WHITE);
+                assert_eq!(band.outer, bent.outer);
+                assert_eq!(band.mesh.vertices, bent.mesh.vertices);
+                assert_eq!(band.mesh.indices, bent.mesh.indices);
+                path.reverse();
+            }
         }
     }
 
