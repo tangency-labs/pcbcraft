@@ -1,14 +1,14 @@
 //! Matching-group evaluation through the shared command path. Every net, footprint, track and
 //! group enters through the ordinary commands.
 
-use super::{REPORT, evaluate};
+use super::{REPORT, evaluate, measure_members};
 use crate::{
     ADD_TRACKS, CONNECT_PINS, INITIALIZE_BOARD_SETUP, PLACE_RESISTOR, Session,
     board::{
         assignment::{ASSIGN_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINT},
         matching_groups::{CREATE, MatchingGroup, Member, Tolerance},
         power::resolve_net_membership,
-        route_length::NetLength,
+        route_length::MemberLength,
         track::tests::{copper_layers, view},
         update::INITIALIZE_BASELINE,
     },
@@ -31,9 +31,15 @@ struct PadNet {
 /// left pair of footprints and the second the right pair. Returns the session and the nets in
 /// that order.
 fn two_nets() -> (Session, Vec<PadNet>) {
+    pad_nets(2)
+}
+
+/// `2 * count` placed resistors in a row on a two-layer board, each neighbouring pair joined by
+/// one two-pad net. Returns the session and the nets from left to right.
+fn pad_nets(count: usize) -> (Session, Vec<PadNet>) {
     let mut session = Session::default();
     session.apply("project.new", &json!({"create_board":true})).unwrap();
-    for index in 0..4 {
+    for index in 0..count * 2 {
         session.apply(PLACE_RESISTOR, &json!({"x_nm":index * 10_000_000,"y_nm":0,"expected_revision":session.revision()})).unwrap();
     }
     let symbols: Vec<_> = session.project().unwrap().symbols.iter().map(|symbol| (symbol.id(), symbol.component)).collect();
@@ -54,7 +60,7 @@ fn two_nets() -> (Session, Vec<PadNet>) {
             )
             .unwrap();
     }
-    for pair in [[0, 1], [2, 3]] {
+    for pair in (0..count).map(|index| [2 * index, 2 * index + 1]) {
         session
             .apply(
                 CONNECT_PINS,
@@ -98,7 +104,7 @@ fn two_nets() -> (Session, Vec<PadNet>) {
         })
         .collect();
     nets.sort_by_key(|net| net.ends[0].x_nm);
-    assert_eq!(nets.len(), 2, "the fixture has two two-pad nets");
+    assert_eq!(nets.len(), count, "the fixture has {count} two-pad nets");
     (session, nets)
 }
 
@@ -287,7 +293,7 @@ fn board_without_groups_reports_nothing() {
 #[test]
 fn absolute_mismatch_is_proven_without_every_member() {
     let nets = [Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(3)];
-    let length = |length_nm: Option<i64>| NetLength {
+    let length = |length_nm: Option<i64>| MemberLength {
         name: None,
         status: if length_nm.is_some() { "measured" } else { "not_connected" },
         reasons: Vec::new(),
@@ -295,6 +301,11 @@ fn absolute_mismatch_is_proven_without_every_member() {
         length_nm,
         with_vias_nm: length_nm,
         stubs: 0,
+        series_parts: Vec::new(),
+        objects: Vec::new(),
+        objects_complete: false,
+        nets: Vec::new(),
+        pair: None,
     };
     let group = MatchingGroup {
         id: Uuid::from_u128(9),
@@ -302,13 +313,711 @@ fn absolute_mismatch_is_proven_without_every_member() {
         members: nets.iter().map(|net| Member::Net { net: *net }).collect(),
         reference: None,
         tolerance: Tolerance::Absolute { length_nm: 100 },
+        max_pair_skew_nm: None,
     };
-    let lengths = |second: i64| BTreeMap::from([(nets[0], length(Some(1_000))), (nets[1], length(Some(second))), (nets[2], length(None))]);
-    let failed = evaluate(&group, &lengths(1_200));
+    let lengths = |second: i64| {
+        BTreeMap::from([
+            (Member::Net { net: nets[0] }, length(Some(1_000))),
+            (Member::Net { net: nets[1] }, length(Some(second))),
+            (Member::Net { net: nets[2] }, length(None)),
+        ])
+    };
+    let failed = evaluate(&group, &lengths(1_200), &Default::default());
     assert_eq!(failed["status"], "fail");
     assert_eq!(failed["members"][0]["within_tolerance"], false);
     assert_eq!(failed["members"][0]["deviation_nm"], -200);
-    let open = evaluate(&group, &lengths(1_050));
+    let open = evaluate(&group, &lengths(1_050), &Default::default());
     assert_eq!(open["status"], "incomplete");
     assert_eq!(open["members"][0]["within_tolerance"], Value::Null);
+}
+
+/// Two signal paths, each from a driver pad through one series resistor to a receiver pad.
+/// Returns the session, each path's end pads, and each path's expected length.
+fn two_paths(extra: i64) -> (Session, [(Value, Value); 2], [i64; 2]) {
+    use crate::board::route_length::signal_path::tests::{chain_fixture, netted_pad, pad_on, resistor, route_u};
+    let parts = vec![resistor(); 6];
+    let (mut session, footprints) = chain_fixture(&parts, &[((0, "2"), (1, "1")), ((1, "2"), (2, "1")), ((3, "2"), (4, "1")), ((4, "2"), (5, "1"))]);
+    let mut ends = Vec::new();
+    let mut lengths = Vec::new();
+    for (start, rise) in [(0, 3_000_000), (3, 3_000_000 + extra)] {
+        let (from, first, from_at) = netted_pad(&session, &footprints[start]);
+        let (to, second, to_at) = netted_pad(&session, &footprints[start + 2]);
+        let (_, entry) = pad_on(&session, &footprints[start + 1], first);
+        let (_, exit) = pad_on(&session, &footprints[start + 1], second);
+        let routed = route_u(&mut session, from_at, entry, -rise) + route_u(&mut session, exit, to_at, 3_000_000);
+        let span = ((exit.x_nm - entry.x_nm) as f64).hypot((exit.y_nm - entry.y_nm) as f64).round() as i64;
+        ends.push((from, to));
+        lengths.push(routed + span);
+    }
+    let ends: [(Value, Value); 2] = ends.try_into().unwrap();
+    (session, ends, [lengths[0], lengths[1]])
+}
+
+/// A path member object.
+fn path(ends: &(Value, Value)) -> Value {
+    json!({"kind":"path","from":ends.0,"to":ends.1})
+}
+
+/// Path members are authored through the shared command, saved and reopened unchanged, and
+/// measured through their series resistor: routed segments plus the resistor's pad span. A
+/// tighter tolerance set by update turns the same lengths into a failure.
+#[test]
+fn path_members_are_measured_through_series_parts() {
+    use crate::{
+        board::matching_groups::UPDATE,
+        persistence::{decode_documents, encode_documents},
+    };
+    let (mut session, ends, lengths) = two_paths(200_000);
+    let params = json!({"expected_revision":session.revision(),"name":"RGMII TX","members":[path(&ends[0]),path(&ends[1])],
+        "reference":path(&ends[0]),"tolerance":{"kind":"relative_to_reference","length_nm":1_000_000}});
+    let created = session.execute(CREATE, &params).unwrap();
+    let group = created["matching_group"]["id"].clone();
+    assert_eq!(created["matching_group"]["reference"], path(&ends[0]));
+
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    let mut reopened = Session::default();
+    reopened.open_snapshot(decode_documents(&saved).unwrap());
+    assert_eq!(reopened.project().unwrap().board.matching_groups, session.project().unwrap().board.matching_groups);
+    assert_eq!(encode_documents(reopened.snapshot().unwrap()).unwrap(), saved, "a reopened group saves byte for byte");
+
+    let reply = session.execute(REPORT, &json!({"group":group})).unwrap();
+    let evaluated = &reply["matching_group_report"]["groups"][0];
+    assert_eq!(evaluated["status"], "pass", "{evaluated:#}");
+    let rows = evaluated["members"].as_array().unwrap();
+    let row = |ends: &(Value, Value)| rows.iter().find(|row| row["member"] == path(ends)).expect("every member is reported");
+    let (first, second) = (row(&ends[0]), row(&ends[1]));
+    assert_eq!(first["status"], "measured", "{first:#}");
+    assert_eq!(first["length_nm"], lengths[0]);
+    assert_eq!(first["series_parts"].as_array().unwrap().len(), 1);
+    assert_eq!(first["net_name"], Value::Null);
+    assert_eq!(second["length_nm"], lengths[1]);
+    assert_eq!(second["deviation_nm"], lengths[1] - lengths[0]);
+    assert_eq!(lengths[1] - lengths[0], 400_000, "the second path rises 0.2 mm higher on its first segment");
+
+    let mut tighter = params.clone();
+    tighter["expected_revision"] = json!(session.revision());
+    tighter["group"] = group.clone();
+    tighter["tolerance"] = json!({"kind":"relative_to_reference","length_nm":100_000});
+    session.execute(UPDATE, &tighter).unwrap();
+    let reply = session.execute(REPORT, &json!({"group":group})).unwrap();
+    let evaluated = &reply["matching_group_report"]["groups"][0];
+    assert_eq!(evaluated["status"], "fail", "{evaluated:#}");
+}
+
+/// A board with a path member saves as format 89, which older builds report as newer. It keeps a
+/// solder mask rule beside it, refuses other headers, and requires the member; without path members
+/// the board returns to its earlier format and bytes.
+#[test]
+fn path_members_save_under_their_own_board_format() {
+    use crate::{
+        board::matching_groups::REMOVE,
+        persistence::{Documents, decode_documents, encode_documents},
+    };
+    let bytes = |session: &Session| encode_documents(session.snapshot().unwrap()).unwrap();
+    let board = |documents: &Documents| documents.iter().find(|(path, _)| path.ends_with("/board.json")).map(|(path, _)| path.clone()).unwrap();
+    let relabel = |documents: &Documents, format: &str| {
+        let path = board(documents);
+        let text = String::from_utf8(documents[&path].clone()).unwrap();
+        let start = text.find("pcbcraft-board/").unwrap();
+        let end = start + text[start..].find('"').unwrap();
+        let mut changed = documents.clone();
+        changed.insert(path, format!("{}{format}{}", &text[..start], &text[end..]).into_bytes());
+        decode_documents(&changed).unwrap_err()
+    };
+    let (mut session, ends, _) = two_paths(0);
+    let plain = bytes(&session);
+    let params = json!({"expected_revision":session.revision(),"name":"TX","members":[path(&ends[0]),path(&ends[1])],
+        "reference":null,"tolerance":{"kind":"absolute","length_nm":1_000_000}});
+    let created = session.execute(CREATE, &params).unwrap();
+    let grouped = bytes(&session);
+    let header = "\"format\": \"pcbcraft-board/89\"";
+    assert!(String::from_utf8_lossy(&grouped[&board(&grouped)]).contains(header));
+    assert!(relabel(&grouped, "pcbcraft-board/87").contains("path members require board format pcbcraft-board/89"));
+    assert!(relabel(&plain, "pcbcraft-board/89").contains("that format requires one"));
+
+    let values = json!(crate::board::rules::Values::default());
+    let target = view(&session).target.board;
+    let rules = json!({"board":target,"rules":values,"solder_mask":{"min_mask_sliver_nm":100_000},"expected_revision":session.revision()});
+    session.apply(crate::SET_RULES, &rules).unwrap();
+    let ruled = bytes(&session);
+    assert!(String::from_utf8_lossy(&ruled[&board(&ruled)]).contains(header));
+    let reopened = decode_documents(&ruled).unwrap();
+    assert!(reopened.board.rules.as_ref().is_some_and(crate::board::rules::Settings::has_mask_rule));
+    assert_eq!(encode_documents(reopened).unwrap(), ruled);
+
+    let set_follow = |session: &mut Session, mode: &str| {
+        session.execute("pcb.set_dimension_follow", &json!({"mode":mode,"expected_revision":session.revision()})).unwrap();
+    };
+    set_follow(&mut session, "keep_layout");
+    let combined = bytes(&session);
+    let combined_board = String::from_utf8_lossy(&combined[&board(&combined)]);
+    assert!(combined_board.contains("\"format\": \"pcbcraft-board/90\""));
+    let reopened = decode_documents(&combined).unwrap();
+    assert_eq!(encode_documents(reopened.clone()).unwrap(), combined);
+    session.open_snapshot(reopened);
+    set_follow(&mut session, "least_movement");
+    assert_eq!(bytes(&session), ruled);
+
+    session.apply(crate::SET_RULES, &json!({"board":target,"rules":null,"expected_revision":session.revision()})).unwrap();
+    assert_eq!(bytes(&session), grouped);
+
+    // A code selects format 91, which carries the path members too.
+    let silk = view(&session).layers().into_iter().find(|layer| layer.purpose == crate::board::setup::LayerPurpose::Silkscreen).unwrap().id;
+    let code = json!({"layer":silk,"points":[{"x_nm":0,"y_nm":0}],"closed":false,
+        "code":{"symbology":"qr","content":"A1","module_nm":300_000},"expected_revision":session.revision()});
+    session.apply(crate::ADD_DRAWING, &code).unwrap();
+    let coded = bytes(&session);
+    assert!(String::from_utf8_lossy(&coded[&board(&coded)]).contains("\"format\": \"pcbcraft-board/91\""));
+    let reopened = decode_documents(&coded).unwrap();
+    assert!(crate::board::matching_groups::has_path_members(&reopened.board.matching_groups));
+    assert_eq!(encode_documents(reopened).unwrap(), coded);
+    session.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(bytes(&session), grouped);
+    session.execute(REMOVE, &json!({"group":created["matching_group"]["id"],"expected_revision":session.revision()})).unwrap();
+    assert_eq!(bytes(&session), plain);
+}
+
+/// A board whose pad overrides were all reset keeps format 60 once its path members, saved and
+/// reopened in between, are removed.
+#[test]
+fn path_members_keep_the_pad_override_marker_across_a_reopen() {
+    use crate::{
+        board::matching_groups::REMOVE,
+        persistence::{decode_documents, encode_documents},
+    };
+    let (mut session, ends, _) = two_paths(0);
+    let mut project = (*session.snapshot().unwrap()).clone();
+    std::sync::Arc::make_mut(&mut project.board).pad_override_format = true;
+    session.open_snapshot(std::sync::Arc::new(project));
+    let flagged = encode_documents(session.snapshot().unwrap()).unwrap();
+    let params = json!({"expected_revision":session.revision(),"name":"TX","members":[path(&ends[0]),path(&ends[1])],
+        "reference":null,"tolerance":{"kind":"absolute","length_nm":1_000_000}});
+    let created = session.execute(CREATE, &params).unwrap();
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    let mut session = Session::default();
+    session.open_snapshot(decode_documents(&saved).unwrap());
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), saved);
+    session.execute(REMOVE, &json!({"group":created["matching_group"]["id"],"expected_revision":session.revision()})).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), flagged);
+}
+
+/// A path member is checked when an edit adds it: the pads must differ, be placed and be on
+/// nets, and one chain of two-pad series parts must join them. Malformed pad addresses are
+/// shape errors. Every refusal leaves the revision unchanged.
+#[test]
+fn path_members_are_validated_when_added() {
+    let (mut session, ends, _) = two_paths(0);
+    let revision = session.revision();
+    let attempt = |session: &mut Session, members: Value| {
+        session
+            .execute(
+                CREATE,
+                &json!({"expected_revision":session.revision(),"name":"bad","members":members,
+                "tolerance":{"kind":"absolute","length_nm":1_000_000}}),
+            )
+            .unwrap_err()
+    };
+    let reason = |error: &crate::CommandError| error.details()["reason"].clone();
+    let good = path(&ends[1]);
+    let footprint = ends[0].0["footprint"].as_str().unwrap().to_owned();
+    let other_pad = if ends[0].0["pad"] == "1" { "2" } else { "1" };
+    let cases = [
+        (json!({"kind":"path","from":ends[0].0,"to":ends[0].0}), "same_pad"),
+        (json!({"kind":"path","from":{"footprint":"footprint-999","pad":"1"},"to":ends[0].1}), "unknown_pad"),
+        (json!({"kind":"path","from":{"footprint":footprint,"pad":other_pad},"to":ends[0].1}), "pad_without_net"),
+        (json!({"kind":"path","from":ends[0].0,"to":ends[1].1}), "no_series_chain"),
+    ];
+    for (member, expected) in cases {
+        let error = attempt(&mut session, json!([member, good]));
+        assert_eq!(error.code(), ErrorCode::InvalidParams, "{expected}: {error}");
+        assert_eq!(reason(&error), json!(expected), "{error}");
+    }
+    for malformed in [
+        json!({"kind":"path","from":["footprint-1","1"],"to":ends[0].1}),
+        json!({"kind":"path","from":{"footprint":"R1","pad":"1"},"to":ends[0].1}),
+        json!({"kind":"path","from":ends[0].0,"to":ends[0].1,"through":[]}),
+    ] {
+        let error = attempt(&mut session, json!([malformed, good]));
+        assert_eq!(error.code(), ErrorCode::InvalidParams, "{error}");
+        assert_eq!(reason(&error), Value::Null, "a shape error names no rule: {error}");
+    }
+    assert_eq!(session.revision(), revision);
+}
+
+/// Make a differential pair of two nets through `nets.create_pair` and return its UUID.
+fn make_pair(session: &mut Session, positive: Uuid, negative: Uuid) -> Uuid {
+    let pair = crate::nets::new_pair_id().unwrap();
+    session
+        .apply(
+            crate::nets::CREATE_PAIR,
+            &json!({"pair":pair,"name":"USB_D","positive":positive,"negative":negative,"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    pair
+}
+
+/// A pair member is the mean of its two routed sides, with its signed skew beside it, and is
+/// compared against a net member under the group's reference rule. The report lists both
+/// sides with their nets and lengths.
+#[test]
+fn pair_member_is_the_mean_of_its_sides_with_skew() {
+    let (mut session, nets) = pad_nets(3);
+    let positive = route(&mut session, &nets[0], 3_000_000);
+    let negative = route(&mut session, &nets[1], 3_300_000);
+    let single = route(&mut session, &nets[2], 3_000_000);
+    assert_eq!(negative - positive, 600_000, "the negative side rises 0.3 mm higher");
+    let pair = make_pair(&mut session, nets[0].net, nets[1].net);
+    let pair_member = json!({"kind":"pair","pair":pair});
+    let reply = session
+        .execute(
+            CREATE,
+            &json!({"expected_revision":session.revision(),"name":"USB","members":[{"kind":"net","net":nets[2].net},pair_member],
+            "reference":{"kind":"net","net":nets[2].net},"tolerance":{"kind":"relative_to_reference","length_nm":500_000}}),
+        )
+        .unwrap();
+    let group = reply["matching_group"]["id"].clone();
+    assert_eq!(reply["matching_group"]["members"][1], pair_member, "pairs sort after nets");
+
+    let evaluated = &session.execute(REPORT, &json!({"group":group})).unwrap()["matching_group_report"]["groups"][0];
+    let rows = evaluated["members"].as_array().unwrap();
+    let pair_row = rows.iter().find(|row| row["member"] == pair_member).unwrap();
+    let mean = (positive + negative) / 2;
+    assert_eq!(pair_row["status"], "measured", "{pair_row:#}");
+    assert_eq!(pair_row["length_nm"], mean);
+    assert_eq!(pair_row["with_vias_nm"], mean);
+    assert_eq!(pair_row["deviation_nm"], mean - single);
+    assert_eq!(mean - single, 300_000);
+    assert_eq!(pair_row["within_tolerance"], true);
+    assert_eq!(pair_row["pads"].as_array().unwrap().len(), 4);
+    let detail = &pair_row["pair"];
+    assert_eq!(detail["name"], "USB_D");
+    assert_eq!(detail["skew_nm"], positive - negative);
+    assert_eq!(detail["positive"]["net"], json!(nets[0].net));
+    assert_eq!(detail["positive"]["length_nm"], positive);
+    assert_eq!(detail["negative"]["net"], json!(nets[1].net));
+    assert_eq!(detail["negative"]["length_nm"], negative);
+    let net_row = rows.iter().find(|row| row["member"]["kind"] == "net").unwrap();
+    assert_eq!(net_row["pair"], Value::Null);
+    assert_eq!(net_row["length_nm"], single);
+    assert_eq!(evaluated["status"], "pass", "the skew is reported, not compared: {evaluated:#}");
+
+    // The same lengths fail once the tolerance is tighter than the pair's deviation.
+    session
+        .execute(
+            crate::board::matching_groups::UPDATE,
+            &json!({"expected_revision":session.revision(),"group":group,"name":"USB","members":[{"kind":"net","net":nets[2].net},pair_member],
+            "reference":{"kind":"net","net":nets[2].net},"tolerance":{"kind":"relative_to_reference","length_nm":200_000}}),
+        )
+        .unwrap();
+    let evaluated = &session.execute(REPORT, &json!({"group":group})).unwrap()["matching_group_report"]["groups"][0];
+    assert_eq!(evaluated["status"], "fail", "{evaluated:#}");
+}
+
+/// A pair with one unrouted side has no member length and takes that side's status; a pair
+/// removed after it joined a group stays a member, reported as unavailable.
+#[test]
+fn pair_member_without_both_sides_is_not_measured() {
+    let (mut session, nets) = pad_nets(3);
+    route(&mut session, &nets[0], 3_000_000);
+    route(&mut session, &nets[2], 3_000_000);
+    let pair = make_pair(&mut session, nets[0].net, nets[1].net);
+    let pair_member = json!({"kind":"pair","pair":pair});
+    let reply = session
+        .execute(
+            CREATE,
+            &json!({"expected_revision":session.revision(),"name":"USB","members":[{"kind":"net","net":nets[2].net},pair_member],
+            "tolerance":{"kind":"absolute","length_nm":500_000},"max_pair_skew_nm":100_000}),
+        )
+        .unwrap();
+    let group = reply["matching_group"]["id"].clone();
+    let report = |session: &mut Session| session.execute(REPORT, &json!({"group":group})).unwrap()["matching_group_report"]["groups"][0].clone();
+    let evaluated = report(&mut session);
+    let row = evaluated["members"].as_array().unwrap().iter().find(|row| row["member"] == pair_member).unwrap().clone();
+    assert_eq!(row["status"], "not_connected", "{row:#}");
+    assert_eq!(row["length_nm"], Value::Null);
+    assert_eq!(row["pair"]["skew_nm"], Value::Null);
+    assert_eq!(row["pair_skew"], json!({"limit_nm":100_000,"skew_nm":null,"within_limit":null}), "an unknown skew is not passed");
+    assert_eq!(row["failures"], json!([]));
+    assert_eq!(row["pair"]["positive"]["status"], "measured");
+    let reasons = row["reasons"].as_array().unwrap();
+    assert!(!reasons.is_empty(), "the unrouted side explains the status: {row:#}");
+    assert!(reasons.iter().all(|reason| reason.as_str().unwrap().starts_with("negative: ")), "{row:#}");
+    assert_eq!(evaluated["status"], "incomplete");
+
+    session.apply(crate::nets::REMOVE_PAIR, &json!({"pair":pair,"expected_revision":session.revision()})).unwrap();
+    let evaluated = report(&mut session);
+    let row = evaluated["members"].as_array().unwrap().iter().find(|row| row["member"] == pair_member).unwrap().clone();
+    assert_eq!(row["status"], "unavailable", "{row:#}");
+    let inspected = session.execute(crate::board::matching_groups::INSPECT, &json!({"group":group})).unwrap();
+    assert_eq!(inspected["matching_group"]["historical_members"], json!([pair_member]));
+
+    // The removed pair's UUID stays reserved while the group lists it; a fresh UUID is accepted.
+    let reuse = json!({"pair":pair,"name":"OTHER","positive":nets[2].net,"negative":nets[1].net,"expected_revision":session.revision()});
+    let error = session.apply(crate::nets::CREATE_PAIR, &reuse).unwrap_err();
+    assert!(error.to_string().contains("matching group still lists"), "{error}");
+    make_pair(&mut session, nets[2].net, nets[1].net);
+    let inspected = session.execute(crate::board::matching_groups::INSPECT, &json!({"group":group})).unwrap();
+    assert_eq!(inspected["matching_group"]["historical_members"], json!([pair_member]));
+}
+
+/// A group's pair skew limit fails a pair whose |skew| exceeds it, with `pair_skew` named apart
+/// from the length check, and passes one within it; without a limit the same skew passes.
+#[test]
+fn pair_skew_limit_fails_a_skewed_pair() {
+    let (mut session, nets) = pad_nets(3);
+    let positive = route(&mut session, &nets[0], 3_000_000);
+    let negative = route(&mut session, &nets[1], 3_300_000);
+    let single = route(&mut session, &nets[2], 3_150_000);
+    assert_eq!(negative - positive, 600_000);
+    let pair = make_pair(&mut session, nets[0].net, nets[1].net);
+    let pair_member = json!({"kind":"pair","pair":pair});
+    let params = |session: &Session, limit: Value| {
+        json!({"expected_revision":session.revision(),"name":"USB","members":[{"kind":"net","net":nets[2].net},pair_member],
+            "reference":{"kind":"net","net":nets[2].net},"tolerance":{"kind":"relative_to_reference","length_nm":100_000},
+            "max_pair_skew_nm":limit})
+    };
+    let group = session.execute(CREATE, &params(&session, Value::Null)).unwrap()["matching_group"]["id"].clone();
+    let report = |session: &mut Session| {
+        let result = session.execute(REPORT, &json!({"group":group})).unwrap();
+        assert_eq!(result["matching_group_report"]["version"], 2);
+        result["matching_group_report"]["groups"][0].clone()
+    };
+    assert_eq!(session.execute(REPORT, &json!({})).unwrap()["matching_group_report"]["version"], 2);
+    let pair_row = |evaluated: &Value| evaluated["members"].as_array().unwrap().iter().find(|row| row["member"] == pair_member).unwrap().clone();
+
+    let unlimited = report(&mut session);
+    assert_eq!((positive + negative) / 2 - single, 0, "the mean matches the reference");
+    assert_eq!(unlimited["status"], "pass", "{unlimited:#}");
+    assert_eq!(unlimited["max_pair_skew_nm"], Value::Null);
+    assert_eq!(pair_row(&unlimited)["pair_skew"], Value::Null);
+    assert_eq!(pair_row(&unlimited)["failures"], json!([]));
+
+    for (limit, within, status) in [(600_000, true, "pass"), (700_000, true, "pass"), (599_999, false, "fail"), (500_000, false, "fail")] {
+        let mut update = params(&session, json!(limit));
+        update["group"] = group.clone();
+        session.execute(crate::board::matching_groups::UPDATE, &update).unwrap();
+        let evaluated = report(&mut session);
+        let row = pair_row(&evaluated);
+        assert_eq!(evaluated["status"], status, "{limit}: {evaluated:#}");
+        assert_eq!(evaluated["max_pair_skew_nm"], limit);
+        assert_eq!(row["within_tolerance"], true, "the length check is separate");
+        assert_eq!(row["pair_skew"], json!({"limit_nm":limit,"skew_nm":positive - negative,"within_limit":within}));
+        assert_eq!(row["failures"], if within { json!([]) } else { json!(["pair_skew"]) }, "{limit}");
+        let net_row = evaluated["members"].as_array().unwrap().iter().find(|row| row["member"]["kind"] == "net").unwrap().clone();
+        assert_eq!(net_row["pair_skew"], Value::Null, "net members have no skew check");
+    }
+}
+
+/// Horizontal front-copper tracks above `y_nm` (toward negative y), left to right.
+fn tracks_above(session: &Session, y_nm: i64) -> Vec<Uuid> {
+    let mut tracks: Vec<_> =
+        view(session).tracks().iter().filter(|track| track.start.y_nm == track.end.y_nm && track.start.y_nm < y_nm).cloned().collect();
+    tracks.sort_by_key(|track| track.start.x_nm.min(track.end.x_nm));
+    tracks.into_iter().map(|track| track.id).collect()
+}
+
+/// Tune toward a group at the current revision; bumps rise toward negative y, away from pads.
+fn tune_to_group(session: &mut Session, track: Uuid, group: &Value, member: Value) -> Result<Value, crate::CommandError> {
+    session.execute(
+        crate::TUNE_TRACK_LENGTH,
+        &json!({"expected_revision":session.revision(),"track":track,"group":group,"member":member,
+            "amplitude_max_nm":3_000_000,"side":"left"}),
+    )
+}
+
+/// The report's row for `member` in one group.
+fn member_row(session: &mut Session, group: &Value, member: &Value) -> Value {
+    let reply = session.execute(REPORT, &json!({"group":group})).unwrap();
+    let evaluated = &reply["matching_group_report"]["groups"][0];
+    evaluated["members"].as_array().unwrap().iter().find(|row| &row["member"] == member).cloned().unwrap()
+}
+
+/// A net member tuned toward its group reaches the group's target, the longest member, in one
+/// undo step; the group report then passes with the member's deviation within 1 µm.
+#[test]
+fn tuning_a_net_member_reaches_the_group_target() {
+    let (mut session, nets) = two_nets();
+    let short = route(&mut session, &nets[0], 3_000_000);
+    let long = route(&mut session, &nets[1], 4_500_000);
+    let group = json!(create(&mut session, &[nets[0].net, nets[1].net], None, json!({"kind":"absolute","length_nm":100_000})));
+    let member = json!({"kind":"net","net":nets[0].net});
+    let track = tracks_above(&session, nets[0].ends[0].y_nm)[0];
+    let revision = session.revision();
+
+    let reply = tune_to_group(&mut session, track, &group, member.clone()).unwrap();
+    assert_eq!(session.revision(), revision + 1, "one tuning is one edit");
+    let length = &reply["tune_track_length"]["length"];
+    assert_eq!(
+        (length["scope"].clone(), length["before_nm"].clone(), length["target_nm"].clone()),
+        (json!("group_member"), json!(short), json!(long))
+    );
+    assert_eq!(length["matching_group"]["group"], group);
+    assert_eq!(length["matching_group"]["member"], member);
+    assert_eq!(length["matching_group"]["basis"], "longest_member");
+    assert_eq!(reply["tune_track_length"]["requested_added_nm"], long - short);
+    let row = member_row(&mut session, &group, &member);
+    assert!(row["deviation_nm"].as_i64().unwrap().abs() <= 1_000, "{row:#}");
+    assert_eq!(row["within_tolerance"], true);
+    session.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(member_row(&mut session, &group, &member)["length_nm"], short, "one Undo restores the member");
+}
+
+/// A path member tuned toward its group gets the group target less the member's full path
+/// length, through its series resistor, added to one of its segments; the group report then
+/// measures it at the target within 1 µm.
+#[test]
+fn tuning_a_path_member_reaches_the_group_target() {
+    let (mut session, ends, lengths) = two_paths(1_000_000);
+    let created = session
+        .execute(
+            CREATE,
+            &json!({"expected_revision":session.revision(),"name":"RGMII TX","members":[path(&ends[0]),path(&ends[1])],
+            "tolerance":{"kind":"absolute","length_nm":100_000}}),
+        )
+        .unwrap();
+    let group = created["matching_group"]["id"].clone();
+    let track = tracks_above(&session, 0)[0];
+    let reply = tune_to_group(&mut session, track, &group, path(&ends[0])).unwrap();
+    let length = &reply["tune_track_length"]["length"];
+    assert_eq!((length["before_nm"].clone(), length["target_nm"].clone()), (json!(lengths[0]), json!(lengths[1])));
+    assert_eq!(reply["tune_track_length"]["requested_added_nm"], lengths[1] - lengths[0]);
+    let row = member_row(&mut session, &group, &path(&ends[0]));
+    assert!((row["length_nm"].as_i64().unwrap() - lengths[1]).abs() <= 1_000, "{row:#}");
+    assert_eq!(row["series_parts"].as_array().unwrap().len(), 1);
+    let reply = session.execute(REPORT, &json!({"group":group})).unwrap();
+    assert_eq!(reply["matching_group_report"]["groups"][0]["status"], "pass");
+}
+
+/// Tuning toward a group is refused, with the board unchanged, for an unknown group, a member
+/// outside the group, a track off the member's path, a target given as well, a member already
+/// within tolerance and a member longer than the target.
+#[test]
+fn tuning_toward_a_group_refuses_bad_requests() {
+    let (mut session, nets) = two_nets();
+    route(&mut session, &nets[0], 3_000_000);
+    route(&mut session, &nets[1], 4_500_000);
+    let absolute = json!(create(&mut session, &[nets[0].net, nets[1].net], None, json!({"kind":"absolute","length_nm":100_000})));
+    let relative =
+        json!(create(&mut session, &[nets[0].net, nets[1].net], Some(nets[0].net), json!({"kind":"relative_to_reference","length_nm":100_000})));
+    let (short, long) = (json!({"kind":"net","net":nets[0].net}), json!({"kind":"net","net":nets[1].net}));
+    let tracks = tracks_above(&session, nets[0].ends[0].y_nm);
+    let revision = session.revision();
+    let before = crate::persistence::encode_documents(session.snapshot().unwrap()).unwrap();
+
+    let error = tune_to_group(&mut session, tracks[0], &json!(Uuid::from_u128(7)), short.clone()).unwrap_err();
+    assert_eq!(error.code(), ErrorCode::NotFound, "{error}");
+    let stranger = json!({"kind":"net","net":Uuid::from_u128(8)});
+    let error = tune_to_group(&mut session, tracks[0], &absolute, stranger).unwrap_err();
+    assert!(error.to_string().contains("is not in matching group"), "{error}");
+    let error = tune_to_group(&mut session, tracks[1], &absolute, short.clone()).unwrap_err();
+    assert!(error.to_string().contains("is not on the member's measured path"), "{error}");
+    let error = tune_to_group(&mut session, tracks[0], &absolute, long.clone()).unwrap_err();
+    assert!(error.to_string().contains("is not on the member's measured path"), "{error}");
+    let error = tune_to_group(&mut session, tracks[1], &absolute, long.clone()).unwrap_err();
+    assert!(error.to_string().contains("already within the group's 100000 nm tolerance"), "{error}");
+    let error = tune_to_group(&mut session, tracks[1], &relative, long).unwrap_err();
+    assert!(error.to_string().contains("longer than the group's"), "{error}");
+    for extra in [json!({"target_length_nm":50_000_000}), json!({"add_length_nm":1_000_000}), json!({"member":null})] {
+        let mut params =
+            json!({"expected_revision":session.revision(),"track":tracks[0],"group":absolute,"member":short,"amplitude_max_nm":3_000_000});
+        for (key, value) in extra.as_object().unwrap() {
+            match value {
+                Value::Null => drop(params.as_object_mut().unwrap().remove(key)),
+                value => params[key] = value.clone(),
+            }
+        }
+        let error = session.execute(crate::TUNE_TRACK_LENGTH, &params).unwrap_err();
+        assert_eq!(error.code(), ErrorCode::InvalidParams, "{extra}: {error}");
+        assert!(error.to_string().contains("exactly one") || error.to_string().contains("given together"), "{extra}: {error}");
+    }
+    assert_eq!(session.revision(), revision);
+    assert_eq!(crate::persistence::encode_documents(session.snapshot().unwrap()).unwrap(), before, "refusals change nothing");
+}
+
+/// A track that a longer, target-deciding member also uses is refused: both members would grow by
+/// the same amount, so the group would stay as far apart. A longer member elsewhere is no obstacle.
+#[test]
+fn tuning_a_track_shared_with_the_target_member_is_refused() {
+    let (mut session, ends, lengths) = two_paths(1_000_000);
+    let project = session.snapshot().unwrap();
+    let member: Member = serde_json::from_value(path(&ends[0])).unwrap();
+    let crossed = measure_members(&project, view(&session), [member].iter())[&member].nets.clone();
+    assert_eq!(crossed.len(), 2, "the path crosses a net on each side of its resistor");
+    // The path runs through the net, so it is the longer of the two and shares the net's copper.
+    let net = json!({"kind":"net","net":crossed[0]});
+    let track = tracks_above(&session, 0)[0];
+    let new_group = |session: &mut Session, members: Value, reference: Value, tolerance: &str| {
+        let mut params = json!({"expected_revision":session.revision(),"name":"shared","members":members,
+            "tolerance":{"kind":tolerance,"length_nm":100_000}});
+        if !reference.is_null() {
+            params["reference"] = reference;
+        }
+        session.execute(CREATE, &params).unwrap()["matching_group"]["id"].clone()
+    };
+    let absolute = new_group(&mut session, json!([net, path(&ends[0])]), Value::Null, "absolute");
+    let relative = new_group(&mut session, json!([net, path(&ends[0])]), path(&ends[0]), "relative_to_reference");
+    let apart = new_group(&mut session, json!([net, path(&ends[0]), path(&ends[1])]), path(&ends[1]), "relative_to_reference");
+    let revision = session.revision();
+    for group in [&absolute, &relative] {
+        let error = tune_to_group(&mut session, track, group, net.clone()).unwrap_err();
+        assert_eq!(error.code(), ErrorCode::InvalidParams);
+        assert!(error.to_string().contains("also on the longer member"), "{error}");
+        assert_eq!(session.revision(), revision, "a refusal changes nothing");
+    }
+    // The reference of the last group is the other path, which does not use this track.
+    tune_to_group(&mut session, track, &apart, path(&ends[0])).unwrap();
+    let row = member_row(&mut session, &apart, &path(&ends[0]));
+    assert!((row["length_nm"].as_i64().unwrap() - lengths[1]).abs() <= 1_000, "{row:#}");
+}
+
+/// A group request is checked in order: membership, the member's measurement, then the group
+/// target. A member outside the group, an unmeasured member and a group without a known target
+/// each get their own refusal, and an unmeasured member is named before the unknown target it
+/// causes. The catalog checks `amplitude_max_nm` first, so every request here carries one.
+#[test]
+fn tuning_toward_a_group_checks_the_member_before_the_target() {
+    let (mut session, nets) = two_nets();
+    route(&mut session, &nets[0], 3_000_000);
+    let group = json!(create(&mut session, &[nets[0].net, nets[1].net], None, json!({"kind":"absolute","length_nm":100_000})));
+    let (routed, unrouted) = (json!({"kind":"net","net":nets[0].net}), json!({"kind":"net","net":nets[1].net}));
+    let track = tracks_above(&session, nets[0].ends[0].y_nm)[0];
+    let revision = session.revision();
+    let tune = |session: &mut Session, track: Uuid, member: &Value| {
+        let params = json!({"expected_revision":session.revision(),"track":track,"group":group,"member":member,"amplitude_max_nm":3_000_000});
+        session.execute(crate::TUNE_TRACK_LENGTH, &params).unwrap_err().to_string()
+    };
+
+    let stranger = json!({"kind":"net","net":Uuid::from_u128(8)});
+    assert!(tune(&mut session, track, &stranger).contains("is not in matching group"));
+    let error = tune(&mut session, track, &unrouted);
+    assert!(error.contains("the member's length is not_connected"), "the member is named before the target: {error}");
+    let error = tune(&mut session, track, &routed);
+    assert!(error.contains("has no target length"), "{error}");
+
+    // With both members routed the target is known; a member already within tolerance is
+    // refused as such.
+    route(&mut session, &nets[1], 4_500_000);
+    let long_track = tracks_above(&session, nets[1].ends[0].y_nm)[1];
+    let error = tune(&mut session, long_track, &unrouted);
+    assert!(error.contains("already within the group's 100000 nm tolerance"), "{error}");
+    assert_eq!(session.revision(), revision + 1, "only the second route changed the board");
+}
+
+/// `pcb.tune_track_length` refuses a pair member with the board unchanged and points at the pair
+/// tuner: meandering one side alone would add skew and only half its length to the pair's mean.
+#[test]
+fn tuning_one_track_toward_a_pair_member_is_refused() {
+    let (mut session, nets) = pad_nets(3);
+    route(&mut session, &nets[0], 3_000_000);
+    route(&mut session, &nets[1], 3_000_000);
+    route(&mut session, &nets[2], 4_500_000);
+    let pair = make_pair(&mut session, nets[0].net, nets[1].net);
+    let pair_member = json!({"kind":"pair","pair":pair});
+    let reply = session
+        .execute(
+            CREATE,
+            &json!({"expected_revision":session.revision(),"name":"CSI","members":[{"kind":"net","net":nets[2].net},pair_member],
+            "tolerance":{"kind":"absolute","length_nm":100_000}}),
+        )
+        .unwrap();
+    let group = reply["matching_group"]["id"].clone();
+    let track = tracks_above(&session, nets[0].ends[0].y_nm)[0];
+    let revision = session.revision();
+    let error = tune_to_group(&mut session, track, &group, pair_member).unwrap_err();
+    assert_eq!(error.code(), ErrorCode::InvalidParams, "{error}");
+    assert!(error.to_string().contains("pcb.tune_pair_length"), "{error}");
+    assert_eq!(session.revision(), revision, "a refusal changes nothing");
+}
+
+/// Adding paths chooses their series chains without reading copper, whatever the number of paths;
+/// the report is what prepares it, and it finds the same chains.
+#[test]
+fn adding_path_members_reads_no_copper() {
+    use crate::board::power::voltage_drop::graph::PREPARED;
+    let (mut session, ends, _) = two_paths(0);
+    let prepared = PREPARED.get();
+    let mut params = json!({"expected_revision":session.revision(),"name":"RGMII TX","members":[path(&ends[0]),path(&ends[1])],
+        "tolerance":{"kind":"absolute","length_nm":1_000_000}});
+    let group = session.execute(CREATE, &params).unwrap()["matching_group"]["id"].clone();
+    params["group"] = group.clone();
+    params["expected_revision"] = json!(session.revision());
+    params["members"] = json!([path(&ends[0]), path(&(ends[1].1.clone(), ends[1].0.clone()))]);
+    session.execute(crate::board::matching_groups::UPDATE, &params).unwrap();
+    params["expected_revision"] = json!(session.revision());
+    params["members"][1] = json!({"kind":"path","from":ends[0].0,"to":ends[1].1});
+    let error = session.execute(crate::board::matching_groups::UPDATE, &params).unwrap_err();
+    assert_eq!(error.details()["reason"], "no_series_chain");
+    assert!(error.to_string().contains("no chain of two-pad series parts joins net"), "{error}");
+    assert_eq!(PREPARED.get(), prepared, "an edit must not prepare board copper");
+
+    let report = session.execute(REPORT, &json!({"group":group})).unwrap();
+    assert_eq!(PREPARED.get(), prepared + 1);
+    assert_eq!(report["matching_group_report"]["groups"][0]["status"], "pass");
+}
+
+/// Removing a footprint a path ends at keeps the group and its member. The report names the path
+/// as unavailable, and the board still saves and reopens.
+#[test]
+fn a_path_member_outlives_its_removed_footprint() {
+    use crate::persistence::{decode_documents, encode_documents};
+    let (mut session, ends, _) = two_paths(0);
+    let params = json!({"expected_revision":session.revision(),"name":"RGMII TX","members":[path(&ends[0]),path(&ends[1])],
+        "tolerance":{"kind":"absolute","length_nm":1_000_000}});
+    let group = session.execute(CREATE, &params).unwrap()["matching_group"]["id"].clone();
+    let items = json!({"footprints":[ends[0].0["footprint"]]});
+    session.execute(crate::board::clipboard::DELETE, &json!({"items":items,"expected_revision":session.revision()})).unwrap();
+
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    let mut reopened = Session::default();
+    reopened.open_snapshot(decode_documents(&saved).unwrap());
+    assert_eq!(encode_documents(reopened.snapshot().unwrap()).unwrap(), saved);
+    for s in [&mut session, &mut reopened] {
+        let reply = s.execute(REPORT, &json!({"group":group})).unwrap();
+        let evaluated = &reply["matching_group_report"]["groups"][0];
+        assert_eq!(evaluated["status"], "incomplete", "{evaluated:#}");
+        let rows = evaluated["members"].as_array().unwrap();
+        let row = |ends: &(Value, Value)| rows.iter().find(|row| row["member"] == path(ends)).expect("every member is reported");
+        let lost = row(&ends[0]);
+        assert_eq!(lost["status"], "unavailable", "{lost:#}");
+        assert!(!lost["reasons"].as_array().unwrap().is_empty());
+        assert_eq!(row(&ends[1])["status"], "measured");
+    }
+}
+
+#[test]
+fn reassigned_pair_cannot_pass_by_counting_the_same_net_twice() {
+    use crate::persistence::{decode_documents, encode_documents};
+    let (mut session, nets) = pad_nets(3);
+    for net in &nets {
+        route(&mut session, net, 3_000_000);
+    }
+    let pair = make_pair(&mut session, nets[0].net, nets[1].net);
+    session
+        .execute(
+            CREATE,
+            &json!({"expected_revision":session.revision(),"name":"USB",
+        "members":[{"kind":"net","net":nets[2].net},{"kind":"pair","pair":pair}],
+        "tolerance":{"kind":"absolute","length_nm":100_000}}),
+        )
+        .unwrap();
+    let report = |s: &mut Session| s.execute(REPORT, &json!({})).unwrap()["matching_group_report"]["groups"][0].clone();
+    assert_eq!(report(&mut session)["status"], "pass");
+    let update = |s: &mut Session, negative: Uuid| {
+        s.apply(
+            crate::nets::UPDATE_PAIR,
+            &json!({"expected_revision":s.revision(),"name":"USB_D","pair":pair,"positive":nets[0].net,"negative":negative}),
+        )
+        .unwrap()
+    };
+    update(&mut session, nets[2].net);
+    let invalid = report(&mut session);
+    assert_eq!(invalid["membership_error"], "pair_net_in_group");
+    assert_eq!(invalid["status"], "incomplete");
+    assert!(invalid["target"]["length_nm"].is_null());
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    let mut reopened = Session::default();
+    reopened.open_snapshot(decode_documents(&saved).unwrap());
+    assert_eq!(report(&mut reopened), invalid);
+    update(&mut reopened, nets[1].net);
+    assert_eq!(report(&mut reopened)["status"], "pass");
 }

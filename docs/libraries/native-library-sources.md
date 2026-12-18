@@ -199,7 +199,7 @@ the shared engine command, including live and headless MCP with `inspect: false`
 In the desktop app, Parts Library's **Project → Updates** ribbon tool (also
 **Libraries → Updates** in Schematic) lists the instances this query reports
 with a supported update; see
-[adopt non-geometric revisions](#adopt-non-geometric-revisions).
+[adopt compatible revisions](#adopt-compatible-revisions).
 
 The result contains `project` (UUID), runtime `revision`, `catalog_generation`,
 `board` (UUID or null), `instances` and `outdated_instances`. Each instance row
@@ -270,10 +270,10 @@ and `pcb.apply_footprint_revision`, naming `pcb.initialize_board_setup`, because
 placed pad stack needs a copper stackup. A geometry-identical revision
 has no pad rows.
 
-A `loose_ends` row means an existing straight track cap or through via touches
+A `loose_ends` row means an existing straight or circular track cap or through via touches
 the old pad on shared copper but would no longer touch its same-number
-counterpart. Standalone circular track ends are not evaluated. Each row labels
-the copper ID and end (`track_start`, `track_end` or `via`), its existing board
+counterpart. Each row labels the copper ID and end (`track_start`, `track_end`,
+`arc_start`, `arc_end` or `via`), its existing board
 position and its track layer, if applicable. `gap_nm` measures separation between
 filled outer contours, not pad center displacement. It is null if the pad is
 removed or no longer shares a copper layer. This native approximation ignores
@@ -336,7 +336,7 @@ a relation, including another one. Apply then returns `unavailable` with
 instead of relations. Nothing changes; resolve the short before you apply again.
 The desktop worker runs the same check before it checks save limits.
 
-## Adopt non-geometric revisions
+## Adopt compatible revisions
 
 With a project open, choose **Project → Updates** on the Parts Library ribbon, or
 **Libraries → Updates** in Schematic, which opens the same review. Select
@@ -353,18 +353,24 @@ Previews are read-only and also run in read-only headless sessions.
 `library.preview_adoption` reviews the latest loaded symbol or generic-part root
 for the chosen `instances` (a nonempty list of distinct `component-N` IDs).
 Use the `expected_revision` from project inspection. The result lists the exact
-old and new pins, candidate digest and changed text per instance without making
-an edit. Pass the returned `preview` fingerprint with the same parameters to
+old and new pins, candidate digest, changed text and whether the drawing changed
+(`drawing_changed`) per instance without making an edit. Pass the returned `preview` fingerprint with the same parameters to
 `library.apply_adoption`. It refuses a different change set and otherwise makes
 one revision-checked edit with one Undo step. Both return the change record to
 live and headless MCP even with `inspect: false`.
 
-For plain symbols, this slice allows a new name or default value while preserving
-all placed values, geometry and electrical behavior. Generic-part updates allow
+For plain symbols, an update may bring a new drawing, name or default value. The
+drawing includes the body, text, and each pin's lead, marker and label layout, and may
+use a newer symbol format. Placed values, positions and wires stay as they are. The
+connections must match exactly: units, terminal IDs, the pins each unit shows,
+connection points, electrical types, alternate functions (in any order) and power behavior. Otherwise
+the update is refused and names the pin or unit that differs. Changed pin names,
+reference prefix, default fields, category, simulation model or attribution are refused too.
+Generic-part updates allow
 a new name with identical selected dependencies and requirements. Explicit
 manufacturer selections still pin the old generic part revision: use a separate
-review for those. Standalone footprint updates, changed symbols' drawings or pins,
-and changed package maps are not adopted by these commands. A conflict, unresolved
+review for those. Standalone footprint updates, redrawn symbols of generic parts,
+changed pin connections or names, and changed package maps are not adopted by these commands. A conflict, unresolved
 candidate or ineligible selection refuses the entire batch; there is no fallback
 to a different revision.
 
@@ -492,11 +498,11 @@ validate those files; use `library.load_source` to validate the whole source.
 Every footprint format this build reads is accepted, including footprints with
 plated slots, opposite-side copper (`pcbcraft-footprint/8`), per-layer pad
 stacks (`pcbcraft-footprint/9`), polygon pads (`pcbcraft-footprint/10`), assembly label settings
-(`pcbcraft-footprint/21`), courtyard height metadata (`pcbcraft-footprint/22`) and
-filled silkscreen artwork (`pcbcraft-footprint/23`). Format `pcbcraft-footprint/7` and later accept
+(`pcbcraft-footprint/21`), courtyard height metadata (`pcbcraft-footprint/22`),
+filled silkscreen artwork (`pcbcraft-footprint/23`) and rule areas that allow pad nets (`pcbcraft-footprint/24`). Format `pcbcraft-footprint/7` and later accept
 any supported mix of holes and optional orientation metadata;
 `pcbcraft-footprint/6` refuses orientation metadata, formats 8 and 9 must
-match their authored pad-stack fields, only `pcbcraft-footprint/21`, `/22` and `/23`
+match their authored pad-stack fields, only `pcbcraft-footprint/21` to `/24`
 accept `assembly_label` (with optional per-layer pad stacks), and only
 `pcbcraft-footprint/22` and `/23` accept courtyard height bands and `courtyard_required`. An older format
 must match the authored holes. Part documents and
@@ -1158,3 +1164,16 @@ Repeat placement is in the expanded catalog's bottom action bar beside Cancel
 and Place. Browser folder and bundle preflight receive their bounds from the
 same engine constants as native loading, including the 64 MiB escaped bundle
 transport bound.
+
+## Saving an imported project item
+
+The desktop editor and MCP use `library.save_project_item` with the current
+`expected_revision` and a `draft` object. The draft contains the owning project
+UUID in `owner`, the item `kind`, its native definition in `body`, and the exact
+`base` key for an existing item. Omit `base` for a new item. A successful save
+returns the new `key` and project `revision` and records one undoable edit.
+Placed instances keep their pinned revisions until adoption.
+
+When opening a project, PCBcraft waits up to 500 ms for optional linked STEP
+files. If a share is slow or unavailable, the electrical project opens with
+the verified models that arrived in time. Reopen it to retry missing links.

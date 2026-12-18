@@ -275,8 +275,16 @@ pub fn table(ui: &mut Ui, headers: &[&str], rows: &[TableEntry], select: impl Fn
 /// Reuse the selectable table while revealing a keyboard-selected row within its scroll area.
 /// The empty-state note fits within the header, which can still scroll in a narrow pane.
 /// Callers bound the result set, optionally supply names in row order, and own selection policy.
-pub fn table_with_reveal(ui: &mut Ui, headers: &[&str], rows: &[TableEntry], reveal: bool, handles: &[String], select: impl FnMut(ItemAction)) {
-    item_table(ui, headers, rows, reveal, handles, &[], select);
+/// Returns whether any table row or branch disclosure button currently has keyboard focus.
+pub fn table_with_reveal(
+    ui: &mut Ui,
+    headers: &[&str],
+    rows: &[TableEntry],
+    reveal: bool,
+    handles: &[String],
+    select: impl FnMut(ItemAction),
+) -> bool {
+    item_table(ui, headers, rows, reveal, handles, &[], select)
 }
 
 /// The selectable table with a row context menu: a secondary click on display row `i` opens
@@ -287,6 +295,7 @@ pub fn table_with_menus(ui: &mut Ui, headers: &[&str], rows: &[TableEntry], menu
 }
 
 /// Draw the selectable table shared by [`table_with_reveal`] and [`table_with_menus`].
+/// Returns whether any table row or branch disclosure button currently has keyboard focus.
 fn item_table(
     ui: &mut Ui,
     headers: &[&str],
@@ -295,7 +304,7 @@ fn item_table(
     handles: &[String],
     menus: &[&[RowMenuItem<'_>]],
     mut select: impl FnMut(ItemAction),
-) {
+) -> bool {
     ui.spacing_mut().scroll.floating = false;
     ui.spacing_mut().scroll.bar_width = Tokens::get().space_6;
     let columns: Vec<_> = headers
@@ -303,6 +312,7 @@ fn item_table(
         .enumerate()
         .map(|(i, label)| kit::Column::new(label, if i == 0 { 2.0 } else { 1.0 }).flex().min_content_width(if i == 0 { 160.0 } else { 95.0 }))
         .collect();
+    let mut focused = false;
     egui::ScrollArea::vertical().id_salt("library_table_vertical").auto_shrink([false, false]).show(ui, |ui| {
         kit::table_custom(ui, "library_items", &columns, "No matching items", |ui, table| {
             table.headers(ui, |_, _| false);
@@ -324,13 +334,14 @@ fn item_table(
                                 }
                                 if let Some(open) = entry.branch {
                                     let (_, rect) = ui.allocate_space(vec2(Tokens::get().space_16, Tokens::get().control_height));
-                                    fold = kit::panel_disclosure_button_at(
+                                    let disclosure = kit::panel_disclosure_button_at(
                                         ui,
                                         rect,
                                         open,
                                         &format!("{} {}", if open { "Collapse" } else { "Expand" }, cell),
-                                    )
-                                    .clicked();
+                                    );
+                                    focused |= disclosure.has_focus();
+                                    fold = disclosure.clicked();
                                 }
                             }
                             ui.add(
@@ -343,6 +354,7 @@ fn item_table(
                         });
                     }
                 });
+                focused |= response.has_focus();
                 if let Some(handle) = handle {
                     crate::automation::publish(ui, &response, handle);
                     if ui.is_rect_visible(response.rect) {
@@ -364,6 +376,7 @@ fn item_table(
             }
         });
     });
+    focused
 }
 
 /// The display order of a sortable table: one sorted column, or the listed order.
@@ -403,15 +416,30 @@ pub fn sortable_table(
     empty: &str,
     height: f32,
 ) -> Option<usize> {
+    let columns: Vec<_> = headers.iter().map(|header| (*header, 1.)).collect();
+    weighted_sortable_table(ui, id, &columns, sort, rows, empty, height)
+}
+
+/// [`sortable_table`] with a share of the width beside each heading, for a table with one column
+/// of longer text.
+pub fn weighted_sortable_table(
+    ui: &mut Ui,
+    id: &str,
+    headers: &[(&str, f32)],
+    sort: &mut ColumnSort,
+    rows: &[TableEntry],
+    empty: &str,
+    height: f32,
+) -> Option<usize> {
     // Each column keeps room for its heading and sort chevron, so a wide table fits by eliding
     // cells instead of pushing its last columns past the frame.
     let t = solidcraft_theme::Tokens::get();
     let font = kit::type_face::semibold(t.font_small);
     let columns: Vec<_> = headers
         .iter()
-        .map(|label| {
+        .map(|(label, weight)| {
             let heading = ui.painter().layout_no_wrap((*label).to_owned(), font.clone(), t.form_dim).size().x.ceil();
-            kit::Column::new(label, 1.0).flex().min_content_width(heading + t.space_4 + t.space_14)
+            kit::Column::new(label, *weight).flex().min_content_width(heading + t.space_4 + t.space_14)
         })
         .collect();
     let mut clicked = None;
@@ -422,7 +450,7 @@ pub fn sortable_table(
                     Some((sorted, order)) if sorted == column => order,
                     _ => kit::Sort::Listed,
                 };
-                if kit::sort_header(ui, headers[column], &mut order).clicked() {
+                if kit::sort_header(ui, headers[column].0, &mut order).clicked() {
                     *sort = ColumnSort((order != kit::Sort::Listed).then_some((column, order)));
                 }
                 true
@@ -640,10 +668,11 @@ pub fn cell_value(ui: &mut Ui, text: &str, empty: &str, error: bool, handle: &st
 }
 
 /// A read-only cell's value as plain text, drawn like [`cell_value`] but announced as a label and
-/// not clickable, so assistive technology and live MCP do not offer an action that does nothing.
-/// `handle` is its live MCP target for reading the value.
-pub fn cell_text(ui: &mut Ui, text: &str, empty: &str, handle: &str) {
-    paint_cell(ui, text, empty, false, handle, false);
+/// not as an action, so assistive technology does not offer an edit that cannot be made. `handle`
+/// is its live MCP target. Returns true when the pointer clicked it, which picks its row.
+pub fn cell_text(ui: &mut Ui, text: &str, empty: &str, handle: &str) -> bool {
+    let response = paint_cell(ui, text, empty, false, handle, false);
+    response.contains_pointer() && ui.input(|input| input.pointer.primary_clicked())
 }
 
 /// Paint a cell's text over the full cell, with the button role and a click sense only when

@@ -8,12 +8,14 @@ use std::{
 };
 
 pub mod arc;
+pub mod artwork_import;
 pub mod assembly;
 pub mod assembly_profile;
 pub mod assignment;
 pub(crate) mod back_annotation;
 pub mod circular_guide;
 pub mod class_rules;
+pub mod class_thermal;
 pub mod clearance;
 pub mod clipboard;
 pub mod compound_pad;
@@ -47,7 +49,9 @@ std::thread_local! {
     static PLACEMENT_GEOMETRY_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 pub mod matching_groups;
+pub mod matching_objects;
 pub mod materials;
+pub mod model_states;
 pub mod movement;
 pub mod near;
 pub mod orientation;
@@ -71,6 +75,7 @@ pub mod reference_intent;
 pub mod region;
 pub(crate) mod relations;
 pub mod replication;
+pub mod round_corners;
 pub mod route;
 pub mod route_length;
 pub mod route_quality;
@@ -80,6 +85,7 @@ pub mod setup;
 mod side_tests;
 pub mod silkscreen;
 pub mod slot;
+pub mod specctra;
 pub mod stitch;
 pub mod teardrop;
 pub mod test_points;
@@ -522,6 +528,8 @@ fn placed_point(origin: Point, rotation: u16, bottom: bool, local: Point) -> Poi
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Board {
     pub(crate) relations: Option<Arc<relations::Relations>>,
+    /// How a turn keeps the placement dimensions; saved only when not the default.
+    pub(crate) dimension_follow: relations::Follow,
     /// Board-local defaults, profiles and their reviewed sources are outside the physical stackup.
     pub(crate) reference_intent: Arc<reference_intent::StoredReferenceIntent>,
     pub(crate) local_nets: Arc<local_nets::LocalNets>,
@@ -564,6 +572,7 @@ impl Board {
     pub(crate) fn same_physical(&self, other: &Self) -> bool {
         let Self {
             relations: _,
+            dimension_follow: _,
             reference_intent: _,
             local_nets,
             zones,
@@ -620,6 +629,17 @@ impl Board {
     #[cfg(test)]
     pub(crate) fn footprints_mut(&mut self) -> &mut [Footprint] {
         &mut self.footprints
+    }
+    /// Move every definition to `library` and repin every placement to it. For an import that
+    /// names its library once its definitions are final; item IDs must be unique on the board.
+    pub(crate) fn rename_library(&mut self, library: &str) {
+        for mut definition in std::mem::take(&mut self.definitions).into_values() {
+            library.clone_into(&mut Arc::make_mut(&mut definition).library);
+            self.definitions.insert(definition.key(), definition);
+        }
+        for footprint in self.footprints.iter_mut().filter(|footprint| footprint.library.is_some()) {
+            footprint.library = Some(library.to_owned());
+        }
     }
     /// Find an authored placement by its stable ID without resolving pads or connectivity.
     fn placement(&self, id: u64) -> Option<&Footprint> {

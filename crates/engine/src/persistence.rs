@@ -44,8 +44,10 @@ pub use packed::{
 };
 pub use power_migration::migrate_power_markers;
 mod retention;
+mod template;
 pub(crate) use power_migration::reject_duplicate_json_keys;
 pub use retention::retain_unchanged_documents;
+pub use template::start_from_template;
 
 /// Prepare an opened native project for current bundled addresses without touching source bytes.
 /// Raw codecs remain byte-preserving for journal validation and other migrations. Hosts retain
@@ -240,6 +242,8 @@ struct ComponentRecord<'a> {
     pin_functions: Option<Vec<crate::pin_functions::Choice>>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
     designator_locked: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    alternates: Option<Vec<crate::part_instances::alternates::Alternate>>,
 }
 
 /// A schematic unit stores only its identity, owner and geometry.
@@ -433,6 +437,7 @@ fn migrate_to_4(document: Document2) -> Result<Document, String> {
             no_connects: None,
             pin_functions: None,
             designator_locked: None,
+            alternates: None,
         });
         used.insert((definition.id.clone(), definition.revision()), definition);
     }
@@ -547,6 +552,9 @@ impl Encoder {
         if !project.simulation_setups.is_empty() {
             return Err("Simulation setups require split documents or a packed archive.".into());
         }
+        if project.page_reference_settings.is_some() {
+            return Err("Page references require split documents or a packed archive.".into());
+        }
         if !project.asset_payloads.is_empty() {
             return Err("Binary project assets require split documents or a packed archive.".into());
         }
@@ -558,6 +566,9 @@ impl Encoder {
         }
         if project.components.values().any(|part| part.designator_locked) {
             return Err("Designator locks require split project format 51 or a packed archive.".into());
+        }
+        if project.components.values().any(|part| !part.alternates.is_empty()) {
+            return Err("Alternate parts require split documents or a packed archive.".into());
         }
         if !project.net_classes.definitions.is_empty() {
             return Err("Net classes require split documents or a packed archive.".into());
@@ -725,6 +736,7 @@ impl Encoder {
                     no_connects: None,
                     pin_functions: None,
                     designator_locked: None,
+                    alternates: None,
                 };
                 let more = self.project.components.last_key_value().is_some_and(|(&last, _)| last != id);
                 write_record(&mut self.bytes, &record, more)?;
@@ -935,7 +947,6 @@ fn validate_with_hierarchy(
     // Components have their own ID namespace. Placement/wire/footprint IDs retain the old namespace.
     let mut component_ids = BTreeSet::new();
     let mut references = BTreeSet::new();
-    let mut shown = BTreeSet::new();
     let mut components = BTreeMap::new();
     for record in records {
         if record.pin_functions.is_some() {
@@ -943,6 +954,9 @@ fn validate_with_hierarchy(
         }
         if record.designator_locked.is_some() {
             return Err("Designator locks require split project format 51 or 56.".into());
+        }
+        if record.alternates.is_some() {
+            return Err("Alternate parts require split project format 76.".into());
         }
         if record.no_connects.is_some() {
             return Err("No-connect intent requires the split marker format.".into());
@@ -967,9 +981,6 @@ fn validate_with_hierarchy(
         }
         crate::schematic::check_reference(&record.reference)?;
         crate::schematic::check_value(&record.value)?;
-        if !shown.insert(record.reference.clone()) {
-            return Err("two components show the same reference".to_owned());
-        }
         let metadata = record.metadata.unwrap_or_default();
         metadata.validate()?;
         if record.simulation_source.is_some() && !definition.simulation.as_ref().is_some_and(|binding| binding.model.is_source()) {
@@ -988,6 +999,7 @@ fn validate_with_hierarchy(
                 simulation_source: record.simulation_source,
                 part: None,
                 no_connects: BTreeMap::new(),
+                alternates: Vec::new(),
             },
         );
     }
@@ -1173,11 +1185,15 @@ fn validate_with_hierarchy(
         components: Arc::new(components),
         pin_functions: Arc::default(),
         units: Arc::new(units),
+        page_reference_settings: None,
+        page_references: Arc::default(),
         schematic_packages: Arc::default(),
         board: Arc::new(layout),
         named_graph: Arc::default(),
         asset_payloads: Arc::default(),
+        linked_steps: Arc::default(),
         model_storage: Arc::default(),
+        rejected_model_assets: Arc::default(),
         board_graphics: Arc::default(),
         board_fill: Arc::default(),
         via_contacts: Arc::default(),
@@ -1189,6 +1205,7 @@ fn validate_with_hierarchy(
         net_classes: Arc::default(),
         parameters: Arc::default(),
         assembly_profiles: Arc::default(),
+        local_library: Arc::default(),
         lifecycle: Arc::default(),
         output_recipes: Arc::default(),
         simulation_setups: Arc::default(),
@@ -1576,8 +1593,8 @@ mod tests {
         assert!(error(&|d| d["symbol_definitions"][0]["library"] = json!("Bad Library")).contains("library ID"));
     }
 
-    /// Part instance fields and unit rotation survive a save, while invalid rotations and
-    /// duplicate component references are refused.
+    /// Part instance fields and unit rotation survive a save, invalid rotations are refused,
+    /// and duplicate displayed component references open with the duplicate reported.
     #[test]
     fn rotation_and_edited_fields_round_trip() {
         let mut session = fixture();
@@ -1599,7 +1616,11 @@ mod tests {
         let bad_rotation = text.replace("\"rotation\":180", "\"rotation\":45");
         assert!(decode(bad_rotation.as_bytes()).unwrap_err().contains("rotation"));
         let duplicate = text.replace("\"reference\":\"D7\"", "\"reference\":\"R1\"");
-        assert!(decode(duplicate.as_bytes()).unwrap_err().contains("same reference"));
+        let loaded = decode(duplicate.as_bytes()).unwrap();
+        assert_eq!(
+            loaded.duplicate_references(),
+            vec![crate::annotation::DuplicateReference { reference: "R1".into(), part_instances: vec!["component-2".into(), "component-3".into()] }]
+        );
     }
 
     /// Reopen retains IDs and wiring. Moving a symbol edits exactly one record and shares connectivity.
@@ -1772,7 +1793,8 @@ mod tests {
         let valid: serde_json::Value = serde_json::from_slice(CURRENT_FIXTURE).unwrap();
         for (path, value) in [
             ("/components/1/id", json!(2)),
-            ("/components/1/reference", json!("R1")),
+            ("/components/1/reference", json!("R 1")),
+            ("/components/1/reference_number", json!(0)),
             ("/sheet/symbols/0/component", json!(999)),
             ("/sheet/symbols/1/component", json!(2)),
             ("/sheet/symbols/0/unit", json!("missing")),

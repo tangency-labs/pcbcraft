@@ -4,15 +4,18 @@
 //! edit removes the last of them, the net falls back to its generated name. The edit is still
 //! allowed; this module only describes the loss so the command reply and the editor can say so.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::Project;
+use crate::{
+    Project,
+    schematic::{Terminal, WireEndpoint},
+};
 
 /// Whether a command can remove or disconnect the last name of a net: deleting or moving a text
-/// or hierarchical label, deleting a power symbol or a selection, Cut, and moving a symbol or
+/// or hierarchical label, detaching a branch, deleting a power symbol or a selection, Cut, or moving a symbol or
 /// selection off its wires. A move that stays connected refuses to pull a label off a wire.
 pub(crate) fn may_remove_names(id: &str, params: &Value) -> bool {
     matches!(
@@ -21,6 +24,7 @@ pub(crate) fn may_remove_names(id: &str, params: &Value) -> bool {
             | super::SET
             | crate::hierarchy::DELETE_LABEL
             | crate::hierarchy::EDIT_LABEL
+            | crate::DETACH_JUNCTION_BRANCH
             | crate::DELETE_ITEMS
             | crate::DELETE_SYMBOL
             | crate::clipboard::CUT
@@ -70,17 +74,22 @@ impl NetNameLoss {
 /// Compare the electrical graphs of `before` and `after` and list each net that had authored
 /// names before and whose terminals continue in an unnamed net of at least two terminals after.
 ///
-/// A net is skipped when any net holding its terminals afterwards still carries one of its old
-/// names (another label kept it), when its terminals now sit in a differently named net (it was
-/// renamed or joined, not left unnamed), and when no unnamed continuation of two or more
-/// terminals remains (its parts were deleted or its pins are now unconnected). When the terminals
-/// split across several unnamed nets, the one holding most of them is reported, the lowest graph
-/// row breaking ties. IDs come from each project's registry and are `None` when it does not
-/// resolve. Results follow the old graph's row order.
+/// A net is skipped when:
+/// - another label kept it: a net holding its terminals afterwards still carries a name. One that
+///   holds only power symbol pins does not count, since a power symbol moved off the wire still
+///   names its own pin;
+/// - it was renamed or joined, so its terminals now sit in a differently named net;
+/// - no unnamed continuation of two or more terminals remains, because its parts were deleted or
+///   its pins are now unconnected.
+///
+/// When the terminals split across several unnamed nets, the one holding most of them is reported,
+/// the lowest graph row breaking ties. IDs come from each project's registry and are `None` when it
+/// does not resolve. Results follow the old graph's row order.
 pub(crate) fn lost_names(before: &Project, after: &Project) -> Vec<NetNameLoss> {
     let old = before.borrowed_electrical_connectivity();
     let new = after.borrowed_electrical_connectivity();
     let mut found = Vec::new();
+    let mut power = None;
     for (row, terminals) in old.nets.iter().enumerate() {
         let names = old.net_names(row);
         if names.is_empty() || terminals.is_empty() {
@@ -92,12 +101,16 @@ pub(crate) fn lost_names(before: &Project, after: &Project) -> Vec<NetNameLoss> 
                 *shared.entry(next).or_default() += 1;
             }
         }
-        if shared.keys().any(|&next| !new.net_names(next).is_empty()) {
-            continue;
+        let mut named = shared.keys().filter(|&&next| !new.net_names(next).is_empty()).peekable();
+        if named.peek().is_some() {
+            let power = power.get_or_insert_with(|| power_terminals(after));
+            if named.any(|&next| new.nets[next].iter().any(|terminal| !power.contains(terminal))) {
+                continue;
+            }
         }
         let continuation = shared
             .iter()
-            .filter(|&(&next, _)| new.nets.get(next).is_some_and(|members| members.len() >= 2))
+            .filter(|&(&next, _)| new.net_names(next).is_empty() && new.nets.get(next).is_some_and(|members| members.len() >= 2))
             .max_by_key(|&(&next, &count)| (count, std::cmp::Reverse(next)));
         if let Some((&next, _)) = continuation {
             found.push((row, next));
@@ -116,6 +129,17 @@ pub(crate) fn lost_names(before: &Project, after: &Project) -> Vec<NetNameLoss> 
             id: old_ids.get(row).copied().flatten(),
             new_name: new.net_name(next),
             new_id: new_ids.get(next).copied().flatten(),
+        })
+        .collect()
+}
+
+/// The terminals of power symbols on every sheet.
+fn power_terminals(project: &Project) -> BTreeSet<Terminal> {
+    let sheets = project.sheets().filter_map(|sheet| project.for_sheet(sheet.target));
+    sheets
+        .flat_map(|sheet| {
+            let ends: Vec<_> = sheet.power_terminals().map(|(end, _, _)| end).collect();
+            ends.into_iter().filter_map(|end| if let WireEndpoint::Terminal(terminal) = end { Some(terminal) } else { None })
         })
         .collect()
 }

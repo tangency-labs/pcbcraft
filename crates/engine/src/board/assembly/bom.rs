@@ -20,6 +20,9 @@ pub const EXPORT_BOM: &str = "project.export_bom";
 /// The file formats [`EXPORT_BOM`] writes.
 pub const FORMATS: [&str; 4] = ["csv", "tsv", "xlsx", "html"];
 
+pub mod check;
+pub mod compare;
+
 const GROUPED: Param = Param {
     name: "grouped",
     required: false,
@@ -36,14 +39,14 @@ const VARIANT: Param = Param {
 pub(crate) const BOM_COMMAND: Command = Command {
     id: BOM,
     title: "List BOM",
-    summary: "List the project BOM. It is read from the schematic; no board is needed. Per part (default): one row per physical part not excluded from the BOM or the board, in natural reference order, with Value, Footprint (the package choice), Manufacturer, MPN, Datasheet, Description, Tolerance (only when a part states pcbcraft:tolerance), a column per custom field, DNP, Component ID and Quantity. Grouped: fitted parts with equal cells share a row with their references and quantity. A variant's fitted choices replace Base do-not-populate. Returns the column headers, rows of cell text, designator-prefix categories (with a catch-all Other category, row counts, quantities and per-category numeric subtotals) and grand totals without editing.",
+    summary: "List the project BOM. It is read from the schematic; no board is needed. Per part (default): one row per physical part not excluded from the BOM or the board, in natural reference order, with Value, Footprint (the package choice), Manufacturer, MPN, Datasheet, Description, Tolerance (only when a part states pcbcraft:tolerance), a column per custom field, DNP, Component ID and Quantity. Grouped: fitted parts with equal cells share a row with their references and quantity. A variant's fitted choices replace Base do-not-populate, and its field overrides and substituted parts replace the Base cells of those parts; a variant with substituted parts adds Substitution (mapping-compatible) and Electrical suitability (not verified) columns before DNP. Refused when the selected rows contain duplicate references. Returns the column headers, rows of cell text, designator-prefix categories with counts and numeric subtotals, and grand totals without editing.",
     params: &[GROUPED, VARIANT],
 };
 
 pub(crate) const EXPORT_COMMAND: Command = Command {
     id: EXPORT_BOM,
     title: "Export BOM",
-    summary: "Return the BOM table as one file. It edits nothing. Formats: csv (RFC 4180, CRLF, the same bytes as the board assembly export's BOM file), tsv, xlsx or html. Formula-like cells get a leading single quote in csv and tsv. Returns the suggested file name, its encoding (utf-8 text, or base64 for xlsx) and its contents; the caller writes the file.",
+    summary: "Return the BOM table as one file. It edits nothing. Formats: csv (RFC 4180, CRLF, the same bytes as the board assembly export's BOM file), tsv, xlsx or html. Formula-like cells get a leading single quote in csv and tsv. Refused when the selected output contains duplicate references. Returns the suggested file name, its encoding (utf-8 text, or base64 for xlsx) and its contents; the caller writes the file.",
     params: &[Param { name: "format", required: true, summary: "csv, tsv, xlsx or html", kind: ParamKind::BomFormat }, GROUPED, VARIANT],
 };
 
@@ -60,7 +63,7 @@ const CURRENCIES: [char; 4] = ['$', '€', '£', '¥'];
 /// One numeric custom field's subtotal or grand total across fitted BOM rows.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct FieldTotal {
-    /// Exact decimal sum (with currency prefix when every parsed cell shares one), formatted
+    /// Sum of each fitted row’s value times its quantity, with any shared currency prefix, formatted
     /// to the column's maximum decimal precision; empty when `counted == 0`.
     pub value: String,
     /// Fitted BOM rows in this scope that contributed a parsed numeric value.
@@ -116,40 +119,38 @@ pub struct BomFile {
     pub bytes: Vec<u8>,
 }
 
+impl BomFile {
+    /// The file as a command returns it: its name, encoding and contents (base64 for XLSX).
+    fn reply(&self) -> Value {
+        let (encoding, contents) = if self.name.ends_with(".xlsx") {
+            ("base64", base64::engine::general_purpose::STANDARD.encode(&self.bytes))
+        } else {
+            ("utf-8", String::from_utf8_lossy(&self.bytes).into_owned())
+        };
+        json!({"name": self.name, "encoding": encoding, "contents": contents})
+    }
+}
+
 impl Session {
     /// The live BOM view `params` asks for: optional `grouped` and `variant`, built from the
     /// exact same [`Grid`] that [`Self::export_bom`] serializes.
     pub fn bom_view(&self, params: &Value) -> Result<BomView, CommandError> {
-        let (grid, grouped, _, variant) = self.bom_grid(params)?;
-        Ok(BomView::from_grid(self.revision, grouped, variant, grid))
+        let (tables, grouped, _, variant) = self.bom_tables(params)?;
+        Ok(BomView::from_grid(self.revision, grouped, variant, tables.grid(grouped)?, tables.contents()))
     }
 
     /// The BOM file `params` asks for: `format`, optional `grouped` and `variant`. An unknown
     /// variant, one with stale choices, or an unknown format is refused.
     pub fn export_bom(&self, params: &Value) -> Result<BomFile, CommandError> {
-        let format = params["format"].as_str().filter(|format| FORMATS.contains(format));
-        let format = format.ok_or_else(|| CommandError::InvalidParams("`format` must be csv, tsv, xlsx or html.".into()))?;
-        let (grid, grouped, name, _) = self.bom_grid(params)?;
-        let title = format!("{name}-{}", if grouped { "BOM_Grouped" } else { "BOM" });
-        let bytes = match format {
-            "csv" => grid.csv().into_bytes(),
-            "tsv" => grid.tsv().into_bytes(),
-            "html" => grid.html(&title).into_bytes(),
-            _ => grid.xlsx().map_err(|error| CommandError::Unavailable(format!("Could not write the workbook: {error}")))?,
-        };
-        Ok(BomFile { name: format!("{title}.{format}"), bytes })
+        let (tables, grouped, name, _) = self.bom_tables(params)?;
+        let grid = tables.grid(grouped)?;
+        grid.file(format!("{name}-{}", if grouped { "BOM_Grouped" } else { "BOM" }), params, 1)
     }
 
     /// Answer [`BOM`] with the table, or [`EXPORT_BOM`] with the file.
     pub(crate) fn bom_report(&self, id: &str, params: &Value) -> Result<Value, CommandError> {
         if id == EXPORT_BOM {
-            let file = self.export_bom(params)?;
-            let (encoding, contents) = if file.name.ends_with(".xlsx") {
-                ("base64", base64::engine::general_purpose::STANDARD.encode(&file.bytes))
-            } else {
-                ("utf-8", String::from_utf8_lossy(&file.bytes).into_owned())
-            };
-            return Ok(json!({"revision": self.revision, "file": {"name": file.name, "encoding": encoding, "contents": contents}}));
+            return Ok(json!({"revision": self.revision, "file": self.export_bom(params)?.reply()}));
         }
         let view = self.bom_view(params)?;
         serde_json::to_value(view).map_err(|error| CommandError::Unavailable(error.to_string()))
@@ -157,13 +158,13 @@ impl Session {
 
     /// The table, whether it is grouped, the file-name stem of the selected build and the
     /// variant's ID and name (null for Base).
-    fn bom_grid(&self, params: &Value) -> Result<(Grid, bool, String, Value), CommandError> {
+    fn bom_tables(&self, params: &Value) -> Result<(Tables<'_>, bool, String, Value), CommandError> {
         let project = self.open_project()?;
         let variant = project.selected_variant(params)?;
         let grouped = params["grouped"].as_bool().unwrap_or(false);
-        let name = stem(&project.name, variant.map(|variant| variant.name.as_str()));
+        let name = stem(project, variant);
         let selected = variant.map_or(Value::Null, |variant| json!({"id": variant.id, "name": variant.name}));
-        Ok((Tables::new(project, variant)?.grid(grouped), grouped, name, selected))
+        Ok((Tables::new(project, variant)?, grouped, name, selected))
     }
 }
 
@@ -200,8 +201,9 @@ fn reference_prefix(reference: &str) -> Option<String> {
 
 /// Category key of a BOM row's Reference/References cell. A grouped row belongs to a prefix
 /// category only when every reference in it shares that prefix; otherwise it goes to `Other`.
-fn row_category(references: &str, grouped: bool) -> CategoryKey {
-    if !grouped {
+fn row_category(references: &str, quantity: usize) -> CategoryKey {
+    // Tables::grouped isolates references containing commas. Only multi-part rows use commas as separators.
+    if quantity == 1 {
         return reference_prefix(references).map_or(CategoryKey::Other, CategoryKey::Prefix);
     }
     let mut shared: Option<String> = None;
@@ -315,14 +317,15 @@ fn format_decimal(scaled: i128, scale: u32, currency: Option<char>) -> String {
 impl BomView {
     /// Group `grid`'s rows by designator prefix and compute exact subtotals and grand totals
     /// for every numeric custom field column, without altering `grid.header` or `grid.rows`.
-    fn from_grid(revision: u64, grouped: bool, variant: Value, grid: Grid) -> Self {
+    fn from_grid(revision: u64, grouped: bool, variant: Value, grid: Grid, contents: Vec<super::Contents>) -> Self {
         let quantity_col = grid.header.len().saturating_sub(1);
         let mut by_key: BTreeMap<CategoryKey, Vec<usize>> = BTreeMap::new();
         let mut total_quantity = 0usize;
         for (index, row) in grid.rows.iter().enumerate() {
-            let key = row_category(row.first().map_or("", String::as_str), grouped);
+            let quantity = row.get(quantity_col).and_then(|q| q.parse::<usize>().ok()).unwrap_or(0);
+            let key = row_category(row.first().map_or("", String::as_str), quantity);
             by_key.entry(key).or_default().push(index);
-            total_quantity += row.get(quantity_col).and_then(|q| q.parse::<usize>().ok()).unwrap_or(0);
+            total_quantity += quantity;
         }
 
         let mut row_to_cat = vec![0usize; grid.rows.len()];
@@ -341,9 +344,15 @@ impl BomView {
         }
 
         let mut total_fields = BTreeMap::new();
-        for col in grid.custom_columns.clone() {
+        // Both layouts share the columns through the substitution notes. Only per-part rows
+        // have DNP and Component ID immediately before Quantity.
+        let dnp_column = (!grouped).then(|| quantity_col - 2);
+        for (col, kind) in contents.into_iter().enumerate() {
+            if !matches!(kind, super::Contents::Custom(_)) {
+                continue;
+            }
             let Some(header) = grid.header.get(col) else { continue };
-            if let Some((per_cat, grand)) = summarize_column(&grid, col, quantity_col, &row_to_cat, categories.len()) {
+            if let Some((per_cat, grand)) = summarize_column(&grid, col, quantity_col, dnp_column, &row_to_cat, categories.len()) {
                 for (category, subtotal) in categories.iter_mut().zip(per_cat) {
                     category.subtotals.insert(header.clone(), subtotal);
                 }
@@ -362,6 +371,7 @@ fn summarize_column(
     grid: &Grid,
     col: usize,
     quantity_col: usize,
+    dnp_column: Option<usize>,
     row_to_cat: &[usize],
     category_count: usize,
 ) -> Option<(Vec<FieldTotal>, FieldTotal)> {
@@ -372,7 +382,7 @@ fn summarize_column(
     let mut total_missing = 0usize;
 
     for (row_index, row) in grid.rows.iter().enumerate() {
-        let fitted = grid.dnp_column.is_none_or(|dnp| row.get(dnp).is_none_or(String::is_empty));
+        let fitted = dnp_column.is_none_or(|dnp| row.get(dnp).is_none_or(String::is_empty));
         if !fitted {
             continue;
         }
@@ -423,6 +433,20 @@ fn summarize_column(
 }
 
 impl Grid {
+    /// The table as a file named `title` in the format `params["format"]` names. XLSX writes the
+    /// last `numbers` columns as numbers. An unknown format is refused.
+    fn file(&self, title: String, params: &Value, numbers: usize) -> Result<BomFile, CommandError> {
+        let format = params["format"].as_str().filter(|format| FORMATS.contains(format));
+        let format = format.ok_or_else(|| CommandError::InvalidParams("`format` must be csv, tsv, xlsx or html.".into()))?;
+        let bytes = match format {
+            "csv" => self.csv().into_bytes(),
+            "tsv" => self.tsv().into_bytes(),
+            "html" => self.html(&title).into_bytes(),
+            _ => self.xlsx(numbers).map_err(|error| CommandError::Unavailable(format!("Could not write the workbook: {error}")))?,
+        };
+        Ok(BomFile { name: format!("{title}.{format}"), bytes })
+    }
+
     /// Tab-separated lines with CRLF ends. Fields refuse control characters, so no cell holds a
     /// tab or a line break; formula-like cells are guarded as in CSV, and a cell with a double
     /// quote is quoted with its quotes doubled, as Excel writes TSV, so importers keep the quotes.
@@ -445,22 +469,22 @@ impl Grid {
         )
     }
 
-    /// One worksheet named BOM: a bold, frozen header row, text cells, the last column
-    /// (Quantity) as numbers, and fitted column widths. The creation time is fixed so the same
+    /// One worksheet named BOM: a bold, frozen header row, text cells, the last `numbers`
+    /// columns (the quantities) as numbers, and fitted column widths. The creation time is fixed so the same
     /// table always gives the same bytes.
-    fn xlsx(&self) -> Result<Vec<u8>, rust_xlsxwriter::XlsxError> {
+    fn xlsx(&self, numbers: usize) -> Result<Vec<u8>, rust_xlsxwriter::XlsxError> {
         let mut workbook = Workbook::new();
         workbook.set_properties(&DocProperties::new().set_creation_datetime(&ExcelDateTime::from_ymd(1980, 1, 1)?));
         let sheet = workbook.add_worksheet().set_name("BOM")?;
         let bold = Format::new().set_bold();
-        let last = self.header.len().saturating_sub(1);
+        let first_number = self.header.len().saturating_sub(numbers);
         for (column, text) in (0u16..).zip(&self.header) {
             sheet.write_string_with_format(0, column, text, &bold)?;
         }
         for (row, cells) in (1u32..).zip(&self.rows) {
             for (column, text) in (0u16..).zip(cells) {
                 match text.parse::<f64>() {
-                    Ok(quantity) if usize::from(column) == last => sheet.write_number(row, column, quantity)?,
+                    Ok(quantity) if usize::from(column) >= first_number => sheet.write_number(row, column, quantity)?,
                     _ => sheet.write_string(row, column, text)?,
                 };
             }
