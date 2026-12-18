@@ -415,9 +415,11 @@ fn discovery_schema_and_param_checks_match_every_kind_and_scope_bound() {
     let snapshot: Value = serde_json::from_str(include_str!("../../../../docs/schemas/command-contracts.json")).unwrap();
 
     for (cmd_id, cmd) in [(CREATE, create_cmd), (UPDATE, update_cmd)] {
-        let published = &cmd.to_json()["params"]["properties"]["definition"];
+        let contract = crate::command_api::contract_of(&cmd.to_json());
+        let published = &contract["params"]["properties"]["definition"];
         let committed = &snapshot["commands"][cmd_id]["params"]["properties"]["definition"];
         assert_eq!(published, &draft_schema());
+        assert_eq!(published, committed);
         for term in ["boards", "net_classes"] {
             for schema in [&published["properties"]["scope"]["properties"][term], &committed["properties"]["scope"]["properties"][term]] {
                 assert_eq!(schema["minItems"], json!(1));
