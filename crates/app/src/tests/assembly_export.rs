@@ -635,6 +635,56 @@ fn bom_recipe_switches_reset_overrides_and_label_the_profile_used_by_preview_and
     check(&h, "None (generic rows)", generic);
 }
 
+#[test]
+fn bom_reopens_with_reset_recipe_columns_but_keeps_unsaved_edits() {
+    let (mut h, _) = bottom_profile_fixture();
+    let board = h.state().session.project().unwrap().board_target().unwrap().board;
+    let id = "00000000-0000-0000-0000-000000001276";
+    let reset = json!({"name":"layout","board":board,"units":"mm","file_stem":"layout","gerber_layers":[],"drill":true});
+    let mut custom = reset.clone();
+    custom["placement_columns"] = json!([{"field":"reference","title":"Part"},{"field":"side","title":"Layer"}]);
+    let save = |h: &mut Harness<'_, PcbApp>, content: &Value| {
+        edit(h, pcbcraft_engine::SET_OUTPUT_RECIPE, json!({"recipe":id,"content":content}));
+    };
+    let preview = |h: &Harness<'_, PcbApp>| {
+        let Dialog::Bom(table) = &h.state().dialog else { panic!("expected BOM dialog") };
+        table.placement_preview_csv.clone()
+    };
+    save(&mut h, &custom);
+    click_tab(&mut h, "Analyze");
+    live_click(&mut h, "toolbar:Reports:BOM");
+    live_click(&mut h, "dialog:bom:recipe");
+    live_click(&mut h, &format!("dialog:bom:recipe:{id}"));
+    assert!(preview(&h).starts_with("Part,Layer\r\n"));
+    live_click(&mut h, "dialog:bom:close");
+
+    // Output Setup saves the same recipe without placement_columns when reset.
+    save(&mut h, &reset);
+    let expected = command(&mut h, EXPORT_ASSEMBLY, json!({"recipe":id,"dry_run":true})).unwrap();
+    let expected_csv = expected["assembly"]["placement_preview"]["contents"].as_str().unwrap();
+    let archive = export_archive(&mut h, json!({"recipe":id}));
+    live_click(&mut h, "toolbar:Reports:BOM");
+    assert_eq!(preview(&h), expected_csv);
+    live_click(&mut h, "dialog:bom:assembly");
+    assert_eq!(captured(&h).1, archive);
+    h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Cancelled)).unwrap();
+    h.run();
+
+    save(&mut h, &custom);
+    live_click(&mut h, "dialog:bom:column:side:up");
+    assert!(preview(&h).starts_with("Layer,Part\r\n"));
+    live_click(&mut h, "dialog:bom:close");
+    save(&mut h, &reset);
+    live_click(&mut h, "toolbar:Reports:BOM");
+    assert!(preview(&h).starts_with("Layer,Part\r\n"));
+    live_click(&mut h, "dialog:bom:columns:save");
+    assert!(h.state().message.is_none());
+    live_click(&mut h, "dialog:bom:close");
+    save(&mut h, &reset);
+    live_click(&mut h, "toolbar:Reports:BOM");
+    assert_eq!(preview(&h), expected_csv);
+}
+
 /// Issue #1272 GUI + live MCP parity: picking a saved JLC recipe in the BOM dialog shows a live
 /// placement CSV preview whose first 5 rows equal the exported assembly ZIP's placement file
 /// byte for byte and match live MCP; editing column order, inclusion and titles updates the

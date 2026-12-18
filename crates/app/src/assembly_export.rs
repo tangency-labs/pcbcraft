@@ -147,6 +147,8 @@ pub(super) struct Table {
     recipe: String,
     /// The recipe whose column layout was last loaded into `columns`.
     loaded_recipe: String,
+    /// Last saved rows, separate from local edits so a same-ID recipe update can refresh clean rows.
+    loaded_columns: Vec<ColumnRow>,
     /// An adopted profile override, or empty to use the recipe's profile (generic without one).
     profile: String,
     /// Editable placement CSV columns: enabled state, order and optional custom titles.
@@ -177,6 +179,7 @@ impl Default for Table {
             build: String::new(),
             recipe: String::new(),
             loaded_recipe: String::new(),
+            loaded_columns: ColumnRow::defaults(),
             columns: ColumnRow::defaults(),
             placement_preview_csv: String::new(),
             profile: String::new(),
@@ -239,19 +242,20 @@ impl Table {
         params
     }
 
-    /// Reload columns and discard the previous override. The engine resolves the recipe's
-    /// exact profile revision, including reporting a missing adoption.
+    /// Switching recipes clears overrides. Changes to the selected recipe (including undo)
+    /// update inherited columns without replacing unsaved edits.
     fn sync_recipe(&mut self, project: &Project, board: Option<BoardTarget>) {
-        if self.recipe == self.loaded_recipe {
-            return;
+        let switched = self.recipe != self.loaded_recipe;
+        if switched {
+            self.loaded_recipe.clone_from(&self.recipe);
+            self.profile.clear();
         }
-        self.loaded_recipe.clone_from(&self.recipe);
-        self.profile.clear();
-        let Some(recipe) = board.and_then(|board| find_recipe(project, board, &self.recipe)) else {
-            self.columns = ColumnRow::defaults();
-            return;
-        };
-        self.columns = ColumnRow::from_layout(recipe.content.placement_columns.as_deref());
+        let recipe = board.and_then(|board| find_recipe(project, board, &self.recipe));
+        let saved = ColumnRow::from_layout(recipe.and_then(|recipe| recipe.content.placement_columns.as_deref()));
+        if switched || (saved != self.loaded_columns && self.columns == self.loaded_columns) {
+            self.columns.clone_from(&saved);
+        }
+        self.loaded_columns = saved;
     }
 
     /// Whether the table lists the BOM's problems. A comparison takes precedence.
@@ -585,7 +589,7 @@ impl PcbApp {
             self.message = self.start_bom_file(ctx, &table).err();
         }
         if save_recipe {
-            self.message = self.save_placement_columns_to_recipe(&table).err();
+            self.message = self.save_placement_columns_to_recipe(&mut table).err();
         }
         if assembly {
             self.message = self.start_bom_export(ctx, &table).err();
@@ -688,7 +692,7 @@ impl PcbApp {
 
     /// Save the dialog's current placement column layout onto the selected output recipe through
     /// `pcb.set_output_recipe` in one undo step.
-    fn save_placement_columns_to_recipe(&mut self, table: &Table) -> Result<(), String> {
+    fn save_placement_columns_to_recipe(&mut self, table: &mut Table) -> Result<(), String> {
         let board = self.bom_board().ok_or("Create a board before saving a recipe.")?;
         let project = self.session.snapshot().ok_or("Open a project first.")?;
         let recipe = find_recipe(&project, board, &table.recipe).ok_or("Select a saved output recipe first.")?;
@@ -705,6 +709,8 @@ impl PcbApp {
         if let Some(error) = self.message.take() {
             return Err(error);
         }
+        table.loaded_columns = ColumnRow::from_layout(content.placement_columns.as_deref());
+        table.columns.clone_from(&table.loaded_columns);
         Ok(())
     }
 
