@@ -678,14 +678,16 @@ with `expected_revision`, so the canvas and MCP add the same tracks in one undo 
    status-bar message.
 2. Until the next click, the pair starts at the pointer and each track fans out from its pad
    to it. **/** switches whether the tracks converge next to the pads or next to the pair
-   (`start_converge`). Click where the pair should start running together: the click fixes that
-   point and one pitch of the pair leading straight away from the pads, so the next leg can turn.
-   With a corner radius the stub is longer by two radii, so the turns at both of its ends fit.
+   (`start_converge`). Click where the coupled pair should reach: the pair ends at the click, and
+   the join, where the tracks start running together, lies one pitch before it towards the pads,
+   so the next leg can turn at the click. With a corner radius that stub is longer by two radii,
+   so the turns at both of its ends fit. With less room between the pads and the click, the stub
+   takes half of it; a click with no room at all places nothing and says so.
 3. From there the centerline follows the pointer in the single-track posture: a straight leg
    and a 45° leg, swapped with **/**. **Ctrl+/** switches to a horizontal and a vertical leg,
    with 90° corners, and back, as for single tracks. A leg that would turn back on the route by
    more than 90° takes the other order. Click to fix the vertices up to the pointer;
-   **Backspace** removes the last one, the join last of all. Free points snap to the view's
+   **Backspace** removes the last one, the join with its stub last of all. Free points snap to the view's
    grid laid from the midpoint between the points where tracks meet the two pads, normally
    their centres, not from the board origin, so a pair leaves pads whose midpoint is off the
    grid in whole grid steps. A leg whose 45° or straight part would be shorter than half the
@@ -693,7 +695,9 @@ with `expected_revision`, so the canvas and MCP add the same tracks in one undo 
    a leg that would bend at the last fixed vertex where the arcs have no room runs straight on
    from it first and bends later. **O** switches to a sideways offset: the route keeps its
    direction and steps over to the pointer's line, early or late with **/**. If the pointer is
-   too near for the two bends, the next vertex moves ahead as far as they need. **O** again
+   too near for the two bends, the route runs straight on to the point level with the pointer
+   and steps over once the pointer is far enough ahead; a pointer less than a quarter of the
+   pitch beside the route's line also runs straight on. **O** again
    turns towards the pointer as before. Near the midpoint between a pair of pads the route can
    end on, a free point snaps to it, and near the horizontal or vertical line through that
    midpoint it snaps onto the line, which is drawn to the midpoint, so the pair runs straight
@@ -731,7 +735,9 @@ with `expected_revision`, so the canvas and MCP add the same tracks in one undo 
    leg.
 
 The preview draws both tracks in their layers' colours, the via pairs, their clearance halo,
-the centerline and markers on the pads.
+the centerline and markers on the pads. The route ends at the pointer and never runs past it:
+where a step or corner has no room before the pointer, the route stops short of it, and a click
+places exactly what the preview shows.
 When the command refuses the current centerline, its reason is shown in the status bar and the
 last accepted preview stays dimmed. A clicked vertex stays pending until its check passes.
 **Backspace** cancels a pending click without removing an earlier vertex. A result for an older
@@ -866,7 +872,8 @@ on the view's copper worker, and finishing is one undo step.
    the group then stays as it is. The centerline starts in the middle of the pads and takes the same
    keys as [a pair](#interactive-pair-routing): **/** flips the posture, **Ctrl+/** switches 45° and 90°
    corners, **O** steps sideways, and **.**, **,** or the wheel
-   over the canvas with **Alt** held change the corner radius. A vertex is fixed only once the dry run
+   over the canvas with **Alt** held change the corner radius. As for a pair, the route ends at the
+   pointer and stops short of it where a step has no room. A vertex is fixed only once the dry run
    for that click passes; a refused click, such as one back along the last run, keeps the route as it
    was and shows why.
 3. Click another pad of one of the nets to finish there. Every other net ends on its pad nearest to the
