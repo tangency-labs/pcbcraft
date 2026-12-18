@@ -340,6 +340,27 @@ impl Contour {
         if self.contains_core(point) { self.radius + distance } else { self.radius - distance }
     }
 
+    /// Compare a footprint-local boundary margin against a threshold in half nanometres.
+    /// For native half-nanometre radii on polygon/core contours, compare squared distances before
+    /// taking any square root. Callers must supply bounded native footprint geometry (offsets and
+    /// dimensions ≤100 mm, including integer-projected corners); the squared cross products then
+    /// fit in i128. Analytic regions, arcs and oblique rounded rectangles with a fractional native
+    /// radius are compared in f64 without adding an acceptance tolerance.
+    pub(crate) fn cmp_local_boundary_margin(&self, point: Point, twice_target: i64) -> Ordering {
+        let twice_radius = 2. * self.radius;
+        if self.regions.is_some() || self.arc.is_some() || twice_radius.fract() != 0. {
+            return self.boundary_margin_nm(point).total_cmp(&(twice_target as f64 / 2.));
+        }
+        let inside = self.contains_core(point);
+        let delta = if inside { twice_target - twice_radius as i64 } else { twice_radius as i64 - twice_target };
+        if delta < 0 {
+            return if inside { Ordering::Greater } else { Ordering::Less };
+        }
+        let squared = i128::from(delta).pow(2);
+        let nearest = self.edges().map(|(a, b)| cmp_local_segment_distance(point, a, b, squared)).min().unwrap_or(Ordering::Greater);
+        if inside { nearest } else { nearest.reverse() }
+    }
+
     /// Whether the material covers `point`, its boundary included. Unlike
     /// [`Self::boundary_margin_nm`], this measures a circular sweep along its whole arc.
     pub(super) fn covers_point(&self, point: Point) -> bool {
@@ -991,6 +1012,21 @@ fn closest_segment_pair(a: Point, b: Point, c: Point, d: Point) -> Witness {
     [(point_xy(b), closest_point(b, c, d)), (closest_point(c, a, b), point_xy(c)), (closest_point(d, a, b), point_xy(d))]
         .into_iter()
         .fold(first, |best, pair| if witness_distance_sq(pair) < witness_distance_sq(best) { pair } else { best })
+}
+
+/// Compare the squared distance to a bounded closed segment with a squared half-nm threshold.
+fn cmp_local_segment_distance(p: Point, a: Point, b: Point, squared: i128) -> Ordering {
+    let (dx, dy) = (i128::from(b.x_nm - a.x_nm), i128::from(b.y_nm - a.y_nm));
+    let (x, y) = (i128::from(p.x_nm - a.x_nm), i128::from(p.y_nm - a.y_nm));
+    let projection = x * dx + y * dy;
+    let length_sq = dx * dx + dy * dy;
+    if projection <= 0 {
+        (4 * (x * x + y * y)).cmp(&squared)
+    } else if projection >= length_sq {
+        (4 * ((x - dx).pow(2) + (y - dy).pow(2))).cmp(&squared)
+    } else {
+        (4 * (dx * y - dy * x).pow(2)).cmp(&(squared * length_sq))
+    }
 }
 
 #[cfg(test)]

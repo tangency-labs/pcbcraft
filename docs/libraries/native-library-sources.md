@@ -459,7 +459,8 @@ module records.
 ## Check library items
 
 `library.check` explains footprint and package-map defects that strict loading,
-the editors and publication refuse. It also warns when terminals that do not
+the editors and publication refuse, and measures each land against the
+annular-ring and paste area-ratio limits of the published standards. It also warns when terminals that do not
 belong together share a symbol pin position, which loads and publishes. It takes transported `documents` (the same
 relative-path map as `library.load_source`), an optional footprint authoring
 `item` and an optional generic part draft `record`. It needs no open project,
@@ -469,7 +470,7 @@ and the in-app Assistant do not offer the synchronous command.
 
 In the desktop **Parts Library**, open **Manage**, select a registered native
 folder, and choose **Check library**. The report lists the rule, exact item and
-pad, terminal or symbol contact, measured count and limit. Hover over a clipped row for its
+pad, hole, terminal or symbol contact, measured value, limit and standard clause when present. Hover over a clipped row for its
 full text. The desktop reads the folder on a worker and uses the same checker
 with default options. **Cancel check** discards the result and stops between
 bounded operations; an OS file read already in progress must return first. A
@@ -514,14 +515,16 @@ that is too long or a reversed supply range, reports the specific content error.
 Transported parts must also have a valid native header, including a positive
 revision; this check does not impose that requirement on draft records.
 Every authored pad is kept in its authored order, with no
-deduplication; slotted pads are pads, and non-plated holes are not. Exact symbol and footprint
+deduplication; slotted pads are pads, and non-plated holes are kept separately
+in their authored order and are not pads. Exact symbol and footprint
 references resolve in the transported documents first and then in the loaded
 catalog. A map entry for an unknown symbol terminal is refused, as is any mapping
 or unconnected-pad list on a package without a symbol. Missing assignments for
 real terminals still produce findings. Invalid JSON, unknown fields and
 repeated keys in the files the check reads are `invalid_params` errors, never a
 clean report. Invalid assignments, an unsupported or mismatched format, an
-unresolved reference, more than 1024 pads in one footprint, or more than 64
+unresolved reference, more than 1024 pads in one footprint, more than 128
+non-plated holes in one footprint, or more than 64
 packages in one part or 1024 terminals or pads in one package also return
 `invalid_params`, as does any document over the 1 MiB file limit.
 
@@ -573,15 +576,22 @@ The result has `capture_digest`, the SHA-256 of the canonical capture, the
 `stage` that ran, `findings`, `counts` of findings per severity (`error`,
 `warning`, `info`), `blocks_publish`, `truncated`, `omitted` and `totals`, the
 number of findings of each rule that ran. A report with no findings, listed or
-omitted, is clean. Findings are sorted by rule and exact
-identity, independent of document or authored order. Each finding has `rule`, its `severity` in this run, a
-`subject` (`kind` is `footprint`, `pad`, `terminal`, `package_pad` or `contact`, with its exact
+omitted, is clean. Findings are sorted by rule and exact identity, independent
+of the order in which documents are read. Hole identity includes its index in
+the authored footprint: reordering holes can change which measurement is listed
+first. Each finding has `rule`, its `severity` in this run, a
+`subject` (`kind` is `footprint`, `pad`, `terminal`, `package_pad`, `hole` or `contact`, with its exact
 footprint, part or symbol reference and a `source` whose `kind` is `document` with its
-`path`, `draft` or `catalog`; a `contact` also has the symbol `unit`, the shared
+`path`, `draft` or `catalog`; a `hole` has its authored index and the surrounding pad `number`; a `contact` also has the symbol `unit`, the shared
 position `at_nm` and the `terminals` there, each with its pin number `terminal`, its
 `name` (or null) and its `electrical_type`),
 the authored pad `occurrences` it involves (`index` and 1-based `ordinal`), the
-`measured` count, the `limit` and its `basis` in these documents.
+`measured` value, the `limit` (`value`, `unit` and `comparator`: `min` for an
+inclusive minimum, `max` for an inclusive maximum or `exclusive_min` for a
+strict minimum) and its `basis`. Units are `count`, `nm` or `per_mille` (thousandths). A
+`project_rule` basis names the document and section here; a `standard` basis
+names the standard's `doc`, `edition`, `clause`, `table` when there is one and
+the `condition` the limit applies to.
 
 | Rule | Reports |
 | --- | --- |
@@ -592,10 +602,38 @@ the authored pad `occurrences` it involves (`index` and 1-based `ordinal`), the
 | `package.pad.repeated` | A package assigns the same pad number more than once. |
 | `symbol.contact.mixed` | Terminals share one pin position in a unit of a transported symbol (`pcbcraft-symbol/7` and later) but do not belong together: they have different names or different electrical types, for example a `power_out` with a `power_in`. The measured count is the number of groups the contact joins. Terminals with the same name and electrical type form one group and stay silent whatever their pin numbers, such as GND pins 1, 2 and 3; unnamed terminals of one type form one group of their own. |
 | `footprint.courtyard.missing` | A footprint with `courtyard_required: true` and at least one pad draws no courtyard outline. |
+| `pad.annular_ring.plated` | A plated through-hole land leaves less than 0.050 mm of copper around its circular drill or slot on an external face (IPC-2221A 2003, 9.1.2, Table 9-2, external supported hole). |
+| `hole.annular_ring.non_plated` | A land whose copper contains the centre of a non-plated hole leaves less than 0.150 mm around it (IPC-2221A 2003, 9.1.2, Table 9-2, external unsupported hole). |
+| `pad.paste.area_ratio` | A resolved paste aperture has an area ratio of 0.66 or less, including an explicit paste override or windowed paste opening on either side of a pad (IPC-7525 May 2000, 3.2.1.1). |
+
+The checker compares before rounding down reported rings to whole nanometres
+and ratios to thousandths. An annular ring exactly at its minimum passes;
+the paste area ratio must exceed 0.66 (`exclusive_min` in the report). A plated
+ring is the shortest distance from the drill edge or the slot outline
+(including its ends) to each external land outline (including format-8
+`opposite_copper` and format-9 external copper overrides). A non-plated ring is
+the copper from the hole edge to the nearest point of the land outline,
+including rounded corners and the land's rotation; holes whose centre is not
+strictly inside any land have no ring. Rings follow the native copper contour,
+including its integer-projected corners. The minimum comparison uses squared
+distances for half-nanometre contour radii, without rounding near tangency; for
+analytic regions, arcs or a rotated rounded rectangle with a fractional contour
+radius it uses that native floating-point contour without a tolerance. Paste
+area ratio uses the pad's resolved paste apertures on a 0.125 mm foil (a
+thickness inside the IPC-7525 Table 1 ranges for 0.5 mm pitch QFP, 0402, 0201
+and fine-pitch BGA apertures): windowed paste openings (`pcbcraft-footprint/15`
+and `/21`), per-side paste overrides (`pcbcraft-footprint/9` and later),
+process paste margins and ratios (`pcbcraft-footprint/14` and later, inherited
+from footprint process defaults), or the mounting land on an ordinary surface
+pad. Explicitly omitted or closed paste apertures produce no paste finding.
+Lands without the positive size the format requires are not measured; strict
+loading reports them.
 
 Every rule has a severity (`error`, `warning` or `info`), the stages it runs at
-(`edit`, `publish` and `place`) and whether it is required. Every rule runs at
-every stage. The five footprint and package rules are required errors.
+(`edit`, `publish` and `place`) and whether it is required. The five map and
+repetition rules above are required errors and the three annular-ring and paste
+area-ratio rules are optional warnings, so they do not block publication at
+their default severity; every rule runs at every stage.
 `symbol.contact.mixed` is an optional warning, because such a symbol loads and
 publishes; symbols resolved only from the loaded catalog are not checked for it.
 `footprint.courtyard.missing` is also an optional warning. The optional `stage` parameter
@@ -605,8 +643,8 @@ when a finding is an error from a rule that also runs at `publish`.
 The optional `severity` parameter maps rule IDs to a severity for this run, for
 example `{"package.pad.repeated": "warning"}`. Discovery lists each registered
 rule and its allowed override values. An unknown rule or `info` for a required
-rule returns `invalid_params`. The five required rules accept `error` or
-`warning`; `symbol.contact.mixed` and `footprint.courtyard.missing` also accept `info`. Overrides change only the report, never the capture digest,
+rule returns `invalid_params`; required rules accept `error` or `warning`, and
+optional rules accept `error`, `warning` or `info`. Overrides change only the report, never the capture digest,
 loading or publication. An override applies to every finding of the rule in that run;
 a single intentional contact cannot be acknowledged on its own yet. Rules are registered by ID; user-written rules are not
 supported yet.
