@@ -360,10 +360,7 @@ impl Overlay<'_> {
         if candidates.len() > remaining {
             return Err(CommandError::CapExceeded("Routing preview exceeds the overlay decision limit.".into()));
         }
-        let gaps: Vec<_> = candidates
-            .into_iter()
-            .filter_map(|id| self.object(id).map(|item| (id, item, contour.gap(&item.contour))))
-            .collect();
+        let gaps: Vec<_> = candidates.into_iter().filter_map(|id| self.object(id).map(|item| (id, item, contour.gap(&item.contour)))).collect();
         let connected: Vec<_> = nets
             .iter()
             .copied()
