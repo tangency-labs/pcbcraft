@@ -68,7 +68,10 @@ fn logic_only_pass_completes_block_capture_preview_and_insert() {
             assert_eq!(result["block_preview"]["name"], "Hidden window");
             assert_eq!(app.session.revision(), revision);
         } else {
-            assert_eq!(app.session.revision(), revision + 1);
+            // Inserting several objects can advance the revision to the highest allocated ID.
+            assert!(app.session.revision() > revision);
+            assert_eq!(result["revision"], app.session.revision());
+            assert_eq!(app.session.project().unwrap().sheet_symbols().len(), 1);
         }
     }
 }
