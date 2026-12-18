@@ -31,7 +31,7 @@ use uuid::Uuid;
 /// Arrange and route matching blocks like a source block, in one undo step.
 pub const COPY_BLOCK_LAYOUT: &str = "pcb.copy_block_layout";
 /// Most targets of one request.
-pub(crate) const MAX_TARGETS: usize = 64;
+pub const MAX_TARGETS: usize = 64;
 /// Most objects or findings one list of the report names; its `count` is always complete.
 const MAX_LISTED: usize = 50;
 
