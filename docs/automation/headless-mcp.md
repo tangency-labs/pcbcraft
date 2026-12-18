@@ -67,8 +67,11 @@ non-overlapping cut-outs strictly inside it, without touching or nesting.
 The command replaces every Board Outline graphic in one undo step, using the
 optional `layer` or the board's outline layer. The sources stay where they are;
 the new outline keeps the first source's stroke width. An open chain reports
-its unjoined ends and a branch reports its junction. Refusals leave the
-existing outline and undo history untouched. `dry_run: true` performs the same
+its unjoined ends and a branch reports its junction. The new outline is also
+checked together with the footprint-owned Board Outline cut-outs and paths that
+fabrication outputs add to it: a cut-out left outside the board, or footprint
+paths beside a curved outline, is refused with the footprint path's location.
+Refusals leave the existing outline and undo history untouched. `dry_run: true` performs the same
 validation and returns the ordered `loops` of points, parallel `arcs` arrays
 (`edge`, `center` and `direction`), and the graphics they would replace.
 

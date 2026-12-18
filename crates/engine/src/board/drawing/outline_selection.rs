@@ -5,6 +5,7 @@ use crate::{
     board::{
         arc::{Direction, squared_distance},
         setup::LayerPurpose,
+        view::BoardView,
     },
     schematic::Point,
 };
@@ -120,6 +121,21 @@ fn chain_loops(sources: &[&Drawing]) -> Result<Vec<Loop>, String> {
     Ok(loops)
 }
 
+/// Resolve the candidate's complete physical profile, the one Gerber, IPC-2581 and 3D outputs
+/// use, before anything is published: the new board-owned outline together with the existing
+/// footprint-owned Board Outline paths. A refusal names the error and where the first
+/// footprint path that fails on its own (or else the first footprint path) starts.
+fn check_physical_profile(candidate: BoardView<'_>) -> Result<(), String> {
+    let Err(error) = candidate.profile_drawings() else { return Ok(()) };
+    let authored = candidate.authored_outline();
+    let owned: Vec<_> = candidate.footprint_outline().collect();
+    let alone_fails = |path: &&Drawing| candidate.resolve_profile(&mut authored.clone(), std::slice::from_ref(*path)).is_err();
+    let located = owned.iter().filter(|path| path.closed).find(alone_fails).or(owned.first());
+    let at =
+        located.and_then(|path| path.points.first()).map_or_else(String::new, |p| format!("; footprint-owned outline path at {:?}", coordinates(*p)));
+    Err(format!("the new Board Outline and the footprint-owned outline paths do not form a valid board profile: {error}{at}"))
+}
+
 impl Session {
     /// Replace all Board Outline graphics in one undo step, leaving the selected graphics
     /// intact. Dry runs perform the same validation without publishing a change.
@@ -190,6 +206,8 @@ impl Session {
         let board = Arc::make_mut(&mut next.board);
         board.outline = None;
         board.drawings = Some(data);
+        let candidate = next.board_view(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
+        check_physical_profile(candidate).map_err(CommandError::InvalidParams)?;
         let prepared = self.prepare_change(next)?;
         if !dry_run {
             self.publish(prepared);

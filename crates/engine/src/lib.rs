@@ -413,7 +413,10 @@ enum ParamKind {
     FillPointLimit,
     /// The most findings and net rows one route-quality report lists.
     RouteQualityLimit,
+    /// 1 to [`board::drawing::MAX_ITEMS`] distinct non-nil drawing UUIDs.
     DrawingIds,
+    /// A non-nil Board Outline layer UUID.
+    OutlineLayerId,
     DrawingPoints,
     /// The 2 to [`board::zones::reshape::MAX_LINE_POINTS`] vertices of a zone's dividing line.
     SplitLine,
@@ -855,8 +858,9 @@ impl ParamKind {
             Self::FillPointLimit => json!({"type":"integer","minimum":1,"maximum":board::fill::inspect::MAX_POINTS}),
             Self::RouteQualityLimit => json!({"type":"integer","minimum":1,"maximum":board::route_quality::MAX_LIMIT}),
             Self::DrawingIds => {
-                json!({"type":"array","minItems":1,"maxItems":board::drawing::MAX_ITEMS,"uniqueItems":true,"items":Self::DrawingId.schema()})
+                json!({"type":"array","minItems":1,"maxItems":board::drawing::MAX_ITEMS,"uniqueItems":true,"items":non_nil_uuid_schema()})
             }
+            Self::OutlineLayerId => non_nil_uuid_schema(),
             Self::DrawingPoints => {
                 let mut schema = board::drawing::geometry_schema(board::drawing::MAX_FILLED_POINTS);
                 schema["minItems"] = json!(1);
@@ -1751,6 +1755,8 @@ impl ParamKind {
                 })
                 .map(|_| ())
                 .ok_or("must contain 1–512 unique non-nil drawing UUIDs"),
+            Self::OutlineLayerId if Self::DrawingId.validate(value).is_ok() => Ok(()),
+            Self::OutlineLayerId => Err("must identify a Board Outline layer by non-nil UUID"),
             Self::ArcTracks => {
                 if !value.as_array().is_some_and(|arcs| arcs.len() <= board::arc::MAX_ARCS) {
                     return Err("must contain at most 4096 exact circular arc records");
@@ -4859,7 +4865,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 name: "layer",
                 required: false,
                 summary: "Board Outline layer UUID; omitted uses the board's outline layer",
-                kind: ParamKind::DrawingId,
+                kind: ParamKind::OutlineLayerId,
             },
             Param {
                 name: "dry_run",

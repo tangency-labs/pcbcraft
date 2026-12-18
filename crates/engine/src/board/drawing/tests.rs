@@ -1222,6 +1222,75 @@ fn selected_arcs_must_not_retrace_one_another() {
     assert_eq!(view.outline_bounds(), Some((Point { x_nm: -5 * MM, y_nm: -5 * MM }, Point { x_nm: 5 * MM, y_nm: 5 * MM })));
 }
 
+/// A line leaves the arc's shared vertex just outside its sweep; its other circle root rounds
+/// onto that vertex in floating point. The simple loop is accepted on dry run and apply.
+#[test]
+fn selected_line_beside_a_shared_arc_vertex_is_a_simple_loop() {
+    let (p, u, e) = ((99_999_999, 99_999_998), (599_999_996, -400 * MM), (-899_999_998, 99_999_999));
+    let (mut s, ids) = mechanical_paths(&[(&[p, u], false), (&[u, e], false), (&[e, p], false)]);
+    let points = [e, p].map(|(x_nm, y_nm)| Point { x_nm, y_nm });
+    let center = Point { x_nm: -400 * MM, y_nm: -400 * MM };
+    let arcs = json!([{"edge":0,"center":center,"direction":"counterclockwise"}]);
+    s.apply(SET_DRAWING, &json!({"drawing":ids[2],"points":points,"closed":false,"arcs":arcs,"expected_revision":s.revision()})).unwrap();
+    let revision = s.revision();
+    for dry_run in [true, false] {
+        let params = json!({"drawings":ids,"expected_revision":revision,"dry_run":dry_run});
+        let result = s.execute(SET_OUTLINE_FROM_DRAWINGS, &params).unwrap();
+        assert_eq!(result["outline_from_drawings"]["loops"], json!([[p, u, e].map(|(x_nm, y_nm)| Point { x_nm, y_nm })]));
+        assert_eq!(result["outline_from_drawings"]["arcs"], json!([[{"edge":2,"center":center,"direction":"counterclockwise"}]]));
+    }
+    assert_eq!(s.revision(), revision + 1);
+}
+
+/// The replacement is checked with the footprint-owned cut-outs that physical outputs add to
+/// it: an outline that leaves a cut-out outside the board, or a curved outline beside one, is
+/// refused on dry run and apply with the cut-out's location, and an enclosing outline applies.
+#[test]
+fn selected_outline_is_checked_with_footprint_owned_cutouts() {
+    use std::sync::Arc;
+    let (mut s, ids) = mechanical_paths(&[
+        (&[(0, 0), (10 * MM, 0), (10 * MM, 10 * MM), (0, 10 * MM)], true),
+        (&[(-10 * MM, 0), (10 * MM, 0)], false),
+        (&[(10 * MM, 0), (-10 * MM, 0)], false),
+        (&[(-10 * MM, -10 * MM), (10 * MM, -10 * MM), (10 * MM, 10 * MM), (-10 * MM, 10 * MM)], true),
+    ]);
+    for (id, x) in [(ids[1], -10 * MM), (ids[2], 10 * MM)] {
+        let points = [Point { x_nm: x, y_nm: 0 }, Point { x_nm: -x, y_nm: 0 }];
+        let arcs = json!([{"edge":0,"center":{"x_nm":0,"y_nm":0},"direction":"clockwise"}]);
+        s.apply(SET_DRAWING, &json!({"drawing":id,"points":points,"closed":false,"arcs":arcs,"expected_revision":s.revision()})).unwrap();
+    }
+    let component = s.inspect()["project"]["components"][0]["id"].clone();
+    s.apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":component,"x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    // The unturned footprint at the origin puts its cut-out at (5, -5)..(7, -3) mm on the board.
+    let mut project = s.project().unwrap().clone();
+    let board = Arc::make_mut(&mut project.board);
+    let key = board.footprints()[0].key().unwrap();
+    let definition = Arc::make_mut(board.definitions.get_mut(&key).unwrap());
+    definition.format = crate::board::definition::USER_ARTWORK_FORMAT.to_owned();
+    let ring = [(5, -5), (7, -5), (7, -3), (5, -3)];
+    definition.outline_cutouts = vec![ring.map(|(x, y)| Point { x_nm: x * MM, y_nm: y * MM }).to_vec()];
+    s.open_snapshot(Arc::new(project));
+    assert!(s.project().unwrap().boards().next().unwrap().profile_drawings().is_ok(), "the old outline encloses the cut-out");
+    let revision = s.revision();
+    let bytes = encode_documents(s.snapshot().unwrap()).unwrap();
+    for (drawings, reason) in [
+        (json!([ids[0]]), "footprint cutouts must be enclosed by board material"),
+        (json!([ids[1], ids[2]]), "do not yet support curved Board Outline drawings"),
+    ] {
+        for dry_run in [true, false] {
+            let params = json!({"drawings":drawings,"expected_revision":revision,"dry_run":dry_run});
+            let error = s.execute(SET_OUTLINE_FROM_DRAWINGS, &params).unwrap_err().to_string();
+            assert!(error.contains("do not form a valid board profile") && error.contains(reason), "{error}");
+            assert!(error.contains("footprint-owned outline path at (5000000, -5000000)"), "{error}");
+            assert_eq!(s.revision(), revision);
+            assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), bytes);
+        }
+    }
+    s.execute(SET_OUTLINE_FROM_DRAWINGS, &json!({"drawings":[ids[3]],"expected_revision":revision})).unwrap();
+    assert_eq!(s.revision(), revision + 1);
+    assert_eq!(s.project().unwrap().boards().next().unwrap().profile_drawings().unwrap().len(), 2);
+}
+
 fn edge_drawing(s: &Session) -> Uuid {
     let outline = edge(s);
     s.project().unwrap().boards().next().unwrap().drawings().into_iter().find(|d| d.layer == outline).unwrap().id

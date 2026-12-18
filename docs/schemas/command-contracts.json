@@ -27999,6 +27999,9 @@
           "drawings": {
             "items": {
               "format": "uuid",
+              "not": {
+                "const": "00000000-0000-0000-0000-000000000000"
+              },
               "type": "string"
             },
             "maxItems": 512,
@@ -28015,6 +28018,9 @@
           },
           "layer": {
             "format": "uuid",
+            "not": {
+              "const": "00000000-0000-0000-0000-000000000000"
+            },
             "type": "string"
           }
         },

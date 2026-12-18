@@ -1263,8 +1263,10 @@ and keeps the original graphics. Ends must join exactly, and the
 selection must form one simple outer boundary with any cut-outs fully inside
 it and clear of each other. Arcs whose endpoints differ slightly in radius
 must run in a consistent direction around each loop: reversing one would
-change its radius. If it cannot form a valid outline, the status bar
-explains why and the old outline stays in place.
+change its radius. Footprint-owned cut-outs must still lie inside the new
+outline, and footprints with outline paths cannot yet be combined with a curved
+outline. If it cannot form a valid outline, the status bar explains why and the
+old outline stays in place.
 
 Board Outline is also available without a copper setup. Fit and layer visibility
 include these graphics, while DRC reports a missing closed outline and copper
