@@ -130,7 +130,7 @@ pub fn fields<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
 /// instead of floating over the controls, and the viewport is described for UI automation so
 /// `ui.scroll` reaches it. `to_top` scrolls it back to the top this frame, as a reopened dialog
 /// does; scroll areas inside keep the theme's own style.
-pub fn scroll_column<R>(ui: &mut Ui, id_salt: impl std::hash::Hash, to_top: bool, add: impl FnOnce(&mut Ui) -> R) -> R {
+pub fn scroll_column<R>(ui: &mut Ui, id_salt: impl std::hash::Hash + std::fmt::Debug, to_top: bool, add: impl FnOnce(&mut Ui) -> R) -> R {
     let mut area = egui::ScrollArea::vertical().id_salt(id_salt).auto_shrink([false, false]);
     if to_top {
         area = area.vertical_scroll_offset(0.);
