@@ -373,6 +373,11 @@ fn castellated_pad_history_copy_and_offline_round_trip() {
     let bytes = marked.encode().unwrap();
     assert_eq!(editor.snapshot().encode().unwrap(), bytes);
     assert_eq!(Item::decode(&bytes).unwrap().encode().unwrap(), bytes);
+    // The earlier pad-net format cannot carry the role, even when it supports the rest of the draft.
+    let mut downgraded: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(downgraded["format"], CASTELLATED_ITEM_FORMAT);
+    downgraded["format"] = json!(PAD_NET_AREA_ITEM_FORMAT);
+    assert!(Item::decode(&serde_json::to_vec(&downgraded).unwrap()).is_err());
     let native = footprint::write_saved(&marked.footprint().unwrap()).unwrap();
     let reopened = footprint::read_saved(&native).unwrap();
     assert_eq!(footprint::write_saved(&reopened).unwrap(), native);
