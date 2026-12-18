@@ -200,11 +200,9 @@ fn radius_route_blocks_radius_smaller_than_half_width() {
         }
     }
     // Exact half-width boundary (even and odd ceiling) stays accepted, including diagonal tangents.
-    for (width_nm, radius_nm, tangent) in [
-        (400_000, 200_000, p(11 * MM, 10 * MM)),
-        (400_000, 200_000, p(11 * MM, 11 * MM)),
-        (250_001, 125_001, p(11 * MM, 10 * MM)),
-    ] {
+    for (width_nm, radius_nm, tangent) in
+        [(400_000, 200_000, p(11 * MM, 10 * MM)), (400_000, 200_000, p(11 * MM, 11 * MM)), (250_001, 125_001, p(11 * MM, 10 * MM))]
+    {
         let mut req = params(&s);
         req["width_nm"] = json!(width_nm);
         req["radius_nm"] = json!(radius_nm);
