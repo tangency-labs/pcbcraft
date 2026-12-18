@@ -314,6 +314,32 @@ fn near_full_outline_arc_splits_at_antipode_and_short_chord_fails_closed() {
     assert_eq!(view(&s).fabrication_outputs().unwrap(), accepted_profile);
 }
 
+/// An omitted arc beyond both lower-left limits must not shift the shared output frame.
+#[test]
+fn outline_lower_left_ignores_open_arcs_outside_the_profile() {
+    let mut s = blank_board();
+    outline(&mut s);
+    let board = s.project().unwrap().board_target().unwrap().board;
+    s.apply(SET_PLACEMENT_ORIGIN, &json!({"board":board,"expected_revision":s.revision(),"origin":{"kind":"outline_lower_left"}})).unwrap();
+    let before = view(&s).fabrication().unwrap();
+    let layer = outline_layer(&s);
+    s.apply(
+        ADD_DRAWING,
+        &json!({
+            "layer": layer,
+            "points": [pt_json(-20_000_000, 40_000_000), pt_json(-17_000_000, 43_000_000)],
+            "arcs": [{"edge": 0, "center": pt_json(-20_000_000, 43_000_000), "direction": "clockwise"}],
+            "closed": false,
+            "expected_revision": s.revision(),
+        }),
+    )
+    .unwrap();
+    let after = view(&s).fabrication().unwrap();
+    assert_eq!(after.origin.at, pt(-5_000_000, 35_000_000));
+    assert!(file(&after.files, OUTLINE_FILE.0).contains("X0Y0D01*"));
+    assert_eq!(after.files, before.files);
+}
+
 /// Open curved outline drawings stay out of the physical profile, and curved silkscreen artwork
 /// emits native arcs only on its own Gerber layer with the Material aperture function.
 #[test]

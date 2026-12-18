@@ -218,7 +218,13 @@ impl<'a> BoardView<'a> {
             Anchor::BoardZero => Point { x_nm: 0, y_nm: 0 },
             Anchor::Point { x_nm, y_nm } => Point { x_nm, y_nm },
             Anchor::OutlineLowerLeft => {
-                let (min, max) = self.outline_bounds().ok_or("Draw a Board Outline before using its lower-left corner as the placement origin.")?;
+                // Use the same closed contours as fabrication, including joined footprint paths.
+                // While the board has no usable profile, keep the editing anchor on its raw geometry.
+                let mut profile = self.profile_drawings().unwrap_or_default();
+                profile.retain(|drawing| drawing.closed);
+                let (min, max) = Self::drawing_bounds(&profile)
+                    .or_else(|| self.outline_bounds())
+                    .ok_or("Draw a Board Outline before using its lower-left corner as the placement origin.")?;
                 Point { x_nm: min.x_nm, y_nm: max.y_nm }
             }
         };

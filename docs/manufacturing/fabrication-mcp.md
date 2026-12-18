@@ -11,7 +11,8 @@ grow downward, so with no saved origin a board drawn at positive y has negative 
 in the output. To measure such exports from the outline's lower-left corner, which
 gives the board nonnegative coordinates, set
 [`pcb.set_placement_origin`](../automation/board-commands.md#placement-origin) with
-`{"kind":"outline_lower_left"}`; no export configuration is needed. A configured
+`{"kind":"outline_lower_left"}`; no export configuration is needed. The corner follows
+the closed profile, so omitted open paths do not shift the output. A configured
 `origin` always takes precedence for that run. The default set contains Gerber X2 copper per layer, mask, paste and silkscreen for both sides, and the
 outline, plus one Excellon plated drill file. Boards with placed circular non-plated
 holes also get a separate non-plated drill file. When drill files are selected and a
