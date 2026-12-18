@@ -450,10 +450,11 @@ fn paths_with_readability<'a>(
     readability: Option<PlacedReadability>,
     includes_layer: impl Fn(&LayerRef) -> bool + Copy + 'a,
 ) -> impl Iterator<Item = (&'a LayerRef, Path)> {
-    let authored = artwork
-        .iter()
-        .filter(move |item| includes_layer(item.layer()))
-        .flat_map(move |item| item.paths_with(component, fields, readability).map(move |path| (item.layer(), path)));
+    let authored = artwork.iter().filter(move |item| includes_layer(item.layer())).flat_map(move |item| {
+        let layer = item.layer();
+        let annotation = readability.filter(|_| layer.allows_annotations());
+        item.paths_with(component, fields, annotation).map(move |path| (layer, path))
+    });
     let positioned = positioned_text(fields)
         .filter(move |(layer, _)| includes_layer(layer))
         .flat_map(move |(layer, text)| text.paths_with_readability(component, fields, readability).map(move |path| (layer, path)));
@@ -538,6 +539,42 @@ pub(super) fn bound_layer(project: &Project, layer: &Layer) -> Option<Uuid> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn readability_preserves_live_reference_process_strokes() {
+        use crate::board::silkscreen::TextReadability;
+
+        let text = Text {
+            at: Point { x_nm: 0, y_nm: 0 },
+            style: TextStyle {
+                height_nm: 1_000_000,
+                width_nm: 1_000_000,
+                stroke_nm: 150_000,
+                rotation_mdeg: 0,
+                horizontal: None,
+                vertical: None,
+                mirrored: false,
+            },
+            content: Content::Reference,
+        };
+        for purpose in [TechnicalPurpose::Mask, TechnicalPurpose::Paste, TechnicalPurpose::Adhesive, TechnicalPurpose::Fabrication] {
+            let layer = LayerRef::Technical { purpose, side: LocalSide::Mounting };
+            let artwork = [Artwork::Text { layer, text: text.clone() }];
+            let strokes = |policy| {
+                let pose = PlacedReadability { footprint_rotation: 180, bottom: false, policy };
+                placed_paths(&artwork, &[], ("R1", ""), pose, |_| true).map(|(_, path)| path.points).collect::<Vec<_>>()
+            };
+            let authored = strokes(TextReadability::Off);
+            assert!(!authored.is_empty());
+            for mode in [TextReadability::BottomOrRight, TextReadability::BottomOrLeft] {
+                if purpose == TechnicalPurpose::Fabrication {
+                    assert_ne!(strokes(mode), authored);
+                } else {
+                    assert_eq!(strokes(mode), authored, "{purpose:?} {mode:?}");
+                }
+            }
+        }
+    }
 
     /// The budget follows lettering substitutions, visibility and the same UTF-8 limit as drawing.
     #[test]

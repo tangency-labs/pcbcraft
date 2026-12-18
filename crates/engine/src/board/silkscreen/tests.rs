@@ -268,6 +268,8 @@ fn text_readability_millidegree_and_mirror_boundaries() {
 /// text overrides. Turning readability back off restores the original artwork and saved bytes.
 #[test]
 fn text_readability_flips_view_and_gerber_without_changing_part_rotation() {
+    use crate::board::{definition::GraphicPurpose, setup::Side};
+
     let mut s = Session::default();
     s.apply("project.new", &json!({"create_board":true})).unwrap();
     s.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":s.revision()})).unwrap();
@@ -470,7 +472,9 @@ fn text_readability_flips_view_and_gerber_without_changing_part_rotation() {
         // Saving and reopening with the setting enabled leaves every stored footprint record
         // byte-identical to before the setting was turned on.
         let saved = encode_documents(s.snapshot().unwrap()).unwrap();
-        let reopened = encode_documents(decode_documents(&saved).unwrap()).unwrap();
+        let decoded = decode_documents(&saved).unwrap();
+        assert_eq!(decoded.board.silkscreen, Some(settings), "decoded readability for {mode:?}");
+        let reopened = encode_documents(decoded).unwrap();
         let board_path = crate::persistence::test_board_path(&baseline_docs);
         let base_board: serde_json::Value = serde_json::from_slice(&baseline_docs[&board_path]).unwrap();
         let reopened_board: serde_json::Value = serde_json::from_slice(&reopened[&board_path]).unwrap();
@@ -480,26 +484,36 @@ fn text_readability_flips_view_and_gerber_without_changing_part_rotation() {
             "stored footprint records must stay byte-identical after save and reopen for {mode:?}"
         );
 
-        // Export Gerber and verify every reference graphic stroke coordinate appears identically
-        // in the Silkscreen Top / Bottom Gerber files.
+        // Compare the entire ordered plot on each side, including pen lifts between strokes.
         let project = s.project().unwrap();
         let view = project.board_view(project.board_target().unwrap()).unwrap();
         let fab = view.fabrication().unwrap();
         let frame = fab.origin.frame();
         let front_gerber = fab.files.iter().find(|f| f.name.ends_with("Silkscreen_Top.gbr")).map(|f| f.contents.as_str()).unwrap();
         let back_gerber = fab.files.iter().find(|f| f.name.ends_with("Silkscreen_Bottom.gbr")).map(|f| f.contents.as_str()).unwrap();
-        let fmt_gerber = |point: Point| {
-            let out = frame.to_output(point);
-            format!("X{}Y{}", out.x_nm, out.y_nm)
-        };
-        for (&id, &(_, bottom, _, _)) in ids.iter().zip(cases) {
-            let gerber = if bottom { back_gerber } else { front_gerber };
-            for path in ref_points(&s, id) {
-                for point in path {
-                    let token = fmt_gerber(point);
-                    assert!(gerber.contains(&token), "Gerber missing reference vertex {token} for {mode:?} bottom={bottom}");
+        for (side, gerber) in [(Side::Front, front_gerber), (Side::Back, back_gerber)] {
+            let mut expected = Vec::new();
+            for graphic in view.footprints().flat_map(|fp| fp.graphics) {
+                if graphic.purpose != GraphicPurpose::Silkscreen || graphic.side != side {
+                    continue;
+                }
+                assert!(graphic.triangles.is_empty(), "fixture uses only strokes");
+                let mut points = graphic.points;
+                if graphic.closed && points.len() > 2 {
+                    points.push(points[0]);
+                }
+                for (index, point) in points.iter().enumerate() {
+                    let op = match (points.len(), index) {
+                        (1, _) => "D03",
+                        (_, 0) => "D02",
+                        _ => "D01",
+                    };
+                    let out = frame.to_output(*point);
+                    expected.push(format!("X{}Y{}{op}*", out.x_nm, out.y_nm));
                 }
             }
+            let records: Vec<_> = gerber.lines().filter(|line| line.starts_with('X')).collect();
+            assert_eq!(records, expected, "{mode:?} {side:?} silkscreen plot");
         }
     }
 

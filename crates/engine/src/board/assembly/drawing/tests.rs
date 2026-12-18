@@ -831,7 +831,9 @@ fn live_reference_field_and_artwork_obey_text_readability_in_layout_and_pdf() {
 
         // Saving and reopening leaves stored footprint records and pinned definitions byte-identical.
         let saved = encode_documents(s.snapshot().unwrap()).unwrap();
-        let reopened = encode_documents(decode_documents(&saved).unwrap()).unwrap();
+        let decoded = decode_documents(&saved).unwrap();
+        assert_eq!(decoded.board.silkscreen, Some(settings), "decoded readability for {mode:?}");
+        let reopened = encode_documents(decoded).unwrap();
         let board_path = crate::persistence::test_board_path(&baseline_docs);
         let base_board: Value = serde_json::from_slice(&baseline_docs[&board_path]).unwrap();
         let reopened_board: Value = serde_json::from_slice(&reopened[&board_path]).unwrap();
