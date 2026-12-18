@@ -694,8 +694,24 @@ impl Backend for Headless {
         let save = if self.save.is_some() { "; file.save writes back to the project this session opened, in edit scope" } else { "" };
         let save_as = if self.save_as.is_some() { "; file.save_as writes a new project copy in edit scope" } else { "" };
         let compare = if self.read_copy.is_some() { "; file.compare_board compares the board with another saved copy in edit scope" } else { "" };
+        let duplicates = self
+            .session
+            .project()
+            .map(Project::duplicate_references)
+            .filter(|groups| !groups.is_empty())
+            .map(|groups| {
+                let listed = groups
+                    .iter()
+                    .map(|group| format!("{} ({})", group.reference, group.part_instances.join(", ")))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                format!(
+                    ". Warning: opened project has duplicate references: {listed}. Run `annotate.preview` with `options.reset_duplicates: true` and `annotate.apply` to repair them"
+                )
+            })
+            .unwrap_or_default();
         format!(
-            "a headless session in this process with scope `{}`, not an open window. Window commands (view., window., arrangement., app. and file.) need a live editor{save}{save_as}{compare}",
+            "a headless session in this process with scope `{}`, not an open window. Window commands (view., window., arrangement., app. and file.) need a live editor{save}{save_as}{compare}{duplicates}",
             self.session.scope().as_str()
         )
     }
@@ -792,6 +808,7 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::board::matching_objects::FIND_MATCHING
                 | pcbcraft_engine::board::power::VOLTAGE_DROP
                 | pcbcraft_engine::board::placement_report::PLACEMENT_REPORT
+                | pcbcraft_engine::board::model_states::INSPECT_MODEL_STATES
                 | pcbcraft_engine::board::route_length::MEASURE_ROUTES
                 | pcbcraft_engine::board::route_length::MEASURE_SIGNAL_PATH
                 | pcbcraft_engine::board::impedance::ESTIMATE_IMPEDANCE
@@ -812,9 +829,11 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::sheet_split::PREVIEW
                 | pcbcraft_engine::sheet_split::PREVIEW_MERGE
                 | pcbcraft_engine::wire::cleanup::PREVIEW
+                | pcbcraft_engine::INSPECT_JUNCTION
                 | pcbcraft_engine::PREVIEW_ASSEMBLY_PROFILE
                 | pcbcraft_engine::PREVIEW_BOARD_SETUP
                 | pcbcraft_engine::INSPECT_LAYER_GROUPS
+                | pcbcraft_engine::board::impedance::CALCULATE_IMPEDANCE
                 | pcbcraft_engine::COMPLETE_PACKAGES
                 | pcbcraft_engine::part_instances::SET_FIELDS
                 | pcbcraft_engine::JOIN_WIRES
@@ -839,7 +858,9 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::SET_OUTLINE_DIMENSION
                 | pcbcraft_engine::REPLACE_TRACK_PATH
                 | pcbcraft_engine::TUNE_TRACK_LENGTH
+                | pcbcraft_engine::TUNE_PAIR_LENGTH
                 | pcbcraft_engine::ROUTE_PAIR
+                | pcbcraft_engine::ROUTE_BUNDLE
                 | pcbcraft_engine::board::radius_route::ROUTE_RADIUS
                 | pcbcraft_engine::board::circular_guide::ROUTE_GUIDE
                 | pcbcraft_engine::board::circular_guide::INSPECT_GUIDES
@@ -856,6 +877,7 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::library::sources::AVAILABLE_REVISIONS
                 | pcbcraft_engine::library::sources::PREVIEW_ADOPTION
                 | pcbcraft_engine::library::sources::APPLY_ADOPTION
+                | pcbcraft_engine::library::sources::SAVE_PROJECT_ITEM
                 | pcbcraft_engine::library::sources::WHERE_USED
                 | pcbcraft_engine::library::sources::PREVIEW_FOOTPRINT_REVISION
                 | pcbcraft_engine::library::sources::lifecycle::ADOPT
