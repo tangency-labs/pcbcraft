@@ -1,0 +1,547 @@
+//! Export a native schematic as an EasyEDA Pro `.epru` row database or `.epro2` archive.
+//!
+//! The format facts used here come from public documentation and black-box inspection of files
+//! saved by EasyEDA Pro (see `docs/formats/easyeda-pro-schematic-export.md`); no EasyEDA or other
+//! EDA source was read. The export is read-only and deterministic: the same project always
+//! yields the same bytes, and nothing here changes project state.
+//!
+//! Every sheet becomes an `SCH_PAGE` document. Each distinct placed symbol (library symbol,
+//! unit, quarter turns and mirror) becomes one `SYMBOL` document with its `DEVICE`, already
+//! drawn in the pose it is placed in, so no EasyEDA rotation or mirror convention is relied on.
+//! Net labels become shared net-port symbols carrying a `Global Net Name`.
+//!
+//! Hierarchy, buses and bus entries are refused rather than approximated. Drawings, junction
+//! dots, no-connect markers, field layouts and the sheet frame are left out and counted in the
+//! [`Report`].
+
+#[cfg(test)]
+mod tests;
+
+use crate::{
+    Project, SheetTarget,
+    library_graphics::Geometry,
+    net_labels::Label,
+    schematic::{ElectricalType, PinOrientation, Point, Shape, SymbolPlacement, TextAlign, place},
+};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    fmt::Write as _,
+    io::{Cursor, Write as _},
+};
+
+/// Nanometres in one EasyEDA schematic unit (0.01 inch).
+const UNIT_NM: f64 = 254_000.0;
+/// Editor version written into every document header.
+const EDITOR_VERSION: &str = "3.2.209";
+/// Most `.epru` bytes the exporter will build.
+pub const MAX_EXPORT_BYTES: usize = 64 << 20;
+
+/// What was left out or changed, as counted notes in a stable order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Report {
+    notes: BTreeMap<&'static str, usize>,
+}
+
+impl Report {
+    /// Count one occurrence of an omission or conversion.
+    fn note(&mut self, text: &'static str) {
+        *self.notes.entry(text).or_default() += 1;
+    }
+
+    /// Each distinct note with how many times it occurred.
+    pub fn notes(&self) -> impl Iterator<Item = (&'static str, usize)> + '_ {
+        self.notes.iter().map(|(note, count)| (*note, *count))
+    }
+}
+
+/// The exported documents and what they leave out.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Exported {
+    /// The `.epru` row database text.
+    pub epru: String,
+    pub report: Report,
+}
+
+/// Why a schematic cannot be exported; no partial output is produced.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExportError {
+    /// Content with no exact EasyEDA representation in this slice, each with its address.
+    Refused(Vec<String>),
+    /// The output would exceed [`MAX_EXPORT_BYTES`] or the archive could not be written.
+    Archive(String),
+}
+
+impl std::fmt::Display for ExportError {
+    /// List every refusal reason, or the archive problem.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refused(reasons) => write!(f, "cannot export to EasyEDA Pro: {}", reasons.join("; ")),
+            Self::Archive(reason) => f.write_str(reason),
+        }
+    }
+}
+
+impl std::error::Error for ExportError {}
+
+/// Round a nanometre length to EasyEDA units with two decimals.
+fn units(nm: i64) -> f64 {
+    (nm as f64 / UNIT_NM * 100.0).round() / 100.0
+}
+
+/// Derive a stable 16-hex-character document or row identifier from a seed.
+fn uid(seed: &str) -> String {
+    let digest = Sha256::digest(seed.as_bytes());
+    digest[..8].iter().fold(String::with_capacity(16), |mut text, byte| {
+        let _ = write!(text, "{byte:02x}");
+        text
+    })
+}
+
+/// Appends append-only records with one increasing ticket across the whole file.
+struct Rows {
+    text: String,
+    ticket: u64,
+}
+
+impl Rows {
+    /// Start a document; `uuid` is its identifier.
+    fn head(&mut self, doc_type: &str, uuid: &str) {
+        self.ticket += 1;
+        let body = json!({"docType":doc_type,"client":uid("client"),"uuid":uuid,"updateTime":0,"version":"1","editVersion":EDITOR_VERSION});
+        let _ = writeln!(self.text, "{}||{body}|", json!({"type":"DOCHEAD","ticket":self.ticket}));
+    }
+
+    /// Append one record of the current document.
+    fn row(&mut self, kind: &str, id: &str, body: Value) {
+        self.ticket += 1;
+        let _ = writeln!(self.text, "{}||{body}|", json!({"type":kind,"ticket":self.ticket,"id":id}));
+    }
+}
+
+/// Identity of a drawn library symbol: the pose is baked into its drawing.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct SymbolKey {
+    library: String,
+    id: String,
+    unit: String,
+    turns: u8,
+    mirrored: bool,
+}
+
+/// A library symbol document waiting to be written, with its placed instance's drawing source.
+struct SymbolDoc<'a> {
+    uuid: String,
+    device: String,
+    placement: &'a SymbolPlacement,
+}
+
+/// Convert every sheet of `project` to EasyEDA Pro rows.
+///
+/// Refuses the whole export, listing each reason, when a sheet has no paper or contains buses,
+/// bus entries or hierarchy. The active sheet has no effect.
+pub fn export_schematic(project: &Project, title: &str) -> Result<Exported, ExportError> {
+    let targets: Vec<(SheetTarget, String)> = project.sheets().map(|sheet| (sheet.target, sheet.name.to_owned())).collect();
+    let sheets: Vec<(Project, String)> = targets.into_iter().filter_map(|(target, name)| Some((project.for_sheet(target)?, name))).collect();
+    let mut refusals = Vec::new();
+    for (sheet, name) in &sheets {
+        if sheet.page().is_none() {
+            refusals.push(format!("sheet `{name}` has no paper"));
+        }
+        if !sheet.buses().is_empty() || !sheet.bus_entries().is_empty() {
+            refusals.push(format!("sheet `{name}` has buses"));
+        }
+        if !sheet.sheet_symbols().is_empty() || !sheet.hierarchical_labels().is_empty() {
+            refusals.push(format!("sheet `{name}` has hierarchical sheets or ports"));
+        }
+    }
+    if !refusals.is_empty() {
+        return Err(ExportError::Refused(refusals));
+    }
+    let mut report = Report::default();
+    let mut symbols: BTreeMap<SymbolKey, SymbolDoc<'_>> = BTreeMap::new();
+    for (sheet, _) in &sheets {
+        for symbol in sheet.symbols() {
+            let key = symbol_key(symbol);
+            symbols.entry(key.clone()).or_insert_with(|| SymbolDoc {
+                uuid: uid(&format!("symbol:{key:?}")),
+                device: uid(&format!("device:{key:?}")),
+                placement: symbol,
+            });
+        }
+    }
+    let schematic = uid(&format!("sch:{title}"));
+    let net_port = uid("net-port-symbol");
+    let net_device = uid("net-port-device");
+    let mut rows = Rows { text: String::new(), ticket: 0 };
+    rows.head("SCH", &schematic);
+    rows.row("META", "META", json!({"title":title,"source":"","board":"","zIndex":null}));
+    for (index, (sheet, name)) in sheets.iter().enumerate() {
+        write_page(&mut rows, &mut report, sheet, name, index, &schematic, &symbols, (&net_port, &net_device));
+    }
+    for doc in symbols.values() {
+        write_symbol(&mut rows, doc);
+    }
+    write_net_port(&mut rows, &net_port, &net_device);
+    if rows.text.len() > MAX_EXPORT_BYTES {
+        return Err(ExportError::Archive(format!("EasyEDA export exceeds {} MiB", MAX_EXPORT_BYTES >> 20)));
+    }
+    Ok(Exported { epru: rows.text, report })
+}
+
+/// The library identity and pose that decide one exported symbol document.
+fn symbol_key(symbol: &SymbolPlacement) -> SymbolKey {
+    SymbolKey {
+        library: symbol.definition.library.clone(),
+        id: symbol.definition.id.clone(),
+        unit: symbol.unit_definition().unit_id().to_owned(),
+        turns: symbol.turns(),
+        mirrored: symbol.is_mirrored(),
+    }
+}
+
+/// A point of a symbol drawing in the placed pose, relative to the symbol anchor.
+fn posed(symbol: &SymbolPlacement, at: Point) -> Point {
+    let (x_nm, y_nm) = place(at.x_nm, at.y_nm, symbol.turns(), symbol.is_mirrored());
+    Point { x_nm, y_nm }
+}
+
+/// Page-relative coordinates: the origin is the sheet's bottom-left corner and Y grows downward,
+/// so every point of the page has a non-positive Y.
+fn on_page(origin: [i64; 2], at: Point) -> (f64, f64) {
+    (units(at.x_nm - origin[0]), units(at.y_nm - origin[1]))
+}
+
+/// The EasyEDA alignment name for a native text anchor.
+fn align(anchor: TextAlign) -> &'static str {
+    match anchor {
+        TextAlign::Start => "LEFT_BOTTOM",
+        TextAlign::Middle => "CENTER_BOTTOM",
+        TextAlign::End => "RIGHT_BOTTOM",
+    }
+}
+
+/// An `ATTR` record body for a page-level element.
+fn page_attr(parent: &str, key: &str, value: &str, at: Option<(f64, f64)>, z: u32, visible: bool) -> Value {
+    let (x, y) = at.map_or((None, None), |(x, y)| (Some(x), Some(y)));
+    let align = if at.is_some() { json!("LEFT_BOTTOM") } else { Value::Null };
+    let shown = if visible { json!(true) } else { Value::Null };
+    json!({"x":x,"y":y,"rotation":0,"color":null,"fontFamily":null,"fontSize":null,"fontWeight":null,"italic":null,"underline":null,
+        "align":align,"value":value,"keyVisible":null,"valueVisible":shown,
+        "key":key,"fillColor":null,"parentId":parent,"zIndex":z,"locked":false})
+}
+
+/// Advance and return a page-wide stacking order.
+fn bump(z: &mut u32) -> u32 {
+    *z += 1;
+    *z
+}
+
+/// Write one sheet as an `SCH_PAGE` document.
+#[allow(clippy::too_many_arguments)]
+fn write_page(
+    rows: &mut Rows,
+    report: &mut Report,
+    sheet: &Project,
+    name: &str,
+    index: usize,
+    schematic: &str,
+    symbols: &BTreeMap<SymbolKey, SymbolDoc<'_>>,
+    (net_port, net_device): (&str, &str),
+) {
+    let page = sheet.page().map(|page| page.corners());
+    let origin = page.map_or([0, 0], |[top_left, bottom_right]| [top_left.x_nm, bottom_right.y_nm]);
+    let doc = uid(&format!("page:{index}:{name}"));
+    rows.head("SCH_PAGE", &doc);
+    rows.row("META", "META", json!({"title":name,"schematic":schematic,"source":"","zIndex":index + 1}));
+    rows.row("CANVAS", "CANVAS", json!({"originX":0,"originY":0}));
+    let mut z = 0u32;
+    for (n, symbol) in sheet.symbols().iter().enumerate() {
+        let Some(entry) = symbols.get(&symbol_key(symbol)) else { continue };
+        let id = uid(&format!("{doc}:component:{n}"));
+        let (x, y) = on_page(origin, symbol.position);
+        let part = format!("{}.{}", symbol.definition.name, symbol.unit_index + 1);
+        rows.row("COMPONENT", &id, json!({"partId":part,"x":x,"y":y,"rotation":0,"isMirror":false,"attrs":{},"zIndex":bump(&mut z),"locked":false}));
+        let part_instance = sheet.component(symbol);
+        let reference =
+            part_instance.map_or_else(|| format!("{}?", symbol.definition.reference_prefix), |part| symbol.display_reference(part.reference()));
+        let value = part_instance.map(|part| part.display_value().into_owned()).unwrap_or_default();
+        let attrs = [
+            ("Symbol", entry.uuid.as_str(), None, false),
+            ("Device", entry.device.as_str(), None, false),
+            ("Designator", reference.as_str(), Some((x, y - 10.0)), true),
+            ("Name", value.as_str(), None, false),
+            ("Add into BOM", "yes", None, false),
+            ("Convert to PCB", "yes", None, false),
+        ];
+        for (k, (key, text, at, visible)) in attrs.into_iter().enumerate() {
+            let attr = uid(&format!("{id}:attr:{k}"));
+            rows.row("ATTR", &attr, page_attr(&id, key, text, at, bump(&mut z), visible));
+        }
+        if part_instance.is_some_and(|part| !part.no_connects.is_empty()) {
+            report.note("no-connect markers on symbol pins");
+        }
+        if !symbol.field_layout.is_empty() {
+            report.note("custom symbol field layouts (designator placed by default)");
+        }
+    }
+    if !sheet.no_connect_ends.is_empty() {
+        report.note("no-connect markers on wire ends");
+    }
+    for (n, wire) in sheet.wires().iter().enumerate() {
+        let path = sheet.wire_path(wire);
+        if path.len() < 2 {
+            continue;
+        }
+        let group = uid(&format!("{doc}:wire:{n}"));
+        rows.row("WIRE", &group, json!({"zIndex":bump(&mut z)}));
+        for (s, pair) in path.windows(2).enumerate() {
+            let ((x1, y1), (x2, y2)) = (on_page(origin, pair[0]), on_page(origin, pair[1]));
+            let line = uid(&format!("{doc}:wire:{n}:{s}"));
+            rows.row(
+                "LINE",
+                &line,
+                json!({"fillColor":null,"fillStyle":null,"strokeColor":null,"strokeStyle":null,"strokeWidth":null,"startX":x1,"startY":y1,"endX":x2,"endY":y2,"lineGroup":group}),
+            );
+        }
+        let attr = uid(&format!("{doc}:wire:{n}:net"));
+        let start = path.first().map(|&at| on_page(origin, at));
+        rows.row("ATTR", &attr, page_attr(&group, "NET", "", start, bump(&mut z), false));
+    }
+    for (n, label) in sheet.net_labels().iter().enumerate() {
+        write_label(rows, sheet, label, &doc, n, origin, (net_port, net_device), bump(&mut z));
+    }
+    for (n, text) in sheet.texts().iter().enumerate() {
+        let text = text.resolved(sheet);
+        let (x, y) = on_page(origin, text.at);
+        let id = uid(&format!("{doc}:text:{n}"));
+        rows.row(
+            "TEXT",
+            &id,
+            json!({"groupId":"","locked":false,"zIndex":bump(&mut z),"x":x,"y":y,"rotation":text.rotation,"value":text.text,"color":null,"fillColor":null,
+                "fontFamily":null,"fontSize":units(text.height_nm),"strikeout":null,"underline":false,"italic":false,"fontWeight":false,"align":align(text.align),"version":"2.0"}),
+        );
+    }
+    if !sheet.graphics().is_empty() {
+        report.note("sheet drawings (lines and rectangles)");
+    }
+    if sheet.junctions().next().is_some() {
+        report.note("junction dots (wires meet at shared endpoints)");
+    }
+    report.note("sheet frame and title block");
+}
+
+/// Write one net label as a placed net-port component.
+#[allow(clippy::too_many_arguments)]
+fn write_label(rows: &mut Rows, sheet: &Project, label: &Label, doc: &str, n: usize, origin: [i64; 2], (net_port, net_device): (&str, &str), z: u32) {
+    let id = uid(&format!("{doc}:label:{n}"));
+    let (x, y) = on_page(origin, label.at);
+    rows.row(
+        "COMPONENT",
+        &id,
+        json!({"partId":"NetPort.1","x":x,"y":y,"rotation":label.rotation % 360,"isMirror":false,"attrs":{},"zIndex":z,"locked":false}),
+    );
+    let name = sheet.resolved_net_name(&label.name).into_owned();
+    for (k, (key, value, at)) in
+        [("Symbol", net_port.to_owned(), None), ("Device", net_device.to_owned(), None), ("Global Net Name", name, Some((x, y)))]
+            .into_iter()
+            .enumerate()
+    {
+        let attr = uid(&format!("{id}:attr:{k}"));
+        rows.row("ATTR", &attr, page_attr(&id, key, &value, at, z + 1 + k as u32, at.is_some()));
+    }
+}
+
+/// EasyEDA `Pin Type` text for a native electrical type.
+fn pin_type(kind: ElectricalType) -> &'static str {
+    match kind {
+        ElectricalType::Input => "IN",
+        ElectricalType::Output => "OUT",
+        ElectricalType::Bidirectional | ElectricalType::TriState | ElectricalType::OpenCollector | ElectricalType::OpenEmitter => "BI",
+        _ => "Undefined",
+    }
+}
+
+/// EasyEDA pin rotation: the direction from the wire end toward the body, counterclockwise on
+/// screen, so a pin whose body lies below its end turns 270 degrees.
+fn pin_rotation(orientation: PinOrientation, turns: u8, mirrored: bool) -> u16 {
+    let (dx, dy) = match orientation {
+        PinOrientation::Right => (1, 0),
+        PinOrientation::Down => (0, 1),
+        PinOrientation::Left => (-1, 0),
+        PinOrientation::Up => (0, -1),
+    };
+    let (x, y) = place(dx, dy, turns, mirrored);
+    match (x.signum(), y.signum()) {
+        (1, _) => 0,
+        (_, -1) => 90,
+        (-1, _) => 180,
+        _ => 270,
+    }
+}
+
+/// Write one library symbol and its device, drawn in the pose it was placed in.
+fn write_symbol(rows: &mut Rows, doc: &SymbolDoc<'_>) {
+    let symbol = doc.placement;
+    let title = &symbol.definition.name;
+    let part = format!("{title}.{}", symbol.unit_index + 1);
+    let unit = symbol.unit_definition();
+    rows.head("SYMBOL", &doc.uuid);
+    rows.row("CANVAS", "CANVAS", json!({"originX":0,"originY":0}));
+    let mut points: Vec<Point> = Vec::new();
+    let mut n = 0u32;
+    let e = |n: &mut u32| {
+        *n += 1;
+        format!("e{n}")
+    };
+    let mut shapes: Vec<(&'static str, Value)> = Vec::new();
+    let line = |part: &str, z: u32, pts: &[Point]| {
+        json!({"partId":part,"groupId":"","locked":false,"zIndex":z,
+            "points":pts.iter().map(|p| json!({"x":units(p.x_nm),"y":units(p.y_nm)})).collect::<Vec<_>>(),
+            "closed":false,"strokeColor":null,"strokeStyle":null,"fillColor":null,"strokeWidth":null,"fillStyle":null})
+    };
+    for shape in &unit.drawing {
+        match shape {
+            Shape::Line(a, b) => {
+                let pts = [posed(symbol, *a), posed(symbol, *b)];
+                points.extend(pts);
+                shapes.push(("POLY", line(&part, n + 1, &pts)));
+            }
+            Shape::Polyline(path) => {
+                let pts: Vec<Point> = path.iter().map(|p| posed(symbol, *p)).collect();
+                points.extend(pts.iter().copied());
+                shapes.push(("POLY", line(&part, n + 1, &pts)));
+            }
+            Shape::Rect(a, b) => {
+                let (a, b) = (posed(symbol, *a), posed(symbol, *b));
+                points.extend([a, b]);
+                shapes.push((
+                    "RECT",
+                    json!({"partId":part,"groupId":"","locked":false,"zIndex":n + 1,"dotX1":units(a.x_nm),"dotY1":units(a.y_nm),"dotX2":units(b.x_nm),"dotY2":units(b.y_nm),
+                        "radiusX":0,"radiusY":0,"rotation":0,"strokeColor":null,"strokeStyle":null,"fillColor":null,"strokeWidth":null,"fillStyle":null}),
+                ));
+            }
+            Shape::Circle(center, radius) => {
+                let c = posed(symbol, *center);
+                points.extend([Point { x_nm: c.x_nm - radius, y_nm: c.y_nm - radius }, Point { x_nm: c.x_nm + radius, y_nm: c.y_nm + radius }]);
+                shapes.push((
+                    "CIRCLE",
+                    json!({"partId":part,"groupId":"","locked":false,"zIndex":n + 1,"centerX":units(c.x_nm),"centerY":units(c.y_nm),"radius":units(*radius),
+                        "strokeColor":null,"strokeStyle":null,"fillColor":null,"strokeWidth":null,"fillStyle":null}),
+                ));
+            }
+            Shape::Text(at, text, anchor) => {
+                let at = posed(symbol, *at);
+                points.push(at);
+                shapes.push((
+                    "TEXT",
+                    json!({"partId":part,"groupId":"","locked":false,"zIndex":n + 1,"x":units(at.x_nm),"y":units(at.y_nm),"rotation":0,"value":text,"color":null,
+                        "fillColor":null,"fontFamily":null,"fontSize":null,"strikeout":null,"underline":null,"italic":null,"fontWeight":null,"align":align(*anchor),"version":"2.0"}),
+                ));
+            }
+            Shape::Graphic(graphic) => {
+                if matches!(graphic.geometry, Geometry::Text { .. }) {
+                    continue;
+                }
+                for path in graphic.paths() {
+                    let pts: Vec<Point> = path.iter().map(|p| posed(symbol, *p)).collect();
+                    points.extend(pts.iter().copied());
+                    shapes.push(("POLY", line(&part, n + 1, &pts)));
+                }
+            }
+        }
+        n += 1;
+    }
+    let bounds = points.iter().fold(None, |acc: Option<[i64; 4]>, p| {
+        Some(acc.map_or([p.x_nm, p.y_nm, p.x_nm, p.y_nm], |b| [b[0].min(p.x_nm), b[1].min(p.y_nm), b[2].max(p.x_nm), b[3].max(p.y_nm)]))
+    });
+    let bbox = bounds.map_or([0.0; 4], |b| [units(b[0]), units(b[1]), units(b[2]), units(b[3])]);
+    rows.row("PART", &part, json!({"BBOX":bbox,"title":part}));
+    let prefix = format!("{}?", symbol.definition.reference_prefix);
+    let name_attr = |z: u32, key: &str, value: &str| {
+        json!({"partId":part,"groupId":"","locked":false,"zIndex":z,"parentId":"","key":key,"value":value,"keyVisible":false,"valueVisible":false,"x":null,"y":null,
+            "rotation":0,"color":null,"fillColor":null,"fontFamily":null,"fontSize":null,"strikeout":false,"underline":false,"italic":false,"fontWeight":false,
+            "align":"LEFT_BOTTOM","version":"2.0"})
+    };
+    rows.row("ATTR", &e(&mut n), name_attr(1, "Symbol", title));
+    rows.row("ATTR", &e(&mut n), name_attr(2, "Designator", &prefix));
+    for (kind, body) in shapes {
+        rows.row(kind, &e(&mut n), body);
+    }
+    for pin in unit.pins() {
+        let at = posed(symbol, pin.offset);
+        let (rotation, length) = pin
+            .appearance
+            .as_ref()
+            .map_or((0, 0.0), |look| (pin_rotation(look.orientation, symbol.turns(), symbol.is_mirrored()), units(look.length_nm)));
+        let pin_id = e(&mut n);
+        rows.row(
+            "PIN",
+            &pin_id,
+            json!({"partId":part,"groupId":"","locked":false,"zIndex":n,"display":true,"x":units(at.x_nm),"y":units(at.y_nm),"length":length,"rotation":rotation,
+                "color":null,"pinShape":"NONE"}),
+        );
+        let name = pin.name.clone().unwrap_or_default();
+        for (key, value) in [("Pin Name", name.as_str()), ("Pin Number", pin.number.as_str()), ("Pin Type", pin_type(pin.electrical_type))] {
+            let mut body = name_attr(n, key, value);
+            body["parentId"] = json!(pin_id);
+            body["x"] = json!(units(at.x_nm));
+            body["y"] = json!(units(at.y_nm));
+            rows.row("ATTR", &e(&mut n), body);
+        }
+    }
+    rows.row("META", "META", json!({"title":title,"description":"","tags":[],"docType":2,"source":""}));
+    rows.head("DEVICE", &doc.device);
+    rows.row(
+        "META",
+        "META",
+        json!({"title":title,"tags":[],"source":"","images":[],"attributes":{"Symbol":doc.uuid,"Name":title,"Description":"","Designator":prefix}}),
+    );
+}
+
+/// Write the shared net-port symbol (one zero-length pin) and its device.
+fn write_net_port(rows: &mut Rows, symbol: &str, device: &str) {
+    let part = "NetPort.1";
+    rows.head("SYMBOL", symbol);
+    rows.row("CANVAS", "CANVAS", json!({"originX":0,"originY":0}));
+    rows.row("PART", part, json!({"BBOX":[0.0,-5.0,20.0,5.0],"title":part}));
+    let attr = |z: u32, key: &str, value: &str, parent: &str| {
+        json!({"partId":part,"groupId":"","locked":false,"zIndex":z,"parentId":parent,"key":key,"value":value,"keyVisible":false,"valueVisible":false,"x":0,"y":0,
+            "rotation":0,"color":null,"fillColor":null,"fontFamily":null,"fontSize":null,"strikeout":false,"underline":false,"italic":false,"fontWeight":false,
+            "align":"LEFT_BOTTOM","version":"2.0"})
+    };
+    rows.row("ATTR", "e1", attr(1, "Symbol", "NetPort", ""));
+    rows.row(
+        "POLY",
+        "e2",
+        json!({"partId":part,"groupId":"","locked":false,"zIndex":2,
+        "points":[{"x":0,"y":0},{"x":5,"y":5},{"x":20,"y":5},{"x":20,"y":-5},{"x":5,"y":-5},{"x":0,"y":0}],
+        "closed":false,"strokeColor":null,"strokeStyle":null,"fillColor":null,"strokeWidth":null,"fillStyle":null}),
+    );
+    rows.row("PIN", "e3", json!({"partId":part,"groupId":"","locked":false,"zIndex":3,"display":true,"x":0,"y":0,"length":0,"rotation":0,"color":null,"pinShape":"NONE"}));
+    rows.row("ATTR", "e4", attr(4, "Pin Name", "", "e3"));
+    rows.row("ATTR", "e5", attr(5, "Pin Number", "", "e3"));
+    rows.row("ATTR", "e6", attr(6, "Pin Type", "IN", "e3"));
+    rows.row("META", "META", json!({"title":"NetPort","description":"","tags":[],"docType":19,"source":""}));
+    rows.head("DEVICE", device);
+    rows.row(
+        "META",
+        "META",
+        json!({"title":"NetPort","tags":[],"source":"","images":[],"attributes":{"Symbol":symbol,"Name":"NetPort","Description":""}}),
+    );
+}
+
+/// Pack the row database into an `.epro2` archive with `project2.json`.
+pub fn archive(title: &str, epru: &str) -> Result<Vec<u8>, ExportError> {
+    use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
+    let fail = |error: &dyn std::fmt::Display| ExportError::Archive(format!("cannot write EasyEDA archive: {error}"));
+    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+    let meta = json!({"title":title,"cbb_project":false,"editorVersion":EDITOR_VERSION,"introduction":"","description":"","custom_tags":""});
+    writer.start_file("project2.json", options).map_err(|e| fail(&e))?;
+    writer.write_all(meta.to_string().as_bytes()).map_err(|e| fail(&e))?;
+    writer.start_file(format!("{title}.epru"), options).map_err(|e| fail(&e))?;
+    writer.write_all(epru.as_bytes()).map_err(|e| fail(&e))?;
+    Ok(writer.finish().map_err(|e| fail(&e))?.into_inner())
+}

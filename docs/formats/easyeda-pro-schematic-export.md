@@ -1,6 +1,7 @@
-# EasyEDA Pro schematic export (proposal)
+# EasyEDA Pro schematic export
 
-**Status: proposal. Nothing is implemented.** This page records what the public EasyEDA
+**Status: first slice implemented; EasyEDA Pro opening the output is not yet verified.**
+This page records what the public EasyEDA
 Pro format reference (<https://prodocs.easyeda.com/en/format/>) states about schematic
 documents, and the questions that must be answered before an exporter is written. It
 extends the [board reader](easyeda-pro-reader.md), whose `.epru` row framing
@@ -51,9 +52,10 @@ ten `SCH_PAGE` documents, 65 `SYMBOL` documents, their `DEVICE`/`FOOTPRINT` docu
 `BLOB` document. Shapes below are copied from those rows; ids and values are synthetic.
 
 - **Units and axes.** An A4 frame symbol is 1170 x 825 units (297 x 210 mm), so one unit
-  is 0.01 inch (0.254 mm) and a 2.54 mm pin pitch is 10 units. The Y direction is **not yet confirmed**: a sheet frame spans y = 0 to -825 and its
-  title block sits at y = -190 to -10, so the sign of "up" depends on which corner the frame
-  origin is; a rendered screenshot of the same sheet is needed. Sheet coordinates are the component position
+  is 0.01 inch (0.254 mm) and a 2.54 mm pin pitch is 10 units. Confirmed from a rendered page thumbnail in the same file: Y grows downward, the sheet
+  origin is its **bottom-left** corner, and so every point of a page has a non-positive Y
+  (a title block at the bottom has y = -190…-10). Pin rotation 0 points from the wire end
+  toward +x and 270 toward +y (down). Sheet coordinates are the component position
   plus the symbol coordinate with no extra inversion (pin tip at 525,-510 for a header at
   540,-510 whose pin is at -15,0).
 - **`SCH`**: `DOCHEAD`, one `META` (`title`, `source`, `board`, `zIndex`) and `RULE` rows.
@@ -89,14 +91,34 @@ ten `SCH_PAGE` documents, 65 `SYMBOL` documents, their `DEVICE`/`FOOTPRINT` docu
 2. How ticket numbering, `ELE_PLACEHOLDER` `max` values and `firstTicket` must be assigned
    when writing rows from scratch.
 3. Whether `DEVICE` documents need a footprint, and what the minimal `DEVICE` `META` is.
-4. Y direction of sheet coordinates (see above).
-5. Where bus, bus-entry, no-connect and junction markers appear; the sample has no bus.
-6. Fidelity: which native objects (hierarchy, multi-unit parts, simulation setup) must be
+4. Where bus, bus-entry, no-connect and junction markers appear; the sample has no bus.
+5. Fidelity: which native objects (hierarchy, multi-unit parts, simulation setup) must be
    refused or reported, mirroring the importer's refusal policy.
 
-## Proposed slice, once the questions are answered
+## What the exporter writes
 
-Engine function that turns the native schematic into rows with typed results and a report
-of omissions; storage writes the `.epru`/`.epro2`; the command is available through the
-same command set for GUI, CLI and MCP. Round-trip tests use synthetic fixtures and the
-reader in `crates/easyeda`.
+`pcbcraft_engine::easyeda_export::export_schematic` is read-only and deterministic (identifiers
+are hashes of stable names; tickets increase through the file). `archive` packs the rows with a
+`project2.json` into an `.epro2`. CLI: `pcbcraft-cli export-easyeda-schematic PROJECT
+DESTINATION` (`.epro2` or `.epru`; an existing file is never overwritten).
+
+- One `SCH` document and one `SCH_PAGE` per sheet, in project order, at 0.01 inch units with
+  the origin at the sheet's bottom-left corner.
+- One `SYMBOL` plus `DEVICE` per distinct library symbol, unit, quarter turns and mirror. The
+  drawing is baked into the placed pose, so components are written with rotation 0 and no mirror
+  and no EasyEDA rotation convention is relied on for symbols. Pins carry name, number and
+  type (`IN`, `OUT`, `BI`, `Undefined`).
+- `COMPONENT` rows with `Symbol`, `Device`, `Designator`, `Name` attributes; wires as a `WIRE`
+  group of `LINE` segments with an empty `NET` attribute (nets come from connectivity); net labels
+  as one shared net-port symbol with `Global Net Name`; free text as `TEXT`.
+- Refused whole: a sheet with no paper, buses or bus entries, hierarchical sheets or ports.
+- Reported and left out: sheet frame and title block, sheet drawings, junction dots, no-connect
+  markers, custom field layouts.
+
+## Not yet verified
+
+- That EasyEDA Pro opens the output: the format is inferred from saved files, and no EasyEDA
+  application was available to test.
+- Net-label rotation of 90 or 270 degrees (the sign convention for `COMPONENT` rotation).
+- Pin `Pin Type` strings other than `IN`, `OUT`, `BI` and `Undefined`.
+- `DEVICE` documents carry no footprint, so the PCB cannot be derived from the export.

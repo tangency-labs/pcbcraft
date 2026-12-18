@@ -16,6 +16,7 @@ pub mod clipboard_text;
 pub mod command_api;
 pub mod command_rank;
 pub mod command_search;
+pub mod easyeda_export;
 pub mod easyeda_import;
 pub mod edits;
 pub mod erc;
