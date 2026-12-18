@@ -43,6 +43,9 @@ and Cancel discards it.
 No electrical value, supplier property or manufacturing qualification is inferred.
 [`pcb.estimate_impedance`](impedance.md) reads the outer dielectric, copper and
 [solder mask](#solder-mask-entries) entries for an outer-layer microstrip estimate.
+The [read-only `pcb.calculate_impedance` interface](../capabilities/pcb.md) shares
+the [report envelope](impedance.md#report), not every estimate field, and can
+resolve inputs from pinned reports, but does not yet register a numeric solver.
 Other impedance calculations and manufacturing-profile/rule editors remain follow-up work.
 The standalone [fabrication profile document and codec](../formats/fabrication-profiles.md)
 are available. Attaching, adopting and pinning profiles on a board remain planned. See
@@ -153,9 +156,19 @@ Isola's published [I-Speed datasheet](https://www.isola-group.com/wp-content/upl
 reports Dk/Df at several frequencies and identifies measurement methods. This
 supports retaining the conditions alongside each value instead of storing one
 unqualified constant. The tests use original synthetic data, not that product's
-values. The model does not select reports, interpolate frequencies, combine
-different plies into an effective Dk or calculate impedance. Those operations
-need an explicit model and applicability checks.
+values. The material record does not select reports, interpolate frequencies or combine
+plies.
+
+To resolve Dk from the board stackup, `pcb.calculate_impedance` needs an explicit `selector`
+(report index or matching conditions). It does not interpolate or combine mixed plies into an
+effective Dk. For a coated surface signal, each cover value (height and Dk) comes from the
+request or that side's recorded solder mask. The result records each source. When reusing a
+confirmed `cross_section`, omit `selector`: the section already supplies Dk and any cover.
+A caller's model preference is recorded separately from the method's name and does not select
+a method.
+
+`pcb.estimate_impedance` uses a pinned material's Dk only when all of its Dk reports agree
+and takes one cover override for both values; see [impedance](impedance.md).
 
 ### Thermal and insulation reports
 

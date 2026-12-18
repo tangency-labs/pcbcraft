@@ -33,7 +33,7 @@ mod zones;
 const ZERO: Point = Point { x_nm: 0, y_nm: 0 };
 
 /// Maximum board input accepted by the reader.
-pub const MAX_TEXT_BYTES: usize = 32 << 20;
+pub use pcbcraft_kicad::board::MAX_BYTES as MAX_TEXT_BYTES;
 
 /// The first line of a refusal of a board.
 const BOARD_REFUSED: &str = "This KiCad board can't be imported exactly:";
@@ -52,6 +52,18 @@ pub fn import_with_settings(imported: Imported, text: &str, settings: Option<&se
     import_with_model_files(imported, text, settings, &mut |_| None)
 }
 
+/// Keep individual STEP imports within the footprint import budget.
+pub const MAX_STEP_BYTES: usize = crate::persistence::assets::MAX_ASSET_BYTES;
+
+/// Bound source reads during one import, including models on omitted footprints.
+pub const MAX_MODEL_SOURCE_BYTES: usize = 256 * 1024 * 1024;
+
+/// A source identity or an explicitly authorized STEP payload. Only the engine assigns package paths.
+pub enum ModelFile {
+    Reference(board::footprint_assets::Asset),
+    Step(Vec<u8>),
+}
+
 /// Import native file identities supplied by the storage caller's explicit source context.
 /// Unresolved model paths are preserved as provenance. Project text variables are
 /// supplied during schematic conversion. This stage applies the board defaults.
@@ -61,7 +73,28 @@ pub fn import_with_model_files(
     settings: Option<&serde_json::Value>,
     resolve_model: &mut dyn FnMut(&str) -> Option<board::footprint_assets::Asset>,
 ) -> Result<Imported, CommandError> {
-    convert(imported, text, settings, resolve_model, Pairing::Schematic)
+    import_with_assets(imported, text, settings, &mut |path| resolve_model(path).map(ModelFile::Reference))
+}
+
+/// Import a schematic's matching board with optional packaged footprint assets.
+pub fn import_with_assets(
+    imported: Imported,
+    text: &str,
+    settings: Option<&serde_json::Value>,
+    resolve_model: &mut dyn FnMut(&str) -> Option<ModelFile>,
+) -> Result<Imported, CommandError> {
+    import_with_progress(imported, text, settings, resolve_model, &mut |_| {})
+}
+
+/// Report model, footprint and routing work while converting a board.
+pub fn import_with_progress(
+    imported: Imported,
+    text: &str,
+    settings: Option<&serde_json::Value>,
+    resolve_model: &mut dyn FnMut(&str) -> Option<ModelFile>,
+    progress: &mut dyn FnMut(super::Progress),
+) -> Result<Imported, CommandError> {
+    convert(imported, text, settings, resolve_model, Pairing::Schematic, progress)
 }
 
 /// Import a routed board and its own electrical assignments without schematic components.
@@ -71,12 +104,31 @@ pub fn import_standalone(
     text: &str,
     resolve_model: &mut dyn FnMut(&str) -> Option<board::footprint_assets::Asset>,
 ) -> Result<Imported, CommandError> {
+    import_standalone_with_assets(name, text, &mut |path| resolve_model(path).map(ModelFile::Reference))
+}
+
+/// Import a standalone board with optional packaged footprint assets.
+pub fn import_standalone_with_assets(
+    name: &str,
+    text: &str,
+    resolve_model: &mut dyn FnMut(&str) -> Option<ModelFile>,
+) -> Result<Imported, CommandError> {
+    import_standalone_with_progress(name, text, resolve_model, &mut |_| {})
+}
+
+/// Report model, footprint and routing work while converting a board.
+pub fn import_standalone_with_progress(
+    name: &str,
+    text: &str,
+    resolve_model: &mut dyn FnMut(&str) -> Option<ModelFile>,
+    progress: &mut dyn FnMut(super::Progress),
+) -> Result<Imported, CommandError> {
     let _ids = crate::id_entropy::SeededScope::new(&[b"kicad-standalone-board", name.as_bytes(), text.as_bytes()]);
     let mut session = crate::Session::default();
     let name = super::symbols::clip(name, 200).unwrap_or_else(|| "Imported".into());
     session.apply("project.new", &serde_json::json!({"name":name}))?;
     let project = session.snapshot().ok_or_else(|| CommandError::NotFound("imported project is missing".into()))?;
-    convert(Imported { project, report: Default::default() }, text, None, resolve_model, Pairing::Standalone)
+    convert(Imported { project, report: Default::default() }, text, None, resolve_model, Pairing::Standalone, progress)
 }
 
 /// Whether a KiCad model locator starts with KiCad's 3D model directory variable:
@@ -85,11 +137,14 @@ pub fn import_standalone(
 /// the report counts them apart from other unresolved model files (#1190). Other variables,
 /// including `${KIPRJMOD}`, and locators without the trailing separator do not match.
 fn uses_kicad_model_directory(path: &str) -> bool {
-    let Some((variable, rest)) = path.strip_prefix("${").and_then(|path| path.split_once('}')) else {
-        return false;
-    };
-    let version = variable.strip_prefix("KICAD").and_then(|variable| variable.strip_suffix("_3DMODEL_DIR"));
-    version.is_some_and(|version| version.bytes().all(|byte| byte.is_ascii_digit())) && rest.starts_with(['/', '\\'])
+    stock_model_path(path).is_some()
+}
+
+/// Split only stock model directory variables, leaving the relative path for the host to validate.
+pub fn stock_model_path(path: &str) -> Option<(&str, &str)> {
+    let (variable, rest) = path.strip_prefix("${")?.split_once('}')?;
+    let version = variable.strip_prefix("KICAD")?.strip_suffix("_3DMODEL_DIR")?;
+    version.bytes().all(|byte| byte.is_ascii_digit()).then_some((variable, rest.strip_prefix(['/', '\\'])?))
 }
 
 /// Check a board whose schematic was refused, so the same attempt names the board's own
@@ -108,7 +163,7 @@ pub fn check_alone(text: &str) -> String {
         let mut session = crate::Session::default();
         session.apply("project.new", &serde_json::json!({"name":"Imported"}))?;
         let project = session.snapshot().ok_or_else(|| CommandError::NotFound("imported project is missing".into()))?;
-        convert(Imported { project, report: Default::default() }, text, None, &mut |_| None, Pairing::PartsUnknown)
+        convert(Imported { project, report: Default::default() }, text, None, &mut |_| None, Pairing::PartsUnknown, &mut |_| {})
     })();
     match checked {
         Ok(_) => CHECKED_ALONE.to_owned(),
@@ -189,13 +244,36 @@ fn setup_seed(copper: &[String], stackup: &source::Stackup, adhesive: bool) -> V
 /// Resolve every distinct model path once, in source order, keyed by path. The sorted map is
 /// both the lookup for conversion and the deterministic seed input for the resolved metadata.
 fn resolve_models(
+    payloads: &mut crate::persistence::assets::Payloads,
     footprints: &[source::Footprint],
-    resolve_model: &mut dyn FnMut(&str) -> Option<board::footprint_assets::Asset>,
+    resolve_model: &mut dyn FnMut(&str) -> Option<ModelFile>,
+    progress: &mut dyn FnMut(super::Progress),
 ) -> BTreeMap<String, Option<board::footprint_assets::Asset>> {
+    // Bound untrusted resolver output separately from the retained project budget.
+    let mut remaining = MAX_MODEL_SOURCE_BYTES;
     let mut models = BTreeMap::new();
-    for model in footprints.iter().flat_map(|footprint| &footprint.models) {
+    let total = footprints.iter().map(|footprint| footprint.models.len()).sum();
+    for (done, model) in footprints.iter().flat_map(|footprint| &footprint.models).enumerate() {
+        progress(super::Progress::Models(done, total));
         if !models.contains_key(&model.path) {
-            models.insert(model.path.clone(), resolve_model(&model.path));
+            let asset = resolve_model(&model.path).and_then(|file| match file {
+                ModelFile::Reference(asset) => Some(asset),
+                ModelFile::Step(bytes) => {
+                    use board::footprint_assets::{Asset, MediaType, Storage};
+                    use sha2::{Digest, Sha256};
+                    if bytes.is_empty() || bytes.len() > MAX_STEP_BYTES {
+                        return None;
+                    }
+                    let sha256 = format!("{:x}", Sha256::digest(&bytes));
+                    let path = crate::persistence::assets::model_asset_path(&sha256);
+                    if let std::collections::btree_map::Entry::Vacant(slot) = payloads.entry(path.clone()) {
+                        remaining = remaining.checked_sub(bytes.len())?;
+                        slot.insert(bytes.into());
+                    }
+                    Some(Asset { id: format!("step-{}", &sha256[..32]), path, sha256, storage: Storage::Packaged, media_type: MediaType::Step })
+                }
+            });
+            models.insert(model.path.clone(), asset);
         }
     }
     models
@@ -236,8 +314,9 @@ fn convert(
     mut imported: Imported,
     text: &str,
     settings: Option<&serde_json::Value>,
-    resolve_model: &mut dyn FnMut(&str) -> Option<board::footprint_assets::Asset>,
+    resolve_model: &mut dyn FnMut(&str) -> Option<ModelFile>,
     pairing: Pairing,
+    progress: &mut dyn FnMut(super::Progress),
 ) -> Result<Imported, CommandError> {
     let standalone = pairing == Pairing::Standalone;
     let parts_unknown = pairing == Pairing::PartsUnknown;
@@ -247,7 +326,8 @@ fn convert(
     for reason in &source.refused {
         refusals.add(reason.clone());
     }
-    let models = resolve_models(&source.footprints, resolve_model);
+    let mut model_payloads = BTreeMap::new();
+    let models = resolve_models(&mut model_payloads, &source.footprints, resolve_model, progress);
     let models_seed = serde_json::to_vec(&models).map_err(|error| CommandError::Unavailable(format!("model metadata: {error}")))?;
     let _ids = crate::id_entropy::SeededScope::new(&[
         b"kicad-board",
@@ -328,13 +408,15 @@ fn convert(
     let mut footprint_silk = Vec::new();
     let complete = source.footprints.iter().map(|footprint| (footprint, false));
     let incomplete = source.incomplete_footprints.iter().map(|footprint| (footprint, true));
-    for (footprint, diagnostic_only) in complete.chain(incomplete) {
+    let total = complete.len() + incomplete.len();
+    for (done, (footprint, diagnostic_only)) in complete.chain(incomplete).enumerate() {
+        progress(super::Progress::Footprints(done, total));
         let decorative = drawings_only(footprint);
         // What a drawings-only footprint left out entirely must not leave behind: its user
         // layers, filled silkscreen, reference images, identity or notes. Its definition and
         // placement are only added once nothing else can fail.
         let saved = decorative.then(|| {
-            let payloads = (!footprint.images.is_empty()).then(|| asset_payloads.clone());
+            let payloads = (!footprint.images.is_empty() || !footprint.models.is_empty()).then(|| asset_payloads.clone());
             (board.setup.clone(), footprint_silk.len(), payloads, next, imported.report.clone())
         });
         let mut owned = false;
@@ -442,16 +524,6 @@ fn convert(
                 assembly_label: None,
                 courtyard_required: false,
             };
-            if !diagnostic_only {
-                let unresolved = definition.imported_body_models.iter().filter(|model| model.asset.is_none());
-                let (directory, other): (Vec<_>, Vec<_>) =
-                    unresolved.partition(|model| model.source_path.as_deref().is_some_and(uses_kicad_model_directory));
-                imported.report.add(
-                    "footprint model references through a KiCad 3D model directory variable retained without resolving model files",
-                    directory.len(),
-                );
-                imported.report.add("footprint model references retained without resolving model files", other.len());
-            }
             let mut mapping = BTreeMap::<String, Vec<String>>::new();
             let mut unconnected = Vec::new();
             let mut used: BTreeSet<_> = footprint.pads.iter().filter_map(|pad| PinNumber::new(&pad.number).map(|_| pad.number.clone())).collect();
@@ -537,7 +609,12 @@ fn convert(
                             if !machining.is_empty() {
                                 imported.report.note("post-machined non-plated holes retained; clearance and fabrication require machining support");
                             }
-                            definition.non_plated_holes.push(CircularNpth { center: anchor, diameter_nm: drill.size_nm[0], machining });
+                            definition.non_plated_holes.push(CircularNpth {
+                                center: anchor,
+                                diameter_nm: drill.size_nm[0],
+                                machining,
+                                finished_hole: None,
+                            });
                         }
                         return Ok(());
                     }
@@ -745,6 +822,36 @@ fn convert(
                 ));
                 return Ok(());
             }
+            definition.assets.retain(|asset| {
+                let Some(bytes) = model_payloads.get(&asset.path) else { return true };
+                if crate::persistence::assets::insert_model(&mut asset_payloads, &asset.sha256, bytes.clone()).is_ok() {
+                    return true;
+                }
+                for body in &mut definition.imported_body_models {
+                    if body.asset.as_ref() == Some(&asset.id) {
+                        body.asset = None;
+                    }
+                }
+                false
+            });
+            if !diagnostic_only {
+                imported.report.add(
+                    "footprint models resolved through a KiCad 3D model directory",
+                    definition
+                        .imported_body_models
+                        .iter()
+                        .filter(|body| body.asset.is_some() && body.source_path.as_deref().is_some_and(uses_kicad_model_directory))
+                        .count(),
+                );
+                let unresolved = definition.imported_body_models.iter().filter(|model| model.asset.is_none());
+                let (directory, other): (Vec<_>, Vec<_>) =
+                    unresolved.partition(|model| model.source_path.as_deref().is_some_and(uses_kicad_model_directory));
+                imported.report.add(
+                    "footprint model references through a KiCad 3D model directory variable retained without resolving model files",
+                    directory.len(),
+                );
+                imported.report.add("footprint model references retained without resolving model files", other.len());
+            }
             // A visible source Reference is the footprint's default print, so a library fork keeps
             // "Generate silkscreen reference". Its offset centres the default-style preview on the
             // source ink, and the placement keeps the rest so the board ink stays; a hidden one stays
@@ -783,7 +890,8 @@ fn convert(
                 }
                 placed_reference_offset = (placed != board::DEFAULT_REFERENCE_OFFSET).then_some(placed);
             }
-            definition.format = definition::write_format(&definition.artwork, &definition.rule_areas).into();
+            definition.format =
+                definition::write_format(&definition.pads, &definition.non_plated_holes, &definition.artwork, &definition.rule_areas).into();
             definition.validate().map_err(error)?;
             let mapping = mapping.into_iter().map(|(pin, pads)| (pin, PadIds::from(pads))).collect();
             if let Some((_, part)) = owner {
@@ -884,8 +992,10 @@ fn convert(
         &mut refusals,
         source.refused_routes,
         &mut record_ids,
+        progress,
     );
     record(&mut refusals, routed)?;
+    progress(super::Progress::Zones);
     let complete_keepouts = match zones::import_pour_keepouts(&mut project, &source.pour_keepouts, &copper, &mut imported.report) {
         Ok(count) => count,
         Err(error @ CommandError::CapExceeded(_)) => return Err(error),
@@ -1886,6 +1996,7 @@ fn convert_pad(
         opposite_copper: None,
         pad_stack: (stack != PadStack::default()).then(|| Box::new(stack)),
         process: convert_pad_process(pad.pad_process, bottom, version),
+        finished_hole: None,
     };
     if !native.valid() {
         return Err("land geometry or finished hole cannot be represented exactly".into());
@@ -2391,6 +2502,84 @@ mod tests {
         assert_eq!(original, pins(ROUTED_BOARD).1);
         for (before, after) in original.iter().zip(&edited) {
             assert_ne!(before.0, after.0, "a changed board must not reuse the library pin {before:?}");
+        }
+    }
+
+    #[test]
+    fn packaged_models_follow_retained_footprints_without_binding_a_library_part() {
+        use crate::persistence::{decode_documents, encode_documents};
+        let source = r#"(kicad_pcb (version 20260206)
+            (footprint "Demo:Empty" (layer "F.Cu") (at 5 5) (attr board_only) (property "Reference" "H1")
+                (model "1.step") (model "2.step") (model "3.step"))
+            (footprint "Demo:Body" (layer "F.Cu") (at 10 10) (attr board_only) (property "Reference" "H2")
+              (pad "1" smd circle (at 0 0) (size 0.4 0.4) (layers "F.Cu"))
+              (model "4.step")))"#;
+        let project = import_standalone_with_assets("Body", source, &mut |path| {
+            let bytes = if path == "4.step" { b"ISO-10303-21; body".to_vec() } else { vec![path.as_bytes()[0]; MAX_STEP_BYTES] };
+            Some(ModelFile::Step(bytes))
+        })
+        .unwrap()
+        .project;
+        assert_eq!(project.asset_payloads.len(), 1);
+        assert_eq!(project.placed_models().len(), 1);
+        let mut session = crate::Session::default();
+        session.open_snapshot(project.clone());
+        let report = session.inspect_model_states(&json!({})).unwrap();
+        assert_eq!(report["model_states"]["footprints"][0]["state"], "unbound");
+        for mode in ["embed", "link"] {
+            session.apply("project.set_model_storage", &json!({"expected_revision":session.revision(),"default":mode})).unwrap();
+            assert_eq!(session.snapshot().unwrap().placed_models().len(), 1);
+        }
+        let path = project.asset_payloads.keys().next().unwrap().clone();
+        let mut docs = encode_documents(project.clone()).unwrap();
+        assert!(docs.contains_key(&path));
+        docs.insert(path.clone(), b"altered".to_vec());
+        for _ in 0..2 {
+            let recovered = decode_documents(&docs).unwrap();
+            assert_eq!(recovered.board.footprints().len(), 1);
+            assert!(recovered.placed_models().is_empty());
+            assert!(!encode_documents(recovered).unwrap().contains_key(&path));
+            docs.remove(&path);
+        }
+        let mut orphan = (*project).clone();
+        Arc::make_mut(&mut orphan.board).definitions.values_mut().for_each(|fp| {
+            let fp = Arc::make_mut(fp);
+            fp.imported_body_models.clear();
+            fp.assets.clear();
+        });
+        assert!(!encode_documents(Arc::new(orphan)).unwrap().contains_key(&path));
+    }
+
+    #[test]
+    fn clipboard_carries_embedded_step_into_another_project() {
+        use crate::{
+            clipboard::{Fragment, PASTE},
+            selection::Selection,
+        };
+        let source = MECHANICAL_BOARD.replace(r#"(property "Reference" "R1")"#, r#"(property "Reference" "R1") (model "body.step")"#);
+        let schematic = super::super::import(MECHANICAL_SCHEMATIC, "Source").unwrap();
+        let project = import_with_assets(schematic, &source, None, &mut |_| Some(ModelFile::Step(b"ISO-10303-21; body".to_vec()))).unwrap().project;
+        assert_eq!(project.asset_payloads.len(), 1);
+        let items = Selection { symbols: project.symbols().iter().map(|s| s.id()).collect(), ..Default::default() };
+        let text = Fragment::capture(&project, &items).unwrap().to_text().unwrap();
+        let mut target = crate::Session::default();
+        target.apply("project.new", &json!({"name":"Destination"})).unwrap();
+        for x in [0, 100_000_000] {
+            target.apply(PASTE, &json!({"text":text,"x_nm":x,"y_nm":0,"expected_revision":target.revision()})).unwrap();
+            assert_eq!(target.project().unwrap().asset_payloads, project.asset_payloads);
+            let inventory = crate::library::sources::inventory::Inventory::for_browser(target.project().unwrap()).unwrap();
+            let parts: Vec<_> = inventory.entries().filter(|e| e.item.part().is_some()).collect();
+            assert_eq!(parts.len(), 1);
+            let part = parts[0];
+            assert_eq!(inventory.project_collection(&part.item.key.library), "KiCad import");
+            assert_eq!(part.used_by.len(), if x == 0 { 1 } else { 2 });
+            let details = inventory.imported_part(&part.item.key).unwrap();
+            assert_eq!(details.models.len(), 1);
+            let resolved = inventory.resolve_part(&part.item.part().unwrap().reference()).unwrap();
+            assert_eq!(resolved.definition.packages["package"].mapping.len(), 2);
+            assert!(resolved.symbol.is_some());
+            assert_eq!(resolved.footprints.len(), 1);
+            assert_eq!(inventory.entries().filter(|e| e.item.model().is_some()).count(), 1);
         }
     }
 
@@ -4775,7 +4964,12 @@ mod tests {
         assert_eq!(mounting.rotation, 90);
         assert_eq!(
             mounting.non_plated_holes,
-            [CircularNpth { center: Point { x_nm: 21_000_000, y_nm: 27_000_000 }, diameter_nm: 2_000_000, machining: Vec::new() }]
+            [CircularNpth {
+                center: Point { x_nm: 21_000_000, y_nm: 27_000_000 },
+                diameter_nm: 2_000_000,
+                machining: Vec::new(),
+                finished_hole: None
+            }]
         );
         assert_eq!(fiducial.pads.len(), 1);
         assert!(fiducial.pads[0].net.is_none());
