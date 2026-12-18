@@ -234,9 +234,22 @@ impl State {
             return Rect::NOTHING;
         }
         let fill_state = self.refresh(view, revision, appearance);
-        if enabled && !self.collapsed && !self.rows.is_empty() && !ui.ctx().egui_wants_keyboard_input() && !egui::Popup::is_any_open(ui.ctx()) {
+        self.show_card(ui, area, view_id, &fill_state, enabled)
+    }
+
+    fn show_card(&mut self, ui: &mut Ui, area: Rect, view_id: ViewId, fill_state: &FillState, enabled: bool) -> Rect {
+        let row_id = |key: PourKey| Id::unique(("pour_inspector_row", view_id.0, key.zone, key.layer));
+        let focused = ui.memory(|memory| memory.focused());
+        let row_focused = focused.is_some_and(|id| self.rows.iter().any(|row| row_id(row.key) == id));
+        let mut stepped = false;
+        if enabled
+            && !self.collapsed
+            && !self.rows.is_empty()
+            && (row_focused || !ui.ctx().egui_wants_keyboard_input())
+            && !egui::Popup::is_any_open(ui.ctx())
+        {
             for forward in ui.input_mut(consume_vertical_steps) {
-                self.step(forward);
+                stepped |= self.step(forward);
             }
         }
 
@@ -260,7 +273,7 @@ impl State {
                         if self.rows.is_empty() {
                             ui.label(shell::dim("No copper pours on this board."));
                         } else {
-                            match &fill_state {
+                            match fill_state {
                                 FillState::Ready => {}
                                 FillState::Pending => {
                                     ui.label(shell::dim("Copper fill pending — metrics will update when fill finishes."));
@@ -285,7 +298,7 @@ impl State {
                                 let handle = format!("{scope}:row:{}:{}", row.key.zone, row.key.layer);
                                 let response = chrome::row(
                                     ui,
-                                    Id::unique(("pour_inspector_row", view_id.0, row.key.zone, row.key.layer)),
+                                    row_id(row.key),
                                     &chrome::Row {
                                         net: &row.net,
                                         layer: &row.layer,
@@ -299,6 +312,16 @@ impl State {
                                     &accessible,
                                     Some(&handle),
                                 );
+                                if highlighted && stepped {
+                                    response.scroll_to_me(None);
+                                    if row_focused {
+                                        response.request_focus();
+                                    }
+                                }
+                                if response.has_focus() {
+                                    let filter = egui::EventFilter { vertical_arrows: true, ..Default::default() };
+                                    ui.memory_mut(|memory| memory.set_focus_lock_filter(response.id, filter));
+                                }
                                 if response.clicked() {
                                     clicked_row = Some(row.key);
                                 }
@@ -403,6 +426,58 @@ pub(crate) mod tests {
             coverage_percent: Some(100.0),
             stitching_vias: Some(0),
         }
+    }
+
+    fn inspector_card() -> Harness<'static, State> {
+        let state = State { open: true, rows: (1..=30).map(dummy_row).collect(), ..Default::default() };
+        Harness::builder().with_context_setup(pcbcraft_chrome::install).with_max_steps(64).with_size(egui::vec2(600.0, 300.0)).build_ui_state(
+            |ui, state: &mut State| {
+                let area = ui.available_rect_before_wrap();
+                state.show_card(ui, area, ViewId(1), &FillState::Ready, true);
+            },
+            state,
+        )
+    }
+
+    #[test]
+    fn pour_inspector_tab_enter_then_down_advances_focused_row() {
+        let mut h = inspector_card();
+        h.run();
+        h.get_by_label_contains("Pour NET_1 on").focus();
+        h.run();
+        h.key_press(Key::Tab);
+        h.run();
+        assert!(h.get_by_label_contains("Pour NET_2 on").is_focused());
+        h.key_press(Key::Enter);
+        h.run();
+        assert_eq!(h.state().active_highlight(), Some(dummy_row(2).key));
+        h.key_press(Key::ArrowDown);
+        h.run();
+        assert_eq!(h.state().active_highlight(), Some(dummy_row(3).key));
+        assert!(h.get_by_label_contains("Pour NET_3 on").is_focused());
+
+        h.get_by_label("Close").focus();
+        h.run();
+        assert!(h.get_by_label("Close").is_focused());
+        h.key_press(Key::ArrowUp);
+        h.run();
+        assert_eq!(h.state().active_highlight(), Some(dummy_row(3).key));
+    }
+
+    #[test]
+    fn pour_inspector_reveals_last_row_once_on_up() {
+        let mut h = inspector_card();
+        h.run();
+        let last = "Pour NET_30 on";
+        assert!(h.get_by_label_contains(last).rect().top() > h.state().rect.bottom());
+        h.key_press(Key::ArrowUp);
+        h.run();
+        assert_eq!(h.state().active_highlight(), Some(dummy_row(30).key));
+        assert!(h.state().rect.contains(h.get_by_label_contains(last).rect().center()));
+        h.get_by_label_contains("Pour NET_1 on").scroll_to_me();
+        h.run();
+        assert!(h.get_by_label_contains(last).rect().top() > h.state().rect.bottom());
+        assert_eq!(h.state().active_highlight(), Some(dummy_row(30).key));
     }
 
     /// Stepping covers empty, single-row, multi-row, None-start, wrap-around and stale keys.
