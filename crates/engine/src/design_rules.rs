@@ -23,14 +23,43 @@ pub const REMOVE: &str = "rules.remove";
 /// Read the project's rules without changing history.
 pub const INSPECT: &str = "rules.inspect";
 
+/// Decode a record only from a JSON object; derived Serde struct decoders also accept positional arrays.
+fn object<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> Result<T, D::Error> {
+    struct MapOnly<T>(std::marker::PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for MapOnly<T> {
+        type Value = T;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("an object")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+            T::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+        }
+    }
+    deserializer.deserialize_map(MapOnly(std::marker::PhantomData))
+}
+
 /// Whether a rule takes part in checking while editing and in a full design check.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct Enabled {
     /// Checked while editing.
     pub live: bool,
     /// Checked by a full design check.
     pub full: bool,
+}
+
+impl<'de> Deserialize<'de> for Enabled {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Raw {
+            live: bool,
+            full: bool,
+        }
+        let Raw { live, full } = object(deserializer)?;
+        Ok(Self { live, full })
+    }
 }
 
 /// The most ids one scope term may list.
@@ -39,15 +68,29 @@ pub const MAX_SCOPE_IDS: usize = 256;
 /// The objects a rule applies to: the AND of its present terms; each term is an OR of its ids. An
 /// empty scope is the whole project. Later terms (layers, nets, part groups, regions) are added
 /// as further optional fields.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Scope {
     /// Objects on any of these boards, as ascending board UUIDs.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub boards: Option<Vec<Uuid>>,
     /// Objects whose net belongs to any of these net classes, as ascending class UUIDs.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub net_classes: Option<Vec<Uuid>>,
+}
+
+impl<'de> Deserialize<'de> for Scope {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Raw {
+            #[serde(default, deserialize_with = "crate::persistence::present")]
+            boards: Option<Vec<Uuid>>,
+            #[serde(default, deserialize_with = "crate::persistence::present")]
+            net_classes: Option<Vec<Uuid>>,
+        }
+        let Raw { boards, net_classes } = object(deserializer)?;
+        Ok(Self { boards, net_classes })
+    }
 }
 
 /// How narrowly a scope selects objects, from least to most specific.
@@ -91,19 +134,29 @@ impl Scope {
         }
     }
 
-    /// A present term is nonempty, bounded, ascending without repeats and names existing objects.
-    fn validate(&self, project: &Project) -> Result<(), String> {
+    /// A present term is nonempty, bounded and ascending without repeats.
+    fn validate_shape(&self) -> Result<(), String> {
         if let Some(boards) = &self.boards {
             check_ids("board", boards)?;
-            if let Some(missing) = boards.iter().find(|board| !project.boards().any(|view| view.target.board == **board)) {
-                return Err(format!("Rule scope names an unknown board {missing}."));
-            }
         }
         if let Some(classes) = &self.net_classes {
             check_ids("net-class", classes)?;
-            if let Some(missing) = classes.iter().find(|class| project.net_classes().get(**class).is_none()) {
-                return Err(format!("Rule scope names an unknown net class {missing}."));
-            }
+        }
+        Ok(())
+    }
+
+    /// A present term is nonempty, bounded, ascending without repeats and names existing objects.
+    fn validate(&self, project: &Project) -> Result<(), String> {
+        self.validate_shape()?;
+        if let Some(boards) = &self.boards
+            && let Some(missing) = boards.iter().find(|board| !project.boards().any(|view| view.target.board == **board))
+        {
+            return Err(format!("Rule scope names an unknown board {missing}."));
+        }
+        if let Some(classes) = &self.net_classes
+            && let Some(missing) = classes.iter().find(|class| project.net_classes().get(**class).is_none())
+        {
+            return Err(format!("Rule scope names an unknown net class {missing}."));
         }
         Ok(())
     }
@@ -121,8 +174,7 @@ fn check_ids(noun: &str, ids: &[Uuid]) -> Result<(), String> {
 }
 
 /// The authored fields of a rule, as given to create and update.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Draft {
     /// Display name; identity is the rule UUID, so names need not be unique.
     pub name: String,
@@ -138,9 +190,37 @@ pub struct Draft {
     pub enabled: Enabled,
 }
 
+impl<'de> Deserialize<'de> for Draft {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Raw {
+            name: String,
+            kind: Property,
+            scope: Scope,
+            value_nm: i64,
+            priority: u32,
+            enabled: Enabled,
+        }
+        let Raw { name, kind, scope, value_nm, priority, enabled } = object(deserializer)?;
+        Ok(Self { name, kind, scope, value_nm, priority, enabled })
+    }
+}
+
+impl Draft {
+    /// Validate fields that do not depend on the open project's board and class catalogs.
+    fn validate_fields(&self) -> Result<(), String> {
+        crate::named_catalog::validate_name("design rule", &self.name)?;
+        let (min, max) = self.kind.range();
+        if !(min..=max).contains(&self.value_nm) {
+            return Err(format!("{} rule value must be integer nanometres from {min} to {max}.", self.kind.as_str()));
+        }
+        self.scope.validate_shape()
+    }
+}
+
 /// One saved rule.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Rule {
     /// Stable identity, kept across every edit.
     pub id: Uuid,
@@ -158,6 +238,25 @@ pub struct Rule {
     pub priority: u32,
     /// Live and full-check enabling.
     pub enabled: Enabled,
+}
+
+impl<'de> Deserialize<'de> for Rule {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Raw {
+            id: Uuid,
+            revision: u32,
+            name: String,
+            kind: Property,
+            scope: Scope,
+            value_nm: i64,
+            priority: u32,
+            enabled: Enabled,
+        }
+        let Raw { id, revision, name, kind, scope, value_nm, priority, enabled } = object(deserializer)?;
+        Ok(Self { id, revision, name, kind, scope, value_nm, priority, enabled })
+    }
 }
 
 impl Rule {
@@ -202,13 +301,25 @@ impl Rule {
 }
 
 /// The saved `design_rules` record of a project. A project without rules omits it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Record {
     /// Supported vocabulary, currently `pcbcraft-design-rules/1`.
     pub format: String,
     /// Rules in ascending identity order.
     pub rules: Vec<Arc<Rule>>,
+}
+
+impl<'de> Deserialize<'de> for Record {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Raw {
+            format: String,
+            rules: Vec<Arc<Rule>>,
+        }
+        let Raw { format, rules } = object(deserializer)?;
+        Ok(Self { format, rules })
+    }
 }
 
 /// Validate a complete rule list against the project's catalogs before it is saved or published.
@@ -247,27 +358,48 @@ pub fn referencing(project: &Project, class: Uuid) -> Vec<Uuid> {
     project.design_rules.iter().filter(|rule| rule.scope.names_class(class)).map(|rule| rule.id).collect()
 }
 
+/// A scope term lists 1 to [`MAX_SCOPE_IDS`] unique UUIDs.
+fn scope_set_schema() -> Value {
+    json!({"type":"array","minItems":1,"maxItems":MAX_SCOPE_IDS,"uniqueItems":true,"items":{"type":"string","format":"uuid"}})
+}
+
 /// The command-catalog schema of a draft, with the same bounds as native validation.
 pub(crate) fn draft_schema() -> Value {
     let kinds: Vec<_> = Property::ALL.iter().map(|property| property.as_str()).collect();
+    let min_value = Property::ALL.iter().map(|property| property.range().0).min().unwrap_or(0);
+    let max_value = Property::ALL.iter().map(|property| property.range().1).max().unwrap_or(0);
+    let kind_ranges: Vec<_> = Property::ALL
+        .iter()
+        .map(|property| {
+            let (min, max) = property.range();
+            json!({
+                "if":{"required":["kind"],"properties":{"kind":{"const":property.as_str()}}},
+                "then":{"properties":{"value_nm":{"minimum":min,"maximum":max}}}
+            })
+        })
+        .collect();
     json!({
         "type":"object",
         "properties":{
             "name":{"type":"string","minLength":1,"maxLength":200},
             "kind":{"type":"string","enum":kinds},
-            "scope":{"type":"object","properties":{"boards":crate::net_classes::set_schema(),"net_classes":crate::net_classes::set_schema()},"additionalProperties":false},
-            "value_nm":{"type":"integer"},
+            "scope":{"type":"object","properties":{"boards":scope_set_schema(),"net_classes":scope_set_schema()},"additionalProperties":false},
+            "value_nm":{"type":"integer","minimum":min_value,"maximum":max_value},
             "priority":{"type":"integer","minimum":0,"maximum":u32::MAX},
             "enabled":{"type":"object","properties":{"live":{"type":"boolean"},"full":{"type":"boolean"}},"required":["live","full"],"additionalProperties":false}
         },
         "required":["name","kind","scope","value_nm","priority","enabled"],
-        "additionalProperties":false
+        "additionalProperties":false,
+        "allOf":kind_ranges
     })
 }
 
-/// Parse a draft parameter without catalog checks, which need the open project.
+/// Parse and validate a draft parameter without catalog checks, which need the open project.
 pub(crate) fn parse_draft(value: &Value) -> Result<Draft, String> {
-    serde_json::from_value(value.clone()).map_err(|error| error.to_string())
+    let mut draft: Draft = serde_json::from_value(value.clone()).map_err(|error| error.to_string())?;
+    draft.scope.normalize();
+    draft.validate_fields()?;
+    Ok(draft)
 }
 
 impl Project {
@@ -288,11 +420,7 @@ impl Session {
         let rule_id = || -> Result<Uuid, CommandError> {
             serde_json::from_value(params["rule"].clone()).map_err(|error| CommandError::InvalidParams(error.to_string()))
         };
-        let draft = || -> Result<Draft, CommandError> {
-            let mut draft = parse_draft(&params["definition"]).map_err(CommandError::InvalidParams)?;
-            draft.scope.normalize();
-            Ok(draft)
-        };
+        let draft = || -> Result<Draft, CommandError> { parse_draft(&params["definition"]).map_err(CommandError::InvalidParams) };
         match command {
             CREATE => {
                 if rules.len() >= MAX_RULES {
