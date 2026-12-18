@@ -467,6 +467,22 @@ impl PcbApp {
                     if let Some(pairing) = pairing {
                         built.extend(Self::hierarchy_pairing_rows(pairing));
                     }
+                    if let Some(check) = ran_report.undriven_input() {
+                        built.extend(check.findings.iter().map(|finding| {
+                            let label = finding.net_name.clone();
+                            let summary = format!("{label} · No driver for {} input pin(s) (warning)", finding.total_receivers);
+                            let positions = finding.receivers.iter().flat_map(|pin| &pin.appearances).map(Navigation::from).collect();
+                            Row { target: None, label, summary, positions, issue: Some(finding.rule) }
+                        }));
+                    }
+                    if let Some(check) = ran_report.multiply_driven() {
+                        built.extend(check.findings.iter().map(|finding| {
+                            let label = finding.net_name.clone();
+                            let summary = format!("{label} · {} conflicting drivers ({})", finding.total_drivers, finding.severity.as_str());
+                            let positions = finding.drivers.iter().flat_map(|pin| &pin.appearances).map(Navigation::from).collect();
+                            Row { target: None, label, summary, positions, issue: Some(finding.rule) }
+                        }));
+                    }
                     inspection.cached = Some(CachedRows { report: Arc::clone(ran_report), project: snapshot.clone(), rows: built });
                     #[cfg(test)]
                     {
@@ -520,7 +536,9 @@ impl PcbApp {
                 let shown_findings = no_connect.map_or(0, |report| report.findings.len() + report.wire_findings.len())
                     + ran.bus().map_or(0, |report| report.findings.len().min(BUS_ROWS))
                     + pairing.map_or(0, |report| report.findings.len())
-                    + conflicts.map_or(0, |report| report.findings.len());
+                    + conflicts.map_or(0, |report| report.findings.len())
+                    + ran.multiply_driven().map_or(0, |report| report.findings.len())
+                    + ran.undriven_input().map_or(0, |report| report.findings.len());
                 ui.label(format!("Showing {shown_markers} marker records and {shown_findings} findings."));
             }
             let count = rows.len();

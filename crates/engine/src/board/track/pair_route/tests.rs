@@ -774,6 +774,21 @@ fn refuses_a_track_inside_its_net_class_edge_clearance() {
     assert_eq!(f.s.revision(), revision);
 }
 
+/// Straightening leaves both nets of a pair as routed and names the reason.
+#[test]
+fn straightening_leaves_a_differential_pair_alone() {
+    let mut f = fixture();
+    let params = request(&f, &[p(7 * MM, 6 * MM), p(12 * MM, 6 * MM), p(14 * MM, 8 * MM), p(20 * MM, 8 * MM)]);
+    route(&mut f.s, params).unwrap();
+    let tracks: Vec<Uuid> = view(&f.s).tracks().iter().map(|track| track.id).collect();
+    let revision = f.s.revision();
+    let params = json!({"tracks":tracks,"expected_revision":revision});
+    let reply = f.s.execute(crate::STRAIGHTEN_TRACKS, &params).unwrap();
+    let report = &reply["straighten_tracks"];
+    assert_eq!((&report["changed"], f.s.revision()), (&json!(false), revision));
+    assert_eq!(report["skipped"], json!([{"reason":"differential_pair","tracks":tracks}]));
+}
+
 /// A route can turn straight back at a via pair and run back on the other layer: each track
 /// leaves its via on the same side as it came, so it runs under its own track, and the tracks
 /// never cross. Turning back without a via pair is still refused.

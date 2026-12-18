@@ -147,6 +147,14 @@ fn coincident_markers_join_each_other_and_indexed_wire_contacts() {
     check(s.project().unwrap(), false, false);
     apply(&mut s, DRAW_WIRE, json!({"from":{"x_nm":-5*G,"y_nm":0},"to":{"x_nm":5*G,"y_nm":0},"bends":[]}));
     check(s.project().unwrap(), true, false);
+    // A paste trial can isolate just one of the two coincident markers from the host wire.
+    let project = s.project().unwrap();
+    let isolated = WireEndpoint::NetLabel(project.net_labels()[1].id);
+    let host = WireEndpoint::NetLabel(project.net_labels()[0].id);
+    let graph = project.topology_with_contacts(None, |a, b| a != isolated && b != isolated);
+    let wire_net = graph.net_index_for_endpoint(project.wires()[0].endpoints()[0]).unwrap();
+    assert_eq!(graph.net_index_for_endpoint(host), Some(wire_net));
+    assert_ne!(graph.net_index_for_endpoint(isolated).unwrap(), wire_net);
     apply(&mut s, DRAW_WIRE, json!({"from":{"x_nm":0,"y_nm":-2*G},"to":{"x_nm":0,"y_nm":8*G},"bends":[]}));
     check(s.project().unwrap(), true, true);
 }
@@ -505,8 +513,8 @@ fn project_name_variables_reconcile_after_rename_and_save_as() {
     assert_eq!(s.project().unwrap().electrical_connectivity().net_for(a).unwrap(), &[a, b]);
 }
 
-/// A background save can adopt the filename at the same revision. Only a change to electrical
-/// names invalidates an ERC report produced after the save started.
+/// Only a change to electrical names advances the revision and invalidates an ERC report
+/// produced after the save started.
 #[test]
 fn save_name_adoption_invalidates_only_changed_electrical_erc() {
     for variable in [false, true] {
@@ -520,7 +528,7 @@ fn save_name_adoption_invalidates_only_changed_electrical_erc() {
         s.run_erc().unwrap();
         let revision = s.revision();
         assert!(s.adopt_saved_name(&original, &saved));
-        assert_eq!(s.revision(), revision);
+        assert_eq!(s.revision(), revision + u64::from(variable));
         assert_eq!(s.erc_report().is_none(), variable);
     }
 }

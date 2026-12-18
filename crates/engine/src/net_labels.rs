@@ -301,6 +301,23 @@ impl Project {
     /// names and hierarchy joined across sheets. The net registry is not an input, so the result
     /// stays valid when only the registry changes.
     pub(crate) fn build_net_topology(&self, source_page: Option<(usize, usize)>) -> Connectivity {
+        self.build_topology(source_page, None)
+    }
+
+    /// Placement trials must filter individual contacts, even at coincident markers.
+    pub(crate) fn topology_with_contacts(
+        &self,
+        source_page: Option<(usize, usize)>,
+        mut include: impl FnMut(WireEndpoint, WireEndpoint) -> bool,
+    ) -> Connectivity {
+        self.build_topology(source_page, Some(&mut include))
+    }
+
+    fn build_topology(
+        &self,
+        source_page: Option<(usize, usize)>,
+        mut filter: Option<&mut dyn FnMut(WireEndpoint, WireEndpoint) -> bool>,
+    ) -> Connectivity {
         let (symbols, wires) = crate::phase_timing::timed("inputs", || {
             let symbols: Vec<_> = self.all_symbols().cloned().collect();
             let wires: Vec<_> = self.sheets.iter().flat_map(|s| s.wires.iter().cloned()).collect();
@@ -319,7 +336,7 @@ impl Project {
             for block in project.sheet_symbols() {
                 links.extend(project.sheet_pins(block).map(|pin| [WireEndpoint::SheetPin(pin.label.id), WireEndpoint::Label(pin.label.id)]));
             }
-            project.collect_sheet_named_links(source_page, &mut links, |end, name, global| {
+            project.collect_sheet_named_links(source_page, &mut links, &mut filter, |end, name, global| {
                 names.insert(end, (u8::from(!global), name.to_owned()));
                 if global { globals.insert(name.to_owned(), end) } else { None }
             });
@@ -333,7 +350,7 @@ impl Project {
     /// and logical pin aliases on other sheets can join otherwise separate local groups.
     pub(crate) fn sheet_local_named_connectivity(&self) -> Connectivity {
         let mut links = Vec::new();
-        self.collect_sheet_named_links(None, &mut links, |_, _, _| None);
+        self.collect_sheet_named_links(None, &mut links, &mut None, |_, _, _| None);
         Connectivity::build_linked(self.symbols(), self.wires(), links)
     }
 
@@ -343,12 +360,16 @@ impl Project {
         &self,
         source_page: Option<(usize, usize)>,
         links: &mut Vec<[WireEndpoint; 2]>,
+        filter: &mut Option<&mut dyn FnMut(WireEndpoint, WireEndpoint) -> bool>,
         mut named: impl FnMut(WireEndpoint, &str, bool) -> Option<WireEndpoint>,
     ) {
         let mut contacts: BTreeMap<(i64, i64), Vec<WireEndpoint>> = BTreeMap::new();
         for (end, at) in self.named_contact_endpoints() {
             contacts.entry((at.x_nm, at.y_nm)).or_default().push(end);
         }
+        // A filtered placement trial cannot collapse coincident markers: they may lie on
+        // opposite sides of the paste boundary. Only that trial needs the full per-marker scan.
+        let routes = filter.as_ref().map(|_| self.wires().iter().map(|wire| (wire.endpoints()[0], self.wire_path(wire))).collect::<Vec<_>>());
         // One representative marker per coordinate is enough: coincident markers join it below.
         let mut by_xy = BTreeMap::new();
         let mut by_yx = BTreeMap::new();
@@ -367,6 +388,19 @@ impl Project {
                 links.push([previous, end]);
             }
             let coord = (at.x_nm, at.y_nm);
+            if let (Some(include), Some(routes)) = (filter.as_mut(), &routes) {
+                if !matches!(end, WireEndpoint::Label(_))
+                    && let Some(ends) = contacts.get(&coord)
+                {
+                    links.extend(ends.iter().copied().filter(|other| *other != end && include(end, *other)).map(|other| [end, other]));
+                }
+                for (target, path) in routes {
+                    if wire::path_contains_point(path, at) && include(end, *target) {
+                        links.push([end, *target]);
+                    }
+                }
+                continue;
+            }
             let representative = *by_xy.entry(coord).or_insert_with(|| {
                 by_yx.insert((at.y_nm, at.x_nm), end);
                 end
