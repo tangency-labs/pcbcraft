@@ -322,10 +322,14 @@ fn object_contributions_and_optional_budget_are_not_pass_claims() {
     let rows = object_rows(vec![edge(id, 0.01, 0.02)], true).unwrap();
     assert_eq!(rows[0].total, None);
     let range = Range { low: 0.019, high: 0.021 };
-    assert_eq!(range.assessment(None), "");
-    assert_eq!(range.assessment(Some(0.020)), "Straddles limit");
-    assert_eq!(range.assessment(Some(0.021)), "Within trial limit");
-    assert_eq!(range.assessment(Some(0.018)), "Above limit");
+    assert_eq!(range.assessment(None, false), "");
+    assert_eq!(range.assessment(Some(0.020), false), "Straddles limit");
+    assert_eq!(range.assessment(Some(0.021), false), "Within trial limit");
+    assert_eq!(range.assessment(Some(0.018), false), "Above limit");
+    for limit in [0.018, 0.020, 0.021] {
+        assert!(range.assessment(Some(limit), true).contains("no budget verdict"));
+    }
+    assert_eq!(range.assessment(None, true), "");
     assert_eq!(input(Quantity::Current, "500 mA", "Current", false).unwrap(), json!({"value":"0.5","unit":"A"}));
     assert!(input(Quantity::Current, "-1 mA", "Current", false).is_err());
     assert!(input(Quantity::Temperature, "0 K", "Trial rise", true).is_err());
@@ -335,6 +339,10 @@ fn object_contributions_and_optional_budget_are_not_pass_claims() {
 /// utilization-first and current-first when drill sizes differ.
 #[test]
 fn via_table_parses_and_sorts_by_utilization_and_current() {
+    for sort in [ViaSort::Utilization, ViaSort::Current] {
+        assert!(sort.label(1).starts_with("Sort listed vias:"));
+        assert!(sort.label(0).starts_with("Sort:"));
+    }
     let small_id = Uuid::from_u128(1);
     let large_id = Uuid::from_u128(2);
     let wire = |object, drill_nm, cur: &str, cap_low: &str, cap_high: &str, util_low: f64, util_high: f64, status| ViaWire {
@@ -496,6 +504,7 @@ fn named_layout_voltage_drop_shows_via_current_table_and_sorts() {
     let card = &h.state().views.active.board.voltage_drop;
     let report = card.report.as_ref().unwrap_or_else(|| panic!("{:?}", card.notice));
     assert_eq!(report.status, Status::Calculated);
+    assert!(report.uniform_plating_scenarios_only);
     assert_eq!(report.vias.len(), 2);
     assert!(report.vias.iter().all(|v| v.status == ViaStatus::Exceeded));
     assert_eq!(card.via_sort, ViaSort::Utilization);

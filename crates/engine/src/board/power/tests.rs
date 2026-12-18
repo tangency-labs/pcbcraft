@@ -39,9 +39,9 @@ fn via_utilization_keeps_the_plating_run_in_rows_and_findings() {
     let voltage_drop::BarrelCapacity::Range { pessimistic_a, optimistic_a } = voltage_drop::via_barrel_capacity_bounds_a(300_000, 10.0) else {
         panic!("expected a feasible barrel");
     };
-    let flow = |amps| voltage_drop::Flow { edge_currents_a: vec![amps], load_drops_v: vec![] };
+    let flow = |amps| voltage_drop::Flow { edge_currents_a: vec![amps], load_drops_v: vec![], has_cycle: false };
     for (ratio, status) in [(0.8, "straddles"), (1.1, "exceeded")] {
-        let (rows, findings) = build_via_current_table(&graph, &flow(pessimistic_a * ratio), &flow(optimistic_a * 1.5), 10.0);
+        let (rows, findings) = build_via_current_table(&graph, &flow(pessimistic_a * ratio), &flow(optimistic_a * 1.5), 10.0, [0, 1]);
         assert_eq!(rows[0]["status"], status);
         let utilization = &rows[0]["utilization"];
         assert!(close(utilization["optimistic"].as_f64().unwrap(), 1.5));
@@ -49,6 +49,52 @@ fn via_utilization_keeps_the_plating_run_in_rows_and_findings() {
         assert_eq!(&findings[0]["detail"]["utilization"], utilization);
         assert!(findings[0]["message"].as_str().unwrap().contains("150% of optimistic"));
     }
+}
+
+#[test]
+fn unloaded_inner_stub_preserves_parallel_share_but_a_load_splits_the_transition() {
+    use voltage_drop::graph::{EdgeKind, GraphEdge, RoutedGraph};
+    let [via, other, stub, top, inner, bottom] = [1, 2, 3, 4, 5, 6].map(Uuid::from_u128);
+    let edge = |object, from, to, layer, barrel_to: Option<Uuid>| GraphEdge {
+        from,
+        to,
+        object,
+        kind: if barrel_to.is_some() { EdgeKind::ViaBarrel } else { EdgeKind::Track },
+        layer,
+        barrel_to,
+        pessimistic_ohm: 1.,
+        optimistic_ohm: 0.6,
+    };
+    let graph = RoutedGraph {
+        node_count: 4,
+        edges: vec![
+            edge(stub, 1, 3, inner, None),
+            edge(via, 0, 1, top, Some(inner)),
+            edge(via, 1, 2, inner, Some(bottom)),
+            edge(other, 0, 2, top, Some(bottom)),
+        ],
+        pads: BTreeMap::new(),
+        via_drills_nm: BTreeMap::from([(via, 300_000), (other, 300_000)]),
+        refusals: vec![],
+        reasons: vec![],
+    };
+    let flow = |tap| voltage_drop::Flow { edge_currents_a: vec![tap, 1. + tap, 1., 2.], load_drops_v: vec![], has_cycle: true };
+    let (rows, _) = build_via_current_table(&graph, &flow(0.), &flow(0.), 10., [0, 2]);
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        assert_eq!(row["parallel_vias"], 2);
+        assert_eq!(row["from_layer"], json!(top));
+        assert_eq!(row["to_layer"], json!(bottom));
+        let expected = if row["object"] == json!(via) { 1. / 3. } else { 2. / 3. };
+        for run in ["optimistic", "pessimistic"] {
+            assert!(close(row["share"][run].as_f64().unwrap(), expected));
+        }
+    }
+    let (rows, _) = build_via_current_table(&graph, &flow(9.), &flow(9.), 10., [0, 2, 3]);
+    let tapped = rows.iter().find(|row| row["object"] == json!(via)).unwrap();
+    assert_eq!(tapped["parallel_vias"], 1);
+    assert_eq!(tapped["to_layer"], json!(inner));
+    assert_eq!(tapped["status"], "exceeded");
 }
 
 /// The middle contact feeds both ends. Two lower barrels compete with a
@@ -106,7 +152,7 @@ fn via_peak_moves_between_transitions_with_plating() {
             .collect();
         solve_network(3, &edges, 1, &[Load { node: 0, current_a: 1.98 }, Load { node: 2, current_a: 7.8 }]).unwrap()
     };
-    let (rows, findings) = build_via_current_table(&graph, &solve(true), &solve(false), 10.);
+    let (rows, findings) = build_via_current_table(&graph, &solve(true), &solve(false), 10., [0, 1, 2]);
     let row = rows.iter().find(|row| row["object"] == json!(via)).unwrap();
     assert_eq!(row["status"], "exceeded");
     assert_eq!(row["from_layer"], json!(layers[0]));
@@ -2020,6 +2066,7 @@ pub(crate) mod command {
             assert_eq!(session.revision(), rev_before, "voltage drop analysis must be read-only");
             let report_2a = &reply_2a["voltage_drop"];
             assert_eq!(report_2a["status"], "calculated", "reasons: {}", report_2a["reasons"]);
+            assert_eq!(report_2a["uniform_plating_scenarios_only"], true);
             let vias_2a = report_2a["vias"].as_array().unwrap();
             assert_eq!(vias_2a.len(), 4);
             let sum_2a: f64 = vias_2a.iter().map(|v| v["current_a"]["pessimistic"]["value"].as_str().unwrap().parse::<f64>().unwrap()).sum();
@@ -2032,6 +2079,9 @@ pub(crate) mod command {
             assert_eq!(session.revision(), rev_before);
             let report_10a = &reply_10a["voltage_drop"];
             assert_eq!(report_10a["status"], "calculated", "reasons: {}", report_10a["reasons"]);
+            let low = report_10a["loads"][0]["drop_v"]["optimistic"]["value"].as_str().unwrap().parse::<f64>().unwrap();
+            assert!(low > 0.01, "both scenarios exceed the requested budget");
+            assert!(report_10a["findings"].as_array().unwrap().iter().all(|f| f["kind"] != "voltage_drop"));
             let vias = report_10a["vias"].as_array().unwrap();
             assert_eq!(vias.len(), 4);
             assert_eq!(report_10a["via_total"], 4);
@@ -2059,6 +2109,7 @@ pub(crate) mod command {
             let reply_1 = drop_query(&mut session, &target, &source, &[(load.clone(), "10")]).unwrap();
             let report_1 = &reply_1["voltage_drop"];
             assert_eq!(report_1["status"], "calculated", "reasons: {}", report_1["reasons"]);
+            assert_eq!(report_1["uniform_plating_scenarios_only"], false);
             let vias_1 = report_1["vias"].as_array().unwrap();
             assert_eq!(vias_1.len(), 1);
             let sole = &vias_1[0];

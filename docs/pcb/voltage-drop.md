@@ -42,8 +42,11 @@ zone UUIDs), and `fills` (zone UUID, layer UUID and zero-based retained island
 index triples). A zone can contribute separate pieces to different components.
 Other outcomes return an empty array.
 
-Start with the per-load results and the **Via current** table. If a budget is given, an interval that crosses
-it is inconclusive; no optimistic-bound finding alone is not a pass. When the net changes layers through vias, the **Via current** table lists each via's solved current, share of parallel layer-change vias, IPC-2221 barrel capacity range, utilization, and status (`Within limit`, `Straddles limit`, or `Over limit`), and lets you sort by utilization or by current. Choose a
+Start with the per-load results and the **Via current** table. On a tree, a drop
+interval that crosses the budget is inconclusive. On a network with loops, the
+card shows two uniform plating scenarios without a budget verdict. When the net changes layers through vias, the **Via current** table lists each via's solved current, share of parallel layer-change vias, IPC-2221 barrel capacity range, utilization, and status (`Within limit`, `Straddles limit`, or `Over limit`), and lets you sort by utilization or by current. If more than 1,000 vias qualify,
+**Sort listed vias** sorts only the 1,000 highest-utilization rows. The via
+carrying the most current may be omitted. Choose a
 listed straight track to center and select it, edit **Properties → Width**, then
 run the same conditions again. Track contributions describe the listed solver
 edges, not the improvement a particular load is guaranteed to see. Run DRC
@@ -70,8 +73,13 @@ their true swept length.
 
 Via barrels contribute `R = ρ · h / (π · t · (d − t))`, where the hole wall
 plating `t` spans the published fabrication range of 20–35 µm, so every barrel
-reports a **pessimistic and an optimistic bound** and every load drop is
-reported between those bounds. Each via barrel's solved current is also checked
+has resistance bounds. The solver runs once with all barrels at 20 µm and
+once with all at 35 µm. On a tree, branch currents are fixed, so these runs
+bound each load's drop. In a loop, mixed plating can redistribute current and
+move a load's drop outside both results. The report then sets
+`uniform_plating_scenarios_only` to `true`: load `drop_v.optimistic` and
+`drop_v.pessimistic` are the lower and higher scenario results, not bounds.
+There is no `voltage_drop` finding or budget verdict in this case. Each via barrel's solved current is also checked
 against the IPC-2221 external-layer ampacity relationship
 `I = 0.048 · ΔT^0.44 · A_mil^0.725` over its annular copper cross-section
 `A = π · t · (d − t)` across the same 20–35 µm plating range, reporting
@@ -79,7 +87,9 @@ against the IPC-2221 external-layer ampacity relationship
 when either plating run's current exceeds its own barrel capacity. One run over
 its limit means `straddles`; both over means `exceeded`. For a via with
 intermediate contacts, each run uses its own highest-current segment and that
-segment's share of its transition. `from_layer`, `to_layer` and `parallel_vias`
+segment's share of its transition. For shares, consecutive segments count as
+one transition if the intervening copper connects only those two ends and has
+no source or requested load. An unloaded stub therefore preserves the share. `from_layer`, `to_layer` and `parallel_vias`
 describe the thin-wall peak. If the thick-wall peak moves, `optimistic_transition`
 gives its corresponding layers and count, and the table labels the shares separately.
 On individual edges, `optimistic` (thick) and `pessimistic` (thin) identify runs,
@@ -96,7 +106,7 @@ Branch currents are resolved, unlike the capacity check: tree-shaped nets accumu
 load currents directly back through the shared trunk, and nets with parallel via
 arrays (multiple vias sharing a layer transition, stitched by zones, pads, or
 track trees) are solved by exact resistive nodal analysis under both plating
-bounds, reporting each via's current share of its parallel transition in the
+scenarios, reporting each via's current share of its parallel transition in the
 `vias` table sorted worst-utilization-first. The model's boundaries are explicit,
 never silent:
 
@@ -179,12 +189,12 @@ Copy only the returned `value` and `unit` into the analysis request, not `type`.
 
 The reply is a versioned report: the resolved net, the request inputs with
 their provenance, a method block naming formulas, constants, sources and the
-assumption boundaries above, per-load drops between the plating bounds,
-per-segment currents and voltage contributions for both bounds — so the
+assumption boundaries above, per-load drops for the two plating scenarios,
+per-segment currents and voltage contributions for both runs — so the
 biggest drop segment is directly readable — a `vias` table sorted by
 utilization (then current) with each via's solved current, share of parallel
 layer-change vias, barrel ampacity range, utilization and status, and findings
-when the **optimistic** drop bound exceeds `max_drop` (`voltage_drop`) or a via
+when a tree's **optimistic** drop bound exceeds `max_drop` (`voltage_drop`) or a via
 exceeds its barrel current limit (`via_current`). Segment rows and findings share
 one listing budget with totals and omitted counts, matching the capacity
 report's truncation contract, and `vias` carries its own `via_total` and

@@ -539,6 +539,7 @@ impl Session {
         } else {
             None
         };
+        let mut uniform_plating_scenarios_only = false;
         let (status, reason, drop_rows, edge_rows, via_rows, findings) = if let Some((status, reasons)) = unsolved {
             (status, Some(reasons), Vec::new(), Vec::new(), Vec::new(), Vec::new())
         } else {
@@ -569,6 +570,8 @@ impl Session {
             });
             match solved {
                 Ok((pessimistic, optimistic)) => {
+                    // Only on a tree are path currents independent of the barrel resistances.
+                    uniform_plating_scenarios_only = pessimistic.has_cycle;
                     let mut drop_rows = Vec::with_capacity(loads.len());
                     let mut findings = Vec::new();
                     for (index, (pad, current)) in loads.iter().enumerate() {
@@ -577,6 +580,7 @@ impl Session {
                         let low = d_opt.min(d_pess);
                         let high = d_opt.max(d_pess);
                         if let Some(limit) = max_drop_v
+                            && !uniform_plating_scenarios_only
                             && low > limit
                         {
                             findings.push(json!({
@@ -599,7 +603,8 @@ impl Session {
                         .zip(&optimistic.edge_currents_a)
                         .map(|((edge, thin), thick)| edge_row(edge, *thin, *thick))
                         .collect();
-                    let (via_rows, via_findings) = build_via_current_table(&graph, &pessimistic, &optimistic, rise_k);
+                    let terminals = std::iter::once(source_node).chain(load_nodes);
+                    let (via_rows, via_findings) = build_via_current_table(&graph, &pessimistic, &optimistic, rise_k, terminals);
                     findings.extend(via_findings);
                     ("calculated", None, drop_rows, edge_rows, via_rows, findings)
                 }
@@ -685,6 +690,7 @@ impl Session {
                     "contacts": "junctions where centerlines meet split the resistance exactly, including on arcs; width-only overlaps on straight tracks are approximated with a shift bounded by the overlap length, and width-only overlaps on arcs are refused as ambiguous",
                     "not_checked": ["pad and pin barrels"]
                 },
+                "uniform_plating_scenarios_only": uniform_plating_scenarios_only,
                 "loads": drop_rows,
                 "edges": edge_rows.into_iter().take(listed_edges).collect::<Vec<_>>(),
                 "edge_total": total_edges,
@@ -730,6 +736,7 @@ fn build_via_current_table(
     pessimistic: &voltage_drop::Flow,
     optimistic: &voltage_drop::Flow,
     rise_k: f64,
+    terminals: impl IntoIterator<Item = usize>,
 ) -> (Vec<Value>, Vec<Value>) {
     // Non-via connected components partition planar copper regions so separate
     // layer transitions between the same copper layers stay in distinct groups.
@@ -749,6 +756,19 @@ fn build_via_current_table(
         let rb = find(&mut comp_parent, edge.to);
         if ra != rb {
             comp_parent[rb] = ra;
+        }
+    }
+
+    // A planar component with only the two consecutive barrel ends and no
+    // source or load cannot take current, even if it contains stub tracks.
+    let mut ports = vec![0usize; graph.node_count];
+    for node in terminals {
+        ports[find(&mut comp_parent, node)] += 1;
+    }
+    for edge in &graph.edges {
+        if edge.kind == voltage_drop::graph::EdgeKind::ViaBarrel {
+            ports[find(&mut comp_parent, edge.from)] += 1;
+            ports[find(&mut comp_parent, edge.to)] += 1;
         }
     }
 
@@ -772,16 +792,32 @@ fn build_via_current_table(
 
     let mut groups: BTreeMap<TransitionKey, GroupTotals> = BTreeMap::new();
     let mut per_via: BTreeMap<Uuid, ViaBest> = BTreeMap::new();
-    for (index, edge) in graph.edges.iter().enumerate() {
+    // Graph extraction emits each via's consecutive segments in stack order.
+    // Count a series run once for shares, retaining its peak in each solve.
+    let mut end = 0;
+    while end < graph.edges.len() {
+        let start = end;
+        let edge = &graph.edges[start];
+        end += 1;
         if edge.kind != voltage_drop::graph::EdgeKind::ViaBarrel {
             continue;
         }
-        let Some(to_layer) = edge.barrel_to else { continue };
+        while let Some(next) = graph.edges.get(end)
+            && next.kind == edge.kind
+            && next.object == edge.object
+            && next.from == graph.edges[end - 1].to
+            && ports[find(&mut comp_parent, next.from)] == 2
+        {
+            end += 1;
+        }
+        let last = &graph.edges[end - 1];
+        let Some(to_layer) = last.barrel_to else { continue };
         let ca = find(&mut comp_parent, edge.from);
-        let cb = find(&mut comp_parent, edge.to);
+        let cb = find(&mut comp_parent, last.to);
         let key: TransitionKey = (ca.min(cb), ca.max(cb), edge.layer.min(to_layer), edge.layer.max(to_layer));
-        let i_pess = pessimistic.edge_currents_a[index];
-        let i_opt = optimistic.edge_currents_a[index];
+        let peak = |flow: &voltage_drop::Flow| flow.edge_currents_a[start..end].iter().copied().fold(0.0, f64::max);
+        let i_pess = peak(pessimistic);
+        let i_opt = peak(optimistic);
         let totals = groups.entry(key).or_insert_with(|| GroupTotals { vias: BTreeSet::new(), pessimistic_a: 0.0, optimistic_a: 0.0 });
         totals.vias.insert(edge.object);
         totals.pessimistic_a += i_pess;

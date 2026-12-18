@@ -131,9 +131,11 @@ pub(crate) struct Load {
     pub current_a: f64,
 }
 
-/// Branch currents and drops of one tree-shaped net.
+/// Branch currents and drops of one network.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Flow {
+    /// In a cycle, changing one barrel can redistribute current through others.
+    pub has_cycle: bool,
     /// Current through each edge, indexed like the input edges.
     pub edge_currents_a: Vec<f64>,
     /// Voltage drop from the source to each load, indexed like the input loads.
@@ -227,7 +229,7 @@ pub(crate) fn accumulate(node_count: usize, edges: &[ResistiveEdge], source: usi
         }
         load_drops_v.push(drop_v[load.node]);
     }
-    Ok(Flow { edge_currents_a, load_drops_v })
+    Ok(Flow { edge_currents_a, load_drops_v, has_cycle: false })
 }
 
 /// One resistive edge in a routed power network, distinguishing via barrels from
@@ -350,7 +352,7 @@ pub(crate) fn solve_network(node_count: usize, edges: &[NetworkEdge], source: us
             drop_v[node] = drop_v[parent] + subtree[node] * edge.resistance_ohm;
         }
         let load_drops_v = loads.iter().map(|load| drop_v[load.node]).collect();
-        return Ok(Flow { edge_currents_a, load_drops_v });
+        return Ok(Flow { edge_currents_a, load_drops_v, has_cycle });
     }
 
     // Contract reachable zero-resistance edges into equipotential super-nodes.
@@ -554,7 +556,7 @@ pub(crate) fn solve_network(node_count: usize, edges: &[NetworkEdge], source: us
     }
 
     let load_drops_v = loads.iter().map(|load| drop_v[load.node]).collect();
-    Ok(Flow { edge_currents_a, load_drops_v })
+    Ok(Flow { edge_currents_a, load_drops_v, has_cycle })
 }
 
 pub(crate) mod graph;
