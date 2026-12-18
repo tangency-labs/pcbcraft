@@ -21,8 +21,35 @@ struct LandKey {
 
 #[derive(Default)]
 pub(super) struct Metrics {
-    length_nm: f64,
+    steps: BTreeMap<(i64, i64), i128>,
     lands: BTreeMap<LandKey, usize>,
+}
+
+impl Metrics {
+    /// Count primitive steps exactly before measuring. Reflections have the same length;
+    /// reversing, subdividing or reordering a segment cannot change the floating-point sum.
+    fn add_track(&mut self, track: &Track) {
+        let dx = (track.end.x_nm - track.start.x_nm).abs();
+        let dy = (track.end.y_nm - track.start.y_nm).abs();
+        let (mut a, mut b) = (dx, dy);
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        if a != 0 {
+            *self.steps.entry((dx / a, dy / a)).or_default() += i128::from(a);
+        }
+    }
+
+    /// Measure each direction once in sorted order and round only the net total.
+    fn length_nm(&self) -> i64 {
+        let mut total = 0.0;
+        for (&(x, y), &count) in &self.steps {
+            let dx = i128::from(x) * count;
+            let dy = i128::from(y) * count;
+            total += (dx as f64).hypot(dy as f64);
+        }
+        total.round() as i64
+    }
 }
 
 /// Compute each side independently, using local memberships only to attribute islands that
@@ -87,7 +114,7 @@ pub(super) fn measure(
             match (tracks.get(node), attribution) {
                 (Some(track), Ok(net)) => {
                     if let Some(row) = metrics.get_mut(net) {
-                        row.length_nm += length_nm(track);
+                        row.add_track(track);
                     }
                 }
                 (Some(track), Err(reason)) => {
@@ -120,8 +147,8 @@ pub(super) fn change(net: NetAddress, before: &Metrics, after: &Metrics) -> Opti
     }
     let split_islands = forward.values().filter(|peers| peers.len() > 1).count();
     let joined_islands = reverse.values().filter(|peers| peers.len() > 1).count();
-    let before_nm = before.length_nm.round() as i64;
-    let after_nm = after.length_nm.round() as i64;
+    let before_nm = before.length_nm();
+    let after_nm = after.length_nm();
     let delta = after_nm - before_nm;
     (delta != 0 || split_islands != 0 || joined_islands != 0).then(|| NetChange {
         net,
@@ -133,7 +160,7 @@ pub(super) fn change(net: NetAddress, before: &Metrics, after: &Metrics) -> Opti
     })
 }
 
-/// Round only the net total so splitting a diagonal does not accumulate rounding errors.
+/// Physical-only observations describe individual stored segments.
 fn length_nm(track: &Track) -> f64 {
     ((track.end.x_nm - track.start.x_nm) as f64).hypot((track.end.y_nm - track.start.y_nm) as f64)
 }

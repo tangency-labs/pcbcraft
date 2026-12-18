@@ -326,11 +326,27 @@ fn competing_via_intents_never_claim_routed_length() {
 /// Rounding the two halves separately would add a nanometre to this diagonal.
 #[test]
 fn diagonal_split_rounds_only_the_net_total() {
-    let mut session = routed_fixture();
+    let session = routed_fixture();
     let layer = copper_layers(&session)[0];
     let a = Point { x_nm: 0, y_nm: -30_000_000 };
     let m = Point { x_nm: 1_000_000, y_nm: -29_000_000 };
     let b = Point { x_nm: 2_000_000, y_nm: -28_000_000 };
+    assert_split_unchanged(session, layer, a, m, b);
+}
+
+/// Summing two separately measured lengths can move the total just below a half-nm boundary.
+#[test]
+fn unequal_collinear_split_preserves_length_at_rounding_boundary() {
+    let session = routed_fixture();
+    let layer = copper_layers(&session)[0];
+    let a = Point { x_nm: 0, y_nm: -30_000_000 };
+    let m = Point { x_nm: 3_600_000, y_nm: -29_999_400 };
+    let b = Point { x_nm: 36_000_000, y_nm: -29_994_000 };
+    assert_split_unchanged(session, layer, a, m, b);
+}
+
+/// Anchor the route to a persistent net with a via and compare both revision orders.
+fn assert_split_unchanged(mut session: Session, layer: Uuid, a: Point, m: Point, b: Point) {
     route(&mut session, layer, &[a, b]).unwrap();
     let whole = view(&session).tracks()[0].id;
     let board = view(&session).target;
@@ -340,8 +356,11 @@ fn diagonal_split_rounds_only_the_net_total() {
     edit(&mut session, track::DELETE_TRACKS, json!({"tracks":[whole]}));
     route(&mut session, layer, &[a, m, b]).unwrap();
     assert_eq!(view(&session).tracks().len(), 2);
-    let report = compare(&one, &session.snapshot().unwrap(), board).unwrap();
-    assert!(report.changes.is_empty() && report.physical_only.is_empty(), "{report:?}");
+    let split = session.snapshot().unwrap();
+    for (before, after) in [(&one, &split), (&split, &one)] {
+        let report = compare(before, after, board).unwrap();
+        assert!(report.changes.is_empty() && report.physical_only.is_empty(), "{report:?}");
+    }
 }
 
 /// If the authored via's net retires, no track on that island should inherit its old net,
