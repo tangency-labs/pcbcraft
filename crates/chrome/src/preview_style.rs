@@ -1317,7 +1317,12 @@ pub fn hatched_ring(p: &Painter, center: Pos2, radius: f32, width: f32, color: C
     hatched_stroke_paths(p, &paths, width, color)
 }
 
-/// Collect clipped 45° diagonal hatch strokes filling the interior of `points` minus `holes`.
+// An artwork offset may return disjoint islands as well as holes inside the largest loop.
+fn contour_bounds(points: &[Pos2], loops: &[Vec<Pos2>]) -> Rect {
+    loops.iter().fold(Rect::from_points(points), |bounds, ring| bounds.union(Rect::from_points(ring)))
+}
+
+/// Collect clipped 45° diagonal hatch strokes filling the contours by the even-odd rule.
 /// Strictly bounded by [`MAX_HATCH_STROKES_PER_PRIMITIVE`].
 pub fn polygon_hatch_strokes(points: &[Pos2], holes: &[Vec<Pos2>], clip: Rect, emit: impl FnMut([Pos2; 2])) -> usize {
     polygon_hatches_with_budget(points, holes, clip, MAX_HATCH_STROKES_PER_PRIMITIVE, emit)
@@ -1327,7 +1332,7 @@ fn polygon_hatches_with_budget(points: &[Pos2], holes: &[Vec<Pos2>], clip: Rect,
     if points.len() < 3 || budget == 0 || !clip.is_positive() {
         return 0;
     }
-    let bounds = Rect::from_points(points).intersect(clip);
+    let bounds = contour_bounds(points, holes).intersect(clip);
     if !bounds.is_positive() {
         return 0;
     }
@@ -1477,7 +1482,7 @@ pub fn hatched_polygon_with_stroke(p: &Painter, points: &[Pos2], holes: &[Vec<Po
         return;
     }
     let clip = p.clip_rect();
-    if !Rect::from_points(points).intersects(clip.expand(2.0 + outline.width * 0.5)) {
+    if !contour_bounds(points, holes).intersects(clip.expand(2.0 + outline.width * 0.5)) {
         return;
     }
     if let Some(triangles) = triangles
@@ -1817,6 +1822,30 @@ mod tests {
             }
         }
         assert!(crossing);
+    }
+
+    #[test]
+    fn split_artwork_hatches_an_island_outside_the_largest_contour() {
+        let largest = [pos2(10., 10.), pos2(110., 10.), pos2(110., 110.), pos2(10., 110.)];
+        let island = vec![pos2(200., 100.), pos2(240., 100.), pos2(240., 140.), pos2(200., 140.)];
+        let bounds = Rect::from_points(&island);
+        let ctx = egui::Context::default();
+        for clip in [bounds.expand(5.), bounds.union(Rect::from_points(&largest))] {
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                hatched_polygon(&ui.painter().with_clip_rect(clip), &largest, std::slice::from_ref(&island), None, Color32::WHITE);
+            });
+            out.textures_delta.clear();
+            let mut stripes = 0;
+            let mut on_island = false;
+            for shape in out.shapes {
+                if let Shape::LineSegment { points: [a, b], .. } = shape.shape {
+                    stripes += 1;
+                    on_island |= bounds.contains(a + (b - a) * 0.5);
+                }
+            }
+            assert!(on_island);
+            assert!(stripes <= MAX_HATCH_STROKES_PER_PRIMITIVE);
+        }
     }
 
     #[test]
