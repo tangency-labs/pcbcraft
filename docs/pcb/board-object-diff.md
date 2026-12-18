@@ -103,7 +103,9 @@ allocations can hide divergence. Numbers are not permanent identities.
 - `connections` compares whole sets of two or more logical terminals, not names,
   single pins, copper or overlap-based net guesses. Groups containing unresolved
   numbers are omitted. `library` checks each accepted footprint at its exact
-  library, ID and revision. Missing or changed content is reported; a newer
+  library, ID and revision before editor migrations rename legacy libraries.
+  The search includes unselected part packages, variant substitutes and saved
+  project-local footprints. Missing or changed content is reported; a newer
   embedded revision is information only, never a replacement.
 
 Each `rows` list shows up to 64 entries with a full `total`; groups show up to

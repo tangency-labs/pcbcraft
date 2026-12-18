@@ -218,7 +218,7 @@ pub fn compare(board_revision: &Project, schematic: &Project, board: BoardTarget
         uncertain,
         unresolved_board_part_instances: unresolved,
         connections,
-        library: library_changes(board_revision, schematic, accepted),
+        library: library_changes(board_revision, schematic, accepted)?,
     })
 }
 
@@ -299,18 +299,33 @@ fn group_changes<'a, 'b: 'a>(groups: impl Iterator<Item = &'a Group<'b>>) -> Row
 
 /// Compare each distinct accepted real footprint pin against only the selected saved
 /// library. A newer pin is informational; a missing one is not a global library claim.
-fn library_changes(board: &Project, schematic: &Project, accepted: &Baseline) -> Rows<LibraryChange> {
+fn library_changes(board: &Project, schematic: &Project, accepted: &Baseline) -> Result<Rows<LibraryChange>, String> {
     let mut changes = Rows::default();
     let pins: BTreeSet<_> = accepted.package_keys().collect();
-    let definitions = schematic.board.definitions.iter().chain(&schematic.schematic_packages.definitions);
+    let parts = schematic
+        .components
+        .values()
+        .filter_map(|component| component.part.as_ref())
+        .chain(schematic.assembly_variants.iter().flat_map(|variant| variant.substitutions.values()));
+    let local = schematic.local_library.footprints().collect::<Result<Vec<_>, _>>()?;
+    let mut definitions = BTreeMap::new();
     let mut newest: BTreeMap<_, u32> = BTreeMap::new();
-    for ((library, footprint, revision), _) in definitions {
-        let newest = newest.entry((library.as_str(), footprint.as_str())).or_default();
-        *newest = (*newest).max(*revision);
+    for definition in schematic
+        .board
+        .definitions
+        .values()
+        .chain(schematic.schematic_packages.definitions.values())
+        .chain(parts.flat_map(|selection| selection.resolved.footprints.values()))
+        .chain(&local)
+    {
+        // Prefer the pinned copy over a project-local library entry with the same address.
+        definitions.entry(definition.key()).or_insert(definition);
+        let newest = newest.entry((definition.library.as_str(), definition.id.as_str())).or_default();
+        *newest = (*newest).max(definition.revision);
     }
     for (library, footprint, revision) in pins {
         let key = (library, footprint, revision);
-        let selected = schematic.board.definitions.get(&key).or_else(|| schematic.schematic_packages.definitions.get(&key));
+        let selected = definitions.get(&key).copied();
         let exact_pin = match selected {
             None => ExactPin::Missing,
             Some(definition) if Some(definition) != board.board.definitions.get(&key) => ExactPin::DifferentContent,
@@ -322,7 +337,7 @@ fn library_changes(board: &Project, schematic: &Project, accepted: &Baseline) ->
             changes.push(|| LibraryChange { library, footprint, board_revision, newest_saved_revision, exact_pin });
         }
     }
-    changes
+    Ok(changes)
 }
 
 #[cfg(test)]

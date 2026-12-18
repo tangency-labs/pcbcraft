@@ -423,7 +423,10 @@ fn save_in_place(session: &mut Session, write: &mut Save, params: &Value) -> Res
 
 /// A host's way to read another saved project without locking, recovering or writing it.
 /// Errors are coded tool failures.
-pub struct ReadCopy(Box<CopyReader>);
+pub struct ReadCopy {
+    board: Box<CopyReader>,
+    design: Option<Box<CopyReader>>,
+}
 
 /// The reader behind [`ReadCopy`]: an absolute path in, a validated snapshot or a coded failure out.
 type CopyReader = dyn Fn(&Path) -> Result<std::sync::Arc<Project>, Failure> + Send;
@@ -431,7 +434,13 @@ type CopyReader = dyn Fn(&Path) -> Result<std::sync::Arc<Project>, Failure> + Se
 impl ReadCopy {
     /// Wrap the host's reader. Nothing is read until an edit-scope session runs a comparison.
     pub fn new(read: impl Fn(&Path) -> Result<std::sync::Arc<Project>, Failure> + Send + 'static) -> Self {
-        Self(Box::new(read))
+        Self { board: Box::new(read), design: None }
+    }
+
+    /// Supply the original decoded snapshot when the board reader migrates library addresses.
+    pub fn with_saved_design(mut self, read: impl Fn(&Path) -> Result<std::sync::Arc<Project>, Failure> + Send + 'static) -> Self {
+        self.design = Some(Box::new(read));
+        self
     }
 }
 
@@ -508,11 +517,12 @@ fn compare_copy(command: &'static str, session: &Session, read: &ReadCopy, param
     };
     let after = session.snapshot().ok_or_else(|| Failure::new(ErrorCode::Unavailable, "No project is open."))?;
     let target = after.resolve_board(board).map_err(Failure::from)?;
-    let before = (read.0)(&path)?;
     if command == COMPARE_DESIGN {
+        let before = read.design.as_ref().unwrap_or(&read.board)(&path)?;
         let report = diff::design::compare(&after, &before, target).map_err(|message| Failure::new(ErrorCode::Unavailable, message))?;
         return Ok(json!({"path": path.display().to_string(), "revision": session.revision(), "comparison": report}));
     }
+    let before = (read.board)(&path)?;
     let report = diff::compare(&before, &after, target, limit).map_err(|error| match error {
         diff::BoardDiffError::MissingBeforeBoard => {
             invalid("The project at `path` does not have this board. Choose an earlier copy of the open project.".to_owned())

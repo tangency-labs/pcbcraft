@@ -678,8 +678,8 @@ fn open_for_edit(path: &Path) -> Result<Opened, String> {
 
 /// A headless session whose `file.save_as` writes new project copies through [`save_copy`] and
 /// whose `file.save` writes back to the opened project through [`save_in_place`].
-/// `file.compare_board` reads other copies through [`read_copy`]. Read-only sessions keep all
-/// three only so that they refuse the commands as out of scope.
+/// `file.compare_board` reads prepared copies through [`read_copy`]; `file.compare_design`
+/// reads saved addresses. Read-only sessions refuse all four commands as out of scope.
 fn headless(scope: SessionScope, source: Option<&Path>, opened: Option<Opened>) -> Headless {
     let source_folder = source.and_then(project_folder);
     let (project, mut saved) = match opened {
@@ -691,7 +691,10 @@ fn headless(scope: SessionScope, source: Option<&Path>, opened: Option<Opened>) 
         .with_save_as(SaveAs::new(move |project, destination, encoding| {
             save_copy(project, &destination, encoding, source_folder.as_deref().map(Protected::SourceFolder))
         }))
-        .with_read_copy(ReadCopy::new(read_copy))
+        .with_read_copy(ReadCopy::new(read_copy).with_saved_design(|path| {
+            pcbcraft_storage::preview_saved(path)
+                .map_err(|error| Failure::new(ErrorCode::Unavailable, format!("could not open {}: {error}", path.display())))
+        }))
 }
 
 /// Read another saved copy of a project for `file.compare_board`, without taking its writer lock,
@@ -1133,6 +1136,44 @@ mod tests {
     /// Run `file.compare_board` through the MCP `execute` tool.
     fn compare_board(session: &mut Headless, params: serde_json::Value) -> serde_json::Value {
         pcbcraft_mcp::call_tool(session, "execute", &serde_json::json!({"command": "file.compare_board", "params": params}), None)
+    }
+
+    /// Opening upgrades the session's starter pins, but the selected file still has only the old keys.
+    #[test]
+    fn compare_design_reads_saved_addresses_before_editor_migration() {
+        use pcbcraft_engine::{ASSIGN_FOOTPRINT, INITIALIZE_UPDATE_BASELINE, PLACE_ASSIGNED_FOOTPRINT, PLACE_SYMBOL, Session, library::sources};
+        let mut base = Session::default();
+        base.apply("project.new", &json!({"create_board":true})).unwrap();
+        let symbol = base.libraries().symbol("starter", "led", 2).unwrap();
+        let digest = sources::symbol_digest(&symbol).unwrap();
+        base.apply(
+            PLACE_SYMBOL,
+            &json!({"library":"starter","definition":"led","definition_revision":2,"definition_digest":digest,
+                "x_nm":0,"y_nm":0,"expected_revision":base.revision()}),
+        )
+        .unwrap();
+        let id = base.project().unwrap().components().next().unwrap().id();
+        base.apply(
+            ASSIGN_FOOTPRINT,
+            &json!({"component":id,"library":"starter","definition":"led-0402","definition_revision":4,
+                "mapping":{"1":"2","2":"1"},"expected_revision":base.revision()}),
+        )
+        .unwrap();
+        base.apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":id,"x_nm":0,"y_nm":0,"expected_revision":base.revision()})).unwrap();
+        base.apply(INITIALIZE_UPDATE_BASELINE, &json!({"expected_revision":base.revision()})).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = std::fs::canonicalize(dir.path()).unwrap().join("legacy.pc");
+        let bytes = pcbcraft_engine::persistence::encode_packed(base.snapshot().unwrap()).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        let mut session = headless(SessionScope::Edit, Some(&path), Some(load_project(&path, SessionScope::Edit).unwrap()));
+        let request = json!({"command":"file.compare_design","params":{"path":path}});
+        let result = pcbcraft_mcp::call_tool(&mut session, "execute", &request, None);
+        assert_ne!(result["isError"], true, "{result}");
+        let report: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+        let pin = &report["comparison"]["library"]["rows"][0];
+        assert_eq!(pin["library"], "basic-components");
+        assert_eq!(pin["exact_pin"], "missing");
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
     }
 
     /// The board is compared with an earlier copy on disk, including edits that are not saved yet.
