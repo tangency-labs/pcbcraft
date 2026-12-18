@@ -37,6 +37,7 @@ pub(crate) enum HoleContent {
     Npth,
     Slot,
 }
+pub mod blocks;
 mod hierarchy;
 mod preview;
 pub(crate) use hierarchy::hierarchy_objects;
@@ -192,7 +193,7 @@ impl Fragment {
         }
         sheet.no_connect_ends =
             Arc::new(project.no_connect_ends.iter().filter_map(|id| detached.get(&WireEndpoint::Junction(*id)).copied()).collect());
-        Self::captured(project, vec![sheet], cursor, false, intent_scope)
+        Self::captured(project, vec![sheet], cursor, false, intent_scope, None)
     }
 
     /// Keep only captured sheets, their live components and exact package intent. This shared
@@ -200,12 +201,14 @@ impl Fragment {
     /// Persistent net IDs and project-owned part groups stay with the source; pasted named
     /// networks receive destination IDs and duplicated parts start without group membership.
     /// Internal sheet remapping retains intent already qualified by the enclosing capture.
+    /// Only whole-sheet blocks may supply an origin for otherwise anchorless bus drawings.
     fn captured(
         project: &Project,
         sheets: Vec<crate::sheets::SchematicSheet>,
         cursor: u64,
         cut_sheets: bool,
         intent_scope: IntentScope,
+        fallback_anchor: Option<Point>,
     ) -> Result<Self, CommandError> {
         let components: BTreeSet<_> = sheets.iter().flat_map(|s| s.symbols.iter().map(|s| s.component)).collect();
         let symbols: BTreeSet<_> = sheets.iter().flat_map(|s| s.symbols.iter().map(|s| s.ordinal)).collect();
@@ -274,6 +277,7 @@ impl Fragment {
             .or_else(|| fragment.sheet_symbols().first().map(|s| s.at))
             .or_else(|| fragment.texts().first().map(|t| t.at))
             .or_else(|| fragment.graphics().first().and_then(|g| g.shape.points().first().copied()))
+            .or(fallback_anchor)
             .ok_or_else(|| invalid("nothing to copy"))?;
         Ok(Self { project: Arc::new(fragment), anchor, cut_sheets })
     }
@@ -446,7 +450,7 @@ impl Fragment {
             }
         }
         if self.has_hierarchy() {
-            return self.placed_hierarchy(destination, at, first_id, options);
+            return self.placed_hierarchy(destination, at, first_id, options, false);
         }
         let (mut next, selected, introduced_lock) = self.placed_with_parts(destination, at, first_id, options, &mut BTreeMap::new())?;
         if introduced_lock {

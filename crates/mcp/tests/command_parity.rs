@@ -981,6 +981,7 @@ fn board_cases(coverage: &mut Coverage) {
     seed(&mut s, "schematic.connect_pins", json!({"from":terminal(0, "1"),"to":terminal(1, "1")}));
     seed(&mut s, "schematic.connect_pins", json!({"from":terminal(1, "2"),"to":terminal(2, "1")}));
     let pad = |index: usize| json!({"footprint":parts[index].1,"pad":"1"});
+    coverage.run(&s, &[("pcb.inspect_pad_openings", Payload("openings"), json!({"target":pad(0),"side":"front"}))]);
     let series = parts[1].1.clone();
     coverage.run(&s, &[("pcb.measure_signal_path", Payload("signal_path"), json!({"from":pad(0),"to":pad(2),"through":[series]}))]);
     // A board without matching groups still answers with the full report envelope.
@@ -1327,7 +1328,10 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
     ("no paired fixture with a net spanning sheets", &["nets.sheet_overview", "project.page_references"]),
     ("no paired multi-component field update with per-component readback", &["part.set_fields"]),
     ("no paired polarized footprint with an orientation finding", &["pcb.check_assembly"]),
-    ("headless-only commands: omitted from live discovery and refused by live editors", &["library.check", "project.import_kicad_schematic"]),
+    (
+        "headless-only commands: omitted from live discovery and refused by live editors",
+        &["library.check", "project.import_kicad_schematic", "schematic.capture_block", "schematic.insert_block"],
+    ),
     ("no paired group reflection with mirror-specific state assertions", &["schematic.mirror_items"]),
     (
         "added on main after this slice; not yet paired",

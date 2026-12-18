@@ -645,9 +645,11 @@ fn a_kept_track_in_a_short_is_refused() {
         copied.kept.insert(id, Copy { source: id, target: 0, net, needs_contact: false });
         check_copied_nets(view, &copied).map_err(|error| error.to_string())
     };
-    let track = next.board.tracks[0].clone();
+    let front = copper_layers(&session)[0];
+    let start = pad(&session, &ids[0], "1");
+    let track = next.board.tracks.iter().find(|t| t.layer == front && t.start == start).unwrap().clone();
     assert_eq!(copied(&next, track.id), Ok(()));
-    let bridge = Track { id: Uuid::from_u128(1), start: pad(&session, &ids[0], "1"), end: pad(&session, &ids[0], "2"), ..track.clone() };
+    let bridge = Track { id: Uuid::from_u128(1), start, end: pad(&session, &ids[0], "2"), ..track.clone() };
     Arc::make_mut(&mut next.board).tracks.push(bridge);
     assert!(copied(&next, track.id).unwrap_err().contains("another net"));
 }
