@@ -1139,9 +1139,10 @@ pub fn evaluate_probe_access(view: BoardView<'_>, purpose: Purpose, frame: Frame
     // board-local net memberships never enter this lookup.
     let jumpers = super::pad_groups::accepted_jumpers(view);
     let pad_net = |pad: Pad| {
-        board.component_pin_for(pad).and_then(|pin| membership.get(&pin).copied()).or_else(|| {
-            jumpers.get(&pad.footprint)?.iter().find(|set| set.pads.contains(pad.number.as_str())).map(|set| set.net)
-        })
+        board
+            .component_pin_for(pad)
+            .and_then(|pin| membership.get(&pin).copied())
+            .or_else(|| jumpers.get(&pad.footprint)?.iter().find(|set| set.pads.contains(pad.number.as_str())).map(|set| set.net))
     };
     let mut points = Vec::new();
     let mut findings = Vec::new();
