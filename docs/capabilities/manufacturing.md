@@ -24,6 +24,9 @@
   record per pad, via and unplated hole with its net, position, size, side and mask state. It is
   refused while the board and schematic differ. See
   [Bare-board test netlist](../manufacturing/test-netlist.md).
+- **IPC-2581 revision C** through [`pcb.export_ipc2581`](../manufacturing/ipc-2581.md): one XML file
+  with the board's layers, drilling, nets, placements and bill of materials, for Base or one
+  assembly variant. There is no Output Setup entry for it yet.
 - **Fabrication profile check** through [`pcb.check_capability`](../manufacturing/fabrication-profile-check.md):
   a board against one fabricator's limits, without using or changing the board's rules.
 - **Assembly drawings** from **Output Setup** and through [`pcb.export_assembly_drawing`](../manufacturing/assembly-drawings.md):
