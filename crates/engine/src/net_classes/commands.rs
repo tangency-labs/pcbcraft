@@ -124,6 +124,15 @@ impl Session {
             serde_json::from_value(params["class"].clone()).map_err(|e| CommandError::InvalidParams(e.to_string()))?
         };
         if let Some(removal) = removal {
+            // Rebinding never rewrites a rule's scope: the author changes or removes the rule.
+            let rules = crate::design_rules::referencing(original, id);
+            if !rules.is_empty() {
+                let ids: Vec<_> = rules.iter().map(Uuid::to_string).collect();
+                return Err(CommandError::InvalidParams(format!(
+                    "The class is named by design rule scopes; change or remove these rules first: {}.",
+                    ids.join(", ")
+                )));
+            }
             let referrers = catalog.clearance_referrers(id);
             if !referrers.is_empty() {
                 let ids: Vec<_> = referrers.iter().map(Uuid::to_string).collect();

@@ -1489,7 +1489,7 @@ impl PcbApp {
         let Some(project) = view.board.target.and_then(|target| project.board_view(target)) else {
             return;
         };
-        let markers = view.board.drc.markers(view.board.target);
+        let markers = view.board.drc.markers(view.board.target, &self.session);
         let overlays = crate::board_canvas::Overlays {
             drc: &markers,
             counterparts: &counterparts,

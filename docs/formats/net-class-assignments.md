@@ -121,8 +121,9 @@ authored assignment with a different existing class, preserving each origin and
 collapsing identical destination bindings, and removes the old definition atomically.
 Rebinding also updates parallel run limits. Removal is refused even with `rebind`
 if another class names the old class in a
-[class-to-class clearance entry](net-classes.md#class-to-class-clearance).
-The preview lists net assignments, not board limits or clearance entries.
+[class-to-class clearance entry](net-classes.md#class-to-class-clearance)
+or a [design rule](../pcb/design-rules.md) scope names it.
+The preview lists net assignments, not board limits, clearance entries or design rules.
 Undo/Redo restores the exact
 definitions, bindings, origins and identities. A protection refusal preserves the
 readable message and lists each authored referencing net record once, including

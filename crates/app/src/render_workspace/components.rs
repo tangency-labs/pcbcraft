@@ -181,6 +181,37 @@ fn pose(p: ModelPlacement, thickness: i64, center: Vec3) -> impl Fn(Vec3) -> Vec
     move |v| origin + x * (v.x * sx) + y * (v.y * sy) + z * (v.z * sz)
 }
 
+/// Native alignment is Rx · Ry · Rz, before the side turn and footprint rotation.
+/// Check the scene-space origin and three unequal edge vectors to within one nanometre.
+#[test]
+fn native_component_axes_follow_both_board_faces() {
+    use pcbcraft_engine::library::parts::{Alignment, PointNm, RotationMdeg};
+    let project = crate::example_projects::find("dual-led").unwrap().decode().unwrap();
+    let mut placement = project.placed_models()[0].placements[0];
+    placement.position.x_nm = 10_000_000;
+    placement.position.y_nm = 8_000_000;
+    placement.kicad_rotation = false;
+    placement.scale_ppm = None;
+    placement.alignment = Some(Alignment {
+        offset: Some(PointNm { x_nm: 1_000_000, y_nm: 2_000_000, z_nm: 3_000_000 }),
+        rotation_mdeg: Some(RotationMdeg { x: 90_000, y: 0, z: 90_000 }),
+    });
+    let center = Vec3::new(25., -15., -0.8);
+    for (bottom, rotation, origin, sign) in [(false, 90, Vec3::new(-17., 8., 3.8), 1.), (true, 270, Vec3::new(-13., 8., -3.8), -1.)] {
+        placement.bottom = bottom;
+        placement.rotation = rotation;
+        let transform = pose(placement, 1_600_000, center);
+        let check = |point: Vec3, expected: Vec3| {
+            let delta: Vec3 = transform(point) - expected;
+            assert!(delta.dot(delta) < 1e-12, "{bottom:?}: {delta:?}");
+        };
+        check(Vec3::ZERO, origin);
+        check(Vec3::X * 4., origin + Vec3::Z * (4. * sign));
+        check(Vec3::Y * 2., origin - Vec3::Y * 2.);
+        check(Vec3::Z, origin + Vec3::X * sign);
+    }
+}
+
 /// Exercise the desktop STEP reader and board placement path after the source disappears.
 #[test]
 fn kicad_import_builds_component_surfaces_offline() {

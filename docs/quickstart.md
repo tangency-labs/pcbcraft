@@ -1049,7 +1049,7 @@ In PCB Layout, open **Output Setup** from **Layout → Board** or **Manufacture 
 Fabrication**. Choose what to include and select **Generate ZIP**. You can save
 the settings as a project recipe for later use. The same form is available
 under **Manufacturing → Review → Package**. Gerber profile output uses closed
-Board Outline loops, and the embedded manifest records the byte size and SHA-256
+Board Outline loops, preserving curved edges as circular arcs, and the embedded manifest records the byte size and SHA-256
 of every included file. Desktop asks where to save the ZIP, and the browser
 requests one download.
 
