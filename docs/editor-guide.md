@@ -313,7 +313,10 @@ holes, airwires, the footprint origin, selection, hover, route clearance markers
 and design rule markers. Each card pictures a
 small board in its colours. The first card, **Follow interface theme**, uses the
 scheme made for the interface theme in use, or **Classic** with a dark interface
-and **Light** with a light one when the theme has none. The built-in schemes are
+and **Light** with a light one when the theme has none. An imported theme that
+sets its own 3D viewport colour, directly or through an option it turns on by
+default, gets a scheme drawn from its colours the same
+way; a colour the file leaves out comes from its light or dark base. The built-in schemes are
 Classic, Dark, Light, Realistic and Colour-blind safe, then one for each of the
 interface themes 1-bit, 1-bit Dark, Akari, Amber Phosphor, Blueprint,
 Catppuccin Mocha, CGA, Clay, Clay Dark, Cupertino, Graphite, Green Phosphor,
@@ -369,8 +372,7 @@ placement and hierarchical labels together. Analyze contains checks, annotation
 and reports; Libraries contains editors and source management; View contains
 panels, navigation and editor layout. Unavailable tools are disabled and appear
 in caption menus on compact windows. **Fit** and **Net Inspector** also have
-quick actions beside the tabs. **Analyze → Annotate** reviews and applies designators for placeholders or
-unlocked parts (excluding duplicate references, which are left unchanged), following Browser page order for sheets with selectable within-sheet traversal, anchor and per-sheet numbering; see
+quick actions beside the tabs. **Analyze → Annotate** reviews and applies designators for placeholders, unlocked parts, or duplicate references (**Reset duplicates only**), following Browser page order for sheets with selectable within-sheet traversal, anchor and per-sheet numbering. When an opened project contains duplicate references (for example after a Git merge), a notice lists them and points to **Reset duplicates only** until they are repaired; see
 [schematic annotation](schematic/annotation.md#review-in-the-editor).
 
 Choose **Capture → Symbol** or press **A** to open the **Parts Catalog** and
@@ -582,6 +584,33 @@ geometry as the canvas preview and commits one undo step. Optional `connect_ends
 up to two of that wire’s degree-one junction IDs to join to exact stationary pin or wire contacts;
 ordinary geometry-only commands omit it. These commands are available in
 headless MCP and through the live desktop connection.
+
+Right-click a junction dot, or a wire leg that ends at a junction where two or more wire
+ends meet, for **Detach Branch…** (if both ends of the leg qualify, the nearer junction is
+used). If an overlapping wire opens a different menu at the dot, right-click an exposed
+leg of the junction instead. Hovering the row highlights the leg and marks the end that will come free. The
+dialog lists every branch at that junction by direction and far end, such as “Down to R1
+pin 1”, with the wire you clicked chosen. If the split cannot be previewed, the dialog
+explains why, clears the free-end mark and disables **Detach**. You can still choose
+another branch. A valid preview marks the end that will come free and shows what stays
+connected at the junction and what separates with the branch. If another route keeps
+the branch connected, the dialog says so. Long pin and label lists show the first five
+names and a count of the rest. **Detach** gives only that wire end its own free end at the same point:
+nothing moves, the wire keeps its far-end connection and the junction keeps its other
+branches. It is one undoable edit. If a connected net loses its last name, the editor
+warns you and shows the generated name.
+
+Up and Down choose a branch. Enter cannot confirm a new choice before its preview
+has appeared, even if you hold Enter down while changing branches. After checking
+the preview, press Enter again to detach. Enter on Cancel or Close cancels instead,
+as does Esc.
+If the project changes or the view you started from closes, the dialog explains why
+Detach is disabled. Cancel and reopen **Detach Branch…** from an open schematic view
+to inspect the current branches. Agents use the read-only
+`schematic.inspect_junction` with `junction` (and optionally `wire`) for the same branch
+list and preview, then `schematic.detach_junction_branch` with `junction`, `wire` and
+`expected_revision` set to the inspection's `revision_exact` string. In multi-sheet
+projects, pass the junction's sheet ID as `sheet` to both commands.
 
 Selecting a segment also shows square handles on its wire’s corners and free ends. Drag a handle
 to reshape it in place: a straight segment slides across its direction, a corner drags the
@@ -1215,9 +1244,9 @@ include these graphics, while DRC reports a missing closed outline and copper
 outside it, inside a cut-out or too close to an edge. Routing and teardrops treat a
 cut-out edge like the outer board edge. To edit a closed outer contour
 or cutout, choose **Draw → Corners → Round** or **Chamfer**. You can also
-right-click a corner to edit just that join. Round fits a tangent arc of the
-entered radius between two straight edges. Chamfer cuts back both edges by
-the entered distance. Preview the selected corners before applying them in
+right-click a corner to edit just that join. In the dialog, **Fillet** fits a
+tangent arc of the entered radius between two straight edges. **Chamfer** cuts
+back both edges by the entered distance. Preview the selected corners before applying them in
 one undo step. Leave some straight length between adjacent edits.
 
 Click a rounded corner and edit its radius on the canvas to move both tangent
@@ -1553,6 +1582,17 @@ MCP; both join the selected segments that lie on one line with the same layer an
 width into one segment per run, in one undo step. Two segments join only at an
 end where no other track ends and no via or pad touches, so junctions and
 connections stay where they are; locked segments are left alone.
+
+When parts have moved, a route can keep corners and detours it no longer needs.
+Select its tracks (**U** extends the selection along the route) and choose
+**Layout → Modify → Straighten Tracks…**. The dialog lists the length and the
+corners of each net before and after, and the canvas shows the new routes.
+**Straighten** applies them in one undo step; **Cancel** changes nothing. Widths,
+layers and 45° corners stay, and so does every connection to a pad, via, branch
+or zone. Other nets and parts never move. Locked tracks, differential pairs and
+length-matched nets are left alone, and the dialog says so. A net that you tuned
+by hand without a matching group is straightened like any other, so lock its
+tracks first. See [Straighten tracks](pcb/straighten-tracks.md).
 
 When re-routing an existing connection through `pcb.add_tracks`, passing
 `remove_loops: true` deletes the redundant old segments, arcs included (and any now-redundant
