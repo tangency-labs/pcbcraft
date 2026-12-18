@@ -667,6 +667,48 @@ fn bom_recipe_switches_reset_overrides_and_label_the_profile_used_by_preview_and
 }
 
 #[test]
+fn bom_discards_unsaved_columns_when_reopening_the_same_project() {
+    let preview = |h: &Harness<'_, PcbApp>| {
+        let Dialog::Bom(table) = &h.state().dialog else { panic!("expected BOM dialog") };
+        table.placement_preview_csv.clone()
+    };
+    for with_recipe in [false, true] {
+        let mut h = live_harness();
+        let id = "00000000-0000-0000-0000-000000001276";
+        if with_recipe {
+            let board = h.state().session.project().unwrap().board_target().unwrap().board;
+            let content = json!({
+                "name":"layout","board":board,"units":"mm","file_stem":"layout","gerber_layers":[],"drill":true,
+                "placement_columns":[{"field":"reference","title":"Part"},{"field":"side","title":"Layer"}]
+            });
+            edit(&mut h, pcbcraft_engine::SET_OUTPUT_RECIPE, json!({"recipe":id,"content":content}));
+        }
+        let snapshot = h.state().session.snapshot().unwrap();
+        click_tab(&mut h, "Analyze");
+        live_click(&mut h, "toolbar:Reports:BOM");
+        if with_recipe {
+            live_click(&mut h, "dialog:bom:recipe");
+            live_click(&mut h, &format!("dialog:bom:recipe:{id}"));
+            assert!(preview(&h).starts_with("Part,Layer\r\n"));
+        }
+        let original = preview(&h);
+        live_click(&mut h, "dialog:bom:column:side:up");
+        assert_ne!(preview(&h), original);
+        live_click(&mut h, "dialog:bom:close");
+
+        // Only the opening changes: project, board, recipe IDs and saved columns are identical.
+        h.state_mut().session.open_snapshot(snapshot);
+        h.run();
+        let expected = export_archive(&mut h, if with_recipe { json!({"recipe":id}) } else { json!({}) });
+        click_tab(&mut h, "Analyze");
+        live_click(&mut h, "toolbar:Reports:BOM");
+        assert_eq!(preview(&h), original);
+        live_click(&mut h, "dialog:bom:assembly");
+        assert_eq!(captured(&h).1, expected);
+    }
+}
+
+#[test]
 fn bom_reopens_with_reset_recipe_columns_but_keeps_unsaved_edits() {
     let (mut h, _) = bottom_profile_fixture();
     let board = h.state().session.project().unwrap().board_target().unwrap().board;

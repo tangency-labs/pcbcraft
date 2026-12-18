@@ -26,8 +26,9 @@ in both layouts, and **By prefix** also includes a **Total** row. Categories app
 only to **Per part** and **Grouped** rows, not to problems or comparisons.
 Reopening the table in the same project keeps its build, rows, categories,
 format, recipe, profile, placement columns and sort. Creating or opening a
-project starts **Build** at **Base**. If the selected
-variant was deleted, **Build** shows **Missing variant**. Choose **Base** or
+project starts **Build** at **Base** and discards unsaved placement edits.
+The table loads the selected recipe’s saved columns or the standard columns
+if no layout is saved. If the selected variant was deleted, **Build** shows **Missing variant**. Choose **Base** or
 another variant to preview and export again. A deleted recipe or a profile the
 board no longer adopts goes back to None.
 

@@ -142,8 +142,8 @@ struct Compared {
 /// a recipe explicitly.
 #[derive(Clone, Debug)]
 pub(super) struct Table {
-    /// A missing variant is meaningful only in the project where it was selected.
-    build_project: Option<Opened>,
+    /// The build and unsaved placement layout belong to this project opening.
+    project_opening: Option<Opened>,
     /// Base (empty) or a variant ID.
     build: String,
     /// No recipe (empty) or the ID of a saved output recipe for this board.
@@ -183,7 +183,7 @@ pub(super) struct Table {
 impl Default for Table {
     fn default() -> Self {
         Self {
-            build_project: None,
+            project_opening: None,
             build: String::new(),
             recipe: String::new(),
             loaded_recipe: String::new(),
@@ -411,8 +411,11 @@ impl PcbApp {
         let Some(project) = self.session.snapshot() else { return };
         let bom_board = self.bom_board();
         let current = opened(&self.session);
-        if table.build_project.replace(current).is_some_and(|previous| previous != current) {
+        if table.project_opening.replace(current).is_some_and(|previous| previous != current) {
             table.build.clear();
+            // Start clean so sync_recipe can load the new project's layout even for the same recipe ID.
+            table.loaded_columns = ColumnRow::defaults();
+            table.columns.clone_from(&table.loaded_columns);
         }
         let mut builds = vec![(String::new(), "Base".to_owned())];
         builds.extend(project.assembly_variants().iter().map(|variant| (variant.id.to_string(), variant.name.clone())));
