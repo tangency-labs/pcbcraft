@@ -1013,6 +1013,9 @@ fn run_preroute_check_cli(options: &[OsString]) -> ExitCode {
     write_preroute_output(code, output, io::stdout().lock(), io::stderr().lock())
 }
 
+/// Return the verdict `code` after writing and flushing the report to stdout.
+/// A check, write or flush error returns 2 and is reported to stderr on a
+/// best-effort basis. An output failure can leave a partial report on stdout.
 fn write_preroute_output(code: ExitCode, output: Result<String, String>, mut stdout: impl Write, mut stderr: impl Write) -> ExitCode {
     let error = match output {
         Ok(text) => match writeln!(stdout, "{text}").and_then(|()| stdout.flush()) {

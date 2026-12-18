@@ -119,6 +119,9 @@ fn grid_checks_physical_centres_before_setup() {
     assert!(report.findings.iter().any(|finding| finding.rule_id == "pad.off_grid" && finding.measured_nm.is_some_and(|nm| nm > 0)));
 }
 
+/// Build a two-layer board with a closed rectangle only when `with_outline` is set.
+/// Always create `WidePower`, but assign it to the net anchored at terminal 1 of
+/// the first component only when `assign_wide_class` is set.
 fn package_fixture(with_outline: bool, assign_wide_class: bool, first: &str, second: &str, pins: usize) -> PrerouteFixture {
     let mut session = unconfigured_packages(first, second, pins);
     session

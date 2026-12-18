@@ -103,6 +103,9 @@ fn cycle_bounds(neighbors: &[&Land<'_>], tree: &[TreeEdge], mut i: usize, mut j:
     Some(bounds)
 }
 
+/// Look for a cycle of neighboring lands that encloses the source pad.
+/// Each ordered pair of distinct neighbors examined consumes one shared search
+/// step. Return `CommandError::Unavailable` if no step remains for the next pair.
 fn barrier<'a>(pad: &CheckedPad, source: &Contour, neighbors: &[&Land<'a>], steps: &mut usize) -> Result<Option<Barrier<'a>>, CommandError> {
     let radius = pad.width_nm as f64 / 2.;
     // A consistent assignment of ray-crossing parity to each reachable vertex exists
