@@ -208,17 +208,20 @@ fn reuse_pinned_footprints(fragment: &mut Fragment, destination: &Project) -> Re
     Ok(())
 }
 
-/// Narrow a schematic capture to what a portable block may carry. Only the block path applies
-/// this: plain Copy keeps its own fragment scope. Project records, binary asset payloads and
-/// source layout state stay with the source project, and a captured footprint that needs a
-/// packaged asset is refused. Remove local model paths from assignments and part variants.
-fn block_scope(fragment: &mut Fragment) -> Result<(), CommandError> {
+/// A block cannot supply packaged assets, even when the native codec permits missing STEP bytes.
+fn check_block_assets(fragment: &Fragment) -> Result<(), CommandError> {
     if fragment
         .retained_footprints()
         .any(|definition| definition.assets.iter().any(|asset| asset.storage == crate::board::footprint_assets::Storage::Packaged))
     {
         return Err(invalid("Reusable blocks cannot carry packaged footprint assets. Keep them in the project archive."));
     }
+    Ok(())
+}
+
+/// Narrow a schematic capture to portable content without changing ordinary Copy.
+fn block_scope(fragment: &mut Fragment) -> Result<(), CommandError> {
+    check_block_assets(fragment)?;
     let project = Arc::make_mut(&mut fragment.project);
     project.net_classes = Arc::default();
     project.parameters = Arc::default();
@@ -323,6 +326,9 @@ impl BlockDocument {
         if !root.labels.is_empty() {
             return Err(invalid("block interfaces require a containing sheet symbol"));
         }
+        if !root.buses.is_empty() || !root.bus_entries.is_empty() {
+            return Err(invalid("graphical buses and bus entries require a containing sheet symbol"));
+        }
         if !root.output_recipes.is_empty()
             || !root.assembly_profiles.is_empty()
             || !root.assembly_variants.is_empty()
@@ -340,6 +346,7 @@ impl BlockDocument {
             return Err(invalid("reusable block cannot carry board, project metadata, project assets, net registry or lifecycle state"));
         }
         let fragment = Fragment { project: Arc::new(root), anchor: block.anchor, cut_sheets: false };
+        check_block_assets(&fragment)?;
         if fragment
             .retained_footprints()
             .chain(fragment.project.board.definitions.values())
@@ -906,6 +913,48 @@ impl HostContacts {
     }
 }
 
+/// Compare the remapped copy before and after geometric contact with the host. Both graphs
+/// use the final references and page bindings, including intended global and power joins.
+/// The remapper allocates every copied endpoint at or above `first_id`; the host is below it.
+fn check_placement_contacts(next: &Project, first_id: u64) -> Result<(), CommandError> {
+    use crate::WireEndpoint::*;
+    let copied = |end| match end {
+        Terminal(pin) => pin.symbol >= first_id,
+        Junction(id) | Label(id) | NetLabel(id) | SheetPin(id) => id >= first_id,
+    };
+    let mut touches_host = false;
+    let isolated = next.topology_with_contacts(None, |a, b| {
+        let crosses = copied(a) != copied(b);
+        touches_host |= crosses;
+        !crosses
+    });
+    if !touches_host {
+        return Ok(());
+    }
+    let mut groups = HashMap::new();
+    for index in 0..isolated.nets.len() {
+        for end in isolated.endpoints(index).filter(|&end| copied(end)) {
+            groups.insert(end, index);
+        }
+    }
+    // Bare pins are distinct groups even though they have no net row until contacted.
+    for (offset, &pin) in isolated.unconnected.iter().enumerate() {
+        if copied(Terminal(pin)) {
+            groups.insert(Terminal(pin), isolated.nets.len() + offset);
+        }
+    }
+    let placed = next.borrowed_electrical_connectivity();
+    for index in 0..placed.nets.len() {
+        let mut members = placed.endpoints(index).filter_map(|end| groups.get(&end));
+        if let Some(first) = members.next()
+            && members.any(|other| other != first)
+        {
+            return Err(invalid("placement would merge copied electrical groups through destination contacts"));
+        }
+    }
+    Ok(())
+}
+
 /// Compare placed contacts with the partition recorded in the source project.
 /// Destination project variables are used only to distinguish caller-supplied
 /// global names from automatic page or sheet renames that would hit host nets.
@@ -1016,7 +1065,8 @@ impl Session {
         reuse_pinned_footprints(&mut fragment, &destination)?;
         let at = Point { x_nm: params["x_nm"].as_i64().unwrap_or_default(), y_nm: params["y_nm"].as_i64().unwrap_or_default() };
         let source = Arc::clone(&fragment.project);
-        let mut next = place_block(fragment, &destination, at, self.next_object_id()?)?;
+        let first_id = self.next_object_id()?;
+        let mut next = place_block(fragment, &destination, at, first_id)?;
         let originals: HashMap<Uuid, &SchematicSheet> = destination.sheets.iter().map(|sheet| (sheet.sheet_id, sheet)).collect();
         isolate_local_names(&mut next, &originals);
         // Both wrapper projections already include the new parts. Compare with the
@@ -1025,6 +1075,7 @@ impl Session {
             return Err(invalid("inserting this block would change an existing electrical name; use a literal net name"));
         }
         check_copied_groups(&source, &source_pages, &destination, &next)?;
+        check_placement_contacts(&next, first_id)?;
         let mut next = validate_candidate(next)?;
         next.sheet_index = 0;
         let prepared = self.prepare_change(next)?;
