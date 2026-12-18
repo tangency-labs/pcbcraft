@@ -3684,10 +3684,7 @@ fn check_local_footprint_review(shaft: bool) {
         end.y_nm -= 3_000_000;
     }
     app.session
-        .apply(
-            pcbcraft_engine::ADD_TRACKS,
-            &json!({"layer":top,"width_nm":100_000,"points":[start,end],"expected_revision":app.session.revision()}),
-        )
+        .apply(pcbcraft_engine::ADD_TRACKS, &json!({"layer":top,"width_nm":100_000,"points":[start,end],"expected_revision":app.session.revision()}))
         .unwrap();
     pad.center.y_nm += 3_000_000;
     let revision = app.library_editors.documents[&id].session.revision();
