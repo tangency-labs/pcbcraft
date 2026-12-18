@@ -101,11 +101,13 @@ impl BomPartDraft {
     }
 
     fn to_part(&self, row: usize) -> Result<pcbcraft_engine::part_instances::bom_parts::BomPart, String> {
-        let quantity = self
-            .quantity
-            .trim()
-            .parse::<u32>()
-            .map_err(|_| format!("BOM-only part {}: quantity must be a whole number from 1 to {}.", row + 1, pcbcraft_engine::part_instances::bom_parts::MAX_QUANTITY))?;
+        let quantity = self.quantity.trim().parse::<u32>().map_err(|_| {
+            format!(
+                "BOM-only part {}: quantity must be a whole number from 1 to {}.",
+                row + 1,
+                pcbcraft_engine::part_instances::bom_parts::MAX_QUANTITY
+            )
+        })?;
         let optional = |text: &str| {
             let trimmed = text.trim();
             (!trimmed.is_empty()).then(|| trimmed.to_owned())
@@ -728,7 +730,8 @@ impl PcbApp {
                                     chrome::named_text(ui, "MPN", &mut row.mpn, format!("{scope}:bom_part:{index}:mpn"));
                                     chrome::named_text(ui, "Datasheet", &mut row.datasheet, format!("{scope}:bom_part:{index}:datasheet"));
                                     chrome::named_text(ui, "Description", &mut row.description, format!("{scope}:bom_part:{index}:description"));
-                                    if pcbcraft_chrome::controls::named_button(ui, true, "Remove", format!("{scope}:bom_part:{index}:remove")).clicked()
+                                    if pcbcraft_chrome::controls::named_button(ui, true, "Remove", format!("{scope}:bom_part:{index}:remove"))
+                                        .clicked()
                                     {
                                         remove = Some(index);
                                     }
