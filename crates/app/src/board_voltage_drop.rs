@@ -247,8 +247,9 @@ impl DropBounds {
 
 impl Range {
     /// A crossing interval is inconclusive, even when the solver issued no over-budget finding.
-    fn assessment(self, limit: Option<f64>) -> &'static str {
+    fn assessment(self, limit: Option<f64>, scenarios_only: bool) -> &'static str {
         match limit {
+            Some(_) if scenarios_only => "Mixed plating not evaluated · no budget verdict",
             Some(limit) if self.low > limit => "Above limit",
             Some(limit) if self.high <= limit => "Within trial limit",
             Some(_) => "Straddles limit",
@@ -366,6 +367,17 @@ enum ViaSort {
     #[default]
     Utilization,
     Current,
+}
+
+impl ViaSort {
+    fn label(self, omitted: usize) -> &'static str {
+        match (self, omitted) {
+            (Self::Utilization, 0) => "Sort: Utilization",
+            (Self::Current, 0) => "Sort: Current",
+            (Self::Utilization, _) => "Sort listed vias: Utilization",
+            (Self::Current, _) => "Sort listed vias: Current",
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -503,6 +515,8 @@ struct WireReport {
     status: Status,
     reasons: Vec<String>,
     max_drop: Option<Volts>,
+    #[serde(default)]
+    uniform_plating_scenarios_only: bool,
     loads: Vec<LoadWire>,
     edges: Vec<EdgeWire>,
     edges_omitted: usize,
@@ -531,6 +545,7 @@ struct Report {
     status: Status,
     reasons: Vec<String>,
     budget: Option<f64>,
+    uniform_plating_scenarios_only: bool,
     loads: Vec<(PadAddress, Range)>,
     vias: Vec<ViaRow>,
     vias_omitted: usize,
@@ -562,6 +577,7 @@ impl Report {
             status: report.status,
             reasons: report.reasons,
             budget,
+            uniform_plating_scenarios_only: report.uniform_plating_scenarios_only,
             loads,
             vias,
             vias_omitted: report.vias_omitted,
@@ -960,6 +976,9 @@ fn results(
         return None;
     }
     ui.strong("Load drop");
+    if report.uniform_plating_scenarios_only {
+        ui.label(shell::dim("Uniform 20 µm and 35 µm plating scenarios, shown low to high · not bounds"));
+    }
     match report.budget {
         Some(_) => ui.label(shell::dim(format!("Trial drop limit: {}", draft.budget.trim()))),
         None => ui.label(shell::dim("No drop limit set.")),
@@ -967,7 +986,7 @@ fn results(
     for ((pad, range), load) in report.loads.iter().zip(&draft.loads) {
         let current = Quantity::Current.parse(&load.current).map_or_else(|_| load.current.clone(), |value| value.display());
         ui.label(format!("{} · {}: {}", draft.pad_label(pad), current, range.label()));
-        let assessment = range.assessment(report.budget);
+        let assessment = range.assessment(report.budget, report.uniform_plating_scenarios_only);
         if !assessment.is_empty() {
             ui.label(shell::dim(assessment));
         }
@@ -976,10 +995,7 @@ fn results(
         ui.separator();
         ui.horizontal(|ui| {
             ui.strong("Via current");
-            let sort_label = match *via_sort {
-                ViaSort::Utilization => "Sort: Utilization",
-                ViaSort::Current => "Sort: Current",
-            };
+            let sort_label = via_sort.label(report.vias_omitted);
             if controls::named_button(ui, true, sort_label, format!("{scope}:vias:sort")).clicked() {
                 *via_sort = match *via_sort {
                     ViaSort::Utilization => ViaSort::Current,
@@ -1020,7 +1036,7 @@ fn results(
         }
     }
     ui.label(shell::dim(
-        "Single-source DC network · assumed temperature rise · vias use plating bounds · excludes pad and pin barrels. Run DRC separately.",
+        "Single-source DC network · assumed temperature rise · vias use two plating scenarios · excludes pad and pin barrels. Run DRC separately.",
     ));
     if report.objects.is_empty() {
         return None;
