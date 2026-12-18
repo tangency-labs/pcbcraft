@@ -119,20 +119,20 @@ fn copper_locks_round_trip_and_old_format_headers_refuse_them() {
     let documents = encode_documents(locked.clone()).unwrap();
     let path = crate::persistence::test_board_path(&documents);
     let text = String::from_utf8(documents[&path].clone()).unwrap();
-    assert!(text.contains("pcbcraft-board/18"));
+    assert!(text.contains(crate::persistence::CURRENT_BOARD_FORMAT));
     assert_eq!(encode_documents(decode_documents(&documents).unwrap()).unwrap(), documents);
     let packed = encode_packed(locked).unwrap();
     let reopened = decode_packed(&packed).unwrap();
     assert_eq!(encode_packed(reopened.project).unwrap(), packed);
     for old in ["pcbcraft-board/13", "pcbcraft-board/17"] {
         let mut bad = documents.clone();
-        bad.insert(path.clone(), text.replace("pcbcraft-board/18", old).into_bytes());
+        bad.insert(path.clone(), text.replace(crate::persistence::CURRENT_BOARD_FORMAT, old).into_bytes());
         assert!(decode_documents(&bad).is_err());
     }
     apply(&mut session, SET_COPPER_LOCKED, json!({"tracks":tracks,"vias":[via],"locked":false}));
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), original);
     let mut bad = original;
-    let text = String::from_utf8(bad[&path].clone()).unwrap().replace("pcbcraft-board/13", "pcbcraft-board/18");
+    let text = String::from_utf8(bad[&path].clone()).unwrap().replace(crate::persistence::CURRENT_BOARD_FORMAT, "pcbcraft-board/18");
     bad.insert(path, text.into_bytes());
     assert!(decode_documents(&bad).is_err(), "format 18 requires at least one authored lock");
 }
@@ -214,6 +214,42 @@ fn footprint_moves_rotations_and_alignment_cannot_carry_locked_tracks() {
     assert_ne!(tests::view(&session).tracks()[0].start, pad);
 }
 
+/// A dry run of a footprint move that would drag a locked track is refused with the same error
+/// as the move itself, through `apply` and through `execute`, and changes nothing.
+#[test]
+fn footprint_move_dry_runs_refuse_locked_tracks_like_the_move() {
+    let mut session = tests::routed_fixture();
+    let (footprint, position, pad) = {
+        let footprint = tests::view(&session).footprints().next().unwrap();
+        (footprint.id.clone(), footprint.position, footprint.pads[0].center)
+    };
+    let layer = tests::copper_layers(&session)[0];
+    tests::route(&mut session, layer, &[pad, Point { x_nm: pad.x_nm, y_nm: pad.y_nm + 3_000_000 }]).unwrap();
+    let track = tests::view(&session).tracks()[0].id;
+    apply(&mut session, SET_COPPER_LOCKED, json!({"tracks":[track],"locked":true}));
+    let before = session.snapshot().unwrap();
+    let footprints: Vec<_> = tests::view(&session).footprints().map(|footprint| footprint.id).collect();
+    for (command, params) in [
+        (crate::SET_FOOTPRINT_TRANSFORM, json!({"footprint":footprint,"x_nm":position.x_nm+1_000_000,"y_nm":position.y_nm,"rotation":0})),
+        (crate::ALIGN_FOOTPRINTS, json!({"footprints":footprints,"mode":"left"})),
+    ] {
+        let mut params = params;
+        params["expected_revision"] = json!(session.revision());
+        let committed = session.apply(command, &params).unwrap_err().to_string();
+        params["dry_run"] = json!(true);
+        assert_eq!(session.apply(command, &params).unwrap_err().to_string(), committed, "{command} through apply");
+        assert_eq!(session.execute(command, &params).unwrap_err().to_string(), committed, "{command} through execute");
+        assert_eq!(session.execute_without_inspection(command, &params).unwrap_err().to_string(), committed, "{command} without inspection");
+        assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    }
+    // The lock is what refused it: unlocked, the same transform dry run is accepted and edits nothing.
+    apply(&mut session, SET_COPPER_LOCKED, json!({"tracks":[track],"locked":false}));
+    let unlocked = session.snapshot().unwrap();
+    let params = json!({"footprint":footprint,"x_nm":position.x_nm+1_000_000,"y_nm":position.y_nm,"rotation":0,"dry_run":true,"expected_revision":session.revision()});
+    assert_eq!(session.execute(crate::SET_FOOTPRINT_TRANSFORM, &params).unwrap()["dragged_tracks"]["count"], 1);
+    assert!(Arc::ptr_eq(&unlocked, &session.snapshot().unwrap()));
+}
+
 /// The lock extension retains format-17 mappings and a pending package choice alongside accepted history.
 #[test]
 fn locked_format_preserves_multipad_package_intent() {
@@ -243,7 +279,7 @@ fn locked_format_preserves_multipad_package_intent() {
     apply(&mut session, SET_COPPER_LOCKED, json!({"vias":[via],"locked":true}));
     let documents = encode_documents(session.snapshot().unwrap()).unwrap();
     let path = crate::persistence::test_board_path(&documents);
-    assert!(String::from_utf8_lossy(&documents[&path]).contains("pcbcraft-board/18"));
+    assert!(String::from_utf8_lossy(&documents[&path]).contains(crate::persistence::CURRENT_BOARD_FORMAT));
     let reopened = decode_documents(&documents).unwrap();
     assert_eq!(encode_documents(reopened.clone()).unwrap(), documents);
     assert!(

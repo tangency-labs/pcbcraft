@@ -1,10 +1,9 @@
-//! The kernel boundary for builds without a kernel (`wasm32` without the `wasm-kernel` feature):
-//! every operation that reaches it answers [`ErrorCode::KernelUnavailable`], and no body can
-//! exist.
+//! The 3D and STEP boundary on wasm32 when the optional kernel feature is disabled.
+//! Operations that reach it return [`ErrorCode::KernelUnavailable`].
 
 use std::collections::BTreeSet;
 
-use crate::substrate::{BoardMesh, Region, RoundDrill};
+use crate::substrate::{BoardMesh, Recess, Region, RoundDrill, SlotDrill};
 use crate::{ErrorCode, GeometryError, RefusedItem, Result};
 
 /// No body can be made without a kernel.
@@ -12,7 +11,7 @@ pub(crate) enum KernelBody {}
 
 /// The `kernel_unavailable` error for the operation `what`.
 fn unavailable(what: &str) -> GeometryError {
-    GeometryError::new(ErrorCode::KernelUnavailable, format!("{what}: this build has no geometry kernel"))
+    GeometryError::new(ErrorCode::KernelUnavailable, format!("{what}: this build has no 3D/STEP kernel"))
 }
 
 /// No block can be made: always `kernel_unavailable`.
@@ -21,8 +20,12 @@ pub(crate) fn cuboid(_origin: [f64; 3], _size: [f64; 3]) -> Result<KernelBody> {
 }
 
 /// Valid geometry still cannot produce a substrate without a kernel.
-pub(crate) fn substrate(_regions: &[Region], _drills: BTreeSet<RoundDrill>, _thickness_nm: i64) -> Result<KernelBody> {
+pub(crate) fn substrate(_regions: &[Region], _drills: BTreeSet<RoundDrill>, _slots: &[SlotDrill], _thickness_nm: i64) -> Result<KernelBody> {
     Err(unavailable("build board substrate"))
+}
+
+pub(crate) fn cut_recesses(body: KernelBody, _recesses: &[Recess], _thickness_nm: i64) -> Result<KernelBody> {
+    match body {}
 }
 
 /// Never called, since no [`KernelBody`] exists.
@@ -45,6 +48,15 @@ pub(crate) fn write(_part_name: &str, _bodies: &[(&str, &KernelBody)]) -> Result
     Err(unavailable("STEP write"))
 }
 
+/// Never reached with a body, since none exists: always `kernel_unavailable`.
+pub(crate) fn write_assembly(
+    _name: &str,
+    _parts: &[(&str, Vec<(&str, &KernelBody)>)],
+    _occurrences: &[(usize, [[f64; 4]; 4], &str)],
+) -> Result<String> {
+    Err(unavailable("STEP write"))
+}
+
 /// What a file holds: its named bodies, their placements and the solid items refused. Never
 /// built without a kernel.
 #[allow(dead_code)]
@@ -55,11 +67,16 @@ pub(crate) struct Read {
 }
 
 /// No STEP text can be read: always `kernel_unavailable`.
-pub(crate) fn read(_text: &str) -> Result<Read> {
+pub(crate) fn read(_text: &str, _preview: bool) -> Result<Read> {
     Err(unavailable("STEP read"))
 }
 
 /// No kernel to crash: always `kernel_unavailable`.
 pub(crate) fn crash_test() -> Result<()> {
     Err(unavailable("crash test"))
+}
+
+/// A kernel-free build cannot construct a body to tessellate.
+pub(crate) fn colored_mesh(body: &KernelBody, _chord_nm: i64) -> Result<crate::substrate::ColoredMesh> {
+    match *body {}
 }

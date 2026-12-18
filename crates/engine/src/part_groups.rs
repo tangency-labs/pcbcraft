@@ -1,11 +1,13 @@
 //! Project-owned part groups: named sets of part instances addressed by UUID, with explicit
 //! membership stored by part-instance identity in the project's instance home.
 
+mod candidates;
 mod commands;
 #[cfg(test)]
 mod tests;
 
 use crate::Project;
+pub(crate) use candidates::{MAX_FIELD_NAME_CHARS, validate_field};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, sync::Arc};
 use uuid::Uuid;
@@ -22,6 +24,8 @@ pub const INSPECT: &str = "part_groups.inspect";
 pub const SET_GROUPS: &str = "part_instances.set_groups";
 /// Inspect the group memberships of one part instance, or of every grouped part instance.
 pub const INSPECT_GROUPS: &str = "part_instances.inspect_groups";
+/// List part instances whose named part field matches a value pattern, without editing anything.
+pub const FIND_GROUP_CANDIDATES: &str = "part_instances.find_group_candidates";
 /// Saved catalog version; later property vocabularies arrive under a new version.
 pub const FORMAT: &str = "pcbcraft-part-groups/1";
 /// A project holds at most this many part groups, the same bound as net classes.
@@ -29,7 +33,7 @@ pub const MAX_GROUPS: usize = crate::net_classes::MAX_CLASSES;
 /// Every part instance may belong to every group, and no more.
 pub const MAX_MEMBERSHIPS: usize = crate::schematic::MAX_SYMBOLS * MAX_GROUPS;
 /// The published address prefix of a part instance. The legacy word stays because saved
-/// projects, commands and reports already use these addresses (see docs/part-schema.md).
+/// projects, commands and reports already use these addresses (see docs/libraries/part-schema.md).
 const PART_INSTANCE_ADDRESS_PREFIX: &str = "component-";
 
 /// One independently revisioned part group, addressed by UUID rather than display name.
@@ -179,6 +183,11 @@ impl Memberships {
     /// Whether no part instance belongs to any group.
     pub fn is_empty(&self) -> bool {
         self.by_part_instance.is_empty()
+    }
+
+    /// The grouped row at a stable index for the incremental folder writer.
+    pub(crate) fn grouped_row(&self, index: usize) -> Option<(PartInstanceKey, &[Uuid])> {
+        self.by_part_instance.get(index).map(|(part_instance, groups)| (*part_instance, groups.as_ref()))
     }
 
     /// Every grouped part instance, in key order.

@@ -6,7 +6,7 @@ with its MIT and Apache-2.0 notices. PCBcraft's existing 0.36.2 changes were
 compared with the original crates.io package before being carried forward.
 The package manifest retains registry dependency versions; no dependency is fetched
 from a moving Git branch. The local changes are in `src/epi.rs`,
-`src/native/epi_integration.rs`, `src/native/canvas_shortcut.rs`, `src/native/wgpu_integration.rs`,
+`src/native/epi_integration.rs`, `src/native/canvas_shortcut.rs`, `src/native/winit_integration.rs`, `src/native/wgpu_integration.rs`,
 `src/native/glow_integration.rs` and `src/web/events.rs`, plus local license
 paths in `Cargo.toml`.
 
@@ -85,6 +85,20 @@ while routing is unchanged. The shortcut predicate has Windows/macOS modifier,
 non-Latin fallback and text-focus regression coverage. This original patch adds
 no dependency or external source.
 
+## Restored minimized window
+
+The native WGPU and Glow `Occluded` handlers record occlusion through
+`winit_integration::record_occlusion`, which also records `minimized = false`
+when the window is no longer occluded: a window shown on screen is not
+minimized. On macOS egui-winit 0.37 reads `minimized` only when a window is
+created (its runtime query can deadlock there), so a window minimized with
+`ViewportCommand::Minimized(true)`, as PCBcraft's title bar does, and restored
+from the Dock kept `minimized = true`. `ViewportInfo::visible()` then stayed
+false and the window was never painted again while input still arrived
+(PCBcraft #1006). Other platforms read `minimized` at runtime and are unchanged.
+A unit test covers the minimize, occlude and restore sequence. Reassess this
+change when updating eframe or egui-winit.
+
 ## Browser shutdown event
 
 The save-on-close listener uses the DOM event name `beforeunload`. Upstream's
@@ -92,3 +106,21 @@ The save-on-close listener uses the DOM event name `beforeunload`. Upstream's
 preventing both persistence and the local `Context::on_exit` lifecycle hook.
 Reassess this correction when updating eframe. Native system clipboard support
 is enabled through eframe's `clipboard` feature in the workspace manifest.
+
+## Logic-only native pass
+
+eframe 0.37 runs `App::logic` on native passes that have no `App::ui`, for
+example while the window is hidden, minimized or occluded, but gives the app no
+way to tell such a pass from one followed by a paint. The local
+`Frame::is_logic_only` (in `src/epi.rs`) reports it: `EpiIntegration`
+(`src/native/epi_integration.rs`) sets the flag only around the logic callback
+of a pass that will not call `App::ui`, and the frame starts with it clear.
+PCBcraft uses it to run its recovery snapshot and timed Save timers when no
+paint follows, so they keep time while the window is not drawn; on painted
+passes the timers run from the UI as before. Browser builds and ordinary
+eframe apps are unchanged, and nothing new is scheduled: the flag only
+describes the pass eframe was already running. Application tests call the
+timer entry point a logic-only pass uses; the flag itself has no native
+regression yet. Reassess this change when updating eframe,
+and remove it when upstream reports whether a logic pass is followed by a UI
+pass.

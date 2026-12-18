@@ -66,7 +66,9 @@ fn a_version_two_api_refuses_mismatches_and_warns_on_deprecated_use() {
     assert_eq!(warning[0]["code"], "deprecated");
     assert_eq!(warning[0]["parameter"], "create_board");
     let warning_part: Value = serde_json::from_str(warned["content"][1]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(warning_part, warned["structuredContent"]);
+    assert_eq!(warning_part, json!({"warnings": warned["structuredContent"]["warnings"]}));
+    assert_eq!(warned["structuredContent"]["result"], body(&warned));
+    assert_eq!(warned["structuredContent"].as_object().unwrap().len(), 2);
 
     let unpinned = call(&mut fixture, "execute", json!({"command": "project.new", "params": {"create_board": false}}));
     assert_eq!(unpinned["structuredContent"]["warnings"].as_array().unwrap().len(), 1);
@@ -74,6 +76,44 @@ fn a_version_two_api_refuses_mismatches_and_warns_on_deprecated_use() {
     assert!(body(&plain)["project"].is_object());
     assert_eq!(plain.as_object().unwrap().len(), 1);
     assert_eq!(plain["content"].as_array().unwrap().len(), 1);
+}
+
+/// A client that reads only `structuredContent` sees the same data as the first text part (#860):
+/// the descriptor beside the scope for `describe_command`, the listed commands beside the API
+/// metadata for `list_commands`, and the result beside its warnings for a warned `execute`.
+#[test]
+fn structured_content_carries_the_payload_of_the_first_text_part() {
+    let mut fixture = Server::new(Box::new(Headless::with_command_api(2, FIXTURE)));
+    let described = call(&mut fixture, "describe_command", json!({"command": "project.new"}));
+    assert_eq!(described["structuredContent"], json!({"command": body(&described), "scope": "edit"}));
+    assert_eq!(described["structuredContent"]["command"]["id"], "project.new");
+
+    let listed = call(&mut fixture, "list_commands", json!({"filter": "project.new", "detail": false}));
+    let structured = &listed["structuredContent"];
+    assert_eq!(structured["commands"], body(&listed));
+    assert_eq!(structured["commands"][0]["id"], "project.new");
+    assert_eq!((&structured["command_api_version"], &structured["scope"]), (&json!(2), &json!("edit")));
+    let about: Value = serde_json::from_str(listed["content"][1]["text"].as_str().unwrap()).unwrap();
+    assert!(about.get("commands").is_none(), "{about}");
+
+    let batched = call(&mut fixture, "describe_commands", json!({"commands": ["project.new", "project.nothing"]}));
+    let batch_structured = &batched["structuredContent"];
+    assert_eq!(batch_structured["commands"], body(&batched));
+    assert_eq!(batch_structured["commands"][0], body(&described));
+    assert_eq!(batch_structured["commands"][0]["params"]["properties"]["create_board"]["deprecated"], true);
+    assert_eq!(batch_structured["commands"][1]["error"]["code"], "unknown_command");
+    assert_eq!(
+        (&batch_structured["command_api_version"], &batch_structured["catalog_revision"], &batch_structured["scope"]),
+        (&structured["command_api_version"], &structured["catalog_revision"], &structured["scope"])
+    );
+    let batch_about: Value = serde_json::from_str(batched["content"][1]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(batch_about, about);
+
+    let warned = call(&mut fixture, "execute", json!({"command": "project.new", "params": {"create_board": true}}));
+    let structured = &warned["structuredContent"];
+    assert_eq!(structured["result"], body(&warned));
+    assert!(structured["result"]["project"].is_object(), "{structured}");
+    assert_eq!(structured["warnings"][0]["parameter"], "create_board");
 }
 
 /// Existing classifications and revision priority still apply; malformed pins never dispatch.
@@ -115,6 +155,14 @@ fn live_project_window_and_ui_commands_check_the_same_api_version() {
         ran: Vec<String>,
     }
     impl Editor for OpenEditor {
+        fn zone_refill(&mut self, _params: &Value) -> Option<Result<Value, pcbcraft_engine::CommandError>> {
+            self.ran.push(pcbcraft_engine::REFILL_ZONES.into());
+            Some(Ok(json!({"zone_fill":{"result":{"state":"pending"}}})))
+        }
+        fn zone_unfill(&mut self, _params: &Value) -> Option<Result<Value, pcbcraft_engine::CommandError>> {
+            self.ran.push(pcbcraft_engine::UNFILL_ZONES.into());
+            Some(Err(pcbcraft_engine::CommandError::InvalidParams("invalid board".into())))
+        }
         fn session(&mut self) -> &mut Session {
             &mut self.session
         }
@@ -143,7 +191,7 @@ fn live_project_window_and_ui_commands_check_the_same_api_version() {
     let execute = |editor: &mut OpenEditor, id, version| {
         call_editor(editor, &json!({"method": "engine.execute", "params": {"command": id, "version": version}}))
     };
-    for id in ["project.new", "view.fit", "ui.inspect"] {
+    for id in ["project.new", "view.fit", "ui.inspect", pcbcraft_engine::REFILL_ZONES, pcbcraft_engine::UNFILL_ZONES] {
         assert_eq!(execute(&mut editor, id, COMMAND_API_VERSION + 1).unwrap_err().code(), "version_mismatch");
     }
     assert_eq!(execute(&mut editor, "view.nothing", COMMAND_API_VERSION + 1).unwrap_err().code(), "unknown_command");
@@ -158,7 +206,9 @@ fn live_project_window_and_ui_commands_check_the_same_api_version() {
     editor.blocked = false;
     assert!(execute(&mut editor, "view.fit", COMMAND_API_VERSION).is_ok());
     assert!(execute(&mut editor, "project.new", COMMAND_API_VERSION).is_ok());
-    assert_eq!(editor.ran, ["ui.inspect", "view.fit"]);
+    assert_eq!(execute(&mut editor, pcbcraft_engine::REFILL_ZONES, COMMAND_API_VERSION).unwrap()["zone_fill"]["result"]["state"], "pending");
+    assert_eq!(execute(&mut editor, pcbcraft_engine::UNFILL_ZONES, COMMAND_API_VERSION).unwrap_err().code(), "invalid_params");
+    assert_eq!(editor.ran, ["ui.inspect", "view.fit", pcbcraft_engine::REFILL_ZONES, pcbcraft_engine::UNFILL_ZONES]);
 }
 
 /// Remote pins stay guarded across old peers, and metadata and warnings belong to the peer.
@@ -212,5 +262,6 @@ fn remote_preserves_legacy_execution_and_never_downgrades_a_pin() {
     let warnings = warned["structuredContent"]["warnings"].as_array().unwrap();
     assert_eq!(warnings.len(), 1);
     assert_eq!(warnings[0]["command"], "project.new");
+    assert_eq!(warned["structuredContent"]["result"], json!({"revision": 2}));
     peer.join().unwrap();
 }

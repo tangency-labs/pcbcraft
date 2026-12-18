@@ -91,8 +91,23 @@ impl Project {
     /// Project current classified terminals onto stable component/pin keys without saved
     /// membership. Unclassified projects skip graph construction entirely; names are unused.
     pub(crate) fn classified_terminals(&self) -> Result<std::collections::BTreeMap<(u64, String), Uuid>, CommandError> {
-        let records: Vec<_> =
-            self.net_registry.records.iter().filter(|record| matches!(record.state, State::Active {}) && !record.class_bindings.is_empty()).collect();
+        self.terminal_net_ids(true)
+    }
+
+    /// Resolve all current persistent net terminals for physical zone projection. Display
+    /// names never provide identity, and historical bindings are omitted rather than reused.
+    pub(crate) fn persistent_terminal_nets(&self) -> Result<std::collections::BTreeMap<(u64, String), Uuid>, CommandError> {
+        self.terminal_net_ids(false)
+    }
+
+    /// Share one graph projection between classified and all-persistent terminal consumers.
+    fn terminal_net_ids(&self, classified_only: bool) -> Result<std::collections::BTreeMap<(u64, String), Uuid>, CommandError> {
+        let records: Vec<_> = self
+            .net_registry
+            .records
+            .iter()
+            .filter(|record| matches!(record.state, State::Active {}) && (!classified_only || !record.class_bindings.is_empty()))
+            .collect();
         if records.is_empty() {
             return Ok(Default::default());
         }
@@ -111,7 +126,7 @@ impl Project {
 
     /// Resolve a scoped target without allocating identities. Historical targets may be inspected
     /// but must not be assigned or consumed as current dimensional authority.
-    fn class_target(&self, target: &ClassTarget) -> Result<(Option<Uuid>, Option<usize>), CommandError> {
+    pub(super) fn class_target(&self, target: &ClassTarget) -> Result<(Option<Uuid>, Option<usize>), CommandError> {
         match target {
             ClassTarget::Persistent { project, scope, net } => {
                 if *project != self.id || *scope != self.net_scope() || self.net_registry.record(*net).is_none() {
@@ -234,18 +249,16 @@ impl Session {
             let graph = Graph::build(original).map_err(CommandError::InvalidParams)?;
             let mut ids = registry.reserved_ids();
             let id = allocate(registry.records.len(), &mut ids)?;
-            registry.records.push(
+            Arc::make_mut(&mut registry.records).push(
                 graph.networks[index.ok_or_else(|| CommandError::InvalidParams("Missing derived network.".into()))?]
                     .record(id, Some(&anchor))
                     .map_err(CommandError::InvalidParams)?,
             );
             id
         };
-        let record = registry
-            .records
-            .iter_mut()
-            .find(|record| record.id == id)
-            .ok_or_else(|| CommandError::InvalidParams("Missing assignment identity.".into()))?;
+        let records = Arc::make_mut(&mut registry.records);
+        let record =
+            records.iter_mut().find(|record| record.id == id).ok_or_else(|| CommandError::InvalidParams("Missing assignment identity.".into()))?;
         let wanted: BTreeSet<_> = classes.into_iter().collect();
         record.class_bindings.retain(|binding| wanted.contains(&binding.class));
         for class in wanted {
@@ -254,7 +267,7 @@ impl Session {
             }
         }
         record.class_bindings.sort();
-        registry.records.sort_by_key(|record| record.id);
+        records.sort_by_key(|record| record.id);
         candidate.net_registry = Arc::new(registry);
         candidate.net_registry.validate(&candidate).map_err(CommandError::InvalidParams)?;
         self.change(candidate)

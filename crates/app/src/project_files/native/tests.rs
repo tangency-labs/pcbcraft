@@ -17,6 +17,26 @@ const TWO_RESISTORS: &[u8] = include_bytes!("../../../tests/fixtures/two-resisto
 const STEP: i64 = 1_270_000;
 const R2_X: i64 = 25_400_000;
 
+/// Prefer the local project directory, fall back to the last Open directory, and let the
+/// platform choose when both are unavailable.
+#[test]
+fn open_picker_uses_the_first_available_directory() {
+    let current = tempfile::tempdir().unwrap();
+    let remembered = tempfile::tempdir().unwrap();
+    let missing = current.path().join("missing");
+    for (directories, expected) in [
+        ([Some(current.path()), Some(remembered.path())], Some(current.path())),
+        ([Some(missing.as_path()), Some(remembered.path())], Some(remembered.path())),
+        ([None, Some(missing.as_path())], None),
+    ] {
+        let result = open(directories, |actual| {
+            assert_eq!(actual, expected);
+            None
+        });
+        assert!(matches!(result, Ok(Outcome::Cancelled)));
+    }
+}
+
 struct Fixture {
     dir: tempfile::TempDir,
     path: PathBuf,
@@ -38,12 +58,14 @@ impl Fixture {
         Self { dir, path, session, files }
     }
 
-    /// Save through the production archive path against its retained snapshot and baseline.
+    /// Save through the production archive path and call the supplied hook only after staging.
     fn save(&mut self, after_staging: impl FnOnce() -> Result<(), String>) -> Option<Update> {
         let snapshot = self.session.snapshot().unwrap();
         let saved = self.files.saved.as_ref().unwrap();
         let mut after_staging = Some(after_staging);
-        let result = save_target(snapshot, Some(&saved.snapshot), saved.target.clone(), &mut |_| after_staging.take().unwrap()());
+        let result = save_target(snapshot, Some(&saved.snapshot), saved.target.clone(), &mut |phase| {
+            if phase == "staged" { after_staging.take().unwrap()() } else { Ok(()) }
+        });
         complete(&mut self.files, &mut self.session, result)
     }
 }
@@ -58,6 +80,112 @@ fn complete(files: &mut ProjectFiles, session: &mut Session, result: Result<Outc
 
 fn move_symbol(session: &mut Session, id: &str, x_nm: i64, y_nm: i64) {
     session.apply(MOVE_SYMBOL, &json!({"symbol":id, "x_nm":x_nm, "y_nm":y_nm, "expected_revision":session.revision()})).unwrap();
+}
+
+/// An archive includes unsaved edits and is readable before any cleanup. A blocked cleanup
+/// leaves a usable archive and the source, and subsequent desktop saves preserve compression.
+#[test]
+fn archive_folder_publishes_before_cleanup_and_preserves_deflate() {
+    let temporary = tempfile::tempdir().unwrap();
+    let source = temporary.path().join("working");
+    let destination = temporary.path().join("archived.pc");
+    let original = pcbcraft_engine::persistence::prepare_opened(decode(TWO_RESISTORS).unwrap()).unwrap();
+    save_new(original, None, SaveFormat::Folder, source.clone()).unwrap();
+    let mut session = Session::default();
+    let mut files = ProjectFiles::default();
+    assert!(matches!(complete(&mut files, &mut session, load(&source).map(Outcome::Opened)), Some(Update::Opened)));
+    let old = files.previous(&session.snapshot().unwrap()).unwrap();
+    let original_bytes = fs::read(source.join(ENTRY_POINT)).unwrap();
+    move_symbol(&mut session, "symbol-3", R2_X + STEP, 0);
+
+    let keep = SaveFormat::ArchiveFolder { trash_source: false };
+    let retire = SaveFormat::ArchiveFolder { trash_source: true };
+    let inside = save_new_with(session.snapshot().unwrap(), Some(&old), retire, source.join("inside.pc"), |_, _| {
+        panic!("must refuse a destination inside the folder before cleanup")
+    });
+    assert!(inside.err().unwrap().contains("outside"));
+    assert!(!source.join("inside.pc").exists());
+
+    let kept_archive = temporary.path().join("kept.pc");
+    let kept = save_new_with(session.snapshot().unwrap(), Some(&old), keep, kept_archive.clone(), |_, _| {
+        panic!("must never attempt cleanup without opt-in")
+    });
+    assert!(matches!(complete(&mut files, &mut session, kept), Some(Update::Message(notice)) if notice == "Project saved"));
+    let saved_target = files.previous(&session.snapshot().unwrap()).unwrap().1;
+    // The temporary directory may use an alias that the file worker expands.
+    assert_eq!(fs::canonicalize(saved_target.path()).unwrap(), fs::canonicalize(&kept_archive).unwrap());
+    let kept_archive = decode_packed(&fs::read(kept_archive).unwrap()).unwrap();
+    assert!(kept_archive.deflated);
+    assert_eq!(positions(&kept_archive.project)[1].x_nm, R2_X + STEP);
+    assert_eq!(fs::read(source.join(ENTRY_POINT)).unwrap(), original_bytes);
+
+    let blocked = save_new_with(session.snapshot().unwrap(), Some(&old), retire, destination.clone(), |root, baseline| {
+        assert_eq!(fs::canonicalize(root).unwrap(), fs::canonicalize(&source).unwrap());
+        assert_eq!(baseline[ENTRY_POINT], original_bytes);
+        let published = decode_packed(&fs::read(&destination).unwrap()).unwrap();
+        assert!(published.deflated);
+        assert_eq!(positions(&published.project)[1].x_nm, R2_X + STEP);
+        Err("Test Trash service is unavailable.".to_owned())
+    });
+    assert!(matches!(complete(&mut files, &mut session, blocked), Some(Update::Message(notice)) if notice.contains("Original folder kept")));
+    assert_eq!(fs::read(source.join(ENTRY_POINT)).unwrap(), original_bytes);
+    assert!(files.archive_source(&session).is_none());
+    let saved = load(&destination).unwrap();
+    move_symbol(&mut session, "symbol-3", R2_X + 2 * STEP, 0);
+    save_target(session.snapshot().unwrap(), Some(&saved.snapshot), saved.target, &mut |_| Ok(())).unwrap();
+    let published = decode_packed(&fs::read(destination).unwrap()).unwrap();
+    assert!(published.deflated);
+    assert_eq!(positions(&published.project)[1].x_nm, R2_X + 2 * STEP);
+
+    let retry = temporary.path().join("verified.pc");
+    let recycled = temporary.path().join("recycled");
+    let outcome = save_new_with(session.snapshot().unwrap(), Some(&old), retire, retry.clone(), |root, _| {
+        assert!(decode_packed(&fs::read(&retry).unwrap()).unwrap().deflated);
+        fs::rename(root, &recycled).map_err(|error| error.to_string())
+    });
+    assert!(matches!(complete(&mut files, &mut session, outcome), Some(Update::Message(notice)) if notice.contains("moved to Trash")));
+    assert!(!source.exists());
+    assert_eq!(fs::read(recycled.join(ENTRY_POINT)).unwrap(), original_bytes);
+}
+
+/// The File menu names the source and starts with Trash unchecked in both themes.
+#[test]
+fn archive_folder_menu_confirms_the_source_in_both_themes() {
+    use crate::{Dialog, PcbApp, preferences::ThemeChoice};
+    use egui_kittest::{Harness, kittest::Queryable};
+
+    let temporary = tempfile::tempdir().unwrap();
+    let source = temporary.path().join("working");
+    let original = pcbcraft_engine::persistence::prepare_opened(decode(TWO_RESISTORS).unwrap()).unwrap();
+    save_new(original, None, SaveFormat::Folder, source.clone()).unwrap();
+    for theme in [ThemeChoice::Light, ThemeChoice::Dark] {
+        let mut app = PcbApp::default();
+        app.preferences.theme = theme;
+        app.home = false;
+        assert!(matches!(complete(&mut app.files, &mut app.session, load(&source).map(Outcome::Opened)), Some(Update::Opened)));
+        app.views.sync(&app.session);
+        let mut h = Harness::builder().with_size(egui::vec2(1100., 850.)).build_ui_state(|ui, app| app.frame(ui), app);
+        h.get_by_label("File").click();
+        h.run();
+        h.get_by_label("Archive Project Folder…").click();
+        h.run();
+        assert!(matches!(h.state().dialog, Dialog::ArchiveFolder { trash_source: false }));
+        let path = h.state().files.archive_source(&h.state().session).unwrap().display().to_string();
+        h.get_by_label(&path);
+        h.get_by_label("Move original folder to Trash").click();
+        h.run();
+        assert!(matches!(h.state().dialog, Dialog::ArchiveFolder { trash_source: true }));
+        h.get_by_label("Cancel").click();
+        h.run();
+        assert!(matches!(h.state().dialog, Dialog::None));
+        assert!(!h.state().files.busy());
+        assert!(source.join(ENTRY_POINT).is_file());
+        h.get_by_label("File").click();
+        h.run();
+        h.get_by_label("Archive Project Folder…").click();
+        h.run();
+        assert!(matches!(h.state().dialog, Dialog::ArchiveFolder { trash_source: false }));
+    }
 }
 
 fn positions(project: &Project) -> Vec<Point> {
@@ -222,6 +350,67 @@ fn edited_save_preserves_project_permissions() {
     assert_eq!(positions(&load(&fixture.path).unwrap().snapshot)[0], Point { x_nm: 0, y_nm: STEP });
 }
 
+/// Save writes to the location that was opened, not to whatever the shown spelling names later.
+/// A Windows drive letter can be remapped to another share while the project is open, and an
+/// identical copy there passes the archive byte check. A directory symlink stands in for the
+/// drive here; Linux never produces a drive spelling, so the test sets the one Windows shows.
+#[cfg(unix)]
+#[test]
+fn save_after_a_drive_remap_updates_the_opened_share() {
+    let mut fixture = Fixture::open();
+    let (share_a, share_b) = (fixture.dir.path().join("share-a"), fixture.dir.path().join("share-b"));
+    for share in [&share_a, &share_b] {
+        fs::create_dir(share).unwrap();
+        fs::copy(&fixture.path, share.join("board.pc")).unwrap();
+    }
+    let drive = fixture.dir.path().join("N");
+    std::os::unix::fs::symlink(&share_a, &drive).unwrap();
+    let mut saved = load(&drive.join("board.pc")).unwrap();
+    assert_eq!(saved.target.path(), fs::canonicalize(&share_a).unwrap().join("board.pc"));
+    saved.target.shown = drive.join("board.pc");
+    assert!(matches!(complete(&mut fixture.files, &mut fixture.session, Ok(Outcome::Opened(saved))), Some(Update::Opened)));
+    assert_eq!(fixture.files.recent.entries()[0].path, drive.join("board.pc"));
+
+    // The letter now names another share holding a byte-identical copy.
+    fs::remove_file(&drive).unwrap();
+    std::os::unix::fs::symlink(&share_b, &drive).unwrap();
+    let copy = read(share_b.join("board.pc")).unwrap();
+    move_symbol(&mut fixture.session, "symbol-2", 0, STEP);
+    assert!(matches!(fixture.save(|| Ok(())), Some(Update::Message(_))));
+
+    assert_eq!(positions(&load(&share_a.join("board.pc")).unwrap().snapshot)[0], Point { x_nm: 0, y_nm: STEP });
+    assert_eq!(read(share_b.join("board.pc")).unwrap(), copy);
+    let saved = fixture.files.saved.as_ref().unwrap();
+    assert_eq!(saved.target.path(), fs::canonicalize(&share_a).unwrap().join("board.pc"));
+    assert_eq!(saved.target.shown_path(), drive.join("board.pc"));
+    assert_eq!(fixture.files.recent.entries()[0].path, drive.join("board.pc"));
+}
+
+/// A startup open loads the share that `canonical_path` resolved, not whatever the shown drive
+/// letter names by the time the loader runs. A directory symlink stands in for the drive.
+#[cfg(unix)]
+#[test]
+fn startup_open_after_a_drive_remap_loads_the_resolved_share() {
+    let fixture = Fixture::open();
+    let (share_a, share_b) = (fixture.dir.path().join("share-a"), fixture.dir.path().join("share-b"));
+    for share in [&share_a, &share_b] {
+        fs::create_dir(share).unwrap();
+        fs::copy(&fixture.path, share.join("board.pc")).unwrap();
+    }
+    let drive = fixture.dir.path().join("N");
+    std::os::unix::fs::symlink(&share_a, &drive).unwrap();
+    let (resolved, _) = pcbcraft_storage::canonical_path(&drive.join("board.pc")).unwrap();
+    // Linux never produces a drive spelling, so the test uses the one Windows shows.
+    let shown = drive.join("board.pc");
+
+    fs::remove_file(&drive).unwrap();
+    std::os::unix::fs::symlink(&share_b, &drive).unwrap();
+    let saved = load_as(&resolved, &shown).unwrap();
+
+    assert_eq!(saved.target.path(), fs::canonicalize(&share_a).unwrap().join("board.pc"));
+    assert_eq!(saved.target.shown_path(), shown);
+}
+
 /// On Windows an archive's save lock is created hidden, like a folder's, through
 /// `pcbcraft_storage::open_lock_file`.
 #[cfg(windows)]
@@ -232,7 +421,7 @@ fn windows_archive_save_lock_is_created_hidden() {
     const HIDDEN: u32 = 0x2;
     let dir = tempfile::tempdir().unwrap();
     let archive = dir.path().join("board.pc");
-    publish(&archive, None, &encode_packed(decode(TWO_RESISTORS).unwrap()).unwrap(), || Ok(())).unwrap();
+    in_place::create(decode(TWO_RESISTORS).unwrap(), None, archive.clone(), Encoding::Zip, false).unwrap();
     let attributes = fs::metadata(dir.path().join(".board.pc.pcbcraft-lock")).unwrap().file_attributes();
     assert_ne!(attributes & HIDDEN, 0, "lock attributes {attributes:#x}");
     assert!(load(&archive).is_ok());
@@ -297,7 +486,10 @@ fn assert_late_move() {
         let (ready, wait_ready) = mpsc::sync_channel(0);
         let (release, wait_release) = mpsc::sync_channel(0);
         scope.spawn(move || {
-            let result = save_target(staged, Some(&original), target, &mut |_| {
+            let result = save_target(staged, Some(&original), target, &mut |phase| {
+                if phase != "staged" {
+                    return Ok(());
+                }
                 ready.send(()).map_err(|error| error.to_string())?;
                 wait_release.recv().map_err(|error| error.to_string())
             });
@@ -346,12 +538,13 @@ fn convert_zip_round_trip_and_keep_the_existing_encoding() {
     let root = fixture.dir.path().join("unpacked");
     save_new(snapshot.clone(), None, SaveFormat::Folder, root.clone()).unwrap();
     let folder = load(&root.join(ENTRY_POINT)).unwrap();
+    assert_eq!(folder.target.project_directory(), Some(normalize(&root).unwrap().0.as_path()));
     assert_eq!(folder.snapshot.pad_for_terminal(terminal), Some(pad));
     let path = fixture.dir.path().join("converted.pc");
     let previous = (folder.snapshot, folder.target);
     save_new(snapshot, Some(&previous), SaveFormat::Archive, path.clone()).unwrap();
     let reopened = load(&path).unwrap();
-    assert_eq!(reopened.target.encoding, Encoding::Zip);
+    assert_eq!(reopened.target.encoding(), Encoding::Zip);
     assert_eq!(reopened.snapshot.terminal_for_pad(pad), Some(terminal));
     assert_connectivity(&inspect(reopened.snapshot.clone()));
     let before = reopened.snapshot.clone();
@@ -359,7 +552,7 @@ fn convert_zip_round_trip_and_keep_the_existing_encoding() {
     move_symbol(&mut fixture.session, "symbol-2", 0, STEP);
     save_target(fixture.session.snapshot().unwrap(), Some(&before), reopened.target, &mut |_| Ok(())).unwrap();
     let edited = load(&path).unwrap();
-    assert_eq!(edited.target.encoding, Encoding::Zip);
+    assert_eq!(edited.target.encoding(), Encoding::Zip);
     assert_eq!(positions(&edited.snapshot)[0], Point { x_nm: 0, y_nm: STEP });
     assert_connectivity(&inspect(edited.snapshot));
 }
@@ -404,7 +597,8 @@ fn failed_zip_opens_preserve_the_active_project_and_dirty_state() {
 #[test]
 fn normalized_targets_keep_the_plain_drive_form() {
     let dir = tempfile::tempdir().unwrap();
-    let target = normalize(&dir.path().join("board.pc")).unwrap();
+    let (target, shown) = normalize(&dir.path().join("board.pc")).unwrap();
+    assert_eq!(shown, target);
     assert!(target.is_absolute());
     assert!(!target.to_string_lossy().starts_with(r"\\?\"), "verbatim target: {}", target.display());
     assert_eq!(target.file_name(), Some(std::ffi::OsStr::new("board.pc")));
@@ -418,7 +612,7 @@ fn normalized_targets_keep_the_plain_drive_form() {
 fn targets_whose_plain_spelling_differs_keep_the_verbatim_form() {
     let dir = tempfile::tempdir().unwrap();
     for name in ["board.pc.", "board.pc "] {
-        let target = normalize(&dir.path().join(name)).unwrap();
+        let target = normalize(&dir.path().join(name)).unwrap().0;
         assert!(target.to_string_lossy().starts_with(r"\\?\"), "{name}: {}", target.display());
         assert_eq!(target.file_name(), Some(std::ffi::OsStr::new(name)));
     }
@@ -432,11 +626,76 @@ fn targets_whose_plain_spelling_differs_keep_the_verbatim_form() {
 fn device_named_targets_follow_how_windows_reads_them() {
     let dir = tempfile::tempdir().unwrap();
     for name in ["CON.pc", "NUL.pc", "COM1.pc"] {
-        let target = normalize(&dir.path().join(name)).unwrap();
+        let target = normalize(&dir.path().join(name)).unwrap().0;
         let text = target.to_string_lossy();
         let plain = std::path::PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(&text));
         let device = std::path::absolute(&plain).unwrap() != plain;
         assert_eq!(target.to_string_lossy().starts_with(r"\\?\"), device, "{name}: {}", target.display());
         assert_eq!(target.file_name(), Some(std::ffi::OsStr::new(name)));
     }
+}
+
+/// A completed open captures the opened project's duplicate-reference groups on `file.last`,
+/// so repairing the open project or closing it via `release_project` leaves the completed open
+/// result intact while `project.duplicate_references` reflects live state.
+#[test]
+fn completed_open_retains_captured_duplicate_references_across_repair_and_close() {
+    let mut base = Session::default();
+    base.apply("project.new", &json!({})).unwrap();
+    let sheet = base.project().unwrap().sheet_target().id();
+    for (x_nm, reference) in [(0, "R5"), (STEP * 10, "R6")] {
+        let rev = base.revision();
+        base.apply(
+            pcbcraft_engine::PLACE_SYMBOL,
+            &json!({"sheet": sheet, "definition": "resistor", "x_nm": x_nm, "y_nm": 0, "expected_revision": rev}),
+        )
+        .unwrap();
+        let symbol = base.project().unwrap().symbols().last().unwrap().id();
+        let rev = base.revision();
+        base.apply(pcbcraft_engine::SET_SYMBOL_FIELDS, &json!({"sheet": sheet, "symbol": symbol, "reference": reference, "expected_revision": rev}))
+            .unwrap();
+    }
+    let mut docs = pcbcraft_engine::persistence::encode_documents(base.snapshot().unwrap()).unwrap();
+    let mut entry: Value = serde_json::from_slice(&docs[pcbcraft_engine::persistence::ENTRY_POINT]).unwrap();
+    entry["components"][1]["reference"] = json!("R5");
+    docs.insert(pcbcraft_engine::persistence::ENTRY_POINT.into(), serde_json::to_vec(&entry).unwrap());
+    let loaded = pcbcraft_engine::persistence::decode_documents(&docs).unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("duplicate.pc");
+    save_new(loaded, None, SaveFormat::Archive, path.clone()).unwrap();
+
+    let mut session = Session::default();
+    let mut files = ProjectFiles::default();
+    let (send, receiver) = mpsc::channel();
+    files.job = Some(Job { receiver, revision: session.revision(), operation: "open", destination: Some(path.display().to_string()) });
+    send.send(load(&path).map(Outcome::Opened)).unwrap();
+    assert!(matches!(files.poll(&mut session, &egui::Context::default()), Some(Update::Opened)));
+
+    let opened = files.inspect(&session);
+    let expected = session.inspect()["project"]["duplicate_references"].clone();
+    assert_eq!(expected.as_array().map(Vec::len), Some(1));
+    assert_eq!(expected[0]["reference"], "R5");
+    assert_eq!(opened["last"]["id"], 1);
+    assert_eq!(opened["last"]["operation"], "open");
+    assert_eq!(opened["last"]["status"], "succeeded");
+    assert_eq!(opened["last"]["duplicate_references"], expected);
+
+    // Repairing duplicates clears live project.duplicate_references without mutating file.last.
+    let preview = session
+        .execute(pcbcraft_engine::annotation::PREVIEW, &json!({"expected_revision": session.revision(), "options": {"reset_duplicates": true}}))
+        .unwrap();
+    session.apply(pcbcraft_engine::annotation::APPLY, &json!({"token": preview["token"]})).unwrap();
+    assert!(session.inspect()["project"].get("duplicate_references").is_none());
+    let after_repair = files.inspect(&session);
+    assert_eq!(after_repair["last"]["id"], 1);
+    assert_eq!(after_repair["last"]["duplicate_references"], expected);
+
+    // Closing the project via release_project retains the completed open's path and duplicates.
+    files.release_project();
+    session = Session::default();
+    let after_close = files.inspect(&session);
+    assert_eq!(after_close["last"]["id"], 1);
+    assert_eq!(after_close["last"]["path"], opened["last"]["path"]);
+    assert_eq!(after_close["last"]["duplicate_references"], expected);
 }

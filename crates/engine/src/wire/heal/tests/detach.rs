@@ -155,7 +155,10 @@ fn wire_drop_rejects_coincident_pins_atomically() {
     run(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":p(14,0).x_nm,"y_nm":0}));
     let pin = WireEndpoint::Terminal(s.project().unwrap().symbols[0].terminals()[0]);
     run(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":p(14,0).x_nm,"y_nm":0}));
-    run(&mut s, DRAW_WIRE, json!({"from":pin.inspect(),"to":p(20,0),"bends":[]}));
+    // Lead away from the part: a route through the stacked far pins would itself be refused.
+    let at = s.project().unwrap().symbols[0].pins();
+    let away = at[0].x_nm + 6 * (at[0].x_nm - at[1].x_nm).signum() * p(1, 0).x_nm;
+    run(&mut s, DRAW_WIRE, json!({"from":pin.inspect(),"to":{"x_nm":away,"y_nm":at[0].y_nm},"bends":[]}));
     let before = s.snapshot().unwrap();
     let result = s.apply(MOVE_WIRE_SEGMENT, &json!({"wire":wire,"at":p(0,3),"to":p(10,3),"connect_ends":ends,"expected_revision":s.revision()}));
     assert!(result.unwrap_err().to_string().contains("coincident component pins"));

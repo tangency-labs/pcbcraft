@@ -22,6 +22,16 @@ pub struct CommittedEdit {
     pub project: Arc<Project>,
 }
 
+/// A host-owned change traversed by the same Undo and Redo commands as authored edits.
+/// Its payload stays local to this running session and is omitted from project snapshots.
+#[derive(Debug)]
+pub struct LocalHistoryStep {
+    /// The exact value the host recorded when it made the change.
+    pub edit: Arc<dyn std::any::Any + Send + Sync>,
+    /// Redo restores the new value. Undo restores the previous value.
+    pub forward: bool,
+}
+
 /// Receives the session's history roots and committed edits, in order.
 ///
 /// Calls are made on the thread that runs the command, while the session is borrowed, so an
@@ -30,6 +40,12 @@ pub struct CommittedEdit {
 pub trait EditObserver: Send + Sync + std::fmt::Debug {
     /// A file or recovered snapshot replaced the history root; later edits build on `project`.
     fn opened(&self, project: Arc<Project>);
+
+    /// A file open installed a new history root, even if its project ID matches the last one.
+    /// By default it is recorded just like attachment or save metadata adoption.
+    fn replaced(&self, project: Arc<Project>) {
+        self.opened(project);
+    }
 
     /// A command changed the project. No-op commands and queries are not reported.
     fn committed(&self, edit: CommittedEdit);
@@ -55,6 +71,70 @@ mod tests {
             self.0.lock().unwrap().push((edit.command, edit.revision));
             self.1.lock().unwrap().push(edit.params);
         }
+    }
+
+    /// Settings require an edit session, and recovery only sees effective changes.
+    #[test]
+    fn simulation_setup_changes_are_authorized_and_observed() {
+        use crate::{
+            CommandError, SessionScope, persistence,
+            simulation_setup::{Configuration, SET_SETUP},
+        };
+
+        let mut session = Session::default();
+        session.apply("project.new", &json!({})).unwrap();
+        let snapshot = session.snapshot().unwrap();
+        let sheet = snapshot.sheet_target();
+        let configuration = Configuration { playback_speed: 2.0, ..Configuration::default() };
+
+        let mut read_only = Session::with_scope(SessionScope::ReadOnly);
+        read_only.open_snapshot(snapshot);
+        let revision = read_only.revision();
+        let params = |revision, configuration: &Configuration| json!({"sheet":sheet.id(),"expected_revision":revision,"configuration":configuration});
+        let error = read_only.apply(SET_SETUP, &params(revision, &configuration)).unwrap_err();
+        assert!(matches!(error, CommandError::OutOfScope { .. }));
+        assert_eq!(read_only.revision(), revision);
+        assert!(read_only.project().unwrap().simulation_setup().is_none());
+
+        let log = Arc::new(Log::default());
+        session.observe_edits(Some(log.clone()));
+        let same = session.revision();
+        let invalid = Configuration { playback_speed: 0.0, ..Configuration::default() };
+        assert!(session.apply(SET_SETUP, &params(same, &invalid)).is_err());
+        let committed = session.apply(SET_SETUP, &params(same, &configuration)).unwrap();
+        assert!(matches!(session.apply(SET_SETUP, &params(same, &configuration)), Err(CommandError::StaleRevision { .. })));
+        assert_eq!(session.apply(SET_SETUP, &params(committed, &configuration)).unwrap(), committed);
+        assert_eq!(log.1.lock().unwrap().as_slice(), &[params(same, &configuration)]);
+        assert!(log.0.lock().unwrap().iter().any(|(command, revision)| command == SET_SETUP && *revision == committed));
+        assert!(persistence::encode(session.snapshot().unwrap()).unwrap_err().contains("Simulation setups"));
+    }
+
+    /// A client can change playback from inspection without resetting analysis or probes.
+    #[test]
+    fn simulation_setup_inspection_supports_read_modify_write() {
+        use crate::simulation_setup::SET_SETUP;
+
+        let mut session = Session::default();
+        session.apply("project.new", &json!({})).unwrap();
+        session.apply(crate::sheets::CREATE_SHEET, &json!({"name":"Second","expected_revision":session.revision()})).unwrap();
+        let snapshot = session.snapshot().unwrap();
+        let first = snapshot.sheet_target().id().to_string();
+        let second = snapshot.sheets().nth(1).unwrap().target.id().to_string();
+        let before = json!({"setup":{"stop_ms":50}, "probes":[{"anchor":{"Point":{"x_nm":0,"y_nm":0}},"reading":{"Expression":"V(out)"}}]});
+        session.apply(SET_SETUP, &json!({"sheet":second, "expected_revision":session.revision(), "configuration":before})).unwrap();
+
+        let mut reader = Session::with_scope(crate::SessionScope::ReadOnly);
+        reader.open_snapshot(session.snapshot().unwrap());
+        let state = reader.inspect_with(Default::default(), false);
+        let setups = &state["project"]["simulation_setups"];
+        assert!(setups.get(&first).is_none());
+        let mut configuration = setups[&second].clone();
+        assert_eq!(configuration["setup"]["stop_ms"], 50.0);
+        assert_eq!(configuration["probes"], before["probes"]);
+        configuration["playback_speed"] = json!(2.0);
+        let revision = session.inspect()["revision"].clone();
+        session.apply(SET_SETUP, &json!({"sheet":second, "expected_revision":revision, "configuration":configuration})).unwrap();
+        assert_eq!(session.inspect()["project"]["simulation_setups"][&second], configuration);
     }
 
     /// Committed edits, undo and opens are reported in order with the revision they produced;
@@ -91,6 +171,33 @@ mod tests {
                 ("opened Observed".to_owned(), 0),
             ]
         );
+    }
+
+    /// Local history shares ordering with project edits and leaves recovery and file state alone.
+    #[test]
+    fn local_history_leaves_authored_state_and_recovery_untouched() {
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"name":"Observed"})).unwrap();
+        let snapshot = session.snapshot().unwrap();
+        session.open_snapshot(snapshot.clone());
+        let log = Arc::new(Log::default());
+        session.observe_edits(Some(log.clone()));
+        let revision = session.revision();
+        assert!(!session.available("edit.undo"));
+        session.record_local_edit(42_u64);
+        for (command, forward) in [("edit.undo", false), ("edit.redo", true)] {
+            assert!(session.available(command));
+            assert_eq!(session.apply(command, &Value::Null).unwrap(), revision);
+            let step = session.take_local_history_step().unwrap();
+            assert_eq!(step.edit.downcast_ref::<u64>(), Some(&42));
+            assert_eq!(step.forward, forward);
+            assert!(Arc::ptr_eq(&snapshot, &session.snapshot().unwrap()));
+        }
+        assert_eq!(*log.0.lock().unwrap(), [("opened Observed".to_owned(), 0)]);
+        session.open_snapshot(snapshot);
+        assert!(!session.available("edit.undo"));
+        assert!(!session.available("edit.redo"));
+        assert!(session.take_local_history_step().is_none());
     }
 
     /// A prepared copper edit is reported as its command with its parameters once committed, and

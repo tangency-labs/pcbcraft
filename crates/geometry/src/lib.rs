@@ -1,24 +1,21 @@
-//! Solid bodies and STEP (ISO 10303-21) exchange for PCBcraft's 3D features.
+//! Planar regions, solid bodies and STEP (ISO 10303-21) exchange behind a kernel-neutral API.
 //!
 //! This crate is the boundary to the B-rep kernel. It is implemented with SolidCraft's
 //! `solidcore` kernel and its `solidcore-ops`, `solidcore-record` and `solidcore-step` crates, at the
 //! SolidCraft revision the workspace already pins, but no kernel type appears in its public API:
-//! callers use kernel-neutral types such as [`Body`], [`BoundingBox`], [`Transform`] and
+//! callers use kernel-neutral types such as [`Body`], [`BoundingBox`], [`Transform`], [`planar::Regions`] and
 //! [`GeometryError`], so the kernel can be replaced without touching them. Lengths are whole nanometres; the kernel's millimetre floats stay inside.
 //!
-//! Every kernel operation this crate calls (making, measuring, reading and writing) runs under a
-//! guard. When panics unwind, the guard turns a panic into [`ErrorCode::KernelInternal`] and leaves
-//! the caller's own data unchanged. A panic that aborts cannot be caught. Dropping a [`Body`] frees
-//! its kernel data outside the guard. Errors carry a stable snake_case code ([`ErrorCode::as_str`])
-//! for MCP and CLI replies.
+//! A guard runs every kernel operation. When a panic unwinds, the guard returns
+//! [`ErrorCode::KernelInternal`] and leaves the caller's data unchanged. Dropping a [`Body`]
+//! frees its kernel data outside the guard. Errors carry a stable snake_case code
+//! ([`ErrorCode::as_str`]) for MCP and CLI replies.
 //!
-//! Native builds always have the kernel. On `wasm32` it is left out unless the `wasm-kernel`
-//! feature is on, because a panic there aborts by default instead of unwinding, and the guard
-//! cannot catch it. Without the kernel the same API compiles, no [`Body`] can be made, and every
-//! operation that reaches the kernel answers [`ErrorCode::KernelUnavailable`]; arguments refused
-//! before the kernel keep their own codes.
+//! [`planar`] works on native and WebAssembly targets. Solid bodies and STEP are available
+//! on native builds and on WebAssembly with the optional `wasm-kernel` feature. A browser
+//! panic aborts by default, so the host isolates fallible planar calculations.
 //!
-//! `docs/geometry-kernel.md` records the kernel choice, its qualification and its known limits.
+//! `docs/design/geometry-kernel.md` records the kernel choice, its qualification and its known limits.
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
@@ -28,6 +25,7 @@ mod kernel;
 #[cfg(all(target_arch = "wasm32", not(feature = "wasm-kernel")))]
 #[path = "kernel_unavailable.rs"]
 mod kernel;
+pub mod planar;
 pub mod substrate;
 
 use std::fmt;
@@ -51,7 +49,7 @@ pub enum ErrorCode {
     /// The kernel could not complete an operation, or the crash test was refused because panics
     /// abort (`operation_failed`).
     OperationFailed,
-    /// This build has no geometry kernel (`kernel_unavailable`).
+    /// The requested 3D/STEP operation is unavailable on this build (`kernel_unavailable`).
     KernelUnavailable,
     /// The kernel panicked; the panic was caught and nothing the caller owns changed
     /// (`kernel_internal`).
@@ -83,12 +81,18 @@ impl fmt::Display for ErrorCode {
 pub struct GeometryError {
     code: ErrorCode,
     message: String,
+    size_limit: bool,
 }
 
 impl GeometryError {
     /// An error with its code and a message that names the reason.
-    pub(crate) fn new(code: ErrorCode, message: impl Into<String>) -> Self {
-        Self { code, message: message.into() }
+    pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self { code, message: message.into(), size_limit: false }
+    }
+
+    /// An error caused by exceeding an internal planar segment or comparison limit.
+    pub(crate) fn size_limit(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self { code, message: message.into(), size_limit: true }
     }
 
     /// The stable code clients branch on.
@@ -99,6 +103,11 @@ impl GeometryError {
     /// The human-readable explanation. Its wording may change between releases.
     pub fn message(&self) -> &str {
         &self.message
+    }
+
+    /// Whether the operation stopped because an internal size or work limit was reached.
+    pub fn is_size_limit(&self) -> bool {
+        self.size_limit
     }
 }
 
@@ -362,8 +371,21 @@ impl StepRead {
 /// [`ErrorCode::KernelUnavailable`] without a kernel;
 /// [`ErrorCode::KernelInternal`] if a reader panic unwinds.
 pub fn read_step(bytes: &[u8]) -> Result<StepRead> {
+    read_step_impl(bytes, false)
+}
+
+/// Read display geometry, allowing fitted edge trims within the STEP reader's tolerance.
+///
+/// # Errors
+/// As for [`read_step`]. Use that exact reader for further modelling and export.
+pub fn read_step_preview(bytes: &[u8]) -> Result<StepRead> {
+    read_step_impl(bytes, true)
+}
+
+/// Keep assembly placement and error handling identical for both readers.
+fn read_step_impl(bytes: &[u8], preview: bool) -> Result<StepRead> {
     let text = std::str::from_utf8(bytes).map_err(|e| GeometryError::new(ErrorCode::ModelUnreadable, format!("STEP text is not UTF-8: {e}")))?;
-    let read = kernel::read(text)?;
+    let read = kernel::read(text, preview)?;
     let bodies = read.bodies.into_iter().map(|(name, solid)| Body { name, solid }).collect();
     let placements = read
         .placements
@@ -402,6 +424,66 @@ pub fn write_step(part_name: &str, bodies: &[Body]) -> Result<Vec<u8>> {
     }
     let named: Vec<(&str, &kernel::KernelBody)> = bodies.iter().map(|b| (b.name.as_str(), &b.solid)).collect();
     kernel::write(part_name, &named).map(String::into_bytes)
+}
+
+/// One part of a STEP assembly: its product name and its bodies, in the part's own frame.
+#[derive(Clone, Copy, Debug)]
+pub struct AssemblyPart<'a> {
+    /// The part's product name.
+    pub name: &'a str,
+    /// The part's bodies, written once however often the part is placed.
+    pub bodies: &'a [&'a Body],
+}
+
+/// One placement of a part in a STEP assembly.
+#[derive(Clone, Copy, Debug)]
+pub struct Occurrence<'a> {
+    /// The part placed (index into the parts given to [`write_step_assembly`]).
+    pub part: usize,
+    /// The occurrence's name.
+    pub name: &'a str,
+    /// Where the part goes in the assembly: a rotation and a translation only.
+    pub transform: Transform,
+}
+
+/// Writes an AP242 STEP assembly named `name`: one product per part, holding its bodies, and one
+/// next-assembly-usage occurrence per entry of `occurrences`, in the order given. A part placed
+/// twice is written once. Parts no occurrence places are not written. As with [`write_step`],
+/// the header carries no time stamp, so the same input always gives the same bytes, and
+/// [`read_step`] returns one placement per body per occurrence.
+///
+/// # Errors
+///
+/// [`ErrorCode::InvalidParams`] when there is no occurrence, an occurrence names no part, a part
+/// has no body, a name has an ASCII control character, or a placement is not a rotation and a
+/// translation; [`ErrorCode::OperationFailed`] when the writer refuses a body;
+/// [`ErrorCode::KernelUnavailable`] without a kernel; [`ErrorCode::KernelInternal`] if a kernel
+/// panic unwinds.
+pub fn write_step_assembly(name: &str, parts: &[AssemblyPart<'_>], occurrences: &[Occurrence<'_>]) -> Result<Vec<u8>> {
+    if occurrences.is_empty() {
+        return Err(GeometryError::new(ErrorCode::InvalidParams, "there are no occurrences to write"));
+    }
+    check_name("assembly name", name)?;
+    for part in parts {
+        if part.bodies.is_empty() {
+            return Err(GeometryError::new(ErrorCode::InvalidParams, format!("part {:?} has no bodies", part.name)));
+        }
+        check_name("part name", part.name)?;
+        for body in part.bodies {
+            check_name("body name", &body.name)?;
+        }
+    }
+    let mut placed = Vec::with_capacity(occurrences.len());
+    for occurrence in occurrences {
+        if occurrence.part >= parts.len() {
+            return Err(GeometryError::new(ErrorCode::InvalidParams, format!("occurrence {:?} names no part", occurrence.name)));
+        }
+        check_name("occurrence name", occurrence.name)?;
+        placed.push((occurrence.part, occurrence.transform.matrix_mm()?, occurrence.name));
+    }
+    let named: Vec<(&str, Vec<(&str, &kernel::KernelBody)>)> =
+        parts.iter().map(|part| (part.name, part.bodies.iter().map(|b| (b.name.as_str(), &b.solid)).collect())).collect();
+    kernel::write_assembly(name, &named, &placed).map(String::into_bytes)
 }
 
 /// Exercises the kernel panic guard when panics unwind. This diagnostic changes no body.

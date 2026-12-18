@@ -108,6 +108,33 @@ fn an_entered_width_normalizes_mixed_track_widths() {
     assert_eq!(widths(&h), [250_000, 250_000]);
 }
 
+/// "Corner radius" rounds the corner between selected tracks in one undo step. It is there only
+/// while the selection has a sharp corner, so it never reads 0 beside a rounded one.
+#[test]
+fn corner_radius_shows_only_while_a_selected_corner_is_sharp() {
+    let mut h = routable();
+    h.state_mut().preferences.units = Unit::Mm;
+    let corner = Point { x_nm: 7_620_000, y_nm: 2_540_000 };
+    let a = add_track(&mut h, Point { x_nm: 2_540_000, y_nm: 2_540_000 }, corner);
+    let b = add_track(&mut h, corner, Point { x_nm: 7_620_000, y_nm: 7_620_000 });
+    let arcs = |h: &Harness<'_, PcbApp>| h.state().session.project().unwrap().boards().next().unwrap().arc_tracks().len();
+    h.state_mut().views.active.board.tracks.selected = std::collections::BTreeSet::from([a]);
+    h.run();
+    assert!(h.query_by_label("Round selected track corners").is_none());
+    h.state_mut().views.active.board.tracks.selected.insert(b);
+    h.run();
+    assert_eq!(h.get_by_label("Round selected track corners").value().as_deref(), Some("0 mm"));
+    let revision = h.state().session.revision();
+    enter(&mut h, "Round selected track corners", "1 mm");
+    assert_eq!((arcs(&h), h.state().session.revision()), (1, revision + 1));
+    assert_eq!(h.state().views.active.board.tracks.selected, std::collections::BTreeSet::from([a, b]));
+    assert!(h.query_by_label("Round selected track corners").is_none());
+    h.state_mut().run("edit.undo", &json!({}));
+    h.run();
+    assert_eq!(arcs(&h), 0);
+    assert_eq!(h.get_by_label("Round selected track corners").value().as_deref(), Some("0 mm"));
+}
+
 /// Split views of one board share a Properties panel host but not drafts: text typed while one
 /// view is active is neither submitted from nor shown in the other, and is gone on return.
 #[test]
@@ -228,4 +255,20 @@ fn exact_lengths_survive_unit_switches_and_a_file_save_and_reopen() {
         assert_eq!(read(&h), exact, "{format:?}");
         assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before, "{format:?}");
     }
+}
+
+/// Backspace in a focused field edits its text and never deletes the selected footprint.
+#[test]
+fn backspace_in_a_focused_field_keeps_the_board_selection() {
+    let mut h = routable();
+    let id = first_footprint(&h);
+    h.state_mut().views.active.board.selection.insert(id.clone());
+    h.run();
+    let revision = h.state().session.revision();
+    type_into(&mut h, "Footprint X", "1");
+    h.key_press(Key::Backspace);
+    h.run();
+    assert_eq!(h.state().session.revision(), revision);
+    assert!(h.state().session.project().unwrap().boards().next().unwrap().footprints().any(|f| f.id == id));
+    assert!(h.state().views.active.board.selection.contains(&id));
 }

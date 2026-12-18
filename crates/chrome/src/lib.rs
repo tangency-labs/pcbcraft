@@ -11,6 +11,10 @@ pub mod assistant;
 pub mod authoring;
 pub mod automation;
 pub mod board;
+pub mod canvas_navigation;
+pub mod canvas_scheme;
+pub mod canvas_scheme_picker;
+pub mod canvas_scheme_themes;
 pub mod canvas_text;
 pub mod canvas_warning;
 pub mod catalog;
@@ -19,12 +23,15 @@ pub mod cursor;
 pub mod editor;
 pub mod empty_state;
 pub mod fonts;
+pub mod frame_rate;
 pub mod grid;
 pub mod home;
 pub mod i18n;
 pub mod library_sources;
 pub mod library_workspace;
+pub mod loading_mark;
 pub mod menu;
+mod movable_modal;
 pub mod net_label;
 pub mod paper;
 pub mod part_form;
@@ -32,6 +39,8 @@ pub mod pcb_update;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod preview;
 pub mod properties;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod render_workspace;
 mod ribbon_icons;
 pub mod rule_form;
 pub mod selection;
@@ -39,6 +48,7 @@ pub mod selection_filters;
 pub mod settings;
 pub mod shell;
 pub mod theme;
+pub mod theme_picker;
 mod titlebar;
 pub mod units;
 pub mod workspace;
@@ -48,10 +58,38 @@ pub use theme::Tokens;
 
 pub mod board_setup;
 
+/// A stored chord as menus and tooltips name it on this platform; see [`chord_label_for_platform`].
+pub fn chord_label(key: &str) -> String {
+    chord_label_for_platform(key, cfg!(target_os = "macos"))
+}
+
+/// The toolkit's label for a stored chord, with a punctuation key shown as its character: the
+/// keymap stores `Ctrl+Slash`, and people look for `Ctrl+/`. `Plus` and `Minus` keep their names,
+/// since a sign would read as part of the chord, and so does `Backtick`, which is hard to see.
+pub fn chord_label_for_platform(key: &str, mac: bool) -> String {
+    let label = solidcraft_ui_kit::chord_label_for_platform(key, mac);
+    let (modifiers, name) = label.rsplit_once('+').map_or(("", label.as_str()), |(modifiers, name)| (modifiers, name));
+    let character = match name {
+        "Slash" => "/",
+        "Backslash" => "\\",
+        "Period" => ".",
+        "Comma" => ",",
+        "Semicolon" => ";",
+        "Quote" => "'",
+        "OpenBracket" => "[",
+        "CloseBracket" => "]",
+        _ => return label,
+    };
+    if modifiers.is_empty() { character.to_owned() } else { format!("{modifiers}+{character}") }
+}
+
 /// Install the shared icon set and PCBcraft's interface fonts before drawing the application.
 pub fn install(ctx: &egui::Context) {
     install_text();
+    theme::install_themes();
     ribbon_icons::install();
+    #[cfg(not(target_arch = "wasm32"))]
+    solidcraft_look::glyphs::install();
     fonts::install(ctx);
 }
 
@@ -65,7 +103,11 @@ pub fn begin_frame() {
 pub(crate) fn install_text() {
     static ENGLISH: solidcraft_ui_text::Catalog = solidcraft_ui_text::Catalog::new("en", "English", include_str!("../assets/shared-ui/en.json"));
     static HEBREW: solidcraft_ui_text::Catalog = solidcraft_ui_text::Catalog::new("he", "עברית", include_str!("../assets/shared-ui/he.json"));
-    static CATALOGS: [&solidcraft_ui_text::Catalog; 2] = [&ENGLISH, &HEBREW];
+    static FRENCH: solidcraft_ui_text::Catalog = solidcraft_ui_text::Catalog::new("fr", "Français", include_str!("../assets/shared-ui/fr.json"));
+    static CHINESE: solidcraft_ui_text::Catalog = solidcraft_ui_text::Catalog::new("zh", "简体中文", include_str!("../assets/shared-ui/zh.json"));
+    static PORTUGUESE: solidcraft_ui_text::Catalog =
+        solidcraft_ui_text::Catalog::new("pt-BR", "Português do Brasil", include_str!("../assets/shared-ui/pt-BR.json"));
+    static CATALOGS: [&solidcraft_ui_text::Catalog; 5] = [&ENGLISH, &HEBREW, &FRENCH, &CHINESE, &PORTUGUESE];
     solidcraft_ui_text::install(&CATALOGS);
 }
 

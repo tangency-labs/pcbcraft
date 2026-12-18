@@ -6,15 +6,9 @@ status updated November 14, 2026. Related work:
 [#57](https://github.com/tangency-labs/pcbcraft/issues/57) (copper zones), [#58](https://github.com/tangency-labs/pcbcraft/issues/58) (DRC), [#59](https://github.com/tangency-labs/pcbcraft/issues/59) (fabrication outputs),
 [#77](https://github.com/tangency-labs/pcbcraft/issues/77) (net classes and rules) and [#95](https://github.com/tangency-labs/pcbcraft/issues/95) (two-layer track and via editing).
 
-This page follows one board from placed footprints to fabrication files. It
-records what each step does today and what is still missing. For each gap it gives
-the behavior, model, commands and acceptance cases a bounded slice needs. It
-builds on the [PCB representation](pcb-representation.md),
-[net identity](net-identity.md) and [board workspace](board-workspace-plan.md)
-designs and does not restate them. Behavior references are the published KiCad
-[PCB Editor manual](https://docs.kicad.org/9.0/en/pcbnew/pcbnew.html) and Ucamco's
-public [Gerber format specification](https://www.ucamco.com/en/gerber). No KiCad
-implementation source or other GPL EDA source is an input.
+This guide follows a board from placed footprints to fabrication files.
+See the [PCB layout design plan](design/pcb-layout-gaps.md) for staged work
+and the [capability inventory](capabilities.md) for current limits.
 
 ## The workflow today
 
@@ -35,16 +29,82 @@ Planned tools remain disabled in their task's menu. Every edit below uses a
 revision-checked engine command that the GUI, live MCP and headless MCP share.
 Each edit is one undo step.
 
+Select a layer and use **Color…** beside **Active layer** to open its color
+picker. The swatches in **Layers** open the same picker for individual layers.
+Front and back solder mask default to green, and a color override applies to
+both PCB Layout and the 3D viewer for that layer.
+
 | Step | What works | Where |
 | --- | --- | --- |
-| Set up | Copper count, stackup and materials, silkscreen settings | Layout › Board › Board setup |
+| Set up | Copper count, stackup and materials, silkscreen settings | Layout › Board › Setup |
 | Place | Assign packages, place, move (M or drag), rotate (R), flip to the bottom side (F), exact X/Y/rotation/side in Properties, align and distribute | Layout › Place / Modify, Properties |
-| Draw | Active-layer lines and rectangle outlines: conductive copper segments or non-copper graphics with physical strokes; Board Outline vertex, segment and whole-shape edits | Draw |
-| Route | Tracks with an explicit width and clearance-aware 45° walkaround. Stable snapping to pads, track ends and vias. Through vias with V or PgUp/PgDn mid-route, plus standalone vias | Layout › Route |
-| Modify | Click, box and U (connected) selection. Selection filters for tracks and vias. M/drag moves, D segment drags, width and via size in Properties, per-track/via locks, Delete | Layout › Modify, Properties |
-| Inspect | Net highlight (`), ruler (Ctrl+Shift+M), DRC with a results card and canvas markers, board summary when nothing is selected | Analyze, Properties |
-| Output | Gerber X2 copper with net and pin attributes, mask, paste, silkscreen and outline layers, plus an Excellon drill file in one archive | Manufacture › Fabrication › Outputs |
-| View | Mirrored bottom view, layer visibility and colors | View › Navigate › Flip view, Layers |
+| Draw | Active-layer lines and rectangles, Board Outline circles and arcs, corner rounds and chamfers, numeric dimensions and [silkscreen QR codes](pcb/qr-codes.md) | Draw, Properties |
+| Route | Tracks with an explicit width and clearance-aware 45° walkaround, **Shift+Left Click** or **Place next section** (with dimmed-tail preview while holding **Shift** or hovering the button, and **Ctrl+Shift+Click** for off-grid placement) to commit only the first previewed leg. Stable snapping to pads, track ends, circular arc ends and midpoints, and vias. Through vias with V or PgUp/PgDn mid-route, plus standalone vias | Layout › Route |
+| Modify | Click, box and U (connected) selection. Selection filters for tracks and vias. M and selection moves, held track drags and D with the [active router policy](pcb/route-planning.md#track-shove), width and via size in Properties, per-track/via locks, Delete. [Circular arcs](pcb/circular-copper-records.md#editing-circular-tracks-in-pcb-layout) are selected, moved, rotated, deleted and given a width or layer the same way | Layout › Modify, Properties |
+| Inspect | Net highlight (`), ruler (Ctrl+Shift+M), DRC with canvas markers, [DC voltage drop](pcb/voltage-drop.md#check-a-routed-net-in-pcb-layout) for a selected track's network, board summary when nothing is selected | Analyze, Properties |
+| Output | Gerber X2 copper with net and pin attributes, mask, paste, silkscreen and outline layers, plus separate [Excellon drill files](manufacturing/drill-files.md#fabrication-drill-files) in one archive | Manufacture › Fabrication › Output Setup |
+| View | Mirrored bottom view, layer visibility and colors, [placement dimensions and relations](pcb/placement-dimensions.md#on-the-canvas) | View › Navigate › Flip view, View › Display, Layers |
+
+When items overlap, hover over them and press **Shift+Space** to cycle through
+the selectable items at that point. A click on overlapping tracks starts with
+the active copper layer. Layer visibility and selection filters also apply when
+cycling. Tracks and vias in the gaps between footprint pads can be clicked
+directly.
+
+On a straight-sided Board Outline, drag an edge to move it parallel to
+itself or drag a corner to reshape it. Right-click an edge to add a vertex.
+To move the entire outline, select it and press **M**.
+
+Choose **Draw → Corners → Round** for a tangent arc or **Chamfer** for a flat
+cut. Both commands also appear in Properties. Right-click a selected outline’s
+sharp corner to target just that corner. In the dialog you can select several
+corners or the whole outline. Enter the **Fillet** radius or **Chamfer** distance, check
+[the live preview](book/images/outline-round-preview.png), and click **Apply**. One Undo restores the previous outline.
+
+Click a rounded corner on the canvas and edit its [**R** measurement](book/images/outline-round-radius.png) to move
+both tangent points along the adjoining straight edges. Leave some straight
+length between neighboring rounds. A round that crosses another edge or
+cuts away an opening is refused. Curved edges export as native Gerber arcs
+but still prevent whole-board pours. The [zone editing guide](pcb/copper-zone-outlines.md#drawing-and-editing)
+describes the shared axis alignment and vertex controls.
+
+With **Board Outline** active, choose a tool on **Draw**. For a single
+**Line**, click both endpoints and press **Enter**. For a **Circle**, click
+the center and a point on the rim. For an **Arc**, click the center, the
+start and then the end direction. The shorter sweep is used. Click the
+length, diameter or radius to edit it. A line keeps its first endpoint and
+direction. A circle keeps its center, and an arc keeps its center and sweep.
+Drag the rim of a circle or a standalone arc to resize it. To move the
+whole shape, select it and drag its center handle or press **M**.
+For an open chain, click a segment to edit its length. Its second point
+moves along the segment and the next segment shares that point. Separate
+drawings do not stay connected when you resize them.
+
+**Track / line width** sets the stroke for new drawings. To change an
+existing path, select it and edit **Properties → Line width**. This changes
+every segment's stroke without moving the board edge. A hairline has no
+physical stroke width. Use the button beside **Hairline** to apply the
+current width before editing it.
+
+Select a closed, straight-sided outline to see its overall width and height.
+Click an edge to show its length, or a corner to show X and Y. Click a value
+on the canvas and type a length or expression in the board's units. The preview
+shows what will move. Press **Enter** to apply it in one undo step or **Escape**
+to cancel. Double-click a corner to chamfer it. Width and height also remain
+available in **Properties**.
+
+Drag a dimension line or its value to reposition it in the current view.
+The arrows flip when space gets tight. Click the rim of a circular cutout
+made from two semicircles to see its diameter. Measurement
+positions are temporary and leave the saved board and undo history alone.
+
+Width keeps the left side (right in a flipped view) and moves vertices past
+the midpoint on the other side. Height keeps the top and moves vertices below
+the midpoint. Changing an edge length moves only its second corner along the
+edge, so the adjoining edge may change angle. An edit that crosses the outline,
+collapses an edge, or touches, crosses or swallows another outline or cutout
+leaves the board unchanged. The project saves the resulting geometry. These
+edits do not constrain later drags.
 
 Copper connectivity is derived from overlap on shared layers. Track edits and
 footprint transforms refuse new shorts in the copper they touch. DRC separately
@@ -54,323 +114,211 @@ available and otherwise the project-wide logical graph; names are display text,
 not the identity used to compare memberships. DRC checks the board without editing
 it. A `pcb.check_design` request can override the fixed defaults for that run. Short
 findings include sorted copper references and the involved component-terminal keys,
-grouped by snapshot-local net index. Those indices must not be used as saved bindings.
+grouped by snapshot-local net index. Unconnected findings carry the same `nets` entry
+for their one net, and the message names it, such as "Unrouted connection on net GND".
+Those indices must not be used as saved bindings.
 
-### Unroute one connection
+### Set up the board
 
-`pcb.unroute_connection` takes two pads on the same intended net. Choose `from`
-on the arm to remove and `to` on the side to keep. For a T-shaped route, this
-removes the chosen arm and leaves the trunk serving the other pads, including
-when the arm meets the interior of a track. Floating tracks and automatic vias
-severed by the cut are removed together, unless a locked or explicitly assigned
-via anchors the group. An explicitly assigned via on the arm itself is kept
-with the copper beyond it; the cut stops before it. Already isolated copper is
-unchanged.
+In **Layout → Setup**, select the copper count and the board layers you need.
+Use **Physical stackup** to review the construction. When the settings are
+ready, choose **Apply board setup**.
 
-Use `dry_run` to preview the same removal and newly displayed ratsnest edges
-without making an edit. Applying it
-is one Undo step and changes no storage format. If a locked object would have
-to be removed, or there is no exclusive arm that safely separates the pads,
-the command refuses the whole request. It also refuses when the pad to detach
-overlaps another pad, or when overlapping pads elsewhere would keep the two
-sides joined. This is a shared command available in
-headless and live MCP, not a canvas tool or a net-wide removal.
+[![Board setup showing the two copper layers, Board Outline, physical stackup navigation, and Apply board setup.](book/images/board-settings.png)](book/images/board-settings.png)
 
-## Gaps, in recommended order
+### Bring the schematic onto the board
 
-Each slice below can land on its own. The order puts first what unblocks the
-most everyday work and needs the fewest format decisions.
+Use **Update PCB** to review the parts and connections that will transfer. In
+this two-resistor example, Update PCB is waiting for a footprint for R2. Choose
+**Assign footprint to R2** to resolve the error, then review the mappings and
+connections before applying the update. If **Place new footprints after updating**
+is checked, the new footprints follow the pointer until you click to place them.
 
-### 1. Footprint moves carry their copper
+[![Update PCB from Schematic lists the proposed footprint and net changes and offers Assign footprint to R2 beside the missing-package error.](book/images/update-pcb.png)](book/images/update-pcb.png)
 
-**Status.** `pcb.set_footprint_transform` and `pcb.align_footprints` already carry
-attached track ends and run a scoped short check. The broader interior-contact,
-branch and fixed-via preservation cases below remain requirements to verify as
-routing develops; this section is not a claim that every case is implemented.
+[![After applying the update, both resistor footprints are attached to the pointer and ready to place as a group.](book/images/place-footprints.png)](book/images/place-footprints.png)
 
-**Behavior.** While a footprint moves, rotates or flips, each track end on one of
-its pads follows the pad, and the rest of that track stretches. Vias stay put.
-Preserve contacts where a pad touches the interior of a track, where a branch
-joins the interior of a stretched track, or where a pad overlaps a fixed via.
-Refuse the edit if it would break any of those contacts.
-The edit is refused, like a track edit, if the moved pads or stretched tracks
-would join two nets. One undo step covers the placement and the stretched
-tracks. If a flip changes a pad's copper layer, the attached track end is
-released rather than moved onto the other layer, and its airwire returns.
+### Draw the outline and route copper
 
-**Model and commands.** No format change. The transform commands gain the
-stretch and the scoped short check, applied to the moved footprint's pads and
-the affected tracks. The placement preview shows the stretched tracks, the same
-way D segment drags show them now.
+Set **Board Outline** as the active layer, then choose **Draw → Rectangle** and
+click opposite corners to create a closed outline. On the routed LED flasher
+example, the outline is the white rectangle around the footprints and copper.
 
-**Acceptance.**
-- Move and rotate a footprint with one routed pad: the track stays attached.
-- Move a pad that touches the middle of a track: the contact is preserved, or the
-  edit is refused with the board unchanged.
-- Stretch a track with a branch attached between its endpoints: the branch
-  stays connected, or the edit is refused with the board unchanged.
-- Move a pad with a via in it and no track end on the pad: the fixed via stays
-  connected, or the edit is refused with the board unchanged.
-- Move a footprint onto another net's track: refused, with the board unchanged.
-- Flip a routed SMD footprint: the end detaches and the airwire returns.
-- Align three routed footprints: one undo step.
-- Undo and reopen leave identical documents.
+[![Drawing a rectangle on the Board Outline layer, with the second corner previewed before clicking.](book/images/outline-preview.png)](book/images/outline-preview.png)
 
-### 2. Board design rules and net classes
+[![PCB Layout with the LED flasher's rectangular Board Outline, Top and Bottom layers, and footprint, track, via and unrouted counts.](book/images/board-view.png)](book/images/board-view.png)
 
-The board-default half is implemented by #242; see [board-rules.md](board-rules.md)
-for the fields, precedence, provenance and format. **Analyze → Rules** edits hard
-clearance, track/via/drill, annular-ring and board-edge limits separately from
-preferred routing dimensions. DRC and captured clearance queries use the shared
-resolver. Omitted command dimensions and GUI routing sizes use those preferences;
-explicit local tool sizes remain a per-view choice. Changing rules invalidates
-previous checks and unfinished route authority without resizing existing copper.
+Select a copper layer and choose **Layout → Track** (or press **X**). Start on a
+pad, then move toward another pad or copper on the same net. The router
+highlights that net and previews the new copper before you commit. To
+practice on a copy of the flasher, remove a short track segment first to
+make an airwire visible. **V** inserts a through via during routing.
 
-`pcb.set_rules` requires the board ID and revision and creates one undo step.
-Authored defaults have a stable rule UUID and require at least board format 19.
-Zone outlines require at least 20, a placement origin 21, assembly profile adoptions
-22, and the board setup's copper or board thickness fields 23. The format required
-by the remaining data takes precedence, including explicit via assignments (24),
-thermal or insulation material reports (25), circular copper arcs (26) and footprint
-locks (34); see the [native storage rules](native-project-storage.md#assembly-profiles-and-stack-fields).
-Removing the record restores built-in resolution and the format required by the
-remaining board data. Omitting rules does not itself require a new board format.
-Unchanged canonical codec bytes are stable; host Open and Save may apply the
-existing [storage migrations](native-project-storage.md). Request-local DRC
-limits may tighten authored constraints without modifying the saved record.
+[![Route preview on the LED flasher highlights the top-layer net and shows the repair from R1's pad toward the existing track.](book/images/route-preview.png)](book/images/route-preview.png)
 
-[Class definitions and dimensional resolution](net-classes.md),
-[persistent assignments](net-class-assignments.md), and
-[class-aware routing, clearance queries and DRC](net-class-consumers.md) are
-implemented through shared commands and live/headless MCP (#300–#302). Classes
-bind to persistent net IDs rather than names and extend the same effective-rule
-resolver. Preferred values remain distinct from minimum/maximum constraints;
-clearance between classes takes the larger supported requirement. Assignments
-retain their origins through supported split/merge reconciliation, and conflicting
-limits remain explicit rather than being resolved by name or ordering.
+### Customize a placed pad
 
-Routing uses effective class preferences when dimensions are omitted. Changed
-classified tracks must meet minimum width; changed classified vias must meet
-diameter, drill and annular-ring limits. Routing refuses shorts but does not yet
-enforce class clearance; that enforcement remains future work in section 3.
-Queries and DRC use per-object rules with provenance, including class clearance;
-existing copper is not resized. Editor forms remain under
-[#303](https://github.com/tangency-labs/pcbcraft/issues/303), while advanced
-electrical/manufacturing analyses and the other rule extensions remain under #77.
+Double-click a footprint or choose **Footprint Properties…** from its context
+menu to open the Footprint Properties dialog. Enable **Pads** in Selection
+Filters to target pads, then double-click a pad or choose **Pad Properties…**
+from its context menu. Each dialog shows a live 2D preview of your draft.
+In **Pad Properties**, choose the copper layer or mask or paste opening you
+want to change. A copper layer inherits the shared land unless you give it
+custom geometry or omit the land. On a plated through-hole pad the drill
+remains the same across the stack. Choose **Apply** to change this placement's
+pad. **Reset to footprint** stages its pinned footprint defaults. **Cancel**
+discards the draft.
+Use Pad Properties in the Footprint Editor to change defaults for reusable
+footprints.
 
-### 3. Clearance while routing
+### Check the board
 
-**Problem.** Routing refuses shorts but not near misses. Clearance problems show
-up only when DRC runs.
+Choose **Analyze → DRC**. The DRC card lists findings and the canvas shows where
+they occur. Select a finding to select and frame its objects, then run the
+check again after editing; an out-of-date finding does not navigate. The removed track from the routing exercise produces the unrouted
+connection in this example.
 
-**Behavior.**
-- While routing, the active segment shows a clearance halo at the resolved
-  clearance.
-- A segment that would violate clearance against other-net copper stops at the
-  last legal point. Clicking there commits the route up to that point.
-- A setting allows clearance violations while copper on different nets stays
-  physically separate. DRC reports those violations, and the router still
-  refuses shorts.
+[![DRC reports one unrouted connection on the LED flasher and marks it on the board.](book/images/drc-unrouted.png)](book/images/drc-unrouted.png)
 
-[Exact circular copper records](circular-copper-records.md) are a storage-only
-extension. Boards containing arcs refuse these geometry operations rather than
-substituting straight chords; curved routing and consumers remain separate work.
+### Export and review fabrication files
 
-**Model and commands.** The clearance-query slice itself makes no format change.
-The engine exposes one clearance query
-for DRC, the router and later zone fill. The
-[snapshot query](copper-clearance-query.md) now shares the supported contours,
-separates conservative candidates from final predicates and retains source
-snapshot/revision/rule authority. Its simple sweep/linear scan and exhaustive
-reference precede the separately benchmarked spatial index in #244. Routing
-clearance enforcement and gesture integration remain later work.
+After checking the board, open **Manufacture → Fabrication → Output Setup**.
+Choose which Gerber layers and drill files to include, and tick **Gerber X3
+assembly layers** to add the component outlines and pin flashes of each side to
+the same package. Select **Generate ZIP**
+and save the package. Open the **Manufacturing** workspace and choose **Open ZIP**
+to inspect the package you saved. Toggle layers separately to review copper,
+silkscreen, the board outline, drill hits and the assembly layers.
 
-**Acceptance.**
-- A route toward another net's pad stops at exactly the clearance.
-- The same route in "allow" mode commits and DRC reports it.
-- The router and DRC agree on every finding.
+[![Manufacturing preview of the LED flasher ZIP showing the verified package, preflight, layer toggles, and plated drill sizes and counts.](book/images/manufacturing-review.png)](book/images/manufacturing-review.png)
 
-### 4. Copper zones
+## Preview the board in 3D
 
-This is #57.
+On desktop, choose **3D render** from the workspace picker. Open it beside
+PCB Layout to watch outline and hole changes as you edit or undo. The left
+**Browser** lists the project's boards and highlights the one shown in this pane.
 
-**Implemented first slice.** [Zone outline authoring](copper-zone-outlines.md)
-(#231) draws and edits single-layer, net-addressed outlines with saved fill intent.
-It creates no conductive fill. The fill, thermal, DRC and output behavior below
-remains the proposal for #232/#233; **Refill zones** is still planned.
+You can orbit the board while its components load. PCBcraft caches component
+geometry locally between launches and checks the STEP source before reusing it.
+If a linked model is missing or has changed, the preview omits it. Ray tracing
+waits for the preview to finish loading.
 
-**Behavior.**
-- Drawing a zone works like a Board Outline rectangle or polygon on a copper
-  layer, with a net chosen from the board's nets.
-- The fill clears other-net copper by the resolved clearance and stays inside the
-  Board Outline by the edge clearance.
-- The fill connects same-net pads with thermal spokes or a solid connection.
-  Islands smaller than a minimum area are dropped.
-- Overlapping zones fill by priority.
-- A refill runs after edits, or on demand with **Refill zones**. A changed fill
-  updates connectivity and the ratsnest.
+[![The 3D renderer showing the LED flasher with the Browser on the left and Layers and Visibility filters below the compass.](book/images/board-3d.png)](book/images/board-3d.png)
 
-**Model and commands.**
-- **Authored record:** the zone (outline, layer, net, priority, clearance
-  override, thermal settings, minimum island area) goes in `board.json` under a
-  new board format.
-- **Derived fill:** the filled polygons are a revision-keyed result. They are not
-  authored data, so the rules design's "store intent, cache results" contract
-  applies. Outputs and DRC compute or reuse the fill for the current revision, so
-  a saved board never carries a stale pour.
-- **Net target:** a zone needs a persistent net target, because a pour has no
-  pads of its own to derive one from. The zone slice therefore promotes the
-  chosen net through the [net registry](net-identity.md) and stores the
-  registry ID. The registry must land first.
+Drag to orbit past either face, middle-drag to pan, and scroll to zoom.
+Select **Flip board view** at the upper right of the compass to see the
+opposite side while keeping the same zoom and center. Use the compass or the
+number keys (`1` Top, `2` Bottom, `3` Front, `4` Back, `5` Left, `6` Right, `0`
+Isometric) to look along a board axis or return to the isometric view. **Fit**
+(`F`) frames the board in the current orientation, above the navigation bar at
+the bottom of the view, whose **Zoom out**, **Zoom in** and **Fit** buttons act
+on this view only. See [3D board views and headless snapshots](pcb/board-3d-view.md)
+for CLI and headless MCP snapshot usage.
 
-**Decision needed: Gerber output.** There are two ways to write a pour:
-- **Contours:** write each fill as dark regions with holes already cut, as exact
-  polygon outlines. Every reader sees the same geometry, DRC checks the same
-  polygons the file contains, and the Gerber stays simple to verify.
-- **Clear polarity:** write the zone as one dark region followed by clear-polarity
-  clearances (the specification's LPC command). The fill code is simpler, but
-  every later dark object must be ordered after the clearances. The written
-  image then depends on object order, which is harder to check against DRC.
+**Ray tracing** toggles live GPU path tracing. Orbit, pan, zoom and Fit work
+in both modes. The raster preview follows the camera during navigation.
+When the camera has been still for 650 ms, the viewer starts a new ray-traced
+frame at the pane’s pixel resolution up to a 4K image budget. Smaller panes
+use supersampling to smooth fine edges when the GPU can accommodate it. The
+canvas shows progress while the renderer prepares shaders, builds the board
+scene, or traces the frame. Ray tracing needs a compatible hardware Vulkan or
+Metal adapter.
 
-The proposal is contours, computed by a qualified polygon-boolean library chosen
-under the dependency rules in `deny.toml`. The candidate needs its own source and
-license review before it is added.
+The preview shows the substrate from a closed Board Outline, including cutouts
+and supported round through holes. It uses the declared finished stackup
+thickness or displays a nominal 1.6 mm when no thickness is specified.
+The board faces show straight and circular exterior tracks, footprint pads and through-via
+rings. Completed copper pours appear on their assigned layers, with clearance gaps and
+physical drill openings. The 3D view follows **Pour copper** and **Remove pours** in PCB Layout.
+Round plated pad and via holes show copper on their inner walls.
+Toggle the **Board substrate**, copper, solder mask and silkscreen layers independently in
+**Layers** below the compass. The front and back solder mask show pad openings and authored
+mask artwork. Covered exterior tracks, vias and pours subtly warm the mask color
+on their side of the board. Silkscreen shows footprint references, footprint artwork, board drawings
+and board text on their assigned face. Hide the substrate and exterior layers to inspect inner copper at evenly
+spaced preview depths. **Visibility filters** controls tracks, copper pours, surface-mount pads, through-hole
+pads, vias, plating and components. These controls apply to the current pane and keep its
+camera in place. Mask and silkscreen use their PCB Layout layer colors.
+Click a swatch in **Layers** to edit that layer's color. The picker shares the
+palette with PCB Layout. Copper starts with a metallic finish, and applying a
+copper color from the 3D viewer turns on **Use layout colors for copper** in
+that pane.
 
-**Acceptance.**
-- A ground zone around two pads of another net leaves exact clearances.
-- Thermal spokes reach same-net pads.
-- An island below the minimum area is dropped.
-- Two zones fill by priority.
-- Refill after a track move changes the fill and the ratsnest.
-- Export contains only dark contour regions, and DRC of the exported fill
-  matches DRC of the board.
-- Save, undo and reopen keep the authored zone without saving the fill.
+Placed parts appear in **3D render** when their selected package has a
+[STEP model](libraries/library-workspace.md#how-to-import-a-3d-model) pinned
+in the project and its bytes are available. Turn off **Components** in
+**Visibility filters** to inspect the pads beneath them. Moving, rotating or
+flipping a footprint updates its model, including after Undo and Redo.
 
-### 5. Push-and-shove
+On desktop, open **STM32 LED Controller** under **Example projects** on Home to see
+the colors stored in the embedded STEP models. Both the interactive view and
+ray tracing use face colors where present, then body colors, then the default
+component material. Surfaces are opaque and repeated placements share colors.
 
-The interactive-routing part of #56, after #95's basic editing. It comes after clearance-aware routing because it
-needs the same clearance query and spatial index.
+![STM32 LED Controller with a gold header, STM32 and three LEDs in the desktop ray tracer](book/images/stm32-led-controller.png)
 
-- **Stage 1, walk around:** the route bends around other-net copper at
-  clearance, keeping 45° postures.
-- **Stage 2, shove:** the route pushes other-net tracks aside, which keep their
-  connections. If a pushed track can't move legally, the route stops.
-- **Stage 3, vias:** vias are shoved too, and D segment drags shove their
-  neighbors.
+The 10-layer BGA example shows the [finished board](book/images/board-3d-bga-finished.png),
+the [L3 ground pour in isolation](book/images/board-3d-bga-ground-plane.png), and
+[outer copper and a bottom pour with the layer controls visible](book/images/board-3d-bga-layer-inspection.png).
 
-Every stage commits as one undo step through the existing track commands, so it
-needs no format change. Acceptance for each stage compares the result against
-DRC: no new violations, and connectivity is unchanged except for the routed net.
+The preview and the [STEP assembly builder](design/geometry-kernel.md#board-assembly)
+use the same board/1 frame, with Z = 0 at the finished top surface. The builder
+accepts component models and footprint bindings from its caller. The
+[3D model record and frame contract](design/3d-model-records.md) describes
+model transforms and persistent bindings. The remaining desktop model
+workflow is tracked in [#86](https://github.com/tangency-labs/pcbcraft/issues/86),
+and blind and buried via spans are tracked in [#254](https://github.com/tangency-labs/pcbcraft/issues/254).
 
-### 6. Later slices
+To refresh a linked SolidCraft assembly after
+saving an outline edit, see the [parametric outline exchange prototype](RFC/parametric-outline-prototype.md)
+from [PR #594](https://github.com/tangency-labs/pcbcraft/pull/594). The prototype
+publishes the exact substrate from the saved archive. Both viewport modes
+use the open board geometry, including edits before Save.
 
-These need their own design before implementation. They are listed so the
-ribbon's planned entries and the editor guide have a stated destination.
+## PCB operations
 
-- **Differential pairs and length tuning** (Layout › Route › Pair, Layout › Route › Tune) need
-  net-registry pairs and length rules from slice 2. Pairs reference two net IDs,
-  never name suffixes.
-- **Circular tracks and teardrops:** native [circular track records](circular-copper-records.md)
-  and [straight via teardrop intents](teardrop-records.md) are available through
-  shared commands. Rendering and manufacturing support, DRC and automatic
-  teardrop regeneration remain separate work.
-- **Blind, buried and micro vias** need layer spans checked against the stackup
-  and drill pairs in the Excellon output.
-- **Board text** on copper and silkscreen needs independently
-  authored text records with physical font metrics from the silkscreen settings.
-- **Locking** for tracks and vias is implemented under #249 through per-object
-  flags and the shared snapshot publication guard. Existing footprint locks protect
-  direct placement edits as described below. Footprint lock authoring, zone locks
-  and a locked-object selection filter are not available yet.
-- **Assembly outputs (rest of #59):** placement (centroid) files and a bill of materials,
-  added as more files in **Manufacture › Fabrication › Outputs** from the board's footprints and
-  sides.
-- **Pad-level selection:** selecting and cross-probing one pad and its net
-  between the schematic and the board.
+- <a name="unroute-one-connection"></a>[Unroute one connection](pcb/unroute.md)
+- <a name="set-pitch-distribution"></a>[Set-pitch distribution](pcb/set-pitch-distribution.md)
+- <a name="align-to-a-reference-footprint"></a>[Align to a reference footprint](pcb/align-to-reference-footprint.md)
+- <a name="match-repeated-blocks"></a>[Match repeated blocks](pcb/match-repeated-blocks.md)
+- <a name="tidy-reference-text"></a>[Tidy reference text](pcb/tidy-reference-text.md)
+- <a name="placed-footprint-locks"></a>[Placed-footprint locks](pcb/locks.md#placed-footprint-locks) and
+  <a name="fixed-tracks-and-vias"></a>[fixed tracks and vias](pcb/locks.md#fixed-tracks-and-vias)
+- <a name="fabrication-drill-files"></a>[Fabrication drill files](manufacturing/drill-files.md)
+- [Circular copper records, transforms and clipboard](pcb/circular-copper-records.md)
 
-Copy and paste of board objects is in progress separately in #197 through #202.
+## Place a via array
 
-## Placed-footprint locks
+Through headless or live MCP, `pcb.add_via_array` places a row or ring of new
+standalone plated through vias in one undo step. Give the first center and a signed `step` vector
+for a row, or give the circle center and `radius_nm` for a ring. Both use
+`origin`, `count`, `via_diameter_nm`, `via_drill_nm`, and `expected_revision`.
+For a 20 mm diameter ring use `radius_nm: 10000000`. The first circular position
+is on +X and the array advances toward +Y. Non-cardinal coordinates round to the
+nearest integer nanometer, with half ties away from zero.
 
-Placed footprints retain an optional `locked` flag in native board format 34,
-35 when the board also contains arcs, or 37 when it contains straight-via
-teardrops. Inspection and typed board views report a boolean, defaulting to
-false for older files. Fresh canonical encoding omits
-false and preserves true; Native Save can reuse an unchanged board document
-verbatim, including explicit false. Without active locks the encoder chooses
-the format required by the remaining board data. Reports are optional in all
-three formats.
-
-A locked footprint remains selectable and inspectable. The shared move, rotate,
-flip, align/distribute and delete commands protect existing locks. A selection
-containing a locked footprint is refused as a whole, naming each locked placement,
-even if it would serve as a stationary alignment anchor. A single-footprint
-transform that explicitly leaves the pose unchanged remains a no-op. Applying a
-reviewed schematic-to-board update that would remove a locked footprint also
-refuses the whole update and names the locked placement. Removing a component’s
-last schematic unit, including through group Delete, Cut, or sheet deletion,
-is refused if it would immediately remove a locked footprint. An accepted
-placement stays on the board pending review. Refusals make no board
-or Undo/Redo changes. These locks do not govern package changes that retain the
-placement, reference-text edits or routing obstacles. There is no lock/unlock
-command or GUI toggle for footprints yet.
-
-Clipboard Copy, Cut, Duplicate and Paste still refuse active footprint locks. Diagnostic
-single-file storage also refuses the flag when true. Canonical clipboard
-fragments without active footprint locks keep their previous encoding. See
-[clipboard](clipboard.md#pcb-canvas) and
-[native storage](native-project-storage.md#placed-footprint-lock-metadata).
-
-## Fixed tracks and vias
-
-Select tracks and vias and set **Lock** in Properties to **Locked** or
-**Unlocked**. A mixed selection displays **Mixed**. Locked copper remains
-selectable and inspectable, while its size controls are read-only. The shared
-`pcb.set_copper_locked` command requires an explicit board UUID, expected revision,
-`locked` boolean and at least one track/via UUID. One atomic edit changes only
-lock flags; no-op requests leave revision/history unchanged.
-
-An edit fails as a whole if it would change or delete any existing locked track
-or via. This includes positions, track ends/layers/widths, via diameters/drills,
-segment drags that stretch a locked neighbor, footprint moves/rotations/alignment
-that carry locked track ends, and mixed-selection Delete or Cut. An unchanged
-locked object does not block independent unlocked edits or genuine no-ops.
-Lock flags preserve authored copper records; they do not freeze the board's
-setup, schematic net intent or footprint contacts when no copper record changes.
-In particular, an existing flip that releases a stationary track end keeps that
-track's fixed geometry. Locking/unlocking alone changes no copper connectivity.
-
-Copy, duplicate and paste preserve lock flags while assigning new identities
-and the requested new positions to copies. Existing source objects remain
-protected. Cut refuses a selection containing locked copper. Native folder and
-archive saves preserve copper locks; board format 18 (or a later extension
-required by other content) and board-kind clipboard format 3 (or format 4 with
-explicit via assignments) carry them. Older readers refuse these extensions.
-Canonical boards and fragments without copper locks use the formats required by
-their other content. Clearing the last copper lock leaves those requirements in
-force. Inspection exposes
-an explicit `locked` boolean for every track and via, and typed board snapshots
-carry it for later walkaround/shove consumers. No routing solver is added here.
+The array follows the normal copper contact rules. It is refused as a whole for
+out-of-range or coincident centers, a new short, or exceeding the board limit of
+16,384 vias. This command creates vias, not footprints or schematic part instances.
 
 ## Format changes at a glance
 
 | Slice | Stored formats | Stored |
 | --- | --- | --- |
 | 1. Footprint moves carry copper | none | — |
-| 2. Board rules (implemented) | board/19 | Board-scoped rule records |
+| 2. Board rules (implemented) | board/59–/73, /75, /79–/94 | Board-scoped rule records |
 | 2. Net classes (implemented) | project/20 for definitions; project/21 with bindings; instances/3 for board-owned bindings | Project class definitions and assignments to persistent net IDs; consumers add no saved vocabulary |
 | 3. Clearance while routing | none | — |
-| 4. Zones | board/20 or a higher compatible format | Zone outlines; fills are not stored |
+| 4. Zones | board/59–/73, /75, /79–/94 | Zone outlines and island-removal settings; fills are not stored |
 | 5. Push-and-shove | none | — |
-| Placed-footprint lock metadata | [board/34](native-project-storage.md#placed-footprint-lock-metadata) or later | At least one active footprint lock; formats 27–33 remain unsupported |
-| Named layer groups | [board/41](native-project-storage.md#named-layer-groups) | Written only when named groups exist; derived groups are not stored |
+| Placed-footprint lock metadata | [board/59–/73, /75, /79–/94](formats/native-project-storage.md#placed-footprint-lock-metadata) | Optional placement lock flags |
+| Named layer groups | [board/59–/73, /75, /79–/94](formats/native-project-storage.md#named-layer-groups) | Authored named groups |
+| Via stitch groups | [board/86–/94](formats/native-project-storage.md#via-stitch-groups) | Optional stitch group UUID on each via |
 
-These are selected layout formats, not a consecutive version list. Canonical
-saves use the highest supported format required by the authored data; compatible
-extensions keep their validation rules. Older readers refuse unsupported formats.
-Canonical no-op saves preserve encoding; accepted noncanonical input can be
-normalized, for example by omitting an explicit `locked: false`.
+Current saves use board/59–/73, /75 or /79–/94 according to board features (59 by default, 60 with pad overrides, 61 with board-only footprints, 62 with filled silkscreen polygons, 63 with zone holes, 64 with copper-pour keepouts, 65 with standalone silkscreen text, 66 with local nets, 67 with windowed paste openings, 68 with via protection, 69 with a zone minimum width, 70 with a zone on several copper layers, 71 with length-matching groups, 72 with solder mask entries, 73 with a zone's nonzero `min_unconnected_island_area_nm2`, 75 with a zone minimum width together with a zone on several copper layers, length-matching groups or a solder mask entry, 79 with a multi-layer zone and length-matching groups or solder mask entries, 80 with a driving placement dimension, 81 with a multi-layer zone and an island area limit, 82 with an island area limit and a minimum width or driving dimension, 83 with reference intent, 84 with exact reference review lineage, 85 with drawing arcs, 86 with via stitch groups, 87 with a dimension on a slanted edge, 88 with a solder mask rule, 89 with a matching-group path member, 90 with Keep layout, 91 with a QR code, 92 with a parallel run limit, 93 with a pair member or pair skew limit, or 94 with non-default `silkscreen.text_readability`), even when no zone uses connection-based island removal. Board/43 and earlier supported boards load with the option off and
+adopt the current format for their contents on Save. Subsequent no-op saves preserve current bytes. See the
+[native board format](formats/native-project-storage.md#current-board-records).
 
 Standalone vias can retain an explicit net through placement and Properties; see
-[via net assignments](via-net-assignments.md) for automatic inheritance, physical
+[via net assignments](pcb/via-net-assignments.md) for automatic inheritance, physical
 connectivity and unresolved-target behavior.

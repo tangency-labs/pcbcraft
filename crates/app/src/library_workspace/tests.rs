@@ -4,9 +4,10 @@ use egui_kittest::{
     Harness,
     kittest::{NodeT, Queryable},
 };
-use pcbcraft_engine::library::sources;
+use pcbcraft_engine::library::{parts::PartLink, sources};
 use std::sync::Arc;
 mod browser;
+mod comparison;
 mod project;
 
 /// Real native records exercise browsing independently of starter identities.
@@ -24,6 +25,738 @@ fn fixture(width: f32) -> Harness<'static, PcbApp> {
     h.key_press(egui::Key::ArrowLeft);
     h.run();
     h
+}
+
+/// A kind row in the Browser tree opens from its named fold arrow to list its items by name,
+/// in name order and only for that kind; inspection reports the open kind row. Each item row
+/// publishes a named live target, and clicking it selects that item for Items and Preview,
+/// clears the search so the list shows it, and shows Preview in a narrow pane (#619).
+#[test]
+#[allow(clippy::unwrap_used)]
+fn browser_tree_lists_item_names_under_kind_rows() {
+    let mut h = fixture(1800.);
+    let initial_kind = h.state().views.active.library.as_ref().unwrap().kind;
+    h.state_mut().views.active.library.as_mut().unwrap().opened.insert("example-parts".into());
+    h.state_mut().automation.observing = true;
+    h.run();
+    let ctx = h.ctx.clone();
+    let kind_targets =
+        h.state_mut().automation_command(&ctx, "ui.handles", &json!({"window":0,"prefix":"library_tree:example-parts:symbol"})).unwrap();
+    let names: Vec<_> = kind_targets["handles"].as_array().unwrap().iter().map(|item| item["name"].as_str().unwrap().to_owned()).collect();
+    assert_eq!(names, ["library_tree:example-parts:symbol", "library_tree:example-parts:symbol:fold"], "{kind_targets}");
+    let arrow = h.state_mut().automation_command(&ctx, "ui.at", &json!({"window":0,"handle":"library_tree:example-parts:symbol:fold"})).unwrap();
+    let arrow = egui::pos2(arrow["x"].as_f64().unwrap() as f32, arrow["y"].as_f64().unwrap() as f32);
+    h.hover_at(arrow);
+    h.run();
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos: arrow, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+        h.run();
+    }
+    let state = h.state().views.active.library.as_ref().unwrap();
+    assert_eq!(state.kind, initial_kind, "the arrow folds without selecting the kind");
+    assert_eq!(state.inspect()["tree_open_kinds"], json!([{"source":"example-parts","kind":"symbol"}]));
+    let names: Vec<String> = h
+        .get_all_by_role(egui::accesskit::Role::Button)
+        .filter_map(|node| node.accesskit_node().label())
+        .filter(|label| label.ends_with(" in Native Parts Demo") && !label.starts_with("Symbols") && !label.starts_with("Footprints"))
+        .filter(|label| !label.starts_with("Generic parts") && !label.starts_with("Orderable parts"))
+        .collect();
+    assert_eq!(
+        names,
+        ["4-pin header", "Four-terminal IC example", "Illustrative dual amplifier", "Resistor"].map(|name| format!("{name} in Native Parts Demo")),
+        "only symbols, ordered by name"
+    );
+
+    let handles =
+        h.state_mut().automation_command(&ctx, "ui.handles", &json!({"window":0,"prefix":"library_tree:example-parts:symbol:item:"})).unwrap();
+    let target = "library_tree:example-parts:symbol:item:connector-4";
+    assert!(handles["handles"].as_array().unwrap().iter().any(|item| item["name"] == target && item["enabled"] == true), "{handles}");
+
+    let state = h.state_mut().views.active.library.as_mut().unwrap();
+    state.compact = 0;
+    state.query = "no such item".into();
+    click(&mut h, "4-pin header in Native Parts Demo");
+    let state = h.state().views.active.library.as_ref().unwrap();
+    let selected = state.selected.as_ref().unwrap();
+    assert_eq!((selected.kind, selected.id.as_str(), state.kind, state.compact), (Kind::Symbol, "connector-4", 1, 2));
+    assert_eq!(state.query, "", "the search no longer hides the selected item");
+    assert_eq!(state.preview_key.as_ref(), Some(selected), "Preview follows the tree selection");
+    h.run();
+    let highlighted = |h: &Harness<'_, PcbApp>, label: &str| h.get_by_label(label).accesskit_node().toggled() == Some(egui::accesskit::Toggled::True);
+    assert!(highlighted(&h, "4-pin header in Native Parts Demo"));
+    assert!(!highlighted(&h, "Symbols in Native Parts Demo"), "the open kind row hands its highlight to the item");
+}
+
+/// Collapse all branches also closes open kind rows; expand all opens sources only (#619).
+#[test]
+#[allow(clippy::unwrap_used)]
+fn tree_collapse_all_closes_kind_rows() {
+    let h = fixture(1800.);
+    let app = h.state();
+    let mut state = State::default();
+    state.opened_kinds.insert(("example-parts".into(), 1));
+    app.library_tree_action(&mut state, chrome::TreeAction::ExpandAll);
+    assert!(state.opened.contains("example-parts"));
+    assert_eq!(state.opened_kinds.len(), 1, "expand all leaves kind rows as they were");
+    app.library_tree_action(&mut state, chrome::TreeAction::CollapseAll);
+    assert!(state.opened.is_empty() && state.opened_kinds.is_empty());
+}
+
+/// An in-memory native library `id` holding one original symbol per name. Equal names get
+/// distinct identities and file names, as publishing settles them.
+#[allow(clippy::unwrap_used)]
+fn symbol_library(id: &str, name: &str, names: &[String]) -> Arc<sources::NativeSource> {
+    use pcbcraft_engine::authoring::{Item, Kind as EditorKind, publishing};
+    let manifest = publishing::new_library(id, name, "MIT OR Apache-2.0").unwrap();
+    let mut documents = sources::Documents::from([("library.json".to_owned(), manifest.clone())]);
+    for (index, symbol) in names.iter().enumerate() {
+        let mut item = Item::new(EditorKind::Symbol).unwrap();
+        item.name = symbol.clone();
+        let mut prepared = publishing::prepare(Arc::new(item), &manifest, 0, None, false).unwrap();
+        if names[..index].contains(symbol) {
+            prepared = prepared.in_library(&sources::NativeSource::load(&documents).unwrap()).unwrap();
+        }
+        documents.extend(prepared.documents().clone());
+    }
+    Arc::new(sources::NativeSource::load(&documents).unwrap())
+}
+
+/// A Parts Library pane tall enough to draw every Browser row, with `source` installed and its
+/// Symbols kind row open, observing named targets.
+#[allow(clippy::unwrap_used)]
+fn tree_fixture(id: &str, source: Arc<sources::NativeSource>, height: f32) -> Harness<'static, PcbApp> {
+    let mut app = PcbApp::default();
+    app.run("project.new", &json!({}));
+    app.session.install_library_source(id, source).unwrap();
+    app.place_library_workspace(&egui::Context::default(), Placement::Here).unwrap();
+    let state = app.views.active.library.as_mut().unwrap();
+    state.closed.insert("Built-in".into());
+    state.opened.insert(id.into());
+    state.opened_kinds.insert((id.into(), 1));
+    app.automation.observing = true;
+    let mut h = Harness::builder().with_max_steps(64).with_size(egui::vec2(1800., height)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    h
+}
+
+/// Names of the named live targets that start with `prefix`.
+#[allow(clippy::unwrap_used)]
+fn tree_targets(h: &mut Harness<'_, PcbApp>, prefix: &str) -> Vec<String> {
+    let ctx = h.ctx.clone();
+    let handles = h.state_mut().automation_command(&ctx, "ui.handles", &json!({"window":0,"prefix":prefix})).unwrap();
+    handles["handles"].as_array().unwrap().iter().map(|item| item["name"].as_str().unwrap().to_owned()).collect()
+}
+
+/// A kind row lists at most 500 item rows, however large the library, and names how many more
+/// the list has. A selected item beyond them leaves the highlight on its kind row (#619).
+#[test]
+#[allow(clippy::unwrap_used)]
+fn tree_lists_at_most_500_items_per_kind() {
+    let names: Vec<String> = (0..505).map(|index| format!("Symbol {index:03}")).collect();
+    let mut h = tree_fixture("big", symbol_library("big", "Big", &names), 20_000.);
+    let rows = tree_targets(&mut h, "library_tree:big:symbol:item:");
+    assert_eq!(rows.len(), 500, "item rows stop at the limit");
+    assert!(h.query_by_label("5 more in Items").is_some());
+    assert!(h.query_by_label("Symbol 499 in Big").is_some() && h.query_by_label("Symbol 500 in Big").is_none(), "the first 500 by name");
+
+    let last = h.state().session.libraries().source_items("big").iter().find(|item| item.name == "Symbol 504").unwrap().key.clone();
+    let state = h.state_mut().views.active.library.as_mut().unwrap();
+    state.source = Some("big".into());
+    state.kind = 1;
+    state.selected = Some(last);
+    h.run();
+    assert_eq!(h.get_by_label("Symbols in Big").accesskit_node().toggled(), Some(egui::accesskit::Toggled::True), "the kind row keeps the highlight");
+}
+
+/// Two items with the same name both get a row and their own live target, and each target
+/// selects its own identity (#619).
+#[test]
+#[allow(clippy::unwrap_used)]
+fn tree_keeps_items_with_the_same_name_apart() {
+    let mut h = tree_fixture("twins", symbol_library("twins", "Twins", &["Twin".to_owned(), "Twin".to_owned()]), 950.);
+    let ids: BTreeSet<String> = h.state().session.libraries().source_items("twins").iter().map(|item| item.key.id.clone()).collect();
+    assert_eq!(ids.len(), 2);
+    assert_eq!(h.get_all_by_label("Twin in Twins").count(), 2);
+    let rows = tree_targets(&mut h, "library_tree:twins:symbol:item:");
+    assert_eq!(rows.iter().map(|name| name.rsplit(':').next().unwrap().to_owned()).collect::<BTreeSet<_>>(), ids);
+    for row in rows {
+        let ctx = h.ctx.clone();
+        let at = h.state_mut().automation_command(&ctx, "ui.at", &json!({"window":0,"handle":row})).unwrap();
+        let pos = egui::pos2(at["x"].as_f64().unwrap() as f32, at["y"].as_f64().unwrap() as f32);
+        h.hover_at(pos);
+        h.run();
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+            h.run();
+        }
+        let selected = h.state().views.active.library.as_ref().unwrap().selected.as_ref().unwrap().id.clone();
+        assert!(row.ends_with(&format!(":{selected}")), "{row} selects {selected}");
+    }
+}
+
+/// Run `command` through the production live dispatcher with the endpoint's authority.
+#[allow(clippy::unwrap_used, clippy::panic)]
+fn live(h: &mut Harness<'_, PcbApp>, command: &str, params: Value) -> Value {
+    let ctx = h.ctx.clone();
+    let answer = pcbcraft_mcp::live::call_editor(
+        &mut crate::live_control::LiveEditor { app: h.state_mut(), ctx: &ctx },
+        &json!({"method":"engine.execute","params":{"command":command,"params":params}}),
+    );
+    let live = h.state().live_control.as_ref().unwrap();
+    let owner = live.automation_owner(false, live.current());
+    h.state_mut().automation.authorize(owner);
+    answer.unwrap_or_else(|error| panic!("{command}: {error}"))
+}
+
+/// Send `ui.click` on a named target and drive the raw-input hook until the input has retired.
+#[allow(clippy::panic)]
+fn click_named(h: &mut Harness<'_, PcbApp>, handle: &str) {
+    live(h, "ui.click", json!({"window":0,"target":{"handle":handle}}));
+    let ctx = h.ctx.clone();
+    for _ in 0..32 {
+        let mut input = std::mem::take(h.input_mut());
+        h.state_mut().automation_input(&ctx, &mut input);
+        *h.input_mut() = input;
+        h.step();
+        let status = live(h, "ui.inspect", Value::Null);
+        if status["operation"]["state"] != "pending" {
+            assert_eq!(status["operation"]["state"], "completed", "ui.click {handle}: {status}");
+            h.run();
+            return;
+        }
+    }
+    panic!("ui.click {handle} did not retire");
+}
+
+/// An item whose native ID is `fold` keeps a live target apart from its kind row's fold arrow:
+/// each name resolves once, and named input selects the item and folds the kind independently
+/// (#619).
+#[test]
+#[allow(clippy::unwrap_used)]
+fn tree_item_named_fold_stays_apart_from_the_kind_arrow() {
+    // Publishing assigns `item-…` IDs, so load the example header symbol under the ID `fold`.
+    let symbol = include_str!("../../../../examples/native-parts/symbols/connector-4.json");
+    assert_eq!(symbol.matches(r#""id": "connector-4""#).count(), 1);
+    let documents = sources::Documents::from([
+        ("library.json".to_owned(), pcbcraft_engine::authoring::publishing::new_library("fold-demo", "Fold demo", "MIT OR Apache-2.0").unwrap()),
+        ("symbols/fold.json".to_owned(), symbol.replace(r#""id": "connector-4""#, r#""id": "fold""#)),
+    ]);
+    let mut h = tree_fixture("fold-demo", Arc::new(sources::NativeSource::load(&documents).unwrap()), 950.);
+    let ids: Vec<String> = h.state().session.libraries().source_items("fold-demo").iter().map(|item| item.key.id.clone()).collect();
+    assert_eq!(ids, ["fold"], "the fixture names its symbol ID fold");
+    let ctx = h.ctx.clone();
+    h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    h.run();
+    let (item, arrow) = ("library_tree:fold-demo:symbol:item:fold", "library_tree:fold-demo:symbol:fold");
+    let names = tree_targets(&mut h, "library_tree:fold-demo:symbol");
+    assert_eq!(names, ["library_tree:fold-demo:symbol", arrow, item], "each target is published once");
+    for handle in [item, arrow] {
+        h.state_mut().automation_command(&ctx, "ui.at", &json!({"window":0,"handle":handle})).unwrap_or_else(|error| panic!("{handle}: {error}"));
+    }
+
+    click_named(&mut h, item);
+    let state = h.state().views.active.library.as_ref().unwrap();
+    assert_eq!(state.selected.as_ref().map(|key| (key.kind, key.id.as_str())), Some((Kind::Symbol, "fold")), "the item row selects the item");
+    assert!(state.opened_kinds.contains(&("fold-demo".to_owned(), 1)), "selecting the item leaves the kind open");
+
+    click_named(&mut h, arrow);
+    let state = h.state().views.active.library.as_ref().unwrap();
+    assert!(!state.opened_kinds.contains(&("fold-demo".to_owned(), 1)), "the arrow folds the kind");
+    assert_eq!(state.selected.as_ref().map(|key| key.id.as_str()), Some("fold"), "folding keeps the selected item");
+    assert!(tree_targets(&mut h, "library_tree:fold-demo:symbol:item:").is_empty(), "a folded kind publishes no item rows");
+}
+
+/// The tree reuses its sorted rows across frames until the catalog changes, then shows the
+/// changed library without a stale row (#619).
+#[test]
+#[allow(clippy::unwrap_used)]
+fn tree_rows_are_cached_until_the_catalog_changes() {
+    let names = |count: usize| (0..count).map(|index| format!("Part {index}")).collect::<Vec<_>>();
+    let mut h = tree_fixture("cached", symbol_library("cached", "Cached", &names(3)), 950.);
+    let rows = |h: &Harness<'_, PcbApp>| h.state().views.active.library.as_ref().unwrap().tree_cache.rows[&("cached".to_owned(), 1)].clone();
+    let first = rows(&h);
+    h.run();
+    assert!(Arc::ptr_eq(&first, &rows(&h)), "an unchanged catalog reuses the rows");
+    assert_eq!(first.len(), 3);
+
+    h.state_mut().session.install_library_source("cached", symbol_library("cached", "Cached", &names(4))).unwrap();
+    h.run();
+    assert_eq!(rows(&h).len(), 4, "a catalog change recomputes the rows");
+    assert_eq!(h.state().views.active.library.as_ref().unwrap().tree_cache.counts["cached"][1], 4);
+    assert!(h.query_by_label("Part 3 in Cached").is_some());
+}
+
+/// Tree counts follow the item list: each identity once, however many revisions it has (#619).
+#[test]
+fn tree_counts_each_identity_once() {
+    let catalog = sources::Catalog::bundled();
+    let items = catalog.source_items("bundled-basic-components");
+    let symbols: BTreeSet<_> = items.iter().filter(|item| item.key.kind == Kind::Symbol).map(|item| item.key.id.as_str()).collect();
+    let revisions = items.iter().filter(|item| item.key.kind == Kind::Symbol).count();
+    assert!(revisions > symbols.len(), "the bundled library has several revisions of one symbol");
+    assert_eq!(latest_counts(items)[1], symbols.len());
+}
+
+/// Click the real desktop ribbon action, inspect a non-empty shared check report, then close it.
+/// The same capture must not change the project, Undo/Redo, library registration or source bytes.
+#[test]
+fn check_library_ribbon_displays_duplicate_pad_without_edits() {
+    use pcbcraft_engine::authoring::{Item, Kind, publishing};
+    use std::{
+        fs,
+        time::{Duration, Instant},
+    };
+    let root = tempfile::tempdir().unwrap();
+    let manifest = publishing::new_library("check-workshop", "Check workshop", "MIT OR Apache-2.0").unwrap();
+    fs::write(root.path().join("library.json"), &manifest).unwrap();
+    fs::create_dir(root.path().join("footprints")).unwrap();
+    let prepared = publishing::prepare(Arc::new(Item::new(Kind::Footprint).unwrap()), &manifest, 0, None, false).unwrap();
+    let (path, text) = prepared.documents().iter().next().unwrap();
+    let mut native: Value = serde_json::from_str(text).unwrap();
+    let pads = native["pads"].as_array_mut().unwrap();
+    let duplicate = pads[0].clone();
+    pads.push(duplicate);
+    let native = native.to_string();
+    fs::write(root.path().join(path), &native).unwrap();
+
+    let mut h = fixture(1800.);
+    let app = h.state_mut();
+    app.library_sources.registered.push(crate::native_sources::Registration {
+        source: "check-workshop".into(),
+        path: root.path().to_string_lossy().into_owned(),
+        name: "Check workshop".into(),
+        writable: false,
+    });
+    app.views.active.library.as_mut().unwrap().source = Some("check-workshop".into());
+    let snapshot = app.session.snapshot().unwrap();
+    let before = app.session.inspect();
+    let registered = app.library_sources.storage_text();
+    h.run();
+    click(&mut h, "Check the selected native folder for duplicate pads and package-map findings");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while h.query_by_label("Library findings: 1").is_none() {
+        assert!(Instant::now() < deadline, "missing desktop library report");
+        std::thread::sleep(Duration::from_millis(5));
+        h.run();
+    }
+    click(&mut h, "Close library report");
+    assert!(h.query_by_label("Library findings: 1").is_none());
+    assert!(Arc::ptr_eq(&snapshot, &h.state().session.snapshot().unwrap()));
+    assert_eq!(h.state().session.inspect(), before);
+    assert_eq!(h.state().library_sources.storage_text(), registered);
+    assert_eq!(fs::read_to_string(root.path().join(path)).unwrap(), native);
+}
+
+/// Install a source with a renamed and redrawn second revision (or only the first) and place its first
+/// revision; returns the placed instance's checkbox label and its original name.
+#[allow(clippy::unwrap_used)]
+fn place_reviewable_symbol(app: &mut PcbApp, renamed: bool) -> (String, String) {
+    use pcbcraft_engine::{
+        authoring::{
+            Action, Item as Draft, Kind as DraftKind, Primitive, Session as Editor,
+            publishing::{new_library, prepare},
+        },
+        library_graphics::{Fill, Geometry, Graphic},
+        schematic::Point,
+    };
+    let manifest = new_library("review-demo", "Review demo", "MIT OR Apache-2.0").unwrap();
+    let first = prepare(Arc::new(Draft::new(DraftKind::Symbol).unwrap()), &manifest, 0, None, false).unwrap();
+    let mut documents = first.documents().clone();
+    if renamed {
+        let mut editor = Editor::new(first.item().as_ref().clone(), false).unwrap();
+        let body = Geometry::Circle { center: Point { x_nm: 0, y_nm: 0 }, radius_nm: 1_000_000 };
+        let primitive = Primitive::Graphic { graphic: Graphic { geometry: body, stroke_nm: 120_000, fill: Fill::None } };
+        editor.execute(0, Action::Insert { primitive }).unwrap();
+        let mut next = editor.snapshot().as_ref().clone();
+        next.name = "GUI renamed symbol".into();
+        let later = prepare(Arc::new(next), &manifest, 1, Some(1), false).unwrap();
+        documents.extend(later.documents().clone());
+    }
+    documents.insert("library.json".into(), manifest);
+    app.session.install_library_source("review-demo", Arc::new(sources::NativeSource::load(&documents).unwrap())).unwrap();
+    let item = first.item();
+    let symbol = app.session.libraries().symbol(&item.library, &item.id, item.revision).unwrap();
+    app.session
+        .apply(
+            pcbcraft_engine::PLACE_SYMBOL,
+            &json!({"library":symbol.library,"definition":symbol.id,
+        "definition_revision":symbol.revision(),"definition_digest":sources::symbol_digest(&symbol).unwrap(),
+        "x_nm":0,"y_nm":0,"expected_revision":app.session.revision()}),
+        )
+        .unwrap();
+    let project = app.session.snapshot().unwrap();
+    let instance = project.components().next().unwrap();
+    (format!("{} ({})", instance.reference(), instance.id()), instance.definition.name.clone())
+}
+
+/// Open the actual desktop pane's list of available revisions without selecting anything.
+#[allow(clippy::unwrap_used)]
+fn adoption_review(renamed: bool) -> (Harness<'static, PcbApp>, String, String) {
+    let mut h = fixture(1800.);
+    let (label, name) = place_reviewable_symbol(h.state_mut(), renamed);
+    h.run();
+    click(&mut h, "Review library updates");
+    h.get_by_label("Available library revisions");
+    (h, label, name)
+}
+
+/// Open the actual desktop pane and complete a preview for one placed revision.
+#[allow(clippy::unwrap_used)]
+fn adoption_fixture() -> Harness<'static, PcbApp> {
+    let (mut h, label, _) = adoption_review(true);
+    let before = h.state().session.snapshot().unwrap();
+    click(&mut h, &label);
+    click(&mut h, "Preview selected updates");
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+    h
+}
+
+/// Browse into a pane that shows an Updates review replaces the review with the selected
+/// item at once, without **Back to Parts Library** first (#619).
+#[test]
+fn showing_an_item_replaces_an_open_updates_review() {
+    let (mut h, _, _) = adoption_review(false);
+    let key =
+        h.state().session.libraries().source_items("review-demo").iter().find(|item| item.key.kind == sources::Kind::Symbol).unwrap().key.clone();
+    h.state_mut().views.active.library.as_mut().unwrap().show_item(Some("review-demo".into()), Some(key.clone()));
+    h.run();
+    assert!(h.query_by_label("Available library revisions").is_none());
+    assert_eq!(h.state().views.active.library.as_ref().unwrap().selected_key(), Some(&key));
+}
+
+/// The list state: one supported instance, nothing selected, and Preview unavailable.
+#[test]
+fn adoption_review_lists_instances_with_preview_disabled_until_selection() {
+    let (mut h, label, _) = adoption_review(true);
+    let before = h.state().session.snapshot().unwrap();
+    assert_eq!(h.get_by_label(&label).accesskit_node().toggled(), Some(egui::accesskit::Toggled::False));
+    assert!(h.get_by_label("Preview selected updates").accesskit_node().is_disabled());
+    assert!(h.query_by_label("Review selected updates").is_none());
+    click(&mut h, &label);
+    assert!(!h.get_by_label("Preview selected updates").accesskit_node().is_disabled());
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+}
+
+/// The filled preview names the exact pin change and each changed field before Apply.
+#[test]
+fn adoption_preview_shows_the_exact_changes_before_apply() {
+    let (mut h, label, name) = adoption_review(true);
+    let before = h.state().session.snapshot().unwrap();
+    click(&mut h, &label);
+    click(&mut h, "Preview selected updates");
+    h.get_by_label("Review selected updates");
+    h.get_by_label(&format!("name: {name} → GUI renamed symbol"));
+    h.get_by_label("Drawing changed; pins and connection points stay the same.");
+    assert!(!h.get_by_label("Apply reviewed updates").accesskit_node().is_disabled());
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+}
+
+/// A source with no newer revision gives an explicit empty state and no reviewable rows.
+#[test]
+fn adoption_review_states_when_no_supported_update_is_loaded() {
+    let (h, label, _) = adoption_review(false);
+    h.get_by_label("No supported updates from loaded sources.");
+    assert!(h.query_by_label(&label).is_none());
+    assert!(h.get_by_label("Preview selected updates").accesskit_node().is_disabled());
+}
+
+/// A folder operation replaces the review button with its refusal; nothing can be opened.
+/// The test ends in that state; release and recovery are covered by the interlock test.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn adoption_review_is_refused_during_a_folder_operation() {
+    let mut h = fixture(1800.);
+    place_reviewable_symbol(h.state_mut(), true);
+    let before = h.state().session.snapshot().unwrap();
+    let generation = h.state().session.libraries().generation();
+    let _held = h.state_mut().library_sources.hold_refresh_for_test("review-demo", generation);
+    h.run();
+    h.get_by_label("Finish the current library folder operation before reviewing or adopting revisions");
+    assert!(h.query_by_label("Review library updates").is_none());
+    assert!(h.query_by_label("Available library revisions").is_none());
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+}
+
+/// A remembered writable folder that no longer loads (here it was moved away) cannot be
+/// deleted, while Relocate and Remove stay available to find it again or forget it (#728).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn delete_library_is_disabled_when_a_writable_folder_fails_to_load() {
+    /// Copy the example library so the test can move it away.
+    fn copy(from: &std::path::Path, to: &std::path::Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_dir() {
+                copy(&entry.path(), &to.join(entry.file_name()));
+            } else {
+                std::fs::copy(entry.path(), to.join(entry.file_name())).unwrap();
+            }
+        }
+    }
+    /// Run frames until the folder worker has reported.
+    fn settle(h: &mut Harness<'static, PcbApp>) {
+        let start = std::time::Instant::now();
+        while h.state().library_sources.busy() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(5));
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            h.run();
+        }
+        h.run();
+    }
+    let mut h = fixture(1800.);
+    let root = tempfile::tempdir().unwrap();
+    let folder = root.path().join("library");
+    copy(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/native-parts")), &folder);
+    let ctx = h.ctx.clone();
+    let app = h.state_mut();
+    let generation = app.session.libraries().generation();
+    app.library_sources.load_path("remembered".into(), folder.to_str().unwrap().into(), &ctx, generation).unwrap();
+    settle(&mut h);
+    let writable = |h: &Harness<'static, PcbApp>| h.state().library_sources.registered.iter().any(|r| r.source == "remembered" && r.writable);
+    assert!(writable(&h));
+    h.state_mut().views.active.library.as_mut().unwrap().source = Some("remembered".into());
+    h.run();
+    assert!(!h.get_by_label("Delete library folder").accesskit_node().is_disabled());
+    std::fs::rename(&folder, root.path().join("moved")).unwrap();
+    click(&mut h, "Refresh library");
+    settle(&mut h);
+    assert!(writable(&h), "the saved registration still says writable");
+    let reason = "Delete library: This folder did not load as a library. Use Relocate to choose its new folder, or Remove to take it off the list; no files are changed.";
+    assert!(h.get_by_label(reason).accesskit_node().is_disabled());
+    assert!(!h.get_by_label("Relocate library").accesskit_node().is_disabled());
+    assert!(!h.get_by_label("Remove library registration").accesskit_node().is_disabled());
+}
+
+/// A disabled Sources tool names why, after its own name, in its tooltip and accessible
+/// name (#728): a folder
+/// that did not load can only be removed, a library loaded without a folder has nothing to
+/// relocate or delete, a read-only folder cannot be deleted, and built-in libraries have
+/// no folder actions. Hovering the disabled Delete library shows the same text.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn disabled_source_actions_name_their_reason() {
+    let mut h = fixture(1800.);
+    let empty = tempfile::tempdir().unwrap();
+    let ctx = h.ctx.clone();
+    let app = h.state_mut();
+    let generation = app.session.libraries().generation();
+    app.library_sources.load_path("empty-folder".into(), empty.path().to_str().unwrap().into(), &ctx, generation).unwrap();
+    let start = std::time::Instant::now();
+    while h.state().library_sources.busy() {
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        h.run();
+    }
+    click(&mut h, "empty-folder");
+    let failed = "Delete library: This folder did not load as a library. Use Remove to take it off the list; no files are changed.";
+    assert!(h.get_by_label(failed).accesskit_node().is_disabled());
+    assert!(!h.get_by_label("Remove library registration").accesskit_node().is_disabled());
+    h.get_by_label(failed).hover();
+    h.run();
+    assert_eq!(h.query_all_by_label(failed).count(), 2, "the disabled tool shows its reason as a tooltip");
+    click(&mut h, "Native Parts Demo");
+    assert!(h.get_by_label("Delete library: Only libraries added from a folder can be deleted").accesskit_node().is_disabled());
+    assert!(h.get_by_label("Relocate: Only libraries added from a folder can be relocated").accesskit_node().is_disabled());
+    h.state_mut().library_sources.registered.push(crate::native_sources::Registration {
+        source: "example-parts".into(),
+        path: empty.path().to_str().unwrap().into(),
+        name: String::new(),
+        writable: false,
+    });
+    h.run();
+    assert!(h.get_by_label("Delete library: This library folder is read-only").accesskit_node().is_disabled());
+    assert!(!h.get_by_label("Relocate library").accesskit_node().is_disabled());
+    click(&mut h, "Built-in");
+    click(&mut h, "Basic components");
+    for tool in ["Refresh", "Relocate", "Remove", "Delete library"] {
+        assert!(h.get_by_label(&format!("{tool}: Built-in libraries are read-only")).accesskit_node().is_disabled());
+    }
+    click(&mut h, "Native Parts Demo");
+    let generation = h.state().session.libraries().generation();
+    let _held = h.state_mut().library_sources.hold_refresh_for_test("example-parts", generation);
+    h.run();
+    for tool in ["Refresh", "Relocate", "Remove", "Delete library"] {
+        assert!(h.get_by_label(&format!("{tool}: Wait for the current library operation to finish")).accesskit_node().is_disabled());
+    }
+}
+
+/// Check library names why it is disabled, and remains enabled for read-only or failed registered folders.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn check_library_disabled_reasons_match_folder_availability() {
+    let mut h = fixture(1800.);
+    let empty = tempfile::tempdir().unwrap();
+    let ctx = h.ctx.clone();
+    let generation = h.state().session.libraries().generation();
+    h.state_mut().library_sources.load_path("empty-folder".into(), empty.path().to_str().unwrap().into(), &ctx, generation).unwrap();
+    let start = std::time::Instant::now();
+    while h.state().library_sources.busy() {
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        h.run();
+    }
+    let folder_only = "Check library: Only libraries added from a folder can be checked";
+    let enabled = "Check the selected native folder for duplicate pads and package-map findings";
+    click(&mut h, "empty-folder");
+    assert!(h.get_by_label(folder_only).accesskit_node().is_disabled());
+    h.state_mut().library_sources.registered.push(crate::native_sources::Registration {
+        source: "empty-folder".into(),
+        path: empty.path().to_str().unwrap().into(),
+        name: String::new(),
+        writable: false,
+    });
+    h.run();
+    assert!(!h.get_by_label(enabled).accesskit_node().is_disabled(), "failed registered folders stay checkable");
+
+    click(&mut h, "Native Parts Demo");
+    assert!(h.get_by_label(folder_only).accesskit_node().is_disabled());
+    h.state_mut().library_sources.registered.push(crate::native_sources::Registration {
+        source: "example-parts".into(),
+        path: empty.path().to_str().unwrap().into(),
+        name: String::new(),
+        writable: false,
+    });
+    h.run();
+    assert!(!h.get_by_label(enabled).accesskit_node().is_disabled(), "read-only registered folders stay checkable");
+
+    click(&mut h, "Built-in");
+    click(&mut h, "Basic components");
+    assert!(h.get_by_label(folder_only).accesskit_node().is_disabled());
+
+    click(&mut h, "Native Parts Demo");
+    let generation = h.state().session.libraries().generation();
+    let _held = h.state_mut().library_sources.hold_refresh_for_test("example-parts", generation);
+    h.run();
+    assert!(h.get_by_label("Check library: Wait for the current library operation to finish").accesskit_node().is_disabled());
+}
+
+/// The review is keyboard operable: Space selects, Tab moves to Preview and Apply, Enter acts.
+#[test]
+fn adoption_review_is_keyboard_operable() {
+    let (mut h, label, _) = adoption_review(true);
+    h.get_by_label(&label).focus();
+    h.run();
+    h.key_press(egui::Key::Space);
+    h.run();
+    assert_eq!(h.get_by_label(&label).accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
+    h.key_press(egui::Key::Tab);
+    h.run();
+    assert!(h.get_by_label("Preview selected updates").is_focused());
+    h.key_press(egui::Key::Enter);
+    h.run();
+    h.get_by_label("Review selected updates");
+    h.key_press(egui::Key::Tab);
+    h.run();
+    assert!(h.get_by_label("Apply reviewed updates").is_focused());
+    h.key_press(egui::Key::Enter);
+    h.run();
+    h.get_by_label("Library revisions adopted");
+    assert_eq!(h.state().session.project().unwrap().components().next().unwrap().definition.revision(), 2);
+}
+
+/// The ribbon's Libraries → Updates opens the same review from a schematic.
+#[test]
+fn ribbon_updates_opens_the_adoption_review() {
+    let mut h = crate::tests::harness();
+    h.set_size(egui::vec2(1800., 900.));
+    h.state_mut().run("project.new", &json!({}));
+    let (label, _) = place_reviewable_symbol(h.state_mut(), true);
+    h.run();
+    let before = h.state().session.snapshot().unwrap();
+    click(&mut h, "Libraries");
+    click(&mut h, "Review newer library revisions of placed parts");
+    h.get_by_label("Available library revisions");
+    h.get_by_label(&label);
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+}
+
+/// The desktop panel commits one edit and exposes the real project Undo action.
+#[test]
+fn review_library_updates_through_the_desktop_panel() {
+    let mut h = adoption_fixture();
+    let before = h.state().session.snapshot().unwrap();
+    click(&mut h, "Apply reviewed updates");
+    h.get_by_label("Library revisions adopted");
+    assert_eq!(h.state().session.project().unwrap().components().next().unwrap().definition.revision(), 2);
+    click(&mut h, "Undo adoption");
+    h.get_by_label("Review library updates");
+    assert!(h.query_by_label("Library revisions adopted").is_none());
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+}
+
+/// A later local edit keeps the revision, so Undo adoption waits until that edit is undone
+/// and then undoes the adoption rather than the newer edit.
+#[test]
+fn undo_adoption_never_undoes_a_later_local_edit() {
+    let mut h = adoption_fixture();
+    click(&mut h, "Apply reviewed updates");
+    h.get_by_label("Library revisions adopted");
+    let adopted = h.state().session.snapshot().unwrap();
+    let revision = h.state().session.revision();
+    // A personal color change records this kind of entry without changing the revision.
+    h.state_mut().session.record_local_edit("later local edit");
+    h.run();
+    assert_eq!(h.state().session.revision(), revision);
+    h.get_by_label("Library revisions adopted");
+    assert!(h.query_by_label("Undo adoption").is_none());
+    h.get_by_label("Undo the later edits first to undo this adoption.");
+    h.state_mut().run("edit.undo", &Value::Null);
+    h.run();
+    assert!(Arc::ptr_eq(&adopted, &h.state().session.snapshot().unwrap()));
+    assert_eq!(h.state().session.project().unwrap().components().next().unwrap().definition.revision(), 2);
+    click(&mut h, "Undo adoption");
+    h.get_by_label("Review library updates");
+    assert_eq!(h.state().session.project().unwrap().components().next().unwrap().definition.revision(), 1);
+}
+
+/// A pending refresh hides GUI Apply and rejects an otherwise valid live Apply without edits.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn pending_refresh_interlocks_desktop_and_live_adoption() {
+    let mut h = adoption_fixture();
+    let before = h.state().session.snapshot().unwrap();
+    let instance = before.components().next().unwrap().id();
+    let session = &mut h.state_mut().session;
+    let revision = session.revision();
+    let preview = session.execute(sources::PREVIEW_ADOPTION, &json!({"instances":[instance],"expected_revision":revision})).unwrap();
+    let generation = session.libraries().generation();
+    let finish = h.state_mut().library_sources.hold_refresh_for_test("review-demo", generation);
+    h.run();
+    h.get_by_label("Finish the current library folder operation before reviewing or adopting revisions");
+    assert!(h.query_by_label("Apply reviewed updates").is_none());
+    let ctx = h.ctx.clone();
+    let mut editor = crate::live_control::LiveEditor { app: h.state_mut(), ctx: &ctx };
+    let request = json!({"method":"engine.execute","params":{"command":sources::APPLY_ADOPTION,
+        "params":{"instances":[instance],"expected_revision":revision,"preview":preview["preview"]},"inspect":false}});
+    let error = pcbcraft_mcp::live::call_editor(&mut editor, &request).unwrap_err();
+    assert!(error.message().contains("current library folder operation"));
+    assert_eq!(h.state().session.revision(), revision);
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+    finish();
+    h.run();
+    // The generation did not change on cancellation; obtain fresh confirmation then apply.
+    click(&mut h, "Preview selected updates");
+    click(&mut h, "Apply reviewed updates");
+    h.get_by_label("Library revisions adopted");
+}
+
+/// An Undo through live control invalidates the originating pane's now-historical result.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn external_undo_clears_the_desktop_adoption_result() {
+    let mut h = adoption_fixture();
+    click(&mut h, "Apply reviewed updates");
+    h.get_by_label("Library revisions adopted");
+    let ctx = h.ctx.clone();
+    let mut editor = crate::live_control::LiveEditor { app: h.state_mut(), ctx: &ctx };
+    let request = json!({"method":"engine.execute","params":{"command":"edit.undo","params":{},"inspect":false}});
+    pcbcraft_mcp::live::call_editor(&mut editor, &request).unwrap();
+    h.run();
+    assert!(h.query_by_label("Library revisions adopted").is_none());
+    assert!(h.query_by_label("Undo adoption").is_none());
+    h.get_by_label("Review library updates");
+    assert_eq!(h.state().session.project().unwrap().components().next().unwrap().definition.revision(), 1);
 }
 
 /// Expansion and selection are independent; nested and flat views address identical records.
@@ -79,6 +812,10 @@ fn mcp_mixed_views_detach_and_source_protection() {
     app.run_window_command(&ctx, "app.set_workspace", &json!({"view":other.0,"workspace":"symbol_editor"})).unwrap();
     assert!(app.views.view(other).unwrap().definition.is_some());
     assert!(app.views.view(root).unwrap().library.is_some());
+    let chips = app.view_chips();
+    assert_eq!(chips.len(), 2);
+    assert!(chips.iter().any(|chip| chip.id == root.0 && chip.title == "Parts Library"));
+    assert!(chips.iter().any(|chip| chip.id == other.0 && chip.active));
     app.run_window_command(&ctx, "view.detach", &json!({"view":root.0})).unwrap();
     assert_ne!(app.views.owner(root).unwrap(), app.views.main);
     app.run_window_command(&ctx, "view.dock", &json!({"view":root.0})).unwrap();
@@ -187,6 +924,61 @@ fn review_orderable_preview_uses_selected_package() {
     assert_eq!(h.state().session.inspect(), before);
 }
 
+/// Reuse the native-parts example with engine-encoded format-5 metadata instead of editing
+/// JSON text by hand, so browser and preview see a real validated part record.
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+fn metadata_documents() -> sources::Documents {
+    let mut documents = sources::Documents::from([
+        ("library.json".into(), include_str!("../../../../examples/native-parts/library.json").into()),
+        ("symbols/resistor.json".into(), include_str!("../../../../examples/native-parts/symbols/resistor.json").into()),
+        ("categories/resistor.json".into(), include_str!("../../../../examples/native-parts/categories/resistor.json").into()),
+        ("footprints/resistor.json".into(), include_str!("../../../../examples/native-parts/footprints/resistor-0603.json").into()),
+    ]);
+    let mut part: PartDefinition =
+        serde_json::from_str(include_str!("../../../../examples/native-parts/parts/resistor.json")).expect("example part fixture");
+    part.format = pcbcraft_engine::library::parts::METADATA_PART_FORMAT.into();
+    part.description = Some("Low ESR ceramic resistor".into());
+    part.keywords = vec!["low-esr".into(), "ceramic".into()];
+    part.links = vec![PartLink { label: "Datasheet".into(), url: "https://example.com/resistor.pdf".into() }];
+    documents.insert("parts/resistor.json".into(), part.encode().expect("valid metadata part"));
+    documents
+}
+
+/// The preview shows authored metadata with labeled links, and the browse filter uses the
+/// engine's search text while deliberately ignoring link labels and URLs.
+#[test]
+fn part_metadata_preview_and_browse_filter_use_engine_search_text() {
+    let mut app = PcbApp::default();
+    app.run("project.new", &json!({}));
+    let source = Arc::new(sources::NativeSource::load(&metadata_documents()).unwrap());
+    assert!(source.problems().is_empty(), "{:?}", source.problems());
+    app.session.install_library_source("metadata-parts", source).unwrap();
+    app.place_library_workspace(&egui::Context::default(), Placement::Here).unwrap();
+    let mut h = Harness::builder().with_size(egui::vec2(1800., 950.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    let ctx = h.ctx.clone();
+    let view = h.state().views.active.id().0;
+    h.state_mut().run_window_command(&ctx, "app.library_browse", &json!({"view":view,"source":"metadata-parts","type":3,"item":"resistor"})).unwrap();
+    h.run();
+    h.get_by_label("Low ESR ceramic resistor");
+    h.get_by_label("low-esr, ceramic");
+    h.get_by_label("https://example.com/resistor.pdf");
+
+    let row = "Generic part parts-demo/resistor r1";
+    let state = h.state_mut().views.active.library.as_mut().unwrap();
+    state.query = "low-esr".into();
+    h.run();
+    assert!(h.query_all_by_label(row).next().is_some());
+    let state = h.state_mut().views.active.library.as_mut().unwrap();
+    state.query = "ceramic resistor".into();
+    h.run();
+    assert!(h.query_all_by_label(row).next().is_some());
+    let state = h.state_mut().views.active.library.as_mut().unwrap();
+    state.query = "example.com".into();
+    h.run();
+    assert!(h.query_all_by_label(row).next().is_none());
+}
+
 /// Invalid native files and quarantined revisions remain visible beside the selected source.
 #[test]
 fn source_diagnostics_and_browser_collapse_use_real_source_state() {
@@ -282,20 +1074,24 @@ fn preview_reserves_space_and_preserves_live_drag() {
 }
 
 /// Library content cannot paint over the shared pane tab, even though its background
-/// fills the pane. Closing uses the same host action as schematic/PCB panes.
+/// fills the pane. With the library open in both halves of a split, no rectangle filled with the
+/// workspace backdrop and narrower than the window (a docked card's frame, not the full-window
+/// fill) may cover the centre of either pane's tab header. Closing one pane uses the same host
+/// action as schematic/PCB panes and leaves the view unsplit.
 #[test]
 fn split_library_keeps_shared_headers_visible_and_usable() {
     let mut h = fixture(1800.);
     let id = h.state().views.active.id();
     h.state_mut().views.open_beside(id).unwrap();
     h.run();
+    crate::tests::hover_focused_header(&mut h);
     let headers: Vec<_> = h.query_all_by_label("Close view Parts Library").map(|n| n.rect()).collect();
     assert_eq!(headers.len(), 2);
     for header in headers {
         for s in &h.output().shapes {
             if let egui::Shape::Rect(r) = &s.shape {
                 assert!(
-                    !(r.fill == pcbcraft_chrome::Tokens::get().canvas
+                    !(r.fill == pcbcraft_chrome::Tokens::get().backdrop
                         && r.rect.width() < 1000.
                         && r.rect.intersect(s.clip_rect).contains(header.center())),
                     "workspace fill covers tab"
@@ -328,13 +1124,23 @@ fn add_library_uses_standard_menu_rows_and_dismissal() {
     assert!(h.query_by_label("Choose folder…").is_none());
     assert!(!h.state().library_sources.busy());
     // The caption and command fallback follow the same row style and Escape behavior.
+    // This path is the `add_library` dialog that inspection reports. It is an action menu, so
+    // it names no dismiss target: Escape closes it and leaves the project as it was (#797).
+    let (revision, project) = (h.state().session.revision(), h.state().session.inspect());
     click(&mut h, "Sources menu");
     h.get_all_by_label("Add library").last().unwrap().click();
     h.run();
     h.get_by_label("Choose folder…");
+    let report = h.state().dialog_report().expect("the menu is reported while open");
+    assert_eq!((report.kind, report.dismiss.clone()), ("add_library", None));
+    let refusal = crate::dialog_report::Blocker::Dialog(report).message("view.fit");
+    assert!(refusal.contains("Press Escape to close the Add Library menu"), "{refusal}");
     h.key_press(egui::Key::Escape);
     h.run();
     assert!(matches!(h.state().dialog, Dialog::None));
+    assert!(h.state().dialog_report().is_none());
+    assert_eq!(h.state().session.revision(), revision);
+    assert_eq!(h.state().session.inspect(), project);
 }
 
 /// Read-only cameras own wheel and drag only over their canvas, remain independent,
@@ -574,10 +1380,23 @@ fn workspace_names_order_and_consistent_tile_widths() {
         let mut h = fixture(width);
         let ctx = h.ctx.clone();
         let mut expected: Option<egui::Vec2> = None;
-        for key in ["schematic", "board", "library", "symbol_editor", "footprint_editor"] {
+        for key in ["schematic", "board", "library", "symbol_editor", "footprint_editor", "manufacturing"] {
             h.state_mut().enter_workspace(&ctx, key, Placement::Here).unwrap();
             h.run();
-            let size = h.get_by_label("Choose workspace").rect().size();
+            let tile = h.get_by_label("Choose workspace").rect();
+            let size = tile.size();
+            if key == "manufacturing" {
+                let title = h
+                    .output()
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) if text.galley.job.text == "Manufacturing" && tile.contains(text.pos) => Some(text),
+                        _ => None,
+                    })
+                    .expect("the workspace tile paints its Manufacturing label");
+                assert_eq!(title.galley.rows.len(), 1, "width={width}");
+            }
             if let Some(expected) = expected {
                 assert_eq!(size.x, expected.x, "{key}, width={width}");
                 if width < 600. {
@@ -613,4 +1432,354 @@ fn compact_panel_style_joins_library_columns() {
     h.run();
     assert_eq!(rects(&h), [row, browser, preview]);
     assert_eq!(h.state().session.inspect(), before);
+}
+
+/// Parts Library uses the shared project file lifecycle, including when no project is open.
+#[test]
+fn parts_library_file_menu_matches_the_project_state() {
+    for project_open in [false, true] {
+        let mut app = PcbApp::default();
+        app.preferences.theme = if project_open { crate::ThemeChoice::Dark } else { crate::ThemeChoice::Light };
+        if project_open {
+            app.run("project.new", &json!({"name":"Catalog project"}));
+        }
+        app.place_library_workspace(&egui::Context::default(), Placement::Here).unwrap();
+        let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_ui_state(|ui, app| app.frame(ui), app);
+        h.run();
+        h.get_by_label(if project_open { "Catalog project" } else { "Parts Library" });
+        click(&mut h, "File");
+        h.get_by_label("Open…");
+        h.get_by_label("Preferences…");
+        for label in ["Save As…", "Close Project"] {
+            assert_eq!(h.get_by_label(label).accesskit_node().is_disabled(), !project_open, "{label}");
+        }
+        h.key_press(egui::Key::Escape);
+        h.run();
+        h.key_press_modifiers(egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT), egui::Key::S);
+        h.run();
+        assert_eq!(matches!(h.state().dialog, Dialog::SaveEncoding), project_open);
+    }
+}
+
+/// Library notices sit in the painted status bar at the bottom of the window, not in the
+/// unpainted band under the ribbon, and the next Parts Library action replaces an old one
+/// so it no longer looks current (#614).
+#[test]
+fn library_notice_is_in_the_status_bar_and_replaced_by_the_next_action() {
+    let mut h = fixture(1400.);
+    h.state_mut().library_editors.notice = Some("Old library error".into());
+    h.run();
+    let notice = h.get_by_label("Old library error").rect();
+    assert!(notice.top() > 950. - 48., "notice drawn at {notice:?}, not in the bottom status bar");
+    click(&mut h, "Native Parts Demo");
+    click(&mut h, "Refresh library");
+    assert_eq!(h.state().library_editors.notice(), None);
+    assert!(h.query_by_label("Old library error").is_none());
+}
+
+/// Switching from the Symbol Editor to Parts Library is a successful action, so an older
+/// library error from the editor does not follow into Parts Library and look current there
+/// (#729). A refused switch keeps the notice and shows its own error.
+#[test]
+fn successful_workspace_switch_replaces_an_old_library_notice() {
+    let mut h = fixture(1400.);
+    let ctx = h.ctx.clone();
+    h.state_mut().enter_workspace(&ctx, "symbol_editor", pcbcraft_chrome::workspace::Placement::Here).unwrap();
+    h.state_mut().library_editors.notice = Some("Old library error".into());
+    h.run();
+    assert!(h.query_by_label("Old library error").is_some());
+
+    let index = |key: &str| crate::WORKSPACES.entries.iter().position(|entry| entry.id == key).unwrap();
+    // A refused switch: an open dialog blocks workspace navigation.
+    h.state_mut().dialog = crate::Dialog::LibraryClose(None);
+    h.state_mut().pick_workspace(
+        &ctx,
+        pcbcraft_chrome::workspace::WorkspacePick { index: index("schematic"), placement: pcbcraft_chrome::workspace::Placement::Here },
+    );
+    h.run();
+    assert_eq!(h.state().library_editors.notice(), Some("Old library error"));
+    assert!(h.state().message.is_some());
+    h.state_mut().dialog = crate::Dialog::None;
+
+    h.state_mut().pick_workspace(
+        &ctx,
+        pcbcraft_chrome::workspace::WorkspacePick { index: index("library"), placement: pcbcraft_chrome::workspace::Placement::Here },
+    );
+    h.run();
+    assert!(h.state().views.active.library.is_some(), "Parts Library is active");
+    assert_eq!(h.state().library_editors.notice(), None);
+    assert_eq!(h.state().message, None);
+    assert!(h.query_by_label("Old library error").is_none());
+}
+
+/// Delete part names why it is unavailable in its tooltip and enables only for an idle,
+/// writable, non-conflicting part selection in Browse with no open authoring tab (#707).
+#[cfg(any(unix, windows))]
+#[test]
+#[allow(clippy::unwrap_used)]
+fn delete_part_tooltip_names_the_refusal() {
+    let (_temp, mut app, key) = crate::native_sources::items::tests::fixture();
+    assert_eq!(app.delete_item_refusal(DeleteTool::Part, true, true), None);
+    assert!(app.delete_item_refusal(DeleteTool::Part, false, true).unwrap().contains("Wait"));
+    assert!(app.delete_item_refusal(DeleteTool::Part, true, false).unwrap().contains("writable folder library"));
+    let record = app.session.libraries().item(&key).unwrap().part().unwrap();
+    let id =
+        app.library_editors.open_part(pcbcraft_engine::part_authoring::Record::Part((*record).clone()), true, Some("deletable-item".into())).unwrap();
+    assert!(app.delete_item_refusal(DeleteTool::Part, true, true).unwrap().contains("authoring tab"));
+    app.library_editors.close_part(id, false).unwrap();
+    assert_eq!(app.delete_item_refusal(DeleteTool::Part, true, true), None);
+    // Browse keeps its selection while an unrelated draft is shown in the pane.
+    app.views.active.library.as_mut().unwrap().part_document = Some(u64::MAX);
+    assert!(app.delete_item_refusal(DeleteTool::Part, true, true).unwrap().contains("in Browse"));
+    app.views.active.library.as_mut().unwrap().part_document = None;
+    assert_eq!(app.delete_item_refusal(DeleteTool::Part, true, true), None);
+    app.views.active.library.as_mut().unwrap().selected = None;
+    assert!(app.delete_item_refusal(DeleteTool::Part, true, true).unwrap().contains("symbols and footprints are kept"));
+}
+
+/// Delete symbol enables only for an idle, writable symbol selection in Browse with no open
+/// document or part draft using it, and its tooltips never repeat a Delete part tooltip (#707).
+#[cfg(any(unix, windows))]
+#[test]
+#[allow(clippy::unwrap_used)]
+fn delete_symbol_tooltip_names_the_refusal() {
+    let (_temp, mut app, key) = crate::native_sources::items::tests::symbol_fixture();
+    assert_eq!(app.delete_item_refusal(DeleteTool::Symbol, true, true), None);
+    assert!(app.delete_item_refusal(DeleteTool::Part, true, true).unwrap().contains("generic or orderable part"));
+    for (idle, editable) in [(false, true), (true, false)] {
+        let symbol = app.delete_item_refusal(DeleteTool::Symbol, idle, editable).unwrap();
+        assert!(symbol.starts_with("Delete symbol"), "{symbol}");
+        assert_ne!(Some(symbol), app.delete_item_refusal(DeleteTool::Part, idle, editable));
+    }
+    let reference = pcbcraft_engine::library::parts::Reference { library: key.library.clone(), id: key.id.clone(), revision: 1 };
+    let draft = app.library_editors.open_part(pcbcraft_engine::part_authoring::Record::new_part(Some(reference)).unwrap(), false, None).unwrap();
+    assert!(app.delete_item_refusal(DeleteTool::Symbol, true, true).unwrap().contains("part drafts"));
+    app.library_editors.close_part(draft, true).unwrap();
+    app.views.active.library.as_mut().unwrap().selected = None;
+    assert!(app.delete_item_refusal(DeleteTool::Symbol, true, true).unwrap().contains("Select a symbol"));
+}
+
+/// **Delete footprint** is enabled for a selected footprint and names why it is not for a
+/// part draft with a package using it or no selection. Its tooltips start with the tool's
+/// name and never repeat a Delete part or Delete symbol tooltip (#707).
+#[cfg(any(unix, windows))]
+#[test]
+#[allow(clippy::unwrap_used, clippy::panic)]
+fn delete_footprint_tooltip_names_the_refusal() {
+    let (_temp, mut app, key) = crate::native_sources::items::tests::footprint_fixture();
+    assert_eq!(app.delete_item_refusal(DeleteTool::Footprint, true, true), None);
+    assert!(app.delete_item_refusal(DeleteTool::Symbol, true, true).unwrap().contains("Select a symbol"));
+    for (idle, editable) in [(false, true), (true, false)] {
+        let footprint = app.delete_item_refusal(DeleteTool::Footprint, idle, editable).unwrap();
+        assert!(footprint.starts_with("Delete footprint"), "{footprint}");
+        for other in [DeleteTool::Part, DeleteTool::Symbol] {
+            assert_ne!(Some(footprint), app.delete_item_refusal(other, idle, editable));
+        }
+    }
+    let mut record = pcbcraft_engine::part_authoring::Record::new_part(None).unwrap();
+    let pcbcraft_engine::part_authoring::Record::Part(part) = &mut record else { panic!() };
+    let footprint = pcbcraft_engine::library::parts::Reference { library: key.library.clone(), id: key.id.clone(), revision: 1 };
+    part.packages.insert(
+        "default".into(),
+        pcbcraft_engine::library::parts::Package {
+            name: "Default".into(),
+            footprint,
+            mapping: Default::default(),
+            unconnected_pads: Vec::new(),
+            model: None,
+        },
+    );
+    let draft = app.library_editors.open_part(record, false, None).unwrap();
+    assert!(app.delete_item_refusal(DeleteTool::Footprint, true, true).unwrap().contains("part drafts"));
+    app.library_editors.close_part(draft, true).unwrap();
+    app.views.active.library.as_mut().unwrap().selected = None;
+    assert!(app.delete_item_refusal(DeleteTool::Footprint, true, true).unwrap().contains("Select a footprint"));
+}
+
+/// The New and Item ribbon tools still open what they did before the tools were addressed by
+/// group and index (#707). Library and Export open native file dialogs and are left out.
+#[cfg(any(unix, windows))]
+#[test]
+#[allow(clippy::unwrap_used)]
+fn ribbon_new_and_item_tools_open_their_documents() {
+    let opened = |label: &str| {
+        let (_temp, app, _) = crate::native_sources::items::tests::symbol_fixture();
+        let mut h =
+            Harness::builder().with_max_steps(64).with_size(egui::vec2(1800., 1000.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+        h.run();
+        h.get_by_label(label).click();
+        h.run();
+        let app = h.state();
+        let active = app.library_editors.active;
+        (
+            app.message.clone(),
+            active.and_then(|_| app.library_editors.active_kind()),
+            active.and_then(|id| app.library_editors.published_drawing(id)),
+            app.library_editors.parts.len(),
+        )
+    };
+    let (message, kind, _, _) = opened("New symbol");
+    assert_eq!((message, kind), (None, Some(pcbcraft_engine::authoring::Kind::Symbol)));
+    let (message, kind, _, _) = opened("New footprint");
+    assert_eq!((message, kind), (None, Some(pcbcraft_engine::authoring::Kind::Footprint)));
+    let (message, _, _, parts) = opened("New generic part");
+    assert_eq!((message, parts), (None, 1));
+    let (message, kind, published, _) = opened("Edit library item");
+    assert_eq!((message, kind), (None, Some(pcbcraft_engine::authoring::Kind::Symbol)));
+    assert!(published.is_some(), "Edit keeps the published identity");
+    let (message, kind, published, _) = opened("Edit a copy under a new identity");
+    assert_eq!((message, kind), (None, Some(pcbcraft_engine::authoring::Kind::Symbol)));
+    assert!(published.is_none(), "Edit copy starts a new identity");
+}
+
+/// Sources and catalog shortcuts use the same successful navigation boundary as the
+/// workspace picker, so an older notice from the editor does not follow them.
+#[test]
+fn direct_library_navigation_replaces_an_old_library_notice() {
+    let mut h = fixture(1400.);
+    let ctx = h.ctx.clone();
+    h.state_mut().enter_workspace(&ctx, "symbol_editor", pcbcraft_chrome::workspace::Placement::Here).unwrap();
+    h.state_mut().library_editors.notice = Some("Old library notice".into());
+    h.run();
+    assert!(h.query_by_label("Old library notice").is_some());
+
+    h.state_mut().open_library_workspace(&ctx);
+    h.run();
+    assert!(h.state().views.active.library.is_some());
+    assert_eq!(h.state().library_editors.notice(), None);
+    assert!(h.query_by_label("Old library notice").is_none());
+}
+
+/// A live client names the folder for new, add and relocate, so no picker opens. The form's
+/// ID rules and the folder picker's rule still apply: a new or empty folder becomes the library itself
+/// and an occupied one is refused with nothing written. Calls without `path` keep the picker flow.
+#[test]
+fn library_source_path_creates_adds_and_relocates_without_a_picker() {
+    use pcbcraft_engine::authoring::publishing;
+    use std::time::{Duration, Instant};
+    let ctx = egui::Context::default();
+    let mut app = PcbApp::default();
+    app.run("project.new", &json!({}));
+    app.place_library_workspace(&ctx, Placement::Here).unwrap();
+    let view = app.views.active.id().0;
+    let temp = tempfile::tempdir().unwrap();
+    let wait = |app: &mut PcbApp| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while (app.library_editors.publisher.busy() || app.library_sources.busy()) && Instant::now() < deadline {
+            app.poll_library_publication(&ctx);
+            app.poll_library_sources(&ctx);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(!app.library_editors.publisher.busy() && !app.library_sources.busy(), "library worker did not finish");
+    };
+    let source_at = |app: &PcbApp, path: &std::path::Path| {
+        app.library_sources.registered.iter().find(|r| r.path == path.to_str().unwrap()).map(|r| r.source.clone())
+    };
+    let run = |app: &mut PcbApp, params: Value| app.run_window_command(&ctx, "app.library_source", &params);
+
+    // New: an existing empty folder becomes the library root, with no subfolder. The name
+    // defaults to the folder name and the ID follows it, as the form does.
+    let made = temp.path().join("Agent Parts");
+    std::fs::create_dir(&made).unwrap();
+    run(&mut app, json!({"view":view,"action":"new","path":made.to_str().unwrap(),"license":"CC0-1.0"})).unwrap();
+    wait(&mut app);
+    assert!(matches!(app.dialog, Dialog::None));
+    let made_source = source_at(&app, &made).expect("new library is registered");
+    let loaded = app.session.libraries().inspect();
+    let entry = loaded.as_array().unwrap().iter().find(|s| s["source"] == made_source.as_str()).unwrap();
+    assert_eq!((entry["library"].as_str(), entry["name"].as_str()), (Some("agent-parts"), Some("Agent Parts")));
+    let manifest = std::fs::read(made.join("library.json")).unwrap();
+
+    // New: a path that does not exist yet is created and becomes the library root.
+    let fresh = temp.path().join("fresh");
+    run(&mut app, json!({"view":view,"action":"new","path":fresh.to_str().unwrap(),"name":"Fresh parts","library_id":"fresh"})).unwrap();
+    wait(&mut app);
+    assert!(matches!(app.dialog, Dialog::None));
+    assert!(source_at(&app, &fresh).is_some());
+    assert!(fresh.join("library.json").is_file());
+
+    // The form's rules: a bad or taken ID writes nothing; an occupied folder is refused unchanged.
+    let other = temp.path().join("other");
+    assert!(run(&mut app, json!({"view":view,"action":"new","path":other.to_str().unwrap(),"library_id":"Bad ID"})).is_err());
+    assert!(run(&mut app, json!({"view":view,"action":"new","path":other.to_str().unwrap(),"library_id":"agent-parts"})).is_err());
+    assert!(!other.exists());
+    run(&mut app, json!({"view":view,"action":"new","path":made.to_str().unwrap(),"library_id":"again"})).unwrap();
+    wait(&mut app);
+    assert!(app.library_editors.notice.is_some());
+    assert_eq!(std::fs::read(made.join("library.json")).unwrap(), manifest);
+    assert_eq!(app.library_sources.registered.len(), 2);
+    let occupied = temp.path().join("occupied");
+    std::fs::create_dir(&occupied).unwrap();
+    std::fs::write(occupied.join("notes.txt"), "keep").unwrap();
+    app.library_editors.notice = None;
+    run(&mut app, json!({"view":view,"action":"new","path":occupied.to_str().unwrap(),"library_id":"occupied"})).unwrap();
+    wait(&mut app);
+    assert!(app.library_editors.notice.is_some());
+    let left: Vec<_> = std::fs::read_dir(&occupied).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+    assert_eq!(left, ["notes.txt"]);
+    assert_eq!(std::fs::read_to_string(occupied.join("notes.txt")).unwrap(), "keep");
+    assert!(source_at(&app, &occupied).is_none());
+    assert_eq!(app.library_sources.registered.len(), 2);
+
+    // Add registers an existing library folder named by path.
+    let shelf = temp.path().join("shelf");
+    pcbcraft_storage::library::publishing::create(&shelf, &publishing::new_library("shelf", "Shelf", "MIT OR Apache-2.0").unwrap()).unwrap();
+    run(&mut app, json!({"view":view,"action":"add","path":shelf.to_str().unwrap()})).unwrap();
+    wait(&mut app);
+    assert!(matches!(app.dialog, Dialog::None));
+    assert!(source_at(&app, &shelf).is_some());
+
+    // Add with a path naming an empty folder keeps the load error: no Create library here
+    // form opens for a live client, and nothing is written or registered.
+    let empty = temp.path().join("empty");
+    std::fs::create_dir(&empty).unwrap();
+    run(&mut app, json!({"view":view,"action":"add","path":empty.to_str().unwrap()})).unwrap();
+    wait(&mut app);
+    assert!(matches!(app.dialog, Dialog::None));
+    assert_eq!(std::fs::read_dir(&empty).unwrap().count(), 0);
+    assert!(source_at(&app, &empty).is_none());
+
+    // Relocate points the same registration at a moved copy.
+    let moved = temp.path().join("moved");
+    pcbcraft_storage::library::publishing::create(&moved, &String::from_utf8(manifest).unwrap()).unwrap();
+    run(&mut app, json!({"view":view,"action":"relocate","source":made_source,"path":moved.to_str().unwrap()})).unwrap();
+    wait(&mut app);
+    assert_eq!(source_at(&app, &moved), Some(made_source.clone()));
+    assert!(source_at(&app, &made).is_none());
+
+    // Path rules: absolute only, only for new/add/relocate; metadata only for new with a path.
+    let count = app.library_sources.registered.len();
+    for params in [
+        json!({"view":view,"action":"add","path":"relative/folder"}),
+        json!({"view":view,"action":"refresh","source":made_source,"path":moved.to_str().unwrap()}),
+        json!({"view":view,"action":"new","name":"No path"}),
+        json!({"view":view,"action":"add","path":shelf.to_str().unwrap(),"license":"MIT"}),
+    ] {
+        assert!(run(&mut app, params.clone()).is_err(), "{params}");
+    }
+    assert_eq!(app.library_sources.registered.len(), count);
+
+    // Without path the picker flow is unchanged.
+    run(&mut app, json!({"view":view,"action":"new"})).unwrap();
+    assert!(matches!(app.dialog, Dialog::NewLibrary(_)));
+    app.dialog = Dialog::None;
+    run(&mut app, json!({"view":view,"action":"add"})).unwrap();
+    assert!(matches!(app.dialog, Dialog::AddLibrary(None)));
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn basic_components_starts_with_complete_chip_parts() {
+    let mut h = fixture(1800.);
+    assert_eq!(h.state().views.active.library.as_ref().unwrap().kind, kind_index(Kind::Part));
+    for family in ["resistor", "capacitor"] {
+        for size in ["0402", "0603", "0805", "1206"] {
+            h.get_by_label(&format!("Generic part basic-components/smd-{family}-{size} r1"));
+        }
+    }
+    click(&mut h, "Native Parts Demo");
+    assert_eq!(h.state().views.active.library.as_ref().unwrap().kind, 0);
+    click(&mut h, "Built-in");
+    click(&mut h, "Basic components");
+    assert_eq!(h.state().views.active.library.as_ref().unwrap().kind, kind_index(Kind::Part));
 }

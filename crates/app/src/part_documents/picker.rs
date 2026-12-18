@@ -3,6 +3,9 @@ use super::*;
 use crate::editor_layout::HostId;
 use pcbcraft_chrome::{library_workspace::TableEntry, part_form as chrome};
 
+/// Live target prefix of the chooser, matching the scope its shared Choose and Cancel actions
+/// publish as `part_reference_picker:primary` and `:cancel`.
+const PICKER: &str = "part_reference_picker";
 /// Bound each rendered result page independently of the number of installed native definitions.
 const PAGE_SIZE: usize = 50;
 /// Only small result metadata is retained; native drawings stay shared in the catalog.
@@ -31,6 +34,7 @@ pub(crate) struct State {
     older: bool,
     selected: Option<Key>,
     cache: Option<Query>,
+    identity: std::sync::Arc<()>,
     rows: Vec<Choice>,
     libraries: Vec<(String, String)>,
     page: usize,
@@ -57,6 +61,7 @@ impl State {
             older,
             selected,
             cache: None,
+            identity: catalog.cache_identity(),
             rows: Vec::new(),
             libraries: Vec::new(),
             page: 0,
@@ -77,9 +82,12 @@ impl State {
     /// Rebuild small result metadata only after a query, source generation or filter changes.
     /// Selection does not survive changed membership; initial exact selection stays explicit.
     fn refresh(&mut self, catalog: &Catalog) {
+        let identity = catalog.cache_identity();
+        let changed = !std::sync::Arc::ptr_eq(&self.identity, &identity);
+        self.identity = identity;
         let key =
             Query { generation: catalog.generation(), text: self.query.trim().to_lowercase(), library: self.library.clone(), older: self.older };
-        if self.cache.as_ref() == Some(&key) {
+        if !changed && self.cache.as_ref() == Some(&key) {
             return;
         }
         if self.cache.is_some() {
@@ -88,7 +96,7 @@ impl State {
             self.symbol_camera = Default::default();
             self.footprint_camera = Default::default();
         }
-        if self.cache.as_ref().is_none_or(|old| old.generation != key.generation) {
+        if changed || self.cache.as_ref().is_none_or(|old| old.generation != key.generation) {
             let loaded = catalog.inspect();
             let mut libraries = BTreeMap::new();
             for source in loaded.as_array().into_iter().flatten().filter(|source| source["available"] == true) {
@@ -175,12 +183,13 @@ impl PcbApp {
             return Err("Finish the library folder operation before choosing a definition.".into());
         }
         let doc = self.library_editors.parts.get(&document).ok_or("Unknown part document.")?;
-        if !doc.pending.is_empty() {
+        if doc.has_unapplied() {
             return Err("Apply or reset typed fields before choosing another definition.".into());
         }
+        let draft = self.draft_catalog(doc.project);
+        let catalog = draft.as_deref().unwrap_or_else(|| self.session.libraries());
         let current = doc.session.record().reference_field(&field)?;
-        self.dialog =
-            Dialog::PartReference(Box::new(State::new(document, doc.session.revision(), field, self.views.host, current, self.session.libraries())));
+        self.dialog = Dialog::PartReference(Box::new(State::new(document, doc.session.revision(), field, self.views.host, current, catalog)));
         ctx.request_repaint();
         Ok(())
     }
@@ -195,11 +204,12 @@ impl PcbApp {
         if self.library_sources.mutating() {
             return Err("Finish the library folder operation before choosing a definition.".into());
         }
+        let draft = self.draft_catalog(self.library_editors.parts.get(&document).and_then(|doc| doc.project));
         let doc = self.library_editors.parts.get_mut(&document).ok_or("The part document closed.")?;
-        if !doc.pending.is_empty() {
+        if doc.has_unapplied() {
             return Err("Apply or reset typed fields before choosing another definition.".into());
         }
-        let candidate = doc.session.record().select_reference(field, reference, self.session.libraries())?;
+        let candidate = doc.session.record().select_reference(field, reference, draft.as_deref().unwrap_or_else(|| self.session.libraries()))?;
         let changed = &candidate != doc.session.record();
         doc.session.replace(revision, candidate)?;
         if changed {
@@ -217,7 +227,8 @@ impl PcbApp {
     pub(crate) fn part_reference_dialog(&mut self, ctx: &egui::Context, mut state: State) {
         let Some(doc) = self.library_editors.parts.get(&state.document) else { return };
         let stale = doc.session.revision() != state.revision;
-        let catalog = self.session.libraries();
+        let draft = self.draft_catalog(doc.project);
+        let catalog = draft.as_deref().unwrap_or_else(|| self.session.libraries());
         state.refresh(catalog);
         let candidate = state.candidate(catalog);
         let mut enter = false;
@@ -225,6 +236,7 @@ impl PcbApp {
             Kind::Symbol => "Choose symbol",
             Kind::Footprint => "Choose footprint",
             Kind::Category => "Choose category",
+            Kind::Model => "Choose 3D model",
             _ => "Choose generic part",
         };
         let action = chrome::chooser(ctx, title, !stale && candidate.is_ok(), |ui, height| {
@@ -235,9 +247,11 @@ impl PcbApp {
                     Kind::Symbol => "Search symbols",
                     Kind::Footprint => "Search footprints",
                     Kind::Category => "Search categories",
+                    Kind::Model => "Search 3D models",
                     _ => "Search generic parts",
                 },
             );
+            pcbcraft_chrome::automation::publish(ui, &search, format!("{PICKER}:search"));
             if state.focus {
                 search.request_focus();
                 state.focus = false;
@@ -245,7 +259,7 @@ impl PcbApp {
             let mut options = vec![("", "All libraries".into())];
             options.extend(state.libraries.iter().map(|(id, name)| (id.as_str(), name.clone())));
             properties::choice(ui, "Library", ui.scope_id().with("reference_library"), &mut state.library, &options);
-            controls::checkbox(ui, &mut state.older, "Include older revisions");
+            controls::named_checkbox(ui, &mut state.older, "Include older revisions", format!("{PICKER}:older"));
             state.refresh(catalog);
             if !egui::Popup::is_any_open(ctx) {
                 if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)) {
@@ -288,7 +302,7 @@ impl PcbApp {
         }
         if action.primary || (enter && !stale) {
             match state
-                .candidate(self.session.libraries())
+                .candidate(catalog)
                 .and_then(|reference| self.choose_part_reference(state.document, state.revision, &state.field, Some(reference)))
             {
                 Ok(()) => {
@@ -303,6 +317,8 @@ impl PcbApp {
 }
 /// Only the current page creates table cells. Exact identity/revision labels disambiguate names.
 fn result_items(ui: &mut egui::Ui, state: &mut State) {
+    let handles: Vec<_> =
+        state.page().iter().map(|row| format!("{PICKER}:choice:{}/{}/r{}", row.key.library, row.key.id, row.key.revision)).collect();
     let entries: Vec<_> = state
         .page()
         .iter()
@@ -321,7 +337,7 @@ fn result_items(ui: &mut egui::Ui, state: &mut State) {
         } else {
             "No matching items"
         };
-        chosen = chrome::reference_results(ui, &entries, std::mem::take(&mut state.reveal), empty);
+        chosen = chrome::reference_results(ui, &entries, &handles, std::mem::take(&mut state.reveal), empty);
     });
     if let Some(index) = chosen {
         state.select(state.page * PAGE_SIZE + index);
@@ -364,6 +380,20 @@ fn preview_item(ui: &mut egui::Ui, state: &mut State, catalog: &Catalog) {
         for (id, field) in &category.fields {
             properties::field(ui, &field.name, |ui| {
                 ui.label(id);
+            });
+        }
+    }
+    if let Some(model) = item.model() {
+        // No geometry is read yet; the record's own description of the file is shown instead.
+        let redistribution = match model.redistribution {
+            pcbcraft_engine::library::parts::Redistribution::Allowed => "Allowed",
+            pcbcraft_engine::library::parts::Redistribution::NotAllowed => "Not allowed",
+            pcbcraft_engine::library::parts::Redistribution::Unknown => "Unknown",
+        };
+        let size = format!("STEP · {} bytes", model.geometry.size_bytes);
+        for (label, value) in [("Geometry", size.as_str()), ("Redistribution", redistribution)] {
+            properties::field(ui, label, |ui| {
+                ui.label(value);
             });
         }
     }
