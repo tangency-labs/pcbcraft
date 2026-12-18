@@ -430,6 +430,16 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
                 "tolerance_nm": 200_000
             }),
             sources::WHERE_USED => where_used.clone(),
+            INSPECT_PAD_OPENINGS => {
+                // A missing footprint is a lookup error in both scopes, never a scope refusal.
+                let params = json!({"board":board,"target":{"footprint":"footprint-9999","pad":"1"},"side":"front"});
+                let expected = control.execute(id, &params).unwrap_err();
+                assert_eq!(expected.code(), ErrorCode::NotFound, "{id}: {expected}");
+                for error in [reader.execute(id, &params).unwrap_err(), reader.apply(id, &params).unwrap_err()] {
+                    assert_eq!((error.code(), error.to_string()), (expected.code(), expected.to_string()), "{id}");
+                }
+                continue;
+            }
             board::replication::MATCH_BLOCK_TARGETS => {
                 // A read: this fixture's board has no placed footprint, so both hosts must give the
                 // same lookup failure, never a scope refusal. Successful matching is tested in

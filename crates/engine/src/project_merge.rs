@@ -167,6 +167,7 @@ pub fn merge(base: &Documents, ours: &Documents, theirs: &Documents, prefer: Opt
     let has_setup = merged.contains_key(SIMULATION_SETUP_PATH);
     if let Some(entry) = merged.get_mut(ENTRY_POINT) {
         setup_marker(entry, has_setup);
+        class_catalog_format(entry);
     }
     reference_numbers(&mut merged, &our_json);
     generated_numbers(&mut merged, &our_json);
@@ -374,6 +375,16 @@ fn setup_marker(entry: &mut Value, has_setup: bool) {
     } else {
         fields.remove("simulation_setup");
     }
+}
+
+/// Give the merged net-class catalog the one format its classes select. The merge keeps the newer
+/// of two catalog formats, but the classes of both copies together can need another one: a copy
+/// that removed every class-to-class clearance and one that added thermal settings need
+/// `pcbcraft-net-classes/2`, not `/6`. A catalog that does not parse is left for the decoder to refuse.
+fn class_catalog_format(entry: &mut Value) {
+    let Some(catalog) = entry.get_mut("net_classes") else { return };
+    let Ok(parsed) = serde_json::from_value::<crate::net_classes::Catalog>(catalog.clone()) else { return };
+    catalog["format"] = json!(parsed.content_format());
 }
 
 /// Whether `error` is about the document at `path`, whose bytes are `bytes`: it names the

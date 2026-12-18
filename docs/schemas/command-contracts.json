@@ -2599,6 +2599,23 @@
       "params": {
         "additionalProperties": false,
         "properties": {
+          "clearance_to": {
+            "additionalProperties": {
+              "maximum": 987300000,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "maxProperties": 255,
+            "propertyNames": {
+              "format": "uuid",
+              "not": {
+                "const": "00000000-0000-0000-0000-000000000000"
+              },
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![\\s\\S])",
+              "type": "string"
+            },
+            "type": "object"
+          },
           "expected_revision": {
             "minimum": 0,
             "type": "integer"
@@ -2771,6 +2788,23 @@
           "class": {
             "format": "uuid",
             "type": "string"
+          },
+          "clearance_to": {
+            "additionalProperties": {
+              "maximum": 987300000,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "maxProperties": 255,
+            "propertyNames": {
+              "format": "uuid",
+              "not": {
+                "const": "00000000-0000-0000-0000-000000000000"
+              },
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![\\s\\S])",
+              "type": "string"
+            },
+            "type": "object"
           },
           "expected_revision": {
             "minimum": 0,
@@ -15524,6 +15558,47 @@
           }
         },
         "required": [],
+        "type": "object"
+      }
+    },
+    "pcb.inspect_pad_openings": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "side": {
+            "enum": [
+              "front",
+              "back"
+            ],
+            "type": "string"
+          },
+          "target": {
+            "additionalProperties": false,
+            "properties": {
+              "footprint": {
+                "pattern": "^footprint-[1-9][0-9]*$",
+                "type": "string"
+              },
+              "pad": {
+                "pattern": "^[A-Za-z0-9+_-]{1,8}$",
+                "type": "string"
+              }
+            },
+            "required": [
+              "footprint",
+              "pad"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "target",
+          "side"
+        ],
         "type": "object"
       }
     },
@@ -40030,6 +40105,69 @@
           "view",
           "panel",
           "position"
+        ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
+    "view.set_ratsnest_class": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "enum": [
+              "hide",
+              "show",
+              "only",
+              "all"
+            ],
+            "type": "string"
+          },
+          "class": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "view": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "view",
+          "action"
+        ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
+    "view.set_ratsnest_class_color": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "class": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "color": {
+            "oneOf": [
+              {
+                "pattern": "^#[0-9A-Fa-f]{6}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "view": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "view",
+          "class",
+          "color"
         ],
         "type": "object"
       },
