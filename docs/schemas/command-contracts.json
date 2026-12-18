@@ -35111,6 +35111,83 @@
         "type": "object"
       }
     },
+    "schematic.replace_text": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "dry_run": {
+            "type": "boolean"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "find": {
+            "maxLength": 200,
+            "minLength": 1,
+            "type": "string"
+          },
+          "items": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "field": {
+                  "maxLength": 64,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "id": {
+                  "pattern": "^(net-label|label|text|component)-[1-9][0-9]*$",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id"
+              ],
+              "type": "object"
+            },
+            "maxItems": 4096,
+            "minItems": 1,
+            "type": "array"
+          },
+          "kinds": {
+            "items": {
+              "enum": [
+                "net_labels",
+                "hierarchical_labels",
+                "notes",
+                "fields"
+              ],
+              "type": "string"
+            },
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "match_case": {
+            "type": "boolean"
+          },
+          "replace": {
+            "maxLength": 200,
+            "minLength": 0,
+            "type": "string"
+          },
+          "sheet": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "whole": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "find",
+          "replace",
+          "expected_revision"
+        ],
+        "type": "object"
+      }
+    },
     "schematic.resize_sheet": {
       "params": {
         "additionalProperties": false,
