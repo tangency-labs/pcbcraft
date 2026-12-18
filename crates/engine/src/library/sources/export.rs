@@ -16,9 +16,13 @@ impl Catalog {
     /// Bundle the original documents of one available source without changing it. Records from
     /// other libraries are never collected: dependencies on them are reported, and each declared
     /// dependency that isn't available in the catalog is reported. A bundle larger than Add
-    /// library accepts is an error.
+    /// library accepts is an error, and so is a browse-only source: the bundle can't carry that
+    /// status, so its import would make the items placeable (see [`NativeSource::browse_only`]).
     pub fn export_bundle(&self, source: &str) -> Result<Export, String> {
         let native = self.sources.get(source).filter(|_| self.source_available(source)).ok_or("Choose an available library to export.")?;
+        if let Some(reason) = native.placement_refusal() {
+            return Err(format!("A library that can only be browsed can't be exported. {reason}"));
+        }
         let mut external = BTreeSet::new();
         let mut unavailable = Vec::new();
         let own: BTreeSet<&Key> = native.items.iter().map(|item| &item.key).collect();
@@ -187,5 +191,14 @@ mod tests {
         let mut catalog = Catalog::default();
         install(&mut catalog, "demo", &documents);
         assert!(catalog.export_bundle("demo").unwrap_err().contains("most Add library accepts"));
+    }
+
+    /// A browse-only source is refused: its bundle would import as an ordinary, placeable source.
+    #[test]
+    fn export_refuses_a_browse_only_source() {
+        let mut catalog = Catalog::default();
+        let source = NativeSource::load(&documents("")).unwrap().browse_only("Preview only.");
+        catalog.install("browse", Arc::new(source)).unwrap();
+        assert_eq!(catalog.export_bundle("browse").unwrap_err(), "A library that can only be browsed can't be exported. Preview only.");
     }
 }

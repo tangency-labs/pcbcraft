@@ -46,7 +46,11 @@ The library is read on a worker and becomes a source like a native folder:
   also through `library.load`. Otherwise the two would hide each other's
   symbols as conflicts, or the native symbols couldn't be placed.
 - **Files.** The registration keeps only the path, and its extension marks it
-  as KiCad, so a native library folder can't end in `.kicad_symdir`.
+  as KiCad, so a native library folder can't end in `.kicad_sym` or
+  `.kicad_symdir`: **Add library**, **Relocate**, **New library** and bundle
+  installation refuse such a folder. A native folder registered under that name
+  by an earlier version loads as KiCad; rename it, **Remove** the entry and add
+  the folder again.
   **Relocate** and **Delete** are refused, and **Remove** only takes the
   library off the list. A library may hold at most 64 MiB, and an unpacked one
   at most 8,192 symbol files; a file that can't be opened or isn't UTF-8

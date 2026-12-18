@@ -137,8 +137,9 @@ fn load_board<T>(
 /// folder's files together, at most
 /// [`MAX_BYTES`](pcbcraft_engine::kicad_import::symbol_library::source::MAX_BYTES). A file that
 /// can't be opened or isn't UTF-8, or a library over either limit, refuses the whole library;
-/// a file that isn't a valid symbol file refuses only its own symbol. Nothing is written or
-/// locked. Call from a worker.
+/// a file that isn't a valid symbol file refuses only its own symbol. A packed library must be
+/// a regular file: a link, folder, pipe or device is refused before it is opened, so a read
+/// can't wait on it. Nothing is written or locked. Call from a worker.
 pub fn load_symbol_library(path: &Path) -> Result<(pcbcraft_engine::library::sources::NativeSource, std::path::PathBuf), String> {
     use pcbcraft_engine::{
         kicad_import::symbol_library::source::{MAX_BYTES, read_packed, read_unpacked},
@@ -182,6 +183,11 @@ pub fn load_symbol_library(path: &Path) -> Result<(pcbcraft_engine::library::sou
         }
         read_unpacked(files.iter().map(|(file, text)| (file.as_str(), text.as_str())), &name)?
     } else {
+        // Like a native folder, only a regular file is read: opening a pipe or device could wait
+        // forever and hold the app's only library read.
+        if !std::fs::symlink_metadata(root).map_err(|error| format!("{}: {error}", root.display()))?.is_file() {
+            return Err(format!("{}: a KiCad symbol library must be a regular file", root.display()));
+        }
         read_packed(&read(root, MAX_BYTES)?, &name)?
     };
     Ok((source, root.to_path_buf()))
@@ -520,5 +526,15 @@ mod tests {
         for (path, bytes) in &trees[0] {
             assert!(trees[1][path] == *bytes, "{path} differs between identical imports");
         }
+    }
+
+    /// A packed library that isn't a regular file is refused before it is opened.
+    #[test]
+    fn a_packed_symbol_library_must_be_a_regular_file() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("Not a file.kicad_sym");
+        std::fs::create_dir(&folder).unwrap();
+        let error = load_symbol_library(&folder).unwrap_err();
+        assert!(error.ends_with("a KiCad symbol library must be a regular file"), "{error}");
     }
 }

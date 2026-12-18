@@ -29,9 +29,21 @@ pub(crate) fn fits(registered: &[Registration], registration: &Registration) -> 
 pub(crate) const MAX_PATH_BYTES: usize = 4096;
 pub(crate) const PATH_LIMIT_MESSAGE: &str = "Choose a UTF-8 folder path of at most 4096 bytes.";
 
-/// The saved form of a library folder. Refuses a path that is not UTF-8 or longer than
-/// `MAX_PATH_BYTES`, so every folder that registers also survives `Sources::restore`.
+/// The saved form of a native library folder: a [`path_locator`] that [`kicad_locator`] doesn't
+/// claim. The registration keeps only the path, so a native folder ending in `.kicad_symdir`
+/// would load as a KiCad library after a restart; it is refused before it registers.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn folder_locator(path: &std::path::Path) -> Result<String, String> {
+    if kicad_locator(path) {
+        return Err("A native library folder can't end in .kicad_sym or .kicad_symdir, which mark KiCad libraries. Rename the folder and choose it again.".into());
+    }
+    path_locator(path)
+}
+
+/// The saved form of a registered path. Refuses a path that is not UTF-8 or longer than
+/// `MAX_PATH_BYTES`, so every path that registers also survives `Sources::restore`.
+#[cfg(not(target_arch = "wasm32"))]
+fn path_locator(path: &std::path::Path) -> Result<String, String> {
     path.to_str().filter(|s| s.len() <= MAX_PATH_BYTES).map(str::to_owned).ok_or_else(|| PATH_LIMIT_MESSAGE.into())
 }
 
@@ -53,7 +65,7 @@ fn read_kicad(path: &std::path::Path, picked: &std::sync::OnceLock<String>) -> L
     if let Some(name) = root.file_name() {
         let _ = picked.set(name.to_string_lossy().into_owned());
     }
-    Ok(Some((Arc::new(source), Some(folder_locator(&root)?), false)))
+    Ok(Some((Arc::new(source), Some(path_locator(&root)?), false)))
 }
 
 /// Personal locators never enter project documents. Browser registrations retain names only.

@@ -1880,6 +1880,34 @@ fn kicad_symbol_libraries_are_added_read_only_and_browse_only() {
     assert!(packed.is_file() && unpacked.join("R_TEST.kicad_sym").is_file());
 }
 
+/// Export is disabled for a KiCad library and names why, and the command refuses it too: a
+/// bundle can't carry the browse-only status, so its import would make the symbols placeable.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn kicad_symbol_libraries_cannot_be_exported() {
+    const PACKED: &str = include_str!("../../../kicad/tests/fixtures/symbols-kicad10.kicad_sym");
+    let mut h = fixture(1800.);
+    let root = tempfile::tempdir().unwrap();
+    let packed = root.path().join("Test Symbols.kicad_sym");
+    std::fs::write(&packed, PACKED).unwrap();
+    let ctx = h.ctx.clone();
+    let app = h.state_mut();
+    let generation = app.session.libraries().generation();
+    app.library_sources.load_path("kicad".into(), packed.to_str().unwrap().into(), &ctx, generation).unwrap();
+    let start = std::time::Instant::now();
+    while h.state().library_sources.busy() {
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        h.run();
+    }
+    h.state_mut().views.active.library.as_mut().unwrap().source = Some("kicad".into());
+    h.run();
+    assert!(h.get_by_label("Export: A library that can only be browsed can't be exported").accesskit_node().is_disabled());
+    let view = h.state().views.active.id().0;
+    let error = h.state_mut().run_window_command(&ctx, "app.library_source", &json!({"view":view,"action":"export","source":"kicad"})).unwrap_err();
+    assert!(error.starts_with("A library that can only be browsed can't be exported."), "{error}");
+}
+
 #[test]
 #[allow(clippy::unwrap_used)]
 fn basic_components_starts_with_complete_chip_parts() {

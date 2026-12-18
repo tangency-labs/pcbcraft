@@ -432,6 +432,12 @@ impl PcbApp {
         let delete_part_refusal = self.delete_item_refusal(DeleteTool::Part, idle, editable);
         let delete_symbol_refusal = self.delete_item_refusal(DeleteTool::Symbol, idle, editable);
         let delete_footprint_refusal = self.delete_item_refusal(DeleteTool::Footprint, idle, editable);
+        // A browse-only (KiCad) library can't be exported: its bundle would import as placeable.
+        let export_refusal = source.and_then(|id| {
+            let loaded = self.session.libraries().inspect();
+            let data = loaded.as_array()?.iter().find(|s| s["source"] == id)?["placement_refusal"].is_string();
+            data.then_some("Export: A library that can only be browsed can't be exported")
+        });
         let updates = (
             "Updates",
             ToolIcon::Sync,
@@ -530,8 +536,8 @@ impl PcbApp {
                             vec![(
                                 "Export",
                                 ToolIcon::Shared("export"),
-                                "Export library as a bundle file",
-                                idle && project.is_none() && source.is_some(),
+                                export_refusal.unwrap_or("Export library as a bundle file"),
+                                idle && project.is_none() && source.is_some() && export_refusal.is_none(),
                             )],
                         ),
                         (3, "Project", vec![updates]),
