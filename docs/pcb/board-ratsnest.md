@@ -110,9 +110,11 @@ O(P²) distance comparisons and O(P) working memory.
 
 The ratsnest is recomputed after every committed edit (placement, routing, unrouting,
 accepted updates and Undo/Redo), and updated live while routing a track or dragging a
-footprint: an active route draft merges any islands its copper touches and rubber-bands
-the routed net's MST from its moving tip, and a footprint drag recomputes the affected
-nets' MST topology in real time before commit. Crossing a legacy marker or an
+footprint. A route that reaches its target merges islands touched by the draft copper
+and rubber-bands the routed net's MST from the moving tip. A blocked guide does not
+connect the destination: the ratsnest uses only the sections already fixed in the
+draft, or the committed tree if there are none. A footprint drag recomputes the
+affected nets' MST topology in real time before commit. Crossing a legacy marker or an
 unconfigured pad with no copper land leaves its airwire outstanding, just as it
 does after commit. Routing follows the snapped pad's net even when pads on
 opposite sides share a center. During a drag, the preview

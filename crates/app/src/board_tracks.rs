@@ -971,11 +971,24 @@ impl State {
     }
 
     /// Current live route preview geometry for recomputing the routed net's MST ratsnest while
-    /// routing. Returns `None` when no route draft is active. Applies a pending via only when
-    /// the displayed path matches the current reached via request.
+    /// routing. A blocked guide contributes neither a tail nor a pending via. With no fixed
+    /// segment behind it, leave the accepted tree in place.
     pub(super) fn live_route_preview(&self) -> Option<pcbcraft_engine::board::ratsnest::RoutePreview> {
         let draft = self.draft.as_ref()?;
-        let route = draft.displayed_route(&self.planning, self.width_nm);
+        let route = if self.planning.guide_only(draft, self.width_nm) {
+            if draft.points.len() < 2 {
+                return None;
+            }
+            DisplayedRoute {
+                start: &draft.start,
+                path: draft.points.clone(),
+                changes: draft.changes.clone(),
+                widths: draft.segment_widths.clone(),
+                width: self.width_nm,
+            }
+        } else {
+            draft.displayed_route(&self.planning, self.width_nm)
+        };
         let tip = *route.path.last()?;
         let layers = route.layers();
         let segments = route
