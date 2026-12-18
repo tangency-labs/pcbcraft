@@ -2995,6 +2995,14 @@ fn named_definition_library_menu_reaches_land_pattern_checker() {
     click_handle(&mut h, "menu:Library");
     click_handle(&mut h, "definition_library:land_pattern");
     assert!(matches!(h.state().dialog, crate::Dialog::LibraryLandPattern(_)));
+    // The first check runs on a worker and its report resizes the dialog; settle before naming targets.
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while h.get_by_label("Run check").accesskit_node().is_disabled() {
+        assert!(std::time::Instant::now() < until, "no checker reply");
+        std::thread::yield_now();
+        h.step();
+    }
+    h.run();
     let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"land_pattern:"})).unwrap();
     let names: Vec<&str> = handles["handles"].as_array().unwrap().iter().filter_map(|row| row["name"].as_str()).collect();
     let close = names.iter().copied().find(|name| name.ends_with(":close")).expect("close handle");
