@@ -1126,7 +1126,8 @@ impl ParamKind {
             Self::Rotation => json!({"type": "integer", "enum": [0, 90, 180, 270]}),
             Self::MirrorAxis => json!({"type": "string", "enum": ["horizontal", "vertical"]}),
             Self::Revision => json!({"type": "integer", "minimum": 0}),
-            Self::JunctionRevision => json!({"oneOf": [Self::Revision.schema(), {"type":"string", "pattern":"^(0|[1-9][0-9]{0,19})$"}]}),
+            // Both representations span the full unsigned 64-bit range, including zero.
+            Self::JunctionRevision => json!({"oneOf": [Self::PairRevision.schema(), authoring::remap::Scalar::Runtime.schema()]}),
             Self::Terminal => json!({
                 "type": "object",
                 "properties": {

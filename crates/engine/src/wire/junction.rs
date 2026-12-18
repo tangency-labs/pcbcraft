@@ -29,6 +29,12 @@ pub enum Heading {
 }
 
 impl Heading {
+    /// Generated bends can coincide with the endpoint. Skip them in traversal order.
+    fn along(mut path: impl Iterator<Item = Point>) -> Option<Self> {
+        let from = path.next()?;
+        path.find_map(|to| Self::of(from, to))
+    }
+
     /// The direction of the first leg from `from` towards `to`, or `None` for a zero-length leg.
     fn of(from: Point, to: Point) -> Option<Self> {
         match (to.x_nm.cmp(&from.x_nm), to.y_nm.cmp(&from.y_nm)) {
@@ -182,12 +188,8 @@ impl Project {
                     continue;
                 }
                 let Some(&far_end) = wire.endpoints.get(1 - end) else { continue };
-                let path = self.wire_path(wire);
-                let heading = if end == 0 {
-                    path.first().zip(path.get(1)).and_then(|(a, b)| Heading::of(*a, *b))
-                } else {
-                    path.len().checked_sub(2).and_then(|i| path.get(i)).zip(path.last()).and_then(|(b, a)| Heading::of(*a, *b))
-                };
+                let path = self.wire_path(wire).into_iter();
+                let heading = if end == 0 { Heading::along(path) } else { Heading::along(path.rev()) };
                 branches.push(Branch {
                     wire: wire.id(),
                     end,
@@ -215,12 +217,16 @@ impl Project {
                 let reference = if reference.is_empty() { format!("symbol-{}", pin.symbol) } else { reference };
                 format!("{reference} pin {}", pin.number())
             }
-            WireEndpoint::NetLabel(id) => {
-                self.net_labels.iter().find(|l| l.id == id).map_or_else(|| format!("net-label-{id}"), |l| format!("net label {}", l.name))
-            }
-            WireEndpoint::Label(id) => {
-                self.labels.iter().find(|l| l.id == id).map_or_else(|| format!("label-{id}"), |l| format!("hierarchical label {}", l.name))
-            }
+            WireEndpoint::NetLabel(id) => self
+                .net_labels
+                .iter()
+                .find(|l| l.id == id)
+                .map_or_else(|| format!("net-label-{id}"), |l| format!("net label {}", self.resolved_net_name(&l.name))),
+            WireEndpoint::Label(id) => self
+                .labels
+                .iter()
+                .find(|l| l.id == id)
+                .map_or_else(|| format!("label-{id}"), |l| format!("hierarchical label {}", self.resolved_net_name(&l.name))),
             WireEndpoint::SheetPin(id) => self
                 .subsheets
                 .iter()
@@ -236,7 +242,8 @@ impl Project {
     /// endpoint `fresh` at the same point. Nothing moves and nothing is deleted. Refuses a
     /// missing junction or wire, a point where fewer than [`MIN_DETACH_BRANCHES`] wire ends
     /// meet, and a wire that does not end at the junction.
-    pub fn with_detached_branch(&self, junction: u64, wire: u64, fresh: u64) -> Result<Project, CommandError> {
+    /// Only the command path supplies `fresh`, reserved by `Session::next_object_id`.
+    fn with_detached_branch(&self, junction: u64, wire: u64, fresh: u64) -> Result<Project, CommandError> {
         let at = self.junctions.get(&junction).copied().ok_or_else(|| CommandError::NotFound("junction does not exist".to_owned()))?;
         let index = self.wires.iter().position(|w| w.ordinal == wire).ok_or_else(|| CommandError::NotFound("wire does not exist".to_owned()))?;
         if self.junction_degree(junction) < MIN_DETACH_BRANCHES {

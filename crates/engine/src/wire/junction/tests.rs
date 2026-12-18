@@ -43,6 +43,45 @@ fn tee() -> (Session, u64, String) {
     (s, junction, branch)
 }
 
+/// A generated midpoint can round onto either endpoint. Only visible legs have a heading.
+#[test]
+fn heading_skips_coincident_bends_from_either_end() {
+    let (s, _, _) = tee();
+    let mut wire = s.project().unwrap().wires()[0].clone();
+    wire.bends = None;
+    let origin = p(0, 0);
+    let offset = Point { x_nm: 1, y_nm: 1_270_000 };
+    let forward = crate::wire::wire_path(&wire, origin, offset);
+    let backward = crate::wire::wire_path(&wire, offset, origin);
+    assert_eq!(Heading::along(forward.into_iter()), Some(Heading::Down));
+    assert_eq!(Heading::along(backward.into_iter().rev()), Some(Heading::Down));
+    assert_eq!(Heading::along([origin; 3].into_iter()), None);
+}
+
+/// Branch rows and the split preview use the same expanded text as the canvas.
+#[test]
+fn branch_and_side_names_resolve_project_variables() {
+    for hierarchical in [false, true] {
+        let (mut s, junction, _) = tee();
+        let y = p(5, -4).y_nm;
+        let x = p(5, -4).x_nm;
+        let (far, expected) = if hierarchical {
+            run(&mut s, crate::hierarchy::ADD_LABEL, json!({"name":"${PROJECTNAME}","direction":"input","x_nm":x,"y_nm":y}));
+            (WireEndpoint::Label(s.project().unwrap().hierarchical_labels()[0].id), "hierarchical label Branches")
+        } else {
+            run(&mut s, net_labels::ADD, json!({"name":"${PROJECTNAME}","style":"local","x_nm":x,"y_nm":y}));
+            (WireEndpoint::NetLabel(s.project().unwrap().net_labels()[0].id), "net label Branches")
+        };
+        let from = WireEndpoint::Junction(junction).inspect();
+        run(&mut s, DRAW_WIRE, json!({"from":from,"to":far.inspect(),"bends":[],"auto_heal":false}));
+        let row = s.project().unwrap().junction_branches(junction).into_iter().find(|row| row.far_end == far).unwrap();
+        assert_eq!(row.far_label, expected);
+        let params = json!({"junction":format!("junction-{junction}"),"wire":row.wire});
+        let preview = s.inspect_junction(&params).unwrap().detach.unwrap();
+        assert_eq!(preview.separates.names, [expected]);
+    }
+}
+
 /// `revision_exact` preserves 64-bit revisions above the IEEE-754 safe integer limit, rejects
 /// non-canonical or out-of-range strings, and refuses a float-rounded revision while accepting
 /// the exact decimal string.
