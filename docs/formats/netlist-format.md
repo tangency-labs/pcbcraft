@@ -315,13 +315,18 @@ pins using component IDs, not designators:
 ]
 ```
 
-This mode checks only the declared pairs, in order, ignoring board IDs and
-placement. It compares exact net display names across boards; an unlisted or
+This mode checks only the declared pairs, in order; the pair check ignores
+board IDs and placement. With `netlist` or `"open"`, the open project still
+follows the file's basis and board, as above: against an accepted (board)
+export, it uses that same board's export and refuses the call when the board
+is not in the open project. To compare accepted exports of twin boards from
+different boards or projects, pass both exports as two `inputs`. It compares exact net display names across boards; an unlisted or
 unconnected pin has no net (`null`). Each board must have unique, nonempty
 net names. List 1 to 16,384 pairs and use each pin at most once per side.
-Unknown pins, more than two inputs, and `report: "full"` are refused. The map
-and each export have an 8 MiB limit, and the report shares the 16 MiB and
-16,384-entry limits. The JSON result has `matches` and `differences`: only
+Unknown pins, more than two inputs, and `report: "full"` are refused. Each
+export has an 8 MiB limit, as does the CLI's map file; over MCP, `pin_map` is
+bounded by its 16,384 pairs and the request size limit. The report shares the
+16 MiB and 16,384-entry limits. The JSON result has `matches` and `differences`: only
 mismatched pairs appear, with `reference_net` and `twin_net` added. Over the
 CLI, exit codes are 0 for agreement, 1 for differences and 2 for refused input.
 
