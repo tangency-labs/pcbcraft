@@ -1,4 +1,6 @@
 //! Authored, board-side probe intent on physical pads and vias, independent of net assignment.
+pub mod choose;
+
 use super::{Board, Pad};
 use crate::{CommandError, Session, schematic::PinNumber};
 use serde::{Deserialize, Serialize};
@@ -80,7 +82,7 @@ impl Flags {
     }
 }
 
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Purpose {
     Assembly,
