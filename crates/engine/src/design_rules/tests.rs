@@ -330,7 +330,7 @@ fn read_only_sessions_inspect_but_do_not_edit_rules() {
     assert!(matches!(reader.apply(CREATE, &params), Err(CommandError::OutOfScope { .. })));
 }
 
-/// Present null scope terms and positional JSON arrays are refused on create, update, parameter
+/// Null scope terms, positional arrays and object kinds are refused on create, update, parameter
 /// checking and native decode without mutating the project or weakening class guards.
 #[test]
 fn explicit_null_selectors_and_positional_arrays_are_refused() {
@@ -357,6 +357,9 @@ fn explicit_null_selectors_and_positional_arrays_are_refused() {
     let mut array_enabled = definition("Positional enabled", "clearance_nm", json!({}), 100_000);
     array_enabled["enabled"] = json!([true, false]);
     bad_definitions.push(array_enabled);
+    let mut object_kind = definition("Object kind", "clearance_nm", json!({}), 100_000);
+    object_kind["kind"] = json!({"clearance_nm":null});
+    bad_definitions.push(object_kind);
 
     for bad in bad_definitions {
         let create_params = json!({"expected_revision":session.revision(),"definition":bad});
@@ -391,6 +394,10 @@ fn explicit_null_selectors_and_positional_arrays_are_refused() {
         mutated["design_rules"]["rules"][0]["scope"] = bad_scope;
         refuse_entry(mutated);
     }
+    let mut bad_kind = entry.clone();
+    bad_kind["design_rules"]["rules"][0]["kind"] = json!({"clearance_nm":null});
+    refuse_entry(bad_kind);
+
     let mut bad_enabled = entry.clone();
     bad_enabled["design_rules"]["rules"][0]["enabled"] = json!([true, false]);
     refuse_entry(bad_enabled);
