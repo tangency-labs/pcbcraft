@@ -545,8 +545,7 @@ mod tests {
     /// A detached field can receive its first input before the root sees a retained draft.
     #[test]
     fn detached_editor_input_blocks_automatic_review() {
-        let mut app = PcbApp::default();
-        app.home = false;
+        let mut app = PcbApp { home: false, ..Default::default() };
         let host = app.views.open_window(app.views.active.id()).unwrap();
         let viewport_id = editor_windows::viewport(host);
         let ctx = egui::Context::default();
