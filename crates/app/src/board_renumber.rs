@@ -151,7 +151,8 @@ impl PcbApp {
             edit.stale = stale;
             self.repaint_editors(ctx);
         }
-        let can_apply = current_preview && !read_only && !self.files.busy() && edit.preview.as_ref().is_some_and(|preview| !preview.changes.is_empty());
+        let can_apply =
+            current_preview && !read_only && !self.files.busy() && edit.preview.as_ref().is_some_and(|preview| !preview.changes.is_empty());
         let scope = edit.scope();
         let mut apply = false;
         let mut cancel = false;
@@ -211,7 +212,10 @@ impl PcbApp {
             self.dialog = Dialog::BoardRenumber(edit);
             return;
         }
-        if apply && can_apply && let Some(preview) = &edit.preview {
+        if apply
+            && can_apply
+            && let Some(preview) = &edit.preview
+        {
             self.run(APPLY_REFERENCE_RENAME, &json!({"board": edit.board.board, "token": preview.token, "expected_revision": edit.source.revision}));
             edit.error = self.message.take();
             self.repaint_editors(ctx);
@@ -237,21 +241,16 @@ fn draw_preview(ui: &mut Ui, preview: &Preview, instance: u64, scope: &str) {
         return;
     }
     ui.add_space(t.space_4);
-    egui::Grid::new(("board_renumber_changes", instance))
-        .num_columns(2)
-        .striped(true)
-        .min_col_width(140.0)
-        .spacing([24.0, 4.0])
-        .show(ui, |ui| {
-            ui.strong("Before");
-            ui.strong("After");
+    egui::Grid::new(("board_renumber_changes", instance)).num_columns(2).striped(true).min_col_width(140.0).spacing([24.0, 4.0]).show(ui, |ui| {
+        ui.strong("Before");
+        ui.strong("After");
+        ui.end_row();
+        for row in &preview.changes {
+            ui.label(&row.before);
+            ui.label(&row.after);
             ui.end_row();
-            for row in &preview.changes {
-                ui.label(&row.before);
-                ui.label(&row.after);
-                ui.end_row();
-            }
-        });
+        }
+    });
     ui.add_space(t.space_8);
     controls::named_collapsing(ui, ("board_renumber_details", instance), "Details", false, None, format!("{scope}:details"), |ui| {
         for (index, row) in preview.changes.iter().enumerate() {
