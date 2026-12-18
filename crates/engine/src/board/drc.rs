@@ -285,7 +285,7 @@ pub enum Kind {
 
 impl Kind {
     /// Every kind in report order.
-    pub const ALL: [Self; 31] = [
+    pub const ALL: [Self; 32] = [
         Self::ZoneNetUnavailable,
         Self::ZoneDisconnected,
         Self::ThermalSpokes,
@@ -312,6 +312,7 @@ impl Kind {
         Self::CourtyardOverlap,
         Self::SilkscreenClearance,
         Self::SilkscreenUnavailable,
+        Self::SolderMaskBridge,
         Self::MaskSliver,
         Self::MaskSliverUnavailable,
         Self::ParallelRun,
@@ -447,7 +448,6 @@ impl Findings {
     /// Retain bounded detail without losing totals; board-level outline findings are reported
     /// once. A finding at or before the page's cursor is counted but never retained.
     fn push(&mut self, violation: Violation) {
-        let Some(violation) = self.waivers.take(violation) else { return };
         if violation.kind == Kind::NoOutline && self.counts.contains_key(&Kind::NoOutline) {
             return;
         }
@@ -458,8 +458,10 @@ impl Findings {
     }
 
     /// Bridges use the component's snapshot-local index so a compact cursor can recover the
-    /// item tie-breaker from that component before streaming the rest of the board.
+    /// item tie-breaker from that component before streaming the rest of the board. A finding
+    /// the board's waivers cover is set aside here, so bridges are waived like other findings.
     fn push_ordered(&mut self, violation: Violation, ordinal: usize) {
+        let Some(violation) = self.waivers.take(violation) else { return };
         let key = (violation.kind, violation.at.x_nm, violation.at.y_nm, violation.items.clone(), ordinal);
         self.fingerprint.add(&violation);
         *self.counts.entry(violation.kind).or_default() += 1;

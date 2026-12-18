@@ -697,9 +697,17 @@ fn bridge_violation(view: BoardView<'_>, intent: &crate::board::via_nets::Member
         at,
         items,
         nets,
+        measure: None,
     }
 }
 
 fn unavailable(reason: &str, at: Point, items: Vec<String>) -> Violation {
-    Violation { kind: Kind::UnsupportedGeometry, message: format!("Solder-mask bridge could not be checked: {reason}"), at, items, nets: Vec::new() }
+    Violation {
+        kind: Kind::UnsupportedGeometry,
+        message: format!("Solder-mask bridge could not be checked: {reason}"),
+        at,
+        items,
+        nets: Vec::new(),
+        measure: None,
+    }
 }

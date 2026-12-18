@@ -30297,6 +30297,7 @@
                   "edge_clearance",
                   "courtyard_overlap",
                   "silkscreen_clearance",
+                  "solder_mask_bridge",
                   "mask_sliver",
                   "parallel_run",
                   "rule_area"

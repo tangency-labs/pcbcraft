@@ -121,6 +121,7 @@ impl Kind {
             Self::ZoneDisconnected
             | Self::ThermalSpokes
             | Self::Short
+            | Self::SolderMaskBridge
             | Self::Clearance
             | Self::TrackWidth
             | Self::ViaDiameter

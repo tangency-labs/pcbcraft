@@ -37,7 +37,8 @@ When several waivers cover a finding, the one that accepted the smallest miss is
 lenient one stays for a worse finding. A finding that names more than 256 objects cannot be
 waived. A
 short or an unconnected via island names all copper of its island, so adding copper there makes it
-count again. Silkscreen clearance reports the first place where a drawing and a mask opening are too
+count again. A solder-mask bridge names every opening and exposed copper item of its merged opening
+in the same way, and like a courtyard overlap it has no measured value, so it is matched by position. Silkscreen clearance reports the first place where a drawing and a mask opening are too
 close, so its value is that of the first place.
 
 ## What cannot be waived
