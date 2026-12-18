@@ -7,7 +7,6 @@ use super::{
     RationalisedVoltageRow, RowProvenance, SpacingTableSet, SteadyStateClearanceRow, SurfaceKind, TableKind, TableLoadError, TableLoadErrorKind,
     TableMetadata, present,
 };
-use crate::board::materials::MaterialGroup;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
@@ -44,8 +43,14 @@ fn parse_object<'de, T: Deserialize<'de>>(text: &'de str) -> serde_json::Result<
     Ok(value)
 }
 
-/// Top-level JSON envelope capturing raw table row slices so syntax or type errors inside
-/// any row report the exact table family and zero-based input row index.
+/// Probe only the version; future versions may replace any other field.
+#[derive(Deserialize)]
+struct Header {
+    format: String,
+}
+
+/// Malformed JSON fails during header or raw envelope parsing with `Syntax` and a
+/// parser location. Only valid JSON reaches typed decoding with family and row index.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawEnvelope<'a> {
@@ -98,8 +103,9 @@ pub(super) fn load_bytes(bytes: &[u8]) -> Result<LoadedSpacingTableSet, TableLoa
     }
     let text = std::str::from_utf8(bytes)
         .map_err(|error| TableLoadError::top(TableLoadErrorKind::Syntax, format!("spacing table is not valid UTF-8: {error}")))?;
+    let header: Header = parse_object(text).map_err(|error| TableLoadError::top(TableLoadErrorKind::Syntax, error.to_string()))?;
+    validate_format(&header.format)?;
     let envelope: RawEnvelope<'_> = parse_object(text).map_err(|error| TableLoadError::top(TableLoadErrorKind::Syntax, error.to_string()))?;
-    validate_format(&envelope.format)?;
     let metadata: TableMetadata = parse_object(envelope.metadata.get())
         .map_err(|error| TableLoadError::top(TableLoadErrorKind::Syntax, format!("invalid spacing table metadata: {error}")))?;
 
@@ -224,6 +230,12 @@ fn validate_metadata(metadata: &TableMetadata) -> Result<(), TableLoadError> {
     metadata.source.validate().map_err(|message| TableLoadError::top(TableLoadErrorKind::InvalidMetadata, message))
 }
 
+/// Sparse grids may have no intermediate keys. With at most 512 rows a full scan
+/// costs at most 130,816 pairs, with no need to interpolate missing values.
+fn ordered_pairs<T>(rows: &[T]) -> impl Iterator<Item = (&T, &T)> {
+    rows.iter().enumerate().flat_map(move |(i, curr)| rows[..i].iter().map(move |prev| (prev, curr)))
+}
+
 /// Validate `rated_impulse` rows for bounds, provenance, uniqueness, and monotonicity across
 /// both supply voltage and overvoltage category.
 fn validate_rated_impulse(rows: Vec<RatedImpulseRow>) -> Result<Vec<RatedImpulseRow>, TableLoadError> {
@@ -287,17 +299,17 @@ fn validate_rated_impulse(rows: Vec<RatedImpulseRow>) -> Result<Vec<RatedImpulse
         }
     }
 
-    let mut by_voltage: Vec<&IndexedRow<RatedImpulseRow>> = indexed.iter().collect();
-    by_voltage.sort_by_key(|item| (item.row.max_line_to_neutral_rms_v, item.row.overvoltage_category, item.index));
-    for pair in by_voltage.windows(2) {
-        let (prev, curr) = (pair[0], pair[1]);
-        if prev.row.max_line_to_neutral_rms_v == curr.row.max_line_to_neutral_rms_v && curr.row.rated_impulse_v < prev.row.rated_impulse_v {
+    for (prev, curr) in ordered_pairs(&indexed) {
+        if prev.row.overvoltage_category < curr.row.overvoltage_category
+            && prev.row.max_line_to_neutral_rms_v <= curr.row.max_line_to_neutral_rms_v
+            && curr.row.rated_impulse_v < prev.row.rated_impulse_v
+        {
             return Err(monotonicity_error(
                 table,
                 curr,
                 prev,
                 format!(
-                    "rated_impulse_v {} V for OVC {} drops below {} V for lower OVC {} at {} V",
+                    "rated_impulse_v {} V for OVC {} drops below {} V for lower OVC {} at or below {} V",
                     curr.row.rated_impulse_v,
                     curr.row.overvoltage_category.name(),
                     prev.row.rated_impulse_v,
@@ -395,11 +407,10 @@ fn validate_impulse_order(rows: &mut [&IndexedRow<ImpulseClearanceRow>]) -> Resu
         }
     }
 
-    rows.sort_by_key(|item| (item.row.field_condition, item.row.rated_impulse_v, item.row.pollution_degree, item.row.clearance_nm));
-    for pair in rows.windows(2) {
-        let (prev, curr) = (pair[0], pair[1]);
+    for (&prev, &curr) in ordered_pairs(rows) {
         if prev.row.field_condition == curr.row.field_condition
-            && prev.row.rated_impulse_v == curr.row.rated_impulse_v
+            && prev.row.pollution_degree < curr.row.pollution_degree
+            && prev.row.rated_impulse_v <= curr.row.rated_impulse_v
             && curr.row.clearance_nm < prev.row.clearance_nm
         {
             return Err(monotonicity_error(
@@ -496,26 +507,34 @@ fn validate_rationalised_voltages(rows: Vec<RationalisedVoltageRow>) -> Result<V
     indexed.sort_by_key(|item| (item.row.system, item.row.nominal_rms_v, item.row.nominal_line_to_neutral_v, item.index));
     for pair in indexed.windows(2) {
         let (prev, curr) = (&pair[0], &pair[1]);
-        if prev.row.system == curr.row.system {
-            if prev.row.nominal_rms_v == curr.row.nominal_rms_v && prev.row.nominal_line_to_neutral_v == curr.row.nominal_line_to_neutral_v {
-                return Err(duplicate_key_error(
-                    table,
-                    curr,
-                    prev,
-                    format!("system={}, nominal_rms_v={}", curr.row.system.name(), curr.row.nominal_rms_v),
-                ));
-            }
-            if curr.row.rationalised_line_to_line_v < prev.row.rationalised_line_to_line_v {
-                return Err(monotonicity_error(
-                    table,
-                    curr,
-                    prev,
-                    format!(
-                        "rationalised_line_to_line_v {} V at nominal {} V drops below {} V at nominal {} V",
-                        curr.row.rationalised_line_to_line_v, curr.row.nominal_rms_v, prev.row.rationalised_line_to_line_v, prev.row.nominal_rms_v
-                    ),
-                ));
-            }
+        if prev.row.system == curr.row.system
+            && prev.row.nominal_rms_v == curr.row.nominal_rms_v
+            && prev.row.nominal_line_to_neutral_v == curr.row.nominal_line_to_neutral_v
+        {
+            return Err(duplicate_key_error(
+                table,
+                curr,
+                prev,
+                format!("system={}, nominal_rms_v={}", curr.row.system.name(), curr.row.nominal_rms_v),
+            ));
+        }
+    }
+
+    // Canonical order includes neutral, but RMS comparisons must not use it as a tie-break.
+    for (prev, curr) in ordered_pairs(&indexed) {
+        if prev.row.system == curr.row.system
+            && prev.row.nominal_rms_v < curr.row.nominal_rms_v
+            && curr.row.rationalised_line_to_line_v < prev.row.rationalised_line_to_line_v
+        {
+            return Err(monotonicity_error(
+                table,
+                curr,
+                prev,
+                format!(
+                    "rationalised_line_to_line_v {} V at nominal {} V drops below {} V at nominal {} V",
+                    curr.row.rationalised_line_to_line_v, curr.row.nominal_rms_v, prev.row.rationalised_line_to_line_v, prev.row.nominal_rms_v
+                ),
+            ));
         }
     }
 
@@ -537,10 +556,12 @@ fn validate_rationalised_voltages(rows: Vec<RationalisedVoltageRow>) -> Result<V
     }
 
     // Nominal RMS applies even when only one of the rows specifies line-to-neutral.
-    let earth_by_rms: Vec<_> = indexed.iter().filter_map(|item| Some((item, item.row.rationalised_line_to_earth_v?))).collect();
-    for pair in earth_by_rms.windows(2) {
-        let ((prev, prev_earth), (curr, curr_earth)) = (pair[0], pair[1]);
-        if prev.row.system == curr.row.system && curr_earth < prev_earth {
+    for (prev, curr) in ordered_pairs(&indexed) {
+        if prev.row.system == curr.row.system
+            && prev.row.nominal_rms_v < curr.row.nominal_rms_v
+            && let (Some(prev_earth), Some(curr_earth)) = (prev.row.rationalised_line_to_earth_v, curr.row.rationalised_line_to_earth_v)
+            && curr_earth < prev_earth
+        {
             return Err(monotonicity_error(
                 table,
                 curr,
@@ -652,55 +673,20 @@ fn validate_creepage(rows: Vec<CreepageRow>) -> Result<Vec<CreepageRow>, TableLo
         }
     }
 
-    let mut by_pd: Vec<&IndexedRow<CreepageRow>> = indexed.iter().collect();
-    by_pd.sort_by_key(|item| (item.row.surface, item.row.rms_v, item.row.pollution_degree, item.index));
-    // A material-independent row applies to every group, not a separate fifth group.
-    for group in [MaterialGroup::One, MaterialGroup::Two, MaterialGroup::ThreeA, MaterialGroup::ThreeB] {
-        let mut previous = None::<&IndexedRow<CreepageRow>>;
-        for curr in by_pd.iter().copied().filter(|item| item.row.material_group.is_none_or(|value| value == group)) {
-            if let Some(prev) = previous
-                && prev.row.surface == curr.row.surface
-                && prev.row.rms_v == curr.row.rms_v
-                && curr.row.creepage_nm < prev.row.creepage_nm
-            {
-                return Err(monotonicity_error(
-                    table,
-                    curr,
-                    prev,
-                    format!(
-                        "creepage_nm {} nm for {} drops below {} nm for lower pollution degree {}",
-                        curr.row.creepage_nm,
-                        curr.row.pollution_degree.name(),
-                        prev.row.creepage_nm,
-                        prev.row.pollution_degree.name()
-                    ),
-                ));
-            }
-            previous = Some(curr);
-        }
-    }
-
-    let mut by_group: Vec<&IndexedRow<CreepageRow>> = indexed.iter().collect();
-    by_group.sort_by_key(|item| (item.row.surface, item.row.pollution_degree, item.row.rms_v, item.row.material_group, item.index));
-    for pair in by_group.windows(2) {
-        let (prev, curr) = (pair[0], pair[1]);
+    // Canonical order already puts lower pollution degrees first. An omitted
+    // material group applies to every group, so it overlaps either endpoint.
+    for (prev, curr) in ordered_pairs(&indexed) {
+        let groups = prev.row.material_group.zip(curr.row.material_group);
         if prev.row.surface == curr.row.surface
-            && prev.row.pollution_degree == curr.row.pollution_degree
-            && prev.row.rms_v == curr.row.rms_v
-            && let (Some(prev_group), Some(curr_group)) = (prev.row.material_group, curr.row.material_group)
+            && prev.row.rms_v <= curr.row.rms_v
+            && groups.is_none_or(|(lower, higher)| lower <= higher)
             && curr.row.creepage_nm < prev.row.creepage_nm
         {
             return Err(monotonicity_error(
                 table,
                 curr,
                 prev,
-                format!(
-                    "creepage_nm {} nm for material group {} drops below {} nm for higher-CTI group {}",
-                    curr.row.creepage_nm,
-                    curr_group.name(),
-                    prev.row.creepage_nm,
-                    prev_group.name()
-                ),
+                format!("creepage_nm {} nm drops below {} nm at lower or equal input severity", curr.row.creepage_nm, prev.row.creepage_nm),
             ));
         }
     }

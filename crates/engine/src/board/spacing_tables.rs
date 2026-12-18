@@ -551,13 +551,16 @@ impl LoadedSpacingTableSet {
         TableKind::ALL.into_iter().filter(|kind| !self.has_table(*kind)).collect()
     }
 
-    /// Encode this canonicalized spacing table set as deterministic pretty JSON with a trailing newline.
+    /// Prefer pretty JSON, falling back to the validated compact encoding to fit the byte limit.
+    /// Append a newline only when there is room.
     pub fn encode(&self) -> Result<Vec<u8>, TableLoadError> {
         let mut bytes =
             serde_json::to_vec_pretty(&self.table_set).map_err(|error| TableLoadError::top(TableLoadErrorKind::Syntax, error.to_string()))?;
-        bytes.push(b'\n');
         if bytes.len() > MAX_TABLE_BYTES {
-            return Err(TableLoadError::top(TableLoadErrorKind::SizeLimitExceeded, "spacing table exceeds 1 MiB"));
+            bytes = serde_json::to_vec(&self.table_set).map_err(|error| TableLoadError::top(TableLoadErrorKind::Syntax, error.to_string()))?;
+        }
+        if bytes.len() < MAX_TABLE_BYTES {
+            bytes.push(b'\n');
         }
         Ok(bytes)
     }

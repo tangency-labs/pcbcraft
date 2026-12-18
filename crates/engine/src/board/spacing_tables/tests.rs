@@ -298,8 +298,62 @@ fn partial_table_set_reports_absent_table_families() {
     assert!(err.to_string().contains("synthetic-spacing-demo-v1"));
 }
 
-/// Syntax, type, float-token, unknown-field, null, singleton-enum and duplicate-key corruptions
-/// inside any row fail loading with the offending table, row index and `row_ref` named.
+#[test]
+fn compact_encoding_at_byte_limit_round_trips_without_newline() {
+    let mut set = synthetic_table_set();
+    set.altitude_factors.clear();
+    set.rated_impulse.clear();
+    let clause = "🧪".repeat(80);
+    for i in 1..=512 {
+        let mut provenance = prov(&clause, &format!("synthetic-{i}"));
+        provenance.note = Some("x".to_owned());
+        set.altitude_factors.push(AltitudeFactorRow { altitude_m: i, factor_ppm: 1_111_111, provenance: provenance.clone() });
+        set.rated_impulse.push(RatedImpulseRow {
+            max_line_to_neutral_rms_v: i,
+            overvoltage_category: OvervoltageCategory::One,
+            rated_impulse_v: 999,
+            provenance,
+        });
+    }
+    let mut remaining = MAX_TABLE_BYTES - serde_json::to_vec(&set).unwrap().len();
+    let altitude = set.altitude_factors.iter_mut().map(|row| &mut row.provenance);
+    let impulse = set.rated_impulse.iter_mut().map(|row| &mut row.provenance);
+    for provenance in altitude.chain(impulse) {
+        let extra = remaining.min(784);
+        provenance.note = Some("🧪".repeat(extra / 4) + &"x".repeat(1 + extra % 4));
+        remaining -= extra;
+    }
+    let compact = serde_json::to_vec(&set).unwrap();
+    assert_eq!(compact.len(), MAX_TABLE_BYTES);
+    let loaded = LoadedSpacingTableSet::load_bytes(&compact).unwrap();
+    let encoded = loaded.encode().unwrap();
+    assert_eq!(encoded.len(), MAX_TABLE_BYTES);
+    assert_eq!(encoded.last(), Some(&b'}'));
+    assert_eq!(LoadedSpacingTableSet::load_bytes(&encoded).unwrap().encode().unwrap(), encoded);
+}
+
+#[test]
+fn format_precedes_version_specific_fields() {
+    let future = br#"{"new_field":true,"format":"pcbcraft-spacing-table/2"}"#;
+    let err = LoadedSpacingTableSet::load_bytes(future).unwrap_err();
+    assert_eq!(err.kind, TableLoadErrorKind::UnsupportedFormat);
+    let mut current = synthetic_json();
+    current["new_field"] = json!(true);
+    let err = LoadedSpacingTableSet::load_bytes(&serde_json::to_vec(&current).unwrap()).unwrap_err();
+    assert_eq!(err.kind, TableLoadErrorKind::Syntax);
+}
+
+#[test]
+fn malformed_row_json_has_parser_location_not_row_identity() {
+    let malformed = br#"{"format":"pcbcraft-spacing-table/1","metadata":{},"altitude_factors":[{"altitude_m":1,}]}"#;
+    let err = LoadedSpacingTableSet::load_bytes(malformed).unwrap_err();
+    assert_eq!(err.kind, TableLoadErrorKind::Syntax);
+    assert_eq!((err.table, err.row_index), (None, None));
+    assert!(err.to_string().contains("line 1 column"));
+}
+
+/// Syntactically valid JSON with a row decoding error identifies the table and
+/// row index, plus `row_ref` when recoverable.
 #[test]
 fn json_corrupted_rows_name_table_index_and_row_ref() {
     // String where integer clearance_nm is expected at row index 2.
@@ -447,6 +501,59 @@ fn general_impulse_rows_overlap_both_surfaces_but_distinct_surfaces_are_independ
                 LoadedSpacingTableSet::from_table_set(set).unwrap();
             }
         }
+    }
+}
+
+#[test]
+fn sparse_rows_cannot_drop_when_multiple_inputs_increase() {
+    let mut rated = synthetic_table_set();
+    rated.rated_impulse.drain(1..3);
+    rated.rated_impulse[1].rated_impulse_v = 500;
+    let err = LoadedSpacingTableSet::from_table_set(rated).unwrap_err();
+    assert_eq!(err.row_ref.as_deref(), Some("SYN-RI-4"));
+
+    let mut impulse = synthetic_table_set();
+    impulse.impulse_clearance.truncate(4);
+    impulse.impulse_clearance.drain(1..3);
+    impulse.impulse_clearance[1].surface = Some(SurfaceKind::Other);
+    impulse.impulse_clearance[1].clearance_nm = 101_000;
+    let err = LoadedSpacingTableSet::from_table_set(impulse).unwrap_err();
+    assert_eq!(err.row_ref.as_deref(), Some("SYN-IC-4"));
+
+    let mut set = synthetic_table_set();
+    set.creepage.truncate(3);
+    set.creepage.remove(1);
+    set.creepage[1].creepage_nm = 123_456;
+    set.creepage[1].material_group = Some(MaterialGroup::Two);
+    for group in [None, Some(MaterialGroup::One)] {
+        set.creepage[0].material_group = group;
+        let err = LoadedSpacingTableSet::from_table_set(set.clone()).unwrap_err();
+        assert_eq!(err.row_ref.as_deref(), Some("SYN-CR-3"));
+    }
+    // Opposing changes in severity are incomparable.
+    set.creepage[0].material_group = Some(MaterialGroup::ThreeA);
+    LoadedSpacingTableSet::from_table_set(set).unwrap();
+}
+
+#[test]
+fn rms_ties_are_unordered_but_both_rows_constrain_higher_bands() {
+    for missing in [0, 1] {
+        let mut set = synthetic_table_set();
+        set.rationalised_voltages[0].nominal_rms_v = 370;
+        set.rationalised_voltages[missing].nominal_line_to_neutral_v = None;
+        LoadedSpacingTableSet::from_table_set(set.clone()).unwrap();
+        let mut higher = set.rationalised_voltages[1].clone();
+        higher.nominal_rms_v = 450;
+        higher.nominal_line_to_neutral_v = None;
+        higher.provenance = prov("S.3", "SYN-RV-4");
+        higher.rationalised_line_to_line_v = 350;
+        set.rationalised_voltages.push(higher);
+        let err = LoadedSpacingTableSet::from_table_set(set.clone()).unwrap_err();
+        assert!(err.to_string().contains("rationalised_line_to_line_v"));
+        set.rationalised_voltages[3].rationalised_line_to_line_v = 400;
+        set.rationalised_voltages[3].rationalised_line_to_earth_v = Some(210);
+        let err = LoadedSpacingTableSet::from_table_set(set).unwrap_err();
+        assert!(err.to_string().contains("rationalised_line_to_earth_v"));
     }
 }
 

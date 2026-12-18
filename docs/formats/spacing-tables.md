@@ -36,7 +36,9 @@ A spacing table document is a UTF-8 JSON object with:
      and optional `surface` (`"printed_wiring"` or `"other"`).
   3. `rationalised_voltages` — rationalised line-to-line (`rationalised_line_to_line_v`) and optional
      line-to-earth (`rationalised_line_to_earth_v`) voltages by supply `system`, `nominal_rms_v`, and
-     optional `nominal_line_to_neutral_v`.
+     optional `nominal_line_to_neutral_v`. The case-sensitive `system` values are
+     `single_phase_two_wire`, `single_phase_three_wire`, `three_phase_three_wire`,
+     `three_phase_four_wire`, and `dc` (not `DC`).
   4. `creepage` — minimum creepage distance (`creepage_nm`) by `rms_v`, `pollution_degree`,
      `surface`, and optional `material_group` (`"I"`, `"II"`, `"IIIa"`, `"IIIb"`; required for `"other"`
      surfaces and consistent within each `(surface, pollution_degree)` pair).
@@ -68,6 +70,11 @@ Every row carries a required `provenance` object:
 
 ## Validation, canonicalization and checksum
 
+The loader reads `format` before applying the strict version-specific schema. An unknown
+version returns `UnsupportedFormat` even if it adds new fields. Malformed JSON returns
+`Syntax` with a parser location, not a table or row index. For valid JSON that fails row
+decoding, `CorruptedRow` identifies the family and zero-based input index.
+
 Loading a table set rejects:
 
 - Unknown fields, explicit `null` values on optional fields, singleton enum maps, float tokens for
@@ -77,19 +84,27 @@ Loading a table set rejects:
 - Monotonicity and cross-column violations:
   - Distances, impulse voltages, rationalised voltages, and altitude factors must be non-decreasing
     as voltage, altitude, overvoltage category, pollution degree, or material-group severity increases.
+    Compare even sparse pairs where several inputs increase together and none decrease:
+    voltage and category for rated impulse, voltage and pollution degree within a field condition
+    for impulse clearance, and voltage, pollution degree and material severity within a surface
+    for creepage. Omitted material groups apply to every group. Equal inputs alone do not
+    order general and surface-specific clearances.
   - At matching voltage and pollution degree, `homogeneous` air clearance must not exceed
     `inhomogeneous` air clearance. For impulse clearance, rows without `surface` participate
     in voltage, pollution and field comparisons for both surfaces. Two different explicit
     surfaces are not compared with each other.
-  - Within each supply system, compare supplied line-to-earth values in nominal RMS order,
-    including rows without line-to-neutral voltage. Where line-to-neutral voltage is supplied,
-    also check line-to-earth values in line-to-neutral order.
+  - Within each supply system, compare line-to-line and supplied line-to-earth values only
+    across strictly increasing nominal RMS voltages, regardless of neutral presence. Equal-RMS
+    rows are unordered for these checks; each still constrains all higher RMS bands. Where both
+    rows supply line-to-neutral voltage, independently check earth values in line-to-neutral order.
   - In `rationalised_voltages`, `nominal_line_to_neutral_v <= nominal_rms_v` and
     `rationalised_line_to_earth_v <= rationalised_line_to_line_v`.
 
 Every valid table set is sorted into canonical key order and hashed with SHA-256 over its compact
 canonical JSON encoding. The resulting 64-character lowercase hex digest is invariant to input row
 ordering and changes if any value, metadata field, or provenance field is modified.
+`encode()` prefers pretty JSON but uses compact JSON when indentation would exceed 1 MiB.
+It appends a newline only if the result still fits.
 
 ## Missing tables
 
