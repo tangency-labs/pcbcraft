@@ -126,12 +126,7 @@ impl BoardAssembly {
         bindings: &BTreeMap<String, Binding>,
         fixed: &[AssemblyPart<'_>],
     ) -> Result<Self, AssemblyError> {
-        if board.profile_drawings().is_ok_and(|drawings| drawings.is_empty()) {
-            return Err(AssemblyError::NoOutline);
-        }
-        let Some(thickness_nm) = board.setup().and_then(|setup| setup.stackup().finished_thickness_nm) else {
-            return Err(AssemblyError::NoFinishedThickness);
-        };
+        let thickness_nm = exportable_thickness(board)?;
         let mut placed = Vec::new();
         let mut unbound = Vec::new();
         for footprint in board.footprints() {
@@ -173,6 +168,19 @@ impl BoardAssembly {
         let step = write_step_assembly(name, &parts, &occurrences)?;
         Ok(Self { target: solid.target, thickness_nm, components, unbound, step })
     }
+}
+
+/// The finished thickness of a board that can be exported as an assembly, checked before any
+/// model is read: the board must have a Board Outline drawing and a declared finished thickness.
+///
+/// # Errors
+///
+/// [`AssemblyError::NoOutline`], then [`AssemblyError::NoFinishedThickness`].
+pub fn exportable_thickness(board: BoardView<'_>) -> Result<i64, AssemblyError> {
+    if board.profile_drawings().is_ok_and(|drawings| drawings.is_empty()) {
+        return Err(AssemblyError::NoOutline);
+    }
+    board.setup().and_then(|setup| setup.stackup().finished_thickness_nm).ok_or(AssemblyError::NoFinishedThickness)
 }
 
 /// The occurrence name of each `(footprint ID, reference designator)`, in the order given: the
@@ -227,7 +235,7 @@ pub fn component_pose(position: Point, rotation: u16, bottom: bool, thickness_nm
 
 /// `outer · inner`: `inner` first, then `outer`. The translation is rounded once to the nearest
 /// nanometre.
-fn compose(outer: &Transform, inner: &Transform) -> Transform {
+pub fn compose(outer: &Transform, inner: &Transform) -> Transform {
     let apply = |v: [f64; 3]| -> [f64; 3] {
         let [x, y, z] = outer.axes;
         [0, 1, 2].map(|i| v[0] * x[i] + v[1] * y[i] + v[2] * z[i])

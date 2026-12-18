@@ -132,6 +132,8 @@ mod render_workspace;
 mod schematic_pdf_export;
 #[cfg(not(target_arch = "wasm32"))]
 pub use render_workspace::snapshot as board_snapshot;
+#[cfg(not(target_arch = "wasm32"))]
+pub use render_workspace::step_export;
 mod replace_text;
 mod requirement_input;
 mod ribbon;

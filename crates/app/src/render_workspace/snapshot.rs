@@ -240,7 +240,7 @@ pub struct Snapshot {
 /// (the one the desktop 3D view draws) is reused; otherwise the same calculation the desktop's
 /// fill job runs is made here, synchronously, without saving anything. Removed pours stay
 /// removed, as on the desktop.
-fn current_fill(board: BoardView<'_>) -> (Option<Arc<Fill>>, Pours) {
+pub(super) fn current_fill(board: BoardView<'_>) -> (Option<Arc<Fill>>, Pours) {
     if board.zones().is_empty() {
         return (None, Pours::None);
     }
