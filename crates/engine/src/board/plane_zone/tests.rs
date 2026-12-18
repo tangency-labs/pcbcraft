@@ -954,10 +954,8 @@ fn tied_plane_persists_in_board_format_95_and_reverts_when_broken() {
 
     // Coexists with format-94 readable text under format 95, and reverts to 94 when the tie breaks.
     let mut readable_tied = (*s.snapshot().unwrap()).clone();
-    std::sync::Arc::make_mut(&mut readable_tied.board).silkscreen = Some(crate::board::silkscreen::Settings {
-        text_readability: crate::board::silkscreen::TextReadability::BottomOrRight,
-        ..Default::default()
-    });
+    std::sync::Arc::make_mut(&mut readable_tied.board).silkscreen =
+        Some(crate::board::silkscreen::Settings { text_readability: crate::board::silkscreen::TextReadability::BottomOrRight, ..Default::default() });
     let readable_tied_docs = encode_documents(std::sync::Arc::new(readable_tied)).unwrap();
     assert_eq!(format_of(&readable_tied_docs), TIED_PLANE_BOARD_FORMAT);
     assert!(
