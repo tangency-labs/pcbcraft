@@ -40,7 +40,7 @@ fn nm_json(value: f64) -> Value {
 /// would overlap itself.
 pub(crate) fn check_integer_radius(width_nm: i64, radius_nm: i64) -> Result<(), CommandError> {
     if 2 * i128::from(radius_nm) < i128::from(width_nm) {
-        let min_radius_nm = width_nm.div_ceil(2);
+        let min_radius_nm = ((i128::from(width_nm) + 1) / 2) as i64;
         return Err(CommandError::RadiusTooSmall {
             message: format!(
                 "Radius route blocked: requested radius {radius_nm} nm is less than half the {width_nm} nm track width; use at least {min_radius_nm} nm."

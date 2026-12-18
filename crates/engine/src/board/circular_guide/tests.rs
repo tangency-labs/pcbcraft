@@ -571,6 +571,7 @@ fn circular_prefix_does_not_authorize_mid_sweep_rejoins() {
 fn circular_guide_blocks_radius_smaller_than_half_width() {
     let mut s = fixture::session().unwrap();
     let view = s.project().unwrap().boards().next().unwrap();
+    let board = view.target.board;
     let graphic = circles(view).into_iter().find(|c| !c.physical_hole).unwrap();
     let layer = view
         .layers()
@@ -585,7 +586,7 @@ fn circular_guide_blocks_radius_smaller_than_half_width() {
     for dry_run in [true, false] {
         for clockwise in [None, Some(true), Some(false)] {
             let mut req = json!({
-                "board": view.target.board,
+                "board": board,
                 "expected_revision": revision,
                 "guide": graphic.address,
                 "layer": layer,
