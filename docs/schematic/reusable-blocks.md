@@ -57,7 +57,8 @@ and package choice.
 - If a component's assigned footprint or a retained part variant references a
   project-owned packaged asset (`storage: "packaged"`), capture refuses the
   entire sheet subtree or selection rather than saving an incomplete block.
-  You can still save a selection that excludes that component. This restriction
+  Decoding also rejects packaged references, even when a STEP file's bytes
+  are absent. You can still save a selection that excludes that component. This restriction
   applies only to blocks; ordinary Copy, Cut and Paste are unchanged.
 - Capture removes body model `source_path` values from assigned footprints and
   selected part variants. Models with a library-relative asset keep that asset
@@ -68,6 +69,8 @@ and package choice.
   these same omissions gives an exact match. Other differences are conflicts.
 - Copied child sheets keep their page settings, sheet parameters, graphical
   buses and bus entries. Even a sheet containing only a bus can be saved.
+  Graphical buses and entries directly on the document root are rejected
+  when opening a block; save the sheet to include them inside a child.
   A selection keeps its source sheet's page and sheet parameters even when
   it includes a child symbol but no exposed port. An empty parameter map means
   the sheet used its defaults. Insertion never replaces the parent's settings.
@@ -152,6 +155,11 @@ allocating IDs or modifying project state:
   the two actual sheet contexts. For example, a global `${TITLE}` with title
   `P${#}` on page 1 can join `P1` on page 2 when the destination title is
   literally `P1`. It does not evaluate the old title on the new page.
+- Preview and insertion refuse a placement if contact with destination wiring
+  merges otherwise separate copied nets. For example, two local markers
+  placed on the same existing wire would short their terminals despite having
+  distinct suffixes. Move the block clear of the wire. Intended connections by
+  global or power name still apply.
 - An automatic rename must not connect a copied global or power terminal to
   an unrelated existing net. If a child `Filter` uses `${TITLE}` as a global,
   renaming it `Filter copy 1` is refused when that would join a host global

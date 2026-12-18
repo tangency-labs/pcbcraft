@@ -563,9 +563,8 @@ fn read_only_session_allows_block_capture_and_refuses_insert() {
     }
 }
 
-/// Capturing only one placed unit of a multi-unit part is refused without mutating state.
-#[test]
-fn capture_rejects_partial_multi_unit_part() {
+/// Place both amplifier units with bare shared supplies 3 and 4.
+fn dual_amplifier_source() -> Session {
     let mut session = Session::default();
     session.apply("project.new", &json!({"name":"Multi-unit source"})).unwrap();
     let symbol = include_str!("../../../../../examples/native-parts/symbols/dual-amplifier.json");
@@ -588,7 +587,65 @@ fn capture_rejects_partial_multi_unit_part() {
     let first = session.project().unwrap().symbols()[0].clone();
     apply(&mut session, crate::PLACE_UNIT, json!({"component":first.component_id(),"unit":"b","x_nm":25_400_000,"y_nm":0}));
 
+    session
+}
+
+/// Contacting one appearance of a shared pin connects both units, but not a different pin.
+#[test]
+fn bare_shared_supply_is_one_copied_terminal() {
+    let mut source = dual_amplifier_source();
+    let root = source.project().unwrap().sheet_target();
+    let text = capture_wired_selection(&mut source, root);
+    for bridge in [false, true] {
+        let mut target = bus_context("");
+        let gnd = target.libraries.latest_symbol("power", "gnd").unwrap();
+        for y in [0, 10_160_000].into_iter().take(if bridge { 2 } else { 1 }) {
+            apply(
+                &mut target,
+                crate::PLACE_SYMBOL,
+                json!({
+                    "library":"power","definition":"gnd","definition_revision":gnd.revision(),
+                    "definition_digest":crate::library::sources::symbol_digest(&gnd).unwrap(),"value":"GND","x_nm":0,"y_nm":y
+                }),
+            );
+        }
+        let before = target.snapshot().unwrap();
+        let contact = before.symbols()[0].pins()[0];
+        let mut params = json!({"text":text,"x_nm":contact.x_nm,"y_nm":contact.y_nm+5_080_000,"expected_revision":target.revision()});
+        for dry_run in [true, false] {
+            params["dry_run"] = json!(dry_run);
+            let result = target.execute(INSERT, &params);
+            if bridge {
+                assert!(matches!(result, Err(CommandError::InvalidParams(reason)) if reason.contains("merge copied electrical groups")));
+            } else {
+                result.unwrap();
+            }
+            if dry_run || bridge {
+                assert!(Arc::ptr_eq(&before, &target.snapshot().unwrap()));
+            }
+        }
+        if !bridge {
+            let docs = crate::persistence::encode_documents(target.snapshot().unwrap()).unwrap();
+            let reopened = crate::persistence::decode_documents(&docs).unwrap();
+            let graph = reopened.electrical_connectivity();
+            let ground = graph.net_index_for(reopened.symbols()[0].terminals()[0]).unwrap();
+            assert_eq!(reopened.symbols().len(), 3);
+            for unit in &reopened.symbols()[1..] {
+                let supply = unit.terminals().into_iter().find(|pin| pin.number() == "3").unwrap();
+                assert_eq!(graph.net_index_for(supply).unwrap(), ground);
+            }
+            target.apply("edit.undo", &Value::Null).unwrap();
+            assert_eq!(target.project().unwrap().symbols().len(), 1);
+        }
+    }
+}
+
+/// Capturing only one placed unit of a multi-unit part is refused without mutating state.
+#[test]
+fn capture_rejects_partial_multi_unit_part() {
+    let mut session = dual_amplifier_source();
     let before = session.snapshot().unwrap();
+    let first = &before.symbols()[0];
     let revision = session.revision();
     let history = (session.undo.len(), session.redo.len());
     let params = json!({"name":"Partial package","items":{"symbols":[first.id()],"wires":[]},"expected_revision":revision});
@@ -1153,6 +1210,44 @@ fn capture_wired_selection(source: &mut Session, sheet: SheetTarget) -> String {
                  "net_labels":view.net_labels().iter().map(|l| l.object_id()).collect::<Vec<_>>()}
     });
     source.execute(CAPTURE, &capture).unwrap()["block"].as_str().unwrap().to_owned()
+}
+
+/// Distinct names do not prevent a host wire from shorting two remapped terminals.
+#[test]
+fn flat_block_refuses_a_host_wire_bridge_but_inserts_clear_of_it() {
+    let mut source = bus_context("");
+    let sheet = source.project().unwrap().sheet_target();
+    wired_marker(&mut source, sheet, 0, "A", "local");
+    wired_marker(&mut source, sheet, 24 * GRID_NM, "B", "local");
+    let text = capture_wired_selection(&mut source, sheet);
+    let mut target = bus_context("");
+    for x in [-12, 36] {
+        apply(&mut target, net_labels::ADD, json!({"name":"HOST","style":"local","x_nm":x*GRID_NM,"y_nm":-8*GRID_NM}));
+    }
+    let host = target.snapshot().unwrap();
+    let end = |i: usize| WireEndpoint::NetLabel(host.net_labels()[i].id);
+    connect(&mut target, host.sheet_target(), end(0), end(1));
+    let before = target.snapshot().unwrap();
+    let revision = target.revision();
+    for dry_run in [true, false] {
+        let params = json!({"text":text,"x_nm":0,"y_nm":0,"expected_revision":revision,"dry_run":dry_run});
+        let err = target.execute(INSERT, &params).unwrap_err();
+        assert!(matches!(&err, CommandError::InvalidParams(reason) if reason.contains("merge copied electrical groups")), "{err:?}");
+        assert!(Arc::ptr_eq(&before, &target.snapshot().unwrap()));
+        assert_eq!(target.revision(), revision);
+    }
+    for dry_run in [true, false] {
+        let params = json!({"text":text,"x_nm":0,"y_nm":40*GRID_NM,"expected_revision":revision,"dry_run":dry_run});
+        target.execute(INSERT, &params).unwrap();
+    }
+    let docs = crate::persistence::encode_documents(target.snapshot().unwrap()).unwrap();
+    let reopened = crate::persistence::decode_documents(&docs).unwrap();
+    let graph = reopened.electrical_connectivity();
+    let net = |i: usize| graph.net_index_for(reopened.symbols()[i].terminals()[1]).unwrap();
+    assert_ne!(net(0), net(1));
+    target.apply("edit.undo", &Value::Null).unwrap();
+    assert!(target.project().unwrap().symbols().is_empty());
+    assert_eq!(target.project().unwrap().wires().len(), 1);
 }
 
 /// On page two, a root local must not switch between its two global anchors.
@@ -2890,6 +2985,19 @@ fn bus_only_and_mixed_block_sheets_keep_drawings_and_page_context() {
     apply(&mut source, "sheet.set_page", json!({"sheet":root.id(),"paper":"a2","orientation":"portrait"}));
     apply(&mut source, crate::parameters::SET, json!({"scope":"sheet","sheet":root.id(),"name":"Title","value":"Private drawing"}));
     let mixed = saved_block(&mut source, root);
+    let view = source.project().unwrap();
+    for (bus, entry) in [(true, false), (false, true), (true, true)] {
+        let mut block = capture(view, &json!({"items":{"symbols":[view.symbols()[0].id()],"wires":[]}})).unwrap();
+        let flat = Arc::make_mut(&mut block.fragment.project).sheet_mut();
+        if bus {
+            flat.buses = view.buses.clone();
+        }
+        if entry {
+            flat.bus_entries = view.bus_entries.clone();
+        }
+        let text = BlockDocument::encode("Flat drawing".into(), block).unwrap();
+        assert!(matches!(BlockDocument::decode(&text), Err(CommandError::InvalidParams(reason)) if reason.contains("graphical buses")));
+    }
     let mut dest = Session::default();
     dest.apply("project.new", &json!({"name":"Destination"})).unwrap();
     let before = dest.snapshot().unwrap();
@@ -2920,6 +3028,34 @@ fn bus_only_and_mixed_block_sheets_keep_drawings_and_page_context() {
         let target = SheetTarget { project: after.id(), sheet: sheet.sheet_id };
         assert_eq!(after.resolve_text(Some(target), "${TITLE}").text, "Private drawing");
     }
+}
+
+/// Native projects tolerate missing STEP data at canonical paths, but blocks must not.
+fn reject_missing_packaged_step(text: &str) {
+    use crate::board::footprint_assets::{Asset, BodyModel, MediaType, Storage};
+    let (_, _, name, mut block) = BlockDocument::decode(text).unwrap();
+    let project = Arc::make_mut(&mut block.fragment.project);
+    let definition = Arc::make_mut(block_footprints_mut(project).next().unwrap());
+    definition.format = crate::board::definition::USER_ARTWORK_FORMAT.into();
+    let sha256 = "a".repeat(64);
+    definition.assets = vec![Asset {
+        id: "body".into(),
+        path: crate::persistence::assets::model_asset_path(&sha256),
+        sha256,
+        media_type: MediaType::Step,
+        storage: Storage::Packaged,
+    }];
+    definition.imported_body_models = vec![BodyModel {
+        asset: Some("body".into()),
+        source_path: None,
+        offset: None,
+        rotation_mdeg: None,
+        scale_ppm: None,
+        opacity_ppm: None,
+        visible: None,
+    }];
+    let text = BlockDocument::encode(name, block).unwrap();
+    assert!(matches!(BlockDocument::decode(&text), Err(CommandError::InvalidParams(reason)) if reason.contains("packaged footprint assets")));
 }
 
 /// Strip paths from assigned and variant models without mutating the source; refuse
@@ -3003,6 +3139,7 @@ fn capture_strips_and_decode_rejects_footprint_body_model_source_paths() {
         .unwrap()
         .to_owned();
     assert!(!clean_block.contains("source_path"));
+    reject_missing_packaged_step(&clean_block);
 
     // Selection and whole-sheet captures omit the path-only model and keep the portable one.
     let before = source.snapshot().unwrap();
@@ -3150,6 +3287,7 @@ fn capture_strips_and_decode_rejects_footprint_body_model_source_paths() {
 
     let sheet = part_source.project().unwrap().sheet_target();
     let text = saved_block(&mut part_source, sheet);
+    reject_missing_packaged_step(&text);
     assert!(!text.contains("source_path") && !text.contains("/home/alice"));
     let (_, _, _, CapturedBlock { fragment, .. }) = BlockDocument::decode(&text).unwrap();
     let part = fragment.project.components[&comp_id].part.as_ref().unwrap();
