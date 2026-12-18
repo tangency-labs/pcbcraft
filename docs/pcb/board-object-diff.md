@@ -108,11 +108,14 @@ allocations can hide divergence. Numbers are not permanent identities.
 - `connections` compares whole sets of two or more logical terminals, not names,
   single pins, copper or overlap-based net guesses. Groups containing unresolved
   numbers are omitted. `library` checks each accepted footprint at its exact
-  library, ID and revision. If opening a legacy project renamed bundled libraries,
-  the headless session keeps the original accepted addresses and definitions for
-  comparison with the selected file as saved. A new board acceptance uses its
-  own pins. Comparing a legacy file with itself therefore shows no migration
-  edits, and a different library address cannot satisfy a missing pin.
+  library, ID and revision. Component comparisons apply the editor's bundled
+  library migration checks to both inputs, so saving an upgraded copy does not
+  turn a reference edit into a symbol change. For the library check the session
+  retains the original accepted pins until the next board acceptance. The exact
+  saved address takes precedence, even if the content changed. Only when absent
+  can the matching `starter` or `basic-components` counterpart count as present,
+  and only if both definitions match the bundled migration pair at that revision.
+  A row for such a match names the address in the selected file.
   The search includes unselected part packages, variant substitutes and saved
   project-local footprints. Missing or changed content is reported; a newer
   embedded revision is information only, never a replacement.

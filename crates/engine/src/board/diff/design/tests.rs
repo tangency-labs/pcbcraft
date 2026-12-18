@@ -294,14 +294,18 @@ fn saved_addresses_follow_only_the_baseline_upgraded_on_open() {
     let target = original.board_target().unwrap();
     let mut opened = (*original).clone();
     let baseline = Arc::make_mut(Arc::make_mut(&mut opened.board).baseline.as_mut().unwrap());
-    baseline.components.values_mut().next().unwrap().library = "renamed".into();
+    baseline.components.values_mut().next().unwrap().package.as_mut().unwrap().library = Some("renamed".into());
     let saved = SavedDesign::before_upgrade(&original, &opened).unwrap();
-    let unchanged = compare_saved(&opened, &original, target, Some(&saved)).unwrap();
-    assert_eq!(unchanged.components.total, 0);
+    let initial = compare_saved(&opened, &original, target, Some(&saved)).unwrap();
+    assert_eq!(initial.library.total, 0);
+    // A made-up address is not a recognized migration for component matching.
+    assert_eq!(initial.components.rows[0].fields, ["footprint"]);
     let baseline = Arc::make_mut(Arc::make_mut(&mut opened.board).baseline.as_mut().unwrap());
     baseline.components.values_mut().next().unwrap().value = "33k".into();
     let updated = compare_saved(&opened, &original, target, Some(&saved)).unwrap();
-    assert_eq!(updated.components.rows[0].fields, ["value", "symbol"]);
+    assert_eq!(updated.components.rows[0].fields, ["value", "footprint"]);
+    assert_eq!(updated.library.rows[0].library, "renamed");
+    assert!(matches!(updated.library.rows[0].exact_pin, ExactPin::Missing));
 }
 
 /// Preserve both candidates and the shared group even if only identity evidence changed.

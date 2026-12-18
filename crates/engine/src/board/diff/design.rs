@@ -11,8 +11,10 @@ use crate::{
     Project,
     board::{
         update::{Baseline, NetState, Package, PartInstanceState, SourceCapture},
+        library_migration::migrate_components,
         view::BoardTarget,
     },
+    library::compatibility::migration,
 };
 
 /// Each category retains a bounded prefix independently of the total number of changes.
@@ -167,13 +169,21 @@ pub fn compare_saved(board_revision: &Project, schematic: &Project, board: Board
         return Err("the schematic revision has package intent for a different board".into());
     }
     let live = board_revision.board.baseline.as_ref().ok_or("the board has no accepted schematic baseline to compare")?;
-    let (accepted, definitions) = match saved.filter(|saved| Arc::ptr_eq(live, &saved.opened)) {
+    let (pins, definitions) = match saved.filter(|saved| Arc::ptr_eq(live, &saved.opened)) {
         Some(saved) => (&saved.original, &saved.definitions),
         None => (live, &board_revision.board.definitions),
     };
     let mut choices = Baseline::current_choices(schematic);
     choices.extend(schematic.schematic_packages.assignments.iter().map(|(&id, choice)| (id, Package::from_assignment(choice))));
-    let desired = Baseline::logical_input(schematic, &choices, false);
+    let mut desired = Baseline::logical_input(schematic, &choices, false);
+    // Compare intent in the editor's address space, but check exact pins against raw assets below.
+    let mut accepted = live.clone();
+    if let Some(plan) = migration::plan(board_revision)? {
+        migrate_components(&mut Arc::make_mut(&mut accepted).components, &plan);
+    }
+    if let Some(plan) = migration::plan(schematic)? {
+        migrate_components(&mut desired.components, &plan);
+    }
 
     let mut unresolved = Rows::default();
     let before = &accepted.components;
@@ -253,7 +263,7 @@ pub fn compare_saved(board_revision: &Project, schematic: &Project, board: Board
         uncertain,
         unresolved_board_part_instances: unresolved,
         connections,
-        library: library_changes(definitions, schematic, accepted)?,
+        library: library_changes(definitions, schematic, pins)?,
     })
 }
 
@@ -358,13 +368,34 @@ fn library_changes(board: &Definitions, schematic: &Project, accepted: &Baseline
         let newest = newest.entry((definition.library.as_str(), definition.id.as_str())).or_default();
         *newest = (*newest).max(definition.revision);
     }
-    for (library, footprint, revision) in pins {
-        let key = (library, footprint, revision);
-        let selected = definitions.get(&key).copied();
-        let exact_pin = match selected {
-            None => ExactPin::Missing,
-            Some(definition) if Some(definition) != board.get(&key) => ExactPin::DifferentContent,
+    // A missing raw address can only be satisfied by the editor's exact bundled
+    // migration pair. Never hide changed content at an existing raw address.
+    let mut legacy = BTreeMap::new();
+    for (key, definition) in &definitions {
+        if let Some(target) = migration::footprint_target(definition) {
+            legacy.insert(target.key(), (key, target));
+        }
+    }
+    for mut key in pins {
+        let expected = board.get(&key);
+        let exact_pin = match definitions.get(&key).copied() {
+            Some(definition) if Some(definition) != expected => ExactPin::DifferentContent,
             Some(_) => ExactPin::Same,
+            None => {
+                if let Some(target) = expected.and_then(|pin| migration::footprint_target(pin))
+                    && definitions.get(&target.key()).copied() == Some(&target)
+                {
+                    key = target.key();
+                    ExactPin::Same
+                } else if let Some((address, target)) = legacy.get(&key)
+                    && Some(target) == expected
+                {
+                    key = (*address).clone();
+                    ExactPin::Same
+                } else {
+                    ExactPin::Missing
+                }
+            }
         };
         let (library, footprint, board_revision) = key;
         let newest_saved_revision = newest.get(&(library.as_str(), footprint.as_str())).copied();

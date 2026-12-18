@@ -1169,16 +1169,23 @@ mod tests {
         let bytes = pcbcraft_engine::persistence::encode_packed(base.snapshot().unwrap()).unwrap();
         std::fs::write(&path, &bytes).unwrap();
         let mut session = headless(SessionScope::Edit, Some(&path), Some(load_project(&path, SessionScope::Edit).unwrap()));
-        let mut compare = |path: &Path| {
+        let compare = |session: &mut Headless, path: &Path| {
             let request = json!({"command":"file.compare_design","params":{"path":path}});
-            let result = pcbcraft_mcp::call_tool(&mut session, "execute", &request, None);
+            let result = pcbcraft_mcp::call_tool(session, "execute", &request, None);
             assert_ne!(result["isError"], true, "{result}");
             let report: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
             report["comparison"].clone()
         };
-        let same = compare(&path);
-        for category in ["components", "uncertain", "library"] {
-            assert_eq!(same[category]["total"], 0, "{same}");
+        let migrated = path.with_file_name("migrated.pc");
+        let written = save_as(&mut session, &migrated, "archive");
+        assert_ne!(written["isError"], true, "{written}");
+        let opened = load_project(&migrated, SessionScope::Edit).unwrap();
+        assert!(opened.original.is_none());
+        let mut current = headless(SessionScope::Edit, Some(&migrated), Some(opened));
+        for same in [compare(&mut session, &path), compare(&mut session, &migrated), compare(&mut current, &path)] {
+            for category in ["components", "uncertain", "library"] {
+                assert_eq!(same[category]["total"], 0, "{same}");
+            }
         }
         let other = path.with_file_name("other.pc");
         let symbol = base.project().unwrap().symbols()[0].id();
@@ -1186,15 +1193,27 @@ mod tests {
         base.apply(pcbcraft_engine::SET_SYMBOL_FIELDS, &json!({"symbol":symbol,"reference":"D99","value":value,"expected_revision":base.revision()}))
             .unwrap();
         std::fs::write(&other, pcbcraft_engine::persistence::encode_packed(base.snapshot().unwrap()).unwrap()).unwrap();
-        let renamed = compare(&other);
+        let renamed = compare(&mut session, &other);
         assert_eq!(renamed["uncertain"]["total"], 0);
         assert_eq!(renamed["components"]["rows"][0]["fields"], json!(["reference"]));
         std::fs::write(&other, pcbcraft_engine::persistence::encode_packed(unassigned).unwrap()).unwrap();
-        let missing = compare(&other);
+        let missing = compare(&mut session, &other);
         let pin = &missing["library"]["rows"][0];
         assert_eq!(pin["library"], "starter");
         assert_eq!(pin["exact_pin"], "missing");
-        assert_eq!(std::fs::read(path).unwrap(), bytes);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+
+        let request = json!({"command":pcbcraft_engine::SET_SYMBOL_FIELDS,"params":{
+            "symbol":symbol,"reference":"D99","value":value,"expected_revision":session.revision()}});
+        let edit = pcbcraft_mcp::call_tool(&mut session, "execute", &request, None);
+        assert_ne!(edit["isError"], true, "{edit}");
+        let written = save(&mut session);
+        assert_ne!(written["isError"], true, "{written}");
+        let renamed = compare(&mut session, &path);
+        assert_eq!(renamed["uncertain"]["total"], 0, "{renamed}");
+        assert_eq!(renamed["library"]["total"], 0, "{renamed}");
+        assert_eq!(renamed["components"]["total"], 1, "{renamed}");
+        assert_eq!(renamed["components"]["rows"][0]["fields"], json!(["reference"]));
     }
 
     /// The board is compared with an earlier copy on disk, including edits that are not saved yet.
