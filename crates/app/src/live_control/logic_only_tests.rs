@@ -59,8 +59,7 @@ fn logic_only_pass_answers_deferred_netlist_comparison() {
     let revision = app.session.revision();
     let before = app.session.snapshot().unwrap();
     for _ in 0..2 {
-        let answer =
-            execute_unpainted(&mut app, &ctx, pcbcraft_engine::netlist::COMPARE_NETLIST, json!({"inputs":["open","open"]})).unwrap();
+        let answer = execute_unpainted(&mut app, &ctx, pcbcraft_engine::netlist::COMPARE_NETLIST, json!({"inputs":["open","open"]})).unwrap();
         assert_eq!(answer["comparison"]["matches"], true, "{answer}");
         assert_eq!(answer["revision"], revision, "{answer}");
         assert!(!app.remote_netlist_comparison.busy());
