@@ -358,21 +358,43 @@ fn only_closed_foreign_barriers_on_every_layer_block_escape() {
     assert!(check(&pads).is_empty());
 }
 
+fn horizontal_pad(x0: i64, x1: i64, y_nm: i64, radius: f64) -> CheckedPad {
+    let center = Point { x_nm: x0.midpoint(x1), y_nm };
+    let shape = Contour::capsule(Point { x_nm: x0, y_nm }, Point { x_nm: x1, y_nm }, radius);
+    CheckedPad {
+        object_id: format!("{}:{y_nm}", center.x_nm),
+        center,
+        lands: vec![(Uuid::nil(), shape)],
+        net: None,
+        membership: None,
+        width_nm: 150_000,
+        clearance_nm: 120_000,
+        min_via_nm: 400_000,
+    }
+}
+
+#[test]
+fn tied_parallel_capsule_witnesses_do_not_close_an_open_chain() {
+    let mut source = horizontal_pad(-330_000, -330_000, 0, 30_000.);
+    source.membership = Some(1);
+    // Only the leftmost of the tied gap witnesses intersects the source contact area.
+    let mut pads = [
+        source,
+        horizontal_pad(-850_000, -850_000, 230_000, 50_000.),
+        horizontal_pad(-400_000, 400_000, 230_000, 50_000.),
+        horizontal_pad(-500_000, 300_000, -230_000, 50_000.),
+    ];
+    let mut findings = Vec::new();
+    enclosure::check(&pads, 1, &mut findings).unwrap();
+    assert!(findings.is_empty());
+    pads.swap(2, 3);
+    enclosure::check(&pads, 1, &mut findings).unwrap();
+    assert!(findings.is_empty());
+}
+
 #[test]
 fn unrelated_edges_do_not_expand_the_via_exclusion_box() {
-    let obstacle = |x_nm, y_nm| {
-        let center = Point { x_nm, y_nm };
-        CheckedPad {
-            object_id: format!("{x_nm}:{y_nm}"),
-            center,
-            lands: vec![(Uuid::nil(), Contour::capsule(center, center, 100_000.))],
-            net: None,
-            membership: None,
-            width_nm: 150_000,
-            clearance_nm: 120_000,
-            min_via_nm: 400_000,
-        }
-    };
+    let obstacle = |x_nm, y_nm| horizontal_pad(x_nm, x_nm, y_nm, 100_000.);
     let mut remote = obstacle(5_000_000, 0);
     remote.clearance_nm = 400_000; // Widen the broad query without touching the ring.
     let mut source = obstacle(0, 0);

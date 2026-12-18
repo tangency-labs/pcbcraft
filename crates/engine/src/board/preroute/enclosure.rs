@@ -79,7 +79,7 @@ struct TreeEdge {
 
 /// Follow the two tree paths only as far as their common ancestor. The shared path
 /// above it is not part of the cycle closed by the conflicting edge.
-fn cycle_bounds(neighbors: &[&Land<'_>], tree: &[TreeEdge], mut i: usize, mut j: usize, middle: Point) -> [i64; 4] {
+fn cycle_bounds(neighbors: &[&Land<'_>], tree: &[TreeEdge], mut i: usize, mut j: usize, middle: Point) -> Option<[i64; 4]> {
     let mut bounds = [middle.x_nm, middle.y_nm, middle.x_nm, middle.y_nm];
     let mut include = |point: Point| {
         bounds[0] = bounds[0].min(point.x_nm);
@@ -91,12 +91,16 @@ fn cycle_bounds(neighbors: &[&Land<'_>], tree: &[TreeEdge], mut i: usize, mut j:
         if tree[i].depth < tree[j].depth {
             std::mem::swap(&mut i, &mut j);
         }
+        if tree[i].depth == 0 {
+            // Distinct roots have no common ancestor and cannot close a cycle.
+            return None;
+        }
         include(neighbors[i].shape.core[0]);
         include(tree[i].middle);
         i = tree[i].parent;
     }
     include(neighbors[i].shape.core[0]);
-    bounds
+    Some(bounds)
 }
 
 fn barrier<'a>(pad: &CheckedPad, source: &Contour, neighbors: &[&Land<'a>], steps: &mut usize) -> Result<Option<Barrier<'a>>, CommandError> {
@@ -121,11 +125,14 @@ fn barrier<'a>(pad: &CheckedPad, source: &Contour, neighbors: &[&Land<'a>], step
                 *steps = steps.checked_sub(1).ok_or_else(exhausted)?;
                 // The smaller clearance gives a conservative symmetric proof even for unlike classes.
                 let clearance = pair_clearance(pad.clearance_nm, a.pad.clearance_nm.min(b.pad.clearance_nm));
-                let gap = a.shape.gap(b.shape);
+                // Parallel segments can have several equally close points. Use the same
+                // witness for both traversals of this undirected edge.
+                let (first, second) = if i < j { (a.shape, b.shape) } else { (b.shape, a.shape) };
+                let gap = first.gap(second);
                 if gap >= (pad.width_nm + 2 * clearance) as f64 {
                     continue;
                 }
-                let Some((crossing, middle)) = edge(source, radius, a.shape, b.shape, clearance) else { continue };
+                let Some((crossing, middle)) = edge(source, radius, first, second, clearance) else { continue };
                 let next = odd ^ crossing;
                 match parity[j] {
                     None => {
@@ -134,13 +141,14 @@ fn barrier<'a>(pad: &CheckedPad, source: &Contour, neighbors: &[&Land<'a>], step
                         stack.push((j, next));
                     }
                     Some(previous) if previous != next => {
+                        let Some(bounds) = cycle_bounds(neighbors, &tree, i, j, middle) else { continue };
                         return Ok(Some(Barrier {
                             left: &a.pad.object_id,
                             right: &b.pad.object_id,
                             measured: gap.floor() as i64,
                             clearance,
                             layer: a.layer,
-                            bounds: cycle_bounds(neighbors, &tree, i, j, middle),
+                            bounds,
                         }));
                     }
                     _ => {}
