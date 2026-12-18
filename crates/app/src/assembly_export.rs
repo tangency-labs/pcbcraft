@@ -142,6 +142,8 @@ struct Compared {
 /// a recipe explicitly.
 #[derive(Clone, Debug)]
 pub(super) struct Table {
+    /// A missing variant is meaningful only in the project where it was selected.
+    build_project: Option<Opened>,
     /// Base (empty) or a variant ID.
     build: String,
     /// No recipe (empty) or the ID of a saved output recipe for this board.
@@ -181,6 +183,7 @@ pub(super) struct Table {
 impl Default for Table {
     fn default() -> Self {
         Self {
+            build_project: None,
             build: String::new(),
             recipe: String::new(),
             loaded_recipe: String::new(),
@@ -407,6 +410,10 @@ impl PcbApp {
     pub(super) fn bom_dialog(&mut self, ctx: &egui::Context, mut table: Box<Table>) {
         let Some(project) = self.session.snapshot() else { return };
         let bom_board = self.bom_board();
+        let current = opened(&self.session);
+        if table.build_project.replace(current).is_some_and(|previous| previous != current) {
+            table.build.clear();
+        }
         let mut builds = vec![(String::new(), "Base".to_owned())];
         builds.extend(project.assembly_variants().iter().map(|variant| (variant.id.to_string(), variant.name.clone())));
         if !builds.iter().any(|(id, _)| *id == table.build) {

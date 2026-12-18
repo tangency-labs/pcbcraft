@@ -24,8 +24,9 @@ shared currency symbol). Click a heading to collapse or expand its rows. When at
 least one custom field is numeric, the summary below the table shows grand totals
 in both layouts, and **By prefix** also includes a **Total** row. Categories apply
 only to **Per part** and **Grouped** rows, not to problems or comparisons.
-Closed and opened again in the same session, the table keeps its build, rows,
-categories, format, recipe, profile, placement columns and sort. If the selected
+Reopening the table in the same project keeps its build, rows, categories,
+format, recipe, profile, placement columns and sort. Creating or opening a
+project starts **Build** at **Base**. If the selected
 variant was deleted, **Build** shows **Missing variant**. Choose **Base** or
 another variant to preview and export again. A deleted recipe or a profile the
 board no longer adopts goes back to None.

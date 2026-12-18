@@ -428,8 +428,7 @@ fn bom_table_columns_fit_the_dialog() {
     }
 }
 
-/// Closing and reopening the BOM table keeps its Rows, Format and Build choices for the
-/// session; a deleted variant stays visibly missing until the user chooses another build.
+/// Reopening the table remembers a missing build, but a new project starts on Base.
 #[test]
 fn bom_table_remembers_its_choices_when_reopened() {
     let mut h = schematic_harness();
@@ -462,6 +461,14 @@ fn bom_table_remembers_its_choices_when_reopened() {
     live_click(&mut h, "toolbar:Reports:BOM");
     assert_eq!(choice(&h, "Build").as_deref(), Some("Missing variant"));
     assert_eq!((choice(&h, "Rows").as_deref(), choice(&h, "Format").as_deref()), (Some("Grouped"), Some("Excel (XLSX)")));
+    live_click(&mut h, "dialog:bom:close");
+
+    h.state_mut().run("project.new", &json!({}));
+    assert_eq!(h.state().message, None);
+    h.run();
+    click_tab(&mut h, "Analyze");
+    live_click(&mut h, "toolbar:Reports:BOM");
+    assert_eq!(choice(&h, "Build").as_deref(), Some("Base"));
 }
 
 /// Compare lists what changed since another build in place of the BOM: a part left out and a
