@@ -458,7 +458,7 @@ impl PcbApp {
             enabled: enabled
                 && self.views.active.input(&self.session).is_some()
                 && !self.views.active.board.editing_footprint()
-                && !crate::board_clipboard::shows_earlier(&self.views.active.board),
+                && crate::board_renumber::source_available(&self.views.active),
             active: matches!(self.dialog, Dialog::BoardRenumber(_)),
             menu_check: None,
         }];

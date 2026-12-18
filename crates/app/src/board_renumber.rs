@@ -80,6 +80,17 @@ fn parse_preview(reply: &Value) -> Option<Preview> {
     Some(Preview { revision, token, changes })
 }
 
+/// A pending Earlier report can replace the canvas without changing the view input or revision.
+pub(super) fn source_available(view: &crate::editor_view::EditorView) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    if view.workspace == crate::Workspace::Board && view.board.compare.earlier_selected() {
+        return false;
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = view;
+    true
+}
+
 impl PcbApp {
     /// Open the separate renumbering preview from `view`. Opening runs only the read-only
     /// engine preview and changes no revision, history, file or selection.
@@ -91,7 +102,7 @@ impl PcbApp {
             return Err("The source pane is unavailable.".into());
         }
         let editor = self.views.view(view).ok_or("The source pane is unavailable.")?;
-        if editor.workspace == crate::Workspace::Board && crate::board_clipboard::shows_earlier(&editor.board) {
+        if !source_available(editor) {
             return Err("Show the current board before renumbering by position.".into());
         }
         let source = editor.input(&self.session).ok_or("Open a schematic or PCB project pane first.")?;
@@ -117,7 +128,7 @@ impl PcbApp {
         self.session.history_root_revision() == edit.opening
             && self.views.owner(edit.source.view()).is_some()
             && self.session.project().is_some_and(|project| project.id() == edit.project && project.board_target() == Some(edit.board))
-            && self.views.view(edit.source.view()).is_some_and(|view| view.input(&self.session).is_some())
+            && self.views.view(edit.source.view()).is_some_and(|view| source_available(view) && view.input(&self.session).is_some())
     }
 
     /// Fetch a fresh position-ordered renumbering preview against the source pane's revision.
@@ -168,7 +179,7 @@ impl PcbApp {
             &mut edit,
             |ui, edit| {
                 if !context {
-                    ui.label(shell::error("The project changed. Close this preview and open Renumber by position again."));
+                    ui.label(shell::error("The project or source pane changed. Reopen the preview from a schematic or the current board."));
                     return;
                 }
                 if stale {

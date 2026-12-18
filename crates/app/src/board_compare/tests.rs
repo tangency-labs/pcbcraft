@@ -122,6 +122,45 @@ fn board_batch_renumber_waits_for_the_current_board() {
     assert!(!item.enabled);
 }
 
+/// Hold the report back to exercise the replacement interval without racing a worker.
+#[test]
+fn board_batch_renumber_blocks_pending_and_restored_earlier_reports() {
+    use egui_kittest::kittest::Queryable;
+
+    let (mut h, _folder, copy) = board_and_copy();
+    edit(&mut h, SET_FOOTPRINT_TRANSFORM, |board| {
+        let first = board.footprints().min_by_key(|fp| fp.position.x_nm).unwrap();
+        json!({"footprint":first.id,"x_nm":0,"y_nm":4_000_000,"rotation":0,"side":"front"})
+    });
+    open(&mut h, &copy).unwrap();
+    settle(&mut h);
+    let view = h.state().views.active.id();
+    let revision = h.state().session.revision();
+    let compare = &mut h.state_mut().views.active.board.compare;
+    compare.shown = Shown::Earlier;
+    let report = compare.report.take().unwrap();
+    assert!(!compare.shows_earlier());
+    assert!(h.state_mut().begin_board_renumber(view).is_err());
+    assert!(matches!(h.state().dialog, Dialog::None));
+
+    h.state_mut().views.active.board.compare.shown = Shown::Current;
+    h.state_mut().begin_board_renumber(view).unwrap();
+    h.run();
+    assert!(!h.get_by_label("Apply").accesskit_node().is_disabled());
+    h.state_mut().views.active.board.compare.shown = Shown::Earlier;
+    for next in [None, Some(report)] {
+        h.state_mut().views.active.board.compare.report = next;
+        h.run();
+        assert!(h.get_by_label("Apply").accesskit_node().is_disabled());
+        assert!(h.query_by_label("Preview again").is_none());
+        assert_eq!(h.state().session.revision(), revision);
+    }
+    edit(&mut h, DELETE_TRACKS, |board| json!({"tracks":[board.tracks()[0].id]}));
+    settle(&mut h);
+    assert!(h.query_by_label("Preview again").is_none());
+    assert!(h.get_by_label("Apply").accesskit_node().is_disabled());
+}
+
 /// Choosing a row brings its object into view. While the canvas shows the earlier version,
 /// editing waits; closing the card ends that.
 #[test]
