@@ -300,7 +300,8 @@ fn print_set_writes_the_saved_set_as_a_pdf() {
     let page = |layer: &Value, side: &str, scale: &str, title: &str| json!({"layers": [layer], "side": side, "scale": scale, "title_block": {"title": title}});
     let review = json!({"name": "Review set", "board": board, "paper": "a4", "orientation": "landscape",
         "pages": [page(&copper[0], "top", "1:1", "Top copper"), page(&copper[1], "bottom", "fit", "Bottom copper")]});
-    let gone = json!({"name": "Broken", "board": board, "paper": "a4", "orientation": "portrait", "pages": [page(&json!(missing), "top", "fit", "Gone")]});
+    let gone =
+        json!({"name": "Broken", "board": board, "paper": "a4", "orientation": "portrait", "pages": [page(&json!(missing), "top", "fit", "Gone")]});
     for (id, content) in [(set, review), (broken, gone)] {
         session.apply(SET_PRINT_SET, &json!({"print_set": id, "expected_revision": session.revision(), "content": content})).unwrap();
     }
@@ -311,7 +312,8 @@ fn print_set_writes_the_saved_set_as_a_pdf() {
     session.apply(CONNECT_PINS, &json!({"from": pins[0], "to": pins[1], "expected_revision": session.revision()})).unwrap();
     let anchor = session.project().unwrap().inspect_net_registry().unwrap()["nets"][0]["anchor"].clone();
     let points = [(1, 1), (19, 1), (19, 9), (1, 9)].map(|(x, y)| json!({"x_nm": x * MM, "y_nm": y * MM}));
-    let zone = json!({"layer": copper[0], "target": {"kind": "derived", "anchor": anchor}, "points": points, "expected_revision": session.revision()});
+    let zone =
+        json!({"layer": copper[0], "target": {"kind": "derived", "anchor": anchor}, "points": points, "expected_revision": session.revision()});
     session.apply(ADD_ZONE, &zone).unwrap();
     let saved = save(&session, dir.path());
 
