@@ -134,10 +134,12 @@ excluding all remaining choices succeeds as a no-op: it consumes the token
 and changes nothing. Unknown IDs are
 refused. On a board with relations, a partial Apply requires `accept_loss` and
 `confirm_remaps` matching the subset's losses and remaps when that subset has
-relation effects; it accepts matching IDs already disclosed by the current
-preview (a staged `keep_lost` no longer applies if the reference is unchanged), and refuses if
-the subset introduces undisclosed relation losses or remaps so the caller can
-preview that subset with `pcb.preview_update` (`exclude_changes` and any
+relation effects. If deferring a change restores the original reference and
+binding, Apply ignores a staged `keep_lost`, `correspond`, or `repick` of that
+same reference. A fresh preview still rejects those redundant choices.
+Apply accepts matching IDs already disclosed by the current preview. If the
+subset introduces undisclosed losses or remaps, Apply refuses it. Preview
+that subset with `pcb.preview_update` (`exclude_changes` and any
 `remap_choices`) and apply with its disclosed consent IDs. Any accepted removal
 of a locked footprint refuses the whole Apply with the footprint named, without
 partial changes. Skipped package choices remain pending and skipped connectivity
