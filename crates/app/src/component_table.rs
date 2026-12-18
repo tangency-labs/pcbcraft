@@ -105,9 +105,35 @@ fn columns(rows: &[ComponentRow]) -> Vec<Column> {
     columns
 }
 
-/// What a preview was made from: the target components, the field choice, the typed value and
-/// the footprint choice.
-type Inputs = (Vec<String>, String, String, String);
+/// An inline draft belongs to a physical part, not a display index. Capture the revision on
+/// entry, before the user has had a chance to type over a concurrent edit.
+#[derive(Debug)]
+struct Draft {
+    component: String,
+    column: Column,
+    value: String,
+    revision: u64,
+    opening: bool,
+}
+
+enum Operation {
+    Set,
+    Fill,
+    Replace,
+    Inline(Draft),
+}
+
+#[derive(Debug, PartialEq)]
+struct Inputs {
+    selected: Vec<String>,
+    anchor: Option<String>,
+    filter: String,
+    field: String,
+    value: String,
+    footprint: String,
+    find: String,
+    replacement: String,
+}
 
 /// A dry-run reply held for review, with the exact rows and revision Apply submits and the
 /// inputs it was made from.
@@ -129,6 +155,9 @@ pub(super) struct Table {
     field: String,
     value: String,
     footprint: String,
+    find: String,
+    replacement: String,
+    draft: Option<Draft>,
     preview: Option<Preview>,
     error: Option<String>,
 }
@@ -181,15 +210,56 @@ fn change_field(change: &Value) -> String {
 impl Table {
     /// The inputs a preview of `targets` is made from now.
     fn inputs(&self, targets: &[&ComponentRow]) -> Inputs {
-        (targets.iter().map(|row| row.component.clone()).collect(), self.field.clone(), self.value.clone(), self.footprint.clone())
+        Inputs {
+            selected: targets.iter().map(|row| row.component.clone()).collect(),
+            anchor: self.anchor.clone(),
+            filter: self.filter.clone(),
+            field: self.field.clone(),
+            value: self.value.clone(),
+            footprint: self.footprint.clone(),
+            find: self.find.clone(),
+            replacement: self.replacement.clone(),
+        }
     }
 
-    /// Build one `part.set_fields` row per target that sets the chosen column to the typed value.
+    fn anchor_row<'a>(&self, targets: &[&'a ComponentRow]) -> Option<&'a ComponentRow> {
+        targets.iter().copied().find(|row| self.anchor.as_ref() == Some(&row.component))
+    }
+
+    fn proposals<'a>(
+        &self,
+        operation: &Operation,
+        column: &Column,
+        shown: &[&'a ComponentRow],
+        targets: &[&'a ComponentRow],
+    ) -> Vec<(&'a ComponentRow, String)> {
+        match operation {
+            Operation::Set => targets.iter().map(|&row| (row, self.value.clone())).collect(),
+            Operation::Inline(draft) => {
+                shown.iter().copied().find(|row| row.component == draft.component).map(|row| (row, draft.value.clone())).into_iter().collect()
+            }
+            Operation::Fill => {
+                let Some(anchor) = self.anchor_row(targets) else { return Vec::new() };
+                let value = column.cell(anchor);
+                targets.iter().copied().filter(|row| column.cell(row) != value).map(|row| (row, value.to_owned())).collect()
+            }
+            Operation::Replace => shown
+                .iter()
+                .copied()
+                .filter_map(|row| {
+                    let old = column.cell(row);
+                    let new = old.replace(&self.find, &self.replacement);
+                    (new.trim() != old).then_some((row, new))
+                })
+                .collect(),
+        }
+    }
+
+    /// Build one `part.set_fields` row per target using that row's proposed text.
     /// An empty value removes a field; a footprint keeps a row's saved mapping and unconnected pads
     /// for the same package, else takes the catalog default mapping or matching terminal and pad
     /// numbers, and the engine judges whether that mapping fits.
-    fn edits(&self, project: &Project, rows: &[&ComponentRow], column: &Column) -> Result<Vec<Value>, String> {
-        let value = self.value.trim();
+    fn edits(&self, project: &Project, rows: &[(&ComponentRow, String)], column: &Column) -> Result<Vec<Value>, String> {
         let footprint = match column {
             Column::Footprint => Some(
                 project
@@ -201,7 +271,8 @@ impl Table {
             _ => None,
         };
         rows.iter()
-            .map(|row| {
+            .map(|(row, text)| {
+                let value = text.trim();
                 let mut edit = json!({"component": row.component});
                 match column {
                     Column::Reference => edit["reference"] = json!(value),
@@ -294,7 +365,7 @@ impl PcbApp {
             table.preview = None;
         }
         let headers: Vec<String> = columns.iter().map(Column::label).collect();
-        let header_refs: Vec<&str> = headers.iter().map(String::as_str).collect();
+        let header_refs: Vec<_> = headers.iter().map(|s| (s.as_str(), 1.)).collect();
         let entries: Vec<TableEntry> = shown
             .iter()
             .map(|row| TableEntry {
@@ -309,13 +380,69 @@ impl PcbApp {
         if !keys.contains(&table.field) {
             table.field = Column::Value.key();
         }
-        let (mut preview, mut apply, mut cancel, mut close) = (false, false, false, false);
+        let mut preview = None;
+        let (mut apply, mut cancel, mut close) = (false, false, false);
         let mut clicked = None;
+        let mut begin = None;
+        let mut editing = false;
+        let revision = self.session.revision();
+        if table.draft.is_some() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            table.draft = None;
+        }
         let closing = shell::dialog_width(ctx, "component_table", "Component fields", 1040., |ui| {
             controls::search(ui, ui.make_persistent_id("component_table_filter"), &mut table.filter, "Filter components", "Filter components");
             ui.label(format!("{} components · {} shown · {} selected", rows.len(), shown.len(), targets.len()));
-            if let Some(index) =
-                tables::sortable_table(ui, "component_table", &header_refs, &mut table.sort, &entries, "No matching components", 360.)
+            let row_click = tables::sortable_table_with_cells(
+                ui,
+                "component_table",
+                &header_refs,
+                &mut table.sort,
+                &entries,
+                ("No matching components", 360.),
+                |ui, index, col| {
+                    let row = shown[index];
+                    let column = &columns[col];
+                    if *column == Column::Footprint {
+                        return false;
+                    }
+                    let handle = format!("component_table/{}/{}", row.component, keys[col]);
+                    if let Some(draft) = &mut table.draft
+                        && draft.component == row.component
+                        && draft.column == *column
+                    {
+                        let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        let response = tables::cell_field(ui, &mut draft.value, std::mem::take(&mut draft.opening), &handle);
+                        editing = response.has_focus();
+                        if (editing || response.lost_focus()) && enter {
+                            preview = table.draft.take().map(Operation::Inline);
+                        }
+                        return true;
+                    }
+                    let response = ui.interact(ui.max_rect(), ui.make_persistent_id((&handle, "select")), egui::Sense::click());
+                    let enter = response.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if response.double_clicked() || enter {
+                        begin = Some(Draft {
+                            component: row.component.clone(),
+                            column: column.clone(),
+                            value: column.cell(row).to_owned(),
+                            revision,
+                            opening: true,
+                        });
+                    } else if response.clicked() {
+                        response.request_focus();
+                        let modifiers = ui.input(|i| i.modifiers);
+                        clicked = Some((index, modifiers));
+                        if !modifiers.shift && *column != Column::Reference {
+                            table.field.clone_from(&keys[col]);
+                        }
+                    }
+                    false
+                },
+            );
+            if let Some(index) = row_click
+                && clicked.is_none()
+                && begin.is_none()
+                && !editing
             {
                 clicked = Some((index, ui.input(|i| i.modifiers)));
             }
@@ -336,7 +463,31 @@ impl PcbApp {
                     controls::text(ui, &mut table.value).labelled_by(label.id);
                 });
             }
-            preview = controls::enabled_button(ui, !targets.is_empty(), format!("Preview change to {} selected", targets.len())).clicked();
+            ui.horizontal(|ui| {
+                if controls::enabled_button(ui, !targets.is_empty(), format!("Preview change to {} selected", targets.len())).clicked() {
+                    preview = Some(Operation::Set);
+                }
+                if table.field != Column::Footprint.key() {
+                    let anchor = table.anchor_row(&targets);
+                    if controls::enabled_button(ui, targets.len() > 1 && anchor.is_some(), "Preview fill-down").clicked() {
+                        preview = Some(Operation::Fill);
+                    }
+                    if let Some(row) = anchor {
+                        ui.label(format!("From {} in the chosen field", row.reference));
+                    }
+                }
+            });
+            if table.field != Column::Footprint.key() {
+                ui.horizontal(|ui| {
+                    let label = ui.label("Find");
+                    ui.allocate_ui(egui::vec2(200., 0.), |ui| controls::text(ui, &mut table.find).labelled_by(label.id));
+                    let label = ui.label("Replace with");
+                    ui.allocate_ui(egui::vec2(200., 0.), |ui| controls::text(ui, &mut table.replacement).labelled_by(label.id));
+                    if controls::enabled_button(ui, !table.find.is_empty() && !shown.is_empty(), "Preview replacements in shown rows").clicked() {
+                        preview = Some(Operation::Replace);
+                    }
+                });
+            }
             if let Some(error) = &table.error {
                 ui.label(shell::error(refusal(error, &rows)));
             }
@@ -373,25 +524,41 @@ impl PcbApp {
             }
             close = controls::named_button(ui, true, "Close", crate::dialog_target!("component_table", "close")).clicked();
         });
-        if cancel {
+        if !editing {
+            table.draft = None;
+        }
+        if let Some(draft) = begin {
+            table.draft = Some(draft);
+            table.error = None;
+            table.preview = None;
+            ctx.request_repaint();
+        }
+        if cancel || clicked.is_some() || table.preview.as_ref().is_some_and(|review| review.inputs != table.inputs(&targets)) {
             table.preview = None;
         }
         if let Some((index, modifiers)) = clicked {
             let keys: Vec<&str> = shown.iter().map(|row| row.component.as_str()).collect();
             click(&mut table.selected, &mut table.anchor, &keys, index, modifiers);
         }
-        if preview {
+        if let Some(operation) = preview {
             table.preview = None;
             table.error = None;
-            let column = columns.iter().find(|column| column.key() == table.field).cloned().unwrap_or(Column::Value);
-            match table.edits(&project, &targets, &column) {
+            let (column, revision) = match &operation {
+                Operation::Inline(draft) => (&draft.column, draft.revision),
+                _ => (columns.iter().find(|column| column.key() == table.field).unwrap_or(&Column::Value), revision),
+            };
+            let proposals = table.proposals(&operation, column, &shown, &targets);
+            match table.edits(&project, &proposals, column) {
+                Ok(edits) if edits.is_empty() => table.error = Some("No matching changes.".into()),
                 Ok(edits) => {
-                    let revision = self.session.revision();
                     let params = json!({"edits": edits, "dry_run": true, "expected_revision": revision});
                     match self.session.execute(SET_FIELDS, &params) {
                         Ok(reply) => {
                             let changes = reply["changes"].as_array().cloned().unwrap_or_default();
-                            table.preview = Some(Preview { edits: params["edits"].clone(), revision, changes, inputs: table.inputs(&targets) });
+                            apply = matches!(operation, Operation::Inline(_));
+                            if !apply || !changes.is_empty() {
+                                table.preview = Some(Preview { edits: params["edits"].clone(), revision, changes, inputs: table.inputs(&targets) });
+                            }
                         }
                         Err(error) => table.error = Some(error.to_string()),
                     }

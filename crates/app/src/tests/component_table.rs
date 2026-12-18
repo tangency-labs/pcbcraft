@@ -98,6 +98,95 @@ fn bytes(h: &Harness<'_, PcbApp>) -> std::collections::BTreeMap<String, Vec<u8>>
     encode_documents(h.state().session.snapshot().unwrap()).unwrap()
 }
 
+#[test]
+fn inline_enter_edits_only_one_cell_and_undo_restores_it() {
+    let mut h = editor();
+    let before = bytes(&h);
+    open(&mut h);
+    row(&mut h, "R1", Modifiers::NONE);
+    h.key_press(Key::Enter);
+    h.run();
+    h.event(egui::Event::Text("R99".into()));
+    h.run();
+    assert_eq!(bytes(&h), before);
+    h.key_press(Key::Enter);
+    h.run();
+    assert_eq!(field_of(&h, "R99", "datasheet").as_deref(), Some("https://example.com/r.pdf"));
+    h.state_mut().run("edit.undo", &json!({}));
+    assert_eq!(bytes(&h), before);
+}
+
+#[test]
+fn inline_double_click_cancels_on_escape_and_refuses_a_stale_draft() {
+    let mut h = editor();
+    open(&mut h);
+    let before = bytes(&h);
+    let at = h.get_by_label("https://example.com/r.pdf").rect().center();
+    same_frame_click(&mut h, at);
+    same_frame_click(&mut h, at);
+    h.event(egui::Event::Text("cancelled".into()));
+    h.run();
+    h.key_press(Key::Escape);
+    h.run();
+    assert_eq!(bytes(&h), before);
+    row(&mut h, "R2", Modifiers::NONE);
+    h.key_press(Key::Enter);
+    h.run();
+    h.event(egui::Event::Text("R88".into()));
+    h.run();
+    h.state_mut().run("project.rename", &json!({"name":"Renamed"}));
+    let renamed = bytes(&h);
+    h.key_press(Key::Enter);
+    h.run();
+    h.get_by_label_contains("project changed");
+    assert_eq!(bytes(&h), renamed);
+}
+
+#[test]
+fn fill_down_from_a_selected_cell_uses_one_undo_for_three_rows() {
+    let mut h = editor();
+    let before = bytes(&h);
+    open(&mut h);
+    click(&mut h, "https://example.com/r.pdf");
+    row(&mut h, "R3", Modifiers::SHIFT);
+    click(&mut h, "Preview fill-down");
+    h.get_by_label("2 field changes on 2 components");
+    assert_eq!(bytes(&h), before);
+    click(&mut h, "Apply");
+    for reference in ["R1", "R2", "R3"] {
+        assert_eq!(field_of(&h, reference, "datasheet").as_deref(), Some("https://example.com/r.pdf"));
+    }
+    assert_eq!(field_of(&h, "R4", "datasheet"), None);
+    h.state_mut().run("edit.undo", &json!({}));
+    assert_eq!(bytes(&h), before);
+}
+
+#[test]
+fn replacements_preview_each_distinct_result_and_apply_together() {
+    let mut h = editor();
+    let before = bytes(&h);
+    open(&mut h);
+    field(&mut h, "Reference");
+    for (label, text) in [("Find", "R"), ("Replace with", "RES")] {
+        h.get_by_label(label).click();
+        h.run();
+        h.get_by_label(label).type_text(text);
+        h.run();
+    }
+    click(&mut h, "Preview replacements in shown rows");
+    h.get_by_label("4 field changes on 4 components");
+    for n in 1..=4 {
+        assert_eq!(h.query_all_by_label(&format!("R{n}")).count(), 3);
+        h.get_by_label(&format!("RES{n}"));
+    }
+    assert_eq!(bytes(&h), before);
+    click(&mut h, "Apply");
+    let rows = h.state().session.project().unwrap().component_rows();
+    assert_eq!(rows.iter().map(|row| row.reference.as_str()).collect::<Vec<_>>(), ["RES1", "RES2", "RES3", "RES4", "U1"]);
+    h.state_mut().run("edit.undo", &json!({}));
+    assert_eq!(bytes(&h), before);
+}
+
 /// One field set on three selected parts is previewed with every change, applied as one undo
 /// step, and leaves every other field and every unselected part untouched.
 #[test]
