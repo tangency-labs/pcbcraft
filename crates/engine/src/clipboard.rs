@@ -223,6 +223,8 @@ impl Fragment {
         fragment.pin_functions = Arc::default();
         fragment.simulation_setups = Arc::default();
         fragment.page_reference_settings = None;
+        // Print sets name the source board's layers; they stay with the source project.
+        fragment.print_sets = Arc::default();
         fragment.sheets = Arc::new(sheets);
         fragment.sheet_index = 0;
         Arc::make_mut(&mut fragment.components).retain(|id, _| components.contains(id));
