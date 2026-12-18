@@ -133,6 +133,9 @@ impl Fragment {
     /// extended payloads and empty roots. Native decoding already checked geometry and hierarchy.
     pub(super) fn validate_scope(&self, extended: bool) -> Result<(), CommandError> {
         let p = &self.project;
+        if !p.design_rules().is_empty() {
+            return Err(invalid("clipboard cannot transfer project-owned design rules"));
+        }
         if !p.part_groups.groups.is_empty() || !p.part_group_memberships.is_empty() {
             return Err(invalid("clipboard cannot transfer project-owned part groups"));
         }
