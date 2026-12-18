@@ -457,7 +457,7 @@ impl OpenPair {
 /// micrometres, which tracks side by side can not. With `keep_last` the last vertex is a fixed one:
 /// it stays, and the run is only extended forward past it; otherwise it moves along its run either
 /// way. `None` when the last run has a sideways step, runs along `d` already, does not reach the
-/// row line as allowed, or would meet it at or past `to`.
+/// row line as allowed, would meet it at or past `to`, or would turn there by more than 90°.
 fn extended_onto(points: &[Point], steps: &[SidewaysStep], to: Point, d: (i64, i64), near_nm: i64, keep_last: bool) -> Option<Vec<Point>> {
     let [.., before, last] = points else { return None };
     let (ahead, beside) = along_and_beside(*last, to, d);
@@ -475,6 +475,10 @@ fn extended_onto(points: &[Point], steps: &[SidewaysStep], to: Point, d: (i64, i
     }
     let at = Point { x_nm: last.x_nm + p.0 * t, y_nm: last.y_nm + p.1 * t };
     if along_and_beside(*before, at, p).0 <= 0 || along_and_beside(at, to, d).0 <= 0 {
+        return None;
+    }
+    // The turn at `at`, from the run onto the leg to `to`, may not be sharper than 90°.
+    if along_and_beside(at, to, p).0 < 0 {
         return None;
     }
     let mut line = if keep_last { points.to_vec() } else { points[..points.len() - 1].to_vec() };
@@ -614,6 +618,16 @@ mod tests {
 
     fn p(x_nm: i64, y_nm: i64) -> Point {
         Point { x_nm, y_nm }
+    }
+
+    /// A run that would meet the row's line only by turning back by more than 90° onto the leg
+    /// to the ends is not extended; a 90° turn there is.
+    #[test]
+    fn an_extension_never_turns_back_sharper_than_a_right_angle() {
+        let sharp = extended_onto(&[p(-200_000, 0), p(0, 0)], &[], p(-200_000, 400_000), (-1, 1), 200_000, true);
+        assert_eq!(sharp, None, "meeting the row at (200 µm, 0) would turn by 135°");
+        let square = extended_onto(&[p(-200_000, 0), p(0, 0)], &[], p(100_000, 300_000), (0, 1), 200_000, true);
+        assert_eq!(square, Some(vec![p(-200_000, 0), p(0, 0), p(100_000, 0), p(100_000, 300_000)]));
     }
 
     /// Open ends 300 µm apart that go on downwards from around (10 mm, 5 mm).

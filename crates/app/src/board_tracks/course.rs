@@ -2,7 +2,7 @@
 //! pointer, drawing the centerline up to it, and reading rounded corners from a command's report.
 use super::planning::Bend;
 use super::*;
-use pcbcraft_engine::board::track::{MIN_WIDTH_NM, SidewaysStep, pair_centerline, run_direction, step_ahead};
+use pcbcraft_engine::board::track::{MIN_WIDTH_NM, SidewaysStep, pair_centerline, run_direction, step_ahead, step_ahead_exact};
 use serde_json::Value;
 
 /// A pointer this near the route's line goes straight on instead of stepping sideways: one
@@ -400,7 +400,7 @@ fn stepped_to(
         return None;
     }
     let settle = if free { SMALLEST_STEP_NM.max(style.sizes.pitch_nm as f64 * SETTLE_PITCH_FRACTION) } else { SMALLEST_STEP_NM };
-    let fits = || ahead >= step_ahead(beside.round() as i64, style.sizes.span_nm, style.sizes.radius_nm) as f64 + 2.;
+    let fits = || ahead >= step_ahead_exact(beside, style.sizes.span_nm, style.sizes.radius_nm) as f64 + 2.;
     let (mut points, mut steps) = (points.to_vec(), steps.to_vec());
     let end = if beside.abs() < settle || (free && !fits()) {
         // Straight on, exactly in the direction of the route, to the pointer's projection on it
