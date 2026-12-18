@@ -125,10 +125,14 @@ if another class names the old class in a
 or a [design rule](../pcb/design-rules.md) scope names it.
 The preview lists net assignments, not board limits, clearance entries or design rules.
 Undo/Redo restores the exact
-definitions, bindings, origins and identities. A protection refusal preserves the
-readable message and lists each authored referencing net record once, including
-its project and registry scope, as a typed `net_assignment` reference. MCP returns these under
+definitions, bindings, origins and identities. A removal without `rebind` that is
+refused for authored assignments preserves the readable message and lists each
+authored referencing net record once, including its project and registry scope, as a
+typed `net_assignment` reference. MCP returns these under
 `structuredContent.error.details.references` with the existing `code: "invalid_params"` and `isError: true`.
+Other removal refusals, such as a design rule scope or `clearance_to` entry that
+blocks a removal with `rebind`, carry no `details.references`; use the `dry_run`
+preview to list the assignments.
 `dry_run: true` on the removal command returns `references` and the unchanged
 `revision`, even with `inspect: false`. It requires the current `expected_revision`
 and validates the source and any supplied replacement, preserving the snapshot,

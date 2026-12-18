@@ -1703,6 +1703,7 @@ impl PcbApp {
                     }
                     PreparedProjectEdit::Rebind(_) => true,
                 };
+                let rebind = matches!(prepared, PreparedProjectEdit::Rebind(_));
                 if effectful && !request.authority.grant_commit(request.deadline) {
                     return Err(Failure::new(ErrorCode::Cancelled, "Project edit request expired or disconnected before publication"));
                 }
@@ -1710,16 +1711,20 @@ impl PcbApp {
                 let committed = match prepared {
                     PreparedProjectEdit::Packages(edit) => self.session.commit_package_completion(*edit).map_err(Failure::from),
                     PreparedProjectEdit::Rebind(edit) => {
-                        let revision = self.session.commit_group_rebind(*edit)?;
-                        Ok(if request.body()["params"]["inspect"].as_bool() == Some(false) {
-                            json!({"revision":revision})
-                        } else {
-                            self.session.inspect()
-                        })
+                        self.session.commit_group_rebind(*edit).map(|revision| json!({"revision":revision})).map_err(Failure::from)
                     }
                 };
                 if let Some(started) = commit_start {
                     request.with_timing(|t| t.editor.execute_ns = t.editor.execute_ns.saturating_add(elapsed_ns(started)));
+                }
+                // A rebind's default inspection is post-edit inspection, timed apart from the commit.
+                if rebind && committed.is_ok() && request.body()["params"]["inspect"].as_bool() != Some(false) {
+                    let inspect_start = timed.then(Instant::now);
+                    let inspected = self.session.inspect();
+                    if let Some(started) = inspect_start {
+                        request.with_timing(|t| t.editor.post_edit_inspect_ns = t.editor.post_edit_inspect_ns.saturating_add(elapsed_ns(started)));
+                    }
+                    return Ok(inspected);
                 }
                 committed
             })
@@ -4926,6 +4931,54 @@ pub(crate) mod timing_tests {
             drc.details.deferred_run_ns > 0 || drc.details.deferred_queue_wait_ns > 0,
             "deferred design check must populate deferred job timing fields: {drc:?}"
         );
+    }
+
+    /// A live part-group rebind answers the same with timing on and off. Its default inspection
+    /// is timed as post-edit inspection, apart from the commit's `execute_ns`, and a compact
+    /// `inspect: false` rebind records no inspection.
+    #[test]
+    fn live_mcp_group_rebind_times_inspection_apart_from_execution() {
+        use pcbcraft_engine::part_groups::{CREATE, REMOVE};
+        let mut seed = pcbcraft_engine::Session::default();
+        seed.apply("project.new", &json!({"name":"Live Rebind Timing","create_board":true})).unwrap();
+        for name in ["First", "Second", "Third"] {
+            seed.apply(CREATE, &json!({"name":name,"expected_revision":seed.revision()})).unwrap();
+        }
+        let group = |name: &str| seed.project().unwrap().part_groups().groups.iter().find(|g| g.name == name).unwrap().id;
+        let (first, second, third) = (group("First"), group("Second"), group("Third"));
+        let project = seed.snapshot().unwrap();
+        let mut opened = pcbcraft_engine::Session::default();
+        opened.open_snapshot(Arc::clone(&project));
+        let revision = opened.revision();
+
+        let call = |id: u64, source, destination, expected_revision: u64, inspect: bool| {
+            json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"execute","arguments":{"command":REMOVE,"inspect":inspect,
+                "params":{"group":source,"rebind":destination,"expected_revision":expected_revision}}}})
+        };
+        let transcript = vec![call(1, first, second, revision, true), call(2, second, third, revision + 1, false)];
+
+        let untimed_output = run_live_mcp(Arc::clone(&project), &transcript, None, None);
+        let (mcp_sink, mcp_captured) = TimingSink::memory();
+        let timed_output = run_live_mcp(project, &transcript, Some(mcp_sink), None);
+        assert_eq!(timed_output, untimed_output, "live rebind timing must leave every MCP reply byte-identical");
+
+        let replies: Vec<Value> = std::str::from_utf8(&untimed_output).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(replies.len(), transcript.len());
+        for reply in &replies {
+            assert_ne!(reply["result"]["isError"], true, "{reply}");
+        }
+
+        let records = mcp_captured.lock().unwrap().clone();
+        assert_eq!(records.len(), transcript.len());
+        for record in &records {
+            assert_eq!(record.command.as_deref(), Some(REMOVE));
+            assert!(record.ok, "{record:?}");
+            assert!(record.phases.sum() <= record.total_ns, "{record:?}");
+            assert_eq!(record.clamped_ns, 0, "{record:?}");
+        }
+        assert!(records[0].details.post_edit_inspect_ns > 0, "a rebind's default inspection is post-edit inspection: {:?}", records[0]);
+        assert_eq!(records[1].details.post_edit_inspect_ns, 0, "a compact rebind inspects nothing: {:?}", records[1]);
+        assert_record_identity(&records);
     }
 
     /// Cached catalog requests and deferred edits answer the same with timing on and off. The
