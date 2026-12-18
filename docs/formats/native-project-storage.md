@@ -2540,7 +2540,7 @@ looks for abandoned entries in the background; this is separate from recovery of
 interrupted saves.
 The API's default store is `PCBCRAFT_RECOVERY_DIR` when set, else `recovery` under
 `%LOCALAPPDATA%\PCBcraft`, `~/Library/Application Support/PCBcraft` or
-`$XDG_DATA_HOME/pcbcraft` (`$HOME/.local/share/pcbcraft`). The browser keeps the
+`$XDG_DATA_HOME/pcbcraft` (`.local/share/pcbcraft` in the home folder when unset). The browser keeps the
 same format in its local storage instead ([browser
 recovery](#browser-recovery-of-unsaved-work)).
 
