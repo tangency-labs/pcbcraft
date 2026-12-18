@@ -1364,13 +1364,14 @@ the objects the view's selection filters allow, while framing covers them all. I
 changes the project, its revision or Undo history. Each row is a live target named
 `board_drc:{view}:finding:{index}`, where `index` is the finding's position in the
 whole report, counted from 0, so the same name means the same finding on every page. The
-status bar shows the result, and an edit marks it out of date until **Run again**.
+card identifies the checked revision and the status bar summarizes its findings.
+An edit removes the report, its navigation targets and its canvas markers. Choose
+**Run again** to check the new revision.
 The card shows stage progress and **Cancel check** while work is pending. Pan and
 zoom remain usable. **Esc** cancels unfinished work when the canvas owns keyboard
 input; closing the card or leaving its view also cancels it. **Run again** keeps
 only the latest queued request. An edit, rule change or
-project reopening discards obsolete completions, and stale findings stop drawing
-canvas markers. Desktop checks run on bounded workers; the browser advances the
+project reopening discards obsolete completions. Desktop checks run on bounded workers; the browser advances the
 same engine checker in cooperative batches. Live MCP `pcb.check_design` waits for
 its report without blocking editor input, and fails if its source changes or its
 request expires. A headless command still returns its report directly. The card
@@ -1378,7 +1379,7 @@ lists 1,000 findings at a time; `counts` and `total` always cover every finding.
 When there are more, a row above the list shows the listed range and the total, such
 as "1001–2000 of 2500 findings", with **Previous page** and **Next page** (live
 targets `board_drc:{view}:page:previous` and `:next`). The buttons are disabled at
-the first and last page, while a check runs and once the result is out of date. A
+the first and last page respectively and while a check runs. A
 page runs the same read-only check again for the current board and lists the requested
 part of the same finding order, continuing after the last finding of the page before it,
 so the totals stay the same and late pages need no more memory than early ones; an

@@ -16,6 +16,7 @@ pub mod clipboard_text;
 pub mod command_api;
 pub mod command_rank;
 pub mod command_search;
+pub mod design_rules;
 pub mod edits;
 pub mod erc;
 pub mod error_codes;
@@ -582,6 +583,10 @@ enum ParamKind {
     PairName,
     PairRevision,
     ClassTarget,
+    /// The authored fields of a design rule.
+    DesignRuleDraft,
+    /// A design rule UUID from inspection.
+    DesignRuleId,
     IntentVersion,
     IntentTarget,
     AuthoredIntent,
@@ -1028,6 +1033,8 @@ impl ParamKind {
             Self::NetPropertyTargets => nets::property_targets_schema(),
             Self::NetPropertyChanges => nets::property_changes_schema(),
             Self::ClassId => json!({"type":"string","format":"uuid"}),
+            Self::DesignRuleDraft => design_rules::draft_schema(),
+            Self::DesignRuleId => json!({"type":"string","format":"uuid"}),
             Self::StitchGroupId => non_nil_uuid_schema(),
             Self::PairId => json!({"type":"string", "format":"uuid", "not":{"const":uuid::Uuid::nil()}, "minLength":36,"maxLength":36,
                 "pattern":"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$"}),
@@ -1787,6 +1794,12 @@ impl ParamKind {
                 .filter(|id| !id.is_nil())
                 .map(|_| ())
                 .ok_or("must identify a class by non-nil UUID"),
+            Self::DesignRuleDraft => design_rules::parse_draft(value).map(|_| ()).map_err(|_| "must contain a complete design rule definition"),
+            Self::DesignRuleId => serde_json::from_value::<uuid::Uuid>(value.clone())
+                .ok()
+                .filter(|id| !id.is_nil())
+                .map(|_| ())
+                .ok_or("must identify a design rule by non-nil UUID"),
             Self::BoardRules if value.is_null() || serde_json::from_value::<board::rules::Values>(value.clone()).is_ok() => Ok(()),
             Self::BoardRules => Err("must contain complete board rule values or null to reset"),
             Self::ImpedanceTopology if value.is_string() && board::impedance::Topology::deserialize(value).is_ok() => Ok(()),
@@ -5964,6 +5977,45 @@ evaluates one width or gap trial; returns one status, the method block, the cove
         ],
     },
     Command {
+        id: design_rules::CREATE,
+        title: "Create Design Rule",
+        summary: "Add a scoped project design rule. Assigns a fresh stable UUID in one undo step.",
+        params: &[
+            EXPECTED_REVISION,
+            Param {
+                name: "definition",
+                kind: ParamKind::DesignRuleDraft,
+                required: true,
+                summary: "Name, kind, scope, integer-nanometre value, priority, and live/full enabling",
+            },
+        ],
+    },
+    Command {
+        id: design_rules::UPDATE,
+        title: "Update Design Rule",
+        summary: "Replace a design rule's authored fields. Keeps its UUID and increases its revision only on change.",
+        params: &[
+            EXPECTED_REVISION,
+            Param { name: "rule", kind: ParamKind::DesignRuleId, required: true, summary: "Stable rule UUID from inspection" },
+            Param { name: "definition", kind: ParamKind::DesignRuleDraft, required: true, summary: "Complete replacement fields" },
+        ],
+    },
+    Command {
+        id: design_rules::REMOVE,
+        title: "Remove Design Rule",
+        summary: "Remove a project design rule. Undo restores it in one step.",
+        params: &[
+            EXPECTED_REVISION,
+            Param { name: "rule", kind: ParamKind::DesignRuleId, required: true, summary: "Stable rule UUID from inspection" },
+        ],
+    },
+    Command {
+        id: design_rules::INSPECT,
+        title: "Inspect Scoped Rules",
+        summary: "List the project's design rules. Returns the revision without changing history.",
+        params: &[],
+    },
+    Command {
         id: SET_PLACEMENT_ORIGIN,
         title: "Set Placement Origin",
         summary: "Set the origin fabrication and placement outputs measure from, in one undo step; null restores board zero. Outputs are written with Y up.",
@@ -7162,7 +7214,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: net_classes::REMOVE,
         title: "Remove Net Class",
-        summary: "Remove a project class, rebinding its assignments if requested. Refuses a class named by another class's clearance_to, even with rebind.",
+        summary: "Remove a project class. Optionally rebind assignments, but first remove references from clearance_to and design rule scopes.",
         params: &[
             EXPECTED_REVISION,
             Param { name: "class", kind: ParamKind::ClassId, required: true, summary: "Stable class UUID from inspection" },
@@ -7724,6 +7776,8 @@ pub struct Project {
     net_records_proof: nets::RecordsProofCache,
     /// Authored dimensional class definitions, independent of net assignments and boards.
     net_classes: Arc<net_classes::Catalog>,
+    /// Scoped design rules in ascending identity order, owned by the project beside its classes.
+    design_rules: Arc<Vec<Arc<design_rules::Rule>>>,
     /// The project's own parameter values, `@project.Name`; stored only from project/22.
     parameters: Arc<parameters::Parameters>,
     /// Immutable profile payloads are shared across project snapshots and history.
@@ -7787,6 +7841,12 @@ impl Project {
     pub(crate) fn prepare_designator_metadata(&mut self) -> Result<(), String> {
         #[cfg(test)]
         DESIGNATOR_METADATA_PREPARATIONS.with(|calls| calls.set(calls.get() + 1));
+        self.prepare_storage_metadata()
+    }
+
+    /// Adopt board folders, sheet occurrences and the numeric watermark for records that need
+    /// current storage; each step runs only when it is missing.
+    pub(crate) fn prepare_storage_metadata(&mut self) -> Result<(), String> {
         if self.layout.is_none() {
             *self = self.with_board_folders(".")?;
         }
@@ -8548,6 +8608,10 @@ impl Session {
             | net_classes::REMOVE
             | net_classes::INSPECT
             | net_classes::RESOLVE
+            | design_rules::CREATE
+            | design_rules::UPDATE
+            | design_rules::REMOVE
+            | design_rules::INSPECT
             | nets::CREATE_PAIR
             | nets::UPDATE_PAIR
             | nets::REMOVE_PAIR
@@ -8834,6 +8898,7 @@ impl Session {
                 "id": p.id(),
                 "name": p.name,
                 "assembly_profiles":p.assembly_profiles(),
+                "design_rules":p.design_rules(),
                 "boards": p.boards().map(|board| {
                     let routed = prepared.take_if(|(target, _)| *target == board.target).map_or_else(|| board.inspect_routed(), |(_, routed)| routed);
                     let mut value = json!({"id":board.target.board, "name":board.name(), "file":p.board_document_path(), "layers":board.layers(), "drawings":board.drawings(), "footprint_outline":board.footprint_outline().collect::<Vec<_>>(), "zones":p.inspect_zones(), "reference_intent":board.reference_intent(), "reference_bindings_needing_review":board.reference_bindings_needing_review().map(|(binding,state)| json!({"binding":binding,"state":state.as_str()})).collect::<Vec<_>>(), "pour_keepouts":board.pour_keepouts(), "tracks":routed.tracks, "arcs":routed.arcs, "teardrops":board.teardrops(), "geometry_supported":board.require_linear_copper().is_ok(), "vias":routed.vias, "via_protection":{"default":board.via_protection_default()}, "rules":{"authored":board.authored_rules(),"effective":board.effective_rules()}, "placement_origin":{"authored":board.authored_placement_origin(),"effective":board.placement_origin().ok()}, "assembly_profiles":board.assembly_profiles()});
@@ -9291,6 +9356,10 @@ impl Session {
         if id == board::fill::INSPECT_FILL {
             self.validate_project_command(id, params)?;
             return self.inspect_zone_fill(params);
+        }
+        if id == design_rules::INSPECT {
+            self.validate_project_command(id, params)?;
+            return self.design_rule_query();
         }
         if id == board::census::CENSUS {
             self.validate_project_command(id, params)?;
@@ -10169,6 +10238,10 @@ impl Session {
                 | net_classes::UPDATE
                 | net_classes::REMOVE
                 | net_classes::INSPECT
+                | design_rules::CREATE
+                | design_rules::UPDATE
+                | design_rules::REMOVE
+                | design_rules::INSPECT
                 | net_classes::RESOLVE
                 | nets::CREATE_PAIR
                 | nets::UPDATE_PAIR
@@ -10327,6 +10400,7 @@ impl Session {
                     net_registry: Arc::default(),
                     net_records_proof: Default::default(),
                     net_classes: Arc::default(),
+                    design_rules: Arc::default(),
                     parameters: Arc::default(),
                     assembly_profiles: Arc::default(),
                     local_library: Arc::default(),
@@ -10592,6 +10666,10 @@ impl Session {
             }
             CANCEL_BOARD_SETUP_PREVIEW => self.cancel_board_setup_preview(params)?,
             SET_RULES => self.set_rules(params)?,
+            design_rules::CREATE | design_rules::UPDATE | design_rules::REMOVE => self.edit_design_rule(id, params)?,
+            design_rules::INSPECT => {
+                self.design_rule_query()?;
+            }
             SET_PLACEMENT_ORIGIN => self.set_placement_origin(params)?,
             SET_ASSEMBLY_PROFILE => self.set_assembly_profile(params)?,
             SET_OUTPUT_RECIPE => self.set_output_recipe(params)?,

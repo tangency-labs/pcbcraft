@@ -649,6 +649,27 @@ fn schematic_cases(coverage: &mut Coverage) {
     }
 }
 
+/// Allocate once per session for creation, then share a seeded identity for edits and reads.
+fn design_rule_cases(coverage: &mut Coverage) {
+    let mut s = Session::default();
+    s.execute("project.new", &json!({})).unwrap();
+    let mut definition = json!({
+        "name":"Clearance", "kind":"clearance_nm", "scope":{}, "priority":0,
+        "value_nm":200_000, "enabled":{"live":true,"full":true}
+    });
+    coverage.run(&s, &[("rules.create", Allocate(&[&["/project/design_rules/0/id"]]), json!({"definition":definition,"expected_revision":null}))]);
+    let rule = seed(&mut s, "rules.create", json!({"definition":definition}))["project"]["design_rules"][0]["id"].clone();
+    definition["value_nm"] = json!(300_000);
+    coverage.run(
+        &s,
+        &[
+            ("rules.inspect", Payload("rules"), json!({})),
+            ("rules.update", Edit, json!({"rule":rule,"definition":definition,"expected_revision":null})),
+            ("rules.remove", Edit, json!({"rule":rule,"expected_revision":null})),
+        ],
+    );
+}
+
 /// Draw a T-junction so both adapters inspect and detach the same branch; the fresh free end
 /// takes the next sequential object ID in each opening of the shared snapshot.
 fn junction_cases(coverage: &mut Coverage) {
@@ -1404,6 +1425,7 @@ fn command_parity_catalog_and_successful_cases() {
     assert_eq!(uncovered.len(), catalog().len(), "duplicate catalog IDs");
     assert!(uncovered.iter().all(|id| !is_window_command(id)), "window command in the project catalog");
     let mut coverage = Coverage::default();
+    design_rule_cases(&mut coverage);
     schematic_cases(&mut coverage);
     junction_cases(&mut coverage);
     project_library_case(&mut coverage);

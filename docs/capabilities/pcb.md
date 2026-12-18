@@ -9,6 +9,9 @@
   Rules → Board defaults and shared GUI/live/headless MCP.
 - Stable rule identity, effective values/provenance, diagnostic overrides that cannot weaken
   authored limits, DRC/query integration and undo/save/reopen.
+- Project-owned scoped [design rules](../pcb/design-rules.md), each with a stable id, a kind, a
+  project, board or net-class scope, a value, a priority and separate live/full enabling, created,
+  updated, removed and inspected through shared commands with undo and save/reopen.
 
 - Project-level [class definitions and dimensional resolution](../formats/net-classes.md), plus [persistent
   assignments](../formats/net-class-assignments.md), are available through shared commands/MCP.

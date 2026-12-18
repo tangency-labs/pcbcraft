@@ -197,6 +197,7 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             | netlist::EXPORT_NETLIST
             | CHECK_DESIGN
             | net_classes::INSPECT
+            | design_rules::INSPECT
             | nets::INSPECT_CLASSES
             | nets::SHEET_OVERVIEW
             | part_groups::INSPECT
