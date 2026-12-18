@@ -255,8 +255,7 @@ enum FinalCheck {
 }
 
 struct PendingFinalize {
-    project: Arc<Project>,
-    documents: Option<Box<crate::persistence::DocumentsEncoder>>,
+    project: Project,
     highest: u64,
     class_rules: Option<Context>,
     final_check: FinalCheck,
@@ -310,6 +309,7 @@ pub struct CopperEditJob {
     via_next: usize,
     assigned: BTreeMap<Uuid, crate::nets::NetAddress>,
     finalize: Option<PendingFinalize>,
+    escape_documents: Option<Box<crate::persistence::DocumentsEncoder>>,
     drag: Option<crate::board::route::Search>,
     displacements: Option<replacements::Changes>,
     check_route_vias: bool,
@@ -519,6 +519,7 @@ impl Session {
             via_next: 0,
             assigned: BTreeMap::new(),
             finalize: None,
+            escape_documents: None,
             drag: None,
             displacements: None,
             check_route_vias: false,
@@ -804,6 +805,9 @@ impl CopperEditJob {
     }
     /// Report work progress without treating partial validation as a valid candidate.
     pub fn progress(&self) -> Progress {
+        if self.escape_documents.is_some() {
+            return Progress { stage: "Checking project size", completed: 0, total: 1 };
+        }
         if self.command == super::straighten::STRAIGHTEN_TRACKS && self.phase == 0 {
             return Progress { stage: "Straightening tracks", completed: self.work, total: self.work.saturating_add(1) };
         }
@@ -883,6 +887,7 @@ impl CopperEditJob {
     /// `Ok(None)` like other cancelled snapshot jobs.
     fn finish_canceled(&mut self) -> bool {
         self.fanout = None;
+        self.escape_documents = None;
         self.regeneration = None;
         self.finalize = None;
         self.loop_planner = None;
@@ -899,7 +904,7 @@ impl CopperEditJob {
     /// [`Self::cancellation`] finishes the job without a result, including when it was set while
     /// this step ran and the step failed or completed.
     pub fn step(&mut self, budget: usize) -> bool {
-        if self.phase == PHASE_DONE {
+        if self.phase == PHASE_DONE && self.escape_documents.is_none() {
             return true;
         }
         if budget == 0 {
@@ -911,7 +916,13 @@ impl CopperEditJob {
         if let Some(search) = self.stop.take() {
             return search.step(self, budget);
         }
-        let advanced = self.advance(budget);
+        // Both the ordinary and regenerated paths have now finalized the candidate. Check
+        // the native folder in batches before exposing either a preview or an applied edit.
+        let advanced = if let Some(encoder) = &mut self.escape_documents {
+            encoder.step(budget).map(|documents| documents.is_some()).map_err(CommandError::InvalidParams)
+        } else {
+            self.advance(budget).map(|done| done && self.escape_documents.is_none())
+        };
         if self.canceled.load(Ordering::Acquire) {
             return self.finish_canceled();
         }
@@ -928,6 +939,9 @@ impl CopperEditJob {
                 true
             }
         };
+        if done {
+            self.escape_documents = None;
+        }
         if done && let Some(search) = self.cursor.take() {
             return search.advance(self);
         }
@@ -936,6 +950,9 @@ impl CopperEditJob {
     /// Consume the complete validated candidate once. Pending work returns None and failed
     /// validation returns its ordinary command error, never a partially accepted route.
     pub fn take_result(&mut self) -> Result<Option<PreparedCopperEdit>, CommandError> {
+        if self.escape_documents.is_some() {
+            return Ok(None);
+        }
         self.result.take().transpose()
     }
     /// Whether a connected Highlight collisions drag asked to keep overlapping copper as warnings.
@@ -1086,6 +1103,11 @@ impl CopperEditJob {
             )?;
             candidate = Some(Arc::new(prepared));
             prepared_highest = Some(highest);
+        }
+        if self.command == ESCAPE_PADS
+            && let Some(project) = &candidate
+        {
+            self.escape_documents = Some(Box::new(crate::persistence::DocumentsEncoder::size_preflight(project.clone())));
         }
         // A dry run passes the same transaction checks as an applied replacement, then
         // publishes nothing: no revision, history or observer change.
@@ -2130,13 +2152,8 @@ impl CopperEditJob {
                     let total = crate::board::zones::ZoneValidationSteps::total(&next);
                     FinalCheck::Zones { steps: crate::board::zones::ZoneValidationSteps::new(), completed: 0, total }
                 };
-                self.finalize = Some(PendingFinalize {
-                    project: Arc::new(next),
-                    documents: None,
-                    highest: regeneration.highest,
-                    class_rules: regeneration.class_rules,
-                    final_check,
-                });
+                self.finalize =
+                    Some(PendingFinalize { project: next, highest: regeneration.highest, class_rules: regeneration.class_rules, final_check });
                 self.phase = 6;
                 self.work = 0;
                 return Ok(false);
@@ -2145,26 +2162,16 @@ impl CopperEditJob {
                 let Some(finalize) = self.finalize.as_mut() else {
                     return Err(CommandError::Unavailable("board finalization state is unavailable".into()));
                 };
-                let done = if let Some(encoder) = &mut finalize.documents {
-                    encoder.step(budget).map_err(CommandError::InvalidParams)?.is_some()
-                } else {
-                    match &mut finalize.final_check {
-                        FinalCheck::Size(size_check) => size_check.as_mut().step(&finalize.project, budget).map_err(CommandError::InvalidParams)?,
-                        FinalCheck::Zones { steps, completed, .. } => {
-                            let mut remaining = budget;
-                            let done = steps.step(&finalize.project, &mut remaining).map_err(CommandError::InvalidParams)?;
-                            *completed = completed.saturating_add(budget - remaining);
-                            done
-                        }
+                let done = match &mut finalize.final_check {
+                    FinalCheck::Size(size_check) => size_check.as_mut().step(&finalize.project, budget).map_err(CommandError::InvalidParams)?,
+                    FinalCheck::Zones { steps, completed, .. } => {
+                        let mut remaining = budget;
+                        let done = steps.step(&finalize.project, &mut remaining).map_err(CommandError::InvalidParams)?;
+                        *completed = completed.saturating_add(budget - remaining);
+                        done
                     }
                 };
                 if !done {
-                    return Ok(false);
-                }
-                // Per-route reservations cover board.json only. Check the final native folder
-                // in cancellable batches for both preview and apply, retaining the records proof.
-                if self.command == ESCAPE_PADS && finalize.documents.is_none() {
-                    finalize.documents = Some(Box::new(crate::persistence::DocumentsEncoder::size_preflight(finalize.project.clone())));
                     return Ok(false);
                 }
                 let Some(finalize) = self.finalize.take() else {
@@ -2183,13 +2190,17 @@ impl CopperEditJob {
                 };
                 // A replacement dry run that passed regeneration and the final checks publishes nothing.
                 let keep = !self.is_replacement_dry_run();
+                let project = Arc::new(finalize.project);
+                if self.command == ESCAPE_PADS {
+                    self.escape_documents = Some(Box::new(crate::persistence::DocumentsEncoder::size_preflight(project.clone())));
+                }
                 self.result = Some(Ok(PreparedCopperEdit {
                     shove_landing: None,
                     stop_landing: None,
                     displacements: if self.command == RESHAPE_TRACKS { self.displacements.take() } else { None },
                     clearance_collisions: std::mem::take(&mut self.clearance_collisions),
                     source: source.clone(),
-                    candidate: keep.then_some(finalize.project),
+                    candidate: keep.then_some(project),
                     prepared_highest: keep.then_some(finalize.highest),
                     command: self.command,
                     params: self.params.clone(),
