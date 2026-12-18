@@ -127,6 +127,14 @@ fn definition_ribbon_backdrop_matches_the_document_canvas() {
     }
 }
 
+/// The 3D model section can push Apply below the visible part of the Properties panel
+/// even when the button is still inside the window.
+fn apply_footprint_properties(h: &mut Harness<'_, PcbApp>) {
+    h.get_by_label("Apply").scroll_to_me();
+    h.run();
+    crate::tests::click(h, "Apply");
+}
+
 /// Definition properties author the default reference, and both editable and exported files
 /// retain it without changing the active project or the library primitives.
 #[test]
@@ -144,7 +152,7 @@ fn footprint_definition_properties_save_a_default_reference_offset() {
     h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
     h.get_by_label(field).type_text("2.5");
     h.run();
-    crate::tests::click(&mut h, "Apply");
+    apply_footprint_properties(&mut h);
     let after = h.state().library_editors.documents[&id].session.snapshot();
     let offset = pcbcraft_engine::schematic::Point { x_nm: 2_500_000, y_nm: 0 };
     assert_eq!(after.reference_offset, Some(offset));
@@ -167,7 +175,7 @@ fn footprint_reference_warns_while_the_pad_clearance_clips_it() {
     let mut h = Harness::builder().with_size(egui::vec2(1200.0, 800.0)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
     h.run();
     crate::tests::click(&mut h, "Generate silkscreen reference");
-    crate::tests::click(&mut h, "Apply");
+    apply_footprint_properties(&mut h);
     let warning = super::form::REFERENCE_CLIPPED;
     assert!(h.query_by_label(warning).is_none(), "the default offset clears the pads");
     let set_y = |h: &mut Harness<'_, PcbApp>, value: &str| {
@@ -177,7 +185,7 @@ fn footprint_reference_warns_while_the_pad_clearance_clips_it() {
         h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
         h.get_by_label(field).type_text(value);
         h.run();
-        crate::tests::click(h, "Apply");
+        apply_footprint_properties(h);
     };
     set_y(&mut h, "0.1");
     assert!(h.query_by_label(warning).is_some(), "+0.1 mm Y enters the clearance");
@@ -216,7 +224,7 @@ fn footprint_definition_properties_set_and_reset_the_assembly_label() {
     h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
     h.get_by_label(field).type_text("90");
     h.run();
-    crate::tests::click(&mut h, "Apply");
+    apply_footprint_properties(&mut h);
     let applied = h.state().library_editors.documents[&id].session.snapshot();
     assert_eq!(applied.assembly_label.and_then(|label| label.rotation), Some(90));
     assert_eq!(applied.export_native().unwrap()["assembly_label"], serde_json::json!({"rotation": 90}));
@@ -233,7 +241,7 @@ fn footprint_definition_properties_set_and_reset_the_assembly_label() {
 
     crate::tests::click(&mut h, "Reset assembly label");
     assert_eq!(draft(&h), serde_json::json!({}));
-    crate::tests::click(&mut h, "Apply");
+    apply_footprint_properties(&mut h);
     let reset = h.state().library_editors.documents[&id].session.snapshot();
     assert_eq!(reset.assembly_label, None);
     let native = reset.export_native().unwrap();
@@ -490,6 +498,8 @@ fn properties_forms_validate_atomically_and_protect_unsaved_fields() {
     h.run();
     h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
     h.get_by_label("Drill (mm)").type_text("0.3");
+    h.run();
+    h.get_by_label("Apply").scroll_to_me();
     h.run();
     crate::tests::click(&mut h, "Apply");
     let item = h.state().library_editors.documents[&id].session.snapshot();
