@@ -1,12 +1,12 @@
 //! Decoding of property values into exact lengths, angles, flags, words and text.
 //!
-//! An ASCII save writes each kind of value in its own form:
+//! Callers choose the decoder that matches the property's encoding:
 //!
-//! - Object lengths and positions are mils with a `mil` suffix and at most four decimals, for
+//! - Mil lengths have a `mil` suffix and are exact to four decimal places, for
 //!   example `5940.942mil`, `1000mil` or `-25mil`. The smallest step is one internal unit of
 //!   1/10,000 mil (2.54 nm), so these decode exactly to [`Length`].
-//! - Region and pour-fill vertices and grid settings are raw internal units with up to six
-//!   decimals and no suffix, for example `37548426.765643`. They decode exactly to
+//! - Raw internal-unit lengths have up to six significant fractional places, ignoring trailing zero
+//!   digits, and no suffix, for example `37548426.765643`. They decode exactly to
 //!   [`FineLength`], which keeps the fraction of an internal unit.
 //! - Angles are decimal numbers, usually in exponent form such as `2.70000000000000E+0002`.
 //!   They decode to whole microdegrees, rounded once.
@@ -36,11 +36,11 @@ const FINE_DECIMALS: u32 = 6;
 const ANGLE_DECIMALS: u32 = 6;
 /// The largest accepted angle magnitude, expressed in microdegrees.
 const MAX_ANGLE_MICRODEGREES: i128 = 360 * 10i128.pow(ANGLE_DECIMALS);
-/// The most significant digits a number may have; longer numbers are refused as malformed.
+/// The maximum number of written digits, including leading and trailing zeros.
 const MAX_DIGITS: usize = 36;
 /// The largest exponent magnitude accepted in an angle.
 const MAX_EXPONENT: i32 = 64;
-/// The longest value quoted back in an error message, in bytes.
+/// The maximum source bytes included in an error quote before lossy UTF-8 decoding.
 const QUOTE_BYTES: usize = 64;
 
 /// The largest length magnitude in internal units: the shared engine limit of
@@ -171,7 +171,7 @@ pub struct ValueError {
     pub record_line: u64,
     /// The property's name.
     pub property: String,
-    /// The start of the value as written, at most 64 bytes.
+    /// A lossy UTF-8 rendering of the first 64 source bytes of the value, or fewer.
     pub value: String,
     /// What is wrong with it.
     pub problem: ValueProblem,
@@ -253,14 +253,14 @@ impl Record {
     }
 }
 
-/// Decodes a length in mil with at most four decimals into internal units.
+/// Decodes a length in mil into internal units; digits after four decimals must be zero.
 pub fn decode_length(value: &[u8]) -> Result<Length, ValueProblem> {
     const EXPECTED: ValueProblem = ValueProblem::Malformed { expected: "a length in mil, such as 10.5mil" };
     let number = strip_suffix_ignore_case(value, b"mil").ok_or(EXPECTED)?;
     parse_length_decimal(number, MIL_DECIMALS, MAX_LENGTH_UNITS).ok_or(EXPECTED)?.map(Length::from_internal_units)
 }
 
-/// Decodes a raw internal-unit value with at most six decimals.
+/// Decodes a raw internal-unit value; digits after six decimals must be zero.
 pub fn decode_fine_length(value: &[u8]) -> Result<FineLength, ValueProblem> {
     const EXPECTED: ValueProblem = ValueProblem::Malformed { expected: "a number of internal units, such as 1250.5" };
     parse_length_decimal(value, FINE_DECIMALS, MAX_LENGTH_MICRO_UNITS).ok_or(EXPECTED)?.map(FineLength::from_micro_units)

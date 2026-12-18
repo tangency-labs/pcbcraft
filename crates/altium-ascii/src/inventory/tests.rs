@@ -156,6 +156,27 @@ fn a_framing_error_is_returned_instead_of_a_partial_inventory() {
     assert!(matches!(error, FrameError::TooManyProperties { .. }), "{error:?}");
 }
 
+/// Empty input, duplicate properties in one record, empty kind values, and unsupported
+/// continuation lines follow the framing and inventory contracts.
+#[test]
+fn empty_input_duplicate_properties_and_continuation_error() {
+    let empty = inventory(b"\r\n\n");
+    assert_eq!(empty, Inventory::default());
+
+    let duplicate = inventory(b"|KIND=Track|WIDTH=10mil|width=20mil|GLOW=1|glow=2\r\n|KIND=|X=1\r\n");
+    assert_eq!(duplicate.records, 2);
+    assert_eq!(duplicate.records_without_kind, 0);
+    assert_eq!(duplicate.properties_read, 3);
+    assert_eq!(
+        duplicate.kinds,
+        vec![KindCount { kind: "".into(), class: Class::Unknown, count: 1 }, KindCount { kind: "Track".into(), class: Class::Read, count: 1 }]
+    );
+    assert_eq!(duplicate.properties_not_read, vec![PropertyCount { kind: "Track".into(), property: "GLOW".into(), class: Class::Unknown, count: 2 }]);
+
+    let continuation_err = take_inventory(&b"|KIND=Track|WIDTH=10mil\r\n|continued\r\n"[..], dialect(), Limits::default(), &catalog()).unwrap_err();
+    assert!(matches!(continuation_err, FrameError::PropertyWithoutValue { .. }), "{continuation_err:?}");
+}
+
 /// The inventory serialises for an import report.
 #[test]
 fn the_inventory_serialises_for_an_import_report() {

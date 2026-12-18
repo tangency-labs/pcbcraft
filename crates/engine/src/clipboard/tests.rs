@@ -210,6 +210,34 @@ fn copied_package_assignments_keep_the_pinned_mapping() {
     assert_eq!(p.schematic_packages.definitions.len(), 1);
 }
 
+/// A package chosen by placing its footprint is reported like an assigned one, so Copy carries
+/// it too: the pasted part keeps the package and mapping in another project and on the board.
+#[test]
+fn copied_placed_footprints_keep_their_package() {
+    let mut source = fixture();
+    source.apply(crate::board::identity::CREATE_BOARD, &json!({"expected_revision":source.revision()})).unwrap();
+    let symbol = source.project().unwrap().symbols()[0].id();
+    source
+        .apply(
+            crate::PLACE_FOOTPRINT,
+            &json!({"symbol":symbol,"definition":"resistor-0805","pin_1_pad":2,"x_nm":0,"y_nm":0,"expected_revision":source.revision()}),
+        )
+        .unwrap();
+    assert!(source.project().unwrap().board.assignments.is_empty());
+    let items = Selection { symbols: BTreeSet::from([symbol]), ..Default::default() };
+    let text = Fragment::capture(source.project().unwrap(), &items).unwrap().to_text().unwrap();
+    let mut target = Session::default();
+    target.apply("project.new", &Value::Null).unwrap();
+    target.apply(PASTE, &json!({"text":text,"x_nm":0,"y_nm":0,"expected_revision":target.revision()})).unwrap();
+    let p = target.project().unwrap();
+    assert_eq!(p.schematic_packages.assignments.len(), 1);
+    let assignment = p.schematic_packages.assignments.values().next().unwrap();
+    assert_eq!(assignment.definition, "resistor-0805");
+    assert_eq!(assignment.mapping, BTreeMap::from([("1".into(), "2".into()), ("2".into(), "1".into())]));
+    source.apply(PASTE, &json!({"text":text,"x_nm":0,"y_nm":20*GRID_NM,"expected_revision":source.revision()})).unwrap();
+    assert_eq!(source.project().unwrap().footprint_assignments().len(), 2);
+}
+
 /// A clipboard cannot replace an existing pinned library identity/revision with different content.
 #[test]
 fn conflicting_definition_content_cannot_be_pasted() {
@@ -248,6 +276,42 @@ fn pasted_label_names_and_rotations_follow_the_options() {
     let before = source.snapshot().unwrap();
     assert!(source.apply(PASTE, &json!({"text":text,"x_nm":0,"y_nm":0,"net_name_suffix":"\n","expected_revision":source.revision()})).is_err());
     assert!(Arc::ptr_eq(&before, &source.snapshot().unwrap()));
+}
+
+/// The sheet format each sheet of a session's project is written with.
+fn sheet_formats(s: &Session) -> Vec<String> {
+    let documents = persistence::encode_documents(s.snapshot().unwrap()).unwrap();
+    documents
+        .iter()
+        .filter(|(path, _)| path.starts_with("sheets/"))
+        .map(|(_, bytes)| serde_json::from_slice::<Value>(bytes).unwrap()["format"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// A copied bus label pastes into another project as a bus, and the destination sheet keeps its
+/// sheet format, because a bus label is an optional record. A net-name suffix cannot rename a
+/// bus, so that paste is refused whole with a message that names the bus, and nothing changes.
+#[test]
+fn bus_labels_copy_and_paste_but_refuse_a_suffix() {
+    let mut source = fixture();
+    source
+        .apply(crate::net_labels::ADD, &json!({"name":"D[0..7]","style":"bus","x_nm":0,"y_nm":-10*GRID_NM,"expected_revision":source.revision()}))
+        .unwrap();
+    let text = Fragment::capture(source.project().unwrap(), &all(&source)).unwrap().to_text().unwrap();
+    let mut destination = Session::default();
+    destination.apply("project.new", &json!({"name":"Clipboard destination"})).unwrap();
+    assert_eq!(sheet_formats(&destination), [persistence::CURRENT_SHEET_FORMAT]);
+    destination.apply(PASTE, &json!({"text":text,"x_nm":0,"y_nm":0,"expected_revision":destination.revision()})).unwrap();
+    let project = destination.project().unwrap();
+    let bus = project.net_labels().iter().find(|label| label.style == crate::net_labels::Style::Bus).unwrap();
+    assert_eq!(bus.name, "D[0..7]");
+    assert_eq!(sheet_formats(&destination), [persistence::CURRENT_SHEET_FORMAT]);
+
+    let before = destination.snapshot().unwrap();
+    let params = json!({"text":text,"x_nm":0,"y_nm":30*GRID_NM,"net_name_suffix":"_B","expected_revision":destination.revision()});
+    let error = destination.apply(PASTE, &params).unwrap_err().to_string();
+    assert!(error.contains("A net-name suffix cannot rename bus label D[0..7]; paste without a suffix, then rename the bus"), "{error}");
+    assert!(Arc::ptr_eq(&before, &destination.snapshot().unwrap()));
 }
 
 /// Native power names use component values, so suffix isolation must cover them as well as text labels.
@@ -302,4 +366,75 @@ fn marked_paste_adopts_legacy_destination_before_validation() {
         target.apply("edit.redo", &Value::Null).unwrap();
         crate::assert_same_content(&after, &target.snapshot().unwrap());
     }
+}
+
+/// Reference-preserving paste allocates an unused destination-local internal reference number
+/// when display-only annotation or renaming causes internal numbers to collide without a
+/// displayed-reference collision, while still rejecting actual displayed-reference collisions.
+#[test]
+fn preserve_references_reallocates_colliding_internal_numbers_and_rejects_shown_collisions() {
+    let mut source = Session::default();
+    source.apply("project.new", &json!({"name":"Annotated source"})).unwrap();
+    for x in [0, 20 * GRID_NM, 40 * GRID_NM] {
+        source.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":x,"y_nm":0,"expected_revision":source.revision()})).unwrap();
+    }
+    let first = source.project().unwrap().symbols()[0].id();
+    source.apply(CUT, &json!({"items":Selection::one_symbol(first),"expected_revision":source.revision()})).unwrap();
+    let placeholder = source.project().unwrap().symbols()[0].id();
+    source
+        .apply(crate::SET_SYMBOL_FIELDS, &json!({"symbol":placeholder,"reference":"R?","value":"10k","expected_revision":source.revision()}))
+        .unwrap();
+    let preview = source.execute(crate::annotation::PREVIEW, &json!({})).unwrap();
+    source.apply(crate::annotation::APPLY, &json!({"token":preview["token"]})).unwrap();
+    let source_parts: Vec<_> = source.project().unwrap().components().map(|c| (c.reference().to_owned(), c.reference_number)).collect();
+    assert_eq!(source_parts, vec![("R1".into(), 2), ("R3".into(), 3)]);
+    let copied = source.execute(COPY, &json!({"items":all(&source),"expected_revision":source.revision()})).unwrap();
+    let text = copied["clipboard"].as_str().unwrap();
+
+    let mut destination = Session::default();
+    destination.apply("project.new", &json!({"name":"Destination"})).unwrap();
+    for x in [0, 20 * GRID_NM, 40 * GRID_NM] {
+        destination.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":x,"y_nm":0,"expected_revision":destination.revision()})).unwrap();
+    }
+    let first = destination.project().unwrap().symbols()[0].id();
+    destination.apply(CUT, &json!({"items":Selection::one_symbol(first),"expected_revision":destination.revision()})).unwrap();
+    let dest_symbols: Vec<_> = destination.project().unwrap().symbols().iter().map(crate::SymbolPlacement::id).collect();
+    for (symbol, reference) in dest_symbols.iter().zip(["R9", "R10"]) {
+        let rev = destination.revision();
+        destination.apply(crate::SET_SYMBOL_FIELDS, &json!({"symbol":symbol,"reference":reference,"value":"1k","expected_revision":rev})).unwrap();
+    }
+    let dest_before: Vec<_> = destination.project().unwrap().components().map(|c| (c.reference().to_owned(), c.reference_number)).collect();
+    assert_eq!(dest_before, vec![("R9".into(), 2), ("R10".into(), 3)]);
+
+    // Actual displayed-reference collisions are still refused even when the copied internal number is free.
+    let mut collider = Session::default();
+    collider.apply("project.new", &json!({"name":"Collider"})).unwrap();
+    collider.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":collider.revision()})).unwrap();
+    let collider_sym = collider.project().unwrap().symbols()[0].id();
+    collider
+        .apply(crate::SET_SYMBOL_FIELDS, &json!({"symbol":collider_sym,"reference":"R9","value":"1k","expected_revision":collider.revision()}))
+        .unwrap();
+    let collider_copied = collider.execute(COPY, &json!({"items":all(&collider),"expected_revision":collider.revision()})).unwrap();
+    let collider_text = collider_copied["clipboard"].as_str().unwrap();
+    let before_collision = destination.snapshot().unwrap();
+    let err = destination
+        .apply(PASTE, &json!({"text":collider_text,"x_nm":0,"y_nm":40*GRID_NM,"references":"preserve","expected_revision":destination.revision()}))
+        .unwrap_err();
+    assert!(err.to_string().contains("reference R9 already exists"), "{err}");
+    assert!(Arc::ptr_eq(&before_collision, &destination.snapshot().unwrap()));
+
+    destination
+        .apply(PASTE, &json!({"text":text,"x_nm":0,"y_nm":20*GRID_NM,"references":"preserve","expected_revision":destination.revision()}))
+        .unwrap();
+    let after = destination.snapshot().unwrap();
+    let mut parts: Vec<_> = after.components().map(|c| (c.reference().to_owned(), c.reference_number)).collect();
+    parts.sort();
+    assert_eq!(parts, vec![("R1".into(), 1), ("R10".into(), 3), ("R3".into(), 4), ("R9".into(), 2)]);
+    let docs = persistence::encode_documents(after.clone()).unwrap();
+    assert_eq!(persistence::encode_documents(persistence::decode_documents(&docs).unwrap()).unwrap(), docs);
+
+    // Subsequent normal placement continues cleanly without colliding with preserved references or numbers.
+    let rev = destination.revision();
+    destination.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":60*GRID_NM,"y_nm":0,"expected_revision":rev})).unwrap();
+    assert_eq!(destination.project().unwrap().components().last().unwrap().reference(), "R5");
 }

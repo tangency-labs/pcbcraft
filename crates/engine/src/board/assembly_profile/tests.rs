@@ -531,6 +531,33 @@ fn largest_allowed_profile_catalog_serializes_under_two_mebibytes() {
     assert_eq!(catalog.revisions.iter().map(|r| r.content.corrections.len()).sum::<usize>(), MAX_CORRECTIONS);
     let bytes = serde_json::to_vec_pretty(&catalog).unwrap().len();
     assert!(bytes < crate::persistence::MAX_DOCUMENT_BYTES / 8, "{bytes}");
+    let emitted_corrections = |writer: &CatalogEncoding| -> usize {
+        let completed: usize = catalog.revisions[..writer.revision].iter().map(|r| r.content.corrections.len()).sum();
+        completed + writer.correction.unwrap_or(0)
+    };
+    let mut writer = CatalogEncoding::default();
+    let mut compact = Vec::new();
+    let mut steps = 0;
+    let mut correction_steps = 0;
+    let mut prev_emitted = 0;
+    loop {
+        let done = writer.step(&mut compact, &catalog).unwrap();
+        let emitted = emitted_corrections(&writer);
+        assert!(emitted >= prev_emitted);
+        let delta = emitted - prev_emitted;
+        assert!(delta <= 1, "encoder step advanced by {delta} corrections");
+        correction_steps += delta;
+        prev_emitted = emitted;
+        if done {
+            break;
+        }
+        steps += 1;
+        assert!(steps <= MAX_CORRECTIONS + 2 * MAX_REVISIONS + 1);
+    }
+    assert_eq!(correction_steps, MAX_CORRECTIONS);
+    assert_eq!(prev_emitted, MAX_CORRECTIONS);
+    assert!(steps >= MAX_CORRECTIONS);
+    assert_eq!(compact, serde_json::to_vec(&catalog).unwrap());
     let mut extra = (*catalog.revisions[0]).clone();
     extra.content.revision -= 1;
     catalog.revisions.insert(0, Arc::new(extra));
@@ -571,7 +598,7 @@ fn profile_format_round_trips_and_undo_restores_authored_content() {
         altered.insert("project.json".into(), text.replacen(from, to, 1).into_bytes());
         refused_because(decode_documents(&altered), reason);
     };
-    refused(crate::persistence::CURRENT_PROJECT_FORMAT, "pcbcraft-project/23", "assembly profiles require");
+    refused(crate::persistence::CURRENT_PROJECT_FORMAT, "pcbcraft-project/23", "assembly_profiles not allowed in pcbcraft-project/23.");
     refused("pcbcraft-assembly-profile/1", "pcbcraft-assembly-profile/2", "Unsupported assembly profile");
     refused("\"rotation\":270", "\"rotation\":360", "rotation correction");
     refused("\"rotation\":270", "\"rotation\":0", "zero rotation");
@@ -807,12 +834,15 @@ fn assembly_profiles_preserve_expanded_and_compact_group_memberships() {
         let mut wrong_header = instances.clone();
         wrong_header["format"] = json!("pcbcraft-instances/1");
         invalid.insert(instance_path.clone(), serde_json::to_vec(&wrong_header).unwrap());
-        refused_because(decode_documents(&invalid), if compact { "instances format 7" } else { "unsupported instances format" });
+        refused_because(
+            decode_documents(&invalid),
+            if compact { "compact_part_group_memberships is not allowed by this instance encoding." } else { "unsupported instances format" },
+        );
         if compact {
             let mut mixed = instances;
             mixed["part_group_memberships"] = json!(grouped.part_group_memberships().iter().collect::<Vec<_>>());
             invalid.insert(instance_path.clone(), serde_json::to_vec(&mixed).unwrap());
-            refused_because(decode_documents(&invalid), "exactly one membership encoding");
+            assert_eq!(decode_documents(&invalid).unwrap_err(), "part_group_memberships and compact_part_group_memberships cannot both be present.");
         }
 
         s.apply("edit.undo", &Value::Null).unwrap();

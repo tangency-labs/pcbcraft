@@ -1,6 +1,6 @@
 [package]
 name = "pcbcraft-altium-ascii"
-description = "Bounded, read-only reader for Altium plain-text (ASCII) board and schematic saves"
+description = "Bounded, read-only reader for Altium plain-text (ASCII) schematic saves"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

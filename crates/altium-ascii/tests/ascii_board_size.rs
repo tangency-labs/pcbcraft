@@ -5,8 +5,8 @@
 //! one unknown kind. Reading it frames every record, decodes every read property and takes the
 //! inventory, then serialises the inventory as the import report would.
 //!
-//! `PCBCRAFT_ALTIUM_ASCII_BOARD_MB` sets the size in megabytes. The default, 2 MB, runs in about
-//! a second in a debug build and checks only the result. With the variable set, the run also
+//! `PCBCRAFT_ALTIUM_ASCII_BOARD_MB` sets the target size in megabytes (1–200). The default,
+//! 2 MB, checks only the result. With the variable set, the run also
 //! enforces the ceilings and fails above any of them: a read rate of at least 20 MB/s, a read
 //! with report in at most 60 s and peak resident memory of at most 2 GB (Linux). The full size
 //! runs on request in an optimised build:
@@ -199,8 +199,15 @@ fn peak_bytes() -> Option<u64> {
 
 /// Builds and reads the board, checks the counts and, when the size was requested, the ceilings.
 fn run() -> Result<(), String> {
-    let requested = std::env::var(SIZE_VARIABLE).ok();
-    let megabytes = requested.as_deref().map_or(Ok(DEFAULT_MB), |value| value.parse().map_err(|e| format!("{SIZE_VARIABLE}: {e}")))?;
+    let requested = std::env::var_os(SIZE_VARIABLE);
+    let megabytes = match &requested {
+        None => DEFAULT_MB,
+        Some(value) => value
+            .to_str()
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|size| (1..=200).contains(size))
+            .ok_or_else(|| format!("{SIZE_VARIABLE} must be a whole number from 1 to 200"))?,
+    };
     let start = Instant::now();
     let (text, groups) = board(megabytes * 1_000_000).map_err(|e| e.to_string())?;
     let build_s = start.elapsed().as_secs_f64();
@@ -223,6 +230,11 @@ fn run() -> Result<(), String> {
     let expected_decoded = 3 + groups * (7 + 7 + 7 + 4 + 5 + 7 + 5 + 4);
     if decoded != expected_decoded {
         return Err(format!("decoded {decoded} values, expected {expected_decoded}"));
+    }
+    // The inventory also counts the KIND property on each read record.
+    let expected_read = expected_decoded + expected - groups;
+    if inventory.properties_read != expected_read {
+        return Err(format!("inventoried {} read properties, expected {expected_read}", inventory.properties_read));
     }
     if inventory.properties_not_read.len() != 1 || inventory.properties_not_read[0].count != groups {
         return Err(format!("unexpected properties not read: {:?}", inventory.properties_not_read));

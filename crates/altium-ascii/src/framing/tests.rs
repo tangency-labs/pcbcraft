@@ -1,5 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::io::BufReader;
+
 use super::{Dialect, FrameError, Limits, Record, Records};
 
 /// The dialect of the synthetic files below: records named by `KIND`, with multi-line `TEXT`.
@@ -56,6 +58,110 @@ fn three_records_split_into_three_records_with_their_properties() {
     assert_eq!(records[1].kind(), Some(&b"Track"[..]));
     assert_eq!(records[1].value("width"), Some(&b"10mil"[..]));
     assert_eq!(records[1].properties()[2].offset(), 48);
+}
+
+/// The layout of 43 of the 57 schematic saves we inspected: a header line without a record kind,
+/// then one record per line, each starting with `|`. The other 14 also hold continued records.
+#[test]
+fn a_header_line_then_one_record_per_line_frames_line_by_line() {
+    let text = b"|HEADER=Synthetic sheet|COUNT=3\r\n\
+|KIND=Part|NAME=R1\r\n\
+|KIND=Pin|OWNER=0|NAME=1\r\n\
+|KIND=Note|LABEL=three words here\r\n";
+    let (records, error) = frame(text);
+    assert!(error.is_none(), "{error:?}");
+    let kinds: Vec<_> = records.iter().map(Record::kind).collect();
+    assert_eq!(kinds, vec![None, Some(&b"Part"[..]), Some(&b"Pin"[..]), Some(&b"Note"[..])]);
+    assert_eq!(pairs(&records[0]), owned(&[("HEADER", "Synthetic sheet"), ("COUNT", "3")]));
+    let starts: Vec<_> = records.iter().map(|record| (record.offset(), record.line())).collect();
+    assert_eq!(starts, vec![(0, 1), (33, 2), (53, 3), (79, 4)]);
+    assert_eq!(records[3].value("LABEL"), Some(&b"three words here"[..]));
+}
+
+/// Verbatim 1-based lines 1-5 (997 bytes, CR LF) of
+/// `samples/Altium Designer/Sample Schematic Sheet.SchDoc` from `github-linguist/linguist`
+/// at commit `4e8c36402612d0a9bb83f42fdd5da2c9764fad06`:
+/// <https://github.com/github-linguist/linguist/blob/4e8c36402612d0a9bb83f42fdd5da2c9764fad06/samples/Altium%20Designer/Sample%20Schematic%20Sheet.SchDoc>
+///
+/// Authored by Jeremy Blum (`@sciguy14`, PR `#4538`) in Altium Designer 19.
+/// Licensed under the MIT License (`Copyright (c) 2017 GitHub, Inc.`); see `ATTRIBUTION.md`
+/// for the full MIT notice. Only lines 1-5 are included; nothing else from that file is used.
+const LINGUIST_AD19_SCHEMATIC_EXCERPT: &[u8] = b"\
+|HEADER=Protel for Windows - Schematic Capture Ascii File Version 5.0|WEIGHT=120|MINORVERSION=2|UNIQUEID=VUNWLVBI\r\n\
+|RECORD=31|FONTIDCOUNT=4|SIZE1=10|FONTNAME1=Times New Roman|SIZE2=12|FONTNAME2=Times New Roman\
+|SIZE3=10|ITALIC3=T|FONTNAME3=Times New Roman|SIZE4=15|ITALIC4=T|BOLD4=T|FONTNAME4=Times New Roman\
+|USEMBCS=T|ISBOC=T|HOTSPOTGRIDON=T|HOTSPOTGRIDSIZE=4|SHEETSTYLE=10|SYSTEMFONT=1|BORDERON=T\
+|SHEETNUMBERSPACESIZE=12|AREACOLOR=16317695|SNAPGRIDON=T|SNAPGRIDSIZE=10|VISIBLEGRIDON=T\
+|VISIBLEGRIDSIZE=10|CUSTOMX=1000|CUSTOMY=800|SHOWTEMPLATEGRAPHICS=T\
+|TEMPLATEFILENAME=C:\\Users\\Public\\Documents\\Altium\\AD19\\Templates\\Letter.SchDot|DISPLAY_UNIT=0\r\n\
+|RECORD=39|ISNOTACCESIBLE=T|OWNERPARTID=-1|FILENAME=C:\\Users\\Public\\Documents\\Altium\\AD19\\Templates\\Letter.SchDot\r\n\
+|RECORD=4|OWNERINDEX=1|OWNERPARTID=-1|LOCATION.X=806|LOCATION.Y=30|COLOR=8388608|FONTID=1|TEXT==sheetnumber\r\n\
+|RECORD=4|OWNERINDEX=1|INDEXINSHEET=1|OWNERPARTID=-1|LOCATION.X=875|LOCATION.Y=70|COLOR=8388608|FONTID=3|TEXT==organization\r\n";
+
+/// Checks the header and the first four record boundaries on the 5-line MIT-licensed
+/// `Advanced Schematic ascii` excerpt from `github-linguist/linguist`
+/// (`4e8c36402612d0a9bb83f42fdd5da2c9764fad06`, `samples/Altium Designer/Sample Schematic Sheet.SchDoc`,
+/// lines 1-5, authored by Jeremy Blum `@sciguy14`, PR `#4538`, `Copyright (c) 2017 GitHub, Inc.`).
+#[test]
+fn real_advanced_schematic_ascii_excerpt_frames_header_and_record_boundaries() {
+    assert_eq!(LINGUIST_AD19_SCHEMATIC_EXCERPT.len(), 997);
+    let schematic_dialect = Dialect::new().with_kind_property("RECORD").with_multi_line_property("TEXT");
+    let mut records = Vec::new();
+    let mut error = None;
+    for item in Records::new(LINGUIST_AD19_SCHEMATIC_EXCERPT, schematic_dialect, Limits::default()) {
+        match item {
+            Ok(record) => records.push(record),
+            Err(err) => {
+                error = Some(err);
+                break;
+            }
+        }
+    }
+    assert!(error.is_none(), "{error:?}");
+    let summary: Vec<_> = records.iter().map(|record| (record.offset(), record.line(), record.kind(), record.properties().len())).collect();
+    assert_eq!(
+        summary,
+        vec![
+            (0, 1, None, 4),
+            (115, 2, Some(&b"31"[..]), 31),
+            (648, 3, Some(&b"39"[..]), 4),
+            (763, 4, Some(&b"4"[..]), 8),
+            (872, 5, Some(&b"4"[..]), 9),
+        ]
+    );
+    assert_eq!(records[0].value("HEADER"), Some(&b"Protel for Windows - Schematic Capture Ascii File Version 5.0"[..]));
+    assert_eq!(records[0].value("WEIGHT"), Some(&b"120"[..]));
+    assert_eq!(records[0].value("MINORVERSION"), Some(&b"2"[..]));
+    assert_eq!(records[0].value("UNIQUEID"), Some(&b"VUNWLVBI"[..]));
+    assert_eq!(records[1].value("FONTIDCOUNT"), Some(&b"4"[..]));
+    assert_eq!(records[1].value("FONTNAME1"), Some(&b"Times New Roman"[..]));
+    assert_eq!(records[1].value("TEMPLATEFILENAME"), Some(&br"C:\Users\Public\Documents\Altium\AD19\Templates\Letter.SchDot"[..]));
+    assert_eq!(records[1].value("DISPLAY_UNIT"), Some(&b"0"[..]));
+    assert_eq!(records[2].value("ISNOTACCESIBLE"), Some(&b"T"[..]));
+    assert_eq!(records[2].value("OWNERPARTID"), Some(&b"-1"[..]));
+    assert_eq!(records[2].value("FILENAME"), Some(&br"C:\Users\Public\Documents\Altium\AD19\Templates\Letter.SchDot"[..]));
+    assert_eq!(records[3].value("OWNERINDEX"), Some(&b"1"[..]));
+    assert_eq!(records[3].value("TEXT"), Some(&b"=sheetnumber"[..]));
+    assert_eq!(records[4].value("OWNERINDEX"), Some(&b"1"[..]));
+    assert_eq!(records[4].value("INDEXINSHEET"), Some(&b"1"[..]));
+    assert_eq!(records[4].value("TEXT"), Some(&b"=organization"[..]));
+}
+
+/// A record continued on a line that holds `|` but no `NAME=VALUE` property is not framed yet:
+/// the reader yields the complete preceding record and the first physical line (initial fragment)
+/// of the continued record, then stops with `PropertyWithoutValue` on the continuation line.
+#[test]
+fn a_continuation_line_without_a_property_stops_framing_at_that_line() {
+    let (records, error) = frame(b"|KIND=Part|NAME=R1\r\n|KIND=Data|SIZE=4|DATA=ab\r\ncdef|g\r\n");
+    assert_eq!(records.len(), 2);
+    assert_eq!((records[0].offset(), records[0].line()), (0, 1));
+    assert_eq!(pairs(&records[0]), owned(&[("KIND", "Part"), ("NAME", "R1")]));
+    assert_eq!((records[1].offset(), records[1].line()), (20, 2));
+    assert_eq!(pairs(&records[1]), owned(&[("KIND", "Data"), ("SIZE", "4"), ("DATA", "ab")]));
+    match error {
+        Some(FrameError::PropertyWithoutValue { offset, line }) => assert_eq!((offset, line), (47, 3)),
+        other => panic!("expected a property without value, got {other:?}"),
+    }
 }
 
 /// A truncated record is reported with its offset and line.
@@ -205,6 +311,87 @@ fn record_size_limit_counts_every_line_of_a_multi_line_text() {
     let below = Limits { max_record_bytes: 25, ..Limits::default() };
     let (_, error) = frame_with(text, below);
     assert!(matches!(error, Some(FrameError::RecordTooLarge { record_offset: 0, .. })), "{error:?}");
+}
+
+#[test]
+fn same_line_records_get_separate_byte_and_property_budgets() {
+    let limits = Limits { max_record_bytes: 8, max_properties: 1, ..Limits::default() };
+    let text = b"|KIND=A|kind=B|KiNd=C\r\n";
+    // Force both the kind prefix and CR LF across buffer boundaries.
+    let records: Vec<_> = Records::new(BufReader::with_capacity(1, &text[..]), dialect(), limits).collect::<Result<_, _>>().unwrap();
+    let starts: Vec<_> = records.iter().map(|record| (record.offset(), record.line(), record.kind())).collect();
+    assert_eq!(starts, [(0, 1, Some(&b"A"[..])), (8, 1, Some(&b"B"[..])), (15, 1, Some(&b"C"[..]))]);
+
+    let below = Limits { max_record_bytes: 7, ..limits };
+    let (records, error) = frame_with(text, below);
+    assert!(records.is_empty());
+    assert!(matches!(error, Some(FrameError::RecordTooLarge { record_offset: 0, record_line: 1, limit: 7 })));
+}
+
+#[test]
+fn multiline_budget_stops_at_the_next_same_line_kind() {
+    // First record: 14 bytes + 2-byte internal break + `y|` = 18 bytes.
+    let text = b"|KIND=A|TEXT=x\r\ny|KIND=B\r\n";
+    let limits = Limits { max_record_bytes: 18, ..Limits::default() };
+    let (records, error) = frame_with(text, limits);
+    assert!(error.is_none(), "{error:?}");
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0].value("TEXT"), Some(&b"x\r\ny"[..]));
+    assert_eq!((records[1].offset(), records[1].line()), (18, 2));
+    assert_eq!(records[1].kind(), Some(&b"B"[..]));
+
+    let (records, error) = frame_with(text, Limits { max_record_bytes: 17, ..limits });
+    assert!(records.is_empty());
+    assert!(matches!(error, Some(FrameError::RecordTooLarge { record_offset: 0, record_line: 1, limit: 17 })));
+}
+
+#[test]
+fn complete_record_precedes_oversized_record_on_the_next_line() {
+    // A kind prefix on the next line closes the open text, regardless of that line's length.
+    let limits = Limits { max_record_bytes: 14, ..Limits::default() };
+    for text in [&b"|KIND=A|TEXT=x\n|KIND=abcdefghijklmnop\n"[..], &b"|KIND=A|TEXT=x\nkind=abcdefghijklmnop\n"[..]] {
+        let (records, error) = frame_with(text, limits);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].value("TEXT"), Some(&b"x"[..]));
+        assert!(matches!(error, Some(FrameError::RecordTooLarge { record_offset: 15, record_line: 2, limit: 14 })));
+    }
+}
+
+#[test]
+fn oversized_continuation_names_the_open_record_start() {
+    let (records, error) = frame_with(b"|KIND=P\n|KIND=A|TEXT=x\nabcdefghijklmnopq\n", Limits { max_record_bytes: 15, ..Limits::default() });
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].kind(), Some(&b"P"[..]));
+    assert!(matches!(error, Some(FrameError::RecordTooLarge { record_offset: 8, record_line: 2, limit: 15 })));
+}
+
+#[test]
+fn same_line_boundary_yields_before_reading_the_later_value() {
+    let text = b"|KIND=A|KIND=oversized|KIND=C\r\n";
+    let limits = Limits { max_record_bytes: 8, ..Limits::default() };
+    let mut records = Records::new(&text[..], dialect(), limits);
+    assert_eq!(records.next().unwrap().unwrap().kind(), Some(&b"A"[..]));
+    assert_eq!(records.input.reader, b"oversized|KIND=C\r\n");
+    assert!(matches!(records.next(), Some(Err(FrameError::RecordTooLarge { record_offset: 8, record_line: 1, limit: 8 }))));
+    assert!(records.next().is_none());
+}
+
+#[test]
+fn same_line_truncation_does_not_hide_a_complete_record() {
+    let text = b"|KIND=A|KIND=B";
+    let (records, error) = frame(text);
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].kind(), Some(&b"A"[..]));
+    assert!(matches!(error, Some(FrameError::Truncated { record_offset: 8, record_line: 1, end_offset: 14 })));
+}
+
+#[test]
+fn excess_property_value_is_not_read() {
+    let limits = Limits { max_properties: 1, ..Limits::default() };
+    let mut records = Records::new(&b"|KIND=A|X=unread\n"[..], dialect(), limits);
+    assert!(matches!(records.next(), Some(Err(FrameError::TooManyProperties { record_offset: 0, record_line: 1, limit: 1 }))));
+    assert_eq!(records.input.reader, b"=unread\n");
+    assert!(records.next().is_none());
 }
 
 /// Property count limit accepts the limit and refuses one more.

@@ -1,17 +1,25 @@
-//! Available-revision discovery is one shared, non-editing engine query.
+//! Shared live and headless library revision and lifecycle commands.
 use super::{body, call, server};
 use crate::{
     Backend, Failure, Headless, Server,
-    live::{Editor, call_editor},
+    live::{Editor, call_editor, normalize_request},
 };
 use pcbcraft_engine::{
-    ASSIGN_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINT, PLACE_RESISTOR, PLACE_SYMBOL, Session, SessionScope,
+    APPLY_FOOTPRINT_REVISION, ASSIGN_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINT, PLACE_RESISTOR, PLACE_SYMBOL, Session, SessionScope,
     authoring::{
         Item, Kind, Primitive,
         publishing::{new_library, prepare},
     },
+    command_api::COMMAND_API_VERSION,
     error_codes::ErrorCode,
-    library::sources::{APPLY_ADOPTION, AVAILABLE_REVISIONS, LOAD, PREVIEW_ADOPTION, PREVIEW_FOOTPRINT_REVISION, WHERE_USED, symbol_digest},
+    library::{
+        parts::Reference,
+        sources::{
+            APPLY_ADOPTION, AVAILABLE_REVISIONS, Documents, Key, Kind as NativeKind, LOAD, PREVIEW_ADOPTION, PREVIEW_FOOTPRINT_REVISION, WHERE_USED,
+            lifecycle::{self, Assertion, Policy, Provenance},
+            symbol_digest,
+        },
+    },
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -111,6 +119,91 @@ fn available_revisions_and_where_used_match_live_and_headless() {
     assert_eq!(editor.session.inspect(), before);
 }
 
+/// Version-pinned lifecycle commands keep their reports with `inspect:false`; version,
+/// stale-revision and modal refusals keep distinct codes and never publish an edit.
+#[test]
+fn versioned_lifecycle_reports_and_typed_refusals_match_live_and_headless() {
+    let manifest = new_library("lifecycle-demo", "Lifecycle demo", "MIT OR Apache-2.0").unwrap();
+    let native = prepare(Arc::new(Item::new(Kind::Symbol).unwrap()), &manifest, 0, None, false).unwrap();
+    let symbol = native.item().symbol().unwrap();
+    let assertion = Assertion {
+        format: lifecycle::FORMAT.into(),
+        address: Reference { library: symbol.library.clone(), id: "drawing-review".into(), revision: 1 },
+        target: Key { library: symbol.library.clone(), kind: NativeKind::Symbol, id: symbol.id.clone(), revision: symbol.revision() },
+        scheme: Policy::standard().scheme,
+        state: "released".into(),
+        reason: "Drawing approved".into(),
+        provenance: Provenance { publisher: "Lifecycle demo".into() },
+    };
+    let mut documents = native.documents().clone();
+    documents.insert("library.json".into(), manifest);
+    documents.insert("lifecycle-assertions/drawing-review.r1.json".into(), assertion.encode().unwrap());
+
+    let mut setup = Session::default();
+    setup.apply("project.new", &json!({})).unwrap();
+    let snapshot = setup.snapshot().unwrap();
+    let mut headless = Headless::with_project(snapshot.clone());
+    let mut live = Session::default();
+    live.open_snapshot(snapshot.clone());
+    let mut editor = OpenEditor { session: live, blocked: false };
+    let opening = editor.session.revision();
+    let command = |id: &str, params| json!({"command":id,"params":params,"inspect":false,"version":COMMAND_API_VERSION});
+    let execute_live = |editor: &mut OpenEditor, params| {
+        let mut request = json!({"method":"engine.execute_versioned","params":params});
+        normalize_request(&mut request)?;
+        call_editor(editor, &request)
+    };
+    let execute_both = |h: &mut Headless, e: &mut OpenEditor, request: Value| {
+        let result = execute_live(e, request.clone()).unwrap();
+        let (headless, _) = h.execute(request).unwrap();
+        assert_eq!(headless, result);
+        result
+    };
+    execute_both(&mut headless, &mut editor, command(LOAD, json!({"source":"lifecycle-demo","documents":documents})));
+    let address = &assertion.address;
+    let exact = json!({"library":address.library,"assertion":address.id,"assertion_revision":address.revision});
+    let lookup = execute_both(&mut headless, &mut editor, command(lifecycle::LOOKUP, exact.clone()));
+    assert_eq!(lookup["assertion"], json!(assertion));
+    assert_eq!(lookup["digest"], assertion.digest().unwrap());
+    let mut params = exact;
+    params["digest"] = lookup["digest"].clone();
+    params["expected_revision"] = json!(opening);
+    let adopt = command(lifecycle::ADOPT, params.clone());
+    params["dry_run"] = json!(true);
+    let preview = command(lifecycle::ADOPT, params);
+    editor.blocked = true;
+    let refused = execute_live(&mut editor, adopt.clone()).unwrap_err();
+    assert_eq!(refused.code(), ErrorCode::Unavailable.as_str());
+    assert!(Arc::ptr_eq(&snapshot, &editor.session.snapshot().unwrap()));
+    editor.blocked = false;
+    let mut incompatible = adopt.clone();
+    incompatible["version"] = json!(COMMAND_API_VERSION + 1);
+    let wrong_version = execute_live(&mut editor, incompatible.clone()).unwrap_err();
+    assert_eq!(headless.execute(incompatible).unwrap_err(), wrong_version);
+    assert_eq!(wrong_version.code(), ErrorCode::VersionMismatch.as_str());
+    assert_eq!(wrong_version.details()["current_version"], COMMAND_API_VERSION);
+    assert_eq!(wrong_version.details()["command"], lifecycle::ADOPT);
+    assert!(Arc::ptr_eq(&snapshot, &editor.session.snapshot().unwrap()));
+    let report = execute_both(&mut headless, &mut editor, preview);
+    assert_eq!(report["changed"], true);
+    assert_eq!(report["dry_run"], true);
+    assert_eq!(report["revision"], opening);
+    assert_eq!(report["disposition_after"], "released");
+    assert!(Arc::ptr_eq(&snapshot, &editor.session.snapshot().unwrap()));
+    let commit = execute_both(&mut headless, &mut editor, adopt.clone());
+    assert_eq!(commit["revision"], opening + 1);
+    assert_eq!(commit["dry_run"], false);
+    let adopted = editor.session.snapshot().unwrap();
+    let stale = execute_live(&mut editor, adopt.clone()).unwrap_err();
+    assert_eq!(headless.execute(adopt).unwrap_err(), stale);
+    assert_eq!(stale.code(), ErrorCode::StaleRevision.as_str());
+    assert_eq!(stale.details(), &json!({"current_revision":opening + 1}));
+    assert!(Arc::ptr_eq(&adopted, &editor.session.snapshot().unwrap()));
+    let inspection = execute_both(&mut headless, &mut editor, command(lifecycle::INSPECT, json!({})));
+    assert_eq!(inspection["revision"], opening + 1);
+    assert_eq!(inspection["assessments"][0]["assertion"], json!(assertion));
+}
+
 /// A read-only headless MCP session answers where-used through the ordinary execute tool in
 /// both return modes; project inspection, revision and history stay as opened.
 #[test]
@@ -139,16 +232,9 @@ fn read_only_headless_where_used_keeps_project_and_history() {
     assert_eq!(body(&call(&mut s, "inspect_project", json!({}))), before);
 }
 
-/// The catalog exposes the preview, and live and headless clients receive the same geometry
-/// rather than a revision-only response when they suppress ordinary project inspection.
-/// The same successful result is available through the normal read-only headless MCP tool.
-#[test]
-fn footprint_revision_preview_is_discoverable_and_retained_for_both_backends() {
-    let mut server = server();
-    let described = body(&call(&mut server, "describe_command", json!({"command":PREVIEW_FOOTPRINT_REVISION})));
-    assert_eq!(described["id"], PREVIEW_FOOTPRINT_REVISION);
-    assert_eq!(described["params"]["required"], json!(["board", "part_instance"]));
-
+/// Open the same synthetic routed-pad update in both ordinary MCP backends, and return the
+/// library documents so another backend can load the same source.
+fn footprint_revision_backends() -> (Headless, OpenEditor, Arc<pcbcraft_engine::Project>, Value, Documents) {
     let manifest = new_library("pad-query", "Pad query", "MIT OR Apache-2.0").unwrap();
     let symbol = prepare(Arc::new(Item::new(Kind::Symbol).unwrap()), &manifest, 0, None, false).unwrap();
     let first = prepare(Arc::new(Item::new(Kind::Footprint).unwrap()), &manifest, 0, None, false).unwrap();
@@ -189,9 +275,21 @@ fn footprint_revision_preview_is_discoverable_and_retained_for_both_backends() {
     let mut editor = OpenEditor { session: Session::default(), blocked: false };
     editor.session.open_snapshot(snapshot.clone());
     call_editor(&mut editor, &json!({"method":"engine.execute","params":load})).unwrap();
-    let before = editor.session.inspect();
     let query =
         json!({"command":PREVIEW_FOOTPRINT_REVISION,"params":{"board":snapshot.board_target().unwrap().board,"part_instance":part},"inspect":false});
+    (headless, editor, snapshot, query, documents)
+}
+
+/// The catalog exposes the preview, and live and headless clients retain geometry with inspect:false.
+/// The same successful result is available through the normal read-only headless MCP tool.
+#[test]
+fn footprint_revision_preview_is_discoverable_and_retained_for_both_backends() {
+    let mut server = server();
+    let described = body(&call(&mut server, "describe_command", json!({"command":PREVIEW_FOOTPRINT_REVISION})));
+    assert_eq!(described["id"], PREVIEW_FOOTPRINT_REVISION);
+    assert_eq!(described["params"]["required"], json!(["board", "part_instance"]));
+    let (mut headless, mut editor, snapshot, query, documents) = footprint_revision_backends();
+    let before = editor.session.inspect();
     let headless_report = headless.call("engine.execute", query.clone()).unwrap();
     let live_report = call_editor(&mut editor, &json!({"method":"engine.execute","params":query})).unwrap();
     assert_eq!(headless_report, live_report);
@@ -215,6 +313,35 @@ fn footprint_revision_preview_is_discoverable_and_retained_for_both_backends() {
     assert_eq!(headless_error.code(), ErrorCode::NotFound.as_str());
     assert_eq!(live_error, headless_error);
     assert_eq!(editor.session.inspect(), before);
+    assert!(Arc::ptr_eq(&snapshot, &editor.session.snapshot().unwrap()));
+}
+
+/// Map-gated acceptance has the normal mutation reply, failure and undo across backends.
+#[test]
+fn footprint_revision_apply_has_live_and_headless_edit_parity() {
+    let (mut headless, mut editor, snapshot, query, _) = footprint_revision_backends();
+    let report = headless.call("engine.execute", query.clone()).unwrap();
+    let mut request = json!({"command":APPLY_FOOTPRINT_REVISION,"params":query["params"],"inspect":false});
+    request["params"]["acceptance"] = report["acceptance"].clone();
+    request["params"]["expected_revision"] = report["revision"].clone();
+    let bad_headless = headless.call("engine.execute", request.clone()).unwrap_err();
+    let bad_live = call_editor(&mut editor, &json!({"method":"engine.execute","params":request})).unwrap_err();
+    assert_eq!(bad_live, bad_headless);
+    assert_eq!(bad_live.code(), ErrorCode::InvalidParams.as_str());
+    assert!(Arc::ptr_eq(&snapshot, &editor.session.snapshot().unwrap()));
+    request["params"]["mapping"] = json!({"1":"1","2":"2"});
+    editor.blocked = true;
+    assert!(call_editor(&mut editor, &json!({"method":"engine.execute","params":request})).unwrap_err().message().contains("dialog"));
+    editor.blocked = false;
+    let applied = headless.call("engine.execute", request.clone()).unwrap();
+    assert_eq!(call_editor(&mut editor, &json!({"method":"engine.execute","params":request})).unwrap(), applied);
+    assert_eq!(applied["revision"], report["revision"].as_u64().unwrap() + 1);
+    assert_eq!(headless.call("project.inspect", json!({})).unwrap(), editor.session.inspect());
+    assert!(!Arc::ptr_eq(&snapshot, &editor.session.snapshot().unwrap()));
+    let undo = json!({"command":"edit.undo","params":{},"inspect":false});
+    headless.call("engine.execute", undo.clone()).unwrap();
+    call_editor(&mut editor, &json!({"method":"engine.execute","params":undo})).unwrap();
+    assert_eq!(headless.call("project.inspect", json!({})).unwrap(), editor.session.inspect());
     assert!(Arc::ptr_eq(&snapshot, &editor.session.snapshot().unwrap()));
 }
 

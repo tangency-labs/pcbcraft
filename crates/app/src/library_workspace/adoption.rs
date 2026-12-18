@@ -49,22 +49,12 @@ pub(super) fn panel(ui: &mut egui::Ui, app: &mut PcbApp, state: &mut Option<Revi
     }) {
         *state = None;
     }
-    if let Some(reason) = app.library_sources.command_refusal(AVAILABLE_REVISIONS) {
-        if project.is_some() {
-            ui.label(reason);
-        }
+    // The ribbon's Project › Updates opens the review and names any refusal; the browser
+    // keeps the pane until then.
+    if app.library_sources.command_refusal(AVAILABLE_REVISIONS).is_some() {
         return state.is_some();
     }
     if state.is_none() {
-        if controls::enabled_button(ui, project.is_some(), "Review library updates").clicked() {
-            match discover(app) {
-                Ok(review) => {
-                    *state = Some(review);
-                    app.message = None;
-                }
-                Err(error) => app.message = Some(error),
-            }
-        }
         return false;
     }
     let mut close = false;
@@ -109,7 +99,7 @@ impl Review {
             return;
         }
         ui.heading("Available library revisions");
-        ui.label("Choose instances to review their non-geometric updates.");
+        ui.label("Choose instances to review their updates. Connections always stay the same.");
         let mut count = 0;
         for entry in self.list["instances"].as_array().into_iter().flatten() {
             let supported = entry["items"]
@@ -191,6 +181,9 @@ fn show_changes(ui: &mut egui::Ui, report: &Value) {
         for field in row["fields"].as_array().into_iter().flatten() {
             let text = |key: &str| field[key].as_str().unwrap_or_default();
             ui.label(format!("{}: {} → {}", text("field"), text("before"), text("after")));
+        }
+        if row["drawing_changed"] == true {
+            ui.label("Drawing changed; pins and connection points stay the same.");
         }
     }
 }

@@ -199,6 +199,21 @@ fn whole_numbers_reject_decimal_points() {
     assert_eq!(decode_integer(b"9223372036854775807"), Ok(i64::MAX));
 }
 
+/// Presence and error quoting follow the framed bytes, not the rendered UTF-8 length.
+#[test]
+fn empty_missing_and_truncated_text_are_distinct() {
+    let mut source = b"|KIND=Note|EMPTY=|BAD=".to_vec();
+    source.extend([b'a'; 63]);
+    source.extend_from_slice(b"\xffTAIL\r\n");
+    let framed = records(&source);
+    let record = &framed[0];
+    assert_eq!(record.text("EMPTY").unwrap().as_deref(), Some(""));
+    assert_eq!(record.text("MISSING").unwrap(), None);
+    let error = record.text("BAD").unwrap_err();
+    assert_eq!(error.problem, ValueProblem::NotUtf8);
+    assert_eq!(error.value, format!("{}\u{fffd}", "a".repeat(63)));
+}
+
 /// Text and character codes refuse invalid input.
 #[test]
 fn text_and_character_codes_refuse_invalid_input() {
