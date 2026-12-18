@@ -243,6 +243,30 @@ impl Body {
         Ok(Body { name, solid })
     }
 
+    /// Planar material in the XY plane extruded straight up from `bottom_nm` to `top_nm`, with
+    /// its line and arc boundaries kept exact. Overlapping regions are united first.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::InvalidParams`] when the name has an ASCII control character, there is no
+    /// material, the heights are not increasing or one lies more than [`MAX_LENGTH_NM`] from
+    /// zero; [`ErrorCode::KernelUnavailable`] without a kernel; otherwise the kernel's failure,
+    /// for example for material pieces that touch at a single point.
+    pub fn extruded(name: impl Into<String>, regions: &planar::Regions, bottom_nm: i64, top_nm: i64) -> Result<Body> {
+        let name = name.into();
+        check_name("body name", &name)?;
+        if regions.is_empty() {
+            return Err(GeometryError::new(ErrorCode::InvalidParams, "there is no material to extrude"));
+        }
+        if bottom_nm >= top_nm {
+            return Err(GeometryError::new(ErrorCode::InvalidParams, "the extrusion top must lie above its bottom"));
+        }
+        let [_, _, bottom] = point_mm([0, 0, bottom_nm])?;
+        let [_, _, top] = point_mm([0, 0, top_nm])?;
+        let solid = kernel::extrude(regions, bottom, top)?;
+        Ok(Body { name, solid })
+    }
+
     /// The body's name: the STEP solid's own name, else its product's; empty when it has none.
     pub fn name(&self) -> &str {
         &self.name

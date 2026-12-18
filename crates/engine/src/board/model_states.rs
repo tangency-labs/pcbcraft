@@ -148,6 +148,8 @@ pub struct PlacedModel {
 #[derive(Clone, Copy)]
 pub struct ModelPlacement {
     row: usize,
+    /// The placed footprint's numeric ID.
+    footprint: u64,
     pub position: super::Point,
     pub rotation: u16,
     pub bottom: bool,
@@ -156,6 +158,13 @@ pub struct ModelPlacement {
     pub kicad_rotation: bool,
     /// Per-instance scale, applied in the STEP file frame before alignment.
     pub scale_ppm: Option<super::footprint_assets::Axes>,
+}
+
+impl ModelPlacement {
+    /// The placed footprint's ID, `footprint-N`, as board inspection reports it.
+    pub fn footprint(&self) -> String {
+        format!("footprint-{}", self.footprint)
+    }
 }
 
 /// Placements share a mesh only when the asset origin, verification inputs and source frame agree.
@@ -305,6 +314,7 @@ impl Project {
             let package = part.and_then(|part| part.resolved.definition.packages.get(part.package.as_ref()?));
             let placement = ModelPlacement {
                 row: rows.len(),
+                footprint: footprint.id,
                 position: super::Point { x_nm: footprint.x_nm, y_nm: footprint.y_nm },
                 rotation: footprint.rotation,
                 bottom: footprint.bottom,

@@ -468,3 +468,23 @@ fn bad_assemblies_are_refused() {
         assert_eq!(write_step_assembly("fixture", parts, occurrences).unwrap_err().code(), ErrorCode::InvalidParams);
     }
 }
+
+/// Planar material extrudes between the given heights with its round holes kept, and empty
+/// material, a flat or inverted range and a bad name are refused before the kernel runs.
+#[test]
+fn planar_material_extrudes_between_two_heights() {
+    use crate::planar::{Operation, Regions};
+    let plate = Regions::polygon(&[[0, 0], [10_000_000, 0], [10_000_000, 4_000_000], [0, 4_000_000]]).unwrap();
+    let hole = Regions::circle([5_000_000, 2_000_000], 1_000_000).unwrap();
+    let material = plate.boolean(&hole, Operation::Difference).unwrap();
+    let slab = Body::extruded("Copper top", &material, 0, 35_000).unwrap();
+    assert_eq!(slab.name(), "Copper top");
+    let expected = BoundingBox { min_nm: [0, 0, 0], max_nm: [10_000_000, 4_000_000, 35_000] };
+    assert!(slab.bounding_box().unwrap().max_deviation_nm(&expected) <= ROUND_TRIP_TOLERANCE_NM);
+    let read = read_step(&write_step("slab", &[slab]).unwrap()).unwrap();
+    assert_eq!(read.bodies.len(), 1);
+    for (regions, bottom, top) in [(&Regions::default(), 0, 1), (&material, 5, 5), (&material, 5, -5)] {
+        assert_eq!(Body::extruded("slab", regions, bottom, top).unwrap_err().code(), ErrorCode::InvalidParams);
+    }
+    assert_eq!(Body::extruded("bad\nname", &material, 0, 1).unwrap_err().code(), ErrorCode::InvalidParams);
+}

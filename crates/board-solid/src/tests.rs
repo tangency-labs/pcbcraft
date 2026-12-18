@@ -523,8 +523,8 @@ fn exports_the_board_and_both_models_at_their_placed_transforms() {
     assert_eq!(
         assembly.components,
         [
-            PlacedComponent { footprint: ids[0].clone(), model: 0, transform: top },
-            PlacedComponent { footprint: ids[1].clone(), model: 1, transform: bottom },
+            PlacedComponent { footprint: ids[0].clone(), name: "R1".into(), model: 0, transform: top },
+            PlacedComponent { footprint: ids[1].clone(), name: "R2".into(), model: 1, transform: bottom },
         ]
     );
 
@@ -637,6 +637,70 @@ fn refuses_undeclared_thickness_and_stale_bindings() {
         BoardAssembly::build(view(&session), "board", &[], &missing).unwrap_err(),
         AssemblyError::UnknownModel { footprint: ids[0].clone(), model: 0 }
     );
+}
+
+/// Each component occurrence is named by its reference designator; the board keeps its name.
+#[test]
+fn component_occurrences_are_named_by_reference_designator() {
+    if no_kernel() {
+        return;
+    }
+    let (session, ids) = two_sided_board();
+    let [a, b] = models();
+    let assembly = BoardAssembly::build(view(&session), "two-sided", &[&a, &b], &bindings(&ids)).unwrap();
+    let text = String::from_utf8(assembly.step).unwrap();
+    for name in ["board", "R1", "R2"] {
+        assert_eq!(text.matches(&format!("NEXT_ASSEMBLY_USAGE_OCCURRENCE('{name}','{name}'")).count(), 1, "{name}");
+    }
+    assert!(!text.contains("component:"));
+}
+
+/// A reference two footprints share, or none, still names one part alone.
+#[test]
+fn shared_or_empty_references_are_told_apart_by_footprint() {
+    let names = crate::assembly::occurrence_names([
+        ("footprint-1", "R1"),
+        ("footprint-2", "R?"),
+        ("footprint-3", "R?"),
+        ("footprint-4", ""),
+        ("footprint-5", " C1 "),
+    ]);
+    assert_eq!(names, ["R1", "R? (footprint-2)", "R? (footprint-3)", "footprint-4", "C1"]);
+}
+
+/// A board with no Board Outline is refused with a message that says what to draw, before
+/// thickness or bindings are looked at.
+#[test]
+fn refuses_a_board_without_an_outline() {
+    let session = board(None);
+    let error = BoardAssembly::build(view(&session), "board", &[], &BTreeMap::new()).unwrap_err();
+    assert_eq!(error, AssemblyError::NoOutline);
+    assert!(error.to_string().contains("draw a closed Board Outline"), "{error}");
+}
+
+/// Fixed parts are placed once in the board frame after the board, and a model of several
+/// bodies is written as one part holding them all.
+#[test]
+fn fixed_parts_and_multi_body_models_are_written_as_parts() {
+    use pcbcraft_geometry::AssemblyPart;
+    if no_kernel() {
+        return;
+    }
+    let (session, ids) = two_sided_board();
+    let [a, b] = models();
+    let pad = Body::cuboid("Copper top", [1_000_000, -2_000_000, 0], [1_000_000, 1_000_000, 35_000]).unwrap();
+    let pair = [&a, &b];
+    let fixed = [AssemblyPart { name: "copper top", bodies: &[&pad] }];
+    let model = [AssemblyPart { name: "pair", bodies: &pair }];
+    let only_top = BTreeMap::from([(ids[0].clone(), Binding { model: 0, alignment: Transform::IDENTITY })]);
+    let assembly = BoardAssembly::build_parts(view(&session), "two-sided", &model, &only_top, &fixed).unwrap();
+    assert_eq!(assembly.components.len(), 1);
+    let read = read_back(&assembly.step);
+    assert_eq!(read.keys().collect::<Vec<_>>(), ["Board substrate", "Copper top", "model-a", "model-b"]);
+    assert_near(&read["Copper top"].0, &Transform::IDENTITY);
+    let text = String::from_utf8(assembly.step).unwrap();
+    assert!(text.contains("NEXT_ASSEMBLY_USAGE_OCCURRENCE('copper top','copper top'"));
+    assert!(text.contains("PRODUCT('pair','pair'"));
 }
 
 /// Quarter turns are exact, and an odd angle composes with a bottom-side turn-over in the

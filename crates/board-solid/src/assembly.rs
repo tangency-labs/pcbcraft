@@ -34,6 +34,9 @@ pub struct Binding {
 pub struct PlacedComponent {
     /// The footprint's ID.
     pub footprint: String,
+    /// The occurrence's name in the assembly: the footprint's reference designator (see
+    /// [`occurrence_names`]).
+    pub name: String,
     /// The model placed (index into the models given to [`BoardAssembly::build`]).
     pub model: usize,
     /// The model's pose in the board/1 frame.
@@ -43,6 +46,8 @@ pub struct PlacedComponent {
 /// Why an assembly was not made.
 #[derive(Clone, Debug, PartialEq)]
 pub enum AssemblyError {
+    /// The board has no Board Outline drawing, so there is no board solid to export.
+    NoOutline,
     /// Board Setup declares no finished thickness. Bottom parts sit on the bottom surface, so no
     /// nominal value stands in for it.
     NoFinishedThickness,
@@ -57,6 +62,7 @@ pub enum AssemblyError {
 impl fmt::Display for AssemblyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::NoOutline => f.write_str("the board has no outline; draw a closed Board Outline before exporting the assembly"),
             Self::NoFinishedThickness => f.write_str("declare the finished board thickness in Board Setup before exporting the assembly"),
             Self::UnknownFootprint(id) => write!(f, "a model is bound to {id}, which is not on the board"),
             Self::UnknownModel { footprint, model } => write!(f, "{footprint} is bound to model {model}, which was not supplied"),
@@ -97,14 +103,36 @@ impl BoardAssembly {
     ///
     /// # Errors
     ///
+    /// [`AssemblyError::NoOutline`] for a board without a Board Outline drawing;
     /// [`AssemblyError::NoFinishedThickness`] without a declared finished thickness; a binding to
     /// a footprint the board does not have or to a model not supplied; and the refusals of the
     /// board solid and [`write_step_assembly`].
     pub fn build(board: BoardView<'_>, name: &str, models: &[&Body], bindings: &BTreeMap<String, Binding>) -> Result<Self, AssemblyError> {
+        let parts: Vec<AssemblyPart<'_>> = models.iter().map(|body| AssemblyPart { name: body.name(), bodies: std::slice::from_ref(body) }).collect();
+        Self::build_parts(board, name, &parts, bindings, &[])
+    }
+
+    /// [`Self::build`] with models of any number of bodies, each written as one part under its
+    /// own name, and `fixed` parts (copper, say) placed once each in the board frame after the
+    /// board. Bindings index `models`.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Self::build`], and the writer's refusal of a `fixed` part.
+    pub fn build_parts(
+        board: BoardView<'_>,
+        name: &str,
+        models: &[AssemblyPart<'_>],
+        bindings: &BTreeMap<String, Binding>,
+        fixed: &[AssemblyPart<'_>],
+    ) -> Result<Self, AssemblyError> {
+        if board.profile_drawings().is_ok_and(|drawings| drawings.is_empty()) {
+            return Err(AssemblyError::NoOutline);
+        }
         let Some(thickness_nm) = board.setup().and_then(|setup| setup.stackup().finished_thickness_nm) else {
             return Err(AssemblyError::NoFinishedThickness);
         };
-        let mut components = Vec::new();
+        let mut placed = Vec::new();
         let mut unbound = Vec::new();
         for footprint in board.footprints() {
             let Some(binding) = bindings.get(&footprint.id) else {
@@ -115,33 +143,56 @@ impl BoardAssembly {
                 return Err(AssemblyError::UnknownModel { footprint: footprint.id, model: binding.model });
             }
             let transform = component_pose(footprint.position, footprint.rotation, footprint.bottom, thickness_nm, &binding.alignment);
-            components.push(PlacedComponent { footprint: footprint.id, model: binding.model, transform });
+            placed.push((footprint.id, footprint.reference.into_owned(), binding.model, transform));
         }
-        if let Some(id) = bindings.keys().find(|id| !components.iter().any(|c| &c.footprint == *id)) {
+        if let Some(id) = bindings.keys().find(|id| !placed.iter().any(|(footprint, ..)| footprint == *id)) {
             return Err(AssemblyError::UnknownFootprint(id.clone()));
         }
+        let names = occurrence_names(placed.iter().map(|(footprint, reference, ..)| (footprint.as_str(), reference.as_str())));
+        let components: Vec<_> = placed
+            .into_iter()
+            .zip(names)
+            .map(|((footprint, _, model, transform), name)| PlacedComponent { footprint, name, model, transform })
+            .collect();
 
         let solid = BoardSolid::build(board)?;
         let board_bodies = [&solid.body];
         // Only pass bound models to the STEP writer, in caller order. Keep caller indices in
-        // `components`, and remap only the STEP occurrences (whose part 0 is the board).
+        // `components`, and remap only the STEP occurrences (whose part 0 is the board and whose
+        // fixed parts follow it).
         let mut part_indices: BTreeMap<_, _> = components.iter().map(|c| (c.model, 0)).collect();
-        let model_bodies: Vec<[&Body; 1]> = part_indices
-            .iter_mut()
-            .enumerate()
-            .map(|(i, (&model, part))| {
-                *part = i + 1;
-                [models[model]]
-            })
-            .collect();
         let mut parts = vec![AssemblyPart { name: BOARD_NAME, bodies: &board_bodies }];
-        parts.extend(model_bodies.iter().map(|bodies| AssemblyPart { name: bodies[0].name(), bodies }));
-        let names: Vec<String> = components.iter().map(|c| format!("component:{}", c.footprint)).collect();
+        parts.extend_from_slice(fixed);
+        for (&model, part) in &mut part_indices {
+            *part = parts.len();
+            parts.push(models[model]);
+        }
         let mut occurrences = vec![Occurrence { part: 0, name: BOARD_NAME, transform: Transform::IDENTITY }];
-        occurrences.extend(components.iter().zip(&names).map(|(c, name)| Occurrence { part: part_indices[&c.model], name, transform: c.transform }));
+        occurrences.extend(fixed.iter().enumerate().map(|(i, part)| Occurrence { part: i + 1, name: part.name, transform: Transform::IDENTITY }));
+        occurrences.extend(components.iter().map(|c| Occurrence { part: part_indices[&c.model], name: &c.name, transform: c.transform }));
         let step = write_step_assembly(name, &parts, &occurrences)?;
         Ok(Self { target: solid.target, thickness_nm, components, unbound, step })
     }
+}
+
+/// The occurrence name of each `(footprint ID, reference designator)`, in the order given: the
+/// reference designator itself. A reference that is empty, or that another given footprint
+/// also has, cannot name one part alone, so it is followed by the footprint ID in parentheses
+/// (`R? (footprint-12)`); an empty one is the footprint ID.
+pub fn occurrence_names<'a>(footprints: impl IntoIterator<Item = (&'a str, &'a str)>) -> Vec<String> {
+    let footprints: Vec<_> = footprints.into_iter().collect();
+    let mut uses = BTreeMap::<&str, usize>::new();
+    for (_, reference) in &footprints {
+        *uses.entry(reference.trim()).or_default() += 1;
+    }
+    footprints
+        .iter()
+        .map(|(footprint, reference)| match reference.trim() {
+            "" => (*footprint).to_owned(),
+            name if uses[name] > 1 => format!("{name} ({footprint})"),
+            name => name.to_owned(),
+        })
+        .collect()
 }
 
 /// The pose of a model in the board/1 frame for a footprint at board `position`, turned
