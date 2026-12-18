@@ -1,8 +1,9 @@
 //! Runtime authority for command dispatch. Project snapshots do not carry permission to edit.
 
 use crate::{
-    CANCEL_BOARD_SETUP_PREVIEW, CANCEL_UPDATE, CHECK_ASSEMBLY, CHECK_DESIGN, CommandError, EXPORT_ASSEMBLY, EXPORT_FABRICATION, INSPECT_LAYER_GROUPS,
-    PREVIEW_ASSEMBLY_PROFILE, PREVIEW_BOARD_SETUP, PREVIEW_UPDATE, Session, annotation, board, clipboard, clipboard_text, command, erc,
+    CANCEL_BOARD_SETUP_PREVIEW, CANCEL_UPDATE, CHECK_ASSEMBLY, CHECK_DESIGN, CommandError, EXPORT_ASSEMBLY, EXPORT_FABRICATION, INSPECT_JUNCTION,
+    INSPECT_LAYER_GROUPS, PREVIEW_ASSEMBLY_PROFILE, PREVIEW_BOARD_SETUP, PREVIEW_UPDATE, Session, annotation, board, clipboard, clipboard_text,
+    command, erc,
     library::{check, sources},
     net_classes, netlist, nets, no_connect, parameters, part_groups, part_instances, sheet_split, sheets,
 };
@@ -63,7 +64,8 @@ impl Session {
 /// not write files, and netlist comparison only reads the text it is given. Annotation
 /// preview keeps its proposal and Apply token only in the session. Running ERC replaces only
 /// the session's runtime report. Sheet split, wire cleanup previews, and differential pair
-/// suggestions cache no proposal, and zone fill inspection starts no pour. The symbol
+/// suggestions cache no proposal. Junction inspection previews a detach on a disposable
+/// candidate, and zone fill inspection starts no pour. The symbol
 /// overlap check only measures drawings in the open snapshot, and sheet inspection only reads
 /// one sheet of it. The fabrication connectivity check only reads the package it is given.
 /// Library checks only report findings. Lifecycle lookup and inspection, and symbol definition reads, only read exact pinned or loaded content.
@@ -90,6 +92,7 @@ pub fn is_read_command(id: &str) -> bool {
             | sheet_split::PREVIEW
             | sheet_split::PREVIEW_MERGE
             | crate::wire::cleanup::PREVIEW
+            | INSPECT_JUNCTION
             | netlist::EXPORT_NETLIST
             | netlist::COMPARE_NETLIST
             | netlist::EXPORT_BOARD_NETLIST
@@ -104,13 +107,16 @@ pub fn is_read_command(id: &str) -> bool {
             | board::circular_guide::INSPECT_GUIDES
             | board::replication::MATCH_BLOCK_TARGETS
             | board::region::INSPECT_REGION
+            | board::matching_objects::FIND_MATCHING
             | board::via_nets::INSPECT_VIA_CONTACTS
             | board::power::TRACK_CAPACITY
             | board::power::VOLTAGE_DROP
             | board::power::VOLTAGE_DROP_CONTEXT
             | board::placement_report::PLACEMENT_REPORT
+            | board::model_states::INSPECT_MODEL_STATES
             | board::route_length::MEASURE_ROUTES
             | board::route_length::MEASURE_SIGNAL_PATH
+            | board::impedance::ESTIMATE_IMPEDANCE
             | board::route::PLAN_ROUTE
             | board::route_quality::ROUTE_QUALITY
             | board::fill::INSPECT_FILL
@@ -118,19 +124,25 @@ pub fn is_read_command(id: &str) -> bool {
             | board::reference_check::CHECK
             | board::plane_zone::PREVIEW_PLANE_ZONE
             | CHECK_ASSEMBLY
+            | board::drc::capability::CHECK_CAPABILITY
             | EXPORT_FABRICATION
             | EXPORT_ASSEMBLY
             | board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING
+            | board::specctra::EXPORT_SPECCTRA_DSN
             | board::fabrication::review::connectivity::CHECK_CONNECTIVITY
             | crate::INSPECT_VARIANTS
             | crate::BOM
             | crate::EXPORT_BOM
+            | crate::CHECK_BOM
+            | crate::COMPARE_BOM
             | net_classes::INSPECT
             | net_classes::RESOLVE
             | nets::INSPECT_CLASSES
             | nets::FIND_CLASS_CANDIDATES
             | nets::intent::INSPECT
             | nets::SHEET_OVERVIEW
+            | crate::page_references::LIST
+            | crate::schematic_pdf::EXPORT_PDF
             | crate::net_labels::bus::INSPECT
             | crate::buses::INSPECT
             | crate::schematic::sheet_inspect::INSPECT_SHEET
@@ -154,6 +166,7 @@ pub fn is_read_command(id: &str) -> bool {
             | sources::PREVIEW_PIN_REMAP
             | sources::PREVIEW_PIN_TABLE
             | sources::CHECK_LAND_PATTERN_DEVIATION
+            | sources::GENERATE_LAND_PATTERN_FOOTPRINT
             | sources::PREVIEW_FOOTPRINT_REVISION
             | sources::PREPARE_PART_PUBLICATION
             | sources::PREPARE_PUBLICATION

@@ -682,6 +682,75 @@ fn merge_reports_port_only_net_name_reversion() {
     assert!(graph.net_names(net_a).is_empty(), "port-only net should revert to generated name");
 }
 
+/// Standalone drawings move back onto the parent sheet unchanged, never cause a shift, move by
+/// the same offset as the objects that do, and a merge past the per-sheet limit is refused in
+/// preview and apply without changing the project.
+#[test]
+fn merge_moves_standalone_drawings_with_the_child() {
+    use crate::sheet_graphics::{ADD as ADD_GRAPHIC, MAX_GRAPHICS, Shape, SheetGraphic};
+
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    let main = s.project().unwrap().sheet_target();
+    let r1 = resistor(&mut s, main, 0, 0);
+    resistor(&mut s, main, 40 * GRID_NM, 0);
+    let frame =
+        |x: i64| json!({"kind":"rectangle","start":{"x_nm":x * GRID_NM,"y_nm":-10 * GRID_NM},"end":{"x_nm":(x + 20) * GRID_NM,"y_nm":10 * GRID_NM}});
+    // The two frames share a side, as boxes around neighbouring blocks do.
+    for x in [-10, 10] {
+        apply(&mut s, ADD_GRAPHIC, json!({"sheet":main.id(),"shape":frame(x),"style":"dashed"}));
+    }
+    let drawn = s.project().unwrap().graphics().to_vec();
+    apply(&mut s, SPLIT, json!({"sheet":main.id(),"items":{"symbols":[r1],"wires":[],"graphics":[drawn[0].object_id()]},"name":"Child"}));
+    let child = s.project().unwrap().sheets().find(|sheet| sheet.name == "Child").unwrap().target;
+    assert_eq!(s.project().unwrap().for_sheet(child).unwrap().graphics(), &drawn[..1]);
+    let preview = s.execute(PREVIEW_MERGE, &json!({"sheet":child.id()})).unwrap();
+    assert_eq!(preview["merge_preview"]["can_merge"], json!(true), "{preview}");
+    assert_eq!(preview["merge_preview"]["graphics"], json!([drawn[0].object_id()]));
+    assert_eq!(preview["merge_preview"]["offset"], json!({"x_nm":0,"y_nm":0}), "a shared corner causes no shift");
+    apply(&mut s, MERGE, json!({"sheet":child.id()}));
+    assert_eq!(s.project().unwrap().graphics(), &drawn[..]);
+
+    // A child symbol on a parent symbol's position shifts right, and its drawing goes with it.
+    let manual = add_child(&mut s, main, "Manual");
+    resistor(&mut s, manual, 0, 0);
+    apply(&mut s, ADD_GRAPHIC, json!({"sheet":manual.id(),"shape":frame(-10)}));
+    let before: SheetGraphic = s.project().unwrap().for_sheet(manual).unwrap().graphics()[0].clone();
+    let preview = s.execute(PREVIEW_MERGE, &json!({"sheet":manual.id()})).unwrap();
+    let dx = preview["merge_preview"]["offset"]["x_nm"].as_i64().unwrap();
+    assert!(dx > 0, "{preview}");
+    apply(&mut s, MERGE, json!({"sheet":manual.id()}));
+    let moved = s.project().unwrap().graphics().iter().find(|graphic| graphic.id == before.id).unwrap().clone();
+    let (Shape::Rectangle { start: old, .. }, Shape::Rectangle { start: new, .. }) = (&before.shape, &moved.shape) else {
+        panic!("expected rectangles: {moved:?}")
+    };
+    assert_eq!((new.x_nm - old.x_nm, new.y_nm - old.y_nm), (dx, 0));
+
+    // One drawing more than a sheet holds is refused, and nothing changes.
+    let full = add_child(&mut s, main, "Full");
+    let mut project = s.project().unwrap().clone();
+    let template = moved;
+    for sheet in Arc::make_mut(&mut project.sheets) {
+        let count = match sheet.sheet_id {
+            id if id == main.id() => MAX_GRAPHICS,
+            id if id == full.id() => 1,
+            _ => continue,
+        };
+        sheet.graphics = Arc::new(
+            (0..count as u64)
+                .map(|index| SheetGraphic { id: 1_000_000 + index + if count == 1 { 500_000 } else { 0 }, ..template.clone() })
+                .collect(),
+        );
+    }
+    s.open_snapshot(Arc::new(project));
+    let (snapshot, revision) = (s.snapshot().unwrap(), s.revision());
+    let preview = s.execute(PREVIEW_MERGE, &json!({"sheet":full.id()})).unwrap();
+    assert!(preview["merge_preview"]["refusal"].as_str().is_some_and(|refusal| refusal.contains("drawings")), "{preview}");
+    let error = s.apply(MERGE, &json!({"sheet":full.id(),"expected_revision":revision})).unwrap_err();
+    assert_eq!(error.code(), ErrorCode::CapExceeded);
+    assert!(Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()));
+}
+
 /// Free text notes move back onto the parent sheet with their identities and attributes
 /// intact, shift when a manual child overlaps parent objects, and refuse merges that would
 /// exceed the per-sheet text limit without changing the project.

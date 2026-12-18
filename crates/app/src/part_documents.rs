@@ -1,9 +1,9 @@
 //! Generic and orderable part documents live inside the existing Parts Library workspace.
-mod form;
+pub(crate) mod form;
 pub(crate) mod picker;
 mod publishing;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 use crate::{Dialog, PcbApp};
 use pcbcraft_chrome::{controls, properties};
 use pcbcraft_engine::{
@@ -115,7 +115,10 @@ pub(crate) struct Document {
     pub(crate) session: Session,
     pub(crate) source: Option<String>,
     pub(crate) pending: BTreeMap<String, String>,
-    package: Option<String>,
+    pub(crate) package: Option<String>,
+    pub(crate) local: Option<crate::library_editors::ProjectDraft>,
+    pub(crate) project: Option<uuid::Uuid>,
+    focus_package: bool,
     selected_pad: Option<String>,
     error: Option<String>,
     symbol_camera: crate::library_preview::Camera,
@@ -134,6 +137,9 @@ impl Document {
             source,
             pending: BTreeMap::new(),
             package,
+            local: None,
+            project: None,
+            focus_package: false,
             selected_pad: None,
             error: None,
             symbol_camera: Default::default(),
@@ -177,6 +183,12 @@ impl PcbApp {
         let record = Record::new_part(symbol)?;
         let source = self.preferred_library_source();
         let id = self.library_editors.open_part(record, false, source)?;
+        if let Some(local) = self.new_import_draft()
+            && let Some(doc) = self.library_editors.parts.get_mut(&id)
+        {
+            doc.project = Some(local.owner);
+            doc.local = Some(local);
+        }
         self.place_part_document(ctx, id)?;
         Ok(id)
     }
@@ -187,10 +199,12 @@ impl PcbApp {
         if state.project_id().is_some_and(|id| self.session.project().map(|p| p.id()) != Some(id)) {
             return Err("Project selection is no longer current.".into());
         }
-        if !copy && !state.source_id().is_some_and(|source| self.writable_libraries().iter().any(|(id, _)| id == source)) {
+        let local = self.import_draft(state.project_id(), &key, copy)?;
+        if !copy && local.is_none() && !state.source_id().is_some_and(|source| self.writable_libraries().iter().any(|(id, _)| id == source)) {
             return Err("This library is read-only; use Edit copy.".into());
         }
-        let record = if state.project_id().is_some() {
+        let project = state.project_id();
+        let record = if project.is_some() {
             let inventory = self.project_library_inventory()?;
             let item = inventory.item(&key).ok_or("Pinned part is unavailable.")?;
             if let Some(p) = item.part() {
@@ -207,12 +221,19 @@ impl PcbApp {
             catalog_record(self.session.libraries(), &key)?
         };
         if !copy && let Some(id) = self.library_editors.open_part_with(&record) {
+            if self.library_editors.parts.get(&id).and_then(|d| d.local.as_ref()).map(|d| d.owner) != local.as_ref().map(|d| d.owner) {
+                return Err("Close the other library draft first.".into());
+            }
             self.note_switch_to_open_part(id, &record)?;
             return self.place_part_document(ctx, id);
         }
         let record = if copy { record.copy()? } else { record };
         let source = self.preferred_library_source();
         let id = self.library_editors.open_part(record, !copy, source)?;
+        if let Some(doc) = self.library_editors.parts.get_mut(&id) {
+            doc.project = project;
+            doc.local = local;
+        }
         self.place_part_document(ctx, id)
     }
     /// Set the status notice for showing the already open part or orderable `id` instead of
@@ -297,6 +318,17 @@ impl PcbApp {
                     let source = state.source_id().filter(|source| self.writable_libraries().iter().any(|(id, _)| id == source)).map(str::to_owned);
                     match Record::new_part(None).and_then(|record| self.library_editors.open_part(record, false, source)) {
                         Ok(id) => {
+                            if let Some(owner) = state.import_owner()
+                                && let Some(doc) = self.library_editors.parts.get_mut(&id)
+                            {
+                                doc.project = Some(owner);
+                                doc.local = Some(crate::library_editors::ProjectDraft {
+                                    owner,
+                                    revision: self.session.revision(),
+                                    base_digest: None,
+                                    base: None,
+                                });
+                            }
                             state.part_document = Some(id);
                             state.compact = 1;
                         }
@@ -426,27 +458,28 @@ impl PcbApp {
         self.place_part_document(ctx, id)
     }
     /// A compact ordinary disclosure keeps the update offer present until reviewed or dismissed.
+    /// It sits on the panel surface (see [`panel_row`]) in the editors and Parts Library alike,
+    /// and its title names a single part in the singular.
     pub(crate) fn part_update_actions(&mut self, ui: &mut egui::Ui) {
         if self.part_updates.is_empty() {
             return;
         }
         let mut selected = None;
         let mut dismiss = false;
-        controls::collapsing(
-            ui,
-            "part_updates",
-            &format!("{} part definitions reference earlier drawings", self.part_updates.len()),
-            true,
-            None,
-            |ui| {
+        let title = match self.part_updates.len() {
+            1 => "1 part definition references an earlier drawing".to_owned(),
+            count => format!("{count} part definitions reference earlier drawings"),
+        };
+        panel_row(ui, |ui| {
+            controls::collapsing(ui, "part_updates", &title, true, None, |ui| {
                 for (index, update) in self.part_updates.iter().enumerate() {
                     if controls::button(ui, format!("Review {} · r{} → r{}", update.name, update.old.revision, update.new.revision)).clicked() {
                         selected = Some(index);
                     }
                 }
                 dismiss = controls::button(ui, "Dismiss updates").clicked();
-            },
-        );
+            });
+        });
         if dismiss {
             self.part_updates.clear();
         } else if let Some(index) = selected {
@@ -456,8 +489,19 @@ impl PcbApp {
             }
         }
     }
-    /// Geometry editors expose computed users and the same part document creation path.
+    /// Geometry editors expose computed users and the same part document creation path, then
+    /// the offer to update parts that still use an earlier revision ([`Self::part_update_actions`]).
+    /// A document opened from a placed part first names where Publish writes, even when it is a
+    /// reused draft without a published revision; users, part creation and the update offer need one.
     pub(crate) fn part_drawing_actions(&mut self, ui: &mut egui::Ui, document: u64) {
+        // The strip paints its own surface, so it needs no panel frame behind it.
+        if let Some((origin, source)) = self.library_editors.origin(document) {
+            use pcbcraft_chrome::workspace::ToolIcon;
+            let registered = source.and_then(|source| self.library_sources.registered.iter().find(|entry| entry.source == source));
+            let line = origin.editor_line(registered.map_or(origin.key.library.as_str(), |entry| entry.name.as_str()));
+            let icon = if origin.key.kind == Kind::Symbol { ToolIcon::Symbol } else { ToolIcon::Footprint };
+            pcbcraft_chrome::workspace::info_strip(ui, icon, &line);
+        }
         let Some((kind, address)) = self.library_editors.published_drawing(document) else { return };
         let used: Vec<_> = self
             .session
@@ -472,11 +516,7 @@ impl PcbApp {
             })
             .map(|part| part.name.clone())
             .collect();
-        // The pane paints nothing behind this row, so it brings the panel surface itself;
-        // otherwise the window's clear colour shows through as a black band.
-        let t = pcbcraft_chrome::Tokens::get();
-        egui::Frame::new().fill(t.panel).inner_margin(egui::Margin::symmetric(t.space_8 as i8, t.space_4 as i8)).show(ui, |ui| {
-            ui.set_width(ui.available_width());
+        panel_row(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(format!("Used by: {}", if used.is_empty() { "No loaded parts".into() } else { used.join(", ") }));
                 if kind == Kind::Symbol && controls::button(ui, "Create part from this symbol").clicked() {
@@ -485,5 +525,73 @@ impl PcbApp {
             });
         });
         self.part_update_actions(ui);
+    }
+}
+
+/// A full-width row on the panel surface. Library panes paint nothing behind the rows above
+/// their content, such as "Used by" and the part update notice, so each brings the surface
+/// itself; otherwise the window's clear colour shows through as a black band.
+fn panel_row(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    let t = pcbcraft_chrome::Tokens::get();
+    egui::Frame::new().fill(t.panel).inner_margin(egui::Margin::symmetric(t.space_8 as i8, t.space_4 as i8)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        add(ui);
+    });
+}
+
+impl PcbApp {
+    /// Open the exact generic part where writable, otherwise start an independent copy.
+    /// Publishing either draft leaves the placed project's pins and routing untouched.
+    pub(crate) fn edit_placed_package(&mut self, ctx: &egui::Context, component: &str) -> Result<(), String> {
+        let selection = self
+            .session
+            .project()
+            .and_then(|project| project.components().find(|part| part.id() == component))
+            .and_then(|part| part.part.clone())
+            .ok_or("This component has no generic part. Assign a part with a footprint package first.")?;
+        let package = selection.package.ok_or("Choose a package in Part selection first.")?;
+        let part = selection.resolved.definition.clone();
+        let key = Key { library: part.library.clone(), id: part.id.clone(), revision: part.revision, kind: Kind::Part };
+        let catalog = self.session.libraries();
+        if catalog.conflicting(&key) {
+            return Err("Resolve the conflicting part revision before editing.".into());
+        }
+        let writable = self
+            .writable_libraries()
+            .into_iter()
+            .find(|(source, _)| catalog.source_items(source).iter().any(|item| item.key == key && item.part().as_ref() == Some(&part)));
+        let record = Record::Part((*part).clone());
+        let (id, copy) = if let Some((source, _)) = writable {
+            if let Some(id) = self.library_editors.open_part_with(&record) {
+                self.note_switch_to_open_part(id, &record)?;
+                (id, false)
+            } else {
+                (self.library_editors.open_part(record, true, Some(source))?, false)
+            }
+        } else {
+            let source = self.preferred_library_source();
+            (self.library_editors.open_part(record.copy()?, false, source)?, true)
+        };
+        let doc = self.library_editors.parts.get_mut(&id).ok_or("Part closed.")?;
+        if !matches!(doc.session.record(),Record::Part(part) if part.packages.contains_key(&package)) {
+            return Err("The open part draft no longer has this package.".into());
+        }
+        doc.package = Some(package);
+        doc.selected_pad = None;
+        doc.focus_package = true;
+        doc.project = self.session.project().map(|p| p.id());
+        self.place_part_document(ctx, id)?;
+        if let Some(state) = self.views.active.library.as_mut() {
+            state.expand_preview();
+        }
+        self.library_editors.notice = Some(
+            if copy {
+                "Editing a copy. Publishing it leaves the placed part unchanged."
+            } else {
+                "Editing the library part. Publishing a revision leaves the placed part unchanged."
+            }
+            .into(),
+        );
+        Ok(())
     }
 }

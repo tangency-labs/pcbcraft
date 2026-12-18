@@ -106,7 +106,7 @@ impl Project {
     }
 
     /// Build endpoint degree once for a sheet scan rather than rescanning every wire per end.
-    fn wire_end_degrees(&self) -> BTreeMap<u64, usize> {
+    pub(crate) fn wire_end_degrees(&self) -> BTreeMap<u64, usize> {
         let mut degree = BTreeMap::new();
         for end in self.wires().iter().flat_map(|wire| wire.endpoints()) {
             if let WireEndpoint::Junction(id) = end {
@@ -241,6 +241,7 @@ impl Project {
                 }
                 if let Some(rule) = rule {
                     report.total_findings += 1;
+                    report.total_errors += usize::from(marked);
                     if report.findings.len() + report.wire_findings.len() < MAX_FINDINGS {
                         report.wire_findings.push(WireFinding {
                             key: format!("{rule}/{}", target.junction),

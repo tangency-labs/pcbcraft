@@ -33,9 +33,9 @@ const CHANNEL_MARGIN: i64 = 8;
 const MAX_CHANNELS: i64 = 256;
 /// What one crossing costs, in grid steps of extra length. A crossing is worth removing
 /// with a two-bend detour only when that detour stays short.
-const CROSSING_COST: i64 = 30;
+pub(super) const CROSSING_COST: i64 = 30;
 /// What one bend costs, in grid steps of extra length.
-const BEND_COST: i64 = 10;
+pub(super) const BEND_COST: i64 = 10;
 /// Most checks of a route leg against a neighboring wire point, obstacle, pin contact or
 /// named anchor in one cleanup, so a dense selection is refused instead of stalling the caller.
 const WORK_BUDGET: usize = 64_000_000;
@@ -106,9 +106,9 @@ pub const ALL_LOCKED: &str = "Nothing to apply: all selected wires are locked. U
 
 /// An axis-aligned box a route must not enter; touching its edge is allowed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Obstacle {
-    low: Point,
-    high: Point,
+pub(super) struct Obstacle {
+    pub(super) low: Point,
+    pub(super) high: Point,
     /// The edges are drawn lines: a route may still meet one, but not run along it.
     outlined: bool,
 }
@@ -138,13 +138,13 @@ impl Obstacle {
     }
 
     /// Whether the point lies strictly inside the box.
-    fn contains(&self, at: Point) -> bool {
+    pub(super) fn contains(&self, at: Point) -> bool {
         self.low.x_nm < at.x_nm && at.x_nm < self.high.x_nm && self.low.y_nm < at.y_nm && at.y_nm < self.high.y_nm
     }
 
     /// Whether an orthogonal leg passes through the inside of the box or, for an outlined
     /// box, runs along one of its edges. A leg that only meets an edge at a point is clear.
-    fn blocks(&self, a: Point, b: Point) -> bool {
+    pub(super) fn blocks(&self, a: Point, b: Point) -> bool {
         let (low, high) =
             (Point { x_nm: a.x_nm.min(b.x_nm), y_nm: a.y_nm.min(b.y_nm) }, Point { x_nm: a.x_nm.max(b.x_nm), y_nm: a.y_nm.max(b.y_nm) });
         let within = |low: i64, at: i64, high: i64| if self.outlined { low <= at && at <= high } else { low < at && at < high };
@@ -176,51 +176,66 @@ fn label_glyph(label: &Label) -> Option<Obstacle> {
     }
 }
 
-/// The box a named-net label's glyph and name occupy, following the canvas layout. Without
-/// authored text a local or bus name sits one grid above its anchor and reads horizontally away
-/// from it; a bus stub and width slash extend two grid steps along the label's rotation, and a
-/// global flag extends from its anchor along the label's rotation. An authored name is placed on
-/// its own alignment and rotation instead, so it can reach back past the anchor; a bus stub or
-/// global flag keeps its default outline and the box also covers such a name. A hidden name is
-/// not drawn: a local label then has no box, a bus label keeps its stub and a global one only
-/// its flag.
-fn label_box(label: &Label) -> Option<Obstacle> {
-    // shortcut: the name width is estimated at 0.6 of the text height per character and an
-    // authored text offset is ignored; use real metrics once the engine owns text layout.
+/// The box of a label's drawn name without its glyph, or `None` for a hidden one and for a
+/// global label without authored text, whose flag holds the name. Without authored text a local
+/// or bus name sits one grid above the label's anchor and reads horizontally away from it. An
+/// authored name is placed on its own alignment and rotation instead, around `anchor` (relative
+/// to the label's anchor, before the label's rotation) or its default spot.
+fn label_name(label: &Label, anchor: Option<Point>) -> Option<Obstacle> {
+    // shortcut: the name width is estimated at 0.6 of the text height per character; use real
+    // metrics once the engine owns text layout.
     let wide = |height: i64, prefix: usize| (label.name.chars().count() + prefix) as i64 * height * 6 / 10;
     let turn = |x: i64, y: i64| match label.rotation {
-        90 => (y, -x),
-        180 => (-x, -y),
-        270 => (-y, x),
+        90 => (y, x.saturating_neg()),
+        180 => (x.saturating_neg(), y.saturating_neg()),
+        270 => (y.saturating_neg(), x),
         _ => (x, y),
     };
     let at = |(x, y): (i64, i64)| Point { x_nm: label.at.x_nm.saturating_add(x), y_nm: label.at.y_nm.saturating_add(y) };
-    // Middle alignment centres an authored name on its text anchor; any other alignment is
-    // taken to reach its full width either way. It reads along its own rotation.
-    let authored = |(x, y): (i64, i64)| {
-        label.text.as_ref().filter(|text| text.visible).map(|text| {
+    let width = wide(GRID_NM, 0);
+    let spot = match label.style {
+        Style::Local | Style::Bus => turn(GRID_NM * 4 / 10, -GRID_NM),
+        Style::Global => turn(width / 2 + GRID_NM, 0),
+    };
+    match &label.text {
+        Some(text) if !text.visible => None,
+        // Middle alignment centres an authored name on its text anchor; any other alignment is
+        // taken to reach its full width either way. It reads along its own rotation.
+        Some(text) => {
+            let Point { x_nm: x, y_nm: y } = at(anchor.map_or(spot, |offset| turn(offset.x_nm, offset.y_nm)));
             let width = wide(text.height_nm, if text.show_name { "Net name: ".len() } else { 0 });
             let reach = if text.align == TextAlign::Middle { width / 2 } else { width };
             let (across, along) = if text.rotation % 180 == 0 { (reach, text.height_nm / 2) } else { (text.height_nm / 2, reach) };
-            Obstacle::new(at((x - across, y - along)), at((x + across, y + along)))
-        })
-    };
-    let width = wide(GRID_NM, 0);
-    let hidden = label.text.as_ref().is_some_and(|text| !text.visible);
-    let local_name = || {
-        let (x, y) = turn(GRID_NM * 4 / 10, -GRID_NM);
-        authored((x, y)).unwrap_or_else(|| {
+            Some(Obstacle::new(
+                Point { x_nm: x.saturating_sub(across), y_nm: y.saturating_sub(along) },
+                Point { x_nm: x.saturating_add(across), y_nm: y.saturating_add(along) },
+            ))
+        }
+        None if label.style == Style::Global => None,
+        None => {
+            let (x, y) = spot;
             let reach = if label.rotation == 180 { -width } else { width };
-            Obstacle::new(at((x, y - GRID_NM / 2)), at((x + reach, y + GRID_NM / 2)))
-        })
-    };
-    match (label.style, label_glyph(label)) {
-        (Style::Local, _) if hidden => None,
-        (Style::Local, _) => Some(local_name()),
-        (Style::Bus, Some(stub)) => Some(if hidden { stub } else { stub.union(local_name()) }),
-        (Style::Global, Some(flag)) => Some(authored(turn(width / 2 + GRID_NM, 0)).map_or(flag, |name| flag.union(name))),
-        (_, None) => None,
+            Some(Obstacle::new(at((x, y - GRID_NM / 2)), at((x + reach, y + GRID_NM / 2))))
+        }
     }
+}
+
+/// The one box a named-net label's glyph and name occupy, following the canvas layout: see
+/// [`label_glyph`] and [`label_name`]. A local label with a hidden name has no box. An authored
+/// text offset is ignored here, so a name moved away from its label does not block the wires
+/// between them.
+fn label_box(label: &Label) -> Option<Obstacle> {
+    match (label_glyph(label), label_name(label, None)) {
+        (Some(glyph), Some(name)) => Some(glyph.union(name)),
+        (glyph, name) => glyph.or(name),
+    }
+}
+
+/// The `[min, max]` boxes of a label's glyph and of its name where each is drawn, with the name
+/// at its authored offset, for other planners that keep text clear of labels.
+pub(crate) fn label_extents(label: &Label) -> impl Iterator<Item = [Point; 2]> {
+    let offset = label.text.as_ref().and_then(|text| text.offset);
+    [label_glyph(label), label_name(label, offset)].into_iter().flatten().map(|area| [area.low, area.high])
 }
 
 /// The box a symbol occupies, from its body extent and pin ends. An axis without extent, as
@@ -291,25 +306,30 @@ impl Score {
 }
 
 /// The fixed surroundings every candidate route of one cleanup is judged against.
-struct Scene {
-    obstacles: Vec<Obstacle>,
+pub(super) struct Scene {
+    pub(super) obstacles: Vec<Obstacle>,
     /// The drawn shapes among `obstacles`: symbol boxes and bodies, sheet symbols and label
     /// glyphs. Label names are estimated text and are left out. Leaving one of these, or a pin
     /// in `contacts`, is worth a costlier route; see [`revert_costlier`].
     firm: Vec<Obstacle>,
     /// Pins and hierarchy anchors without a named-net contact: a route may end on one but
     /// never pass over it.
-    contacts: Vec<Point>,
+    pub(super) contacts: Vec<Point>,
     /// Single-net label and power terminal anchors: each connects every wire leg through it,
     /// so a wire must keep running through exactly the ones it ran through. Bus labels make no
     /// contact and are excluded here.
-    anchors: Vec<Point>,
+    pub(super) anchors: Vec<Point>,
     /// The positions of `anchors`, for lookup.
     joined: BTreeSet<(i64, i64)>,
     /// Bus entry wire ends. An entry reaches the net of any wire through its end, so a wire
     /// must keep running through exactly the ones it ran through. They join no wires, so
     /// crossings there still count.
-    tips: Vec<Point>,
+    pub(super) tips: Vec<Point>,
+}
+
+/// Only text labels and power terminals also connect a bare pin at the marker.
+fn joined_pins(project: &Project) -> BTreeSet<(i64, i64)> {
+    project.wire_markers().filter(|(end, ..)| !matches!(end, crate::WireEndpoint::Label(_))).map(|(_, _, at, _)| (at.x_nm, at.y_nm)).collect()
 }
 
 impl Scene {
@@ -317,7 +337,7 @@ impl Scene {
     /// symbol's box spans its body and pin leads, so its pins sit on the edge of the box and a
     /// route may turn on a pin's end. The body extent and a sheet symbol are drawn outlines,
     /// which a route may not run along.
-    fn new(project: &Project) -> Self {
+    pub(super) fn new(project: &Project) -> Self {
         let symbols = project.symbols.iter().flat_map(|symbol| {
             let body = crate::schematic_pdf::body_extent(symbol, &symbol.unit_definition().drawing);
             let reach = symbol_box(body.into_iter().flatten().chain(symbol.pins()));
@@ -330,21 +350,16 @@ impl Scene {
         let drawn: Vec<Obstacle> = symbols.chain(sheets).collect();
         let firm = drawn.iter().copied().chain(project.net_labels.iter().filter_map(label_glyph)).collect();
         let obstacles = drawn.into_iter().chain(project.net_labels.iter().filter_map(label_box)).collect();
-        let anchors: Vec<Point> = project
-            .net_labels
-            .iter()
-            .filter(|label| label.style.contact())
-            .map(|label| label.at)
-            .chain(project.power_terminals().map(|(_, _, at)| at))
-            .collect();
+        let anchors: Vec<Point> = project.wire_markers().map(|(_, _, at, _)| at).collect();
         // Named anchors are judged by `held` instead: a route through one may stay there.
         let joined: BTreeSet<(i64, i64)> = anchors.iter().map(|at| (at.x_nm, at.y_nm)).collect();
+        let pins = joined_pins(project);
         let contacts = project
             .symbols
             .iter()
             .flat_map(|symbol| symbol.pins())
-            .chain(project.hierarchy_endpoints().map(|(_, at)| at))
-            .filter(|at| !joined.contains(&(at.x_nm, at.y_nm)))
+            .chain(project.hierarchy_endpoints().filter_map(|(end, at)| matches!(end, crate::WireEndpoint::SheetPin(_)).then_some(at)))
+            .filter(|at| !pins.contains(&(at.x_nm, at.y_nm)))
             .collect();
         let tips = project.bus_entry_wire_ends().collect();
         Self { obstacles, firm, contacts, anchors, joined, tips }
@@ -390,14 +405,14 @@ impl Scene {
     }
 
     /// Whether a route passes over a pin or hierarchy anchor other than at its own ends.
-    fn passes_contact(&self, path: &[Point]) -> bool {
+    pub(super) fn passes_contact(&self, path: &[Point]) -> bool {
         let (a, b) = (path[0], path[path.len() - 1]);
         self.contacts.iter().any(|at| *at != a && *at != b && path_contains_point(path, *at))
     }
 }
 
 /// Whether a route enters one of the boxes, skipping a box that holds one of the route's ends.
-fn enters(obstacles: &[Obstacle], path: &[Point]) -> bool {
+pub(super) fn enters(obstacles: &[Obstacle], path: &[Point]) -> bool {
     let (a, b) = (path[0], path[path.len() - 1]);
     obstacles.iter().any(|obstacle| !obstacle.contains(a) && !obstacle.contains(b) && path.windows(2).any(|leg| obstacle.blocks(leg[0], leg[1])))
 }
@@ -405,7 +420,7 @@ fn enters(obstacles: &[Obstacle], path: &[Point]) -> bool {
 /// Whether a route makes a contact with another route that healing would join: one of the
 /// other's points lies on it away from its own ends, one of its corners lies on the other,
 /// or a leg runs along one of the other's legs. Crossings are not contacts.
-fn touches(path: &[Point], other: &[Point]) -> bool {
+pub(super) fn touches(path: &[Point], other: &[Point]) -> bool {
     let (a, b) = (path[0], path[path.len() - 1]);
     other.iter().any(|at| *at != a && *at != b && path_contains_point(path, *at))
         || path[1..path.len() - 1].iter().any(|at| path_contains_point(other, *at))
@@ -680,7 +695,7 @@ impl Project {
             .filter(|&&index| routes[index] != original[index])
             .map(|&index| Reroute { wire: self.wires[index].ordinal, before: original[index].clone(), after: routes[index].clone() })
             .collect();
-        let obstructed = self.obstructions(&chosen, &routes, &scene.joined, &mut budget).ok_or_else(dense)?;
+        let obstructed = self.obstructions(&chosen, &routes, &mut budget).ok_or_else(dense)?;
         Ok(Cleanup { before, after, wires, skipped_locked: skipped_locked.into_iter().collect(), obstructed })
     }
 
@@ -688,7 +703,7 @@ impl Project {
     /// over a pin they do not end on, in wire order and then symbol order; a wire's body
     /// entry comes before its pins. A leg running along the body's outline counts only when
     /// neither of its ends is one of the wire's ends, so a wire leaving a pin on the outline is
-    /// not listed. A pin on a single-net label or power terminal anchor is a
+    /// not listed. A pin on a local label, global label or power terminal is a
     /// connection and is not listed. Unlike routing, a body that holds one of the wire's ends is
     /// still listed. Locked wires, which cleanup skips, are not listed. The selection is checked
     /// as for [`Self::wire_cleanup`]. Refused when the
@@ -712,9 +727,8 @@ impl Project {
         chosen.sort_unstable();
         chosen.dedup();
         let routes: Vec<Vec<Point>> = self.wires.iter().map(|wire| self.wire_path(wire)).collect();
-        let joined = Scene::new(self).joined;
         let mut budget = WORK_BUDGET;
-        self.obstructions(&chosen, &routes, &joined, &mut budget)
+        self.obstructions(&chosen, &routes, &mut budget)
             .ok_or_else(|| CommandError::Unavailable("too many wires near this selection to clean up at once; select fewer wires".into()))
     }
 
@@ -722,7 +736,8 @@ impl Project {
     /// [`Self::wire_obstructions`]), skipping pins at the `joined` anchors. Each leg checked
     /// against a body and each point checked against a pin is charged to `budget`; `None` when
     /// it runs out.
-    fn obstructions(&self, chosen: &[usize], routes: &[Vec<Point>], joined: &BTreeSet<(i64, i64)>, budget: &mut usize) -> Option<Vec<Obstruction>> {
+    fn obstructions(&self, chosen: &[usize], routes: &[Vec<Point>], budget: &mut usize) -> Option<Vec<Obstruction>> {
+        let joined = joined_pins(self);
         let symbols: Vec<_> = self
             .symbols
             .iter()

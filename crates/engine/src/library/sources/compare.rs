@@ -72,39 +72,53 @@ fn suitability<'a>(findings: impl Iterator<Item = &'a str>) -> &'a str {
     })
 }
 
-/// Compare exactly two loaded candidates of one category field by field, in category order.
-/// Values are canonical base-unit decimals, so equal quantities written with different
-/// prefixes are equal here; `same` is null when either value is missing. Requirements use
-/// the typed comparisons of [`Requirement::matches`] and must name fields of that category.
-/// `present` names fields that must have a value; a field there without a typed requirement
-/// keeps a null requirement, passes with any value and stays unknown when the value is missing.
-/// The `library.compare_parts` read command and the Parts Catalog comparison both call this.
+/// Compare exactly two loaded candidates field by field: the first candidate's category fields
+/// in category order, then the second's fields the first does not define. Each row says which
+/// candidates' categories define the field (`defined`); a candidate whose category lacks it has
+/// no value there. Values are canonical base-unit decimals, so equal quantities written with
+/// different prefixes are equal here; `same` is null when either value is missing. A loaded
+/// catalog never gives one field identity two meanings, so shared fields compare. Requirements use
+/// the typed comparisons of [`Requirement::matches`] and must name a field one of the categories
+/// defines, valid for every category that defines it. `present` names fields that must have a
+/// value; a field there without a typed requirement keeps a null requirement, passes with any
+/// value and stays unknown when the value is missing. `category` is the shared category, or null
+/// when the candidates belong to different ones; `categories` names each candidate's.
+/// The `library.compare_parts` read command and the catalog comparisons both call this.
 pub fn compare(catalog: &Catalog, keys: &[Key], requirements: &BTreeMap<String, Requirement>, present: &BTreeSet<String>) -> Result<Value, String> {
     let [first, second] = keys else { return Err("Compare exactly two candidates.".into()) };
     let candidates = [candidate(catalog, first)?, candidate(catalog, second)?];
-    if candidates[0].category != candidates[1].category {
-        return Err("Candidates must share one category.".into());
-    }
-    let Some(category) = candidates[0].category.as_deref() else { return Err("Candidates must belong to a category.".into()) };
-    let fields = &category.fields;
+    let [Some(a), Some(b)] = candidates.each_ref().map(|candidate| candidate.category.as_deref()) else {
+        return Err("Candidates must belong to a category.".into());
+    };
+    let defined = |id: &str| [a, b].map(|category| category.fields.get(id));
+    let unknown = |id: &str| defined(id).iter().all(Option::is_none);
     for (id, requirement) in requirements {
-        let field = fields.get(id).ok_or_else(|| format!("Requirement field {id} is not in the candidates' category."))?;
-        requirement.validate(field).map_err(|error| format!("{id}: {error}"))?;
+        if unknown(id) {
+            return Err(format!("Requirement field {id} is not in the candidates' category."));
+        }
+        for field in defined(id).into_iter().flatten() {
+            requirement.validate(field).map_err(|error| format!("{id}: {error}"))?;
+        }
     }
-    if let Some(id) = present.iter().find(|id| !fields.contains_key(*id)) {
+    if let Some(id) = present.iter().find(|id| unknown(id)) {
         return Err(format!("Present field {id} is not in the candidates' category."));
     }
-    let rows: Vec<Value> = fields
-        .iter()
-        .map(|(id, field)| {
-            let values = candidates.each_ref().map(|candidate| candidate.values.get(id));
+    let rows: Vec<Value> = a
+        .fields
+        .keys()
+        .chain(b.fields.keys().filter(|id| !a.fields.contains_key(*id)))
+        .map(|id| {
+            let fields = defined(id);
+            let values = [0, 1].map(|index| fields[index].and(candidates[index].values.get(id)));
             let same = match values {
-                [Some(a), Some(b)] => json!(a == b),
+                [Some(first), Some(second)] => json!(first == second),
                 _ => Value::Null,
             };
+            let name = fields.into_iter().flatten().next().map_or("", |field| field.name.as_str());
             let requirement = requirements.get(id);
             let results = (requirement.is_some() || present.contains(id)).then(|| values.map(|value| finding(requirement, value)));
-            json!({"field":id,"name":field.name,"values":values,"same":same,"requirement":requirement,"results":results})
+            json!({"field":id,"name":name,"defined":fields.map(|field| field.is_some()),"values":values,"same":same,
+                "requirement":requirement,"results":results})
         })
         .collect();
     let summaries: Vec<Value> = candidates
@@ -118,5 +132,6 @@ pub fn compare(catalog: &Catalog, keys: &[Key], requirements: &BTreeMap<String, 
                 "packages":candidate.packages,"suitability":suitability})
         })
         .collect();
-    Ok(json!({"category":category.reference(),"candidates":summaries,"fields":rows}))
+    let category = (a == b).then(|| a.reference());
+    Ok(json!({"category":category,"categories":[a.reference(), b.reference()],"candidates":summaries,"fields":rows}))
 }

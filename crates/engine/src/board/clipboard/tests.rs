@@ -667,3 +667,58 @@ fn circuit_copy_ignores_a_bus_label_over_a_dangling_stub() {
     }
     assert_eq!(copied(&s), (pruned.0, pruned.1 + 1, pruned.2 + 1), "only the ordinary label keeps the stub and travels");
 }
+
+/// A destination without the copied circuit's project variable must refuse the paste atomically.
+#[test]
+fn board_paste_refuses_changed_electrical_expression_context() {
+    let mut source = fixture();
+    source
+        .apply(crate::parameters::SET, &json!({"scope":"project","name":"SIGNAL","value":"COPY_NET","expected_revision":source.revision()}))
+        .unwrap();
+    let project = source.project().unwrap();
+    let at = project.terminal_position(project.symbols()[0].terminals()[1]).unwrap();
+    source
+        .apply(
+            crate::net_labels::ADD,
+            &json!({"name":"${SIGNAL}","style":"global","x_nm":at.x_nm,"y_nm":at.y_nm,"expected_revision":source.revision()}),
+        )
+        .unwrap();
+    let result = source.execute(COPY, &json!({"items":all(&source),"expected_revision":source.revision()})).unwrap();
+    let text = result["clipboard"].as_str().unwrap();
+    let mut destination = fixture();
+    let before = destination.snapshot().unwrap();
+    let error = destination.apply(PASTE, &paste_params(&destination, text)).unwrap_err();
+    assert!(error.to_string().contains("would change the electrical name"), "{error}");
+    assert!(Arc::ptr_eq(&before, &destination.snapshot().unwrap()));
+}
+
+/// Copy captures the original sheet's parameters so pasting to that sheet keeps the same name.
+#[test]
+fn board_clipboard_keeps_the_source_sheet_expression_context() {
+    let mut s = fixture();
+    let sheet = s.project().unwrap().sheet_target().id();
+    s.apply(crate::sheets::CREATE_SHEET, &json!({"name":"Second","expected_revision":s.revision()})).unwrap();
+    s.apply(crate::parameters::SET, &json!({"scope":"sheet","sheet":sheet,"name":"Title","value":"Copper","expected_revision":s.revision()}))
+        .unwrap();
+    let project = s.project().unwrap();
+    let at = project.terminal_position(project.symbols()[0].terminals()[1]).unwrap();
+    s.apply(
+        crate::net_labels::ADD,
+        &json!({"sheet":sheet,"name":"${SHEETNAME}-${TITLE}-${#}-${##}","style":"local","x_nm":at.x_nm,"y_nm":at.y_nm,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let accepted = s.execute(crate::board::update::PREVIEW_UPDATE, &json!({"expected_revision":s.revision()})).unwrap();
+    s.apply(
+        crate::board::update::APPLY_UPDATE,
+        &json!({"plan_token":accepted["board_update_preview"]["plan_token"],"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let result = s.execute(COPY, &json!({"items":all(&s),"expected_revision":s.revision()})).unwrap();
+    let text = result["clipboard"].as_str().unwrap();
+    let fragment = BoardFragment::from_text(text).unwrap();
+    let captured = &fragment.circuits()[0].fragment.project;
+    let expected = format!("{}-Copper-1-2", s.project().unwrap().sheet_name());
+    assert_eq!(fragment.circuits()[0].source_page, Some((1, 2)));
+    assert_eq!(captured.resolved_net_name_on_page("${SHEETNAME}-${TITLE}-${#}-${##}", Some((1, 2))), expected);
+    s.apply(PASTE, &paste_params(&s, text)).unwrap();
+}

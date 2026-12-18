@@ -211,7 +211,7 @@ impl PcbApp {
             let measure = |camera: &crate::canvas_camera::Camera| {
                 let labels = project.net_labels().iter().filter(|label| selection.net_labels.contains(&label.object_id()));
                 labels
-                    .map(|label| crate::net_labels::bounds(&painter, camera, egui::Rect::ZERO, label))
+                    .map(|label| crate::net_labels::bounds(&project, &painter, camera, egui::Rect::ZERO, label))
                     .chain(hierarchy.map(|(kind, id)| crate::hierarchy::bounds(&painter, &project, camera, egui::Rect::ZERO, kind, id)))
                     .fold(camera.selection_bounds(&project, selection), egui::Rect::union)
             };
@@ -330,7 +330,7 @@ mod live {
         Minutes,
         /// A schematic point in nanometres within the coordinate bounds.
         Point,
-        /// Symbol, wire and optional named-net anchor ID lists, as the project's group commands take.
+        /// Symbol, wire and optional named-net anchor and drawing ID lists, as the project's group commands take.
         Selection,
         /// Qualified terminal/pad addresses, distinct from editable owner selections.
         Inspection,
@@ -402,6 +402,7 @@ mod live {
                                     "duplicate",
                                     "paste",
                                     "array",
+                                    "circular_array",
                                     "metadata",
                                     "set_simulation_parameters",
                                     "set_user_artwork",
@@ -455,7 +456,7 @@ mod live {
                                 "required": ["net_ties", "jumper_groups"]
                             }
                         }],
-                        "description": "A typed authoring Action: insert primitive; replace object/primitive; replace_many primitives map keyed by ID; resize_rectangle object/min/max resizes one rectangle and moves the symbol pins whose lead ends on a side that moves, by that side's change, unless optional shape_only is true; edit_pins changes [{change:\"replace\",unit,object,primitive} | {change:\"insert\",unit,primitive} | {change:\"delete\",unit,object}] for symbol pins in any unit as one step, keeping terminal numbers (renumber with app.library_pin_remap); delete objects; transform objects with transform {pivot,offset,quarter_turns,mirror_x,mirror_y}; set_origin at; duplicate objects/offset; paste primitives array/offset; array objects/columns/rows/column_step/row_step and optional numbering {mode:\"ball_grid\",skip_jedec}; metadata name/license/source/reference_prefix/default_value with optional symbol_settings, footprint_reference, courtyard_required (footprints only) and assembly_label (footprints only: omit to keep the current settings; null or {} resets them to the defaults; otherwise an object with optional position {x_nm,y_nm} (each within ±100 mm), rotation in whole degrees 0-359 and size {height_nm,stroke_width_nm} with a height up to 10 mm and a stroke up to half of it; this edit form differs from the published footprint record, which omits empty settings); set_simulation_parameters requires parameters, a complete name-to-SPICE-scalar map for an existing semiconductor model; set_user_artwork user_layers/layer_artwork; set_footprint_outline outline_cutouts/optional outline_segments; set_footprint_fields fields; set_footprint_process optional process; set_footprint_assets assets/imported_body_models/reference_images; set_footprint_pad_groups net_ties/jumper_groups; set_footprint_rule_areas rule_areas; set_mechanical_slots mechanical_slots; generate_courtyard clearance_nm (required) and optional source/stroke_nm/replace_existing/discard_height_bands (replacing keeps the one height band the replaced courtyards share; different bands are refused unless discard_height_bands is true); undo/redo. Courtyard outline/artwork primitives accept optional height_min_nm/height_max_nm (integral nm in 0..=100_000_000, min <= max, canonicalized to integer). Points are {x_nm,y_nm}; inspect_editor includes typed primitives."
+                        "description": "A typed authoring Action: insert primitive; replace object/primitive; replace_many primitives map keyed by ID; resize_rectangle object/min/max resizes one rectangle and moves the symbol pins whose lead ends on a side that moves, by that side's change, unless optional shape_only is true; edit_pins changes [{change:\"replace\",unit,object,primitive} | {change:\"insert\",unit,primitive} | {change:\"delete\",unit,object}] for symbol pins in any unit as one step, keeping terminal numbers (renumber with app.library_pin_remap); delete objects; transform objects with transform {pivot,offset,quarter_turns,mirror_x,mirror_y}; set_origin at; duplicate objects/offset; paste primitives array/offset; array objects/columns/rows/column_step/row_step and optional numbering {mode:\"ball_grid\",skip_jedec}; circular_array objects (footprint pads) and circle {center,radius_nm,count,start_degrees,direction:\"clockwise\"|\"counterclockwise\",rotate}, where the selected pads become the first copy at start_degrees (whole degrees counterclockwise from +X) and rotate turns each copy with its place; metadata name/license/source/reference_prefix/default_value with optional symbol_settings, footprint_reference, courtyard_required (footprints only) and assembly_label (footprints only: omit to keep the current settings; null or {} resets them to the defaults; otherwise an object with optional position {x_nm,y_nm} (each within ±100 mm), rotation in whole degrees 0-359 and size {height_nm,stroke_width_nm} with a height up to 10 mm and a stroke up to half of it; this edit form differs from the published footprint record, which omits empty settings); set_simulation_parameters requires parameters, a complete name-to-SPICE-scalar map for an existing semiconductor model; set_user_artwork user_layers/layer_artwork; set_footprint_outline outline_cutouts/optional outline_segments; set_footprint_fields fields; set_footprint_process optional process; set_footprint_assets assets/imported_body_models/reference_images; set_footprint_pad_groups net_ties/jumper_groups; set_footprint_rule_areas rule_areas (an area's optional allow_pad_nets lists pads of this footprint whose nets may enter it); set_mechanical_slots mechanical_slots; generate_courtyard clearance_nm (required) and optional source/stroke_nm/replace_existing/discard_height_bands (replacing keeps the one height band the replaced courtyards share; different bands are refused unless discard_height_bands is true); undo/redo. Courtyard outline/artwork primitives accept optional height_min_nm/height_max_nm (integral nm in 0..=100_000_000, min <= max, canonicalized to integer). Points are {x_nm,y_nm}; inspect_editor includes typed primitives."
                     })
                 }
                 Self::View | Self::Window | Self::Arrangement | Self::LibraryDocument | Self::LibraryRevision | Self::LibraryPrimitive => {
@@ -492,7 +493,9 @@ mod live {
                 Self::Selection => {
                     let mut labels = ids.clone();
                     labels["maxItems"] = json!(pcbcraft_engine::net_labels::MAX_LABELS);
-                    json!({"type": "object", "properties": {"symbols": ids, "wires": ids, "net_labels": labels, "no_connects": pcbcraft_engine::selection::Selection::marker_schema()}, "required": ["symbols", "wires"], "additionalProperties": false})
+                    let mut graphics = ids.clone();
+                    graphics["maxItems"] = json!(pcbcraft_engine::sheet_graphics::MAX_GRAPHICS);
+                    json!({"type": "object", "properties": {"symbols": ids, "wires": ids, "net_labels": labels, "graphics": graphics, "no_connects": pcbcraft_engine::selection::Selection::marker_schema()}, "required": ["symbols", "wires"], "additionalProperties": false})
                 }
                 Self::Footprints => ids,
             }
@@ -602,7 +605,7 @@ mod live {
                 Self::Point => "must be a point with whole-nanometre x_nm and y_nm within the schematic bounds".to_owned(),
                 Self::Inspection => "must be a bounded list of distinct qualified terminal or pad addresses".into(),
                 Self::NetHighlight => "must specify one net source or clear".into(),
-                Self::Selection => "must contain unique symbol, wire and optional named-net anchor ID lists".to_owned(),
+                Self::Selection => "must contain unique symbol, wire and optional named-net anchor or drawing ID lists".to_owned(),
                 Self::Footprints => "must be a list of distinct footprint IDs".to_owned(),
             })
         }
@@ -735,6 +738,20 @@ mod live {
             title: "Update PCB from Schematic",
             summary: "Open the reviewed schematic-to-PCB update dialog from an addressed project pane. Board creation and legacy adoption remain explicit actions; opening never applies changes.",
             params: &[VIEW],
+        },
+        WindowCommand {
+            id: "app.compare_board",
+            title: "Compare Board",
+            summary: "Compare the board in the addressed PCB Layout pane with an earlier copy of the project, which is only read. Opens the Compare boards card; inspect_editor reports the changes as `board.compare` once `busy` is false.",
+            params: &[
+                VIEW,
+                Param {
+                    name: "path",
+                    summary: "Absolute path of the earlier project folder, entry file or archive",
+                    required: true,
+                    kind: Kind::Path,
+                },
+            ],
         },
         WindowCommand {
             id: "app.open_fabrication_package",
@@ -931,9 +948,9 @@ mod live {
                 },
                 Param {
                     name: "type",
-                    summary: "0 all, 1 symbols, 2 footprints, 3 generic parts, 4 orderable parts",
+                    summary: "0 all, 1 symbols, 2 footprints, 3 generic parts, 4 orderable parts, 5 3D models",
                     required: false,
-                    kind: Kind::Integer { min: 0, max: 4, step: 1 },
+                    kind: Kind::Integer { min: 0, max: 5, step: 1 },
                 },
                 Param { name: "item", summary: "Item ID within selected source and Type", required: false, kind: Kind::Name },
                 Param {
@@ -1083,6 +1100,12 @@ mod live {
             id: "app.library_fork_selected",
             title: "Edit Definition Copy",
             summary: "Fork the focused symbol or footprint selection under a new identity, leaving its source and project instances unchanged.",
+            params: &[VIEW, Param { name: "kind", summary: "Definition kind", required: true, kind: Kind::Choice(&["symbol", "footprint"]) }],
+        },
+        WindowCommand {
+            id: "app.library_edit_selected",
+            title: "Edit Library Item of Selection",
+            summary: "Open the library item pinned by the view's single selected symbol or footprint beside that view, at the pinned revision. An already open item is shown with its edits kept, and a changed document it replaces stays open. Refuses read-only, missing and conflicting items; the project does not change.",
             params: &[VIEW, Param { name: "kind", summary: "Definition kind", required: true, kind: Kind::Choice(&["symbol", "footprint"]) }],
         },
         WindowCommand {
@@ -1318,7 +1341,17 @@ mod live {
                     name: "filter",
                     summary: "Render pane visibility filter",
                     required: true,
-                    kind: Kind::Choice(&["substrate", "tracks", "pours", "smd", "through_hole", "vias", "plating", "layout_copper_colors"]),
+                    kind: Kind::Choice(&[
+                        "substrate",
+                        "tracks",
+                        "pours",
+                        "smd",
+                        "through_hole",
+                        "vias",
+                        "components",
+                        "plating",
+                        "layout_copper_colors",
+                    ]),
                 },
                 Param { name: "visible", summary: "Whether to show the category or use layout colors", required: true, kind: Kind::Bool },
             ],
@@ -1433,6 +1466,16 @@ mod live {
             params: &[VIEW, Param { name: "visible", summary: "Use personal net colors", required: true, kind: Kind::Bool }],
         },
         WindowCommand {
+            id: "view.set_relation_visibility",
+            title: "Dimension and Relation Visibility",
+            summary: "Show or hide the board's placement dimensions, alignment relations or both in one PCB view, as View > Display does. Project data and undo are unchanged.",
+            params: &[
+                VIEW,
+                Param { name: "dimensions", summary: "Show placement dimensions", required: false, kind: Kind::Bool },
+                Param { name: "relations", summary: "Show alignment relations", required: false, kind: Kind::Bool },
+            ],
+        },
+        WindowCommand {
             id: "view.set_dim_inactive_layers",
             title: "Dim Inactive Layers",
             summary: "Dim copper that is not on the active layer in one PCB view, as the Layers card does. Dimmed copper stays visible and selectable; project data and undo are unchanged.",
@@ -1479,6 +1522,37 @@ mod live {
             ],
         },
         WindowCommand {
+            id: "view.apply_preset",
+            title: "Apply View Preset",
+            summary: "Apply a built-in or saved view preset to one board view, as Layers › View presets does: layer visibility and, for a saved one, its overlays, selection filters and active layer. Names are in inspect_editor.view_presets. Changes no project data or undo history.",
+            params: &[VIEW, Param { name: "preset", summary: "The preset's name, ignoring case", required: true, kind: Kind::Name }],
+        },
+        WindowCommand {
+            id: "view.save_preset",
+            title: "Save View Preset",
+            summary: "Save what one board view shows as a named view preset in the person's settings, as Save this view does. An existing saved preset is refused unless replace is true. Up to 32.",
+            params: &[
+                VIEW,
+                Param { name: "name", summary: "Its name, unique ignoring case", required: true, kind: Kind::Name },
+                Param { name: "replace", summary: "Replace the saved preset that has this name", required: false, kind: Kind::Bool },
+            ],
+        },
+        WindowCommand {
+            id: "view.rename_preset",
+            title: "Rename View Preset",
+            summary: "Rename a saved view preset. Built-in presets cannot be renamed.",
+            params: &[
+                Param { name: "preset", summary: "The saved preset's current name", required: true, kind: Kind::Name },
+                Param { name: "name", summary: "Its new name, unique ignoring case", required: true, kind: Kind::Name },
+            ],
+        },
+        WindowCommand {
+            id: "view.delete_preset",
+            title: "Delete View Preset",
+            summary: "Delete a saved view preset. Views that show it stay as they are. This can't be undone.",
+            params: &[Param { name: "preset", summary: "The saved preset's name", required: true, kind: Kind::Name }],
+        },
+        WindowCommand {
             id: "view.set_panel_position",
             title: "Panel Position",
             summary: "Float or dock Layers, Properties or Selection filters in this view.",
@@ -1514,7 +1588,7 @@ mod live {
                 setting("include_locked", "Include locked footprints, tracks and vias in selection", Kind::Bool),
                 setting("tracks", "Select board tracks", Kind::Bool),
                 setting("vias", "Select board vias", Kind::Bool),
-                setting("graphics", "Select board graphics", Kind::Bool),
+                setting("graphics", "Select board graphics, or schematic lines and rectangles", Kind::Bool),
                 setting("collapsed", "Collapse the filter card", Kind::Bool),
                 setting("open", "Show the filter card", Kind::Bool),
             ],
@@ -1697,7 +1771,7 @@ mod live {
                 setting("theme", "The palette; system follows the desktop", Kind::Choice(THEMES)),
                 setting(
                     "theme_file",
-                    "A built-in or imported theme by ID from preferences.themes, applied after theme and taking its base; null keeps the plain palette. Schematic and material colours keep PCBCraft's own; the PCB canvas follows it through canvas_scheme follow",
+                    "A built-in or imported theme by ID from preferences.themes, applied after theme and taking its base; null keeps the plain palette. Stackup material colours keep PCBCraft's own; the PCB canvas follows it through canvas_scheme follow",
                     Kind::ThemeId,
                 ),
                 setting("theme_import", "Import a solidcraft-theme/1 file's text and use it, as Import theme file… does", Kind::ThemeText),
@@ -1728,6 +1802,11 @@ mod live {
                 setting("schematic_grid_visible", "Show the schematic grid; true restores zero opacity", Kind::Bool),
                 setting("schematic_grid_outside_paper", "Continue the schematic grid on the canvas outside the sheet's paper", Kind::Bool),
                 setting("schematic_paper_background", "Uniform canvas, shaded paper, or a custom sheet color", Kind::Choice(PAPER_BACKGROUNDS)),
+                setting(
+                    "keep_wires_on_delete",
+                    "Keep a deleted symbol's wires, ending at its former pins, when the editor deletes it; MCP delete commands take keep_wires instead",
+                    Kind::Bool,
+                ),
                 setting("schematic_canvas_color_light", "Light-theme schematic canvas: opaque #RRGGBB or null to follow the theme", Kind::Color),
                 setting("schematic_canvas_color_dark", "Dark-theme schematic canvas: opaque #RRGGBB or null to follow the theme", Kind::Color),
                 setting("schematic_paper_color_light", "Light-theme custom sheet color: opaque #RRGGBB or null to follow the theme", Kind::Color),
@@ -1823,10 +1902,24 @@ mod live {
             summary: "Open an unsaved copy of a bundled example project in place of the current one, as Home's Example projects cards do. The copy has no location: file.save is refused until file.save_as gives it one, and the bundled example is never changed. Refused while the current project has unsaved changes. Track the background result by file.operation.id and file.last in inspect_editor, as with file.open.",
             params: &[Param {
                 name: "example",
-                summary: "The example's stable ID: sensor-node or dual-led",
+                summary: "The example's stable ID: sensor-node, dual-led or stm32-led-controller",
                 required: true,
                 kind: Kind::Choice(crate::example_projects::IDS),
             }],
+        },
+        WindowCommand {
+            id: "file.new_from_template",
+            title: "New from Template",
+            summary: "Start a new unsaved project from any saved project in place of the current one, as File › New from Template does. The copy has its own project ID, the given name and empty Revision and Date parameters; everything else is as in the template, whose files are only read. Set parameters with parameter.set and save with file.save_as. Refused while the current project has unsaved changes. Track the background result by file.operation.id and file.last in inspect_editor, as with file.open.",
+            params: &[
+                Param {
+                    name: "path",
+                    summary: "Absolute path of the template's project folder, entry point or archive",
+                    required: true,
+                    kind: Kind::Path,
+                },
+                Param { name: "name", summary: "The new project's name", required: true, kind: Kind::Text(200) },
+            ],
         },
         WindowCommand {
             id: "file.import_kicad",
@@ -1931,6 +2024,7 @@ mod live {
             "grid_opacity_percent": preferences.grid_opacity_percent,
             "schematic_grid_visible": preferences.schematic_grid_visible,
             "schematic_grid_outside_paper": preferences.schematic_grid_outside_paper,
+            "keep_wires_on_delete": preferences.keep_wires_on_delete,
             "schematic_paper_background": match preferences.schematic_paper_background { PaperBackground::Uniform => "uniform", PaperBackground::Shaded => "shaded", PaperBackground::Custom => "custom" },
             "schematic_canvas_color_light": preferences.schematic_canvas_color_light.map(|[r,g,b]|crate::board_appearance::hex(egui::Color32::from_rgb(r,g,b))),
             "schematic_canvas_color_dark": preferences.schematic_canvas_color_dark.map(|[r,g,b]|crate::board_appearance::hex(egui::Color32::from_rgb(r,g,b))),
@@ -2028,6 +2122,9 @@ mod live {
         if let Some(outside) = params.get("schematic_grid_outside_paper").and_then(Value::as_bool) {
             preferences.schematic_grid_outside_paper = outside;
         }
+        if let Some(keep) = params.get("keep_wires_on_delete").and_then(Value::as_bool) {
+            preferences.keep_wires_on_delete = keep;
+        }
         if let Some(mode) = text("schematic_paper_background") {
             preferences.schematic_paper_background = match mode {
                 "shaded" => PaperBackground::Shaded,
@@ -2105,6 +2202,8 @@ mod live {
             Tool::Field { .. } => "move_symbol_field",
             Tool::NetLabel { .. } => "net_label",
             Tool::Text { .. } => "text",
+            Tool::Graphic { draft: crate::sheet_graphics::Draft::Draw { kind, .. }, .. } => kind.name(),
+            Tool::Graphic { .. } => "reshape_graphic",
             Tool::SheetGesture { .. } => "sheet_geometry",
             Tool::Hierarchy { .. } => "hierarchy",
             Tool::PlaceSymbol { .. } => "place_symbol",
@@ -2191,7 +2290,7 @@ mod live {
                     "workspace": if view.is_simulation() {"simulate"} else if view.render.is_some() {"render"} else if view.manufacturing.is_some() {"manufacturing"} else if view.library.is_some() {"library"} else {view.definition.and_then(|id|app.library_kind(id)).map(|kind|if kind==pcbcraft_engine::authoring::Kind::Symbol {"symbol_editor"} else {"footprint_editor"}).unwrap_or(match view.workspace {Workspace::Schematic=>"schematic",Workspace::Board=>"board"})},
                     "definition":view.definition,
                     "library_view":app.inspect_library_view(id),
-                    "manufacturing":view.manufacturing.as_ref().map(|state| state.inspect(&app.manufacturing_files, id)),
+                    "manufacturing":view.manufacturing.as_ref().map(|state| state.inspect(&app.manufacturing_files, &app.manufacturing_checks, id)),
                     "render":view.render.as_ref().map(|state| app.inspect_render_state(state)),
                     "library_workspace":view.library.as_ref().map(|state|app.inspect_library_workspace(state)),
                     "sheet": view.sheet_path(&app.session),
@@ -2227,18 +2326,35 @@ mod live {
                             .map(|board|board.layers().iter().filter(|layer|layer.purpose==pcbcraft_engine::board::setup::LayerPurpose::Copper)
                                 .map(|layer|json!({"layer":layer.id,"color":crate::board_appearance::hex(app.board_appearance.color(board,layer)),"overridden":app.board_appearance.overridden(board.target,&layer.id.to_string())})).collect::<Vec<_>>()),
                         "drawing_selection": view.board.drawing.selected,
-                        "drawing_tool": view.board.drawing.tool.map(|tool| match tool {crate::board_drawing::Tool::Lines=>"lines",crate::board_drawing::Tool::Rectangle=>"rectangle"}),
+                        "drawing_tool": view.board.drawing.tool.map(|tool| match tool {crate::board_drawing::Tool::Lines=>"lines",crate::board_drawing::Tool::Rectangle=>"rectangle",crate::board_drawing::Tool::Circle=>"circle",crate::board_drawing::Tool::Arc=>"arc",crate::board_drawing::Tool::Code=>"code"}),
                     })),
                 });
                 // Added outside the literal above, which is at serde_json's macro recursion limit.
                 entry["grid_snap"] = json!(view.camera.snap_enabled());
                 if let Some(board) = entry["board"].as_object_mut() {
                     board.insert("dim_inactive_layers".into(), json!(view.board.dim_inactive_layers()));
+                    board.insert("dimensions_visible".into(), json!(view.board.dimensions_visible()));
+                    board.insert("relations_visible".into(), json!(view.board.relations_visible()));
+                    board.insert("compare".into(), view.board.compare.inspect());
                 }
                 entry["selected_hierarchy"] = json!(view.schematic.selected_hierarchy.map(|(kind, id)| json!({"kind": kind.name(), "id": kind.object_id(id)})));
                 entry["selected_bus"] = json!(view.schematic.selected_bus.map(crate::bus::Item::object_id));
                 if view.workspace == Workspace::Board && !view.auxiliary() {
                     entry["board"]["target"] = json!(view.board.target);
+                    // The armed routing tool, as `drawing_tool` names the drawing one: `track`
+                    // (Route › Track), `via`, `pair`, `track_group`, `follow_circle`, `radius` or null.
+                    let tracks = &view.board.tracks;
+                    entry["board"]["route_tool"] = json!(if tracks.pair.tool {
+                        Some("pair")
+                    } else if tracks.bundle.tool {
+                        Some("track_group")
+                    } else if tracks.radius.active {
+                        Some(if tracks.radius.guided { "follow_circle" } else { "radius" })
+                    } else if tracks.via_tool {
+                        Some("via")
+                    } else {
+                        tracks.tool.then_some("track")
+                    });
                     // `only` lists the nets still drawn; otherwise `nets` lists the hidden ones.
                     entry["board"]["ratsnest_nets"] =
                         json!({"only": view.board.ratsnest_nets.only(), "nets": view.board.ratsnest_nets.nets()});
@@ -2277,6 +2393,7 @@ mod live {
             "library_preferences": app.library_preferences,
         });
         // Added outside the literal above, which is near serde_json's macro recursion limit.
+        inspection["view_presets"] = app.view_presets.inspect();
         // The dialog report is desktop-only, like live control; the browser build reports null.
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -2360,6 +2477,12 @@ mod live {
         pub(crate) fn run_window_command(&mut self, ctx: &Context, id: &str, params: &Value) -> Result<(), String> {
             let command = CATALOG.iter().find(|command| command.id == id).ok_or_else(|| format!("unknown command `{id}`"))?;
             command.check(params)?;
+            if id == "app.compare_board" {
+                let view = ViewId(params["view"].as_u64().ok_or("Choose a PCB Layout pane.")?);
+                self.view_window(view)?;
+                let path = std::path::PathBuf::from(params["path"].as_str().ok_or("Choose a project path.")?);
+                return self.compare_board(ctx, view, Some(path));
+            }
             if id == "app.open_fabrication_package" || id == "app.set_fabrication_layer" {
                 let id_view = ViewId(params["view"].as_u64().ok_or("Choose a Manufacturing pane.")?);
                 self.view_window(id_view)?;
@@ -2615,6 +2738,20 @@ mod live {
                         self.views.view_mut(view).filter(|view| view.workspace == Workspace::Board).ok_or("The addressed view must show a board")?;
                     state.board.set_net_colors_visible(params["visible"].as_bool() == Some(true));
                 }
+                ("view.set_relation_visibility", Some((view, _)), _) => {
+                    let (dimensions, relations) = (params["dimensions"].as_bool(), params["relations"].as_bool());
+                    if dimensions.is_none() && relations.is_none() {
+                        return Err("Give `dimensions`, `relations` or both".into());
+                    }
+                    let state =
+                        self.views.view_mut(view).filter(|view| view.workspace == Workspace::Board).ok_or("The addressed view must show a board")?;
+                    if let Some(visible) = dimensions {
+                        state.board.set_dimensions_visible(visible);
+                    }
+                    if let Some(visible) = relations {
+                        state.board.set_relations_visible(visible);
+                    }
+                }
                 ("view.set_dim_inactive_layers", Some((view, _)), _) => {
                     let state =
                         self.views.view_mut(view).filter(|view| view.workspace == Workspace::Board).ok_or("The addressed view must show a board")?;
@@ -2646,6 +2783,14 @@ mod live {
                     let layers = board.layers().iter().map(|layer| layer.id.to_string()).collect::<Vec<_>>();
                     self.views.view_mut(view).ok_or("The addressed view closed")?.board.set_layer_visibility(layers, active_only);
                 }
+                ("view.apply_preset", Some((view, _)), _) => self.apply_view_preset(view, params["preset"].as_str().unwrap_or_default())?,
+                ("view.save_preset", Some((view, _)), _) => {
+                    self.save_view_preset(view, params["name"].as_str().unwrap_or_default(), params["replace"].as_bool() == Some(true))?;
+                }
+                ("view.rename_preset", _, _) => {
+                    self.rename_view_preset(params["preset"].as_str().unwrap_or_default(), params["name"].as_str().unwrap_or_default())?;
+                }
+                ("view.delete_preset", _, _) => self.delete_view_preset(params["preset"].as_str().unwrap_or_default())?,
                 ("view.set_layer", Some((view, _)), _) => {
                     if self.views.view(view).is_some_and(|view| view.render.is_some()) {
                         if params["active"].as_bool() == Some(true) {
@@ -2881,6 +3026,7 @@ mod live {
                         for id in &kept_schemes {
                             window.keep_scheme_for_cancel(&self.preferences, id);
                         }
+                        self.preferences_cancel = Some(window.rollback());
                     }
                     self.library_preferences = libraries;
                     self.sync_library_preferences();
@@ -2937,6 +3083,20 @@ mod live {
                     let path = std::path::PathBuf::from(params["path"].as_str().unwrap_or_default());
                     let board = params["board"].as_str().map(std::path::PathBuf::from);
                     self.begin_kicad_import(crate::project_files::KiCadInput::Paths { source: path, board }, ctx)?;
+                }
+                ("file.new_from_template", _, _) => {
+                    // As with file.open, a live client saves first instead of answering the GUI's question.
+                    if self.files.dirty(&self.session) {
+                        return Err(
+                            "The open project has unsaved changes. Save them first, or discard them in the editor, before starting a new project."
+                                .to_owned(),
+                        );
+                    }
+                    let template = crate::project_files::Template::Path(params["path"].as_str().unwrap_or_default().into());
+                    let name = params["name"].as_str().unwrap_or_default().to_owned();
+                    self.files.start_from_template(template, name, None, self.session.revision(), ctx)?;
+                    self.message = None;
+                    self.file_notice = None;
                 }
                 ("file.abandon", _, _) => self.stop_waiting_for_file(params["operation"].as_u64())?,
                 (crate::kicad_import_ui::CLOSE_REPORT, _, _) => self.close_kicad_import_report()?,
@@ -3535,6 +3695,16 @@ mod live {
             assert!(select.check(&json!({"view":0,"items":{"symbols":[],"wires":[],"net_labels":labels}})).is_err());
         }
 
+        /// The published selection schema lists drawings with the limit `Selection::parse`
+        /// enforces, so a client following it can select a drawing.
+        #[test]
+        fn selection_schema_lists_drawings() {
+            let schema = Kind::Selection.schema();
+            assert_eq!(schema["properties"]["graphics"]["maxItems"], json!(pcbcraft_engine::sheet_graphics::MAX_GRAPHICS));
+            let select = CATALOG.iter().find(|command| command.id == "view.select").unwrap();
+            assert!(select.check(&json!({"view":0,"items":{"symbols":[],"wires":[],"graphics":["graphic-1"]}})).is_ok());
+        }
+
         /// Published library commands retain their nonnegative-integer inspection identifiers;
         /// remap routing alone takes exact decimal strings with its own refusal guidance.
         #[test]
@@ -3746,10 +3916,11 @@ mod live {
             let update = |preferences: &Preferences, params: &Value| updated_preferences(preferences.clone(), params).unwrap();
             let changed = update(
                 &Preferences::default(),
-                &json!({"theme": "light", "units": "mm", "selection_follow": "both", "scroll": "pan", "zoom_around": "center", "middle_drag_zoom": true, "right_drag_pan": true, "grid_opacity_percent": 40, "board_grid_style": "dots", "panel_style": "compact", "panel_placement": "focused_pane", "schematic_grid_outside_paper": false, "schematic_paper_background":"custom", "schematic_canvas_color_dark":"#202832", "schematic_canvas_color_light":"#F0F3F7", "schematic_paper_color_dark":"#303840", "schematic_paper_color_light":"#FFFDF0"}),
+                &json!({"theme": "light", "units": "mm", "selection_follow": "both", "scroll": "pan", "zoom_around": "center", "middle_drag_zoom": true, "right_drag_pan": true, "grid_opacity_percent": 40, "board_grid_style": "dots", "panel_style": "compact", "panel_placement": "focused_pane", "schematic_grid_outside_paper": false, "keep_wires_on_delete": false, "schematic_paper_background":"custom", "schematic_canvas_color_dark":"#202832", "schematic_canvas_color_light":"#F0F3F7", "schematic_paper_color_dark":"#303840", "schematic_paper_color_light":"#FFFDF0"}),
             );
             assert_eq!(changed.panel_style, PanelStyle::Compact);
             assert!(!changed.schematic_grid_outside_paper);
+            assert!(!changed.keep_wires_on_delete);
             assert!(changed.navigation.middle_drag_zoom && changed.navigation.right_drag_pan);
             let inspected = inspect_preferences(&changed);
             assert_eq!(inspected["panel_style"], "compact");
@@ -3757,6 +3928,7 @@ mod live {
             assert_eq!(inspected["middle_drag_zoom"], true);
             assert_eq!(inspected["right_drag_pan"], true);
             assert_eq!(inspected["schematic_grid_outside_paper"], false);
+            assert_eq!(inspected["keep_wires_on_delete"], false);
             assert_eq!(inspected["schematic_paper_background"], "custom");
             assert_eq!(inspected["schematic_canvas_color_dark"], "#202832");
             assert_eq!(inspected["schematic_paper_color_light"], "#FFFDF0");

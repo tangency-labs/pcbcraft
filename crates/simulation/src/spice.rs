@@ -1,26 +1,7 @@
 //! Typed SPICE analysis cards. Only validated numeric tokens are written to the deck.
 pub use pcbcraft_engine::schematic::source::{VoltageSource, Wave};
 use pcbcraft_engine::schematic::source::{number, scalar, validate_line};
-use serde::{Deserialize, Serialize};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-/// Linear samples or logarithmic samples grouped by decade or octave.
-pub enum Scale {
-    Linear,
-    Decade,
-    Octave,
-}
-
-impl Scale {
-    /// Return the corresponding SPICE analysis-card token.
-    fn keyword(self) -> &'static str {
-        match self {
-            Self::Linear => "lin",
-            Self::Decade => "dec",
-            Self::Octave => "oct",
-        }
-    }
-}
+pub use pcbcraft_engine::simulation_setup::Scale;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Directive {

@@ -3,6 +3,7 @@
 use crate::{
     ASSIGN_FOOTPRINT, Command, CommandError, Param, ParamKind, Project, Session,
     library::parts::tolerance::TOLERANCE,
+    part_instances::alternates::{self, Alternate},
     schematic::{self, fields::Field},
 };
 use serde::Deserialize;
@@ -12,7 +13,7 @@ use std::{
     sync::Arc,
 };
 
-/// Set reference, value, tolerance, component fields and footprint assignments on several components at once.
+/// Set reference, value, tolerance, component fields, alternate parts and footprint assignments on several components at once.
 pub const SET_FIELDS: &str = "part.set_fields";
 
 /// Optional fields a component holds, as checked by its metadata.
@@ -22,12 +23,12 @@ const MAX_FIELDS: usize = 64;
 pub(crate) const COMMAND: Command = Command {
     id: SET_FIELDS,
     title: "Edit Component Fields",
-    summary: "Set reference, value, component fields and footprint assignments on several components in one undo step. Tolerance can be set the same way. The whole edit is validated first; unnamed fields keep their content. Returns every changed field; dry_run returns the same list without editing.",
+    summary: "Set reference, value, component fields and footprint assignments on several components in one undo step. Tolerance and ranked alternate manufacturer parts can be set the same way. The whole edit is validated first; unnamed fields keep their content. Returns every changed field; dry_run returns the same list without editing.",
     params: &[
         Param {
             name: "edits",
             required: true,
-            summary: "One row per component ID: optional reference, value, tolerance (percent text such as 1%; empty clears it), fields (a null field removes it) and footprint",
+            summary: "One row per component ID: optional reference, value, tolerance (percent text such as 1%; empty clears it), fields (a null field removes it), alternates (the whole ranked list of alternate manufacturer parts after the first choice, each a manufacturer, mpn and optional note; empty clears it) and footprint",
             kind: ParamKind::PartFieldEdits,
         },
         Param {
@@ -51,6 +52,8 @@ struct Edit {
     tolerance: Option<String>,
     #[serde(default)]
     fields: BTreeMap<String, Option<Field>>,
+    /// The whole ranked list of alternate parts, replacing the stored one; empty clears it.
+    alternates: Option<Vec<Alternate>>,
     footprint: Option<Footprint>,
 }
 
@@ -77,7 +80,7 @@ pub(crate) fn edits_schema() -> Value {
     json!({"type":"array","minItems":1,"maxItems":schematic::MAX_SYMBOLS,"items":{"type":"object","additionalProperties":false,"required":["component"],
         "properties":{"component":{"type":"string","pattern":"^component-[1-9][0-9]*$"},"reference":{"type":"string"},"value":{"type":"string"},
             "tolerance":{"type":"string","maxLength":2048},
-            "fields":{"type":"object","maxProperties":MAX_FIELDS,"additionalProperties":field},"footprint":footprint}}})
+            "fields":{"type":"object","maxProperties":MAX_FIELDS,"additionalProperties":field},"alternates":alternates::schema(),"footprint":footprint}}})
 }
 
 /// Parse the bounded row list. Explicit nulls are refused where the schema has no null,
@@ -87,11 +90,12 @@ fn parse_edits(value: &Value) -> Result<Vec<Edit>, &'static str> {
     items
         .iter()
         .map(|item| {
-            if ["reference", "value", "tolerance", "fields", "footprint"].iter().any(|name| item.get(*name).is_some_and(Value::is_null)) {
+            if ["reference", "value", "tolerance", "fields", "alternates", "footprint"].iter().any(|name| item.get(*name).is_some_and(Value::is_null))
+            {
                 return Err("rows take no null members; omit a member to keep it");
             }
-            let edit: Edit =
-                serde_json::from_value(item.clone()).map_err(|_| "rows take component, reference, value, tolerance, fields and footprint")?;
+            let edit: Edit = serde_json::from_value(item.clone())
+                .map_err(|_| "rows take component, reference, value, tolerance, fields, alternates and footprint")?;
             if ordinal(&edit.component).is_none() {
                 return Err("rows name a component as component-N");
             }
@@ -113,8 +117,45 @@ fn ordinal(text: &str) -> Option<u64> {
     text.strip_prefix("component-").and_then(|id| id.parse::<u64>().ok()).filter(|id| *id > 0 && text == format!("component-{id}"))
 }
 
+/// Set a part's Value as a Base edit does: the text is trimmed; a part whose selection declares
+/// a primary quantity parses it with that quantity and stores the canonical value; the result
+/// must be a valid Value. Text equal to the current Value is kept without parsing, so an
+/// unchanged field never re-stores or refuses what the part already holds. A refusal leaves
+/// `part` as it was only in its value; callers discard the part on error.
+pub(crate) fn typed_value(part: &mut schematic::PartInstance, value: &str) -> Result<(), String> {
+    set_value(part, value, false)
+}
+
+/// Check a variant's explicit value override as [`typed_value`] does, but always with the
+/// listed part's typed parser, also when the text equals the Value the part inherits: an
+/// override is the variant's own text, so a substitute's quantity must accept it.
+pub(crate) fn typed_override(part: &mut schematic::PartInstance, value: &str) -> Result<(), String> {
+    set_value(part, value, true)
+}
+
+/// Store `value`, trimmed, as `part`'s Value. When `always_parse` is set, or the text differs
+/// from the current Value, a selection that declares a primary quantity parses it and the
+/// canonical text is stored; `always_parse` is false for a Base edit (unchanged text is kept
+/// unparsed) and true for a variant's explicit override. The result must pass the Value check.
+///
+/// :raises: the parser's or the Value check's message. The parser can already have updated the
+/// selection's quantity when the final Value check refuses, so callers must discard `part` (a
+/// candidate copy) on error.
+fn set_value(part: &mut schematic::PartInstance, value: &str, always_parse: bool) -> Result<(), String> {
+    let mut value = value.trim().to_owned();
+    if (always_parse || value != part.value)
+        && let Some(selection) = &mut part.part
+        && let Some(canonical) = selection.set_primary_value(&value)?
+    {
+        value = canonical;
+    }
+    schematic::check_value(&value)?;
+    part.value = value;
+    Ok(())
+}
+
 /// Name the row in a parameter or lookup error, so a table can point at it.
-fn row_error(component: &str, error: CommandError) -> CommandError {
+pub(crate) fn row_error(component: &str, error: CommandError) -> CommandError {
     match error {
         CommandError::InvalidParams(message) => CommandError::InvalidParams(format!("{component}: {message}")),
         CommandError::NotFound(message) => CommandError::NotFound(format!("{component}: {message}")),
@@ -164,9 +205,10 @@ impl Session {
     }
 
     /// Build the edited project. Reference, value and field rules match the symbol inspector;
-    /// tolerance follows [`super::Selection::set_tolerance`];
-    /// references are unique across the complete result. Footprint rows run `pcb.assign_footprint`
-    /// in a disposable session, so its pinning and mapping rules apply unchanged.
+    /// tolerance follows [`super::Selection::set_tolerance`]; changed references must be unique in
+    /// the final candidate, while unchanged references may preserve existing duplicates. Footprint
+    /// rows run `pcb.assign_footprint` in a disposable session, so its pinning and mapping rules
+    /// apply unchanged.
     fn edited_components(&self, before: &Project, edits: &[Edit]) -> Result<Project, CommandError> {
         let mut candidate = before.clone();
         let mut seen = BTreeSet::new();
@@ -185,15 +227,7 @@ impl Session {
                 reference.clone_into(&mut part.reference);
             }
             if let Some(value) = &edit.value {
-                let mut value = value.trim().to_owned();
-                if value != part.value
-                    && let Some(selection) = &mut part.part
-                    && let Some(canonical) = selection.set_primary_value(&value).map_err(fail)?
-                {
-                    value = canonical;
-                }
-                schematic::check_value(&value).map_err(fail)?;
-                part.value = value;
+                typed_value(part, value).map_err(fail)?;
             }
             if let Some(text) = &edit.tolerance {
                 match &mut part.part {
@@ -215,6 +249,10 @@ impl Session {
                 };
             }
             part.metadata.validate().map_err(fail)?;
+            if let Some(list) = &edit.alternates {
+                part.alternates = list.iter().map(Alternate::trimmed).collect();
+                alternates::validate(&part.alternates).map_err(fail)?;
+            }
         }
         remove_field_layouts(&mut candidate, &removed_fields);
         for symbol in candidate.all_symbols().filter(|symbol| seen.contains(&symbol.component)) {
@@ -225,6 +263,9 @@ impl Session {
         for edit in edits.iter().filter(|edit| edit.reference.is_some()) {
             let id = ordinal(&edit.component).unwrap_or_default();
             let reference = candidate.components.get(&id).map(|part| part.reference.as_str()).unwrap_or_default();
+            if before.components.get(&id).is_some_and(|part| part.reference == reference) {
+                continue;
+            }
             if candidate.components.values().any(|other| other.ordinal != id && other.reference == reference) {
                 return Err(CommandError::InvalidParams(format!("{}: another component is already {reference}", edit.component)));
             }
@@ -286,7 +327,7 @@ pub(super) fn remove_field_layouts(project: &mut Project, removed: &BTreeMap<u64
 }
 
 /// List each changed field of each row: reference, value, tolerance (`pcbcraft:tolerance`, as
-/// percent text), component fields by ID, then the footprint assignment. Absent fields,
+/// percent text), component fields by ID, the alternate parts, then the footprint assignment. Absent fields,
 /// tolerances and assignments are null. Tolerance is also listed when only the stored instance
 /// requirement changed, so its `old` and `new` text can match.
 fn changes(before: &Project, after: &Project, edits: &[Edit]) -> Vec<Value> {
@@ -312,6 +353,7 @@ fn changes(before: &Project, after: &Project, edits: &[Edit]) -> Vec<Value> {
         for key in keys {
             push(key, json!(old.metadata.fields.get(key)), json!(new.metadata.fields.get(key)), false);
         }
+        push("alternates", json!(old.alternates), json!(new.alternates), false);
         let assignment = |project: &Project| {
             project.package_assignments().get(&id).map(|assignment| {
                 let mut value = serde_json::to_value(assignment).unwrap_or(Value::Null);

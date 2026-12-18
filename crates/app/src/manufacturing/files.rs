@@ -123,7 +123,7 @@ fn open_zip_file(path: &std::path::Path) -> Result<std::fs::File, String> {
 /// The reader validates the archive and builds the plot from its actual member bytes.
 fn load(name: String, bytes: &[u8]) -> Completion {
     let package = Package::read(bytes).map_err(|error| format!("{name}: {error}"))?;
-    Ok(Some(Arc::new(Opened { name, package })))
+    Ok(Some(Arc::new(Opened::new(name, package))))
 }
 
 #[cfg(target_arch = "wasm32")]

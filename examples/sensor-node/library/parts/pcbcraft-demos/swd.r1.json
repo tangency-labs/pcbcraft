@@ -1,0 +1,68 @@
+{
+  "format": "pcbcraft-part/7",
+  "library": "pcbcraft-demos",
+  "id": "swd",
+  "revision": 1,
+  "name": "SWD",
+  "license": "MIT OR Apache-2.0",
+  "source": {
+    "kind": "original",
+    "reference": "PCBcraft examples",
+    "locator": "Demo assembly"
+  },
+  "symbol": {
+    "library": "sensor-demo",
+    "id": "swd",
+    "revision": 1
+  },
+  "packages": {
+    "default": {
+      "name": "mini-swd",
+      "footprint": {
+        "library": "sensor-demo",
+        "id": "mini-swd",
+        "revision": 1
+      },
+      "mapping": {
+        "1": [
+          "1"
+        ],
+        "10": [
+          "10"
+        ],
+        "2": [
+          "2"
+        ],
+        "3": [
+          "3"
+        ],
+        "4": [
+          "4"
+        ],
+        "5": [
+          "5"
+        ],
+        "6": [
+          "6"
+        ],
+        "7": [
+          "7"
+        ],
+        "8": [
+          "8"
+        ],
+        "9": [
+          "9"
+        ]
+      },
+      "model": {
+        "kind": "library",
+        "definition": {
+          "library": "pcbcraft-demos",
+          "id": "mini-swd",
+          "revision": 1
+        }
+      }
+    }
+  }
+}

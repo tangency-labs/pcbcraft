@@ -103,6 +103,9 @@ struct MergePreview {
     /// Free text notes on the child sheet, which move onto the parent sheet.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     texts: Vec<String>,
+    /// Standalone lines and rectangles on the child sheet, which move onto the parent sheet.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    graphics: Vec<String>,
     no_connects: Vec<Attachment>,
     removed_ports: Vec<RemovedPort>,
     renamed_nets: Vec<RenamedNet>,
@@ -176,7 +179,8 @@ fn removed_child_wire_ordinals(child: &crate::sheets::SchematicSheet) -> BTreeSe
 /// their coordinates (`(0, 0)`). Otherwise—including when preexisting coincident anchors were
 /// split across parent and child—the child's bounding box is shifted right of the parent's
 /// rightmost checked anchor with a `4 * GRID_NM` margin so merged child objects do not stack
-/// on those parent anchors.
+/// on those parent anchors. Standalone drawings move by the same offset but never cause one:
+/// they carry no connection, and neighbouring frames often share a corner.
 fn placement_offset(project: &Project, parent_index: usize, child_index: usize) -> Result<Point, CommandError> {
     let Some(parent) = project.sheets.get(parent_index) else {
         return Err(CommandError::NotFound("unknown parent sheet".into()));
@@ -220,15 +224,15 @@ fn placement_offset(project: &Project, parent_index: usize, child_index: usize) 
     Ok(offset)
 }
 
-type NameParticipants<'a> = BTreeMap<&'a str, (Vec<String>, BTreeSet<Option<usize>>)>;
+type NameParticipants = BTreeMap<String, (Vec<String>, BTreeSet<Option<usize>>)>;
 
 /// Collect the sheet-local namespace used by the named graph, excluding hierarchical labels
 /// on the child being removed. Power names and terminals come from the same projection as
 /// the graph, and conflict rows report their symbol IDs, not the owning part IDs.
-fn merge_name_participants<'a>(sheet: &'a Project, keep_ports: bool, graph: &Connectivity) -> NameParticipants<'a> {
+fn merge_name_participants(sheet: &Project, keep_ports: bool, graph: &Connectivity) -> NameParticipants {
     let mut by_name = NameParticipants::new();
-    let mut add = |name: &'a str, id: String, end| {
-        let (ids, nets) = by_name.entry(name).or_default();
+    let mut add = |name: &str, id: String, end| {
+        let (ids, nets) = by_name.entry(sheet.resolved_net_name(name).into_owned()).or_default();
         ids.push(id);
         nets.insert(graph.overview_net_index(end));
     };
@@ -257,12 +261,12 @@ fn local_label_conflicts(project: &Project, parent_index: usize, child_index: us
     let mut child_names = merge_name_participants(&child, false, graph);
     let mut conflicts = Vec::new();
     for (name, (parent_labels, parent_nets)) in parent_names {
-        let Some((child_labels, child_nets)) = child_names.remove(name) else {
+        let Some((child_labels, child_nets)) = child_names.remove(&name) else {
             continue;
         };
         let same_single_net = parent_nets.len() == 1 && !parent_nets.contains(&None) && parent_nets == child_nets;
         if !same_single_net {
-            conflicts.push(LocalLabelConflict { name: name.to_owned(), parent_labels, child_labels });
+            conflicts.push(LocalLabelConflict { name, parent_labels, child_labels });
         }
     }
     conflicts
@@ -576,6 +580,7 @@ fn merge_plan(project: &Project, child_id: Uuid) -> Result<MergePreview, Command
     let junctions: Vec<String> = child.junctions.keys().map(|id| format!("junction-{id}")).collect();
     let net_labels: Vec<String> = child.net_labels.iter().map(|label| label.object_id()).collect();
     let texts: Vec<String> = child.texts.iter().map(|text| text.object_id()).collect();
+    let graphics: Vec<String> = child.graphics.iter().map(|graphic| graphic.object_id()).collect();
     let child_buses: Vec<String> = child.buses.iter().map(|bus| bus.object_id()).collect();
     let child_bus_entries: Vec<String> = child.bus_entries.iter().map(|entry| entry.object_id()).collect();
     let no_connects: Vec<Attachment> = project
@@ -607,6 +612,7 @@ fn merge_plan(project: &Project, child_id: Uuid) -> Result<MergePreview, Command
         junctions,
         net_labels,
         texts,
+        graphics,
         no_connects,
         removed_ports,
         renamed_nets,
@@ -772,6 +778,9 @@ fn merge(project: &Project, plan: &MergePreview, cursor: &mut u64) -> Result<Pro
     if parent_before.texts.len() + child_before.texts.len() > crate::sheet_text::MAX_TEXTS {
         return Err(CommandError::CapExceeded(format!("parent sheet would exceed {} text notes", crate::sheet_text::MAX_TEXTS)));
     }
+    if parent_before.graphics.len() + child_before.graphics.len() > crate::sheet_graphics::MAX_GRAPHICS {
+        return Err(CommandError::CapExceeded(format!("parent sheet would exceed {} drawings", crate::sheet_graphics::MAX_GRAPHICS)));
+    }
 
     let before_graph = project.borrowed_electrical_connectivity();
     let before_nets = EndpointNets::new(before_graph);
@@ -779,12 +788,15 @@ fn merge(project: &Project, plan: &MergePreview, cursor: &mut u64) -> Result<Pro
     let is_removed_port = |end: WireEndpoint| matches!(end, WireEndpoint::Label(id) | WireEndpoint::SheetPin(id) if child_label_ids.contains(&id));
 
     let mut removed_ports_by_net: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
+    let child_project = project
+        .for_sheet(crate::SheetTarget { project: project.id, sheet: child_before.sheet_id })
+        .ok_or_else(|| CommandError::NotFound("unknown child sheet".into()))?;
     for label in child_before.labels.iter() {
         if let Some(net) = before_graph
             .overview_net_index(WireEndpoint::Label(label.id))
             .or_else(|| before_graph.overview_net_index(WireEndpoint::SheetPin(label.id)))
         {
-            removed_ports_by_net.entry(net).or_default().insert(label.name.clone());
+            removed_ports_by_net.entry(net).or_default().insert(child_project.resolved_net_name(&label.name).into_owned());
         }
     }
     let mut removed_pin_pos_by_net: BTreeMap<usize, Point> = BTreeMap::new();
@@ -877,6 +889,13 @@ fn merge(project: &Project, plan: &MergePreview, cursor: &mut u64) -> Result<Pro
         copy.validate().map_err(CommandError::InvalidParams)?;
         moved_texts.push(copy);
     }
+    let mut moved_graphics = Vec::with_capacity(child_before.graphics.len());
+    for graphic in child_before.graphics.iter() {
+        let mut copy = graphic.clone();
+        copy.shape = copy.shape.mapped(|point| shift_point(point, offset))?;
+        copy.validate().map_err(CommandError::InvalidParams)?;
+        moved_graphics.push(copy);
+    }
     let mut moved_wires = Vec::new();
     for wire in child_before.wires.iter() {
         if removed_child_wires.contains(&wire.ordinal) {
@@ -939,6 +958,10 @@ fn merge(project: &Project, plan: &MergePreview, cursor: &mut u64) -> Result<Pro
         texts.extend(moved_texts);
         texts.sort_by_key(|text| text.id);
 
+        let graphics = Arc::make_mut(&mut parent.graphics);
+        graphics.extend(moved_graphics);
+        graphics.sort_by_key(|graphic| graphic.id);
+
         let legs = Arc::make_mut(&mut parent.generated_legs);
         legs.extend(moved_generated_legs);
         legs.sort_by_key(|leg| leg.wire);
@@ -947,6 +970,7 @@ fn merge(project: &Project, plan: &MergePreview, cursor: &mut u64) -> Result<Pro
 
         sheets.remove(plan.child_index);
     }
+    Arc::make_mut(&mut next.simulation_setups).remove(&plan.sheet);
 
     next.sheet_index = new_parent_index;
     forget_connectivity(&mut next);

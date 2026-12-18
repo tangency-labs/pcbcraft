@@ -43,7 +43,137 @@ fn simulates_an_existing_native_schematic_as_a_voltage_divider() {
     assert_eq!(project.netlist().unwrap().netlist, netlist);
 }
 
-/// Each DC grid position has its own reading, and linear AC retains both requested endpoints.
+/// Run the example flasher for three seconds through PCBcraft's analysis path, which puts a
+/// zero-volt probe at every mapped terminal. Return the time and the voltage between the two
+/// collectors. `adjust` can change the bundled transistor parameters.
+fn flasher(adjust: impl FnOnce(&mut BTreeMap<String, String>)) -> Vec<(f64, f64)> {
+    use pcbcraft_engine::library::parse_symbol;
+    use pcbcraft_simulation::{
+        Analysis, analyze,
+        spice::{Directive, VoltageSource, Wave},
+    };
+
+    let archive = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/dual-led.pc");
+    let mut netlist = pcbcraft_storage::preview(&archive).unwrap().netlist().unwrap().netlist;
+    let connector = |reference: &str| netlist.components.iter().find(|part| part.reference == reference).unwrap().id.clone();
+    let (supply, header) = (connector("J1"), connector("J2"));
+    netlist.components.retain(|part| part.id != header);
+    for net in &mut netlist.nets {
+        net.terminals.retain(|terminal| terminal.part != header);
+    }
+
+    let diode = parse_symbol(include_str!("../../../libraries/simulation/symbols/diode.json")).unwrap().simulation.unwrap();
+    let mut npn = parse_symbol(include_str!("../../../libraries/simulation/symbols/npn.json")).unwrap().simulation.unwrap();
+    adjust(&mut npn.parameters);
+    let two_pin = |element| Model { pins: vec!["1".into(), "2".into()], element };
+    let mut models = BTreeMap::new();
+    for part in &netlist.components {
+        let model = match part.reference.as_str() {
+            "R1" | "R2" => two_pin(Element::Resistor { ohms: 470.0 }),
+            "R3" => two_pin(Element::Resistor { ohms: 100_000.0 }),
+            // A small mismatch starts the two otherwise identical stages at different times.
+            "R4" => two_pin(Element::Resistor { ohms: 91_000.0 }),
+            "C1" | "C2" => two_pin(Element::Capacitor { farads: 4.7e-6 }),
+            "C3" => two_pin(Element::Capacitor { farads: 100e-9 }),
+            "C4" => two_pin(Element::Capacitor { farads: 10e-6 }),
+            "D1" | "D2" => two_pin(Element::Semiconductor { model: diode.model, parameters: diode.parameters.clone() }),
+            "Q1" | "Q2" => Model {
+                pins: vec!["3".into(), "1".into(), "2".into()],
+                element: Element::Semiconductor { model: npn.model, parameters: npn.parameters.clone() },
+            },
+            _ => continue,
+        };
+        models.insert(part.id.clone(), model);
+    }
+
+    let terminal = |pin: &str| TerminalRef { part: supply.clone(), terminal: pin.into() };
+    let source = VoltageSource {
+        dc: 5.0,
+        ac: 1.0,
+        phase_deg: 0.0,
+        wave: Wave::Pulse { low: 0.0, high: 3.3, delay: 0.01, rise: 100e-6, fall: 100e-6, width: 4.0, period: 5.0 },
+    };
+    let directive = Directive::Transient { step: 200e-6, stop: 3.0, start: 0.0, max_step: 200e-6 };
+    let samples = analyze(&netlist, &models, Some(&supply), &terminal("1"), &terminal("2"), Analysis::Configured { source, directive }).unwrap();
+    assert!(samples.axis.last().unwrap() >= &2.99);
+
+    let collector = |name| {
+        let index = netlist.nets.iter().position(|net| net.name == name).unwrap();
+        samples.net_volts[index].as_ref().unwrap()
+    };
+    samples.axis.iter().zip(collector("COL_A").iter().zip(collector("COL_B"))).map(|(time, (left, right))| (*time, left.re - right.re)).collect()
+}
+
+/// Both sides must keep switching, with the period and swing that the same circuit has in
+/// independent simulators. The first switching instant depends on the integration method and is
+/// left out.
+fn assert_sustained_oscillation(samples: &[(f64, f64)]) {
+    let (mut side, mut rises) = (0, Vec::new());
+    for &(time, difference) in samples.iter().filter(|(_, difference)| difference.abs() > 1.0) {
+        let now = if difference > 0.0 { 1 } else { -1 };
+        if side == -1 && now == 1 {
+            rises.push(time);
+        }
+        side = now;
+    }
+    assert!(rises.len() >= 5, "expected sustained collector alternation, got rises at {rises:?}");
+    for pair in rises.windows(2).skip(1) {
+        let period = pair[1] - pair[0];
+        assert!((period - 0.3134).abs() < 0.003, "period {period} s in {rises:?}");
+    }
+    // A run that stops switching early would still pass the checks above, so the last rise must
+    // be within one period, plus the 200 µs sampling step, of the end of the transient.
+    let (end, last) = (samples.last().map_or(0.0, |(time, _)| *time), rises[rises.len() - 1]);
+    assert!(end - last <= 0.3134 + 0.003 + 200e-6, "no rise in the last {} s before {end} s: {rises:?}", end - last);
+    let settled = samples.iter().filter(|(time, _)| *time > rises[0]).map(|(_, difference)| *difference);
+    let (low, high) = settled.fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), value| (low.min(value), high.max(value)));
+    assert!((low + 2.67).abs() < 0.03 && (high - 2.68).abs() < 0.03, "swing from {low} V to {high} V");
+}
+
+/// The shipped transistor model must let both sides of the example flasher switch repeatedly.
+#[test]
+fn bundled_npn_model_oscillates_in_the_dual_led_flasher() {
+    assert_sustained_oscillation(&flasher(|npn| assert_eq!((npn["CJE"].as_str(), npn["CJC"].as_str()), ("8p", "4p"))));
+}
+
+/// Without junction capacitance each switch is a jump, and the zero-volt probes used to stop the
+/// solver at about 27.5 ms with "timestep too small".
+#[test]
+fn an_npn_without_junction_capacitance_completes_the_flasher() {
+    assert_sustained_oscillation(&flasher(|npn| npn.retain(|name, _| !matches!(name.as_str(), "CJE" | "CJC"))));
+}
+
+/// The same idealized circuit without any probe, straight through the pinned solver.
+#[test]
+fn the_unprobed_flasher_deck_completes() {
+    let deck = "Flasher without probes
+V1 rail 0 DC 5 AC 1 PULSE(0 3.3 10m 100u 100u 4 5)
+R1 rail led_a 470
+R2 rail led_b 470
+R3 rail base_a 100k
+R4 rail base_b 91k
+C1 col_a base_b 4.7u
+C2 col_b base_a 4.7u
+C3 rail 0 100n
+C4 rail 0 10u
+D3 led_a col_a generic_d
+D4 led_b col_b generic_d
+Q3 col_a base_a 0 generic_q
+Q4 col_b base_b 0 generic_q
+.model generic_d D(IS=1p N=1)
+.model generic_q NPN(IS=10f BF=100)
+.tran 200u 3 0 200u
+.end
+";
+    let parsed = dune_netlist::parse_str("flasher.cir", deck);
+    assert!(parsed.is_clean());
+    let (mut session, _) = dune_core::Session::from_netlist(&parsed.netlist).unwrap();
+    let plot = session.run().unwrap().0.remove(0);
+    let column = |name: &str| plot.column(name).unwrap();
+    let difference = column("v(col_a)").iter().zip(column("v(col_b)")).map(|(left, right)| left - right);
+    assert_sustained_oscillation(&column("time").iter().copied().zip(difference).collect::<Vec<_>>());
+}
+
 #[test]
 fn dc_sweep_and_ac_response_share_schematic_ports() {
     use pcbcraft_simulation::{Analysis, analyze};
