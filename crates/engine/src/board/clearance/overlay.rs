@@ -69,9 +69,11 @@ pub struct Overlay<'a> {
 }
 
 impl ClearanceQuery {
+    pub(crate) const OVERLAY_LIMIT: usize = 8_192;
+
     /// Start an empty disposable overlay sharing this captured board's index and authority.
     pub fn overlay(&self) -> Overlay<'_> {
-        self.overlay_with_limit(8192)
+        self.overlay_with_limit(Self::OVERLAY_LIMIT)
     }
 
     /// Bind capacity to the owner of the disposable work.
