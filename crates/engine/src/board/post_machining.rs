@@ -406,6 +406,7 @@ mod tests {
             center: Point { x_nm: 0, y_nm: 0 },
             diameter_nm: 400_000,
             machining: vec![Operation::Counterbore { side: LocalSide::Mounting, diameter_nm: 1_000_000, depth_nm: 200_000 }],
+            finished_hole: None,
         };
         assert_eq!(stack.diameters(&hole, false), [(400_000, vec![back]), (1_000_000, vec![front, inner])].into());
         assert_eq!(stack.diameters(&hole, true), [(400_000, vec![front, inner]), (1_000_000, vec![back])].into());
@@ -512,6 +513,7 @@ mod tests {
                 center: local,
                 diameter_nm: 400_000,
                 machining: vec![Operation::Counterbore { side: LocalSide::Mounting, diameter_nm: 1_000_000, depth_nm: 300_000 }],
+                finished_hole: None,
             });
             (key, center)
         };

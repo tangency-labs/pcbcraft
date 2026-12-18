@@ -21,6 +21,11 @@ const MIN_OPENING_SHARE: f64 = 0.15;
 /// not write it: where the grid just misses a corner it has an edge of a micrometre or less.
 const TRIMS_NM: [i64; 4] = [0, 5_000, 15_000, 40_000];
 
+/// Steps of grid preparation, each one outline piece crossing one row, between cancellation
+/// checks. Every long edge of a narrow comb crosses the island's full height again, so this work
+/// is bounded by pieces times rows rather than by the cell budget, and is checked as it goes.
+const CANCEL_CHECK_STEPS: usize = 1_024;
+
 /// The grid of openings, anchored at board zero so that neighbouring zones line up.
 struct Grid {
     cos: f64,
@@ -53,13 +58,20 @@ impl Grid {
     /// by cutting every outline piece at the row's grid lines, so a thin island at any angle to
     /// the grid counts about the cells it crosses rather than those of its box. Arcs are replaced
     /// by triangles that enclose them, which can only add cells. The work is at most one step per
-    /// outline piece and row it crosses.
+    /// outline piece and row it crosses; `check` is called before the first step and then every
+    /// [`CANCEL_CHECK_STEPS`] steps, and its error ends the preparation unchanged.
     ///
     /// # Errors
     /// Returns `too_fine` when the core's box spans more than `limit` rows or the rows hold more
-    /// than `limit` cells, so nothing is listed beyond that work limit, and a kernel refusal when
-    /// the outline cannot be read.
-    fn cells(&self, core: &Regions, limit: usize, too_fine: impl Fn() -> String) -> Result<Vec<(i64, i64, i64)>, String> {
+    /// than `limit` cells, so nothing is listed beyond that work limit, the error of `check`, such
+    /// as cancellation, and a kernel refusal when the outline cannot be read.
+    fn cells(
+        &self,
+        core: &Regions,
+        limit: usize,
+        too_fine: impl Fn() -> String,
+        check: impl Fn() -> Result<(), String>,
+    ) -> Result<Vec<(i64, i64, i64)>, String> {
         let Some(bounds) = core.bounds_nm() else { return Ok(Vec::new()) };
         let corners =
             [[bounds[0], bounds[1]], [bounds[2], bounds[1]], [bounds[2], bounds[3]], [bounds[0], bounds[3]]].map(|corner| self.local(corner));
@@ -71,11 +83,16 @@ impl Grid {
         // The lowest and highest column position the outline reaches in each row.
         let mut spans = vec![(f64::MAX, f64::MIN); (top - bottom + 1) as usize];
         let boundaries = core.boundaries().map_err(|error| format!("hatch: {error}"))?;
+        let mut steps = 0_usize;
         // Holes lie inside their outer outline, so they never widen a row.
         for piece in boundaries.iter().flat_map(|boundary| outline_pieces(&boundary.outer)) {
             let [a, b] = piece.map(|point| self.local(point));
             let (from, to) = (a[1].min(b[1]).floor() as i64, a[1].max(b[1]).floor() as i64);
             for row in from.max(bottom)..=to.min(top) {
+                if steps.is_multiple_of(CANCEL_CHECK_STEPS) {
+                    check()?;
+                }
+                steps += 1;
                 // The part of the piece from the row's lower to its upper grid line.
                 let (start, end) = if a[1] == b[1] {
                     (0., 1.)
@@ -198,7 +215,7 @@ pub(super) fn cut(island: &Regions, hatch: Hatch, contacts: &[&Contour], cancele
     let too_fine = || format!("The hatch needs more than {MAX_OPENINGS} openings in one area. Use a larger gap or wider lines.");
     // Cells across the outline that lie outside the island are skipped below, but each costs a
     // containment test, so the rows may hold only a bounded multiple of the opening limit.
-    let rows = grid.cells(&core, 16 * MAX_OPENINGS, too_fine)?;
+    let rows = grid.cells(&core, 16 * MAX_OPENINGS, too_fine, || super::check_cancel(canceled))?;
     let whole_nm2 = (hatch.gap_nm as f64).powi(2);
     let mut openings = Vec::new();
     for (row, left, right) in rows {
@@ -294,7 +311,7 @@ mod tests {
     fn a_thin_island_under_a_turned_grid_is_not_refused() {
         let strip = Regions::polygon(&[[0, 0], [100 * MM, 0], [100 * MM, MM], [0, MM]]).unwrap();
         let grid = Grid::new(hatch(150_000, 50_000, 45_000));
-        let rows = grid.cells(&strip, 16 * MAX_OPENINGS, String::new).unwrap();
+        let rows = grid.cells(&strip, 16 * MAX_OPENINGS, String::new, || Ok(())).unwrap();
         let cells: i64 = rows.iter().map(|(_, left, right)| right - left + 1).sum();
         assert!(cells < 5_000, "{cells}");
         for angle in [0, 45_000] {
@@ -312,11 +329,55 @@ mod tests {
         let turn = |x: f64, y: f64| [((x * c - y * s) * 1e6).round() as i64, ((x * s + y * c) * 1e6).round() as i64];
         let strip = Regions::polygon(&[turn(0., 0.), turn(100., 0.), turn(100., 1.), turn(0., 1.)]).unwrap();
         let grid = Grid::new(hatch(150_000, 50_000, 0));
-        let rows = grid.cells(&strip, 16 * MAX_OPENINGS, String::new).unwrap();
+        let rows = grid.cells(&strip, 16 * MAX_OPENINGS, String::new, || Ok(())).unwrap();
         let cells: i64 = rows.iter().map(|(_, left, right)| right - left + 1).sum();
         assert!(cells < 5_000, "{cells}");
         let hatched = cut(&strip, hatch(150_000, 50_000, 0), &[], None).unwrap();
         assert!(holes(&hatched) > 0);
+    }
+
+    /// Grid preparation for a narrow comb, whose long teeth each cross every row, checks for
+    /// cancellation as it goes and stops at the first canceled check without listing cells.
+    #[test]
+    fn grid_preparation_of_a_narrow_comb_can_be_canceled() {
+        // 40 teeth 0.1 mm wide and 100 mm tall on a 1 mm base: 80 long edges across 500 rows.
+        let (base, height, tooth, spacing) = (MM, 100 * MM, 100_000, 500_000);
+        let teeth = 40;
+        let width = 200_000 + (teeth - 1) * spacing + tooth + 200_000;
+        let mut outline = vec![[0, 0], [width, 0], [width, base]];
+        for index in (0..teeth).rev() {
+            let left = 200_000 + index * spacing;
+            outline.extend([[left + tooth, base], [left + tooth, height], [left, height], [left, base]]);
+        }
+        outline.push([0, base]);
+        let comb = Regions::polygon(&outline).unwrap();
+        let grid = Grid::new(hatch(100_000, 100_000, 0));
+
+        let checks = std::cell::Cell::new(0);
+        let rows = grid
+            .cells(&comb, 16 * MAX_OPENINGS, String::new, || {
+                checks.set(checks.get() + 1);
+                Ok(())
+            })
+            .unwrap();
+        assert!(!rows.is_empty());
+        let complete = checks.get();
+        assert!(complete > 30, "{complete}");
+
+        let trip_after = 3;
+        let checks = std::cell::Cell::new(0);
+        let error = grid
+            .cells(&comb, 16 * MAX_OPENINGS, String::new, || {
+                checks.set(checks.get() + 1);
+                if checks.get() >= trip_after { super::super::check_cancel(Some(&AtomicBool::new(true))) } else { Ok(()) }
+            })
+            .unwrap_err();
+        assert_eq!(error, "Zone fill canceled.");
+        assert_eq!(checks.get(), trip_after);
+
+        // A canceled fill with no own pads stops in grid preparation with the same error, not copper.
+        let error = cut(&comb, hatch(100_000, 100_000, 0), &[], Some(&AtomicBool::new(true))).unwrap_err();
+        assert_eq!(error, "Zone fill canceled.");
     }
 
     /// Too many openings are refused with advice, before any copper is cut.

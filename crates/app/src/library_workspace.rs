@@ -424,6 +424,11 @@ impl PcbApp {
             matches!(key.kind, Kind::Symbol | Kind::Footprint | Kind::Part | Kind::ManufacturerPart)
                 && (self.views.active.library.as_ref().is_some_and(|state| state.project.is_some()) || !self.session.libraries().conflicting(key))
         });
+        let local_edit = idle
+            && self.views.active.library.as_ref().is_some_and(|s| {
+                s.project.is_some()
+                    && s.selected.as_ref().is_some_and(|key| self.project_library_inventory().is_ok_and(|inv| inv.editable_import(key)))
+            });
         let editable = selected && idle && source.is_some_and(|source| self.writable_libraries().iter().any(|(id, _)| id == source));
         // Updates reviews the open project's placed parts. A folder operation names its refusal
         // in the tool's tooltip and accessible name instead of loose text in the pane.
@@ -501,7 +506,7 @@ impl PcbApp {
                             1,
                             "Item",
                             vec![
-                                ("Edit", ToolIcon::Shared("edit"), "Edit published item", editable),
+                                ("Edit", ToolIcon::Shared("edit"), "Edit library item", editable || local_edit),
                                 ("Edit copy", ToolIcon::Shared("copy"), "Edit a copy under a new identity", selected),
                                 (
                                     "Delete part",
@@ -1500,7 +1505,10 @@ impl PcbApp {
             } else if self.session.libraries().conflicting(&item.key) {
                 ui.label(egui::RichText::new("Quarantined: conflicting content at this revision").color(pcbcraft_chrome::Tokens::get().error));
             }
-            self.where_used_preview(ui, state, &item.key);
+            let imported = inventory.as_ref().and_then(|inv| inv.imported_part(&item.key));
+            if imported.is_none() && !inventory.as_ref().is_some_and(|inv| inv.grouped_definition(&item.key)) {
+                self.where_used_preview(ui, state, &item.key);
+            }
             if let Some(symbol) = item.symbol() {
                 crate::library_preview::workspace_symbol(ui, &symbol, &mut state.symbol_camera);
                 chrome::detail(ui, "Units", &symbol.units().len().to_string());
@@ -1565,6 +1573,36 @@ impl PcbApp {
                 ui.label(format!("{}/{} r{}", model.library, model.id, model.revision));
                 #[cfg(not(target_arch = "wasm32"))]
                 self.library_model_preview(ui, _view, state);
+            } else if let (Some(details), Some(inv)) = (imported, inventory.as_ref())
+                && !details.models.is_empty()
+            {
+                chrome::section(ui, if details.models.len() == 1 { "3D model" } else { "3D models" });
+                for key in &details.models {
+                    let Some(model) = inv.item(key) else { continue };
+                    let clicked = ui
+                        .horizontal_wrapped(|ui| {
+                            let clicked = controls::small_button(ui, &model.name).clicked();
+                            ui.weak(self.project_source_status(inv, model));
+                            clicked
+                        })
+                        .inner;
+                    if clicked {
+                        state.project_library = Some(inv.project_collection(&key.library).into());
+                        state.kind = kind_index(Kind::Model);
+                        state.query.clear();
+                        state.selected = Some(key.clone());
+                    }
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                if details.models.len() == 1 && state.selected.as_ref() == Some(&item.key) {
+                    self.library_model_preview(ui, _view, state);
+                }
+            }
+            if let Some(details) = imported {
+                for (name, value) in &details.fields {
+                    chrome::detail(ui, name, value);
+                }
+                return;
             }
             #[cfg(not(target_arch = "wasm32"))]
             if matches!(item.key.kind, Kind::Footprint | Kind::Part) {
@@ -1657,8 +1695,11 @@ impl PcbApp {
                     if let Some(symbol) = &resolved.symbol {
                         ui.columns(2, |columns| {
                             chrome::detail(&mut columns[0], "Symbol", &symbol.name);
-                            crate::library_preview::workspace_symbol(&mut columns[0], symbol, &mut state.symbol_camera);
                             chrome::detail(&mut columns[1], "Footprint", &package.name);
+                        });
+                        // Start both controls and canvases below the taller wrapped caption.
+                        ui.columns(2, |columns| {
+                            crate::library_preview::workspace_symbol(&mut columns[0], symbol, &mut state.symbol_camera);
                             if let Some(footprint) = footprint {
                                 crate::library_preview::workspace_footprint(&mut columns[1], &footprint, &mut state.footprint_camera);
                             }

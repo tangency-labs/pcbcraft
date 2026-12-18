@@ -165,7 +165,7 @@ A refused edit changes nothing. Validation refusals use the code
 A malformed parameter shape is `invalid_params` without a reason. An unknown
 `group` or `board` is `not_found`, a 257th group on a board is `cap_exceeded`,
 and a stale `expected_revision` is `stale_revision`. An edit whose saved board
-document would exceed the 16 MiB native limit is `invalid_params`; a dry run
+document would exceed the 18 MiB native limit is `invalid_params`; a dry run
 runs the same exact size check and reports the same refusal.
 
 ### Live editor

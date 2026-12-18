@@ -116,6 +116,7 @@ pub(crate) struct Document {
     pub(crate) source: Option<String>,
     pub(crate) pending: BTreeMap<String, String>,
     pub(crate) package: Option<String>,
+    pub(crate) local: Option<crate::library_editors::ProjectDraft>,
     pub(crate) project: Option<uuid::Uuid>,
     focus_package: bool,
     selected_pad: Option<String>,
@@ -136,6 +137,7 @@ impl Document {
             source,
             pending: BTreeMap::new(),
             package,
+            local: None,
             project: None,
             focus_package: false,
             selected_pad: None,
@@ -181,6 +183,12 @@ impl PcbApp {
         let record = Record::new_part(symbol)?;
         let source = self.preferred_library_source();
         let id = self.library_editors.open_part(record, false, source)?;
+        if let Some(local) = self.new_import_draft()
+            && let Some(doc) = self.library_editors.parts.get_mut(&id)
+        {
+            doc.project = Some(local.owner);
+            doc.local = Some(local);
+        }
         self.place_part_document(ctx, id)?;
         Ok(id)
     }
@@ -191,7 +199,8 @@ impl PcbApp {
         if state.project_id().is_some_and(|id| self.session.project().map(|p| p.id()) != Some(id)) {
             return Err("Project selection is no longer current.".into());
         }
-        if !copy && !state.source_id().is_some_and(|source| self.writable_libraries().iter().any(|(id, _)| id == source)) {
+        let local = self.import_draft(state.project_id(), &key, copy)?;
+        if !copy && local.is_none() && !state.source_id().is_some_and(|source| self.writable_libraries().iter().any(|(id, _)| id == source)) {
             return Err("This library is read-only; use Edit copy.".into());
         }
         let project = state.project_id();
@@ -212,6 +221,9 @@ impl PcbApp {
             catalog_record(self.session.libraries(), &key)?
         };
         if !copy && let Some(id) = self.library_editors.open_part_with(&record) {
+            if self.library_editors.parts.get(&id).and_then(|d| d.local.as_ref()).map(|d| d.owner) != local.as_ref().map(|d| d.owner) {
+                return Err("Close the other library draft first.".into());
+            }
             self.note_switch_to_open_part(id, &record)?;
             return self.place_part_document(ctx, id);
         }
@@ -220,6 +232,7 @@ impl PcbApp {
         let id = self.library_editors.open_part(record, !copy, source)?;
         if let Some(doc) = self.library_editors.parts.get_mut(&id) {
             doc.project = project;
+            doc.local = local;
         }
         self.place_part_document(ctx, id)
     }
@@ -305,6 +318,17 @@ impl PcbApp {
                     let source = state.source_id().filter(|source| self.writable_libraries().iter().any(|(id, _)| id == source)).map(str::to_owned);
                     match Record::new_part(None).and_then(|record| self.library_editors.open_part(record, false, source)) {
                         Ok(id) => {
+                            if let Some(owner) = state.import_owner()
+                                && let Some(doc) = self.library_editors.parts.get_mut(&id)
+                            {
+                                doc.project = Some(owner);
+                                doc.local = Some(crate::library_editors::ProjectDraft {
+                                    owner,
+                                    revision: self.session.revision(),
+                                    base_digest: None,
+                                    base: None,
+                                });
+                            }
                             state.part_document = Some(id);
                             state.compact = 1;
                         }
