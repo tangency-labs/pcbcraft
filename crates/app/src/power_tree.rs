@@ -243,7 +243,14 @@ fn format_component_line(role: &str, component: &NodeComponent) -> String {
 fn format_converter_line(converter: &ConverterBranch) -> String {
     let pins = format_pins(&converter.input_terminals);
     let dnp = if converter.do_not_populate { " [DNP]" } else { "" };
-    let link = if converter.shared_reference { " [shared converter]" } else { "" };
+    let mut tags = Vec::new();
+    if converter.cycle {
+        tags.push("cycle");
+    }
+    if converter.shared_reference {
+        tags.push("shared converter");
+    }
+    let link = if tags.is_empty() { String::new() } else { format!(" [{}]", tags.join(", ")) };
     format!("Converter {} ({}){dnp}{pins}{link}", converter.reference, converter.value)
 }
 
