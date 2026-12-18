@@ -605,6 +605,7 @@ fn schematic_cases(coverage: &mut Coverage) {
             ("schematic.move_items", EditWith(&["net_changes"]), json!({"items":symbols,"dx_nm":0,"dy_nm":5_080_000,"expected_revision":null})),
             ("schematic.move_symbol", EditReport("net_changes"), json!({"symbol":a,"x_nm":0,"y_nm":5_080_000,"expected_revision":null})),
             ("schematic.place_fields", Payload("field_placement"), json!({"symbols":[a, b],"dry_run":true,"expected_revision":null})),
+            ("schematic.replace_text", Payload("text_replacement"), json!({"find":"N","replace":"M","dry_run":true,"expected_revision":null})),
             ("schematic.place_graphic", Edit, json!({"shape":rectangle,"style":"dashed","expected_revision":null})),
             ("schematic.place_resistor", Edit, json!({"x_nm":-25_400_000,"y_nm":0,"expected_revision":null})),
             ("schematic.place_symbol", Edit, json!({"definition":"resistor","x_nm":-25_400_000,"y_nm":0,"expected_revision":null})),
@@ -646,6 +647,28 @@ fn schematic_cases(coverage: &mut Coverage) {
         assert_eq!(reply["can_redo"], can_redo);
         assert!(coverage.0.insert(command));
     }
+}
+
+/// Allocate once per session for creation, then share a seeded identity for edits and reads.
+fn design_rule_cases(coverage: &mut Coverage) {
+    let mut s = Session::default();
+    s.execute("project.new", &json!({})).unwrap();
+    let mut definition = json!({
+        "name":"Clearance", "kind":"clearance_nm", "scope":{}, "priority":0,
+        "value_nm":200_000, "enabled":{"live":true,"full":true}
+    });
+    coverage.run(&s, &[("rules.create", Allocate(&[&["/project/design_rules/0/id"]]), json!({"definition":definition,"expected_revision":null}))]);
+    let rule = seed(&mut s, "rules.create", json!({"definition":definition}))["project"]["design_rules"][0]["id"].clone();
+    definition["value_nm"] = json!(300_000);
+    coverage.run(
+        &s,
+        &[
+            ("rules.inspect", Payload("rules"), json!({})),
+            ("rules.kinds", Payload("kinds"), json!({})),
+            ("rules.update", Edit, json!({"rule":rule,"definition":definition,"expected_revision":null})),
+            ("rules.remove", Edit, json!({"rule":rule,"expected_revision":null})),
+        ],
+    );
 }
 
 /// Draw a T-junction so both adapters inspect and detach the same branch; the fresh free end
@@ -775,6 +798,7 @@ fn board_cases(coverage: &mut Coverage) {
     coverage.run(
         &s,
         &[
+            ("pcb.check_heights", Payload("height_check"), json!({"board":board,"max_nm":2_000_000,"heights":{}})),
             ("pcb.export_netlist", Payload("netlist"), json!({"board":board,"dry_run":true})),
             (
                 "pcb.calculate_impedance",
@@ -960,6 +984,7 @@ fn board_cases(coverage: &mut Coverage) {
     seed(&mut s, "schematic.connect_pins", json!({"from":terminal(0, "1"),"to":terminal(1, "1")}));
     seed(&mut s, "schematic.connect_pins", json!({"from":terminal(1, "2"),"to":terminal(2, "1")}));
     let pad = |index: usize| json!({"footprint":parts[index].1,"pad":"1"});
+    coverage.run(&s, &[("pcb.inspect_pad_openings", Payload("openings"), json!({"target":pad(0),"side":"front"}))]);
     let series = parts[1].1.clone();
     coverage.run(&s, &[("pcb.measure_signal_path", Payload("signal_path"), json!({"from":pad(0),"to":pad(2),"through":[series]}))]);
     // A board without matching groups still answers with the full report envelope.
@@ -1306,7 +1331,10 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
     ("no paired fixture with a net spanning sheets", &["nets.sheet_overview", "project.page_references"]),
     ("no paired multi-component field update with per-component readback", &["part.set_fields"]),
     ("no paired polarized footprint with an orientation finding", &["pcb.check_assembly"]),
-    ("headless-only commands: omitted from live discovery and refused by live editors", &["library.check", "project.import_kicad_schematic"]),
+    (
+        "headless-only commands: omitted from live discovery and refused by live editors",
+        &["library.check", "project.import_kicad_schematic", "schematic.capture_block", "schematic.insert_block"],
+    ),
     ("no paired group reflection with mirror-specific state assertions", &["schematic.mirror_items"]),
     (
         "added on main after this slice; not yet paired",
@@ -1398,6 +1426,7 @@ fn command_parity_catalog_and_successful_cases() {
     assert_eq!(uncovered.len(), catalog().len(), "duplicate catalog IDs");
     assert!(uncovered.iter().all(|id| !is_window_command(id)), "window command in the project catalog");
     let mut coverage = Coverage::default();
+    design_rule_cases(&mut coverage);
     schematic_cases(&mut coverage);
     junction_cases(&mut coverage);
     project_library_case(&mut coverage);

@@ -373,11 +373,31 @@ could not be compared. It is a read command too.
 `before` and `after`, and a renumbered one `renamed`. An optional `format` adds the list as a
 `file`, as `project.export_bom` returns it. It is a read command too.
 
+To register `Placement.csv` with a configured Gerber export, pass the same
+`configuration` object to `pcb.export_assembly` and `pcb.export_fabrication` on
+the same board revision. This selects the board and coordinate frame, not the
+CSV file names or columns, even when the object carries `placement_columns`. For
+a saved output recipe, pass its UUID as `recipe` instead: the placement file is
+then measured against the profile layers the recipe selects, as its Gerbers are,
+and the recipe also supplies the file stem, assembly profile and column layout.
+Passing both `recipe` and `configuration` is refused as `invalid_params`.
+With a saved `outline_lower_left` origin and no override,
+only the selected profile layers determine the corner. If no outline layer is
+selected, the corner follows the board-wide profile. Omitting both
+keeps the board's usual placement origin.
+
+When upgrading, regenerate `Placement.csv` and fabrication files together.
+Earlier versions included omitted open paths in `outline_lower_left` bounds,
+so replacing only the CSV can misalign an unchanged board even without a
+recipe. To retain older files, [reproduce their resolved origin](fabrication-mcp.md)
+with an explicit point rather than reusing the lower-left setting.
+
 `pcb.export_assembly` takes an optional `board`, an optional `variant` (the variant ID;
 absent or `null` exports Base), an optional `recipe` (UUID of a saved output recipe for
 the board supplying `file_stem`, `origin`, adopted `assembly_profile` and
-`placement_columns`), an optional `assembly_profile` (UUID of a profile the board adopts,
-overriding any recipe profile), an optional `placement_columns` array of
+`placement_columns`), an optional `configuration` (the fabrication configuration whose
+frame the placement file uses, as above), an optional `assembly_profile` (UUID of a
+profile the board adopts, overriding any recipe profile), an optional `placement_columns` array of
 `{"field", "title"?}` objects (overriding any recipe layout), and an optional `dry_run`
 boolean. An unknown variant, unknown recipe, unadopted profile or invalid column layout
 is refused as `invalid_params`, and a variant with choices for deleted parts as

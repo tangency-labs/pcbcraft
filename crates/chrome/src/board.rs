@@ -48,10 +48,24 @@ pub fn deferred_preview_painter(painter: &Painter) -> Painter {
     painter
 }
 
+/// Resolved airwire stroke colour: a custom class colour drawn semi-transparent behind copper,
+/// or the canvas scheme's default ratsnest colour when no class override applies.
+pub fn airwire_color(custom: Option<Color32>) -> Color32 {
+    match custom {
+        Some(color) => color.gamma_multiply(0.75),
+        None => canvas_scheme::active().ratsnest.gamma_multiply(0.55),
+    }
+}
+
 /// Paint an accepted logical connection behind copper without suggesting routed geometry, in the
 /// canvas scheme's ratsnest colour drawn see-through.
 pub fn airwire(p: &Painter, from: Pos2, to: Pos2) {
-    p.line_segment([from, to], Stroke::new(1., canvas_scheme::active().ratsnest.gamma_multiply(0.55)));
+    airwire_with_color(p, from, to, None);
+}
+
+/// Paint an accepted logical connection behind copper with an optional per-net-class colour.
+pub fn airwire_with_color(p: &Painter, from: Pos2, to: Pos2, color: Option<Color32>) {
+    p.line_segment([from, to], Stroke::new(1., airwire_color(color)));
 }
 
 /// Emphasize an existing unrouted connection belonging to the selected reference's component.
@@ -821,13 +835,15 @@ pub struct EditorReference<'a> {
     pub shift: egui::Vec2,
     /// Font size in points, normally from [`editor_reference_size`].
     pub size: f32,
+    /// Clockwise screen angle in radians.
+    pub angle: f32,
 }
 
 impl<'a> EditorReference<'a> {
     /// A label at the default anchor and the zoom-independent body font size, for previews
     /// that have no board camera.
     pub fn fixed(text: &'a str) -> Self {
-        Self { text, shift: egui::Vec2::ZERO, size: Tokens::plain().font_body }
+        Self { text, shift: egui::Vec2::ZERO, size: Tokens::plain().font_body, angle: 0. }
     }
 }
 
@@ -854,7 +870,13 @@ fn reference_anchor(bounds: Rect, shift: egui::Vec2) -> Pos2 {
 /// Hit bounds for the editor-only reference, using the same font and anchor as its painter.
 pub fn footprint_reference_bounds(p: &Painter, bounds: Rect, reference: EditorReference<'_>) -> Rect {
     let size = p.layout_no_wrap(reference.text.to_owned(), FontId::proportional(reference.size), canvas_scheme::active().text).size();
-    Align2::CENTER_BOTTOM.anchor_size(reference_anchor(bounds, reference.shift), size)
+    editor_label_rect(reference_anchor(bounds, reference.shift), size, reference.angle)
+}
+
+fn editor_label_rect(anchor: Pos2, size: egui::Vec2, angle: f32) -> Rect {
+    let (sin, cos) = angle.sin_cos();
+    let rotated = size * cos.abs() + vec2(size.y, size.x) * sin.abs();
+    Align2::CENTER_BOTTOM.anchor_size(anchor, rotated)
 }
 
 /// Paint physical land contours and plated drills at their projected dimensions, with separate
@@ -963,13 +985,17 @@ pub fn footprint_in_bounds(
             context.text(pad.center + offset, align, &pad.number, FontId::proportional(t.font_small), s.text);
         }
     }
-    context.text(
-        reference_anchor(bounds, reference.shift),
-        Align2::CENTER_BOTTOM,
-        reference.text,
-        FontId::proportional(reference.size),
-        copper_emphasis(s.text, (selected || highlighted).then_some(true)),
-    );
+    let anchor = reference_anchor(bounds, reference.shift);
+    let font = FontId::proportional(reference.size);
+    let color = copper_emphasis(s.text, (selected || highlighted).then_some(true));
+    if reference.angle == 0. {
+        context.text(anchor, Align2::CENTER_BOTTOM, reference.text, font, color);
+    } else {
+        let galley = context.layout_no_wrap(reference.text.to_owned(), font, color);
+        let center = editor_label_rect(anchor, galley.size(), reference.angle).center();
+        let at = center - galley.rect.center().to_vec2();
+        context.add(egui::epaint::TextShape::new(at, galley, color).with_angle_and_anchor(reference.angle, Align2::CENTER_CENTER));
+    }
 }
 
 /// Paint footprint pads that carry copper lands in an earlier pass than their footprint, such
@@ -1107,6 +1133,12 @@ pub fn layer_visibility(ui: &mut egui::Ui, name: &str, visible: bool) -> egui::R
 /// the view's ratsnest filter through its shared handler.
 pub fn ratsnest_net_visibility(ui: &mut egui::Ui, net: &str, visible: bool) -> egui::Response {
     visibility(ui, &format!("ratsnest for {net}"), visible)
+}
+
+/// The eye toggle for one net class's airwires: open when drawn, crossed out when hidden.
+/// Its accessible name is "Show ratsnest for class CLASS".
+pub fn ratsnest_class_visibility(ui: &mut egui::Ui, class: &str, visible: bool) -> egui::Response {
+    visibility(ui, &format!("ratsnest for class {class}"), visible)
 }
 
 /// Shared eye toggle for authored field visibility and canvas layers, with explicit accessibility.

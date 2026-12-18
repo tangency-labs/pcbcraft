@@ -25,7 +25,7 @@ use super::{
     assembly_profile::AssemblyProfile,
     assignment::Assignment,
     fabrication::{Archive, Manifest, Output, file_part, mm},
-    origin::{Resolved, Source},
+    origin::Resolved,
     output_recipe::{Keyed, RECIPE_NAME_PATTERN, is_edge_whitespace},
     view::BoardView,
 };
@@ -281,8 +281,10 @@ impl Session {
     /// variant or one with stale choices is refused. An `assembly_profile` UUID applies that
     /// profile's revision adopted by the board to the placement rows; a profile the board has
     /// not adopted is refused. A `recipe` UUID supplies its file stem, origin, adopted profile
-    /// and placement column layout unless overridden; `placement_columns` overrides the column
-    /// order and titles directly.
+    /// and placement column layout unless overridden, and measures the rows in the frame of the
+    /// profile layers it selects; `placement_columns` overrides the column order and titles
+    /// directly. Pass the fabrication `configuration` instead of a recipe to measure the rows in
+    /// that configuration's Gerber profile frame.
     pub fn export_assembly(&self, params: &Value) -> Result<Vec<Output>, CommandError> {
         let resolved = self.resolve_assembly(params)?;
         Ok(resolved.tables.files(&resolved.stem, resolved.origin, resolved.profile, &resolved.columns))
@@ -328,13 +330,16 @@ impl Session {
         }))
     }
 
-    /// Resolve the board, optional recipe, placement origin, build, adopted profile and
-    /// placement column layout from one snapshot. Edits nothing.
+    /// Resolve the board, optional recipe or inline configuration, placement origin, build,
+    /// adopted profile and placement column layout from one snapshot. Edits nothing.
     fn resolve_assembly(&self, params: &Value) -> Result<ResolvedAssembly<'_>, CommandError> {
-        let project = self.open_project()?;
-        let target = project.resolve_board(params.get("board").and_then(Value::as_str))?;
-        let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
+        let (view, content) = self.output_board(params)?;
+        let project = view.project();
+        let target = view.target;
         let recipe = match params.get("recipe") {
+            Some(_) if content.is_some() => {
+                return Err(CommandError::InvalidParams("Pass either `recipe` or `configuration`, not both.".into()));
+            }
             Some(value) => {
                 let id: Uuid = serde_json::from_value(value.clone()).map_err(|error| CommandError::InvalidParams(error.to_string()))?;
                 if id.is_nil() {
@@ -377,11 +382,11 @@ impl Session {
             Some(value) => parse_placement_columns(value).map_err(CommandError::InvalidParams)?,
             None => recipe.and_then(|saved| saved.content.placement_columns.clone()).unwrap_or_else(PlacementColumn::defaults),
         };
-        let origin = match recipe.and_then(|saved| saved.content.origin.map(|anchor| (saved.id, anchor))) {
-            Some((id, anchor)) => view.resolve_output_origin(anchor, Source::Recipe { recipe: id }).map_err(CommandError::Unavailable)?,
-            None => view.placement_origin().map_err(CommandError::Unavailable)?,
-        };
-        let project = view.project();
+        let origin = match recipe {
+            Some(saved) => view.recipe_assembly_origin(saved),
+            None => view.assembly_origin(content.as_ref()),
+        }
+        .map_err(CommandError::Unavailable)?;
         let variant = project.selected_variant(params)?;
         unsynchronized(project)?;
         let stem = match recipe {
