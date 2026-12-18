@@ -1,0 +1,66 @@
+name: PCBcraft Rust build cache
+description: Restore shared Cargo sources and selected compiler results.
+inputs:
+  target:
+    description: Compiler cache scope, native or browser.
+    required: true
+  publish:
+    description: Allow successful main builds to publish compiler results.
+    default: 'true'
+  publish-sources:
+    description: Refresh the shared source snapshot from the native Linux build.
+    default: 'false'
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+      with:
+        python-version: '3.12'
+    - id: config
+      shell: bash
+      run: python -B scripts/ci/setup_solidcraft_cache.py
+    - id: source-writer
+      if: inputs.publish-sources == 'true' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: .ci-rust-cache/cargo-sources.tar
+        key: pcbcraft-cargo-sources-v2-${{ steps.config.outputs.source-week }}
+        restore-keys: pcbcraft-cargo-sources-v2-
+        enableCrossOsArchive: true
+    - if: steps.source-writer.outcome == 'skipped'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: .ci-rust-cache/cargo-sources.tar
+        key: pcbcraft-cargo-sources-v2-${{ steps.config.outputs.source-week }}
+        restore-keys: pcbcraft-cargo-sources-v2-
+        enableCrossOsArchive: true
+    - name: Restore Cargo sources outside the checkout
+      shell: bash
+      run: python -B scripts/ci/cargo_source_snapshot.py restore
+    - name: Fetch locked Cargo sources for all targets
+      if: steps.source-writer.outcome == 'success' && steps.source-writer.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        cargo fetch --locked
+        python -B scripts/ci/cargo_source_snapshot.py pack
+    - id: compiler-writer
+      if: inputs.publish == 'true' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: .ci-rust-cache/compiler
+        key: pcbcraft-compiler-v1-${{ runner.os }}-${{ runner.arch }}-${{ inputs.target }}-${{ steps.config.outputs.toolchain }}-${{ steps.config.outputs.solidcraft-pins }}-${{ hashFiles('Cargo.toml', '.cargo/config.toml') }}
+        restore-keys: pcbcraft-compiler-v1-${{ runner.os }}-${{ runner.arch }}-${{ inputs.target }}-${{ steps.config.outputs.toolchain }}-
+    - if: steps.compiler-writer.outcome == 'skipped'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: .ci-rust-cache/compiler
+        key: pcbcraft-compiler-v1-${{ runner.os }}-${{ runner.arch }}-${{ inputs.target }}-${{ steps.config.outputs.toolchain }}-${{ steps.config.outputs.solidcraft-pins }}-${{ hashFiles('Cargo.toml', '.cargo/config.toml') }}
+        restore-keys: pcbcraft-compiler-v1-${{ runner.os }}-${{ runner.arch }}-${{ inputs.target }}-${{ steps.config.outputs.toolchain }}-
+    - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      with:
+        version: v0.20.1
+    - name: Enable the Rust compiler wrapper
+      shell: bash
+      env:
+        CACHE_WRAPPER: ${{ steps.config.outputs.wrapper }}
+      run: printf 'RUSTC_WRAPPER=%s\n' "$CACHE_WRAPPER" >> "$GITHUB_ENV"

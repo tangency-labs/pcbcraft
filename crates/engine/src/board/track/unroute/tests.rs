@@ -84,7 +84,7 @@ fn address(pad: crate::board::Pad) -> Value {
 /// or rebuilding the shared trunk. One airwire returns, and Undo/Redo and save/reopen agree.
 #[test]
 fn unroute_tee_preserves_shared_trunk() {
-    let Tee { mut session, mut args, mut trunk, arm, orphan, standalone, net, .. } = tee();
+    let Tee { mut session, mut args, mut trunk, arm, orphan, standalone, right, net, .. } = tee();
     session
         .apply(SET_COPPER_LOCKED, &json!({"board":args["board"],"tracks":[trunk.id],"locked":true,"expected_revision":session.revision()}))
         .unwrap();
@@ -97,7 +97,7 @@ fn unroute_tee_preserves_shared_trunk() {
     let preview = session.execute(UNROUTE_CONNECTION, &args).unwrap();
     assert_eq!(preview["removed"], json!({"tracks":[arm],"vias":[orphan]}));
     assert_eq!(preview["requested"], json!({"from":args["from"],"to":args["to"]}));
-    assert_eq!(preview["unrouted"], json!([{"from":args["to"],"to":args["from"]}]));
+    assert_eq!(preview["unrouted"], json!([{"from":args["from"],"to":right}]));
     assert_eq!(preview["revision"], revision);
     assert_eq!(session.revision(), revision);
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
@@ -124,11 +124,61 @@ fn unroute_tee_preserves_shared_trunk() {
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), after);
 }
 
+/// An omitted land still has a plated barrel. Reach it through the pad's other
+/// projection, remove only the selected arm, and leave the retained pad's copper.
+#[test]
+fn unroute_follows_the_barrel_on_a_layer_without_a_land() {
+    use crate::board::padstack::{LayerFeature, SET_PAD_PROPERTIES, tests::route_edit_fixture};
+
+    let mut session = route_edit_fixture();
+    let footprint = view(&session).footprints().next().unwrap();
+    let id = footprint.id.clone();
+    let (from, to) = (footprint.pads[0].center, footprint.pads[1].center);
+    let mut properties = view(&session).pad_properties(&id, "1").unwrap().effective.clone();
+    properties.adopt_legacy_stack();
+    properties.pad_stack.as_mut().unwrap().copper[0].feature = LayerFeature::Omitted;
+    session.apply(SET_PAD_PROPERTIES, &json!({"footprint":id,"pad":"1","properties":properties,"expected_revision":session.revision()})).unwrap();
+    let symbol = session.project().unwrap().symbols[0].id();
+    session
+        .apply(
+            crate::CONNECT_PINS,
+            &json!({"from":{"symbol":symbol,"terminal":"1"},"to":{"symbol":symbol,"terminal":"2"},"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    session.apply(crate::board::update::INITIALIZE_BASELINE, &json!({"expected_revision":session.revision()})).unwrap();
+
+    let [front, back] = copper_layers(&session)[..] else { panic!("expected front and back") };
+    assert!(view(&session).footprint(&id).unwrap().pads[0].copper_land_on(back).is_none());
+    route(&mut session, front, &[to, Point { x_nm: to.x_nm, y_nm: to.y_nm + 3_000_000 }]).unwrap();
+    let kept = view(&session).tracks()[0].id;
+    route(&mut session, back, &[from, to]).unwrap();
+    let cut = view(&session).tracks().iter().find(|track| track.layer == back).unwrap().id;
+    assert!(view(&session).ratsnest().unwrap().lines.is_empty());
+    let args = json!({"board":view(&session).target.board,"from":{"footprint":id,"pad":"1"},"to":{"footprint":id,"pad":"2"},
+        "expected_revision":session.revision(),"dry_run":true});
+    let before = encode_documents(session.snapshot().unwrap()).unwrap();
+    let preview = session.execute(UNROUTE_CONNECTION, &args).unwrap();
+    assert_eq!(preview["removed"], json!({"tracks":[cut],"vias":[]}));
+    assert_eq!(preview["unrouted"].as_array().unwrap().len(), 1);
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
+    let mut args = args;
+    args["dry_run"] = json!(false);
+    let applied = session.execute(UNROUTE_CONNECTION, &args).unwrap();
+    assert_eq!(applied["removed"], preview["removed"]);
+    assert_eq!(applied["unrouted"], preview["unrouted"]);
+    assert_eq!(view(&session).tracks().iter().map(|track| track.id).collect::<Vec<_>>(), [kept]);
+    assert_eq!(view(&session).ratsnest().unwrap().lines.len(), 1);
+    let after = encode_documents(session.snapshot().unwrap()).unwrap();
+    assert_eq!(encode_documents(decode_documents(&after).unwrap()).unwrap(), after);
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
+}
+
 /// Tiny budgets make monotonic progress without exposing a partial edit. Dropping an apply
 /// midway is inert; changing batch size leaves the preview and real display delta identical.
 #[test]
 fn unroute_preparation_yields_and_preserves_report() {
-    let Tee { mut session, mut args, arm, orphan, .. } = tee();
+    let Tee { mut session, mut args, arm, orphan, right, .. } = tee();
     let revision = session.revision();
     let before = session.snapshot().unwrap();
     let mut abandoned = session.prepare_copper_edit(UNROUTE_CONNECTION, &args).unwrap();
@@ -147,7 +197,7 @@ fn unroute_preparation_yields_and_preserves_report() {
     args["dry_run"] = json!(true);
     let oracle = session.execute(UNROUTE_CONNECTION, &args).unwrap();
     assert_eq!(oracle["removed"], json!({"tracks":[arm],"vias":[orphan]}));
-    assert_eq!(oracle["unrouted"], json!([{"from":args["to"],"to":args["from"]}]));
+    assert_eq!(oracle["unrouted"], json!([{"from":args["from"],"to":right}]));
     for budget in [1, 7] {
         let mut job = session.prepare_copper_edit(UNROUTE_CONNECTION, &args).unwrap();
         let mut pending = 0;
@@ -212,12 +262,11 @@ fn sparse_unroute_index_prunes_at_budget_one() {
 }
 
 /// Overlapping end caps let the shortest walk skip the pad-side segment. Remove both UUIDs,
-/// preserve the trunk, and report the left-to-middle edge even though `to` is the right pad.
+/// preserve the trunk, and report the shortest MST edge (middle-to-right) even though `to` is the left pad.
 #[test]
 fn segmented_arm_reports_actual_display_delta() {
     let Tee { mut session, mut args, front, tip, junction, trunk, arm, right, .. } = tee();
     session.apply(DELETE_TRACKS, &json!({"tracks":[arm],"expected_revision":session.revision()})).unwrap();
-    let retained_left = std::mem::replace(&mut args["to"], right);
     let split = Point { x_nm: tip.x_nm, y_nm: tip.y_nm - 400_000 };
     route(&mut session, front, &[tip, split, junction]).unwrap();
     let removed: Vec<_> = view(&session).tracks().iter().filter(|t| t.id != trunk.id).map(|t| t.id).collect();
@@ -227,7 +276,8 @@ fn segmented_arm_reports_actual_display_delta() {
     let preview = session.execute(UNROUTE_CONNECTION, &args).unwrap();
     assert_eq!(preview["removed"]["tracks"], json!(removed));
     assert_eq!(preview["requested"]["to"], args["to"]);
-    assert_eq!(preview["unrouted"], json!([{"from":retained_left,"to":args["from"]}]));
+    assert_ne!(preview["requested"]["to"], right);
+    assert_eq!(preview["unrouted"], json!([{"from":args["from"],"to":right}]));
     args["dry_run"] = json!(false);
     let committed = session.execute(UNROUTE_CONNECTION, &args).unwrap();
     assert_eq!(committed["unrouted"], preview["unrouted"]);
@@ -357,7 +407,7 @@ fn invalid_endpoints_and_nonexclusive_arms_do_not_edit() {
 /// work, and applying the cut leaves the same board as the shared deletion command.
 #[test]
 fn large_board_candidate_and_delta_work_is_bounded_per_step() {
-    let Tee { mut session, mut args, front, trunk, arm, orphan, net, .. } = tee();
+    let Tee { mut session, mut args, front, trunk, arm, orphan, right, net, .. } = tee();
     let mut project = session.snapshot().unwrap().as_ref().clone();
     let board = Arc::make_mut(&mut project.board);
     for i in 0..1024_i64 {
@@ -373,7 +423,11 @@ fn large_board_candidate_and_delta_work_is_bounded_per_step() {
             layer: drawing_layer,
             points: (0..8_i64).map(|p| Point { x_nm: i * 1_000_000 + p * 100_000, y_nm: -50_000_000 }).collect(),
             closed: false,
+            filled: false,
             stroke_nm: Some(150_000),
+            arcs: Vec::new(),
+            text: None,
+            code: None,
         })
         .collect();
     let drawing_count = drawing_items.len();
@@ -431,7 +485,7 @@ fn large_board_candidate_and_delta_work_is_bounded_per_step() {
     let (_, preview) = session.commit_copper_edit_with_report(job.take_result().unwrap().unwrap()).unwrap();
     let preview = preview.unwrap();
     assert_eq!(preview["removed"], json!({"tracks":[arm],"vias":[orphan]}));
-    assert_eq!(preview["unrouted"], json!([{"from":args["to"],"to":args["from"]}]));
+    assert_eq!(preview["unrouted"], json!([{"from":args["from"],"to":right}]));
 
     args["dry_run"] = json!(false);
     let applied = session.execute(UNROUTE_CONNECTION, &args).unwrap();
@@ -521,7 +575,7 @@ fn assigned_via_on_selected_path_keeps_its_copper() {
     let mut tee = tee();
     let anchor = Point { x_nm: tee.tip.x_nm, y_nm: tee.tip.y_nm - 2_000_000 };
     layered_branch(&mut tee, anchor);
-    let Tee { mut session, mut args, tip, .. } = tee;
+    let Tee { mut session, mut args, tip, right, .. } = tee;
     let cut = view(&session).tracks().iter().find(|track| track.start == tip || track.end == tip).unwrap().id;
     let kept: Vec<_> = view(&session).tracks().iter().filter(|track| track.id != cut).cloned().collect();
     let vias: Vec<_> = view(&session).vias().iter().map(|via| via.id).collect();
@@ -531,7 +585,7 @@ fn assigned_via_on_selected_path_keeps_its_copper() {
     args["dry_run"] = json!(true);
     let preview = session.execute(UNROUTE_CONNECTION, &args).unwrap();
     assert_eq!(preview["removed"], json!({"tracks":[cut],"vias":[]}));
-    assert_eq!(preview["unrouted"], json!([{"from":args["to"],"to":args["from"]}]));
+    assert_eq!(preview["unrouted"], json!([{"from":args["from"],"to":right}]));
     assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
     args["dry_run"] = json!(false);
     let applied = session.execute(UNROUTE_CONNECTION, &args).unwrap();

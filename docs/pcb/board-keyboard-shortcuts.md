@@ -50,7 +50,7 @@ the Assistant owns input. Board-specific additions:
 
 The shared chords from the schematic inventory's
 [application table](../schematic/keyboard-shortcuts.md#application-and-edit-keys) apply to a
-focused board view: New/Open/Save/Preferences/Quit, Undo/Redo, the clipboard
+focused board view: New/Open/Save/Preferences/Quit, **Ctrl+K** command search, Undo/Redo, the clipboard
 chords, **N**/**Shift+N** grid stepping, **Ctrl+U** units and **Esc** on Home.
 Board differences:
 
@@ -72,10 +72,14 @@ shared focus gates still apply.
 | Key | Action | Conditions |
 | --- | --- | --- |
 | X | Route tracks | Active layer must be visible copper; no footprint transform in progress. Drops drawing, zone and measure tools first. This is routing, not the schematic's mirror |
+| 6 | Route differential pair | Same conditions as X. Arms **Route › Pair**, which starts on a pad of a saved differential pair; see [Interactive pair routing](route-planning.md#interactive-pair-routing) |
+| Shift+X | Route track group | Same conditions as X. Arms **Route › Track group**, which routes several nets side by side; see [Interactive group routing](route-planning.md#interactive-group-routing) |
 | Ctrl+Shift+X | Place via | Board must have two copper layers and no footprint transform in progress; places vias at clicks until Esc |
 | Ctrl+Shift+M | Measure | Same transform gate; starts the distance ruler and drops other gestures |
 | PageUp / PageDown | Front / back layer | Switches the active layer. Mid-route, with the pointer on the canvas, they instead drop a via and continue on that side. Physical Ctrl still counts while routing — Ctrl+PageUp/PageDown work then |
 | + / − | Next / previous layer | Shift+= also counts as +. These two use unmodified keys only — Ctrl+= does nothing even while routing |
+| Unassigned | View presets | Applies a built-in or one of the first four saved [view presets](view-presets.md) once a key is assigned in Preferences. Ignored while routing or drawing |
+| Backtick | Highlight net | Hover a visible pad, track or via to highlight the net in PCB and schematic panes. Press Escape while idle or Backtick over empty canvas to clear. |
 
 ## Selection and editing keys
 
@@ -83,14 +87,14 @@ shared focus gates still apply.
 | --- | --- | --- |
 | Ctrl+A | Select all | Selects visible board items enabled by the selection filters; hidden-layer items are excluded. Suppressed while a tool or clipboard preview owns input |
 | Delete / Backspace | Delete selection | Removes the selection. Delete routes to the track, zone or drawing tool when it owns a selection. While routing or drawing a line outline, Backspace removes the last draft point |
-| M | Move | Hovered or single-selected footprint (or a selected reference designator): picks it up for click placement. A multi-item selection containing footprints, zones or drawings: picks the group up. A copper-only selection: the track module's own move. A selected item also responds when the pointer is elsewhere |
+| M | Move | Hovered or single-selected footprint (or a selected reference designator): picks it up for click placement. A multi-item selection containing footprints, zones or drawings: picks the group up. A copper-only selection: the track module's own move. When an unselected track ends exactly at a moved via's centre, attached track ends follow and a move that would detach copper or join nets is refused, as with arrow nudges; otherwise the move is rigid. A primary drag on a via behaves the same. A selected item also responds when the pointer is elsewhere |
 | Arrows / Ctrl+Arrows | Nudge one grid step | Physical Ctrl is an alias on every platform. Moves footprints, tracks, vias, reference text and board selections in screen direction |
 | Shift+Arrows / Ctrl+Shift+Arrows | Nudge ten grid steps | Same canvas and selection rules |
 | Alt+Arrows | Nudge one tenth of a grid step | Rounds the displacement to the nearest whole nanometre; does not resnap an off-grid item |
 | R / Shift+R | Rotate 90° | Rotates the hovered or single-selected footprint, or the active move/placement preview, counterclockwise and clockwise. The board has no mirror keys |
 | F | Flip side | Moves the hovered or single-selected footprint (or move draft) to the opposite board side |
 | U | Select connected copper | Seeds from copper under the pointer, or selected copper when no copper is hovered, including when the pointer is outside the canvas; expands to the connected set allowed by visibility and selection filters |
-| D | Drag track segment | Requires a track under the pointer (not over a footprint); moves the segment, click commits |
+| D | Drag track segment | Picks up a segment or its selected connected group on one layer and stretches the attached legs. Click to place. Choose a policy under **Dragging existing tracks** in Router Settings |
 | ` (backtick) | Highlight net | Highlights the net under the pointer, respecting copper-layer visibility; over empty space it clears the highlight |
 | Esc | Cancel | Order: a pending DRC job first, then movement, measure, tracks, zones, drawing, a move draft, reference drag, placement preview, box selection, then the selection itself; panels, popups and dialogs come earlier still |
 | Right-click | Cancel / menu | Cancels an in-progress gesture; on an idle canvas opens the clipboard context menu |
@@ -109,11 +113,16 @@ zone. The next refill, the ratsnest and DRC show any connection lost that way.
 
 | Key | Action | Conditions |
 | --- | --- | --- |
-| Enter | Finish | While routing: commits the route draft as drawn — unlike the schematic wire tool, no pointer target is needed. While drawing a zone or graphic-line outline: closes the shape |
-| Backspace | Undo last step | While routing: undoes a via at the last corner first, then the corner itself; with no draft, does nothing. In zone/drawing outlines: removes the last point |
-| Slash | Flip track posture | While the route tool is armed, swaps the bend direction of future corners |
-| V | Place via mid-route | While routing with the pointer on the canvas, drops a via at the pointer and switches to the paired layer |
-| Ctrl (hold) | Bypass grid | While routing, holding the physical **Ctrl** key lets corners land off-grid; copper contacts still snap. Physical Ctrl on macOS too — an exception to the modifier note above |
+| Enter | Finish | While routing: commits the route draft as drawn — unlike the schematic wire tool, no pointer target is needed. While routing a differential pair: commits both tracks along the fixed centerline vertices, without end pads. While drawing a zone or graphic-line outline: closes the shape |
+| End | Finish pair | While routing a differential pair, the same as Enter |
+| Backspace | Undo last step | While routing: undoes a via at the last corner first, then the corner itself; with no draft, does nothing. While routing a differential pair: removes one step per press, the last fixed centerline vertex together with any via pair on it, then the join together with its stub, then the start. In zone/drawing outlines: removes the last point |
+| Slash | Flip track posture | While the route or pair tool is armed, swaps the bend direction of future corners. While a differential pair has no join yet: switches whether its tracks converge next to the pads or next to the pair |
+| Ctrl+/ | Switch 45° and 90° corners | While the route, pair or track group tool is armed, for the sections that follow. The key can be changed in the keyboard preferences |
+| Shift+Click | Place next section | While routing, places only the first previewed track section and keeps routing from its end (with one previewed section, matches a click). Holding **Shift** (or hovering the **Place next section** button) dims preview sections 2+ and their clearance bands to ~32% opacity; keeping **Shift** held steps section-by-section without double-click finish. Physical Ctrl still counts — **Ctrl+Shift+Click** bypasses the grid while placing only the first section |
+| V | Place via mid-route | While routing with the pointer on the canvas, drops a via at the pointer and switches to the paired layer. While routing a differential pair, places a via pair at the pointer's centerline point instead |
+| O | Turn or step sideways while routing | While the pair or track group tool is active. Switches the next leg between an angle towards the pointer and a sideways offset that keeps the route's direction |
+| . and , | Larger and smaller corner radius while routing | While the route, pair or track group tool is armed; each keeps its own radius. Steps the **Corner radius** in round numbers; the wheel with Alt held does the same. Both keys can be changed in the keyboard preferences |
+| Ctrl (hold) | Bypass grid | While routing, holding the physical **Ctrl** key lets corners land off-grid; copper contacts still snap. With **Snap to grid** off it changes nothing. Physical Ctrl on macOS too — an exception to the modifier note above |
 | Esc / right-click | Cancel | Follows the layered order above; right-click cancels the gesture directly |
 | Double-click | Finish | During a route or a drawing-line outline: commits the current shape |
 
@@ -129,9 +138,14 @@ it.
 | Clipboard chords | Shared `clipboard_shortcuts`; board items via `board_clipboard.rs`, including the armed preview's own Esc and R/Shift+R | — (board clipboard paths are covered in `tests/board_tracks.rs`; the chords themselves have no focused test) |
 | Ctrl+A | `PcbApp::shortcuts` → `select_all_board` (`board_clipboard.rs`) | `tests/board_zones.rs` exercises `select_all_board` |
 | X | `PcbApp::shortcuts` → `start_route` (`board_workspace.rs`) | `tests/board_tracks.rs` (`x_routes_between_pads_in_one_undoable_command`, `routing_requires_a_visible_copper_layer`) |
+| 6 | `PcbApp::shortcuts` → `start_route_pair` (`board_workspace.rs`); the tool is `board_tracks/pair.rs` | `tests/board_pair_route.rs` (`pair_preview_tracks_match_the_command_dry_run`, `escape_drops_the_pair_route_without_editing`) |
+| End | `PcbApp::shortcuts` → `finish_requested` → `pair::interact` | `tests/board_pair_route.rs` (`end_finishes_the_fixed_pair`) |
+| V while routing a pair | `pair::interact` → `via_pair` (`board_tracks/pair.rs`) | `tests/board_pair_route.rs` (`v_switches_the_pair_through_via_pairs_like_the_command`) |
+| O while routing a pair | `PcbApp::shortcuts` and `PairTool::toggle_offset` (`board_tracks/pair.rs`); the command's part is `pair_route/sideways.rs` | `board_tracks/course.rs` (`a_step_sideways_keeps_the_direction_of_the_route`), `pair_route/tests.rs` (`a_sideways_step_keeps_the_direction_and_the_radius`) |
+| . and , while routing a pair | `PcbApp::shortcuts` and `PairTool::step_radius` (`board_tracks/pair.rs`); the steps are `board_tracks/radius_step.rs` | `tests/board_pair_route.rs` (`the_corner_radius_steps_while_the_preview_is_live`) |
 | Ctrl+Shift+X | `PcbApp::shortcuts` → `start_via` (`board_workspace.rs`, `board_tracks.rs`) | `tests/board_tracks.rs` (`place_via_tool_drops_vias_until_escape`) |
 | Ctrl+Shift+M | `PcbApp::shortcuts` → `start_measure` (`board_workspace.rs`) | `tests/board_tracks.rs` (`measure_reports_the_distance_between_snapped_points`) |
-| M | `board.move_requested` → `board_move.rs` `MovePlan` for mixed groups, `board_canvas.rs` draft for a single footprint, `board_tracks.rs` `move_requested` for copper-only selections | `tests/board_tracks.rs` (`m_and_drag_move_selected_copper`), `tests/board_views.rs` (`pcb_reference_can_move_with_m_or_primary_drag`), `tests/board_zones.rs` (`selected_zone_moves_deletes_and_respects_filters`) |
+| M | `board.move_requested` → `board_move.rs` `MovePlan` for mixed groups, `board_canvas.rs` draft for a single footprint, `board_tracks.rs` `move_requested` for copper-only selections (`pcb.move_tracks`, or `pcb.move_items` with `preserve_contacts` when an unselected track ends exactly at a moved via's centre) | `tests/board_tracks.rs` (`m_and_drag_move_selected_copper`), `tests/board_views.rs` (`pcb_reference_can_move_with_m_or_primary_drag`), `tests/board_zones.rs` (`selected_zone_moves_deletes_and_respects_filters`) |
 | Arrow nudges | `board_nudge.rs` → `pcb.move_items` with `preserve_contacts`, or the reference offset command | `tests/board_nudge.rs`; engine `board/movement/nudge/tests.rs` |
 | R, Shift+R | `board.rotate_requested` (90/270) → `board_canvas.rs` footprint draft/edit | `tests/board_tracks.rs` (`f_flips_footprints_between_sides` shares the draft path) |
 | F | `board.flip_requested` → `board_canvas.rs` `Draft.bottom` toggle | `tests/board_tracks.rs` (`f_flips_footprints_between_sides`) |
@@ -140,7 +154,9 @@ it.
 | ` (backtick) | `board.net_highlight_requested` → `board_canvas.rs` `highlight_net` | `tests/board_tracks.rs` (`backtick_highlights_the_net_under_the_pointer`) |
 | Delete / Backspace | `PcbApp::shortcuts` → `delete_board_items`, or the owning tool's `delete_requested`. Active route and line tools retain Backspace for draft editing | `tests/board_views.rs` (`backspace_deletes_the_board_selection_like_delete`), `tests/board_tracks.rs` (`backspace_keeps_removing_the_last_vertex_while_items_are_selected`, `a_delete_pressed_while_track_input_is_disabled_never_deletes_later`) |
 | Esc layers | `PcbApp::shortcuts` → `drc.cancel` → `movement`/`measure`/`tracks`/`zones`/`drawing` `escape()` → draft and gesture `take()` → `select_board_items` clear; armed clipboard previews consume it in `board_clipboard.rs` | `tests/board_tracks.rs` (`unfinished_routes_cancel_and_finish_from_the_keyboard`) |
-| Route Enter/Backspace/Slash/V | `tracks.finish_requested`/`backspace_requested`/`posture_requested`/`via_requested` → `board_tracks.rs` (`diagonal_first`, `Draft`) | `tests/board_tracks.rs` (`unfinished_routes_cancel_and_finish_from_the_keyboard`, `v_places_vias_and_switches_layers_mid_route`, `backspace_undoes_a_via_and_vias_select_and_delete`) |
+| Route Enter/Backspace/Slash/V & Shift+Click | `tracks.finish_requested`/`backspace_requested`/`posture_requested`/`via_requested` and `Shift` release modifier → `board_tracks.rs` (`diagonal_first`, `Draft`, `Action::NextSection`, dimmed-tail preview) | `tests/board_tracks.rs` (`unfinished_routes_cancel_and_finish_from_the_keyboard`, `place_next_section_commits_one_section_and_continues_routing`, `shift_click_places_one_section_dims_tail_and_ctrl_shift_bypasses_grid`, `v_places_vias_and_switches_layers_mid_route`, `backspace_undoes_a_via_and_vias_select_and_delete`) |
+| Ctrl+/ while routing | `tracks.corners_requested` → `board_tracks.rs` `switch_corners`, `planning::Bend` | `tests/board_tracks.rs` (`right_angle_corners_are_a_choice_while_routing`) |
+| . and , and Alt+wheel while routing a track | `tracks.corner_radius.steps` → `board_tracks.rs` `step_corner_radius`, `radius_step::CornerRadius` | `tests/board_tracks.rs` (`a_track_rounds_its_corners_while_routing`) |
 | Zone/drawing Enter/Backspace | `zones.finish_requested`/`backspace_requested`, `drawing.finish_requested`/`backspace_requested` → `board_zones.rs`, `board_drawing.rs` | `tests/board_zones.rs` (`real_zone_rectangle_and_polygon_are_single_edits`), `tests/board_drawing.rs` (`rectangle_canvas_create_cancel_delete_and_undo`) |
 | Ctrl grid bypass | `board_tracks.rs` `snap_to_grid` reads `input.modifiers.ctrl` | `tests/board_tracks.rs` (`ctrl_bypasses_the_routing_grid_but_keeps_copper_contacts`) |
 | Double-click | `board_tracks.rs` and `board_drawing.rs` (`double_clicked` finishes the draft) | — |
