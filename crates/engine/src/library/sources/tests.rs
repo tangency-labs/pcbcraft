@@ -23,13 +23,14 @@ fn place_resistor_pins_the_latest_git_symbol_offline() {
     let mut session = Session::default();
     session.apply("project.new", &json!({})).unwrap();
     let mut symbol: Value = serde_json::from_str(SYMBOL).unwrap();
-    symbol["revision"] = json!(3);
+    let revision = session.libraries().latest_symbol("basic-components", "resistor").unwrap().revision() + 1;
+    symbol["revision"] = json!(revision);
     let docs = Documents::from([
         (
             "library.json".into(),
             json!({"format":"pcbcraft-library/1","id":"basic-components","name":"Git resistors","license":"MIT OR Apache-2.0"}).to_string(),
         ),
-        ("symbols/resistor-v3.json".into(), symbol.to_string()),
+        ("symbols/git-resistor.json".into(), symbol.to_string()),
     ]);
     let mut source = NativeSource::load(&docs).unwrap();
     source.set_git_origin(GitOrigin {
@@ -39,21 +40,21 @@ fn place_resistor_pins_the_latest_git_symbol_offline() {
         snapshot_sha256: "b".repeat(64),
     });
     session.install_library_source("resistors", Arc::new(source)).unwrap();
-    let selected = session.libraries().symbol("basic-components", "resistor", 3).unwrap();
+    let selected = session.libraries().symbol("basic-components", "resistor", revision).unwrap();
     session.apply(crate::PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
     let saved = encode_documents(session.snapshot().unwrap()).unwrap();
     session.execute(REMOVE, &json!({"source":"resistors"})).unwrap();
     let reopened = decode_documents(&saved).unwrap();
-    assert_eq!(reopened.symbols()[0].definition.revision(), 3);
+    assert_eq!(reopened.symbols()[0].definition.revision(), revision);
     let offline = encode_documents(reopened).unwrap();
     assert_eq!(offline, saved);
     let local: Value = serde_json::from_slice(&offline["library/project-items.json"]).unwrap();
     let pin = &local["git_pins"][0];
-    assert_eq!(pin["key"]["revision"], 3);
+    assert_eq!(pin["key"]["revision"], revision);
     assert_eq!(pin["repository"]["origin"], "https://example.invalid/resistors.git");
     assert_eq!(pin["repository"]["commit"], "a".repeat(40));
     assert_eq!(pin["repository"]["folder"], "native");
-    assert_eq!(pin["path"], "symbols/resistor-v3.json");
+    assert_eq!(pin["path"], "symbols/git-resistor.json");
     assert_eq!(pin["definition_sha256"], symbol_digest(&selected).unwrap());
 }
 
