@@ -1,0 +1,643 @@
+//! Exercise the transport against actual Git refs, with no network or global Git identity.
+use super::*;
+use pcbcraft_storage::library::git::{Selection, fetch};
+use std::{
+    fs,
+    io::Write,
+    path::Path,
+    process::{Command, Stdio},
+    sync::atomic::AtomicBool,
+};
+
+fn git(root: &Path, args: &[&str], input: &str) -> String {
+    let mut command = Command::new("git");
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().to_ascii_uppercase().starts_with("GIT_") {
+            command.env_remove(key);
+        }
+    }
+    let mut child = command.current_dir(root).args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+fn revision(root: &Path, parent: Option<&str>) -> String {
+    git(root, &["add", "native"], "");
+    let tree = git(root, &["write-tree"], "");
+    let parent = parent.map(|id| format!("parent {id}\n")).unwrap_or_default();
+    let fixture = "Fixture <fixture@example.invalid> 1700000000 +0000";
+    let commit = git(
+        root,
+        &["hash-object", "-w", "-t", "commit", "--stdin"],
+        &format!("tree {tree}\n{parent}author {fixture}\ncommitter {fixture}\n\nNative revision\n"),
+    );
+    git(root, &["update-ref", "refs/heads/stable", &commit], "");
+    commit
+}
+
+#[test]
+fn git_catalog_placement_refresh_failures_and_offline_pins() {
+    let root = tempfile::tempdir().unwrap();
+    let remote = root.path().join("upstream");
+    let cache = root.path().join("snapshots");
+    fs::create_dir(&remote).unwrap();
+    git(&remote, &["init", "--quiet", "--template="], "");
+    for (path, text) in [
+        ("library.json", include_str!("../../../../../examples/native-parts/library.json")),
+        ("symbols/resistor.json", include_str!("../../../../../examples/native-parts/symbols/resistor.json")),
+        ("footprints/resistor-0603.json", include_str!("../../../../../examples/native-parts/footprints/resistor-0603.json")),
+        ("categories/resistor.json", include_str!("../../../../../examples/native-parts/categories/resistor.json")),
+        ("parts/resistor.json", include_str!("../../../../../examples/native-parts/parts/resistor.json")),
+    ] {
+        let path = remote.join("native").join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        fs::write(remote.join("native").join(std::ffi::OsStr::from_bytes(b"notes-\xff.txt")), "ignored").unwrap();
+    }
+    let assessment = remote.join("native/lifecycle-assertions/assessment.json");
+    fs::create_dir_all(assessment.parent().unwrap()).unwrap();
+    let mut assertion = json!({
+        "format":"pcbcraft-lifecycle-assertion/1", "address":{"library":"parts-demo","id":"assessment","revision":1},
+        "target":{"library":"parts-demo","kind":"symbol","id":"resistor","revision":1},
+        "scheme":{"library":"parts-demo","id":"review","revision":1},
+        "state":"draft","reason":"Awaiting review","provenance":{"publisher":"Demo"}
+    });
+    fs::write(&assessment, assertion.to_string()).unwrap();
+    let one = revision(&remote, None);
+    git(&remote, &["update-ref", "refs/tags/release", &one], "");
+    let selection = Selection { origin: remote.to_str().unwrap().into(), reference: "refs/heads/stable".into(), folder: "native".into() };
+    let tag = Selection { reference: "refs/tags/release".into(), ..selection.clone() };
+    let cancel = AtomicBool::new(false);
+    let acquire = |s: Selection, last| fetch(&cache, s, last, &cancel, |_| {});
+    let (first, initial) = acquire(selection.clone(), None).unwrap();
+    let (_, release) = acquire(tag.clone(), None).unwrap();
+    assert_eq!(initial.commit, one);
+    let mut app = PcbApp::default();
+    app.parts.set_repeat(false);
+    app.run("project.new", &json!({"create_board":true}));
+    app.session.install_library_source("git-demo", Arc::new(first)).unwrap();
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 1000.)).with_max_steps(40).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    h.key_press(egui::Key::A);
+    h.run();
+    click(&mut h, "Native Parts Demo");
+    click(&mut h, "Generic resistor");
+    h.get_by_role_and_label(egui::Role::ComboBox, "Package").click();
+    h.run();
+    click(&mut h, "Unassigned");
+    click(&mut h, "Place");
+    click(&mut h, "Schematic canvas");
+    let component = h.state().session.project().unwrap().components().next().unwrap().id();
+    h.state_mut().begin_native_part_properties(component);
+    h.run();
+    h.get_by_role_and_label(egui::Role::ComboBox, "Package").click();
+    h.run();
+    click(&mut h, "0603");
+    click(&mut h, "Apply");
+    let session = &mut h.state_mut().session;
+    let pinned = session.snapshot().unwrap();
+    let saved = encode_documents(pinned.clone()).unwrap();
+    let local: serde_json::Value = serde_json::from_slice(&saved["library/project-items.json"]).unwrap();
+    let pins = local["git_pins"].as_array().unwrap();
+    assert_eq!(pins.len(), 4, "{pins:?}");
+    for pin in pins {
+        assert_eq!(pin["repository"]["commit"], one);
+        assert_eq!(pin["repository"]["origin"], selection.origin);
+        assert_eq!(pin["repository"]["folder"], "native");
+        assert!(pin["path"].as_str().unwrap().ends_with(".json"));
+        assert_eq!(pin["definition_sha256"].as_str().unwrap().len(), 64);
+    }
+    for (field, value) in [
+        ("/repository/origin", "https://user@example.invalid/demo"),
+        ("/repository/commit", "HEAD"),
+        ("/repository/folder", "../native"),
+        ("/repository/snapshot_sha256", "invalid"),
+        ("/definition_sha256", &"0".repeat(64)[..]),
+        ("/path", "symbols/unrelated.json"),
+        ("/key/id", "unrelated"),
+    ] {
+        let mut altered = local.clone();
+        *altered["git_pins"][0].pointer_mut(field).unwrap() = json!(value);
+        let mut bad = saved.clone();
+        bad.insert("library/project-items.json".into(), serde_json::to_vec(&altered).unwrap());
+        assert!(decode_documents(&bad).is_err(), "accepted {field}");
+    }
+    let mut duplicate = local.clone();
+    duplicate["git_pins"].as_array_mut().unwrap().push(pins[0].clone());
+    let mut bad = saved.clone();
+    bad.insert("library/project-items.json".into(), serde_json::to_vec(&duplicate).unwrap());
+    assert!(decode_documents(&bad).is_err());
+    let part = remote.join("native/parts/resistor.json");
+    let mut record: serde_json::Value = serde_json::from_slice(&fs::read(&part).unwrap()).unwrap();
+    record["name"] = json!("Second resistor");
+    fs::write(&part, record.to_string()).unwrap();
+    let conflict = revision(&remote, Some(&one));
+    assert!(acquire(selection.clone(), Some(&initial)).unwrap_err().contains("Conflicting"));
+    record["revision"] = json!(2);
+    fs::write(&part, record.to_string()).unwrap();
+    fs::remove_file(&assessment).unwrap();
+    let two = revision(&remote, Some(&conflict));
+    git(&remote, &["update-ref", "refs/tags/release", &two], "");
+    assert!(acquire(tag, Some(&release)).unwrap_err().contains("tag moved"));
+    let (second, current) = acquire(selection.clone(), Some(&initial)).unwrap();
+    assert_eq!(current.commit, two);
+    session.install_library_source("git-demo", Arc::new(second)).unwrap();
+    assert_eq!(session.libraries().search("Second resistor", Some(Kind::Part)).len(), 1);
+    // Simulate restart from the personal locator alone. Revision one was omitted from two.
+    let restored = serde_json::from_str(&serde_json::to_string(&current).unwrap()).unwrap();
+    assertion["reason"] = json!("Changed without a new revision");
+    fs::write(&assessment, assertion.to_string()).unwrap();
+    revision(&remote, Some(&two));
+    assert!(acquire(selection.clone(), Some(&restored)).unwrap_err().contains("Conflicting Git lifecycle assertion"));
+    fs::remove_file(&assessment).unwrap();
+    record["revision"] = json!(1);
+    fs::write(&part, record.to_string()).unwrap();
+    revision(&remote, Some(&two));
+    assert!(acquire(selection.clone(), Some(&restored)).unwrap_err().contains("Conflicting"));
+    record["revision"] = json!(3);
+    record["packages"]["0603"]["mapping"]["1"] = json!(["missing"]);
+    fs::write(&part, record.to_string()).unwrap();
+    revision(&remote, Some(&two));
+    let rejected = acquire(selection.clone(), Some(&current))
+        .and_then(|(bad, _)| session.install_library_source("git-demo", Arc::new(bad)).map_err(|e| e.to_string()));
+    assert!(rejected.is_err());
+    git(&remote, &["update-ref", "refs/heads/stable", &one], "");
+    assert!(acquire(selection.clone(), Some(&current)).is_err());
+    let stop = AtomicBool::new(false);
+    assert!(
+        fetch(&cache, selection.clone(), Some(&current), &stop, |stage| if stage.starts_with("Fetching") {
+            stop.store(true, std::sync::atomic::Ordering::Relaxed)
+        })
+        .unwrap_err()
+        .contains("cancelled")
+    );
+    fs::remove_dir_all(&remote).unwrap();
+    assert!(acquire(selection.clone(), Some(&current)).is_err());
+    assert_eq!(current.reopen(&cache).unwrap().items().len(), 4);
+    assert!(Arc::ptr_eq(&pinned, &session.snapshot().unwrap()));
+    assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
+    assert_eq!(session.libraries().search("Second resistor", Some(Kind::Part)).len(), 1);
+    pcbcraft_storage::library::git::prune(&cache, &[release.clone(), current.clone()], &cancel);
+    initial.reopen(&cache).unwrap(); // The tag still shares this digest.
+    pcbcraft_storage::library::git::prune(&cache, std::slice::from_ref(&current), &cancel);
+    assert!(initial.reopen(&cache).is_err());
+    current.reopen(&cache).unwrap();
+    let edited = cache.join(serde_json::to_value(&current).unwrap()["digest"].as_str().unwrap());
+    fs::write(&edited, "local edit").unwrap();
+    assert!(acquire(selection.clone(), Some(&current)).unwrap_err().contains("local edits"));
+    assert_eq!(fs::read_to_string(edited).unwrap(), "local edit");
+    assert!(Selection { origin: "https://user@example.invalid/repo".into(), ..selection.clone() }.validate().is_err());
+    assert!(Selection { reference: "HEAD".into(), ..selection }.validate().is_err());
+}
+
+#[test]
+fn moved_git_records_keep_their_identity_across_folders_and_restart() {
+    let root = tempfile::tempdir().unwrap();
+    let remote = root.path().join("upstream");
+    let cache = root.path().join("snapshots");
+    fs::create_dir(&remote).unwrap();
+    git(&remote, &["init", "--quiet", "--template="], "");
+    for folder in ["a", "b"] {
+        let path = remote.join("native").join(folder);
+        fs::create_dir_all(path.join("symbols")).unwrap();
+        fs::create_dir_all(path.join("lifecycle-assertions")).unwrap();
+        fs::write(path.join("library.json"), include_str!("../../../../../examples/native-parts/library.json")).unwrap();
+    }
+    let symbol = include_str!("../../../../../examples/native-parts/symbols/resistor.json");
+    let assertion = json!({
+        "format":"pcbcraft-lifecycle-assertion/1", "address":{"library":"parts-demo","id":"assessment","revision":1},
+        "target":{"library":"parts-demo","kind":"symbol","id":"resistor","revision":1},
+        "scheme":{"library":"parts-demo","id":"review","revision":1},
+        "state":"draft","reason":"Awaiting review","provenance":{"publisher":"Demo"}
+    })
+    .to_string();
+    let a = remote.join("native/a");
+    let b = remote.join("native/b");
+    let item = "symbols/resistor.json";
+    let assessment = "lifecycle-assertions/assessment.json";
+    fs::write(a.join(item), symbol).unwrap();
+    fs::write(a.join(assessment), &assertion).unwrap();
+    let one = revision(&remote, None);
+    let acquire = |folder: &str, last| {
+        let selection =
+            Selection { origin: remote.to_str().unwrap().into(), reference: "refs/heads/stable".into(), folder: format!("native/{folder}") };
+        fetch(&cache, selection, last, &AtomicBool::new(false), |_| {}).unwrap()
+    };
+    let (first, original) = acquire("a", None);
+    let (empty, prior) = acquire("b", None);
+    let mut live = PcbApp::default();
+    live.session.install_library_source("a", Arc::new(first)).unwrap();
+    live.session.install_library_source("b", Arc::new(empty)).unwrap();
+    fs::remove_file(a.join(item)).unwrap();
+    fs::remove_file(a.join(assessment)).unwrap();
+    fs::write(b.join(item), symbol.replace("Resistor", "Changed resistor")).unwrap();
+    fs::write(b.join(assessment), &assertion).unwrap();
+    let two = revision(&remote, Some(&one));
+    let (removed, refreshed) = acquire("a", Some(&original));
+    live.session.install_library_source("a", Arc::new(removed)).unwrap();
+    let changed_item = acquire("b", Some(&prior));
+    fs::write(b.join(item), symbol).unwrap();
+    fs::write(b.join(assessment), assertion.replace("Awaiting review", "Changed reason")).unwrap();
+    let three = revision(&remote, Some(&two));
+    let changed_assertion = acquire("b", Some(&prior));
+    fs::write(b.join(assessment), assertion).unwrap();
+    revision(&remote, Some(&three));
+    let unchanged = acquire("b", Some(&prior));
+    fs::remove_dir_all(&remote).unwrap();
+    let mut offline = PcbApp::default();
+    offline.session.install_library_source("a", Arc::new(refreshed.reopen(&cache).unwrap())).unwrap();
+    offline.session.install_library_source("b", Arc::new(prior.reopen(&cache).unwrap())).unwrap();
+    let ctx = egui::Context::default();
+    for app in [&mut live, &mut offline] {
+        assert_eq!(app.session.libraries().highest_revision("parts-demo", Kind::Symbol, "resistor"), 1);
+        let manager = &mut app.library_sources;
+        manager.registered.push(Registration {
+            source: "b".into(),
+            path: format!("git-snapshot:{}", serde_json::to_string(&prior).unwrap()),
+            name: "Demo".into(),
+            writable: false,
+        });
+        let before = manager.storage_text();
+        let generation = app.session.libraries().generation();
+        for (source, snapshot) in [&changed_item, &changed_assertion, &unchanged] {
+            let (send, receive) = mpsc::channel();
+            manager.git.active = Some(Arc::default());
+            manager.statuses.insert("b".into(), "Fetching".into());
+            manager.job = Some(Job {
+                generation,
+                installing: false,
+                source: "b".into(),
+                previous_status: Some("Available".into()),
+                receive,
+                picked: None,
+                empty: None,
+            });
+            let path = format!("git-snapshot:{}", serde_json::to_string(snapshot).unwrap());
+            send.send(Ok(Some((Arc::new(source.clone()), Some(path.clone()), false)))).unwrap();
+            manager.poll(&mut app.session, &ctx);
+            let found = app.session.libraries().latest_symbol("parts-demo", "resistor");
+            if snapshot.commit == unchanged.1.commit {
+                assert!(found.is_some());
+                assert_eq!(manager.registered[0].path, path);
+            } else {
+                assert!(manager.statuses["b"].contains("Conflicting Git revision history"));
+                assert!(found.is_none());
+                assert_eq!(app.session.libraries().generation(), generation);
+                assert_eq!(manager.storage_text(), before);
+            }
+        }
+    }
+}
+
+#[test]
+fn offline_restore_resolves_mutually_dependent_registrations() {
+    check_provider_refresh(false);
+}
+
+#[test]
+fn git_refresh_preserves_folder_consumers_live_and_offline() {
+    check_provider_refresh(true);
+}
+
+fn check_provider_refresh(folder_consumer: bool) {
+    let root = tempfile::tempdir().unwrap();
+    let remote = root.path().join("upstream");
+    let cache = root.path().join("snapshots");
+    fs::create_dir(&remote).unwrap();
+    git(&remote, &["init", "--quiet", "--template="], "");
+    for (path, text) in [
+        ("provider/library.json", include_str!("../../../../../examples/native-parts/library.json")),
+        ("provider/symbols/resistor.json", include_str!("../../../../../examples/native-parts/symbols/resistor.json")),
+        ("dependent/library.json", include_str!("../../../../../examples/native-parts/library.json")),
+        ("dependent/footprints/resistor-0603.json", include_str!("../../../../../examples/native-parts/footprints/resistor-0603.json")),
+        ("dependent/categories/resistor.json", include_str!("../../../../../examples/native-parts/categories/resistor.json")),
+        ("dependent/parts/resistor.json", include_str!("../../../../../examples/native-parts/parts/resistor.json")),
+    ] {
+        let path = remote.join("native").join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    let one = revision(&remote, None);
+    let acquire = |name: &str, last| {
+        let selection =
+            Selection { origin: remote.to_str().unwrap().into(), reference: "refs/heads/stable".into(), folder: format!("native/{name}") };
+        fetch(&cache, selection, last, &AtomicBool::new(false), |_| {}).unwrap().1
+    };
+    let provider = acquire("provider", None);
+    let (dependent, locator) = if folder_consumer {
+        let folder = root.path().join("dependent");
+        fs::rename(remote.join("native/dependent"), &folder).unwrap();
+        (pcbcraft_storage::library::load(&folder).unwrap(), folder.to_str().unwrap().to_owned())
+    } else {
+        let snapshot = acquire("dependent", None);
+        (snapshot.reopen(&cache).unwrap(), format!("git-snapshot:{}", serde_json::to_string(&snapshot).unwrap()))
+    };
+    let mut live = PcbApp::default();
+    live.session.install_library_source("provider", Arc::new(provider.reopen(&cache).unwrap())).unwrap();
+    live.session.install_library_source("dependent", Arc::new(dependent)).unwrap();
+    let mut part: serde_json::Value = serde_json::from_str(include_str!("../../../../../examples/native-parts/parts/resistor.json")).unwrap();
+    part["id"] = json!("additional");
+    part["name"] = json!("Additional resistor");
+    let parts = remote.join("native/provider/parts");
+    fs::create_dir_all(&parts).unwrap();
+    fs::write(parts.join("additional.json"), part.to_string()).unwrap();
+    let two = revision(&remote, Some(&one));
+    let refreshed = acquire("provider", Some(&provider));
+    live.session.install_library_source("provider", Arc::new(refreshed.reopen(&cache).unwrap())).unwrap();
+    let mut manager = Sources::default();
+    let provider_path = format!("git-snapshot:{}", serde_json::to_string(&refreshed).unwrap());
+    for (name, path) in [("dependent", locator), ("provider", provider_path)] {
+        manager.registered.push(Registration { source: name.into(), path, name: name.into(), writable: false });
+    }
+    live.run("project.new", &json!({"create_board":true}));
+    let reference = json!({"library":"parts-demo","definition":"resistor","definition_revision":1});
+    let resolved = live.session.execute("library.resolve_part", &reference).unwrap();
+    live.session
+        .apply(
+            "schematic.place_part",
+            &json!({"library":"parts-demo","definition":"resistor","definition_revision":1,"definition_digest":resolved["digest"],
+                "x_nm":0,"y_nm":0,"expected_revision":live.session.revision()}),
+        )
+        .unwrap();
+    let saved = encode_documents(live.session.snapshot().unwrap()).unwrap();
+    let local: serde_json::Value = serde_json::from_slice(&saved["library/project-items.json"]).unwrap();
+    let pins = local["git_pins"].as_array().unwrap();
+    if folder_consumer {
+        assert_eq!(pins.len(), 1);
+        assert_eq!(pins[0]["repository"]["commit"], two);
+    } else {
+        assert!(pins.len() >= 3);
+    }
+    let before = manager.storage_text();
+    let generation = live.session.libraries().generation();
+    // A manifest alone is valid, but publishing it would strand the dependent part.
+    fs::remove_file(parts.join("additional.json")).unwrap();
+    fs::remove_file(remote.join("native/provider/symbols/resistor.json")).unwrap();
+    revision(&remote, Some(&two));
+    let removed = acquire("provider", Some(&refreshed));
+    let path = format!("git-snapshot:{}", serde_json::to_string(&removed).unwrap());
+    let (send, receive) = mpsc::channel();
+    manager.git.active = Some(Arc::default());
+    manager.statuses.insert("provider".into(), "Fetching".into());
+    manager.job = Some(Job {
+        generation,
+        installing: false,
+        source: "provider".into(),
+        previous_status: Some("Available".into()),
+        receive,
+        picked: None,
+        empty: None,
+    });
+    send.send(Ok(Some((Arc::new(removed.reopen(&cache).unwrap()), Some(path), false)))).unwrap();
+    let ctx = egui::Context::default();
+    manager.poll(&mut live.session, &ctx);
+    assert!(manager.can_add());
+    assert_ne!(manager.statuses["provider"], "Available");
+    assert_eq!(manager.storage_text(), before);
+    assert_eq!(live.session.libraries().generation(), generation);
+    assert_eq!(live.session.execute("library.resolve_part", &reference).unwrap(), resolved);
+    let after = encode_documents(live.session.snapshot().unwrap()).unwrap();
+    assert_eq!(after["library/project-items.json"], saved["library/project-items.json"]);
+    fs::remove_dir_all(remote).unwrap();
+    if !folder_consumer {
+        let mut late = Sources::restore(Some(manager.storage_text()));
+        late.git.test_cache = Some(cache.clone());
+        late.pending.retain(|r| r.source == "dependent");
+        let mut offline = PcbApp::default();
+        let start = std::time::Instant::now();
+        while late.job.is_some() || !late.pending.is_empty() {
+            assert!(start.elapsed().as_secs() < 10);
+            late.poll(&mut offline.session, &ctx);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(late.deferred.contains_key("dependent"));
+        offline.session.install_library_source("provider", Arc::new(provider.reopen(&cache).unwrap())).unwrap();
+        late.poll(&mut offline.session, &ctx);
+        assert!(late.deferred.is_empty());
+        assert_eq!(late.statuses["dependent"], "Available");
+        assert_eq!(offline.session.execute("library.resolve_part", &reference).unwrap(), resolved);
+    }
+    let mut manager = Sources::restore(Some(manager.storage_text()));
+    manager.git.test_cache = Some(cache);
+    let mut app = PcbApp::default();
+    let start = std::time::Instant::now();
+    while manager.job.is_some() || !manager.pending.is_empty() {
+        assert!(start.elapsed().as_secs() < 10);
+        manager.poll(&mut app.session, &ctx);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert_eq!(manager.statuses["dependent"], "Available");
+    assert_eq!(manager.statuses["provider"], "Available");
+    assert_eq!(app.session.execute("library.resolve_part", &reference).unwrap(), resolved);
+    assert_eq!(app.session.libraries().search("Additional resistor", Some(Kind::Part)).len(), 1);
+    assert_eq!(app.session.libraries().search("Generic resistor", Some(Kind::Part)).len(), 1);
+}
+
+#[test]
+fn standalone_git_symbol_keeps_its_category_across_refresh_and_offline_reopen() {
+    for split in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let remote = root.path().join("upstream");
+        let cache = root.path().join("snapshots");
+        fs::create_dir(&remote).unwrap();
+        git(&remote, &["init", "--quiet", "--template="], "");
+        let symbols = if split { "symbols" } else { "provider" };
+        for (folder, path, text) in [
+            (symbols, "library.json", include_str!("../../../../../examples/native-parts/library.json")),
+            (symbols, "symbols/resistor.json", include_str!("../../../../../examples/native-parts/symbols/resistor.json")),
+            ("provider", "library.json", include_str!("../../../../../examples/native-parts/library.json")),
+            ("provider", "categories/resistor.json", include_str!("../../../../../examples/native-parts/categories/resistor.json")),
+        ] {
+            let path = remote.join("native").join(folder).join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        let one = revision(&remote, None);
+        let acquire = |name: &str, last| {
+            let selection =
+                Selection { origin: remote.to_str().unwrap().into(), reference: "refs/heads/stable".into(), folder: format!("native/{name}") };
+            fetch(&cache, selection, last, &AtomicBool::new(false), |_| {}).unwrap()
+        };
+        let mut app = PcbApp::default();
+        let mut manager = Sources::default();
+        let mut install = |name: &str| {
+            let (source, snapshot) = acquire(name, None);
+            app.session.install_library_source(name, Arc::new(source)).unwrap();
+            let path = format!("git-snapshot:{}", serde_json::to_string(&snapshot).unwrap());
+            manager.registered.push(Registration { source: name.into(), path, name: name.into(), writable: false });
+            snapshot
+        };
+        if split {
+            install(symbols);
+        }
+        let provider = install("provider");
+        app.run("project.new", &json!({}));
+        let symbol = app.session.libraries().symbol("parts-demo", "resistor", 1).unwrap();
+        let digest = sources::symbol_digest(&symbol).unwrap();
+        if split {
+            let mut mixed = PcbApp::default();
+            mixed.run("project.new", &json!({}));
+            mixed.session.install_library_source("symbols", Arc::new(acquire(symbols, None).0)).unwrap();
+            let folder = pcbcraft_storage::library::load(&remote.join("native/provider")).unwrap();
+            mixed.session.install_library_source("folder", Arc::new(folder)).unwrap();
+            mixed
+                .session
+                .apply(
+                    "schematic.place_symbol",
+                    &json!({"library":"parts-demo","definition":"resistor","definition_revision":1,
+                "definition_digest":digest,"x_nm":0,"y_nm":0,"expected_revision":mixed.session.revision()}),
+                )
+                .unwrap();
+            let docs = encode_documents(mixed.session.snapshot().unwrap()).unwrap();
+            let local: serde_json::Value = serde_json::from_slice(&docs["library/project-items.json"]).unwrap();
+            assert_eq!(local["git_pins"].as_array().unwrap().len(), 1);
+            assert_eq!(local["symbol_categories"].as_array().unwrap().len(), 1);
+            assert_eq!(encode_documents(decode_documents(&docs).unwrap()).unwrap(), docs);
+        }
+        app.session
+            .apply(
+                "schematic.place_symbol",
+                &json!({"library":"parts-demo","definition":"resistor","definition_revision":1,
+            "definition_digest":digest,"x_nm":0,"y_nm":0,"expected_revision":app.session.revision()}),
+            )
+            .unwrap();
+        let saved = encode_documents(app.session.snapshot().unwrap()).unwrap();
+        let mut local: serde_json::Value = serde_json::from_slice(&saved["library/project-items.json"]).unwrap();
+        let pins = local["git_pins"].as_array().unwrap();
+        assert_eq!(pins.len(), 2);
+        for (path, folder) in [("symbols/resistor.json", symbols), ("categories/resistor.json", "provider")] {
+            let pin = pins.iter().find(|pin| pin["path"] == path).unwrap();
+            assert_eq!(pin["repository"]["folder"], format!("native/{folder}"));
+            assert_eq!(pin["repository"]["origin"], remote.to_str().unwrap());
+            assert_eq!(pin["repository"]["commit"], one);
+        }
+        local["symbol_categories"][0]["name"] = json!("Altered");
+        let mut bad = saved.clone();
+        bad.insert("library/project-items.json".into(), serde_json::to_vec(&local).unwrap());
+        assert!(decode_documents(&bad).is_err());
+        let before = manager.storage_text();
+        let generation = app.session.libraries().generation();
+        fs::remove_file(remote.join("native/provider/categories/resistor.json")).unwrap();
+        revision(&remote, Some(&one));
+        let (removed, snapshot) = acquire("provider", Some(&provider));
+        let path = format!("git-snapshot:{}", serde_json::to_string(&snapshot).unwrap());
+        let (send, receive) = mpsc::channel();
+        manager.git.active = Some(Arc::default());
+        manager.job = Some(Job {
+            generation,
+            installing: false,
+            source: "provider".into(),
+            previous_status: Some("Available".into()),
+            receive,
+            picked: None,
+            empty: None,
+        });
+        send.send(Ok(Some((Arc::new(removed), Some(path), false)))).unwrap();
+        let ctx = egui::Context::default();
+        manager.poll(&mut app.session, &ctx);
+        assert!(manager.can_add());
+        assert_eq!(manager.storage_text(), before);
+        assert_eq!(app.session.libraries().generation(), generation);
+        let binding = symbol.category.as_ref().unwrap();
+        let category = app.session.libraries().category(&binding.definition).unwrap();
+        binding.validate_category(&category).unwrap();
+        fs::remove_dir_all(remote).unwrap();
+        assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
+        let mut manager = Sources::restore(Some(before));
+        manager.git.test_cache = Some(cache);
+        let mut offline = PcbApp::default();
+        let start = std::time::Instant::now();
+        while manager.job.is_some() || !manager.pending.is_empty() {
+            assert!(start.elapsed().as_secs() < 10);
+            manager.poll(&mut offline.session, &ctx);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(offline.session.libraries().category(&binding.definition).unwrap(), category);
+        assert_eq!(offline.session.libraries().symbol("parts-demo", "resistor", 1).unwrap(), symbol);
+    }
+}
+
+#[test]
+fn git_inspection_retains_only_latest_unregistered_failure() {
+    let mut app = PcbApp::default();
+    let manager = &mut app.library_sources;
+    let ctx = egui::Context::default();
+    manager.registered.push(Registration { source: "saved".into(), path: "git-snapshot:old".into(), name: "Demo".into(), writable: false });
+    manager.statuses.insert("saved".into(), "Available".into());
+    manager.statuses.insert("folder".into(), "Unrelated".into());
+    for n in 0..64 {
+        let source = manager.next_source(&app.session);
+        let (send, receive) = mpsc::channel();
+        manager.git.active = Some(Arc::default());
+        manager.statuses.insert(source.clone(), "Fetching".into());
+        manager.job = Some(Job {
+            generation: app.session.libraries().generation(),
+            installing: false,
+            source: source.clone(),
+            previous_status: None,
+            receive,
+            picked: None,
+            empty: None,
+        });
+        if n % 2 == 0 {
+            send.send(Err("x".repeat(2048))).unwrap();
+        }
+        drop(send);
+        manager.poll(&mut app.session, &ctx);
+        let inspection = manager.git_status();
+        assert_eq!(inspection["sources"].as_object().unwrap().len(), 2);
+        assert_eq!(inspection["sources"]["saved"], "Available");
+        assert!(inspection["sources"][&source].as_str().unwrap().len() <= 512);
+        assert_eq!(manager.statuses.len(), 3);
+    }
+}
+
+/// The last good catalog survives a transport error and cancellation after the
+/// worker has sent a replacement but before the UI has polled the result.
+#[test]
+fn git_worker_preserves_registration_on_auth_error_and_late_cancel() {
+    let mut app = PcbApp::default();
+    let ctx = egui::Context::default();
+    let original = Arc::new(NativeSource::load(&documents()).unwrap());
+    app.session.install_library_source("git-demo", original.clone()).unwrap();
+    app.library_sources.registered.push(Registration {
+        source: "git-demo".into(),
+        path: "git-snapshot:old".into(),
+        name: "Workshop".into(),
+        writable: false,
+    });
+    let before = app.library_sources.storage_text();
+    let generation = app.session.libraries().generation();
+    for late_cancel in [false, true] {
+        let (send, receive) = mpsc::channel();
+        let manager = &mut app.library_sources;
+        manager.git.active = Some(Arc::default());
+        manager.statuses.insert("git-demo".into(), "Fetching".into());
+        manager.job = Some(Job {
+            generation,
+            installing: false,
+            source: "git-demo".into(),
+            previous_status: Some("Available".into()),
+            receive,
+            picked: None,
+            empty: None,
+        });
+        if late_cancel {
+            send.send(Ok(Some((original.clone(), Some("git-snapshot:new".into()), false)))).unwrap();
+            manager.cancel_git().unwrap();
+        } else {
+            send.send(Err("Git authentication failed".into())).unwrap();
+        }
+        manager.poll(&mut app.session, &ctx);
+        assert_eq!(manager.storage_text(), before);
+        assert_eq!(app.session.libraries().generation(), generation);
+        assert_eq!(app.session.libraries().search("Workshop", Some(Kind::Symbol)).len(), 1);
+        assert!(manager.can_add());
+    }
+}

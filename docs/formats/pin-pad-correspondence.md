@@ -80,3 +80,15 @@ pad or an unassigned terminal. It never invents a counterpart or substitutes an
 owner selection. These results grant no edit authority. Full repeated-instance
 and multiboard workflows remain outside this slice; existing explicit ownership
 is validated without introducing another connectivity graph.
+
+## Whole-net correspondence
+
+Whole-net cross-probing uses `BoardView::net_counterparts` to compare the current
+schematic groups with the board’s accepted terminal membership. It matches by
+component and terminal identity, so equal display names stay distinct and a
+name-only change can still resolve. A schematic split or merge reports a pending
+board update until the changed membership is accepted. An isolated pad-only
+group has no schematic counterpart.
+
+The returned group indices belong to the captured snapshot. [Whole-net highlighting](../editor-guide.md)
+and the live MCP command `view.highlight_net` share this resolver.

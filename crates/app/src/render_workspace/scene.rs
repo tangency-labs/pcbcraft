@@ -21,6 +21,7 @@ pub(super) enum Material {
     Mask,
     MaskOverCopper,
     Silkscreen,
+    Component,
 }
 
 /// Copper is listed in stack order, followed by the board's authored exterior artwork layers.
@@ -38,13 +39,14 @@ pub(super) fn layer_bit(index: usize) -> u128 {
 }
 
 impl Material {
-    pub(super) const ALL: [Self; 5] = [Self::Substrate, Self::Copper, Self::Mask, Self::MaskOverCopper, Self::Silkscreen];
+    pub(super) const ALL: [Self; 6] = [Self::Substrate, Self::Copper, Self::Mask, Self::MaskOverCopper, Self::Silkscreen, Self::Component];
     /// Preview colors in sRGB, shared with the material's base color in the ray tracer.
     pub(super) fn rgba(self) -> [u8; 4] {
         match self {
             Self::Substrate => [152, 117, 75, 255],
             Self::Mask => pcbcraft_chrome::board::SOLDER_MASK_GREEN.to_array(),
             Self::MaskOverCopper => mask_copper_tint(Self::Mask.rgba()),
+            Self::Component => [93, 101, 115, 255],
             Self::Silkscreen => [234, 235, 224, 255],
             Self::Copper => [226, 159, 78, 255],
         }
@@ -94,6 +96,18 @@ pub(super) struct Selection<'a> {
     pub(super) artwork_only: bool,
 }
 
+/// Display detail shared by the substrate and authored surface tessellation.
+#[derive(Clone, Copy)]
+pub(super) struct Detail {
+    pub(super) chord_nm: i64,
+    pub(super) footprint_references: bool,
+    pub(super) board_silkscreen: bool,
+}
+
+impl Detail {
+    pub(super) const STANDARD: Self = Self { chord_nm: super::copper::CHORD_NM, footprint_references: true, board_silkscreen: true };
+}
+
 /// Visit the full board or selected copper layers in millimeters relative to the board center.
 /// Downstream renderers see the same clipping, outward normals and board camera frame.
 pub(super) fn visit(
@@ -101,6 +115,20 @@ pub(super) fn visit(
     board: BoardView<'_>,
     thickness_nm: i64,
     copper_offset_mm: f64,
+    selection: Selection<'_>,
+    emit: impl FnMut(Material, Option<Uuid>, [Vec3; 3], [Vec3; 3]),
+) -> Result<Bounds, String> {
+    visit_with_detail(mesh, board, thickness_nm, copper_offset_mm, Detail::STANDARD, selection, emit)
+}
+
+/// Visit board surfaces at a caller's display tolerance. The substrate mesh must have been
+/// generated with the same chord tolerance so that plated walls are identified correctly.
+pub(super) fn visit_with_detail(
+    mesh: &BoardMesh,
+    board: BoardView<'_>,
+    thickness_nm: i64,
+    copper_offset_mm: f64,
+    detail: Detail,
     selection: Selection<'_>,
     mut emit: impl FnMut(Material, Option<Uuid>, [Vec3; 3], [Vec3; 3]),
 ) -> Result<Bounds, String> {
@@ -135,7 +163,7 @@ pub(super) fn visit(
         let front = face_visible(Side::Front);
         let back = face_visible(Side::Back);
         for &triangle in &mesh.triangles {
-            let drill = plated.as_ref().and_then(|plated| plated.barrel_center(triangle.map(|i| mesh.positions_nm[i as usize])));
+            let drill = plated.as_ref().and_then(|plated| plated.barrel_center(triangle.map(|i| mesh.positions_nm[i as usize]), detail.chord_nm));
             if drill.is_some() || visibility.substrate {
                 let mut points = triangle.map(|i| positions[i as usize]);
                 let material = if drill.is_some() {
@@ -158,7 +186,7 @@ pub(super) fn visit(
         }
     }
     if !artwork_only && (visibility.tracks || visibility.smd || visibility.through_hole || visibility.vias) {
-        super::copper::visit(board, thickness_nm, copper_offset_mm, visible_layers, visibility, |layer, points| {
+        super::copper::visit(board, thickness_nm, copper_offset_mm, detail.chord_nm, visible_layers, visibility, |layer, points| {
             append(Material::Copper, layer, points, None)
         })
         .map_err(|err| err.to_string())?;
@@ -168,8 +196,10 @@ pub(super) fn visit(
             append(Material::Copper, Some(layer), points, None)
         })?;
     }
-    super::surfaces::visit(board, thickness_nm, copper_offset_mm, selection, |material, layer, points| append(material, Some(layer), points, None))
-        .map_err(|err| err.to_string())?;
+    super::surfaces::visit(board, thickness_nm, copper_offset_mm, detail, selection, |material, layer, points| {
+        append(material, Some(layer), points, None)
+    })
+    .map_err(|err| err.to_string())?;
     Ok(Bounds { min: bounds.min - center, max: bounds.max - center })
 }
 
@@ -193,7 +223,7 @@ impl PlatedDrills {
 
     /// Identify a round plated wall on the existing mesh so its copper finish shares the
     /// substrate's exact render edge. A radial midpoint check rejects unrelated outline chords.
-    fn barrel_center(&self, points: [[i64; 3]; 3]) -> Option<[i64; 2]> {
+    fn barrel_center(&self, points: [[i64; 3]; 3], chord_nm: i64) -> Option<[i64; 2]> {
         const ROUNDING_NM: i64 = 4;
         let [[x, y, z], b, c] = points;
         if b[2] == z && c[2] == z {
@@ -204,9 +234,8 @@ impl PlatedDrills {
             let radius = diameter as f64 * 0.5;
             let distance = |px: f64, py: f64| (px - cx as f64).hypot(py - cy as f64);
             let on_rim = |[px, py, _]: [i64; 3]| (distance(px as f64, py as f64) - radius).abs() <= ROUNDING_NM as f64;
-            let within_chord = |[px, py, _]: [i64; 3]| {
-                (distance((x + px) as f64 * 0.5, (y + py) as f64 * 0.5) - radius).abs() <= (super::copper::CHORD_NM + ROUNDING_NM) as f64
-            };
+            let within_chord =
+                |[px, py, _]: [i64; 3]| (distance((x + px) as f64 * 0.5, (y + py) as f64 * 0.5) - radius).abs() <= (chord_nm + ROUNDING_NM) as f64;
             (points.into_iter().all(on_rim) && within_chord(b) && within_chord(c)).then_some([cx, cy])
         })
     }

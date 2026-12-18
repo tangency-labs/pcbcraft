@@ -30,9 +30,44 @@ other copper or need a curved track representation.
 The native board stores intent in the [current board format](../formats/native-project-storage.md#current-board-records).
 PCB rendering, routing, connectivity, board DRC, and fabrication do not consume
 these polygons yet and refuse boards with active intents rather than omitting them.
-Other board edits are blocked while intents exist; remove the intents before
-editing their sources. Automatic regeneration, clearance-based resizing, curved
-edges and other attachment types are not implemented.
+Clearance-based resizing, curved edges and other attachment types are not implemented.
+
+## Editing tracks and vias
+
+The shared track and via edit commands regenerate straight-via teardrops
+against the proposed board before committing in the native engine. Browser
+copper edits refuse boards with active intents before preparing an edit;
+regeneration is not yet available in the browser. `pcb.unroute_connection` and
+`pcb.merge_tracks` refuse boards with active intents in both preview and apply.
+Unroute does not regenerate teardrops, and a merge could absorb a track named
+by an intent without reporting the loss in preview. To move a centered via and
+keep its taper, move the attached track and via together with `pcb.move_tracks`.
+Deleting either source or breaking the centered attachment removes the intent;
+an attachment whose requested taper no longer fits also loses its intent.
+Undo restores the copper edit and any removed intents in one step.
+
+Copper preparation checks surviving polygons against the new copper and
+outline using the same rules as an addition. The native worker builds a
+private per-layer and spanning spatial index in batches. Each taper queries
+the base copper and previously approved tapers, in intent ID order, without
+rescanning the entire list of earlier tapers. Crowded queries can yield
+between groups of spatial visits and clearance decisions. The worker collects
+local via net assignments in batches and resolves each distinct target once for
+rule setup. To prepare outline containment, it indexes closed path edges and
+groups paths whose edges actually meet; open paths contribute clearance edges
+but do not change containment. Both setup and the final outline check can yield:
+the worker steps through anchor containment and blocking edges before accepting
+a taper. Inside a cutout it reports the innermost enclosing component, breaking
+drawing ties by ID just as when adding a taper. If a surviving taper fails, the edit is refused with the intent, obstacle and rule. Publication
+adopts the checked candidate only if its source snapshot still matches.
+Canceling before publication discards both the candidate copper and any pruned
+intents.
+
+On boards with active intents, additions need explicit track width and, for
+any new vias, explicit diameter and drill. A via with an explicit net target
+can still use that target's defaults without a copper-contact lookup. Other
+contact-based defaults and board edits that cannot account for teardrops
+remain unavailable until the intents are removed.
 
 ## Add and remove preview
 

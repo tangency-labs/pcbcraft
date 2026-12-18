@@ -460,7 +460,7 @@ fn pin_remap_live_reply_preflight_matches_actual_inspection_bytes() {
         Some(craft_control::Frame::Oversized)
     ));
     live(&mut app, id, 0, "cancel", review["token"].clone()).unwrap();
-    let reason = live(&mut app, id, 0, "preview", pins).unwrap_err();
+    let reason = live(&mut app, id, 0, "preview", pins).map(|_| ()).expect_err("an oversized preview must be refused");
     assert_eq!(reason.code(), ErrorCode::Unavailable.as_str());
     assert!(reason.message().contains("review cannot be captured") && reason.message().contains("reply byte limit"), "{reason}");
     assert!(matches!(app.dialog, Dialog::None));
@@ -519,7 +519,8 @@ fn pin_remap_live_dispatch_shapes_acknowledgement_and_modal_refusal() {
     let error = pcbcraft_mcp::live::call_editor(&mut crate::live_control::LiveEditor { app:&mut app, ctx:&ctx },
         &json!({"method":"engine.execute","params":{"command":"project.rename","params":{"name":"Not committed","expected_revision":project_revision}}})).unwrap_err();
     assert_eq!(error.code(), ErrorCode::Unavailable.as_str());
-    assert!(error.message().contains("Finish the current dialog") && error.message().contains("project.rename"), "{error}");
+    assert!(error.message().contains("Remap symbol pins dialog is open") && error.message().contains("project.rename"), "{error}");
+    assert_eq!(error.details()["dialog"]["kind"], "library_pin_remap", "{error:?}");
     live(&mut app, id, 0, "cancel", inspected["library_editors"]["pin_remap"]["token"].clone()).unwrap();
     assert_eq!(app.library_editors.inspect(), editors);
     assert_eq!(app.session.inspect(), before);
