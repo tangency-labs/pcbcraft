@@ -666,8 +666,17 @@ fn placement_columns_preview_edge_counts_overrides_and_escaping() {
         }
     }
 
-    // Custom titles needing RFC 4180 quoting and CWE-1236 formula guard match byte for byte in preview and written file.
     let mut s = placed_resistors_fixture(6);
+    let before = crate::persistence::encode_documents(s.snapshot().unwrap()).unwrap();
+    let entry: Value = serde_json::from_slice(&before["project.json"]).unwrap();
+    assert_eq!(entry["format"], "pcbcraft-project/68");
+    for dry_run in [true, false] {
+        let params = json!({"placement_columns":[{"field":"reference","title":"Ref"}],"dry_run":dry_run});
+        s.execute(super::EXPORT_ASSEMBLY, &params).unwrap();
+        assert_eq!(crate::persistence::encode_documents(s.snapshot().unwrap()).unwrap(), before);
+    }
+
+    // Custom titles needing RFC 4180 quoting and CWE-1236 formula guard match byte for byte in preview and written file.
     let recipe_id = "00000000-0000-0000-0000-000000001273";
     save_jlc_recipe(&mut s, recipe_id);
     let tricky = json!([

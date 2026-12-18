@@ -150,6 +150,12 @@ fn present_placement_columns<'de, D: de::Deserializer<'de>>(deserializer: D) -> 
     Vec::<Keyed<PlacementColumn>>::deserialize(deserializer).map(|columns| Some(columns.into_iter().map(|Keyed(column)| column).collect()))
 }
 
+/// Compare effective headers too: explicitly naming a standard title does not change the CSV.
+pub(crate) fn is_standard_layout(columns: &[PlacementColumn]) -> bool {
+    columns.iter().map(|column| column.field).eq(super::assembly::PlacementField::ALL)
+        && columns.iter().all(|column| column.header() == column.field.default_title())
+}
+
 /// The native recipe list, when present: an array of keyed recipe objects. Explicit null is refused.
 pub(crate) fn stored_recipes<'de, D: de::Deserializer<'de>>(deserializer: D) -> Result<Option<Vec<Recipe>>, D::Error> {
     Vec::<Keyed<Recipe>>::deserialize(deserializer).map(|recipes| Some(recipes.into_iter().map(|Keyed(recipe)| recipe).collect()))
@@ -265,9 +271,13 @@ pub(super) fn parse(value: &Value) -> Result<Option<Content>, String> {
             normalize_number(revision);
         }
     }
-    let content = serde_json::from_value::<Option<Keyed<Content>>>(value).map_err(|error| error.to_string())?.map(|Keyed(content)| content);
-    if let Some(content) = &content {
+    let mut content = serde_json::from_value::<Option<Keyed<Content>>>(value).map_err(|error| error.to_string())?.map(|Keyed(content)| content);
+    if let Some(content) = &mut content {
         content.validate()?;
+        // A command spelling out the standard CSV is a reset, not a new project format.
+        if content.placement_columns.as_deref().is_some_and(is_standard_layout) {
+            content.placement_columns = None;
+        }
     }
     Ok(content)
 }

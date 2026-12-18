@@ -131,10 +131,11 @@ has simulation source settings, `pcbcraft-project/72` while the
 [3D model storage](#3d-model-storage) setting is not all Link, `pcbcraft-project/73`
 when scalar electrical names contain the reserved `${` prefix, `pcbcraft-project/74`
 when a sheet has a saved Simulation setup, `pcbcraft-project/75` while a net class has
-[thermal settings](net-classes.md#class-thermal-settings), with every earlier record optional, or
+[thermal settings](net-classes.md#class-thermal-settings), with every earlier record optional,
 `pcbcraft-project/78` while the project shows
 [page references](../schematic/page-references.md), with the thermal settings optional too and a
-required `page_references` object holding `limit`, 1 to 20),
+required `page_references` object holding `limit`, 1 to 20, or `pcbcraft-project/79`
+while any output recipe stores custom placement columns, with page references optional),
 and `pcbcraft-sheet/10` for each schematic sheet (sheet/11, sheet/12 or sheet/14–sheet/20 for the
 sheets described under [current sheet records](#current-sheet-records)). A registered board uses
 `pcbcraft-board/59` for `board.json` unless its authored records require one of the
@@ -377,7 +378,7 @@ pinned model records, as one undo step through the same command in the editor
 and over MCP. **Link** (the default) saves only the record. **Embed** also saves
 the exact bytes once per hash as `assets/<sha256>.step`, so the project reopens
 offline with them. The project default and a mode for single models are saved in
-`project.json` under `pcbcraft-project/72`–`/76` or `/78`:
+`project.json` under `pcbcraft-project/72`–`/76` or `/78`–`/79`:
 
 ```json
 "model_storage": {"default":"embed","models":[{"library":"parts-demo","id":"resistor-tall","revision":1,"mode":"link"}]},
@@ -947,7 +948,12 @@ and positive `revision`. `placement_columns` may list 1–8 distinct placement
 fields (`reference`, `value`, `footprint`, `x_mm`, `y_mm`, `rotation_deg`,
 `side`, `component_id`) in authored order, each with an optional trimmed
 non-control `title` of 1–64 characters and distinct written CSV headers; omitted
-when default so existing recipes keep their bytes. Layer and profile references record intent, not a
+for the standard order and headers. Only `pcbcraft-project/79` accepts this field,
+and it requires at least one recipe with a custom layout. Setting the standard layout
+explicitly clears the field, just like omitting it from the recipe command. Resetting
+or removing the last custom layout restores the format required by the remaining data.
+A one-off export override never changes the project format.
+Layer and profile references record intent, not a
 resolved snapshot; changes to those records do not invalidate a native save.
 Unknown members and null values inside the record are refused.
 
@@ -1192,7 +1198,7 @@ so saving a project does not advance the format of an existing pinned footprint.
 
 | File | Format | Contents |
 |---|---|---|
-| `project.json` | `pcbcraft-project/68` (`/69` with assembly variants; `/70` with pinned 3D model records and optional assembly variants; `/71` with simulation source settings; `/72` with a [3D model storage](#3d-model-storage) setting; `/73` for scalar electrical names containing the reserved `${` prefix; `/74` with saved Simulation setups; `/75` with [class thermal settings](net-classes.md#class-thermal-settings); `/76` with [alternate part records](#alternate-part-records); `/78` with [page references](../schematic/page-references.md)) | Project UUID, name, numeric allocation watermark, board registration, ordered sheets and components, and optional authored records. Earlier project formats /5–/7, /9, /11–/17, /19–/24, /36, /39, /45, /47, /48, /51, /52, /56, /57 and /60–/63 remain readable. |
+| `project.json` | `pcbcraft-project/68` (`/69` with assembly variants; `/70` with pinned 3D model records and optional assembly variants; `/71` with simulation source settings; `/72` with a [3D model storage](#3d-model-storage) setting; `/73` for scalar electrical names containing the reserved `${` prefix; `/74` with saved Simulation setups; `/75` with [class thermal settings](net-classes.md#class-thermal-settings); `/76` with [alternate part records](#alternate-part-records); `/78` with [page references](../schematic/page-references.md); `/79` with custom recipe placement columns) | Project UUID, name, numeric allocation watermark, board registration, ordered sheets and components, and optional authored records. Earlier project formats /5–/7, /9, /11–/17, /19–/24, /36, /39, /45, /47, /48, /51, /52, /56, /57 and /60–/63 remain readable. |
 | `simulation.json` | `pcbcraft-project-simulation/1`, required with `pcbcraft-project/74` and with `/75`, `/76` or `/78` when its `simulation_setup` is `true` | Authored analysis settings, playback speed and probe placements keyed by sheet UUID. |
 | `variants/<variant-uuid>.json` | `pcbcraft-variant/1` or `/2` | One named assembly variant of the project: its fitted choices, and with `/2` its field overrides and substituted parts. See [assembly variants](#assembly-variants). |
 | `<layout_root>/boards/<folder>/instances.json` | `pcbcraft-instances/12` | Board UUID, one circuit use and one occurrence per sheet, optional net registry and either membership representation. See [board instance records](#board-instance-records). |

@@ -81,6 +81,8 @@ pub(crate) const ALTERNATES_PROJECT_FORMAT: &str = "pcbcraft-project/76";
 /// Project/76 with every one of its records optional, alternate parts included, plus the required
 /// `page_references` setting. Written only while page references are shown, so other projects keep their header.
 pub const PAGE_REFERENCE_PROJECT_FORMAT: &str = "pcbcraft-project/78";
+/// Project/78 with optional page references and at least one custom placement layout in an output recipe.
+pub const PLACEMENT_COLUMNS_PROJECT_FORMAT: &str = "pcbcraft-project/79";
 /// Project-relative file owned by an entry point with authored Simulation settings.
 pub const SIMULATION_SETUP_PATH: &str = "simulation.json";
 const SIMULATION_SETUP_FORMAT: &str = "pcbcraft-project-simulation/1";
@@ -423,12 +425,17 @@ pub fn project_owns_variants(entry: &[u8]) -> bool {
                     | CLASS_THERMAL_PROJECT_FORMAT
                     | ALTERNATES_PROJECT_FORMAT
                     | PAGE_REFERENCE_PROJECT_FORMAT
+                    | PLACEMENT_COLUMNS_PROJECT_FORMAT
             ) && header.assembly_variants.is_some())
     })
 }
 
+fn supports_setup_flag(format: &str) -> bool {
+    matches!(format, CLASS_THERMAL_PROJECT_FORMAT | ALTERNATES_PROJECT_FORMAT | PAGE_REFERENCE_PROJECT_FORMAT | PLACEMENT_COLUMNS_PROJECT_FORMAT)
+}
+
 /// Whether this entry point claims the Simulation setup member of its folder or archive:
-/// `pcbcraft-project/74` always does, and `/75`, `/76` and `/78` do when their `simulation_setup`
+/// `pcbcraft-project/74` always does, and later formats do when their `simulation_setup`
 /// field is true.
 pub fn project_owns_simulation_setup(entry: &[u8]) -> bool {
     #[derive(Deserialize)]
@@ -438,9 +445,7 @@ pub fn project_owns_simulation_setup(entry: &[u8]) -> bool {
         simulation_setup: Option<bool>,
     }
     serde_json::from_slice::<Header>(entry).is_ok_and(|header| {
-        header.format == SIMULATION_SETUP_PROJECT_FORMAT
-            || (matches!(header.format.as_str(), CLASS_THERMAL_PROJECT_FORMAT | ALTERNATES_PROJECT_FORMAT | PAGE_REFERENCE_PROJECT_FORMAT)
-                && header.simulation_setup == Some(true))
+        header.format == SIMULATION_SETUP_PROJECT_FORMAT || (supports_setup_flag(&header.format) && header.simulation_setup == Some(true))
     })
 }
 
@@ -466,11 +471,14 @@ struct EnvelopeNeeds {
     class_thermal: bool,
     alternates: bool,
     page_references: bool,
+    placement_columns: bool,
 }
 
 /// Select the oldest current envelope that represents all authored data.
 fn project_write_format_for(needs: &EnvelopeNeeds) -> &'static str {
-    if needs.page_references {
+    if needs.placement_columns {
+        PLACEMENT_COLUMNS_PROJECT_FORMAT
+    } else if needs.page_references {
         PAGE_REFERENCE_PROJECT_FORMAT
     } else if needs.alternates {
         ALTERNATES_PROJECT_FORMAT
@@ -503,6 +511,10 @@ fn has_variable_net_names(project: &Project) -> bool {
         })
 }
 
+fn has_placement_columns(project: &Project) -> bool {
+    project.output_recipes().iter().any(|recipe| recipe.content.placement_columns.is_some())
+}
+
 /// Select the entry-point writer generation for a snapshot.
 fn project_write_format(project: &Project) -> &'static str {
     project_write_format_for(&EnvelopeNeeds {
@@ -515,6 +527,7 @@ fn project_write_format(project: &Project) -> &'static str {
         class_thermal: project.net_classes.has_thermal(),
         alternates: project.components.values().any(|part| !part.alternates.is_empty()),
         page_references: project.page_reference_settings.is_some(),
+        placement_columns: has_placement_columns(project),
     })
 }
 
@@ -715,7 +728,8 @@ impl ProjectDocument {
             | SIMULATION_SETUP_PROJECT_FORMAT
             | CLASS_THERMAL_PROJECT_FORMAT
             | ALTERNATES_PROJECT_FORMAT
-            | PAGE_REFERENCE_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
+            | PAGE_REFERENCE_PROJECT_FORMAT
+            | PLACEMENT_COLUMNS_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
             OUTPUT_RECIPE_PROJECT_FORMAT => ASSEMBLY_PROFILE_PROJECT_FORMAT,
             RECIPE_LOCK_PROJECT_FORMAT => DESIGNATOR_LOCK_PROJECT_FORMAT,
             RECIPE_PIN_FUNCTION_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
@@ -1045,10 +1059,12 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     // with thermal settings; its `simulation_setup` field says whether the setup document exists.
     // Project/76 accepts every project/75 record, class thermal settings optional too, and requires
     // a component with alternate parts. Project/78 makes those optional as well and requires
-    // `page_references`.
-    let page_reference_format = project.format == PAGE_REFERENCE_PROJECT_FORMAT;
+    // `page_references`. Project/79 makes those optional and requires custom placement columns.
+    let placement_format = project.format == PLACEMENT_COLUMNS_PROJECT_FORMAT;
+    let page_reference_format = placement_format || project.format == PAGE_REFERENCE_PROJECT_FORMAT;
     let page_references = match (page_reference_format, project.page_references.take()) {
         (true, Some(settings)) => Some(settings.validate().map_err(|error| format!("{ENTRY_POINT}: {error}."))?),
+        (true, None) if placement_format => None,
         (false, None) => None,
         (required, _) => check_project_field(&project.format, "page_references", required, !required).map(|()| None)?,
     };
@@ -1056,9 +1072,9 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let alternates_format = project.format == ALTERNATES_PROJECT_FORMAT;
     let variable_format = page_reference_format || alternates_format || class_thermal_format || project.format == VARIABLE_NET_PROJECT_FORMAT;
     let setup_format = match (project.format.as_str(), project.simulation_setup) {
-        (SIMULATION_SETUP_PROJECT_FORMAT, None)
-        | (CLASS_THERMAL_PROJECT_FORMAT | ALTERNATES_PROJECT_FORMAT | PAGE_REFERENCE_PROJECT_FORMAT, Some(true)) => true,
-        (CLASS_THERMAL_PROJECT_FORMAT | ALTERNATES_PROJECT_FORMAT | PAGE_REFERENCE_PROJECT_FORMAT, Some(false)) => {
+        (SIMULATION_SETUP_PROJECT_FORMAT, None) => true,
+        (format, Some(true)) if supports_setup_flag(format) => true,
+        (format, Some(false)) if supports_setup_flag(format) => {
             return Err(format!("{ENTRY_POINT}: simulation_setup is true or omitted."));
         }
         (format, Some(_)) => return Err(format!("{ENTRY_POINT}: simulation_setup not allowed in {format}.")),
@@ -1164,6 +1180,19 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         );
     }
     let mut output_recipes = project.output_recipes.take().unwrap_or_default();
+    let mut has_columns = false;
+    for columns in output_recipes.iter().filter_map(|recipe| recipe.content.placement_columns.as_deref()) {
+        if !placement_format {
+            return Err(format!("{ENTRY_POINT}: placement_columns requires {PLACEMENT_COLUMNS_PROJECT_FORMAT}."));
+        }
+        if crate::board::output_recipe::is_standard_layout(columns) {
+            return Err(format!("{ENTRY_POINT}: omit placement_columns for the standard layout."));
+        }
+        has_columns = true;
+    }
+    if placement_format && !has_columns {
+        return Err(format!("{ENTRY_POINT}: {PLACEMENT_COLUMNS_PROJECT_FORMAT} requires custom placement_columns."));
+    }
     // The current envelope shares the project/56 vocabulary but makes locks optional.
     let layout_format = project.layout_format().to_owned();
     let incoming_format = std::mem::replace(&mut project.format, layout_format);
@@ -3208,7 +3237,7 @@ trait Versioned {
 }
 
 impl Versioned for ProjectDocument {
-    const NEWEST: &'static str = PAGE_REFERENCE_PROJECT_FORMAT;
+    const NEWEST: &'static str = PLACEMENT_COLUMNS_PROJECT_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -3792,6 +3821,7 @@ impl DocumentsEncoder {
                         class_thermal: p.net_classes.has_thermal(),
                         alternates: self.header.has_alternates,
                         page_references: p.page_reference_settings.is_some(),
+                        placement_columns: has_placement_columns(p),
                     });
                     write!(self.bytes, "{{\n  \"format\": \"{format}\",\n  \"id\": \"{}\",\n  \"name\": {},\n", p.id, json(&p.name)?)
                         .map_err(|e| e.to_string())?;
@@ -3865,9 +3895,12 @@ impl DocumentsEncoder {
                     if let Some(settings) = p.page_reference_settings {
                         writeln!(self.bytes, "  \"page_references\": {},", json(&settings)?).map_err(|e| e.to_string())?;
                     }
-                    // /75, /76 and /78 own the setup document only through this flag; /74 owns it implicitly.
-                    if (p.net_classes.has_thermal() || self.header.has_alternates || p.page_reference_settings.is_some())
-                        && !p.simulation_setups.is_empty()
+                    // /74 owns the setup document implicitly; later formats use an explicit flag.
+                    if !p.simulation_setups.is_empty()
+                        && (p.net_classes.has_thermal()
+                            || self.header.has_alternates
+                            || p.page_reference_settings.is_some()
+                            || has_placement_columns(p))
                     {
                         self.bytes.extend_from_slice(b"  \"simulation_setup\": true,\n");
                     }
