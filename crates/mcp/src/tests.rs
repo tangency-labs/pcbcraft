@@ -13,6 +13,8 @@ mod impedance;
 #[cfg(not(target_arch = "wasm32"))]
 mod library_updates;
 mod pin_contacts;
+#[cfg(not(target_arch = "wasm32"))]
+mod preroute;
 
 use pcbcraft_engine::{CONNECT_PINS, PLACE_RESISTOR, PLACE_SYMBOL, Session};
 use serde_json::{Value, json};

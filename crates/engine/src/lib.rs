@@ -6059,6 +6059,26 @@ evaluates one width or gap trial; returns one status, the method block, the cove
         ],
     },
     Command {
+        id: board::preroute::PREROUTE_CHECK,
+        title: "Pre-Route Check",
+        summary: "Report pre-route obstacles without editing the board. Check for local pad enclosures, missing outline and optional grid offsets. Counts cover all findings; at most 1000 are listed.",
+        params: &[
+            BOARD,
+            Param {
+                name: "expected_revision",
+                required: false,
+                summary: "Optional revision guard verified against the current session",
+                kind: ParamKind::Revision,
+            },
+            Param {
+                name: "grid_nm",
+                required: false,
+                summary: "Optional positive routing grid in nanometers for pad.off_grid checks",
+                kind: ParamKind::CopperGap,
+            },
+        ],
+    },
+    Command {
         id: board::via_nets::INSPECT_VIA_CONTACTS,
         title: "Inspect Physical Via Contacts",
         summary: "Report pad contact for selected vias using copper clipped to the Board Outline and the current Ready zone fill, without editing or refilling.",
@@ -8616,6 +8636,7 @@ impl Session {
             | board::plane_zone::APPLY_PLANE_ZONE
             | board::replication::MATCH_BLOCK_TARGETS
             | board::class_rules::ROUTE_RULES
+            | board::preroute::PREROUTE_CHECK
             | board::impedance::CALCULATE_IMPEDANCE
             | board::via_nets::INSPECT_VIA_CONTACTS
             | board::circular_guide::INSPECT_GUIDES
@@ -9164,6 +9185,10 @@ impl Session {
         if id == board::class_rules::ROUTE_RULES {
             self.validate_project_command(id, params)?;
             return self.route_rule_query(params);
+        }
+        if id == board::preroute::PREROUTE_CHECK {
+            self.validate_project_command(id, params)?;
+            return self.board_preroute_check(params);
         }
         if id == board::replication::MATCH_BLOCK_TARGETS {
             self.validate_project_command(id, params)?;
@@ -9926,6 +9951,8 @@ impl Session {
                     | board::impedance::CALCULATE_IMPEDANCE
                     // Reads the stackup and one track record only, never arc or teardrop copper.
                     | board::impedance::ESTIMATE_IMPEDANCE
+                    // Reads board outlines, pad contours and net classes only, never arc or teardrop copper.
+                    | board::preroute::PREROUTE_CHECK
                     // Adds board drawings only, and refuses outlines on teardrop boards itself.
                     | board::artwork_import::IMPORT_ARTWORK
             );
@@ -10011,6 +10038,7 @@ impl Session {
                 | board::plane_zone::APPLY_PLANE_ZONE
                 | board::replication::MATCH_BLOCK_TARGETS
                 | board::class_rules::ROUTE_RULES
+                | board::preroute::PREROUTE_CHECK
                 | board::via_nets::INSPECT_VIA_CONTACTS
                 | board::circular_guide::INSPECT_GUIDES
                 | board::region::INSPECT_REGION
@@ -10611,6 +10639,9 @@ impl Session {
             }
             board::class_rules::ROUTE_RULES => {
                 self.route_rule_query(params)?;
+            }
+            board::preroute::PREROUTE_CHECK => {
+                self.board_preroute_check(params)?;
             }
             board::replication::MATCH_BLOCK_TARGETS => {
                 self.match_block_targets(params)?;
