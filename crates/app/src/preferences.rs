@@ -1658,13 +1658,16 @@ pub(crate) fn supplementary_shortcut_rows(
     }
 }
 
+const BROWSER_SHORTCUT_HELP: &str =
+    "In a browser, use L then Scope → Global, or Analyze → Measure. The address bar and browser tools can take those shortcuts.";
+
 /// The keys PCBCraft answers to, driven directly from [`crate::keymap::Keymap`]. Read-only in
 /// Part 1; interactive rebinding lands in Part 2.
 fn shortcuts_page(ui: &mut Ui, data: &mut PageData<'_>) {
     settings::heading(ui, "Shortcuts", "The keys PCBCraft answers to. They can't be changed yet.");
     ui.collapsing("Platform defaults and limits", |ui| {
         ui.label("Windows and Linux use Ctrl. macOS uses Cmd. Browsers accept Ctrl or Cmd when the page receives the key.");
-        ui.label("In a browser, use L then Scope → Global, or Inspect → Measure. The address bar and browser tools can take those shortcuts.");
+        ui.label(BROWSER_SHORTCUT_HELP);
         ui.label("AltGr types characters such as @, € and ł. Layouts, system shortcuts and browser extensions can change delivery.");
         ui.label("These are simulated defaults, not hardware results. Library Editors means Symbol and Footprint; courtyard is Footprint only.");
         let defaults = crate::keymap::Keymap::default();
@@ -1723,6 +1726,13 @@ fn library_page(ui: &mut Ui, data: &mut PageData<'_>) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn browser_measure_help_names_the_analyze_tab() {
+        // Board ribbon index 2 dispatches to board_analyze_tab.
+        let path = format!("{} → Measure", crate::BOARD_RIBBON_TABS[2]);
+        assert!(super::BROWSER_SHORTCUT_HELP.contains(&path));
+    }
+
     /// Showing a grid from outside the window keeps it showing after Cancel, even when the
     /// window had already chosen the style the grid now shows in.
     #[test]

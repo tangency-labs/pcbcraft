@@ -31,7 +31,7 @@ and View commands are inactive there. Assistant commands require desktop Assista
   cancelled for Via only outside text input. Even cancellation cannot reclaim a
   key intercepted before DOM delivery. **Off** means no app shortcut in that
   context, regardless of cancellation. Ctrl/Cmd+T and W are browser tabs, not
-  defaults. For global labels use L then Scope → Global; for Measure use Inspect → Measure.
+  defaults. For global labels use L then Scope → Global; for Measure use Analyze → Measure.
 - **AltGr for every row:** no default requires Ctrl+Alt. Do not substitute Right Alt
   for Ctrl or Alt. German Q → @ and E → €, French E → € and 0 → @, and Polish
   Programmers A/C/E/L/N/O/S/X/Z → ą/ć/ę/ł/ń/ó/ś/ź/ż can share physical keys with

@@ -221,7 +221,7 @@
   connectivity (`pcb.match_block_targets`).
 - F, Modify › Flip or `pcb.set_footprint_transform` flips footprints onto back copper and technical
   layers. Board format 14 stores the side.
-- The view-only ruler (Inspect › Measure, Ctrl+Shift+M) snaps to pads, track ends and vias.
+- The view-only ruler (Analyze › Measure, Ctrl+Shift+M on desktop) snaps to pads, track ends and vias.
   Design › Flip view and `view.set_board_flipped` give a mirrored bottom view.
 - Place › Dimension picks the board origin or a feature of a part, then a feature of another part,
   and adds a [placement dimension](../pcb/placement-dimensions.md#dimension-tool) through
