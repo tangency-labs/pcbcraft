@@ -9,6 +9,9 @@
   Rules → Board defaults and shared GUI/live/headless MCP.
 - Stable rule identity, effective values/provenance, diagnostic overrides that cannot weaken
   authored limits, DRC/query integration and undo/save/reopen.
+- Project-owned scoped [design rules](../pcb/design-rules.md), each with a stable id, a kind, a
+  project, board or net-class scope, a value, a priority and separate live/full enabling, created,
+  updated, removed and inspected through shared commands with undo and save/reopen.
 
 - Project-level [class definitions and dimensional resolution](../formats/net-classes.md), plus [persistent
   assignments](../formats/net-class-assignments.md), are available through shared commands/MCP.
@@ -285,7 +288,8 @@
   ([placing next to a pad](../automation/board-commands.md#placing-a-footprint-next-to-a-pad)).
 - Read-only [matching of repeated blocks](../pcb/match-repeated-blocks.md) by accepted parts and
   connectivity (`pcb.match_block_targets`), and `pcb.copy_block_layout` to
-  [place and route them like the source](../pcb/match-repeated-blocks.md#copy-the-layout).
+  [place and route them like the source](../pcb/match-repeated-blocks.md#copy-the-layout),
+  also from Modify › **Copy Layout to Matching Blocks…**.
 - F, Modify › Flip or `pcb.set_footprint_transform` flips footprints onto back copper and technical
   layers. Board format 14 stores the side.
 - The view-only ruler (Inspect › Measure, Ctrl+Shift+M) snaps to pads, track ends and vias.
