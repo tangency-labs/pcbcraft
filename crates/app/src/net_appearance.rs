@@ -1,7 +1,7 @@
 //! Net-wide drawing overrides edited in the selected wire's Properties panel.
 
 use crate::{PcbApp, ViewInput, editor_view::DocumentTarget};
-use pcbcraft_chrome::{controls, settings, shell, theme::Tokens};
+use pcbcraft_chrome::{automation, controls, settings, shell, theme::Tokens};
 use pcbcraft_engine::{
     nets::{Appearance, ClassTarget, DEFAULT_WIDTH_CP, MAX_PROPERTY_TARGETS, MAX_WIDTH_CP, MIN_WIDTH_CP, SET_APPEARANCE, SET_PROPERTIES},
     selection::Selection,
@@ -10,9 +10,17 @@ use serde_json::{Value, json};
 
 mod bulk;
 
-/// A wire selection or several net labels can address logical nets in Properties.
-pub(super) fn has_net_selection(selection: &Selection) -> bool {
-    !selection.wires.is_empty() || selection.net_labels.len() > 1
+/// A wire selection or several contact net labels can address logical nets in Properties.
+pub(super) fn has_net_selection(project: Option<&pcbcraft_engine::Project>, target: Option<DocumentTarget>, selection: &Selection) -> bool {
+    if !selection.wires.is_empty() {
+        return true;
+    }
+    if selection.net_labels.len() <= 1 {
+        return false;
+    }
+    let Some(DocumentTarget::Sheet(sheet)) = target else { return false };
+    let Some(own) = project.and_then(|project| project.for_sheet(sheet)) else { return false };
+    own.net_labels().iter().filter(|label| label.style.contact() && selection.net_labels.contains(&label.object_id())).take(2).count() > 1
 }
 
 #[derive(Debug)]
@@ -27,6 +35,7 @@ pub(super) struct Inspector {
     source: ViewInput,
     selection: Selection,
     edit: Result<Option<Fields>, String>,
+    handle: String,
 }
 
 #[derive(Debug)]
@@ -79,35 +88,39 @@ impl Edit {
     }
 
     /// Draw the appearance fields alongside the other wire properties.
-    fn show(&mut self, ui: &mut egui::Ui) -> Option<Value> {
+    fn show(&mut self, ui: &mut egui::Ui, handle: &str) -> Option<Value> {
         ui.separator();
         ui.label("Net appearance");
         ui.horizontal(|ui| {
-            controls::checkbox(ui, &mut self.use_color, "Set wire color");
-            ui.add_enabled_ui(self.use_color, |ui| settings::color(ui, "Wire color", &mut self.color));
+            controls::named_checkbox(ui, &mut self.use_color, "Set wire color", format!("{handle}:color:enabled"));
+            ui.add_enabled_ui(self.use_color, |ui| settings::named_color(ui, "Wire color", &mut self.color, &format!("{handle}:color:value")));
         });
+        let mut enter_width = false;
         ui.horizontal(|ui| {
-            controls::checkbox(ui, &mut self.use_width, "Set wire width");
-            ui.add_enabled_ui(self.use_width, |ui| width_field(ui, &mut self.width_cp));
+            controls::named_checkbox(ui, &mut self.use_width, "Set wire width", format!("{handle}:width:enabled"));
+            let (response, enter) = ui.add_enabled_ui(self.use_width, |ui| width_field(ui, &mut self.width_cp)).inner;
+            enter_width = enter;
+            automation::publish(ui, &response, format!("{handle}:width:value"));
         });
         if self.appearance() != self.saved {
-            let (apply, reset) =
-                ui.horizontal(|ui| (controls::button(ui, "Apply changes").clicked(), controls::button(ui, "Reset changes").clicked())).inner;
-            if apply {
+            let (apply, reset) = ui.horizontal(|ui| draft_actions(ui, handle)).inner;
+            if apply || enter_width {
                 return Some(self.patch());
             }
             if reset {
                 *self = Self::new(self.target.clone(), self.saved);
             }
-        } else if self.saved.is_some() && controls::button(ui, "Use theme defaults").clicked() {
+        } else if self.saved.is_some() && controls::named_button(ui, true, "Use theme defaults", format!("{handle}:defaults")).clicked() {
             return Some(Value::Null);
         }
         None
     }
 }
 
-/// Edit a displayed percentage while preserving the native stroke-width representation.
-fn width_field(ui: &mut egui::Ui, width_cp: &mut u16) {
+/// Edit a percentage and report Enter committed from this field, capturing the key before the
+/// DragValue text editor consumes it. Focus loss from another control does not submit the form.
+fn width_field(ui: &mut egui::Ui, width_cp: &mut u16) -> (egui::Response, bool) {
+    let enter = ui.input(|input| input.key_pressed(egui::Key::Enter));
     let percent_per_cp = 100.0 / f64::from(DEFAULT_WIDTH_CP);
     let mut percent = f64::from(*width_cp) * percent_per_cp;
     let response = ui
@@ -123,6 +136,16 @@ fn width_field(ui: &mut egui::Ui, width_cp: &mut u16) {
     if response.changed() {
         *width_cp = (percent / percent_per_cp).round() as u16;
     }
+    let commit = ui.is_enabled() && enter && response.lost_focus();
+    (response, commit)
+}
+
+/// Apply and reset are scoped to the exact single or bulk net selection.
+fn draft_actions(ui: &mut egui::Ui, handle: &str) -> (bool, bool) {
+    (
+        controls::named_button(ui, true, "Apply changes", format!("{handle}:apply")).clicked(),
+        controls::named_button(ui, true, "Reset changes", format!("{handle}:reset")).clicked(),
+    )
 }
 
 impl Inspector {
@@ -131,21 +154,23 @@ impl Inspector {
         matches!(self.edit, Ok(Some(Fields::Bulk(_))))
     }
 
-    /// Present cached data and carry the captured revision with any requested edit.
+    /// Scope widget editing state to the captured net selection, and carry its revision with
+    /// any requested edit. Switching nets must not reuse the previous field's focus or draft text.
     pub(super) fn show(&mut self, ui: &mut egui::Ui) -> Option<(&'static str, Value)> {
-        match &mut self.edit {
+        ui.push_id(&self.handle, |ui| match &mut self.edit {
             Ok(Some(Fields::Single(edit))) => edit
-                .show(ui)
+                .show(ui, &self.handle)
                 .map(|appearance| (SET_APPEARANCE, json!({"target":edit.target,"appearance":appearance,"expected_revision":self.source.revision}))),
             Ok(Some(Fields::Bulk(edit))) => edit
-                .show(ui)
+                .show(ui, &self.handle)
                 .map(|changes| (SET_PROPERTIES, json!({"targets":edit.targets,"changes":changes,"expected_revision":self.source.revision}))),
             Ok(None) => None,
             Err(error) => {
                 ui.label(shell::dim(error.as_str()));
                 None
             }
-        }
+        })
+        .inner
     }
 }
 
@@ -154,7 +179,7 @@ impl PcbApp {
     pub(super) fn sync_wire_appearance(&mut self) {
         let view = &mut self.views.active;
         let selection = &view.schematic.selection;
-        let Some(source) = view.input(&self.session).filter(|_| has_net_selection(selection)) else {
+        let Some(source) = view.input(&self.session).filter(|_| has_net_selection(self.session.project(), view.target(), selection)) else {
             view.schematic.properties.wire_appearance = None;
             return;
         };
@@ -169,7 +194,7 @@ impl PcbApp {
             let labels = own
                 .net_labels()
                 .iter()
-                .filter(|label| selection.net_labels.contains(&label.object_id()))
+                .filter(|label| label.style.contact() && selection.net_labels.contains(&label.object_id()))
                 .map(|label| pcbcraft_engine::schematic::WireEndpoint::NetLabel(label.id));
             let mut targets = Vec::new();
             let mut unsupported = false;
@@ -195,6 +220,15 @@ impl PcbApp {
             }
             Ok(Some(Fields::Bulk(bulk::Edit::new(targets, &values, project.net_classes()))))
         })();
-        view.schematic.properties.wire_appearance = Some(Inspector { source, selection: selection.clone(), edit });
+        let handle = match &edit {
+            Ok(Some(Fields::Single(edit))) => format!("net_properties:{}:{}", view.id().0, json!(edit.target)),
+            Ok(Some(Fields::Bulk(edit))) => {
+                let mut targets = edit.targets.iter().map(|target| json!(target).to_string()).collect::<Vec<_>>();
+                targets.sort_unstable();
+                format!("net_properties:{}:bulk:[{}]", view.id().0, targets.join(","))
+            }
+            _ => String::new(),
+        };
+        view.schematic.properties.wire_appearance = Some(Inspector { source, selection: selection.clone(), edit, handle });
     }
 }

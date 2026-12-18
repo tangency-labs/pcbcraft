@@ -56,6 +56,7 @@ fn all(s: &Session) -> BoardSelection {
         zones: b.zones().iter().map(|z| z.id).collect(),
         tracks: b.tracks().iter().map(|t| t.id).collect(),
         vias: b.vias().iter().map(|v| v.id).collect(),
+        arcs: b.arc_tracks().iter().map(|a| a.id).collect(),
     }
 }
 /// Preview immutability, all-category identity/translation, no-op and exact native history agree.

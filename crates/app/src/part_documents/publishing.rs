@@ -69,6 +69,9 @@ impl PcbApp {
         let latest = self.session.libraries().highest_revision(library.unwrap_or(&address.library), kind, &address.id);
         let older = !(draft.copy || different) && latest > 0 && base.as_ref().is_none_or(|base| latest > base.revision);
         let mut create = false;
+        let scope = format!("library_publish:{}", draft.document);
+        // Its Cancel is `part_publish:cancel`, the dismiss target `dialog_report` gives a part
+        // draft of the `library_publish` dialog.
         let action = pcbcraft_chrome::catalog::property_form_enabled(
             ctx,
             "part_publish",
@@ -86,7 +89,9 @@ impl PcbApp {
                 let before = draft.source.clone();
                 if destinations.is_empty() {
                     ui.label("Create a library folder to store this part.");
-                    create = ui.add(pcbcraft_chrome::controls::action("New library…", true)).clicked();
+                    let response = ui.add(pcbcraft_chrome::controls::action("New library…", true));
+                    pcbcraft_chrome::automation::publish(ui, &response, format!("{scope}:destination:new"));
+                    create = response.clicked();
                 } else {
                     create = properties::choice_with_action(
                         ui,
@@ -95,6 +100,7 @@ impl PcbApp {
                         &mut draft.source,
                         &destinations.iter().map(|(id, name)| (id.as_str(), name.clone())).collect::<Vec<_>>(),
                         "New library…",
+                        &format!("{scope}:destination"),
                     );
                 }
                 if before != draft.source {
@@ -105,12 +111,13 @@ impl PcbApp {
                 if address.library != "user" {
                     let mut mode = if draft.copy || different { "copy" } else { "revision" }.to_owned();
                     ui.add_enabled_ui(!different, |ui| {
-                        properties::choice(
+                        properties::named_choice(
                             ui,
                             "Save as",
                             ui.scope_id().with("part_publish_mode"),
                             &mut mode,
                             &[("revision", "New revision".into()), ("copy", "New item".into())],
+                            &format!("{scope}:mode"),
                         );
                     });
                     draft.copy = mode == "copy";
@@ -118,9 +125,9 @@ impl PcbApp {
                 if older {
                     properties::section(ui, "Newer revision available");
                     ui.label(format!("Revision {latest} is available. Publishing this draft may omit intervening changes."));
-                    controls::checkbox(ui, &mut draft.allow_older, "Publish without merging");
+                    controls::named_checkbox(ui, &mut draft.allow_older, "Publish without merging", format!("{scope}:allow_older"));
                 }
-                controls::collapsing(ui, "part_publish_details", "Details", false, None, |ui| {
+                controls::named_collapsing(ui, "part_publish_details", "Details", false, None, format!("{scope}:details"), |ui| {
                     properties::field(ui, "Item ID", |ui| {
                         ui.label(&address.id);
                     });
@@ -198,7 +205,10 @@ impl PcbApp {
                 {
                     return Err("Destination changed; refresh before publishing.".into());
                 }
-                let prepared = session.prepare(&catalog, &disk, latest, allow_older, copy)?;
+                // Name the file against disk contents and release the decoded source before writing.
+                let prepared = session
+                    .prepare(&catalog, &disk, latest, allow_older, copy)?
+                    .in_library(&pcbcraft_storage::library::load(std::path::Path::new(&path))?)?;
                 let request = Request { document: id, source, path, generation, prepared: Capture::Part(std::sync::Arc::new(prepared)) };
                 send.send(Event::Prepared(request.clone())).map_err(|_| "Publisher owner disconnected before writing.")?;
                 match pcbcraft_storage::library::publishing::publish(std::path::Path::new(&request.path), &request.prepared) {

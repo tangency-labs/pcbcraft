@@ -1,0 +1,192 @@
+{
+  "format": "pcbcraft-symbol/6",
+  "id": "usblc6",
+  "revision": 1,
+  "name": "USBLC6-2SC6",
+  "reference_prefix": "U",
+  "default_value": "USBLC6-2SC6",
+  "terminals": [
+    {
+      "id": "1",
+      "name": "IO1",
+      "electrical_type": "passive"
+    },
+    {
+      "id": "2",
+      "name": "GND",
+      "electrical_type": "power_in"
+    },
+    {
+      "id": "3",
+      "name": "IO2",
+      "electrical_type": "passive"
+    },
+    {
+      "id": "4",
+      "name": "IO2",
+      "electrical_type": "passive"
+    },
+    {
+      "id": "5",
+      "name": "VBUS",
+      "electrical_type": "power_in"
+    },
+    {
+      "id": "6",
+      "name": "IO1",
+      "electrical_type": "passive"
+    }
+  ],
+  "units": [
+    {
+      "id": "main",
+      "drawing": [
+        {
+          "type": "rect",
+          "min_nm": [
+            -7620000,
+            -6350000
+          ],
+          "max_nm": [
+            7620000,
+            6350000
+          ]
+        }
+      ],
+      "pins": [
+        {
+          "terminal": "1",
+          "at_nm": [
+            11430000,
+            -2540000
+          ],
+          "appearance": {
+            "orientation": "left",
+            "length_nm": 3810000,
+            "style": "line",
+            "show_name": true,
+            "show_number": true,
+            "name_height_nm": 820000,
+            "number_height_nm": 710000
+          }
+        },
+        {
+          "terminal": "2",
+          "at_nm": [
+            0,
+            10160000
+          ],
+          "appearance": {
+            "orientation": "up",
+            "length_nm": 3810000,
+            "style": "line",
+            "show_name": true,
+            "show_number": true,
+            "name_height_nm": 820000,
+            "number_height_nm": 710000
+          }
+        },
+        {
+          "terminal": "3",
+          "at_nm": [
+            11430000,
+            1270000
+          ],
+          "appearance": {
+            "orientation": "left",
+            "length_nm": 3810000,
+            "style": "line",
+            "show_name": true,
+            "show_number": true,
+            "name_height_nm": 820000,
+            "number_height_nm": 710000
+          }
+        },
+        {
+          "terminal": "4",
+          "at_nm": [
+            -11430000,
+            1270000
+          ],
+          "appearance": {
+            "orientation": "right",
+            "length_nm": 3810000,
+            "style": "line",
+            "show_name": true,
+            "show_number": true,
+            "name_height_nm": 820000,
+            "number_height_nm": 710000
+          }
+        },
+        {
+          "terminal": "5",
+          "at_nm": [
+            -5080000,
+            -10160000
+          ],
+          "appearance": {
+            "orientation": "down",
+            "length_nm": 3810000,
+            "style": "line",
+            "show_name": true,
+            "show_number": true,
+            "name_height_nm": 820000,
+            "number_height_nm": 710000
+          }
+        },
+        {
+          "terminal": "6",
+          "at_nm": [
+            -11430000,
+            -2540000
+          ],
+          "appearance": {
+            "orientation": "right",
+            "length_nm": 3810000,
+            "style": "line",
+            "show_name": true,
+            "show_number": true,
+            "name_height_nm": 820000,
+            "number_height_nm": 710000
+          }
+        }
+      ]
+    }
+  ],
+  "defaults": {
+    "metadata": {
+      "fields": {},
+      "attributes": {
+        "do_not_populate": false,
+        "exclude_from_bom": false,
+        "exclude_from_board": false,
+        "exclude_from_simulation": false,
+        "exclude_from_position_files": false
+      }
+    },
+    "field_layout": {
+      "reference": {
+        "offset": {
+          "x_nm": 2540000,
+          "y_nm": -11430000
+        },
+        "visible": true,
+        "show_name": false,
+        "rotation": 0,
+        "align": "middle",
+        "height_nm": 1000000
+      },
+      "value": {
+        "offset": {
+          "x_nm": 2540000,
+          "y_nm": -8890000
+        },
+        "visible": true,
+        "show_name": false,
+        "rotation": 0,
+        "align": "middle",
+        "height_nm": 1000000
+      }
+    }
+  }
+}

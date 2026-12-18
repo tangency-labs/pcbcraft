@@ -21,9 +21,13 @@ pub(super) struct Route {
 }
 
 /// The straight pieces of KiCad's wires, deduplicated, each ordered from its lesser end.
-/// Fails at the first diagonal piece, which native wires can't draw.
-pub(super) fn segments(wires: &[Vec<Point>]) -> Result<Vec<Segment>, Point> {
+///
+/// Native wires can't draw a diagonal piece, so any diagonal piece fails the whole call. The
+/// error lists both ends of every diagonal piece, in file order: wire by wire as the file lists
+/// them, and along each wire from its first point. Zero-length pieces are skipped.
+pub(super) fn segments(wires: &[Vec<Point>]) -> Result<Vec<Segment>, Vec<(Point, Point)>> {
     let mut out = BTreeSet::new();
+    let mut diagonal = Vec::new();
     for wire in wires {
         for pair in wire.windows(2) {
             let (a, b) = (pair[0], pair[1]);
@@ -31,12 +35,13 @@ pub(super) fn segments(wires: &[Vec<Point>]) -> Result<Vec<Segment>, Point> {
                 continue;
             }
             if a.x_nm != b.x_nm && a.y_nm != b.y_nm {
-                return Err(a);
+                diagonal.push((a, b));
+            } else if diagonal.is_empty() {
+                out.insert(if a < b { (a, b) } else { (b, a) });
             }
-            out.insert(if a < b { (a, b) } else { (b, a) });
         }
     }
-    Ok(out.into_iter().collect())
+    if diagonal.is_empty() { Ok(out.into_iter().collect()) } else { Err(diagonal) }
 }
 
 /// Split every segment at each point in `cuts` that lies inside it, plus every other segment's
