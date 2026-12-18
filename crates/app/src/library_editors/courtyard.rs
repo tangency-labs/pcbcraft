@@ -276,8 +276,12 @@ pub(super) fn paint_draw_preview(
         if screen_pts.len() >= 3
             && let (Some(&first), Some(&last)) = (screen_pts.first(), screen_pts.last())
         {
-            let deferred = pcbcraft_chrome::preview_style::deferred_painter(painter);
-            deferred.line_segment([last, first], Stroke::new(1.0, s.courtyard.front));
+            if screen_pts.len() >= courtyard::MAX_VERTICES && points.first() != Some(&cursor) {
+                pcbcraft_chrome::preview_style::hatched_segment(painter, [last, first], stroke.width, s.courtyard.front);
+            } else {
+                let deferred = pcbcraft_chrome::preview_style::deferred_painter(painter);
+                deferred.line_segment([last, first], Stroke::new(1.0, s.courtyard.front));
+            }
         }
     } else {
         if screen_pts.len() >= 2 {
@@ -699,6 +703,44 @@ mod tests {
         Harness,
         kittest::{NodeT, Queryable},
     };
+
+    #[test]
+    fn automatic_courtyard_closure_hatches_only_at_the_vertex_limit() {
+        let camera = crate::canvas_camera::Camera::default();
+        let area = Rect::from_min_size(Pos2::ZERO, vec2(600.0, 400.0));
+        let at = |x, y| camera.unsnapped(Pos2::new(x, y), area);
+        let fixed: Vec<_> = (0..courtyard::MAX_VERTICES - 1).map(|i| at(50.0 + 8.0 * i as f32, 50.0)).collect();
+        let cursor = at(50.0, 350.0);
+        let ctx = egui::Context::default();
+        let closing = |points: &[Point], cursor, hatch| {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                paint_draw_preview(ui.painter(), points, cursor, &camera, area, hatch);
+            });
+            output.textures_delta.clear();
+            output
+                .shapes
+                .into_iter()
+                .filter_map(|shape| match shape.shape {
+                    egui::Shape::LineSegment { points, stroke }
+                        if Rect::from_center_size(Pos2::new(50.0, 200.0), vec2(30.0, 180.0)).contains(points[0].lerp(points[1], 0.5)) =>
+                    {
+                        Some(stroke)
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let color = pcbcraft_chrome::canvas_scheme::active().courtyard.front;
+        let dimmed = color.gamma_multiply(pcbcraft_chrome::preview_style::DEFERRED_PREVIEW_OPACITY);
+        assert_eq!(closing(&fixed[1..], cursor, true), [Stroke::new(1.0, dimmed)]);
+        assert_eq!(closing(&fixed, cursor, false), [Stroke::new(1.0, color.gamma_multiply(0.55))]);
+        let strokes = closing(&fixed, cursor, true);
+        assert!(strokes.iter().filter(|stroke| stroke.color == color).count() > 2);
+        assert!(!strokes.iter().any(|stroke| stroke.color == dimmed));
+        let mut repeated = fixed.clone();
+        *repeated.last_mut().unwrap() = cursor;
+        assert_eq!(closing(&repeated, cursor, true), [Stroke::new(1.0, dimmed)]);
+    }
 
     fn click_at(h: &mut Harness<'_, PcbApp>, pos: Pos2) {
         h.hover_at(pos);

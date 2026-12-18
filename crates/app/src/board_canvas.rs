@@ -907,7 +907,14 @@ pub(super) fn show(
     }
     state.tracks.find_end_pads(project);
     if route.consumed {
-        crate::board_tracks::prepare_preview(&response, camera, project, &mut state.tracks, state.active_layer.as_deref());
+        crate::board_tracks::prepare_preview(
+            &response,
+            camera,
+            project,
+            &mut state.tracks,
+            state.active_layer.as_deref(),
+            hatch_unconfirmed_previews,
+        );
     }
     if hatch_unconfirmed_previews {
         state.tracks.prepare_first_shove(ui.ctx());

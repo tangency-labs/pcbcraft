@@ -109,6 +109,34 @@ fn a_group_routes_like_the_command_in_one_step() {
     assert_eq!(geometry(&tracks(&h)), routed);
 }
 
+#[test]
+fn undo_rebuilds_group_preview_ink_before_rehover() {
+    let mut h = armed();
+    h.state_mut().preferences.hatch_unconfirmed_previews = true;
+    pick_left(&mut h);
+    let first = p(0, -2_540_000);
+    let second = p(PITCH, -2_540_000);
+    let owned = |paths: Vec<&[Point]>| paths.into_iter().map(<[Point]>::to_vec).collect::<Vec<_>>();
+    previewed(&mut h, first);
+    click_board(&mut h, first);
+    settled(&mut h);
+    let prefix = owned(group(&h).fixed_tracks().unwrap());
+    previewed(&mut h, second);
+    click_board(&mut h, second);
+    settled(&mut h);
+    let extended = owned(group(&h).fixed_tracks().unwrap());
+    assert_ne!(extended, prefix);
+    h.key_press(Key::Backspace);
+    h.run();
+    previewed(&mut h, second);
+    assert_eq!(owned(group(&h).fixed_tracks().unwrap()), prefix);
+    assert_eq!(owned(group(&h).preview_tracks().unwrap()), extended);
+    h.key_press(Key::Backspace);
+    h.run();
+    previewed(&mut h, first);
+    assert_eq!(group(&h).fixed_tracks(), None, "picked pads alone must not make the first run solid");
+}
+
 /// A box picks the pads in it, a click on a picked pad takes it out, and Backspace takes back vertices
 /// before pads. Escape first drops the group, then the tool. Nothing of it edits the board.
 #[test]

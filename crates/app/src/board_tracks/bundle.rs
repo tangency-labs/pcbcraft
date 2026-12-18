@@ -176,6 +176,8 @@ pub(crate) struct BundleTool {
     shown: Option<Shown>,
     /// Last validated click, not the newer pointer request.
     fixed_ink: Option<Shown>,
+    /// Backspace removes one vertex, not necessarily a whole click.
+    refresh_fixed: bool,
     /// Leave each vertex on a 45° diagonal, or with 90° corners vertically, first. Toggled with `/`.
     diagonal_first: bool,
     /// The board's preferred width and clearance, used until a pad is picked.
@@ -223,6 +225,7 @@ impl BundleTool {
         self.requested = None;
         self.shown = None;
         self.fixed_ink = None;
+        self.refresh_fixed = false;
         self.radius.forget_steps();
         self.note = Note::default();
     }
@@ -445,6 +448,11 @@ impl BundleTool {
         let (gap_nm, radius_nm) = (self.gap_nm(), self.radius.nm);
         let sizes = Sizes { pitch_nm: self.widest_nm() + gap_nm, span_nm: bundle_span_nm(&self.widths(), gap_nm, radius_nm), radius_nm };
         Style { bend: Bend { posture: corners, flipped: self.diagonal_first }, offset: self.offset, sizes }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixed_tracks(&self) -> Option<Vec<&[Point]>> {
+        Some(self.fixed_ink.as_ref()?.tracks.iter().map(|(points, _)| points.as_slice()).collect())
     }
 
     /// The tracks of the preview validated for the latest request.
@@ -850,6 +858,9 @@ pub(super) fn interact(
             state.preparation.cancel();
             if !draft.back() {
                 state.bundle.drop_draft();
+            } else {
+                state.bundle.fixed_ink = None;
+                state.bundle.refresh_fixed = !draft.points.is_empty();
             }
         }
         return out;
@@ -964,6 +975,7 @@ fn settle_click(state: &mut State, board: Uuid, out: &mut Interaction) {
     let Some((points, steps)) = course(draft, &target, style).filter(|(points, _)| points.len() > 1) else { return };
     out.advanced = draft.points != points || draft.steps != steps;
     state.bundle.fixed_ink = state.bundle.shown.clone().filter(|shown| shown.params == request);
+    state.bundle.refresh_fixed = false;
     (draft.points, draft.steps) = (points, steps);
     if finish {
         match commit(state, board, None) {
@@ -976,7 +988,7 @@ fn settle_click(state: &mut State, board: Uuid, out: &mut Interaction) {
 /// Request the dry run for the pointer's current target on the view's copper worker, and adopt its
 /// tracks once they answer the latest request, as [`super::pair::prepare_preview`] does for a pair.
 /// Nothing is requested over a pad to pick or while a box is drawn.
-pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardView<'_>, state: &mut State, active: Option<&str>) {
+pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardView<'_>, state: &mut State, active: Option<&str>, hatch: bool) {
     let rect = response.rect;
     let Some(draft) = &state.bundle.draft else { return };
     if state.preparation.committing() || Some(draft.layer.as_str()) != active {
@@ -1000,8 +1012,12 @@ pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardV
     }
     let source = draft.source;
     let tool = &state.bundle;
-    let request =
-        tool.target.as_ref().filter(|_| tool.box_start.is_none()).and_then(|target| params(tool, target, state.corners, view.target.board, true));
+    let refresh = hatch && tool.refresh_fixed && tool.pending.is_none();
+    let request = if refresh {
+        draft.points.last().and_then(|at| params(tool, &Target::Free(*at), state.corners, view.target.board, true))
+    } else {
+        tool.target.as_ref().filter(|_| tool.box_start.is_none()).and_then(|target| params(tool, target, state.corners, view.target.board, true))
+    };
     let Some(params) = request else {
         state.preparation.cancel();
         state.bundle.requested = None;
@@ -1013,6 +1029,15 @@ pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardV
     }
     let shown = state.preparation.ready_report().and_then(|report| Shown::from_report(params.clone(), &report["route_bundle"]));
     let tool = &mut state.bundle;
+    if refresh {
+        tool.requested = None;
+        if state.preparation.ready() || state.preparation.refusal().is_some() {
+            tool.fixed_ink = shown;
+            tool.refresh_fixed = false;
+            response.ctx.request_repaint();
+        }
+        return;
+    }
     tool.requested = Some(params);
     if shown.is_some() {
         tool.shown = shown;

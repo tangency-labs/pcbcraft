@@ -2934,13 +2934,13 @@ fn pointer_over_canvas(response: &Response, position: Pos2) -> bool {
 /// The armed pair or track group tool owns its preview before single-track planning runs.
 /// Resolve requests before copper painting, keeping displaced originals and replacement
 /// paths in the same frame. Cold work stays in the bounded snapshot queue.
-pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardView<'_>, state: &mut State, active: Option<&str>) {
+pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardView<'_>, state: &mut State, active: Option<&str>, hatch: bool) {
     if state.pair.tool {
-        pair::prepare_preview(response, camera, view, state, active);
+        pair::prepare_preview(response, camera, view, state, active, hatch);
         return;
     }
     if state.bundle.tool {
-        bundle::prepare_preview(response, camera, view, state, active);
+        bundle::prepare_preview(response, camera, view, state, active, hatch);
         return;
     }
     if state.radius.active && !state.radius.approaching() {
