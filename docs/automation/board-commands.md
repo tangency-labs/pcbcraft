@@ -168,8 +168,11 @@ does not honor the apostrophe prefix.
 Probe-access checks compare each probe against other footprints on the same board
 side (using each footprint's courtyard graphic when present, otherwise its body
 outline; `header.part_outline` records `courtyard`, `body`, `mixed`, or `none`)
-and against other probes sharing a board side. Open outline paths use a conservative
-bounding box. Optional parameters are
+and against other probes sharing a board side. Circular outlines use the authored
+radius. Body checks combine ordinary and technical-layer fabrication shapes,
+falling back to silkscreen shapes and then the pad envelope. Text and dimensions
+are not body outlines. Open outline paths use a conservative bounding box.
+Optional parameters are
 `min_probe_spacing_mm` (default `1.27`), `min_part_gap_mm` (default `0.5`),
 `allow_under_part` (default `false`), `max_probes_per_cm2` (default off), and
 `density_cell_mm` (default `10`, rounded to the nearest nanometre with a 1 nm

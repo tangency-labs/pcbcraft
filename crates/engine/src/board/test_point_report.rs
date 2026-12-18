@@ -9,10 +9,12 @@ use super::{
     test_points::{Flags, Purpose, Sides},
     track,
     update::Baseline,
-    view::{BoardView, FootprintView, GraphicView},
+    user_artwork::{Artwork, LayerRef, TechnicalPurpose},
+    view::{BoardView, FootprintView, rectangle_points},
 };
 use crate::{
     CommandError, Session,
+    library_graphics::Geometry,
     schematic::{PinNumber, Point},
 };
 use serde::Serialize;
@@ -254,6 +256,7 @@ fn parse_positive_value(name: &str, value: &Value) -> Result<f64, CommandError> 
 
 #[derive(Clone, Debug)]
 enum Shape {
+    Circle { center: Point, radius_nm: i64 },
     Polygon { points: Vec<Point>, bounds: [i64; 4] },
     Bounds([i64; 4]),
 }
@@ -262,6 +265,12 @@ impl Shape {
     /// Axis-aligned bounding box `[min_x, min_y, max_x, max_y]` enclosing this shape.
     fn bounds(&self) -> [i64; 4] {
         match self {
+            Self::Circle { center, radius_nm } => [
+                center.x_nm.saturating_sub(*radius_nm),
+                center.y_nm.saturating_sub(*radius_nm),
+                center.x_nm.saturating_add(*radius_nm),
+                center.y_nm.saturating_add(*radius_nm),
+            ],
             Self::Polygon { bounds, .. } | Self::Bounds(bounds) => *bounds,
         }
     }
@@ -467,15 +476,16 @@ fn via_nets(view: BoardView<'_>, pad_net: impl Fn(Pad) -> Option<usize>) -> Resu
     Ok(result)
 }
 
-/// Keep closed polygons exact. Open paths can be clipped pieces of one outline,
-/// so conservatively enclose all of them together rather than tracing only their edges.
-fn shapes_from_graphics<'a>(graphics: impl Iterator<Item = &'a GraphicView>, budget: &mut WorkBudget) -> Result<Vec<Shape>, String> {
+/// Read authored shapes before presentation tessellates circles or mixes layer shapes with
+/// annotations. Open paths can be separate edges of one outline, even across artwork stores.
+fn outline_shapes(view: BoardView<'_>, id: &str, purpose: GraphicPurpose, budget: &mut WorkBudget) -> Result<Vec<Shape>, String> {
+    let placement = view.placement(id).ok_or("Missing probe-access placement")?;
+    let Some(def) = view.project().board.definition_for(placement) else { return Ok(Vec::new()) };
     let mut shapes = Vec::new();
     let mut open_bounds = None;
-    for graphic in graphics {
-        budget.consume(graphic.points.len().max(1))?;
-        if graphic.closed {
-            let mut points = graphic.points.clone();
+    let mut add_path = |shapes: &mut Vec<Shape>, mut points: Vec<Point>, closed: bool| -> Result<(), String> {
+        budget.consume(points.len().max(1))?;
+        if closed {
             while points.len() > 1 && points.first() == points.last() {
                 points.pop();
             }
@@ -483,11 +493,39 @@ fn shapes_from_graphics<'a>(graphics: impl Iterator<Item = &'a GraphicView>, bud
                 && let Some(bounds) = points_bounds(&points)
             {
                 shapes.push(Shape::Polygon { points, bounds });
-                continue;
+                return Ok(());
             }
         }
-        if let Some(bounds) = points_bounds(&graphic.points) {
+        if let Some(bounds) = points_bounds(&points) {
             open_bounds = Some(open_bounds.map_or(bounds, |existing| union_bounds(existing, bounds)));
+        }
+        Ok(())
+    };
+    for rect in def.graphics.iter().filter(|g| g.purpose == purpose) {
+        let corners = rectangle_points(placement, rect.center, rect.width_nm, rect.height_nm, rect.rotation);
+        add_path(&mut shapes, corners.to_vec(), true)?;
+    }
+    let technical = def.layer_artwork.iter().filter_map(|item| match item {
+        Artwork::Shape { layer: LayerRef::Technical { purpose: TechnicalPurpose::Fabrication, .. }, shape }
+            if purpose == GraphicPurpose::Fabrication =>
+        {
+            Some(shape)
+        }
+        _ => None,
+    });
+    let physical = def.artwork.iter().filter(|a| a.purpose == purpose).map(|a| &a.graphic);
+    for graphic in physical.chain(technical) {
+        if let Geometry::Circle { center, radius_nm } = graphic.geometry {
+            shapes.push(Shape::Circle { center: placement.point(center), radius_nm });
+        } else if !matches!(graphic.geometry, Geometry::Text { .. }) {
+            for path in graphic.paths() {
+                add_path(&mut shapes, path.into_iter().map(|p| placement.point(p)).collect(), graphic.closed())?;
+            }
+        }
+    }
+    if purpose == GraphicPurpose::Silkscreen {
+        for path in &def.silkscreen {
+            add_path(&mut shapes, path.points.iter().map(|&p| placement.point(p)).collect(), path.closed)?;
         }
     }
     shapes.extend(open_bounds.map(Shape::Bounds));
@@ -524,6 +562,7 @@ fn capture_part_outlines(view: BoardView<'_>, budget: &mut WorkBudget) -> Result
                 .saturating_mul(4)
                 .saturating_add(def.graphics.len())
                 .saturating_add(def.artwork.len())
+                .saturating_add(def.layer_artwork.len())
                 .saturating_add(def.silkscreen.len())
                 .max(1)
         });
@@ -532,13 +571,13 @@ fn capture_part_outlines(view: BoardView<'_>, budget: &mut WorkBudget) -> Result
     let mut outlines = Vec::new();
     let mut used_courtyard = false;
     let mut used_body = false;
-    for footprint in view.footprints() {
-        let courtyard = shapes_from_graphics(footprint.graphics.iter().filter(|g| g.purpose == GraphicPurpose::Courtyard), budget)?;
+    for footprint in view.footprints_for_copper() {
+        let courtyard = outline_shapes(view, &footprint.id, GraphicPurpose::Courtyard, budget)?;
         let (kind, shapes) = if !courtyard.is_empty() {
             used_courtyard = true;
             (OutlineKind::Courtyard, courtyard)
         } else {
-            let body = body_shapes(&footprint, budget)?;
+            let body = body_shapes(view, &footprint, budget)?;
             if body.is_empty() {
                 continue;
             }
@@ -560,12 +599,12 @@ fn capture_part_outlines(view: BoardView<'_>, budget: &mut WorkBudget) -> Result
 }
 
 /// Fallback body shapes when a footprint has no courtyard graphic.
-fn body_shapes(footprint: &FootprintView<'_>, budget: &mut WorkBudget) -> Result<Vec<Shape>, String> {
-    let fab = shapes_from_graphics(footprint.graphics.iter().filter(|g| g.purpose == GraphicPurpose::Fabrication), budget)?;
+fn body_shapes(view: BoardView<'_>, footprint: &FootprintView<'_>, budget: &mut WorkBudget) -> Result<Vec<Shape>, String> {
+    let fab = outline_shapes(view, &footprint.id, GraphicPurpose::Fabrication, budget)?;
     if !fab.is_empty() {
         return Ok(fab);
     }
-    let silk = shapes_from_graphics(footprint.graphics.iter().filter(|g| g.purpose == GraphicPurpose::Silkscreen && !g.reference), budget)?;
+    let silk = outline_shapes(view, &footprint.id, GraphicPurpose::Silkscreen, budget)?;
     if !silk.is_empty() {
         return Ok(silk);
     }
@@ -678,6 +717,10 @@ fn max_dist_sq_for_rounded(max_nm: i64) -> i128 {
 /// Distance in nanometers from `p` to a shape; returns `0` when `p` lies inside or on the boundary.
 fn distance_to_shape_nm(p: Point, shape: &Shape, budget: &mut WorkBudget) -> Result<i64, String> {
     match shape {
+        Shape::Circle { center, radius_nm } => {
+            budget.consume(1)?;
+            Ok((point_distance_nm(p, *center) - radius_nm).max(0))
+        }
         Shape::Polygon { points, bounds } => {
             budget.consume(points.len().max(1))?;
             if aabb_dist_sq(p, *bounds) == 0 && point_in_polygon(p, points) {

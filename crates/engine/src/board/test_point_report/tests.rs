@@ -505,6 +505,67 @@ fn first_definition_mut(board: &mut Board) -> &mut FootprintDefinition {
     Arc::make_mut(board.definitions.get_mut(&key).unwrap())
 }
 
+/// Place a single marked probe against a custom outline with no starter graphics remaining.
+fn outline_probe(at: Point, side: &str, configure: impl FnOnce(&mut FootprintDefinition)) -> (Session, Uuid) {
+    let (original, board) = board_with_u1();
+    let mut snapshot = original.snapshot().unwrap();
+    let definition = first_definition_mut(Arc::make_mut(&mut Arc::make_mut(&mut snapshot).board));
+    definition.graphics.clear();
+    definition.artwork.clear();
+    definition.silkscreen.clear();
+    definition.layer_artwork.clear();
+    configure(definition);
+    let mut session = Session::default();
+    session.open_snapshot(snapshot);
+    apply(&mut session, ADD_VIA, json!({"at":at,"via_diameter_nm":500_000,"via_drill_nm":250_000}));
+    let via = view(&session).vias()[0].id;
+    mark(&mut session, json!({"kind":"via","via":via}), "assembly", side);
+    (session, board)
+}
+
+/// Both probes lie between adjacent rendering vertices, where an inscribed chord overstates clearance.
+#[test]
+fn circular_courtyard_uses_radial_clearance() {
+    for (at, limit, gap, kind) in [
+        (Point { x_nm: 10_492_379, y_nm: 343_485 }, 0.5, 498_000, "probe_too_close_to_part"),
+        (Point { x_nm: 9_992_647, y_nm: 327_125 }, 0.0, 0, "probe_under_part"),
+    ] {
+        let (mut session, board) = outline_probe(at, "top", |def| {
+            let geometry = Geometry::Circle { center: Point { x_nm: 0, y_nm: 0 }, radius_nm: 10_000_000 };
+            def.artwork.push(Artwork::new(GraphicPurpose::Courtyard, Graphic { geometry, stroke_nm: 100_000, fill: Fill::None }));
+        });
+        let options = ProbeOptions::default().with_min_part_gap_mm(limit).unwrap();
+        let access = evaluate_probe_access(view(&session), Purpose::Assembly, Frame::BOARD_ZERO, options).unwrap();
+        assert_eq!(access.points[0].nearest_part_gap_nm, Some(gap));
+        assert!(access.points[0].is_part_obstructed(&options));
+        assert_eq!(access.findings[0]["kind"], kind);
+        let output = session.execute(EXPORT_TEST_POINTS, &json!({"board":board,"purpose":"assembly","min_part_gap_mm":limit})).unwrap();
+        assert_eq!(output["test_points"]["findings"], json!(access.findings));
+    }
+}
+
+/// Technical shapes contribute alongside physical fabrication art, but mask openings are not bodies.
+#[test]
+fn technical_fabrication_body_obstructs_only_the_placement_side() {
+    use crate::board::user_artwork::{Artwork as LayerArtwork, LocalSide};
+
+    for (side, purpose, blocked) in
+        [("top", TechnicalPurpose::Fabrication, true), ("bottom", TechnicalPurpose::Fabrication, false), ("top", TechnicalPurpose::Mask, false)]
+    {
+        let (mut session, board) = outline_probe(Point { x_nm: 3_000_000, y_nm: 0 }, side, |def| {
+            let layer = LayerRef::Technical { purpose, side: LocalSide::Mounting };
+            let geometry = Geometry::Rectangle { min: Point { x_nm: -5_000_000, y_nm: -5_000_000 }, max: Point { x_nm: 5_000_000, y_nm: 5_000_000 } };
+            def.layer_artwork.push(LayerArtwork::Shape { layer, shape: Graphic { geometry, stroke_nm: 100_000, fill: Fill::None } });
+        });
+        let access = evaluate_probe_access(view(&session), Purpose::Assembly, Frame::BOARD_ZERO, ProbeOptions::default()).unwrap();
+        assert_eq!(access.part_outline, "body");
+        assert_eq!(access.points[0].is_under_part(), blocked);
+        let output = session.execute(EXPORT_TEST_POINTS, &json!({"board":board,"purpose":"assembly"})).unwrap();
+        assert_eq!(output["test_points"]["findings"], json!(access.findings));
+        assert_eq!(access.findings.len(), usize::from(blocked));
+    }
+}
+
 /// Four separated fabrication or clipped silkscreen paths enclose the center of a courtyard-free part.
 #[test]
 fn report_open_paths_enclose_the_body() {
