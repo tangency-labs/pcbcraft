@@ -598,7 +598,8 @@ fn is_valid_inner_hole(inner: &[Pos2], inner_spans: &[(usize, usize)], legs: &[(
     for (i, &(dir, _)) in legs.iter().enumerate() {
         let start = inner[inner_spans[i].1];
         let end = inner[inner_spans[i + 1].0];
-        if (end - start).dot(dir) <= 1e-4 {
+        // A locally consumed chamfer has both endpoints at the surviving edges' intersection.
+        if start != end && (end - start).dot(dir) <= 1e-4 {
             return false;
         }
     }
@@ -752,6 +753,84 @@ fn push_join(minus: &mut Vec<Pos2>, plus: &mut Vec<Pos2>, vertex: Pos2, d_prev: 
     }
 }
 
+/// A short chamfer can disappear before the rest of a loop does. Collapse just that quad's
+/// inner edge onto the crossing of its neighbors, retaining their parallel offset lines.
+fn trim_reversed_edges(side: &mut [Pos2], spans: &[(usize, usize)], legs: &[(Vec2, f32)]) {
+    let n = legs.len();
+    for (i, &(dir, _)) in legs.iter().enumerate() {
+        let a = spans[i].1;
+        let b = spans[i + 1].0;
+        if (side[b] - side[a]).dot(dir) > 1e-4 || spans[i].0 != a || spans[i + 1].1 != b {
+            continue;
+        }
+        let prev = (i + n - 1) % n;
+        let next = (i + 1) % n;
+        let p = side[spans[prev].1];
+        let q = side[spans[next + 1].0];
+        let u = legs[prev].0;
+        let v = legs[next].0;
+        let cross = |x: Vec2, y: Vec2| x.x * y.y - x.y * y.x;
+        let det = cross(u, v);
+        if det.abs() <= 1e-5 {
+            continue;
+        }
+        let t = cross(q - p, v) / det;
+        let s = cross(u, q - p) / det;
+        if (0.0..=(side[a] - p).dot(u)).contains(&t) && (0.0..=(q - side[b]).dot(v)).contains(&s) {
+            side[a] = p + u * t;
+            side[b] = side[a];
+        }
+    }
+}
+
+/// Build a cap in outline order. If the adjacent leg overlaps the cap, trim the covered
+/// chords and use the crossing as both the join and fan hub instead of tapering the leg.
+fn stroke_cap(points: &[Pos2], r: f32, start: bool, minus: &mut [Pos2], plus: &mut [Pos2]) -> (Pos2, Vec<Pos2>) {
+    let at = |i| if start { points[i] } else { points[points.len() - 1 - i] };
+    let center = at(0);
+    let outward = (center - at(1)).normalized();
+    let normal = vec2(-outward.y, outward.x);
+    let mut arc = Vec::with_capacity(CAP_STEPS + 1);
+    arc.push(center - normal * r);
+    push_arc(&mut arc, center, (-normal).angle(), std::f32::consts::PI, r);
+    arc.push(center + normal * r);
+    if points.len() >= 3 {
+        let incoming = (at(1) - at(2)).normalized();
+        let turn = incoming.x * outward.y - incoming.y * outward.x;
+        if turn.abs() <= 1e-5 {
+            return (center, arc);
+        }
+        let inward = vec2(-incoming.y, incoming.x) * turn.signum();
+        let gap = |p: Pos2| (p - at(1)).dot(inward) - r;
+        // Walk from the inner endpoint toward the exposed part of the cap.
+        if turn > 0.0 {
+            arc.reverse();
+        }
+        if gap(arc[0]) < -1e-4
+            && let Some(i) = arc.iter().position(|&p| gap(p) >= 0.0)
+        {
+            let a = arc[i - 1];
+            let b = arc[i];
+            let hit = a.lerp(b, gap(a) / (gap(a) - gap(b)));
+            if (hit - at(2)).dot(incoming) >= 0.0 {
+                let side = if (turn > 0.0) == start { minus } else { plus };
+                let index = if start { 0 } else { side.len() - 2 };
+                side[index..index + 2].fill(hit);
+                arc.drain(..i);
+                arc.insert(0, hit);
+                if turn > 0.0 {
+                    arc.reverse();
+                }
+                return (hit, arc);
+            }
+        }
+        if turn > 0.0 {
+            arc.reverse();
+        }
+    }
+    (center, arc)
+}
+
 /// Build constant-width band geometry (mesh, continuous exterior outline, and genuine hole if any)
 /// for an open or closed polyline of half-width `r`.
 fn build_stroke_band(points: &[Pos2], r: f32, closed: bool, fill: Color32) -> StrokeBand {
@@ -798,6 +877,16 @@ fn build_stroke_band(points: &[Pos2], r: f32, closed: bool, fill: Color32) -> St
         minus_spans.push((m0, minus.len() - 1));
         plus_spans.push((p0, plus.len() - 1));
     }
+
+    let caps = if closed {
+        trim_reversed_edges(&mut minus, &minus_spans, &legs);
+        trim_reversed_edges(&mut plus, &plus_spans, &legs);
+        None
+    } else {
+        let end = stroke_cap(points, r, false, &mut minus, &mut plus);
+        let start = stroke_cap(points, r, true, &mut minus, &mut plus);
+        Some((end, start))
+    };
 
     // Triangulate the fill cleanly: one quad per constant-width leg, round join fans on outer corners,
     // and semicircular cap fans at open ends.
@@ -854,15 +943,28 @@ fn build_stroke_band(points: &[Pos2], r: f32, closed: bool, fill: Color32) -> St
         }
     }
 
-    if closed {
+    if let Some(((end, end_cap_arc), (start, start_cap_arc))) = caps {
+        add_fan(&mut mesh, end, &end_cap_arc);
+        add_fan(&mut mesh, start, &start_cap_arc);
+        let mut outer = minus;
+        outer.extend_from_slice(&end_cap_arc[1..end_cap_arc.len() - 1]);
+        outer.extend(plus.into_iter().rev());
+        outer.extend_from_slice(&start_cap_arc[1..start_cap_arc.len() - 1]);
+        outer.dedup();
+        StrokeBand { mesh, outer, holes: Vec::new() }
+    } else {
         let loop_pts = &points[..leg_count];
         let loop_area2 = ring_signed_area2(loop_pts);
         // In screen space (+y down), positive signed area is clockwise, so -normal points outward and
         // +normal points inward; negative signed area reverses that.
         let pick_minus_outer =
             if loop_area2.abs() > 1e-6 { loop_area2 > 0.0 } else { Rect::from_points(&minus).area() >= Rect::from_points(&plus).area() };
-        let (outer, inner, inner_spans) = if pick_minus_outer { (minus, plus, &plus_spans) } else { (plus, minus, &minus_spans) };
+        let (outer, mut inner, inner_spans) = if pick_minus_outer { (minus, plus, &plus_spans) } else { (plus, minus, &minus_spans) };
         let holes = if is_valid_inner_hole(&inner, inner_spans, &legs, loop_pts, r, loop_area2) {
+            inner.dedup();
+            if inner.first() == inner.last() {
+                inner.pop();
+            }
             vec![inner]
         } else {
             // The inner contour collapsed or inverted: the swept stroke covers the entire interior.
@@ -888,33 +990,6 @@ fn build_stroke_band(points: &[Pos2], r: f32, closed: bool, fill: Color32) -> St
             Vec::new()
         };
         StrokeBand { mesh, outer, holes }
-    } else {
-        let mut end_cap_arc = Vec::with_capacity(CAP_STEPS + 1);
-        let d_end = legs[leg_count - 1].0;
-        let a_end = (-vec2(-d_end.y, d_end.x)).angle();
-        if let Some(&last) = minus.last() {
-            end_cap_arc.push(last);
-        }
-        push_arc(&mut end_cap_arc, points[n - 1], a_end, std::f32::consts::PI, r);
-        if let Some(&last) = plus.last() {
-            end_cap_arc.push(last);
-        }
-        add_fan(&mut mesh, points[n - 1], &end_cap_arc);
-
-        let mut start_cap_arc = Vec::with_capacity(CAP_STEPS + 1);
-        let d_start = legs[0].0;
-        let a_start = vec2(-d_start.y, d_start.x).angle();
-        start_cap_arc.push(plus[0]);
-        push_arc(&mut start_cap_arc, points[0], a_start, std::f32::consts::PI, r);
-        start_cap_arc.push(minus[0]);
-        add_fan(&mut mesh, points[0], &start_cap_arc);
-
-        let mut outer = Vec::with_capacity(minus.len() + plus.len() + 2 * CAP_STEPS);
-        outer.extend_from_slice(&minus);
-        outer.extend_from_slice(&end_cap_arc[1..end_cap_arc.len() - 1]);
-        outer.extend(plus.iter().rev().copied());
-        outer.extend_from_slice(&start_cap_arc[1..start_cap_arc.len() - 1]);
-        StrokeBand { mesh, outer, holes: Vec::new() }
     }
 }
 
@@ -1469,7 +1544,11 @@ mod tests {
         // Both turn directions of a 90° L-bend with width 20 (half-width 10).
         let right_turn = [pos2(20.0, 50.0), pos2(80.0, 50.0), pos2(80.0, 110.0)];
         let left_turn = [pos2(20.0, 150.0), pos2(80.0, 150.0), pos2(80.0, 90.0)];
+        let short = [right_turn[0], right_turn[1], pos2(80.0, 55.0)];
+        let short_edges = [pos2(20.0, 40.0), pos2(80.0, 40.0), pos2(90.0, 50.0), pos2(90.0, 55.0), pos2(20.0, 60.0)];
         for (pts, probe_outer, expected_edges) in [
+            (short, pos2(50.0, 59.0), short_edges),
+            ([short[2], short[1], short[0]], pos2(50.0, 59.0), short_edges),
             (right_turn, pos2(75.0, 41.0), [pos2(20.0, 40.0), pos2(80.0, 40.0), pos2(90.0, 50.0), pos2(90.0, 110.0), pos2(70.0, 60.0)]),
             (left_turn, pos2(75.0, 159.0), [pos2(20.0, 160.0), pos2(80.0, 160.0), pos2(90.0, 150.0), pos2(90.0, 90.0), pos2(70.0, 140.0)]),
         ] {
@@ -1509,6 +1588,24 @@ mod tests {
                 }
             }
             assert!((1..=MAX_HATCH_STROKES_PER_PRIMITIVE).contains(&hatches));
+        }
+    }
+
+    #[test]
+    fn vanished_chamfer_keeps_the_rest_of_the_opening_clear() {
+        let mut points = [pos2(0., 4.), pos2(4., 0.), pos2(100., 0.), pos2(100., 100.), pos2(0., 100.), pos2(0., 4.)];
+        for _ in 0..2 {
+            let band = build_stroke_band(&points, 10., true, Color32::WHITE);
+            assert_eq!(band.holes.len(), 1);
+            assert_eq!(band.holes[0].len(), 4);
+            assert!(band.holes[0].contains(&pos2(10., 10.)));
+            let center = pos2(50., 50.);
+            assert!(point_in_ring(center, &band.holes[0]));
+            let count = polygon_hatch_strokes(&band.outer, &band.holes, Rect::from_points(&band.outer), |[a, b]| {
+                assert!(point_segment_distance_sq(center, a, b) >= 39.9_f32.powi(2));
+            });
+            assert!((1..=MAX_HATCH_STROKES_PER_PRIMITIVE).contains(&count));
+            points.reverse();
         }
     }
 
