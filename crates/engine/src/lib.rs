@@ -347,6 +347,8 @@ enum ParamKind {
     Coordinate,
     Displacement,
     Revision,
+    /// Exact integer token or decimal string for clients using floating-point JSON numbers.
+    JunctionRevision,
     Terminal,
     Rotation,
     MirrorAxis,
@@ -1124,6 +1126,8 @@ impl ParamKind {
             Self::Rotation => json!({"type": "integer", "enum": [0, 90, 180, 270]}),
             Self::MirrorAxis => json!({"type": "string", "enum": ["horizontal", "vertical"]}),
             Self::Revision => json!({"type": "integer", "minimum": 0}),
+            // Both representations span the full unsigned 64-bit range, including zero.
+            Self::JunctionRevision => json!({"oneOf": [Self::PairRevision.schema(), authoring::remap::Scalar::Runtime.schema()]}),
             Self::Terminal => json!({
                 "type": "object",
                 "properties": {
@@ -2087,6 +2091,7 @@ impl ParamKind {
             Self::Coordinate if value.as_i64().is_some_and(|n| (-MAX_CENTER_NM..=MAX_CENTER_NM).contains(&n)) => Ok(()),
             Self::Displacement if value.as_i64().is_some_and(|n| (-2 * MAX_CENTER_NM..=2 * MAX_CENTER_NM).contains(&n)) => Ok(()),
             Self::Revision if value.as_u64().is_some() => Ok(()),
+            Self::JunctionRevision => junction_revision(value).map(|_| ()).ok_or("must be an unsigned integer revision or its decimal string"),
             Self::WireId if value.as_str().and_then(|id| schematic::wiring::parse_id(id, "wire-")).is_some() => Ok(()),
             Self::JunctionId if value.as_str().and_then(|id| schematic::wiring::parse_id(id, "junction-")).is_some() => Ok(()),
             Self::WireAnchor if wire::Anchor::parse(value).is_some() => Ok(()),
@@ -2405,6 +2410,10 @@ pub const HEAL_WIRES: &str = "schematic.heal_wires";
 pub const BREAK_WIRE: &str = "schematic.break_wire";
 /// Remove one straight leg of a wire, leaving the rest of its route with free ends.
 pub const DELETE_WIRE_SEGMENT: &str = "schematic.delete_wire_segment";
+/// List the wire branches at a junction and preview detaching one. Read-only.
+pub const INSPECT_JUNCTION: &str = "schematic.inspect_junction";
+/// Detach one wire branch from a junction, keeping its far end and the other branches.
+pub const DETACH_JUNCTION_BRANCH: &str = "schematic.detach_junction_branch";
 /// Move and optionally orient a symbol, retaining connections or preserving its old wire paths.
 pub const MOVE_SYMBOL: &str = "schematic.move_symbol";
 /// Turn a symbol a quarter turn counterclockwise.
@@ -2482,6 +2491,25 @@ const MATCHING_GROUP_PAIR_SKEW: Param = Param {
 };
 const MATCHING_GROUP_DRY_RUN: Param =
     Param { required: false, name: "dry_run", summary: "Validate the same edit and report it without publishing", kind: ParamKind::Flag };
+const JUNCTION_REVISION: Param = Param {
+    required: true,
+    name: "expected_revision",
+    summary: "Revision from inspect_junction as revision_exact (decimal string) or revision (integer)",
+    kind: ParamKind::JunctionRevision,
+};
+
+/// Parse a junction command's `expected_revision` from either an unsigned JSON integer or a
+/// canonical base-10 decimal string within `u64` (no sign, redundant leading zeros, whitespace,
+/// or exponent). Returns `None` for any other JSON type, non-canonical spelling, or out-of-range
+/// value.
+fn junction_revision(value: &Value) -> Option<u64> {
+    value.as_u64().or_else(|| {
+        let text = value.as_str()?;
+        let revision = text.parse::<u64>().ok()?;
+        (revision.to_string() == text).then_some(revision)
+    })
+}
+
 const EXPECTED_REVISION: Param =
     Param { required: true, name: "expected_revision", summary: "Revision returned by inspect_project", kind: ParamKind::Revision };
 const PAIR_REVISION: Param = Param {
@@ -3416,6 +3444,26 @@ const CATALOG: &[Command] = &[
             WIRE,
             Param { required: true, name: "at", summary: "Point inside one leg of the wire's drawn route, not on a corner", kind: ParamKind::Point },
             EXPECTED_REVISION,
+        ],
+    },
+    Command {
+        id: INSPECT_JUNCTION,
+        title: "Inspect Junction",
+        summary: "List the wire branches meeting at a junction. Each branch shows its heading and far end. With a wire, preview what stays connected and what separates if that branch is detached. Read-only.",
+        params: &[
+            Param { required: true, name: "junction", summary: "Junction ID from inspection", kind: ParamKind::JunctionId },
+            Param { required: false, name: "wire", summary: "Wire ID of the branch to preview detaching", kind: ParamKind::WireId },
+            Param { required: false, ..JUNCTION_REVISION },
+        ],
+    },
+    Command {
+        id: DETACH_JUNCTION_BRANCH,
+        title: "Detach Junction Branch",
+        summary: "Detach one wire end from a schematic junction. The chosen end gets its own free endpoint at the same point. The wire keeps its far end, the junction keeps its other branches, and nothing moves. Needs two or more wire ends at the junction. Undoable.",
+        params: &[
+            Param { required: true, name: "junction", summary: "Junction ID from inspection", kind: ParamKind::JunctionId },
+            Param { required: true, name: "wire", summary: "Wire ID of the branch to detach; it must end at the junction", kind: ParamKind::WireId },
+            JUNCTION_REVISION,
         ],
     },
     Command {
@@ -7784,8 +7832,8 @@ impl Session {
         self.erc = None;
     }
 
-    /// Adopt the name, storage layout and occurrence IDs of a completed save without changing
-    /// the revision. Discard retained ERC if adoption changes current electrical names.
+    /// Adopt the name, storage layout and occurrence IDs of a completed save. Advance the
+    /// revision and discard retained ERC only if adoption changes current electrical names.
     /// New names apply only to snapshots still bearing the
     /// captured name. Storage adoption remains across Undo, preserves each snapshot's board
     /// identity/absence and retains a later root/folder choice made since the save began.
@@ -7797,7 +7845,7 @@ impl Session {
         if !saved.same_document(original) {
             return false;
         }
-        let erc_source = self.erc.as_ref().and_then(|_| self.snapshot());
+        let prior = self.snapshot();
         let mut changed = false;
         for slot in std::iter::once(&mut self.project).chain(self.undo.iter_mut().chain(self.redo.iter_mut()).filter_map(HistoryEntry::project_mut)) {
             let Some(project) = slot.as_mut() else { continue };
@@ -7847,11 +7895,12 @@ impl Session {
             }
         }
         if changed {
-            if erc_source
+            if prior
                 .as_ref()
                 .zip(self.project.as_ref())
                 .is_some_and(|(before, after)| !Arc::ptr_eq(before, after) && before.electrical_names_change(after))
             {
+                self.revision += 1;
                 self.erc = None;
             }
             self.update_plan = None;
@@ -8146,6 +8195,8 @@ impl Session {
             | wire::route::ROUTE_WIRE
             | BREAK_WIRE
             | DELETE_WIRE_SEGMENT
+            | INSPECT_JUNCTION
+            | DETACH_JUNCTION_BRANCH
             | MOVE_WIRE_SEGMENT
             | MOVE_WIRE_CORNER
             | MOVE_JUNCTION
@@ -8444,6 +8495,9 @@ impl Session {
         if id == wire::cleanup::PREVIEW {
             self.validate_project_command(id, params)?;
             return self.preview_wire_cleanup(params);
+        }
+        if id == INSPECT_JUNCTION {
+            return self.inspect_junction(params).map(|inspection| inspection.inspect());
         }
         if id == sheets::page::LIST_TEMPLATES {
             check_params(command(id).ok_or_else(|| CommandError::Unknown(id.to_owned()))?, params)?;
@@ -9279,6 +9333,10 @@ impl Session {
             self.inspect_lifecycle(params)?;
             return Ok(self.revision);
         }
+        if id == INSPECT_JUNCTION {
+            self.inspect_junction(params)?;
+            return Ok(self.revision);
+        }
         if sheets::scoped_command(id) {
             return self.apply_to_sheet(id, params);
         }
@@ -9598,6 +9656,8 @@ impl Session {
                 | wire::route::ROUTE_WIRE
                 | BREAK_WIRE
                 | DELETE_WIRE_SEGMENT
+                | INSPECT_JUNCTION
+                | DETACH_JUNCTION_BRANCH
                 | MOVE_WIRE_SEGMENT
                 | MOVE_WIRE_CORNER
                 | MOVE_JUNCTION
@@ -9829,6 +9889,7 @@ impl Session {
             HEAL_WIRES => self.heal_wires(params)?,
             BREAK_WIRE => self.break_wire(params)?,
             DELETE_WIRE_SEGMENT => self.delete_wire_segment(params)?,
+            DETACH_JUNCTION_BRANCH => self.detach_junction_branch(params)?,
             MOVE_SYMBOL => self.move_symbol(params)?,
             clipboard_text::LABELS | clipboard_text::OUTLINE => {
                 self.prepare_text_clipboard(id, params)?;
@@ -10591,7 +10652,8 @@ impl Session {
             return Ok(());
         }
         let takes_revision = command(id).is_some_and(|command| command.params.iter().any(|param| param.name == EXPECTED_REVISION.name));
-        match params.get(EXPECTED_REVISION.name).and_then(Value::as_u64) {
+        let parse = if matches!(id, INSPECT_JUNCTION | DETACH_JUNCTION_BRANCH) { junction_revision } else { Value::as_u64 };
+        match params.get(EXPECTED_REVISION.name).and_then(parse) {
             Some(expected) if takes_revision && expected != self.revision => Err(CommandError::StaleRevision { current: self.revision }),
             _ => Ok(()),
         }
