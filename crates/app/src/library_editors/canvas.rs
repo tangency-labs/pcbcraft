@@ -3374,16 +3374,17 @@ mod tests {
         let hatches = output
             .shapes
             .iter()
-            .filter(|s| matches!(&s.shape, egui::Shape::LineSegment { stroke, .. } if (stroke.width - preview_style::HATCH_STROKE_WIDTH).abs() < 0.05))
+            .filter(
+                |s| matches!(&s.shape, egui::Shape::LineSegment { stroke, .. } if (stroke.width - preview_style::HATCH_STROKE_WIDTH).abs() < 0.05),
+            )
             .count();
         assert_eq!(physical_edges, 4, "hatched filled artwork must keep all physical perimeter segments");
         assert_eq!(physical_joins, 4, "hatched filled artwork must keep physical round corner joins");
         assert!((1..=preview_style::MAX_HATCH_STROKES_PER_PRIMITIVE).contains(&hatches));
 
         // Zero-stroke filled artwork still gets the crisp preview outline instead of disappearing.
-        let zero_stroke = Primitive::Artwork {
-            artwork: Artwork::new(GraphicPurpose::Silkscreen, Graphic { geometry: poly, stroke_nm: 0, fill: Fill::Solid }),
-        };
+        let zero_stroke =
+            Primitive::Artwork { artwork: Artwork::new(GraphicPurpose::Silkscreen, Graphic { geometry: poly, stroke_nm: 0, fill: Fill::Solid }) };
         let mut output = ctx.run_ui(Default::default(), |ui| {
             paint(&ui.painter().with_clip_rect(area), &zero_stroke, &camera, area, false, &fills, true, PreviewState::CommitHatched);
         });
