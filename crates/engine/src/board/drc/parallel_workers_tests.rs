@@ -236,6 +236,14 @@ fn parallel_drc_high_violation_count_preserves_canonical_cap() {
     assert!(report_1["total"].as_u64().unwrap() as usize > MAX_LISTED);
     assert_eq!(report_1["violations"].as_array().unwrap().len(), MAX_LISTED);
     assert_eq!(serde_json::to_string(&report_8).unwrap(), serde_json::to_string(&report_1).unwrap());
+
+    // A small page discards most worker-local keys. Its cursor still needs the original
+    // discovery ordinal, not the position within a worker's sorted retained findings.
+    let small = json!({"board": board.board, "limit": 7});
+    let serial = session.check_design_with_workers(&small, 1).unwrap();
+    let parallel = session.check_design_with_workers(&small, 8).unwrap();
+    assert!(serial["next"].is_string());
+    assert_eq!(parallel["next"], serial["next"]);
 }
 
 /// Parallel synchronous DRC must agree byte-for-byte with the resumable `CheckJob`.

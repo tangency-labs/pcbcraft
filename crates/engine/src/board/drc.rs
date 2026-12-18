@@ -451,8 +451,9 @@ impl Findings {
         }
         self.fingerprint.merge(other.fingerprint);
         let retained = self.page.retained();
-        let mut seq = self.total;
-        for (_, violation) in other.listed {
+        // Chunks arrive in discovery order, but their retained keys are already sorted
+        // and may have gaps. Rebase the original ordinal so `next` matches serial replay.
+        for (mut key, violation) in other.listed {
             if violation.kind == Kind::NoOutline && self.counts.contains_key(&Kind::NoOutline) {
                 self.fingerprint.sub(&violation);
                 continue;
@@ -461,8 +462,7 @@ impl Findings {
                 self.fingerprint.sub(&violation);
                 continue;
             }
-            let key = (violation.kind, violation.at.x_nm, violation.at.y_nm, violation.items.clone(), seq);
-            seq += 1;
+            key.4 += self.total;
             if self.listed.len() < retained || self.listed.last_key_value().is_some_and(|(last, _)| key < *last) {
                 self.listed.insert(key, violation);
                 if self.listed.len() > retained {
@@ -1377,14 +1377,9 @@ impl BoardView<'_> {
     fn check_courtyards_with_workers(self, keepouts: Option<&CopperKeepouts>, workers: usize, found: &mut Findings) {
         let courtyards: Vec<_> = self.footprints().filter_map(|footprint| courtyard::Courtyard::capture(&footprint)).collect();
         let active_workers = super::parallel::effective_workers(workers, courtyards.len(), 64);
-        if active_workers > 1 && found.page.after.is_none() {
-            // Rule-area checks stay on this thread; only the quadratic overlap pairs fan out.
-            // The report orders findings by kind, position and items, not by discovery.
-            if let Some(keepouts) = keepouts {
-                for a in &courtyards {
-                    a.check_rule_areas(self, keepouts, found);
-                }
-            }
+        // Footprint rule-area findings interleave with overlaps in serial cursor order.
+        let has_rule_areas = keepouts.is_some_and(|areas| areas.has(Restriction::Footprints));
+        if active_workers > 1 && found.page.after.is_none() && !has_rule_areas {
             let chunk = courtyards.len().div_ceil(active_workers);
             let page = found.page.clone();
             let partials = super::parallel::map_chunks(active_workers, courtyards.len(), chunk, |start, end| {
