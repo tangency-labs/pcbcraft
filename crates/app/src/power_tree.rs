@@ -252,6 +252,8 @@ fn format_pins(pins: &[TerminalPin]) -> String {
     for pin in pins {
         if let Some(range) = &pin.supply_range {
             parts.push(format!("pin {}: {}", pin.terminal, format_supply_range(range)));
+        } else {
+            parts.push(format!("pin {}", pin.terminal));
         }
     }
     if parts.is_empty() { String::new() } else { format!(" — {}", parts.join(", ")) }
