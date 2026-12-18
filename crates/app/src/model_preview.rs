@@ -289,7 +289,15 @@ impl PcbApp {
         }
         if let Some(id) = state.project_id() {
             let key = state.selected_key().ok_or("Choose a project model.")?;
-            let record = self.project_library_inventory()?.item(key).and_then(|item| item.model()).ok_or("Project model unavailable.")?;
+            let inventory = self.project_library_inventory()?;
+            let key = match inventory.imported_part(key) {
+                Some(part) => match part.models.as_slice() {
+                    [only] => only,
+                    _ => return Err("Choose a project model.".into()),
+                },
+                None => key,
+            };
+            let record = inventory.item(key).and_then(|item| item.model()).ok_or("Project model unavailable.")?;
             return self.package_input(Some(id), key.clone(), record, None);
         }
         let (source, key) = state.model_selection().ok_or("Choose a saved model in a library folder.")?;
@@ -321,12 +329,12 @@ impl PcbApp {
         &mut self,
         ui: &mut Ui,
         state: &mut State,
-        key: Key,
+        (owner, key): (Option<uuid::Uuid>, Key),
         record: Arc<ModelRecord>,
         footprint: Arc<pcbcraft_engine::board::definition::FootprintDefinition>,
         alignment: Option<pcbcraft_engine::library::parts::Alignment>,
     ) {
-        let input = self.package_input(None, key, record, Some(PackagePreview { footprint, alignment }));
+        let input = self.package_input(owner, key, record, Some(PackagePreview { footprint, alignment }));
         state.show(ui, self.views.active.id(), input, &mut self.model_preview_worker);
     }
 
@@ -339,7 +347,7 @@ impl PcbApp {
     ) -> Result<Input, String> {
         if let Some(id) = project {
             let snapshot = self.session.project().filter(|p| p.id() == id).ok_or("Project changed.")?;
-            if let Some(bytes) = snapshot.embedded_model_bytes(&record) {
+            if let Some(bytes) = snapshot.embedded_model_bytes(&record).or_else(|| snapshot.linked_step_bytes(&record)) {
                 return Ok(Input { source: format!("project:{id}"), root: PathBuf::new(), embedded: Some(bytes), key, record, package });
             }
         }

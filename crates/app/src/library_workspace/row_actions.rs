@@ -14,20 +14,22 @@ impl PcbApp {
         let idle = !self.library_sources.busy() && !self.library_mutation_busy();
         let project = state.project.is_some();
         let writable = !project && state.source.as_ref().is_some_and(|s| self.writable_libraries().iter().any(|(id, _)| id == s));
+        let inventory = state.project.and_then(|_| self.project_library_inventory().ok());
         let menus: Vec<_> = items
             .iter()
             .map(|item| {
                 let mut menu = Vec::new();
+                let local = inventory.as_ref().is_some_and(|inv| inv.editable_import(&item.key));
                 let entry = |key, label, enabled| chrome::RowMenuItem { key, label, shortcut: "", enabled, separated: false, danger: false };
                 let available = idle && (project || !self.session.libraries().conflicting(&item.key));
                 if matches!(item.key.kind, Kind::Symbol | Kind::Footprint | Kind::Part | Kind::ManufacturerPart) {
-                    if writable {
+                    if writable || local {
                         menu.push(entry("edit", "Edit", available));
                     }
                     menu.push(entry("edit_copy", "Edit copy", available));
                     #[cfg(not(target_arch = "wasm32"))]
                     if matches!(item.key.kind, Kind::Footprint | Kind::Part) {
-                        menu.push(entry("model", model_action_label(writable), available));
+                        menu.push(entry("model", model_action_label(writable || local), available));
                     }
                 }
                 if !project && matches!(item.key.kind, Kind::Part | Kind::ManufacturerPart) {
@@ -53,7 +55,9 @@ impl PcbApp {
                     "edit" => state.row_action = Some(RowAction::Edit(false)),
                     "edit_copy" => state.row_action = Some(RowAction::Edit(true)),
                     #[cfg(not(target_arch = "wasm32"))]
-                    "model" => state.row_action = Some(RowAction::Model(!writable)),
+                    "model" => {
+                        state.row_action = Some(RowAction::Model(!writable && !inventory.as_ref().is_some_and(|inv| inv.editable_import(key))))
+                    }
                     "delete" => state.row_action = Some(RowAction::Delete),
                     "compare" => state.compare.add(crate::parts_browser::comparison::record_candidate(item)),
                     "copy_reference" => ctx.copy_text(format!("{}/{} r{}", key.library, key.id, key.revision)),

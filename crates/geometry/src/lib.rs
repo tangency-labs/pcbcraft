@@ -371,8 +371,21 @@ impl StepRead {
 /// [`ErrorCode::KernelUnavailable`] without a kernel;
 /// [`ErrorCode::KernelInternal`] if a reader panic unwinds.
 pub fn read_step(bytes: &[u8]) -> Result<StepRead> {
+    read_step_impl(bytes, false)
+}
+
+/// Read display geometry, allowing fitted edge trims within the STEP reader's tolerance.
+///
+/// # Errors
+/// As for [`read_step`]. Use that exact reader for further modelling and export.
+pub fn read_step_preview(bytes: &[u8]) -> Result<StepRead> {
+    read_step_impl(bytes, true)
+}
+
+/// Keep assembly placement and error handling identical for both readers.
+fn read_step_impl(bytes: &[u8], preview: bool) -> Result<StepRead> {
     let text = std::str::from_utf8(bytes).map_err(|e| GeometryError::new(ErrorCode::ModelUnreadable, format!("STEP text is not UTF-8: {e}")))?;
-    let read = kernel::read(text)?;
+    let read = kernel::read(text, preview)?;
     let bodies = read.bodies.into_iter().map(|(name, solid)| Body { name, solid }).collect();
     let placements = read
         .placements
