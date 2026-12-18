@@ -464,6 +464,7 @@ fn convert(mut imported: Imported, source: &EasyedaProject) -> Result<Imported, 
     }
 
     // Place components in document order.
+    let mut built_variants = BTreeSet::<String>::new();
     for component in &board_doc.components {
         let Some((designator, _, fp_uuid, _)) = component_identity(component, &attrs_by_parent, &devices) else {
             refusals.add(format!("component {}: missing designator or footprint", component.id));
@@ -491,7 +492,12 @@ fn convert(mut imported: Imported, source: &EasyedaProject) -> Result<Imported, 
         let rules = &board_doc.rules;
         let sides_differ = rules.solder_mask_top != rules.solder_mask_bottom || rules.paste_top != rules.paste_bottom;
         let variant = if bottom && sides_differ { format!("{fp_uuid}\u{1}bottom") } else { fp_uuid.clone() };
-        if variant != fp_uuid && !definitions.contains_key(&variant) {
+        // A generated variant key must never alias a source footprint's own key.
+        if variant != fp_uuid && definitions.contains_key(&variant) && !built_variants.contains(&variant) {
+            refusals.add(format!("component {designator:?}: footprint id {fp_uuid:?} collides with another footprint's generated bottom variant"));
+            continue;
+        }
+        if variant != fp_uuid && !built_variants.contains(&variant) {
             let Some(source_fp) = footprints.get(&fp_uuid) else { continue };
             let swapped = Rules {
                 solder_mask_top: rules.solder_mask_bottom,
@@ -508,6 +514,7 @@ fn convert(mut imported: Imported, source: &EasyedaProject) -> Result<Imported, 
                     definition_pad_ids.insert(format!("footprint:{variant}"), built.pad_ids);
                     definition_layer4.insert(format!("footprint:{variant}"), built.layer4);
                     definitions.insert(variant.clone(), built.definition);
+                    built_variants.insert(variant.clone());
                 }
                 Err(reasons) => {
                     for reason in reasons {
