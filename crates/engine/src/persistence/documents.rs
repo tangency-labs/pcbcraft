@@ -3987,7 +3987,10 @@ impl DocumentsEncoder {
                     let p = &self.project;
                     if let Some((index, ordinal)) = next_substitute(p.assembly_variants(), self.substitute_cursor) {
                         let selection = &p.assembly_variants()[index].substitutions[&ordinal];
-                        if self.dependency_encoding.step(selection, &p.asset_payloads, &mut self.documents, &mut self.footprint_steps)? {
+                        let (done, bytes) =
+                            self.dependency_encoding.step(selection, &p.asset_payloads, &mut self.documents, &mut self.footprint_steps)?;
+                        self.metered_bytes = self.metered_bytes.saturating_add(bytes);
+                        if done {
                             let symbol = selection.resolved.symbol.as_ref().ok_or("substituted part without a pinned symbol during save")?;
                             collect_definition(
                                 &mut self.definitions,
