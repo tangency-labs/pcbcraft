@@ -325,6 +325,37 @@ fn moved_git_records_keep_their_identity_across_folders_and_restart() {
 }
 
 #[test]
+fn offline_restore_retries_after_removing_a_deferred_peer() {
+    let mut manager = Sources::default();
+    let mut session = Session::default();
+    let ctx = egui::Context::default();
+    for id in ["first", "second"] {
+        let mut docs = documents();
+        let symbol = docs.get_mut("symbols/resistor.json").unwrap();
+        *symbol = symbol.replace("Workshop resistor", id);
+        let mut source = NativeSource::load(&docs).unwrap();
+        source.set_git_origin(sources::GitOrigin {
+            origin: "https://example.invalid/workshop.git".into(),
+            commit: "a".repeat(40),
+            folder: id.into(),
+            snapshot_sha256: "b".repeat(64),
+        });
+        source.extend_git_history(Default::default()).unwrap();
+        manager.deferred.insert(id.into(), Arc::new(source));
+    }
+    let generation = session.libraries().generation();
+    manager.poll(&mut session, &ctx);
+    assert_eq!(manager.deferred.len(), 2);
+    assert!(manager.statuses["first"].contains("Conflicting"));
+    manager.remove("second", &mut session);
+    assert_eq!(session.libraries().generation(), generation);
+    manager.poll(&mut session, &ctx);
+    assert!(manager.deferred.is_empty());
+    assert_eq!(manager.statuses["first"], "Available");
+    assert_eq!(session.libraries().search("first", Some(Kind::Symbol)).len(), 1);
+}
+
+#[test]
 fn offline_restore_resolves_mutually_dependent_registrations() {
     check_provider_refresh(false);
 }

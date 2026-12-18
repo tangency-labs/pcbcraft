@@ -74,6 +74,35 @@ fn offline_restore_rechecks_deferred_conflicts_after_provider_loads() {
 }
 
 #[test]
+fn offline_restore_rechecks_dependent_peers_without_an_inadmissible_revision() {
+    let mut left = resistor_documents();
+    let mut part: Value = serde_json::from_str(&left["parts/resistor.json"]).unwrap();
+    part["id"] = json!("additional");
+    let right = Documents::from([
+        ("library.json".into(), left["library.json"].clone()),
+        ("symbols/resistor.json".into(), left.remove("symbols/resistor.json").unwrap()),
+        ("parts/additional.json".into(), part.to_string()),
+    ]);
+    let mut bad = left.clone();
+    part["id"] = json!("resistor");
+    part["name"] = json!("Conflicting resistor");
+    bad.insert("parts/resistor.json".into(), part.to_string());
+    bad.remove("footprints/resistor-0603.json");
+    let mut session = Session::default();
+    let mut deferred: BTreeMap<String, _> = BTreeMap::from([("left".into(), git(left)), ("bad".into(), git(bad)), ("right".into(), git(right))]);
+    for (id, source) in &deferred {
+        assert!(session.install_library_source(id, source.clone()).is_err());
+    }
+    let errors = session.restore_git_sources(&mut deferred);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors["bad"].contains("Conflicting"));
+    assert!(!deferred.contains_key("left") && !deferred.contains_key("right"));
+    for id in ["resistor", "additional"] {
+        session.execute("library.resolve_part", &json!({"library":"parts-demo","definition":id,"definition_revision":1})).unwrap();
+    }
+}
+
+#[test]
 fn offline_restore_isolates_a_peer_conflict_from_a_dependent_pair() {
     let mut session = Session::default();
     let folder = resistor_documents();

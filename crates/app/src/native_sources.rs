@@ -391,7 +391,10 @@ impl Sources {
         self.registered.retain(|r| r.source != source);
         self.pending.retain(|r| r.source != source);
         #[cfg(not(target_arch = "wasm32"))]
-        self.deferred.remove(source);
+        if self.deferred.remove(source).is_some() {
+            // Removing an uninstalled peer changes the retry set, not the catalog generation.
+            self.git.retry_generation = None;
+        }
         self.statuses.remove(source);
         self.failed_names.remove(source);
         let _ = session.execute(sources::REMOVE, &json!({"source":source}));

@@ -838,6 +838,7 @@ impl PcbApp {
             Action::Remove => {
                 if let Some(source) = source {
                     self.library_sources.remove(&source, &mut self.session);
+                    ctx.request_repaint();
                 }
                 Ok(())
             }
