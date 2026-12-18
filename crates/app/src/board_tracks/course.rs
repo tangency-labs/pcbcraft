@@ -2,7 +2,7 @@
 //! pointer, drawing the centerline up to it, and reading rounded corners from a command's report.
 use super::planning::Bend;
 use super::*;
-use pcbcraft_engine::board::track::{MIN_WIDTH_NM, SidewaysStep, pair_centerline, run_direction, step_ahead, step_ahead_exact};
+use pcbcraft_engine::board::track::{MIN_WIDTH_NM, SidewaysStep, pair_centerline, run_direction, step_ahead_exact};
 use serde_json::Value;
 
 /// A pointer this near the route's line goes straight on instead of stepping sideways: one
@@ -492,6 +492,7 @@ pub(super) fn pad_at(pointer: Pos2, camera: &Camera, rect: Rect, view: BoardView
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pcbcraft_engine::board::track::step_ahead;
 
     /// A point in whole nanometres.
     fn p(x_nm: i64, y_nm: i64) -> Point {
