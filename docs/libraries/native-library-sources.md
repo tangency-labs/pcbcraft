@@ -371,7 +371,8 @@ own symbol, which follows the same rules as a plain symbol; its dependencies and
 requirements otherwise stay identical. A different symbol, an added or removed
 symbol or any other part change is refused. Explicit manufacturer selections still
 pin the old generic part revision: use a separate review for those. Standalone
-footprint updates, changed pin connections or names, and changed package maps are not adopted by these commands. A conflict, unresolved
+footprint updates, changed pin connections or names (in a plain symbol or a part's
+redrawn symbol) and changed package maps are not adopted by these commands. A conflict, unresolved
 candidate or ineligible selection refuses the entire batch; there is no fallback
 to a different revision.
 

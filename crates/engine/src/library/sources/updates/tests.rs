@@ -906,7 +906,12 @@ fn adoption_advances_a_generic_part_to_its_redrawn_symbol() {
     let instance = before.components().next().unwrap().id();
     let report = session.execute(AVAILABLE_REVISIONS, &json!({})).unwrap();
     assert_eq!(report["outdated_instances"], json!([instance]));
-    adopt(&mut session, &[instance]);
+    let changes = adopt(&mut session, &[instance]);
+    assert_eq!(
+        changes[0]["fields"],
+        json!([{"field":"symbol_name","before":"Custom symbol","after":"Later drawing"},
+            {"field":"default_value","before":"Custom part","after":"New library default"}])
+    );
     let after = session.snapshot().unwrap();
     let new = after.components().next().unwrap();
     let resolved = &new.part.as_ref().unwrap().resolved;
@@ -943,6 +948,26 @@ fn symbol_document(documents: &Documents, edit: impl FnOnce(&mut Value)) -> Stri
     symbol.to_string()
 }
 
+/// Why part revision 2 is refused when it names symbol revision 3, a copy of revision 2
+/// changed by `edit`.
+fn refused_symbol_revision(edit: impl FnOnce(&mut Value)) -> String {
+    refused_part_update(|documents, key, part| {
+        let symbol = symbol_document(documents, |symbol| {
+            symbol["revision"] = json!(3);
+            edit(symbol);
+        });
+        documents.insert("symbols/later-r3.json".into(), symbol);
+        part.symbol = Some(Reference { library: key.library.clone(), id: key.id.clone(), revision: 3 });
+    })
+}
+
+/// Replace the first occurrence of `from` in the symbol's JSON text, which must contain it.
+fn replace_first(symbol: &mut Value, from: &str, to: &str) {
+    let text = symbol.to_string();
+    assert!(text.contains(from), "{from} is not in {text}");
+    *symbol = serde_json::from_str(&text.replacen(from, to, 1)).unwrap();
+}
+
 /// A part revision may only redraw its own symbol: a different or removed symbol, a symbol
 /// change that a symbol-only update refuses, or any other part change is refused whole.
 #[test]
@@ -960,15 +985,12 @@ fn adoption_refuses_a_generic_part_whose_symbol_is_not_only_redrawn() {
     });
     assert!(error.contains("adds or removes the part's symbol"), "{error}");
 
-    let error = refused_part_update(|documents, key, part| {
-        let prefix = symbol_document(documents, |symbol| {
-            symbol["revision"] = json!(3);
-            symbol["reference_prefix"] = json!("Q");
-        });
-        documents.insert("symbols/later-r3.json".into(), prefix);
-        part.symbol = Some(Reference { library: key.library.clone(), id: key.id.clone(), revision: 3 });
-    });
+    let error = refused_symbol_revision(|symbol| symbol["reference_prefix"] = json!("Q"));
     assert!(error.contains("changes the reference prefix"), "{error}");
+    let error = refused_symbol_revision(|symbol| replace_first(symbol, "\"passive\"", "\"input\""));
+    assert!(error.contains("changes connections"), "{error}");
+    let error = refused_symbol_revision(|symbol| replace_first(symbol, "\"IN\"", "\"VIN\""));
+    assert!(error.contains("changes pin names"), "{error}");
 
     let error = refused_part_update(|_, key, part| {
         part.symbol = Some(Reference { library: key.library.clone(), id: key.id.clone(), revision: 2 });

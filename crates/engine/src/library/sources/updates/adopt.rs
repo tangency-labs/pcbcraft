@@ -92,7 +92,12 @@ fn prepare(project: &Project, catalog: &Catalog, mut ids: Vec<u64>) -> Result<(P
             let mut next = selection.clone();
             next.resolved = Arc::new(resolved.clone());
             next.validate().map_err(|reason| invalid(&reason))?;
-            (Replacement::Part(next, symbol), changed_text([("name", &old.definition.name, &part.name)]))
+            let mut fields = changed_text([("name", &old.definition.name, &part.name)]);
+            if let Some(symbol) = &symbol {
+                let before = &instance.definition;
+                fields.extend(changed_text([("symbol_name", &before.name, &symbol.name), ("default_value", &before.value, &symbol.value)]));
+            }
+            (Replacement::Part(next, symbol), fields)
         } else {
             let next = loaded.symbol().ok_or("The candidate is not a symbol.")?;
             let old = &instance.definition;
