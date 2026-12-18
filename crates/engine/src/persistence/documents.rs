@@ -2851,9 +2851,6 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     project_data.model_storage = Arc::new(model_storage);
     project_data.rejected_model_assets = Arc::new(rejected_model_assets);
     project_data.local_library = Arc::new(local_library);
-    if !project_data.local_library.is_empty() {
-        crate::library::sources::inventory::Inventory::for_browser(project_data)?;
-    }
     project_data.lifecycle = Arc::new(lifecycle);
     project_data.simulation_setups = Arc::new(simulation_setups);
     project_data.page_reference_settings = page_references;
@@ -3000,6 +2997,11 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     project_data.assembly_variants = Arc::new(assembly_variants);
     if let Some(records) = instance_records {
         project_data.install_sheet_instances(records)?;
+    }
+    // A Git pin may refer to a selected part, category or assigned package. Check
+    // the inventory only after those dependencies are attached to the project.
+    if !project_data.local_library.is_empty() {
+        crate::library::sources::inventory::Inventory::for_browser(project_data)?;
     }
     if class_intent {
         for class in &project_data.net_classes.definitions {
