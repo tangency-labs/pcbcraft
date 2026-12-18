@@ -809,18 +809,13 @@ fn build_stroke_band(points: &[Pos2], r: f32, closed: bool, fill: Color32) -> St
     // Triangulate the fill cleanly: one quad per constant-width leg, round join fans on outer corners,
     // and semicircular cap fans at open ends.
     let mut mesh = Mesh::default();
-    let mut push_vert = |pt: Pos2| -> u32 {
-        let idx = mesh.vertices.len() as u32;
-        mesh.colored_vertex(pt, fill);
-        idx
-    };
     let minus_base = 0u32;
     for &pt in &minus {
-        push_vert(pt);
+        mesh.colored_vertex(pt, fill);
     }
     let plus_base = mesh.vertices.len() as u32;
     for &pt in &plus {
-        push_vert(pt);
+        mesh.colored_vertex(pt, fill);
     }
 
     let add_fan = |mesh: &mut Mesh, center: Pos2, ring: &[Pos2]| {
