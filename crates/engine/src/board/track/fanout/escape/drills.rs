@@ -21,6 +21,8 @@ pub(crate) struct Drills {
 }
 
 impl Drills {
+    /// Index drilled holes unless both `hole_to_hole_nm` and `hole_to_copper_nm`
+    /// are unset. Only in that case does planning skip the index and return `None`.
     pub(super) fn new(view: BoardView<'_>, query: &ClearanceQuery) -> Option<Self> {
         let rules = view.effective_rules().hole_spacing;
         if rules.is_empty() {
@@ -44,6 +46,7 @@ impl Drills {
         self.staged.push(Drill { name: format!("planned via for {name}"), contour, owners: vec![pad] });
     }
 
+    /// Return nearby source holes and all staged holes. Callers measure the exact gap.
     fn near(&self, contour: &Contour, limit: i64) -> impl Iterator<Item = &Drill> {
         self.tree.candidates(contour.bounds(), limit as f64).into_iter().map(|i| &self.source[i]).chain(&self.staged)
     }

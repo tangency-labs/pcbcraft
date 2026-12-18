@@ -577,10 +577,15 @@ fn escape_pads_distinguishes_a_marked_terminal_from_an_unassigned_pad() {
     let (mut session, mut params) = escape_fixture(None, 1_150_000);
     let component = session.project().unwrap().components().next().unwrap().id();
     apply(&mut session, crate::no_connect::SET, json!({"target":{"part":component,"terminal":"A1"},"marked":true}));
+    apply(&mut session, crate::sheets::CREATE_SHEET, json!({"name":"Other"}));
     params["expected_revision"] = json!(session.revision());
-    let preview = session.execute(crate::ESCAPE_PADS, &params).unwrap();
-    assert_eq!(preview["escape"]["refused"][0]["reason"], "unconnected", "{preview}");
-    assert_eq!(preview["escape"]["escaped"][0]["pad"], params["pads"][1]);
+    let snapshot = session.snapshot().unwrap();
+    for sheet in snapshot.sheets() {
+        session.project = Some(std::sync::Arc::new(snapshot.for_sheet(sheet.target).unwrap()));
+        let preview = session.execute(crate::ESCAPE_PADS, &params).unwrap();
+        assert_eq!(preview["escape"]["refused"][0]["reason"], "unconnected", "{preview}");
+        assert_eq!(preview["escape"]["escaped"][0]["pad"], params["pads"][1]);
+    }
 }
 
 #[test]
@@ -691,6 +696,38 @@ fn escape_pads_explains_reach_when_the_only_other_layer_is_a_plane() {
     assert!(message.contains("1270000 nm"), "{message}");
     assert!(message.contains("max_reach_nm: 1000000"), "{message}");
     assert!(message.contains("no other routing layer"), "{message}");
+}
+
+/// Unassigned signals on the same package consume one lookup and one planning unit each.
+/// Cancel during the refusal pass, after all addresses have been checked.
+#[test]
+fn escape_pads_yields_for_unassigned_picks() {
+    let mut session = escape_bga(footprint(1024, 0));
+    let project = session.project().unwrap();
+    let target = project.board_target().unwrap();
+    let placed = project.board_view(target).unwrap().footprints().next().unwrap();
+    let picks: Vec<_> =
+        placed.pads.iter().filter(|pad| pad.net_membership.is_none()).take(64).map(|pad| json!({"footprint":placed.id,"pad":pad.number})).collect();
+    assert_eq!(picks.len(), 64);
+    let revision = session.revision();
+    let params = |count: usize| json!({"board":target.board,"expected_revision":revision,"pads":&picks[..count],"dry_run":true});
+    let mut single = session.prepare_copper_edit(crate::ESCAPE_PADS, &params(1)).unwrap();
+    let mut baseline = 0;
+    while !single.step(1) {
+        let progress = single.progress();
+        if progress.stage == "Planning signal escapes" {
+            baseline = progress.completed;
+        }
+    }
+    assert!(single.take_result().unwrap().is_some());
+    let mut job = session.prepare_copper_edit(crate::ESCAPE_PADS, &params(64)).unwrap();
+    while job.progress().stage != "Planning signal escapes" || job.progress().completed < baseline + 80 {
+        assert!(!job.step(1));
+    }
+    job.cancellation().store(true, std::sync::atomic::Ordering::Release);
+    assert!(job.step(1));
+    assert!(job.take_result().unwrap().is_none());
+    assert_eq!(session.revision(), revision);
 }
 
 /// Pick the inner signal first on a 1 mm pitch array with two routing layers.

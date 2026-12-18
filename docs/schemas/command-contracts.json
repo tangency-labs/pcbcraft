@@ -13634,7 +13634,8 @@
             },
             "maxItems": 1024,
             "minItems": 1,
-            "type": "array"
+            "type": "array",
+            "uniqueItems": true
           },
           "via_diameter_nm": {
             "maximum": 10000000,

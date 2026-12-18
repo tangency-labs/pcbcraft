@@ -454,7 +454,7 @@ fn block_below(s: &mut Session, pad: Point) {
 
 /// Planning yields once per candidate spot, so the copper-edit job returns to its host, which
 /// may cancel, between candidates rather than after the whole request. A pad blocked over the
-/// full 5 mm reach takes 101 planning units, and dropping the job part-way changes nothing.
+/// full 5 mm reach takes one address lookup and 101 candidate units. Dropping the job changes nothing.
 #[test]
 fn fanout_planning_yields_between_candidates() {
     let (mut s, footprints) = decoupling_board();
@@ -472,7 +472,7 @@ fn fanout_planning_yields_between_candidates() {
             planned = planned.max(progress.completed);
         }
     }
-    assert_eq!(planned, 101);
+    assert_eq!(planned, 102);
     assert!(job.take_result().unwrap().is_some());
 
     let mut job = s.prepare_copper_edit(FANOUT_PADS, &params).unwrap();
@@ -522,6 +522,17 @@ fn cancelling_during_the_plane_fill_stops_the_job_without_a_result() {
     assert!(job.step(1));
     assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
     assert_eq!(s.revision(), revision);
+}
+
+#[test]
+fn escape_pads_alone_requires_unique_addresses_in_the_contract() {
+    let pad = json!({"footprint":"footprint-1","pad":"1"});
+    let repeated = json!([pad, pad]);
+    assert_eq!(escape_pads_schema()["uniqueItems"], true);
+    assert_eq!(validate_escape_pads(&repeated), Err("name each pad once"));
+    assert!(pads_schema().get("uniqueItems").is_none());
+    assert!(validate_pads(&repeated).is_ok());
+    assert!(validate_escape_pads(&json!([pad, {"footprint":"footprint-2","pad":"1"}])).is_ok());
 }
 
 /// The live copper job reports a blocked pick and can refuse the whole reviewed batch.

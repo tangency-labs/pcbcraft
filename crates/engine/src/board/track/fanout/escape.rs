@@ -108,17 +108,16 @@ impl Planner<'_> {
         }
         // An island can lend a net to an otherwise unused land. Require the pad's own
         // board assignment (including board-local nets), not an inherited net or UUID.
-        let placed = view.footprint(footprint);
-        let assignment = placed.as_ref().and_then(|fp| fp.pads.iter().find(|p| p.number == number)).and_then(|p| p.net_membership);
+        let source = &request.sources[footprint];
+        let assigned = source.assigned[number];
         let project = view.project();
         let marked = crate::board::Pad::parse(footprint, number)
             .and_then(|address| project.board.component_pin_for(address))
-            .and_then(|(component, pin)| project.component_terminal(component, pin))
-            .is_some_and(|terminal| project.has_no_connect(terminal));
-        if marked || (assignment.is_none() && view.placement(footprint).is_some_and(|fp| fp.unconnected_pads.iter().any(|p| p == number))) {
+            .is_some_and(|(component, pin)| project.components.get(&component).is_some_and(|part| part.no_connects.contains_key(pin)));
+        if marked || (!assigned && view.placement(footprint).is_some_and(|fp| fp.unconnected_pads.iter().any(|p| p == number))) {
             return refuse("unconnected", format!("{name} is intentionally unconnected; pick a signal pad instead"));
         }
-        if assignment.is_none() {
+        if !assigned {
             return refuse("unassigned", format!("{name} has no assigned signal; assign a board net before escaping it"));
         }
         let pad_layer = pad.layers[0];
@@ -148,7 +147,7 @@ impl Planner<'_> {
             return refuse("dimensions", "track width outside the permitted range".into());
         }
         let gap = hard.clearance_nm.max(self.values.clearance_nm);
-        let footprint_at = placed.map_or(center, |placed| placed.position);
+        let footprint_at = source.position;
         let fp_bounds = self.footprint_pad_bounds(footprint, pad_layer).unwrap_or(bounds);
         let candidate_dirs = directions(request.direction, center, footprint_at);
         if candidate_dirs.is_empty() {
@@ -371,7 +370,7 @@ pub(super) async fn prepare(
     if planner.outline.polygons.is_empty() {
         return Err(CommandError::Unavailable("Signal escape needs a closed Board Outline.".into()));
     }
-    let request = request(view, params, |_, _| false)?;
+    let request = request(view, params, |_, _| false).await?;
     let mut escaped = Vec::new();
     let mut refused = Vec::new();
     let mut counts = (project.board.tracks.len(), project.board.vias.len());
@@ -380,6 +379,7 @@ pub(super) async fn prepare(
         yield_unit().await;
     }
     for (footprint, number) in &request.pads {
+        yield_unit().await;
         match planner.escape(view, &request, footprint, number, counts, &mut size).await? {
             Ok(done) => {
                 counts.0 += done.tracks.len();

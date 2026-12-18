@@ -334,6 +334,8 @@ enum ParamKind {
     PadAddress,
     /// Pads to fan out, each a footprint ID and a pad number.
     FanoutPads,
+    /// Ordered, distinct pad addresses for signal escape.
+    EscapePads,
     /// Which way a fan-out via may leave its pad.
     FanoutDirection,
     /// Pins of one symbol to label, each with an optional name.
@@ -1149,6 +1151,7 @@ impl ParamKind {
             Self::PadNumber => json!({"type":"integer", "enum":[1, 2]}),
             Self::PadAddress => board::track::pad_address_schema(),
             Self::FanoutPads => board::track::fanout::pads_schema(),
+            Self::EscapePads => board::track::fanout::escape_pads_schema(),
             Self::FanoutDirection => board::track::fanout::direction_schema(),
             Self::FanoutNets => board::track::fanout::nets_schema(board::track::fanout::MAX_NET_FILTER),
             Self::TestPointNets => board::track::fanout::nets_schema(board::test_points::choose::MAX_NETS),
@@ -2143,6 +2146,7 @@ impl ParamKind {
             Self::PadNumber if matches!(value.as_u64(), Some(1 | 2)) => Ok(()),
             Self::PadAddress if board::track::pad_address(value).is_some() => Ok(()),
             Self::FanoutPads => board::track::fanout::validate_pads(value),
+            Self::EscapePads => board::track::fanout::validate_escape_pads(value),
             Self::SidewaysSteps => board::track::validate_sideways_steps(value),
             Self::FanoutDirection => board::track::fanout::validate_direction(value),
             Self::LabelPins => schematic::label_pins::validate_pins(value),
@@ -6875,7 +6879,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
         params: &[
             Param { required: true, ..BOARD },
             EXPECTED_REVISION,
-            Param { name: "pads", required: true, summary: "Signal pads to escape in order", kind: ParamKind::FanoutPads },
+            Param { name: "pads", required: true, summary: "Signal pads to escape in order", kind: ParamKind::EscapePads },
             Param {
                 name: "direction",
                 required: false,

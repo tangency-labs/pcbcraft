@@ -107,6 +107,25 @@ pub(crate) fn pads_schema() -> Value {
     json!({"type":"array","minItems":1,"maxItems":MAX_PADS,"items":pad_address_schema()})
 }
 
+/// Escape picks are ordered and must name distinct pads.
+pub(crate) fn escape_pads_schema() -> Value {
+    let mut schema = pads_schema();
+    schema["uniqueItems"] = json!(true);
+    schema
+}
+
+/// Reject duplicate escape addresses before preparing the clearance query.
+pub(crate) fn validate_escape_pads(value: &Value) -> Result<(), &'static str> {
+    validate_pads(value)?;
+    let mut seen = BTreeSet::new();
+    for pad in value.as_array().into_iter().flatten() {
+        if !seen.insert((pad["footprint"].as_str(), pad["pad"].as_str())) {
+            return Err("name each pad once");
+        }
+    }
+    Ok(())
+}
+
 /// Describe the direction choice for command clients.
 pub(crate) fn direction_schema() -> Value {
     json!({"type":"string","enum":Direction::NAMES})
@@ -164,8 +183,15 @@ pub(super) struct Prepared {
     pub(super) report: Value,
 }
 
+/// Keep only the placement facts needed by explicit picks, not artwork or pad geometry.
+struct PickSource {
+    position: Point,
+    assigned: BTreeMap<String, bool>,
+}
+
 /// Parsed request after catalog validation.
 struct Request {
+    sources: BTreeMap<String, PickSource>,
     pads: Vec<(String, String)>,
     direction: Direction,
     reach_nm: i64,
@@ -180,7 +206,8 @@ struct Request {
 /// every pad of that footprint in its pad order, keeping only nets named by `nets` when given
 /// and, without `nets`, only pads on a net with an inner-layer zone. Exactly one of `pads` and
 /// `footprint` is required, and `nets` needs `footprint`.
-fn request(view: BoardView<'_>, params: &Value, plane_pad: impl Fn(&str, &str) -> bool) -> Result<Request, CommandError> {
+async fn request(view: BoardView<'_>, params: &Value, plane_pad: impl Fn(&str, &str) -> bool) -> Result<Request, CommandError> {
+    let mut sources = BTreeMap::new();
     let invalid = |message: &str| CommandError::InvalidParams(message.into());
     let pads = match (params.get("pads"), params.get("footprint")) {
         (Some(pads), None) => {
@@ -191,8 +218,16 @@ fn request(view: BoardView<'_>, params: &Value, plane_pad: impl Fn(&str, &str) -
             let mut out = Vec::new();
             for pad in pads.as_array().into_iter().flatten() {
                 let (footprint, number) = (pad["footprint"].as_str().unwrap_or_default(), pad["pad"].as_str().unwrap_or_default());
-                let placed = view.footprint(footprint).ok_or_else(|| CommandError::NotFound(format!("unknown footprint {footprint}")))?;
-                if !placed.pads.iter().any(|candidate| candidate.number == number) {
+                yield_unit().await;
+                let source = match sources.entry(footprint.to_owned()) {
+                    std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        let placed = view.footprint(footprint).ok_or_else(|| CommandError::NotFound(format!("unknown footprint {footprint}")))?;
+                        let assigned = placed.pads.into_iter().map(|pad| (pad.number, pad.net_membership.is_some())).collect();
+                        entry.insert(PickSource { position: placed.position, assigned })
+                    }
+                };
+                if !source.assigned.contains_key(number) {
                     return Err(CommandError::NotFound(format!("{footprint} has no pad {number}")));
                 }
                 if !seen.insert((footprint.to_owned(), number.to_owned())) {
@@ -221,6 +256,7 @@ fn request(view: BoardView<'_>, params: &Value, plane_pad: impl Fn(&str, &str) -
     };
     let optional = |name| params.get(name).map(|_| param::<i64>(params, name)).transpose();
     Ok(Request {
+        sources,
         pads,
         direction: params
             .get("direction")
@@ -471,7 +507,7 @@ impl<'q> Planner<'q> {
         }
         let hard = policy.as_ref().map_or(self.values, |rules| rules.hard_values(self.values));
         let gap = hard.clearance_nm.max(self.values.clearance_nm);
-        let footprint_at = view.footprint(footprint).map_or(center, |placed| placed.position);
+        let footprint_at = view.placement(footprint).map_or(center, |placed| Point { x_nm: placed.x_nm, y_nm: placed.y_nm });
         let mut first_block = None;
         // Whether any candidate was tried, and whether any centre lay inside a plane of the
         // net, whatever else blocked it.
@@ -698,7 +734,7 @@ async fn prepare(
     if planner.copper.len() < 3 {
         return Err(CommandError::Unavailable("Fan-out needs a board with an inner copper layer.".into()));
     }
-    let request = request(view, params, |footprint, pad| planner.is_plane_pad(footprint, pad))?;
+    let request = request(view, params, |footprint, pad| planner.is_plane_pad(footprint, pad)).await?;
     let mut fanned = Vec::new();
     let mut refused = Vec::new();
     for (footprint, number) in &request.pads {
@@ -787,7 +823,7 @@ impl Planning {
         Self { work: Box::pin(async move { prepare(&snapshot, target, &query, &params, &canceled).await }), completed: 0 }
     }
 
-    /// Consume at most `budget` units (candidate spots), keeping planning state between calls.
+    /// Consume at most `budget` yields across address resolution, picks and candidate checks.
     /// Returns the result once planning finishes.
     pub(super) fn step(&mut self, budget: usize) -> Option<Result<Prepared, CommandError>> {
         let mut context = Context::from_waker(Waker::noop());
@@ -800,7 +836,7 @@ impl Planning {
         None
     }
 
-    /// Candidate spots tried so far.
+    /// Planning units yielded so far, including picks refused before any candidate check.
     pub(super) fn completed(&self) -> usize {
         self.completed
     }
