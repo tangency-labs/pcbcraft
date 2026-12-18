@@ -10,7 +10,8 @@ pub fn reserved(key: Key, mods: Modifiers) -> bool {
 /// AltGraph may arrive as Ctrl+Alt even without the DOM AltGraph bit. Leave
 /// printable input to the text agent rather than matching a physical letter.
 pub fn text_input(alt_graph: bool, mods: Modifiers, key: &str) -> bool {
-    alt_graph || (mods.ctrl && mods.alt && key.chars().count() == 1)
+    // Option can set AltGraph on macOS even for named controls like Backspace.
+    (alt_graph || (mods.ctrl && mods.alt)) && (key == "Dead" || key.chars().count() == 1)
 }
 
 /// Whether to cancel the browser's default action on a delivered keydown.

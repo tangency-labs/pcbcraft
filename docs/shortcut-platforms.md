@@ -37,7 +37,9 @@ and View commands are inactive there. Assistant commands require desktop Assista
   Programmers A/C/E/L/N/O/S/X/Z → ą/ć/ę/ł/ń/ó/ś/ź/ż can share physical keys with
   commands below. AltGraph text bypasses physical shortcut fallback, even for an
   explicit Ctrl+Alt binding. Native detection uses named AltGraph or Windows Right
-  Alt; browsers use AltGraph or ambiguous printable Ctrl+Alt. An adapter reporting
+  Alt; browsers use AltGraph or ambiguous printable Ctrl+Alt. Ordinary Windows
+  Right Alt+Backspace still leaves a sheet, as does Option+Backspace in a browser
+  that reports Option as AltGraph. An adapter reporting
   neither the modifier nor the intended character cannot be inferred from a bare key.
 
 ## Application

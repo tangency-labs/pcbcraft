@@ -889,7 +889,7 @@ impl Keymap {
                 continue;
             }
             let normalized = *modifiers;
-            if windows && altgr && Modifier::of(*key).is_none() {
+            if suppress_altgr_key(*key, normalized, altgr, windows) {
                 continue;
             }
             if command_only && (!(normalized.ctrl || normalized.command || normalized.mac_cmd) || (normalized.ctrl && normalized.alt)) {
@@ -1212,6 +1212,12 @@ pub fn with_altgr(mods: egui::Modifiers, altgr: bool, windows: bool) -> egui::Mo
     }
 }
 
+// Right Alt on a Windows layout without AltGr still runs Leave sheet.
+// Backspace cannot produce a layout character; keep printable keys guarded.
+fn suppress_altgr_key(key: egui::Key, raw: egui::Modifiers, altgr: bool, windows: bool) -> bool {
+    windows && altgr && Modifier::of(key).is_none() && !(key == egui::Key::Backspace && raw.alt)
+}
+
 /// Whether `AltRight` was already down before the frame's first event.
 fn altgr_at_start(input: &egui::InputState) -> bool {
     input
@@ -1245,7 +1251,7 @@ pub fn chord_keys_on(input: &egui::InputState, windows: bool) -> Vec<ChordKey> {
             let raw = *modifiers;
             let modifiers = if Modifier::of(*key).is_some() { raw } else { with_altgr(raw, altgr, windows) };
             // A consumed AltRight transition is kept as a repeat event only for AltGr history.
-            let text = windows && altgr && Modifier::of(*key).is_none();
+            let text = suppress_altgr_key(*key, raw, altgr, windows);
             let pressed = *pressed && !text && !(*repeat && *key == egui::Key::AltRight);
             Some(ChordKey { key: *key, pressed, repeat: *repeat, raw, modifiers })
         })
@@ -1353,6 +1359,22 @@ mod tests {
 
         let linux_keys = chord_keys_on(&input, false);
         assert_eq!(key_name(linux_keys[1].key, linux_keys[1].modifiers), "Q");
+    }
+
+    #[test]
+    fn windows_right_alt_backspace_leaves_the_sheet() {
+        use egui::Key::{AltRight, Backspace};
+        let km = Keymap::default();
+        let mut input = input_with(vec![
+            pressed(AltRight, egui::Modifiers::ALT),
+            pressed(Backspace, egui::Modifiers::ALT),
+            egui::Event::Key { key: AltRight, physical_key: Some(AltRight), pressed: false, repeat: false, modifiers: egui::Modifiers::NONE },
+        ]);
+        let keys = chord_keys_on(&input, true);
+        assert!(keys[1].pressed && km.matches_chord_key(SCHEMATIC_LEAVE_SHEET, keys[1]));
+        assert!(!keys[2].pressed);
+        assert!(km.consume_in_input_on(&mut input, SCHEMATIC_LEAVE_SHEET, true, false, &[]));
+        assert!(!km.consume_in_input_on(&mut input, SCHEMATIC_LEAVE_SHEET, true, false, &[]));
     }
 
     #[test]
@@ -1749,7 +1771,12 @@ mod tests {
             assert!(!prevent_default(key, egui::Modifiers::COMMAND, false));
         }
         assert!(!prevent_default(egui::Key::X, CTRL_SHIFT, true));
-        for text in ["@", "€", "ł", "ź"] {
+        for (name, key, cancel) in [("Backspace", egui::Key::Backspace, true), ("Escape", egui::Key::Escape, false)] {
+            assert!(!text_input(true, egui::Modifiers::ALT, name));
+            assert!(!reserved(key, egui::Modifiers::ALT));
+            assert_eq!(prevent_default(key, egui::Modifiers::ALT, false), cancel);
+        }
+        for text in ["@", "€", "ł", "ź", "Dead"] {
             assert!(text_input(true, egui::Modifiers::NONE, text));
             assert!(text_input(false, egui::Modifiers::CTRL | egui::Modifiers::ALT, text));
             assert!(!text_input(false, egui::Modifiers::COMMAND, text));
@@ -1758,9 +1785,41 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn native_alt_graph_text_reaches_the_field_without_physical_shortcuts() {
-        use winit::event::ElementState::Pressed;
+    fn native_alt_graph_balances_releases_across_modifier_changes() {
+        use winit::event::ElementState::{Pressed, Released};
         use winit::keyboard::{Key as WinitKey, KeyCode, NamedKey, PhysicalKey};
+        let ctx = egui::Context::default();
+        let mut state = keyboard_state(&ctx);
+        let alt = PhysicalKey::Code(KeyCode::AltRight);
+        let graph = WinitKey::Named(NamedKey::AltGraph);
+        let physical = PhysicalKey::Code(KeyCode::KeyA);
+        let letter = WinitKey::Character("q".into());
+        let symbol = WinitKey::Character("@".into());
+        state.translate_keyboard_input_for_testing(physical, &letter, None, Pressed);
+        state.translate_keyboard_input_for_testing(alt, &graph, None, Pressed);
+        state.translate_keyboard_input_for_testing(physical, &symbol, None, Released);
+        state.translate_keyboard_input_for_testing(physical, &symbol, None, Pressed);
+        state.translate_keyboard_input_for_testing(alt, &graph, None, Released);
+        state.translate_keyboard_input_for_testing(physical, &letter, None, Released);
+        state.translate_keyboard_input_for_testing(physical, &letter, None, Pressed);
+        let mut transitions = Vec::new();
+        ctx.run_ui(state.egui_input().clone(), |ui| {
+            ui.input(|input| {
+                for event in &input.events {
+                    if let egui::Event::Key { key, pressed, repeat, physical_key: Some(egui::Key::A), .. } = event {
+                        transitions.push((*key, *pressed, *repeat));
+                    }
+                }
+            });
+        })
+        .textures_delta
+        .clear();
+        use egui::Key::Q;
+        assert_eq!(transitions, [(Q, true, false), (Q, false, false), (Q, true, false)]);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn keyboard_state(ctx: &egui::Context) -> egui_winit::State {
         use winit::raw_window_handle::{DisplayHandle, HandleError, HasDisplayHandle};
         struct NoDisplay;
         impl HasDisplayHandle for NoDisplay {
@@ -1768,8 +1827,16 @@ mod tests {
                 Err(HandleError::NotSupported)
             }
         }
+        egui_winit::State::new(ctx.clone(), egui::ViewportId::ROOT, &NoDisplay, None, None, None)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn native_alt_graph_text_reaches_the_field_without_physical_shortcuts() {
+        use winit::event::ElementState::Pressed;
+        use winit::keyboard::{Key as WinitKey, KeyCode, NamedKey, PhysicalKey};
         let ctx = egui::Context::default();
-        let mut state = egui_winit::State::new(ctx.clone(), egui::ViewportId::ROOT, &NoDisplay, None, None, None);
+        let mut state = keyboard_state(&ctx);
         state.set_modifiers_for_testing(egui::Modifiers::CTRL | egui::Modifiers::ALT | egui::Modifiers::COMMAND);
         state.translate_keyboard_input_for_testing(PhysicalKey::Code(KeyCode::AltRight), &WinitKey::Named(NamedKey::AltGraph), None, Pressed);
         for (code, text) in [(KeyCode::KeyQ, "@"), (KeyCode::KeyE, "€"), (KeyCode::KeyL, "ł"), (KeyCode::KeyX, "ź")] {

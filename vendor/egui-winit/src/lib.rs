@@ -100,6 +100,8 @@ pub struct State {
     /// it onto per-event `modifiers` fields and emit [`egui::Event::ModifiersChanged`].
     modifiers: egui::Modifiers,
     alt_graph: bool,
+    // Match key-up to the logical key sent on key-down, even across layout changes.
+    dispatched_keys: std::collections::HashMap<winit::keyboard::PhysicalKey, egui::Key>,
 
     pointer_pos_in_points: Option<egui::Pos2>,
     any_pointer_button_down: bool,
@@ -180,6 +182,7 @@ impl State {
             egui_input,
             modifiers: egui::Modifiers::default(),
             alt_graph: false,
+            dispatched_keys: Default::default(),
             pointer_pos_in_points: None,
             any_pointer_button_down: false,
             current_cursor_icon: None,
@@ -462,6 +465,7 @@ impl State {
                 if !focused {
                     // Avoid sticky modifiers when focus is lost (egui clears its own copy too).
                     self.alt_graph = false;
+                    self.dispatched_keys.clear();
                     self.modifiers = egui::Modifiers::default();
                 }
                 self.egui_input.events.push(egui::Event::WindowFocused(focused));
@@ -942,9 +946,16 @@ impl State {
             self.alt_graph = pressed
                 && (cfg!(target_os = "windows") || matches!(winit_logical_key, winit::keyboard::Key::Named(winit::keyboard::NamedKey::AltGraph)));
         }
+        // AltGraph may have changed since key-down. A text-only press has no
+        // matching key to release; a previously dispatched key always does.
+        if !pressed {
+            if let Some(key) = self.dispatched_keys.remove(winit_physical_key) {
+                self.egui_input.events.push(egui::Event::Key { key, physical_key, pressed, repeat: false, modifiers: self.modifiers });
+            }
+            return;
+        }
         if self.alt_graph && matches!(winit_logical_key, winit::keyboard::Key::Character(_) | winit::keyboard::Key::Dead(_)) {
-            if pressed
-                && let Some(text) = event_text.or_else(|| winit_logical_key.to_text())
+            if let Some(text) = event_text.or_else(|| winit_logical_key.to_text())
                 && !text.is_empty()
                 && text.chars().all(is_printable_char)
             {
@@ -963,7 +974,7 @@ impl State {
         // are mapped to the physical keys that normally contain C, X, V, etc.
         // See also: https://github.com/emilk/egui/issues/3653
         if let Some(active_key) = logical_key.or(physical_key) {
-            if pressed && self.clipboard_shortcuts {
+            if self.clipboard_shortcuts {
                 if is_cut_command(self.modifiers, active_key) {
                     self.egui_input.events.push(egui::Event::Cut);
                     return;
@@ -998,8 +1009,9 @@ impl State {
                 }
             }
 
+            let key = *self.dispatched_keys.entry(*winit_physical_key).or_insert(active_key);
             self.egui_input.events.push(egui::Event::Key {
-                key: active_key,
+                key,
                 physical_key,
                 pressed,
                 repeat: false, // egui will fill this in for us!
@@ -1013,10 +1025,8 @@ impl State {
             if !text.is_empty() && text.chars().all(is_printable_char) {
                 // On some platforms we get here when the user presses Cmd-C (copy), ctrl-W, etc.
                 // We need to ignore these characters that are side-effects of commands.
-                // Also make sure the key is pressed (not released). On Linux, text might
-                // contain some data even when the key is released.
                 let is_cmd = self.modifiers.ctrl || self.modifiers.command || self.modifiers.mac_cmd;
-                if pressed && !is_cmd {
+                if !is_cmd {
                     self.egui_input.events.push(egui::Event::Text(text.to_owned()));
                 }
             }

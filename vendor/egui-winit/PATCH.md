@@ -12,7 +12,9 @@ plus this file.
 
 Track named AltGraph (also physical Right Alt on Windows) until release or
 focus loss. Printable characters go to Text before clipboard and physical-key
-fallback, so e.g. Polish ź cannot trigger X. Recheck against the app's
+fallback, so e.g. Polish ź cannot trigger X. Track dispatched keys by physical
+identity until release or focus loss: a change in AltGraph state must neither
+strand a key nor turn a text-only press into a key release. Recheck against the app's
 `native_alt_graph_text_reaches_the_field_without_physical_shortcuts` test on updates.
 
 ## What changed and why
