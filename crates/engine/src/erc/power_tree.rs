@@ -966,7 +966,7 @@ impl Project {
             }
         }
 
-        let (cycle_conv_to_rail, cycle_rail_to_conv) = detect_power_cycles(
+        let cycles = detect_power_cycles(
             self,
             &nets,
             &ordered_rails,
@@ -978,8 +978,8 @@ impl Project {
 
         let mut ctx = TreeBuildContext {
             expanded_converters: BTreeSet::new(),
-            cycle_conv_to_rail: &cycle_conv_to_rail,
-            cycle_rail_to_conv: &cycle_rail_to_conv,
+            cycle_conv_to_rail: &cycles.conv_to_rail,
+            cycle_rail_to_conv: &cycles.rail_to_conv,
             project: self,
             nets: &nets,
             net_names_by_id: &net_names_by_id,
@@ -1108,6 +1108,11 @@ enum VisitState {
     Finished,
 }
 
+struct PowerCycles {
+    conv_to_rail: BTreeSet<(u64, usize)>,
+    rail_to_conv: BTreeSet<(usize, u64)>,
+}
+
 /// Detect directed cycles on the full rail/converter bipartite graph independently of
 /// presentation depth truncation or one-time converter expansion.
 fn detect_power_cycles(
@@ -1118,7 +1123,7 @@ fn detect_power_cycles(
     rail_converters_out: &BTreeMap<usize, Vec<u64>>,
     converter_data: &BTreeMap<u64, ConverterEdges>,
     unresolved: &mut Vec<UnresolvedItem>,
-) -> (BTreeSet<(u64, usize)>, BTreeSet<(usize, u64)>) {
+) -> PowerCycles {
     let mut state = BTreeMap::<BipartiteVertex, VisitState>::new();
     let mut cycle_conv_to_rail = BTreeSet::<(u64, usize)>::new();
     let mut cycle_rail_to_conv = BTreeSet::<(usize, u64)>::new();
@@ -1216,7 +1221,7 @@ fn detect_power_cycles(
         }
     }
 
-    (cycle_conv_to_rail, cycle_rail_to_conv)
+    PowerCycles { conv_to_rail: cycle_conv_to_rail, rail_to_conv: cycle_rail_to_conv }
 }
 
 /// Borrowed state for deterministic DFS tree expansion.

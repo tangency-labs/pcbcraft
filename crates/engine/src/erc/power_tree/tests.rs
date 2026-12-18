@@ -1059,7 +1059,7 @@ fn high_pin_count_part_power_net_collects_all_terminals_cleanly() {
     let loaded = session.execute(sources::LOAD, &json!({"source": "big-lib", "documents": documents})).unwrap();
     assert_eq!(loaded.as_array().unwrap().iter().find(|s| s["source"] == "big-lib").unwrap()["problems"], json!([]));
 
-    let resolved = session.execute(sources::RESOLVE, &json!({"library": "big-lib", "definition": "big-load", "definition_revision": 1})).unwrap();
+    let definition = session.libraries().latest_symbol("big-lib", "big-load").unwrap();
     let rev = session.revision();
     session
         .apply(
@@ -1068,7 +1068,7 @@ fn high_pin_count_part_power_net_collects_all_terminals_cleanly() {
                 "library": "big-lib",
                 "definition": "big-load",
                 "definition_revision": 1,
-                "definition_digest": resolved["digest"],
+                "definition_digest": sources::symbol_digest(&definition).unwrap(),
                 "x_nm": 0,
                 "y_nm": 0,
                 "expected_revision": rev
