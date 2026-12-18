@@ -2300,14 +2300,15 @@ impl PcbApp {
             } else {
                 format!(" · {} missing endpoint{}", ratsnest.missing.len(), if ratsnest.missing.len() == 1 { "" } else { "s" })
             };
-            // The count stays unfiltered; a per-net filter says how many of them this view hides.
+            // The count stays unfiltered; per-net and per-class filters say how many of them this view hides.
             let board = &self.views.active.board;
-            let filtered = if board.ratsnest_nets.is_default() {
+            let filtered = if board.ratsnest_nets.is_default() && !board.ratsnest_classes.has_hidden_filter() {
                 String::new()
             } else {
-                board
-                    .airwire_nets
-                    .hidden(ratsnest, &board.ratsnest_nets)
+                self.session
+                    .project()
+                    .and_then(|project| project.board_view(ratsnest.board))
+                    .and_then(|view| board.airwire_nets.hidden(ratsnest, view, &board.ratsnest_nets, &board.ratsnest_classes))
                     .map_or_else(|| " · ratsnest filtered".to_owned(), |n| format!(" · {n} hidden"))
             };
             board_status = Some(format!(
