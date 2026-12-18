@@ -4,15 +4,164 @@
 //! (the same source of truth used by `pcb.inspect_zone_fill`) without mutating board documents,
 //! revision, undo history or selection state.
 use crate::{board_appearance, board_net_choice::net_choices, editor_view::ViewId};
-use egui::{Color32, Event, Id, Key, Rect, Ui};
+use egui::{Color32, Event, Id, Key, Pos2, Rect, Ui, pos2};
 use pcbcraft_chrome::{controls, pour_inspector as chrome, shell, workspace};
-use pcbcraft_engine::board::{
-    fill::{Fill, ZoneMetrics, summarize_fill},
-    setup::LayerPurpose,
-    view::{BoardTarget, BoardView},
+use pcbcraft_engine::{
+    board::{
+        drawing::Drawing,
+        fill::{Fill, ZoneFill, ZoneMetrics, summarize_fill},
+        setup::LayerPurpose,
+        view::{BoardTarget, BoardView},
+    },
+    schematic::Point,
 };
-use std::{cmp::Reverse, collections::BTreeMap, sync::Arc};
+use std::{
+    cmp::Reverse,
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 use uuid::Uuid;
+
+const MAX_OVERVIEW_FILL_VERTICES: usize = 60_000;
+const OVERVIEW_CIRCLE_SEGMENTS: usize = 64;
+const MM_PER_NM: f64 = 1e-6;
+
+fn nm_point_to_mm(point: Point) -> Pos2 {
+    pos2((point.x_nm as f64 * MM_PER_NM) as f32, (point.y_nm as f64 * MM_PER_NM) as f32)
+}
+
+fn nm_xy_to_mm(xy: [f64; 2]) -> Pos2 {
+    pos2((xy[0] * MM_PER_NM) as f32, (xy[1] * MM_PER_NM) as f32)
+}
+
+fn extract_outline_loop(drawing: &Drawing) -> Option<chrome::OutlineLoop> {
+    if drawing.is_anchored() || drawing.text.is_some() || drawing.code.is_some() {
+        return None;
+    }
+    if let Some((center, radius_nm)) = pcbcraft_engine::board::circular_guide::drawing_geometry(drawing) {
+        if !radius_nm.is_finite() || radius_nm <= 0.0 {
+            return None;
+        }
+        let cx = center.x_nm as f64;
+        let cy = center.y_nm as f64;
+        let points = (0..OVERVIEW_CIRCLE_SEGMENTS)
+            .map(|i| {
+                let angle = std::f64::consts::TAU * i as f64 / OVERVIEW_CIRCLE_SEGMENTS as f64;
+                nm_xy_to_mm([cx + radius_nm * angle.cos(), cy + radius_nm * angle.sin()])
+            })
+            .collect();
+        return Some(chrome::OutlineLoop { points, closed: true });
+    }
+    if let Some(arc) = drawing.single_arc() {
+        let segments = arc.display_segments(500.0).clamp(8, OVERVIEW_CIRCLE_SEGMENTS);
+        let points: Vec<Pos2> = arc.sample_segments(segments).into_iter().map(nm_point_to_mm).collect();
+        return (points.len() >= 2).then_some(chrome::OutlineLoop { points, closed: false });
+    }
+    if drawing.points.len() < 2 {
+        return None;
+    }
+    if drawing.arcs.is_empty() {
+        let points: Vec<Pos2> = drawing.points.iter().copied().map(nm_point_to_mm).collect();
+        return Some(chrome::OutlineLoop { points, closed: drawing.closed });
+    }
+    let edge_count = if drawing.closed { drawing.points.len() } else { drawing.points.len() - 1 };
+    let mut points = Vec::new();
+    for edge in 0..edge_count {
+        if let Some(arc_def) = drawing.arcs.iter().find(|arc| arc.edge == edge)
+            && let Ok(arc) = drawing.arc_geometry(arc_def)
+        {
+            let segments = arc.display_segments(500.0).clamp(4, 32);
+            let sampled = arc.sample_segments(segments);
+            if sampled.len() >= 2 {
+                points.extend(sampled[..sampled.len() - 1].iter().copied().map(nm_point_to_mm));
+                continue;
+            }
+        }
+        points.push(nm_point_to_mm(drawing.points[edge]));
+    }
+    if !drawing.closed {
+        points.push(nm_point_to_mm(*drawing.points.last().unwrap()));
+    }
+    (points.len() >= 2).then_some(chrome::OutlineLoop { points, closed: drawing.closed })
+}
+
+struct OverviewCache {
+    bounds: Rect,
+    outlines: Vec<chrome::OutlineLoop>,
+    pour_keys: Vec<PourKey>,
+    pours: Vec<chrome::OverviewPour>,
+}
+
+fn build_overview_cache(view: BoardView<'_>, fill: Option<&Fill>) -> OverviewCache {
+    let outline_layers: BTreeSet<Uuid> =
+        view.layers().into_iter().filter(|layer| layer.purpose == LayerPurpose::Outline).map(|layer| layer.id).collect();
+    let mut outlines = Vec::new();
+    let mut bounds = Rect::NOTHING;
+    for drawing in view.drawings() {
+        if !outline_layers.contains(&drawing.layer) {
+            continue;
+        }
+        if let Some(contour) = extract_outline_loop(&drawing) {
+            for &pt in &contour.points {
+                bounds.extend_with(pt);
+            }
+            outlines.push(contour);
+        }
+    }
+
+    let copper_layers: Vec<_> = view.layers().into_iter().filter(|layer| layer.purpose == LayerPurpose::Copper).collect();
+    let mut entries: Vec<(usize, Reverse<u16>, PourKey, Vec<Pos2>, Vec<Vec<Pos2>>)> = Vec::new();
+    for zone in view.zones() {
+        let outer: Vec<Pos2> = zone.points.iter().copied().map(nm_point_to_mm).collect();
+        let holes: Vec<Vec<Pos2>> = zone.holes.iter().map(|ring| ring.iter().copied().map(nm_point_to_mm).collect()).collect();
+        for &pt in &outer {
+            bounds.extend_with(pt);
+        }
+        for (stack_index, layer) in copper_layers.iter().enumerate() {
+            if !zone.on_layer(layer.id) {
+                continue;
+            }
+            entries.push((stack_index, Reverse(zone.options.priority), PourKey { zone: zone.id, layer: layer.id }, outer.clone(), holes.clone()));
+        }
+    }
+    entries.sort_by_key(|(stack_index, priority, key, _, _)| (*stack_index, *priority, key.zone));
+
+    let fill_map: BTreeMap<PourKey, &ZoneFill> =
+        fill.map(|f| f.zones.iter().map(|z| (PourKey { zone: z.id, layer: z.layer }, z)).collect()).unwrap_or_default();
+    let total_fill_vertices: usize = entries
+        .iter()
+        .filter_map(|(_, _, key, _, _)| fill_map.get(key))
+        .flat_map(|zone| zone.islands.iter())
+        .map(|island| island.mesh.vertices_nm.len())
+        .sum();
+    let per_pour_cap = if total_fill_vertices <= MAX_OVERVIEW_FILL_VERTICES {
+        usize::MAX
+    } else {
+        MAX_OVERVIEW_FILL_VERTICES / entries.len().max(1)
+    };
+
+    let mut pour_keys = Vec::with_capacity(entries.len());
+    let mut pours = Vec::with_capacity(entries.len());
+    for (_, _, key, outer, holes) in entries {
+        let mut islands = Vec::new();
+        if let Some(filled_zone) = fill_map.get(&key) {
+            let zone_vertices: usize = filled_zone.islands.iter().map(|i| i.mesh.vertices_nm.len()).sum();
+            if zone_vertices <= per_pour_cap {
+                for island in &filled_zone.islands {
+                    let vertices: Vec<Pos2> = island.mesh.vertices_nm.iter().copied().map(nm_xy_to_mm).collect();
+                    let triangles = island.mesh.triangles.clone();
+                    if !vertices.is_empty() && !triangles.is_empty() {
+                        islands.push(chrome::FillMesh { vertices, triangles });
+                    }
+                }
+            }
+        }
+        pour_keys.push(key);
+        pours.push(chrome::OverviewPour { outer, holes, islands });
+    }
+
+    OverviewCache { bounds, outlines, pour_keys, pours }
+}
 
 /// Identifies one poured zone instance on a specific copper layer.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -44,8 +193,9 @@ pub(crate) enum FillState {
     Unavailable(String),
 }
 
-/// Cached read-only net labels and per-zone fill metrics so planar area and stitching-via
-/// calculations only run when the board target, authored revision or ready fill changes.
+/// Cached read-only net labels, per-zone fill metrics and board overview geometry so
+/// planar area, stitching-via and outline projections only run when the board target,
+/// authored revision or ready fill changes.
 struct Cache {
     target: BoardTarget,
     revision: u64,
@@ -54,6 +204,7 @@ struct Cache {
     fill_state: FillState,
     net_names: BTreeMap<Uuid, String>,
     metrics: BTreeMap<PourKey, ZoneMetrics>,
+    overview: OverviewCache,
 }
 
 impl std::fmt::Debug for Cache {
@@ -63,6 +214,7 @@ impl std::fmt::Debug for Cache {
             .field("revision", &self.revision)
             .field("fill_state", &self.fill_state)
             .field("metrics_len", &self.metrics.len())
+            .field("overview_pours", &self.overview.pours.len())
             .finish()
     }
 }
@@ -73,6 +225,7 @@ pub(crate) struct State {
     pub(crate) open: bool,
     pub(crate) collapsed: bool,
     pub(crate) rect: Rect,
+    pub(crate) overview_rect: Rect,
     pub(crate) highlighted: Option<PourKey>,
     pub(crate) rows: Vec<PourRow>,
     cache: Option<Cache>,
@@ -80,7 +233,7 @@ pub(crate) struct State {
 
 impl Default for State {
     fn default() -> Self {
-        Self { open: false, collapsed: false, rect: Rect::NOTHING, highlighted: None, rows: Vec::new(), cache: None }
+        Self { open: false, collapsed: false, rect: Rect::NOTHING, overview_rect: Rect::NOTHING, highlighted: None, rows: Vec::new(), cache: None }
     }
 }
 
@@ -91,6 +244,7 @@ impl State {
         if !open {
             self.highlighted = None;
             self.rect = Rect::NOTHING;
+            self.overview_rect = Rect::NOTHING;
         }
     }
 
@@ -172,7 +326,8 @@ impl State {
                     },
                 }
             };
-            self.cache = Some(Cache { target: view.target, revision, fill_enabled, fill: ready_fill, fill_state, net_names, metrics });
+            let overview = build_overview_cache(view, ready_fill.as_deref());
+            self.cache = Some(Cache { target: view.target, revision, fill_enabled, fill: ready_fill, fill_state, net_names, metrics, overview });
         }
 
         let cache = match self.cache.as_ref() {
@@ -227,17 +382,30 @@ impl State {
         view: BoardView<'_>,
         revision: u64,
         appearance: &board_appearance::Appearance,
+        viewport: Option<Rect>,
+        mirrored: bool,
         enabled: bool,
     ) -> Rect {
         if !self.open {
             self.rect = Rect::NOTHING;
+            self.overview_rect = Rect::NOTHING;
             return Rect::NOTHING;
         }
         let fill_state = self.refresh(view, revision, appearance);
-        self.show_card(ui, area, view_id, &fill_state, enabled)
+        self.show_card(ui, area, view_id, &fill_state, viewport, mirrored, enabled)
     }
 
-    fn show_card(&mut self, ui: &mut Ui, area: Rect, view_id: ViewId, fill_state: &FillState, enabled: bool) -> Rect {
+    #[allow(clippy::too_many_arguments)]
+    fn show_card(
+        &mut self,
+        ui: &mut Ui,
+        area: Rect,
+        view_id: ViewId,
+        fill_state: &FillState,
+        viewport: Option<Rect>,
+        mirrored: bool,
+        enabled: bool,
+    ) -> Rect {
         let row_id = |key: PourKey| Id::unique(("pour_inspector_row", view_id.0, key.zone, key.layer));
         let focused = ui.memory(|memory| memory.focused());
         let row_focused = focused.is_some_and(|id| self.rows.iter().any(|row| row_id(row.key) == id));
@@ -263,6 +431,7 @@ impl State {
         let width = area.width().clamp(240.0, chrome::CARD_WIDTH);
         let mut clicked_row: Option<PourKey> = None;
         let mut close_clicked = false;
+        let mut overview_rect = Rect::NOTHING;
         let (rect, toggle) = ui
             .add_enabled_ui(enabled, |ui| {
                 workspace::named_floating_card_width(
@@ -290,46 +459,98 @@ impl State {
                                     ui.label(shell::error(format!("Fill unavailable: {message}")));
                                 }
                             }
-                            chrome::header(ui);
-                            for row in &self.rows {
-                                let highlighted = self.highlighted == Some(row.key);
-                                let pieces_text = chrome::format_count(row.pieces);
-                                let cov_text = row.coverage_percent.map_or_else(|| "—".to_owned(), chrome::format_coverage);
-                                let vias_text = chrome::format_count(row.stitching_vias);
-                                let accessible = format!(
-                                    "Pour {} on {} priority {} pieces {} coverage {} stitching vias {}",
-                                    row.net, row.layer, row.priority, pieces_text, cov_text, vias_text
-                                );
-                                let handle = format!("{scope}:row:{}:{}", row.key.zone, row.key.layer);
-                                let response = chrome::row(
+                            let mut overview_shown_height = 0.0_f32;
+                            if let Some(overview) = self.cache.as_ref().map(|c| &c.overview).filter(|ov| ov.bounds.is_finite()) {
+                                let row_colors: BTreeMap<PourKey, Color32> = self.rows.iter().map(|r| (r.key, r.layer_color)).collect();
+                                let colors: Vec<Color32> = overview
+                                    .pour_keys
+                                    .iter()
+                                    .map(|key| row_colors.get(key).copied().unwrap_or(Color32::TRANSPARENT))
+                                    .collect();
+                                let highlighted_index = self.highlighted.and_then(|key| overview.pour_keys.iter().position(|k| *k == key));
+                                let highlighted_row = self.highlighted.and_then(|key| self.rows.iter().find(|r| r.key == key));
+                                let highlighted_label = highlighted_row.map(|r| (r.net.as_str(), r.layer.as_str(), r.layer_color));
+                                let accessible = match highlighted_row {
+                                    Some(row) => format!("Board overview: highlighting {} on {}", row.net, row.layer),
+                                    None => "Board overview: no pour selected".to_owned(),
+                                };
+                                let overview_height = (area.height() * 0.28).clamp(84.0, chrome::OVERVIEW_HEIGHT);
+                                let ov_data = chrome::Overview {
+                                    bounds: overview.bounds,
+                                    outlines: &overview.outlines,
+                                    pours: &overview.pours,
+                                    colors: &colors,
+                                    highlighted: highlighted_index,
+                                    highlighted_label,
+                                    viewport,
+                                    mirrored,
+                                };
+                                let ov_handle = format!("{scope}:overview");
+                                let ov_response = chrome::overview(
                                     ui,
-                                    row_id(row.key),
-                                    &chrome::Row {
-                                        net: &row.net,
-                                        layer: &row.layer,
-                                        layer_color: row.layer_color,
-                                        priority: row.priority,
-                                        pieces: row.pieces,
-                                        coverage_percent: row.coverage_percent,
-                                        stitching_vias: row.stitching_vias,
-                                        highlighted,
-                                    },
+                                    Id::unique(("pour_inspector_overview", view_id.0)),
+                                    overview_height,
+                                    &ov_data,
                                     &accessible,
-                                    Some(&handle),
+                                    Some(&ov_handle),
                                 );
-                                if highlighted && stepped {
-                                    response.scroll_to_me(None);
-                                    if row_focused {
-                                        response.request_focus();
+                                overview_rect = ov_response.rect;
+                                overview_shown_height = overview_height;
+                                ui.add_space(4.0);
+                            }
+                            chrome::header(ui);
+                            let mut show_rows = |ui: &mut Ui| {
+                                for row in &self.rows {
+                                    let highlighted = self.highlighted == Some(row.key);
+                                    let pieces_text = chrome::format_count(row.pieces);
+                                    let cov_text = row.coverage_percent.map_or_else(|| "—".to_owned(), chrome::format_coverage);
+                                    let vias_text = chrome::format_count(row.stitching_vias);
+                                    let accessible = format!(
+                                        "Pour {} on {} priority {} pieces {} coverage {} stitching vias {}",
+                                        row.net, row.layer, row.priority, pieces_text, cov_text, vias_text
+                                    );
+                                    let handle = format!("{scope}:row:{}:{}", row.key.zone, row.key.layer);
+                                    let response = chrome::row(
+                                        ui,
+                                        row_id(row.key),
+                                        &chrome::Row {
+                                            net: &row.net,
+                                            layer: &row.layer,
+                                            layer_color: row.layer_color,
+                                            priority: row.priority,
+                                            pieces: row.pieces,
+                                            coverage_percent: row.coverage_percent,
+                                            stitching_vias: row.stitching_vias,
+                                            highlighted,
+                                        },
+                                        &accessible,
+                                        Some(&handle),
+                                    );
+                                    if highlighted && stepped {
+                                        response.scroll_to_me(None);
+                                        if row_focused {
+                                            response.request_focus();
+                                        }
+                                    }
+                                    if response.has_focus() {
+                                        let filter = egui::EventFilter { vertical_arrows: true, ..Default::default() };
+                                        ui.memory_mut(|memory| memory.set_focus_lock_filter(response.id, filter));
+                                    }
+                                    if response.clicked() {
+                                        clicked_row = Some(row.key);
                                     }
                                 }
-                                if response.has_focus() {
-                                    let filter = egui::EventFilter { vertical_arrows: true, ..Default::default() };
-                                    ui.memory_mut(|memory| memory.set_focus_lock_filter(response.id, filter));
-                                }
-                                if response.clicked() {
-                                    clicked_row = Some(row.key);
-                                }
+                            };
+                            if overview_shown_height > 0.0 {
+                                let rows_max_height = (area.height() - overview_shown_height - 160.0).max(72.0);
+                                egui::ScrollArea::vertical()
+                                    .id_salt(("pour_inspector_rows", view_id.0))
+                                    .max_height(rows_max_height)
+                                    .min_scrolled_height(0.0)
+                                    .auto_shrink([false, true])
+                                    .show(ui, show_rows);
+                            } else {
+                                show_rows(ui);
                             }
                             ui.add_space(4.0);
                             ui.label(shell::dim("Use Up/Down arrows to step through pours on the canvas."));
@@ -355,6 +576,7 @@ impl State {
             return Rect::NOTHING;
         }
         self.rect = rect;
+        self.overview_rect = if self.collapsed { Rect::NOTHING } else { overview_rect };
         rect
     }
 }
@@ -393,7 +615,9 @@ impl crate::PcbApp {
         let Some(board) = self.views.active.board.target.and_then(|target| project.board_view(target)) else {
             return Rect::NOTHING;
         };
-        self.views.active.board.pour_inspector.show(ui, area, view_id, board, revision, &self.board_appearance, enabled)
+        let viewport = self.views.active.camera.visible_bounds_nm().map(|[min, max]| Rect::from_min_max(nm_point_to_mm(min), nm_point_to_mm(max)));
+        let mirrored = self.views.active.camera.mirrored();
+        self.views.active.board.pour_inspector.show(ui, area, view_id, board, revision, &self.board_appearance, viewport, mirrored, enabled)
     }
 }
 
@@ -438,7 +662,7 @@ pub(crate) mod tests {
         Harness::builder().with_context_setup(pcbcraft_chrome::install).with_max_steps(64).with_size(egui::vec2(600.0, 300.0)).build_ui_state(
             |ui, state: &mut State| {
                 let area = ui.available_rect_before_wrap();
-                state.show_card(ui, area, ViewId(1), &FillState::Ready, true);
+                state.show_card(ui, area, ViewId(1), &FillState::Ready, None, false, true);
             },
             state,
         )
@@ -1268,5 +1492,247 @@ pub(crate) mod tests {
             );
             assert_eq!(h.get_by_label(&label).accesskit_node().toggled(), Some(Toggled::False));
         }
+    }
+
+    /// Collect bounding boxes of highlighted pour outlines painted inside the Pour Inspector overview.
+    fn overview_highlight_rects(h: &Harness<'_, PcbApp>) -> Vec<Rect> {
+        let ov = h.state().views.active.board.pour_inspector.overview_rect;
+        if !ov.is_positive() {
+            return Vec::new();
+        }
+        h.output()
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Path(path)
+                    if ov.contains_rect(clipped.clip_rect.shrink(0.5)) && path.closed && (path.stroke.width - 1.8).abs() < 0.01 =>
+                {
+                    Some(Rect::from_points(&path.points))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Count dashed viewport-box segments painted inside the Pour Inspector overview.
+    fn overview_viewport_dash_count(h: &Harness<'_, PcbApp>) -> usize {
+        let ov = h.state().views.active.board.pour_inspector.overview_rect;
+        if !ov.is_positive() {
+            return 0;
+        }
+        h.output()
+            .shapes
+            .iter()
+            .filter(|clipped| ov.contains_rect(clipped.clip_rect.shrink(0.5)))
+            .map(|clipped| match &clipped.shape {
+                egui::Shape::LineSegment { stroke, .. } if (stroke.width - 1.0).abs() < 0.01 => 1,
+                egui::Shape::Vec(list) => list
+                    .iter()
+                    .filter(|shape| matches!(shape, egui::Shape::LineSegment { stroke, .. } if (stroke.width - 1.0).abs() < 0.01))
+                    .count(),
+                _ => 0,
+            })
+            .sum()
+    }
+
+    /// End-to-end test of the Pour Inspector board overview across both board sides (including
+    /// a hidden bottom layer), zoomed-in viewport box, mirrored camera orientation, unfilled
+    /// fallback, missing-outline fallback and zero board mutation.
+    #[test]
+    fn pour_inspector_board_overview_tracks_selected_pour_sides_zoom_and_never_mutates_board() {
+        let (mut h, top, zone_a, zone_b) = two_pour_three_piece_fixture();
+        let edit = |h: &mut Harness<'_, PcbApp>, cmd: &str, mut params: serde_json::Value| {
+            params["expected_revision"] = json!(h.state().session.revision());
+            h.state_mut().run(cmd, &params);
+            assert!(h.state().message.is_none(), "{cmd}: {:?}", h.state().message);
+        };
+
+        // Add a third pour on the Bottom copper layer in the lower-middle region of the board.
+        let (bottom, bottom_name, target_a) = {
+            let p = h.state().session.project().unwrap();
+            let v = p.board_view(p.board_target().unwrap()).unwrap();
+            let bottom = v
+                .layers()
+                .into_iter()
+                .find(|l| l.purpose == LayerPurpose::Copper && l.id != top)
+                .unwrap();
+            let registry = p.inspect_net_registry().unwrap();
+            let target = json!({"kind":"derived","anchor":registry["nets"].as_array().unwrap()[0]["anchor"]});
+            (bottom.id, bottom.name, target)
+        };
+        let pour_c = [[10_000_000, 20_000_000], [30_000_000, 20_000_000], [30_000_000, 28_000_000], [10_000_000, 28_000_000]]
+            .map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+        let options_c = Options { connection: Connection::Solid, priority: 3, clearance_nm: Some(200_000), ..Options::default() };
+        edit(&mut h, ADD_ZONE, json!({"layer":bottom,"target":target_a,"points":pour_c,"options":options_c}));
+        let zone_c = {
+            let p = h.state().session.project().unwrap();
+            p.board_view(p.board_target().unwrap())
+                .unwrap()
+                .zones()
+                .iter()
+                .find(|z| z.id != zone_a && z.id != zone_b)
+                .unwrap()
+                .id
+        };
+        assert_eq!(h.state_mut().session.execute(REFILL_ZONES, &json!({})).unwrap()["zone_fill"]["result"]["state"], "ready");
+
+        // Hide the Bottom layer so we also verify two-sided overview visibility without mutating hidden_layers.
+        h.state_mut().views.active.board.hidden_layers.insert(bottom.to_string());
+        let hidden_before = h.state().views.active.board.hidden_layers.clone();
+        h.query_all_by_label("Fit board").next().unwrap().click();
+        h.run();
+
+        let revision = h.state().session.revision();
+        let undo_before = h.state().session.available("edit.undo");
+        let dirty_before = h.state().files.dirty(&h.state().session);
+        let docs_before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+
+        // Open Pour Inspector: overview renders with no selection and no zoomed-in viewport box after Fit.
+        h.state_mut().views.active.board.pour_inspector.set_open(true);
+        h.run();
+        assert!(h.state().views.active.board.pour_inspector.overview_rect.is_positive());
+        assert_eq!(h.get_by_label("Board overview: no pour selected").rect(), h.state().views.active.board.pour_inspector.overview_rect);
+        assert!(overview_highlight_rects(&h).is_empty());
+        assert_eq!(overview_viewport_dash_count(&h), 0, "full-board Fit must not draw a viewport box");
+
+        // Zoom in on the upper-left corner of the board: viewport box must now appear in the overview.
+        h.state_mut().views.active.camera.center_on(Point { x_nm: 8_000_000, y_nm: 8_000_000 });
+        h.state_mut().views.active.camera.zoom_step(8);
+        h.run();
+        h.run();
+        assert!(overview_viewport_dash_count(&h) > 0, "zoomed-in canvas must show viewport box in overview");
+
+        // Step Down -> Pour A (Top, left side).
+        h.key_press(Key::ArrowDown);
+        h.run();
+        assert_eq!(h.state().views.active.board.pour_inspector.active_highlight(), Some(PourKey { zone: zone_a, layer: top }));
+        let net_a = h.state().views.active.board.pour_inspector.rows[0].net.clone();
+        assert!(h.query_by_label(&format!("Board overview: highlighting {net_a} on Top")).is_some());
+        let ov_a = overview_highlight_rects(&h);
+        assert_eq!(ov_a.len(), 1);
+
+        // Step Down -> Pour B (Top, right side): highlight moves right inside the overview.
+        h.key_press(Key::ArrowDown);
+        h.run();
+        assert_eq!(h.state().views.active.board.pour_inspector.active_highlight(), Some(PourKey { zone: zone_b, layer: top }));
+        let ov_b = overview_highlight_rects(&h);
+        assert_eq!(ov_b.len(), 1);
+        assert!(ov_b[0].center().x > ov_a[0].center().x, "Pour B must appear right of Pour A in overview");
+
+        // Step Down -> Pour C (hidden Bottom layer, lower half): highlight moves down without mutating hidden_layers.
+        h.key_press(Key::ArrowDown);
+        h.run();
+        assert_eq!(h.state().views.active.board.pour_inspector.active_highlight(), Some(PourKey { zone: zone_c, layer: bottom }));
+        assert!(h.query_by_label(&format!("Board overview: highlighting {net_a} on {bottom_name}")).is_some());
+        let ov_c = overview_highlight_rects(&h);
+        assert_eq!(ov_c.len(), 1);
+        assert!(ov_c[0].center().y > ov_a[0].center().y, "Pour C must appear below Pour A in overview");
+
+        // Mirrored ("Bottom view") camera flips left/right in the overview as well.
+        h.state_mut().views.active.camera.set_mirrored(true);
+        h.key_press(Key::ArrowDown); // wraps back to Pour A
+        h.run();
+        let mirrored_a = overview_highlight_rects(&h);
+        h.key_press(Key::ArrowDown); // Pour B
+        h.run();
+        let mirrored_b = overview_highlight_rects(&h);
+        assert_eq!(mirrored_a.len(), 1);
+        assert_eq!(mirrored_b.len(), 1);
+        assert!(mirrored_a[0].center().x > mirrored_b[0].center().x, "mirrored overview must swap left/right");
+
+        // Zero board mutation throughout every overview/navigation/zoom/mirror operation.
+        assert_eq!(h.state().views.active.board.hidden_layers, hidden_before);
+        assert_eq!(h.state().session.revision(), revision);
+        assert_eq!(h.state().session.available("edit.undo"), undo_before);
+        assert_eq!(h.state().files.dirty(&h.state().session), dirty_before);
+        assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), docs_before);
+
+        // Unfilled state still renders the board overview and highlighted pour outline cleanly.
+        h.state_mut().views.active.camera.set_mirrored(false);
+        h.state_mut().session.execute(pcbcraft_engine::board::fill::UNFILL_ZONES, &json!({})).unwrap();
+        h.run();
+        assert!(h.state().views.active.board.pour_inspector.overview_rect.is_positive());
+        assert_eq!(overview_highlight_rects(&h).len(), 1, "unfilled board still highlights selected pour outline in overview");
+
+        // Deleting all board outline drawings still renders the overview bounded by the pours without panicking.
+        let outline_drawings: Vec<_> = {
+            let p = h.state().session.project().unwrap();
+            let v = p.board_view(p.board_target().unwrap()).unwrap();
+            let outline_layers: BTreeSet<_> = v.layers().into_iter().filter(|l| l.purpose == LayerPurpose::Outline).map(|l| l.id).collect();
+            v.drawings().into_iter().filter(|d| outline_layers.contains(&d.layer)).map(|d| d.id).collect()
+        };
+        for drawing in outline_drawings {
+            edit(&mut h, pcbcraft_engine::DELETE_DRAWING, json!({"drawing":drawing}));
+        }
+        h.run();
+        assert!(h.state().views.active.board.pour_inspector.overview_rect.is_positive());
+        assert_eq!(overview_highlight_rects(&h).len(), 1, "board without outline still highlights pour in overview");
+    }
+
+    /// With many rows and a board overview present, the overview stays pinned inside the card
+    /// while Up/Down arrow navigation scrolls the row list to reveal wrapped selections.
+    #[test]
+    fn pour_inspector_overview_keeps_keyboard_scrolling_working_with_many_rows() {
+        let rows: Vec<PourRow> = (1..=30).map(dummy_row).collect();
+        let pours: Vec<chrome::OverviewPour> = (0..30)
+            .map(|i| {
+                let x = (i % 6) as f32 * 6.0;
+                let y = (i / 6) as f32 * 5.0;
+                chrome::OverviewPour {
+                    outer: vec![pos2(x, y), pos2(x + 4.0, y), pos2(x + 4.0, y + 3.0), pos2(x, y + 3.0)],
+                    holes: Vec::new(),
+                    islands: Vec::new(),
+                }
+            })
+            .collect();
+        let overview = OverviewCache {
+            bounds: Rect::from_min_max(pos2(0.0, 0.0), pos2(34.0, 23.0)),
+            outlines: vec![chrome::OutlineLoop {
+                points: vec![pos2(0.0, 0.0), pos2(34.0, 0.0), pos2(34.0, 23.0), pos2(0.0, 23.0)],
+                closed: true,
+            }],
+            pour_keys: rows.iter().map(|r| r.key).collect(),
+            pours,
+        };
+        let state = State {
+            open: true,
+            rows,
+            cache: Some(Cache {
+                target: BoardTarget { project: Uuid::nil(), board: Uuid::nil() },
+                revision: 1,
+                fill_enabled: false,
+                fill: None,
+                fill_state: FillState::Ready,
+                net_names: BTreeMap::new(),
+                metrics: BTreeMap::new(),
+                overview,
+            }),
+            ..Default::default()
+        };
+        let mut h =
+            Harness::builder().with_context_setup(pcbcraft_chrome::install).with_max_steps(64).with_size(egui::vec2(600.0, 420.0)).build_ui_state(
+                |ui, state: &mut State| {
+                    let area = ui.available_rect_before_wrap();
+                    state.show_card(ui, area, ViewId(1), &FillState::Ready, None, false, true);
+                },
+                state,
+            );
+        h.run();
+        assert!(h.state().overview_rect.is_positive());
+        let ov_top_before = h.state().overview_rect.top();
+
+        // Up reveals row 30 while keeping the board overview pinned at the top of the card.
+        h.key_press(Key::ArrowUp);
+        h.run();
+        assert_eq!(h.state().active_highlight(), Some(dummy_row(30).key));
+        assert!(h.state().rect.contains(h.get_by_label_contains("Pour NET_30 on").rect().center()));
+        assert!((h.state().overview_rect.top() - ov_top_before).abs() < 1.0, "board overview stays pinned while rows scroll");
+
+        // Down wraps back to row 1 and reveals it.
+        h.key_press(Key::ArrowDown);
+        h.run();
+        assert_eq!(h.state().active_highlight(), Some(dummy_row(1).key));
+        assert!(h.state().rect.contains(h.get_by_label_contains("Pour NET_1 on").rect().center()));
+        assert!((h.state().overview_rect.top() - ov_top_before).abs() < 1.0);
     }
 }

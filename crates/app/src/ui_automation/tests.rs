@@ -4285,6 +4285,7 @@ fn named_pour_inspector_discovery_collapse_expand_select_and_close() {
     let view = h.state().views.active.id().0;
     let prefix = format!("pour_inspector:{view}:");
     let collapse = format!("{prefix}collapse");
+    let overview = format!("{prefix}overview");
     let row_a = format!("{prefix}row:{zone_a}:{top}");
     let row_b = format!("{prefix}row:{zone_b}:{top}");
     let close = format!("{prefix}close");
@@ -4299,9 +4300,9 @@ fn named_pour_inspector_discovery_collapse_expand_select_and_close() {
             .collect()
     };
 
-    // Discovery while expanded: collapse header, both rows and close button are live and enabled.
+    // Discovery while expanded: collapse header, board overview, both rows and close button are live and enabled.
     let expanded = list_handles(&mut h);
-    for handle in [&collapse, &row_a, &row_b, &close] {
+    for handle in [&collapse, &overview, &row_a, &row_b, &close] {
         assert!(expanded.iter().any(|(name, enabled)| name == handle && *enabled), "expected live enabled {handle} in {expanded:?}");
         assert!(command(&mut h, "ui.at", json!({"window":0,"handle":handle})).is_ok(), "{handle}");
     }
@@ -4315,7 +4316,7 @@ fn named_pour_inspector_discovery_collapse_expand_select_and_close() {
         "collapse/expand header target must stay live while collapsed: {collapsed:?}"
     );
     assert!(command(&mut h, "ui.at", json!({"window":0,"handle":collapse})).is_ok());
-    for hidden in [&row_a, &row_b, &close] {
+    for hidden in [&overview, &row_a, &row_b, &close] {
         assert!(!collapsed.iter().any(|(name, _)| name == hidden), "{hidden} should be folded while collapsed");
         assert!(command(&mut h, "ui.at", json!({"window":0,"handle":hidden})).is_err(), "{hidden} should not resolve while collapsed");
     }
@@ -4324,7 +4325,7 @@ fn named_pour_inspector_discovery_collapse_expand_select_and_close() {
     click_handle(&mut h, &collapse);
     assert!(!h.state().views.active.board.pour_inspector.collapsed);
     let reopened = list_handles(&mut h);
-    for handle in [&collapse, &row_a, &row_b, &close] {
+    for handle in [&collapse, &overview, &row_a, &row_b, &close] {
         assert!(reopened.iter().any(|(name, enabled)| name == handle && *enabled), "expected {handle} after expand: {reopened:?}");
     }
 

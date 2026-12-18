@@ -400,11 +400,14 @@ whose settings, with class thermal settings applied, are valid but probably unin
 a stable `reason` and a `message`; the list is omitted when empty. Neither command dirties native files or adds
 a document undo entry.
 
-In PCB Layout, **View → Panels → Pours** opens the read-only **Pour Inspector** table displaying
-each copper pour's net, layer, priority, pieces, coverage percentage and stitching via count from
-the same fill summary. Use Up or Down to highlight one pour at a time on the canvas. If its
-layer is hidden, only the highlighted pour is temporarily shown. Stepping to another pour or
-closing the inspector clears that preview without changing layer visibility or the board.
+In PCB Layout, **View → Panels → Pours** opens the read-only **Pour Inspector** displaying a
+compact board overview above a table of each copper pour's net, layer, priority, pieces, coverage
+percentage and stitching via count from the same fill summary. The board overview shows the board
+outline, every pour across all copper layers, the highlighted pour's outline and filled copper,
+and (when zoomed in) the currently visible canvas region. Use Up or Down to highlight one pour at
+a time on the canvas and in the overview. If its layer is hidden, only the highlighted pour is
+temporarily shown. Stepping to another pour or closing the inspector clears that preview without
+changing layer visibility or the board.
 
 ### Fill geometry
 
