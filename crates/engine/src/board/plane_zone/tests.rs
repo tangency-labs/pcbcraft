@@ -1466,7 +1466,7 @@ fn tied_plane_refuses_outline_reshaping_and_keeps_tie_on_layer_copies() {
 
     // Merging a tied zone with an overlapping untied zone on the same net and layer is refused.
     let untied_res = s
-        .apply(
+        .execute(
             ADD_ZONE,
             &json!({
                 "board": board,
@@ -1498,7 +1498,7 @@ fn tied_plane_refuses_outline_reshaping_and_keeps_tie_on_layer_copies() {
 
     // Copy zone to another layer keeps the valid outline tie and round-trips in format 95.
     let copied = s
-        .apply(
+        .execute(
             COPY_ZONE,
             &json!({
                 "board": board,
@@ -1614,10 +1614,12 @@ fn tied_plane_changes_census_zone_digest_when_tie_breaks() {
     let zone_id = accept(&mut s, args, &review).zone;
 
     let before_points = view(&s).zones()[0].points.clone();
-    let tied_digest = s.apply(CENSUS, &json!({"board": board})).unwrap()["digests"]["zones"].clone();
+    let tied_digest = s.execute(CENSUS, &json!({"board": board})).unwrap()["census"]["digests"]["zones"].clone();
+    assert!(tied_digest.is_string(), "{tied_digest}");
 
     s.apply(SET_ZONE, &json!({"board": board, "expected_revision": s.revision(), "zone": zone_id, "outline_tie": null})).unwrap();
     assert_eq!(view(&s).zones()[0].points, before_points);
-    let broken_digest = s.apply(CENSUS, &json!({"board": board})).unwrap()["digests"]["zones"].clone();
+    let broken_digest = s.execute(CENSUS, &json!({"board": board})).unwrap()["census"]["digests"]["zones"].clone();
+    assert!(broken_digest.is_string(), "{broken_digest}");
     assert_ne!(tied_digest, broken_digest);
 }
