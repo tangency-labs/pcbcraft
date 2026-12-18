@@ -468,10 +468,7 @@ fn explicit_null_selectors_and_positional_arrays_are_refused() {
 
 /// The kind names a command's published definition schema accepts.
 fn published_kinds(cmd: &crate::Command) -> Vec<Value> {
-    crate::command_api::contract_of(&cmd.to_json())["params"]["properties"]["definition"]["properties"]["kind"]["enum"]
-        .as_array()
-        .unwrap()
-        .clone()
+    crate::command_api::contract_of(&cmd.to_json())["params"]["properties"]["definition"]["properties"]["kind"]["enum"].as_array().unwrap().clone()
 }
 
 /// Discovery, committed contract schemas and parameter checks agree on scope-set bounds and
