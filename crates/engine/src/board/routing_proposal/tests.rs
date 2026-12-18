@@ -424,6 +424,56 @@ fn routing_job_report_measures_only_reviewed_additions_and_rechecks_authority() 
 }
 
 #[test]
+fn routing_job_report_does_not_certify_missing_terminals() {
+    let mut fixture = routing_fixture();
+    let session = &mut fixture.session;
+    let project = session.project().unwrap();
+    let target = project.board_target().unwrap();
+    let id = project.board_view(target).unwrap().footprints().next().unwrap().id;
+    session.apply(crate::DELETE_FOOTPRINTS, &json!({"footprints":[id],"expected_revision":session.revision()})).unwrap();
+    let proposal = RoutingProposal::new(&session.clearance_query(target, 200_000).unwrap());
+    let report = session.routing_job_report(proposal, example_run(RoutingJobOutcome::Finished)).unwrap();
+    assert!(report.drc().unwrap().checks_complete());
+    assert_eq!(report.drc().unwrap().candidate.total, 0);
+    let value = json!(report);
+    for index in 0..2 {
+        let counts = &value["drc"]["connectivity_before_after"][index];
+        assert_eq!(counts["airwires"], 0);
+        assert!(counts["missing"].as_u64().unwrap() > 0);
+    }
+    assert!(value["unrouted_before_after"].is_null());
+    assert!(value["within_reference"].is_null());
+}
+
+#[test]
+fn routing_job_report_keeps_orphan_vias_out_of_airwire_counts() {
+    let mut fixture = routing_fixture();
+    let project = fixture.session.project().unwrap();
+    let target = project.board_target().unwrap();
+    let initial = fixture.session.clearance_query(target, 200_000).unwrap();
+    let pad = &initial.objects()[RoutingProposal::source_index_at(&initial, fixture.front, fixture.pad_a).unwrap()];
+    let net = project.board_view(target).unwrap().net_class_target_for_copper(&pad.name).unwrap().unwrap();
+    let (promoted, address) = project.with_via_target(&json!(net)).unwrap();
+    fixture.session.change(promoted).unwrap();
+    let query = fixture.session.clearance_query(target, 200_000).unwrap();
+    let mut proposal = build_five_track_proposal(&fixture, &query);
+    let mut orphan = proposal.vias().next().unwrap().clone();
+    orphan.id = fresh_id().unwrap();
+    orphan.at = Point { x_nm: 18_000_000, y_nm: 8_000_000 };
+    orphan.net_assignment = Some(address);
+    proposal.add_via(orphan, None, None).unwrap();
+    let mut run = example_run(RoutingJobOutcome::Finished);
+    run.reference.as_mut().unwrap().max_through_vias = 3;
+    let report = fixture.session.routing_job_report(proposal, run).unwrap();
+    let candidate = &report.drc().unwrap().candidate;
+    assert_eq!(candidate.total, 1);
+    assert_eq!(candidate.violations[0].kind, Kind::Unconnected);
+    let value = json!(report);
+    assert_eq!(value["unrouted_before_after"], json!([1, 0]));
+    assert_eq!(value["within_reference"], false);
+}
+
+#[test]
 fn routing_job_report_refuses_diagnostic_rules_and_aborted_results() {
     let mut fixture = routing_fixture();
     let target = fixture.session.project().unwrap().board_target().unwrap();

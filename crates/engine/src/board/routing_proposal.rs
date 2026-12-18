@@ -72,6 +72,7 @@ pub struct ProposalDrcReport {
     pub baseline: DrcReport,
     pub candidate: DrcReport,
     pub new_violations: Vec<DrcViolation>,
+    connectivity_before_after: [Option<super::drc::ConnectivityCounts>; 2],
 }
 
 impl ProposalDrcReport {
@@ -448,12 +449,12 @@ impl RoutingProposal {
         let project = self.build_candidate(&source)?;
         let check = |snapshot: &Project| {
             let view = snapshot.board_view(self.authority.target()).ok_or_else(|| CommandError::NotFound("board unavailable".into()))?;
-            Ok::<_, CommandError>(view.check_design_resolved(self.authority.rules().clone(), Page::default()))
+            Ok::<_, CommandError>(view.check_design_with_connectivity(self.authority.rules().clone(), Page::default()))
         };
-        let baseline = check(&source)?;
-        let candidate = check(&project)?;
+        let (baseline, before) = check(&source)?;
+        let (candidate, after) = check(&project)?;
         let new_violations = diff_new_violations(&baseline.violations, &candidate.violations);
-        Ok((project, ProposalDrcReport { baseline, candidate, new_violations }))
+        Ok((project, ProposalDrcReport { baseline, candidate, new_violations, connectivity_before_after: [before, after] }))
     }
 
     /// DRC exempts same-island pairs. Test against the original pads before a new contact
