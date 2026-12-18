@@ -144,7 +144,7 @@ impl NetColors<'_> {
 }
 
 /// The contact a route started from. A trace or via without a logical net can still have an island.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum RouteContact {
     Pad { net: Option<String>, membership: Option<usize>, footprint: String, number: String },
     Copper(Uuid),

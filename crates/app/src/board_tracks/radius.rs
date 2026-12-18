@@ -169,12 +169,13 @@ pub(super) struct Input<'a> {
     pub enabled: bool,
     /// An unrelated nonmodal popup owns pointer input while this view keeps authority.
     pub popup_suspended: bool,
+    pub connectivity: Option<&'a Connectivity>,
 }
 
 /// Capture each click against one revision and layer. Pointer changes coalesce on the existing
 /// preparation queue; blocked clicks retain the draft so the user can move to a clear sweep.
 pub(super) fn interact(ui: &mut Ui, response: &Response, camera: &Camera, state: &mut State, input: Input<'_>) -> Interaction {
-    let Input { view, active, hidden, source, enabled, popup_suspended } = input;
+    let Input { view, active, hidden, source, enabled, popup_suspended, .. } = input;
     let mut out = Interaction { consumed: true, ..Default::default() };
     if !can_route(view, active, hidden) {
         state.cancel();
@@ -364,7 +365,15 @@ mod tests {
                         &response,
                         &Camera::default(),
                         &mut state,
-                        Input { view: board, active: Some(&layer), hidden: &hidden, source: Some(captured), enabled: false, popup_suspended: popup },
+                        Input {
+                            view: board,
+                            active: Some(&layer),
+                            hidden: &hidden,
+                            source: Some(captured),
+                            enabled: false,
+                            popup_suspended: popup,
+                            connectivity: None,
+                        },
                     );
                 });
                 output.textures_delta.clear();

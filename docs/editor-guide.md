@@ -1607,11 +1607,14 @@ customizable in **Preferences → PCB Editor** and distinct from **Ctrl** grid-s
 and **Shift**) lands all previewed sections onto a same-net contact and continues routing
 without ending early. Both routing modifier pickers offer **⌘ + Left Click** only on
 macOS; Linux and Windows report no separate Super modifier, so a ⌘ choice synced from a
-Mac shows as unavailable there with a prompt to pick another modifier. Holding **Alt**
-alone near an eligible circular guide also starts **Follow circles with Alt** (on by
-default in Router Settings), which takes precedence over an **Alt + Left Click** contact
-click; to keep both, pick **Option/Alt+Shift + Left Click** as the continue-past-contact
-modifier or turn off **Follow circles with Alt**. When the clicked modifiers include
+Mac shows as unavailable there with a prompt to pick another modifier. When **Follow
+circles with Alt** is on in Router Settings (default), holding **Alt** alone while routing
+over empty space selects the nearest eligible visible circular guide; when the pointer is
+over an eligible same-net contact and matches a configured contact gesture (such as
+**Continue past contact** or **Remove loops when holding modifier during placement**),
+the contact gesture takes precedence over automatic circle pickup, including when **Alt**
+was already held before reaching the contact. Explicit **Follow circle** routing keeps
+precedence until you exit or choose **Route normally**. When the clicked modifiers include
 **Shift** and also match a routing modifier, the routing modifier wins over
 **Shift+Click** (Place next section).
 

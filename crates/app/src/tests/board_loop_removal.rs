@@ -285,9 +285,12 @@ fn auto_finish_on_contact_and_continue_past_contact_modifier() {
 
     // 3. Automatically finish on contact = ON + Option/Alt + Left Click places a multi-section
     //    (>=3-section walkaround detour around a locked via obstacle) onto a same-net contact in
-    //    ONE click and keeps routing without ending early.
+    //    ONE click and keeps routing without ending early, even when Follow circles with Alt is
+    //    ON, an unrelated eligible circle is visible, and Alt is held across frames before the
+    //    pointer reaches the contact.
     h.state_mut().preferences.routing.auto_finish_on_contact = true;
     h.state_mut().preferences.routing.continue_past_contact_modifier = RouteClickModifier::Alt;
+    assert!(h.state().views.active.board.tracks.auto_follow_circle, "Follow circles with Alt defaults on");
     let rev_via = h.state().session.revision();
     let mid_x = (a1.x_nm + a2.x_nm) / 2;
     h.state_mut().run(
@@ -295,11 +298,53 @@ fn auto_finish_on_contact_and_continue_past_contact_modifier() {
         &json!({"at":{"x_nm":mid_x,"y_nm":-2_540_000},"via_diameter_nm":600_000,"via_drill_nm":300_000,"expected_revision":rev_via}),
     );
     let via_id = vias(&h)[0].id;
-    let target = h.state().views.active.board.target.unwrap().board;
+    let board_target = h.state().views.active.board.target.unwrap();
+    let target = board_target.board;
     let rev_lock = h.state().session.revision();
     h.state_mut()
         .run(pcbcraft_engine::board::track::SET_COPPER_LOCKED, &json!({"board":target,"vias":[via_id],"locked":true,"expected_revision":rev_lock}));
+    // Add an unrelated distant visible eligible circular guide on Silkscreen.
+    let silk = h
+        .state()
+        .session
+        .project()
+        .unwrap()
+        .boards()
+        .next()
+        .unwrap()
+        .layers()
+        .into_iter()
+        .find(|layer| layer.purpose == pcbcraft_engine::board::setup::LayerPurpose::Silkscreen)
+        .unwrap()
+        .id;
+    let circle_center = p(16_000_000, -10_000_000);
+    let circle_radius = 1_500_000;
+    let rev_circle = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::board::drawing::ADD_DRAWING,
+        &json!({
+            "board": target,
+            "expected_revision": rev_circle,
+            "layer": silk,
+            "closed": true,
+            "stroke_nm": 100_000,
+            "points": [
+                {"x_nm": circle_center.x_nm - circle_radius, "y_nm": circle_center.y_nm},
+                {"x_nm": circle_center.x_nm + circle_radius, "y_nm": circle_center.y_nm}
+            ],
+            "arcs": [
+                {"edge": 0, "center": circle_center, "direction": "clockwise"},
+                {"edge": 1, "center": circle_center, "direction": "clockwise"}
+            ]
+        }),
+    );
+    assert_eq!(h.state().message, None);
+    h.query_all_by_label("Fit board").next().unwrap().click();
     h.run();
+    {
+        let view = h.state().session.project().unwrap().board_view(board_target).unwrap();
+        assert_eq!(pcbcraft_engine::board::circular_guide::circles(view).len(), 1, "distant circle must be an eligible guide");
+    }
 
     let rev2 = h.state().session.revision();
     // Start mid-segment on a1's vertical leg and head straight across y=-2.54mm through the locked via
@@ -307,13 +352,36 @@ fn auto_finish_on_contact_and_continue_past_contact_modifier() {
     click_route(&mut h, p(a1.x_nm, -2_540_000));
     let before_pts = h.state().views.active.board.tracks.fixed_route_points().unwrap().len();
     let contact_pt = p(a2.x_nm, -2_540_000);
-    // Hover first so walkaround plans a 3+ section detour around the locked via up to contact_pt.
-    h.hover_at(at(&h, contact_pt));
+    // Hold Alt BEFORE moving the pointer onto the contact: automatic circle pickup activates over
+    // empty space, confirming the distant visible circle is live and eligible.
+    let empty_pt = p(a1.x_nm + 1_270_000, -2_540_000);
+    h.event(egui::Event::ModifiersChanged(Modifiers::ALT));
+    h.hover_at(at(&h, empty_pt));
+    h.run_steps(20);
+    assert!(
+        h.state().views.active.board.tracks.radius.active,
+        "holding Alt over empty space with the distant visible circle should activate temporary circle follow"
+    );
+    assert_eq!(h.state().session.revision(), rev2, "hovering with Alt must not edit the board");
+    // Keep Alt held across frames as the pointer reaches contact_pt: the configured contact
+    // continuation gesture must take precedence and let walkaround plan the 3+ section detour.
+    let contact_pos = at(&h, contact_pt);
+    h.hover_at(contact_pos);
     h.run_steps(60);
-    // Alt + Left Click lands ALL previewed sections onto contact_pt and continues routing!
-    click_route_with_modifiers(&mut h, contact_pt, Modifiers::ALT);
+    assert!(
+        !h.state().views.active.board.tracks.radius.active && h.state().views.active.board.tracks.routing(),
+        "contact continuation gesture must yield temporary circle follow back to ordinary routing"
+    );
+    assert_eq!(h.state().session.revision(), rev2, "reaching contact with Alt held must not edit the board");
+    // Alt + Left Click while Alt remains held lands ALL previewed sections onto contact_pt and continues routing!
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos: contact_pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::ALT });
+        h.step();
+    }
+    h.run_steps(60);
     assert!(h.state().views.active.board.tracks.routing(), "Option/Alt + Left Click must continue routing past same-net contact");
-    assert_eq!(h.state().session.revision(), rev2, "must not auto-finish on Alt+Click");
+    assert!(!h.state().views.active.board.tracks.radius.active, "must not stay in circular guide mode");
+    assert_eq!(h.state().session.revision(), rev2, "must not auto-finish or publish CircleEntry on Alt+Click");
     let after_pts = h.state().views.active.board.tracks.fixed_route_points().unwrap();
     assert!(
         after_pts.len() >= before_pts + 3,
@@ -321,6 +389,7 @@ fn auto_finish_on_contact_and_continue_past_contact_modifier() {
         after_pts.len()
     );
     assert_eq!(after_pts.last(), Some(&contact_pt));
+    h.event(egui::Event::ModifiersChanged(Modifiers::NONE));
     h.key_press(Key::Escape);
     h.run();
 }
@@ -1152,4 +1221,179 @@ fn shaping_track_auto_cleanup_preview_menu_commit_undo_and_protections() {
         "expected locked notice during shaping, got {:?}",
         h.state().loop_notice
     );
+}
+
+/// Resuming ordinary routing after a published circular guide curve recovers the published
+/// endpoint's copper contact and resolves its net against current connectivity, so same-net
+/// body snapping, foreign endpoint rejection, and per-net loop-removal overrides all work
+/// immediately before any subsequent click.
+#[test]
+fn resumed_route_from_connected_curve_keeps_net_identity_and_override() {
+    for (resume_via_x, auto_remove_loops, net_override, expect_removed) in
+        [(false, true, NetLoopOverride::AllowLoops, false), (true, false, NetLoopOverride::RemoveLoops, true)]
+    {
+        let TwoNetBoard { mut h, a: (a1, a2), b: (b1, b2), nets: (net_a, _) } = two_net_board();
+        add_horizontal_trunk(&mut h, a1, a2, -5_080_000, 250_000);
+        let original = tracks(&h);
+        let board_target = h.state().views.active.board.target.unwrap();
+        let top = layer_named(&h, "Top");
+        let pt_a = p(2_540_000, -5_080_000);
+        let rejoin = p(10_160_000, -5_080_000);
+        let foreign = p(rejoin.x_nm, rejoin.y_nm + 760_000);
+        // Add a Net B stub whose endpoint sits within 8 px of `rejoin` at zoom 1.0, plus a
+        // horizontal Net B body at y = +2.54 mm.
+        let rev = h.state().session.revision();
+        h.state_mut().run(
+            pcbcraft_engine::ADD_TRACKS,
+            &json!({
+                "layer": top,
+                "points": [b1, p(b1.x_nm, 2_540_000), p(rejoin.x_nm, 2_540_000), foreign],
+                "width_nm": 250_000,
+                "expected_revision": rev
+            }),
+        );
+        assert_eq!(h.state().message, None);
+        // Add an eligible circular Silkscreen guide near the start prefix so we can place a real
+        // connected circular arc on Net A whose length (prefix + arc ~= 3.27 mm) is shorter than
+        // the old trunk span [pt_a, rejoin] (7.62 mm).
+        let silk = h
+            .state()
+            .session
+            .project()
+            .unwrap()
+            .boards()
+            .next()
+            .unwrap()
+            .layers()
+            .into_iter()
+            .find(|layer| layer.purpose == pcbcraft_engine::board::setup::LayerPurpose::Silkscreen)
+            .unwrap()
+            .id;
+        let circle_center = p(3_810_000, -6_350_000);
+        let circle_radius = 600_000;
+        let rev = h.state().session.revision();
+        h.state_mut().run(
+            pcbcraft_engine::board::drawing::ADD_DRAWING,
+            &json!({
+                "board": board_target.board,
+                "expected_revision": rev,
+                "layer": silk,
+                "closed": true,
+                "stroke_nm": 100_000,
+                "points": [
+                    {"x_nm": circle_center.x_nm - circle_radius, "y_nm": circle_center.y_nm},
+                    {"x_nm": circle_center.x_nm + circle_radius, "y_nm": circle_center.y_nm}
+                ],
+                "arcs": [
+                    {"edge": 0, "center": circle_center, "direction": "clockwise"},
+                    {"edge": 1, "center": circle_center, "direction": "clockwise"}
+                ]
+            }),
+        );
+        assert_eq!(h.state().message, None);
+        h.state_mut().preferences.routing.auto_remove_loops = auto_remove_loops;
+        h.state_mut().board_appearance.set_net_loop_override(board_target, net_a, net_override);
+        h.query_all_by_label("Fit board").next().unwrap().click();
+        h.run();
+
+        // Start on Net A's trunk at pt_a, place a short prefix west of the circle, then hold Alt
+        // over empty space south of the circle and click to publish the prefix + connected arc.
+        h.key_press(Key::X);
+        h.run();
+        click_route(&mut h, pt_a);
+        click_route(&mut h, p(2_540_000, -6_350_000));
+        let arc_aim = p(3_810_000, -8_890_000);
+        h.event(egui::Event::ModifiersChanged(Modifiers::ALT));
+        h.hover_at(at(&h, arc_aim));
+        h.run_steps(40);
+        assert!(h.state().views.active.board.tracks.radius.active, "Alt should enter temporary circle follow over empty space");
+        let aim_pos = at(&h, arc_aim);
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton { pos: aim_pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::ALT });
+            h.step();
+        }
+        h.run_steps(160);
+        assert_eq!(h.state().message, None);
+        let arc = {
+            let view = h.state().session.project().unwrap().board_view(board_target).unwrap();
+            assert_eq!(view.arc_tracks().len(), 1, "expected one published guide arc");
+            view.arc_tracks()[0].clone()
+        };
+
+        // Resume ordinary routing at the published arc endpoint, either via X (start_route) or by
+        // releasing Alt (auto_circle -> resume_follow -> resume_route).
+        if resume_via_x {
+            h.key_press(Key::X);
+            h.run_steps(10);
+            h.event(egui::Event::ModifiersChanged(Modifiers::NONE));
+            h.run_steps(10);
+        } else {
+            h.event(egui::Event::ModifiersChanged(Modifiers::NONE));
+            h.hover_at(at(&h, arc.end));
+            h.run_steps(20);
+        }
+        assert!(h.state().views.active.board.tracks.routing(), "resume_via_x={resume_via_x}: ordinary routing must be active");
+        assert!(!h.state().views.active.board.tracks.radius.active);
+        assert_eq!(h.state().views.active.board.tracks.fixed_route_points(), Some([arc.end].as_slice()));
+        assert_eq!(
+            h.state().views.active.board.tracks.route_contact(),
+            Some(&crate::board_appearance::RouteContact::Copper(arc.id)),
+            "resume_via_x={resume_via_x}: resumed draft must recover the published arc's copper contact"
+        );
+
+        // Zoom to 1.0 where Net B's `foreign` endpoint lies inside the 8 px snap radius of `rejoin`.
+        h.state_mut().views.active.camera.set_zoom(1.);
+        h.run();
+        assert!(at(&h, rejoin).distance(at(&h, foreign)) < 8.);
+
+        // 1. Foreign endpoint (Net B pad b2) must be rejected before any click on the resumed draft.
+        h.hover_at(at(&h, b2));
+        h.run_steps(10);
+        assert!(
+            h.state().views.active.board.tracks.preview_target_for_test().is_some_and(|(_, contacted)| !contacted),
+            "resume_via_x={resume_via_x}: foreign pad b2 must not snap"
+        );
+        // 2. Foreign track body (Net B segment at y = +2.54 mm) must be rejected.
+        h.hover_at(at(&h, p(5_080_000, 2_540_000)));
+        h.run_steps(10);
+        assert!(
+            h.state().views.active.board.tracks.preview_target_for_test().is_some_and(|(_, contacted)| !contacted),
+            "resume_via_x={resume_via_x}: foreign track body must not snap"
+        );
+        // 3. Same-net track body at `rejoin` snaps even though foreign endpoint `foreign` is < 8 px away.
+        h.hover_at(at(&h, rejoin));
+        if expect_removed {
+            wait_for_loop_preview(&mut h);
+        } else {
+            h.run_steps(40);
+        }
+        assert_eq!(
+            h.state().views.active.board.tracks.preview_target_for_test(),
+            Some((rejoin, true)),
+            "resume_via_x={resume_via_x}: same-net body snap must beat the nearby foreign endpoint"
+        );
+        // 4. Per-net loop override must take effect immediately in preview and on commit.
+        assert_eq!(
+            h.state().views.active.board.tracks.loop_removal_preview_for_test().is_some(),
+            expect_removed,
+            "resume_via_x={resume_via_x}: preview must honor per-net override {net_override:?}"
+        );
+        let rev_before_finish = h.state().session.revision();
+        click_route(&mut h, rejoin);
+        assert_eq!(h.state().message, None);
+        assert_eq!(h.state().session.revision(), rev_before_finish + 1);
+        let after_tracks = tracks(&h);
+        if expect_removed {
+            assert_trunk_replaced(&original, &after_tracks, pt_a, rejoin);
+        } else {
+            assert!(
+                after_tracks
+                    .iter()
+                    .any(|t| t.start.y_nm == -5_080_000 && t.end.y_nm == -5_080_000 && t.start.x_nm == a1.x_nm && t.end.x_nm == a2.x_nm),
+                "AllowLoops override on resumed curve must preserve the original trunk"
+            );
+        }
+        let view = h.state().session.project().unwrap().board_view(board_target).unwrap();
+        assert_eq!(view.arc_tracks().len(), 1, "the published connected arc must survive");
+    }
 }

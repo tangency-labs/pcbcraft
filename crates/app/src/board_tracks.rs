@@ -233,6 +233,13 @@ impl DisplayedRoute<'_> {
 }
 
 impl Draft {
+    /// Resolve net identity from the draft's authored contact once current connectivity is ready.
+    fn refresh_net(&mut self, connectivity: Option<&Connectivity>) {
+        if self.contact.is_some() && !self.route_net.identified() && self.route_net.island.is_none() && connectivity.is_some() {
+            self.route_net = RouteNet::from_contact(self.contact.as_ref(), connectivity);
+        }
+    }
+
     /// Attach a requested via only to a nonempty route without a via at that vertex already.
     fn changes_for_path(&self, points: usize, via_layer: Option<&str>) -> Vec<(usize, String)> {
         let mut changes = self.changes.clone();
@@ -1274,6 +1281,29 @@ impl State {
         (snapped.point, snapped.contact)
     }
 
+    /// Read-only contact check matching ordinary routing's magnetic latch and `route_target`,
+    /// used to give configured contact gestures precedence over automatic circle pickup.
+    #[allow(clippy::too_many_arguments)]
+    fn contact_under_pointer(
+        &self,
+        pointer: Pos2,
+        camera: &Camera,
+        rect: Rect,
+        view: BoardView<'_>,
+        layer: &str,
+        snap_to_grid: bool,
+        draft: &Draft,
+        connectivity: Option<&Connectivity>,
+    ) -> bool {
+        if let Some(latched) = &self.snap
+            && latched.layer == layer
+            && camera.screen(latched.point, rect).distance(pointer) <= SNAP_PX * 1.5
+        {
+            return true;
+        }
+        route_target(pointer, camera, rect, view, layer, snap_to_grid, false, Some(&draft.route_net), connectivity).contact.is_some()
+    }
+
     fn snap_route_target(&mut self, candidate: SnapResult, pointer: Pos2, camera: &Camera, rect: Rect, layer: &str) -> SnapResult {
         if let Some(latched) = &self.snap
             && latched.layer == layer
@@ -1462,6 +1492,59 @@ struct SnapResult {
     point: Point,
     contact: Option<RouteContact>,
     mid_segment: bool,
+}
+
+/// Recover the authored copper contact at a published route endpoint on `layer` so resumed
+/// ordinary drafts resolve their net against current connectivity without reusing stale islands.
+fn copper_contact_at(view: BoardView<'_>, layer: &str, point: Point) -> Option<RouteContact> {
+    let layer = Uuid::try_parse(layer).ok()?;
+    for footprint in view.footprints() {
+        for pad in footprint.pads {
+            if pad.contact_on(layer) == Some(point) {
+                return Some(RouteContact::Pad { net: pad.net, membership: pad.net_membership, footprint: footprint.id, number: pad.number });
+            }
+        }
+    }
+    if let Some(via) = view.vias().iter().find(|via| via.at == point) {
+        return Some(RouteContact::Copper(via.id));
+    }
+    if let Some(track) = view.tracks().iter().rev().find(|track| track.layer == layer && (track.start == point || track.end == point)) {
+        return Some(RouteContact::Copper(track.id));
+    }
+    if let Some(arc) = view.arc_tracks().iter().rev().find(|arc| arc.layer == layer && (arc.start == point || arc.end == point)) {
+        return Some(RouteContact::Copper(arc.id));
+    }
+    for footprint in view.footprints() {
+        for pad in footprint.pads {
+            if pad.copper_land_on(layer).is_some_and(|land| land.contains_point(point)) {
+                return Some(RouteContact::Pad { net: pad.net, membership: pad.net_membership, footprint: footprint.id, number: pad.number });
+            }
+        }
+    }
+    if let Some(via) = view
+        .vias()
+        .iter()
+        .find(|via| ((via.at.x_nm - point.x_nm) as f64).hypot((via.at.y_nm - point.y_nm) as f64) <= (via.diameter_nm as f64 / 2.).max(1.))
+    {
+        return Some(RouteContact::Copper(via.id));
+    }
+    if let Some(track) = view.tracks().iter().rev().find(|track| {
+        track.layer == layer && {
+            let (_, dist) = pcbcraft_engine::board::movement::track_projection(point, track);
+            dist <= (track.width_nm as f64 / 2.).max(1.)
+        }
+    }) {
+        return Some(RouteContact::Copper(track.id));
+    }
+    if let Some(arc) = view.arc_tracks().iter().rev().find(|arc| {
+        arc.layer == layer
+            && ArcGeometry::from_track(arc)
+                .ok()
+                .is_some_and(|geometry| geometry.distance_to_point((point.x_nm as f64, point.y_nm as f64)) <= geometry.half_width().max(1.))
+    }) {
+        return Some(RouteContact::Copper(arc.id));
+    }
+    None
 }
 
 /// Resolve the click target for a route. Nearby pads and track ends on its layer and through
@@ -1943,7 +2026,12 @@ pub(super) fn interact(
         }
         return result;
     }
-    match state.auto_circle(ui, response, camera, radius::Input { view, active, hidden, source, enabled, popup_suspended }) {
+    if let Some(draft) = &mut state.draft
+        && Some(draft.source) == source
+    {
+        draft.refresh_net(connectivity);
+    }
+    match state.auto_circle(ui, response, camera, radius::Input { view, active, hidden, source, enabled, popup_suspended, connectivity }, routing) {
         Ok(true) => {
             state.take_key_requests();
             return Interaction { consumed: true, ..Default::default() };
@@ -1957,7 +2045,7 @@ pub(super) fn interact(
     if state.radius.active {
         // Unsupported shortcuts belong to this frame, never to a later tool or selection.
         state.take_key_requests();
-        return radius::interact(ui, response, camera, state, radius::Input { view, active, hidden, source, enabled, popup_suspended });
+        return radius::interact(ui, response, camera, state, radius::Input { view, active, hidden, source, enabled, popup_suspended, connectivity });
     }
     let mut out = Interaction::default();
     if !state.preparation.committing() {
@@ -2375,9 +2463,8 @@ pub(super) fn interact(
         let snapped = state.snap_route_target(candidate, pointer, camera, rect, layer);
         let (at, contact) = (snapped.point, snapped.contact);
         match state.draft.take() {
-            None => match state.new_draft(view, source, layer, at, contact) {
-                Ok(mut draft) => {
-                    draft.route_net = RouteNet::from_contact(draft.contact.as_ref(), connectivity);
+            None => match state.new_draft(view, source, layer, at, contact, connectivity) {
+                Ok(draft) => {
                     state.draft = Some(draft);
                 }
                 Err(error) => out.error = Some(error),
@@ -2407,6 +2494,12 @@ pub(super) fn interact(
                     let remove_loops_modifier = routing.modifier_loop_removal && routing.remove_loops_modifier.matches(click_modifiers);
                     let auto_finish = contact.is_some() && routing.auto_finish_on_contact && !continue_past_contact;
                     let finish_route = auto_finish || response.double_clicked();
+                    if contact.is_some()
+                        && click_modifiers.alt
+                        && ((routing.auto_finish_on_contact && continue_past_contact) || remove_loops_modifier)
+                    {
+                        state.auto_follow_suppressed = true;
+                    }
                     if finish_route {
                         draft.pending_contact = None;
                     }
@@ -3390,6 +3483,9 @@ pub(super) fn prepare_preview(
         state.preview_target = None;
     }
     let rect = response.rect;
+    if let Some(draft) = &mut state.draft {
+        draft.refresh_net(connectivity);
+    }
     let Some(draft) = &state.draft else {
         return;
     };

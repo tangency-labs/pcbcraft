@@ -222,7 +222,7 @@ impl Guide {
 /// Cache source candidates once per revision, then capture a visible circumference. The start
 /// and destination snap to existing copper, while the analytic solver calculates tangent joins.
 pub(super) fn interact(ui: &mut Ui, response: &Response, camera: &Camera, state: &mut State, input: Input<'_>) -> Interaction {
-    let Input { view, active, hidden, source, enabled, popup_suspended } = input;
+    let Input { view, active, hidden, source, enabled, popup_suspended, connectivity } = input;
     let mut out = Interaction { consumed: true, ..Default::default() };
     if enabled && let (Some(source), Some(layer)) = (source, active) {
         let action = menu::named_context(response, format!("canvas_menu:{}:circle", source.view().0), |ui| {
@@ -234,7 +234,7 @@ pub(super) fn interact(ui: &mut Ui, response: &Response, camera: &Camera, state:
         .and_then(|menu| menu.inner);
         if let Some(resume) = action {
             if resume {
-                if let Err(error) = state.resume_route(view, source, layer) {
+                if let Err(error) = state.resume_route(view, source, layer, connectivity) {
                     out.error = Some(error);
                 }
             } else {
@@ -492,7 +492,8 @@ mod tests {
         let mut guide = Guide { catalog: Some((source, vec![near.clone(), feasible.clone()])), ..Default::default() };
         let layer = layer.to_string();
         let hidden = BTreeSet::new();
-        let input = Input { view, active: Some(&layer), hidden: &hidden, source: Some(source), enabled: true, popup_suspended: false };
+        let input =
+            Input { view, active: Some(&layer), hidden: &hidden, source: Some(source), enabled: true, popup_suspended: false, connectivity: None };
         let camera = Camera::default();
         let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(1000., 1000.));
         let head = Point { x_nm: 1_000_000, y_nm: 0 };

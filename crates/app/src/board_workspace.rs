@@ -1389,7 +1389,8 @@ impl PcbApp {
             (self.views.active.input(&self.session), self.views.active.board.target, self.views.active.board.active_layer.clone())
             && let Some(view) = self.session.project().and_then(|p| p.board_view(target))
         {
-            match self.views.active.board.tracks.resume_route(view, source, &layer) {
+            let connectivity = self.views.active.board.copper_connectivity(view, Some(source), true).ok();
+            match self.views.active.board.tracks.resume_route(view, source, &layer, connectivity.as_deref()) {
                 Ok(true) => return,
                 Err(error) => {
                     self.message = Some(error);
