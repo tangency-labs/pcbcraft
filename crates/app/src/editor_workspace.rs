@@ -11,6 +11,7 @@ use pcbcraft_chrome::{editor, grid, shell, workspace};
 use pcbcraft_engine::{
     Session, SheetTarget,
     board::{
+        clipboard::BoardSelection,
         correspondence::{Source, Status},
         view::{BoardTarget, BoardView},
     },
@@ -716,6 +717,7 @@ impl EditorViews {
                         let bounds = view.camera.selection_bounds(&current, &Selection::one_symbol(id.clone()));
                         view.camera.request_frame(bounds);
                     }
+                    view.filters.retain(&mut local, Some(&current));
                     view.schematic.selection = local;
                 }
                 Some(DocumentTarget::Board(target)) => {
@@ -725,10 +727,11 @@ impl EditorViews {
                     view.board.tracks.selected.clear();
                     view.board.zones.select(None);
                     view.board.drawing.select(None);
-                    view.board.selection = board.footprints_for_selection(&all);
-                    let selection = crate::board_clipboard::selection_in(&view.board, board);
+                    let mut selection = BoardSelection { footprints: board.footprints_for_selection(&all), ..Default::default() };
                     let bounds = view.camera.board_selection_bounds(board, &selection);
                     view.camera.request_frame(bounds);
+                    view.filters.retain_unlocked_footprints(board, &mut selection.footprints);
+                    view.board.selection = if view.filters.footprints { selection.footprints } else { Default::default() };
                 }
                 _ => {}
             }

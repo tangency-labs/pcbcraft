@@ -214,6 +214,47 @@ fn variants_table_creates_renames_populates_and_deletes() {
 }
 
 #[test]
+fn variant_matrix_frames_filtered_parts_without_selecting_them() {
+    let mut h = board_harness();
+    let mut documents = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    for bytes in documents.values_mut() {
+        let mut document: Value = serde_json::from_slice(bytes).unwrap();
+        if let Some(footprints) = document["footprints"].as_array_mut() {
+            for footprint in footprints {
+                footprint["locked"] = json!(true);
+            }
+            *bytes = serde_json::to_vec(&document).unwrap();
+        }
+    }
+    h.state_mut().session.open_snapshot(pcbcraft_engine::persistence::decode_documents(&documents).unwrap());
+    h.run();
+    let (component, _) = first_component(&h);
+    let ctx = h.ctx.clone();
+    let app = h.state_mut();
+    app.split_editors(&ctx, true);
+    let board = app.views.other_mut().id();
+    app.views.switch_workspace(board, crate::Workspace::Board, &app.session);
+    h.run();
+    for (symbols, footprints, include_locked) in [(true, true, true), (false, true, false), (true, false, true)] {
+        let app = h.state_mut();
+        app.views.active.filters.symbols = symbols;
+        let view = app.views.view_mut(board).unwrap();
+        view.filters.footprints = footprints;
+        view.filters.include_locked = include_locked;
+        view.camera.set_zoom(1024.);
+        app.views.reveal_component(&component, &app.session);
+        h.run();
+        assert_eq!(h.state().views.active.schematic.selection.symbols.contains("symbol-2"), symbols);
+        let view = h.state().views.view(board).unwrap();
+        assert_eq!(view.board.selection.contains("footprint-3"), footprints && include_locked);
+        let layout = h.state().session.project().unwrap().board_view(view.board.target.unwrap()).unwrap();
+        let mut target = pcbcraft_engine::board::clipboard::BoardSelection::default();
+        target.footprints.insert("footprint-3".to_owned());
+        assert!(view.camera.shows(view.camera.board_selection_bounds(layout, &target)));
+    }
+}
+
+#[test]
 fn variant_matrix_navigation_and_preview_are_read_only() {
     let mut h = live_harness();
     let (component, reference) = first_component(&h);
