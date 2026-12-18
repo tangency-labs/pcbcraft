@@ -3055,6 +3055,50 @@ fn silkscreen_pad_clearance_is_exact_at_the_boundary() {
     assert!(matches!(&report.findings()[0].subject, Subject::Pad { number, .. } if number == "2"));
 }
 
+#[test]
+fn silkscreen_checks_only_copper_exposed_by_the_mounting_mask() {
+    use crate::board::padstack::PadStack;
+
+    let margin = |value| Process { mask_margin_nm: Some(value), ..Process::default() };
+    let overlaps = |x_nm, pad_margin: Option<i32>, mask| {
+        let mut editor = crate::authoring::Session::new(Item::new(Kind::Footprint).unwrap(), false).unwrap();
+        let path = SilkPath { points: vec![Point { x_nm, y_nm: -100_000 }, Point { x_nm, y_nm: 100_000 }], closed: false };
+        editor.execute(editor.revision(), Action::Insert { primitive: Primitive::Silkscreen { path } }).unwrap();
+        let mut item = editor.snapshot();
+        item.process = Some(margin(-500_000));
+        let Some(Primitive::Pad { pad }) = item.objects.get_mut(&1) else { panic!("pad expected") };
+        pad.center = Point { x_nm: -1_000_000, y_nm: 0 };
+        pad.width_nm = 1_000_000;
+        pad.height_nm = 1_000_000;
+        pad.shape = PadShape::Rectangle;
+        pad.corner_radius_nm = 0;
+        pad.process = pad_margin.map(margin);
+        if let Some(feature) = mask {
+            pad.pad_stack = Some(Box::new(PadStack { mounting_mask: Some(feature), ..PadStack::default() }));
+        }
+        measured(&check(&Capture::from_item(&item).unwrap()), RuleId::PadSilkscreenOverlap).len()
+    };
+    // Inherited closure, per-pad erosion, and a zero override restoring the whole land.
+    assert_eq!(overlaps(-1_000_000, None, None), 0);
+    assert_eq!(overlaps(-1_000_000, Some(-250_000), None), 1);
+    assert_eq!(overlaps(-1_400_000, Some(-250_000), None), 0);
+    assert_eq!(overlaps(-1_400_000, Some(0), None), 1);
+    assert_eq!(overlaps(-1_000_000, Some(0), Some(LayerFeature::Omitted)), 0);
+
+    // The explicit opening spans [-0.9, -0.3] mm; copper ends at -0.5 mm.
+    let opening = || {
+        Some(LayerFeature::Shape {
+            land: OffsetLand {
+                offset: Point { x_nm: 400_000, y_nm: 0 },
+                geometry: LandGeometry { width_nm: 600_000, height_nm: 400_000, rotation: 0, shape: PadShape::Rectangle, corner_radius_nm: 0 },
+            },
+        })
+    };
+    assert_eq!(overlaps(-1_200_000, None, opening()), 0);
+    assert_eq!(overlaps(-700_000, None, opening()), 1);
+    assert_eq!(overlaps(-400_000, None, opening()), 0);
+}
+
 /// Multi-pad footprints (3 or more pads with pin 1) require either a distinct pin-1 land shape
 /// or an unambiguous local orientation mark near pin 1. Symmetric bars on opposite pads do not
 /// identify pin 1, while a single local tick, artwork dot or distinct pad-1 shape clears the rule.

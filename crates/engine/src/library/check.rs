@@ -1732,30 +1732,34 @@ impl MeasuredLand {
                 let Some(regions) = contour.resolved_regions().cloned() else {
                     return Ok(None);
                 };
-                let Ok(boundaries) = regions.boundaries() else {
-                    return Ok(None);
-                };
-                let mut outer_edges = Vec::new();
-                let mut all_edges = Vec::new();
-                let mut island_anchors = Vec::with_capacity(boundaries.len());
-                for boundary in &boundaries {
-                    let before = outer_edges.len();
-                    collect_boundary_edges(&boundary.outer, &mut outer_edges);
-                    collect_boundary_edges(&boundary.outer, &mut all_edges);
-                    if let Some(first) = outer_edges.get(before) {
-                        island_anchors.push(first.endpoints()[0]);
-                    }
-                    for hole in &boundary.holes {
-                        collect_boundary_edges(hole, &mut all_edges);
-                    }
-                }
-                if outer_edges.is_empty() {
-                    return Ok(None);
-                }
-                work.charge(all_edges.len())?;
-                Ok(Some(Self::Analytic { regions, outer_edges, all_edges, island_anchors }))
+                Self::from_regions(regions, work)
             }
         }
+    }
+
+    fn from_regions(regions: pcbcraft_geometry::planar::Regions, work: &mut Budget) -> Result<Option<Self>, CheckError> {
+        let Ok(boundaries) = regions.boundaries() else {
+            return Ok(None);
+        };
+        let mut outer_edges = Vec::new();
+        let mut all_edges = Vec::new();
+        let mut island_anchors = Vec::with_capacity(boundaries.len());
+        for boundary in &boundaries {
+            let before = outer_edges.len();
+            collect_boundary_edges(&boundary.outer, &mut outer_edges);
+            collect_boundary_edges(&boundary.outer, &mut all_edges);
+            if let Some(first) = outer_edges.get(before) {
+                island_anchors.push(first.endpoints()[0]);
+            }
+            for hole in &boundary.holes {
+                collect_boundary_edges(hole, &mut all_edges);
+            }
+        }
+        if outer_edges.is_empty() {
+            return Ok(None);
+        }
+        work.charge(all_edges.len())?;
+        Ok(Some(Self::Analytic { regions, outer_edges, all_edges, island_anchors }))
     }
 
     /// Relative per-query work cost: `1` for rounded rectangles, vertex count for polygons, and
@@ -2770,6 +2774,41 @@ fn push_polyline_segments(points: &[Point], closed: bool, half_stroke_nm: f64, o
     }
 }
 
+/// Resolve only the copper exposed through the authored mounting-side mask opening.
+fn exposed_mounting_land(pad: &RectPad, footprint_process: Option<Process>, work: &mut Budget) -> Result<Option<MeasuredLand>, CheckError> {
+    use pcbcraft_geometry::planar::Operation;
+
+    let Some(copper) = pad.mounting_land() else { return Ok(None) };
+    match pad.pad_stack.as_ref().and_then(|stack| stack.mounting_mask.as_ref()) {
+        Some(LayerFeature::Omitted) => Ok(None),
+        Some(LayerFeature::Shape { land }) => {
+            // Independent mask and copper offsets can leave only part of either shape exposed.
+            let material = |feature: &OffsetLand| {
+                let contour = feature.geometry.footprint_contour(feature.center(pad.center)?)?;
+                contour.resolved_regions().cloned().or_else(|| contour.planar_region(|p| [p.x_nm, p.y_nm], 0).ok())
+            };
+            let units = land_build_work(&copper.geometry.shape).saturating_add(land_build_work(&land.geometry.shape));
+            work.charge(units.saturating_mul(units))?;
+            let (Some(metal), Some(opening)) = (material(&copper), material(land)) else { return Ok(None) };
+            let Ok(exposed) = metal.boolean(&opening, Operation::Intersection) else { return Ok(None) };
+            MeasuredLand::from_regions(exposed, work)
+        }
+        None => {
+            let process = pad.process.unwrap_or_default().inherit(footprint_process.unwrap_or_default());
+            // Expansion exposes the whole land; erosion yields a subset or closes it entirely.
+            if process.mask_margin_nm.unwrap_or(0) >= 0 {
+                return MeasuredLand::from_offset(pad, copper, work);
+            }
+            work.charge(land_build_work(&copper.geometry.shape))?;
+            if !process.valid() || !copper.valid(pad.center, None) {
+                return Ok(None);
+            }
+            let Ok(Some(Some(opening))) = process.derived_aperture(pad, true, false) else { return Ok(None) };
+            MeasuredLand::from_offset(pad, opening, work)
+        }
+    }
+}
+
 /// Silkscreen-over-pad findings for one footprint.
 fn silkscreen_findings(footprint: &FootprintCapture, work: &mut Budget, listing: &mut Listing<'_>) -> Result<(), CheckError> {
     let default_half = DEFAULT_SILK_STROKE_NM as f64 / 2.;
@@ -2811,12 +2850,7 @@ fn silkscreen_findings(footprint: &FootprintCapture, work: &mut Budget, listing:
     }
     for occurrence in &footprint.pads {
         work.checkpoint()?;
-        let pad = &occurrence.pad;
-        if pad.pad_stack.as_ref().is_some_and(|stack| stack.mounting_mask == Some(LayerFeature::Omitted)) {
-            continue;
-        }
-        let Some(raw_land) = pad.mounting_land() else { continue };
-        let Some(land) = MeasuredLand::from_offset(pad, raw_land, work)? else { continue };
+        let Some(land) = exposed_mounting_land(&occurrence.pad, footprint.process, work)? else { continue };
         let pad_units = land.work_units();
         let mut worst: Option<f64> = None;
         for segment in &segments {

@@ -611,7 +611,7 @@ the `condition` the limit applies to.
 | `pad.paste.area_ratio` | A resolved paste aperture has an area ratio of 0.66 or less, including an explicit paste override or windowed paste opening on either side of a pad (IPC-7525 May 2000, 3.2.1.1). |
 | `footprint.courtyard.missing` | A footprint with pads has no closed, positive-area courtyard outline, whether or not `courtyard_required` is set (IPC-7351 2005, 3.1.5.4). |
 | `footprint.courtyard.enclosure` | A nominal external copper land or fabrication outline protrudes beyond the courtyard. One finding lists the affected pads and fabrication items with their worst signed margin (IPC-7351 2005, 3.1.5.4). |
-| `pad.silkscreen.overlap` | A nominal solderable land overlaps footprint silkscreen ink on the mounting side (IPC-2221A 2003, 4.6). |
+| `pad.silkscreen.overlap` | Exposed mounting-side copper overlaps footprint silkscreen ink (IPC-2221A 2003, 4.6). |
 | `footprint.pin1.missing` | A footprint with at least three pads and a unique pin `1` or `A1` has neither a distinct land shape nor an unambiguous orientation mark (IPC-2221A 2003, 10.2.4). |
 
 The checker compares before rounding down reported rings to whole nanometres
@@ -646,7 +646,9 @@ because the footprint does not specify an IPC-7351 density level. For compound
 outlines the measured margin is an estimate. Silkscreen uses each artwork's
 stroke and fill, and a nominal 0.15 mm stroke where a legacy path or rectangle
 has no authored width. Curved and text strokes use the drawing paths. The
-checker does not use a board's manufacturing expansions. Pin-1 marks are
+checker clips mounting copper to the pad's explicit mask opening or applies
+its mask margin (inherited from the footprint unless overridden). Closed or
+omitted openings expose no copper. Board-specific expansions are not used. Pin-1 marks are
 inferred from a distinct mounting land shape (after copper overrides; omitted lands do not establish distinctness) or a local silkscreen or fabrication mark
 nearest to pin 1; this does not recognize a symbol, glyph or annotation as pin
 1 by its spelling.
