@@ -2599,6 +2599,23 @@
       "params": {
         "additionalProperties": false,
         "properties": {
+          "clearance_to": {
+            "additionalProperties": {
+              "maximum": 987300000,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "maxProperties": 255,
+            "propertyNames": {
+              "format": "uuid",
+              "not": {
+                "const": "00000000-0000-0000-0000-000000000000"
+              },
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![\\s\\S])",
+              "type": "string"
+            },
+            "type": "object"
+          },
           "expected_revision": {
             "minimum": 0,
             "type": "integer"
@@ -2771,6 +2788,23 @@
           "class": {
             "format": "uuid",
             "type": "string"
+          },
+          "clearance_to": {
+            "additionalProperties": {
+              "maximum": 987300000,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "maxProperties": 255,
+            "propertyNames": {
+              "format": "uuid",
+              "not": {
+                "const": "00000000-0000-0000-0000-000000000000"
+              },
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![\\s\\S])",
+              "type": "string"
+            },
+            "type": "object"
           },
           "expected_revision": {
             "minimum": 0,

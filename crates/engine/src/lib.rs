@@ -563,6 +563,8 @@ enum ParamKind {
     /// Per-model storage choices, each an exact model record and link, embed or null.
     ModelStorageChoices,
     ClassRules,
+    /// Sparse class-to-class minimum clearances keyed by another class UUID.
+    ClassClearances,
     /// Sparse class thermal settings: connection, thermal gap and spoke width.
     ClassThermal,
     ClassSet,
@@ -995,6 +997,7 @@ impl ParamKind {
             Self::AssemblyProfileRevision => json!({"type":["integer","null"],"minimum":1,"maximum":u32::MAX}),
             Self::AnnotationOptions => annotation::options::schema(),
             Self::ClassRules => net_classes::rules_schema(),
+            Self::ClassClearances => net_classes::clearances_schema(),
             Self::ClassThermal => net_classes::thermal_schema(),
             Self::ClassSet => net_classes::set_schema(),
             Self::ClassTarget => nets::class_target_schema(),
@@ -1715,6 +1718,9 @@ impl ParamKind {
             Self::ClassRules => serde_json::from_value::<net_classes::Rules>(value.clone())
                 .map_err(|_| "must contain supported integer-nanometre class rules")
                 .and_then(|rules| net_classes::validate_rules(&rules).map_err(|_| "class dimensions are invalid or contradictory")),
+            Self::ClassClearances => net_classes::parse_clearances(value)
+                .map(|_| ())
+                .map_err(|_| "must map unique non-nil class UUIDs to supported integer-nanometre clearances"),
             Self::ClassThermal => {
                 net_classes::parse_thermal(value).map(|_| ()).map_err(|_| "must contain a connection and thermal lengths a zone accepts")
             }
@@ -2834,7 +2840,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: erc::RUN,
         title: "Run ERC",
-        summary: "Run every registered electrical rule on the current revision and keep the result as the session's ERC report. Read-only: no project edit or undo step. The first rule is the no-connect check, with its existing finding keys.",
+        summary: "Run all electrical rules on the current revision. Keep the result as the session's ERC report. Read-only: no project edit or undo step. The first rule is the no-connect check, with its existing finding keys.",
         params: &[],
     },
     Command {
@@ -7008,6 +7014,12 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 summary: "Sparse dimensional requirements/preferences in integer nanometres",
             },
             Param {
+                name: "clearance_to",
+                kind: ParamKind::ClassClearances,
+                required: false,
+                summary: "Minimum clearance in integer nanometres from this class to each named other class; only tightens",
+            },
+            Param {
                 name: "thermal",
                 kind: ParamKind::ClassThermal,
                 required: false,
@@ -7018,7 +7030,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: net_classes::UPDATE,
         title: "Update Net Class",
-        summary: "Replace a class name and complete sparse rule set, keeping its UUID; its definition revision rises only on change.",
+        summary: "Replace a class name and complete sparse rule set. Optional clearance_to replaces the current entries; omit it to keep them. Preserves the UUID and increments the definition revision only on change.",
         params: &[
             EXPECTED_REVISION,
             Param { name: "class", kind: ParamKind::ClassId, required: true, summary: "Stable class UUID from inspection" },
@@ -7028,6 +7040,12 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 kind: ParamKind::ClassRules,
                 required: true,
                 summary: "Complete replacement sparse dimensions; omitted properties have no class opinion",
+            },
+            Param {
+                name: "clearance_to",
+                kind: ParamKind::ClassClearances,
+                required: false,
+                summary: "Complete replacement class-to-class clearances; omitted keeps the current entries",
             },
             Param {
                 name: "thermal",
@@ -7040,7 +7058,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: net_classes::REMOVE,
         title: "Remove Net Class",
-        summary: "Remove an unbound project class, or rebind every current/historical assignment atomically.",
+        summary: "Remove a project class, rebinding its assignments if requested. Refuses a class named by another class's clearance_to, even with rebind.",
         params: &[
             EXPECTED_REVISION,
             Param { name: "class", kind: ParamKind::ClassId, required: true, summary: "Stable class UUID from inspection" },
@@ -7048,7 +7066,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 name: "rebind",
                 kind: ParamKind::ClassId,
                 required: false,
-                summary: "Existing replacement class for all current and retained references",
+                summary: "Existing replacement class for net assignments and parallel run limits; does not rewrite clearance_to entries",
             },
         ],
     },
