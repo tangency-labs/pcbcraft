@@ -498,6 +498,88 @@ fn geometry_checks_count_saved_rule_bytes_against_the_document_limits() {
     assert!(matches!(&error, CommandError::InvalidParams(message) if message.contains("size limit")), "{error:?}");
 }
 
+/// A valid project-wide rule; `id` also numbers its name.
+fn project_rule(id: u128) -> Arc<Rule> {
+    let enabled = Enabled { live: true, full: true };
+    let draft = Draft {
+        name: format!("Project clearance {id:04}"),
+        kind: Property::ClearanceNm,
+        scope: Scope::default(),
+        value_nm: 100_000,
+        priority: 0,
+        enabled,
+    };
+    Arc::new(Rule::from_draft(Uuid::from_u128(id), 1, draft))
+}
+
+/// The writer retries an expanded membership encoding once with compact memberships when a byte
+/// limit is exceeded, and geometry checks give the omitted rule bytes the same retry. In a
+/// schematic project whose expanded `project.json` is one byte under the limit, the most rules
+/// that fit beside compact memberships are accepted, as Save accepts them; one more is refused.
+#[test]
+fn geometry_checks_retry_compact_memberships_with_the_saved_rule_bytes() {
+    use crate::{
+        persistence::{MAX_DOCUMENT_BYTES, design_rules_entry},
+        schematic::{GRID_NM, fields::Field},
+    };
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":false})).unwrap();
+    let spacing = 12 * GRID_NM;
+    for index in 0..MAX_DOCUMENT_BYTES.div_ceil(64 * 2048) {
+        edit(&mut session, crate::PLACE_RESISTOR, json!({"x_nm":(index % 64) as i64 * spacing,"y_nm":(index / 64) as i64 * spacing})).unwrap();
+    }
+    for index in 0..4 {
+        edit(&mut session, crate::part_groups::CREATE, json!({"name":format!("Group {index}")})).unwrap();
+    }
+    let groups: Vec<Uuid> = session.project().unwrap().part_groups().groups.iter().map(|group| group.id).collect();
+    let members: Vec<String> = session.project().unwrap().part_instance_addresses().take(16).collect();
+    for member in &members {
+        edit(&mut session, crate::part_groups::SET_GROUPS, json!({"part_instance":member,"groups":groups})).unwrap();
+    }
+    let mut project = Project::clone(session.project().unwrap());
+    assert!(!project.prefer_compact_part_groups);
+    assert_eq!(project.part_group_memberships().len(), 64);
+    for part in Arc::make_mut(&mut project.components).values_mut() {
+        for index in 1..=64 {
+            part.metadata.fields.insert(Uuid::from_u128(index).to_string(), Field { name: format!("Padding {index}"), value: String::new() });
+        }
+    }
+    let entry_len = |project: &Project| encode_documents(Arc::new(project.clone())).unwrap()[ENTRY_POINT].len();
+    let mut remaining = MAX_DOCUMENT_BYTES - 1 - entry_len(&project);
+    // ASCII padding grows the canonical entry point by precisely one byte per character.
+    for part in Arc::make_mut(&mut project.components).values_mut() {
+        for field in part.metadata.fields.values_mut() {
+            let count = remaining.min(2048);
+            field.value = "x".repeat(count);
+            remaining -= count;
+        }
+    }
+    assert_eq!(remaining, 0);
+    assert_eq!(entry_len(&project), MAX_DOCUMENT_BYTES - 1);
+    let compact = entry_len(&Project { prefer_compact_part_groups: true, ..project.clone() });
+    // Compact memberships free `saved` bytes, so rules of up to `saved + 1` bytes fit beside them.
+    let saved = MAX_DOCUMENT_BYTES - 1 - compact;
+    let rule_list = |count: usize| -> Arc<Vec<Arc<Rule>>> { Arc::new((1..=count as u128).map(project_rule).collect()) };
+    assert!(design_rules_entry(&rule_list(1)).unwrap().len() <= saved + 1, "one rule must fit beside compact memberships");
+    let refused = (2..=MAX_RULES).find(|&count| design_rules_entry(&rule_list(count)).unwrap().len() > saved + 1).unwrap();
+
+    let mut fits = project.clone();
+    fits.design_rules = rule_list(refused - 1);
+    // More than one byte of rules overflows the expanded encoding, so only the retry accepts it.
+    assert!(design_rules_entry(&fits.design_rules).unwrap().len() > 1);
+    let written = encode_documents(Arc::new(fits.clone())).unwrap();
+    assert!(String::from_utf8_lossy(&written[ENTRY_POINT]).contains("\"compact_part_group_memberships\""));
+    let accepted = crate::clipboard::validate_candidate(fits).unwrap();
+    assert!(!accepted.prefer_compact_part_groups);
+    assert_eq!(accepted.design_rules().len(), refused - 1);
+
+    let mut over = project;
+    over.design_rules = rule_list(refused);
+    assert!(encode_documents(Arc::new(over.clone())).unwrap_err().contains("size limit"));
+    let error = crate::clipboard::validate_candidate(over).unwrap_err();
+    assert!(matches!(&error, CommandError::InvalidParams(message) if message.contains("size limit")), "{error:?}");
+}
+
 /// Omitted bytes meet the writer's per-document and folder-total limits at their exact boundaries.
 #[test]
 fn omitted_entry_bytes_meet_the_exact_document_limits() {

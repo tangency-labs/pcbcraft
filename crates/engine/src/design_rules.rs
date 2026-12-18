@@ -13,7 +13,7 @@ use uuid::Uuid;
 /// Versioned vocabulary of the saved `design_rules` record.
 pub const FORMAT: &str = "pcbcraft-design-rules/1";
 /// The record vocabulary that adds the persistent-net `nets` scope term. It is written only when
-/// a rule uses that term, so projects without net-scoped rules stay readable by earlier builds.
+/// a rule uses that term, so projects without net-scoped rules stay readable by builds that read `/1`.
 pub const NET_FORMAT: &str = "pcbcraft-design-rules/2";
 /// Bound the saved list and the work of every later resolver independently of design size.
 pub const MAX_RULES: usize = 1024;
