@@ -652,11 +652,7 @@ fn class_pair_spacing_does_not_widen_drag_returns() {
         search.step(10_000).unwrap()
     };
     drag(&s, 2_000_000).unwrap();
-    apply(
-        &mut s,
-        net_classes::UPDATE,
-        json!({"class":a,"name":"A","rules":{"clearance_nm":1_500_000},"clearance_to":{(b.to_string()):6_000_000}}),
-    );
+    apply(&mut s, net_classes::UPDATE, json!({"class":a,"name":"A","rules":{"clearance_nm":1_500_000},"clearance_to":{(b.to_string()):6_000_000}}));
     drag(&s, 2_000_000).unwrap();
     drag(&s, 450_000).unwrap();
     assert!(matches!(drag(&s, 449_999), Err(crate::CommandError::InvalidParams(message)) if message.contains("fold back")));
