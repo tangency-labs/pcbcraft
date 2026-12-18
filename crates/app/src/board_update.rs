@@ -34,7 +34,7 @@ pub(super) struct Edit {
     stale: bool,
     error: Option<String>,
     place_new_footprints: bool,
-    filters: form::Filters,
+    groups: form::Groups,
     report: Vec<ReportRow>,
 }
 
@@ -113,7 +113,7 @@ impl PcbApp {
             stale: false,
             error: None,
             place_new_footprints: true,
-            filters: form::Filters::default(),
+            groups: form::Groups::default(),
             report: Vec::new(),
         };
         if edit.phase == Phase::Review {
@@ -213,11 +213,13 @@ impl PcbApp {
             if !context {
                 ui.label("The project or source pane changed. Close this review and open Update PCB again.");
             } else {
-                if let Some(board) = edit.board.and_then(|target| project.as_ref().and_then(|project| project.board_view(target))) {
-                    ui.strong(format!("{} · All schematic sheets", board.name()));
-                } else {
-                    ui.strong("All schematic sheets");
-                }
+                let t = pcbcraft_chrome::Tokens::get();
+                let scope = edit
+                    .board
+                    .and_then(|target| project.as_ref().and_then(|project| project.board_view(target)))
+                    .map_or_else(|| "From all schematic sheets".to_owned(), |board| format!("{} · from all schematic sheets", board.name()));
+                ui.label(egui::RichText::new(scope).color(t.form_dim));
+                ui.add_space(t.space_4);
                 match edit.phase {
                     Phase::Create => {
                         ui.label("Create a PCB for this schematic.");
@@ -244,7 +246,7 @@ impl PcbApp {
                     Phase::Review => {
                         if let Some(preview) = preview.as_ref().filter(|_| current_plan) {
                             form::options(ui, &mut edit.place_new_footprints);
-                            draw_report(ui, &edit.report, &mut edit.filters, &mut action, preview.changes.is_noop(), true, &report_scope);
+                            draw_report(ui, &edit.report, &mut edit.groups, &mut action, preview.changes.is_noop(), true, &report_scope);
                             if preview.changes.is_noop()
                                 && let Some(project) = project.as_ref()
                             {
@@ -257,7 +259,7 @@ impl PcbApp {
                     Phase::Applied => {
                         ui.add_enabled_ui(false, |ui| form::options(ui, &mut edit.place_new_footprints));
                         ui.label("PCB updated.");
-                        draw_report(ui, &edit.report, &mut edit.filters, &mut action, true, source_current, &report_scope);
+                        draw_report(ui, &edit.report, &mut edit.groups, &mut action, true, source_current, &report_scope);
                         if source_current {
                             if let Some(project) = project.as_ref() {
                                 draw_unplaced(ui, project, &mut action);
@@ -510,7 +512,22 @@ fn report_entries(preview: &BoardUpdatePreview<'_>) -> Vec<ReportRow> {
             }
         }
     }
+    let missing: BTreeSet<u64> = preview
+        .changes
+        .blockers
+        .iter()
+        .filter_map(|blocker| match blocker {
+            Blocker::MissingPackage { component } => Some(*component),
+            Blocker::PadOverrideConflict { .. } => None,
+        })
+        .collect();
     for change in &preview.changes.components {
+        // The missing-footprint error already names this part and offers the assignment.
+        if let ComponentChange::Added { component } = change
+            && missing.contains(component)
+        {
+            continue;
+        }
         let (id, verb) = match change {
             ComponentChange::Added { component } => (*component, "Add footprint"),
             ComponentChange::Removed { component } => (*component, "Remove footprint"),
@@ -577,14 +594,14 @@ fn report_entries(preview: &BoardUpdatePreview<'_>) -> Vec<ReportRow> {
 fn draw_report(
     ui: &mut egui::Ui,
     rows: &[ReportRow],
-    filters: &mut form::Filters,
+    groups: &mut form::Groups,
     action: &mut Action,
     trailing_actions: bool,
     current: bool,
     scope: &str,
 ) {
     let messages: Vec<_> = rows.iter().map(|row| &row.message).collect();
-    let selected = form::report(ui, &messages, filters, trailing_actions, current, scope);
+    let selected = form::report(ui, &messages, groups, trailing_actions, current, scope);
     if let Some(component) = selected.row.and_then(|index| rows.get(index)).and_then(|row| row.assignment) {
         *action = Action::Assign(component);
     } else if let Some(index) = selected.probe {

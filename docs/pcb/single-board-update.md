@@ -26,12 +26,16 @@ edit. Existing footprints without an accepted baseline require **Use current
 state**, which records today's logical/package inputs; it cannot reconstruct an
 earlier accepted state. Cancelling a later preview does not undo either action.
 
-The dialog has an Options section above one scrollable **Changes to Be Applied**
-report. Errors, warnings, actions and infos have independent Show filters;
-unfiltered totals remain visible even when errors are hidden. Missing-package
-errors provide **Assign footprint** actions and block Update PCB. **Copy report**
-copies the complete report, including hidden categories. Closing the dialog
-cancels the preview without authoring changes.
+The dialog names the board, offers **Place new footprints after updating**, and
+shows one scrollable report grouped into **Errors**, **Warnings**, **Changes**
+and **Details**. Each group heading shows its count and collapses the group;
+empty groups are omitted. Clicking a row reveals the affected parts. A status
+line below the report says how many errors must be resolved or warnings
+reviewed, even when those groups are collapsed. Missing-package errors provide
+**Assign footprint** actions and block Update PCB; such a part is not listed a
+second time as a change. **Copy report** copies the complete report, including
+collapsed groups. Closing the dialog cancels the preview without authoring
+changes.
 
 Assigning a package returns directly to a refreshed report. Compatible terminal
 and pad numbers are preselected, including named terminals; revision-qualified
@@ -177,7 +181,7 @@ addition has no board geometry before it is placed. Another schematic pane
 can reveal the owning sheet; the pane that opened the review stays on its
 original document. The frozen plan remains open and **Assign footprint**
 is still a separate action. If the design changes while the applied report
-is open, its rows can still be read, filtered and copied. Choose **Review
+is open, its rows can still be read, collapsed and copied. Choose **Review
 again** before navigating from a report on the changed design.
 
 ## Physical membership and exclusion

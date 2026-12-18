@@ -1,6 +1,6 @@
-//! Update options and a filtered change report over the shared Craft dialog shell.
+//! Update options and a grouped change report over the shared Craft dialog shell.
 use crate::{Tokens, catalog};
-use egui::{RichText, Sense, Ui, UiBuilder, vec2};
+use egui::{Sense, Ui, UiBuilder, vec2};
 use solidcraft_ui_kit as kit;
 
 /// Message classes describe the report rather than granting permission to apply a change.
@@ -12,10 +12,35 @@ pub enum Kind {
     Info,
 }
 
-/// Display-only report text; callers retain the associated component and update capability.
+impl Kind {
+    /// Report groups in display order: blockers first, then what will change, then detail.
+    const ALL: [Self; 4] = [Self::Error, Self::Warning, Self::Action, Self::Info];
+
+    /// Group heading shown above this kind's rows.
+    fn title(self) -> &'static str {
+        match self {
+            Self::Error => "Errors",
+            Self::Warning => "Warnings",
+            Self::Action => "Changes",
+            Self::Info => "Details",
+        }
+    }
+
+    /// Stable automation suffix for this kind's group heading.
+    fn key(self) -> &'static str {
+        match self {
+            Self::Error => "errors",
+            Self::Warning => "warnings",
+            Self::Action => "changes",
+            Self::Info => "details",
+        }
+    }
+}
+
+/// Display-only report text; callers retain the associated part instance and update capability.
 #[derive(Clone, Debug)]
 pub struct Message {
-    /// Severity/category used by filters and totals.
+    /// Severity/category used for grouping and the blocking status line.
     pub kind: Kind,
     /// Human-readable action, diagnostic or connection description.
     pub text: String,
@@ -25,30 +50,31 @@ pub struct Message {
     pub action: Option<String>,
 }
 
-/// Presentation filters never change which engine operations an update will accept.
+/// Which report groups are expanded. Collapsing a group is presentation only: it never changes
+/// which engine operations an update will accept, and a collapsed error still blocks Apply.
 #[derive(Clone, Debug)]
-pub struct Filters {
+pub struct Groups {
     errors: bool,
     warnings: bool,
     actions: bool,
     infos: bool,
 }
 
-impl Default for Filters {
-    /// Start a fresh review with every report category visible.
+impl Default for Groups {
+    /// Start a fresh review with every group expanded.
     fn default() -> Self {
         Self { errors: true, warnings: true, actions: true, infos: true }
     }
 }
 
-impl Filters {
-    /// Preserve report order while selecting only visible message classes.
-    fn includes(&self, kind: Kind) -> bool {
+impl Groups {
+    /// The expanded flag owned by one message class.
+    fn open_mut(&mut self, kind: Kind) -> &mut bool {
         match kind {
-            Kind::Error => self.errors,
-            Kind::Warning => self.warnings,
-            Kind::Action => self.actions,
-            Kind::Info => self.infos,
+            Kind::Error => &mut self.errors,
+            Kind::Warning => &mut self.warnings,
+            Kind::Action => &mut self.actions,
+            Kind::Info => &mut self.infos,
         }
     }
 }
@@ -113,6 +139,9 @@ pub fn review_form(
             let mut content = ui.new_child(UiBuilder::new().id_salt("update_body").max_rect(inner));
             content.set_clip_rect(ui.clip_rect().intersect(inner));
             content.set_style(field_style);
+            // A short window can still make the body scroll; a solid bar takes its own gutter
+            // rather than floating over row text and buttons.
+            content.spacing_mut().scroll = egui::style::ScrollStyle::solid();
             egui::ScrollArea::vertical().id_salt("update_body_scroll").max_height(inner.height()).auto_shrink([false, false]).show(
                 &mut content,
                 |ui| {
@@ -138,7 +167,6 @@ pub fn review_form(
 
 /// Expose the supported post-update placement choice without changing the reviewed plan.
 pub fn options(ui: &mut Ui, place: &mut bool) {
-    ui.strong("Options");
     let response = kit::checkbox(ui, "Place new footprints after updating", place);
     crate::automation::publish(ui, &response, "board_update:place_new");
 }
@@ -160,74 +188,182 @@ fn message_list<R>(ui: &mut Ui, key: &str, height: f32, add: impl FnOnce(&mut Ui
     })
 }
 
-/// Draw one scrollable log, unfiltered warning/error totals and independently selectable message
-/// categories. Stale results remain readable, filterable and copyable without enabling row actions.
-pub fn report(ui: &mut Ui, messages: &[&Message], filters: &mut Filters, trailing_actions: bool, current: bool, scope: &str) -> ReportAction {
+/// Draw one scrollable log grouped by severity, each group collapsible with its count, then a
+/// status line and Copy report. `trailing_actions` reserves room for controls the caller draws
+/// after the report. Stale results remain readable and copyable without enabling row actions.
+pub fn report(ui: &mut Ui, messages: &[&Message], groups: &mut Groups, trailing_actions: bool, current: bool, scope: &str) -> ReportAction {
     let t = Tokens::get();
     let mut action = ReportAction::default();
-    let errors = messages.iter().filter(|m| m.kind == Kind::Error).count();
-    let warnings = messages.iter().filter(|m| m.kind == Kind::Warning).count();
-    ui.strong("Changes to Be Applied");
-    let height = (ui.available_height() - t.control_height * (if trailing_actions { 6. } else { 3. }) - t.space_8 * 4.).max(t.control_height * 2.);
+    let count = |kind: Kind| -> usize { messages.iter().filter(|m| m.kind == kind).count() };
+    let errors = count(Kind::Error);
+    let warnings = count(Kind::Warning);
+    // Everything drawn below the list must fit in the fixed body, or the body itself scrolls:
+    // the top gap, the gap and status row (sized for its toolkit button), and the caller's
+    // trailing label and button, each followed by the body's item spacing.
+    let gap = ui.spacing().item_spacing.y;
+    let row = t.control_height.max(solidcraft_theme::Tokens::get().form_button_height);
+    let trailing = if trailing_actions { (row + gap) * 2.0 } else { 0.0 };
+    let reserve = t.space_4 + gap + t.space_8 + row + gap + trailing + 1.0;
+    let height = (ui.available_height() - reserve).max(t.control_height * 3.0);
+    ui.add_space(t.space_4);
     message_list(ui, "pcb_update_report", height, |ui| {
         ui.set_min_height(height);
-        let mut visible = false;
-        for (index, message) in messages.iter().enumerate().filter(|(_, m)| filters.includes(m.kind)) {
-            visible = true;
-            ui.push_id(index, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    let color = match message.kind {
-                        Kind::Error => t.error,
-                        Kind::Warning => ui.visuals().warn_fg_color,
-                        _ => t.text,
-                    };
-                    let text = RichText::new(&message.text).color(color);
-                    if message.probe {
-                        if crate::controls::named_button(ui, current, text, format!("{scope}:row:{index}:probe"))
-                            .on_hover_text("Reveal affected parts")
-                            .clicked()
-                        {
-                            action.probe = Some(index);
-                        }
-                    } else {
-                        ui.add(egui::Label::new(text).wrap());
-                    }
-                    if let Some(label) = &message.action {
-                        let response = ui.add_enabled_ui(current, |ui| kit::button(ui, label, kit::Button::Normal)).inner;
-                        crate::automation::publish(ui, &response, format!("{scope}:row:{index}:action"));
-                        if response.clicked() {
-                            action.row = Some(index);
-                        }
-                    }
-                });
-            });
+        ui.spacing_mut().item_spacing.y = 0.0;
+        ui.add_space(t.space_4);
+        if messages.is_empty() {
+            ui.label("No changes.");
         }
-        if !visible {
-            ui.label("No messages match the selected filters.");
+        for kind in Kind::ALL {
+            let total = count(kind);
+            if total == 0 {
+                continue;
+            }
+            let open = groups.open_mut(kind);
+            group_heading(ui, scope, kind, total, open);
+            if !*open {
+                continue;
+            }
+            for (index, message) in messages.iter().enumerate().filter(|(_, m)| m.kind == kind) {
+                ui.push_id(index, |ui| report_row(ui, message, index, current, scope, &mut action));
+            }
         }
+        ui.add_space(t.space_4);
     });
-    ui.label(format!("Total warnings: {warnings}, errors: {errors}."));
-    ui.horizontal_wrapped(|ui| {
-        ui.label("Show:");
-        let mut all = filters.errors && filters.warnings && filters.actions && filters.infos;
-        let mixed = !all && (filters.errors || filters.warnings || filters.actions || filters.infos);
-        let response = kit::checkbox_indeterminate(ui, "All", &mut all, mixed);
-        crate::automation::publish(ui, &response, format!("{scope}:filter:all"));
-        if response.changed() {
-            *filters = Filters { errors: all, warnings: all, actions: all, infos: all };
-        }
-        for (key, label, value) in [
-            ("errors", format!("Errors ({errors})"), &mut filters.errors),
-            ("warnings", format!("Warnings ({warnings})"), &mut filters.warnings),
-            ("actions", "Actions".into(), &mut filters.actions),
-            ("infos", "Infos".into(), &mut filters.infos),
-        ] {
-            let response = kit::checkbox(ui, &label, value);
-            crate::automation::publish(ui, &response, format!("{scope}:filter:{key}"));
-        }
-        let response = kit::button(ui, "Copy report", kit::Button::Normal);
-        crate::automation::publish(ui, &response, format!("{scope}:copy"));
-        action.copy = response.clicked();
+    ui.add_space(t.space_8);
+    ui.horizontal(|ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            // The body keeps the host's field style; the toolkit scope gives these buttons the
+            // same bordered appearance as the footer's Close in both themes.
+            let response = kit::scope(ui, |ui| kit::button(ui, "Copy report", kit::Button::Normal));
+            crate::automation::publish(ui, &response, format!("{scope}:copy"));
+            action.copy = response.clicked();
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                let key = format!("{scope}:status");
+                if errors > 0 {
+                    let noun = if errors == 1 { "error" } else { "errors" };
+                    kit::check_status_line(ui, &key, &format!("Resolve {errors} {noun} to continue."), kit::CheckStatus::Error);
+                } else if warnings > 0 {
+                    let noun = if warnings == 1 { "warning" } else { "warnings" };
+                    kit::check_status_line(ui, &key, &format!("{warnings} {noun} to review."), kit::CheckStatus::Warning);
+                }
+            });
+        });
     });
     action
+}
+
+/// Collapsible group heading in the toolkit's section style: disclosure, uppercase caption and
+/// count pill. The accessible name carries the count, such as "Errors (1)".
+fn group_heading(ui: &mut Ui, scope: &str, kind: Kind, count: usize, open: &mut bool) {
+    let t = solidcraft_theme::Tokens::get();
+    let (rect, mut response) = ui.allocate_exact_size(vec2(ui.available_width().max(0.0), t.control_height), Sense::click());
+    if response.clicked() {
+        *open = !*open;
+        response.mark_changed();
+    }
+    let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(rect));
+    if response.hovered() || response.has_focus() {
+        painter.rect_filled(rect.shrink2(vec2(0.0, 1.0)), t.radius_sm, t.hover);
+    }
+    let icon = egui::pos2(rect.left() + t.form_section_icon_size / 2.0, rect.center().y);
+    kit::disclosure(&painter, icon, *open, t.form_dim);
+    let mut format = egui::text::TextFormat::simple(kit::type_face::semibold(t.font_caption), t.form_dim);
+    format.extra_letter_spacing = t.font_caption * t.font_section_tracking;
+    let caption = ui.fonts_mut(|fonts| fonts.layout_job(egui::text::LayoutJob::single_section(kind.title().to_uppercase(), format)));
+    let left = rect.left() + t.form_section_icon_size + t.form_gap_y;
+    let caption_width = caption.size().x;
+    painter.galley(egui::pos2(left, rect.center().y - caption.size().y / 2.0), caption, t.form_dim);
+    let number = painter.layout_no_wrap(count.to_string(), egui::FontId::proportional(t.font_caption), t.form_dim);
+    let pill = egui::Rect::from_min_size(
+        egui::pos2(left + caption_width + t.space_8, rect.center().y - t.space_8),
+        vec2(number.size().x + t.space_12, t.space_16),
+    );
+    painter.rect_filled(pill, (t.space_16 / 2.0).round() as u8, t.text.gamma_multiply(0.13));
+    painter.galley(pill.center() - number.size() / 2.0, number, t.form_dim);
+    let label = format!("{} ({count})", kind.title());
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::DisclosureTriangle, ui.is_enabled(), *open, &label));
+    ui.ctx().accesskit_node_builder(response.id, |node| node.set_expanded(*open));
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    crate::automation::publish(ui, &response, format!("{scope}:group:{}", kind.key()));
+}
+
+/// One full-width message row, indented under its group heading: severity glyph, wrapped text
+/// and an optional right-aligned corrective button. A navigable row highlights on hover and
+/// reveals its parts when clicked; its hit area stops short of the button so the two actions
+/// never overlap.
+fn report_row(ui: &mut Ui, message: &Message, index: usize, current: bool, scope: &str, action: &mut ReportAction) {
+    let t = solidcraft_theme::Tokens::get();
+    let background = ui.painter().add(egui::Shape::Noop);
+    let top = ui.cursor().min;
+    let width = ui.available_width().max(0.0);
+    let band = egui::Rect::from_min_size(top, vec2(width, t.control_height));
+    let mut text_right = band.right() - t.space_4;
+    if let Some(label) = &message.action {
+        let button = ui
+            .scope_builder(UiBuilder::new().max_rect(band).layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| {
+                ui.add_enabled_ui(current, |ui| kit::scope(ui, |ui| kit::button(ui, label, kit::Button::Normal))).inner
+            })
+            .inner;
+        crate::automation::publish(ui, &button, format!("{scope}:row:{index}:action"));
+        if button.clicked() {
+            action.row = Some(index);
+        }
+        text_right = button.rect.left() - t.space_8;
+    }
+    // Rows sit one step in from their group heading: the glyph under the heading's caption,
+    // the text a further step in.
+    let indent = t.form_section_icon_size + t.form_gap_y;
+    let left = top.x + indent * 2.0;
+    let ink = if current { t.form_ink } else { t.form_dim };
+    let mut job = egui::text::LayoutJob::simple(message.text.clone(), egui::TextStyle::Body.resolve(ui.style()), ink, (text_right - left).max(0.0));
+    job.halign = egui::Align::LEFT;
+    let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+    let height = t.control_height.max(galley.size().y + t.space_4 * 2.0);
+    let rect = egui::Rect::from_min_size(top, vec2(width, height));
+    let text_top = top.y + (t.control_height.min(height) - galley.rows.first().map_or(galley.size().y, |row| row.height())) / 2.0;
+    let first_line = text_top + galley.rows.first().map_or(0.0, |row| row.height()) / 2.0;
+    paint_glyph(ui, egui::pos2(top.x + indent + t.form_section_icon_size / 2.0, first_line), message.kind);
+    let hit = egui::Rect::from_min_max(rect.min, egui::pos2(text_right + t.space_4, rect.bottom()));
+    let id = ui.scope_id().with(("report_row", index));
+    if message.probe {
+        let response = ui.add_enabled_ui(current, |ui| ui.interact(hit, id, Sense::click())).inner;
+        let enabled = current;
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, &message.text));
+        if response.hovered() && current {
+            ui.painter().set(background, egui::Shape::rect_filled(rect, t.radius_sm, t.hover));
+        }
+        if response.has_focus() {
+            ui.painter().rect_stroke(rect, t.radius_sm, egui::Stroke::new(1.5, t.form_primary), egui::StrokeKind::Inside);
+        }
+        let response = response.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Reveal affected parts");
+        crate::automation::publish(ui, &response, format!("{scope}:row:{index}:probe"));
+        if response.clicked() {
+            action.probe = Some(index);
+        }
+    } else {
+        ui.interact(hit, id, Sense::hover()).widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &message.text));
+    }
+    ui.painter().with_clip_rect(ui.clip_rect().intersect(rect)).galley(egui::pos2(left, text_top), galley, ink);
+    ui.advance_cursor_after_rect(rect);
+}
+
+/// Severity marks: the toolkit's error × and warning ! in their status colours, a filled accent
+/// dot for a change and a hollow dim dot for detail.
+fn paint_glyph(ui: &Ui, center: egui::Pos2, kind: Kind) {
+    let t = solidcraft_theme::Tokens::get();
+    let painter = ui.painter();
+    match kind {
+        Kind::Error => {
+            painter.text(center, egui::Align2::CENTER_CENTER, "×", egui::FontId::proportional(t.font_subtitle), t.form_error);
+        }
+        Kind::Warning => {
+            painter.text(center, egui::Align2::CENTER_CENTER, "!", egui::FontId::proportional(t.font_subtitle), t.warning);
+        }
+        Kind::Action => {
+            painter.circle_filled(center, t.space_3, t.form_primary);
+        }
+        Kind::Info => {
+            painter.circle_stroke(center, t.space_3 - 0.5, egui::Stroke::new(1.0, t.form_dim));
+        }
+    }
 }

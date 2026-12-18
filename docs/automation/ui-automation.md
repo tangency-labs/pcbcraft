@@ -243,7 +243,10 @@ metadata uses `definition` as the object key.
 
 Review footers have `board_update:primary`, `board_update:close`,
 `annotation_review:primary`, and `annotation_review:close` targets.
-Update PCB report actions include the current report identity. Output Setup
+Update PCB report actions include the current report identity. Report group
+headings use `REPORT:group:errors`, `:warnings`, `:changes` and `:details`; rows
+use `REPORT:row:INDEX:probe` and `REPORT:row:INDEX:action`, and `REPORT:copy`
+copies the report. Output Setup
 recipe fields and actions use `output_setup:VIEW_ID:BOARD_ID:RECIPE_ID`,
 with `new` for the unsaved recipe.
 Footprint assignment exposes `footprint_assignment:assign`,
