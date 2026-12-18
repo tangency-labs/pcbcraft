@@ -1195,11 +1195,16 @@ fn inspection_pages_follow_fill_completion_and_removal() {
             }
             page = s.inspect_page(&json!({"kind":"summary","cursor":page["next_cursor"]})).unwrap();
         }
-        assert_eq!(serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(), s.inspect());
-        // Ordinary routed inspection already uses the ready islands, just like the paged rows.
-        let vias = view(&s).inspect_vias();
-        assert_eq!(vias.len(), 2);
-        assert!(vias.iter().all(|via| via["connected_to_pad"] == connected));
+        let inspection = s.inspect();
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(), inspection);
+        // Assert the existing whole-project contract independently of the paged encoder.
+        let board = &inspection["project"]["boards"][0];
+        assert_eq!(board["vias"], json!(view(&s).inspect_vias()));
+        for kind in ["tracks", "vias"] {
+            let rows = board[kind].as_array().unwrap();
+            assert_eq!(rows.len(), 2);
+            assert!(rows.iter().all(|row| row["connected_to_pad"] == connected));
+        }
         let routed = |kind: &str| {
             let first = s.inspect_page(&json!({"kind":kind,"page_size":1})).unwrap();
             let cursor = &first["next_cursor"];
