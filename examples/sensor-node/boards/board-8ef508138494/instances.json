@@ -1,0 +1,73 @@
+{
+  "format": "pcbcraft-instances/12",
+  "board": "8ef50813-8494-419a-a676-58b6cd28c4e1",
+  "circuit_uses": [{"id":"a9992ae7-7cd3-48ac-9ca9-3188afafadbe"}],
+  "sheet_occurrences": [
+    {"id":"e4f4aa06-cd93-4cdc-83b4-41e4996fd79a","definition":"bade4a25-1e20-4650-b9b9-d614ecaf8c2c","circuit_use":"a9992ae7-7cd3-48ac-9ca9-3188afafadbe","parent":null,"parent_slot":null}
+  ],
+  "net_registry": {
+    "records": [
+    {"id":"02c00be1-28e5-4333-b015-6a0309ad9d4e","generated_number":16,"primary":{"kind":"terminal","project":"926f050e-0ace-42b9-82f4-c3289d1b69c0","scope":{"kind":"board","id":"8ef50813-8494-419a-a676-58b6cd28c4e1"},"occurrence":"00000000-0000-0000-0000-000000000000","object":3,"terminal":"6"},"fallbacks":[{"kind":"terminal","project":"926f050e-0ace-42b9-82f4-c3289d1b69c0","scope":{"kind":"board","id":"8ef50813-8494-419a-a676-58b6cd28c4e1"},"occurrence":"00000000-0000-0000-0000-000000000000","object":61,"terminal":"1"}],"lineage":[],"state":{"kind":"active"}}
+
+    ,
+    {"id":"07d302a4-5e51-4c80-b0a4-50d3ba61b4b0","generated_number":17,"primary":{"kind":"terminal","project":"926f050e-0ace-42b9-82f4-c3289d1b69c0","scope":{"kind":"board","id":"8ef50813-8494-419a-a676-58b6cd28c4e1"},"occurrence":"00000000-0000-0000-0000-000000000000","object":3,"terminal":"7"},"fallbacks":[{"kind":"terminal","project":"926f050e-0ace-42b9-82f4-c3289d1b69c0","scope":{"kind":"board","id":"8ef50813-8494-419a-a676-58b6cd28c4e1"},"occurrence":"00000000-0000-0000-0000-000000000000","object":8,"terminal":"3"}],"lineage":[],"state":{"kind":"active"}}
+
+    ,
+    {"id":"0afacde3-62e0-4907-83dc-1062492ccdc0","generated_number":14,"primary":{"kind":"terminal","project":"926f050e-0ace-42b9-82f4-c3289d1b69c0","scope":{"kind":"board","id":"8ef50813-8494-419a-a676-58b6cd28c4e1"},"occurrence":"00000000-0000-0000-0000-000000000000","object":3,"terminal":"14"},"fallbacks":[{"kind":"terminal","project":"926f050e-0ace-42b9-82f4-c3289d1b69c0","scope":{"kind":"board","id":"8ef50813-8494-419a-a676-58b6cd28c4e1"},"occurrence":"00000000-0000-0000-0000-000000000000","object":47,"terminal":"1"}],"lineage":[],"state":{"kind":"active"}}
+
+    ,
+    {"id":"29c1d842-9482-4165-aee8-14361a4f7032","generated_number":11,"primary":{"kind":"terminal","project":"926f050e-0ace-42b9-82f4-c3289d1b69c0","scope":{"kind":"board","id":"8ef50813-8494-419a-a676-58b6cd28c4e1"},"occurrence":"00000000-0000-0000-0000-000000000000","object":3,"terminal":"30"},"fallbacks":[{"kind":"terminal","project":"926f050e-0ace-42b9-82f4-c3289d1b69c0","scope":{"kind":"board","id":"8ef50813-8494-419a-a676-58b6cd28c4e1"},"occurrence":"00000000-0000-0000-0000-000000000000","object":4,"terminal":"4"}],"lineage":[],"state":{"kind":"active"}}
+
+    ,
+    {"id":"5759911e-bb7d-4849-be87-55bd61bb7a87","generated_number":21,"primary":{"kind":"terminal","project":"926f050e-0ace-42b9-82f4-c3289d1b69c0","scope":{"kind":"board","id":"8ef50813-8494-419a-a676-58b6cd28c4e1"},"occurrence":"00000000-0000-0000-0000-000000000000","object":3,"terminal":"25"},"fallbacks":[{"kind":"terminal","project":"926f050e-0ace-42b9-82f4-c3289d1b69c0","scope":{"kind":"board","id":"8ef50813-8494-419a-a676-58b6cd28c4e1"},"occurrence":"00000000-0000-0000-0000-000000000000","object":10,"terminal":"4"}],"lineage":[],"state":{"kind":"active"}}
+
+    ,
+    {"id":"67a597c4-a8a3-4c11-8d0b-6ef643932ec3","generated_number":10,"primary":{"kind":"terminal","project":"926f050e-0ace-42b9-82f4-c3289d1b69c0","scope":{"kind":"board","id":"8ef50813-8494-419a-a676-58b6cd28c4e1"},"occurrence":"00000000-0000-0000-0000-000000000000","object":3,"terminal":"31"},"fallbacks":[{"kind":"terminal","project":"926f050e-0ace-42b9-82f4-c3289d1b69c0","scope":{"kind":"board","id":"8ef50813-8494-419a-a676-58b6cd28c4e1"},"occurrence":"00000000-0000-0000-0000-000000000000","object":4,"terminal":"3"}],"lineage":[],"state":{"kind":"active"}}
+
+    ,
+    {"id":"6877ee63-2b04-4252-a22c-9d674912909c","generated_number":19,"primary":{"kind":"terminal","project":"926f050e-0ace-42b9-82f4-c3289d1b69c0","scope":{"kind":"board","id":"8ef50813-8494-419a-a676-58b6cd28c4e1"},"occurrence":"00000000-0000-0000-0000-000000000000","object":3,"terminal":"9"},"fallbacks":[{"kind":"terminal","project":"926f050e-0ace-42b9-82f4-c3289d1b69c0","scope":{"kind":"board","id":"8ef50813-8494-419a-a676-58b6cd28c4e1"},"occurrence":"00000000-0000-0000-0000-000000000000","object":8,"terminal":"5"}],"lineage":[],"state":{"kind":"active"}}
+
+    ,
+    {"id":"8c579538-a7c3-45e5-a4eb-ab6a6b5b22cb","generated_number":7,"primary":{"kind":"terminal","project":"926f050e-0ace-42b9-82f4-c3289d1b69c0","scope":{"kind":"board","id":"8ef50813-8494-419a-a676-58b6cd28c4e1"},"occurrence":"00000000-0000-0000-0000-000000000000","object":3,"terminal":"22"},"fallbacks":[{"kind":"terminal","project":"926f050e-0ace-42b9-82f4-c3289d1b69c0","scope":{"kind":"board","id":"8ef50813-8494-419a-a676-58b6cd28c4e1"},"occurrence":"00000000-0000-0000-0000-000000000000","object":6,"terminal":"3"}],"lineage":[],"state":{"kind":"active"}}
+
+    ,
+    {"id":"8dc84400-72bf-4f04-a623-33921e35c8e4","generated_number":9,"primary":{"kind":"terminal","project":"926f050e-0ace-42b9-82f4-c3289d1b69c0","scope":{"kind":"board","id":"8ef50813-8494-419a-a676-58b6cd28c4e1"},"occurrence":"00000000-0000-0000-0000-000000000000","object":7,"terminal":"5"},"fallbacks":[{"kind":"terminal","project":"926f050e-0ace-42b9-82f4-c3289d1b69c0","scope":{"kind":"board","id":"8ef50813-8494-419a-a676-58b6cd28c4e1"},"occurrence":"00000000-0000-0000-0000-000000000000","object":39,"terminal":"1"}],"lineage":[],"state":{"kind":"active"}}
+
+    ,
+    {"id":"8f85f201-dd5e-4c0b-adc2-48b92c99c459","generated_number":8,"primary":{"kind":"terminal","project":"926f050e-0ace-42b9-82f4-c3289d1b69c0","scope":{"kind":"board","id":"8ef50813-8494-419a-a676-58b6cd28c4e1"},"occurrence":"00000000-0000-0000-0000-000000000000","object":7,"terminal":"4"},"fallbacks":[{"kind":"terminal","project":"926f050e-0ace-42b9-82f4-c3289d1b69c0","scope":{"kind":"board","id":"8ef50813-8494-419a-a676-58b6cd28c4e1"},"occurrence":"00000000-0000-0000-0000-000000000000","object":37,"terminal":"1"}],"lineage":[],"state":{"kind":"active"}}
+
+    ,
+    {"id":"91741734-756b-4c19-b5f8-03eade99320f","generated_number":18,"primary":{"kind":"terminal","project":"926f050e-0ace-42b9-82f4-c3289d1b69c0","scope":{"kind":"board","id":"8ef50813-8494-419a-a676-58b6cd28c4e1"},"occurrence":"00000000-0000-0000-0000-000000000000","object":3,"terminal":"8"},"fallbacks":[{"kind":"terminal","project":"926f050e-0ace-42b9-82f4-c3289d1b69c0","scope":{"kind":"board","id":"8ef50813-8494-419a-a676-58b6cd28c4e1"},"occurrence":"00000000-0000-0000-0000-000000000000","object":8,"terminal":"4"}],"lineage":[],"state":{"kind":"active"}}
+
+    ,
+    {"id":"98003f3f-dfeb-469b-b1b2-616c9d9d123d","generated_number":3,"primary":{"kind":"terminal","project":"926f050e-0ace-42b9-82f4-c3289d1b69c0","scope":{"kind":"board","id":"8ef50813-8494-419a-a676-58b6cd28c4e1"},"occurrence":"00000000-0000-0000-0000-000000000000","object":5,"terminal":"1"},"fallbacks":[{"kind":"terminal","project":"926f050e-0ace-42b9-82f4-c3289d1b69c0","scope":{"kind":"board","id":"8ef50813-8494-419a-a676-58b6cd28c4e1"},"occurrence":"00000000-0000-0000-0000-000000000000","object":7,"terminal":"1"}],"lineage":[],"state":{"kind":"active"}}
+
+    ,
+    {"id":"a714aef7-a5d9-4184-b25e-4d4ff6651854","generated_number":4,"primary":{"kind":"terminal","project":"926f050e-0ace-42b9-82f4-c3289d1b69c0","scope":{"kind":"board","id":"8ef50813-8494-419a-a676-58b6cd28c4e1"},"occurrence":"00000000-0000-0000-0000-000000000000","object":6,"terminal":"6"},"fallbacks":[{"kind":"terminal","project":"926f050e-0ace-42b9-82f4-c3289d1b69c0","scope":{"kind":"board","id":"8ef50813-8494-419a-a676-58b6cd28c4e1"},"occurrence":"00000000-0000-0000-0000-000000000000","object":7,"terminal":"2"}],"lineage":[],"state":{"kind":"active"}}
+
+    ,
+    {"id":"af6b655f-1996-433b-86e5-9cec1500ad0c","generated_number":5,"primary":{"kind":"terminal","project":"926f050e-0ace-42b9-82f4-c3289d1b69c0","scope":{"kind":"board","id":"8ef50813-8494-419a-a676-58b6cd28c4e1"},"occurrence":"00000000-0000-0000-0000-000000000000","object":3,"terminal":"23"},"fallbacks":[{"kind":"terminal","project":"926f050e-0ace-42b9-82f4-c3289d1b69c0","scope":{"kind":"board","id":"8ef50813-8494-419a-a676-58b6cd28c4e1"},"occurrence":"00000000-0000-0000-0000-000000000000","object":6,"terminal":"1"}],"lineage":[],"state":{"kind":"active"}}
+
+    ,
+    {"id":"b49b3ff6-9f9c-4bdd-9569-b24df0d6afa4","generated_number":6,"primary":{"kind":"terminal","project":"926f050e-0ace-42b9-82f4-c3289d1b69c0","scope":{"kind":"board","id":"8ef50813-8494-419a-a676-58b6cd28c4e1"},"occurrence":"00000000-0000-0000-0000-000000000000","object":6,"terminal":"4"},"fallbacks":[{"kind":"terminal","project":"926f050e-0ace-42b9-82f4-c3289d1b69c0","scope":{"kind":"board","id":"8ef50813-8494-419a-a676-58b6cd28c4e1"},"occurrence":"00000000-0000-0000-0000-000000000000","object":7,"terminal":"3"}],"lineage":[],"state":{"kind":"active"}}
+
+    ,
+    {"id":"c236cade-583f-49b2-90d5-a4535998b759","generated_number":2,"primary":{"kind":"terminal","project":"926f050e-0ace-42b9-82f4-c3289d1b69c0","scope":{"kind":"board","id":"8ef50813-8494-419a-a676-58b6cd28c4e1"},"occurrence":"00000000-0000-0000-0000-000000000000","object":73,"terminal":"1"},"fallbacks":[],"lineage":[],"state":{"kind":"active"}}
+
+    ,
+    {"id":"c4b0674b-b535-4ff4-adec-4a61be622a8d","generated_number":12,"primary":{"kind":"terminal","project":"926f050e-0ace-42b9-82f4-c3289d1b69c0","scope":{"kind":"board","id":"8ef50813-8494-419a-a676-58b6cd28c4e1"},"occurrence":"00000000-0000-0000-0000-000000000000","object":3,"terminal":"13"},"fallbacks":[{"kind":"terminal","project":"926f050e-0ace-42b9-82f4-c3289d1b69c0","scope":{"kind":"board","id":"8ef50813-8494-419a-a676-58b6cd28c4e1"},"occurrence":"00000000-0000-0000-0000-000000000000","object":45,"terminal":"1"}],"lineage":[],"state":{"kind":"active"}}
+
+    ,
+    {"id":"cf4a10c8-7c31-4631-8b41-81ee40c63e0f","generated_number":15,"primary":{"kind":"terminal","project":"926f050e-0ace-42b9-82f4-c3289d1b69c0","scope":{"kind":"board","id":"8ef50813-8494-419a-a676-58b6cd28c4e1"},"occurrence":"00000000-0000-0000-0000-000000000000","object":47,"terminal":"2"},"fallbacks":[{"kind":"terminal","project":"926f050e-0ace-42b9-82f4-c3289d1b69c0","scope":{"kind":"board","id":"8ef50813-8494-419a-a676-58b6cd28c4e1"},"occurrence":"00000000-0000-0000-0000-000000000000","object":65,"terminal":"1"}],"lineage":[],"state":{"kind":"active"}}
+
+    ,
+    {"id":"de116638-caca-41f1-abca-2b0e751f8829","generated_number":1,"primary":{"kind":"terminal","project":"926f050e-0ace-42b9-82f4-c3289d1b69c0","scope":{"kind":"board","id":"8ef50813-8494-419a-a676-58b6cd28c4e1"},"occurrence":"00000000-0000-0000-0000-000000000000","object":67,"terminal":"1"},"fallbacks":[],"lineage":[],"state":{"kind":"active"}}
+
+    ,
+    {"id":"f47bf0b7-8c70-47d4-ab54-8c8f53468d5a","generated_number":20,"primary":{"kind":"terminal","project":"926f050e-0ace-42b9-82f4-c3289d1b69c0","scope":{"kind":"board","id":"8ef50813-8494-419a-a676-58b6cd28c4e1"},"occurrence":"00000000-0000-0000-0000-000000000000","object":3,"terminal":"24"},"fallbacks":[{"kind":"terminal","project":"926f050e-0ace-42b9-82f4-c3289d1b69c0","scope":{"kind":"board","id":"8ef50813-8494-419a-a676-58b6cd28c4e1"},"occurrence":"00000000-0000-0000-0000-000000000000","object":10,"terminal":"2"}],"lineage":[],"state":{"kind":"active"}}
+
+    ,
+    {"id":"fea9287d-04ee-4ad7-bc25-10005b9abb24","generated_number":13,"primary":{"kind":"terminal","project":"926f050e-0ace-42b9-82f4-c3289d1b69c0","scope":{"kind":"board","id":"8ef50813-8494-419a-a676-58b6cd28c4e1"},"occurrence":"00000000-0000-0000-0000-000000000000","object":45,"terminal":"2"},"fallbacks":[{"kind":"terminal","project":"926f050e-0ace-42b9-82f4-c3289d1b69c0","scope":{"kind":"board","id":"8ef50813-8494-419a-a676-58b6cd28c4e1"},"occurrence":"00000000-0000-0000-0000-000000000000","object":63,"terminal":"1"}],"lineage":[],"state":{"kind":"active"}}
+    ]
+  }
+}

@@ -1,0 +1,544 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:pcbcraft:schema:footprint:10",
+  "title": "PCBcraft footprint definition with polygon pads",
+  "description": "Footprint definition with polygon lands, optional per-layer pad stacks, and ordinary pads.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "format",
+    "library",
+    "id",
+    "revision",
+    "name",
+    "license",
+    "source",
+    "pads",
+    "graphics"
+  ],
+  "properties": {
+    "format": {
+      "const": "pcbcraft-footprint/10"
+    },
+    "library": {
+      "$ref": "urn:pcbcraft:schema:footprint:1#/properties/library"
+    },
+    "id": {
+      "$ref": "urn:pcbcraft:schema:footprint:1#/properties/id"
+    },
+    "revision": {
+      "$ref": "urn:pcbcraft:schema:footprint:1#/properties/revision"
+    },
+    "name": {
+      "$ref": "urn:pcbcraft:schema:footprint:1#/properties/name"
+    },
+    "license": {
+      "$ref": "urn:pcbcraft:schema:footprint:1#/properties/license"
+    },
+    "source": {
+      "$ref": "urn:pcbcraft:schema:footprint:1#/properties/source"
+    },
+    "pads": {
+      "type": "array",
+      "maxItems": 1024,
+      "items": {
+        "$ref": "#/$defs/pad_with_stack"
+      },
+      "contains": {
+        "$ref": "#/$defs/pad_with_polygon"
+      }
+    },
+    "non_plated_holes": {
+      "$ref": "urn:pcbcraft:schema:footprint:4#/properties/non_plated_holes"
+    },
+    "graphics": {
+      "$ref": "urn:pcbcraft:schema:footprint:1#/properties/graphics"
+    },
+    "artwork": {
+      "$ref": "urn:pcbcraft:schema:footprint:1#/properties/artwork"
+    },
+    "silkscreen": {
+      "$ref": "urn:pcbcraft:schema:footprint:1#/properties/silkscreen"
+    },
+    "reference": {
+      "$ref": "urn:pcbcraft:schema:footprint:1#/properties/reference"
+    },
+    "reference_offset": {
+      "$ref": "urn:pcbcraft:schema:footprint:1#/properties/reference_offset"
+    },
+    "orientation": {
+      "description": "Assembly polarity and zero orientation. pin_1 must also name one of this definition's pads, which the engine checks.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "polarized"
+      ],
+      "properties": {
+        "polarized": {
+          "type": "boolean"
+        },
+        "pin_1": {
+          "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/terminal_id"
+        },
+        "zero": {
+          "const": "ipc-7351"
+        }
+      }
+    }
+  },
+  "dependentRequired": {
+    "reference_offset": [
+      "reference"
+    ]
+  },
+  "$defs": {
+    "land": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "width_nm",
+        "height_nm",
+        "rotation",
+        "shape"
+      ],
+      "properties": {
+        "width_nm": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100000000
+        },
+        "height_nm": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100000000
+        },
+        "rotation": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 359
+        },
+        "shape": {
+          "anyOf": [
+            {
+              "enum": [
+                "rectangle",
+                "rounded_rectangle",
+                "circle",
+                "oval"
+              ]
+            },
+            {
+              "$ref": "#/$defs/polygon_shape"
+            }
+          ]
+        },
+        "corner_radius_nm": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 50000000
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "shape": {
+                "const": "rounded_rectangle"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "corner_radius_nm"
+            ]
+          },
+          "else": {
+            "not": {
+              "required": [
+                "corner_radius_nm"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "pad_with_stack": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "number",
+        "center",
+        "width_nm",
+        "height_nm",
+        "rotation",
+        "shape",
+        "copper"
+      ],
+      "properties": {
+        "number": {
+          "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/terminal_id"
+        },
+        "center": {
+          "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/point"
+        },
+        "width_nm": {
+          "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/size"
+        },
+        "height_nm": {
+          "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/size"
+        },
+        "rotation": {
+          "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/rotation"
+        },
+        "shape": {
+          "anyOf": [
+            {
+              "enum": [
+                "rectangle",
+                "rounded_rectangle",
+                "circle",
+                "oval"
+              ]
+            },
+            {
+              "$ref": "#/$defs/polygon_shape"
+            }
+          ]
+        },
+        "copper": {
+          "enum": [
+            "component_side",
+            "all_copper"
+          ]
+        },
+        "corner_radius_nm": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 50000000
+        },
+        "drill_nm": {
+          "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/size"
+        },
+        "pad_stack": {
+          "$ref": "#/$defs/pad_stack"
+        },
+        "plated_slot": {
+          "$ref": "urn:pcbcraft:schema:footprint:5#/$defs/slotted_pad/properties/plated_slot"
+        },
+        "opposite_copper": {
+          "$ref": "#/$defs/land"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "shape": {
+                "const": "rounded_rectangle"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "corner_radius_nm"
+            ],
+            "properties": {
+              "corner_radius_nm": {
+                "minimum": 1
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "corner_radius_nm": {
+                "const": 0
+              }
+            }
+          }
+        },
+        {
+          "not": {
+            "required": [
+              "pad_stack",
+              "opposite_copper"
+            ]
+          }
+        }
+      ]
+    },
+    "pad_stack": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [],
+      "properties": {
+        "copper": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 64,
+          "uniqueItems": true,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "layer",
+              "feature"
+            ],
+            "properties": {
+              "layer": {
+                "$ref": "#/$defs/selector"
+              },
+              "feature": {
+                "$ref": "#/$defs/feature"
+              }
+            }
+          }
+        },
+        "mounting_mask": {
+          "$ref": "#/$defs/feature"
+        },
+        "mounting_paste": {
+          "$ref": "#/$defs/feature"
+        },
+        "opposite_mask": {
+          "$ref": "#/$defs/feature"
+        },
+        "opposite_paste": {
+          "$ref": "#/$defs/feature"
+        }
+      },
+      "minProperties": 1
+    },
+    "offset_land": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "geometry",
+        "offset"
+      ],
+      "properties": {
+        "geometry": {
+          "$ref": "#/$defs/land"
+        },
+        "offset": {
+          "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/point"
+        }
+      }
+    },
+    "selector": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "side"
+          ],
+          "properties": {
+            "side": {
+              "enum": [
+                "mounting",
+                "opposite"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "side",
+            "index"
+          ],
+          "properties": {
+            "side": {
+              "const": "inner"
+            },
+            "index": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 62
+            }
+          }
+        }
+      ]
+    },
+    "feature": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "const": "omitted"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "land"
+          ],
+          "properties": {
+            "kind": {
+              "const": "shape"
+            },
+            "land": {
+              "$ref": "#/$defs/offset_land"
+            }
+          }
+        }
+      ]
+    },
+    "polygon_shape": {
+      "type": "object",
+      "required": [
+        "polygon"
+      ],
+      "properties": {
+        "polygon": {
+          "type": "object",
+          "required": [
+            "points",
+            "stroke_nm"
+          ],
+          "properties": {
+            "points": {
+              "type": "array",
+              "minItems": 3,
+              "maxItems": 32,
+              "uniqueItems": true,
+              "items": {
+                "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/point"
+              }
+            },
+            "stroke_nm": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 100000000
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "pad_with_polygon": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/polygon_land"
+        },
+        {
+          "required": [
+            "opposite_copper"
+          ],
+          "properties": {
+            "opposite_copper": {
+              "$ref": "#/$defs/polygon_land"
+            }
+          }
+        },
+        {
+          "required": [
+            "pad_stack"
+          ],
+          "properties": {
+            "pad_stack": {
+              "anyOf": [
+                {
+                  "required": [
+                    "copper"
+                  ],
+                  "properties": {
+                    "copper": {
+                      "contains": {
+                        "required": [
+                          "feature"
+                        ],
+                        "properties": {
+                          "feature": {
+                            "$ref": "#/$defs/polygon_feature"
+                          }
+                        }
+                      }
+                    }
+                  }
+                },
+                {
+                  "required": [
+                    "mounting_mask"
+                  ],
+                  "properties": {
+                    "mounting_mask": {
+                      "$ref": "#/$defs/polygon_feature"
+                    }
+                  }
+                },
+                {
+                  "required": [
+                    "opposite_mask"
+                  ],
+                  "properties": {
+                    "opposite_mask": {
+                      "$ref": "#/$defs/polygon_feature"
+                    }
+                  }
+                },
+                {
+                  "required": [
+                    "mounting_paste"
+                  ],
+                  "properties": {
+                    "mounting_paste": {
+                      "$ref": "#/$defs/polygon_feature"
+                    }
+                  }
+                },
+                {
+                  "required": [
+                    "opposite_paste"
+                  ],
+                  "properties": {
+                    "opposite_paste": {
+                      "$ref": "#/$defs/polygon_feature"
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "polygon_land": {
+      "required": [
+        "shape"
+      ],
+      "properties": {
+        "shape": {
+          "$ref": "#/$defs/polygon_shape"
+        }
+      }
+    },
+    "polygon_feature": {
+      "required": [
+        "land"
+      ],
+      "properties": {
+        "land": {
+          "required": [
+            "geometry"
+          ],
+          "properties": {
+            "geometry": {
+              "$ref": "#/$defs/polygon_land"
+            }
+          }
+        }
+      }
+    }
+  }
+}
