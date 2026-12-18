@@ -86,7 +86,7 @@ top copper and mask, tooling holes in NPTH. Export keeps the selected output
 origin and requires a closed outline even for drill only. `fabrication.panel_findings`
 reports the minimum gap between profile bounding boxes for multiple copies.
 Overlaps refuse export with one message per overlapping pair. Omit X3 assembly
-layers for panel recipes.
+layers and the IPC-D-356A test netlist for panel recipes.
 
 With `assembly_layers: true`, the package also carries one Gerber X3 component
 layer per side that has a populated placement: `<stem>-Assembly_Top.gbr` and

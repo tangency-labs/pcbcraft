@@ -14,7 +14,8 @@ fn fixture() -> (Session, Value) {
     let silk = layers.iter().find(|l| l.purpose == LayerPurpose::Silkscreen && l.side == Some(Side::Front)).unwrap().id;
     let selected: Vec<_> = layers.iter().filter(|l| supports_gerber_layer(l)).map(|l| l.id).collect();
     for (layer, closed, points) in [(outline, true, vec![at(0, 0), at(10, 0), at(10, 5), at(0, 5)]), (silk, false, vec![at(2, 1), at(3, 1)])] {
-        s.apply(crate::ADD_DRAWING, &json!({"layer":layer,"closed":closed,"points":points,"expected_revision":s.revision()})).unwrap();
+        s.apply(crate::ADD_DRAWING, &json!({"layer":layer,"closed":closed,"points":points,"stroke_nm":100_000,"expected_revision":s.revision()}))
+            .unwrap();
     }
     add_via(&mut s, at(2, 1));
     let config = json!({"board":board.board,"name":"Panel","file_stem":"panel","units":"mm","drill":true,"gerber_layers":selected,
