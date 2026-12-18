@@ -4,7 +4,7 @@ members = ["apps/*", "crates/*"]
 exclude = ["vendor/eframe", "vendor/egui-winit"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT OR Apache-2.0"
@@ -28,6 +28,9 @@ solidcraft-look = { git = "https://github.com/tangency-labs/solidcraft.git", rev
 # Kernel types stay private to pcbcraft-geometry (docs/design/geometry-kernel.md).
 pcbcraft-geometry = { path = "crates/geometry" }
 solidcraft-geom = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "dd93d97dabb9425838c3523bcd2a2a827ea37c09" }
+cad-geom = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "dd93d97dabb9425838c3523bcd2a2a827ea37c09" }
+cad-values = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "dd93d97dabb9425838c3523bcd2a2a827ea37c09" }
+solidcraft-sketch = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "dd93d97dabb9425838c3523bcd2a2a827ea37c09", default-features = false }
 solidcraft-gpu = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "dd93d97dabb9425838c3523bcd2a2a827ea37c09" }
 solidcraft-render = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "dd93d97dabb9425838c3523bcd2a2a827ea37c09" }
 solidcraft-viewport = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "dd93d97dabb9425838c3523bcd2a2a827ea37c09" }

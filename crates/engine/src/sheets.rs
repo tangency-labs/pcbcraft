@@ -319,27 +319,11 @@ impl Session {
     /// nothing. The session itself is not changed. Refuses invalid parameters, an unknown
     /// sheet, a refused edit and a candidate over the symbol or wire limit.
     fn sheet_transaction(&self, id: &str, params: &Value) -> Result<Option<(Project, Self)>, CommandError> {
-        let projected = crate::phase_timing::timed("sheet_projection", || {
+        let mut transaction = crate::phase_timing::timed("sheet_projection", || {
             let command = command(id).ok_or_else(|| CommandError::Unknown(id.into()))?;
             check_params(command, params)?;
-            let project = self.open_project()?;
-            let target = match params.get("sheet").and_then(Value::as_str) {
-                None if matches!(id, CONNECT_PINS | crate::wire::route::ROUTE_WIRE) && project.sheets.len() > 1 => {
-                    project.sheet_for_terminals(params, ["from", "to"])?
-                }
-                sheet => project.resolve_sheet(sheet)?,
-            };
-            project.for_sheet(target).ok_or_else(|| CommandError::NotFound("unknown sheet ID".into()))
+            self.sheet_projection(id, params)
         })?;
-        let mut transaction = Self {
-            libraries: self.libraries.clone(),
-            project: Some(Arc::new(projected)),
-            revision: self.revision,
-            history_root_revision: self.history_root_revision,
-            defer_net_reconciliation: true,
-            relation_stage: crate::board::relations::RelationStage::Raw,
-            ..Self::default()
-        };
         crate::phase_timing::timed("transaction", || transaction.apply_inner(id, params))?;
         if transaction.revision == self.revision {
             return Ok(None);
@@ -360,6 +344,29 @@ impl Session {
     pub(crate) fn planned_sheet_edit(&self, id: &str, params: &Value) -> Result<Option<Arc<Project>>, CommandError> {
         let Some((project, transaction)) = self.sheet_transaction(id, params)? else { return Ok(None) };
         Ok(Some(self.prepare_change_with_relocated_anchors(project, &transaction.relocated_net_anchors)?.snapshot))
+    }
+
+    /// An isolated session on the projection of the sheet that command `id` addresses with
+    /// `params`, at this session's revision. Edits in it reach this session only through
+    /// [`Self::apply_to_sheet`]; read-only previews use it to see exactly what an edit would.
+    pub(super) fn sheet_projection(&self, id: &str, params: &Value) -> Result<Self, CommandError> {
+        let project = self.open_project()?;
+        let target = match params.get("sheet").and_then(Value::as_str) {
+            None if matches!(id, CONNECT_PINS | crate::wire::route::ROUTE_WIRE) && project.sheets.len() > 1 => {
+                project.sheet_for_terminals(params, ["from", "to"])?
+            }
+            sheet => project.resolve_sheet(sheet)?,
+        };
+        let projected = project.for_sheet(target).ok_or_else(|| CommandError::NotFound("unknown sheet ID".into()))?;
+        Ok(Self {
+            libraries: self.libraries.clone(),
+            project: Some(Arc::new(projected)),
+            revision: self.revision,
+            history_root_revision: self.history_root_revision,
+            defer_net_reconciliation: true,
+            relation_stage: crate::board::relations::RelationStage::Raw,
+            ..Self::default()
+        })
     }
 
     /// Create, rename or delete a sheet in one project undo step. Names are unique without case;

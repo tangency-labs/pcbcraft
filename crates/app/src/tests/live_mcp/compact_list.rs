@@ -37,6 +37,20 @@ fn live_compact_list_commands_holds_its_budget_exactly() {
 
     let ranked: Vec<&Value> = catalog.by_rank().iter().map(|&position| &catalog.commands()[position]).collect();
     assert_eq!(ranked[0]["id"], SEEDED_USAGE_ORDER[0]);
+    let mut page = compact;
+    let mut seen = 0;
+    loop {
+        assert!(size(&page) <= COMPACT_LIST_BUDGET);
+        let result = &page["structuredContent"];
+        for entry in result["commands"].as_array().unwrap().iter().filter(|entry| entry["id"].is_string() && entry["summary"].is_string()) {
+            assert_eq!(entry["id"], ranked[seen]["id"]);
+            seen += 1;
+        }
+        let Some(cursor) = result.get("next_cursor") else { break };
+        page = tool(&mut h, connection, "list_commands", json!({"detail": false, "cursor": cursor}));
+        assert!(!page["structuredContent"]["commands"].as_array().unwrap().is_empty());
+    }
+    assert_eq!(seen, ranked.len());
     let mut folded_namespaces = false;
     for budget in [COMPACT_LIST_BUDGET, 30_000, 20_000, 10_000, 5_000, 2_500] {
         let reply = compact_list_commands(&catalog, None, false, budget);
