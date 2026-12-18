@@ -1142,7 +1142,7 @@ impl BoardView<'_> {
                 }
             }
             for &(at, diameter) in &layout.holes {
-                non_plated.entry(written_drill_nm(diameter)).or_default().push([at; 2]);
+                non_plated.entry(diameter).or_default().push([at; 2]);
             }
         }
         let frame_id = same_coordinates_id(origin);

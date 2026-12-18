@@ -180,13 +180,18 @@ impl Panel {
         if end_x > LIMIT || end_y > LIMIT || boxes.iter().any(|v| v.0 < l || v.1 < t) {
             layout.findings.push("Panel exceeds 1 m or extends before its origin.".into());
         }
-        for (features, target) in [(&self.fiducials, &mut layout.marks), (&self.tooling_holes, &mut layout.holes)] {
-            for &[fx, fy, d] in features {
-                if !rails.iter().any(|rail| rail.contains(fx, fy, (d + 1) / 2)) {
-                    layout.findings.push(format!("Feature at {fx}, {fy} nm is not wholly on a rail."));
-                }
-                target.push((at(fx, fy), d));
+        let mut feature = |fx, fy, diameter| {
+            if !rails.iter().any(|rail| rail.contains(fx, fy, (diameter + 1) / 2)) {
+                layout.findings.push(format!("Feature at {fx}, {fy} nm is not wholly on a rail."));
             }
+            (at(fx, fy), diameter)
+        };
+        for &[fx, fy, d] in &self.fiducials {
+            layout.marks.push(feature(fx, fy, d));
+        }
+        // Check the actual Excellon tool, which can be wider than the requested hole.
+        for &[fx, fy, d] in &self.tooling_holes {
+            layout.holes.push(feature(fx, fy, super::fabrication::written_drill_nm(d)));
         }
         layout.invalid = !layout.findings.is_empty();
         if min_gap.is_finite() {

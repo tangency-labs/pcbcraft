@@ -70,6 +70,31 @@ fn opposite_quarter_turns_preserve_drill_registration() {
 }
 
 #[test]
+fn rail_checks_use_the_written_tool_diameter_but_not_for_fiducials() {
+    let (s, mut config) = fixture();
+    let project = s.project().unwrap();
+    let board = project.board_target().unwrap();
+    let preview = |config: &Value| {
+        let panel: crate::board::panel::Panel = serde_json::from_value(config["panel"].clone()).unwrap();
+        panel.findings(project.board_view(board).unwrap()).unwrap()
+    };
+    config["panel"] = json!({"rows":1,"columns":1,"spacing_nm":0,"rails_nm":[4_000_000,0,0,0],
+        "fiducials":[[6_000_000,3_499_700,1_000_500]],"tooling_holes":[[2_000_000,3_499_700,1_000_500]]});
+    // Both authored circles fit by 50 nm, but the rounded drill extends 200 nm past the rail.
+    let finding = "Feature at 2000000, 3499700 nm is not wholly on a rail.";
+    assert_eq!(preview(&config), [finding]);
+    let error = s.export_fabrication(&json!({"configuration":config})).unwrap_err().to_string();
+    assert!(error.contains(finding), "{error}");
+
+    config["panel"]["tooling_holes"][0][1] = json!(3_499_500);
+    assert!(preview(&config).is_empty());
+    let outputs = s.export_fabrication(&json!({"configuration":config})).unwrap();
+    let drill = file(&outputs, "-NPTH.drl");
+    assert!(drill.contains("T1C1.001\n"), "{drill}");
+    assert!(drill.contains("X2.000000Y-3.499500\n"), "{drill}");
+}
+
+#[test]
 fn registration_features_are_not_repeated_and_overlaps_are_pairwise() {
     let (s, mut config) = fixture();
     config["panel"] = json!({"rows":1,"columns":3,"spacing_nm":1_000_000,"rails_nm":[4_000_000,1_000_000,1_000_000,1_000_000],
