@@ -106,6 +106,9 @@
   or footprints that [share chosen properties](../pcb/select-matching.md) with one object.
 - Modify › Merge Tracks and `pcb.merge_tracks` merge collinear and stacked duplicate segments with
   free shared ends in one undo step.
+- Modify › Straighten Tracks… and `pcb.straighten_tracks` remove detours and needless corners from
+  selected tracks, or from a whole net through the command, between the points a route must keep.
+  The change of each net is shown first. See [Straighten tracks](../pcb/straighten-tracks.md).
 - `pcb.replace_track_path` replaces one connected run of segments with a new path between the
   same two ends, such as a meander, in one undo step, with the short, lock and rule-area checks
   of `pcb.add_tracks`. It has no canvas tool yet.

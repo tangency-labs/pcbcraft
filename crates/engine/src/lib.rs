@@ -78,7 +78,7 @@ pub use board::stitch::{REMOVE_STITCH_GROUP, SET_VIA_STITCH_GROUP};
 pub use board::test_points::SET_TEST_POINT;
 pub use board::track::{
     ADD_TRACKS, ADD_VIA, ADD_VIA_ARRAY, DELETE_TRACKS, FANOUT_PADS, MERGE_TRACKS, MOVE_TRACKS, REPLACE_TRACK_PATH, RESHAPE_TRACKS, ROUTE_BUNDLE,
-    ROUTE_PAIR, SET_COPPER_LOCKED, SET_TRACK_WIDTH, SET_VIA_SIZE, TUNE_PAIR_LENGTH, TUNE_TRACK_LENGTH, UNROUTE_CONNECTION,
+    ROUTE_PAIR, SET_COPPER_LOCKED, SET_TRACK_WIDTH, SET_VIA_SIZE, STRAIGHTEN_TRACKS, TUNE_PAIR_LENGTH, TUNE_TRACK_LENGTH, UNROUTE_CONNECTION,
 };
 pub use board::via_nets::SET_VIA_NET;
 pub use board::via_protection::SET_VIA_PROTECTION;
@@ -2420,6 +2420,9 @@ impl Command {
         if self.id == ROUTE_PAIR {
             // End pads fan out both tracks or neither.
             schema["dependentRequired"] = json!({"end_positive": ["end_negative"], "end_negative": ["end_positive"]});
+        }
+        if self.id == STRAIGHTEN_TRACKS {
+            schema["oneOf"] = json!([{"required": ["tracks"]}, {"required": ["target"]}]);
         }
         if self.id == TUNE_TRACK_LENGTH {
             // An added length alone, a target length with the net (and optional pads) it measures,
@@ -5591,6 +5594,28 @@ evaluates one width or gap trial; returns one status, the method block, the cove
         ],
     },
     Command {
+        id: STRAIGHTEN_TRACKS,
+        title: "Straighten Tracks",
+        summary: "Remove needless corners and detours from addressed tracks, or from every track of one net, in one undo step. Routes keep their layer, width and clearances, and every pad, via, branch and zone they touch; nothing else moves. Locked tracks, differential pairs and length-matched nets are left alone and listed in skipped. Returns length, corners and segments per net; dry_run changes nothing.",
+        params: &[
+            BOARD,
+            EXPECTED_REVISION,
+            Param {
+                name: "tracks",
+                required: false,
+                summary: "Unique track segment UUIDs from board inspection; exclusive with target",
+                kind: ParamKind::TrackIds,
+            },
+            Param {
+                name: "target",
+                required: false,
+                summary: "One scoped net whose tracks are straightened; exclusive with tracks",
+                kind: ParamKind::ClassTarget,
+            },
+            Param { name: "dry_run", required: false, summary: "Report the result without changing revision or history", kind: ParamKind::Flag },
+        ],
+    },
+    Command {
         id: SET_TRACK_WIDTH,
         title: "Set Track Width",
         summary: "Give addressed track segments one width, in one undo step. Refused if wider copper would join two different nets.",
@@ -8358,6 +8383,7 @@ impl Session {
             | MOVE_TRACKS
             | RESHAPE_TRACKS
             | REPLACE_TRACK_PATH
+            | STRAIGHTEN_TRACKS
             | TUNE_TRACK_LENGTH
             | TUNE_PAIR_LENGTH
             | ROUTE_PAIR
@@ -9010,6 +9036,9 @@ impl Session {
                 params,
             );
         }
+        if id == STRAIGHTEN_TRACKS {
+            return self.straighten_tracks(params);
+        }
         if id == TUNE_TRACK_LENGTH {
             self.validate_project_command(id, params)?;
             return self.tune_track_length(params);
@@ -9553,7 +9582,7 @@ impl Session {
     /// On a board with circular tracks only the commands named by
     /// [`board::arc::lacks_support`] are refused; every other command runs there, and its own checks
     /// must see the arcs. Copper commands other than the copper edits refuse active teardrops.
-    /// Track merge and unroute refuse active
+    /// Track merge, straightening and unroute refuse active
     /// teardrops at admission for both preview and apply. Fabrication checks its copper support in
     /// the writer because a configured run can leave copper out. The Specctra export writes no
     /// routed copper and reports arcs and teardrops among what it leaves out, so it runs on any
@@ -9603,12 +9632,12 @@ impl Session {
         }
         if check_copper_geometry
             && !matches!(id, board::teardrop::EDIT_TEARDROPS | SET_RULES)
-            // Unroute cannot regenerate teardrops, and merge can absorb a track referenced by
-            // an intent without reporting its loss in preview. Refuse both before planning.
+            // Unroute cannot regenerate teardrops, and merge and straighten can absorb a track
+            // referenced by an intent without reporting its loss in preview. Refuse them before planning.
             // The plane-zone commands carry their own restriction: an exact-match confirmation
             // edits no copper and stays available, while creation refuses in its own branch.
             && !matches!(id, board::plane_zone::PREVIEW_PLANE_ZONE | board::plane_zone::APPLY_PLANE_ZONE)
-            && (matches!(id, MERGE_TRACKS | UNROUTE_CONNECTION) || !board::track::preparation::is_copper_edit(id))
+            && (matches!(id, MERGE_TRACKS | STRAIGHTEN_TRACKS | UNROUTE_CONNECTION) || !board::track::preparation::is_copper_edit(id))
             && let Some(project) = self.project().filter(|p| !p.board.teardrops.is_empty())
         {
             project.resolve_board(params.get("board").and_then(Value::as_str))?;
@@ -9698,6 +9727,7 @@ impl Session {
                 | MOVE_TRACKS
                 | RESHAPE_TRACKS
                 | REPLACE_TRACK_PATH
+                | STRAIGHTEN_TRACKS
                 | TUNE_TRACK_LENGTH
                 | TUNE_PAIR_LENGTH
                 | ROUTE_PAIR
@@ -10343,6 +10373,9 @@ impl Session {
                     if id == board::circular_guide::ROUTE_GUIDE { board::circular_guide::ROUTE_GUIDE } else { board::radius_route::ROUTE_RADIUS },
                     params,
                 )?;
+            }
+            STRAIGHTEN_TRACKS => {
+                self.straighten_tracks(params)?;
             }
             TUNE_TRACK_LENGTH => {
                 self.validate_project_command(id, params)?;

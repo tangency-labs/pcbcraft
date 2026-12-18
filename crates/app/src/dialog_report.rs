@@ -222,6 +222,7 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::Template(_) => ("project_template", Some("New from Template"), fixed(crate::project_template::DISMISS)),
         Dialog::Code(_) => ("board_code", Some("New QR Code"), fixed(dialog_target!("board_code", "cancel"))),
         Dialog::OutlineCorners(edit) => ("outline_corners", Some(edit.title()), owned(edit.dismiss_target())),
+        Dialog::StraightenTracks(edit) => ("straighten_tracks", Some("Straighten Tracks"), owned(edit.dismiss_target())),
         Dialog::ArrangeCircle(edit) => ("arrange_circle", Some("Arrange on Circle"), owned(edit.dismiss_target())),
         Dialog::SelectMatching(edit) => ("select_matching", Some("Select Matching"), owned(edit.dismiss_target())),
         Dialog::ArtworkImport(edit) => ("artwork_import", Some("Import Artwork"), owned(edit.dismiss_target())),
@@ -429,6 +430,7 @@ mod tests {
             | Dialog::RoutingSize(_)
             | Dialog::ViewPreset(_)
             | Dialog::OutlineCorners(_)
+            | Dialog::StraightenTracks(_)
             | Dialog::SelectMatching(_)
             | Dialog::Code(_)
             | Dialog::ArtworkImport(_)
