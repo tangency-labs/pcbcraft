@@ -11,9 +11,9 @@
 
 use super::{
     definition::{CopperBinding, PadShape},
-    user_artwork::{Artwork, LayerRef},
     fabrication::{Output, file_part},
     setup::{LayerPurpose, Stratum},
+    user_artwork::{Artwork, LayerRef},
     view::BoardView,
 };
 use crate::{CommandError, Session, schematic::Point};
@@ -217,10 +217,16 @@ impl BoardView<'_> {
                         uuid = short_id(&uuid);
                     }
                     let copper_artwork = definition.layer_artwork.iter().any(|artwork| {
-                        matches!(artwork, Artwork::Shape { layer: LayerRef::Copper { .. }, .. } | Artwork::Text { layer: LayerRef::Copper { .. }, .. })
+                        matches!(
+                            artwork,
+                            Artwork::Shape { layer: LayerRef::Copper { .. }, .. } | Artwork::Text { layer: LayerRef::Copper { .. }, .. }
+                        )
                     });
                     if copper_artwork || !definition.net_ties.is_empty() {
-                        refused.push(format!("footprint {} has pad-owned copper artwork or net ties, which this export cannot write yet", definition.name));
+                        refused.push(format!(
+                            "footprint {} has pad-owned copper artwork or net ties, which this export cannot write yet",
+                            definition.name
+                        ));
                     }
                     footprint_rows.document("FOOTPRINT", &uuid);
                     footprint_rows.record("META", Some("META"), &json!({"title": definition.name}));
@@ -312,7 +318,9 @@ impl BoardView<'_> {
         left_out(&mut findings, "zone", self.zones().len(), "copper zones");
         left_out(&mut findings, "pour_keepout", self.pour_keepouts().len(), "copper pour keepouts");
         left_out(&mut findings, "teardrop", self.teardrops().len(), "teardrops");
-        findings.push(json!({"kind": "stackup", "message": "Copper and dielectric thicknesses and materials are not exported; EasyEDA applies its defaults."}));
+        findings.push(
+            json!({"kind": "stackup", "message": "Copper and dielectric thicknesses and materials are not exported; EasyEDA applies its defaults."}),
+        );
         findings.push(json!({"kind": "artwork", "message": "Silkscreen, solder-mask, paste and fabrication artwork, reference text and design rules are not exported."}));
 
         let stem = format!("{}-{}", file_part(&project.name), file_part(self.name()));

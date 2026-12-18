@@ -11623,9 +11623,8 @@ impl Session {
         use board::relations::{self, RelationStage};
         #[cfg(test)]
         relations::probes::hit(relations::probes::Op::Prepare(self.relation_stage));
-        let (mut project, highest) = phase_timing::timed("core", || {
-            Self::prepare_core_from_snapshot(source, self.defer_net_reconciliation, project, reconcile)
-        })?;
+        let (mut project, highest) =
+            phase_timing::timed("core", || Self::prepare_core_from_snapshot(source, self.defer_net_reconciliation, project, reconcile))?;
         self.embed_new_model_pins(&mut project);
         let previous = source.map(Arc::as_ref).filter(|p| p.same_document(&project));
         let outer = self.relation_stage == RelationStage::Outer;

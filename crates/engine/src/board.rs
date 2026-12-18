@@ -50,6 +50,7 @@ std::thread_local! {
     static PLACEMENT_LOOKUP_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static PLACEMENT_GEOMETRY_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
+pub mod easyeda_export;
 pub mod matching_groups;
 pub mod matching_objects;
 pub mod materials;
@@ -89,7 +90,6 @@ pub mod silkscreen;
 pub mod slot;
 pub mod spacing_tables;
 pub mod specctra;
-pub mod easyeda_export;
 pub mod stitch;
 pub mod teardrop;
 pub mod test_points;
