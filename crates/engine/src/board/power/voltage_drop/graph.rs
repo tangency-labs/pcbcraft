@@ -328,9 +328,8 @@ impl Topology {
                 NodeKey::Point { .. } => {}
             }
         }
-        let mut source_island = groups.remove(&source).expect("the source pad belongs to its component");
-        source_island.source = true;
-        std::iter::once(source_island).chain(groups.into_values()).collect()
+        let source_island = groups.remove(&source).map(|island| Island { source: true, ..island });
+        source_island.into_iter().chain(groups.into_values()).collect()
     }
 
     /// Model refusals found while placing contacts; see [`RoutedGraph::refusals`].
