@@ -1112,11 +1112,13 @@ impl Keymap {
 
     /// Whether an applicable action other than `id` (one that clashes with it and is not in
     /// `ignore`) accepts `key` + `modifiers` with logical modifier matching.
-    fn claimed_by_other(&self, id: &str, key: egui::Key, modifiers: egui::Modifiers, ignore: &[&str], mac: bool) -> bool {
+    fn claimed_by_other(&self, id: &str, key: egui::Key, modifiers: egui::Modifiers, ignore: &[&str], mac: bool, web: bool) -> bool {
+        let scope = scope_on(id, web);
         SHORTCUTS.iter().any(|other| {
             other.id != id
+                && other.available_on(web)
                 && !ignore.contains(&other.id)
-                && clash(other.id, id)
+                && scopes_clash(other.scope_on(web), scope)
                 && self.matches_key_event_with(other.id, key, modifiers, MatchMode::Logical, ignore, mac)
         })
     }
@@ -1163,7 +1165,7 @@ impl Keymap {
                 let full_chord = key_name(*key, normalized);
                 if !is_reserved(&full_chord)
                     && !self.has_clashing_exact_binding(id, &full_chord, ignore)
-                    && !self.claimed_by_other(id, *key, normalized, ignore, mac)
+                    && !self.claimed_by_other(id, *key, normalized, ignore, mac, cfg!(target_arch = "wasm32"))
                 {
                     let stripped = egui::Modifiers { ctrl: false, command: false, ..normalized };
                     if self.matches_key_event_with(id, *key, stripped, MatchMode::Logical, ignore, mac) {
@@ -2460,6 +2462,21 @@ mod tests {
         let capped = Keymap::load(&Value::Object(over_cap));
         assert!(capped.custom.is_empty());
         assert_eq!(capped.effective(BOARD_ROUTE).as_deref(), Some("X"));
+    }
+
+    #[test]
+    fn ctrl_bypass_only_yields_to_available_holders() {
+        let mut km = Keymap::default();
+        assert_eq!(km.bind(BOARD_FRONT_LAYER, "Q", false), Ok(()));
+        for web in [false, true] {
+            // Quit owns Ctrl+Q only on desktop. Neither the exact nor the logical check
+            // should block the Board's plain Q on its behalf on the web.
+            assert_eq!(km.commands_for_on("Ctrl+Q", web).contains(&FILE_QUIT), !web);
+            assert_eq!(km.claimed_by_other(BOARD_FRONT_LAYER, egui::Key::Q, CTRL, &[], false, web), !web);
+            assert!(!km.claimed_by_other(BOARD_FRONT_LAYER, egui::Key::Q, CTRL, &[FILE_QUIT], false, web));
+            assert!(km.claimed_by_other(BOARD_FRONT_LAYER, egui::Key::Z, CTRL, &[], false, web));
+            assert!(!km.claimed_by_other(EDIT_UNDO, egui::Key::Z, CTRL, &[], false, web));
+        }
     }
 
     #[test]
