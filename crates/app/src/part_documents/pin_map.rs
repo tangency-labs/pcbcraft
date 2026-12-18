@@ -46,7 +46,11 @@ impl Document {
             }
             Action::Apply(edit) => {
                 let review = self.pin_map_review.as_ref().ok_or("Preview the pin map before applying it.")?;
-                if review.revision != revision || review.generation != catalog.generation() || review.edit != edit {
+                if review.revision != revision
+                    || review.generation != catalog.generation()
+                    || review.edit != edit
+                    || self.pin_map_input != review.edit
+                {
                     return Err("Pin map review changed; preview the edit again.".into());
                 }
                 let (candidate, preview) = self.session.prepare_pin_map(revision, catalog, &edit)?;

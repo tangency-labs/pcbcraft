@@ -224,8 +224,14 @@ table preview (256 KiB input limit) and builds a format 6 drawing with 14 I/O
 banks and two supply banks on one 32 × 32 footprint. Each bank has 64 distinct
 contacts at 2.54 mm pitch on one side, with drawing extents within ±100 mm.
 The test parses the drawing and compares every terminal, type, name and pad
-against the staged rows. The part editor caps the table viewport at 320 points
-above 12 rows; scroll to browse, or select a row for its full pad list.
+against the staged rows, and
+`banked_bga_project_preserves_identity_and_maps_across_consumers_and_round_trips`
+places those 16 banks across two sheets, moves and rotates units, and verifies
+connectivity, supported ERC (`no_connect`, `bus`, `hierarchy_pairing`),
+cross-probing, board updates, unit removal, definition revisions, clipboard,
+undo/redo and folder/archive round trips. The part editor caps the table
+viewport at 320 points above 12 rows; scroll to browse, or select a row for its
+full pad list.
 
 For large package maps, `library.review_package_map` (read-only in both the
 engine and MCP) and the part editor's package-map review collect every

@@ -581,3 +581,50 @@ fn publish_dialog_requires_applied_part_changes_for_new_revision() {
     assert!(matches!(host.state().dialog, Dialog::LibraryPublish(_)));
     assert!(!host.get_by_label("Publish").accesskit_node().is_disabled());
 }
+
+/// Editing form inputs after a preview blocks stale MCP apply without losing the newer input.
+#[test]
+fn gui_input_change_blocks_stale_mcp_pin_map_apply_until_fresh_preview() {
+    use egui_kittest::kittest::{NodeT, Queryable};
+    let (app, id, _, edit) = fixture(0);
+    let mut host = part_form_harness(egui::vec2(750., 1100.), app, id);
+    host.run();
+    host.get_by_label("Terminal pin map").click();
+    host.run();
+    let revision = host.state().library_editors.parts[&id].session.revision();
+    command(host.state_mut(), "app.part_pin_map", json!({"document":id,"expected_revision":revision,"action":"preview","edit":edit})).unwrap();
+    host.run();
+    assert!(!host.get_by_label("Apply remap").accesskit_node().is_disabled());
+
+    host.get_by_role_and_label(egui::accesskit::Role::TextInput, "Replacement pad").click();
+    host.run();
+    host.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    host.key_press(egui::Key::Backspace);
+    host.get_by_role_and_label(egui::accesskit::Role::TextInput, "Replacement pad").type_text("6");
+    host.run();
+
+    assert!(host.get_by_label("Apply remap").accesskit_node().is_disabled());
+    assert!(host.query_all_by_label("Preview the current inputs again before applying.").next().is_some());
+    let before = host.state().library_editors.parts[&id].session.inspect();
+    assert_eq!(host.state().library_editors.parts[&id].pin_map_input.new_pad, "6");
+
+    let err = command(host.state_mut(), "app.part_pin_map", json!({"document":id,"expected_revision":revision,"action":"apply","edit":edit}))
+        .unwrap_err();
+    assert!(err.message().contains("Pin map review changed"), "{}", err.message());
+    let doc = &host.state().library_editors.parts[&id];
+    assert_eq!(doc.session.inspect(), before);
+    assert_eq!(doc.pin_map_input.new_pad, "6");
+
+    let mut fresh = edit;
+    fresh.new_pad = "6".into();
+    command(host.state_mut(), "app.part_pin_map", json!({"document":id,"expected_revision":revision,"action":"preview","edit":fresh})).unwrap();
+    host.run();
+    assert!(!host.get_by_label("Apply remap").accesskit_node().is_disabled());
+    command(host.state_mut(), "app.part_pin_map", json!({"document":id,"expected_revision":revision,"action":"apply","edit":fresh})).unwrap();
+    let doc = &host.state().library_editors.parts[&id];
+    assert_eq!(doc.session.revision(), revision + 1);
+    assert_eq!(doc.pin_map_input, PinMapEdit::default());
+    let Record::Part(part) = doc.session.record() else { panic!("missing part") };
+    assert_eq!(part.packages["eight"].mapping["3"], ["6"]);
+    assert_eq!(part.packages["eight"].mapping["6"], ["3"]);
+}
