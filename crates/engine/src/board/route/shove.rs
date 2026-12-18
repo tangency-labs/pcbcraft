@@ -79,8 +79,9 @@ impl FixedCopper {
             Self::Via { .. } => None,
         }
     }
-    /// Resolve supported exact copper and explicit layers without mutating a board.
-    fn geometry(&self, query: &ClearanceQuery) -> Result<(Contour, Vec<Uuid>), CommandError> {
+    /// Resolve supported exact copper and explicit layers without mutating a board. `nets` are
+    /// the gesture's nets at its pickup, which a footprint rule area can let through.
+    fn geometry(&self, query: &ClearanceQuery, nets: &[usize]) -> Result<(Contour, Vec<Uuid>), CommandError> {
         use crate::board::footprint_rule_area::Restriction;
         let (shape, layers, restriction): (_, Vec<_>, _) = match *self {
             Self::Segment { start, end, layer, width_nm } => {
@@ -98,7 +99,7 @@ impl FixedCopper {
                 (Contour::segment(at, at, diameter_nm)?, layers, Restriction::Vias)
             }
         };
-        if let Some(area) = query.authority().restricted_area(&shape, &layers, restriction)? {
+        if let Some(area) = query.authority().restricted_area(&shape, &layers, restriction, nets)? {
             return Err(CommandError::InvalidParams(format!("Fixed route copper violates {area}.")));
         }
         Ok((shape, layers))
@@ -142,12 +143,17 @@ const REFINEMENT_BUDGET_DIVISOR: usize = 8;
 
 /// Validate fixed geometry before starting a continuation; bounded count and explicit layers
 /// prevent callers from growing work outside ordinary gesture/model limits.
-pub(super) fn validate_fixed(query: &ClearanceQuery, fixed: &[FixedCopper]) -> Result<(), CommandError> {
+pub(super) fn validate_fixed(query: &ClearanceQuery, request: &Request) -> Result<(), CommandError> {
+    let fixed = &request.fixed;
     if fixed.len() > super::super::track::MAX_PATH_POINTS * 2 {
         return Err(CommandError::InvalidParams("Too much fixed route geometry.".into()));
     }
+    if fixed.is_empty() {
+        return Ok(());
+    }
+    let nets = pickup(query, request)?.nets;
     for piece in fixed {
-        let (_, layers) = piece.geometry(query)?;
+        let (_, layers) = piece.geometry(query, &nets)?;
         query.validate_layers(&layers)?;
     }
     Ok(())
@@ -532,7 +538,7 @@ impl<'a> Search<'a> {
         pickup: Pickup,
         frozen: &BTreeSet<usize>,
     ) -> Result<Self, CommandError> {
-        let fixed: Vec<_> = request.fixed.iter().map(|p| p.geometry(query)).collect::<Result<_, _>>()?;
+        let fixed: Vec<_> = request.fixed.iter().map(|p| p.geometry(query, &pickup.nets)).collect::<Result<_, _>>()?;
         let relevant_layers: BTreeSet<_> =
             std::iter::once(request.layer).chain(fixed.iter().flat_map(|(_, layers)| layers.iter().copied())).collect();
         let movable: BTreeSet<_> = chains

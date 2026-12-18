@@ -5,7 +5,7 @@ use crate::{
     PcbApp, ViewInput, Workspace,
     schematic_canvas::{Camera, Click, Tool, surface_underlay},
 };
-use egui::{Key, Modifiers, Pos2, Rect, Response, Stroke, Ui};
+use egui::{Key, Modifiers, Painter, Pos2, Rect, Response, Stroke, Ui};
 use pcbcraft_chrome::{Tokens, theme};
 use pcbcraft_engine::{
     Project,
@@ -146,7 +146,7 @@ fn extend_capped(points: &mut Vec<Point>, at: Point) -> bool {
 /// no part disappears where it crosses the page edge.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn paint(
-    ui: &Ui,
+    painter: &Painter,
     rect: Rect,
     camera: &Camera,
     project: &Project,
@@ -159,7 +159,6 @@ pub(crate) fn paint(
     if project.buses().is_empty() && project.bus_entries().is_empty() && !drawing {
         return;
     }
-    let painter = ui.painter_at(rect);
     let tokens = Tokens::drawing();
     let screen = |point: Point| camera.screen(point, rect);
     let heavy = theme::SCHEMATIC_SYMBOL_STROKE * 3.0;
@@ -556,7 +555,7 @@ mod tests {
                 let paper = pcbcraft_chrome::paper::Appearance { canvas: other, surround, paper: None };
                 let surface = |x_nm| crate::schematic_canvas::surface_at(project, Point { x_nm, y_nm: 0 }, paper);
                 assert_eq!([surface(0), surface(25_400_000)], [surround, other], "the bus crosses the page edge");
-                paint(ui, ui.max_rect(), &Camera::default(), project, None, None, None, paper);
+                paint(&ui.painter_at(ui.max_rect()), ui.max_rect(), &Camera::default(), project, None, None, None, paper);
             });
             h.run();
             let lines = h.output().shapes.iter().filter_map(|shape| match &shape.shape {

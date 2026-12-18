@@ -111,22 +111,59 @@ pub fn drawing(p: &Painter, points: Vec<Pos2>, closed: bool, width: Option<f32>,
         }));
     }
     if selected {
-        drawing_vertices(p, points);
+        drawing_vertices(p, &points, closed);
     }
 }
 
 /// Draw the shared handles for an editable PCB canvas path, in the canvas scheme's selection
 /// colour.
-pub fn drawing_vertices(p: &Painter, points: impl IntoIterator<Item = Pos2>) {
-    vertex_handles(p, points, canvas_scheme::active().selection);
+pub fn drawing_vertices(p: &Painter, points: &[Pos2], closed: bool) {
+    path_handles(p, points, closed, canvas_scheme::active().selection);
 }
 
-/// Draw the shared handles for an editable canvas path: white squares bordered in `color`, so
-/// they stand out on light and dark canvases and on ink of the same colour. Canvases outside the
-/// PCB scheme, such as the symbol editor, pass their own colour.
+/// Side of a full-size canvas handle.
+const HANDLE_SIDE: f32 = 9.;
+
+/// Draw a handle on each vertex of an editable path. A vertex with both neighbours close on
+/// screen gets a smaller handle, or none when they are closer still, so a path with many vertices
+/// stays visible between its handles; zooming in brings them back. The ends of an open path keep
+/// full-size handles. Where a vertex can be grabbed does not depend on its handle.
+pub fn path_handles(p: &Painter, points: &[Pos2], closed: bool, color: Color32) {
+    for (&point, side) in points.iter().zip(path_handle_sides(points, closed)) {
+        if let Some(side) = side {
+            handle(p, point, side, color);
+        }
+    }
+}
+
+/// Handle side for each vertex of a path: half the distance to its farther neighbour, at most
+/// [`HANDLE_SIDE`], and `None` below 3 points.
+fn path_handle_sides(points: &[Pos2], closed: bool) -> Vec<Option<f32>> {
+    let count = points.len();
+    (0..count)
+        .map(|i| {
+            if count < 3 || !closed && (i == 0 || i == count - 1) {
+                return Some(HANDLE_SIDE);
+            }
+            let gap = points[i].distance(points[(i + count - 1) % count]).max(points[i].distance(points[(i + 1) % count]));
+            Some((gap / 2.).min(HANDLE_SIDE)).filter(|side| *side >= 3.)
+        })
+        .collect()
+}
+
+/// Draw one white square handle with sides of `side` points, bordered inside in `color`. A handle
+/// smaller than [`HANDLE_SIDE`] gets a thinner border, so its white centre still shows.
+fn handle(p: &Painter, center: Pos2, side: f32, color: Color32) {
+    let border = Stroke::new(if side < HANDLE_SIDE { 1. } else { 1.5 }, color);
+    p.rect(Rect::from_center_size(center, vec2(side, side)), 0, Color32::WHITE, border, egui::StrokeKind::Inside);
+}
+
+/// Draw full-size handles at `points`, such as the corners of a box: white squares bordered in
+/// `color`, so they stand out on light and dark canvases and on ink of the same colour. Canvases
+/// outside the PCB scheme, such as the symbol editor, pass their own colour.
 pub fn vertex_handles(p: &Painter, points: impl IntoIterator<Item = Pos2>, color: Color32) {
     for point in points {
-        p.rect(Rect::from_center_size(point, vec2(9., 9.)), 0, Color32::WHITE, Stroke::new(1.5, color), egui::StrokeKind::Inside);
+        handle(p, point, HANDLE_SIDE, color);
     }
 }
 
@@ -180,6 +217,46 @@ pub fn routing_clearance(p: &Painter, [a, b]: [Pos2; 2], width: f32, clearance: 
         })
         .collect();
     p.add(egui::Shape::convex_polygon(points, color, Stroke::NONE));
+}
+
+/// Paint a previewed route as one line through `points`, in the previews' lighter `color`, or the
+/// clearance around it when `clearance` is given. Segments drawn one by one overlap at their
+/// joints, which shows as a row of dots along a curve when the ink is see-through. Both ends are
+/// round, like the ends of the track it becomes.
+pub fn routing_path(p: &Painter, points: Vec<Pos2>, width: f32, clearance: Option<f32>, color: Color32) {
+    routing_path_section(p, points, width, clearance, color, [true, true]);
+}
+
+/// Only exposed ends get a cap. Adjacent spans share their cross section.
+pub fn routing_path_section(p: &Painter, mut points: Vec<Pos2>, width: f32, clearance: Option<f32>, color: Color32, caps: [bool; 2]) {
+    // Points closer than this make spikes in a wide see-through line, as where two arcs almost meet.
+    let first = points.first().copied();
+    let last = points.last().copied();
+    points.dedup_by(|next, kept| next.distance(*kept) < 0.25);
+    if points.len() == 1 && first != last {
+        points.extend(last);
+    } else if let (Some(last), Some(end)) = (last, points.last_mut()) {
+        *end = last;
+    }
+
+    if points.len() < 2 {
+        return;
+    }
+    let width = width.max(1.);
+    let stroke = match clearance {
+        Some(clearance) => Stroke::new(width + 2. * clearance, canvas_scheme::active().text.gamma_multiply(0.19)),
+        None => Stroke::new(width, copper_emphasis(color, Some(true))),
+    };
+    let last = points.len() - 1;
+    for (exposed, (end, inner)) in caps.into_iter().zip([(points[0], points[1]), (points[last], points[last - 1])]) {
+        if !exposed {
+            continue;
+        }
+        let outward = (end - inner).angle();
+        let cap = (0..=12).map(|step| end + egui::Vec2::angled(outward + std::f32::consts::PI * (step as f32 / 12. - 0.5)) * stroke.width / 2.);
+        p.add(Shape::convex_polygon(cap.collect(), stroke.color, Stroke::NONE));
+    }
+    p.add(Shape::line(points, stroke));
 }
 
 /// Paint the projected finished opening without a copper annulus or pad label.
@@ -280,14 +357,15 @@ pub fn dimension(p: &Painter, a: Pos2, b: Pos2, offset: Vec2, label: &str) {
 /// labels clear of each other before painting.
 pub fn dimension_label_size(p: &Painter, label: &str) -> Vec2 {
     let t = Tokens::plain();
-    p.layout_no_wrap(label.to_owned(), FontId::proportional(t.font_small), t.text).size() + vec2(t.space_8, t.space_4)
+    p.layout(label.to_owned(), FontId::proportional(t.font_small), t.text, (p.clip_rect().width() - t.space_8).max(1.)).size()
+        + vec2(t.space_8, t.space_4)
 }
 
 /// Draw a dimension value in a small chip centred on `at`, as [`dimension`] and edge-length
 /// labels do. The chip is [`dimension_label_size`] big.
 pub fn dimension_label(p: &Painter, at: Pos2, label: &str) {
     let t = Tokens::plain();
-    let galley = p.layout_no_wrap(label.to_owned(), FontId::proportional(t.font_small), t.text);
+    let galley = p.layout(label.to_owned(), FontId::proportional(t.font_small), t.text, (p.clip_rect().width() - t.space_8).max(1.));
     let rect = Rect::from_center_size(at, galley.size() + vec2(t.space_8, t.space_4));
     p.rect(rect, t.radius_sm, t.panel, Stroke::new(1., canvas_scheme::active().selection.gamma_multiply(0.6)), egui::StrokeKind::Inside);
     p.galley(rect.center() - galley.size() / 2., galley, t.text);
@@ -658,6 +736,28 @@ pub struct GraphicDrawing {
 }
 
 impl GraphicDrawing {
+    /// Draw a footprint path in its layer pass, preserving the selection tint.
+    pub fn paint(&self, context: &Painter, emphasized: bool) {
+        let width = match self.style {
+            GraphicStyle::Fabrication => 0.8,
+            GraphicStyle::Silkscreen => 1.2,
+            GraphicStyle::Courtyard => 0.7,
+        };
+        let base = self.color.unwrap_or_else(|| graphic_color(self.style));
+        let color = copper_emphasis(base, emphasized.then_some(true));
+        match self.stroke_width {
+            Some(width) => GraphicDrawing::paint_physical(context, &self.points, &self.triangles, self.closed, width, color),
+            None => {
+                let stroke = Stroke::new(width, color);
+                context.add(if self.closed {
+                    egui::Shape::closed_line(self.points.clone(), stroke)
+                } else {
+                    egui::Shape::line(self.points.clone(), stroke)
+                });
+            }
+        }
+    }
+
     /// Paint a triangulated fill followed by its optional physical outline.
     pub fn paint_physical(p: &Painter, points: &[Pos2], triangles: &[[u32; 3]], closed: bool, width: f32, color: Color32) {
         if !triangles.is_empty() {
@@ -840,24 +940,7 @@ pub fn footprint_in_bounds(
     let ink = copper_emphasis(pads.first().and_then(|pad| pad.color).unwrap_or(copper), (selected || highlighted).then_some(true));
     let context = context_painter(p, copper_focused);
     for graphic in graphics.iter().filter(|graphic| !graphic.reference || reference_overview.is_none()) {
-        let width = match graphic.style {
-            GraphicStyle::Fabrication => 0.8,
-            GraphicStyle::Silkscreen => 1.2,
-            GraphicStyle::Courtyard => 0.7,
-        };
-        let base = graphic.color.unwrap_or_else(|| graphic_color(graphic.style));
-        let color = copper_emphasis(base, (selected || highlighted).then_some(true));
-        match graphic.stroke_width {
-            Some(width) => GraphicDrawing::paint_physical(&context, &graphic.points, &graphic.triangles, graphic.closed, width, color),
-            None => {
-                let stroke = Stroke::new(width, color);
-                context.add(if graphic.closed {
-                    egui::Shape::closed_line(graphic.points.clone(), stroke)
-                } else {
-                    egui::Shape::line(graphic.points.clone(), stroke)
-                });
-            }
-        }
+        graphic.paint(&context, selected || highlighted);
     }
     if let Some(label) = reference_overview {
         context.add(label);
@@ -1333,5 +1416,21 @@ mod selection_tests {
     fn selected_copper_keeps_lightening_when_the_layer_is_the_selection_colour() {
         let phosphor = Color32::from_rgb(0x4d, 0xff, 0x79);
         assert_eq!(selected_copper(phosphor, phosphor), copper_emphasis(phosphor, Some(true)));
+    }
+
+    /// A many-sided outline keeps its line visible: handles shrink as it is zoomed out, then
+    /// disappear. A corner with one distant neighbour and the ends of an open path stay full size.
+    #[test]
+    fn crowded_path_handles_shrink_then_disappear() {
+        let circle = |radius: f32| -> Vec<Pos2> {
+            (0..64).map(|i| egui::pos2(0., 0.) + radius * egui::Vec2::angled(i as f32 * std::f32::consts::TAU / 64.)).collect()
+        };
+        assert!(path_handle_sides(&circle(400.), true).iter().all(|side| *side == Some(HANDLE_SIDE)));
+        assert!(path_handle_sides(&circle(100.), true).iter().all(|side| side.is_some_and(|side| (4.0..6.0).contains(&side))));
+        assert!(path_handle_sides(&circle(30.), true).iter().all(Option::is_none));
+        let open = path_handle_sides(&circle(30.), false);
+        assert_eq!((open[0], open[1], open[63]), (Some(HANDLE_SIDE), None, Some(HANDLE_SIDE)));
+        let chamfered = [egui::pos2(0., 0.), egui::pos2(100., 0.), egui::pos2(102., 2.), egui::pos2(102., 100.), egui::pos2(0., 100.)];
+        assert!(path_handle_sides(&chamfered, true).iter().all(|side| *side == Some(HANDLE_SIDE)));
     }
 }

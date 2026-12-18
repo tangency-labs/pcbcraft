@@ -89,6 +89,12 @@ impl Filters {
         Some(format!("Selection filters exclude {}", names.join(", ")))
     }
 
+    /// The board categories as [`PcbApp::set_selection_filters`] takes them.
+    pub(super) fn board_params(self) -> Value {
+        let rows = self.rows(Workspace::Board).into_iter().filter(|row| row.enabled);
+        Value::Object(rows.map(|row| (row.key.to_owned(), Value::Bool(row.checked))).collect())
+    }
+
     /// Local/global annotations follow Labels; native power instances follow Symbols normally.
     pub(super) fn allows_net_label(self, _style: pcbcraft_engine::net_labels::Style) -> bool {
         self.labels

@@ -190,8 +190,12 @@ impl BoardView<'_> {
     }
 
     /// Drain the same calculation synchronously for explicit headless checking/refill. UI
-    /// owners schedule FillJob instead of calling this from layout or paint.
-    pub(crate) fn fill_for_check(self) -> Result<Arc<Fill>, String> {
+    /// owners schedule FillJob instead of calling this from layout or paint. A completed fill is
+    /// reused, and the result stays readable through [`Self::filled_zones`].
+    ///
+    /// # Errors
+    /// Returns why the fill failed, that pours were removed, or that the fill changed meanwhile.
+    pub fn fill_for_check(self) -> Result<Arc<Fill>, String> {
         self.fill_reporting(&mut |_| {})
     }
 
@@ -280,7 +284,14 @@ impl Session {
             Observation::Pending => (serde_json::json!({"state":"pending"}), None),
             Observation::Failed { message, .. } => (serde_json::json!({"state":"unavailable","message":message}), None),
             Observation::Ready { fill, .. } => {
-                let zones = fill.zones.iter().map(|z| zone_report(z, view.zones().iter().find(|authored| authored.id == z.id))).collect::<Vec<_>>();
+                let zones = fill
+                    .zones
+                    .iter()
+                    .map(|z| {
+                        let authored = view.zones().iter().find(|authored| authored.id == z.id);
+                        zone_report(z, authored.map(|zone| project.effective_zone_options(zone).unwrap_or_else(|_| zone.options.clone())).as_ref())
+                    })
+                    .collect::<Vec<_>>();
                 let report = serde_json::json!({"state":"ready","zones":zones,"problems":fill.problems});
                 (report, Some(fill))
             }
@@ -416,12 +427,13 @@ impl FillJob {
 }
 
 /// One zone's row of a ready fill report: retained island count and removals, plus a
-/// `warnings` list of `{reason, message}` for valid but probably unintended settings of the
-/// authored zone. The list is omitted when empty, so zones without advice report as before.
-fn zone_report(fill: &ZoneFill, authored: Option<&super::super::zones::Zone>) -> serde_json::Value {
+/// `warnings` list of `{reason, message}` for valid but probably unintended settings. `options`
+/// are the authored zone's settings with net-class thermal intent applied, as the fill used them.
+/// The list is omitted when empty, so zones without advice report as before.
+fn zone_report(fill: &ZoneFill, options: Option<&super::super::zones::Options>) -> serde_json::Value {
     let mut row = serde_json::json!({"id":fill.id,"net":fill.net,"layer":fill.layer,"islands":fill.islands.len(),"dropped":fill.dropped,"removed":fill.removed});
-    let warnings: Vec<_> = authored
-        .map(|zone| zone.options.warnings())
+    let warnings: Vec<_> = options
+        .map(|options| options.warnings())
         .unwrap_or_default()
         .into_iter()
         .map(|warning| serde_json::json!({"reason":warning,"message":warning.message()}))

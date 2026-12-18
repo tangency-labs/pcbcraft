@@ -192,6 +192,11 @@ fn form(ui: &mut Ui, draft: &mut Draft, idle: bool) -> bool {
         ui.label(shell::dim("Plated and any non-plated holes"));
     });
     ui.horizontal_wrapped(|ui| {
+        changed |=
+            controls::named_checkbox(ui, &mut draft.content.test_netlist, "IPC-D-356A test netlist", format!("{scope}:test_netlist")).changed();
+        ui.label(shell::dim("Nets and positions for the bare-board test"));
+    });
+    ui.horizontal_wrapped(|ui| {
         changed |= controls::checkbox(ui, &mut draft.content.assembly_layers, "Gerber X3 assembly layers").changed();
         ui.label(shell::dim("Component outlines and pin flashes, one file per populated side"));
     });
@@ -390,6 +395,7 @@ impl PcbApp {
             drill: true,
             assembly_layers: false,
             panel: None,
+            test_netlist: false,
             origin: None,
             assembly_profile: None,
         };
