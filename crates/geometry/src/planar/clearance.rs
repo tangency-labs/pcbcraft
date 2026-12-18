@@ -122,6 +122,22 @@ impl Regions {
         })
     }
 
+    /// Distance to the last boundary contact along a ray, including tangencies and
+    /// collinear edges. A miss or a zero direction has no contact.
+    pub fn last_ray_contact_nm(&self, origin_nm: [f64; 2], direction: [i64; 2]) -> Result<Option<f64>> {
+        let origin = fractional_point_mm(origin_nm)?;
+        let delta = fractional_point_mm(direction.map(|v| v as f64))?;
+        if direction == [0, 0] || self.is_empty() {
+            return Ok(None);
+        }
+        guard("planar ray contact", || {
+            let unit = delta / norm(delta);
+            let mut cuts = Vec::new();
+            line_contacts(self.boundary_edges()?, origin, unit, &mut cuts);
+            Ok(cuts.into_iter().filter(|&t| t >= 0.0).max_by(f64::total_cmp).map(|t| t * NM_PER_MM as f64))
+        })
+    }
+
     /// Whether the open segment meets the strict interior of this material.
     /// A zero-length segment has no interior.
     pub fn segment_penetrates(&self, a_nm: [f64; 2], b_nm: [f64; 2]) -> Result<bool> {
@@ -136,21 +152,7 @@ impl Regions {
             let length = norm(delta);
             let unit = delta / length;
             let mut cuts = vec![0.0, length];
-            for &edge in edges {
-                match edge {
-                    BoundaryEdge::Line(c, d) => {
-                        if let Some(t) = line_intersection_distance(a, unit, c, d) {
-                            cuts.push(t);
-                        } else if cross(unit, c - a) == 0.0 && cross(unit, d - a) == 0.0 {
-                            cuts.extend([dot(unit, c - a), dot(unit, d - a)]);
-                        }
-                    }
-                    BoundaryEdge::Arc(arc) => {
-                        let offset = arc.center - a;
-                        cuts.extend(line_arc_contacts(unit, dot(offset, unit), cross(unit, offset), arc, 0.0).into_iter().flatten());
-                    }
-                }
-            }
+            line_contacts(edges, a, unit, &mut cuts);
             cuts.retain(|t| (0.0..=length).contains(t));
             cuts.sort_unstable_by(f64::total_cmp);
             Ok(cuts.windows(2).any(|pair| {
@@ -452,6 +454,25 @@ fn edge_gap(left: BoundaryEdge, right: BoundaryEdge, tolerance: f64) -> f64 {
             line_arc_gap(a, b, arc, tolerance).min(endpoint_gap)
         }
         (BoundaryEdge::Arc(a), BoundaryEdge::Arc(b)) => arc_arc_gap(a, b, tolerance).min(endpoint_gap),
+    }
+}
+
+/// Append signed distances along a supporting line to each boundary intersection.
+fn line_contacts(edges: &[BoundaryEdge], a: Vec2, unit: Vec2, cuts: &mut Vec<f64>) {
+    for &edge in edges {
+        match edge {
+            BoundaryEdge::Line(c, d) => {
+                if let Some(t) = line_intersection_distance(a, unit, c, d) {
+                    cuts.push(t);
+                } else if cross(unit, c - a) == 0.0 && cross(unit, d - a) == 0.0 {
+                    cuts.extend([dot(unit, c - a), dot(unit, d - a)]);
+                }
+            }
+            BoundaryEdge::Arc(arc) => {
+                let offset = arc.center - a;
+                cuts.extend(line_arc_contacts(unit, dot(offset, unit), cross(unit, offset), arc, 0.0).into_iter().flatten());
+            }
+        }
     }
 }
 

@@ -164,7 +164,9 @@ impl Planner<'_> {
             let mut minimum_reach = f64::INFINITY;
             for &direction in &candidate_dirs {
                 let unit = unit(direction);
-                let pad_extent = copper_exit(&pad_contour, center, direction);
+                let Ok(pad_extent) = copper_exit(&pad_contour, center, direction) else {
+                    return refuse("geometry", format!("cannot measure the copper boundary of {name}"));
+                };
                 let array_extent = ray_exit(fp_bounds, center, unit);
                 let required = array_extent - pad_extent;
                 minimum_reach = minimum_reach.min(required);
@@ -382,8 +384,29 @@ fn escape_pads_measures_the_crossed_edge_and_actual_travel() {
     let circle = Contour::capsule(origin, origin, 250_000.);
     let square = Contour::quadrilateral([(-1, -1), (1, -1), (1, 1), (-1, 1)].map(|(x, y)| Point { x_nm: x * 250_000, y_nm: y * 250_000 }));
     let array = ray_exit([-1e6, -1e6, 1e6, 1e6], origin, diagonal);
-    assert_eq!((array - copper_exit(&circle, origin, [1, 1])).round(), 1_164_214.);
-    assert_eq!((array - copper_exit(&square, origin, [1, 1])).round(), 1_060_660.);
+    assert_eq!((array - copper_exit(&circle, origin, [1, 1]).unwrap()).round(), 1_164_214.);
+    assert_eq!((array - copper_exit(&square, origin, [1, 1]).unwrap()).round(), 1_060_660.);
+}
+
+/// A 100 µm reach covers the diagonal chamfer, but the box corner isn't copper.
+#[test]
+fn escape_pads_measures_resolved_material_on_cardinal_and_diagonal_rays() {
+    use pcbcraft_geometry::planar::Regions;
+    let origin = Point { x_nm: 0, y_nm: 0 };
+    let material = Regions::chamfered_rectangle([500_000; 2], 0, 200_000, [true; 4]).unwrap();
+    let land = Contour::from_regions(material.into(), origin);
+    for (direction, expected) in [([1, 0], 0.), ([1, 1], 70_711.)] {
+        let required = ray_exit(land.bounds(), origin, unit(direction)) - copper_exit(&land, origin, direction).unwrap();
+        assert_eq!(required.round(), expected);
+        assert!(required < 100_000.);
+    }
+    let trapezoid = Regions::trapezoid([500_000; 2], [0, 100_000]).unwrap();
+    let tapered = Contour::from_regions(trapezoid.into(), origin);
+    assert_eq!(copper_exit(&tapered, origin, [1, 0]).unwrap().round(), 250_000.);
+    let islands = Regions::union_all(&[Regions::circle([0, 0], 100_000).unwrap(), Regions::circle([200_000, 0], 100_000).unwrap()]).unwrap();
+    let compound = Contour::from_regions(islands.into(), origin);
+    assert_eq!(copper_exit(&compound, origin, [1, 0]).unwrap().round(), 250_000.);
+    assert_eq!(copper_exit(&compound, Point { x_nm: 0, y_nm: 100_000 }, [1, 0]).unwrap(), 0.);
 }
 
 /// Project a candidate onto the same grid as plane fan-out.
@@ -393,11 +416,17 @@ fn offset(origin: Point, unit: [f64; 2], distance: f64) -> Point {
 
 /// Extend an unsnapped cardinal or diagonal ray past the land and use its last copper
 /// contact. A ray missing an offset land gets no credit toward the reach limit.
-fn copper_exit(contour: &Contour, center: Point, [dx, dy]: [i64; 2]) -> f64 {
+fn copper_exit(contour: &Contour, center: Point, [dx, dy]: [i64; 2]) -> Result<f64, pcbcraft_geometry::GeometryError> {
+    if let Some(material) = contour.resolved_regions() {
+        let origin = [center.x_nm as f64, center.y_nm as f64];
+        return Ok(material.last_ray_contact_nm(origin, [dx, dy])?.unwrap_or(0.));
+    }
     let [left, top, right, bottom] = contour.bounds();
-    let span = (right - left).max(bottom - top).ceil() as i64 + 1;
+    let x = center.x_nm as f64;
+    let y = center.y_nm as f64;
+    let span = (right.max(x) - left.min(x)).max(bottom.max(y) - top.min(y)).ceil() as i64 + 1;
     let end = Point { x_nm: center.x_nm + dx * span, y_nm: center.y_nm + dy * span };
-    contour.track_proximity([center, end], 0.).map_or(0., |(_, t)| t * span as f64 * (dx as f64).hypot(dy as f64))
+    Ok(contour.track_proximity([center, end], 0.).map_or(0., |(_, t)| t * span as f64 * (dx as f64).hypot(dy as f64)))
 }
 
 /// Distance to the first side crossed by a ray starting inside the bounds.
