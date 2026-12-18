@@ -1065,7 +1065,8 @@ impl ParamKind {
             Self::SilkscreenSettings => json!({"type":"object","properties": {
                 "text_height_nm":{"type":"integer","minimum":1,"maximum":10_000_000},
                 "stroke_width_nm":{"type":"integer","minimum":1,"maximum":5_000_000},
-                "pad_clearance_nm":{"type":"integer","minimum":0,"maximum":10_000_000}
+                "pad_clearance_nm":{"type":"integer","minimum":0,"maximum":10_000_000},
+                "text_readability":{"type":"string","enum":["off","bottom_or_right","bottom_or_left"],"default":"off"}
             },"required":["text_height_nm","stroke_width_nm","pad_clearance_nm"],"additionalProperties":false}),
             Self::BoardId | Self::SheetId | Self::NetId => json!({"type":"string", "format":"uuid"}),
             Self::NetTarget => {

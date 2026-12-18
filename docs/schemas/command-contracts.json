@@ -12564,6 +12564,15 @@
                 "maximum": 10000000,
                 "minimum": 1,
                 "type": "integer"
+              },
+              "text_readability": {
+                "default": "off",
+                "enum": [
+                  "off",
+                  "bottom_or_right",
+                  "bottom_or_left"
+                ],
+                "type": "string"
               }
             },
             "required": [
@@ -15447,6 +15456,15 @@
                 "maximum": 10000000,
                 "minimum": 1,
                 "type": "integer"
+              },
+              "text_readability": {
+                "default": "off",
+                "enum": [
+                  "off",
+                  "bottom_or_right",
+                  "bottom_or_left"
+                ],
+                "type": "string"
               }
             },
             "required": [
@@ -18108,6 +18126,15 @@
                 "maximum": 10000000,
                 "minimum": 1,
                 "type": "integer"
+              },
+              "text_readability": {
+                "default": "off",
+                "enum": [
+                  "off",
+                  "bottom_or_right",
+                  "bottom_or_left"
+                ],
+                "type": "string"
               }
             },
             "required": [
@@ -27006,6 +27033,15 @@
                 "maximum": 10000000,
                 "minimum": 1,
                 "type": "integer"
+              },
+              "text_readability": {
+                "default": "off",
+                "enum": [
+                  "off",
+                  "bottom_or_right",
+                  "bottom_or_left"
+                ],
+                "type": "string"
               }
             },
             "required": [
@@ -28105,6 +28141,15 @@
                 "maximum": 10000000,
                 "minimum": 1,
                 "type": "integer"
+              },
+              "text_readability": {
+                "default": "off",
+                "enum": [
+                  "off",
+                  "bottom_or_right",
+                  "bottom_or_left"
+                ],
+                "type": "string"
               }
             },
             "required": [
@@ -30074,7 +30119,7 @@
                     "label": {
                       "maxLength": 256,
                       "minLength": 1,
-                      "pattern": "^[^\\s﻿\\x00-\\x1f\\x7f-\\x9f](?:[^\\x00-\\x1f\\x7f-\\x9f]*[^\\s﻿\\x00-\\x1f\\x7f-\\x9f])?(?![\\s\\S])",
+                      "pattern": "^[^\\s\ufeff\\x00-\\x1f\\x7f-\\x9f](?:[^\\x00-\\x1f\\x7f-\\x9f]*[^\\s\ufeff\\x00-\\x1f\\x7f-\\x9f])?(?![\\s\\S])",
                       "type": "string"
                     }
                   },
