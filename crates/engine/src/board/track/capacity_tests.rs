@@ -9,10 +9,13 @@ use crate::{
         track::tests::{copper_layers, routed_fixture, view},
     },
     edits::{CommittedEdit, EditObserver},
-    persistence::{MAX_DOCUMENT_BYTES, decode_documents, encode_documents},
+    persistence::{MAX_ARCHIVE_BYTES, MAX_DOCUMENT_BYTES, MAX_DOCUMENTS_BYTES, decode_documents, decode_packed, encode_documents, encode_packed},
 };
 use serde_json::json;
-use std::sync::{Arc, Mutex};
+use std::{
+    sync::{Arc, Mutex},
+    time::Instant,
+};
 
 const MM: i64 = 1_000_000;
 
@@ -55,7 +58,7 @@ fn crowded(tracks: usize) -> (Vec<Land>, Vec<Track>, Vec<Via>, [Uuid; 2]) {
                 role_membership: None,
                 plated_slot: None,
                 group: 0,
-                asymmetric_drill: None,
+                round_drill: None,
                 center: at(x + 400_000, y + 400_000),
                 shape: if k % 4 == 0 { PadShape::Circle } else { PadShape::Rectangle },
                 analytic: None,
@@ -81,8 +84,10 @@ fn crowded(tracks: usize) -> (Vec<Land>, Vec<Track>, Vec<Via>, [Uuid; 2]) {
         .map(|k| Via {
             test_points: Default::default(),
             id: Uuid::from_u128(100_000 + k as u128),
+            stitch_group: None,
             locked: false,
             net_assignment: None,
+            protection: None,
             at: at((k as i64 * 3_300_000) % (20 * MM), (k as i64 * 7 % 20) * MM + 500_000),
             diameter_nm: 600_000,
             drill_nm: 300_000,
@@ -133,7 +138,7 @@ fn crossing(items: usize) -> (Vec<Land>, Vec<Track>, Vec<Via>) {
             role_membership: None,
             plated_slot: None,
             group: 0,
-            asymmetric_drill: None,
+            round_drill: None,
             center: at(x + 400_000, y + 400_000),
             shape: PadShape::Rectangle,
             analytic: None,
@@ -204,8 +209,10 @@ fn board_validation_names_the_track_and_via_limits() {
     let via = |k: usize| Via {
         test_points: Default::default(),
         id: Uuid::from_u128(1 << 64 | k as u128),
+        stitch_group: None,
         locked: false,
         net_assignment: None,
+        protection: None,
         at: at(0, k as i64 * MM),
         diameter_nm: 600_000,
         drill_nm: 300_000,
@@ -342,16 +349,93 @@ fn small_board_cut_routes_publish_once_and_undo() {
     }
 }
 
-/// A two-layer board filled to both limits through route, copy and paste refuses one more of
-/// either. Full-selection copy and both cut routes refuse the text size without an edit; plain
-/// delete still takes one Undo. The board fits the document limit, reloads identically and checks clean.
+/// Add 4,096 original four-pad packages through library/placement/board clipboard commands.
+/// Physical and schematic copies use separate explicit anchors in a 64 by 64 grid.
+fn add_envelope_footprints(s: &mut Session) {
+    let terminals: Vec<_> = (1..=4).map(|n| json!({"id":n.to_string(),"electrical_type":"passive"})).collect();
+    let pins: Vec<_> = (0..4).map(|i| json!({"terminal":(i+1).to_string(),"at_nm":[(i%2*2-1)*1_270_000,(i/2*2-1)*1_270_000]})).collect();
+    let symbol = json!({"format":"pcbcraft-symbol/1","id":"quad","revision":1,"name":"Four terminal fixture","reference_prefix":"U","default_value":"QUAD",
+        "terminals":terminals,"units":[{"id":"main","drawing":[],"pins":pins}]});
+    let pads: Vec<_> = (0..4)
+        .map(|i| {
+            json!({"number":(i+1).to_string(),"center":{"x_nm":(i%2*2-1)*500_000,"y_nm":(i/2*2-1)*500_000},
+        "width_nm":400_000,"height_nm":400_000,"rotation":0,"shape":"circle","copper":"component_side"})
+        })
+        .collect();
+    let footprint = json!({"format":"pcbcraft-footprint/1","library":"capacity","id":"quad","revision":1,"name":"Four pad fixture","license":"MIT OR Apache-2.0",
+        "source":{"kind":"original","reference":"PCBcraft capacity fixture","locator":"Synthetic four-pad square"},"pads":pads,
+        "graphics":[{"purpose":"courtyard","center":{"x_nm":0,"y_nm":0},"width_nm":2*MM,"height_nm":2*MM,"rotation":0}]});
+    let documents = json!({
+        "library.json":json!({"format":"pcbcraft-library/1","id":"capacity","name":"Capacity fixtures","license":"MIT OR Apache-2.0"}).to_string(),
+        "symbols/quad.json":symbol.to_string(),"footprints/quad.json":footprint.to_string()
+    });
+    let loaded = s.execute(crate::library::sources::LOAD, &json!({"source":"capacity","documents":documents})).unwrap();
+    assert_eq!(loaded.as_array().unwrap().iter().find(|source| source["source"] == "capacity").unwrap()["problems"], json!([]));
+    let definition = s.libraries.symbol("capacity", "quad", 1).unwrap();
+    let digest = crate::library::sources::symbol_digest(&definition).unwrap();
+    s.apply(
+        crate::PLACE_SYMBOL,
+        &json!({"library":"capacity","definition":"quad","definition_revision":1,"definition_digest":digest,
+        "x_nm":-400*MM,"y_nm":-300*MM,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let component = s.project().unwrap().symbols()[0].component_id();
+    s.apply(
+        crate::ASSIGN_FOOTPRINT,
+        &json!({"component":component,"library":"capacity","definition":"quad","definition_revision":1,
+        "mapping":{"1":"1","2":"2","3":"3","4":"4"},"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    s.apply(crate::INITIALIZE_UPDATE_BASELINE, &json!({"expected_revision":s.revision()})).unwrap();
+    s.apply(crate::PLACE_ASSIGNED_FOOTPRINT, &json!({"component":component,"x_nm":10*MM,"y_nm":200*MM,"expected_revision":s.revision()})).unwrap();
+    for step in 0..12 {
+        let footprints: Vec<_> = view(s).footprints().map(|footprint| footprint.id).collect();
+        let copied = s.execute(crate::board::clipboard::COPY, &json!({"items":{"footprints":footprints},"expected_revision":s.revision()})).unwrap();
+        let text = copied["clipboard"].as_str().unwrap();
+        let fragment = crate::board::clipboard::BoardFragment::from_text(text).unwrap();
+        let anchor = fragment.anchor();
+        let (columns, rows) = if step < 6 { (1_i64 << step, 0) } else { (0, 1_i64 << (step - 6)) };
+        let sheet = s.project().unwrap().sheet_target().id();
+        let destinations: std::collections::BTreeMap<_, _> = fragment
+            .circuits()
+            .iter()
+            .map(|circuit| {
+                let origin = circuit.anchor();
+                (
+                    circuit.source_sheet,
+                    crate::board::clipboard::SchematicDestination {
+                        sheet,
+                        at: Point {
+                            x_nm: origin.x_nm + columns * 10 * crate::schematic::GRID_NM,
+                            y_nm: origin.y_nm + rows * 8 * crate::schematic::GRID_NM,
+                        },
+                    },
+                )
+            })
+            .collect();
+        s.apply(
+            crate::board::clipboard::PASTE,
+            &json!({"text":text,"x_nm":anchor.x_nm+columns*3*MM,"y_nm":anchor.y_nm+rows*3*MM,
+            "schematic_targets":destinations,"expected_revision":s.revision()}),
+        )
+        .unwrap();
+    }
+    let board = view(s);
+    assert_eq!(board.footprints().count(), 4096);
+    assert_eq!(board.footprints().map(|footprint| footprint.pads.len()).sum::<usize>(), 16_384);
+}
+
+/// Fill a 64-layer board with 4,096 four-pad footprints and the full track/via limits.
+/// Keep the existing edit and clipboard refusal checks, verify the board reloads identically
+/// through the split and packed readers, and check the reloaded board for DRC findings.
 #[test]
 fn board_at_the_track_and_via_limits_saves_reloads_and_checks_clean() {
     let mut s = Session::default();
     s.apply("project.new", &json!({"name":"Capacity","create_board":true})).unwrap();
-    s.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":s.revision()})).unwrap();
+    s.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":64,"expected_revision":s.revision()})).unwrap();
+    add_envelope_footprints(&mut s);
     let outline = view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
-    let (right, top) = (10 * MM + 8 * COLUMNS * MM + 5 * MM, 10 * MM + 2 * 70 * MM + 5 * MM);
+    let (right, top) = (10 * MM + 8 * COLUMNS * MM + 5 * MM, 400 * MM);
     s.apply(
         ADD_DRAWING,
         &json!({"layer":outline,"points":[at(5 * MM, 5 * MM),at(right, 5 * MM),at(right, top),at(5 * MM, top)],"closed":true,"expected_revision":s.revision()}),
@@ -430,16 +514,48 @@ fn board_at_the_track_and_via_limits_saves_reloads_and_checks_clean() {
     let board = &s.project().unwrap().board;
     assert_eq!((board.tracks.len(), board.vias.len()), (MAX_TRACKS, MAX_VIAS));
 
+    let encode_docs_start = Instant::now();
     let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+    let encode_docs_ms = encode_docs_start.elapsed().as_millis();
     let largest = saved.values().map(Vec::len).max().unwrap();
-    assert!(largest <= MAX_DOCUMENT_BYTES, "{largest} bytes");
+    let total = saved.values().map(Vec::len).sum::<usize>();
+    let encode_packed_start = Instant::now();
+    let packed = encode_packed(s.snapshot().unwrap()).unwrap();
+    let encode_packed_ms = encode_packed_start.elapsed().as_millis();
+    let (largest_path, _) = saved.iter().max_by_key(|(_, bytes)| bytes.len()).unwrap();
+    assert_eq!(
+        largest.div_ceil(1024 * 1024) * 1024 * 1024,
+        MAX_DOCUMENT_BYTES,
+        "the envelope sets the smallest whole-MiB budget: largest={largest} ({largest_path}), documents={total}, archive={}",
+        packed.len(),
+    );
+    assert!(total <= MAX_DOCUMENTS_BYTES, "{total} bytes");
+    assert!(packed.len() <= MAX_ARCHIVE_BYTES, "{} bytes", packed.len());
+    let decode_packed_start = Instant::now();
+    let packed_reopened = decode_packed(&packed).unwrap().project;
+    let decode_packed_ms = decode_packed_start.elapsed().as_millis();
+    assert_eq!(encode_documents(packed_reopened.clone()).unwrap(), saved);
+    assert_eq!(encode_packed(packed_reopened).unwrap(), packed, "canonical packed export is byte-identical after reopen");
+    let decode_docs_start = Instant::now();
     let reopened = decode_documents(&saved).unwrap();
-    assert_eq!(encode_documents(reopened.clone()).unwrap(), saved, "saving a reopened board changes nothing");
+    let decode_docs_ms = decode_docs_start.elapsed().as_millis();
+    let board = reopened.board_view(reopened.board_target().unwrap()).unwrap();
+    assert_eq!(board.footprints().count(), 4096);
+    assert_eq!(board.footprints().map(|footprint| footprint.pads.len()).sum::<usize>(), 16_384);
+    assert_eq!(board.layers().iter().filter(|layer| layer.purpose == LayerPurpose::Copper).count(), 64);
+    assert_eq!((board.tracks().len(), board.vias().len()), (MAX_TRACKS, MAX_VIAS));
+    assert_eq!(encode_documents(reopened.clone()).unwrap(), saved, "re-encoding reopened documents changes nothing");
 
     let mut loaded = Session::default();
     loaded.open_snapshot(reopened);
+    let check_design_start = Instant::now();
     let result = loaded.execute(CHECK_DESIGN, &json!({})).unwrap();
+    let check_design_ms = check_design_start.elapsed().as_millis();
     assert_eq!(result["design_check"]["total"], 0, "{:#}", result["design_check"]["counts"]);
+    println!(
+        "board_envelope_18mib layers=64 footprints=4096 pads=16384 tracks={MAX_TRACKS} vias={MAX_VIAS} largest_path={largest_path} largest_bytes={largest} total_bytes={total} archive_bytes={} encode_docs_ms={encode_docs_ms} encode_packed_ms={encode_packed_ms} decode_packed_ms={decode_packed_ms} decode_docs_ms={decode_docs_ms} check_design_ms={check_design_ms}",
+        packed.len(),
+    );
 }
 
 /// A real class and assigned via activate source-contact defaults. The far-away synthetic copper
@@ -469,11 +585,13 @@ fn classified_capacity_board(track_count: usize) -> (Project, Value, Point, [Uui
     board.vias.extend((0..MAX_VIAS - 1).map(|i| Via {
         test_points: Default::default(),
         id: Uuid::from_u128((MAX_TRACKS + i + 1) as u128),
+        stitch_group: None,
         locked: false,
         at: sparse_point(i, -500),
         diameter_nm: DEFAULT_VIA_DIAMETER_NM,
         drill_nm: DEFAULT_VIA_DRILL_NM,
         net_assignment: None,
+        protection: None,
     }));
     board.vias.sort_by_key(|via| via.id);
     (project, target, source, [front, back])
@@ -534,14 +652,26 @@ fn board_document_budget_refuses_addition_locking_and_via_assignment_atomically(
     let sample = &project.board.tracks[0];
     let locked = Track { locked: true, ..sample.clone() };
     let lock_growth = serde_json::to_vec(&locked).unwrap().len() - serde_json::to_vec(sample).unwrap().len();
-    let locks = (MAX_DOCUMENT_BYTES - bytes - 32) / lock_growth;
     let board = Arc::make_mut(&mut project.board);
-    assert!(locks + 8 < board.tracks.len());
+    // Fill most of the remaining bytes with valid via intent, then use the smaller lock
+    // records to approach the exact limit. Keep eight unlocked tracks and eight automatic vias.
+    let assignment = board.vias.iter().find_map(|via| via.net_assignment).unwrap();
+    let sample = board.vias.iter().find(|via| via.net_assignment.is_none()).unwrap();
+    let assigned = Via { net_assignment: Some(assignment), ..sample.clone() };
+    let assignment_growth = serde_json::to_vec(&assigned).unwrap().len() - serde_json::to_vec(sample).unwrap().len();
+    let room = MAX_DOCUMENT_BYTES - bytes - 32;
+    let assignments = room.saturating_sub((board.tracks.len() - 8) * lock_growth).div_ceil(assignment_growth);
+    let unassigned = board.vias.iter().filter(|via| via.net_assignment.is_none()).count();
+    assert!(assignments + 8 <= unassigned);
+    for via in board.vias.iter_mut().filter(|via| via.net_assignment.is_none()).take(assignments) {
+        via.net_assignment = Some(assignment);
+    }
+    let locks = (room - assignments * assignment_growth) / lock_growth;
     for track in &mut board.tracks[..locks] {
         track.locked = true;
     }
     let saved = encode_documents(Arc::new(project)).unwrap();
-    assert_eq!(saved[&path].len(), bytes + locks * lock_growth);
+    assert_eq!(saved[&path].len(), bytes + assignments * assignment_growth + locks * lock_growth);
     assert!((32..32 + lock_growth).contains(&(MAX_DOCUMENT_BYTES - saved[&path].len())));
     let mut s = Session::default();
     s.open_snapshot(decode_documents(&saved).unwrap());
@@ -552,7 +682,7 @@ fn board_document_budget_refuses_addition_locking_and_via_assignment_atomically(
     s.apply(SET_COPPER_LOCKED, &json!({"board":board,"tracks":[track_ids[0]],"locked":true,"expected_revision":s.revision()})).unwrap();
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap()[&path].len(), saved[&path].len() + lock_growth);
     s.apply("edit.undo", &Value::Null).unwrap();
-    let byte_limit = "board document exceeds the 16 MiB limit".to_owned();
+    let byte_limit = format!("board document exceeds the {} MiB limit", MAX_DOCUMENT_BYTES >> 20);
     check_atomic_refusals(
         &mut s,
         &[
@@ -575,21 +705,194 @@ fn board_document_budget_refuses_addition_locking_and_via_assignment_atomically(
 /// A pad mark must fit before publication even when the board has no routed copper.
 #[test]
 fn board_document_budget_refuses_pad_mark_on_unrouted_board_atomically() {
-    let mut s = routed_fixture();
+    use crate::board::{
+        test_points::{Flags, Record, Sides},
+        update::{DISPLAY_FORMAT, MAX_BASELINE_BYTES, NetState, TerminalKey},
+    };
+
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"name":"Pad mark budget","create_board":true})).unwrap();
+    s.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":s.revision()})).unwrap();
+    add_envelope_footprints(&mut s);
     let mut project = s.project().unwrap().clone();
     let path = project.board_document_path().unwrap();
     assert!(project.board.tracks.is_empty() && project.board.vias.is_empty() && project.board.arcs.is_empty());
-    let bytes = encode_documents(Arc::new(project.clone())).unwrap()[&path].len();
-    let pad = view(&s).footprints().next().unwrap().id;
+    let pad_id = project.board.footprints()[0].id;
+    let pad = format!("footprint-{pad_id}");
     let board = project.board_target().unwrap().board;
 
-    // Fill the document with bounded historical labels, not route geometry. Two accepted
-    // multi-terminal nets share the load so neither exceeds its per-net label limit.
+    // Pad marks on the other terminals consume board bytes without adding routed copper
+    // or running the accepted baseline past its separate 16 MiB cap.
+    let flags = Flags { assembly: Some(Sides::Bottom), fabrication: Some(Sides::Bottom) };
+    let marks = project
+        .board
+        .footprints()
+        .iter()
+        .flat_map(|footprint| {
+            (1..=4)
+                .filter(move |&number| (footprint.id, number) != (pad_id, 1))
+                .map(move |number| Record::pad(footprint.id, number.to_string(), flags))
+        })
+        .collect();
+    let data = Arc::make_mut(&mut project.board);
+    data.install_test_points(marks).unwrap();
+    let baseline = Arc::make_mut(data.baseline.as_mut().unwrap());
+    assert!(baseline.nets.is_empty());
+    baseline.format = DISPLAY_FORMAT.into();
+    for (i, components) in baseline.components.keys().copied().take(4).collect::<Vec<_>>().as_chunks::<2>().0.iter().enumerate() {
+        let terminals = components.iter().map(|&component| TerminalKey { component, terminal: "1".into() }).collect();
+        baseline.nets.push(NetState { display_name: Some(format!("Budget {i}")), terminals, names: Vec::new(), origin: None });
+    }
+    let baseline_bytes = baseline.encode().unwrap().len();
+    let bytes = encode_documents(Arc::new(project.clone())).unwrap()[&path].len();
     let baseline = Arc::make_mut(Arc::make_mut(&mut project.board).baseline.as_mut().unwrap());
+    let suffix = "🟦".repeat(185);
+    let mut remaining = MAX_DOCUMENT_BYTES.checked_sub(bytes + 32).unwrap();
+    assert!(baseline_bytes + remaining <= MAX_BASELINE_BYTES);
+    for i in 0.. {
+        let net = &mut baseline.nets[i % 2];
+        let name = format!("budget-{i:05}-{suffix}");
+        let framing = if net.names.is_empty() { 2 } else { 3 }; // quotes and optional comma
+        if remaining < name.len() + framing {
+            if remaining >= 4 {
+                let len = remaining - framing - 1;
+                net.names.push(format!("z{}{}", "🟦".repeat(len / 4), "x".repeat(len % 4)));
+            } else {
+                net.names.last_mut().unwrap().push_str(&"x".repeat(remaining));
+            }
+            break;
+        }
+        remaining -= name.len() + framing;
+        net.names.push(name);
+    }
+    let saved = encode_documents(Arc::new(project)).unwrap();
+    assert_eq!(MAX_DOCUMENT_BYTES - saved[&path].len(), 32);
+    s.open_snapshot(decode_documents(&saved).unwrap());
+    check_atomic_refusals(
+        &mut s,
+        &[(
+            crate::board::test_points::SET_TEST_POINT,
+            json!({"board":board,"target":{"kind":"pad","footprint":pad,"pad":"1"},"purpose":"assembly","sides":"top"}),
+            format!("board document exceeds the {} MiB limit", MAX_DOCUMENT_BYTES >> 20),
+        )],
+    );
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), saved);
+}
+
+/// Add `footprints` far-away board-only 1,024-pad footprints with pad marks so unrouted
+/// capacity tests can reach the 18 MiB board document limit without pushing the embedded
+/// accepted baseline past its separate 16 MiB cap or adding routed tracks or vias.
+pub(crate) fn add_unrouted_board_padding(project: &mut Project, footprints: usize) {
+    use crate::board::{
+        Footprint,
+        definition::{CURRENT_FORMAT, CopperBinding, FootprintDefinition, MAX_PADS, PadShape, RectPad, Source},
+        test_points::{Flags, Sides},
+    };
+    use std::collections::BTreeMap;
+
+    let pads: Vec<RectPad> = (0..MAX_PADS)
+        .map(|i| RectPad {
+            number: (i + 1).to_string(),
+            center: Point { x_nm: (i % 32) as i64 * MM, y_nm: (i / 32) as i64 * MM },
+            width_nm: 400_000,
+            height_nm: 400_000,
+            rotation: 0,
+            shape: PadShape::Rectangle,
+            copper: CopperBinding::ComponentSide,
+            corner_radius_nm: 0,
+            drill_nm: None,
+            plated_slot: None,
+            machining: Vec::new(),
+            opposite_copper: None,
+            pad_stack: None,
+            process: None,
+            finished_hole: None,
+        })
+        .collect();
+    let definition = Arc::new(FootprintDefinition {
+        format: CURRENT_FORMAT.into(),
+        library: "capacity".into(),
+        id: "pad-grid".into(),
+        revision: 1,
+        name: "Capacity 1024-pad grid".into(),
+        license: "CC0-1.0".into(),
+        source: Source { kind: "original".into(), reference: "PCBcraft capacity fixture".into(), locator: "Synthetic 1024-pad grid".into() },
+        pads,
+        non_plated_holes: Vec::new(),
+        mechanical_slots: Vec::new(),
+        user_layers: Vec::new(),
+        layer_artwork: Vec::new(),
+        fields: Vec::new(),
+        process: None,
+        outline_cutouts: Vec::new(),
+        outline_segments: Vec::new(),
+        net_ties: Vec::new(),
+        jumper_groups: Vec::new(),
+        rule_areas: Vec::new(),
+        assets: Vec::new(),
+        imported_body_models: Vec::new(),
+        reference_images: Vec::new(),
+        graphics: Vec::new(),
+        artwork: Vec::new(),
+        silkscreen: Vec::new(),
+        reference: None,
+        reference_offset: None,
+        orientation: None,
+        assembly_label: None,
+        courtyard_required: false,
+    });
+    definition.validate().unwrap();
+    let pad_numbers: Vec<String> = (1..=MAX_PADS).map(|n| n.to_string()).collect();
+    let flags = Flags { assembly: Some(Sides::Bottom), fabrication: Some(Sides::Bottom) };
+    let test_points: BTreeMap<String, Flags> = pad_numbers.iter().map(|pad| (pad.clone(), flags)).collect();
+    let start_id = project.highest_id().max(10_000) + 1;
+    let board = Arc::make_mut(&mut project.board);
+    board.definitions.insert(definition.key(), definition);
+    for k in 0..footprints {
+        let id = start_id + k as u64;
+        let footprint = Footprint {
+            id,
+            component: 0,
+            board_reference: Some(format!("H{}", k + 1)),
+            definition: "pad-grid".into(),
+            definition_revision: 1,
+            library: Some("capacity".into()),
+            mapping: Some(BTreeMap::new()),
+            unconnected_pads: pad_numbers.clone(),
+            pin_1_pad: 0,
+            x_nm: -400 * MM - (k as i64 % 8) * 40 * MM,
+            y_nm: -400 * MM - (k as i64 / 8) * 40 * MM,
+            rotation: 0,
+            bottom: false,
+            locked: false,
+            reference_offset: None,
+            reference_text: None,
+            test_points: test_points.clone(),
+            pad_overrides: BTreeMap::new(),
+        };
+        board.append_saved(footprint).unwrap();
+    }
+    let highest = project.highest_id();
+    if let Some(high_water) = project.numeric_id_high_water.as_mut() {
+        *high_water = (*high_water).max(highest);
+    }
+}
+
+/// Leave exactly `slack` bytes available in a valid board with a routed fixture baseline.
+fn fill_board_to_slack(project: &mut Project, slack: usize) {
+    add_unrouted_board_padding(project, 36);
+    let path = project.board_document_path().unwrap();
+    let bytes = encode_documents(Arc::new(project.clone())).unwrap()[&path].len();
+    // Fill the remaining bytes with bounded historical labels, keeping the embedded baseline
+    // under its separate 16 MiB cap. Two accepted multi-terminal nets share the load so
+    // neither exceeds its per-net label limit.
+    let baseline = Arc::make_mut(Arc::make_mut(&mut project.board).baseline.as_mut().unwrap());
+    let baseline_bytes = baseline.encode().unwrap().len();
     let nets: Vec<_> = baseline.nets.iter_mut().filter(|net| net.terminals.len() >= 2).take(2).collect();
     let mut nets: [&mut crate::board::update::NetState; 2] = nets.try_into().unwrap();
     let suffix = "🟦".repeat(185);
-    let mut remaining = MAX_DOCUMENT_BYTES - bytes - 32;
+    let mut remaining = MAX_DOCUMENT_BYTES - bytes - slack;
+    assert!(baseline_bytes + remaining <= crate::board::update::MAX_BASELINE_BYTES);
     for i in 0.. {
         let net = &mut nets[i % 2];
         let name = format!("budget-{i:05}-{suffix}");
@@ -598,24 +901,80 @@ fn board_document_budget_refuses_pad_mark_on_unrouted_board_atomically() {
             if remaining >= 4 {
                 let len = remaining - framing - 1;
                 net.names.push(format!("z{}{}", "🟦".repeat(len / 4), "x".repeat(len % 4)));
+            } else {
+                net.names.last_mut().unwrap().push_str(&"x".repeat(remaining));
             }
             break;
         }
         remaining -= name.len() + framing;
         net.names.push(name);
     }
-    let saved = encode_documents(Arc::new(project)).unwrap();
-    assert!((32..36).contains(&(MAX_DOCUMENT_BYTES - saved[&path].len())));
-    s.open_snapshot(decode_documents(&saved).unwrap());
-    check_atomic_refusals(
-        &mut s,
-        &[(
-            crate::board::test_points::SET_TEST_POINT,
-            json!({"board":board,"target":{"kind":"pad","footprint":pad,"pad":"1"},"purpose":"assembly","sides":"top"}),
-            "board document exceeds the 16 MiB limit".to_owned(),
-        )],
-    );
-    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), saved);
+}
+
+/// Six coordinates grow by 36 decimal bytes: preview and apply both admit equality and reject one over.
+#[test]
+fn transformed_arc_preview_and_apply_share_the_last_native_board_byte() {
+    use super::super::arc::{SET_ARCS, TRANSFORM_ARCS};
+    let mut s = routed_fixture();
+    let board = s.project().unwrap().board_target().unwrap().board;
+    let front = copper_layers(&s)[0];
+    let id = Uuid::from_u128(0xa11c);
+    s.apply(
+        SET_ARCS,
+        &json!({"board":board,"expected_revision":s.revision(),"arcs":[{"id":id,"layer":front,"width_nm":250000,
+        "center":at(0,0),"start":at(MM,0),"end":at(0,MM),"direction":"clockwise"}]}),
+    )
+    .unwrap();
+    let base = s.project().unwrap().clone();
+    assert!(base.board.tracks.is_empty() && base.board.vias.is_empty());
+    let path = base.board_document_path().unwrap();
+    for slack in [35, 36] {
+        let mut project = base.clone();
+        fill_board_to_slack(&mut project, slack);
+        let docs = encode_documents(Arc::new(project)).unwrap();
+        assert_eq!(docs[&path].len(), MAX_DOCUMENT_BYTES - slack);
+        s.open_snapshot(decode_documents(&docs).unwrap());
+        let snapshot = s.snapshot().unwrap();
+        let revision = s.revision();
+        let history = (s.undo.len(), s.redo.len());
+        let mut preview = Value::Null;
+        let mut dry_error = None;
+        for dry_run in [true, false] {
+            let result = s.execute(
+                TRANSFORM_ARCS,
+                &json!({"board":board,"arcs":[id],"expected_revision":revision,
+                "dx_nm":100*MM,"dy_nm":100*MM,"dry_run":dry_run}),
+            );
+            if slack == 35 {
+                let reason = match result {
+                    Err(crate::CommandError::InvalidParams(reason)) if reason.contains("limit") => reason,
+                    other => panic!("expected native byte limit refusal, got {other:?}"),
+                };
+                if dry_run {
+                    dry_error = Some(reason);
+                } else {
+                    assert_eq!(Some(reason), dry_error);
+                }
+                assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), docs);
+            } else {
+                let diff = result.unwrap()["arc_tracks"].clone();
+                assert_eq!(diff["changed"], true);
+                assert_eq!(diff["dry_run"], dry_run);
+                if !dry_run {
+                    assert_eq!(diff["before"], preview["before"]);
+                    assert_eq!(diff["after"], preview["after"]);
+                    assert_eq!(s.revision(), revision + 1);
+                    assert_eq!((s.undo.len(), s.redo.len()), (history.0 + 1, 0));
+                    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap()[&path].len(), MAX_DOCUMENT_BYTES);
+                    continue;
+                }
+                preview = diff;
+            }
+            assert!(Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()));
+            assert_eq!(s.revision(), revision);
+            assert_eq!((s.undo.len(), s.redo.len()), history);
+        }
+    }
 }
 
 /// A valid, reopened board with only a few bytes left must reject the same teardrop draft
@@ -644,9 +1003,23 @@ fn teardrop_preview_and_apply_share_the_native_board_budget() {
     let sample = &project.board.tracks[0];
     let locked = Track { locked: true, ..sample.clone() };
     let growth = serde_json::to_vec(&locked).unwrap().len() - serde_json::to_vec(sample).unwrap().len();
-    let locks = (MAX_DOCUMENT_BYTES - bytes - 32) / growth;
+    // Track locks alone cannot fill the document limit, so first copy the source via's net
+    // assignment onto automatic vias, leaving the teardrop via and track untouched.
+    let board = Arc::make_mut(&mut project.board);
+    let assignment = board.vias.iter().find_map(|candidate| candidate.net_assignment).unwrap();
+    let automatic = board.vias.iter().find(|candidate| candidate.id != via && candidate.net_assignment.is_none()).unwrap();
+    let assigned = Via { net_assignment: Some(assignment), ..automatic.clone() };
+    let assignment_growth = serde_json::to_vec(&assigned).unwrap().len() - serde_json::to_vec(automatic).unwrap().len();
+    let room = MAX_DOCUMENT_BYTES - bytes - 32;
+    let assignments = room.saturating_sub((MAX_TRACKS - 9) * growth).div_ceil(assignment_growth);
+    let unassigned = board.vias.iter().filter(|candidate| candidate.id != via && candidate.net_assignment.is_none()).count();
+    assert!(assignments <= unassigned);
+    for filler in board.vias.iter_mut().filter(|candidate| candidate.id != via && candidate.net_assignment.is_none()).take(assignments) {
+        filler.net_assignment = Some(assignment);
+    }
+    let locks = (room - assignments * assignment_growth) / growth;
     assert!(locks < MAX_TRACKS - 1);
-    for filler in &mut Arc::make_mut(&mut project.board).tracks[..locks] {
+    for filler in &mut board.tracks[..locks] {
         filler.locked = true;
     }
     let mut fits = project.clone();
@@ -677,7 +1050,7 @@ fn teardrop_preview_and_apply_share_the_native_board_budget() {
     let preview = session.execute(EDIT_TEARDROPS, &params(revision, true));
     let applied = session.execute(EDIT_TEARDROPS, &params(revision, false));
     assert!(
-        matches!(&preview, Err(crate::CommandError::InvalidParams(reason)) if reason.contains("board document exceeds the 16 MiB limit")),
+        matches!(&preview, Err(crate::CommandError::InvalidParams(reason)) if reason.contains(&format!("board document exceeds the {} MiB limit", MAX_DOCUMENT_BYTES >> 20))),
         "{preview:?}"
     );
     assert_eq!(preview.unwrap_err(), applied.unwrap_err());

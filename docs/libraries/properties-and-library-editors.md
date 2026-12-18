@@ -109,7 +109,7 @@ acceptance evidence.
 
 ## Authoring basics
 
-[![An editable copy of the Resistor 0603 footprint, showing numbered pads, the reference text, and its Properties.](../book/images/footprint-editor.png)](../book/images/footprint-editor.png)
+[![An editable copy of the Resistor 0603 footprint in the Footprint Editor, with its pads and reference text on the canvas, its items in the Browser, and its Properties.](../book/images/footprint-editor.png)](../book/images/footprint-editor.png)
 
 Choose **Symbol Editor** or **Footprint Editor** from the workspace picker.
 The picker remains accessible in compact headers, and each editor's **Library → New**
@@ -126,6 +126,11 @@ launchers; inside an editor it holds document operations.
 The browser tree selects definition metadata or a stable primitive ID.
 Compact and expanded properties share one revision-bound draft, including invalid
 typed lengths; Apply commits once, and Reset discards only those field edits.
+
+A symbol's **Definition** properties group its default fields under their names:
+**Reference**, **Value** and then each optional field. Every group holds that
+field's text settings, such as **Visible**, **Show name** and **Height (mm)**;
+an optional field's group also holds its name and value.
 
 Symbols have integrated pin leads with length, four directions, name/number visibility,
 label sizes and line, inverted, clock or inverted-clock styles. Electrical type is
@@ -146,13 +151,40 @@ names, numbers and other lettering use the surface colour where a Solid fill
 is visible (white in PDF). Rectangles clip the lettering at their edges, and
 circles and filled polygons choose the lettering colour at its anchor. Footprint
 artwork carries fabrication, silkscreen or courtyard purpose and physical stroke
-width; footprint fills are not supported. Text retains editable content, size,
-alignment and rotation rather than becoming anonymous line segments.
+width. A selected closed silkscreen rectangle, circle or polyline shows **Fill**
+in Properties, with **None** and **Solid**; Solid fills it, for example as a
+pin-1 mark, and the outline may be any shape that does not cross itself. Other
+purposes and open shapes show no Fill. A filled shape may have a zero stroke;
+choosing **None** for one shows a warning until its **Stroke** is above 0 mm,
+because nothing of it would be drawn, and **Apply** refuses it until then. A fill
+sent to another purpose or an open shape is refused with the reason. Live MCP targets the choice as
+`definition_properties:{view}:{unit}:{object}:field:artwork.graphic.fill`, with
+its options at `…:none` and `…:solid`, followed by the form's `…:apply`. A
+filled footprint exports in
+[`pcbcraft-footprint/23`](footprint-schema.md#filled-silkscreen-artwork). Text
+retains editable content, size, alignment and rotation rather than becoming
+anonymous line segments.
 
 Footprint **Definition** properties can enable a generated silkscreen reference
 and set its default X/Y offset. The editor shows the whole `REF` at that position
 and warns below the offset fields when that template may violate the default pad clearance.
 The native definition retains the offset when exported or forked.
+The same properties can mark the footprint as requiring a courtyard, so the
+library check reports it while it has pads and no courtyard outline. A selected
+courtyard outline, including an existing courtyard rectangle, shows optional
+minimum and maximum heights in millimeters. You can set them without redrawing
+or changing the rectangle's size or rotation. Leaving a field empty keeps the
+board surface or no upper limit. Two supported courtyard polygons can share
+plan area if their height bands are disjoint or only touch. For unsupported
+shapes such as circles, the checker compares combined plan bounds and enclosing
+height bands instead, so it can warn even when no individual bands overlap.
+Regenerating a courtyard with **Replace existing courtyard** keeps the height
+band the replaced outlines share, and the dialog names it before you press
+**Generate**. If the replaced outlines have different bands, the dialog lists
+them and **Generate** stays disabled until you choose **Replace without a height
+band**; the new outline then has no band, and Undo restores the old outlines.
+Over MCP, `generate_courtyard` refuses that case unless `discard_height_bands`
+is `true`.
 
 The same properties show the assembly label. By default it sits at the body
 centre with no rotation and the default text size. **Custom label position**,
@@ -163,7 +195,8 @@ value it replaced. **Reset assembly label** returns
 every setting to its default. The canvas previews `REF` at the resolved
 position, rotation and size on the fabrication layer. The settings are an
 optional record: changing them leaves the authoring format unchanged, and
-exports write [`pcbcraft-footprint/21`](footprint-schema.md#assembly-label).
+exports write [`pcbcraft-footprint/22`](footprint-schema.md#assembly-label), or
+`pcbcraft-footprint/23` with filled silkscreen artwork.
 Live MCP sets them with the `app.library_edit` `metadata` action's optional
 `assembly_label` member. Omitting it keeps the current settings, while `null`
 or `{}` resets them to the defaults. An object sets the settings with the members
@@ -177,7 +210,8 @@ positive annulus; circles share one diameter. Slot/pad-stack/mask/paste editing
 is still outside this slice.
 
 Modifier-click and directional selection boxes select groups; the Browser supports
-modifier selection too. Draw/Modify/Copy ribbon groups expose move, quarter-turn
+modifier selection too. It starts collapsed in the Symbol Editor, where the
+[Pin table](#edit-pins-in-a-table) finds pins by number and name. Draw/Modify/Copy ribbon groups expose move, quarter-turn
 rotation, mirrors, delete, duplicate, clipboard and rectangular arrays. An array
 includes its original cell, accepts unit-aware row/column pitches and creates unused
 electrical numbers in row order. The whole operation is one validated undo step.
@@ -188,17 +222,39 @@ number; in a multi-unit symbol that is a number no unit uses yet. Selected pin n
 remain unchanged so users can name related signals.
 
 Fields accept explicit mm, mil or inch lengths and store integer nanometres.
-Drawing and movement snap to the editor grid; symbol attachment points retain the
-native 1.27 mm grid and ±12.7 mm limit. Non-electrical symbol drawing may extend to
-±100 mm, or ±500 mm in a version-8 definition. Set origin moves the entire definition relative to one selected anchor,
+Drawing and movement snap to the editor grid. A new symbol keeps attachment
+points on the 1.27 mm grid within ±12.7 mm and drawing within ±100 mm. An edit
+beyond that moves the draft to [version 6 or 8](symbol-schema.md) in the same
+Undo step, so pins may reach ±100 mm, or ±500 mm in a version-8 definition. Set origin moves the entire definition relative to one selected anchor,
 subject to the same validation. The origin remains visible on the canvas.
 M starts a move, R/Shift+R rotates, P places a pin/pad, L draws a line, T places
 text, E/double-click opens expanded properties and Escape cancels a gesture.
+A selected line, arc, polyline, rectangle or circle has a translucent halo along its
+ink, and a selected rectangle or circle also has a faint tint inside, drawn under
+pads, pins and text.
 A single selected rectangle or circle shows drag handles: corners and edge
 midpoints resize a rectangle, and four points on a circle set its radius. A drag
 snaps to the grid, previews live and commits one undoable edit on release;
 Escape or a right click cancels it, and a zero width, height or radius is refused.
+Resizing a rectangle also moves the symbol pins attached to each side that moves,
+in the same undo step and in the live preview. A pin is attached when one end of
+its lead lies on that side and the lead points outward. Each side's pins move by
+that side's change, so a corner moves the pins of both its sides. Attachment
+depends only on where the lead ends, so a pin whose lead ends on a resized side
+moves even if it also lies inside another rectangle; pins on sides that do not
+move and pins in other units stay put. A pin that would fall off a shortened side
+stays where it is, and the usual pin checks then apply. Pins without an
+integrated lead never move. A pin on the 1.27 mm grid stays on it: a resize that
+would carry it off the grid is refused. Dragging a handle past the opposite side
+flips the rectangle and moves no pins. Hold Alt while dragging to resize only the
+shape. Over MCP, the `app.library_edit` action `resize_rectangle` with
+`object`, `min` and `max` moves the attached pins the same way by default;
+`shape_only: true` resizes only the shape, and `replace` still swaps one
+primitive alone.
 Courtyard outlines keep their own vertex handles.
+Where a selected path's vertices crowd together on screen, their handles shrink and
+then disappear so the line stays visible. Zoom in to show them again. Outlines on
+the PCB canvas do the same.
 Ctrl/Cmd+A/C/V/D select all, copy, paste and duplicate in the focused canvas.
 Schema validation checks geometry, unique numbers and valid drills/annuli; it does
 not perform manufacturing DRC. Drafts can temporarily have no terminals or pads
@@ -210,9 +266,18 @@ symbol drafts start at `pcbcraft-library-item/1` and `pcbcraft-library-item/2`,
 respectively. Adding an alternate pin function or opening a version-5 native
 symbol for editing uses `pcbcraft-library-item/5`. Removing the last alternate
 keeps that version. Footprint drafts use `pcbcraft-library-item/1` by default,
-`pcbcraft-library-item/3` with non-plated holes, and `pcbcraft-library-item/4` with
-plated slots. The envelope records definition identity,
-revision, provenance (including a forked footprint’s original source record)
+`pcbcraft-library-item/3` with non-plated holes, `pcbcraft-library-item/4` with
+plated slots, `pcbcraft-library-item/9` with per-layer pad stacks,
+`pcbcraft-library-item/10` with format-14 extended footprint records, and
+`pcbcraft-library-item/11` with windowed paste openings. A
+footprint draft with a courtyard height or the courtyard requirement uses
+`pcbcraft-library-item/13` until both are removed, and one with filled silkscreen
+artwork uses `pcbcraft-library-item/16` while the fill remains. One with a rule area that
+[allows pad nets](footprint-schema-v14.md#allow-the-nets-of-some-pads) uses `pcbcraft-library-item/17`,
+and one with a [hole tolerance or press-fit](footprint-schema-v14.md#hole-tolerance-and-press-fit) uses `pcbcraft-library-item/18`. The envelope records definition identity,
+revision, provenance (including a forked footprint’s original source record and
+a version-9 symbol’s [`source`](symbol-schema.md#source-provenance), kept in
+`pcbcraft-library-item/12`)
 and stable primitive IDs separately from project storage.
 Its object order is deterministic, with a 1 MiB encoded size limit, up to 512
 primitives per symbol or 1,536 primitives per footprint (covering up to 1,024
@@ -233,10 +298,52 @@ edits, history and view are kept, and the document limit does not apply. A cance
 leaves documents intact. Browser downloads and native-definition exports do not
 confirm a durable editor save, so they retain the unsaved state.
 
+**Library › Browse** shows Parts Library beside the document (#619). When a loaded
+source holds the document's library identity, Parts Library selects that item. The
+document's publish source is searched first, then the other loaded sources: the first
+one holding the document's published revision wins, otherwise the first one holding
+the identity, with its latest revision. Conflicting revisions are not selected. A new
+draft opens Parts Library with nothing selected. A Parts Library pane already open in
+the same window is reused instead of opening another, and then shows the selected item
+in place of what it showed before. The document keeps its pane, history and unsaved
+edits. Live clients use `app.library_document_browse` with the editor pane's `view`.
+
+**Edit Library Symbol…** and **Edit Library Footprint…** start from a placed part
+(#1310). They are in the context menu of a symbol or footprint and in its Properties, and
+open the library item beside the schematic or PCB, which stays visible. The editor opens
+the revision the project pins, even when the library has a newer one; publishing then asks
+for the usual [older-base confirmation](native-library-sources.md#edit-and-publish-native-items).
+If the item is already open, its document is shown with its edits kept. One editor pane
+serves every part: the next item replaces the one shown there, and an unchanged document
+then closes. If the one shown has unpublished changes, the app asks first: **Keep open**
+leaves it under **Documents**, **Discard changes** closes it, and **Cancel** stays on it.
+Opening and publishing leave the project unchanged. A highlighted strip above the editor
+canvas names the destination library and the part, for example *Library symbol · Publish writes to
+Workshop, not to J1 in this project*. The Publish dialog adds that projects loading that
+library can use the new revision while the part keeps the revision it pins. Placed
+footprints take a new revision after you review **Libraries → Updates**; placed symbols take
+only a new drawing, name or default value that way, and their pins must keep their connection
+points and names. Any other change is refused, and so is a redrawn symbol of a generic part; see
+[adopt compatible revisions](native-library-sources.md#adopt-compatible-revisions).
+Both cues disappear once the document is published as a copy under a new identity, and
+live clients read them from `opened_from` (reference, library, item ID and the revision
+pinned when the document was opened)
+in the document's `inspect_editor` entry. The action needs one selected part whose exact pinned
+revision is in a loaded writable library. Otherwise it is disabled, and its hover text gives
+the reason: a read-only library, a library that is not loaded, a conflicting revision, a
+library revision whose content differs from the project's, or an item that exists only in the project. For read-only and project-only items, use **Edit copy**.
+Publishing needs the desktop app, so the action stays disabled in the browser build.
+Live clients select the part and call `app.library_edit_selected` with the `view` and `kind`.
+The command does not ask: a changed document it replaces always stays open.
+
 Export Native Definition writes a new standalone file. Exports and new
-published revisions use [`pcbcraft-symbol/5`](symbol-schema.md) for symbols and
-[`pcbcraft-footprint/21`](footprint-schema.md) for footprints, including after
-optional records are removed. Older published and project-pinned revisions
+published revisions use [`pcbcraft-symbol/5`](symbol-schema.md) for symbols, or
+the wider format the draft has moved to or was opened in, and
+[`pcbcraft-footprint/22`](footprint-schema.md) for footprints, including after
+optional records are removed, or [`pcbcraft-footprint/23`](footprint-schema.md#filled-silkscreen-artwork)
+for a footprint with filled silkscreen artwork, or
+[`pcbcraft-footprint/24`](footprint-schema-v14.md#allow-the-nets-of-some-pads) with a rule area that allows pad nets, or
+[`pcbcraft-footprint/25`](footprint-schema-v14.md#hole-tolerance-and-press-fit) with a hole tolerance or press-fit. Older published and project-pinned revisions
 keep their original formats and addresses. Keep the editor item for the symbol's license
 and stable editor primitive IDs. If the license is unknown, record it before
 saving or exporting. Native source registration/search is available through
@@ -248,7 +355,7 @@ separate draft-file meaning. See [native publication](native-library-sources.md#
 for identity, older-base warnings and write/recovery behavior.
 
 Live MCP switches the five available workspace types through `app.set_workspace`
-and discovers `app.library_new`, `app.library_fork_selected`,
+and discovers `app.library_new`, `app.library_fork_selected`, `app.library_edit_selected`,
 `app.library_edit`, `app.library_view`, `app.library_focus`, `app.library_open`, `app.library_save`
 and `app.library_close`. Forking addresses an explicit source view ID.
 `inspect_editor.workspace` identifies the visible workspace, while
@@ -304,14 +411,51 @@ lists every pin of every unit in one table: unit (for multi-unit symbols), numbe
 name, electrical type, style, orientation, length, X and Y, with lengths and
 coordinates in millimetres. The header shows the pin count, the number range and
 numbers that repeat within one unit; a number shown in several units is one shared
-terminal, not a duplicate. A click on a value edits it in place with the field or
-dropdown of the Properties panel. Headers sort the rows, **Unit** narrows them, the
-**Add pin** row adds a pin that continues the unit's last pin, and each row's bin
-deletes it. An added pin whose number another unit already shows joins that terminal
+terminal, not a duplicate. The table uses the shared toolkit's compact rows, so a
+large symbol shows more pins at once than the regular library tables. A click on a
+value edits it in place with the toolkit's table cell editor or the dropdown of the
+Properties panel. Headers sort the rows, **Unit** narrows them, the
+**Add pin** row adds a pin that continues the unit's last pin and edits its first
+cell, and each row's bin deletes it. An added pin whose number another unit already shows joins that terminal
 and takes its name and type. A sorted table stays sorted when a pin is added or an
 edit in the sorted column ends. A pin without a native lead shows an empty length
 and keeps no lead unless a length is entered; its style and orientation are
 read-only until then.
+
+The canvas highlights the pin of the row clicked or edited last, and pans when the
+dialog would cover it. The dialog can also be dragged by its title bar. A pin of
+another unit is shown with that unit's drawing while its row is picked. The
+highlight changes neither the selection nor the active unit and ends when the table
+closes. A pin added in the table is highlighted only once **OK** has added it and the
+table is opened again.
+
+While a cell is being edited, the table can be filled from the keyboard. Opening a
+text cell selects its value, so typing replaces it. **Tab** and **Shift+Tab** move
+to the next or previous editable cell, continuing on the next or previous row and
+skipping read-only cells such as an existing pin's unit or the style of a pin
+without a lead.
+**Enter** moves to the first editable cell of the next row; on the last row it adds
+a pin to that row's unit, as **Add pin** does, and edits its first cell. With one
+unit, editing starts at **Number**. With several units, a pin added in the table
+starts at **Unit**, a dropdown of the symbol's units; an existing pin's unit is
+read-only, so its row starts at **Number**. When **Unit** narrows the table to one
+unit and an added pin picks another, the filter switches to the picked unit so the
+pin stays in view. **Escape** restores only the cell being edited and leaves the
+table open.
+A dropdown cell opens its list as it is entered; typing the first letters of an
+option picks it, **Up** and **Down** step through the options, and **Tab** or
+**Enter** keep the picked option and move on. These keys stay in the table: they do
+not move to the dialog's other controls or press **OK** or **Cancel**.
+
+Right-click a row for **Insert pin above**, **Insert pin below** and **Delete
+pin**. An inserted pin takes the row's unit, the next free number and its lead
+(X, style, orientation and length), one pin pitch above or below its pin, and its
+first cell (Number, or Unit with several units) opens for editing. It appears next to the row; in a sorted table it
+moves to its sorted place once an edit in the sorted column ends. While a cell is
+being edited, **Ctrl+Shift+=** (or **Ctrl+Plus**) inserts above the edited row,
+**Ctrl+=** inserts below it and **Ctrl+-** deletes it, moving the edit to the next
+row. While a cell is edited these keys do not change the interface zoom. With the
+row menu open, **Escape** closes the menu and leaves the cell edit as it is.
 
 **OK** applies all changed, added and deleted pins as one library transaction, so
 one Undo reverts the table. Name and electrical type stay the same in every unit

@@ -14,40 +14,124 @@ fn copper_bounds(track: &Track) -> [f64; 4] {
     [a.x_nm.min(b.x_nm) as f64 - radius, a.y_nm.min(b.y_nm) as f64 - radius, a.x_nm.max(b.x_nm) as f64 + radius, a.y_nm.max(b.y_nm) as f64 + radius]
 }
 
-/// Immutable source geometry: one packed index per step, never rebuilt as the candidate moves.
-struct StationaryTracks<'a> {
-    tracks: Vec<&'a Track>,
+/// Immutable source geometry: one packed index of the unselected tracks, built once per plan or
+/// gesture and never rebuilt as the candidate moves. It holds positions into the source track
+/// list, so the same index serves every query against that list.
+pub(super) struct StationaryTracks {
+    indices: Vec<usize>,
     tree: Option<RTree<f64>>,
 }
 
-impl<'a> StationaryTracks<'a> {
-    fn new(tracks: &'a [Track], selected: &BTreeSet<Uuid>) -> Result<Self, CommandError> {
+impl std::fmt::Debug for StationaryTracks {
+    /// Report the indexed count, not the packed tree.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StationaryTracks").field("indexed", &self.indices.len()).finish()
+    }
+}
+
+impl StationaryTracks {
+    /// Index the tracks outside `selected`; empty when nothing is selected. Refuses more
+    /// stationary tracks than the index can address.
+    pub(super) fn new(tracks: &[Track], selected: &BTreeSet<Uuid>) -> Result<Self, CommandError> {
         if selected.is_empty() {
-            return Ok(Self { tracks: Vec::new(), tree: None });
+            return Ok(Self { indices: Vec::new(), tree: None });
         }
-        let tracks: Vec<_> = tracks.iter().filter(|t| !selected.contains(&t.id)).collect();
-        let count = u32::try_from(tracks.len()).map_err(|_| invalid("Too many stationary tracks to nudge this selection."))?;
+        let indices: Vec<_> = tracks.iter().enumerate().filter(|(_, t)| !selected.contains(&t.id)).map(|(i, _)| i).collect();
+        let count = u32::try_from(indices.len()).map_err(|_| invalid("Too many stationary tracks to nudge this selection."))?;
         let tree = (count != 0).then(|| {
             let mut builder = RTreeBuilder::<f64>::new(count);
-            for track in &tracks {
-                let [x_min, y_min, x_max, y_max] = copper_bounds(track);
+            for &i in &indices {
+                let [x_min, y_min, x_max, y_max] = copper_bounds(&tracks[i]);
                 builder.add(x_min, y_min, x_max, y_max);
             }
             #[cfg(test)]
-            tests::record_index_build(tracks.len());
+            tests::record_index_build(indices.len());
             builder.finish::<HilbertSort>()
         });
-        Ok(Self { tracks, tree })
+        Ok(Self { indices, tree })
     }
 
-    fn candidates(&self, dragged: &Track) -> impl Iterator<Item = &'a Track> + '_ {
+    /// Stationary tracks of `tracks` (the list the index was built from) whose copper bounds
+    /// meet `dragged`'s, in source order.
+    fn candidates<'a>(&'a self, tracks: &'a [Track], dragged: &Track) -> impl Iterator<Item = &'a Track> + 'a {
         let [x_min, y_min, x_max, y_max] = copper_bounds(dragged);
         let mut hits = self.tree.as_ref().map_or_else(Vec::new, |tree| tree.search(x_min, y_min, x_max, y_max));
         // Keep source order; dragged_ends still makes the exact layer and geometry decisions.
         hits.sort_unstable();
         #[cfg(test)]
         tests::record_query(hits.len());
-        hits.into_iter().map(|i| self.tracks[i as usize])
+        hits.into_iter().map(move |i| &tracks[self.indices[i as usize]])
+    }
+}
+
+/// The track context a contact-preserving copper move preview needs, captured once per gesture:
+/// each selected track with the stationary tracks near it, and the stationary tracks that end on
+/// a selected via. Each frame then costs the local neighbours, not a scan of the board.
+#[derive(Clone, Debug, Default)]
+pub struct ContactPreview {
+    legs: Vec<(Track, Vec<Track>)>,
+    attached: Vec<Track>,
+    anchors: BTreeSet<(i64, i64)>,
+}
+
+impl ContactPreview {
+    /// Capture the context for moving `selected` tracks and vias. `None` when no unselected track
+    /// ends exactly on a selected via's centre: the move is then rigid and needs no preview.
+    pub fn capture(tracks: &[Track], vias: &[crate::board::track::Via], selected: &BTreeSet<Uuid>) -> Result<Option<Self>, CommandError> {
+        let anchors: BTreeSet<_> = vias.iter().filter(|via| selected.contains(&via.id)).map(|via| (via.at.x_nm, via.at.y_nm)).collect();
+        let on_anchor = |track: &&Track| [track.start, track.end].iter().any(|end| anchors.contains(&(end.x_nm, end.y_nm)));
+        let attached: Vec<Track> = tracks.iter().filter(|track| !selected.contains(&track.id)).filter(on_anchor).cloned().collect();
+        if attached.is_empty() {
+            return Ok(None);
+        }
+        let stationary = StationaryTracks::new(tracks, selected)?;
+        let legs = tracks
+            .iter()
+            .filter(|track| selected.contains(&track.id))
+            .map(|track| (track.clone(), stationary.candidates(tracks, track).filter(|other| other.layer == track.layer).cloned().collect()))
+            .collect();
+        Ok(Some(Self { legs, attached, anchors }))
+    }
+
+    /// Track ends the move by `offset` draws, keyed by track, matching `pcb.move_items` with
+    /// `preserve_contacts`: each selected track moves through [`dragged_ends`], so unselected
+    /// neighbours touching it follow (and a held end pivots), and unselected track ends on a moved
+    /// via follow the via. The first change proposed for an end wins, as agreeing junctions merge
+    /// in the command. Locks, detachment and shorts are left to the command.
+    pub fn ends(&self, offset: (i64, i64)) -> BTreeMap<Uuid, [Point; 2]> {
+        let originals: BTreeMap<Uuid, [Point; 2]> = self
+            .legs
+            .iter()
+            .flat_map(|(track, near)| std::iter::once(track).chain(near))
+            .chain(&self.attached)
+            .map(|track| (track.id, [track.start, track.end]))
+            .collect();
+        let mut out = BTreeMap::new();
+        let mut propose = |id: Uuid, ends: [Point; 2]| {
+            let Some(original) = originals.get(&id) else { return };
+            let entry = out.entry(id).or_insert(*original);
+            for index in 0..2 {
+                if entry[index] == original[index] {
+                    entry[index] = ends[index];
+                }
+            }
+        };
+        for (dragged, near) in &self.legs {
+            for (id, start, end) in dragged_ends(dragged, near.iter(), offset) {
+                propose(id, [start, end]);
+            }
+        }
+        let shift = |point: Point| match self.anchors.contains(&(point.x_nm, point.y_nm)) {
+            true => Point { x_nm: point.x_nm.saturating_add(offset.0), y_nm: point.y_nm.saturating_add(offset.1) },
+            false => point,
+        };
+        for track in &self.attached {
+            let ends = [shift(track.start), shift(track.end)];
+            if ends != [track.start, track.end] {
+                propose(track.id, ends);
+            }
+        }
+        out
     }
 }
 
@@ -173,7 +257,7 @@ impl TrackDrag {
             .iter()
             .filter(|t| selected.contains(&t.id))
             .map(|t| {
-                let mut neighbors: Vec<_> = stationary.candidates(t).filter(|other| other.layer == t.layer).cloned().collect();
+                let mut neighbors: Vec<_> = stationary.candidates(tracks, t).filter(|other| other.layer == t.layer).cloned().collect();
                 neighbors.sort_unstable_by_key(|other| other.id);
                 let anchors = [t.start, t.end].map(|end| {
                     lands.iter().any(|(shape, layers)| layers.contains(&t.layer) && shape.overlaps_segment(end, end, t.width_nm as f64 / 2.))
@@ -512,6 +596,12 @@ fn slide_joint(joint: Point, run: Point, neighbor: Point, offset: (i64, i64)) ->
 }
 
 impl MovePlan {
+    /// The plan's stationary-track index over the source `tracks`, built on first use and kept
+    /// for every later preview or command of this plan.
+    fn stationary(&self, tracks: &[Track]) -> Result<&StationaryTracks, CommandError> {
+        self.stationary.get_or_init(|| StationaryTracks::new(tracks, &self.items.tracks).map_err(|error| error.to_string())).as_ref().map_err(invalid)
+    }
+
     /// Adapt the normal move candidate using the same straight-track drag as D. Selected neighbors
     /// move together rather than following one another. Unselected endpoints merge proposals from
     /// tracks, carried pads, and vias with an explicit coincident endpoint. A selected leg held at
@@ -524,10 +614,10 @@ impl MovePlan {
         let view = self.source.board_view(self.target).ok_or_else(|| invalid("Board is unavailable."))?;
         let tracks = view.tracks();
         let ends: BTreeMap<_, _> = tracks.iter().enumerate().map(|(i, track)| (track.id, i)).collect();
-        let stationary = StationaryTracks::new(tracks, &self.items.tracks)?;
+        let stationary = self.stationary(tracks)?;
         let board = Arc::make_mut(&mut next.board);
         for dragged in tracks.iter().filter(|t| self.items.tracks.contains(&t.id)) {
-            let edits = dragged_ends(dragged, stationary.candidates(dragged), (delta.x_nm, delta.y_nm));
+            let edits = dragged_ends(dragged, stationary.candidates(tracks, dragged), (delta.x_nm, delta.y_nm));
             if edits.is_empty() {
                 // Both ends meet the middle of unselected copper. Refuse the whole step rather than
                 // leave this leg behind while the rest of the selection moves.

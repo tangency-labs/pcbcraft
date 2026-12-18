@@ -67,7 +67,7 @@ pub(crate) fn face_land(pad: &RectPad, side: super::user_artwork::LocalSide) -> 
             LayerFeature::Shape { land } => land.place(pad.center, &|p| p),
         },
         None => {
-            let legacy = (side == LocalSide::Opposite).then_some(pad.opposite_copper.as_ref()).flatten();
+            let legacy = (side == LocalSide::Opposite).then_some(pad.opposite_copper.as_deref()).flatten();
             Some(legacy.cloned().unwrap_or_else(|| pad.land()).place(pad.center, &|p| p))
         }
     }
@@ -425,10 +425,24 @@ impl BoardView<'_> {
             let Some(definition) = board.definition_for(footprint).filter(|definition| has_connections(definition)) else { continue };
             let id = format!("footprint-{}", footprint.id);
             let placed = placements.iter().find(|placed| placed.id == id).ok_or("The copper footprint is unavailable.")?;
-            if !definition.jumper_groups.is_empty() && !self.has_accepted_connectivity() {
-                return Err(format!("Accept the PCB connectivity baseline before exporting internal jumper pads on footprint {}.", footprint.id));
+            if let Err(reason) = check_jumpers(footprint.id, &definition.jumper_groups, &verified_jumpers) {
+                let groups = &definition.jumper_groups;
+                let pads: BTreeSet<_> = groups.iter().flat_map(|group| &group.pads).collect();
+                let details = placed
+                    .pads
+                    .iter()
+                    .filter(|pad| pads.contains(&pad.number))
+                    .map(|pad| format!("{id}:{} ({})", pad.number, pad.net.as_deref().unwrap_or("unassigned")))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                if !self.has_accepted_connectivity() {
+                    return Err(format!(
+                        "Accept the PCB connectivity baseline before exporting internal jumper pads on footprint {}: {details}.",
+                        footprint.id
+                    ));
+                }
+                return Err(format!("{reason} {details}"));
             }
-            check_jumpers(footprint.id, &definition.jumper_groups, &verified_jumpers)?;
             if let Some(error) = &placed.pad_copper_error {
                 return Err(error.clone());
             }

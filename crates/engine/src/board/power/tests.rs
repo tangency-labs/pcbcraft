@@ -79,7 +79,7 @@ fn unknown_or_implausible_thickness_is_unknown() {
 
 /// Command-level fixture: one track routed between two same-net pads, so the
 /// addressed net's island carries exactly that track.
-mod command {
+pub(crate) mod command {
     use super::super::*;
     use super::close;
     use crate::{
@@ -442,7 +442,7 @@ mod command {
 
     /// Commands and fixtures for the voltage-drop analysis. All copper enters
     /// through the shared commands; thicknesses come from the setup command.
-    mod drop_command {
+    pub(crate) mod drop_command {
         use crate::{
             ADD_TRACKS, REFILL_ZONES, SET_BOARD_SETUP,
             board::{
@@ -455,7 +455,7 @@ mod command {
 
         /// Both copper strata at 35 µm and the dielectric at 1.55 mm, so tracks and
         /// barrel distances are all known.
-        fn known_thickness(session: &mut crate::Session, board: uuid::Uuid) {
+        pub(crate) fn known_thickness(session: &mut crate::Session, board: uuid::Uuid) {
             let project = session.project().unwrap();
             let mut setup = serde_json::to_value(project.board.setup.as_ref().unwrap()).unwrap();
             for stratum in setup["stackup"]["strata"].as_array_mut().unwrap() {
@@ -474,7 +474,7 @@ mod command {
 
         /// The pads of the fixture's three-pad nets, sorted along x, with their
         /// membership, their persistent target and their centers.
-        fn net_pads(session: &crate::Session) -> (usize, Vec<(i64, Value, crate::schematic::Point)>, Value) {
+        pub(crate) fn net_pads(session: &crate::Session) -> (usize, Vec<(i64, Value, crate::schematic::Point)>, Value) {
             let mut by_net: std::collections::BTreeMap<usize, Vec<(i64, Value, crate::schematic::Point)>> = std::collections::BTreeMap::new();
             for footprint in view(session).footprints() {
                 for pad in footprint.pads {
@@ -503,7 +503,7 @@ mod command {
         }
 
         /// Route a U-shaped 0.2 mm path between the outer pads of the chosen net.
-        fn routed_path() -> (crate::Session, Value, Value, Value, Value) {
+        pub(crate) fn routed_path() -> (crate::Session, Value, Value, Value, Value) {
             let mut session = routed_fixture();
             let board = view(&session).target.board;
             let layer = copper_layers(&session)[0];
@@ -719,7 +719,7 @@ mod command {
             session.apply(arc::SET_ARCS, &json!({"board":board,"arcs":[arc_track],"expected_revision":session.revision()})).unwrap();
             for id in [json!(straight), arc_track["id"].clone()] {
                 let error = session.execute(VOLTAGE_DROP_CONTEXT, &json!({"board":board,"track":id})).unwrap_err();
-                assert!(matches!(error, crate::CommandError::Unavailable(ref reason) if reason.contains("circular copper arcs")));
+                assert!(matches!(error, crate::CommandError::Unavailable(ref reason) if reason == arc::UNSUPPORTED));
             }
             assert_eq!(drop_query(&mut session, &target, &source, &[(load, "0.5")]).unwrap()["voltage_drop"]["status"], "calculated");
         }
@@ -1036,6 +1036,7 @@ mod command {
                     center: local,
                     diameter_nm: 400_000,
                     machining: vec![Operation::Counterbore { side, diameter_nm: 1_000_000, depth_nm: 300_000 }],
+                    finished_hole: None,
                 });
                 session.open_snapshot(snapshot);
                 view(&session).require_post_machining_support().unwrap();
@@ -1248,7 +1249,7 @@ mod command {
         }
 
         /// A zone-fed net with its board outline, poured zone and pads resolved.
-        fn zone_fed_net() -> (crate::Session, Value, Value, Value) {
+        pub(crate) fn zone_fed_net() -> (crate::Session, Value, Value, Value) {
             let mut session = routed_fixture();
             let board = view(&session).target.board;
             let layer = copper_layers(&session)[0];

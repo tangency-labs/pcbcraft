@@ -202,6 +202,42 @@ fn jumper_across_two_nets_is_one_finding_naming_both_nets_terminals_and_pads() {
     }
 }
 
+#[test]
+fn jumper_conflict_names_export_pads_and_clears_after_net_repair() {
+    let mut s = fixture(&two_pad_footprint("jumper-2", 5_000_000, true), &[["GND", "+5V"]], true, true);
+    let report = s.execute(CHECK_DESIGN, &json!({})).unwrap();
+    let conflicts = findings(&report["design_check"]);
+    assert_eq!(conflicts.len(), 1);
+    let id = view(&s).footprints().next().unwrap().id;
+    let error = view(&s).etched_footprint_copper().expect_err("export must refuse the short");
+    for text in ["GND", "+5V", &format!("{id}:1"), &format!("{id}:2")] {
+        assert!(conflicts[0]["message"].as_str().unwrap().contains(text), "{conflicts:?}");
+        assert!(error.contains(text), "{error}");
+    }
+    let label = s.project().unwrap().net_labels()[1].clone();
+    s.apply(
+        net_labels::SET,
+        &json!({"id":label.object_id(),"name":"GND","style":"global","x_nm":label.at.x_nm,"y_nm":label.at.y_nm,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    accept_update(&mut s);
+    let after = s.execute(CHECK_DESIGN, &json!({})).unwrap();
+    assert!(findings(&after["design_check"]).is_empty());
+    assert!(view(&s).etched_footprint_copper().is_ok());
+}
+
+#[test]
+fn only_the_conflicting_disjoint_jumper_group_is_reported() {
+    let pads = [("1", -3_000_000, 0), ("2", -1_000_000, 0), ("3", 1_000_000, 0), ("4", 3_000_000, 0)];
+    let def = footprint_def("jumper-fixture", "two-groups", &pads, &[("bad", &["1", "2"]), ("idle", &["3", "4"])]);
+    let mut s = fixture(&def, &[["GND", "+5V"]], true, true);
+    let report = s.execute(CHECK_DESIGN, &json!({})).unwrap();
+    let conflicts = findings(&report["design_check"]);
+    assert_eq!(conflicts.len(), 1);
+    let id = view(&s).footprints().next().unwrap().id;
+    assert_eq!(conflicts[0]["items"], json!([format!("{id}:1"), format!("{id}:2")]));
+}
+
 /// Overlapping jumper groups bridging two nets through a shared unassigned pad produce one
 /// canonical `jumper_nets` finding naming both groups, both nets, both terminals, and all three
 /// pads, identically with or without an accepted baseline and regardless of group/pad ordering.
