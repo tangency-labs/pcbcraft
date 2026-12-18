@@ -44,17 +44,55 @@ basis for writing files:
 - A two-pin capacitor symbol spans x = -20…20 with 10-unit pins and the pin tip at the
   symbol edge; the unit is still unconfirmed and the Y direction is unconfirmed.
 
+## Observed in a schematic sample
+
+A second `.epro2` saved by EasyEDA Pro 4.1.128 (not committed) holds one `SCH` document,
+ten `SCH_PAGE` documents, 65 `SYMBOL` documents, their `DEVICE`/`FOOTPRINT` documents and a
+`BLOB` document. Shapes below are copied from those rows; ids and values are synthetic.
+
+- **Units and axes.** An A4 frame symbol is 1170 x 825 units (297 x 210 mm), so one unit
+  is 0.01 inch (0.254 mm) and a 2.54 mm pin pitch is 10 units. Y grows downward: a sheet
+  frame spans y = 0 down to -825 with its title block near y = 0 to -190 drawn at the
+  bottom of the sheet only because the frame origin is its lower left corner, and pin 1 of
+  a header symbol sits at the most negative y. Sheet coordinates are the component position
+  plus the symbol coordinate with no extra inversion (pin tip at 525,-510 for a header at
+  540,-510 whose pin is at -15,0).
+- **`SCH`**: `DOCHEAD`, one `META` (`title`, `source`, `board`, `zIndex`) and `RULE` rows.
+  **`SCH_PAGE`**: `DOCHEAD`, `META` (`title`, `schematic` = the `SCH` uuid, `source`,
+  `zIndex`), optional `CANVAS` (`originX`, `originY`), `ELE_PLACEHOLDER` and
+  `META_PLACEHOLDER` rows, then primitives.
+- **`COMPONENT`**: `partId` names a `PART` row inside the symbol document (symbol title
+  plus `.1`, `.2` for units), `x`, `y`, `rotation` (degrees), `isMirror`, `attrs`,
+  `zIndex`, optional `locked`. Its link to the library is carried by `ATTR` rows whose
+  `parentId` is the component id: `Symbol` and `Device` hold the library document uuids.
+  Others seen: `Designator`, `Footprint`, `Name`, `Unique ID`, `Add into BOM`,
+  `Convert to PCB`, `Global Net Name`, `Relevance`.
+- **Sheet frame and title block** are an ordinary `COMPONENT` whose symbol has no title,
+  with `@Project Name`, `@Page Name`, `@Page No`, `@Page Count`, `@Schematic Name`,
+  `@Create Date`, `@Update Date`, `Company`, `Version`, `Page Size` and similar `ATTR`s.
+- **Wires**: a `WIRE` row (`{zIndex}`) is a group; each segment is a separate `LINE` row
+  (`startX`, `startY`, `endX`, `endY`, `lineGroup` = the `WIRE` id, nullable stroke and fill
+  fields). The wire's net name is an `ATTR` with `key: "NET"` and `parentId` = the `WIRE` id
+  (it may be empty).
+- **Net labels, ports and power symbols** are `COMPONENT`s whose symbol has a single
+  zero-length pin and whose `META.docType` is 19, with a `Global Net Name` `ATTR`.
+- **Free artwork** on a sheet: `TEXT` (`x`, `y`, `value`, `fontSize`, `align`), `RECT`,
+  `LINE`, and `OBJ` for embedded images (`content` is a `blob:` reference into the `BLOB`
+  document).
+- `ATTR` rows carry `x`, `y`, `rotation`, `align` (for example `LEFT_BOTTOM`), nullable
+  font fields, `key`, `value`, `keyVisible`, `valueVisible`, `parentId`, `zIndex`.
+
 ## Open questions (block implementation)
 
-1. Coordinate unit and Y direction are not stated. Needed for every placement. Needs a
-   sample that contains a schematic page.
-2. `SCH_PAGE`/`SYMBOL`/`DEVICE` metadata rows (`META`) and how a placed `COMPONENT`
-   references its symbol and device.
-3. Whether a `.epro2` archive needs the `SCH` document, a `BOARD` document or other members
-   to open.
-4. Net-label, junction and power-flag representation.
-5. Fidelity: which native objects (hierarchy, buses, multi-unit parts, simulation setup)
-   must be refused or reported, mirroring the importer's refusal policy.
+1. A project with no board: does EasyEDA open a `.epro2` with only `SCH`, `SCH_PAGE`,
+   `SYMBOL` and `DEVICE` documents, and which `project2.json` fields does it need?
+   (The sample holds both `SCH` and `PCB` documents.)
+2. How ticket numbering, `ELE_PLACEHOLDER` `max` values and `firstTicket` must be assigned
+   when writing rows from scratch.
+3. Whether `DEVICE` documents need a footprint, and what the minimal `DEVICE` `META` is.
+4. Where bus, bus-entry, no-connect and junction markers appear; the sample has no bus.
+5. Fidelity: which native objects (hierarchy, multi-unit parts, simulation setup) must be
+   refused or reported, mirroring the importer's refusal policy.
 
 ## Proposed slice, once the questions are answered
 
