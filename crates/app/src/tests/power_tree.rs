@@ -301,3 +301,88 @@ fn power_tree_dialog_shows_empty_state_without_guessing() {
     click(&mut h, "Close");
     assert!(matches!(h.state().dialog, Dialog::None));
 }
+
+#[test]
+fn power_tree_dialog_surfaces_shared_converter_cycle_tag_and_unresolved_item() {
+    let mut h = open_editor();
+    {
+        let s = &mut h.state_mut().session;
+        let mut docs = sources::Documents::from([("library.json".into(), new_library(LIB, "App cycle", "MIT OR Apache-2.0").unwrap())]);
+        let mut fp = Item::new(Kind::Footprint).unwrap();
+        fp.id = "fp".into();
+        if let Some(Primitive::Pad { mut pad }) = fp.objects.get(&2).cloned() {
+            pad.number = "3".into();
+            pad.center = Point { x_nm: 1_500_000, y_nm: 0 };
+            fp.objects.insert(3, Primitive::Pad { pad });
+        }
+        let prep = s.execute(sources::PREPARE_PUBLICATION, &json!({"item": fp, "documents": &docs})).unwrap();
+        docs.extend(serde_json::from_value::<sources::Documents>(prep["documents"].clone()).unwrap());
+
+        register_part(s, &mut docs, "src", &[("1", "OUT", ElectricalType::PowerOut, None)]);
+        register_part(
+            s,
+            &mut docs,
+            "dual-conv",
+            &[
+                ("1", "IN1", ElectricalType::PowerIn, None),
+                ("2", "IN2", ElectricalType::PowerIn, None),
+                ("3", "OUT", ElectricalType::PowerOut, None),
+            ],
+        );
+        register_part(s, &mut docs, "conv", &[("1", "IN", ElectricalType::PowerIn, None), ("2", "OUT", ElectricalType::PowerOut, None)]);
+
+        let sheet = s.project().unwrap().sheet_target();
+        let place = |s: &mut pcbcraft_engine::Session, id: &str, r: &str, v: &str, x_nm: i64| -> String {
+            let resolved = s.execute(sources::RESOLVE_PART, &json!({"library": LIB, "definition": id, "definition_revision": 1})).unwrap();
+            let rev = s.revision();
+            s.apply(
+                PLACE_PART,
+                &json!({"library": LIB, "definition": id, "definition_revision": 1, "definition_digest": resolved["digest"], "sheet": sheet.id(), "x_nm": x_nm, "y_nm": 0, "expected_revision": rev}),
+            )
+            .unwrap();
+            let sym_id = s.project().unwrap().symbols().last().unwrap().id();
+            let rev = s.revision();
+            s.apply(
+                "schematic.set_symbol_fields",
+                &json!({"sheet": sheet.id(), "symbol": sym_id, "reference": r, "value": v, "expected_revision": rev}),
+            )
+            .unwrap();
+            sym_id
+        };
+
+        let j1 = place(s, "src", "J1", "SRC", 0);
+        let u1 = place(s, "dual-conv", "U1", "CONV_AB", 30_480_000);
+        let u2 = place(s, "conv", "U2", "CONV_CB", 60_960_000);
+        let connect = |s: &mut pcbcraft_engine::Session, a: &str, ap: &str, b: &str, bp: &str| {
+            let rev = s.revision();
+            s.apply(
+                CONNECT_PINS,
+                &json!({"sheet": sheet.id(), "from": {"symbol": a, "terminal": ap}, "to": {"symbol": b, "terminal": bp}, "expected_revision": rev}),
+            )
+            .unwrap();
+        };
+        connect(s, &j1, "1", &u1, "1");
+        connect(s, &u1, "3", &u2, "1");
+        connect(s, &u2, "2", &u1, "2");
+        for (sym_id, pin, name) in [(&j1, "1", "A"), (&u2, "2", "B"), (&u1, "3", "C")] {
+            let pt = {
+                let p = s.project().unwrap();
+                let sym = p.symbols().iter().find(|sym| sym.id() == *sym_id).unwrap();
+                sym.pins()[sym.definition.pin_index(pin).unwrap()]
+            };
+            let rev = s.revision();
+            s.apply(
+                net_labels::ADD,
+                &json!({"sheet": sheet.id(), "name": name, "style": "global", "x_nm": pt.x_nm, "y_nm": pt.y_nm, "expected_revision": rev}),
+            )
+            .unwrap();
+        }
+    }
+    h.run();
+
+    open_power_tree(&mut h);
+    h.get_by_label("Converter U1 (CONV_AB) — pin 2 [cycle, shared converter]");
+    h.get_by_label("Converter U1 closes a power cycle through B.");
+    click(&mut h, "Close");
+    assert!(matches!(h.state().dialog, Dialog::None));
+}

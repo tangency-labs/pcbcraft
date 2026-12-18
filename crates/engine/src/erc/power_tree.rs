@@ -13,7 +13,10 @@ use crate::{
 };
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    sync::Arc,
+};
 use uuid::Uuid;
 
 /// Read-only command returning the deterministic power tree for the current project revision.
@@ -235,6 +238,8 @@ pub struct ConverterBranch {
     pub value: String,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub do_not_populate: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub cycle: bool,
     /// Later inputs link to the canonical converter by component ID instead of repeating its outputs.
     pub shared_reference: bool,
     pub input_terminals: Vec<TerminalPin>,
@@ -404,6 +409,8 @@ impl Project {
         }
 
         // Gather every connected net with deduplicated logical terminals and resolved rule voltage.
+        // Index each unique symbol definition's terminal numbers once so large power nets stay linear.
+        let mut pin_indices_by_def = HashMap::<usize, HashMap<&str, usize>>::new();
         let mut nets = Vec::<NetInfo>::with_capacity(electrical.nets.len());
         let mut used_keys = BTreeSet::<String>::new();
         for (index, group) in electrical.nets.iter().enumerate() {
@@ -417,7 +424,11 @@ impl Project {
             for terminal in group {
                 let Some(&component_ordinal) = owners.get(&terminal.symbol) else { continue };
                 let Some(part) = self.components.get(&component_ordinal) else { continue };
-                let Some(pin_index) = part.definition.pin_index(terminal.number()) else { continue };
+                let def_key = Arc::as_ptr(&part.definition) as usize;
+                let pin_map = pin_indices_by_def
+                    .entry(def_key)
+                    .or_insert_with(|| part.definition.pins().iter().enumerate().map(|(idx, pin)| (pin.number.as_str(), idx)).collect());
+                let Some(&pin_index) = pin_map.get(terminal.number()) else { continue };
                 let pin_def = &part.definition.pins()[pin_index];
                 let key = (component_ordinal, pin_index, pin_def.number.clone());
                 logical.entry(key).or_insert_with(|| {
@@ -955,8 +966,20 @@ impl Project {
             }
         }
 
+        let (cycle_conv_to_rail, cycle_rail_to_conv) = detect_power_cycles(
+            self,
+            &nets,
+            &ordered_rails,
+            &has_upstream_converter,
+            &rail_converters_out,
+            &converter_data,
+            &mut unresolved,
+        );
+
         let mut ctx = TreeBuildContext {
             expanded_converters: BTreeSet::new(),
+            cycle_conv_to_rail: &cycle_conv_to_rail,
+            cycle_rail_to_conv: &cycle_rail_to_conv,
             project: self,
             nets: &nets,
             net_names_by_id: &net_names_by_id,
@@ -973,13 +996,13 @@ impl Project {
 
         for &rail_idx in &ordered_rails {
             if !has_upstream_converter.contains(&rail_idx) && !expanded.contains(&rail_idx) {
-                roots.push(ctx.expand_rail(rail_idx, &mut ancestors, &mut expanded, &mut unresolved));
+                roots.push(ctx.expand_rail(rail_idx, &mut ancestors, &mut expanded));
             }
         }
         // Include disconnected cycles and continuations beyond the presentation depth limit.
         for &rail_idx in &ordered_rails {
             if !expanded.contains(&rail_idx) {
-                roots.push(ctx.expand_rail(rail_idx, &mut ancestors, &mut expanded, &mut unresolved));
+                roots.push(ctx.expand_rail(rail_idx, &mut ancestors, &mut expanded));
             }
         }
 
@@ -1073,9 +1096,134 @@ impl Project {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum BipartiteVertex {
+    Rail(usize),
+    Converter(u64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VisitState {
+    Active,
+    Finished,
+}
+
+/// Detect directed cycles on the full rail/converter bipartite graph independently of
+/// presentation depth truncation or one-time converter expansion.
+fn detect_power_cycles(
+    project: &Project,
+    nets: &[NetInfo],
+    ordered_rails: &[usize],
+    has_upstream_converter: &BTreeSet<usize>,
+    rail_converters_out: &BTreeMap<usize, Vec<u64>>,
+    converter_data: &BTreeMap<u64, ConverterEdges>,
+    unresolved: &mut Vec<UnresolvedItem>,
+) -> (BTreeSet<(u64, usize)>, BTreeSet<(usize, u64)>) {
+    let mut state = BTreeMap::<BipartiteVertex, VisitState>::new();
+    let mut cycle_conv_to_rail = BTreeSet::<(u64, usize)>::new();
+    let mut cycle_rail_to_conv = BTreeSet::<(usize, u64)>::new();
+
+    let start_order = ordered_rails
+        .iter()
+        .copied()
+        .filter(|r| !has_upstream_converter.contains(r))
+        .chain(ordered_rails.iter().copied().filter(|r| has_upstream_converter.contains(r)));
+
+    for start_rail in start_order {
+        let root = BipartiteVertex::Rail(start_rail);
+        if state.contains_key(&root) {
+            continue;
+        }
+        state.insert(root, VisitState::Active);
+        let mut stack: Vec<(BipartiteVertex, Option<usize>, usize)> = vec![(root, None, 0)];
+        while let Some((vertex, parent_rail, next_edge)) = stack.last_mut() {
+            let vertex = *vertex;
+            let parent_rail = *parent_rail;
+            let edge_idx = *next_edge;
+            *next_edge += 1;
+
+            match vertex {
+                BipartiteVertex::Rail(rail_idx) => {
+                    let neighbors = rail_converters_out.get(&rail_idx).map(Vec::as_slice).unwrap_or(&[]);
+                    if let Some(&conv_ord) = neighbors.get(edge_idx) {
+                        let next_v = BipartiteVertex::Converter(conv_ord);
+                        match state.get(&next_v) {
+                            Some(VisitState::Active) => {
+                                cycle_rail_to_conv.insert((rail_idx, conv_ord));
+                                if let Some(part) = project.components.get(&conv_ord) {
+                                    let net = &nets[rail_idx];
+                                    unresolved.push(UnresolvedItem {
+                                        kind: UnresolvedKind::PowerCycle,
+                                        rail: Some(net.rail_key.clone()),
+                                        rail_name: Some(net.name.clone()),
+                                        component: Some(part.id()),
+                                        reference: Some(part.reference().to_owned()),
+                                        terminal: None,
+                                        reasons: Vec::new(),
+                                        detail: format!("Converter {} closes a power cycle through {}.", part.reference(), net.name),
+                                    });
+                                }
+                            }
+                            Some(VisitState::Finished) => {}
+                            None => {
+                                state.insert(next_v, VisitState::Active);
+                                stack.push((next_v, Some(rail_idx), 0));
+                            }
+                        }
+                    } else {
+                        stack.pop();
+                        state.insert(vertex, VisitState::Finished);
+                    }
+                }
+                BipartiteVertex::Converter(conv_ord) => {
+                    let neighbors = converter_data.get(&conv_ord).map(|e| e.out_rails.as_slice()).unwrap_or(&[]);
+                    if let Some(&out_idx) = neighbors.get(edge_idx) {
+                        // Direct self-loops (rail -> converter -> same rail) are reported as SelfLoopConverter.
+                        if Some(out_idx) == parent_rail {
+                            continue;
+                        }
+                        let next_v = BipartiteVertex::Rail(out_idx);
+                        match state.get(&next_v) {
+                            Some(VisitState::Active) => {
+                                cycle_conv_to_rail.insert((conv_ord, out_idx));
+                                if let Some(part) = project.components.get(&conv_ord) {
+                                    let target = &nets[out_idx];
+                                    let from_name = parent_rail.map_or("", |r| nets[r].name.as_str());
+                                    unresolved.push(UnresolvedItem {
+                                        kind: UnresolvedKind::PowerCycle,
+                                        rail: Some(target.rail_key.clone()),
+                                        rail_name: Some(target.name.clone()),
+                                        component: Some(part.id()),
+                                        reference: Some(part.reference().to_owned()),
+                                        terminal: None,
+                                        reasons: Vec::new(),
+                                        detail: format!("Converter {} creates a power cycle from {} back to {}.", part.reference(), from_name, target.name),
+                                    });
+                                }
+                            }
+                            Some(VisitState::Finished) => {}
+                            None => {
+                                state.insert(next_v, VisitState::Active);
+                                stack.push((next_v, None, 0));
+                            }
+                        }
+                    } else {
+                        stack.pop();
+                        state.insert(vertex, VisitState::Finished);
+                    }
+                }
+            }
+        }
+    }
+
+    (cycle_conv_to_rail, cycle_rail_to_conv)
+}
+
 /// Borrowed state for deterministic DFS tree expansion.
 struct TreeBuildContext<'a> {
     expanded_converters: BTreeSet<u64>,
+    cycle_conv_to_rail: &'a BTreeSet<(u64, usize)>,
+    cycle_rail_to_conv: &'a BTreeSet<(usize, u64)>,
     project: &'a Project,
     nets: &'a [NetInfo],
     net_names_by_id: &'a BTreeMap<Uuid, String>,
@@ -1088,13 +1236,7 @@ struct TreeBuildContext<'a> {
 }
 
 impl TreeBuildContext<'_> {
-    fn expand_rail(
-        &mut self,
-        rail_idx: usize,
-        ancestors: &mut BTreeSet<usize>,
-        expanded: &mut BTreeSet<usize>,
-        unresolved: &mut Vec<UnresolvedItem>,
-    ) -> PowerTreeNode {
+    fn expand_rail(&mut self, rail_idx: usize, ancestors: &mut BTreeSet<usize>, expanded: &mut BTreeSet<usize>) -> PowerTreeNode {
         let net = &self.nets[rail_idx];
         let voltage = net.voltage.to_info(self.net_names_by_id);
         let driven = self.rail_driven.get(&rail_idx).copied().unwrap_or(false);
@@ -1115,6 +1257,7 @@ impl TreeBuildContext<'_> {
                 let mut output_terminals = Vec::new();
                 let mut outputs = Vec::new();
                 let shared_reference = !self.expanded_converters.insert(conv_ord);
+                let branch_cycle = self.cycle_rail_to_conv.contains(&(rail_idx, conv_ord));
                 let downstream = if shared_reference { &[][..] } else { edges.out_rails.as_slice() };
                 for &out_idx in downstream {
                     if let Some(pins) = edges.out_by_rail.get(&out_idx) {
@@ -1123,25 +1266,14 @@ impl TreeBuildContext<'_> {
                     if out_idx == rail_idx {
                         continue;
                     }
-                    if ancestors.contains(&out_idx) {
-                        let target = &self.nets[out_idx];
-                        unresolved.push(UnresolvedItem {
-                            kind: UnresolvedKind::PowerCycle,
-                            rail: Some(target.rail_key.clone()),
-                            rail_name: Some(target.name.clone()),
-                            component: Some(part.id()),
-                            reference: Some(part.reference().to_owned()),
-                            terminal: None,
-                            reasons: Vec::new(),
-                            detail: format!("Converter {} creates a power cycle from {} back to {}.", part.reference(), net.name, target.name),
-                        });
+                    if ancestors.contains(&out_idx) || self.cycle_conv_to_rail.contains(&(conv_ord, out_idx)) {
                         outputs.push(self.stub_node(out_idx, true, false));
                     } else if expanded.contains(&out_idx) || ancestors.len() >= 8 {
                         // Four JSON containers per hop. Link by rail key well below the live
                         // decoder's 128-level limit; unvisited targets expand as separate roots.
                         outputs.push(self.stub_node(out_idx, false, true));
                     } else {
-                        outputs.push(self.expand_rail(out_idx, ancestors, expanded, unresolved));
+                        outputs.push(self.expand_rail(out_idx, ancestors, expanded));
                     }
                 }
                 converters.push(ConverterBranch {
@@ -1149,6 +1281,7 @@ impl TreeBuildContext<'_> {
                     reference: part.reference().to_owned(),
                     value: part.value().to_owned(),
                     do_not_populate: part.metadata.attributes.do_not_populate,
+                    cycle: branch_cycle,
                     shared_reference,
                     input_terminals,
                     output_terminals,

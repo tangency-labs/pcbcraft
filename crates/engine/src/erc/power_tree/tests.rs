@@ -898,6 +898,8 @@ fn wide_converter_materializes_each_output_only_once() {
     };
     let mut ctx = TreeBuildContext {
         expanded_converters: BTreeSet::new(),
+        cycle_conv_to_rail: &BTreeSet::new(),
+        cycle_rail_to_conv: &BTreeSet::new(),
         project,
         nets: &nets,
         net_names_by_id: &BTreeMap::new(),
@@ -909,7 +911,7 @@ fn wide_converter_materializes_each_output_only_once() {
         converter_data: &BTreeMap::from([(ordinal, edges)]),
     };
     let mut expanded = BTreeSet::new();
-    let roots: Vec<_> = (0..WIDTH).map(|i| ctx.expand_rail(i, &mut BTreeSet::new(), &mut expanded, &mut Vec::new())).collect();
+    let roots: Vec<_> = (0..WIDTH).map(|i| ctx.expand_rail(i, &mut BTreeSet::new(), &mut expanded)).collect();
     let branches: Vec<_> = roots.iter().flat_map(|r| &r.converters).collect();
     assert_eq!(branches.iter().map(|b| b.input_terminals.len()).sum::<usize>(), WIDTH);
     assert_eq!(branches.iter().map(|b| b.output_terminals.len()).sum::<usize>(), WIDTH);
@@ -935,6 +937,178 @@ fn long_chain_round_trips_through_command_json() {
     assert_eq!(decoded["power_tree"]["summary"]["rails"], 35);
     assert_eq!(decoded["power_tree"]["summary"]["converters"], 36);
     assert!(decoded["power_tree"]["roots"].as_array().unwrap().len() > 1);
+}
+
+#[test]
+fn nine_converter_ring_reports_power_cycle_beyond_depth_limit() {
+    let mut h = Harness::new();
+    h.register_part("conv", "Converter", &[pin("1", ElectricalType::PowerIn), pin("2", ElectricalType::PowerOut)]);
+    let mut syms = Vec::new();
+    for n in 1..=9 {
+        h.next_x = (n - 1) * 5_080_000;
+        syms.push(h.place_part("conv", &format!("U{n}"), "Converter"));
+    }
+    for i in 0..9 {
+        h.connect(&syms[i], "2", &syms[(i + 1) % 9], "1");
+    }
+    let first = h.session.execute(POWER_TREE, &json!({})).unwrap();
+    let second = h.session.execute(POWER_TREE, &json!({})).unwrap();
+    assert_eq!(serde_json::to_vec(&first).unwrap(), serde_json::to_vec(&second).unwrap());
+
+    let tree = h.session.project().unwrap().power_tree(0).unwrap();
+    assert_eq!(tree.summary.rails, 9);
+    assert_eq!(tree.summary.converters, 9);
+    assert!(tree.roots.len() > 1, "nine-rail ring must split across roots at the depth limit");
+    assert!(tree.unresolved.iter().any(|item| item.kind == UnresolvedKind::PowerCycle));
+
+    fn has_cycle_node(node: &PowerTreeNode) -> bool {
+        node.cycle || node.converters.iter().any(|c| c.cycle || c.outputs.iter().any(has_cycle_node))
+    }
+    assert!(tree.roots.iter().any(has_cycle_node), "cycle flag must survive presentation depth truncation");
+}
+
+#[test]
+fn shared_input_converter_cycle_reports_power_cycle_without_duplicating_outputs() {
+    let mut h = Harness::new();
+    h.register_part("src", "Source", &[pin("1", ElectricalType::PowerOut)]);
+    h.register_part(
+        "dual-in-conv",
+        "Dual-In Converter",
+        &[pin("1", ElectricalType::PowerIn), pin("2", ElectricalType::PowerIn), pin("3", ElectricalType::PowerOut)],
+    );
+    h.register_part("conv", "Converter", &[pin("1", ElectricalType::PowerIn), pin("2", ElectricalType::PowerOut)]);
+
+    let j1 = h.place_part("src", "J1", "SRC");
+    let u1 = h.place_part("dual-in-conv", "U1", "CONV_AB_TO_C");
+    let u2 = h.place_part("conv", "U2", "CONV_C_TO_B");
+
+    // A -> U1.1, B -> U1.2, U1.3 -> C, C -> U2.1, U2.2 -> B.
+    h.connect(&j1, "1", &u1, "1");
+    h.connect(&u1, "3", &u2, "1");
+    h.connect(&u2, "2", &u1, "2");
+    h.label_pin(&j1, "1", "A");
+    h.label_pin(&u2, "2", "B");
+    h.label_pin(&u1, "3", "C");
+
+    let tree = h.session.project().unwrap().power_tree(0).unwrap();
+    assert_eq!(tree.summary.rails, 3);
+    assert_eq!(tree.summary.converters, 2);
+    assert!(
+        tree.unresolved
+            .iter()
+            .any(|item| item.kind == UnresolvedKind::PowerCycle && item.reference.as_deref() == Some("U1") && item.rail_name.as_deref() == Some("B")),
+        "shared-input feedback cycle B -> U1 -> C -> U2 -> B must be reported: {:?}",
+        tree.unresolved
+    );
+
+    fn collect_branches<'a>(node: &'a PowerTreeNode, out: &mut Vec<(&'a str, &'a ConverterBranch)>) {
+        for c in &node.converters {
+            out.push((node.name.as_str(), c));
+            for child in &c.outputs {
+                collect_branches(child, out);
+            }
+        }
+    }
+    let mut branches = Vec::new();
+    for root in &tree.roots {
+        collect_branches(root, &mut branches);
+    }
+    let u1_on_a = branches.iter().find(|(rail, c)| *rail == "A" && c.reference == "U1").unwrap().1;
+    let u1_on_b = branches.iter().find(|(rail, c)| *rail == "B" && c.reference == "U1").unwrap().1;
+    assert!(!u1_on_a.shared_reference && !u1_on_a.cycle);
+    assert_eq!(u1_on_a.outputs.len(), 1);
+    assert!(u1_on_b.shared_reference && u1_on_b.cycle);
+    assert!(u1_on_b.outputs.is_empty(), "shared converter outputs must still materialize only once");
+}
+
+#[test]
+fn high_pin_count_part_power_net_collects_all_terminals_cleanly() {
+    const PINS: usize = 256;
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board": false})).unwrap();
+
+    let terminals: Vec<_> = (1..=PINS).map(|i| json!({"id": format!("P{i}"), "electrical_type": "power_in"})).collect();
+    let unit_pins: Vec<_> = (0..PINS)
+        .map(|i| {
+            let col = (i % 16) as i64 - 8;
+            let row = (i / 16) as i64 - 8;
+            json!({"terminal": format!("P{}", i + 1), "at_nm": [col * 1_270_000, row * 1_270_000]})
+        })
+        .collect();
+    let sym_json = json!({
+        "format": "pcbcraft-symbol/4",
+        "id": "big-load",
+        "revision": 1,
+        "name": "High Pin Count Load",
+        "reference_prefix": "U",
+        "default_value": "BIG_LOAD",
+        "terminals": terminals,
+        "units": [{
+            "id": "main",
+            "drawing": [{"type": "rect", "min_nm": [-11_430_000, -11_430_000], "max_nm": [10_160_000, 10_160_000]}],
+            "pins": unit_pins
+        }]
+    });
+    let documents: sources::Documents = [
+        ("library.json", r#"{"format":"pcbcraft-library/1","id":"big-lib","name":"Big","license":"MIT OR Apache-2.0"}"#.to_owned()),
+        ("symbols/big-load.json", sym_json.to_string()),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.into(), v))
+    .collect();
+    let loaded = session.execute(sources::LOAD, &json!({"source": "big-lib", "documents": documents})).unwrap();
+    assert_eq!(loaded.as_array().unwrap().iter().find(|s| s["source"] == "big-lib").unwrap()["problems"], json!([]));
+
+    let resolved = session.execute(sources::RESOLVE, &json!({"library": "big-lib", "definition": "big-load", "definition_revision": 1})).unwrap();
+    let rev = session.revision();
+    session
+        .apply(
+            crate::PLACE_SYMBOL,
+            &json!({
+                "library": "big-lib",
+                "definition": "big-load",
+                "definition_revision": 1,
+                "definition_digest": resolved["digest"],
+                "x_nm": 0,
+                "y_nm": 0,
+                "expected_revision": rev
+            }),
+        )
+        .unwrap();
+
+    // Tie all 256 pins together into one power net using 16 row wires + 1 column bus wire.
+    for row in 0..16_i64 {
+        let y = (row - 8) * 1_270_000;
+        let rev = session.revision();
+        session
+            .apply(
+                crate::DRAW_WIRE,
+                &json!({
+                    "from": {"x_nm": -8 * 1_270_000, "y_nm": y},
+                    "to": {"x_nm": 7 * 1_270_000, "y_nm": y},
+                    "bends": [],
+                    "expected_revision": rev
+                }),
+            )
+            .unwrap();
+    }
+    let rev = session.revision();
+    session
+        .apply(
+            crate::DRAW_WIRE,
+            &json!({
+                "from": {"x_nm": -8 * 1_270_000, "y_nm": -8 * 1_270_000},
+                "to": {"x_nm": -8 * 1_270_000, "y_nm": 7 * 1_270_000},
+                "bends": [],
+                "expected_revision": rev
+            }),
+        )
+        .unwrap();
+
+    let tree = session.project().unwrap().power_tree(session.revision()).unwrap();
+    assert_eq!(tree.summary.rails, 1);
+    assert_eq!(tree.summary.loads, 1);
+    assert_eq!(tree.loads[0].terminals.len(), PINS);
 }
 
 #[test]
