@@ -502,7 +502,15 @@ impl Session {
         self.change(candidate)
     }
 
-    /// Return the project's rules and the current revision, without changing history.
+    /// Read the project's rules without changing history.
+    ///
+    /// Without `resolve`, return `{revision, rules}` with the rules in ascending id order.
+    /// With `resolve` (`board`, optional `net`, `kind` and `mode`), return
+    /// `{revision, winner, level}`: the winning rule from [`Project::resolve_design_rule`] and
+    /// its scope level, both null when no enabled rule of that kind and mode matches.
+    ///
+    /// Errors: `Unavailable` when no project is open or the net is not active; `InvalidParams`
+    /// for a malformed `resolve` object; `NotFound` for an unknown board or net.
     pub(crate) fn design_rule_query(&self, params: &Value) -> Result<Value, CommandError> {
         let project = self.open_project()?;
         if let Some(value) = params.get("resolve") {
