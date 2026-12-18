@@ -5795,6 +5795,12 @@ const CATALOG: &[Command] = &[
                 kind: ParamKind::TemperatureKelvin,
             },
             Param {
+                name: "source_voltage",
+                required: false,
+                summary: "DC source voltage in volts; overrides the net's authored DC working voltage",
+                kind: ParamKind::DropLimitVolt,
+            },
+            Param {
                 name: "max_drop",
                 required: false,
                 summary: "Drop limit in volts; findings name optimistic-bound exceedances",

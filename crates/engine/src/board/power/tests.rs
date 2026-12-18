@@ -1,5 +1,12 @@
 use super::*;
 
+#[test]
+fn voltage_drop_pin_voltage_pairs_each_endpoint() {
+    let sink = sink_voltage(5., 0.12, 0.25);
+    assert_eq!(sink["optimistic"], json!({"value":"4.88","unit":"V"}));
+    assert_eq!(sink["pessimistic"], json!({"value":"4.75","unit":"V"}));
+}
+
 /// Relative tolerance for the hand-derived expected values. It covers the
 /// rounding of a manual derivation while still catching a wrong constant
 /// or exponent, which shifts results far more than half a percent.
@@ -777,6 +784,59 @@ pub(crate) mod command {
                 &json!({"target":target,"source":source,"loads":load_values,
                     "temperature_rise":{"value":"10","unit":"K"},"max_drop":{"value":"0.01","unit":"V"}}),
             )
+        }
+
+        #[test]
+        fn voltage_drop_source_is_local_and_overrides_only_dc_intent() {
+            let (mut session, source, load, target, _) = routed_path();
+            let request = json!({"target":target,"source":source,"loads":[{"target":load,"current":{"value":"0.5","unit":"A"}}],
+                "temperature_rise":{"value":"10","unit":"K"}});
+            let mut address = target.clone();
+            address.as_object_mut().unwrap().remove("kind");
+            for basis in [None, Some("peak_ac"), Some("dc")] {
+                if let Some(basis) = basis {
+                    let intent = json!({"working_voltage":{"magnitude":{"value":"5","unit":"V"},"basis":basis,"reference":{"kind":"earth"}}});
+                    let args = json!({"version":1,"expected_revision":session.revision(),"target":{"kind":"net","address":address},"intent":intent});
+                    session.apply(crate::nets::intent::SET, &args).unwrap();
+                }
+                let snapshot = session.snapshot().unwrap();
+                let history = (session.revision(), session.undo.len(), session.redo.len());
+                let baseline = session.execute(VOLTAGE_DROP, &request).unwrap();
+                let report = &baseline["voltage_drop"];
+                assert_eq!(report["status"], "calculated");
+                if basis == Some("dc") {
+                    assert_eq!(report["source_voltage"], json!({"value":"5","unit":"V","provenance":"net_intent"}));
+                    assert_pin_voltage(report, 5.);
+                } else {
+                    assert!(report.get("source_voltage").is_none());
+                    assert!(report["loads"][0].get("sink_voltage_v").is_none());
+                }
+                let mut trial = request.clone();
+                trial["source_voltage"] = json!({"value":"0","unit":"V"});
+                let mut result = session.execute(VOLTAGE_DROP, &trial).unwrap();
+                let report = &mut result["voltage_drop"];
+                assert_eq!(report["source_voltage"]["provenance"], "request");
+                assert_pin_voltage(report, 0.);
+                if basis != Some("dc") {
+                    report.as_object_mut().unwrap().remove("source_voltage");
+                    report["loads"][0].as_object_mut().unwrap().remove("sink_voltage_v");
+                    assert_eq!(serde_json::to_vec(&result).unwrap(), serde_json::to_vec(&baseline).unwrap());
+                }
+                assert_eq!(session.execute(VOLTAGE_DROP, &request).unwrap(), baseline);
+                assert!(std::sync::Arc::ptr_eq(&snapshot, &session.snapshot().unwrap()));
+                assert_eq!((session.revision(), session.undo.len(), session.redo.len()), history);
+            }
+        }
+
+        fn assert_pin_voltage(report: &Value, source: f64) {
+            let rows = report["loads"].as_array().unwrap();
+            assert!(!rows.is_empty());
+            for row in rows {
+                for endpoint in ["optimistic", "pessimistic"] {
+                    let volts = |key: &str| row[key][endpoint]["value"].as_str().unwrap().parse::<f64>().unwrap();
+                    assert_eq!(volts("sink_voltage_v"), source - volts("drop_v"));
+                }
+            }
         }
 
         /// Discovery shows how to supply canonical inputs. Refusals identify the value to
@@ -2167,6 +2227,11 @@ pub(crate) mod command {
             let report_2a = &reply_2a["voltage_drop"];
             assert_eq!(report_2a["status"], "calculated", "reasons: {}", report_2a["reasons"]);
             assert_eq!(report_2a["uniform_plating_scenarios_only"], true);
+            let request = json!({"target":target,"source":source,"loads":[{"target":load,"current":{"value":"2","unit":"A"}}],
+                "temperature_rise":{"value":"10","unit":"K"},"source_voltage":{"value":"5","unit":"V"}});
+            let supplied = session.execute(VOLTAGE_DROP, &request).unwrap();
+            assert_pin_voltage(&supplied["voltage_drop"], 5.);
+            assert_eq!(supplied["voltage_drop"]["loads"][0]["drop_v"], report_2a["loads"][0]["drop_v"]);
             let vias_2a = report_2a["vias"].as_array().unwrap();
             assert_eq!(vias_2a.len(), 4);
             let sum_2a: f64 = vias_2a.iter().map(|v| v["current_a"]["pessimistic"]["value"].as_str().unwrap().parse::<f64>().unwrap()).sum();

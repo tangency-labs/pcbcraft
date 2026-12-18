@@ -297,6 +297,12 @@ impl ExactDecimal {
 }
 
 impl IntentV1 {
+    /// Only a signed DC working voltage can supply a DC trial, not a peak magnitude.
+    pub(crate) fn dc_volts(&self) -> Option<f64> {
+        let voltage = self.voltage.as_ref().filter(|v| v.basis == VoltageBasis::Dc)?;
+        voltage.magnitude_volts.0.parse().ok()
+    }
+
     /// Empty intent is omitted from native storage; explicit zero is not empty.
     pub(crate) fn is_empty(&self) -> bool {
         self.voltage.is_none()

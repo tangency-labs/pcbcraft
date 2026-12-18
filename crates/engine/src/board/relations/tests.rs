@@ -1888,6 +1888,10 @@ fn a_eco_compat_exact_base_command_contracts() {
         }
         let props = now["params"]["properties"].as_object_mut().unwrap();
         match name.as_str() {
+            // Optional DC trial supply (#1270) has the same quantity schema as the drop limit.
+            board::power::VOLTAGE_DROP => {
+                assert_eq!(props.remove("source_voltage"), Some(props["max_drop"].clone()));
+            }
             // Final pose is optional for single assigned placement (#841).
             crate::PLACE_ASSIGNED_FOOTPRINT => {
                 assert_eq!(props.remove("rotation"), Some(json!({"type":"integer","minimum":0,"maximum":359})));
