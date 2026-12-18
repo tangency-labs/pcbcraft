@@ -386,6 +386,8 @@ pub enum Source {
     Board { rule: Uuid },
     /// Diagnostic override used for this request only.
     Request,
+    /// A profile entry that raised this minimum for one design check.
+    FabricationProfile { profile: Uuid, revision: u32, entry: super::drc::capability::Limit },
 }
 
 /// A resolved value set and per-property sources, derived without dirtying the project.

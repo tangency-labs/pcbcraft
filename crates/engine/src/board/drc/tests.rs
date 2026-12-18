@@ -287,6 +287,64 @@ fn check_design_command_reports_without_editing() {
     assert!(s.execute(CHECK_DESIGN, &json!({"board":uuid::Uuid::from_u128(9)})).is_err());
 }
 
+#[test]
+fn fabrication_profile_raises_only_weaker_design_minimums_for_one_check() {
+    let mut s = routed_fixture();
+    outline(&mut s);
+    let board = view(&s).target.board;
+    let rules = Rules { clearance_nm: 100_000, ..Rules::default() };
+    s.apply(crate::SET_RULES, &json!({"board":board,"rules":rules,"expected_revision":s.revision()})).unwrap();
+    // A 0.16 mm track offset 0.025 mm in the 0.45 mm gap leaves 0.12 and 0.17 mm.
+    let (a, b) = two_net_pads(&s);
+    let x = (a.x_nm + b.x_nm) / 2 - 25_000;
+    let points = json!([{"x_nm":x,"y_nm":a.y_nm-2_000_000},{"x_nm":x,"y_nm":a.y_nm+2_000_000}]);
+    s.apply(ADD_TRACKS, &json!({"layer":copper_layers(&s)[0],"width_nm":160_000,"points":points,"expected_revision":s.revision()})).unwrap();
+    let before = crate::persistence::encode_documents(s.snapshot().unwrap()).unwrap();
+    let history = (s.revision(), s.undo.len(), s.redo.len());
+    let baseline = s.execute(CHECK_DESIGN, &json!({"board":board})).unwrap();
+    assert_eq!(baseline["design_check"], json!(view(&s).check_design(rules)));
+    assert!(baseline["design_check"]["counts"].get("clearance").is_none());
+
+    let id = Uuid::from_u128(7);
+    let profile = json!({"format":crate::board::fabrication_profile::CURRENT_FORMAT,"id":id,"revision":1,"name":"Standard",
+        "version_date":"2026-12-13","provenance":{"document":"Synthetic capability table"},"units":{"length":"nm","ratio":"1"},
+        "constraints":{"copper":{"min_copper_spacing_nm":150_000,"min_trace_width_nm":180_000,"copper_to_edge_clearance_nm":400_000},
+                       "holes":{"min_via_land_diameter_nm":600_000,"min_annular_ring_nm":120_000}}});
+    let mut params = json!({"board":board,"fabrication_profile":profile});
+    let report = &s.execute(CHECK_DESIGN, &params).unwrap()["design_check"];
+    assert_eq!(report["counts"]["clearance"], 1);
+    let gap = report["violations"].as_array().unwrap().iter().find(|v| v["kind"] == "clearance").unwrap();
+    assert!(gap["message"].as_str().unwrap().contains("0.120 mm"), "{gap}");
+    for (field, value, entry) in [
+        ("clearance_nm", 150_000, "copper.min_copper_spacing_nm"),
+        ("min_track_width_nm", 180_000, "copper.min_trace_width_nm"),
+        ("edge_clearance_nm", 400_000, "copper.copper_to_edge_clearance_nm"),
+        ("min_via_diameter_nm", 600_000, "holes.min_via_land_diameter_nm"),
+        ("min_annular_ring_nm", 120_000, "holes.min_annular_ring_nm"),
+    ] {
+        assert_eq!(report["rules"][field], value);
+        assert_eq!(report["sources"][field], json!({"kind":"fabrication_profile","profile":id,"revision":1,"entry":entry}));
+    }
+    let mut job = s.design_check_job(&params).unwrap();
+    while !job.step(7) {}
+    assert_eq!(json!(job.take_report().unwrap()), *report);
+    params["clearance_nm"] = json!(200_000);
+    assert_eq!(s.check_design(&params).unwrap()["sources"]["clearance_nm"]["kind"], "request");
+    params["fabrication_profile"]["revision"] = json!(0);
+    assert!(matches!(s.execute(CHECK_DESIGN, &params), Err(CommandError::InvalidParams(_))));
+    assert!(matches!(s.design_check_job(&params), Err(CommandError::InvalidParams(_))));
+    assert_eq!(s.execute(CHECK_DESIGN, &json!({"board":board})).unwrap(), baseline);
+    assert_eq!((s.revision(), s.undo.len(), s.redo.len()), history);
+    assert_eq!(crate::persistence::encode_documents(s.snapshot().unwrap()).unwrap(), before);
+
+    let stronger = Rules { clearance_nm: 200_000, ..rules };
+    s.apply(crate::SET_RULES, &json!({"board":board,"rules":stronger,"expected_revision":s.revision()})).unwrap();
+    let report = s.check_design(&json!({"board":board,"fabrication_profile":profile})).unwrap();
+    assert_eq!(report["rules"]["clearance_nm"], 200_000);
+    assert_eq!(report["sources"]["clearance_nm"]["kind"], "board");
+    assert_eq!(report["counts"]["clearance"], 2);
+}
+
 /// Add a closed square Board Outline drawing with its lower corner at (`x`, `y`) mm and return
 /// the new UUID, even when an existing drawing has the same points.
 pub(crate) fn outline_square(s: &mut Session, x_mm: i64, y_mm: i64, side_mm: i64) -> Uuid {

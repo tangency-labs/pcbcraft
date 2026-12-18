@@ -11453,6 +11453,19 @@
             "minimum": 0,
             "type": "integer"
           },
+          "fabrication_profile": {
+            "required": [
+              "format",
+              "id",
+              "revision",
+              "name",
+              "version_date",
+              "provenance",
+              "units",
+              "constraints"
+            ],
+            "type": "object"
+          },
           "fingerprint": {
             "pattern": "^[0-9a-f]{32}$",
             "type": "string"
