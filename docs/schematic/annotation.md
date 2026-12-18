@@ -10,9 +10,9 @@ The command does not need a PCB. Its query result is returned even with
 {"command":"annotate.preview","params":{},"inspect":false}
 ```
 
-Pass `sheet` with the sheet UUID from project inspection to limit the report to
-that sheet. Pass `part_instances` instead, a list of part instance IDs such as
-`["component-3","component-7"]`, to limit it to those parts on any sheet. A
+Pass `sheet` with the sheet UUID from project inspection to limit preview rows
+to that sheet. Pass `part_instances` instead, a list of part instance IDs such
+as `["component-3","component-7"]`, to limit rows to those parts on any sheet. A
 part with several units is chosen as a whole. The list must not be empty and
 must not repeat an ID; an unknown ID is refused, and `sheet` and
 `part_instances` cannot be combined. Omitting both covers the whole project,
@@ -81,11 +81,56 @@ without advancing the default numbering on subsequent sheets:
 Explicit starts are reserved before automatic numbering. A start that matches
 a kept reference or another sheet's explicit start reports `start_collision`.
 Other occupied names are skipped. If a row cannot get a number, it keeps its
-reference and reports `no_available_reference`. The editor and native file
-reader already refuse duplicate displayed designators. If a duplicate reaches
-the planner, `duplicate_reference` reports all claimants when any is in scope;
-the planner leaves them unchanged. This is not a way to open an invalid file or
-to reset duplicates.
+reference and reports `no_available_reference`.
+
+## Repair duplicate references
+
+Interactive edits and paste still refuse duplicate displayed references, so
+duplicates normally arrive from outside the editor (for example, a Git merge
+where one branch renamed an existing part to `R5` while another branch added
+`R5`). Opening a project whose only fault is
+duplicate displayed references succeeds instead of refusing the file; every
+other decode check still rejects invalid files. Saving such a project is
+allowed, while BOM and assembly exports refuse outputs that include duplicate
+references and name them until they are repaired. Project inspection reports the groups in `project.duplicate_references`,
+headless MCP startup describes them, live `file.open` includes them in
+`file.last.duplicate_references`, and the editor keeps a notice naming them
+(the first eight, then a count) until the duplicates are gone. `pcbcraft-cli mcp --project` also warns on
+stderr. If the warning cannot be written, the MCP session still starts.
+
+Ordinary annotation and **Renumber all unlocked part instances** leave
+duplicates unchanged. A duplicate involving the scope always reports
+`duplicate_reference` with all claimant IDs. If the preview proposes any
+rename, it also reports duplicates entirely outside the scope: Apply checks
+uniqueness across the project before publishing an edit. These errors disable
+**Annotate** without adding out-of-scope parts to `rows`.
+
+To repair those duplicates, choose **Entire project** and **Reset duplicates
+only** (omit `sheet` and `part_instances` and set `options.reset_duplicates`
+to `true`). This leaves every non-duplicate reference unchanged.
+`reset_duplicates` cannot be combined with `renumber_unlocked`.
+
+In each duplicate group intersecting the scope, one part keeps the displayed
+reference. The planner assigns the remaining parts new references in the
+chosen order using the selected anchor. Each new reference uses the prefix
+from the part's definition rather than from the duplicated reference. The
+planner picks the lowest free number starting at 1 or the sheet's `start`
+and appends the sheet's `suffix`. For example, if a resistor and a capacitor
+both display `R5` and the resistor keeps it, the capacitor gets `C1` if its
+prefix is `C`, `C1` is free and the sheet uses the default numbering settings.
+
+A locked part keeps the reference; if none is locked (and none is fixed outside a
+narrower scope), the first part in the chosen annotation order keeps it. A
+group with two or more locked parts reports `duplicate_locked_reference` with
+all claimants. Like any preview error, it blocks **Annotate** for the whole
+preview, so no group is repaired until all but one of those parts are unlocked.
+Multi-unit physical parts move as a whole (one rename per part, never per unit).
+
+**Reset duplicates only** lists conflicts outside the selected scope even if
+no renames are proposed, but never proposes edits outside it. A part
+outside the scope keeps its reference. If two or more claimants are fixed
+(locked or outside the scope), the group cannot be repaired in that preview.
+Expand the scope or unlock parts as needed and preview again.
 
 Preview does not write files, change the project revision, add an undo entry,
 clear redo or change any board link.
@@ -110,32 +155,40 @@ Preview again before applying.
 All proposed renames publish as one edit and one undo step; empty proposals do
 not change the revision or history. Part instance IDs, placements and native
 file formats are unchanged. Apply writes only display names, leaving the
-internal numbers used to allocate new parts unchanged. There is no automatic
-save. Sheet-set scope, duplicate repair, repeated block occurrences, ranges
-and board-position annotation are not covered here.
+internal numbers used to allocate new parts unchanged. Apply refuses any proposal
+whose preview reports errors, including duplicates that existed before it, and
+any edit that would leave a duplicate. With **Reset duplicates only**, a proposal
+that repairs every duplicate group applies even though those duplicates existed
+before it. There is no automatic save. Sheet-set
+scope, repeated block occurrences, ranges and board-position annotation are not
+covered here.
 
 ## Review in the editor
 
 **Analyze → Annotate** opens the **Annotate Schematic** review, which runs
-`annotate.preview` at once for the **Entire project**. Choose **Current sheet**
+`annotate.preview` at once for the **Entire project**. When an open project has
+duplicate displayed references, a persistent notice lists them and offers
+**Repair duplicates…**, which opens the same review with **Reset duplicates
+only** enabled. Choose **Current sheet**
 to preview only the sheet the view showed when the review opened. When parts
 were selected on the canvas as the review opened, **Selection** previews only
 those parts; selecting any unit of a part includes the whole part. Pick an
 **Order** and **Reference point**, toggle **Renumber all unlocked part
-instances**, or expand **Sheet numbering** to enter per-sheet **Start** numbers
-and **Suffix** strings. Changing scope, order, reference point or renumbering
-previews again at once; editing **Sheet numbering** text clears the preview and
-disables **Annotate** until you choose **Preview again**. Opening the review or
-changing settings does not edit the project.
+instances** or **Reset duplicates only**, or expand **Sheet numbering** to enter
+per-sheet **Start** numbers and **Suffix** strings. Changing scope, order,
+reference point, renumbering or duplicate-reset mode previews again at once;
+editing **Sheet numbering** text clears the preview and disables **Annotate**
+until you choose **Preview again**. Opening the review or changing settings does
+not edit the project.
 
 The report lists each proposed change with every sheet its shared designator
 changes on, such as `R? → R2 · Main` or `U? → U1 · Main, Second` for a part
 with units on two sheets, even when the scope is one sheet, every duplicate
-reference, start collision and missing number from the preview's `errors`, and
-locked placeholders that stay unnumbered. The row above it says what
-**Annotate** will do or why it is unavailable. **Annotate** sends
-`annotate.apply` with the review's token, so every rename is one undo step; the
-review stays open and reports how many parts it annotated.
+reference, locked duplicate conflict, start collision and missing number from
+the preview's `errors`, and locked placeholders that stay unnumbered. The row
+above it says what **Annotate** will do or why it is unavailable. **Annotate**
+sends `annotate.apply` with the review's token, so every rename is one undo
+step; the review stays open and reports how many parts it annotated.
 
 **Annotate** is unavailable, with the reason, when the scope has nothing to
 annotate, when settings were edited without a fresh preview, when the preview
@@ -145,6 +198,20 @@ when the engine refuses a token that a later preview replaced, and **Annotate**
 stays unavailable until that new preview. A scope whose only placeholders are
 locked reports that no unlocked placeholder can be annotated. **Close**, the
 title bar's close button and Escape change nothing.
+
+## What changes on an existing PCB
+
+A footprint follows the stable part instance, not the reference text. When
+annotation changes a live part's designator, the board shows the new reference
+immediately. No **Update PCB** step is needed for annotation alone. Where
+preview is available, a reference-only change reports no part or net changes
+against the [accepted board baseline](../pcb/single-board-update.md). Other
+pending changes still appear in the preview. Boards with stored via teardrops
+do not currently support Update PCB preview. Generated net
+numbers, footprint placement and board-local reference text position and style
+are unchanged. Explicitly overridden silkscreen words stay as entered. A
+footprint retained after deleting its source keeps the last visible designator
+until its pending removal is accepted.
 
 ## Preview timing check
 

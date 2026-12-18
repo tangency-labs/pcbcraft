@@ -2,6 +2,7 @@
 use pcbcraft_engine::{DRAW_WIRE, PLACE_SYMBOL, SET_SYMBOL_FIELDS, Session, schematic::GRID_NM};
 use serde_json::{Value, json};
 pub(crate) mod copper;
+pub(crate) mod models;
 use std::{collections::BTreeMap, error::Error};
 
 /// The generated session and role-addressed symbol IDs keep board mapping independent of allocation order.
@@ -28,8 +29,22 @@ impl Demo {
         pose: (i64, i64, i64, bool),
     ) -> Result<(), Box<dyn Error>> {
         let (x, y, rotation, mirrored) = pose;
-        let definition = self.session.libraries().latest_symbol(library, id).ok_or("catalog symbol missing")?;
-        self.session.apply(PLACE_SYMBOL, &json!({"library":library,"definition":id,"definition_revision":definition.revision(),"definition_digest":pcbcraft_engine::library::sources::symbol_digest(&definition)?,"x_nm":x*GRID_NM,"y_nm":y*GRID_NM,"expected_revision":self.session.revision()}))?;
+        if library == "power" {
+            let definition = self.session.libraries().latest_symbol(library, id).ok_or("catalog symbol missing")?;
+            self.session.apply(PLACE_SYMBOL, &json!({"library":library,"definition":id,"definition_revision":definition.revision(),"definition_digest":pcbcraft_engine::library::sources::symbol_digest(&definition)?,"x_nm":x*GRID_NM,"y_nm":y*GRID_NM,"expected_revision":self.session.revision()}))?;
+        } else {
+            use pcbcraft_engine::library::{parts::Reference, sources::part_digest};
+            let part = Reference { library: models::LIBRARY.into(), id: id.into(), revision: 1 };
+            let definition = self.session.libraries().resolve_part(&part)?;
+            if definition.symbol.as_ref().is_none_or(|symbol| symbol.library != library) {
+                return Err("wrong symbol library".into());
+            }
+            self.session.apply("schematic.place_part",&json!({"library":models::LIBRARY,"definition":id,"definition_revision":1,
+                "definition_digest":part_digest(definition),"package":"default","x_nm":x*GRID_NM,"y_nm":y*GRID_NM,"expected_revision":self.session.revision()}))?;
+            if let Some(notice) = self.session.model_notices().first() {
+                return Err(format!("{reference} ({id}): {}", notice["message"]).into());
+            }
+        }
         let symbol = self.session.project().and_then(|p| p.symbols().last()).ok_or("placed symbol missing")?.id();
         self.session
             .apply(
@@ -104,11 +119,11 @@ pub(crate) fn publish(
     expected_nets: usize,
     expected_terminals: usize,
 ) -> Result<(), Box<dyn Error>> {
-    use pcbcraft_engine::persistence::{encode_documents, encode_packed};
+    use pcbcraft_engine::persistence::{encode_deflated_packed_documents, encode_documents};
     use std::fs;
     let project = session.snapshot().ok_or("demo has no project")?;
     let connectivity = project.electrical_connectivity();
-    if connectivity.nets.len() != expected_nets || !connectivity.unconnected.is_empty() {
+    if connectivity.nets.len() != expected_nets || connectivity.unconnected.iter().any(|t| !project.has_no_connect(*t)) {
         return Err("demo circuit has unexpected or unconnected nets".into());
     }
     let target = project.board_target().ok_or("demo has no board target")?;
@@ -120,8 +135,9 @@ pub(crate) fn publish(
     if report["total"].as_u64() != Some(0) {
         return Err(format!("demo board failed its design check: {report}").into());
     }
-    let documents = encode_documents(project.clone())?;
-    let archive = encode_packed(project)?;
+    let documents = encode_documents(std::sync::Arc::clone(&project))?;
+    models::verify_embedded(&project, &documents)?;
+    let archive = encode_deflated_packed_documents(documents.clone())?;
     fs::create_dir(&destination).map_err(|error| format!("cannot create {}: {error}", destination.display()))?;
     let publish = || -> Result<(), Box<dyn Error>> {
         for (relative, bytes) in documents {

@@ -135,17 +135,18 @@ impl SetupAnalysis for Setup {
         }
     }
 
-    /// Resolve textual DC sweeps by their schematic source reference, then keep the component ID.
+    /// Resolve textual DC sweeps only when one source matches the reference ignoring ASCII case.
+    /// A sweep selected by component ID does not need this name lookup.
     fn parse_directive<'a>(line: &str, sources: &'a [NamedSource]) -> Result<(Directive, Option<&'a NamedSource>), String> {
         let mut words = line.split_ascii_whitespace();
         let source = if words.next().is_some_and(|word| word.eq_ignore_ascii_case(".dc")) {
             let name = words.next().ok_or("Name a source in the .dc directive.")?;
-            Some(
-                sources
-                    .iter()
-                    .find(|source| source.reference.eq_ignore_ascii_case(name))
-                    .ok_or_else(|| format!("No simulation source named {name}."))?,
-            )
+            let mut matches = sources.iter().filter(|source| source.reference.eq_ignore_ascii_case(name));
+            let source = matches.next().ok_or_else(|| format!("No simulation source named {name}."))?;
+            if matches.next().is_some() {
+                return Err(format!("Simulation source {name} is ambiguous. Give the sources distinct references."));
+            }
+            Some(source)
         } else {
             None
         };
@@ -1237,6 +1238,7 @@ trait ReadingResult {
 }
 
 impl ReadingResult for Reading {
+    /// Label a pin current by reference only when that reference identifies the probed part.
     fn name(&self, run: &Run, project: Option<&Project>) -> String {
         match self {
             Self::Voltage(_) | Self::VoltageAt(_) => "Voltage".into(),
@@ -1261,7 +1263,7 @@ impl ReadingResult for Reading {
             Self::PinCurrent(pin) => project
                 .and_then(|project| {
                     let pin = pin.logical(project)?;
-                    let (reference, _) = run.components.iter().find(|(_, component)| **component == pin.part)?;
+                    let (reference, _) = run.components.iter().find(|(_, component)| component.as_ref() == Some(&pin.part))?;
                     Some(format!("I({reference}.{})", pin.terminal))
                 })
                 .unwrap_or_else(|| "Pin current".into()),
