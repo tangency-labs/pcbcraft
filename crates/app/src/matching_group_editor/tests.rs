@@ -557,6 +557,8 @@ fn discard_drops_a_changed_draft_over_a_changed_board() {
     edit(h, matching_groups::UPDATE, renamed);
     h.run();
     assert!(!std::ptr::eq(h.state().session.project().unwrap(), window(h).project.as_ref()), "the window is stale");
+    // The stale-board line shortens both columns, which can move Discard out of view again.
+    reveal(h, &format!("{scope}:discard"));
     let handles = command(h, "ui.handles", json!({"window": 0, "prefix": format!("{scope}:discard")})).unwrap();
     let discard = handles["handles"].as_array().unwrap().iter().find(|item| item["name"] == format!("{scope}:discard")).cloned();
     assert_eq!(discard.map(|item| item["enabled"].clone()), Some(json!(true)), "{handles}");
