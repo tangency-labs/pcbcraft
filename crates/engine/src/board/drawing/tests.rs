@@ -1161,10 +1161,48 @@ fn selected_mixed_chain_preserves_and_reverses_circular_edges() {
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), bytes);
 }
 
+#[test]
+fn selected_unequal_radius_arc_keeps_its_start_circle_in_either_order() {
+    let path = [(-5 * MM - 1, 0), (5 * MM, 0)];
+    let (mut s, ids) = mechanical_paths(&[(&path, false), (&path, false)]);
+    let points = path.map(|(x_nm, y_nm)| Point { x_nm, y_nm });
+    let set_arc = |s: &mut Session, id: Uuid, direction: &str| {
+        let arcs = json!([{"edge":0,"center":{"x_nm":0,"y_nm":0},"direction":direction}]);
+        s.apply(SET_DRAWING, &json!({"drawing":id,"points":points,"closed":false,"arcs":arcs,"expected_revision":s.revision()})).unwrap();
+        arcs
+    };
+    let arcs = set_arc(&mut s, ids[1], "clockwise");
+    for drawings in [[ids[0], ids[1]], [ids[1], ids[0]]] {
+        let revision = s.revision();
+        for dry_run in [true, false] {
+            let params = json!({"drawings":drawings,"expected_revision":revision,"dry_run":dry_run});
+            let result = s.execute(SET_OUTLINE_FROM_DRAWINGS, &params).unwrap();
+            assert_eq!(result["outline_from_drawings"]["loops"], json!([points]));
+            assert_eq!(result["outline_from_drawings"]["arcs"], json!([arcs]));
+        }
+        s.apply("edit.undo", &json!({})).unwrap();
+    }
+    set_arc(&mut s, ids[0], "counterclockwise");
+    let revision = s.revision();
+    for dry_run in [true, false] {
+        let params = json!({"drawings":ids,"expected_revision":revision,"dry_run":dry_run});
+        let error = s.execute(SET_OUTLINE_FROM_DRAWINGS, &params).unwrap_err();
+        assert!(error.to_string().contains("conflicting unequal-radius arc directions at (-5000001, 0)"), "{error}");
+        assert_eq!(s.revision(), revision);
+    }
+}
+
 /// Two complementary semicircles form a closed outline; retracing the same sweep does not.
 #[test]
 fn selected_arcs_must_not_retrace_one_another() {
     let (mut s, ids) = mechanical_paths(&[(&[(-5 * MM, 0), (5 * MM, 0)], false), (&[(5 * MM, 0), (-5 * MM, 0)], false)]);
+    let revision = s.revision();
+    for dry_run in [true, false] {
+        let params = json!({"drawings":ids,"expected_revision":revision,"dry_run":dry_run});
+        let error = s.execute(SET_OUTLINE_FROM_DRAWINGS, &params).unwrap_err();
+        assert!(error.to_string().contains("outline loop 1 crosses or overlaps itself at edges 1 and 2"), "{error}");
+        assert_eq!(s.revision(), revision);
+    }
     let set_half = |s: &mut Session, id, x, direction| {
         let points = [Point { x_nm: x, y_nm: 0 }, Point { x_nm: -x, y_nm: 0 }];
         s.apply(SET_DRAWING, &json!({"drawing":id,"points":points,"closed":false,"arcs":[{"edge":0,"center":{"x_nm":0,"y_nm":0},"direction":direction}],"expected_revision":s.revision()})).unwrap();

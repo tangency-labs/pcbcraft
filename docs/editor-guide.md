@@ -1250,7 +1250,9 @@ such as Mechanical and choose **Layout → Modify → Set Board Outline from
 Selection**. The action keeps the original graphics and their circular arcs,
 and replaces the outline in one undo step. Ends must join exactly, and the
 selection must form one simple outer boundary with any cut-outs fully inside
-it and clear of each other. If it cannot form a valid outline, the status bar
+it and clear of each other. Arcs whose endpoints differ slightly in radius
+must run in a consistent direction around each loop: reversing one would
+change its radius. If it cannot form a valid outline, the status bar
 explains why and the old outline stays in place.
 
 Board Outline is also available without a copper setup. Fit and layer visibility

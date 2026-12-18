@@ -2,7 +2,10 @@
 use super::{Drawing, DrawingArc, Drawings, MAX_ITEMS};
 use crate::{
     CommandError, Session,
-    board::{arc::Direction, setup::LayerPurpose},
+    board::{
+        arc::{Direction, squared_distance},
+        setup::LayerPurpose,
+    },
     schematic::Point,
 };
 use serde_json::{Value, json};
@@ -67,23 +70,50 @@ fn chain_loops(sources: &[&Drawing]) -> Result<Vec<Loop>, String> {
     }
     let mut used = vec![false; open.len()];
     while let Some(start) = used.iter().position(|done| !done) {
-        let mut ring = clone_loop(open[start]);
+        // An unequal-radius arc follows its start circle and joins radially at the end.
+        // Choose a traversal for the entire ring before reversing any source paths.
+        let mut chain = Vec::new();
+        let mut flip = None;
         let mut current = (start, true);
-        used[start] = true;
         loop {
-            let at = coordinates(ring.points[ring.points.len() - 1]);
+            let (index, forward) = current;
+            let source = open[index];
+            used[index] = true;
+            let reverse = !forward;
+            chain.push((source, reverse));
+            if let Some(arc) = source
+                .arcs
+                .iter()
+                .find(|arc| squared_distance(arc.center, source.points[arc.edge]) != squared_distance(arc.center, source.points[arc.edge + 1]))
+            {
+                if flip.is_some_and(|required| required != reverse) {
+                    let at = coordinates(source.points[arc.edge]);
+                    return Err(format!("cannot preserve conflicting unequal-radius arc directions at {at:?}"));
+                }
+                flip = Some(reverse);
+            }
+            let at = coordinates(source.points[if forward { source.points.len() - 1 } else { 0 }]);
             let Some(&(next, reverse)) = ends.get(&at).and_then(|meeting| meeting.iter().find(|&&end| end != current)) else {
                 return Err(format!("the selected graphics do not close at {at:?}"));
             };
             if next == start {
                 break;
             }
-            used[next] = true;
-            ring.append(open[next], reverse);
             current = (next, !reverse);
+        }
+        let flip = flip.unwrap_or(false);
+        if flip {
+            chain.reverse();
+        }
+        let mut ring = Loop { points: vec![open[start].points[0]], arcs: Vec::new() };
+        for (source, reverse) in chain {
+            ring.append(source, reverse ^ flip);
         }
         // The final edge already uses this end's predecessor as its arc index, if curved.
         ring.points.pop();
+        if ring.points.len() == 2 && ring.arcs.is_empty() {
+            return Err(format!("outline loop {} crosses or overlaps itself at edges 1 and 2", loops.len() + 1));
+        }
         loops.push(ring);
     }
     Ok(loops)
