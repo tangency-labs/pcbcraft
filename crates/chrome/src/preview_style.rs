@@ -758,6 +758,9 @@ fn push_join(minus: &mut Vec<Pos2>, plus: &mut Vec<Pos2>, vertex: Pos2, d_prev: 
 fn trim_reversed_edges(side: &mut [Pos2], spans: &[(usize, usize)], legs: &[(Vec2, f32)]) {
     let n = legs.len();
     for (i, &(dir, _)) in legs.iter().enumerate() {
+        if spans.first() != spans.last() && (i == 0 || i + 1 == n) {
+            continue; // Open endpoints are trimmed against their caps instead.
+        }
         let a = spans[i].1;
         let b = spans[i + 1].0;
         if (side[b] - side[a]).dot(dir) > 1e-4 || spans[i].0 != a || spans[i + 1].1 != b {
@@ -779,6 +782,43 @@ fn trim_reversed_edges(side: &mut [Pos2], spans: &[(usize, usize)], legs: &[(Vec
         if (0.0..=(side[a] - p).dot(u)).contains(&t) && (0.0..=(q - side[b]).dot(v)).contains(&s) {
             side[a] = p + u * t;
             side[b] = side[a];
+        }
+    }
+}
+
+/// On a short dogleg the inner offset can run into the next bend's outer arc.
+/// Clip that arc against the long leg's offset, in either traversal direction. Reuse
+/// the crossing for the covered vertices so the strip and join fans still share edges.
+fn trim_internal_bends(side: &mut [Pos2], spans: &[(usize, usize)], points: &[Pos2], offset: f32) {
+    for i in 1..points.len() - 1 {
+        let (pivot, end) = spans[i];
+        if pivot != end {
+            continue;
+        }
+        for (prev, next) in [(i - 1, i + 1), (i + 1, i - 1)] {
+            let (first, last) = spans[next];
+            if first == last {
+                continue;
+            }
+            let dir = (points[i] - points[prev]).normalized();
+            let normal = vec2(-dir.y, dir.x) * if next > i { offset.signum() } else { -offset.signum() };
+            let gap = |p: Pos2| (p - points[i]).dot(normal) - offset.abs();
+            let index = |k| if next > i { first + k } else { last - k };
+            if gap(side[index(0)]) >= -1e-4 {
+                continue;
+            }
+            for k in 1..=last - first {
+                let covered = index(k - 1);
+                let a = side[covered];
+                let b = side[index(k)];
+                if gap(b) >= 0.0 {
+                    let hit = a.lerp(b, gap(a) / (gap(a) - gap(b)));
+                    if (hit - points[prev]).dot(dir) >= 0.0 && (hit - points[i]).dot(dir) <= 0.0 {
+                        side[pivot.min(covered)..=pivot.max(covered)].fill(hit);
+                    }
+                    break;
+                }
+            }
         }
     }
 }
@@ -834,6 +874,24 @@ fn stroke_cap(points: &[Pos2], r: f32, start: bool, minus: &mut [Pos2], plus: &m
 /// Build constant-width band geometry (mesh, continuous exterior outline, and genuine hole if any)
 /// for an open or closed polyline of half-width `r`.
 fn build_stroke_band(points: &[Pos2], r: f32, closed: bool, fill: Color32) -> StrokeBand {
+    // A sample on a straight run must not shorten the leg available to a miter.
+    // Keep the original samples for stripe allocation; simplify only the offset geometry.
+    let mut corners: Vec<Pos2>;
+    let points = if closed {
+        points
+    } else {
+        corners = Vec::with_capacity(points.len());
+        for &point in points {
+            if let &[.., a, b] = corners.as_slice()
+                && (b - a).dot(point - b) > 0.0
+                && point_segment_distance_sq(b, a, point) <= 1e-8
+            {
+                corners.pop();
+            }
+            corners.push(point);
+        }
+        corners.as_slice()
+    };
     let n = points.len();
     let leg_count = n - 1;
     let legs: Vec<(Vec2, f32)> = (0..leg_count)
@@ -878,11 +936,13 @@ fn build_stroke_band(points: &[Pos2], r: f32, closed: bool, fill: Color32) -> St
         plus_spans.push((p0, plus.len() - 1));
     }
 
+    trim_reversed_edges(&mut minus, &minus_spans, &legs);
+    trim_reversed_edges(&mut plus, &plus_spans, &legs);
     let caps = if closed {
-        trim_reversed_edges(&mut minus, &minus_spans, &legs);
-        trim_reversed_edges(&mut plus, &plus_spans, &legs);
         None
     } else {
+        trim_internal_bends(&mut minus, &minus_spans, points, -r);
+        trim_internal_bends(&mut plus, &plus_spans, points, r);
         let end = stroke_cap(points, r, false, &mut minus, &mut plus);
         let start = stroke_cap(points, r, true, &mut minus, &mut plus);
         Some((end, start))
@@ -1546,14 +1606,21 @@ mod tests {
         let left_turn = [pos2(20.0, 150.0), pos2(80.0, 150.0), pos2(80.0, 90.0)];
         let short = [right_turn[0], right_turn[1], pos2(80.0, 55.0)];
         let short_edges = [pos2(20.0, 40.0), pos2(80.0, 40.0), pos2(90.0, 50.0), pos2(90.0, 55.0), pos2(20.0, 60.0)];
+        let sampled = [short[0], short[1], short[2], right_turn[2]];
+        let dogleg = [short[0], short[1], short[2], pos2(140.0, 55.0)];
+        let dogleg_edges = [pos2(20.0, 40.0), pos2(20.0, 60.0), pos2(80.0, 40.0), pos2(140.0, 45.0), pos2(140.0, 65.0)];
+        let right_edges = [pos2(20.0, 40.0), pos2(80.0, 40.0), pos2(90.0, 50.0), pos2(90.0, 110.0), pos2(70.0, 60.0)];
         for (pts, probe_outer, expected_edges) in [
-            (short, pos2(50.0, 59.0), short_edges),
-            ([short[2], short[1], short[0]], pos2(50.0, 59.0), short_edges),
-            (right_turn, pos2(75.0, 41.0), [pos2(20.0, 40.0), pos2(80.0, 40.0), pos2(90.0, 50.0), pos2(90.0, 110.0), pos2(70.0, 60.0)]),
-            (left_turn, pos2(75.0, 159.0), [pos2(20.0, 160.0), pos2(80.0, 160.0), pos2(90.0, 150.0), pos2(90.0, 90.0), pos2(70.0, 140.0)]),
+            (&short[..], pos2(50.0, 59.0), short_edges),
+            (&[short[2], short[1], short[0]], pos2(50.0, 59.0), short_edges),
+            (&sampled, pos2(50.0, 59.0), right_edges),
+            (&dogleg, pos2(50.0, 59.0), dogleg_edges),
+            (&[dogleg[3], dogleg[2], dogleg[1], dogleg[0]], pos2(50.0, 59.0), dogleg_edges),
+            (&right_turn, pos2(75.0, 41.0), right_edges),
+            (&left_turn, pos2(75.0, 159.0), [pos2(20.0, 160.0), pos2(80.0, 160.0), pos2(90.0, 150.0), pos2(90.0, 90.0), pos2(70.0, 140.0)]),
         ] {
             let mut output = ctx.run_ui(Default::default(), |ui| {
-                hatched_polyline(&ui.painter().with_clip_rect(clip), &pts, false, 20.0, Color32::WHITE);
+                hatched_polyline(&ui.painter().with_clip_rect(clip), pts, false, 20.0, Color32::WHITE);
             });
             output.textures_delta.clear();
             let meshes = output.shapes.iter().filter(|s| matches!(s.shape, Shape::Mesh(_))).count();
@@ -1572,12 +1639,19 @@ mod tests {
                 assert!(outer.iter().any(|p| p.distance(expected) < 1e-2), "outline missing constant-width corner/edge point {expected:?}");
             }
             assert!(point_in_ring(probe_outer, outer), "outer edge tapered inward and excluded {probe_outer:?}");
+            if pts.len() == 4 {
+                for y in [40.0, 60.0] {
+                    assert!(outer.windows(2).any(|w| {
+                        (w[0].y - y).abs() < 1e-3 && (w[1].y - y).abs() < 1e-3 && w[0].x.min(w[1].x) <= 20.0 && w[0].x.max(w[1].x) >= 70.0
+                    }));
+                }
+            }
             let mut hatches = 0;
             for shape in &output.shapes {
                 if let Shape::LineSegment { points: [a, b], .. } = shape.shape {
                     hatches += 1;
                     for pt in [a, b, a.lerp(b, 0.5)] {
-                        let dist = point_segment_distance_sq(pt, pts[0], pts[1]).min(point_segment_distance_sq(pt, pts[1], pts[2])).sqrt();
+                        let dist = pts.windows(2).map(|w| point_segment_distance_sq(pt, w[0], w[1])).fold(f32::INFINITY, f32::min).sqrt();
                         assert!(dist <= 10.05, "hatch point {pt:?} extends beyond constant-width band (dist={dist})");
                         // Endpoints on the semicircular cap can lie at most one chord sagitta (~0.2 px) outside the polygonal arc.
                         assert!(
