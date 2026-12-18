@@ -2177,6 +2177,13 @@ pub(super) fn interact(
             } else if let Some(draft) = &state.draft {
                 let last_preview = state.last_preview.map(|(at, contacted)| (at, contacted && routing.auto_finish_on_contact));
                 if state.planning.request_next_section_on_current(draft, sizes, state.bend(), last_preview) {
+                    if let Some(draft) = &mut state.draft {
+                        let net_override =
+                            draft.route_net.net_id.map_or(NetLoopOverride::Default, |net| appearance.net_loop_override(view.target, net));
+                        draft.pending_contact = state
+                            .last_preview
+                            .and_then(|(at, contacted)| contacted.then(|| (at, !effective_loop_removal(routing, net_override, false).0)));
+                    }
                     if finish {
                         state.planning.finish_pending_vertex(finish_loops);
                     }

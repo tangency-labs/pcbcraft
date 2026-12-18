@@ -211,7 +211,7 @@ fn foreign_endpoint_does_not_override_same_net_body() {
     let rev = h.state().session.revision();
     h.state_mut().run(
         pcbcraft_engine::ADD_TRACKS,
-        &json!({"layer": top, "points": [b1, p(end.x_nm, b1.y_nm), foreign], "width_nm": 250_000, "expected_revision": rev}),
+        &json!({"layer": top, "points": [b1, p(b1.x_nm, 2_540_000), p(end.x_nm, 2_540_000), foreign], "width_nm": 250_000, "expected_revision": rev}),
     );
     assert_eq!(h.state().message, None);
     h.state_mut().views.active.camera.set_zoom(1.);
