@@ -72,7 +72,7 @@ impl OffsetLand {
     }
 
     /// Validate shape and position, including the complete opening when this land surrounds a drill.
-    pub(super) fn valid(&self, pad: Point, drill_nm: Option<i64>) -> bool {
+    pub(crate) fn valid(&self, pad: Point, drill_nm: Option<i64>) -> bool {
         let Some(center) = self.center(pad) else { return false };
         self.geometry.valid(center)
             && drill_nm.is_none_or(|diameter| self.geometry.place(center, &|point| point).contour().boundary_margin_nm(pad) > diameter as f64 / 2.)

@@ -2554,6 +2554,41 @@ fn format_eight_and_nine_overrides_are_measured_by_geometry_rules() -> Result<()
     Ok(())
 }
 
+/// A malformed land must not overflow during paste expansion or hide a different pad's warning.
+#[test]
+fn transported_invalid_paste_source_skips_only_that_land() -> Result<(), Box<dyn std::error::Error>> {
+    let fixture = fixture();
+    let mut rounded = land("1", 0, (400_000, 400_000), PadShape::RoundedRectangle, None);
+    rounded.corner_radius_nm = i64::MAX;
+    let polygon = land(
+        "1",
+        0,
+        (400_000, 400_000),
+        PadShape::Polygon {
+            points: vec![
+                Point { x_nm: -200_000, y_nm: -200_000 },
+                Point { x_nm: 200_000, y_nm: -200_000 },
+                Point { x_nm: 200_000, y_nm: 200_000 },
+                Point { x_nm: -200_000, y_nm: 200_000 },
+            ]
+            .into(),
+            stroke_nm: i64::MAX,
+        },
+        None,
+    );
+    for invalid in [rounded, polygon] {
+        let mut def: Value = serde_json::from_str(&fixture.documents[&fixture.footprint_path])?;
+        def["format"] = json!(crate::board::definition::USER_ARTWORK_FORMAT);
+        def["pads"][0] = json!(invalid);
+        def["pads"][0]["process"] = json!({"paste_margin_nm": 1});
+        def["pads"][1] = json!(land("2", 1_000_000, (250_000, 250_000), PadShape::Rectangle, None));
+        let docs = edited(&fixture, |_| def.to_string());
+        let report = check(&Capture::from_documents(&docs, &Catalog::default())?);
+        assert_eq!(measured(&report, RuleId::PadPasteAreaRatio), [("2".into(), 500)]);
+    }
+    Ok(())
+}
+
 /// Process paste margins/ratios (pad-level and footprint-inherited), windowed paste openings
 /// (formats 15/21), and polygon/analytic lands are resolved and measured consistently.
 #[test]

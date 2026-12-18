@@ -1248,7 +1248,8 @@ fn paste_apertures(pad: &RectPad, footprint_process: Option<Process>) -> Vec<Lan
             let Some(land) = pad.mounting_land() else {
                 continue;
             };
-            if !(1..=MAX_OFFSET_NM).contains(&land.geometry.width_nm) || !(1..=MAX_OFFSET_NM).contains(&land.geometry.height_nm) {
+            // Transported drafts can contain invalid radii or strokes. Process offsets assume a valid source land.
+            if !land.valid(pad.center, None) {
                 continue;
             }
             if valid_process && (process.paste_margin_nm.unwrap_or(0) != 0 || process.paste_ratio_ppm.unwrap_or(0) != 0) {
