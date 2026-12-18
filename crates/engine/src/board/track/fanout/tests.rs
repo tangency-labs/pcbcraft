@@ -740,28 +740,37 @@ fn escape_pads_checks_aggregate_bytes_before_publication() {
     }
 }
 
-/// A rejected dogbone spends nothing. The first surface pick fits exactly, the next does not.
+/// The farther pad needs more coordinate digits. Refusing it must leave the smaller route's exact budget intact.
 #[test]
 fn escape_pads_reserves_aggregate_bytes_in_order() {
     use crate::persistence::{MAX_DOCUMENTS_BYTES, encode_documents};
     let (mut s, footprints) = decoupling_board();
-    let pads = json!([{"footprint":footprints[0],"pad":"1"},{"footprint":footprints[1],"pad":"2"},{"footprint":footprints[0],"pad":"2"}]);
+    let pads = json!([{"footprint":footprints[1],"pad":"2"},{"footprint":footprints[0],"pad":"2"}]);
     let bytes = |s: &Session| encode_documents(s.snapshot().unwrap()).unwrap().values().map(Vec::len).sum::<usize>();
     let b = board(&s);
     let before = bytes(&s);
     run(&mut s, ESCAPE_PADS, json!({"board":b,"pads":[pads[1]],"direction":"right"}));
     let delta = bytes(&s) - before;
     s.apply("edit.undo", &Value::Null).unwrap();
+    run(&mut s, ESCAPE_PADS, json!({"board":b,"pads":[pads[0]],"direction":"right"}));
+    let larger = bytes(&s) - before;
+    assert!(larger > delta);
+    s.apply("edit.undo", &Value::Null).unwrap();
+    let original = s.snapshot().unwrap();
+    fill_escape_folder(&mut s, larger);
+    let both = run(&mut s, ESCAPE_PADS, json!({"board":b,"pads":pads,"direction":"right","dry_run":true}));
+    assert_eq!(both["escape"]["escaped"][0]["pad"], pads[0], "{both}");
+    assert_eq!(both["escape"]["refused"][0]["pad"], pads[1], "{both}");
+    assert_eq!(both["escape"]["refused"][0]["reason"], "capacity");
+    s.open_snapshot(original);
     fill_escape_folder(&mut s, delta);
     let revision = s.revision();
     let mut params = json!({"board":b,"pads":pads,"direction":"right","dry_run":true,"all_or_nothing":false});
     let preview = run(&mut s, ESCAPE_PADS, params.clone());
     assert_eq!(preview["escape"]["escaped"][0]["pad"], pads[1], "{preview}");
-    for (index, pick) in [0, 2].into_iter().enumerate() {
-        let refused = &preview["escape"]["refused"][index];
-        assert_eq!(refused["pad"], pads[pick], "{preview}");
-        assert_eq!(refused["reason"], "capacity");
-    }
+    let refused = &preview["escape"]["refused"][0];
+    assert_eq!(refused["pad"], pads[0], "{preview}");
+    assert_eq!(refused["reason"], "capacity", "{preview}");
     params["dry_run"] = json!(false);
     params["all_or_nothing"] = json!(true);
     let atomic = run(&mut s, ESCAPE_PADS, params.clone());
