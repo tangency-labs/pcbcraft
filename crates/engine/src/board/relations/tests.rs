@@ -436,10 +436,8 @@ fn a_format_relations_select_board_95_and_reopen() {
 
     // Non-default silkscreen text_readability selects format 94 ahead of format 95 and carries
     // the reference dimension; format 95 refuses text_readability, and turning it off returns 95.
-    let readable = crate::board::silkscreen::Settings {
-        text_readability: crate::board::silkscreen::TextReadability::BottomOrRight,
-        ..Default::default()
-    };
+    let readable =
+        crate::board::silkscreen::Settings { text_readability: crate::board::silkscreen::TextReadability::BottomOrRight, ..Default::default() };
     run(&mut reopened, crate::SET_SILKSCREEN, json!({"settings":readable})).unwrap();
     let with_readable = bytes(&reopened);
     let readable_board: Value = serde_json::from_slice(&with_readable[&path]).unwrap();
