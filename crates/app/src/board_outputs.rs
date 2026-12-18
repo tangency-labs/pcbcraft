@@ -113,8 +113,8 @@ struct Pending {
     kind: Kind,
     /// The board a ZIP describes; a BOM file has none.
     source: Option<Source>,
-    /// Whether the finished fabrication save should open or focus Manufacturing.
-    open_in_viewer: bool,
+    /// Share the capture with the reader only for automatic review.
+    review: Option<std::sync::Arc<Vec<u8>>>,
     result: Receiver<Result<Outcome, SaveError>>,
 }
 
@@ -132,7 +132,7 @@ pub(super) struct Completed {
 struct SavedFabrication {
     source: Source,
     path: PathBuf,
-    open_in_viewer: bool,
+    review: Option<std::sync::Arc<Vec<u8>>>,
     /// Only this save owns the token, even when the next save reuses its path.
     binding: std::sync::Arc<()>,
 }
@@ -143,6 +143,7 @@ struct SavedFabrication {
 pub(super) struct AutoReview {
     pub source: Source,
     pub binding: std::sync::Weak<()>,
+    pub bytes: std::sync::Arc<Vec<u8>>,
 }
 
 /// The single export slot and the most recent successful desktop destination.
@@ -173,7 +174,7 @@ impl Exports {
         let pending = self.pending.as_ref()?;
         let kind = pending.kind;
         let source = pending.source;
-        let open_in_viewer = pending.open_in_viewer;
+        let review = pending.review.clone();
         let result = match pending.result.try_recv() {
             Ok(result) => result.map_err(|error| {
                 if let Some(path) = error.replaced {
@@ -187,7 +188,7 @@ impl Exports {
         if let Ok(Outcome::Saved(path)) = &result {
             match (kind, source) {
                 (Kind::Fabrication, Some(source)) => {
-                    self.latest = Some(SavedFabrication { source, path: path.clone(), open_in_viewer, binding: Default::default() });
+                    self.latest = Some(SavedFabrication { source, path: path.clone(), review, binding: Default::default() });
                 }
                 _ => self.invalidate_destination(path),
             }
@@ -212,29 +213,29 @@ impl Exports {
 
     /// Only scan views for blocking pickers when a save is waiting for review.
     pub(super) fn auto_open_pending(&self) -> bool {
-        self.latest.as_ref().is_some_and(|saved| saved.open_in_viewer)
+        self.latest.as_ref().is_some_and(|saved| saved.review.is_some())
     }
 
     /// A manual review supersedes the queued open without losing Last export.
     pub(super) fn cancel_auto_open(&mut self) {
         if let Some(saved) = &mut self.latest {
-            saved.open_in_viewer = false;
+            saved.review = None;
         }
     }
 
     /// Wait out temporary blockers, but discard stale intent even while blocked. Consume
     /// before trying the reader so a real failure never retries or clears Last export.
     pub(super) fn take_auto_open(&mut self, session: &Session, blocked: bool) -> Option<(PathBuf, AutoReview)> {
-        let saved = self.latest.as_mut().filter(|saved| saved.open_in_viewer)?;
+        let saved = self.latest.as_mut()?;
         if !saved.source.current(session) {
-            saved.open_in_viewer = false;
+            saved.review = None;
             return None;
         }
         if blocked {
             return None;
         }
-        saved.open_in_viewer = false;
-        Some((saved.path.clone(), AutoReview { source: saved.source, binding: std::sync::Arc::downgrade(&saved.binding) }))
+        let bytes = saved.review.take()?;
+        Some((saved.path.clone(), AutoReview { source: saved.source, binding: std::sync::Arc::downgrade(&saved.binding), bytes }))
     }
 
     /// Start desktop publication or request a browser download from the capture. Refuses while
@@ -296,6 +297,8 @@ impl Exports {
         directory: Option<PathBuf>,
     ) -> Result<(), String> {
         let (send, receive) = mpsc::sync_channel(1);
+        let bytes = std::sync::Arc::new(bytes);
+        let review = open_in_viewer.then(|| bytes.clone());
         #[cfg(test)]
         {
             let _ = (ctx, name, bytes, directory);
@@ -305,10 +308,20 @@ impl Exports {
         {
             let ctx = ctx.clone();
             #[cfg(not(target_arch = "wasm32"))]
+            let latest = self.latest.as_ref().map(|saved| saved.path.clone());
+            #[cfg(not(target_arch = "wasm32"))]
             std::thread::Builder::new()
                 .name("fabrication-export".into())
                 .spawn(move || {
-                    let _ = send.send(native(kind, &name, &bytes, directory.as_deref()));
+                    let mut result = native(kind, &name, &bytes, directory.as_deref());
+                    if let Some(latest) = latest {
+                        match &mut result {
+                            Ok(Outcome::Saved(path)) if kind != Kind::Fabrication => match_destination(path, latest),
+                            Err(SaveError { replaced: Some(path), .. }) => match_destination(path, latest),
+                            _ => {}
+                        }
+                    }
+                    let _ = send.send(result);
                     ctx.request_repaint();
                 })
                 .map_err(|e| e.to_string())?;
@@ -319,7 +332,7 @@ impl Exports {
                 ctx.request_repaint();
             }
         }
-        self.pending = Some(Pending { kind, source, open_in_viewer, result: receive });
+        self.pending = Some(Pending { kind, source, review, result: receive });
         Ok(())
     }
 
@@ -329,6 +342,25 @@ impl Exports {
     pub(super) fn complete_captured(&mut self, result: Result<Outcome, String>) -> Result<(), String> {
         let send = self.completion.take().ok_or("No captured export is pending.")?;
         send.send(result.map_err(SaveError::from)).map_err(|error| error.to_string())
+    }
+}
+
+/// After rename, report overwrites using the spelling Last export knows. Checking file
+/// identity on the worker handles case aliases without folding distinct case-sensitive names.
+#[cfg(not(target_arch = "wasm32"))]
+fn match_destination(path: &mut PathBuf, latest: PathBuf) {
+    if *path == latest {
+        return;
+    }
+    #[cfg(unix)]
+    let same = {
+        use std::os::unix::fs::MetadataExt;
+        matches!((path.metadata(), latest.metadata()), (Ok(a), Ok(b)) if a.dev() == b.dev() && a.ino() == b.ino())
+    };
+    #[cfg(not(unix))]
+    let same = same_file::is_same_file(&*path, &latest).unwrap_or(false);
+    if same {
+        *path = latest;
     }
 }
 

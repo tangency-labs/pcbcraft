@@ -6,6 +6,28 @@ fn capture(text: &str) -> Result<Archive, String> {
     Archive::new(&[pcbcraft_engine::board::fabrication::Output { name: "board.gbr".into(), contents: text.into() }])
 }
 
+/// Compare after rename: a case alias still names the new file, a separate hard link does not.
+#[test]
+fn destination_identity_follows_the_published_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let latest = dir.path().join("Board.zip");
+    let other = dir.path().join("board.zip");
+    fs::write(&latest, b"first").unwrap();
+    let aliases = other.exists();
+    let link = dir.path().join("link.zip");
+    fs::hard_link(&latest, &link).unwrap();
+    publish_archive_with_sync(&other, b"second", sync_directory).unwrap();
+    let mut reported = other.clone();
+    match_destination(&mut reported, latest.clone());
+    assert_eq!(reported, if aliases { latest } else { other.clone() });
+    match_destination(&mut reported, link.clone());
+    assert_ne!(reported, link);
+    fs::create_dir(dir.path().join("sub")).unwrap();
+    let mut alternate = dir.path().join("sub/../board.zip");
+    match_destination(&mut alternate, other.clone());
+    assert_eq!(alternate, other);
+}
+
 /// Ordinary re-export replaces the same selected ZIP with the complete new capture and leaves
 /// no companion or staging file. An old sidecar neither blocks the replacement nor changes.
 #[test]

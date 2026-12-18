@@ -1648,6 +1648,36 @@ fn automatic_package_read_survives_an_edit_after_dispatch() {
     assert_eq!(state["package"]["filename"], "edited.zip");
 }
 
+/// Reproduce a late reader deterministically by replacing the destination after the
+/// ON save but before the worker can open it. The replacement is itself a valid ZIP.
+#[test]
+fn automatic_read_ignores_another_runs_archive_at_the_same_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = PreferencesStorage::default();
+    let mut h = board_with_storage(&storage);
+    let path = dir.path().join("same.zip");
+    save_during_preferences(&mut h, &path);
+    let revision = h.state().session.revision();
+    h.state_mut()
+        .session
+        .apply(
+            pcbcraft_engine::ADD_VIA,
+            &json!({"at":{"x_nm":-2_500_000,"y_nm":-1_000_000},"via_diameter_nm":700_000,"via_drill_nm":356_000,"expected_revision":revision}),
+        )
+        .unwrap();
+    let replacement = export_package(&mut h, &path);
+    assert_ne!(replacement, h.state().fabrication_exports.captured.as_ref().unwrap().1.bytes());
+    pcbcraft_engine::board::fabrication::review::Package::read(&replacement).unwrap();
+    let ctx = h.ctx.clone();
+    h.state_mut().dialog = Dialog::None;
+    h.state_mut().open_saved_fabrication_when_ready(&ctx);
+    let view = h.state().views.active.id();
+    assert_eq!(inspect_pane(h.state(), view)["reading"], true);
+    let state = wait_for_pane(&mut h, view, |state| state["reading"] == false);
+    assert!(state["package"].is_null());
+    assert!(state["error"].is_null());
+}
+
 #[test]
 fn superseded_read_failure_stays_in_its_pane_after_a_same_path_off_save() {
     let dir = tempfile::tempdir().unwrap();

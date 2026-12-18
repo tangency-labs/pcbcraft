@@ -264,7 +264,7 @@ impl PcbApp {
     /// unchanged. Once the pane exists, the started worker is bound to it.
     fn open_exported_fabrication_package(&mut self, ctx: &egui::Context, path: std::path::PathBuf, save: AutoReview) -> Result<(), String> {
         let directory = self.files.project_directory(&self.session).map(std::path::Path::to_owned);
-        let started = self.manufacturing_files.start(ctx, Some(path), directory)?;
+        let started = self.manufacturing_files.start(ctx, Some(path), directory, Some(save.bytes.clone()))?;
         let existing = if self.views.active.manufacturing.is_some() {
             Some((self.views.host, self.views.active.id()))
         } else {

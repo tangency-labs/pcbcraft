@@ -45,7 +45,7 @@ impl Files {
         path: Option<std::path::PathBuf>,
         directory: Option<std::path::PathBuf>,
     ) -> Result<(), String> {
-        let started = self.start(ctx, path, directory)?;
+        let started = self.start(ctx, path, directory, None)?;
         self.adopt(started, owner, binding, None);
         Ok(())
     }
@@ -58,6 +58,7 @@ impl Files {
         ctx: &egui::Context,
         path: Option<std::path::PathBuf>,
         directory: Option<std::path::PathBuf>,
+        expected: Option<Arc<Vec<u8>>>,
     ) -> Result<Started, String> {
         if self.busy() {
             return Err("Finish opening the current fabrication package first.".into());
@@ -68,13 +69,13 @@ impl Files {
         std::thread::Builder::new()
             .name("fabrication-review".into())
             .spawn(move || {
-                let _ = send.send(native(path, directory.as_deref()));
+                let _ = send.send(native(path, directory.as_deref(), expected.as_deref().map(Vec::as_slice)));
                 ctx.request_repaint();
             })
             .map_err(|error| format!("Could not start opening the fabrication package: {error}"))?;
         #[cfg(target_arch = "wasm32")]
         {
-            let _ = (path, directory);
+            let _ = (path, directory, expected);
             let file = pick_zip(MAX_ZIP_BYTES as u32);
             wasm_bindgen_futures::spawn_local(async move {
                 let _ = send.send(browser(file).await);
@@ -105,7 +106,8 @@ impl Files {
 
 /// Native paths, supplied by the picker or a live command, go through the same bounded reader.
 #[cfg(not(target_arch = "wasm32"))]
-fn native(path: Option<std::path::PathBuf>, directory: Option<&std::path::Path>) -> Completion {
+/// Automatic review ignores a replacement instead of loading another run's package.
+fn native(path: Option<std::path::PathBuf>, directory: Option<&std::path::Path>, expected: Option<&[u8]>) -> Completion {
     use std::io::Read;
     let Some(path) = path.or_else(|| {
         let mut dialog = rfd::FileDialog::new().set_title("Open fabrication ZIP").add_filter("Fabrication ZIP", &["zip"]);
@@ -123,6 +125,9 @@ fn native(path: Option<std::path::PathBuf>, directory: Option<&std::path::Path>)
     let name = path.file_name().map_or_else(|| "Fabrication ZIP".into(), |name| name.to_string_lossy().into_owned());
     let mut bytes = Vec::new();
     file.take(MAX_ZIP_BYTES as u64 + 1).read_to_end(&mut bytes).map_err(|error| error.to_string())?;
+    if expected.is_some_and(|capture| capture != bytes) {
+        return Ok(None);
+    }
     load(name, &bytes)
 }
 
