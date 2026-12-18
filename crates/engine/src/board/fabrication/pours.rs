@@ -30,7 +30,7 @@
 //! in every cut-in direction is refused rather than written.
 //! [`Stats::deviation_nm`] reports the largest bound of one export.
 
-use super::{ApertureFunction, DELETE_APERTURE_FUNCTION, Gerber, object_attributes::RoutedNets};
+use super::{ApertureFunction, DELETE_APERTURE_FUNCTION, Gerber, object_attributes::RoutedNets, plot::Ink};
 use crate::{
     board::{
         fill::{CapturedZoneFill, Fill, ProblemKind},
@@ -224,6 +224,25 @@ struct Piece {
 pub(super) struct Pour {
     net: Uuid,
     pub(super) contours: Vec<Vec<Segment>>,
+    /// The same regions with their holes as separate loops; empty unless asked for.
+    areas: Vec<Area>,
+}
+
+/// One region as closed loops: the outer loop counter-clockwise and every hole clockwise.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Area {
+    pub(super) outer: Vec<Segment>,
+    pub(super) holes: Vec<Vec<Segment>>,
+}
+
+impl Area {
+    /// The loops of `boundary` as [`contour`] writes them, before its cut-ins join the holes.
+    /// Refuses a loop that collapses at the output resolution.
+    pub(super) fn new(boundary: &Boundary, frame: Frame, stats: &mut Stats) -> Result<Self, Refusal> {
+        let outer = oriented(written(&pieces(&boundary.outer, frame), stats)?, true)?;
+        let holes = boundary.holes.iter().map(|hole| oriented(written(&pieces(hole, frame), stats)?, false)).collect::<Result<_, _>>()?;
+        Ok(Self { outer, holes })
+    }
 }
 
 /// The pour regions of one export by copper layer, each layer in the fill's zone order.
@@ -276,7 +295,14 @@ impl Pours {
     /// whose fill cannot be written safely is refused with the description `name` gives from its
     /// net and layer, the zone's UUID, the board location (mm) of the offending feature and the
     /// rule that failed, followed by [`min_width_advice`].
-    pub(super) fn new(view: BoardView<'_>, zone_fill: CapturedZoneFill, frame: Frame, name: impl Fn(Uuid, Uuid) -> String) -> Result<Self, String> {
+    /// With `areas`, each pour also keeps its regions with separate holes.
+    pub(super) fn new(
+        view: BoardView<'_>,
+        zone_fill: CapturedZoneFill,
+        frame: Frame,
+        areas: bool,
+        name: impl Fn(Uuid, Uuid) -> String,
+    ) -> Result<Self, String> {
         let Some(fill) = ready_fill(view, zone_fill)? else { return Ok(Self::default()) };
         let cut_outs = cut_outs(view)?;
         let mut pours = Self::default();
@@ -309,7 +335,13 @@ impl Pours {
                     refusal.reason += authored.map_or("", |authored| min_width_advice(authored.options.min_width_nm));
                     refuse(refusal)
                 })?;
-                pours.layers.entry(zone.layer).or_default().push(Pour { net: zone.net, contours });
+                let areas = if areas {
+                    let boundaries = island.region.boundaries().map_err(|error| error.to_string())?;
+                    boundaries.iter().map(|boundary| Area::new(boundary, frame, &mut Stats::default())).collect::<Result<_, _>>()?
+                } else {
+                    Vec::new()
+                };
+                pours.layers.entry(zone.layer).or_default().push(Pour { net: zone.net, contours, areas });
             }
         }
         Ok(pours)
@@ -318,7 +350,12 @@ impl Pours {
     /// Write this layer's pours, each with the zone net's object attribute.
     pub(super) fn write(&self, gerber: &mut Gerber, layer: Uuid, nets: &RoutedNets) {
         for pour in self.layers.get(&layer).into_iter().flatten() {
-            gerber.object(nets.zone(pour.net), |gerber| region(&mut gerber.body, &pour.contours, ApertureFunction::Conductor));
+            gerber.object(nets.zone(pour.net), |gerber| {
+                for area in &pour.areas {
+                    gerber.keep(Some(ApertureFunction::Conductor), |_| Ink::Area(area.clone()));
+                }
+                region(&mut gerber.body, &pour.contours, ApertureFunction::Conductor);
+            });
         }
     }
 }
@@ -329,6 +366,10 @@ pub(super) fn write_material(gerber: &mut Gerber, material: &Regions, function: 
     let boundaries = material.boundaries().map_err(|error| error.to_string())?;
     for boundary in boundaries {
         let segments = contour(&boundary, gerber.frame, &mut stats)?;
+        if gerber.record.is_some() {
+            let area = Area::new(&boundary, gerber.frame, &mut stats)?;
+            gerber.keep(Some(function), |_| Ink::Area(area));
+        }
         region(&mut gerber.body, &[segments], function);
     }
     Ok(())
@@ -366,8 +407,7 @@ fn distance(a: [f64; 2], b: [f64; 2]) -> f64 {
 /// [`MAX_DEVIATION_NM`] from the fill.
 pub(super) fn contour(boundary: &Boundary, frame: Frame, stats: &mut Stats) -> Result<Vec<Segment>, Refusal> {
     let mut own = Stats::default();
-    let outer = oriented(written(&pieces(&boundary.outer, frame), &mut own)?, true)?;
-    let holes = boundary.holes.iter().map(|hole| oriented(written(&pieces(hole, frame), &mut own)?, false)).collect::<Result<Vec<_>, _>>()?;
+    let Area { outer, holes } = Area::new(boundary, frame, &mut own)?;
     let contour = bridge(outer, holes, &mut own)?;
     stats.deviation_nm = stats.deviation_nm.max(own.deviation_nm);
     stats.segments += contour.len();
