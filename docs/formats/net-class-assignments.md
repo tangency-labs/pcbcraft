@@ -160,10 +160,12 @@ Schematic-only bindings remain under `schematic_instances.net_registry`.
 Board-owned bindings use the [current instance format](native-project-storage.md#board-instance-records)
 alongside optional numbers, memberships and pairs. First-board creation moves
 the live registry and requalifies its anchors without changing net IDs or
-binding origins. Physical `board.json` bytes and accepted connectivity baselines
-remain independent of classification edits. Like other successful document edits,
-a real classification edit clears a pending runtime board-update preview/plan;
-it does not apply that plan or change the accepted physical board data.
+binding origins. Assignment-only edits leave `board.json` bytes unchanged.
+In contrast, `net_classes.remove` with `rebind` can rewrite class IDs in
+`rules.parallel_runs` in `board.json` and coalesce duplicate limits, even when
+no net is assigned to the removed class. Like other successful document edits,
+both operations clear a pending runtime board-update preview or plan without
+applying it or changing the accepted connectivity baseline.
 
 Each record permits at most 4,096 binding pairs, with the existing 4,096-record
 and 8 MiB registry limits still enforced. Missing classes/origins, duplicate or
