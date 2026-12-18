@@ -275,6 +275,12 @@ fn crossing_neighbours_have_no_area() {
     // Two arcs on nearly the same circle that meet only at their corners.
     let sliver = area(&[nm(0, -MM), nm(0, MM)], json!([arc(0, p(0, 0), "clockwise"), arc(1, nm(500, 0), "counterclockwise")]));
     assert!(sliver["value"].is_number(), "{sliver}");
+    // Circles a nanometre apart in centre still meet only at the corners when drawn in opposite
+    // directions; on one circle the second arc retraces the first.
+    let lens = area(&[nm(0, -MM), nm(0, MM)], json!([arc(0, p(0, 0), "clockwise"), arc(1, nm(1, 0), "counterclockwise")]));
+    assert!(lens["value"].is_number(), "{lens}");
+    let retrace = area(&[nm(0, -MM), nm(0, MM)], json!([arc(0, p(0, 0), "clockwise"), arc(1, p(0, 0), "counterclockwise")]));
+    assert_eq!(retrace["unavailable"], "A curved Board Outline drawing crosses itself.", "{retrace}");
     // A circle drawn as two arcs whose centres are a nanometre apart.
     let r = MM / 2;
     let circle = json!([arc(0, p(0, 0), "clockwise"), arc(1, nm(-1, 0), "clockwise")]);
