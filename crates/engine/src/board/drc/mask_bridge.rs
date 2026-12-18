@@ -10,6 +10,7 @@ use crate::board::{
     update::TerminalKey,
 };
 use geo_index::rtree::RTreeIndex;
+use pcbcraft_geometry::planar::{Operation, Regions};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ops::Range,
@@ -22,13 +23,46 @@ struct Opening {
     shape: silkscreen::Shape,
     /// Center of the opening's bounding box, used for canonical marker placement.
     center: Point,
+    tie_pad: bool,
+    /// Artwork left outside overlapping tie apertures. None means no clipping was needed.
+    outside: Option<Regions>,
 }
 
 impl Opening {
-    fn new(shape: silkscreen::Shape) -> Self {
+    fn new(shape: silkscreen::Shape, geometry: &BoardGeometry) -> Self {
         let [x0, y0, x1, y1] = shape.contour.bounds();
         let center = Point { x_nm: ((x0 + x1) * 0.5).round() as i64, y_nm: ((y0 + y1) * 0.5).round() as i64 };
-        Self { shape, center }
+        let tie_pad = geometry.net_tie_group(&shape.item).is_some();
+        Self { shape, center, tie_pad, outside: None }
+    }
+
+    fn material(&self) -> pcbcraft_geometry::Result<Regions> {
+        let contour = self.contour();
+        if let Some(region) = contour.resolved_regions() {
+            Ok(region.clone())
+        } else if let Some(arc) = contour.arc_geometry() {
+            arc.stroke_regions(0.0)
+        } else {
+            contour.planar_region(|p| [p.x_nm, p.y_nm], 0)
+        }
+    }
+
+    fn excluding(&self, pad: &Self) -> pcbcraft_geometry::Result<Regions> {
+        let aperture = pad.material()?;
+        match &self.outside {
+            Some(rest) if rest.is_empty() => Ok(rest.clone()),
+            Some(rest) => rest.boolean(&aperture, Operation::Difference),
+            None => self.material()?.boolean(&aperture, Operation::Difference),
+        }
+    }
+
+    /// Called only for known contacts. Never exempt a contact we cannot measure.
+    fn exposes_outside(&self, gap: impl FnOnce(&Regions) -> pcbcraft_geometry::Result<Option<f64>>) -> bool {
+        if self.tie_pad {
+            return false;
+        }
+        let Some(rest) = &self.outside else { return true };
+        !rest.is_empty() && !matches!(gap(rest), Ok(Some(distance)) if distance > CONTACT_TOLERANCE_NM)
     }
 
     fn item(&self) -> &Arc<str> {
@@ -358,7 +392,7 @@ impl Check {
     ) -> Self {
         let copper = view.setup().map_or([None; 2], aperture_copper_faces);
         let silkscreen::Openings { faces, incomplete } = openings;
-        let [front_openings, back_openings] = faces.map(|shapes| shapes.into_iter().map(Opening::new).collect::<Vec<_>>());
+        let [front_openings, back_openings] = faces.map(|shapes| shapes.into_iter().map(|shape| Opening::new(shape, geometry)).collect::<Vec<_>>());
         if copper == [None; 2] {
             return Self {
                 faces: [FaceCheck::empty(0, front_openings), FaceCheck::empty(1, back_openings)],
@@ -436,15 +470,23 @@ impl Check {
                     let active_cursor = cursor.get_or_insert_with(|| CandidateCursor::new(&face.opening_tree));
                     let contour = face.openings[current].contour();
                     let mut unmeasurable = false;
-                    if let Some(other) = active_cursor.visit(&face.opening_tree, contour.bounds(), TOUCH_NM, &mut remaining)
-                        && other > current
-                        && face.dsu.find(current) != face.dsu.find(other)
-                    {
-                        let gap = contour.gap(face.openings[other].contour());
-                        if gap == f64::MIN_POSITIVE {
-                            unmeasurable = true;
-                        } else if gap < TOUCH_NM {
-                            face.dsu.union(current, other);
+                    if let Some(other) = active_cursor.visit(&face.opening_tree, contour.bounds(), TOUCH_NM, &mut remaining) {
+                        // Clip in both index orders, even if an earlier opening already joined
+                        // the pair. Keep the original contour for connectivity and reporting.
+                        let clip = !face.openings[current].tie_pad && face.openings[other].tie_pad;
+                        if clip || (other > current && face.dsu.find(current) != face.dsu.find(other)) {
+                            let gap = contour.gap(face.openings[other].contour());
+                            if gap == f64::MIN_POSITIVE {
+                                unmeasurable = true;
+                            } else if gap < TOUCH_NM {
+                                face.dsu.union(current, other);
+                                if clip && gap <= 0.0 {
+                                    match face.openings[current].excluding(&face.openings[other]) {
+                                        Ok(rest) => face.openings[current].outside = Some(rest),
+                                        Err(_) => unmeasurable = true,
+                                    }
+                                }
+                            }
                         }
                     }
                     let finished = active_cursor.stack.is_empty();
@@ -498,7 +540,8 @@ impl Check {
                                 // A routed lead may enter the pad aperture, but neither that lead's
                                 // remote end nor an unrelated pad inherits the tie's permission.
                                 if entry.tie_group.is_none()
-                                    && (item.kind == ObjectKind::Pad || geometry.net_tie_group(face.openings[current].item()).is_none())
+                                    && (item.kind == ObjectKind::Pad
+                                        || face.openings[current].exposes_outside(|rest| item.contour.gap_to_region(rest).map(Some)))
                                 {
                                     component.nonlocal = true;
                                 }
@@ -541,7 +584,7 @@ impl Check {
                         match face.openings[current].contour().gap_to_region(&island.region) {
                             Ok(gap) if gap <= CONTACT_TOLERANCE_NM => {
                                 let component = &mut face.component;
-                                component.nonlocal |= geometry.net_tie_group(face.openings[current].item()).is_none();
+                                component.nonlocal |= face.openings[current].exposes_outside(|rest| rest.material_gap_nm(&island.region));
                                 component.items.insert(Arc::clone(&entry.item));
                                 component.nets.entry(entry.net).or_default().record(&face.openings[current], None, None);
                             }

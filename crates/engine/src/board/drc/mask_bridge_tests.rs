@@ -568,6 +568,9 @@ fn authorized_net_tie_is_exempt_while_third_net_or_remote_bridge_still_flags() {
     add_track(&mut remote, front, p_tie_1, Point { x_nm: p_tie_1.x_nm - 2 * MM, y_nm: 5 * MM });
     add_track(&mut remote, front, p_tie_2, Point { x_nm: p_tie_2.x_nm + 2 * MM, y_nm: 5 * MM });
     assert!(bridges(&remote).is_empty(), "routed leads under the tie's own apertures are local");
+    let inside = Point { x_nm: p_tie_1.x_nm - 50_000, ..p_tie_1 };
+    add_mask_strip(&mut remote, Side::Front, p_tie_1, inside, 40_000);
+    assert!(bridges(&remote).is_empty(), "redundant artwork inside the tie aperture does not expose more of the lead");
     let remote_strip = add_mask_strip(
         &mut remote,
         Side::Front,
