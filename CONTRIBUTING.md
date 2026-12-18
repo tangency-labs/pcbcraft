@@ -213,8 +213,9 @@ The `ci` profile keeps debug assertions and overflow checks, uses line-table deb
 information for workspace code and optimizes dependencies. It leaves ordinary
 development/debugger builds unchanged. [Continuous integration](docs/testing/continuous-integration.md)
 describes the PR stages, Windows coverage, cache ownership and optional runner
-labels. Draft PRs skip CI. Ordinary code PR pushes receive repository checks and
-a quick compile; after review, `approved-for-ci` enables affected native packages
+labels. Draft PRs skip CI. Ordinary code PRs run repository checks, formatting and
+Clippy across all native workspace targets with warnings treated as errors.
+After review, `approved-for-ci` enables tests for affected native packages
 and their dependents. Passing selected checks report success without an approval
 error. Windows, browser packaging, WASI, doctests and the opt-in harness are
 deferred to main, merge groups and manual CI runs. Manifest/lockfile changes

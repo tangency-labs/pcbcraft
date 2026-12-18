@@ -18,26 +18,37 @@ impl ItemRemoval {
         kind == self.kind && reference.library == self.library && reference.id == self.id && self.revisions.contains(&reference.revision)
     }
     /// Whether `item` is a native record that would break if this removal went ahead: an
-    /// orderable record using a removed part, or a generic part using a removed symbol.
+    /// orderable record using a removed part, or a generic part using a removed symbol or,
+    /// through one of its packages, a removed footprint.
     fn dependent(&self, item: &Item) -> bool {
         match self.kind {
             // Like parts: only a reference to a revision that this removal deletes blocks it.
             Kind::Symbol => item.part().is_some_and(|part| part.symbol.as_ref().is_some_and(|symbol| self.includes(Kind::Symbol, symbol))),
+            // One package using a deleted revision is enough. As for symbols, a revision that
+            // only another library holds is not deleted, so a package using it does not block.
+            Kind::Footprint => {
+                item.part().is_some_and(|part| part.packages.values().any(|package| self.includes(Kind::Footprint, &package.footprint)))
+            }
             _ => item.manufacturer_part().is_some_and(|record| self.includes(Kind::Part, &record.part)),
         }
     }
     /// The noun the confirmation and refusal texts use for this removal.
     pub fn noun(&self) -> &'static str {
-        if self.kind == Kind::Symbol { "symbol" } else { "part" }
+        match self.kind {
+            Kind::Symbol => "symbol",
+            Kind::Footprint => "footprint",
+            _ => "part",
+        }
     }
 }
 impl NativeSource {
-    /// Plan deletion of all revisions of a symbol or generic/orderable part in this source.
-    /// Footprints, categories and models are refused. Unknown, malformed or locally referenced
-    /// records fail without changing the source snapshot.
+    /// Plan deletion of all revisions of a symbol, footprint or generic/orderable part in this
+    /// source. Only the record files are removed; library-relative footprint assets stay, since
+    /// other footprints may share them. Categories and models are refused. Unknown, malformed or
+    /// locally referenced records fail without changing the source snapshot.
     pub fn item_removal(&self, key: &Key) -> Result<ItemRemoval, String> {
-        if !matches!(key.kind, Kind::Symbol | Kind::Part | Kind::ManufacturerPart) {
-            return Err("Delete supports symbols and generic or orderable part records.".into());
+        if !matches!(key.kind, Kind::Symbol | Kind::Footprint | Kind::Part | Kind::ManufacturerPart) {
+            return Err("Delete supports symbols, footprints and generic or orderable part records.".into());
         }
         if !self.problems.is_empty() {
             return Err("Resolve library diagnostics before deleting a library item.".into());
@@ -75,7 +86,7 @@ impl Catalog {
     }
 }
 /// Report a bounded list of named blockers; no dependent record is implicitly cascaded. The
-/// text names what uses the item: orderable records for a part, parts for a symbol.
+/// text names what uses the item: orderable records for a part, parts for a symbol or footprint.
 fn check_dependents<'a>(plan: &ItemRemoval, items: impl Iterator<Item = &'a Item>) -> Result<(), String> {
     let mut names = BTreeSet::new();
     for item in items.filter(|item| plan.dependent(item)) {
@@ -89,6 +100,11 @@ fn check_dependents<'a>(plan: &ItemRemoval, items: impl Iterator<Item = &'a Item
     } else if plan.kind == Kind::Symbol {
         Err(format!(
             "This symbol is referenced by parts in loaded libraries: {}. Delete those parts first; every published revision of a part keeps its symbol.",
+            names.into_iter().collect::<Vec<_>>().join(", ")
+        ))
+    } else if plan.kind == Kind::Footprint {
+        Err(format!(
+            "This footprint is used by part packages in loaded libraries: {}. Delete those parts first; every published revision of a part keeps its packages.",
             names.into_iter().collect::<Vec<_>>().join(", ")
         ))
     } else {

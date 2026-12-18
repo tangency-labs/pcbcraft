@@ -1,6 +1,22 @@
-use super::{CoordinateFrame, Layer, LayerRole, Mark, add, charge, coordinate, decimal, point, xy};
+use super::{CoordinateFrame, Layer, LayerRole, Mark, PadMarks, add, charge, coordinate, decimal, point, xy};
 use crate::schematic::Point;
 use std::{collections::BTreeMap, sync::Arc};
+
+/// Most coordinates of one region contour outside a pour, its closing point included, counted as
+/// written, before arcs are flattened. The writer's longest is a filled board drawing; footprint
+/// circles are 96-sided.
+const MAX_REGION_COORDINATES: usize = crate::board::drawing::MAX_FILLED_POINTS + 1;
+/// Most points of one region contour outside a pour once its arcs are flattened. Each arc counts
+/// once against [`MAX_REGION_COORDINATES`] but flattens to up to 1024 points; the crossing check
+/// of a longer contour than this would cost more than the whole review budget (`MAX_MARKS`), so
+/// it is refused while it is read.
+pub(super) const MAX_REGION_VERTICES: usize = 11_313;
+/// Longest contour filled by ear clipping, whose work grows with the cube of its length. Longer
+/// contours use the pour sweep after the same crossing check, and both charge their work to the
+/// mark budget.
+const MAX_CLIPPED_COORDINATES: usize = 64;
+/// Edge tests or sweep visits charged as one mark of the review budget.
+const TESTS_PER_MARK: usize = 64;
 
 enum Aperture {
     Circle(i64),
@@ -13,6 +29,8 @@ enum Aperture {
 #[derive(Default)]
 struct Plot {
     role: Option<LayerRole>,
+    /// The X2 copper layer number from the file function, for copper plots.
+    copper: Option<u8>,
     polarity: Option<bool>,
     format: bool,
     metric: bool,
@@ -23,7 +41,10 @@ struct Plot {
     macros: BTreeMap<String, Arc<[Mark]>>,
     selected: Option<u32>,
     at: Option<Point>,
+    /// An open region outside a pour: its one contour, with arcs flattened for display.
     region: Option<Vec<Point>>,
+    /// Coordinates written in the open region, each arc counted once before it is flattened.
+    region_coordinates: usize,
     /// An open copper pour region: its contours, with arcs flattened for display.
     pour: Option<Vec<Vec<Point>>>,
     /// Vertices in the open pour, counted as they are added.
@@ -35,10 +56,19 @@ struct Plot {
     /// The circular interpolation direction, clockwise when true, while G02 or G03 is active.
     arc: Option<bool>,
     marks: Vec<Mark>,
+    /// The component reference and pin number of the `.P` attribute in force, if any.
+    pin: Option<(String, String)>,
+    /// Marks drawn while a `.P` attribute was in force, grouped by pin in plot order.
+    pads: Vec<PadMarks>,
 }
 
 /// Parse the PCBcraft writer's line-delimited X2 subset, including rounded and polygon pad macros.
 /// Fail a layer on unsupported geometry rather than showing a partial manufacturing plot.
+///
+/// The layer's `pads` lists the mark ranges drawn while a `.P` object attribute was in force, on
+/// any layer that carries one. Pin naming is best effort: a malformed `.P` value does not fail
+/// the read but leaves the marks that follow it anonymous until the next `.P` or delete, so a
+/// successful read is complete geometry, not complete pin evidence.
 pub(super) fn read(text: &str, budget: &mut usize) -> Result<(Layer, CoordinateFrame), String> {
     const MAX_DEFINITIONS: usize = 65_536;
     let mut plot = Plot::default();
@@ -76,7 +106,9 @@ pub(super) fn read(text: &str, budget: &mut usize) -> Result<(Layer, CoordinateF
             }
             plot.macros.insert(name.into(), marks.into());
         } else {
+            let before = plot.marks.len();
             plot.record(line, budget).map_err(|error| format!("{error} ({})", line.chars().take(75).collect::<String>()))?;
+            plot.attribute_pin(before);
         }
     }
     let role = plot.role.ok_or("Gerber file function is missing")?;
@@ -85,10 +117,22 @@ pub(super) fn read(text: &str, budget: &mut usize) -> Result<(Layer, CoordinateF
     if lines.next().is_some() || plot.region.is_some() || plot.pour.is_some() || !plot.ready() || plot.polarity != Some(!is_mask) {
         return Err("Incomplete or unsupported PCBcraft Gerber plot".into());
     }
-    Ok((Layer { name: String::new(), role, marks: plot.marks, tools: Vec::new() }, frame))
+    Ok((Layer { name: String::new(), role, copper: plot.copper, marks: plot.marks, tools: Vec::new(), pads: plot.pads }, frame))
 }
 
 impl Plot {
+    /// Credit the marks one record added, from index `before` on, to the `.P` pin in force.
+    /// Consecutive objects of the same pin extend one entry; marks drawn with no pin in force,
+    /// or none at all, change nothing.
+    fn attribute_pin(&mut self, before: usize) {
+        let end = self.marks.len();
+        let Some((reference, pin)) = self.pin.as_ref().filter(|_| end > before) else { return };
+        match self.pads.last_mut() {
+            Some(last) if last.marks.end == before && last.reference == *reference && last.pin == *pin => last.marks.end = end,
+            _ => self.pads.push(PadMarks { reference: reference.clone(), pin: pin.clone(), marks: before..end }),
+        }
+    }
+
     /// Geometry requires the writer's common frame, metric units and dark primitives, in
     /// linear or circular interpolation mode.
     fn calibrated(&self) -> bool {
@@ -110,8 +154,9 @@ impl Plot {
                 self.linear = true;
                 self.arc = None;
             }
-            // Circular outlines outside regions, and pour arcs; a region stays linear.
-            "G02*" | "G03*" if self.multi_quadrant && self.calibrated() && self.region.is_none() => {
+            // Circular outlines, and the arcs of pour and pad regions (§4.10.2 allows G02 and
+            // G03 inside a region).
+            "G02*" | "G03*" if self.multi_quadrant && self.calibrated() => {
                 self.linear = false;
                 self.arc = Some(record == "G02*");
             }
@@ -131,6 +176,7 @@ impl Plot {
                     self.pour_vertices = 0;
                 } else {
                     self.region = Some(Vec::new());
+                    self.region_coordinates = 0;
                 }
             }
             "G37*" if self.pour.is_some() => {
@@ -145,10 +191,22 @@ impl Plot {
             }
             "G37*" => {
                 let mut vertices = self.region.take().ok_or("No open region")?;
-                if vertices.len() < 3 || vertices.first() != vertices.last() {
+                // As for a pour, the region must end in linear mode: the writer restores G01 first.
+                if !self.linear || vertices.len() < 3 || vertices.first() != vertices.last() {
                     return Err("Gerber region is open".into());
                 }
-                vertices.pop();
+                vertices.dedup();
+                while vertices.len() > 1 && vertices.first() == vertices.last() {
+                    vertices.pop();
+                }
+                if vertices.len() >= MAX_CLIPPED_COORDINATES {
+                    charge(budget, crossing_charge(vertices.len()))?;
+                    if crosses_itself(&vertices) {
+                        return Err("Gerber region has crossing edges".into());
+                    }
+                    vertices.push(vertices[0]);
+                    return trapezoids(&[vertices], &mut self.marks, budget);
+                }
                 for triangle in triangulate(vertices)? {
                     add(&mut self.marks, Mark::Polygon(Box::new(triangle)), budget)?;
                 }
@@ -158,12 +216,20 @@ impl Plot {
                 if self.role.replace(role(r)?).is_some() {
                     return Err("Duplicate Gerber file function".into());
                 }
+                self.copper = copper_number(r);
             }
-            r if ["%TF.GenerationSoftware,", "%TA.", "%TO.", "%TD"].iter().any(|prefix| r.starts_with(prefix))
+            r if ["%TF.GenerationSoftware,", "%TF.CreationDate,", "%TF.ProjectId,", "%TA.", "%TO.", "%TD"]
+                .iter()
+                .any(|prefix| r.starts_with(prefix))
                 && r[1..].strip_suffix("*%").is_some_and(|attribute| !attribute.contains(['*', '%'])) =>
             {
                 if r.starts_with("%TA.AperFunction,") || r == "%TD.AperFunction*%" || r == "%TD*%" {
                     self.conductor = r == "%TA.AperFunction,Conductor*%";
+                }
+                if let Some(value) = r.strip_prefix("%TO.P,").and_then(|value| value.strip_suffix("*%")) {
+                    self.pin = pin_attribute(value);
+                } else if r == "%TD.P*%" || r == "%TD*%" {
+                    self.pin = None;
                 }
             }
             r if r.starts_with("%ADD") => {
@@ -222,8 +288,11 @@ impl Plot {
         Ok(())
     }
 
-    /// Interpret a move, linear stroke, circular outline, flash or single-contour region vertex.
-    /// An arc carries I/J offsets to its centre and becomes the display chords of its outline.
+    /// Interpret a move, linear stroke, circular outline, flash or single-contour region vertex,
+    /// refusing a region longer than [`MAX_REGION_COORDINATES`].
+    /// An arc carries I/J offsets to its centre and becomes the display chords of its outline; in
+    /// a region it becomes chords of the contour, checked and flattened as a pour arc is. A region
+    /// starts with D02 and continues with D01, and only an arc may carry I/J.
     fn draw(&mut self, record: &str, budget: &mut usize) -> Result<(), String> {
         let (position, operation) = record.split_once('D').ok_or("Expected explicit Gerber operation")?;
         let (position, offset) = match position.split_once('I') {
@@ -233,10 +302,22 @@ impl Plot {
         let p = xy(position, coordinate)?;
         let previous = self.at.replace(p);
         if let Some(region) = self.region.as_mut() {
-            if region.len() >= 64 || offset.is_some() || (if region.is_empty() { operation != "02*" } else { operation != "01*" }) {
+            if self.region_coordinates >= MAX_REGION_COORDINATES {
                 return Err("Unsupported Gerber region contour".into());
             }
-            region.push(p);
+            match (operation, self.arc, offset, region.is_empty()) {
+                ("02*", None, None, true) | ("01*", None, None, false) => region.push(p),
+                ("01*", Some(clockwise), Some(offset), false) => {
+                    let start = previous.ok_or("No starting point for arc")?;
+                    let center = arc_center(start, p, offset)?;
+                    flatten(region, start, p, center, clockwise);
+                }
+                _ => return Err("Unsupported Gerber region contour".into()),
+            }
+            if region.len() > MAX_REGION_VERTICES {
+                return Err("Unsupported Gerber region contour".into());
+            }
+            self.region_coordinates += 1;
             return Ok(());
         }
         // The writer moves and flashes without I/J offsets; one here belongs to an arc, which a
@@ -317,6 +398,45 @@ impl Aperture {
         };
         add(marks, mark, budget)
     }
+}
+
+/// Read the reference and pin fields of a `.P` attribute value, `<reference>,<pin>[,<function>]`,
+/// undoing the writer's `\uXXXX` escapes (§§3.4.3–4). A value without both fields or with a
+/// malformed escape names no pin, so its marks stay anonymous rather than refusing the plot.
+fn pin_attribute(value: &str) -> Option<(String, String)> {
+    let mut fields = value.split(',');
+    let reference = unescape(fields.next()?)?;
+    let pin = unescape(fields.next()?)?;
+    (fields.count() <= 1 && !reference.is_empty()).then_some((reference, pin))
+}
+
+/// Replace each `\uXXXX` escape with its character; any other backslash is malformed.
+fn unescape(field: &str) -> Option<String> {
+    let mut text = String::with_capacity(field.len());
+    let mut chars = field.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            text.push(c);
+            continue;
+        }
+        if chars.next()? != 'u' {
+            return None;
+        }
+        let digits: String = chars.by_ref().take(4).collect();
+        if digits.len() != 4 {
+            return None;
+        }
+        text.push(char::from_u32(u32::from_str_radix(&digits, 16).ok()?)?);
+    }
+    Some(text)
+}
+
+/// The `Ln` number of an X2 copper file function, or `None` for any other function.
+fn copper_number(record: &str) -> Option<u8> {
+    let value = record.strip_prefix("%TF.FileFunction,")?.strip_suffix("*%")?;
+    let mut fields = value.split(',');
+    (fields.next()? == "Copper").then_some(())?;
+    fields.next()?.strip_prefix('L')?.parse().ok()
 }
 
 /// Map X2 and X3 file-function tokens to fabrication roles without inferring them from filenames.
@@ -494,10 +614,7 @@ fn flatten(contour: &mut Vec<Point>, start: Point, end: Point, center: Point, cl
 /// edges bound it, so the marks stay near the edge count rather than bands times spans.
 /// Staggered holes can still keep many edges active in every band, so the sweep charges the
 /// mark budget for its active-edge visits as it goes and stops as soon as the budget runs out.
-fn trapezoids(contours: &[Vec<Point>], marks: &mut Vec<Mark>, budget: &mut usize) -> Result<(), String> {
-    /// Active-edge visits charged as one mark, which bounds the sweep to this many visits per
-    /// unit of the review budget.
-    const VISITS_PER_MARK: usize = 64;
+pub(super) fn trapezoids(contours: &[Vec<Point>], marks: &mut Vec<Mark>, budget: &mut usize) -> Result<(), String> {
     struct Edge {
         low: Point,
         high: Point,
@@ -540,8 +657,8 @@ fn trapezoids(contours: &[Vec<Point>], marks: &mut Vec<Mark>, budget: &mut usize
             next += 1;
         }
         visits += active.len();
-        charge(budget, visits / VISITS_PER_MARK)?;
-        visits %= VISITS_PER_MARK;
+        charge(budget, visits / TESTS_PER_MARK)?;
+        visits %= TESTS_PER_MARK;
         let middle = (bottom as f64 + top as f64) / 2.;
         active.sort_by(|&a, &b| x_at(&edges[a], middle).total_cmp(&x_at(&edges[b], middle)));
         let (mut spans, mut winding, mut left) = (Vec::new(), 0, 0);
@@ -582,7 +699,14 @@ fn trapezoids(contours: &[Vec<Point>], marks: &mut Vec<Mark>, budget: &mut usize
     Ok(())
 }
 
-/// Compare each pair of nonconsecutive edges in a short closed contour.
+/// Review budget the crossing check of a closed contour of `vertices` points takes: one mark per
+/// [`TESTS_PER_MARK`] pairs of edges. A pair count that does not fit in `usize` (65 536 points on
+/// a 32-bit target such as the browser build) takes more than any budget instead of wrapping.
+pub(super) fn crossing_charge(vertices: usize) -> usize {
+    vertices.checked_mul(vertices).map_or(usize::MAX, |pairs| pairs / 2 / TESTS_PER_MARK)
+}
+
+/// Compare each pair of nonconsecutive edges in a closed contour without repeated points.
 /// Strictly opposite turns on both edges detect crossings between their interiors.
 fn crosses_itself(points: &[Point]) -> bool {
     let edges = points.iter().copied().zip(points.iter().copied().cycle().skip(1));

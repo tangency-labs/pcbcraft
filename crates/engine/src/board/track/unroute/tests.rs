@@ -80,41 +80,6 @@ fn address(pad: crate::board::Pad) -> Value {
     value
 }
 
-/// A shared trunk and a via supported by that trunk stay with or without their locks.
-#[test]
-fn part_and_connection_omit_locks_outside_the_arm() {
-    let Tee { mut session, mut args, trunk, arm, orphan, junction, .. } = tee();
-    let at = Point { x_nm: (trunk.start.x_nm + junction.x_nm) / 2, ..junction };
-    session.apply(ADD_VIA, &json!({"board":args["board"],"at":at,"expected_revision":session.revision()})).unwrap();
-    let via = view(&session).vias().iter().find(|via| via.at == at).unwrap().id;
-    session
-        .apply(
-            SET_COPPER_LOCKED,
-            &json!({"board":args["board"],"tracks":[trunk.id],"vias":[via],"locked":true,"expected_revision":session.revision()}),
-        )
-        .unwrap();
-    let before = encode_documents(session.snapshot().unwrap()).unwrap();
-    let revision = session.revision();
-    args["expected_revision"] = json!(revision);
-    args["dry_run"] = json!(true);
-    let connection = session.execute(UNROUTE_CONNECTION, &args).unwrap();
-    let mut part = json!({"board":args["board"],"footprint":args["from"]["footprint"],"expected_revision":revision,"dry_run":true});
-    let preview = session.execute(part::UNROUTE_PART, &part).unwrap();
-    assert_eq!(connection["removed"], json!({"tracks":[arm],"vias":[orphan]}));
-    assert_eq!(connection["kept"], json!([]));
-    assert_eq!(preview["kept"], connection["kept"]);
-    assert_eq!(preview["removed_by_net"][0]["tracks"], connection["removed"]["tracks"]);
-    assert_eq!(preview["removed_by_net"][0]["vias"], connection["removed"]["vias"]);
-    assert_eq!(session.revision(), revision);
-    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
-    part["dry_run"] = json!(false);
-    let apply = session.execute(part::UNROUTE_PART, &part).unwrap();
-    assert_eq!(apply["removed_by_net"], preview["removed_by_net"]);
-    assert_eq!(apply["kept"], preview["kept"]);
-    session.apply("edit.undo", &Value::Null).unwrap();
-    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
-}
-
 /// Preview and apply agree on the removed IDs; an interior contact doesn't require splitting
 /// or rebuilding the shared trunk. One airwire returns, and Undo/Redo and save/reopen agree.
 #[test]
@@ -131,7 +96,6 @@ fn unroute_tee_preserves_shared_trunk() {
     args["dry_run"] = json!(true);
     let preview = session.execute(UNROUTE_CONNECTION, &args).unwrap();
     assert_eq!(preview["removed"], json!({"tracks":[arm],"vias":[orphan]}));
-    assert_eq!(preview["kept"], json!([]));
     assert_eq!(preview["requested"], json!({"from":args["from"],"to":args["to"]}));
     assert_eq!(preview["unrouted"], json!([{"from":args["to"],"to":args["from"]}]));
     assert_eq!(preview["revision"], revision);
@@ -332,31 +296,34 @@ fn segmented_arm_removes_detached_interior_piece() {
         let a = Point { x_nm: tip.x_nm, y_nm: tip.y_nm - 1_000_000 };
         let b = Point { x_nm: tip.x_nm, y_nm: tip.y_nm - 1_100_000 };
         route(&mut session, front, &[tip, a, b, junction]).unwrap();
-        let middle = view(&session).tracks().iter().find(|t| t.start == a && t.end == b).unwrap().id;
-        let mut retained = vec![trunk, unrelated];
+        let removed: Vec<_> = view(&session).tracks().iter().filter(|t| t.id != trunk.id && t.id != unrelated.id).map(|t| t.id).collect();
+        assert_eq!(removed.len(), 3);
         if locked {
+            let middle = view(&session).tracks().iter().find(|t| t.start == a && t.end == b).unwrap().id;
             session
                 .apply(SET_COPPER_LOCKED, &json!({"board":args["board"],"tracks":[middle],"locked":true,"expected_revision":session.revision()}))
                 .unwrap();
-            retained.push(view(&session).tracks().iter().find(|t| t.id == middle).unwrap().clone());
         }
-        retained.sort_unstable_by_key(|track| track.id);
-        let removed: Vec<_> = view(&session).tracks().iter().filter(|t| !retained.contains(t)).map(|t| t.id).collect();
-        assert_eq!(removed.len(), if locked { 2 } else { 3 });
-        let kept = if locked { json!([{"id":middle,"reason":"locked"}]) } else { json!([]) };
         args["expected_revision"] = json!(session.revision());
         let before = session.snapshot().unwrap();
         for dry_run in [true, false] {
             args["dry_run"] = json!(dry_run);
-            let report = session.execute(UNROUTE_CONNECTION, &args).unwrap();
-            assert_eq!(report["removed"]["tracks"], json!(removed));
-            assert_eq!(report["kept"], kept);
-            if dry_run {
+            if locked {
+                refuses_without_edit(&mut session, &args, "locked");
+            } else {
+                let report = session.execute(UNROUTE_CONNECTION, &args).unwrap();
+                assert_eq!(report["removed"]["tracks"], json!(removed));
+            }
+            if locked || dry_run {
                 assert!(std::sync::Arc::ptr_eq(&before, &session.snapshot().unwrap()));
             }
         }
-        assert_eq!(view(&session).tracks(), retained);
-        assert_eq!(view(&session).vias().iter().map(|via| via.id).collect::<Vec<_>>(), vec![standalone]);
+        if !locked {
+            let mut retained = vec![trunk, unrelated];
+            retained.sort_unstable_by_key(|track| track.id);
+            assert_eq!(view(&session).tracks(), retained);
+            assert_eq!(view(&session).vias().iter().map(|via| via.id).collect::<Vec<_>>(), vec![standalone]);
+        }
     }
 }
 
@@ -378,7 +345,6 @@ fn newly_floating_via_group_respects_anchors() {
         affected.sort_unstable();
         args["expected_revision"] = json!(session.revision());
         let report = session.execute(UNROUTE_CONNECTION, &args).unwrap();
-        assert_eq!(report["kept"], if locked { json!([{"id":outer,"reason":"locked"}]) } else { json!([]) });
         assert_eq!(report["removed"]["vias"], if locked { json!([]) } else { json!(affected) });
         let mut remaining = vec![standalone];
         if locked {
@@ -389,230 +355,15 @@ fn newly_floating_via_group_respects_anchors() {
     }
 }
 
-/// When the entire arm is locked, both modes report it but leave copper, revision,
-/// connectivity and Undo untouched.
+/// Check both paths for atomicity when deletion conflicts with the existing copper lock.
 #[test]
-fn unroute_connection_reports_locked_arm_without_an_edit() {
-    let Tee { mut session, mut args, arm, net, .. } = tee();
-    let before_lock = encode_documents(session.snapshot().unwrap()).unwrap();
+fn locked_arm_refuses_preview_and_apply() {
+    let Tee { mut session, mut args, arm, .. } = tee();
     session.apply(SET_COPPER_LOCKED, &json!({"board":args["board"],"tracks":[arm],"locked":true,"expected_revision":session.revision()})).unwrap();
-    let revision = session.revision();
-    let locked = encode_documents(session.snapshot().unwrap()).unwrap();
-    args["expected_revision"] = json!(revision);
+    args["expected_revision"] = json!(session.revision());
     for dry_run in [true, false] {
         args["dry_run"] = json!(dry_run);
-        let result = session.execute(UNROUTE_CONNECTION, &args).unwrap();
-        assert_eq!(result["removed"], json!({"tracks":[],"vias":[]}));
-        assert_eq!(result["kept"], json!([{"id":arm,"reason":"locked"}]));
-        assert_eq!(result["unrouted"], json!([]));
-        assert_eq!(result["revision"], revision);
-        assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), locked);
-        assert!(view(&session).ratsnest().unwrap().lines.iter().all(|line| line.net != net));
-    }
-    session.apply("edit.undo", &json!({})).unwrap();
-    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before_lock);
-}
-
-/// A protected arm segment and a via that would otherwise be orphaned must not stop
-/// deletion of the unlocked segment. Unrelated locks are not reported.
-#[test]
-fn unroute_connection_cuts_unlocked_copper_and_reports_scoped_locks() {
-    let Tee { mut session, mut args, front, tip, junction, arm, orphan, standalone, net, .. } = tee();
-    session.apply(DELETE_TRACKS, &json!({"board":args["board"],"tracks":[arm],"expected_revision":session.revision()})).unwrap();
-    let split = Point { x_nm: tip.x_nm, y_nm: tip.y_nm - 1_000_000 };
-    route(&mut session, front, &[tip, split, junction]).unwrap();
-    let tracks = view(&session).tracks();
-    let kept_track = tracks.iter().find(|track| track.start == tip && track.end == split).unwrap().id;
-    let removed = tracks.iter().find(|track| track.start == split && track.end == junction).unwrap().id;
-    session
-        .apply(
-            SET_COPPER_LOCKED,
-            &json!({"board":args["board"],"tracks":[kept_track],"vias":[orphan,standalone],"locked":true,
-            "expected_revision":session.revision()}),
-        )
-        .unwrap();
-    let mut kept = [kept_track, orphan];
-    kept.sort_unstable();
-    let kept = json!(kept.map(|id| json!({"id":id,"reason":"locked"})));
-    let before = encode_documents(session.snapshot().unwrap()).unwrap();
-    let revision = session.revision();
-    args["expected_revision"] = json!(revision);
-    args["dry_run"] = json!(true);
-    let preview = session.execute(UNROUTE_CONNECTION, &args).unwrap();
-    assert_eq!(preview["removed"], json!({"tracks":[removed],"vias":[]}));
-    assert_eq!(preview["kept"], kept);
-    assert_eq!(preview["unrouted"], json!([{"from":args["to"],"to":args["from"]}]));
-    assert_eq!(session.revision(), revision);
-    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
-    args["dry_run"] = json!(false);
-    let applied = session.execute(UNROUTE_CONNECTION, &args).unwrap();
-    assert_eq!(applied["kept"], preview["kept"]);
-    assert_eq!(applied["removed"], preview["removed"]);
-    assert_eq!(applied["unrouted"], preview["unrouted"]);
-    assert_eq!(session.revision(), revision + 1);
-    let board = view(&session);
-    assert!(board.tracks().iter().any(|track| track.id == kept_track && track.locked));
-    assert!(!board.tracks().iter().any(|track| track.id == removed));
-    assert!(board.vias().iter().any(|via| via.id == orphan && via.locked));
-    assert!(board.vias().iter().any(|via| via.id == standalone && via.locked));
-    assert_eq!(board.ratsnest().unwrap().lines.iter().filter(|line| line.net == net).count(), 1);
-    session.apply("edit.undo", &json!({})).unwrap();
-    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
-}
-
-/// A locked arm segment that still joins the pads after the cut is kept, the unlocked arm
-/// copper is removed, and no ratsnest edge is reported because the pads stay connected.
-#[test]
-fn unroute_connection_removes_unlocked_arm_while_a_lock_keeps_pads_joined() {
-    let Tee { mut session, mut args, front, tip, junction, arm, net, .. } = tee();
-    session.apply(DELETE_TRACKS, &json!({"tracks":[arm],"expected_revision":session.revision()})).unwrap();
-    // The long segment starts on the pad contour and crosses the pad, so the walk reaches the
-    // pad through it first; the short spur only touches the pad and the long segment.
-    let above = Point { x_nm: tip.x_nm, y_nm: tip.y_nm + 400_000 };
-    route(&mut session, front, &[tip, above]).unwrap();
-    route(&mut session, front, &[above, junction]).unwrap();
-    let tracks = view(&session).tracks();
-    let spur = tracks.iter().find(|track| track.start == tip && track.end == above).unwrap().id;
-    let long = tracks.iter().find(|track| track.start == above && track.end == junction).unwrap().id;
-    session.apply(SET_COPPER_LOCKED, &json!({"board":args["board"],"tracks":[long],"locked":true,"expected_revision":session.revision()})).unwrap();
-    assert!(view(&session).ratsnest().unwrap().lines.iter().all(|line| line.net != net));
-    let before = encode_documents(session.snapshot().unwrap()).unwrap();
-    let revision = session.revision();
-    args["expected_revision"] = json!(revision);
-    args["dry_run"] = json!(true);
-    let preview = session.execute(UNROUTE_CONNECTION, &args).unwrap();
-    assert_eq!(preview["removed"], json!({"tracks":[spur],"vias":[]}));
-    assert_eq!(preview["kept"], json!([{"id":long,"reason":"locked"}]));
-    assert_eq!(preview["unrouted"], json!([]));
-    assert_eq!(session.revision(), revision);
-    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
-    args["dry_run"] = json!(false);
-    let applied = session.execute(UNROUTE_CONNECTION, &args).unwrap();
-    assert_eq!(applied["removed"], preview["removed"]);
-    assert_eq!(applied["kept"], preview["kept"]);
-    assert_eq!(applied["unrouted"], json!([]));
-    assert_eq!(session.revision(), revision + 1);
-    let board = view(&session);
-    assert!(board.tracks().iter().any(|track| track.id == long && track.locked));
-    assert!(!board.tracks().iter().any(|track| track.id == spur));
-    assert!(board.ratsnest().unwrap().lines.iter().all(|line| line.net != net));
-    session.apply("edit.undo", &json!({})).unwrap();
-    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
-}
-
-/// With no candidate to build, report-only apply must still yield for every lock entry.
-#[test]
-fn kept_reports_yield_per_lock_for_both_unroute_commands() {
-    let Tee { mut session, mut args, front, tip, junction, arm, .. } = tee();
-    let mut project = session.snapshot().unwrap().as_ref().clone();
-    let board = Arc::make_mut(&mut project.board);
-    board.tracks.retain(|track| track.id != arm);
-    board.vias.clear();
-    // Long end segments avoid skipping an interior segment via a land or the trunk.
-    // IDs run opposite to the route so discovery order is not the report order.
-    const LOCKS: i64 = 16;
-    let point = |i| Point {
-        x_nm: tip.x_nm,
-        y_nm: match i {
-            0 => tip.y_nm,
-            LOCKS => junction.y_nm,
-            _ => tip.y_nm - 650_000 + (junction.y_nm - tip.y_nm + 1_300_000) * (i - 1) / (LOCKS - 2),
-        },
-    };
-    for i in 0..LOCKS {
-        board.tracks.push(Track {
-            id: Uuid::from_u128((LOCKS - i) as u128),
-            locked: true,
-            layer: front,
-            width_nm: 50_000,
-            start: point(i),
-            end: point(i + 1),
-        });
-    }
-    board.tracks.sort_by_key(|track| track.id);
-    session.open_snapshot(Arc::new(project));
-    let revision = session.revision();
-    let before = encode_documents(session.snapshot().unwrap()).unwrap();
-    args["expected_revision"] = json!(revision);
-    let part_args = json!({"board":args["board"],"footprint":args["from"]["footprint"],"expected_revision":revision});
-    let expected = Value::Array((1..=LOCKS).map(|i| json!({"id":Uuid::from_u128(i as u128),"reason":"locked"})).collect());
-
-    for (command, args) in [(UNROUTE_CONNECTION, &args), (part::UNROUTE_PART, &part_args)] {
-        KEPT_REPORT_ITEMS.with(|items| items.set(0));
-        let mut job = session.prepare_copper_edit(command, args).unwrap();
-        loop {
-            let before = KEPT_REPORT_ITEMS.with(Cell::get);
-            let done = job.step(1);
-            assert!(KEPT_REPORT_ITEMS.with(Cell::get) - before <= 1, "{command} rendered several locks in one step");
-            if done {
-                break;
-            }
-        }
-        assert_eq!(KEPT_REPORT_ITEMS.with(Cell::get), LOCKS as usize, "{command} did not budget each report entry");
-        let (after, report) = session.commit_copper_edit_with_report(job.take_result().unwrap().unwrap()).unwrap();
-        let report = report.unwrap();
-        assert_eq!(report["kept"], expected);
-        if command == UNROUTE_CONNECTION {
-            assert_eq!(report["removed"], json!({"tracks":[],"vias":[]}));
-            assert_eq!(report["unrouted"], json!([]));
-        } else {
-            assert_eq!(report["removed_by_net"], json!([]));
-        }
-        assert_eq!(after, revision);
-        assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
-    }
-}
-
-/// A large part-side branch exercises both candidate construction and cutting. For the
-/// connection planner, keep that same amount of extra copper off the tiny locked island.
-#[test]
-fn locked_arm_planning_is_bounded_per_step() {
-    const SEGMENTS: usize = 512;
-    for command in [part::UNROUTE_PART, UNROUTE_CONNECTION] {
-        let Tee { mut session, mut args, tip, arm, front, .. } = tee();
-        let mut project = session.snapshot().unwrap().as_ref().clone();
-        let board = Arc::make_mut(&mut project.board);
-        board.vias.clear();
-        board.tracks.iter_mut().find(|track| track.id == arm).unwrap().locked = true;
-        let point =
-            |i: usize| Point { x_nm: tip.x_nm + if command == UNROUTE_CONNECTION { 80_000_000 } else { 0 }, y_nm: tip.y_nm + i as i64 * 1_000_000 };
-        for i in 0..SEGMENTS {
-            board.tracks.push(Track {
-                id: Uuid::from_u128(i as u128 + 1),
-                locked: false,
-                layer: front,
-                width_nm: 50_000,
-                start: point(i),
-                end: point(i + 1),
-            });
-        }
-        board.tracks.sort_by_key(|track| track.id);
-        session.open_snapshot(Arc::new(project));
-        if command == part::UNROUTE_PART {
-            args = json!({"board":args["board"],"footprint":args["from"]["footprint"]});
-        }
-        args["expected_revision"] = json!(session.revision());
-        args["dry_run"] = json!(true);
-        let counts = || [ARM_CANDIDATES.with(Cell::get), ARM_INSERTIONS.with(Cell::get), RESET_MARKS.with(Cell::get)];
-        let initial = counts();
-        let mut job = session.prepare_copper_edit(command, &args).unwrap();
-        loop {
-            let before: usize = counts().into_iter().sum();
-            let done = job.step(1);
-            assert!(counts().into_iter().sum::<usize>() - before <= 1, "{command} batched lock planning inside one step");
-            if done {
-                break;
-            }
-        }
-        let report = session.commit_copper_edit_with_report(job.take_result().unwrap().unwrap()).unwrap().1.unwrap();
-        assert_eq!(report["kept"], json!([{"id":arm,"reason":"locked"}]));
-        let [candidates, cut, resets] = counts();
-        if command == part::UNROUTE_PART {
-            assert!(candidates - initial[0] >= SEGMENTS && cut - initial[1] >= SEGMENTS);
-        } else {
-            // Only the two far pads and their shared trunk were reached before restoring the arm.
-            assert_eq!(resets - initial[2], 3);
-        }
+        refuses_without_edit(&mut session, &args, "locked");
     }
 }
 
@@ -674,7 +425,9 @@ fn large_board_candidate_and_delta_work_is_bounded_per_step() {
             closed: false,
             filled: false,
             stroke_nm: Some(150_000),
+            arcs: Vec::new(),
             text: None,
+            code: None,
         })
         .collect();
     let drawing_count = drawing_items.len();

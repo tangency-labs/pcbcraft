@@ -48,7 +48,7 @@ class OutputRecipeSchemaTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        """Load the published output-recipe content property schemas."""
+        """Load the published output-recipe and export-fabrication parameter schemas."""
         contracts = json.loads(CONTRACTS.read_text(encoding="utf-8"))
         content = contracts["commands"]["pcb.set_output_recipe"]["params"]["properties"]["content"]
         properties = content["oneOf"][1]["properties"]
@@ -59,6 +59,10 @@ class OutputRecipeSchemaTests(unittest.TestCase):
         cls.name_validator = Draft202012Validator(cls.name_schema)
         cls.stem_validator = Draft202012Validator(cls.stem_schema)
         cls.layers_validator = Draft202012Validator(cls.layers_schema, format_checker=Draft202012Validator.FORMAT_CHECKER)
+        cls.export_validator = Draft202012Validator(
+            contracts["commands"]["pcb.export_fabrication"]["params"],
+            format_checker=Draft202012Validator.FORMAT_CHECKER,
+        )
 
     def test_published_name_schema_matches_runtime_cases(self):
         """Published name pattern and length limits accept valid names and reject invalid ones."""
@@ -114,6 +118,43 @@ class OutputRecipeSchemaTests(unittest.TestCase):
                     content = json.loads(json.dumps(recipe))
                     content[path[0]][path[1]] = number
                     self.assertEqual(self.content_validator.is_valid(content), expected)
+
+    def test_published_export_fabrication_schema_excludes_recipe_with_configuration(self):
+        """Published `pcb.export_fabrication` rejects recipe + non-null configuration while keeping null valid."""
+        board = "01234567-89ab-4cde-8fab-0123456789ab"
+        recipe_id = "11111111-1111-4111-8111-111111111111"
+        configuration = {
+            "name": "Prototype",
+            "board": board,
+            "units": "mm",
+            "file_stem": "prototype",
+            "gerber_layers": [],
+            "drill": True,
+        }
+        accepted = [
+            {},
+            {"board": board},
+            {"configuration": None},
+            {"configuration": configuration},
+            {"board": board, "configuration": configuration},
+            {"recipe": recipe_id},
+            {"recipe": recipe_id, "configuration": None},
+            {"board": board, "recipe": recipe_id, "configuration": None},
+        ]
+        rejected = [
+            {"recipe": recipe_id, "configuration": configuration},
+            {"board": board, "recipe": recipe_id, "configuration": configuration},
+            {"recipe": None},
+            {"recipe": None, "configuration": None},
+            {"recipe": "00000000-0000-0000-0000-000000000000"},
+            {"recipe": "00000000-0000-0000-0000-000000000000", "configuration": None},
+        ]
+        for params in accepted:
+            with self.subTest(accepted=params):
+                self.assertTrue(self.export_validator.is_valid(params))
+        for params in rejected:
+            with self.subTest(rejected=params):
+                self.assertFalse(self.export_validator.is_valid(params))
 
     @unittest.skipUnless(shutil.which("node"), "Node.js is needed for the JavaScript pattern check")
     def test_published_patterns_match_ecmascript_regex(self):

@@ -1,0 +1,121 @@
+{
+  "format": "pcbcraft-symbol/10",
+  "id": "current-source",
+  "revision": 2,
+  "name": "Current source",
+  "reference_prefix": "I",
+  "default_value": "Current source",
+  "defaults": {
+    "metadata": {
+      "fields": {},
+      "attributes": {
+        "do_not_populate": false,
+        "exclude_from_bom": true,
+        "exclude_from_board": true,
+        "exclude_from_simulation": false,
+        "exclude_from_position_files": true
+      }
+    },
+    "field_layout": {}
+  },
+  "terminals": [
+    {
+      "id": "1",
+      "name": "From",
+      "electrical_type": "passive"
+    },
+    {
+      "id": "2",
+      "name": "To",
+      "electrical_type": "passive"
+    }
+  ],
+  "units": [
+    {
+      "id": "main",
+      "drawing": [
+        {
+          "type": "circle",
+          "center_nm": [
+            0,
+            0
+          ],
+          "radius_nm": 3810000
+        },
+        {
+          "type": "line",
+          "from_nm": [
+            0,
+            -7620000
+          ],
+          "to_nm": [
+            0,
+            -3810000
+          ]
+        },
+        {
+          "type": "line",
+          "from_nm": [
+            0,
+            3810000
+          ],
+          "to_nm": [
+            0,
+            7620000
+          ]
+        },
+        {
+          "type": "line",
+          "from_nm": [
+            0,
+            -1910000
+          ],
+          "to_nm": [
+            0,
+            1910000
+          ]
+        },
+        {
+          "type": "polyline",
+          "points_nm": [
+            [
+              -1000000,
+              950000
+            ],
+            [
+              0,
+              1910000
+            ],
+            [
+              1000000,
+              950000
+            ]
+          ]
+        }
+      ],
+      "pins": [
+        {
+          "terminal": "1",
+          "at_nm": [
+            0,
+            -7620000
+          ]
+        },
+        {
+          "terminal": "2",
+          "at_nm": [
+            0,
+            7620000
+          ]
+        }
+      ]
+    }
+  ],
+  "simulation": {
+    "model": "current_source",
+    "terminals": [
+      "1",
+      "2"
+    ]
+  }
+}

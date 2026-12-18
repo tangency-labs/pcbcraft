@@ -675,3 +675,55 @@ fn draw_rectangle_uses_the_active_layer_and_preserves_physical_width() {
         assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), encode_documents(before).unwrap());
     }
 }
+
+/// Moving a curved Board Outline drawing on the canvas preserves its circular-arc edges and
+/// translates both vertices and arc centers together in one undoable edit.
+#[test]
+fn moving_curved_drawing_on_canvas_preserves_and_translates_arcs() {
+    let mut h = board();
+    let layer = h.state().views.active.board.active_layer.clone().unwrap();
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        ADD_DRAWING,
+        &json!({
+            "layer":layer,
+            "points":[{"x_nm":-5_000_000,"y_nm":0},{"x_nm":5_000_000,"y_nm":0}],
+            "arcs":[
+                {"edge":0,"center":{"x_nm":0,"y_nm":0},"direction":"clockwise"},
+                {"edge":1,"center":{"x_nm":0,"y_nm":0},"direction":"clockwise"}
+            ],
+            "closed":true,
+            "expected_revision":revision
+        }),
+    );
+    h.run();
+    let graphic = drawings(&h)[0].clone();
+    assert_eq!(graphic.arcs.len(), 2);
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let a = at(&h, -5_000_000, 0);
+    click_canvas_at(&mut h, a);
+    h.key_press(Key::M);
+    h.run();
+    assert!(h.state().views.active.board.drawing.source().is_some());
+    let destination = a + egui::vec2(60., 50.);
+    h.hover_at(destination);
+    h.run();
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+    click_canvas_at(&mut h, destination);
+    let moved = drawings(&h)[0].clone();
+    assert_eq!(moved.id, graphic.id);
+    assert_eq!(moved.arcs.len(), 2);
+    let delta = (moved.points[0].x_nm - graphic.points[0].x_nm, moved.points[0].y_nm - graphic.points[0].y_nm);
+    assert_ne!(delta, (0, 0));
+    for (after, before) in moved.points.iter().zip(&graphic.points) {
+        assert_eq!((after.x_nm - before.x_nm, after.y_nm - before.y_nm), delta);
+    }
+    for (after, before) in moved.arcs.iter().zip(&graphic.arcs) {
+        assert_eq!(after.edge, before.edge);
+        assert_eq!(after.direction, before.direction);
+        assert_eq!((after.center.x_nm - before.center.x_nm, after.center.y_nm - before.center.y_nm), delta);
+    }
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    h.run();
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}

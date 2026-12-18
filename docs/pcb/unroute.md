@@ -4,24 +4,22 @@
 on the arm to remove and `to` on the side to keep. For a T-shaped route, this
 removes the chosen arm and leaves the trunk serving the other pads, including
 when the arm meets the interior of a track. Floating tracks and automatic vias
-severed by the cut are removed together, unless a locked object or explicitly
-assigned via anchors the group. An explicitly assigned via on the arm itself is
-kept with the copper beyond it; the cut stops before it. Already isolated
-copper is unchanged.
+severed by the cut are removed together, unless a locked or explicitly assigned
+via anchors the group. An explicitly assigned via on the arm itself is kept
+with the copper beyond it; the cut stops before it. Already isolated copper is
+unchanged.
 
 For pads with different lands by layer, contact follows the resolved copper on
 each layer. A plated barrel still connects layers where the pad has no land.
 
-Use `dry_run` to preview the same removal and its effect on ratsnest edges
-from authored copper without making an edit. After a commit, zone fill can
-reconnect those pads. Locked tracks and vias skipped on the arm or during
-orphan cleanup are listed in `kept`. The command can remove unlocked copper
-even if locks still join the pads; then `unrouted` is empty. A nonempty apply
-is one Undo step and changes no storage format; a report with no deletions
-creates no Undo step. The command still refuses requests without an exclusive
-arm, when the pad to detach overlaps another pad, or when overlapping pads
-elsewhere would keep the two sides joined. It is available in headless and live
-MCP, not as a canvas tool or net-wide removal.
+Use `dry_run` to preview the removal and its effect on ratsnest edges from
+authored copper without making an edit. After a commit, zone fill can reconnect
+those pads. Applying the removal is one Undo step and changes no storage format. If a locked object would have
+to be removed, or there is no exclusive arm that safely separates the pads,
+the command refuses the whole request. It also refuses when the pad to detach
+overlaps another pad, or when overlapping pads elsewhere would keep the two
+sides joined. This is a shared command available in
+headless and live MCP, not a canvas tool or a net-wide removal.
 
 ## Unroute a part
 
@@ -32,13 +30,21 @@ on a separate island, even on the same net, is untouched. If an arm could be
 part of an alternate path between retained contacts, the command leaves that
 branch alone. Automatic vias that still touch retained routing stay, including
 vias at a retained junction. An island with overlapping pads or conflicting net
-intent is left alone rather than guessing which pieces belong to the selected pad.
+intent is kept intact. Preview and apply report its tracks and vias once in
+`kept_by_net` under the first selected pad's net, without reassigning copper.
 
-Preview with `dry_run: true`. The result lists removed track and via IDs by
-current net membership. `kept` lists only locked items that would be removed
-if the copper were unlocked. Locks on shared paths are not listed. A nonempty
-deletion on any number of nets is one Undo step; a report without deletions
-leaves the board and Undo history unchanged. The command refuses boards with
-layer-specific plated pads, per-instance pad overrides, or pad-owned copper
-artwork, and like `pcb.unroute_connection` refuses non-linear copper such as
-circular arcs or teardrops, without modifying the board.
+For pads with different lands by layer or per-instance overrides, contact
+follows the resolved copper on each layer, and a plated barrel connects layers
+where a land is omitted.
+
+Preview with `dry_run: true`. The result groups both removed and kept track and
+via IDs from the islands reached from the footprint's assigned pads
+by the board's current net membership (`removed_by_net` and `kept_by_net`);
+unrelated islands are untouched and omitted. When locked copper prevents fully
+detaching one or more selected pads, `lock_blocked` calls out each affected
+group with its net, selected `pads`, blocking `locked_tracks` and
+`locked_vias`, and any other `connected_pads` that remain joined to them. A
+nonempty apply on any number of nets is one Undo step; an empty removal leaves
+the board and Undo history unchanged. Like `pcb.unroute_connection`, the
+command refuses boards with non-linear copper such as circular arcs or
+teardrops without modifying the board.

@@ -83,6 +83,17 @@ Nets compare by membership, authored names, origin and the name the board shows.
 A baseline saved before `/4` shows each net under its smallest authored name, so a
 named net whose membership is unchanged is not proposed again after reopening.
 
+Boards saved before `/4` store no generated names, and before `/5` no origin for
+an unnamed net with one terminal. When nothing else differs, the preview lists such
+a net in `changes.promoted_nets` instead of as a removed and an added net. The list is
+left out when it is empty. Each
+entry has the `terminals`, the name shown now (`from`) and after Apply (`to`), for
+example `R1.1` → `Net-0001`. `records_origin` is present when the accepted origin of
+a one-terminal net is unknown: it is the origin in the current schematic, and it is
+recorded only by Apply. The dialog shows these as **Rename net** rows. Net identity
+and routing stay as they are. A changed connection or authored name is still listed
+under `removed_nets` and `added_nets`.
+
 `pcb.apply_update` takes the same board, current `expected_revision` and the
 preview's `plan_token`. It revalidates the immutable input, constructs the complete
 physical candidate, checks native document budgets and publishes the candidate
@@ -237,6 +248,30 @@ UUID distinguishes byte-identical sources captured from different allocation
 histories. The source address does not promise that a full historical schematic
 snapshot remains available; the retained baseline supplies the information needed
 to inspect the accepted physical state.
+
+## Preview a reference rename from the board
+
+Select a placed reference on the PCB and choose **Rename… → Preview rename** in
+Properties. The preview shows the current shared reference and the proposed
+replacement without changing the design. **Cancel rename** discards the proposal;
+**Rename part** remains the existing direct shared-field edit, not an Apply
+operation for this preview.
+
+`pcb.preview_reference_rename` takes an explicit `board` UUID, placed `footprint`
+ID, proposed `reference`, and `expected_revision`. It returns `revision` and
+`back_annotation_preview` with `board` and `changes`. An unchanged reference
+returns no rows. A change returns one `kind: "reference"` row with `part_instance`,
+`footprint`, `before` and `after`. The placement's stable part-instance identity
+is the link to the schematic. Printed silkscreen words and historical display
+labels are not alternate references. The command refuses unknown targets, stale
+revisions, board-only footprints, footprints pending removal, and invalid or
+already occupied references.
+
+The preview does not replace the cached forward review, consume an Apply token,
+or change saved bytes or undo. It is available through live and headless MCP,
+even with `inspect: false`. It handles one explicit reference proposal; bulk
+renumbering, selectable Apply, value/field/package/population proposals and
+connectivity changes are not part of this preview.
 
 ## Following slices
 

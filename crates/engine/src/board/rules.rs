@@ -19,6 +19,10 @@ pub const LIMIT_FIELDS: &[&str] = &[
     "min_via_drill_nm",
     "max_via_drill_nm",
 ];
+/// Optional drill-spacing minimums, authored through `hole_spacing` beside the complete values.
+pub const HOLE_FIELDS: &[&str] = &["hole_to_hole_nm", "hole_to_copper_nm"];
+/// Optional solder-mask minimums, authored through `solder_mask` beside the complete values.
+pub const MASK_FIELDS: &[&str] = &["min_mask_sliver_nm"];
 /// Preferred upcoming dimensions are independent of hard bounds and existing authored copper.
 pub const PREFERENCE_FIELDS: &[&str] = &["preferred_track_width_nm", "preferred_via_diameter_nm", "preferred_via_drill_nm"];
 
@@ -133,6 +137,168 @@ impl Values {
     }
 }
 
+/// Optional drill-spacing minimums in integer nanometres. An unset rule is not checked, and an
+/// unset field is omitted when saved, so boards that never author one keep their bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HoleSpacing {
+    /// Minimum drill-edge to drill-edge distance between any two drilled holes, whatever
+    /// their nets. Overlapping or touching holes always violate it.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present_length")]
+    pub hole_to_hole_nm: Option<i64>,
+    /// Minimum drill-edge distance to copper of another net, or of no net, on every copper
+    /// layer the hole passes through.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present_length")]
+    pub hole_to_copper_nm: Option<i64>,
+}
+
+/// An optional length is either omitted or an integer; explicit null is refused, so a stored
+/// record has one spelling for "unset".
+fn present_length<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<i64>, D::Error> {
+    i64::deserialize(deserializer).map(Some)
+}
+
+/// A saved `hole_spacing` is either omitted or an object; explicit null is refused.
+fn present_spacing<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<HoleSpacing>, D::Error> {
+    HoleSpacing::deserialize(deserializer).map(Some)
+}
+
+impl HoleSpacing {
+    /// Whether neither rule is set, so nothing is checked, saved or reported.
+    pub fn is_empty(&self) -> bool {
+        self.hole_to_hole_nm.is_none() && self.hole_to_copper_nm.is_none()
+    }
+
+    /// Read one field by its schema name; unknown names read as unset.
+    pub fn get(&self, field: &str) -> Option<i64> {
+        match field {
+            "hole_to_hole_nm" => self.hole_to_hole_nm,
+            "hole_to_copper_nm" => self.hole_to_copper_nm,
+            _ => None,
+        }
+    }
+
+    /// Set one field by its schema name; unknown names change nothing.
+    pub fn set(&mut self, field: &str, value: Option<i64>) {
+        match field {
+            "hole_to_hole_nm" => self.hole_to_hole_nm = value,
+            "hole_to_copper_nm" => self.hole_to_copper_nm = value,
+            _ => {}
+        }
+    }
+
+    /// Each set minimum must be a board-range length; unset rules are always valid.
+    pub fn validate(&self) -> Result<(), String> {
+        for (name, value) in [("Hole to hole", self.hole_to_hole_nm), ("Hole to copper", self.hole_to_copper_nm)] {
+            if let Some(value) = value {
+                length_in_range(name, value, 0, crate::schematic::MAX_CENTER_NM)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Optional solder-mask minimums in integer nanometres. An unset rule is not checked, and an
+/// unset field is omitted when saved, so boards that never author one keep their bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SolderMask {
+    /// Narrowest strip of mask allowed between two plotted openings on the same mask face.
+    /// Openings that overlap or touch form one opening and leave no strip to measure.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present_length")]
+    pub min_mask_sliver_nm: Option<i64>,
+}
+
+/// A saved `solder_mask` is either omitted or an object; explicit null is refused.
+fn present_mask<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<SolderMask>, D::Error> {
+    SolderMask::deserialize(deserializer).map(Some)
+}
+
+impl SolderMask {
+    /// Whether no mask rule is set, so nothing is checked, saved or reported.
+    pub fn is_empty(&self) -> bool {
+        self.min_mask_sliver_nm.is_none()
+    }
+
+    /// Read one field by its schema name; unknown names read as unset.
+    pub fn get(&self, field: &str) -> Option<i64> {
+        match field {
+            "min_mask_sliver_nm" => self.min_mask_sliver_nm,
+            _ => None,
+        }
+    }
+
+    /// Set one field by its schema name; unknown names change nothing.
+    pub fn set(&mut self, field: &str, value: Option<i64>) {
+        if field == "min_mask_sliver_nm" {
+            self.min_mask_sliver_nm = value;
+        }
+    }
+
+    /// A set minimum must be a board-range length; an unset rule is always valid.
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(value) = self.min_mask_sliver_nm {
+            length_in_range("Minimum solder mask sliver", value, 0, crate::schematic::MAX_CENTER_NM)?;
+        }
+        Ok(())
+    }
+}
+
+/// Most parallel run limits one board may save.
+pub const MAX_PARALLEL_RUNS: usize = 64;
+
+/// Which tracks a parallel run limit compares.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ParallelLayers {
+    /// Both tracks on one copper layer.
+    Same,
+    /// Tracks on two copper layers with no other copper layer between them.
+    Neighboring,
+}
+
+/// How long two nets may run side by side while their tracks are closer than a gap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ParallelRun {
+    /// The net classes of the two nets, in either order; null means any net. The nets of one
+    /// differential pair are never compared with each other.
+    pub classes: [Option<Uuid>; 2],
+    pub layers: ParallelLayers,
+    /// Distance between copper edges, seen from above. Only tracks strictly closer count.
+    pub gap_nm: i64,
+    /// Total length allowed per pair of nets and layer, or pair of neighbouring layers.
+    pub length_nm: i64,
+}
+
+impl ParallelRun {
+    /// Whether two limits check the same thing: they are equal, or name their classes in the
+    /// opposite order.
+    fn repeats(&self, other: &Self) -> bool {
+        let [first, second] = other.classes;
+        self == other || *self == Self { classes: [second, first], ..*other }
+    }
+}
+
+/// Lengths are in the board range and the gap is above zero, so an empty limit cannot look like
+/// a check; a list holds at most [`MAX_PARALLEL_RUNS`] limits without a nil class or a repeat.
+pub fn validate_parallel_runs(runs: &[ParallelRun]) -> Result<(), String> {
+    if runs.len() > MAX_PARALLEL_RUNS {
+        return Err(format!("A board can have at most {MAX_PARALLEL_RUNS} parallel run limits."));
+    }
+    for (index, run) in runs.iter().enumerate() {
+        length_in_range("Parallel run gap", run.gap_nm, 1, crate::schematic::MAX_CENTER_NM)?;
+        length_in_range("Parallel run length", run.length_nm, 0, crate::schematic::MAX_CENTER_NM)?;
+        if run.classes.iter().flatten().any(Uuid::is_nil) {
+            return Err("A parallel run limit names an invalid net class.".into());
+        }
+        if runs[..index].iter().any(|earlier| earlier.repeats(run)) {
+            return Err("Two parallel run limits are the same.".into());
+        }
+    }
+    Ok(())
+}
+
 /// A stable board-default rule identity and explicitly versioned value vocabulary.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -143,13 +309,69 @@ pub struct Settings {
     pub id: Uuid,
     /// Resolved or authored dimensions; preferences never substitute for hard bounds.
     pub values: Values,
+    /// Optional drill-spacing minimums, absent unless at least one is set.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present_spacing")]
+    pub hole_spacing: Option<HoleSpacing>,
+    /// Optional solder-mask minimums, absent unless at least one is set.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present_mask")]
+    pub solder_mask: Option<SolderMask>,
+    /// Limits on how long nets may run side by side, absent unless there is one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "present_runs")]
+    pub parallel_runs: Vec<ParallelRun>,
 }
+
+/// A saved `parallel_runs` is either omitted or a nonempty list.
+fn present_runs<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<ParallelRun>, D::Error> {
+    let runs = Vec::deserialize(deserializer)?;
+    if runs.is_empty() { Err(serde::de::Error::custom("saved parallel_runs must list at least one limit; omit it otherwise")) } else { Ok(runs) }
+}
+
 impl Settings {
-    /// Unsupported versions, nil identities and contradictory dimensions are refused on load.
+    /// Whether a solder-mask minimum is set, which needs its own native board format.
+    pub(crate) fn has_mask_rule(&self) -> bool {
+        self.solder_mask.is_some_and(|mask| !mask.is_empty())
+    }
+
+    /// Whether a parallel run limit names `class`.
+    pub(crate) fn names_class(&self, class: Uuid) -> bool {
+        self.parallel_runs.iter().any(|run| run.classes.contains(&Some(class)))
+    }
+
+    /// These rules with `class` replaced in every parallel run limit, or `None` when no limit
+    /// names it. Limits that come to check the same thing are kept once.
+    pub(crate) fn with_class_replaced(&self, class: Uuid, replacement: Uuid) -> Option<Self> {
+        self.names_class(class).then(|| {
+            let mut parallel_runs: Vec<ParallelRun> = Vec::with_capacity(self.parallel_runs.len());
+            for run in &self.parallel_runs {
+                let classes = run.classes.map(|own| if own == Some(class) { Some(replacement) } else { own });
+                let run = ParallelRun { classes, ..*run };
+                if !parallel_runs.iter().any(|kept| kept.repeats(&run)) {
+                    parallel_runs.push(run);
+                }
+            }
+            Self { parallel_runs, ..self.clone() }
+        })
+    }
+
+    /// Unsupported versions, nil identities, contradictory dimensions and an empty or invalid
+    /// `hole_spacing` or `solder_mask` object are refused on load.
     pub fn validate(&self) -> Result<(), String> {
         if self.format != "pcbcraft-rules/1" || self.id.is_nil() {
             return Err("Unsupported board rule format or invalid rule identity.".into());
         }
+        if let Some(spacing) = &self.hole_spacing {
+            if spacing.is_empty() {
+                return Err("Saved hole spacing must set at least one rule; omit it otherwise.".into());
+            }
+            spacing.validate()?;
+        }
+        if let Some(mask) = &self.solder_mask {
+            if mask.is_empty() {
+                return Err("Saved solder mask rules must set at least one rule; omit them otherwise.".into());
+            }
+            mask.validate()?;
+        }
+        validate_parallel_runs(&self.parallel_runs)?;
         self.values.validate()
     }
 }
@@ -171,7 +393,17 @@ pub enum Source {
 pub struct Effective {
     /// Resolved or authored dimensions; preferences never substitute for hard bounds.
     pub values: Values,
-    /// One explicit source for each typed property, keyed by its stable schema field name.
+    /// Optional drill-spacing minimums; omitted when neither is set.
+    #[serde(skip_serializing_if = "HoleSpacing::is_empty")]
+    pub hole_spacing: HoleSpacing,
+    /// Optional solder-mask minimums; omitted when none is set.
+    #[serde(skip_serializing_if = "SolderMask::is_empty")]
+    pub solder_mask: SolderMask,
+    /// Limits on how long nets may run side by side; omitted when there are none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub parallel_runs: Vec<ParallelRun>,
+    /// One explicit source for each typed property, keyed by its stable schema field name. An
+    /// unset hole-spacing or solder-mask rule has no source.
     pub sources: BTreeMap<String, Source>,
 }
 
@@ -184,17 +416,28 @@ impl<'a> BoardView<'a> {
     /// Resolve supported board defaults without allocation of identities or state changes.
     pub fn effective_rules(self) -> Effective {
         let (values, source) = self.authored_rules().map_or((Values::default(), Source::Builtin), |s| (s.values, Source::Board { rule: s.id }));
-        Effective { values, sources: LIMIT_FIELDS.iter().chain(PREFERENCE_FIELDS).map(|name| ((*name).into(), source.clone())).collect() }
+        let hole_spacing = self.authored_rules().and_then(|s| s.hole_spacing).unwrap_or_default();
+        let solder_mask = self.authored_rules().and_then(|s| s.solder_mask).unwrap_or_default();
+        let set_holes = HOLE_FIELDS.iter().filter(|name| hole_spacing.get(name).is_some());
+        let set_mask = MASK_FIELDS.iter().filter(|name| solder_mask.get(name).is_some());
+        let sources =
+            LIMIT_FIELDS.iter().chain(PREFERENCE_FIELDS).chain(set_holes).chain(set_mask).map(|name| ((*name).into(), source.clone())).collect();
+        let parallel_runs = self.authored_rules().map_or_else(Vec::new, |s| s.parallel_runs.clone());
+        Effective { values, hole_spacing, solder_mask, parallel_runs, sources }
     }
 
     /// Diagnostic overrides replace built-ins on legacy boards; authored hard limits may only
     /// tighten. Legacy diagnostic thresholds retain coordinate-range validation without
     /// requiring a feasible routing configuration. Only an object of recognized limit fields
-    /// is accepted; saved intent and upcoming preferred dimensions never change.
+    /// is accepted; saved intent and upcoming preferred dimensions never change. The hole and
+    /// solder-mask minimums may enable a rule the board leaves unset; a saved one may only
+    /// increase.
     pub fn resolve_rules(self, params: &Value) -> Result<Effective, CommandError> {
         let overrides =
             params.as_object().ok_or_else(|| CommandError::InvalidParams("Rule overrides must be an object of hard-limit fields.".into()))?;
-        if let Some(name) = overrides.keys().find(|name| !LIMIT_FIELDS.contains(&name.as_str())) {
+        if let Some(name) =
+            overrides.keys().find(|name| ![LIMIT_FIELDS, HOLE_FIELDS, MASK_FIELDS].iter().any(|fields| fields.contains(&name.as_str())))
+        {
             return Err(CommandError::InvalidParams(format!("Unknown rule override field: {name}")));
         }
         let mut effective = self.effective_rules();
@@ -210,6 +453,32 @@ impl<'a> BoardView<'a> {
                     return Err(CommandError::InvalidParams(format!("{name} cannot weaken an authored board limit")));
                 }
                 value[*name] = json!(n);
+                effective.sources.insert((*name).into(), Source::Request);
+            }
+        }
+        for name in HOLE_FIELDS {
+            if let Some(given) = params.get(*name) {
+                let n = given
+                    .as_i64()
+                    .filter(|n| (0..=crate::schematic::MAX_CENTER_NM).contains(n))
+                    .ok_or_else(|| CommandError::InvalidParams(format!("{name} must be integer nanometres from 0 to the board coordinate range")))?;
+                if effective.hole_spacing.get(name).is_some_and(|saved| n < saved) {
+                    return Err(CommandError::InvalidParams(format!("{name} cannot weaken an authored board limit")));
+                }
+                effective.hole_spacing.set(name, Some(n));
+                effective.sources.insert((*name).into(), Source::Request);
+            }
+        }
+        for name in MASK_FIELDS {
+            if let Some(given) = params.get(*name) {
+                let n = given
+                    .as_i64()
+                    .filter(|n| (0..=crate::schematic::MAX_CENTER_NM).contains(n))
+                    .ok_or_else(|| CommandError::InvalidParams(format!("{name} must be integer nanometres from 0 to the board coordinate range")))?;
+                if effective.solder_mask.get(name).is_some_and(|saved| n < saved) {
+                    return Err(CommandError::InvalidParams(format!("{name} cannot weaken an authored board limit")));
+                }
+                effective.solder_mask.set(name, Some(n));
                 effective.sources.insert((*name).into(), Source::Request);
             }
         }
@@ -242,20 +511,95 @@ pub(crate) fn schema() -> Value {
     json!({"oneOf":[{"type":"null"},{"type":"object","properties":properties,"required":LIMIT_FIELDS.iter().chain(PREFERENCE_FIELDS).collect::<Vec<_>>(),"additionalProperties":false}]})
 }
 
+/// Optional drill-spacing minimums beside `rules`; every field is optional and an omitted one
+/// is unchecked.
+pub(crate) fn hole_spacing_schema() -> Value {
+    let length = json!({"type":"integer","minimum":0,"maximum":crate::schematic::MAX_CENTER_NM});
+    let properties: BTreeMap<_, _> = HOLE_FIELDS.iter().map(|name| (*name, length.clone())).collect();
+    json!({"type":"object","properties":properties,"additionalProperties":false})
+}
+
+/// Optional solder-mask minimums beside `rules`; every field is optional and an omitted one is
+/// unchecked.
+pub(crate) fn solder_mask_schema() -> Value {
+    let length = json!({"type":"integer","minimum":0,"maximum":crate::schematic::MAX_CENTER_NM});
+    let properties: BTreeMap<_, _> = MASK_FIELDS.iter().map(|name| (*name, length.clone())).collect();
+    json!({"type":"object","properties":properties,"additionalProperties":false})
+}
+
+/// Optional parallel run limits beside `rules`, as one complete list.
+pub(crate) fn parallel_runs_schema() -> Value {
+    let length = |minimum: i64| json!({"type":"integer","minimum":minimum,"maximum":crate::schematic::MAX_CENTER_NM});
+    let class = json!({"oneOf":[{"type":"null"},{"type":"string","format":"uuid"}]});
+    json!({"type":"array","maxItems":MAX_PARALLEL_RUNS,"uniqueItems":true,"items":{
+        "type":"object",
+        "properties":{
+            "classes":{"type":"array","minItems":2,"maxItems":2,"items":class},
+            "layers":{"enum":["same","neighboring"]},
+            "gap_nm":length(1),
+            "length_nm":length(0)
+        },
+        "required":["classes","layers","gap_nm","length_nm"],
+        "additionalProperties":false
+    }})
+}
+
+/// Read a complete list of parallel run limits for [`SET_RULES`]; an empty one removes them.
+pub(crate) fn parse_parallel_runs(value: &Value) -> Result<Vec<ParallelRun>, String> {
+    let runs: Vec<ParallelRun> = serde_json::from_value(value.clone()).map_err(|error| error.to_string())?;
+    validate_parallel_runs(&runs)?;
+    Ok(runs)
+}
+
 impl Session {
     /// Replace all board defaults in one revision-checked undo step, retaining an existing rule
-    /// UUID. Null removes intent; identical values and repeated resets do not advance history.
+    /// UUID. Null removes intent, including hole spacing; identical values and repeated resets
+    /// do not advance history. An omitted `hole_spacing` keeps the saved drill-spacing rules,
+    /// and a given one replaces both, an omitted field leaving that rule unchecked. An omitted
+    /// `solder_mask` or `parallel_runs` likewise keeps the saved rules, and a given one replaces
+    /// them. Every net class a given `parallel_runs` names must exist.
     pub(crate) fn set_rules(&mut self, params: &Value) -> Result<(), CommandError> {
         self.check_revision(params)?;
         let project = self.open_project()?;
+        let spacing = match params.get("hole_spacing") {
+            None => None,
+            Some(value) => {
+                let spacing: HoleSpacing = serde_json::from_value(value.clone()).map_err(|e| CommandError::InvalidParams(e.to_string()))?;
+                spacing.validate().map_err(CommandError::InvalidParams)?;
+                Some(spacing)
+            }
+        };
+        let mask = match params.get("solder_mask") {
+            None => None,
+            Some(value) => {
+                let mask: SolderMask = serde_json::from_value(value.clone()).map_err(|e| CommandError::InvalidParams(e.to_string()))?;
+                mask.validate().map_err(CommandError::InvalidParams)?;
+                Some(mask)
+            }
+        };
+        let runs = params.get("parallel_runs").map(parse_parallel_runs).transpose().map_err(CommandError::InvalidParams)?;
+        if let Some(missing) = runs.iter().flatten().flat_map(|run| run.classes).flatten().find(|class| project.net_classes().get(*class).is_none()) {
+            return Err(CommandError::NotFound(format!("Parallel run limit names an unknown net class: {missing}")));
+        }
         let next = if params["rules"].is_null() {
+            if runs.is_some_and(|runs| !runs.is_empty()) {
+                return Err(CommandError::InvalidParams("Parallel run limits need board defaults; rules cannot be null.".into()));
+            }
+            if spacing.is_some_and(|spacing| !spacing.is_empty()) {
+                return Err(CommandError::InvalidParams("Hole spacing needs board defaults; rules cannot be null.".into()));
+            }
+            if mask.is_some_and(|mask| !mask.is_empty()) {
+                return Err(CommandError::InvalidParams("Solder mask rules need board defaults; rules cannot be null.".into()));
+            }
             None
         } else {
             let values: Values = serde_json::from_value(params["rules"].clone()).map_err(|e| CommandError::InvalidParams(e.to_string()))?;
             values.validate().map_err(CommandError::InvalidParams)?;
-            if project.board.rules.as_ref().is_some_and(|settings| settings.values == values) {
-                return Ok(());
-            }
+            let saved = project.board.rules.as_ref().and_then(|settings| settings.hole_spacing);
+            let hole_spacing = spacing.map_or(saved, |spacing| (!spacing.is_empty()).then_some(spacing));
+            let saved_mask = project.board.rules.as_ref().and_then(|settings| settings.solder_mask);
+            let solder_mask = mask.map_or(saved_mask, |mask| (!mask.is_empty()).then_some(mask));
+            let parallel_runs = runs.unwrap_or_else(|| project.board.rules.as_ref().map_or_else(Vec::new, |settings| settings.parallel_runs.clone()));
             Some(Settings {
                 format: "pcbcraft-rules/1".into(),
                 id: match &project.board.rules {
@@ -263,6 +607,9 @@ impl Session {
                     None => crate::fresh_id()?,
                 },
                 values,
+                hole_spacing,
+                solder_mask,
+                parallel_runs,
             })
         };
         if project.board.rules == next {

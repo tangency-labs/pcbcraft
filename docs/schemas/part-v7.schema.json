@@ -1,0 +1,94 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:pcbcraft:schema:part:7",
+  "title": "PCBcraft reusable part definition with 3D model bindings, format 7",
+  "description": "Format 6 plus an optional 3D model binding on each package: an exact model record with its alignment, or no body. Writers use it only while a package has a binding. The engine checks that a bound record is loaded before publication; geometry bytes are never read here.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["format", "library", "id", "revision", "name", "license", "source", "packages"],
+  "properties": {
+    "format": { "const": "pcbcraft-part/7" },
+    "library": { "$ref": "urn:pcbcraft:schema:part:5#/properties/library" },
+    "id": { "$ref": "urn:pcbcraft:schema:part:5#/properties/id" },
+    "revision": { "$ref": "urn:pcbcraft:schema:part:5#/properties/revision" },
+    "name": { "$ref": "urn:pcbcraft:schema:part:5#/properties/name" },
+    "license": { "$ref": "urn:pcbcraft:schema:part:5#/properties/license" },
+    "source": { "$ref": "urn:pcbcraft:schema:part:5#/properties/source" },
+    "symbol": { "$ref": "urn:pcbcraft:schema:part:5#/properties/symbol" },
+    "category": { "$ref": "urn:pcbcraft:schema:part:5#/properties/category" },
+    "fixed_parameters": { "$ref": "urn:pcbcraft:schema:part:5#/properties/fixed_parameters" },
+    "packages": {
+      "type": "object",
+      "minProperties": 0,
+      "maxProperties": 64,
+      "propertyNames": { "$ref": "urn:pcbcraft:schema:library-common:1#/$defs/id" },
+      "additionalProperties": { "$ref": "#/$defs/package" }
+    },
+    "terminal_ratings": { "$ref": "urn:pcbcraft:schema:part:5#/properties/terminal_ratings" },
+    "description": { "$ref": "urn:pcbcraft:schema:part:5#/properties/description" },
+    "keywords": { "$ref": "urn:pcbcraft:schema:part:5#/properties/keywords" },
+    "links": { "$ref": "urn:pcbcraft:schema:part:5#/properties/links" }
+  },
+  "dependentRequired": {
+    "fixed_parameters": ["category"],
+    "terminal_ratings": ["symbol"]
+  },
+  "allOf": [{ "$ref": "urn:pcbcraft:schema:part:5#/allOf/0" }],
+  "$defs": {
+    "package": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "footprint", "mapping"],
+      "properties": {
+        "name": { "$ref": "urn:pcbcraft:schema:part:2#/$defs/package/properties/name" },
+        "footprint": { "$ref": "urn:pcbcraft:schema:part:2#/$defs/package/properties/footprint" },
+        "mapping": { "$ref": "urn:pcbcraft:schema:part:2#/$defs/package/properties/mapping" },
+        "unconnected_pads": { "$ref": "urn:pcbcraft:schema:part:2#/$defs/package/properties/unconnected_pads" },
+        "model": { "$ref": "#/$defs/model_binding" }
+      }
+    },
+    "model_binding": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "definition"],
+          "properties": {
+            "kind": { "const": "library" },
+            "definition": { "$ref": "urn:pcbcraft:schema:library-common:1#/$defs/reference" },
+            "alignment": { "$ref": "#/$defs/alignment" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind"],
+          "properties": { "kind": { "const": "no_body" } }
+        }
+      ]
+    },
+    "alignment": {
+      "description": "A = T(offset) · R(rotation_mdeg). Zero parts, and an all-zero alignment, are omitted on canonical save.",
+      "type": "object",
+      "additionalProperties": false,
+      "minProperties": 1,
+      "properties": {
+        "offset": { "$ref": "urn:pcbcraft:schema:model:1#/$defs/nonzero_point" },
+        "rotation_mdeg": { "$ref": "#/$defs/rotation" }
+      }
+    },
+    "rotation": {
+      "description": "Whole millidegrees about the model frame's axes, applied intrinsically X, then Y, then Z.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["x", "y", "z"],
+      "properties": {
+        "x": { "$ref": "#/$defs/angle" },
+        "y": { "$ref": "#/$defs/angle" },
+        "z": { "$ref": "#/$defs/angle" }
+      },
+      "not": { "properties": { "x": { "const": 0 }, "y": { "const": 0 }, "z": { "const": 0 } } }
+    },
+    "angle": { "type": "integer", "minimum": 0, "maximum": 359999 }
+  }
+}

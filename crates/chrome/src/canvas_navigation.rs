@@ -6,7 +6,7 @@ use egui::{Id, Rect, RectAlign, Response, Tooltip, Ui, pos2};
 use solidcraft_ui_kit::nav_bar_layout;
 pub use solidcraft_ui_kit::nav_bar_layout::BarLayout;
 use solidcraft_ui_kit::navigation_bar::{self, Catalogue, NavigationBar, Slot};
-use solidcraft_ui_kit::{Container, NAV_POPUP_GAP, NAV_TOOLTIP_DELAY, NavigationButton, NavigationEdge, NavigationKind, NavigationMenuRow, Surface};
+use solidcraft_ui_kit::{Container, MenuItem, NAV_POPUP_GAP, NAV_TOOLTIP_DELAY, NavigationButton, NavigationEdge, NavigationKind, Surface};
 
 /// What a click on the bar asks the canvas to do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -185,7 +185,7 @@ pub fn show(ui: &Ui, id: Id, scope: &str, bar: &BarLayout, canvas: &str, selecti
                         for slot in &bar.overflow {
                             let (command, label, key) = describe(slot.id, sheet);
                             // The row's own disabled flag only stops clicks; the scope also fades it.
-                            let response = ui.add_enabled_ui(enabled(slot), |ui| NavigationMenuRow::new(slot.id, label, slot.icon).show(ui)).inner;
+                            let response = ui.add_enabled_ui(enabled(slot), |ui| MenuItem::new(slot.id, label, slot.icon).show(ui)).inner;
                             // The row paints hover but not keyboard focus, so arrow keys outline it here.
                             if response.has_focus() {
                                 ui.painter().rect_stroke(
