@@ -115,7 +115,9 @@ reference. The planner assigns the remaining parts new references in the
 chosen order using the selected anchor. Each new reference uses the prefix
 from the part's definition rather than from the duplicated reference. The
 planner picks the lowest free number starting at 1 or the sheet's `start`
-and appends the sheet's `suffix`.
+and appends the sheet's `suffix`. For example, if a resistor and a capacitor
+both display `R5` and the resistor keeps it, the capacitor gets `C1` if its
+prefix is `C`, `C1` is free and the sheet uses the default numbering settings.
 
 A locked part keeps the reference; if none is locked (and none is fixed outside a
 narrower scope), the first part in the chosen annotation order keeps it. A
