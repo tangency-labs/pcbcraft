@@ -491,9 +491,13 @@ impl Session {
             let query = parse_query(value).map_err(CommandError::InvalidParams)?;
             let Resolution { winner, value_nm, derived } =
                 project.resolve_design_rule_on_layer(query.board, query.net, query.kind, query.mode, query.layer)?;
-            return Ok(
-                json!({"revision":self.revision(),"winner":winner,"level":winner.map(|rule| rule.scope.level()),"value_nm":value_nm,"derived":derived}),
-            );
+            let mut result = json!({"revision":self.revision(),"winner":winner,"level":winner.map(|rule| rule.scope.level())});
+            // Preserve the existing response for objects without a net or for unrelated dimensions.
+            if query.kind == Property::MinTrackWidthNm && query.net.is_some() {
+                result["value_nm"] = json!(value_nm);
+                result["derived"] = json!(derived);
+            }
+            return Ok(result);
         }
         Ok(json!({"revision":self.revision(),"rules":project.design_rules()}))
     }
