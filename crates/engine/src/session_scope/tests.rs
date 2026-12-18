@@ -222,6 +222,7 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             clipboard_text::LABELS => json!({"text":"N1","style":"local","spacing_nm":2_540_000,"expected_revision":revision}),
             clipboard_text::OUTLINE => json!({"text":"0,0\n10,0\n10,10","units":"mm","closed":true,"expected_revision":revision}),
             clipboard::COPY => json!({"items":{"symbols":[symbol.id()],"wires":[]},"expected_revision":revision}),
+            clipboard::blocks::CAPTURE => json!({"name":"Single part","items":{"symbols":[symbol.id()],"wires":[]},"expected_revision":revision}),
             board::clipboard::COPY => json!({"items":{"drawings":[drawing]},"expected_revision":revision}),
             parameters::LIST => json!({"scope":"project"}),
             parameters::RESOLVE => json!({"text":"@project.Revision"}),
@@ -430,6 +431,16 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
                 "tolerance_nm": 200_000
             }),
             sources::WHERE_USED => where_used.clone(),
+            INSPECT_PAD_OPENINGS => {
+                // A missing footprint is a lookup error in both scopes, never a scope refusal.
+                let params = json!({"board":board,"target":{"footprint":"footprint-9999","pad":"1"},"side":"front"});
+                let expected = control.execute(id, &params).unwrap_err();
+                assert_eq!(expected.code(), ErrorCode::NotFound, "{id}: {expected}");
+                for error in [reader.execute(id, &params).unwrap_err(), reader.apply(id, &params).unwrap_err()] {
+                    assert_eq!((error.code(), error.to_string()), (expected.code(), expected.to_string()), "{id}");
+                }
+                continue;
+            }
             board::replication::MATCH_BLOCK_TARGETS => {
                 // A read: this fixture's board has no placed footprint, so both hosts must give the
                 // same lookup failure, never a scope refusal. Successful matching is tested in
@@ -532,6 +543,10 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
         if matches!(id, clipboard_text::LABELS | clipboard_text::OUTLINE) {
             // These readers create a disposable project to build a fragment with its own IDs.
             assert!(actual["clipboard"].as_str().is_some_and(|text| !text.is_empty()), "{id}");
+            assert_eq!(actual["revision"], expected["revision"], "{id}");
+        } else if id == clipboard::blocks::CAPTURE {
+            // Capture allocates a fresh block UUID on each call.
+            assert!(actual["block"].as_str().is_some_and(|text| !text.is_empty()), "{id}");
             assert_eq!(actual["revision"], expected["revision"], "{id}");
         } else {
             assert_eq!(actual, expected, "{id}");
