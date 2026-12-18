@@ -1837,9 +1837,10 @@ mod tests {
                 pos2(0., 100.),
             ];
             let ctx = egui::Context::default();
-            let out = ctx.run_ui(Default::default(), |ui| {
+            let mut out = ctx.run_ui(Default::default(), |ui| {
                 hatched_artwork(ui.painter(), &points, &[], 24., Color32::WHITE);
             });
+            out.textures_delta.clear();
             let center = pos2(50., 50.);
             let (mut paths, mut stripes, mut meshes) = (0, 0, 0);
             for s in out.shapes {
