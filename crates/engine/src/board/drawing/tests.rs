@@ -801,7 +801,7 @@ fn a_code_survives_storage_and_reaches_the_silkscreen_gerber() {
     };
     assert!(
         relabelled(&saved, "pcbcraft-board/85")
-            .contains("code drawings require board format pcbcraft-board/91, pcbcraft-board/92 or pcbcraft-board/93")
+            .contains("code drawings require board format pcbcraft-board/91, pcbcraft-board/92, pcbcraft-board/93 or pcbcraft-board/94")
     );
     let mut limited = Session::default();
     limited.open_snapshot(s.snapshot().unwrap());
@@ -815,7 +815,7 @@ fn a_code_survives_storage_and_reaches_the_silkscreen_gerber() {
     assert_eq!(encode_documents(decode_documents(&both).unwrap()).unwrap(), both);
     assert!(
         relabelled(&empty, "pcbcraft-board/91")
-            .contains("code drawings require board format pcbcraft-board/91, pcbcraft-board/92 or pcbcraft-board/93")
+            .contains("code drawings require board format pcbcraft-board/91, pcbcraft-board/92, pcbcraft-board/93 or pcbcraft-board/94")
     );
     // A saved centre at the end of the integer range is refused before the bounds are added to it.
     for (axis, value) in [("x_nm", i64::MIN), ("y_nm", i64::MAX)] {
