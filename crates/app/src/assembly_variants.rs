@@ -107,7 +107,7 @@ impl PcbApp {
                 }
                 let mut choices = vec![("", "Base".to_owned())];
                 choices.extend_from_slice(&options);
-                properties::choice(ui, "Schematic preview", "variant_preview", preview, &choices);
+                properties::named_choice(ui, "Schematic preview", "variant_preview", preview, &choices, crate::dialog_target!("variants", "preview"));
             }
             if options.is_empty() {
                 ui.label("This project has no variants yet. Every BOM uses Base.");

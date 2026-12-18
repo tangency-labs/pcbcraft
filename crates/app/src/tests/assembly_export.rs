@@ -213,6 +213,57 @@ fn variants_table_creates_renames_populates_and_deletes() {
     assert!(matches!(h.state().dialog, Dialog::None));
 }
 
+#[test]
+fn variant_matrix_navigation_and_preview_are_read_only() {
+    let mut h = live_harness();
+    let (component, reference) = first_component(&h);
+    let id = "00000000-0000-0000-0000-000000000084";
+    let other = "00000000-0000-0000-0000-000000000085";
+    edit(&mut h, pcbcraft_engine::CREATE_VARIANT, json!({"variant":id,"name":"Lite"}));
+    edit(&mut h, pcbcraft_engine::CREATE_VARIANT, json!({"variant":other,"name":"Full, edition"}));
+    edit(&mut h, pcbcraft_engine::SET_VARIANT_POPULATION, json!({"variant":id,"population":{component.as_str():false}}));
+    let ctx = h.ctx.clone();
+    let app = h.state_mut();
+    app.split_editors(&ctx, true);
+    let board = app.views.other_mut().id();
+    app.views.switch_workspace(board, crate::Workspace::Board, &app.session);
+    h.run();
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let revision = h.state().session.revision();
+    let csv = h.state().session.project().unwrap().variant_matrix_csv().unwrap();
+    assert!(csv.contains("\"Full, edition\""));
+    assert!(csv.contains("Not fitted") && csv.contains("Fitted (Base)"));
+    let outputs = |h: &mut Harness<'_, PcbApp>| {
+        [Value::Null, json!(id), json!(other)].map(|variant| {
+            let bom = h.state().session.export_bom(&json!({"format":"csv","variant":variant})).unwrap();
+            (bom.bytes, variant_archive(h, variant))
+        })
+    };
+    let expected = outputs(&mut h);
+    assert_ne!(expected[0], expected[1]);
+    click_tab(&mut h, "Analyze");
+    live_click(&mut h, "toolbar:Reports:Variants");
+    click(&mut h, &reference);
+    assert!(h.state().views.active.schematic.selection.symbols.contains("symbol-2"));
+    assert!(h.state().views.view(board).unwrap().board.selection.contains("footprint-3"));
+    live_click(&mut h, "dialog:variants:preview");
+    live_click(&mut h, &format!("dialog:variants:preview:{id}"));
+    live_click(&mut h, "dialog:variants:close");
+    h.run();
+    let painted =
+        |h: &Harness<'_, PcbApp>, label: &str| h.output().shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == label));
+    assert!(painted(&h, "Variant preview: Lite") && painted(&h, "Not fitted"));
+    assert_eq!(outputs(&mut h), expected);
+    assert_eq!(h.state().session.project().unwrap().variant_matrix_csv().unwrap(), csv);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+    assert_eq!(h.state().session.revision(), revision);
+    h.state_mut().views.active.schematic.variant_preview.clear();
+    h.run();
+    assert!(!painted(&h, "Variant preview: Lite") && !painted(&h, "Not fitted"));
+    h.state_mut().run("edit.undo", &Value::Null);
+    assert!(variants(&h).iter().all(|build| build.population.is_empty()));
+}
+
 /// The BOM table's Build choice is Base by default, else the chosen variant, whose assembly ZIP
 /// holds the same files live MCP returns for it.
 #[test]

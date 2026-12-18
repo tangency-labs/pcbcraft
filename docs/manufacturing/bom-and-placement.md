@@ -167,8 +167,18 @@ same files with or without variants. A project keeps at most 128 variants, and t
 names are unique without regard to case; `Base` is reserved.
 
 **Analyze → Reports → Variants**, in both design workspaces, opens a table with one
-row per part: its reference, value, Base population and the choice of the selected
-variant (`Fitted`, `Not fitted` or `Base`). Type a name and choose **Create
+row per part: its reference, value, Base population and a column for each variant.
+Each build shows effective population (including when inherited from Base), field
+overrides and any substitute with its mapping check and electrical suitability.
+Hover over a shortened cell to see its full text. Click a row to locate its units
+and footprints in open views. **Export matrix CSV** writes all columns and rows in
+project order, regardless of table sorting, using the BOM's CSV quoting rules.
+
+In the schematic, choose **Schematic preview** to mark not-fitted parts and
+substitutes on that canvas. The build name stays on the canvas until you choose
+**Base**. Preview is not saved and does not set the BOM or placement build.
+
+Choose **Variant** to target population edits. Type a name and choose **Create
 variant** or **Rename variant**, or **Delete variant**. Select rows (Shift and
 Ctrl/Command select several) and choose **Mark fitted**, **Mark not fitted** or
 **Follow Base**. Each of these that changes the project is one undo step.

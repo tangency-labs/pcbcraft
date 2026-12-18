@@ -807,6 +807,12 @@ mod substitution {
         let alternative = request(&s, "resistor", Some("test-resistor-alt"));
         substitute(&mut s, &component, alternative).unwrap();
         assert_eq!(s.undo.len(), steps + 1);
+        let project = s.project().unwrap();
+        let matrix = project.variant_matrix();
+        let cell = &matrix.rows.iter().find(|(key, _)| key == &component).unwrap().1[3];
+        assert!(cell.contains("Other Maker OTHER-R100M-0603") && cell.contains("; mapping-compatible; electrical suitability not verified"));
+        let part = project.components().find(|part| part.id() == component).unwrap();
+        assert_eq!(project.assembly_variants()[0].preview_mark(part), Some("Substitute"));
         let row = &rows(&mut s)[0];
         assert_eq!(row["Manufacturer"], "Other Maker", "{row:?}");
         assert_eq!(row["MPN"], "OTHER-R100M-0603", "{row:?}");
