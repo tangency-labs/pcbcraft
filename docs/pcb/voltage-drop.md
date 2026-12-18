@@ -78,7 +78,9 @@ plating `t` spans the published fabrication range of 20–35 µm, so every barre
 has resistance bounds. The solver runs once with all barrels at 20 µm and
 once with all at 35 µm. On a tree, branch currents are fixed, so these runs
 bound each load's drop. In a loop, mixed plating can redistribute current and
-move a load's drop outside both results. The report then sets
+move a load's drop outside both results. Check `voltage_drop.version` before
+reading a `calculated` result: version 1 retains the tree bounds contract.
+Solved loops alone use version 2, which sets
 `uniform_plating_scenarios_only` to `true`: load `drop_v.optimistic` and
 `drop_v.pessimistic` are the lower and higher scenario results, not bounds.
 There is no `voltage_drop` finding or budget verdict in this case.

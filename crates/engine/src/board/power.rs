@@ -36,6 +36,8 @@ pub const VOLTAGE_DROP_CONTEXT: &str = "pcb.voltage_drop_context";
 
 /// Version of the voltage-drop report contract.
 pub(crate) const DROP_REPORT_VERSION: u8 = 1;
+/// A calculated v1 report promises load-drop bounds. Cycles cannot make that promise.
+const SCENARIO_REPORT_VERSION: u8 = 2;
 
 /// Load pads one request may ask about, matching the batch net-target cap.
 const MAX_LOADS: usize = 64;
@@ -647,7 +649,7 @@ impl Session {
         Ok(json!({
             "revision": self.revision(),
             "voltage_drop": {
-                "version": DROP_REPORT_VERSION,
+                "version": if uniform_plating_scenarios_only { SCENARIO_REPORT_VERSION } else { DROP_REPORT_VERSION },
                 "board": board,
                 "net": {"target": params["target"], "name": name},
                 "source": params["source"],
