@@ -290,6 +290,7 @@ impl RoutingProposal {
     }
 
     /// Project every proposed track and via into the shared [`Overlay`] and check clearance.
+    /// Returns [`CommandError::CapExceeded`] rather than a partial report above 65,536 decisions.
     pub fn check_overlay(&self, query: &ClearanceQuery) -> Result<ProposalOverlayReport, CommandError> {
         let overlay = self.populate_overlay(query)?;
         let results = if self.is_empty() {
@@ -494,8 +495,12 @@ fn diff_new_violations(baseline: &[DrcViolation], candidate: &[DrcViolation]) ->
     added
 }
 
-/// Canonical string key comparing DRC findings by kind, location, items, nets and message.
+/// Clearance messages include mutable display names and rounded distances. Compare the
+/// canonical object pair and the exact measured and required distances instead.
 fn violation_key(violation: &DrcViolation) -> String {
+    if let Some(measurement) = violation.clearance {
+        return format!("Clearance|{:?}|{}|{}", violation.items, measurement.gap_nm_bits, measurement.required_nm);
+    }
     format!("{:?}|{},{}|{:?}|{:?}|{}", violation.kind, violation.at.x_nm, violation.at.y_nm, violation.items, violation.nets, violation.message)
 }
 

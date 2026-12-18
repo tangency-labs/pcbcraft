@@ -110,7 +110,9 @@
   and through vias onto the shared disposable clearance overlay, compare candidate DRC findings
   against the captured snapshot without editing, and commit all added copper in a single undo
   step. Each proposal can add up to 8,192 tracks and through vias combined, subject to the
-  remaining board limits. Existing circular arcs stay in place and participate in clearance and
+  remaining board limits. Overlay preview returns an error instead of a partial report if it
+  would retain more than 65,536 obstacle decisions across all probes, including clean contacts.
+  Existing circular arcs stay in place and participate in clearance and
   connectivity checks. The overlay report follows declared and contacted nets through both new and existing
   routes and checks class spacing even for the first assigned via on an unplaced net. A via
   inside an authored zone on any layer needs an explicit net unless the completed route already
