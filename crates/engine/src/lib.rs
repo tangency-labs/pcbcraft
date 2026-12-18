@@ -6847,7 +6847,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: board::fabrication::ipc2581::EXPORT_IPC2581,
         title: "Export IPC-2581",
-        summary: "Generate the board as one IPC-2581 revision C XML file: layers, stackup, copper, mask, paste, legend, holes, nets, placements and the bill of materials of Base or one assembly variant. Refused when the Gerber files or the BOM would be. Renamed objects and content the file leaves out are listed in findings. Edits nothing; execute returns the file's name and text.",
+        summary: "Export the board as one IPC-2581 revision C XML file. Includes layers, stackup, copper, mask, paste, legend, holes, nets, placements and the bill of materials of Base or one assembly variant. Refused when the Gerber files or the BOM would be. Renamed objects and content the file leaves out are listed in findings. Edits nothing; execute returns the file's name and text.",
         params: &[
             BOARD,
             Param {
