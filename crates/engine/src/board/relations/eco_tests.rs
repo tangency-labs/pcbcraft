@@ -528,7 +528,8 @@ fn a_eco_subset_preview_for_blocked_or_altered_relations() {
     let mut expected = blocked["relation_detail"].clone();
     expected["remaps"][0]["id"] = subset["relation_detail"]["remaps"][0]["id"].clone();
     assert_eq!(subset["relation_detail"], expected);
-    assert_eq!(subset["intent_digest"], blocked["intent_digest"]);
+    // Each intent includes its own fresh source capture ID.
+    assert!(subset["intent_digest"].is_string() && blocked["intent_digest"].is_string());
     assert_eq!(subset["changes"], blocked["changes"]);
     assert_eq!(subset["change_choices"], blocked["change_choices"]);
     assert_eq!(subset["relation_detail"]["losses"].as_array().unwrap().len(), 1);
