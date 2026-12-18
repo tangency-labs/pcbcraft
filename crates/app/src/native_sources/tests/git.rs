@@ -181,6 +181,104 @@ fn git_catalog_placement_refresh_failures_and_offline_pins() {
 }
 
 #[test]
+fn moved_git_records_keep_their_identity_across_folders_and_restart() {
+    let root = tempfile::tempdir().unwrap();
+    let remote = root.path().join("upstream");
+    let cache = root.path().join("snapshots");
+    fs::create_dir(&remote).unwrap();
+    git(&remote, &["init", "--quiet", "--template="], "");
+    for folder in ["a", "b"] {
+        let path = remote.join("native").join(folder);
+        fs::create_dir_all(path.join("symbols")).unwrap();
+        fs::create_dir_all(path.join("lifecycle-assertions")).unwrap();
+        fs::write(path.join("library.json"), include_str!("../../../../../examples/native-parts/library.json")).unwrap();
+    }
+    let symbol = include_str!("../../../../../examples/native-parts/symbols/resistor.json");
+    let assertion = json!({
+        "format":"pcbcraft-lifecycle-assertion/1", "address":{"library":"parts-demo","id":"assessment","revision":1},
+        "target":{"library":"parts-demo","kind":"symbol","id":"resistor","revision":1},
+        "scheme":{"library":"parts-demo","id":"review","revision":1},
+        "state":"draft","reason":"Awaiting review","provenance":{"publisher":"Demo"}
+    })
+    .to_string();
+    let a = remote.join("native/a");
+    let b = remote.join("native/b");
+    let item = "symbols/resistor.json";
+    let assessment = "lifecycle-assertions/assessment.json";
+    fs::write(a.join(item), symbol).unwrap();
+    fs::write(a.join(assessment), &assertion).unwrap();
+    let one = revision(&remote, None);
+    let acquire = |folder: &str, last| {
+        let selection =
+            Selection { origin: remote.to_str().unwrap().into(), reference: "refs/heads/stable".into(), folder: format!("native/{folder}") };
+        fetch(&cache, selection, last, &AtomicBool::new(false), |_| {}).unwrap()
+    };
+    let (first, original) = acquire("a", None);
+    let (empty, prior) = acquire("b", None);
+    let mut live = PcbApp::default();
+    live.session.install_library_source("a", Arc::new(first)).unwrap();
+    live.session.install_library_source("b", Arc::new(empty)).unwrap();
+    fs::remove_file(a.join(item)).unwrap();
+    fs::remove_file(a.join(assessment)).unwrap();
+    fs::write(b.join(item), symbol.replace("Resistor", "Changed resistor")).unwrap();
+    fs::write(b.join(assessment), &assertion).unwrap();
+    let two = revision(&remote, Some(&one));
+    let (removed, refreshed) = acquire("a", Some(&original));
+    live.session.install_library_source("a", Arc::new(removed)).unwrap();
+    let changed_item = acquire("b", Some(&prior));
+    fs::write(b.join(item), symbol).unwrap();
+    fs::write(b.join(assessment), assertion.replace("Awaiting review", "Changed reason")).unwrap();
+    let three = revision(&remote, Some(&two));
+    let changed_assertion = acquire("b", Some(&prior));
+    fs::write(b.join(assessment), assertion).unwrap();
+    revision(&remote, Some(&three));
+    let unchanged = acquire("b", Some(&prior));
+    fs::remove_dir_all(&remote).unwrap();
+    let mut offline = PcbApp::default();
+    offline.session.install_library_source("a", Arc::new(refreshed.reopen(&cache).unwrap())).unwrap();
+    offline.session.install_library_source("b", Arc::new(prior.reopen(&cache).unwrap())).unwrap();
+    let ctx = egui::Context::default();
+    for app in [&mut live, &mut offline] {
+        let manager = &mut app.library_sources;
+        manager.registered.push(Registration {
+            source: "b".into(),
+            path: format!("git-snapshot:{}", serde_json::to_string(&prior).unwrap()),
+            name: "Demo".into(),
+            writable: false,
+        });
+        let before = manager.storage_text();
+        let generation = app.session.libraries().generation();
+        for (source, snapshot) in [&changed_item, &changed_assertion, &unchanged] {
+            let (send, receive) = mpsc::channel();
+            manager.git.active = Some(Arc::default());
+            manager.statuses.insert("b".into(), "Fetching".into());
+            manager.job = Some(Job {
+                generation,
+                installing: false,
+                source: "b".into(),
+                previous_status: Some("Available".into()),
+                receive,
+                picked: None,
+                empty: None,
+            });
+            let path = format!("git-snapshot:{}", serde_json::to_string(snapshot).unwrap());
+            send.send(Ok(Some((Arc::new(source.clone()), Some(path.clone()), false)))).unwrap();
+            manager.poll(&mut app.session, &ctx);
+            let found = app.session.libraries().latest_symbol("parts-demo", "resistor");
+            if snapshot.commit == unchanged.1.commit {
+                assert!(found.is_some());
+                assert_eq!(manager.registered[0].path, path);
+            } else {
+                assert!(manager.statuses["b"].contains("Conflicting Git revision history"));
+                assert!(found.is_none());
+                assert_eq!(app.session.libraries().generation(), generation);
+                assert_eq!(manager.storage_text(), before);
+            }
+        }
+    }
+}
+
+#[test]
 fn offline_restore_resolves_mutually_dependent_registrations() {
     let root = tempfile::tempdir().unwrap();
     let remote = root.path().join("upstream");

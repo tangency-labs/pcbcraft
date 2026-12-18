@@ -1,27 +1,14 @@
 //! Read Git objects in a disposable bare repository. Never check out a work tree,
 //! run filters, or open an existing cache as a repository.
 use super::*;
-use pcbcraft_engine::library::sources::{GitOrigin, Key};
+use pcbcraft_engine::library::sources::{GitHistory, GitOrigin};
 use process_wrap::std::CommandWrap;
-
-#[derive(Default, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct History {
-    items: Vec<(Key, String)>,
-    assertions: Vec<(pcbcraft_engine::library::parts::Reference, String)>,
-}
-
-impl History {
-    fn extend(self, source: &NativeSource) -> Result<Self, String> {
-        Ok(Self { items: source.git_history(self.items)?, assertions: source.git_assertion_history(self.assertions)? })
-    }
-}
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Cached {
     documents: Documents,
-    history: History,
+    history: GitHistory,
 }
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -84,7 +71,7 @@ impl Snapshot {
         self.read_cache(cache).map(|(source, _)| source)
     }
 
-    fn read_cache(&self, cache: &Path) -> Result<(NativeSource, History), String> {
+    fn read_cache(&self, cache: &Path) -> Result<(NativeSource, GitHistory), String> {
         self.selection.validate()?;
         if self.digest.len() != 64 || !oid(&self.digest) || !oid(&self.commit) || !oid(&self.object) {
             return Err("Invalid Git registration".into());
@@ -103,12 +90,8 @@ impl Snapshot {
             return Err("Git cache has local edits; refusing refresh".into());
         }
         let cached: Cached = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-        let source = self.decode(&cached.documents)?;
-        if cached.history.items.len() > MAX_FILES
-            || cached.history.assertions.len() > MAX_FILES
-            || source.git_history(cached.history.items.clone())? != cached.history.items
-            || source.git_assertion_history(cached.history.assertions.clone())? != cached.history.assertions
-        {
+        let mut source = self.decode(&cached.documents)?;
+        if source.extend_git_history(cached.history.clone())? != &cached.history {
             return Err("Invalid Git revision history".into());
         }
         Ok((source, cached.history))
@@ -315,16 +298,16 @@ pub fn fetch(
         docs.insert(path.to_owned(), String::from_utf8(bytes).map_err(|_| "Invalid UTF-8 record")?);
     }
     let mut snapshot = Snapshot { selection, commit, object, digest: String::new() };
-    let source = snapshot.decode(&docs)?;
+    let mut source = snapshot.decode(&docs)?;
     let history = if let Some((old, history)) = old {
         if old.library() != source.library() {
             return Err("Git library identity changed".into());
         }
         history
     } else {
-        History::default()
+        GitHistory::default()
     };
-    let cached = Cached { documents: docs, history: history.extend(&source)? };
+    let cached = Cached { documents: docs, history: source.extend_git_history(history)?.clone() };
     let bytes = serde_json::to_vec(&cached).map_err(|e| e.to_string())?;
     if bytes.len() > MAX_SOURCE_BYTES * 2 {
         return Err("Git snapshot exceeds cache limit".into());

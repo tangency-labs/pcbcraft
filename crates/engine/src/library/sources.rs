@@ -708,7 +708,26 @@ pub struct NativeSource {
     /// Where Embed reads this library's model bytes; none for sources loaded from documents.
     model_reader: Option<model_assets::ModelReader>,
     git: Option<GitOrigin>,
+    git_history: GitHistory,
 }
+
+/// Immutable addresses retained even after a record leaves this registration's tree.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct GitHistory {
+    items: Vec<(Key, String)>,
+    assertions: Vec<(Reference, String)>,
+}
+
+impl GitHistory {
+    fn conflicts(&self, other: &Self) -> bool {
+        fn differs<K: Ord>(left: &[(K, String)], right: &[(K, String)]) -> bool {
+            left.iter().any(|(key, digest)| right.binary_search_by(|(k, _)| k.cmp(key)).is_ok_and(|i| right[i].1 != *digest))
+        }
+        differs(&self.items, &other.items) || differs(&self.assertions, &other.assertions)
+    }
+}
+
 /// Portable repository coordinates. Transport state stays in the personal registration.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -750,9 +769,28 @@ impl NativeSource {
         self.git = Some(git);
     }
 
-    /// Extend the registration's immutable history, including revisions absent from this tree.
-    pub fn git_history(&self, previous: Vec<(Key, String)>) -> Result<Vec<(Key, String)>, String> {
-        let mut history: BTreeMap<_, _> = previous.into_iter().collect();
+    /// Attach the same verified, sorted history to live and offline catalog candidates.
+    pub fn extend_git_history(&mut self, previous: GitHistory) -> Result<&GitHistory, String> {
+        let items = self.git_item_history(previous.items)?;
+        let assertions = self.git_assertion_history(previous.assertions)?;
+        self.git_history = GitHistory { items, assertions };
+        Ok(&self.git_history)
+    }
+
+    fn git_item_history(&self, previous: Vec<(Key, String)>) -> Result<Vec<(Key, String)>, String> {
+        if previous.len() > MAX_FILES {
+            return Err("Git revision history limit reached".into());
+        }
+        let mut history = BTreeMap::new();
+        for (key, digest) in previous {
+            if key.library != self.library
+                || digest.len() != 64
+                || !digest.bytes().all(|b| b.is_ascii_hexdigit())
+                || history.insert(key, digest).is_some()
+            {
+                return Err("Invalid Git revision history".into());
+            }
+        }
         for item in &self.items {
             let digest = format!("{:x}", item.digest);
             if history.entry(item.key.clone()).or_insert_with(|| digest.clone()) != &digest {
@@ -766,7 +804,7 @@ impl NativeSource {
     }
 
     /// Lifecycle addresses have their own namespace, independent of definition keys.
-    pub fn git_assertion_history(&self, previous: Vec<(Reference, String)>) -> Result<Vec<(Reference, String)>, String> {
+    fn git_assertion_history(&self, previous: Vec<(Reference, String)>) -> Result<Vec<(Reference, String)>, String> {
         if previous.len() > MAX_FILES {
             return Err("Git assertion history limit reached".into());
         }
@@ -805,9 +843,14 @@ impl NativeSource {
     pub fn items(&self) -> &[Item] {
         &self.items
     }
-    /// Retained native document bytes, the figure [`check_documents`] bounds per source.
+    /// Charge retained Git addresses and hashes even when the current documents are tiny.
     pub fn bytes(&self) -> usize {
-        self.documents.values().map(String::len).sum()
+        let history = &self.git_history;
+        self.documents.values().map(String::len).sum::<usize>()
+            + std::mem::size_of_val(history.items.as_slice())
+            + std::mem::size_of_val(history.assertions.as_slice())
+            + history.items.iter().map(|(k, hash)| k.library.len() + k.id.len() + hash.len()).sum::<usize>()
+            + history.assertions.iter().map(|(a, hash)| a.library.len() + a.id.len() + hash.len()).sum::<usize>()
     }
     /// Per-file schema and adapter diagnostics; catalog conflicts are added during inspection.
     pub fn problems(&self) -> &[String] {
@@ -839,6 +882,7 @@ impl NativeSource {
             reference_images: BTreeMap::new(),
             model_reader: None,
             git: None,
+            git_history: GitHistory::default(),
         };
         for (path, text) in documents.iter().filter(|(path, _)| path.as_str() != "library.json") {
             if path.starts_with("lifecycle-assertions/") {
@@ -1419,6 +1463,7 @@ impl Catalog {
                 reference_images: BTreeMap::new(),
                 model_reader: None,
                 git: None,
+                git_history: GitHistory::default(),
             });
             let source = if super::bundled_files::MODELS.iter().any(|(library, _, _)| *library == id) {
                 source.with_model_reader(move |record| {
@@ -1513,6 +1558,12 @@ impl Catalog {
     }
 
     fn validate_git(&self, source: &NativeSource) -> Result<(), CommandError> {
+        // A revision can move between folders after the first folder has already dropped it.
+        for peer in self.sources.values() {
+            if !std::ptr::eq(source, peer.as_ref()) && peer.library == source.library && source.git_history.conflicts(&peer.git_history) {
+                return Err(CommandError::InvalidParams("Conflicting Git revision history across sources".into()));
+            }
+        }
         for item in &source.items {
             if self.conflicting(&item.key) {
                 return Err(CommandError::InvalidParams("Conflicting Git revision".into()));

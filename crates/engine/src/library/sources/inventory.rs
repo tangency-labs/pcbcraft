@@ -66,6 +66,7 @@ impl Inventory {
                     reference_images: Default::default(),
                     model_reader: None,
                     git: None,
+                    git_history: Default::default(),
                 }),
             );
         }
