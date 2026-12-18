@@ -83,12 +83,14 @@ fn parse_preview(reply: &Value) -> Option<Preview> {
 /// A pending Earlier report can replace the canvas without changing the view input or revision.
 pub(super) fn source_available(view: &crate::editor_view::EditorView) -> bool {
     #[cfg(not(target_arch = "wasm32"))]
-    if view.workspace == crate::Workspace::Board && view.board.compare.earlier_selected() {
-        return false;
+    {
+        view.workspace != crate::Workspace::Board || !view.board.compare.earlier_selected()
     }
     #[cfg(target_arch = "wasm32")]
-    let _ = view;
-    true
+    {
+        let _ = view;
+        true
+    }
 }
 
 impl PcbApp {
