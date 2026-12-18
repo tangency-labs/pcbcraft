@@ -1022,16 +1022,32 @@ fn standard_lifecycle_placement_and_offline_inspection() {
 /// explicit `allow` override persists across reopen and suppresses warnings.
 #[test]
 fn reopened_legacy_standard_policy_without_on_place_warns_by_default() {
-    let legacy_policy = json!({
-        "scheme": {"library": "pcbcraft", "id": "lifecycle", "revision": 1},
-        "states": [
-            {"id": "draft", "label": "Draft", "disposition": "draft"},
-            {"id": "released", "label": "Released", "disposition": "released"},
-            {"id": "deprecated", "label": "Deprecated", "disposition": "deprecated"},
-            {"id": "obsolete", "label": "Obsolete", "disposition": "obsolete"},
-        ]
-    });
-    assert!(legacy_policy["states"].as_array().unwrap().iter().all(|state| !state.as_object().unwrap().contains_key("on_place")));
+    #[derive(serde::Serialize)]
+    struct LegacyState<'a> {
+        id: &'a str,
+        label: &'a str,
+        disposition: Disposition,
+    }
+    #[derive(serde::Serialize)]
+    struct LegacyPolicy<'a> {
+        scheme: Reference,
+        states: Vec<LegacyState<'a>>,
+    }
+    #[derive(serde::Serialize)]
+    struct LegacyStored<'a> {
+        assertions: Vec<&'a Assertion>,
+        policies: Vec<LegacyPolicy<'a>>,
+    }
+
+    let legacy_policy = || LegacyPolicy {
+        scheme: Policy::standard().scheme,
+        states: vec![
+            LegacyState { id: "draft", label: "Draft", disposition: Disposition::Draft },
+            LegacyState { id: "released", label: "Released", disposition: Disposition::Released },
+            LegacyState { id: "deprecated", label: "Deprecated", disposition: Disposition::Deprecated },
+            LegacyState { id: "obsolete", label: "Obsolete", disposition: Disposition::Obsolete },
+        ],
+    };
 
     for (state, expected_on_place, expected_severity) in [
         ("released", OnPlace::Allow, None),
@@ -1053,8 +1069,9 @@ fn reopened_legacy_standard_policy_without_on_place_warns_by_default() {
         session.execute(LOAD, &json!({"source":"fixture","documents":documents})).unwrap();
         place(&mut session, &assertion.target, 0);
         let mut saved = encode_documents(session.snapshot().unwrap()).unwrap();
-        let mut legacy_bytes = serde_json::to_vec_pretty(&json!({"assertions": [&assertion], "policies": [&legacy_policy]})).unwrap();
+        let mut legacy_bytes = serde_json::to_vec_pretty(&LegacyStored { assertions: vec![&assertion], policies: vec![legacy_policy()] }).unwrap();
         legacy_bytes.push(b'\n');
+        assert!(!std::str::from_utf8(&legacy_bytes).unwrap().contains("on_place"));
         saved.insert("library/lifecycle.json".into(), legacy_bytes.clone());
 
         // Reopen offline (no source loaded): findings and on_place reflect the standard defaults,
