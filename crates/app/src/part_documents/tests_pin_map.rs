@@ -608,8 +608,8 @@ fn gui_input_change_blocks_stale_mcp_pin_map_apply_until_fresh_preview() {
     let before = host.state().library_editors.parts[&id].session.inspect();
     assert_eq!(host.state().library_editors.parts[&id].pin_map_input.new_pad, "6");
 
-    let err = command(host.state_mut(), "app.part_pin_map", json!({"document":id,"expected_revision":revision,"action":"apply","edit":edit}))
-        .unwrap_err();
+    let err =
+        command(host.state_mut(), "app.part_pin_map", json!({"document":id,"expected_revision":revision,"action":"apply","edit":edit})).unwrap_err();
     assert!(err.message().contains("Pin map review changed"), "{}", err.message());
     let doc = &host.state().library_editors.parts[&id];
     assert_eq!(doc.session.inspect(), before);

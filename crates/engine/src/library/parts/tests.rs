@@ -357,9 +357,8 @@ fn banked_bga_project_preserves_identity_and_maps_across_consumers_and_round_tri
     session.execute(LOAD, &json!({"source":"bga-review","documents":docs})).unwrap();
 
     // 1. Definition-level pin map query matches the 1,024-pin oracle.
-    let queried = session
-        .execute(PART_PIN_MAP, &json!({"library":"bga-review","definition":"banked-bga","definition_revision":1,"package":"bga"}))
-        .unwrap();
+    let queried =
+        session.execute(PART_PIN_MAP, &json!({"library":"bga-review","definition":"banked-bga","definition_revision":1,"package":"bga"})).unwrap();
     let rows = queried["rows"].as_array().unwrap();
     assert_eq!(rows.len(), 1024);
     assert_eq!(queried["unconnected_pads"], json!([]));
@@ -383,7 +382,8 @@ fn banked_bga_project_preserves_identity_and_maps_across_consumers_and_round_tri
     );
     let component_id = session.project().unwrap().components().next().unwrap().id();
     apply(&mut session, PLACE_UNIT, json!({"sheet":sheet2.id(),"component":component_id,"unit":"supply-14","x_nm":0,"y_nm":0}));
-    apply(&mut session, PLACE_UNIT, json!({"sheet":sheet2.id(),"component":component_id,"unit":"supply-15","x_nm":50_800_000,"y_nm":0}));
+    // Leave room for the full 85.09 mm half-height to swing into the horizontal axis.
+    apply(&mut session, PLACE_UNIT, json!({"sheet":sheet2.id(),"component":component_id,"unit":"supply-15","x_nm":127_000_000,"y_nm":0}));
 
     {
         let project = session.project().unwrap();
@@ -482,7 +482,7 @@ fn banked_bga_project_preserves_identity_and_maps_across_consumers_and_round_tri
     let verify_all_1024_counterparts = |project: &crate::Project, expected_map: &BTreeMap<String, Vec<String>>| {
         let board = project.board_target().unwrap();
         let fp_id = format!("footprint-{}", project.board.footprints()[0].id);
-        let mut checked = 0usize;
+        let mut checked = std::collections::BTreeSet::new();
         for sheet_info in project.sheets() {
             let projection = project.for_sheet(sheet_info.target).unwrap();
             for symbol in projection.symbols() {
@@ -494,20 +494,19 @@ fn banked_bga_project_preserves_identity_and_maps_across_consumers_and_round_tri
                     let t_src = Source::Terminal(TerminalTarget { sheet: sheet_info.target, terminal: term });
                     let fwd = project.resolve_counterparts(t_src);
                     assert_eq!(fwd.status, Status::Resolved, "terminal {}", term.number());
-                    let expected_targets: Vec<_> = expected_pads
-                        .iter()
-                        .map(|pad| PadTarget { board, pad: Pad::parse(&fp_id, pad).unwrap().on_board(board.board) })
-                        .collect();
+                    let expected_targets: Vec<_> =
+                        expected_pads.iter().map(|pad| PadTarget { board, pad: Pad::parse(&fp_id, pad).unwrap().on_board(board.board) }).collect();
                     assert_eq!(fwd.pads, expected_targets);
                     let p_src = Source::Pad(PadTarget { board, pad: Pad::parse(&fp_id, &expected_pads[0]).unwrap().on_board(board.board) });
                     let rev = project.resolve_counterparts(p_src);
                     assert_eq!(rev.status, Status::Resolved, "pad {}", expected_pads[0]);
                     assert_eq!(rev.terminals, vec![TerminalTarget { sheet: sheet_info.target, terminal: term }]);
-                    checked += 1;
+                    assert!(checked.insert(term.number().to_owned()));
                 }
             }
         }
-        assert_eq!(checked, 1024);
+        assert_eq!(checked.len(), 1024);
+        assert!(checked.iter().eq(expected_map.keys()));
     };
     verify_all_1024_counterparts(session.project().unwrap(), &fixture.part.packages["bga"].mapping);
     assert_eq!(session.resolve_counterparts(io0_source, session.revision() - 1).status, Status::Stale);
@@ -540,8 +539,10 @@ fn banked_bga_project_preserves_identity_and_maps_across_consumers_and_round_tri
     // 7. Unit removal retains one component and footprint, reports unplaced_unit/UnplacedSymbol, and Undo restores it.
     let board_target = session.project().unwrap().board_target().unwrap();
     let fp_id = format!("footprint-{}", session.project().unwrap().board.footprints()[0].id);
-    let s15_pad_source = Source::Pad(PadTarget { board: board_target, pad: Pad::parse(&fp_id, s15_p0.number()).unwrap().on_board(board_target.board) });
-    let io0_pad_source = Source::Pad(PadTarget { board: board_target, pad: Pad::parse(&fp_id, io0_p0.number()).unwrap().on_board(board_target.board) });
+    let s15_pad_source =
+        Source::Pad(PadTarget { board: board_target, pad: Pad::parse(&fp_id, s15_p0.number()).unwrap().on_board(board_target.board) });
+    let io0_pad_source =
+        Source::Pad(PadTarget { board: board_target, pad: Pad::parse(&fp_id, io0_p0.number()).unwrap().on_board(board_target.board) });
     apply(&mut session, DELETE_SYMBOL, json!({"sheet":sheet2.id(),"symbol":supply15_id}));
     {
         let project = session.project().unwrap();
@@ -561,13 +562,8 @@ fn banked_bga_project_preserves_identity_and_maps_across_consumers_and_round_tri
     part_r2.name = "Banked BGA Rev 2".into();
     docs.insert("parts/banked-bga-r2.json".into(), part_r2.encode().unwrap());
     session.execute(LOAD, &json!({"source":"bga-review","documents":docs})).unwrap();
-    let adopt_preview =
-        session.execute(PREVIEW_ADOPTION, &json!({"instances":[component_id],"expected_revision":session.revision()})).unwrap();
-    apply(
-        &mut session,
-        APPLY_ADOPTION,
-        json!({"instances":[component_id],"preview":adopt_preview["preview"]}),
-    );
+    let adopt_preview = session.execute(PREVIEW_ADOPTION, &json!({"instances":[component_id],"expected_revision":session.revision()})).unwrap();
+    apply(&mut session, APPLY_ADOPTION, json!({"instances":[component_id],"preview":adopt_preview["preview"]}));
     assert_eq!(session.project().unwrap().components().count(), 1);
     assert_eq!(session.project().unwrap().board.footprints().len(), 1);
 
@@ -587,9 +583,7 @@ fn banked_bga_project_preserves_identity_and_maps_across_consumers_and_round_tri
     docs.insert("parts/banked-bga-r3.json".into(), part_r3.encode().unwrap());
     session.execute(LOAD, &json!({"source":"bga-review","documents":docs})).unwrap();
 
-    let adopt_err = session
-        .execute(PREVIEW_ADOPTION, &json!({"instances":[component_id],"expected_revision":session.revision()}))
-        .unwrap_err();
+    let adopt_err = session.execute(PREVIEW_ADOPTION, &json!({"instances":[component_id],"expected_revision":session.revision()})).unwrap_err();
     assert!(adopt_err.to_string().contains("only a name change is supported"), "{adopt_err}");
 
     let fp_target = json!({"board":board_target.board,"part_instance":component_id});
@@ -622,18 +616,23 @@ fn banked_bga_project_preserves_identity_and_maps_across_consumers_and_round_tri
             &json!({"sheet":sheet2.id(),"items":{"symbols":[supply14_id, supply15_id],"wires":[]},"expected_revision":session.revision()}),
         )
         .unwrap();
-    apply(
-        &mut session,
-        crate::clipboard::PASTE,
-        json!({"sheet":sheet2.id(),"text":copied["clipboard"],"x_nm":101_600_000,"y_nm":0}),
-    );
+    apply(&mut session, crate::clipboard::PASTE, json!({"sheet":sheet2.id(),"text":copied["clipboard"],"x_nm":101_600_000,"y_nm":0}));
     assert_eq!(session.project().unwrap().components().count(), 2);
     let pasted_component = session.project().unwrap().components().find(|c| c.id() != component_id).unwrap().ordinal;
-    assert_eq!(session.project().unwrap().board.assignments[&pasted_component].mapping.len(), 1024);
+    let check_paste = |project: &crate::Project| {
+        let assignment = &project.board.assignments[&pasted_component];
+        assert_eq!(assignment.mapping.len(), 1024);
+        for (terminal, pads) in &expected_r3_map {
+            assert_eq!(assignment.mapping[terminal].pads(), pads.as_slice());
+        }
+        assert_eq!(project.board.footprints().len(), 1);
+    };
+    check_paste(session.project().unwrap());
     session.apply("edit.undo", &json!({})).unwrap();
     assert_eq!(session.project().unwrap().components().count(), 1);
     session.apply("edit.redo", &json!({})).unwrap();
     assert_eq!(session.project().unwrap().components().count(), 2);
+    check_paste(session.project().unwrap());
     session.apply("edit.undo", &json!({})).unwrap();
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), pre_paste_docs);
 
