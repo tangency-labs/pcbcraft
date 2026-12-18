@@ -264,11 +264,8 @@ fn paint_islands(painter: &egui::Painter, islands: &[FillMesh], projection: Over
             }
         }
         if !indices.is_empty() {
-            let vertices = island
-                .vertices
-                .iter()
-                .map(|&pt| egui::epaint::Vertex { pos: projection.map(pt), uv: egui::epaint::WHITE_UV, color })
-                .collect();
+            let vertices =
+                island.vertices.iter().map(|&pt| egui::epaint::Vertex { pos: projection.map(pt), uv: egui::epaint::WHITE_UV, color }).collect();
             painter.add(egui::Shape::mesh(egui::Mesh { indices, vertices, ..Default::default() }));
         }
     }
@@ -285,14 +282,7 @@ fn paint_pour_loops(painter: &egui::Painter, pour: &OverviewPour, projection: Ov
 
 /// Render a compact read-only board overview showing the board outline, all pours,
 /// the highlighted pour's location and filled copper islands, and the zoomed-in viewport box.
-pub fn overview(
-    ui: &mut Ui,
-    id: egui::Id,
-    height: f32,
-    data: &Overview<'_>,
-    accessible_label: &str,
-    handle: Option<&str>,
-) -> Response {
+pub fn overview(ui: &mut Ui, id: egui::Id, height: f32, data: &Overview<'_>, accessible_label: &str, handle: Option<&str>) -> Response {
     let t = Tokens::get();
     let width = ui.available_width().max(1.0);
 
@@ -303,13 +293,10 @@ pub fn overview(
         let title_font = fonts::semibold(t.font_small);
         let title_galley = p.layout_no_wrap("Board overview".to_owned(), title_font, t.text_dim);
         let title_w = title_galley.size().x;
-        let title_cell = Rect::from_min_max(
-            caption_rect.min,
-            pos2((caption_rect.left() + title_w + t.space_8).min(caption_rect.right()), caption_rect.bottom()),
-        );
+        let title_cell =
+            Rect::from_min_max(caption_rect.min, pos2((caption_rect.left() + title_w + t.space_8).min(caption_rect.right()), caption_rect.bottom()));
         let title_y = title_cell.center().y - title_galley.size().y / 2.0;
-        p.with_clip_rect(p.clip_rect().intersect(title_cell))
-            .galley(pos2(caption_rect.left(), title_y), title_galley, t.text_dim);
+        p.with_clip_rect(p.clip_rect().intersect(title_cell)).galley(pos2(caption_rect.left(), title_y), title_galley, t.text_dim);
 
         let right_cell = Rect::from_min_max(pos2(title_cell.right(), caption_rect.top()), caption_rect.max);
         let caption_font = FontId::proportional(t.font_small);
@@ -334,8 +321,12 @@ pub fn overview(
     }
 
     let (rect, _) = ui.allocate_exact_size(vec2(width, height.max(1.0)), Sense::hover());
-    let response = ui.interact(rect, id, Sense::hover());
-    response.widget_info(|| WidgetInfo::labeled(Role::Image, ui.is_enabled(), accessible_label));
+    let selectable = data.highlighted.is_some();
+    let sense = if selectable { Sense::click() } else { Sense::hover() };
+    let role = if selectable { Role::Button } else { Role::Image };
+    let response = ui.interact(rect, id, sense);
+    response.widget_info(|| WidgetInfo::labeled(role, ui.is_enabled(), accessible_label));
+    let response = if selectable { response.on_hover_text("Center the canvas on this pour at the current zoom") } else { response };
     if let Some(handle) = handle {
         automation::publish(ui, &response, handle);
     }
@@ -413,13 +404,7 @@ pub fn overview(
                     let min_size = vec2(raw_vp.width().max(4.0), raw_vp.height().max(4.0));
                     let visible = Rect::from_center_size(raw_vp.center(), min_size).intersect(rect.shrink(1.5));
                     if visible.is_positive() {
-                        let corners = [
-                            visible.left_top(),
-                            visible.right_top(),
-                            visible.right_bottom(),
-                            visible.left_bottom(),
-                            visible.left_top(),
-                        ];
+                        let corners = [visible.left_top(), visible.right_top(), visible.right_bottom(), visible.left_bottom(), visible.left_top()];
                         let stroke = Stroke::new(OVERVIEW_VIEWPORT_STROKE, s.text.gamma_multiply(0.65));
                         p.add(egui::Shape::dashed_line(&corners, stroke, 3.0, 2.0));
                     }
@@ -513,10 +498,7 @@ mod tests {
         let ctx = egui::Context::default();
         crate::install(&ctx);
         let bounds = Rect::from_min_max(pos2(0.0, 0.0), pos2(40.0, 20.0));
-        let outlines = vec![OutlineLoop {
-            points: vec![pos2(0.0, 0.0), pos2(40.0, 0.0), pos2(40.0, 20.0), pos2(0.0, 20.0)],
-            closed: true,
-        }];
+        let outlines = vec![OutlineLoop { points: vec![pos2(0.0, 0.0), pos2(40.0, 0.0), pos2(40.0, 20.0), pos2(0.0, 20.0)], closed: true }];
         let pours = vec![
             OverviewPour {
                 outer: vec![pos2(2.0, 2.0), pos2(16.0, 2.0), pos2(16.0, 18.0), pos2(2.0, 18.0)],
@@ -578,9 +560,7 @@ mod tests {
         let (ov_rect_zoom, shapes_zoom) = render(Some(Rect::from_min_max(pos2(4.0, 4.0), pos2(14.0, 12.0))), Some(0));
         assert!(count_viewport_dashes(&shapes_zoom, ov_rect_zoom) > 0, "zoomed-in viewport must draw dashed box");
         assert!(
-            shapes_zoom
-                .iter()
-                .any(|c| ov_rect_zoom.contains_rect(c.clip_rect.shrink(0.5)) && matches!(c.shape, egui::Shape::Mesh(_))),
+            shapes_zoom.iter().any(|c| ov_rect_zoom.contains_rect(c.clip_rect.shrink(0.5)) && matches!(c.shape, egui::Shape::Mesh(_))),
             "filled islands should paint as mesh shapes inside overview"
         );
         assert!(

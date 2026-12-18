@@ -772,10 +772,7 @@ impl Camera {
         }
         let a = self.unsnapped(uncovered.min, Rect::ZERO);
         let b = self.unsnapped(uncovered.max, Rect::ZERO);
-        Some([
-            Point { x_nm: a.x_nm.min(b.x_nm), y_nm: a.y_nm.min(b.y_nm) },
-            Point { x_nm: a.x_nm.max(b.x_nm), y_nm: a.y_nm.max(b.y_nm) },
-        ])
+        Some([Point { x_nm: a.x_nm.min(b.x_nm), y_nm: a.y_nm.min(b.y_nm) }, Point { x_nm: a.x_nm.max(b.x_nm), y_nm: a.y_nm.max(b.y_nm) }])
     }
 
     /// Convert screen coordinates at a positive spacing, using f64 before rounding.

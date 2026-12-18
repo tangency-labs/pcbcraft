@@ -397,11 +397,11 @@ impl State {
         viewport: Option<Rect>,
         mirrored: bool,
         enabled: bool,
-    ) -> Rect {
+    ) -> (Rect, Option<Point>) {
         if !self.open {
             self.rect = Rect::NOTHING;
             self.overview_rect = Rect::NOTHING;
-            return Rect::NOTHING;
+            return (Rect::NOTHING, None);
         }
         let fill_state = self.refresh(view, revision, appearance);
         self.show_card(ui, area, view_id, &fill_state, viewport, mirrored, enabled)
@@ -417,7 +417,7 @@ impl State {
         viewport: Option<Rect>,
         mirrored: bool,
         enabled: bool,
-    ) -> Rect {
+    ) -> (Rect, Option<Point>) {
         let row_id = |key: PourKey| Id::unique(("pour_inspector_row", view_id.0, key.zone, key.layer));
         let focused = ui.memory(|memory| memory.focused());
         let row_focused = focused.is_some_and(|id| self.rows.iter().any(|row| row_id(row.key) == id));
@@ -444,6 +444,7 @@ impl State {
         let mut clicked_row: Option<PourKey> = None;
         let mut close_clicked = false;
         let mut overview_rect = Rect::NOTHING;
+        let mut center_request = None;
         let (rect, toggle) = ui
             .add_enabled_ui(enabled, |ui| {
                 workspace::named_floating_card_width(
@@ -504,6 +505,20 @@ impl State {
                                     Some(&ov_handle),
                                 );
                                 overview_rect = ov_response.rect;
+                                if enabled
+                                    && ov_response.clicked()
+                                    && let Some(index) = highlighted_index
+                                {
+                                    let bounds = Rect::from_points(&overview.pours[index].outer);
+                                    if bounds.is_finite() {
+                                        let center = bounds.center();
+                                        center_request = Some(Point {
+                                            x_nm: (f64::from(center.x) / MM_PER_NM).round() as i64,
+                                            y_nm: (f64::from(center.y) / MM_PER_NM).round() as i64,
+                                        });
+                                        ov_response.surrender_focus();
+                                    }
+                                }
                                 overview_shown_height = overview_height;
                                 ui.add_space(4.0);
                             }
@@ -583,11 +598,11 @@ impl State {
         }
         if enabled && close_clicked {
             self.set_open(false);
-            return Rect::NOTHING;
+            return (Rect::NOTHING, None);
         }
         self.rect = rect;
         self.overview_rect = if self.collapsed { Rect::NOTHING } else { overview_rect };
-        rect
+        (rect, center_request)
     }
 }
 
@@ -627,7 +642,13 @@ impl crate::PcbApp {
         };
         let viewport = self.views.active.camera.visible_bounds_nm().map(|[min, max]| Rect::from_min_max(nm_point_to_mm(min), nm_point_to_mm(max)));
         let mirrored = self.views.active.camera.mirrored();
-        self.views.active.board.pour_inspector.show(ui, area, view_id, board, revision, &self.board_appearance, viewport, mirrored, enabled)
+        let (rect, center) =
+            self.views.active.board.pour_inspector.show(ui, area, view_id, board, revision, &self.board_appearance, viewport, mirrored, enabled);
+        if let Some(point) = center {
+            self.views.active.camera.center_on(point);
+            ui.ctx().request_repaint();
+        }
+        rect
     }
 }
 
@@ -1611,8 +1632,10 @@ pub(crate) mod tests {
         h.run();
         assert!(overview_viewport_dash_count(&h) > 0, "zoomed-in canvas must show viewport box in overview");
 
-        // Step Down -> Pour A (Top, left side).
-        h.key_press(Key::ArrowDown);
+        // Clicking a row updates the map without moving the zoomed canvas.
+        let original_center = h.state().views.active.camera.center();
+        let zoom = h.state().views.active.camera.zoom();
+        h.get_by_label_contains("priority 10 pieces").click();
         h.run();
         assert_eq!(h.state().views.active.board.pour_inspector.active_highlight(), Some(PourKey { zone: zone_a, layer: top }));
         let net_a = h.state().views.active.board.pour_inspector.rows[0].net.clone();
@@ -1637,6 +1660,15 @@ pub(crate) mod tests {
         let ov_c = overview_highlight_rects(&h);
         assert_eq!(ov_c.len(), 1);
         assert!(ov_c[0].center().y > ov_a[0].center().y, "Pour C must appear below Pour A in overview");
+
+        assert_eq!(h.state().views.active.camera.center(), original_center);
+        assert_eq!(h.state().views.active.camera.zoom(), zoom);
+        h.get_by_label(&format!("Board overview: highlighting {net_a} on {bottom_name}")).click();
+        h.run();
+        let center = h.state().views.active.camera.center();
+        assert!(center.x_nm.abs_diff(20_000_000) < 100 && center.y_nm.abs_diff(24_000_000) < 100, "{center:?}");
+        assert_eq!(h.state().views.active.camera.zoom(), zoom);
+        assert_eq!(h.state().views.active.board.hidden_layers, hidden_before);
 
         // Mirrored ("Bottom view") camera flips left/right in the overview as well.
         h.state_mut().views.active.camera.set_mirrored(true);

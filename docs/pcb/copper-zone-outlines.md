@@ -404,8 +404,9 @@ In PCB Layout, **View → Panels → Pours** opens the read-only **Pour Inspecto
 compact board overview above a table of each copper pour's net, layer, priority, pieces, coverage
 percentage and stitching via count from the same fill summary. The board overview shows the board
 outline, every pour across all copper layers, the highlighted pour's outline and filled copper,
-and (when zoomed in) the currently visible canvas region. Use Up or Down to highlight one pour at
-a time on the canvas and in the overview. If its layer is hidden, only the highlighted pour is
+and (when zoomed in) the currently visible canvas region. Click a row or use Up or Down to
+highlight a pour on the canvas and in the overview without panning. Click the overview to center
+the canvas on that pour at the current zoom. If its layer is hidden, only the highlighted pour is
 temporarily shown. Stepping to another pour or closing the inspector clears that preview without
 changing layer visibility or the board.
 
