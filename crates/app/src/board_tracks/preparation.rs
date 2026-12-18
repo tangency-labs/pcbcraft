@@ -432,18 +432,13 @@ impl Preparation {
     }
 }
 /// Format a brief non-blocking status notice when loop removal preserves an old loop because the
-/// new route is narrower or an old segment is locked.
+/// new route is narrower or existing copper is protected.
 fn loop_preservation_notice(report: &pcbcraft_engine::board::track::LoopRemovalReport) -> Option<String> {
     let narrower = report.kept_narrower.len();
-    let locked = report.kept_locked.len();
-    match (narrower > 0, locked > 0) {
-        (true, true) => Some(format!(
-            "Loop kept: {narrower} wider old track{} (narrower new route) and {locked} locked track{}",
-            if narrower == 1 { "" } else { "s" },
-            if locked == 1 { "" } else { "s" },
-        )),
+    match (narrower > 0, !report.kept_locked.is_empty()) {
+        (true, true) => Some("Loop kept: narrower new route and locked or protected copper".into()),
         (true, false) => Some(format!("Loop kept: new route is narrower than {narrower} existing track{}", if narrower == 1 { "" } else { "s" },)),
-        (false, true) => Some(format!("Loop kept: {locked} locked existing track{} preserved", if locked == 1 { "" } else { "s" })),
+        (false, true) => Some("Loop kept: locked or protected copper".into()),
         (false, false) => None,
     }
 }
@@ -703,6 +698,17 @@ impl PcbApp {
 mod tests {
     use super::*;
     use crate::editor_view::{EditorView, ViewId, Workspace};
+
+    #[test]
+    fn mixed_loop_notice_explains_both_protections() {
+        let report = pcbcraft_engine::board::track::LoopRemovalReport {
+            kept_narrower: vec![uuid::Uuid::from_u128(1)],
+            kept_locked: vec![uuid::Uuid::from_u128(2)],
+            ..Default::default()
+        };
+        let notice = loop_preservation_notice(&report).unwrap();
+        assert!(notice.contains("narrower") && notice.contains("locked or protected copper"));
+    }
 
     /// Build through normal engine commands and bind a view with its own input identity.
     fn fixture() -> (Session, EditorView, String) {

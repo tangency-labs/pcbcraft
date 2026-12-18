@@ -52,6 +52,12 @@ struct Wanted {
     /// Retargeted to a preview's first leg; only a two-point single-leg plan may adopt.
     first_section_replan: bool,
 }
+impl Wanted {
+    fn clear_finish(&mut self) {
+        self.finish_requested = false;
+        self.finish_remove_loops_modifier = false;
+    }
+}
 #[derive(Clone)]
 struct Ready {
     key: Key,
@@ -192,7 +198,7 @@ impl Planning {
                         self.retryable = false;
                         self.submitted = false;
                     }
-                    wanted.finish_requested = false;
+                    wanted.clear_finish();
                     wanted.first_section_replan = false;
                 }
                 wanted.action = action.or(wanted.action.take());
@@ -297,7 +303,7 @@ impl Planning {
             self.retryable = false;
             self.submitted = false;
         }
-        wanted.finish_requested = false;
+        wanted.clear_finish();
         wanted.action = Some(if wanted.first_section_replan {
             Action::Vertex { finish: false, remove_loops_modifier: false }
         } else {
@@ -476,7 +482,7 @@ impl Planning {
         let mut validation = validation.filter(|_| self.validation_current());
         let wanted = self.wanted.as_mut()?;
         if let Some(error) = &self.error {
-            wanted.finish_requested = false;
+            wanted.clear_finish();
             if !self.retryable {
                 wanted.first_section_replan = false;
             }
@@ -495,14 +501,14 @@ impl Planning {
                 next_section && ready.key.request.mode == Mode::Highlight && !ready.plan.start_blocked && ready.plan.points.len() >= 3;
             if ready.plan.outcome != Outcome::Reached && !adjusted && !highlight_first_leg {
                 wanted.action = None;
-                wanted.finish_requested = false;
+                wanted.clear_finish();
                 wanted.first_section_replan = false;
                 return Some(Err(self.status().unwrap_or_default()));
             }
             if next_section {
                 if ready.plan.points.len() < 2 {
                     wanted.action = None;
-                    wanted.finish_requested = false;
+                    wanted.clear_finish();
                     return Some(Err("No previewed section to place.".into()));
                 }
                 if ready.plan.points.len() >= 3 {
@@ -542,13 +548,13 @@ impl Planning {
                     && matches!(wanted.action.as_ref(), Some(Action::Vertex { .. } | Action::NextSection { .. }));
                 if ready.plan.outcome != Outcome::Reached && !adjusted {
                     wanted.action = None;
-                    wanted.finish_requested = false;
+                    wanted.clear_finish();
                     wanted.first_section_replan = false;
                     return Some(Err(self.status().unwrap_or_default()));
                 }
                 if wanted.first_section_replan && ready.plan.points.len() != 2 {
                     wanted.action = None;
-                    wanted.finish_requested = false;
+                    wanted.clear_finish();
                     wanted.first_section_replan = false;
                     return Some(Err(if ready.plan.points.len() < 2 {
                         "No previewed section to place.".into()
@@ -559,7 +565,7 @@ impl Planning {
                 let points = ready.points();
                 if points.len() > MAX_PATH_POINTS {
                     wanted.action = None;
-                    wanted.finish_requested = false;
+                    wanted.clear_finish();
                     wanted.first_section_replan = false;
                     return Some(Err("Route has too many vertices".into()));
                 }
@@ -568,7 +574,7 @@ impl Planning {
                         None => return None,
                         Some(Err(error)) => {
                             wanted.action = None;
-                            wanted.finish_requested = false;
+                            wanted.clear_finish();
                             wanted.first_section_replan = false;
                             return Some(Err(error));
                         }
@@ -1268,7 +1274,7 @@ mod tests {
         let goal = Point { x_nm: 5_000_000, y_nm: 2_000_000 };
 
         // Test both off-canvas button (`request_next_section_on_current`) and on-canvas (`request`).
-        for use_on_current in [true, false] {
+        for (use_on_current, enter) in [(true, false), (false, false), (true, true), (false, true)] {
             let mut p = Planning::default();
             p.request(&draft, view.board.target.unwrap(), goal, Bend::default(), sizes, None);
             for _ in 0..100 {
@@ -1292,15 +1298,18 @@ mod tests {
                 sizes,
                 Some(Action::Vertex { finish: true, remove_loops_modifier: false }),
             );
-            p.finish_pending_vertex(false);
+            p.finish_pending_vertex(true);
             assert!(p.poll(&s, view.input(&s), Some(&draft.layer), sizes, None).unwrap().is_err());
             assert!(!p.committing());
 
-            // Reusing the same preview for Place next section must leave routing open.
+            // Only a fresh Enter may finish the next section; neither retry requests cleanup.
             if use_on_current {
                 assert!(p.request_next_section_on_current(&draft, sizes, Bend::default(), Some((goal, false))));
             } else {
                 p.request(&draft, view.board.target.unwrap(), goal, Bend::default(), sizes, Some(Action::NextSection { finish_if_single: false }));
+            }
+            if enter {
+                p.finish_pending_vertex(false);
             }
             assert!(p.poll(&s, view.input(&s), Some(&draft.layer), sizes, None).is_none());
             for _ in 0..100 {
@@ -1314,12 +1323,12 @@ mod tests {
             let adopted = p.poll(&s, view.input(&s), Some(&draft.layer), sizes, Some(Ok(()))).unwrap().unwrap();
             assert_eq!(adopted.points, vec![draft.points[0], first_end]);
             assert!(
-                matches!(adopted.action, Action::Vertex { finish: false, .. }),
-                "stale refused finish must not leak into Place next section (use_on_current={use_on_current})"
+                matches!(adopted.action, Action::Vertex { finish, remove_loops_modifier: false } if finish == enter),
+                "stale refused finish must not leak into Place next section (use_on_current={use_on_current}, enter={enter})"
             );
         }
 
-        // Explicit Enter during the new Place next section action still finishes.
+        // A modified Enter during the new action survives its first-section replan.
         let mut p = Planning::default();
         p.request(&draft, view.board.target.unwrap(), goal, Bend::default(), sizes, None);
         for _ in 0..100 {
@@ -1341,7 +1350,7 @@ mod tests {
         assert!(p.poll(&s, view.input(&s), Some(&draft.layer), sizes, None).unwrap().is_err());
 
         assert!(p.request_next_section_on_current(&draft, sizes, Bend::default(), Some((goal, false))));
-        p.finish_pending_vertex(false);
+        p.finish_pending_vertex(true);
         assert!(p.poll(&s, view.input(&s), Some(&draft.layer), sizes, None).is_none());
         for _ in 0..100 {
             assert!(p.poll(&s, view.input(&s), Some(&draft.layer), sizes, None).is_none());
@@ -1352,7 +1361,7 @@ mod tests {
         p.mark_preparation_requested();
         let adopted = p.poll(&s, view.input(&s), Some(&draft.layer), sizes, Some(Ok(()))).unwrap().unwrap();
         assert_eq!(adopted.points, vec![draft.points[0], first_end]);
-        assert!(matches!(adopted.action, Action::Vertex { finish: true, .. }), "explicit Enter during Place next section must still finish");
+        assert!(matches!(adopted.action, Action::Vertex { finish: true, remove_loops_modifier: true }));
     }
 
     /// A first-section replan must adopt only a single-leg (two-point) plan: a bent replan such as

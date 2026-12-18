@@ -762,7 +762,7 @@ fn post_placement_shortcut_separate_undo_step_and_invalidation() {
 /// Remove loops with vias OFF preserves an old via loop; ON removes the redundant internal via and span.
 #[test]
 fn remove_loops_with_vias_controls_via_loop_removal() {
-    for remove_vias in [false, true] {
+    for (remove_vias, test_point) in [(false, false), (true, false), (true, true)] {
         let TwoNetBoard { mut h, a: (a1, a2), .. } = two_net_board();
         let top = layer_named(&h, "Top");
         let bottom = layer_named(&h, "Bottom");
@@ -783,6 +783,16 @@ fn remove_loops_with_vias_controls_via_loop_removal() {
         );
         assert_eq!(h.state().message, None);
         assert_eq!(vias(&h).len(), 2);
+        if test_point {
+            let board = h.state().views.active.board.target.unwrap().board;
+            let via = vias(&h)[0].id;
+            let rev = h.state().session.revision();
+            h.state_mut().run(
+                pcbcraft_engine::SET_TEST_POINT,
+                &json!({"board":board, "target":{"kind":"via","via":via}, "purpose":"assembly", "sides":"top", "expected_revision":rev}),
+            );
+            assert_eq!(h.state().message, None);
+        }
         h.run();
 
         h.state_mut().preferences.routing.auto_remove_loops = true;
@@ -798,7 +808,10 @@ fn remove_loops_with_vias_controls_via_loop_removal() {
         click_route(&mut h, a2);
         assert_eq!(h.state().message, None);
 
-        if remove_vias {
+        if test_point {
+            assert_eq!(vias(&h).len(), 2);
+            assert_eq!(h.state().loop_notice.as_deref(), Some("Loop kept: locked or protected copper"));
+        } else if remove_vias {
             assert!(vias(&h).is_empty(), "remove_loops_with_vias=true must remove redundant internal vias");
         } else {
             assert_eq!(vias(&h).len(), 2, "remove_loops_with_vias=false must preserve the via loop");
