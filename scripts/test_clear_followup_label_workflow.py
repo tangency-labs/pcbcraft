@@ -12,8 +12,6 @@ from unittest.mock import mock_open, patch
 REPOSITORY = "tangency-labs/pcbcraft"
 REPOSITORY_ID = 1446206994
 FORK_ID = 1459662194
-BRANCH = "fixture/followup"
-HEAD_SHA = "a" * 40
 LABEL = "review: needs follow-up"
 WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/clear-followup-label.yml"
 WORKFLOW_TEXT = WORKFLOW.read_text(encoding="utf-8")
@@ -49,42 +47,21 @@ def graphql_pr(*, state="OPEN", is_draft=False, labels=(LABEL,), timeline=()):
     }
 
 
-def make_event(
-    *,
-    fork=True,
-    run_event="pull_request",
-    run_path=".github/workflows/ci.yml",
-    association=(),
-    head_repository=...,
-    head_branch=BRANCH,
-):
-    owner, repo_id = ("contributor", FORK_ID) if fork else ("tangency-labs", REPOSITORY_ID)
-    if head_repository is ...:
-        head_repository = {"id": repo_id, "owner": {"login": owner}}
+def make_event(fork=True):
     return {
-        "repository": {"id": REPOSITORY_ID},
-        "workflow_run": {
-            "event": run_event,
-            "path": run_path,
-            "head_sha": HEAD_SHA,
-            "head_branch": head_branch,
-            "head_repository": head_repository,
-            "pull_requests": [{"number": number} for number in association],
+        "action": "ready_for_review",
+        "number": 698,
+        "repository": {"id": REPOSITORY_ID, "full_name": REPOSITORY},
+        "pull_request": {
+            "number": 698,
+            "base": {"repo": {"id": REPOSITORY_ID}},
+            "head": {"repo": {"id": FORK_ID if fork else REPOSITORY_ID}},
         },
     }
 
 
-def make_candidate(*, number=698, fork=True, changes=None):
-    repo_id = FORK_ID if fork else REPOSITORY_ID
-    candidate = {
-        "number": number,
-        "state": "open",
-        "base": {"repo": {"id": REPOSITORY_ID}},
-        "head": {"repo": {"id": repo_id}, "ref": BRANCH, "sha": HEAD_SHA},
-    }
-    if changes:
-        candidate.update(changes)
-    return candidate
+def response(pr):
+    return json.dumps({"data": {"repository": {"pullRequest": pr}}})
 
 
 class ClearFollowupLabelWorkflowTests(unittest.TestCase):
@@ -97,52 +74,22 @@ class ClearFollowupLabelWorkflowTests(unittest.TestCase):
         *,
         pr_data=None,
         fork=True,
-        run_event="pull_request",
-        run_path=".github/workflows/ci.yml",
-        association=(),
-        candidate_changes=None,
-        duplicate=False,
+        event=None,
+        retry_data=None,
         delete_responses=None,
         repository=REPOSITORY,
         via_entrypoint=False,
     ):
-        owner = "contributor" if fork else "tangency-labs"
-        candidate = make_candidate(fork=fork, changes=candidate_changes)
-        event = make_event(
-            fork=fork,
-            run_event=run_event,
-            run_path=run_path,
-            association=association,
-        )
-        reply = {
-            "data": {
-                "repository": {
-                    "pullRequest": pr_data
-                    if pr_data is not None
-                    else graphql_pr(timeline=(labeled_event(LABEL), ready_event())),
-                }
-            }
-        }
+        if event is None:
+            event = make_event(fork)
+        if pr_data is None:
+            pr_data = graphql_pr(timeline=(labeled_event(LABEL), ready_event()))
+        replies = [response(pr_data), response(pr_data if retry_data is None else retry_data)]
         deleted = []
         responses = list(delete_responses or [subprocess.CompletedProcess([], 0, "", "")])
 
         def api(args, **kwargs):
             self.assertNotIn("secret-token-value", " ".join(args))
-            if args[2:4] == ["-X", "GET"]:
-                self.assertEqual(
-                    args[4:],
-                    [
-                        f"repos/{repository}/pulls",
-                        "-f",
-                        "state=open",
-                        "-f",
-                        f"head={owner}:{BRANCH}",
-                        "-F",
-                        "per_page=100",
-                    ],
-                )
-                candidates = [candidate, {**candidate, "number": 699}] if duplicate else [candidate]
-                return subprocess.CompletedProcess(args, 0, json.dumps(candidates), "")
             if args[2:4] == ["--method", "DELETE"]:
                 deleted.append(args[4])
                 resp = responses.pop(0)
@@ -157,7 +104,7 @@ class ClearFollowupLabelWorkflowTests(unittest.TestCase):
         with (
             patch.dict(os.environ, env, clear=False),
             patch("builtins.open", mock_open(read_data=json.dumps(event))),
-            patch.object(subprocess, "check_output", return_value=json.dumps(reply)) as graphql,
+            patch.object(subprocess, "check_output", side_effect=replies) as graphql,
             patch.object(subprocess, "run", side_effect=api),
             patch("time.sleep") as sleep_mock,
         ):
@@ -168,14 +115,10 @@ class ClearFollowupLabelWorkflowTests(unittest.TestCase):
         return deleted, graphql, sleep_mock
 
     def test_happy_path_deletes_url_encoded_label(self):
-        for fork, association, via_entrypoint in (
-            (True, (), False),
-            (False, (698,), True),
-        ):
+        for fork, via_entrypoint in ((True, False), (False, True)):
             with self.subTest(fork=fork, via_entrypoint=via_entrypoint):
                 deleted, graphql, sleep_mock = self.run_workflow(
                     fork=fork,
-                    association=association,
                     via_entrypoint=via_entrypoint,
                 )
                 self.assertEqual(
@@ -300,41 +243,28 @@ class ClearFollowupLabelWorkflowTests(unittest.TestCase):
                 self.assertEqual(len(deleted), 2)
                 sleep_mock.assert_called_once_with(2)
 
-        # Non-transient 401/403/422 -> fails immediately without retry.
-        for code in ("401", "403", "422"):
-            with self.subTest(non_transient_code=code):
-                with (
-                    patch.object(
-                        subprocess,
-                        "run",
-                        return_value=subprocess.CompletedProcess([], 1, "", f"gh: Refused (HTTP {code})\n"),
-                    ) as run_mock,
-                    patch("time.sleep") as sleep_mock,
-                ):
-                    with self.assertRaises(SystemExit) as err:
-                        self.mod["remove_label"](REPOSITORY, 698, LABEL)
-                    self.assertIn(f"HTTP {code}", str(err.exception))
-                    self.assertEqual(run_mock.call_count, 1)
-                    sleep_mock.assert_not_called()
+        for code in ("401", "403", "422", "500"):
+            with self.subTest(code=code), self.assertRaisesRegex(SystemExit, f"HTTP {code}"):
+                failure = subprocess.CompletedProcess([], 1, "", f"gh: Refused (HTTP {code})")
+                self.run_workflow(delete_responses=[failure] * (2 if code == "500" else 1))
 
-        # Persistent 500 -> retries once, then fails visibly.
-        with (
-            patch.object(
-                subprocess,
-                "run",
-                side_effect=[
-                    subprocess.CompletedProcess([], 1, "", "gh: Internal Server Error (HTTP 500)\n"),
-                    subprocess.CompletedProcess([], 1, "", "gh: Internal Server Error (HTTP 500)\n"),
-                ],
-            ) as run_mock,
-            patch("time.sleep") as sleep_mock,
+    def test_retry_reads_live_state_after_backoff(self):
+        for changed in (
+            graphql_pr(timeline=(ready_event(), labeled_event(LABEL))),
+            graphql_pr(is_draft=True, timeline=(ready_event(),)),
+            graphql_pr(state="CLOSED", timeline=(ready_event(),)),
+            graphql_pr(labels=(), timeline=(ready_event(),)),
         ):
-            with self.assertRaises(SystemExit) as err_500:
-                self.mod["remove_label"](REPOSITORY, 698, LABEL)
-            self.assertIn("HTTP 500", str(err_500.exception))
-            self.assertEqual(run_mock.call_count, 2)
-            sleep_mock.assert_called_once_with(2)
+            with self.subTest(changed=changed):
+                deleted, graphql, sleep = self.run_workflow(
+                    retry_data=changed,
+                    delete_responses=[subprocess.CompletedProcess([], 1, "", "gh: HTTP 503")],
+                )
+                sleep.assert_called_once_with(2)
+                self.assertEqual(graphql.call_count, 2)
+                self.assertEqual(len(deleted), 1)
 
+    def test_query_failure_stops_before_delete(self):
         # GraphQL errors or missing pullRequest fail visibly.
         with (
             patch.dict(
@@ -343,11 +273,7 @@ class ClearFollowupLabelWorkflowTests(unittest.TestCase):
                 clear=False,
             ),
             patch("builtins.open", mock_open(read_data=json.dumps(make_event()))),
-            patch.object(
-                subprocess,
-                "run",
-                return_value=subprocess.CompletedProcess([], 0, json.dumps([make_candidate()]), ""),
-            ),
+            patch.object(subprocess, "run", side_effect=AssertionError("unexpected mutation")),
             patch.object(
                 subprocess,
                 "check_output",
@@ -357,50 +283,12 @@ class ClearFollowupLabelWorkflowTests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 self.mod["main"]()
 
-    def test_fork_pr_resolution_and_rejection_cases(self):
-        # Unique public fork match with empty or null workflow_run.pull_requests.
-        for pull_requests in ([], None):
-            fork_event = make_event(fork=True, association=())
-            fork_event["workflow_run"]["pull_requests"] = pull_requests
-            fork_candidate = make_candidate(fork=True)
-            with patch.object(
-                subprocess,
-                "run",
-                return_value=subprocess.CompletedProcess([], 0, json.dumps([fork_candidate]), ""),
-            ):
-                matched = self.mod["pull_request_for_run"](fork_event, REPOSITORY)
-            self.assertEqual(matched["number"], 698)
-
-        # Unrelated runs, mismatched repos/branches/SHAs, and ambiguous duplicates return None.
-        reject_cases = (
-            {"run_event": "push"},
-            {"run_path": ".github/workflows/not-ci.yml"},
-            {"candidate_changes": {"state": "closed"}},
-            {"candidate_changes": {"base": {"repo": {"id": 99}}}},
-            {"candidate_changes": {"head": {"repo": {"id": 99}, "ref": BRANCH, "sha": HEAD_SHA}}},
-            {"candidate_changes": {"head": {"repo": None, "ref": BRANCH, "sha": HEAD_SHA}}},
-            {"candidate_changes": {"head": {"repo": {"id": FORK_ID}, "ref": "other", "sha": HEAD_SHA}}},
-            {"candidate_changes": {"head": {"repo": {"id": FORK_ID}, "ref": BRANCH, "sha": "b" * 40}}},
-            {"association": (699,)},
-            {"duplicate": True},
-        )
-        for case in reject_cases:
-            with self.subTest(case=case):
-                deleted, graphql, _ = self.run_workflow(**case)
-                self.assertEqual(deleted, [])
-                self.assertEqual(graphql.call_count, 0)
-
-        # Missing head_repository or >= 100 candidates also returns None cleanly.
-        self.assertIsNone(
-            self.mod["pull_request_for_run"](make_event(head_repository=None), REPOSITORY)
-        )
-        many = [make_candidate(number=i) for i in range(100)]
-        with patch.object(
-            subprocess,
-            "run",
-            return_value=subprocess.CompletedProcess([], 0, json.dumps(many), ""),
-        ):
-            self.assertIsNone(self.mod["pull_request_for_run"](fork_event, REPOSITORY))
+    def test_only_the_originating_pr_can_be_targeted(self):
+        for changes in ({"action": "synchronize"}, {"number": 699}, {"number": None},
+                        {"repository": {"id": 99, "full_name": REPOSITORY}},
+                        {"repository": {"id": REPOSITORY_ID, "full_name": "other/repo"}}):
+            with self.subTest(changes=changes), self.assertRaises(SystemExit):
+                self.run_workflow(event={**make_event(), **changes})
 
         # Invalid GITHUB_REPOSITORY fails closed before any API call.
         for bad_repo in ("", "no-slash", "../escape/repo", "owner/repo/extra"):
@@ -409,15 +297,12 @@ class ClearFollowupLabelWorkflowTests(unittest.TestCase):
                     self.run_workflow(repository=bad_repo)
 
     def test_static_workflow_security_and_structure(self):
-        self.assertIn("workflow_run:", WORKFLOW_TEXT)
-        self.assertIn("workflows: [CI]", WORKFLOW_TEXT)
-        self.assertIn("types: [requested]", WORKFLOW_TEXT)
-        self.assertNotIn("pull_request_target", WORKFLOW_TEXT)
-
-        # Concurrency must be job-level (after job if:) and guard null head_repository.
-        self.assertNotRegex(WORKFLOW_TEXT, r"(?m)^concurrency:")
-        self.assertRegex(WORKFLOW_TEXT, r"(?m)^    concurrency:\n      group:.*head_repository\.id.*github\.run_id")
-
+        self.assertIn("pull_request_target:", WORKFLOW_TEXT)
+        self.assertIn("types: [ready_for_review]", WORKFLOW_TEXT)
+        self.assertNotIn("workflow_run:", WORKFLOW_TEXT)
+        self.assertIn("group: clear-followup-label-${{ github.event.number }}", WORKFLOW_TEXT)
+        self.assertNotIn("pull_request.head", WORKFLOW_TEXT)
+        self.assertNotIn("secrets.", WORKFLOW_TEXT)
         self.assertRegex(WORKFLOW_TEXT, r"(?m)^permissions:\s*\{\}\s*$")
         self.assertRegex(WORKFLOW_TEXT, r"(?m)^    permissions:\n      pull-requests:\s*write\s*$")
         self.assertNotIn("issues: write", WORKFLOW_TEXT)
