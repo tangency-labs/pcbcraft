@@ -11,6 +11,7 @@
 
 use super::{
     definition::{CopperBinding, PadShape},
+    user_artwork::{Artwork, LayerRef},
     fabrication::{Output, file_part},
     setup::{LayerPurpose, Stratum},
     view::BoardView,
@@ -191,6 +192,7 @@ impl BoardView<'_> {
         let mut footprint_ids: BTreeMap<String, String> = BTreeMap::new();
         let mut used_ids: BTreeSet<String> = BTreeSet::new();
         let (mut components, mut skipped_pads) = (0usize, 0usize);
+        let (mut holes, mut slots) = (0usize, 0usize);
         let mut refused = Vec::new();
         for (index, footprint) in self.footprints().enumerate() {
             let id = format!("comp{}", index + 1);
@@ -202,13 +204,23 @@ impl BoardView<'_> {
                 refused.push(format!("{} has no resolvable footprint definition", footprint.reference));
                 continue;
             };
-            let key = format!("{}:{}", definition.library, definition.id);
+            // The pinned identity includes the revision: placements of different revisions of one
+            // library footprint must not share a document.
+            let key = format!("{}:{}:{}", definition.library, definition.id, definition.revision);
+            holes += definition.non_plated_holes.len();
+            slots += definition.mechanical_slots.len();
             let uuid = match footprint_ids.get(&key) {
                 Some(uuid) => uuid.clone(),
                 None => {
                     let mut uuid = short_id(&format!("footprint:{key}:{}", definition.revision));
                     while !used_ids.insert(uuid.clone()) {
                         uuid = short_id(&uuid);
+                    }
+                    let copper_artwork = definition.layer_artwork.iter().any(|artwork| {
+                        matches!(artwork, Artwork::Shape { layer: LayerRef::Copper { .. }, .. } | Artwork::Text { layer: LayerRef::Copper { .. }, .. })
+                    });
+                    if copper_artwork || !definition.net_ties.is_empty() {
+                        refused.push(format!("footprint {} has pad-owned copper artwork or net ties, which this export cannot write yet", definition.name));
                     }
                     footprint_rows.document("FOOTPRINT", &uuid);
                     footprint_rows.record("META", Some("META"), &json!({"title": definition.name}));
@@ -239,6 +251,14 @@ impl BoardView<'_> {
             }
             if footprint.pads.len() == definition.pads.len() {
                 for (pad_index, (view, pad)) in footprint.pads.iter().zip(&definition.pads).enumerate() {
+                    // A board-local override changes the placed pad but not its library definition,
+                    // which is what the footprint document holds.
+                    if view.number != pad.number || view.size_nm != (pad.width_nm, pad.height_nm) || view.drill_nm != pad.drill_nm {
+                        refused.push(format!(
+                            "{} pad {} differs from its library footprint (a board-local pad override), which this export cannot write yet",
+                            footprint.reference, pad.number
+                        ));
+                    }
                     if let (Some(net), true) = (view.net.as_deref(), view.number == pad.number) {
                         let key = json!(["PAD_NET", id, pad.number, format!("pad{}", pad_index + 1)]).to_string();
                         rows.record("PAD_NET", Some(&key), &json!({"padNet": net}));
@@ -286,6 +306,8 @@ impl BoardView<'_> {
             vias += 1;
         }
 
+        left_out(&mut findings, "non_plated_hole", holes, "non-plated footprint holes");
+        left_out(&mut findings, "mechanical_slot", slots, "mechanical footprint slots");
         left_out(&mut findings, "arc", self.arc_tracks().len(), "circular tracks");
         left_out(&mut findings, "zone", self.zones().len(), "copper zones");
         left_out(&mut findings, "pour_keepout", self.pour_keepouts().len(), "copper pour keepouts");
@@ -296,6 +318,11 @@ impl BoardView<'_> {
         let stem = format!("{}-{}", file_part(&project.name), file_part(self.name()));
         let mut contents = rows.text;
         contents.push_str(&footprint_rows.text);
+        if contents.len() > crate::easyeda_import::MAX_TEXT_BYTES {
+            findings.push(json!({"kind": "too_large_to_reimport", "bytes": contents.len(),
+                "message": format!("The file is {} bytes; PCBcraft's standalone EasyEDA import reads at most {} bytes of .epru text, so it cannot read this file back.",
+                    contents.len(), crate::easyeda_import::MAX_TEXT_BYTES)}));
+        }
         let counts = json!({"layers": copper.len(), "components": components, "footprints": definitions.len(), "tracks": tracks, "vias": vias});
         Ok(Export { file: Output { name: format!("{stem}.epru"), contents }, findings, counts })
     }

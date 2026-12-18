@@ -53,12 +53,19 @@ The export fails, and writes nothing, for a board without setup or a closed Boar
 a curved Board Outline, a footprint placed on the bottom side, a track on a layer that is not
 copper, and a pad it cannot express exactly: plated slots, polygon or compound lands,
 per-layer pad stacks, machining, or copper other than a top surface land or a round plated
-through-hole. The error names up to 20 reasons.
+through-hole. It also refuses a placed pad whose size or drill differs from its library
+footprint (a board-local pad override), because the footprint document holds the library
+definition, and a footprint with pad-owned copper artwork or net ties. The error names up to
+20 reasons.
 
 ## What is reported, not written
 
-Findings list further outline contours and open outline paths, circular tracks, copper
-zones and pour keepouts, and teardrops, each with a count. Two findings are always present:
+Footprint documents are keyed by library, definition and revision, so placements pinned to
+different revisions get separate documents.
+
+Findings list non-plated footprint holes and mechanical slots, further outline contours and open outline paths, circular tracks, copper
+zones and pour keepouts, and teardrops, each with a count, and a `too_large_to_reimport` finding when the file exceeds
+the 8 MiB the standalone EasyEDA import reads. Two findings are always present:
 copper and dielectric thicknesses and materials are not exported, and silkscreen, mask,
 paste and fabrication artwork, reference text and design rules are not exported.
 
