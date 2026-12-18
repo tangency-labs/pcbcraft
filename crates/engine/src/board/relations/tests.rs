@@ -2059,6 +2059,8 @@ fn a_eco_compat_exact_base_command_contracts() {
                 assert_eq!(row.remove("tolerance"), Some(json!({"type": "string", "maxLength": 2048})));
                 // Optional ranked alternate parts (#1377).
                 assert_eq!(row.remove("alternates"), Some(crate::part_instances::alternates::schema()));
+                // Optional attached BOM-only parts (#1272).
+                assert_eq!(row.remove("bom_parts"), Some(crate::part_instances::bom_parts::schema()));
             }
             // Optional copper layer list of a zone on several layers (#1062). Creation takes
             // exactly one of `layer` or `layers`, so `layer` is no longer required there; editing

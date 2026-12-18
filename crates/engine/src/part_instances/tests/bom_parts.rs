@@ -97,7 +97,7 @@ fn four_m3_screws_on_j1_give_one_row_of_quantity_four_and_disappear_when_j1_is_d
 
     let netlist_before = s.execute("project.export_netlist", &json!({})).unwrap();
     let board_netlist_before = s.execute("pcb.export_netlist", &json!({})).unwrap();
-    let erc_before = s.execute("schematic.run_erc", &json!({})).unwrap();
+    let erc_before = serde_json::to_value(crate::erc::run(s.project().unwrap(), 0)).unwrap();
 
     // Attach 4 M3 screws to J1 via part.set_fields.
     let attached = run(&mut s, json!([{"component":j1,"bom_parts":[m3_screw(4)]}]), false).unwrap();
@@ -145,10 +145,8 @@ fn four_m3_screws_on_j1_give_one_row_of_quantity_four_and_disappear_when_j1_is_d
     assert_eq!(export.netlist.components[0].reference, "J1");
     let board_netlist_after = s.execute("pcb.export_netlist", &json!({})).unwrap();
     assert_eq!(board_netlist_after["netlist"], board_netlist_before["netlist"]);
-    let erc_after = s.execute("schematic.run_erc", &json!({})).unwrap();
-    assert!(erc_after["erc_report"]["rules"].is_array());
-    assert_eq!(erc_after["erc_report"]["total_findings"], erc_before["erc_report"]["total_findings"]);
-    assert_eq!(erc_after["erc_report"]["rules"], erc_before["erc_report"]["rules"]);
+    let erc_after = serde_json::to_value(crate::erc::run(s.project().unwrap(), 0)).unwrap();
+    assert_eq!(erc_after, erc_before);
 
     // Assembly export succeeds without Update PCB: BOM files include the 4 screws, Placement file NEVER does.
     let assembly = s.execute(EXPORT_ASSEMBLY, &json!({})).unwrap();
