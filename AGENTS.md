@@ -30,13 +30,16 @@ over. Comment on the issue if you release your own claim.
 
 ## Re-review flagged PRs
 
-Only maintainers add `review: needs follow-up`. Before claiming new work,
-check your open PRs for the label. If a maintainer has flagged a PR, re-review
-the latest commit against unresolved review threads and CodeRabbit's review
-summary, including findings outside the diff. Address actionable findings
-within your scope and report anything that still needs a maintainer's decision.
-Summarize the fixes and verification on the PR so a maintainer can clear the
-label once the follow-up is complete.
+Before claiming new work, check your open PRs for `review: needs follow-up`,
+outstanding change requests, unresolved threads, conflicts and failed checks.
+Read CodeRabbit's summary, including findings outside the diff. Only maintainers
+add the label. Its absence does not mean the review is complete.
+
+When you pick up follow-up work, convert your PR to Draft. Address actionable
+feedback, verify the latest commit and summarize the fixes and any decisions
+you need from a maintainer on the PR. Mark it Ready for review when the work
+is ready for another look. This transition asks automation to clear the label.
+It does not dismiss reviews, resolve threads or grant approval.
 
 ## Opening issues
 
