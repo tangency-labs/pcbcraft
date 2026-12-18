@@ -72,7 +72,7 @@ fn castellated_and_finished_hole_round_trip() {
 
     definition.pads[0].castellated = true;
     let native = saved(&mut definition).unwrap();
-    let mut reopened = read_saved(&native).unwrap();
+    let mut reopened = (*read_saved(&native).unwrap()).clone();
     assert_eq!(reopened.format, "pcbcraft-footprint/26");
     assert_eq!(write_saved(&reopened).unwrap(), native);
     let draft = Item::from_footprint(&reopened).unwrap().encode().unwrap();
