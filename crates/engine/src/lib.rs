@@ -296,6 +296,7 @@ enum ParamKind {
     PinRemaps,
     RemapBaseRevision,
     PartDraft,
+    ProjectLibraryDraft,
     /// The lifecycle stage whose library check rules run.
     CheckStage,
     /// Library check severities keyed by rule ID.
@@ -738,6 +739,7 @@ impl ParamKind {
                 }]},
                 "additionalProperties":{"type":"string","maxLength":library::sources::MAX_FILE_BYTES}
             }),
+            Self::ProjectLibraryDraft => json!({"type":"object"}),
             Self::PartDraft => {
                 json!({"type":"object","description":"Bounded native reusable or manufacturer part draft record"})
             }
@@ -1336,6 +1338,8 @@ impl ParamKind {
             Self::LifecyclePolicy if library::sources::lifecycle::Policy::from_value(value.clone()).is_ok() => Ok(()),
             Self::LifecyclePolicy => Err("must contain a valid exact lifecycle scheme and state mapping"),
             Self::LibraryDocuments | Self::CheckDocuments if library::sources::valid_documents_value(value) => Ok(()),
+            Self::ProjectLibraryDraft if value.is_object() && serde_json::to_vec(value).is_ok_and(|bytes| bytes.len() <= library::sources::MAX_FILE_BYTES) => Ok(()),
+            Self::ProjectLibraryDraft => Err("must contain a bounded project library draft"),
             Self::PartDraft
                 if serde_json::to_vec(value).is_ok_and(|bytes| bytes.len() <= library::sources::MAX_FILE_BYTES)
                     && serde_json::from_value::<part_authoring::Record>(value.clone()).is_ok() =>
@@ -3700,7 +3704,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: PLACE_FOOTPRINT,
         title: "Place Footprint",
-        summary: "Place a built-in footprint for a schematic component with validated terminal-to-pad mapping. Undoable.",
+        summary: "Place a built-in footprint for a schematic component with validated terminal-to-pad mapping. Refused if its pads would join two nets. Undoable.",
         params: &[
             BOARD,
             Param { required: true, name: "symbol", summary: "Placed symbol ID from project inspection", kind: ParamKind::SymbolId },
@@ -3745,19 +3749,31 @@ const CATALOG: &[Command] = &[
     Command {
         id: PLACE_ASSIGNED_FOOTPRINT,
         title: "Place Assigned Footprint",
-        summary: "Place an assigned component using only its project-pinned package and mapping. Undoable.",
+        summary: "Place an assigned component using only its project-pinned package and mapping, optionally in its final orientation and side. Refused if its pads would join two nets, the same rule as moving or rotating it. Undoable.",
         params: &[
             BOARD,
             Param { required: true, name: "component", summary: "Assigned component ID", kind: ParamKind::Text },
             Param { required: true, name: "x_nm", summary: "Footprint origin X in nanometers", kind: ParamKind::Coordinate },
             Param { required: true, name: "y_nm", summary: "Footprint origin Y in nanometers", kind: ParamKind::Coordinate },
+            Param {
+                required: false,
+                name: "rotation",
+                summary: "Counterclockwise whole degrees from 0 through 359 around the footprint center, default zero",
+                kind: ParamKind::BoardRotation,
+            },
+            Param {
+                required: false,
+                name: "side",
+                summary: "front or back; a back footprint is mirrored and uses the back copper and technical layers. Default front",
+                kind: ParamKind::BoardSide,
+            },
             EXPECTED_REVISION,
         ],
     },
     Command {
         id: PLACE_ASSIGNED_FOOTPRINTS,
         title: "Place Assigned Footprints",
-        summary: "Place a group of accepted assigned packages in a spaced grid at the given anchor. One atomic undo step; existing placements stay fixed.",
+        summary: "Place a group of accepted assigned packages in a spaced grid at the given anchor. One atomic undo step; existing placements stay fixed. Refused if the placed pads would join two nets.",
         params: &[
             BOARD,
             Param { required: true, name: "components", summary: "Unique assigned component IDs, in placement order", kind: ParamKind::PartIds },
@@ -4245,6 +4261,7 @@ const CATALOG: &[Command] = &[
     library::sources::COMMANDS[19],
     library::sources::COMMANDS[20],
     library::sources::COMMANDS[21],
+    library::sources::COMMANDS[22],
     library::sources::lifecycle::COMMANDS[0],
     library::sources::lifecycle::COMMANDS[1],
     library::sources::lifecycle::COMMANDS[2],
@@ -7232,6 +7249,8 @@ pub struct Project {
     named_graph: Arc<OnceLock<Connectivity>>,
     /// Exact binary payloads addressed by their project asset paths.
     asset_payloads: Arc<persistence::assets::Payloads>,
+    /// Session-only verified STEP bytes. Never serialized or published with the project.
+    linked_steps: Arc<BTreeMap<String, Arc<[u8]>>>,
     /// Link or Embed for pinned 3D model records: the project default and per-model choices.
     model_storage: Arc<part_instances::model_storage::ModelStorage>,
     /// Embedded model asset paths the open found but did not adopt, because their bytes differ
@@ -7261,6 +7280,7 @@ pub struct Project {
     /// Immutable profile payloads are shared across project snapshots and history.
     assembly_profiles: Arc<board::assembly_profile::Catalog>,
     /// Offline lifecycle assessments are authored independently of immutable definitions.
+    local_library: Arc<library::sources::inventory::LocalLibrary>,
     lifecycle: Arc<library::sources::lifecycle::Assessments>,
     /// Authored fabrication selections, sorted by stable recipe ID and shared by Undo.
     output_recipes: Arc<Vec<board::output_recipe::Recipe>>,
@@ -8048,6 +8068,7 @@ impl Session {
             | library::sources::AVAILABLE_REVISIONS
             | library::sources::PREVIEW_ADOPTION
             | library::sources::APPLY_ADOPTION
+            | library::sources::SAVE_PROJECT_ITEM
             | library::sources::WHERE_USED
             | library::sources::PREVIEW_FOOTPRINT_REVISION
             | library::sources::lifecycle::ADOPT
@@ -9729,6 +9750,7 @@ impl Session {
                     board: Arc::new(Board::for_new_project(params["create_board"].as_bool().unwrap_or(false))?),
                     named_graph: Arc::default(),
                     asset_payloads: Arc::default(),
+                    linked_steps: Arc::default(),
                     model_storage: Arc::default(),
                     rejected_model_assets: Arc::default(),
                     board_graphics: Arc::default(),
@@ -9742,6 +9764,7 @@ impl Session {
                     net_classes: Arc::default(),
                     parameters: Arc::default(),
                     assembly_profiles: Arc::default(),
+                    local_library: Arc::default(),
                     lifecycle: Arc::default(),
                     output_recipes: Arc::default(),
                     simulation_setups: Arc::default(),
@@ -9965,10 +9988,7 @@ impl Session {
             APPLY_FOOTPRINT_REVISION => self.apply_footprint_revision(params)?,
             CANCEL_UPDATE => self.cancel_board_update(params)?,
             PLACE_ASSIGNED_FOOTPRINT => self.place_assigned_footprint(params)?,
-            PLACE_ASSIGNED_FOOTPRINTS => {
-                let candidate = self.preview_footprint_placement(params)?;
-                self.change((*candidate).clone())?;
-            }
+            PLACE_ASSIGNED_FOOTPRINTS => self.place_assigned_footprints(params)?,
             PLACE_FOOTPRINT => self.place_footprint(params)?,
             board::padstack::SET_PAD_PROPERTIES => self.set_pad_properties(params)?,
             SET_FOOTPRINT_TRANSFORM => {
@@ -10559,7 +10579,8 @@ impl Session {
     /// Place one footprint per component, pinning its exact physical definition and validating
     /// the terminal-to-pad bijection before changing state. Legacy two-pad callers retain their
     /// original encoding. Supplying both mapping forms, an incomplete mapping, or a placement
-    /// that disagrees with an existing independent assignment is refused.
+    /// that disagrees with an existing independent assignment is refused, as is a placement
+    /// whose pads would join two nets (the rule footprint moves apply).
     fn place_footprint(&mut self, params: &Value) -> Result<(), CommandError> {
         self.check_revision(params)?;
         let project = self.open_project()?;
@@ -10615,7 +10636,9 @@ impl Session {
         {
             return Err(CommandError::InvalidParams("placement conflicts with the pinned assignment; use pcb.place_assigned_footprint".into()));
         }
+        let placed = std::collections::BTreeSet::from([format!("footprint-{}", footprint.id)]);
         Arc::make_mut(&mut project.board).append(footprint).map_err(|error| CommandError::InvalidParams(error.into()))?;
+        board::assignment::refuse_placement_short(&project, &placed)?;
         self.change(project)?;
         Ok(())
     }

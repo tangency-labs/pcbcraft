@@ -8,12 +8,18 @@ import json
 from pathlib import Path
 import sys
 import unittest
-from unittest.mock import MagicMock, Mock, call, patch
+from unittest.mock import MagicMock, Mock, call, patch, sentinel
 
 
 spec = importlib.util.spec_from_file_location("power_cut_qemu", Path(__file__).with_name("power-cut-qemu.py"))
 driver = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(driver)
+
+
+def guest_sockets(*connections):
+    """Keep the Unix socket family and constructor local to the driver, even on Windows."""
+    sockets = [contextlib.nullcontext(conn) for conn in connections]
+    return patch.object(driver, "socket", AF_UNIX=sentinel.AF_UNIX, socket=Mock(side_effect=sockets))
 
 
 class PowerCutDriverTests(unittest.TestCase):
@@ -29,14 +35,14 @@ class PowerCutDriverTests(unittest.TestCase):
         retry.makefile.return_value = io.BytesIO(b'{"return": {}}\n')
         execute.recv.side_effect = [b'{"return": {}}\n', b'\xff{"return": 33}\n']
         execute.makefile.return_value = io.BytesIO(b'{"return": {"pid": 42}}\n')
-        sockets = [contextlib.nullcontext(conn) for conn in (first, retry, execute)]
         with (
-            patch.object(driver.socket, "socket", side_effect=sockets),
+            guest_sockets(first, retry, execute) as transport,
             patch.object(driver.secrets, "randbits", side_effect=[11, 22, 33]),
             patch.object(driver.time, "sleep"),
         ):
             guest.booted()
             self.assertEqual(guest.start("test-binary", [], []), 42)
+        self.assertEqual(transport.socket.call_args_list, [call(sentinel.AF_UNIX)] * 3)
         for conn, token, command in [(first, 11, "guest-ping"), (retry, 22, "guest-ping"), (execute, 33, "guest-exec")]:
             sync, request = (entry.args[0] for entry in conn.sendall.call_args_list)
             self.assertTrue(sync.startswith(b"\xff") and sync.endswith(b"\n"))
@@ -52,7 +58,7 @@ class PowerCutDriverTests(unittest.TestCase):
                 conn = MagicMock()
                 conn.recv.side_effect = [b'{"return": 1}\n\xff{"return": true}\n\xff{"return": 2}\n', failure]
                 with (
-                    patch.object(driver.socket, "socket", return_value=contextlib.nullcontext(conn)),
+                    guest_sockets(conn),
                     patch.object(driver.secrets, "randbits", return_value=1),
                     self.assertRaises(OSError),
                 ):

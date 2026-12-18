@@ -92,7 +92,7 @@ pub(super) fn warn_before_leaving(unsaved: bool) {
 /// Native import either selects sources interactively or receives explicit paths from live MCP.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) enum KiCadInput {
-    Picker,
+    Picker(Option<pcbcraft_storage::kicad::ModelOptions>, Option<String>),
     Paths { source: std::path::PathBuf, board: Option<std::path::PathBuf> },
 }
 
@@ -107,6 +107,8 @@ pub(super) enum Template {
 
 #[derive(Debug, Default)]
 pub(super) struct ProjectFiles {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) model_directory: String,
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) recent: crate::recent_projects::RecentProjects,
     #[cfg(not(target_arch = "wasm32"))]
@@ -127,6 +129,8 @@ pub(super) struct ProjectFiles {
     stalled: abandon::Stalled,
     #[cfg(not(target_arch = "wasm32"))]
     import_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) import_progress: Option<Arc<std::sync::Mutex<crate::kicad_import_ui::Progress>>>,
     /// In tests, saves wait here for the test to finish them instead of opening a native picker.
     #[cfg(all(test, not(target_arch = "wasm32")))]
     stand_in: Option<StandIn>,
@@ -252,6 +256,7 @@ enum Outcome {
     Imported {
         data: pcbcraft_engine::kicad_import::Imported,
         standalone_board: bool,
+        remember_directory: Option<String>,
     },
     /// A completed desktop save and its captured snapshot. Even when the saved snapshot is
     /// unchanged, the capture lets the session adopt its saved metadata into older history.
@@ -282,6 +287,7 @@ pub(super) enum Update {
     Imported {
         report: pcbcraft_engine::kicad_import::Report,
         standalone_board: bool,
+        remember_directory: Option<String>,
     },
     Message(String),
     Error(String),
@@ -401,6 +407,7 @@ impl ProjectFiles {
         }
         let (send, receiver) = mpsc::channel();
         let destination = Some(path.display().to_string());
+        let directory = self.model_directory.clone();
         let ctx = ctx.clone();
         std::thread::Builder::new()
             .name("pcbcraft-open-recent".to_owned())
@@ -413,7 +420,8 @@ impl ProjectFiles {
                     }
                     None => native::load(&path).map_err(|error| format!("Could not open {}: {error}", path.display())),
                 }
-                .map(Outcome::Opened);
+                .map(Outcome::Opened)
+                .map(|out| out.with_links(&directory));
                 let _ = send.send(result);
                 ctx.request_repaint();
             })
@@ -491,6 +499,7 @@ impl ProjectFiles {
         {
             let active = self.project_directory(session).map(std::path::Path::to_owned);
             let remembered = self.open_picker_directory.clone();
+            let directory = self.model_directory.clone();
             #[cfg(test)]
             let picked = self.open_project_source.take();
             std::thread::Builder::new()
@@ -500,7 +509,7 @@ impl ProjectFiles {
                     let pick = native::pick_project_file;
                     #[cfg(test)]
                     let pick = |_: Option<&std::path::Path>| picked;
-                    let _ = send.send(native::open([active.as_deref(), remembered.as_deref()], pick));
+                    let _ = send.send(native::open([active.as_deref(), remembered.as_deref()], pick).map(|out| out.with_links(&directory)));
                     ctx.request_repaint();
                 })
                 .map_err(|error| format!("Could not start opening the project: {error}"))?;
@@ -650,9 +659,12 @@ impl ProjectFiles {
         let (send, receiver) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let cancelled = Arc::clone(&cancel);
+        let progress = Arc::new(std::sync::Mutex::new(crate::kicad_import_ui::Progress::default()));
+        let worker_progress = Arc::clone(&progress);
         let ctx = ctx.clone();
+        let operation = self.completed + 1;
         let destination = match &input {
-            KiCadInput::Picker => None,
+            KiCadInput::Picker(..) => None,
             KiCadInput::Paths { source, .. } => Some(source.display().to_string()),
         };
         #[cfg(test)]
@@ -662,9 +674,9 @@ impl ProjectFiles {
             .spawn(move || {
                 let result = (|| {
                     use pcbcraft_storage::kicad;
-                    let (path, board, root) = match input {
-                        KiCadInput::Paths { source, board } => (source, board, None),
-                        KiCadInput::Picker => {
+                    let (path, board, root, embed, remember_directory) = match input {
+                        KiCadInput::Paths { source, board } => (source, board, None, None, None),
+                        KiCadInput::Picker(embed, remember_directory) => {
                             #[cfg(not(test))]
                             let pick = native::pick_kicad_source;
                             #[cfg(test)]
@@ -688,20 +700,25 @@ impl ProjectFiles {
                             } else {
                                 None
                             };
-                            (path, None, root)
+                            (path, None, root, embed, remember_directory)
                         }
                     };
                     if cancelled.load(Ordering::Relaxed) {
                         return Ok(Outcome::Cancelled);
                     }
-                    kicad::import_project_with_schematic(&path, board.as_deref(), root.as_deref())
-                        .map(|data| Outcome::Imported { data, standalone_board: kicad::is_board_file(&path) })
-                        .map_err(|error| format!("Could not import {}: {error}", path.display()))
+                    crate::diagnostics::import_kicad(operation, &path, board.as_deref(), root.as_deref(), embed.as_ref(), |step| {
+                        if let Ok(mut current) = worker_progress.lock() {
+                            current.update(step);
+                        }
+                    })
+                    .map(|data| Outcome::Imported { data, remember_directory, standalone_board: kicad::is_board_file(&path) })
+                    .map_err(|error| format!("Could not import {}: {error}", path.display()))
                 })();
                 let _ = send.send(result);
                 ctx.request_repaint();
             })
             .map_err(|error| format!("Could not start the KiCad import: {error}"))?;
+        self.import_progress = Some(progress);
         self.import_cancel = Some(cancel);
         self.job = Some(Job { receiver, revision, operation: "import_kicad", destination });
         Ok(())
@@ -867,6 +884,7 @@ impl ProjectFiles {
         let Job { operation, destination, .. } = self.job.take()?;
         #[cfg(not(target_arch = "wasm32"))]
         if operation == "import_kicad" {
+            self.import_progress = None;
             self.import_cancel = None;
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -934,10 +952,10 @@ impl ProjectFiles {
                 "The current project changed while the new one was being made. Create it again to replace the project.".to_owned(),
             )),
             #[cfg(not(target_arch = "wasm32"))]
-            Ok(Outcome::Imported { data, standalone_board }) if session.revision() == revision => {
+            Ok(Outcome::Imported { data, remember_directory, standalone_board }) if session.revision() == revision => {
                 session.open_snapshot(data.project);
                 self.release_project();
-                Some(Update::Imported { report: data.report, standalone_board })
+                Some(Update::Imported { report: data.report, remember_directory, standalone_board })
             }
             #[cfg(not(target_arch = "wasm32"))]
             Ok(Outcome::Imported { .. }) => {
@@ -1007,6 +1025,19 @@ impl ProjectFiles {
         }
         self.last = Some(finished);
         update
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Outcome {
+    /// Resolve external geometry on the file worker, after opening the native project.
+    fn with_links(mut self, directory: &str) -> Self {
+        if let Self::Opened(saved) = &mut self {
+            let root = std::path::Path::new(directory);
+            let snapshot = saved.opened.as_mut().unwrap_or(&mut saved.snapshot);
+            pcbcraft_storage::kicad::restore_links(snapshot, saved.target.path(), root.is_absolute().then_some(root));
+        }
+        self
     }
 }
 

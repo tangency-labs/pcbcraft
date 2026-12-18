@@ -614,3 +614,46 @@ fn simulation_sources_and_embedded_models_save_and_reopen_together() {
     assert_eq!(reopened.net_labels()[0].name, "${PROJECTNAME}");
     assert_eq!(encode_documents(reopened).unwrap(), with_expression);
 }
+
+#[test]
+fn clipboard_keeps_packaged_step_on_unassigned_variant() {
+    use crate::board::footprint_assets::{Storage, default_step};
+    const BINARY_STEP: &[u8] = b"ISO-10303-21;\n/* \xff */\nEND-ISO-10303-21;\n";
+    let mut source = super::fixture(false);
+    let params = placement(&source, true);
+    apply(&mut source, PLACE_PART, params);
+    let mut snapshot = source.snapshot().unwrap();
+    let project = Arc::make_mut(&mut snapshot);
+    let part = Arc::make_mut(&mut project.components).values_mut().next().unwrap().part.as_mut().unwrap();
+    let resolved = Arc::make_mut(&mut part.resolved);
+    let mut alternate = (*resolved.footprints["0603"]).clone();
+    alternate.id = "alternate".into();
+    alternate.format = crate::board::definition::CURRENT_FORMAT.into();
+    let model = record("alternate", BINARY_STEP, "allowed");
+    default_step::replace(&mut alternate.assets, &mut alternate.imported_body_models, Some((&model, None))).unwrap();
+    alternate.assets[0].storage = Storage::Packaged;
+    alternate.assets[0].path = asset(BINARY_STEP);
+    let mut package = resolved.definition.packages["0603"].clone();
+    package.footprint.id.clone_from(&alternate.id);
+    package.name = "Alternate".into();
+    Arc::make_mut(&mut resolved.definition).packages.insert("alternate".into(), package);
+    resolved.footprints.insert("alternate".into(), Arc::new(alternate));
+    Arc::make_mut(&mut project.asset_payloads).insert(asset(BINARY_STEP), Arc::from(BINARY_STEP));
+    source.open_snapshot(snapshot);
+    let symbol = source.project().unwrap().symbols()[0].id();
+    let copied = source
+        .execute(crate::clipboard::COPY, &json!({"items":{"symbols":[symbol],"wires":[],"net_labels":[]},"expected_revision":source.revision()}))
+        .unwrap();
+    let mut envelope: Json = serde_json::from_str(copied["clipboard"].as_str().unwrap()).unwrap();
+    assert_eq!(envelope["format"], "pcbcraft-clipboard/16");
+    envelope["format"] = json!("pcbcraft-clipboard/1");
+    assert!(crate::clipboard::Fragment::from_text(&envelope.to_string()).is_err());
+    envelope["format"] = json!("pcbcraft-clipboard/16");
+    envelope["documents"][asset(BINARY_STEP)] = json!("duplicate");
+    assert!(crate::clipboard::Fragment::from_text(&envelope.to_string()).is_err());
+    let mut target = Session::default();
+    target.apply("project.new", &json!({"create_board":false})).unwrap();
+    apply(&mut target, crate::clipboard::PASTE, json!({"text":copied["clipboard"],"x_nm":0,"y_nm":0}));
+    let docs = encode_documents(target.snapshot().unwrap()).unwrap();
+    assert_eq!(docs.get(&asset(BINARY_STEP)).map(Vec::as_slice), Some(BINARY_STEP));
+}

@@ -37,9 +37,17 @@ nonempty pad-ID list. Native part instances open their package/requirements
 form so the selected package retains its definition-owned map; `pcb.assign_footprint`
 refuses another footprint or map for them, naming the selected package, and
 `part.set_selection` chooses another package variant. A refused map names the
-missing or unknown terminals and pads. `pcb.place_assigned_footprint` takes the board/component,
-`x_nm`, `y_nm` and revision, resolving solely from the project. Both use the same
-engine command catalog in GUI, live and headless MCP. `inspect_project` reports
+missing or unknown terminals and pads.
+
+`pcb.place_assigned_footprint` uses the project’s pinned assignment and takes
+the board, component, `x_nm`, `y_nm` and revision. Set `rotation` (0–359 whole
+degrees counterclockwise) and `side` (`front` or `back`) to place the part in
+its final orientation in one undo step. The defaults are 0 degrees and front.
+Single and group placements use the same short check as moves. If the new pads
+would connect two nets, the command names the nets and leaves the board unchanged.
+
+The GUI, live MCP and headless MCP share the
+engine command catalog. `inspect_project` reports
 `project.footprint_assignments` with `placed` status and a null `board` for
 schematic-only choices, and a compact `footprint_catalog` of
 available built-in/project-pinned revisions. Legacy physical placements report

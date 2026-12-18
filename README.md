@@ -91,24 +91,23 @@ in the browser.
 | Area | What works | Guide |
 | --- | --- | --- |
 | Schematics | Place parts from the Parts Catalog, draw and reshape orthogonal wires, buses and bus entries, mark unused pins, name nets with labels and power symbols, add text notes, lines and rectangles, use flat or hierarchical sheets and run an on-demand ERC report | [Editor guide](docs/editor-guide.md) |
-| PCB layout | Assign pinned footprints, review changes before applying them, draw a Board Outline, move, rotate and flip footprints, place tracks and through vias, route around fixed copper, [route differential pairs over MCP](docs/pcb/route-planning.md#differential-pairs), round track corners into arcs, draw copper zones with derived pours, add QR codes on silkscreen, import SVG or DXF artwork and outlines, highlight nets | [Layout guide](docs/pcb-layout-workflow.md) |
-| Checks | DRC for shorts, copper clearance, track width, via annular rings, unrouted connections, board edges and courtyard overlap | [Check the board](docs/pcb-layout-workflow.md#check-the-board) |
+| PCB layout | Assign pinned footprints, review changes before applying them, draw a Board Outline, move, rotate and flip footprints, place tracks and through vias, route around fixed copper, [route differential pairs over MCP](docs/pcb/route-planning.md#differential-pairs), round track corners into arcs, draw copper zones with derived pours, add QR codes on silkscreen, route a group of tracks side by side, [tune track and pair lengths over MCP](docs/pcb/length-tuning.md), import SVG or DXF artwork and outlines, highlight nets | [Layout guide](docs/pcb-layout-workflow.md) |
+| Checks | DRC for shorts, copper clearance, track width, via annular rings, unrouted connections, board edges and courtyard overlap, plus optional [hole spacing, solder mask sliver and parallel-run limits](docs/pcb/board-rules.md) | [Check the board](docs/pcb-layout-workflow.md#check-the-board) |
 | Simulation | A desktop Simulation workspace on the schematic: DC operating point, DC sweep, AC response and transient analyses, with probes on the drawn circuit and bundled source, diode and transistor models | [Simulation](docs/schematic/simulation.md) |
-| Outputs | Gerber X2 copper (including poured zones), mask, paste, silkscreen and outline layers; plated and non-plated Excellon drill files with straight slots; optional Gerber X3 assembly layers and an IPC-D-356A test netlist, all in one archive; Specctra DSN export for external autorouters; vector PDF assembly drawings; a BOM and placement CSV from **Analyze → Reports → BOM**, with assembly variants from **Analyze → Reports → Variants** | [Manufacturing](docs/capabilities/manufacturing.md) |
+| Outputs | Gerber X2 copper (including poured zones), mask, paste, silkscreen and outline layers; plated and non-plated Excellon drill files with straight slots; optional Gerber X3 assembly layers and an IPC-D-356A test netlist, all in one archive; Specctra DSN export for external autorouters; vector PDF assembly drawings; a [schematic PDF](docs/manufacturing/schematic-pdf.md) from **File → Export Schematic PDF…**; a BOM and placement CSV from **Analyze → Reports → BOM**, with assembly variants from **Analyze → Reports → Variants** | [Manufacturing](docs/capabilities/manufacturing.md) |
 | Views | Workspace tabs in the title bar, with panes in columns, rows or a grid, or several desktop windows on one project session | [Quickstart](docs/quickstart.md) |
-| 3D preview | Board substrate, pads, round through holes and selected copper layers in the desktop 3D render workspace | [3D preview](docs/pcb-layout-workflow.md#preview-the-board-in-3d) |
-| Libraries | Browse built-in, project-pinned and registered native libraries; author symbols and footprints, with plated and non-plated slots and separate pad mask and paste openings, and publish revisions on desktop | [Libraries](docs/capabilities/libraries.md) |
+| 3D preview | The board with its copper, pours, solder mask and silkscreen, and placed parts from their pinned STEP models, in the desktop 3D render workspace; GPU ray tracing; PNG snapshots from the CLI and headless MCP | [3D preview](docs/pcb-layout-workflow.md#preview-the-board-in-3d) |
+| Libraries | Browse built-in, project-pinned and registered native libraries; see a part's symbol, footprint and STEP model together and import STEP models; author symbols and footprints, with plated slots, non-plated holes and separate pad mask and paste openings (non-plated slots over MCP), and publish revisions on desktop | [Libraries](docs/capabilities/libraries.md) |
 | Projects | Git-friendly project folder or a shareable `.pc` archive; KiCad 6 to 10 schematic import, and desktop and CLI KiCad project import | [Projects](docs/capabilities/projects.md) |
 | AI tools | Desktop Assistant with an installed agent or model endpoint, a live MCP connection to the open editor, or a headless MCP session | [AI and MCP](docs/mcp.md) |
 
 **Not there yet**
 
 - Full ERC and DRC coverage, the remaining copper-zone output, advanced routing, and
-  assembled 3D models and STEP export remain in development.
+  STEP export of the assembled board remain in development.
 - The Outline Gerber carries the board outline only, not slot contours.
 - Specctra DSN export skips pads with curved edges outside the basic shapes, openings or several
   copper regions.
-- Schematic PDF output is an engine API only, with no export action in the editor or over MCP yet.
 - The current checks and exporters do not establish manufacturing readiness.
 
 The [capability inventory](docs/capabilities.md) separates available features from
