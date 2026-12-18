@@ -159,6 +159,73 @@ fn offline_restore_rejects_a_rival_that_also_conflicts_with_the_live_catalog() {
 }
 
 #[test]
+fn offline_restore_installs_a_dependent_beside_an_inadmissible_rival_of_its_live_provider() {
+    for broken in [false, true] {
+        check_provider_rival(true, broken);
+    }
+}
+
+#[test]
+fn offline_restore_installs_a_deferred_provider_and_dependent_beside_an_inadmissible_rival() {
+    check_provider_rival(false, true);
+}
+
+#[test]
+fn offline_restore_defers_a_dependent_of_a_tied_provider() {
+    check_provider_rival(false, false);
+}
+
+/// `bad` disputes only the symbol that `good` needs from `provider`, so it is not a rival of `good`.
+fn check_provider_rival(live: bool, broken: bool) {
+    let mut good = resistor_documents();
+    let symbol = good.remove("symbols/resistor.json").unwrap();
+    let provider = git(Documents::from([("library.json".into(), good["library.json"].clone()), ("symbols/resistor.json".into(), symbol.clone())]));
+    let mut record: Value = serde_json::from_str(&symbol).unwrap();
+    record["name"] = json!("Rival");
+    let mut bad = Documents::from([("library.json".into(), good["library.json"].clone()), ("symbols/resistor.json".into(), record.to_string())]);
+    if broken {
+        let mut part: Value = serde_json::from_str(&good["parts/resistor.json"]).unwrap();
+        part["id"] = json!("broken");
+        part["packages"]["0603"]["footprint"]["id"] = json!("missing");
+        bad.insert("parts/broken.json".into(), part.to_string());
+    }
+    let good = git(good);
+    let bad = git(bad);
+    assert!(!good.git_rivals()(&bad) && !bad.git_rivals()(&good));
+    assert!(provider.git_rivals()(&bad));
+    let reference = json!({"library":"parts-demo","definition":"resistor","definition_revision":1});
+
+    let mut session = Session::default();
+    let mut deferred = BTreeMap::from([("good".into(), good.clone()), ("bad".into(), bad)]);
+    if live {
+        session.install_library_source("provider", provider.clone()).unwrap();
+        let mut control = Session::default();
+        control.install_library_source("provider", provider).unwrap();
+        control.install_library_source("good", good).unwrap();
+    } else {
+        deferred.insert("provider".into(), provider);
+    }
+    let generation = session.libraries().generation();
+    let errors = session.restore_git_sources(&mut deferred);
+    if !live && !broken {
+        // The provider and its rival are both usable, so neither wins and the dependent waits.
+        assert_eq!(errors.len(), 3, "{errors:?}");
+        assert_eq!(deferred.len(), 3);
+        assert_eq!(session.libraries().generation(), generation);
+        assert!(session.execute("library.resolve_part", &reference).is_err());
+        return;
+    }
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors["bad"].contains("Conflicting") || (broken && errors["bad"].contains("Unavailable")), "{errors:?}");
+    assert_eq!(deferred.keys().collect::<Vec<_>>(), ["bad"]);
+    for id in ["good", "provider"] {
+        assert!(!session.libraries().source_items(id).is_empty(), "{id}");
+    }
+    assert!(session.libraries().source_items("bad").is_empty());
+    session.execute("library.resolve_part", &reference).unwrap();
+}
+
+#[test]
 fn offline_restore_rechecks_incompatible_fields_before_missing_footprints() {
     for library in ["parts-demo", "other-demo"] {
         let mut bad = resistor_documents();
