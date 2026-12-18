@@ -149,6 +149,75 @@ fn legacy_diagnostic_thresholds_do_not_require_a_feasible_routing_configuration(
     assert!(session.clearance_query_with_rules(target, &json!({"min_annular_ring_nm":5_000_000})).is_err());
 }
 
+/// Request-local drill and slot limits keep the saved ranges and order on a board without
+/// authored rules, through the resolver, the design check, clearance queries and the command,
+/// while the legacy copper thresholds beside them still skip the routing feasibility check.
+#[test]
+fn request_hole_limits_keep_saved_bounds_without_authored_rules() {
+    let mut session = routed_fixture();
+    let target = session.project().unwrap().board_target().unwrap();
+    assert!(session.project().unwrap().board_view(target).unwrap().authored_rules().is_none());
+    let before = session.snapshot().unwrap();
+    let limit = |pairs: &[(&str, i64)]| {
+        let mut params = json!({});
+        for (name, value) in pairs {
+            params[*name] = json!(value);
+        }
+        params
+    };
+    let mut refused = Vec::new();
+    for name in HOLE_DRILL_LIMIT_FIELDS {
+        let below = if name.starts_with("min_") { -1 } else { 0 };
+        refused.push(limit(&[(*name, below)]));
+        refused.push(limit(&[(*name, MAX_HOLE_DRILL_NM + 1)]));
+    }
+    for pair in HOLE_DRILL_LIMIT_FIELDS.chunks(2) {
+        let [min, max] = pair else { unreachable!() };
+        assert!(min.starts_with("min_") && max.starts_with("max_") && min[4..] == max[4..], "{min} {max}");
+        refused.push(limit(&[(*min, 600_000), (*max, 500_000)]));
+    }
+    assert_eq!(refused.len(), 20);
+    let view = session.project().unwrap().board_view(target).unwrap();
+    let Err(CommandError::InvalidParams(message)) = view.resolve_rules(&json!({"max_non_plated_drill_nm":0})) else { panic!() };
+    assert!(message.contains("Maximum non-plated hole drill"), "{message}");
+    let Err(CommandError::InvalidParams(message)) =
+        view.resolve_rules(&json!({"min_plated_slot_width_nm":600_000,"max_plated_slot_width_nm":500_000}))
+    else {
+        panic!()
+    };
+    assert!(message.contains("Maximum plated slot width must be at least"), "{message}");
+    for params in &refused {
+        assert!(view.resolve_rules(params).is_err(), "{params}");
+        assert!(session.clearance_query_with_rules(target, params).is_err(), "{params}");
+        assert!(session.check_design(params).is_err(), "{params}");
+    }
+    for mut params in refused {
+        params["board"] = json!(target.board);
+        assert!(session.execute(crate::CHECK_DESIGN, &params).is_err(), "{params}");
+    }
+
+    // Limits at their bounds, an equal pair, and a hole limit beside an infeasible legacy
+    // copper threshold resolve as given.
+    let view = session.project().unwrap().board_view(target).unwrap();
+    for name in HOLE_DRILL_LIMIT_FIELDS {
+        let lowest = if name.starts_with("min_") { 0 } else { 1 };
+        for n in [lowest, MAX_HOLE_DRILL_NM] {
+            let resolved = view.resolve_rules(&limit(&[(*name, n)])).unwrap();
+            let field = Field::ALL.into_iter().find(|field| field.as_str() == *name).unwrap();
+            assert_eq!(field.value(&resolved.values), n, "{name}");
+            assert_eq!(resolved.sources[*name], Source::Request);
+        }
+    }
+    let equal = view.resolve_rules(&limit(&[("min_non_plated_drill_nm", 500_000), ("max_non_plated_drill_nm", 500_000)])).unwrap();
+    assert_eq!((equal.values.min_non_plated_drill_nm, equal.values.max_non_plated_drill_nm), (500_000, 500_000));
+    let report = session
+        .check_design(&json!({"board":target.board,"min_annular_ring_nm":5_000_000,"min_plated_drill_nm":300_000,"max_plated_drill_nm":5_000_000}))
+        .unwrap();
+    assert_eq!(report["rules"]["min_annular_ring_nm"], 5_000_000);
+    assert_eq!(report["rules"]["max_plated_drill_nm"], 5_000_000);
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+}
+
 /// Direct query callers receive strict validation rather than a silently substituted default
 /// for a misspelled key, preference field or non-object payload.
 #[test]

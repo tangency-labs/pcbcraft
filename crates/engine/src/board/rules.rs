@@ -292,22 +292,36 @@ impl Values {
             ("Maximum via diameter", self.max_via_diameter_nm, track::MIN_VIA_DRILL_NM + 1, track::MAX_VIA_DIAMETER_NM),
             ("Minimum via drill", self.min_via_drill_nm, track::MIN_VIA_DRILL_NM, track::MAX_VIA_DIAMETER_NM - 1),
             ("Maximum via drill", self.max_via_drill_nm, track::MIN_VIA_DRILL_NM, track::MAX_VIA_DIAMETER_NM - 1),
-            ("Minimum plated pad drill", self.min_plated_drill_nm, 0, MAX_HOLE_DRILL_NM),
-            ("Maximum plated pad drill", self.max_plated_drill_nm, 1, MAX_HOLE_DRILL_NM),
-            ("Minimum plated slot width", self.min_plated_slot_width_nm, 0, MAX_HOLE_DRILL_NM),
-            ("Maximum plated slot width", self.max_plated_slot_width_nm, 1, MAX_HOLE_DRILL_NM),
-            ("Minimum non-plated hole drill", self.min_non_plated_drill_nm, 0, MAX_HOLE_DRILL_NM),
-            ("Maximum non-plated hole drill", self.max_non_plated_drill_nm, 1, MAX_HOLE_DRILL_NM),
-            ("Minimum non-plated slot width", self.min_non_plated_slot_width_nm, 0, MAX_HOLE_DRILL_NM),
-            ("Maximum non-plated slot width", self.max_non_plated_slot_width_nm, 1, MAX_HOLE_DRILL_NM),
         ] {
             length_in_range(field, value, min, max)?;
         }
+        self.validate_hole_limits()?;
         if self.max_via_diameter_nm < self.min_via_diameter_nm {
             return Err("Maximum via diameter must be at least the minimum via diameter.".into());
         }
         if self.max_via_drill_nm < self.min_via_drill_nm {
             return Err("Maximum via drill must be at least the minimum via drill.".into());
+        }
+        if self.min_via_drill_nm + (2 * self.min_annular_ring_nm).max(1) > self.max_via_diameter_nm {
+            return Err("Maximum via diameter must accommodate the minimum via drill plus twice the minimum annular ring.".into());
+        }
+        Ok(())
+    }
+
+    /// Reject an unsupported drill or slot limit, or a maximum below its minimum, for the four
+    /// hole kinds. These bounds hold for saved rules and for request-local overrides alike.
+    fn validate_hole_limits(&self) -> Result<(), String> {
+        for (field, value, min) in [
+            ("Minimum plated pad drill", self.min_plated_drill_nm, 0),
+            ("Maximum plated pad drill", self.max_plated_drill_nm, 1),
+            ("Minimum plated slot width", self.min_plated_slot_width_nm, 0),
+            ("Maximum plated slot width", self.max_plated_slot_width_nm, 1),
+            ("Minimum non-plated hole drill", self.min_non_plated_drill_nm, 0),
+            ("Maximum non-plated hole drill", self.max_non_plated_drill_nm, 1),
+            ("Minimum non-plated slot width", self.min_non_plated_slot_width_nm, 0),
+            ("Maximum non-plated slot width", self.max_non_plated_slot_width_nm, 1),
+        ] {
+            length_in_range(field, value, min, MAX_HOLE_DRILL_NM)?;
         }
         if self.max_plated_drill_nm < self.min_plated_drill_nm {
             return Err("Maximum plated pad drill must be at least the minimum plated pad drill.".into());
@@ -320,9 +334,6 @@ impl Values {
         }
         if self.max_non_plated_slot_width_nm < self.min_non_plated_slot_width_nm {
             return Err("Maximum non-plated slot width must be at least the minimum non-plated slot width.".into());
-        }
-        if self.min_via_drill_nm + (2 * self.min_annular_ring_nm).max(1) > self.max_via_diameter_nm {
-            return Err("Maximum via diameter must accommodate the minimum via drill plus twice the minimum annular ring.".into());
         }
         Ok(())
     }
@@ -673,7 +684,8 @@ impl<'a> BoardView<'a> {
 
     /// Diagnostic overrides replace built-ins on legacy boards; authored hard limits may only
     /// tighten. Legacy diagnostic thresholds retain coordinate-range validation without
-    /// requiring a feasible routing configuration. Only an object of recognized limit fields
+    /// requiring a feasible routing configuration. Drill and slot limits are always held to
+    /// their supported ranges, with each maximum at least its minimum. Only an object of recognized limit fields
     /// is accepted; saved intent and upcoming preferred dimensions never change. The hole and
     /// solder-mask minimums may enable a rule the board leaves unset; a saved one may only
     /// increase.
@@ -729,6 +741,11 @@ impl<'a> BoardView<'a> {
             }
         }
         effective.values = serde_json::from_value(value).map_err(|e| CommandError::InvalidParams(e.to_string()))?;
+        // Drill and slot limits keep their saved ranges and order even without authored rules;
+        // only the legacy via and copper thresholds skip the feasibility check below.
+        if HOLE_DRILL_LIMIT_FIELDS.iter().any(|name| params.get(*name).is_some()) {
+            effective.values.validate_hole_limits().map_err(CommandError::InvalidParams)?;
+        }
         if self.authored_rules().is_some() {
             effective.values.validate_limits().map_err(CommandError::InvalidParams)?;
         }

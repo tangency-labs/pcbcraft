@@ -1949,8 +1949,10 @@ fn a_eco_compat_exact_base_command_contracts() {
                 for field in ["offset", "after", "limit", "fingerprint", "hole_to_hole_nm", "hole_to_copper_nm", "min_mask_sliver_nm"] {
                     assert!(props.remove(field).is_some(), "{field}");
                 }
+                // Each request-local drill and slot limit has the saved limit's bounds.
+                let saved = &current["commands"][crate::board::rules::SET_RULES]["params"]["properties"];
                 for field in board::rules::HOLE_DRILL_LIMIT_FIELDS {
-                    assert!(props.remove(*field).is_some(), "{field}");
+                    assert_eq!(props.remove(*field).as_ref(), Some(&saved[*field]), "{field}");
                 }
             }
             crate::board::rules::SET_RULES => {

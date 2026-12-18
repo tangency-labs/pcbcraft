@@ -176,8 +176,10 @@ defaults, minimums may only increase and maximums may only decrease; contradicti
 are refused. A request may enable a hole or mask minimum the board leaves unset. Such an
 override does not change the saved values or routing preferences. Without authored
 defaults, diagnostic thresholds retain the earlier coordinate-range validation,
-even when no legal routing dimensions could satisfy them. Saved defaults still
-require feasible dimensions. Direct query overrides must be an object containing
+even when no legal routing dimensions could satisfy them. Request-local drill and
+slot limits are the exception: with or without authored defaults, each minimum must
+be 0 to 100 mm, each maximum 1 nm to 100 mm, and each maximum at least its minimum,
+as for `pcb.set_rules`. Saved defaults still require feasible dimensions. Direct query overrides must be an object containing
 recognized hard-limit fields; unknown keys are refused.
 The older explicit-clearance query API follows the same resolver.
 
