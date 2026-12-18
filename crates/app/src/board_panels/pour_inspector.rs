@@ -79,8 +79,10 @@ fn extract_outline_loop(drawing: &Drawing) -> Option<chrome::OutlineLoop> {
         }
         points.push(nm_point_to_mm(drawing.points[edge]));
     }
-    if !drawing.closed {
-        points.push(nm_point_to_mm(*drawing.points.last().unwrap()));
+    if !drawing.closed
+        && let Some(&last) = drawing.points.last()
+    {
+        points.push(nm_point_to_mm(last));
     }
     (points.len() >= 2).then_some(chrome::OutlineLoop { points, closed: drawing.closed })
 }
