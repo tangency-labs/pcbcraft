@@ -6014,7 +6014,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: board::preroute::PREROUTE_CHECK,
         title: "Pre-Route Check",
-        summary: "Report pre-route conditions (unreachable pads, missing board outline, off-grid pads when grid_nm is set) with severity counts, without editing or blocking routing.",
+        summary: "Report pre-route obstacles without editing the board. Check for local pad enclosures, missing outline and optional grid offsets. Counts cover all findings; at most 1000 are listed.",
         params: &[
             BOARD,
             Param {
@@ -6027,7 +6027,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 name: "grid_nm",
                 required: false,
                 summary: "Optional positive routing grid in nanometers for pad.off_grid checks",
-                kind: ParamKind::RuleLength,
+                kind: ParamKind::CopperGap,
             },
         ],
     },

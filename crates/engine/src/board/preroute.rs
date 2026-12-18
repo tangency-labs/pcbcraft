@@ -4,8 +4,6 @@
 //! (`board::geometry::Contour`), never reading class files directly. Checking never mutates the
 //! board, leaves undo untouched and never blocks routing commands.
 
-use std::collections::BTreeMap;
-
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -15,7 +13,12 @@ use super::{
     geometry::Contour,
     view::{BoardTarget, BoardView, CopperLayers},
 };
-use crate::{CommandError, Session, net_classes, schematic::Point};
+use crate::{
+    CommandError, Session,
+    schematic::{MAX_CENTER_NM, Point},
+};
+
+mod enclosure;
 
 #[cfg(test)]
 mod tests;
@@ -24,7 +27,10 @@ mod tests;
 pub const PREROUTE_CHECK: &str = "pcb.preroute_check";
 
 /// Checks in the pre-route catalogue that require unlanded rule-model extensions.
-pub const BLOCKED_CHECKS: &[&str] = &["net.width_exceeds_layer_max (per-layer maximum track width rules are not yet supported)"];
+pub const BLOCKED_CHECKS: &[&str] = &[
+    "net.width_exceeds_layer_max (per-layer maximum track width rules are not yet supported)",
+    "pad.unreachable checks local convex pad enclosures only; nonconvex or analytic lands, traces, vias and global pathfinding are not checked",
+];
 
 /// Finding severity reported by `pcb.preroute_check`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -83,6 +89,7 @@ pub struct PrerouteReport {
     pub revision: u64,
     pub counts: SeverityCounts,
     pub findings: Vec<Finding>,
+    pub truncated: bool,
     pub blocked_checks: Vec<String>,
 }
 
@@ -102,131 +109,52 @@ impl PrerouteReport {
 struct CheckedPad {
     object_id: String,
     center: Point,
-    contour: Contour,
-    bounds: [f64; 4],
-    layers: Vec<Uuid>,
+    lands: Vec<(Uuid, Contour)>,
     net: Option<String>,
+    membership: Option<usize>,
     width_nm: i64,
     clearance_nm: i64,
 }
 
-/// Test whether two layer lists share at least one copper layer.
-fn layers_overlap(left: &[Uuid], right: &[Uuid]) -> bool {
-    left.iter().any(|layer| right.contains(layer))
+const MAX_LISTED: usize = 1000;
+const MAX_LANDS: usize = 32_768;
+
+fn resolved_lands(pad: &super::view::PadView) -> Vec<(Uuid, Contour)> {
+    let Some(CopperLayers::Resolved { layers, .. }) = &pad.copper_layers else { return Vec::new() };
+    layers.iter().filter_map(|&layer| pad.copper_land_on(layer).map(|land| (layer, land.contour()))).collect()
 }
 
-/// Collect physical pads with their resolved contours and shared-resolver `(width_nm, clearance_nm)`.
 fn collect_checked_pads(view: BoardView<'_>) -> Result<Vec<CheckedPad>, CommandError> {
-    let project = view.project();
     let effective = view.effective_rules();
     let net_rules = NetRules::new(view, effective.clone())?;
-    let accepted = project.board.baseline.as_ref().map(|baseline| baseline.terminal_net_index());
-    let graph = accepted.is_none().then(|| project.electrical_connectivity());
-
-    let mut pad_memberships: BTreeMap<(String, String), usize> = BTreeMap::new();
-    for footprint in project.board.footprints() {
-        let fp_id = format!("footprint-{}", footprint.id);
-        for (pad_number, pin) in footprint.terminals_by_pad() {
-            let membership = if let Some(accepted) = &accepted {
-                accepted.get(&(footprint.component, pin)).copied()
-            } else {
-                project.component_terminal(footprint.component, pin).and_then(|terminal| graph.as_ref()?.net_index_for(terminal))
-            };
-            if let Some(member) = membership {
-                pad_memberships.insert((fp_id.clone(), pad_number.to_owned()), member);
-            }
-        }
-    }
-
     let mut pads = Vec::new();
+    let mut remaining = MAX_LANDS;
     for footprint in view.footprints() {
         for pad in footprint.pads {
-            // Unconfigured boards have no physical layer UUIDs to compare.
-            let Some(contour) = pad.copper_contour() else {
-                continue;
-            };
-            let Some(CopperLayers::Resolved { layers, .. }) = pad.copper_layers else {
-                continue;
-            };
-            if layers.is_empty() {
+            let lands = resolved_lands(&pad);
+            if lands.is_empty() {
                 continue;
             }
-            let applied = match (&net_rules, pad_memberships.get(&(footprint.id.clone(), pad.number.clone()))) {
-                (Some(resolver), Some(&member)) => resolver.resolve(project, &[member])?,
+            remaining = remaining
+                .checked_sub(lands.len())
+                .ok_or_else(|| CommandError::Unavailable(format!("pre-route check exceeds {MAX_LANDS} copper lands")))?;
+            let applied = match (&net_rules, pad.net_membership) {
+                (Some(resolver), Some(member)) => resolver.resolve(view.project(), &[member])?,
                 _ => None,
             };
-            let (width_nm, clearance_nm) = match applied {
-                Some(policy) => {
-                    let hard = policy.hard_values(effective.values);
-                    let width = policy.track_width(None).unwrap_or_else(|_| hard.min_track_width_nm.max(effective.values.preferred_track_width_nm));
-                    let clearance = policy.clearance_nm().unwrap_or(hard.clearance_nm);
-                    (width, clearance)
-                }
-                None => (effective.values.preferred_track_width_nm, effective.values.clearance_nm),
-            };
-            let bounds = contour.bounds();
+            let hard = applied.map_or(effective.values, |policy| policy.hard_values(effective.values));
             pads.push(CheckedPad {
                 object_id: format!("{}:{}", footprint.id, pad.number),
                 center: pad.center,
-                contour,
-                bounds,
-                layers,
+                lands,
                 net: pad.net,
-                width_nm,
-                clearance_nm,
+                membership: pad.net_membership,
+                width_nm: hard.min_track_width_nm.max(super::track::MIN_WIDTH_NM),
+                clearance_nm: hard.clearance_nm,
             });
         }
     }
     Ok(pads)
-}
-
-/// Check `pad.unreachable` using IPC-2221B Table 6-1 style spacing `gap >= width + 2 * clearance`.
-/// Same-net neighbouring pads never block each other.
-fn check_unreachable_pads(pads: &[CheckedPad], findings: &mut Vec<Finding>) {
-    for (i, pad) in pads.iter().enumerate() {
-        let mut worst: Option<(i64, i64, i64, &str)> = None;
-        for (j, other) in pads.iter().enumerate() {
-            if i == j || !layers_overlap(&pad.layers, &other.layers) {
-                continue;
-            }
-            if pad.net.is_some() && pad.net == other.net {
-                continue;
-            }
-            let pair_clearance = net_classes::pair_clearance(pad.clearance_nm, other.clearance_nm);
-            let required_nm = pad.width_nm.saturating_add(pair_clearance.saturating_mul(2));
-            let expand = required_nm as f64;
-            if pad.bounds[0] > other.bounds[2] + expand
-                || other.bounds[0] > pad.bounds[2] + expand
-                || pad.bounds[1] > other.bounds[3] + expand
-                || other.bounds[1] > pad.bounds[3] + expand
-            {
-                continue;
-            }
-            let gap_nm = pad.contour.gap(&other.contour).floor().max(0.0) as i64;
-            if gap_nm < required_nm {
-                let replace = worst.is_none_or(|(best_gap, _, _, _)| gap_nm < best_gap);
-                if replace {
-                    worst = Some((gap_nm, required_nm, pair_clearance, other.object_id.as_str()));
-                }
-            }
-        }
-        if let Some((measured_nm, required_nm, pair_clearance, blocker)) = worst {
-            findings.push(Finding {
-                rule_id: "pad.unreachable".to_owned(),
-                severity: Severity::Error,
-                object_ids: vec![pad.object_id.clone(), blocker.to_owned()],
-                net: pad.net.clone(),
-                measured_nm: Some(measured_nm),
-                required_nm: Some(required_nm),
-                width_nm: Some(pad.width_nm),
-                clearance_nm: Some(pair_clearance),
-                message: format!(
-                    "Pad {} needs {} nm (width {} nm + 2 x clearance {} nm) to escape past {}, but only {} nm is available.",
-                    pad.object_id, required_nm, pad.width_nm, pair_clearance, blocker, measured_nm
-                ),
-            });
-        }
-    }
 }
 
 /// Distance from `coord` to the nearest multiple of positive `grid_nm`.
@@ -257,8 +185,8 @@ fn check_off_grid_pads(pads: &[CheckedPad], grid_nm: i64, findings: &mut Vec<Fin
 
 /// Evaluate all enabled pre-route checks on a single immutable board view.
 pub fn evaluate_preroute(view: BoardView<'_>, revision: u64, grid_nm: Option<i64>) -> Result<PrerouteReport, CommandError> {
-    if grid_nm.is_some_and(|grid| grid <= 0) {
-        return Err(CommandError::InvalidParams("grid_nm must be a positive integer in nanometers".into()));
+    if grid_nm.is_some_and(|grid| !(1..=MAX_CENTER_NM).contains(&grid)) {
+        return Err(CommandError::InvalidParams(format!("grid_nm must be from 1 to {MAX_CENTER_NM} nanometers")));
     }
     let mut findings = Vec::new();
     let outline = view.outline_edges();
@@ -277,11 +205,15 @@ pub fn evaluate_preroute(view: BoardView<'_>, revision: u64, grid_nm: Option<i64
     }
 
     let pads = collect_checked_pads(view)?;
-    check_unreachable_pads(&pads, &mut findings);
+    enclosure::check(&pads, &mut findings)?;
     if let Some(grid) = grid_nm {
         check_off_grid_pads(&pads, grid, &mut findings);
     }
 
+    Ok(finish_report(view.target, revision, findings))
+}
+
+fn finish_report(board: BoardTarget, revision: u64, mut findings: Vec<Finding>) -> PrerouteReport {
     // Sort deterministically by severity, rule id, and object ids.
     findings.sort_by(|a, b| a.severity.cmp(&b.severity).then_with(|| a.rule_id.cmp(&b.rule_id)).then_with(|| a.object_ids.cmp(&b.object_ids)));
     let mut counts = SeverityCounts::default();
@@ -289,13 +221,15 @@ pub fn evaluate_preroute(view: BoardView<'_>, revision: u64, grid_nm: Option<i64
         counts.record(finding.severity);
     }
 
-    Ok(PrerouteReport {
-        board: view.target,
+    findings.truncate(MAX_LISTED);
+    PrerouteReport {
+        truncated: counts.total > findings.len(),
+        board,
         revision,
         counts,
         findings,
         blocked_checks: BLOCKED_CHECKS.iter().map(|entry| (*entry).to_owned()).collect(),
-    })
+    }
 }
 
 #[derive(Deserialize)]

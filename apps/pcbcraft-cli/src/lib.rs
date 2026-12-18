@@ -972,7 +972,7 @@ fn preroute_options(mut options: &[OsString]) -> Option<PrerouteOptions<'_>> {
             }
             (flag, [value, tail @ ..]) if flag == "--grid-nm" && grid_nm.is_none() => {
                 let parsed: i64 = value.to_str()?.trim().parse().ok()?;
-                if parsed <= 0 {
+                if !(1..=pcbcraft_engine::schematic::MAX_CENTER_NM).contains(&parsed) {
                     return None;
                 }
                 grid_nm = Some(parsed);
@@ -1561,6 +1561,15 @@ mod tests {
         assert_eq!(connect_options(&options(&["--wait", "30"]), false), Some((None, Some(30))));
         for flags in [["--token-file", "another.token"], ["--connection-file", "another.json"], ["--connect", "12345"]] {
             assert_eq!(connect_options(&options(&flags), false), None);
+        }
+    }
+
+    #[test]
+    fn preroute_grid_matches_command_limits() {
+        let max = pcbcraft_engine::schematic::MAX_CENTER_NM;
+        for grid in [-1, 0, 1, max, max + 1] {
+            let args = options(&["--project", "project", "--grid-nm", &grid.to_string()]);
+            assert_eq!(preroute_options(&args).is_some(), (1..=max).contains(&grid));
         }
     }
 
