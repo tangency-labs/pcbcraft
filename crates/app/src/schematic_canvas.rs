@@ -618,12 +618,13 @@ pub(crate) fn show(
         }
         if preview_selection || moving_items {
             preview_nc_symbols.extend(selected.symbols.iter().cloned());
-            preview_nc_attachments.extend(selected.no_connects.iter().cloned());
             let selected_wire_ends: std::collections::BTreeSet<_> =
                 project.wires().iter().filter(|w| selected.wires.contains(&w.id())).flat_map(|w| w.endpoints()).collect();
-            for (target, _, _) in project.wire_end_marks() {
-                if target.endpoint().is_some_and(|end| selected_wire_ends.contains(&end)) {
-                    preview_nc_attachments.insert(pcbcraft_engine::no_connect::Attachment::WireEnd(target));
+            for (target, at, _) in project.wire_end_marks() {
+                let selected_end = target.endpoint().is_some_and(|end| selected_wire_ends.contains(&end));
+                let attachment = pcbcraft_engine::no_connect::Attachment::WireEnd(target);
+                if selected_end || selected.no_connects.contains(&attachment) {
+                    preview_nc_attachments.insert((attachment, at.x_nm, at.y_nm));
                 }
             }
         }
@@ -644,7 +645,7 @@ pub(crate) fn show(
             };
             for (target, at) in project.no_connect_appearances() {
                 if !base_marks.get(&target).is_some_and(|points| points.contains(&at)) {
-                    preview_nc_attachments.insert(target);
+                    preview_nc_attachments.insert((target, at.x_nm, at.y_nm));
                 }
             }
         }
@@ -1988,7 +1989,7 @@ fn paint_symbol_with_state(
     let fill = Tokens::drawing().symbol_body;
     let ordered = || graphics.iter().filter(is_background).chain(graphics.iter().filter(|shape| !is_background(shape)));
     let fills = pcbcraft_engine::library_graphics::LetteringFills::new(ordered().filter_map(|shape| match shape {
-        Shape::Graphic(graphic) => Some(graphic),
+        Shape::Graphic(graphic) if !hatched => Some(graphic),
         _ => None,
     }));
     let paint_lettering = |shape: &Shape| {
@@ -1999,13 +2000,14 @@ fn paint_symbol_with_state(
                 if step >= theme::SCHEMATIC_MIN_GRID_SPACING {
                     let text = graphic.in_pose(turns, mirrored);
                     crate::definition_graphics::paint_lettering(painter, &fills, *at, project, color, background, |painter, ink| {
-                        crate::definition_graphics::paint(
+                        crate::definition_graphics::paint_with_state(
                             painter,
                             &text,
                             |p| center + vec2(p.x_nm as f32, p.y_nm as f32) * (step / GRID),
                             step / GRID,
                             ink,
                             fill,
+                            preview_state,
                         );
                     });
                 }
@@ -2014,7 +2016,17 @@ fn paint_symbol_with_state(
             Shape::Text(at, text, align) => {
                 if let Some(font) = drawing_text_font(step) {
                     crate::definition_graphics::paint_lettering(painter, &fills, *at, project, color, background, |painter, ink| {
-                        pcbcraft_chrome::canvas_text::paint(painter, xy(at), text_anchor(*align, turns, mirrored), text.clone(), font.clone(), ink);
+                        let bounds = pcbcraft_chrome::canvas_text::paint(
+                            painter,
+                            xy(at),
+                            text_anchor(*align, turns, mirrored),
+                            text.clone(),
+                            font.clone(),
+                            ink,
+                        );
+                        if hatched {
+                            preview_style::hatched_rect(painter, bounds.expand(3.), ink, false);
+                        }
                     });
                 }
                 true

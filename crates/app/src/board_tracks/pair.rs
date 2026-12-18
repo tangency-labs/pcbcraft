@@ -1369,16 +1369,14 @@ fn settle_click(state: &mut State, board: Uuid, out: &mut Interaction) {
         out.error = Some(reason.to_owned());
         return;
     }
-    if state.preparation.ready_report().is_none() {
-        return;
-    }
+    let Some(report) = state.preparation.ready_report() else { return };
     pair.pending = None;
     let (points, steps) = centerline(draft, &target, style);
     if points.len() > MAX_CENTERLINE_POINTS {
         out.error = Some(format!("A pair route has at most {MAX_CENTERLINE_POINTS} centerline points. Finish it here and continue with another."));
         return;
     }
-    pair.fixed_ink = pair.shown.clone().filter(|shown| shown.params == request);
+    pair.fixed_ink = Shown::from_report(request, &report["route_pair"]);
     pair.refresh_fixed = false;
     draft.points = draft.points.first().copied().into_iter().chain(points).collect();
     // The checked steps count from the join; the draft's count from the start pads' midpoint.
@@ -1413,9 +1411,9 @@ fn settle_via(state: &mut State, board: Uuid, out: &mut Interaction) {
     if let Some(reason) = state.preparation.refusal() {
         pair.pending_via = None;
         out.error = Some(reason.to_owned());
-    } else if state.preparation.ready_report().is_some() {
+    } else if let Some(report) = state.preparation.ready_report() {
         out.switch_layer = Some(proposed.current_layer().to_owned());
-        pair.fixed_ink = pair.shown.clone().filter(|shown| shown.params == request);
+        pair.fixed_ink = Shown::from_report(request, &report["route_pair"]);
         pair.refresh_fixed = false;
         pair.draft = pair.pending_via.take();
         pair.target = None;

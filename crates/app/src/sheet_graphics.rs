@@ -191,7 +191,8 @@ fn stroke_hatched(painter: &egui::Painter, camera: &Camera, rect: Rect, graphic:
         Shape::Rectangle { start, end } => {
             let bounds = Rect::from_two_pos(camera.screen(*start, rect), camera.screen(*end, rect));
             if bounds.is_positive() {
-                pcbcraft_chrome::preview_style::hatched_rect(painter, bounds, ink, false);
+                let corners = [bounds.left_top(), bounds.right_top(), bounds.right_bottom(), bounds.left_bottom()];
+                pcbcraft_chrome::preview_style::hatched_polygon_with_stroke(painter, &corners, &[], None, egui::Stroke::new(width, ink));
             } else {
                 let points: Vec<Pos2> = graphic.shape.outline().into_iter().map(|p| camera.screen(p, rect)).collect();
                 pcbcraft_chrome::preview_style::hatched_polyline(painter, &points, false, width, ink);

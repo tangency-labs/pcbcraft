@@ -953,6 +953,7 @@ impl Document {
         // Objects the preview replaces, fixed while the drag tool is still active: the release
         // below returns the tool to Select, but this frame still paints the pre-commit snapshot.
         let mut replaced = std::collections::BTreeSet::new();
+        let mut replacement_committed = false;
         let mut resizing = None;
         // Pins a rectangle resize moves along with a side, painted in their own slots.
         let mut moved_pins = BTreeMap::new();
@@ -1242,6 +1243,8 @@ impl Document {
                     }
                     self.error = Some(error);
                     self.tool = Tool::Select;
+                } else {
+                    replacement_committed = (!replaced.is_empty() || path_preview.is_some()) && self.session.revision() != revision;
                 }
             }
         } else if response.drag_stopped()
@@ -1262,7 +1265,7 @@ impl Document {
         // and paint above committed fills, before any lettering.
         let resized_in_place = resizing.filter(|_| preview.len() == 1);
         let is_courtyard = pcbcraft_engine::authoring::courtyard::is_courtyard_primitive;
-        let commit_state = pcbcraft_chrome::preview_style::PreviewState::commit(hatch_unconfirmed_previews);
+        let commit_state = pcbcraft_chrome::preview_style::PreviewState::commit(hatch_unconfirmed_previews && !replacement_committed);
         let shown: Vec<_> = item
             .objects
             .iter()
@@ -1735,8 +1738,8 @@ fn paint_shown_primitives(
     area: Rect,
     footprint: bool,
 ) {
-    let fills = LetteringFills::new(shown.iter().filter_map(|(_, primitive, _, _)| match primitive {
-        Primitive::Graphic { graphic } => Some(graphic),
+    let fills = LetteringFills::new(shown.iter().filter_map(|(_, primitive, _, state)| match primitive {
+        Primitive::Graphic { graphic } if *state == pcbcraft_chrome::preview_style::PreviewState::Solid => Some(graphic),
         _ => None,
     }));
     let courtyard = pcbcraft_engine::authoring::courtyard::is_courtyard_primitive;

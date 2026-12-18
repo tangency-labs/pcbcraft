@@ -967,14 +967,12 @@ fn settle_click(state: &mut State, board: Uuid, out: &mut Interaction) {
         state.bundle.pending = None;
         return;
     }
-    if state.preparation.ready_report().is_none() {
-        return;
-    }
+    let Some(report) = state.preparation.ready_report() else { return };
     state.bundle.pending = None;
     let Some(draft) = &mut state.bundle.draft else { return };
     let Some((points, steps)) = course(draft, &target, style).filter(|(points, _)| points.len() > 1) else { return };
     out.advanced = draft.points != points || draft.steps != steps;
-    state.bundle.fixed_ink = state.bundle.shown.clone().filter(|shown| shown.params == request);
+    state.bundle.fixed_ink = Shown::from_report(request, &report["route_bundle"]);
     state.bundle.refresh_fixed = false;
     (draft.points, draft.steps) = (points, steps);
     if finish {

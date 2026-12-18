@@ -10,6 +10,7 @@ use pcbcraft_engine::{
 /// storing theme-dependent ink in the definition. Open paths and text remain unfilled.
 /// Fine lettering uses one antialiased path per pen stroke. At larger scales the
 /// individual round caps and joins are large enough to resolve.
+#[cfg(test)]
 pub(super) fn paint(p: &Painter, graphic: &Graphic, at: impl Fn(Point) -> Pos2, scale: f32, ink: Color32, background: Color32) {
     paint_with_state(p, graphic, at, scale, ink, background, PreviewState::Solid);
 }
@@ -45,10 +46,10 @@ pub(super) fn paint_with_state(
             if hatched {
                 match graphic.fill {
                     Fill::None => preview_style::hatched_polyline(p, &points, true, stroke.width, ink),
-                    Fill::Solid => preview_style::hatched_polygon(p, &points, &[], None, ink),
+                    Fill::Solid => preview_style::hatched_polygon_with_stroke(p, &points, &[], None, stroke),
                     Fill::Background => {
                         p.add(egui::Shape::convex_polygon(points.clone(), background.gamma_multiply(0.5), Stroke::NONE));
-                        preview_style::hatched_polygon(p, &points, &[], None, ink);
+                        preview_style::hatched_polygon_with_stroke(p, &points, &[], None, stroke);
                     }
                 }
             } else {
@@ -129,6 +130,28 @@ mod tests {
         library_graphics::{Fill, Geometry},
         schematic::TextAlign,
     };
+    #[test]
+    fn filled_preview_preserves_projected_stroke() {
+        let ctx = egui::Context::default();
+        let p = |x_nm, y_nm| Point { x_nm, y_nm };
+        for fill in [Fill::Solid, Fill::Background] {
+            let graphic =
+                Graphic { geometry: Geometry::Polyline { points: vec![p(10, 10), p(90, 10), p(90, 90)], closed: true }, stroke_nm: 8, fill };
+            let output = ctx.run_ui(Default::default(), |ui| {
+                paint_with_state(
+                    ui.painter(),
+                    &graphic,
+                    |point| Pos2::new(point.x_nm as f32, point.y_nm as f32),
+                    1.,
+                    Color32::WHITE,
+                    Color32::BLACK,
+                    PreviewState::CommitHatched,
+                );
+            });
+            assert!(output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Path(path) if path.closed && path.stroke.width == 8.)));
+        }
+    }
+
     #[test]
     fn a_filled_outline_joins_the_first_corner() {
         let point = |x_nm, y_nm| Point { x_nm, y_nm };

@@ -1122,6 +1122,13 @@ fn split_fixed_prefix(fixed: &[Point], path: &[Point]) -> (Vec<Point>, Vec<Point
         let a = path[matched - 1];
         let b = path[matched];
         let mid = fixed[matched];
+        // Healing can shorten the last fixed leg rather than extend it.
+        if (a.x_nm == mid.x_nm || a.y_nm == mid.y_nm)
+            && (a.x_nm.min(mid.x_nm)..=a.x_nm.max(mid.x_nm)).contains(&b.x_nm)
+            && (a.y_nm.min(mid.y_nm)..=a.y_nm.max(mid.y_nm)).contains(&b.y_nm)
+        {
+            return (path[..=matched].to_vec(), path[matched..].to_vec());
+        }
         let on_h = a.y_nm == b.y_nm && mid.y_nm == a.y_nm && ((a.x_nm < mid.x_nm && mid.x_nm < b.x_nm) || (b.x_nm < mid.x_nm && mid.x_nm < a.x_nm));
         let on_v = a.x_nm == b.x_nm && mid.x_nm == a.x_nm && ((a.y_nm < mid.y_nm && mid.y_nm < b.y_nm) || (b.y_nm < mid.y_nm && mid.y_nm < a.y_nm));
         if on_h || on_v {
@@ -1134,4 +1141,12 @@ fn split_fixed_prefix(fixed: &[Point], path: &[Point]) -> (Vec<Point>, Vec<Point
         }
     }
     if matched >= 2 { (path[..matched].to_vec(), path[matched - 1..].to_vec()) } else { (Vec::new(), path.to_vec()) }
+}
+
+#[test]
+fn healed_retrace_keeps_the_remaining_wire_solid() {
+    let p = |y_nm| Point { x_nm: 0, y_nm };
+    let fixed = [p(0), p(10)];
+    assert_eq!(split_fixed_prefix(&fixed, &[p(0), p(3)]), (vec![p(0), p(3)], vec![p(3)]));
+    assert_eq!(split_fixed_prefix(&fixed, &[p(0), p(13)]), (fixed.to_vec(), vec![p(10), p(13)]));
 }

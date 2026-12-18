@@ -20,7 +20,7 @@ pub(super) struct Overlay<'a> {
     pub preview_hierarchy: &'a BTreeSet<(crate::hierarchy::Kind, u64)>,
     pub preview_wires: &'a BTreeSet<String>,
     pub preview_nc_symbols: &'a BTreeSet<String>,
-    pub preview_nc_attachments: &'a BTreeSet<pcbcraft_engine::no_connect::Attachment>,
+    pub preview_nc_attachments: &'a BTreeSet<(pcbcraft_engine::no_connect::Attachment, i64, i64)>,
     pub selected: &'a Selection,
     pub highlighted: &'a Selection,
     /// Wires drawn as selected and highlighted, which a wire tool clears.

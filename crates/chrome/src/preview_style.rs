@@ -363,42 +363,34 @@ pub fn hatched_polyline(p: &Painter, points: &[Pos2], closed: bool, width: f32, 
         hatched_circle(p, points[0], (width * 0.5).max(2.0), 0.0, color, None);
         return;
     }
-    let clip = p.clip_rect();
-    let width = width.max(1.0);
-    let seg_count = if closed && points.len() > 2 { points.len() } else { points.len() - 1 };
-    let expand = if width < THIN_LINE_THRESHOLD { THIN_TICK_HALF_LEN + width } else { width * 0.5 + 2.0 };
-    let visible_clip = clip.expand(expand);
-    let mut visible_segments = Vec::new();
-    let mut total_visible_len = 0.0_f32;
-    for i in 0..seg_count {
-        let a = points[i];
-        let b = points[(i + 1) % points.len()];
-        if let Some(clipped) = clip_segment_to_rect(a, b, visible_clip) {
-            total_visible_len += clipped[0].distance(clipped[1]);
-            visible_segments.push(([a, b], clipped, total_visible_len));
+    if width >= THIN_LINE_THRESHOLD {
+        if points.len() == 2 {
+            hatched_segment(p, [points[0], points[1]], width, color);
+        } else {
+            let mut path = points.to_vec();
+            if closed && path.first() != path.last() {
+                path.push(points[0]);
+            }
+            paint_stroke_paths(p, &[path], width, color, true);
         }
-    }
-    if visible_segments.is_empty() {
         return;
     }
-    if total_visible_len <= f32::EPSILON {
-        hatched_segment(p, visible_segments[0].0, width, color);
-    } else if width < THIN_LINE_THRESHOLD {
-        let line_stroke = Stroke::new(width.max(1.25), color.gamma_multiply(0.8));
-        for &(_, clipped, _) in &visible_segments {
-            p.line_segment(clipped, line_stroke);
+    let width = width.max(1.0);
+    let visible_clip = p.clip_rect().expand(THIN_TICK_HALF_LEN + width);
+    let seg_count = if closed && points.len() > 2 { points.len() } else { points.len() - 1 };
+    let visible: Vec<_> = (0..seg_count).filter_map(|i| clip_segment_to_rect(points[i], points[(i + 1) % points.len()], visible_clip)).collect();
+    let total = visible.iter().map(|[a, b]| a.distance(*b)).sum::<f32>();
+    if total <= f32::EPSILON {
+        if let Some(&ends) = visible.first() {
+            hatched_segment(p, ends, width, color);
         }
-        paint_path_ticks(p, visible_segments.into_iter().map(|(_, clipped, _)| clipped), total_visible_len, color);
-    } else {
-        // Round cumulative boundaries rather than rounding each leg up. Short samples can
-        // receive zero stripes without taking the budget from the rest of the path.
-        let mut allocated = 0;
-        for (ends, _, distance) in visible_segments {
-            let through = (distance / total_visible_len * MAX_HATCH_STROKES_PER_PRIMITIVE as f32).round() as usize;
-            hatched_segment_with_budget(p, ends, width, color, through - allocated);
-            allocated = through;
-        }
+        return;
     }
+    let line_stroke = Stroke::new(width.max(1.25), color.gamma_multiply(0.8));
+    for &clipped in &visible {
+        p.line_segment(clipped, line_stroke);
+    }
+    paint_path_ticks(p, visible, total, color);
 }
 
 /// Space ticks by visible distance, carrying the next tick across sample boundaries.
@@ -434,6 +426,10 @@ fn paint_path_ticks(p: &Painter, segments: impl IntoIterator<Item = [Pos2; 2]>, 
 /// cross-ticks spaced evenly along the whole path. Returns the hatch strokes emitted, at most
 /// [`MAX_HATCH_STROKES_PER_PRIMITIVE`] over all `paths`; paths outside the clip emit none.
 pub fn hatched_stroke_paths(p: &Painter, paths: &[Vec<Pos2>], width: f32, color: Color32) -> usize {
+    paint_stroke_paths(p, paths, width, color, false)
+}
+
+fn paint_stroke_paths(p: &Painter, paths: &[Vec<Pos2>], width: f32, color: Color32, transverse: bool) -> usize {
     let clip = p.clip_rect();
     if !clip.is_positive() {
         return 0;
@@ -481,16 +477,17 @@ pub fn hatched_stroke_paths(p: &Painter, paths: &[Vec<Pos2>], width: f32, color:
     let mut allocated = 0;
     let mut emitted = 0;
     for (path, distance) in paths.iter().zip(distances) {
-        let outline = stroke_band_outline(path, r);
+        let closed = path.len() > 3 && path.first() == path.last();
+        let outline = stroke_band_outline(path, r, closed);
         let mut mesh = Mesh::default();
         for &point in &outline {
             mesh.colored_vertex(point, fill);
         }
         // The band is a strip of quads between its two offset sides, closed by two cap fans.
         let n = path.len();
-        let caps = CAP_STEPS as u32 - 1;
+        let caps = if closed { 0 } else { CAP_STEPS as u32 - 1 };
         let right = |i: usize| i as u32;
-        let left = |i: usize| (n + CAP_STEPS - 1 + (n - 1 - i)) as u32;
+        let left = |i: usize| (n + caps as usize + (n - 1 - i)) as u32;
         for i in 0..n - 1 {
             mesh.add_triangle(right(i), right(i + 1), left(i + 1));
             mesh.add_triangle(right(i), left(i + 1), left(i));
@@ -505,17 +502,43 @@ pub fn hatched_stroke_paths(p: &Painter, paths: &[Vec<Pos2>], width: f32, color:
                 mesh.add_triangle(hub, pair[0], pair[1]);
             }
         };
-        fan(path[n - 1], right(n - 1), end_cap, left(n - 1));
-        fan(path[0], left(0), start_cap, right(0));
+        if !closed {
+            fan(path[n - 1], right(n - 1), end_cap, left(n - 1));
+            fan(path[0], left(0), start_cap, right(0));
+        }
         p.add(Shape::mesh(mesh));
+        let (outer, holes) = if closed {
+            let (a, b) = (&outline[..n - 1], &outline[n..2 * n - 1]);
+            if Rect::from_points(a).area() >= Rect::from_points(b).area() { (a, vec![b.to_vec()]) } else { (b, vec![a.to_vec()]) }
+        } else {
+            (outline.as_slice(), Vec::new())
+        };
         if total > 0.0 {
             let through = (distance / total * MAX_HATCH_STROKES_PER_PRIMITIVE as f32).round() as usize;
-            emitted += polygon_hatches_with_budget(&outline, &[], clip, through - allocated, |seg| {
+            let stripe = |seg| {
                 p.line_segment(seg, hatch_stroke);
-            });
+            };
+            if transverse && !closed {
+                // Keep diagonal track stripes transverse without painting a capsule at every join.
+                let mut along = 0.;
+                let mut previous = 0;
+                let legs = || path.windows(2).filter_map(|w| clip_segment_to_rect(w[0], w[1], clip.expand(r)));
+                let length: f32 = legs().map(|[a, b]| a.distance(b)).sum();
+                for [a, b] in legs() {
+                    along += a.distance(b);
+                    let next = (along / length * (through - allocated) as f32).round() as usize;
+                    emitted += segment_hatch_strokes(a, b, width, clip, next - previous, stripe);
+                    previous = next;
+                }
+            } else {
+                emitted += polygon_hatches_with_budget(outer, &holes, clip, through - allocated, stripe);
+            }
             allocated = through;
         }
-        p.add(Shape::closed_line(outline, outline_stroke));
+        p.add(Shape::closed_line(outer.to_vec(), outline_stroke));
+        for hole in holes {
+            p.add(Shape::closed_line(hole, outline_stroke));
+        }
     }
     emitted
 }
@@ -526,12 +549,14 @@ const CAP_STEPS: usize = 8;
 /// The closed outline of a round-capped band of half-width `r` around an open centerline of at
 /// least two distinct points: the right side forward, the end cap, the left side backward and the
 /// start cap (`2 * points.len() + 2 * (CAP_STEPS - 1)` points).
-fn stroke_band_outline(points: &[Pos2], r: f32) -> Vec<Pos2> {
+/// For a loop the endpoint repeats, both end normals match and both cap fans are omitted.
+fn stroke_band_outline(points: &[Pos2], r: f32, closed: bool) -> Vec<Pos2> {
     let n = points.len();
     let direction = |i: usize| (points[i + 1] - points[i]).normalized();
     let normals: Vec<Vec2> = (0..n)
         .map(|i| {
             let tangent = match i {
+                i if closed && (i == 0 || i == n - 1) => (direction(n - 2) + direction(0)).normalized(),
                 0 => direction(0),
                 i if i == n - 1 => direction(n - 2),
                 i => {
@@ -551,9 +576,13 @@ fn stroke_band_outline(points: &[Pos2], r: f32) -> Vec<Pos2> {
             outline.push(center + Vec2::angled(angle) * r);
         }
     };
-    cap(&mut outline, points[n - 1], direction(n - 2));
+    if !closed {
+        cap(&mut outline, points[n - 1], direction(n - 2));
+    }
     outline.extend((0..n).rev().map(|i| points[i] + normals[i] * r));
-    cap(&mut outline, points[0], -direction(0));
+    if !closed {
+        cap(&mut outline, points[0], -direction(0));
+    }
     outline
 }
 
@@ -792,7 +821,9 @@ fn boundary_hatches(
         for pair in intersections.as_chunks::<2>().0 {
             let a = pos2(pair[0], diagonal - pair[0]);
             let b = pos2(pair[1], diagonal - pair[1]);
-            if let Some(clipped) = clip_segment_to_rect(a, b, clip) {
+            if let Some(clipped) = clip_segment_to_rect(a, b, clip)
+                && clipped[0] != clipped[1]
+            {
                 visit(clipped);
                 total += 1;
             }
@@ -807,6 +838,16 @@ fn boundary_hatches(
         if total == 0 {
             let center = bounds.center();
             total = scan(center.x + center.y, visit);
+            // The box center can lie on a diagonal edge. Cross a visible nonparallel
+            // boundary instead; scan verifies a positive-length interior interval.
+            if total == 0
+                && let Some(d) = edges.clone().filter_map(|(a, b)| clip_segment_to_rect(a, b, clip)).find_map(|[a, b]| {
+                    let (lo, hi) = (a.x + a.y, b.x + b.y);
+                    (lo != hi).then_some((lo + hi) * 0.5)
+                })
+            {
+                total = scan(d, visit);
+            }
         }
         total
     };
@@ -860,11 +901,17 @@ pub fn hatched_convex_polygon(p: &Painter, points: &[Pos2], color: Color32) {
 /// triangulation for concave fill). When `triangles` is `None`, only the clipped diagonal hatch
 /// lines and crisp perimeter outline are drawn (safe for arbitrary concave polygons).
 pub fn hatched_polygon(p: &Painter, points: &[Pos2], holes: &[Vec<Pos2>], triangles: Option<&[[u32; 3]]>, color: Color32) {
+    hatched_polygon_with_stroke(p, points, holes, triangles, Stroke::new(HATCH_OUTLINE_WIDTH, color));
+}
+
+/// Hatch the interior once while keeping the projected perimeter stroke.
+pub fn hatched_polygon_with_stroke(p: &Painter, points: &[Pos2], holes: &[Vec<Pos2>], triangles: Option<&[[u32; 3]]>, outline: Stroke) {
+    let color = outline.color;
     if points.len() < 3 {
         return;
     }
     let clip = p.clip_rect();
-    if !Rect::from_points(points).intersects(clip.expand(2.0)) {
+    if !Rect::from_points(points).intersects(clip.expand(2.0 + outline.width * 0.5)) {
         return;
     }
     if let Some(triangles) = triangles
@@ -882,7 +929,6 @@ pub fn hatched_polygon(p: &Painter, points: &[Pos2], holes: &[Vec<Pos2>], triang
     polygon_hatch_strokes(points, holes, clip, |seg| {
         p.line_segment(seg, hatch_stroke);
     });
-    let outline = Stroke::new(HATCH_OUTLINE_WIDTH, color);
     p.add(Shape::closed_line(points.to_vec(), outline));
     for hole in holes {
         if hole.len() >= 3 {
@@ -1053,6 +1099,32 @@ mod tests {
         }
         assert_eq!(ends, [[true; 2]; 2]);
         assert!(count <= MAX_HATCH_STROKES_PER_PRIMITIVE);
+    }
+
+    #[test]
+    fn fallback_crosses_a_triangle_whose_box_center_is_on_the_hypotenuse() {
+        let points = [pos2(0.5, 0.5), pos2(2.5, 0.5), pos2(0.5, 2.5)];
+        let mut strokes = Vec::new();
+        polygon_hatch_strokes(&points, &[], Rect::from_points(&points), |s| strokes.push(s));
+        assert_eq!(strokes.len(), 1);
+        let [a, b] = strokes[0];
+        let mid = a.lerp(b, 0.5);
+        assert!(a != b && mid.x > 0.5 && mid.y > 0.5 && mid.x + mid.y < 3.0);
+    }
+
+    #[test]
+    fn wide_polyline_has_one_strip_and_only_exterior_outlines() {
+        let ctx = egui::Context::default();
+        let points = [pos2(20., 50.), pos2(50., 50.), pos2(80., 50.), pos2(80., 80.), pos2(20., 80.)];
+        for closed in [false, true] {
+            let output = ctx.run_ui(Default::default(), |ui| {
+                hatched_polyline(ui.painter(), if closed { &points } else { &points[..3] }, closed, 10., Color32::WHITE);
+            });
+            let count = |test: fn(&Shape) -> bool| output.shapes.iter().filter(|s| test(&s.shape)).count();
+            assert_eq!(count(|s| matches!(s, Shape::Mesh(_))), 1);
+            assert_eq!(count(|s| matches!(s, Shape::Path(path) if path.closed)), if closed { 2 } else { 1 });
+            assert!((1..=MAX_HATCH_STROKES_PER_PRIMITIVE).contains(&count(|s| matches!(s, Shape::LineSegment { .. }))));
+        }
     }
 
     #[test]

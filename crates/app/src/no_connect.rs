@@ -249,7 +249,7 @@ pub(super) fn paint(
     highlighted: &Selection,
     hatch_unconfirmed_previews: bool,
     preview_symbols: &std::collections::BTreeSet<String>,
-    preview_attachments: &std::collections::BTreeSet<Attachment>,
+    preview_attachments: &std::collections::BTreeSet<(Attachment, i64, i64)>,
     mut painted: impl FnMut(Mark<'_>),
 ) {
     for symbol in project.symbols() {
@@ -263,7 +263,8 @@ pub(super) fn paint(
             let connected = project.connectivity().net_index_for(terminal).is_some();
             let incompatible = symbol.unit_definition().pins().get(index).is_some_and(|pin| project.effective_pin(part, pin).1 != *expected);
             let target = Attachment::Pin(pcbcraft_engine::no_connect::Target { part: symbol.component_id(), terminal: terminal.number().into() });
-            let hatched = hatch_unconfirmed_previews && (preview_symbols.contains(&symbol.id()) || preview_attachments.contains(&target));
+            let hatched = hatch_unconfirmed_previews
+                && (preview_symbols.contains(&symbol.id()) || preview_attachments.contains(&(target.clone(), at.x_nm, at.y_nm)));
             cross(
                 painter,
                 center,
@@ -285,7 +286,7 @@ pub(super) fn paint(
             continue;
         }
         let attachment = Attachment::WireEnd(target.clone());
-        let hatched = hatch_unconfirmed_previews && preview_attachments.contains(&attachment);
+        let hatched = hatch_unconfirmed_previews && preview_attachments.contains(&(attachment.clone(), at.x_nm, at.y_nm));
         cross(painter, center, camera.unit_step(), if conflict { Tokens::drawing().error } else { Tokens::drawing().schematic_no_connect }, hatched);
         if selected.no_connects.contains(&attachment) {
             selection_outline(painter, center, camera.unit_step(), Tokens::drawing().accent);
