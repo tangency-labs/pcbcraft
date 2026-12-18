@@ -1562,7 +1562,7 @@ impl Catalog {
     // Compare individual consumers so a pre-existing broken reference cannot block repairs.
     fn check_git_consumers(&self, replaced: &str, candidate: &Self) -> Result<(), CommandError> {
         for (id, peer) in &self.sources {
-            if id == replaced || peer.git.is_none() {
+            if id == replaced || !self.source_available(id) {
                 continue;
             }
             for item in &peer.items {

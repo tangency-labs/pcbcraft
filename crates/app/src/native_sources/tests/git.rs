@@ -280,6 +280,15 @@ fn moved_git_records_keep_their_identity_across_folders_and_restart() {
 
 #[test]
 fn offline_restore_resolves_mutually_dependent_registrations() {
+    check_provider_refresh(false);
+}
+
+#[test]
+fn git_refresh_preserves_folder_consumers_live_and_offline() {
+    check_provider_refresh(true);
+}
+
+fn check_provider_refresh(folder_consumer: bool) {
     let root = tempfile::tempdir().unwrap();
     let remote = root.path().join("upstream");
     let cache = root.path().join("snapshots");
@@ -304,10 +313,17 @@ fn offline_restore_resolves_mutually_dependent_registrations() {
         fetch(&cache, selection, last, &AtomicBool::new(false), |_| {}).unwrap().1
     };
     let provider = acquire("provider", None);
-    let dependent = acquire("dependent", None);
+    let (dependent, locator) = if folder_consumer {
+        let folder = root.path().join("dependent");
+        fs::rename(remote.join("native/dependent"), &folder).unwrap();
+        (pcbcraft_storage::library::load(&folder).unwrap(), folder.to_str().unwrap().to_owned())
+    } else {
+        let snapshot = acquire("dependent", None);
+        (snapshot.reopen(&cache).unwrap(), format!("git-snapshot:{}", serde_json::to_string(&snapshot).unwrap()))
+    };
     let mut live = PcbApp::default();
     live.session.install_library_source("provider", Arc::new(provider.reopen(&cache).unwrap())).unwrap();
-    live.session.install_library_source("dependent", Arc::new(dependent.reopen(&cache).unwrap())).unwrap();
+    live.session.install_library_source("dependent", Arc::new(dependent)).unwrap();
     let mut part: serde_json::Value = serde_json::from_str(include_str!("../../../../../examples/native-parts/parts/resistor.json")).unwrap();
     part["id"] = json!("additional");
     part["name"] = json!("Additional resistor");
@@ -318,13 +334,9 @@ fn offline_restore_resolves_mutually_dependent_registrations() {
     let refreshed = acquire("provider", Some(&provider));
     live.session.install_library_source("provider", Arc::new(refreshed.reopen(&cache).unwrap())).unwrap();
     let mut manager = Sources::default();
-    for (name, snapshot) in [("dependent", &dependent), ("provider", &refreshed)] {
-        manager.registered.push(Registration {
-            source: name.into(),
-            path: format!("git-snapshot:{}", serde_json::to_string(snapshot).unwrap()),
-            name: name.into(),
-            writable: false,
-        });
+    let provider_path = format!("git-snapshot:{}", serde_json::to_string(&refreshed).unwrap());
+    for (name, path) in [("dependent", locator), ("provider", provider_path)] {
+        manager.registered.push(Registration { source: name.into(), path, name: name.into(), writable: false });
     }
     live.run("project.new", &json!({"create_board":true}));
     let reference = json!({"library":"parts-demo","definition":"resistor","definition_revision":1});
@@ -338,7 +350,13 @@ fn offline_restore_resolves_mutually_dependent_registrations() {
         .unwrap();
     let saved = encode_documents(live.session.snapshot().unwrap()).unwrap();
     let local: serde_json::Value = serde_json::from_slice(&saved["library/project-items.json"]).unwrap();
-    assert!(local["git_pins"].as_array().unwrap().len() >= 3);
+    let pins = local["git_pins"].as_array().unwrap();
+    if folder_consumer {
+        assert_eq!(pins.len(), 1);
+        assert_eq!(pins[0]["repository"]["commit"], two);
+    } else {
+        assert!(pins.len() >= 3);
+    }
     let before = manager.storage_text();
     let generation = live.session.libraries().generation();
     // A manifest alone is valid, but publishing it would strand the dependent part.
