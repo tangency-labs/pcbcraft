@@ -263,6 +263,38 @@ fn design_rule_record_round_trips_and_refuses_earlier_headers() {
     }
 }
 
+fn rules_with_variant() -> Session {
+    let mut session = board_fixture();
+    let id = crate::fresh_id().unwrap();
+    edit(&mut session, "project.create_variant", json!({"variant":id,"name":"Lite"})).unwrap();
+    add_project_rule(&mut session);
+    session
+}
+
+#[test]
+fn rules_survive_reopening_an_assembly_variant_project() {
+    let session = rules_with_variant();
+    let project = session.snapshot().unwrap();
+    let documents = encode_documents(project.clone()).unwrap();
+    assert_eq!(format_of(&documents), crate::persistence::VARIANT_PROJECT_FORMAT);
+    let reopened = decode_documents(&documents).unwrap();
+    assert_eq!(reopened.assembly_variants(), project.assembly_variants());
+    assert_eq!(reopened.design_rules(), project.design_rules());
+    assert_eq!(encode_documents(reopened).unwrap(), documents);
+}
+
+#[test]
+fn rules_survive_new_from_template_with_assembly_variants() {
+    let template = rules_with_variant().snapshot().unwrap();
+    let before = encode_documents(template.clone()).unwrap();
+    let copy = crate::persistence::start_from_template(&template, "Copy", &crate::parameters::Parameters::new()).unwrap();
+    assert_ne!(copy.id(), template.id());
+    let reopened = decode_documents(&encode_documents(copy).unwrap()).unwrap();
+    assert_eq!(reopened.assembly_variants(), template.assembly_variants());
+    assert_eq!(reopened.design_rules(), template.design_rules());
+    assert_eq!(encode_documents(template).unwrap(), before);
+}
+
 /// The project format of saved documents.
 fn format_of(documents: &crate::persistence::Documents) -> String {
     serde_json::from_slice::<Value>(&documents[ENTRY_POINT]).unwrap()["format"].as_str().unwrap().to_owned()
