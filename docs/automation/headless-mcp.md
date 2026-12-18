@@ -792,6 +792,8 @@ such as a pin leaving the sheet or wire healing failing, do not depend on the fl
 change the arrangement instead. See
 [align and distribute symbols](../schematic/align-distribute.md#through-mcp).
 
+`schematic.replace_text` replaces text in labels, notes and part fields across sheets and
+reports the nets that join or split; see [find and replace text](../schematic/find-and-replace.md).
 `schematic.label_pins` labels many pins of one symbol in one step; see
 [label pins](../schematic/label-pins.md).
 
