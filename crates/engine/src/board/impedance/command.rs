@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::{
-    BandDecision, ImpedanceInterval, compare_to_band,
+    BandDecision, ImpedanceInterval, MASK_RULE, REPORT_VERSION, compare_to_band,
     microstrip::{self, Cover, Estimate, SCOPE, Section, Tolerances},
 };
 use crate::{
@@ -23,9 +23,6 @@ use crate::{
 /// Estimate the characteristic impedance of one outer-layer trace.
 pub const ESTIMATE_IMPEDANCE: &str = "pcb.estimate_impedance";
 
-/// Version of the impedance report contract, raised when the report shape changes.
-pub(crate) const REPORT_VERSION: u8 = 1;
-
 /// Largest accepted length, matching the stackup's 100 mm limit.
 const MAX_LENGTH_NM: i64 = 100_000_000;
 /// Largest accepted Dk in millionths (Dk 1000), matching stackup material reports.
@@ -34,9 +31,6 @@ const MAX_DK_MILLIONTHS: u32 = 1_000_000_000;
 const MAX_MILLIOHM: u64 = 10_000_000;
 /// Largest accepted relative model error, in millionths (50%).
 const MAX_ERROR_BOUND_MILLIONTHS: u32 = 500_000;
-
-/// The stated laminate-to-cover rule applied to a stackup solder mask entry.
-const MASK_RULE: &str = "recorded_mask_thickness_as_cover_over_copper";
 
 /// Request overrides of the stackup's cross-section values; each is exact and carries no
 /// tolerance. An omitted field uses the stackup value; an explicit null is refused.

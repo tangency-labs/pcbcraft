@@ -1063,6 +1063,7 @@ fn castellated_placed_pad_properties_are_read_only_in_inspector_and_modal() {
             pad_stack: None,
             process: None,
             castellated: true,
+            finished_hole: None,
         };
         editor.execute(editor.revision(), Action::Insert { primitive: Primitive::Pad { pad } }).unwrap();
     }

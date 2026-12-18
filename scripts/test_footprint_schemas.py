@@ -59,6 +59,28 @@ class FootprintSchemaTests(unittest.TestCase):
         filled = {"purpose": "silkscreen", "graphic": {"geometry": triangle, "stroke_nm": 0, "fill": "solid"}}
         v24.validate(dict(value, artwork=[filled]))
 
+    def test_format_25_requires_a_hole_tolerance_or_press_fit(self):
+        """Accept a tolerance or press-fit only on holes that can have it, in format 25."""
+        schemas = [json.loads((ROOT / f"docs/schemas/footprint-v{n}.schema.json").read_text()) for n in (5, 10, 14, 15, 21, 22, 23, 24, 25)]
+        registry = Registry().with_resources((schema["$id"], Resource.from_contents(schema)) for schema in [self.schema, *schemas])
+        v22 = Draft202012Validator(schemas[-4], registry=registry)
+        v25 = Draft202012Validator(schemas[-1], registry=registry)
+        land = {"center": {"x_nm": 0, "y_nm": 0}, "width_nm": 2000000, "height_nm": 2000000, "rotation": 0, "shape": "circle"}
+        surface = dict(land, number="1", copper="component_side")
+        drilled = dict(land, number="2", copper="all_copper", drill_nm=1000000)
+        fit = {"tolerance": {"plus_nm": 90000, "minus_nm": 60000}, "press_fit": True}
+        base = dict(self.definition, format="pcbcraft-footprint/25")
+        v25.validate(dict(base, pads=[surface, dict(drilled, finished_hole=fit)]))
+        v25.validate(dict(base, pads=[dict(drilled, finished_hole={"press_fit": True})]))
+        self.assertFalse(v25.is_valid(dict(base, pads=[surface, drilled])), "format 25 needs a tolerance or press-fit")
+        self.assertFalse(v22.is_valid(dict(self.definition, format="pcbcraft-footprint/22", pads=[dict(drilled, finished_hole=fit)])))
+        self.assertFalse(v25.is_valid(dict(base, pads=[dict(surface, finished_hole=fit)])), "a surface pad has no hole")
+        for invalid in ({}, {"press_fit": False}, {"tolerance": {"plus_nm": 0, "minus_nm": 0}}, {"tolerance": {"plus_nm": 50000}}):
+            self.assertFalse(v25.is_valid(dict(base, pads=[dict(drilled, finished_hole=invalid)])), invalid)
+        hole = {"center": {"x_nm": 0, "y_nm": 5000000}, "diameter_nm": 2000000, "finished_hole": {"tolerance": {"plus_nm": 50000, "minus_nm": 0}}}
+        v25.validate(dict(base, pads=[drilled], non_plated_holes=[hole]))
+        self.assertFalse(v25.is_valid(dict(base, pads=[drilled], non_plated_holes=[dict(hole, finished_hole=fit)])), "press-fit needs plating")
+
     def test_format_23_requires_filled_closed_silkscreen_artwork(self):
         """Accept solid fill only on closed silkscreen shapes, and only in format 23."""
         schemas = [json.loads((ROOT / f"docs/schemas/footprint-v{n}.schema.json").read_text()) for n in (10, 14, 15, 21, 22, 23)]
@@ -428,11 +450,11 @@ for (const item of cases) {
                     result = subprocess.run([sys.executable, str(CHECKER), str(path)], capture_output=True, text=True)
                     self.assertEqual(result.returncode, 1)
 
-    def test_castellated_format_25_schema(self):
-        """Format 25 requires at least one castellated circular plated through-hole pad and rejects invalid uses."""
+    def test_castellated_format_26_schema(self):
+        """Format 26 requires at least one castellated circular plated through-hole pad and rejects invalid uses."""
         import tempfile
         value = copy.deepcopy(self.definition)
-        value["format"] = "pcbcraft-footprint/25"
+        value["format"] = "pcbcraft-footprint/26"
         value["pads"] = [
             {
                 "number": "1",
@@ -452,7 +474,13 @@ for (const item of cases) {
             result = subprocess.run([sys.executable, str(CHECKER), str(path)], capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
 
-            # Format 25 retains format 22 courtyard height bands, courtyard_required, and optional format 23 filled silkscreen.
+            combined = copy.deepcopy(value)
+            combined["pads"][0]["finished_hole"] = {"press_fit": True}
+            path.write_text(json.dumps(combined))
+            result = subprocess.run([sys.executable, str(CHECKER), str(path)], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+            # Format 26 retains format 22 courtyard height bands, courtyard_required, and optional format 23 filled silkscreen.
             with_heights = copy.deepcopy(value)
             square = {"type": "rectangle", "min": {"x_nm": -1000000, "y_nm": -1000000}, "max": {"x_nm": 1000000, "y_nm": 1000000}}
             with_heights["artwork"] = [
@@ -508,22 +536,22 @@ for (const item of cases) {
                 result = subprocess.run([sys.executable, str(CHECKER), str(path)], capture_output=True, text=True)
                 self.assertEqual(result.returncode, int(explicit_false), result.stderr)
 
-            # Format 25 requires at least one castellated pad.
+            # Format 26 requires at least one castellated pad.
             no_flag = copy.deepcopy(value)
             del no_flag["pads"][0]["castellated"]
             path.write_text(json.dumps(no_flag))
             result = subprocess.run([sys.executable, str(CHECKER), str(path)], capture_output=True, text=True)
             self.assertEqual(result.returncode, 1)
 
-            # Earlier formats 21 through 24 reject castellated pads.
-            for old_format in ("pcbcraft-footprint/21", "pcbcraft-footprint/22", "pcbcraft-footprint/23", "pcbcraft-footprint/24"):
+            # Earlier formats 21 through 25 reject castellated pads.
+            for old_format in ("pcbcraft-footprint/21", "pcbcraft-footprint/22", "pcbcraft-footprint/23", "pcbcraft-footprint/24", "pcbcraft-footprint/25"):
                 old = copy.deepcopy(value)
                 old["format"] = old_format
                 path.write_text(json.dumps(old))
                 result = subprocess.run([sys.executable, str(CHECKER), str(path)], capture_output=True, text=True)
                 self.assertEqual(result.returncode, 1, old_format)
 
-            # Format 25 refuses legacy opposite_copper.
+            # Format 26 refuses legacy opposite_copper.
             opposite = copy.deepcopy(value)
             opposite["pads"][0]["opposite_copper"] = {"width_nm": 1500000, "height_nm": 1500000, "rotation": 0, "shape": "circle"}
             path.write_text(json.dumps(opposite))

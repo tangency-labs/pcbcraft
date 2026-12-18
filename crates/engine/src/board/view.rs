@@ -106,6 +106,8 @@ pub struct PadView {
     pub drill_nm: Option<i64>,
     /// Finished plated slot resolved after placement mirroring and rotation.
     pub plated_slot: Option<super::slot::ResolvedPlatedSlot>,
+    /// Tolerance and press-fit of the plated drill or slot, from the footprint definition.
+    pub finished_hole: Option<super::finished_hole::FinishedHole>,
     pub through_hole: bool,
     /// Circular plated through-hole pad marked castellated (half-cut at board outline).
     pub castellated: bool,
@@ -867,15 +869,7 @@ impl<'a> BoardView<'a> {
                                     return stack;
                                 }
                                 let definition = definition?;
-                                let authored = if footprint.pad_overrides.contains_key(&physical.number) {
-                                    definition
-                                        .pads
-                                        .iter()
-                                        .find(|candidate| candidate.number == physical.number)
-                                        .and_then(|candidate| candidate.process)
-                                } else {
-                                    physical.process
-                                };
+                                let authored = footprint.library_pad(Some(definition), physical).process;
                                 let process = authored.unwrap_or_default().inherit(definition.process.unwrap_or_default());
                                 with_derived_apertures(stack, footprint, physical, membership, process)
                             })
@@ -913,6 +907,7 @@ impl<'a> BoardView<'a> {
                             plated_slot: physical
                                 .and_then(|p| p.plated_slot)
                                 .and_then(|slot| slot.resolve(center, footprint.rotation, footprint.bottom)),
+                            finished_hole: physical.and_then(|p| footprint.library_pad(definition, p).finished_hole),
                             through_hole: physical.is_some_and(|p| p.copper == super::definition::CopperBinding::AllCopper),
                             castellated: physical.is_some_and(|p| p.castellated),
                             net,

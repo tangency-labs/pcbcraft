@@ -64,6 +64,7 @@ impl DependencyEncoding {
         selection: &Selection,
         payloads: &crate::persistence::assets::Payloads,
         documents: &mut Documents,
+        footprint_steps: &mut BTreeSet<String>,
     ) -> Result<bool, String> {
         match self.phase {
             0 => write(documents, "parts", &selection.resolved.definition.reference(), selection.resolved.definition.as_ref())?,
@@ -80,6 +81,7 @@ impl DependencyEncoding {
                 );
                 if let Some((key, footprint)) = next {
                     crate::persistence::assets::check_references(footprint, payloads)?;
+                    footprint_steps.extend(crate::persistence::assets::footprint_steps(footprint).cloned());
                     let reference = Reference { library: footprint.library.clone(), id: footprint.id.clone(), revision: footprint.revision };
                     insert(documents, path("footprints", &reference)?, crate::board::definition::write_saved(footprint)?)?;
                     self.footprint = Some(key.clone());

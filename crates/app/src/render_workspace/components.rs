@@ -70,16 +70,12 @@ impl Bodies {
     ) -> Self {
         let mut result = Self::default();
         let mut models = catalog.map_or_else(|| project.placed_models(), |catalog| project.placed_models_with_catalog(catalog));
-        let embedded = |m: &PlacedModel| {
-            m.record.redistribution == pcbcraft_engine::library::parts::Redistribution::Allowed
-                && project.model_storage().mode(&m.record.reference()) == pcbcraft_engine::part_instances::model_storage::ModelMode::Embed
-        };
         // Home automatically visits recent files. Bound import work and never resolve external assets.
         let empty;
         let catalog = match catalog {
             Some(catalog) => catalog,
             None => {
-                models.retain(embedded);
+                models.retain(PlacedModel::is_embedded);
                 if models.len() > 32 || models.iter().fold(0_u64, |sum, m| sum.saturating_add(m.record.geometry.size_bytes)) > 8 * 1024 * 1024 {
                     return result;
                 }
@@ -103,7 +99,7 @@ impl Bodies {
                 .iter()
                 .enumerate()
                 .skip(1)
-                .filter(|(_, m)| (128 * 1024..=2 * 1024 * 1024).contains(&m.record.geometry.size_bytes) && embedded(m))
+                .filter(|(_, m)| (128 * 1024..=2 * 1024 * 1024).contains(&m.record.geometry.size_bytes) && m.is_embedded())
                 .max_by_key(|(_, m)| m.record.geometry.size_bytes)
         } else {
             None
@@ -167,10 +163,87 @@ impl Bodies {
 /// The reader has applied the source frame. Apply T · Rz · side · alignment
 /// in board/1 millimetres, then recenter exactly as for the substrate.
 fn pose(p: ModelPlacement, thickness: i64, center: Vec3) -> impl Fn(Vec3) -> Vec3 {
-    let alignment = crate::model_preview::geometry::alignment_transform(p.alignment);
-    let transform = pcbcraft_board_solid::assembly::component_pose(p.position, p.rotation, p.bottom, thickness, &alignment);
+    let mut alignment = crate::model_preview::geometry::alignment_transform(p.alignment);
+    if p.kicad_rotation {
+        // KiCad's Rz(-z) · Ry(-y) · Rx(-x) is the transpose of the native
+        // Rx(x) · Ry(y) · Rz(z). The offset stays in the footprint frame.
+        let axes = alignment.axes;
+        alignment.axes = std::array::from_fn(|i| std::array::from_fn(|j| axes[j][i]));
+    }
+    // Back-side KiCad models turn about X. The native assembly turns about Y,
+    // so a half-turn about Z reconciles the frames, including the model offset.
+    let rotation = if p.kicad_rotation && p.bottom { (p.rotation % 360 + 180) % 360 } else { p.rotation };
+    let transform = pcbcraft_board_solid::assembly::component_pose(p.position, rotation, p.bottom, thickness, &alignment);
     let [x, y, z] = transform.axes.map(|[x, y, z]| Vec3::new(x, y, z));
     let [tx, ty, tz] = transform.translation_nm.map(|v| v as f64 * 1e-6);
     let origin = Vec3::new(tx, ty, tz) - center;
-    move |v| origin + x * v.x + y * v.y + z * v.z
+    let [sx, sy, sz] = p.scale_ppm.map_or([1.; 3], |s| [s.x, s.y, s.z].map(|v| f64::from(v) * 1e-6));
+    move |v| origin + x * (v.x * sx) + y * (v.y * sy) + z * (v.z * sz)
+}
+
+/// Exercise the desktop STEP reader and board placement path after the source disappears.
+#[test]
+fn kicad_import_builds_component_surfaces_offline() {
+    use pcbcraft_storage::kicad::{ModelOptions, import_with_models};
+    let source = tempfile::tempdir().unwrap();
+    let path = source.path().join("Board.kicad_pcb");
+    std::fs::write(source.path().join("body.step"), include_bytes!("../../../geometry/tests/fixtures/step/box.step")).unwrap();
+    std::fs::write(
+        &path,
+        r#"(kicad_pcb (version 20260206)
+        (footprint "Demo:Body" (layer "F.Cu") (at 10 10) (attr board_only) (property "Reference" "H1")
+          (pad "1" smd circle (at 0 0) (size 0.4 0.4) (layers "F.Cu"))
+          (model "body.step" (rotate (xyz -90 0 0)))))"#,
+    )
+    .unwrap();
+    let project = import_with_models(&path, None, None, Some(&ModelOptions { embed: true, directory: None })).unwrap().project;
+    let linked = import_with_models(&path, None, None, None).unwrap().project;
+    source.close().unwrap();
+    let mut placement = project.placed_models()[0].placements[0];
+    let zero = Vec3::new(0., 0., 0.);
+    let transform = pose(placement, 1_600_000, zero);
+    let up = transform(Vec3::new(0., 1., 0.)) - transform(zero);
+    assert!((up.z - 1.).abs() < 1e-9);
+    // A compound rotation distinguishes reversing the signs from reversing the order as well.
+    placement.alignment.as_mut().unwrap().rotation_mdeg = Some(pcbcraft_engine::library::parts::RotationMdeg { x: 20_000, y: 30_000, z: 40_000 });
+    let transform = pose(placement, 1_600_000, zero);
+    let axis = transform(Vec3::new(1., 0., 0.)) - transform(zero);
+    assert!((axis.x - 0.663413948).abs() < 1e-8 && (axis.y + 0.556670399).abs() < 1e-8 && (axis.z - 0.5).abs() < 1e-8);
+    let stock = BoardMesh { positions_nm: vec![[0; 3], [20_000_000, 20_000_000, 1_600_000]], triangles: Vec::new() };
+    let bodies = Bodies::build(&project, Some(&Catalog::default()), &stock, 1_600_000, None, None, |_| {});
+    assert_eq!(bodies.skipped, 0);
+    let thumbnail = Bodies::build(&project, None, &stock, 1_600_000, None, None, |_| {});
+    assert_eq!(thumbnail.groups.len(), 1);
+    let external = Bodies::build(&linked, Some(&Catalog::default()), &stock, 1_600_000, None, None, |_| {});
+    assert_eq!(external.groups.len(), 1);
+    assert!(Bodies::build(&linked, None, &stock, 1_600_000, None, None, |_| {}).groups.is_empty());
+    let mut triangles = 0;
+    bodies.visit(|_, _, _| triangles += 1);
+    assert!(triangles >= 12);
+}
+
+#[test]
+fn kicad_back_connector_pins_follow_the_drill_row() {
+    use pcbcraft_storage::kicad::{ModelOptions, import_with_models};
+    let source = tempfile::tempdir().unwrap();
+    let path = source.path().join("Connector.kicad_pcb");
+    std::fs::write(source.path().join("body.step"), include_bytes!("../../../geometry/tests/fixtures/step/box.step")).unwrap();
+    std::fs::write(
+        &path,
+        r#"(kicad_pcb (version 20260206)
+        (footprint "Demo:Connector" (layer "B.Cu") (at 10 20 -90) (attr board_only) (property "Reference" "J1")
+          (pad "1" thru_hole circle (at 0 0 270) (size 1.7 1.7) (drill 1) (layers "*.Cu" "*.Mask"))
+          (pad "2" thru_hole circle (at 2.5 0 270) (size 1.7 1.7) (drill 1) (layers "*.Cu" "*.Mask"))
+          (model "body.step" (offset (xyz 0.5 0 0)))))"#,
+    )
+    .unwrap();
+    let project = import_with_models(&path, None, None, Some(&ModelOptions { embed: true, directory: None })).unwrap().project;
+    let placement = project.placed_models()[0].placements[0];
+    let transform = pose(placement, 1_600_000, Vec3::new(0., 0., 0.));
+    for x in [0., 2.5] {
+        let pin = transform(Vec3::new(x - 0.5, 0., 0.));
+        assert!((pin.x - 10.).abs() < 1e-8 && (pin.y + 20. + x).abs() < 1e-8 && (pin.z + 1.6).abs() < 1e-8, "{pin:?}");
+    }
+    let body = transform(Vec3::new(-0.5, 1., 1.));
+    assert!((body.x - 9.).abs() < 1e-8 && (body.z + 2.6).abs() < 1e-8);
 }

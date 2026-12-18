@@ -66,6 +66,7 @@ fn fixture_footprint_reports_per_land_deviation() -> Result<(), Box<dyn std::err
             pad_stack: None,
             process: None,
             castellated: false,
+            finished_hole: None,
         },
     };
     let mut editor = AuthoringSession::new(Item::new(Kind::Footprint)?, false)?;

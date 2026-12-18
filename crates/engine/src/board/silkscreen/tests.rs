@@ -150,6 +150,7 @@ fn test_pad(center: Point, size_nm: i64) -> super::super::definition::RectPad {
         pad_stack: None,
         process: None,
         castellated: false,
+        finished_hole: None,
     }
 }
 

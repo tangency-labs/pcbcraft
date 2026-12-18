@@ -937,6 +937,7 @@ mod tests {
                 pad_stack: None,
                 process: None,
                 castellated: false,
+                finished_hole: None,
             },
         };
         let rev = app.library_editors.documents.get(&doc_id).unwrap().session.revision();

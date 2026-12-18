@@ -1403,6 +1403,7 @@ mod tests {
                             pad_stack: None,
                             process: None,
                             castellated: false,
+                            finished_hole: None,
                         },
                     },
                 },
@@ -2618,6 +2619,7 @@ mod tests {
                         pad_stack: None,
                         process: None,
                         castellated: false,
+                        finished_hole: None,
                     },
                 });
             }

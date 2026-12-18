@@ -202,6 +202,7 @@ fn pad(land: &Land) -> Primitive {
             pad_stack: None,
             process: None,
             castellated: false,
+            finished_hole: None,
         },
     }
 }

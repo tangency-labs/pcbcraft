@@ -1,12 +1,16 @@
-//! Read-only inventory of the exact native dependencies carried by one project.
+//! Project inventory of the exact native dependencies carried by one project.
 use super::{Catalog, Definition, Item, Key, Kind, ResolvedPart, matches_pinned};
 use crate::{Project, board::definition::FootprintDefinition, library::parts::Reference};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
+mod imported;
+mod local;
+pub(crate) use local::LocalLibrary;
 #[cfg(test)]
 mod tests;
+pub use imported::{ImportedPart, upright_import_labels};
 
 /// One row per immutable address, with logical references deduplicated across units and uses.
 #[derive(Clone, Debug)]
@@ -21,7 +25,18 @@ pub struct Inventory {
     entries: BTreeMap<Key, Entry>,
     parts: BTreeMap<Reference, Arc<ResolvedPart>>,
     names: BTreeMap<String, String>,
+    aliases: BTreeMap<Key, Key>,
+    imported_parts: BTreeMap<Key, ImportedPart>,
+    packaged_library: Option<String>,
     imported_collections: BTreeMap<String, &'static str>,
+}
+
+/// Model rows and part previews must follow the same footprint bindings, whether linked or embedded.
+fn step_bodies(fp: &FootprintDefinition) -> impl Iterator<Item = &crate::board::footprint_assets::Asset> {
+    fp.assets.iter().filter(|asset| {
+        asset.media_type == crate::board::footprint_assets::MediaType::Step
+            && fp.imported_body_models.iter().any(|body| body.asset.as_ref() == Some(&asset.id))
+    })
 }
 
 impl Inventory {
@@ -29,8 +44,11 @@ impl Inventory {
     /// catalog never acquire these sources. Keep normal conflict quarantine.
     pub fn draft_catalog(&self, registered: &Catalog) -> Catalog {
         let mut catalog = registered.clone();
+        if catalog.registered_index.is_none() {
+            catalog.registered_index = Some(std::mem::take(&mut catalog.index));
+        }
         let mut groups = BTreeMap::<String, Vec<Item>>::new();
-        for entry in self.entries() {
+        for entry in self.entries.values() {
             groups.entry(entry.item.key.library.clone()).or_default().push(entry.item.clone());
         }
         for (library, items) in groups {
@@ -58,6 +76,9 @@ impl Inventory {
     /// accepted board history. Unreferenced definition-cache entries are deliberately excluded.
     pub fn from_project(project: &Project) -> Result<Self, String> {
         let mut inventory = Self::default();
+        for library in project.local_library.owned_libraries() {
+            inventory.imported_collections.insert(library.to_owned(), "KiCad import");
+        }
         for component in project.components() {
             let used_by = component.reference();
             inventory.insert(Definition::Symbol(component.definition.clone()), used_by)?;
@@ -105,9 +126,85 @@ impl Inventory {
         Ok(inventory)
     }
 
+    /// Combine placement pins, embedded models and project edits without registering external sources.
+    ///
+    /// # Errors
+    /// Returns the inventory error if saved definitions conflict.
+    pub fn for_browser(project: &Project) -> Result<Self, String> {
+        let mut inventory = Self::from_project(project)?;
+        let mut library = "kicad-import".to_owned();
+        let mut suffix = 0;
+        while inventory.entries.keys().any(|key| key.library == library) {
+            suffix += 1;
+            library = format!("kicad-import-{suffix}");
+        }
+        let mut records = BTreeMap::new();
+        let unused = BTreeSet::new();
+        let pinned = inventory.entries().filter_map(|entry| Some((Ok(entry.item.footprint()?), &entry.used_by)));
+        let retained = project.local_library.footprints().map(|fp| (fp, &unused));
+        for (fp, used_by) in pinned.chain(retained) {
+            let fp = fp?;
+            for asset in step_bodies(&fp) {
+                use crate::board::footprint_assets::Storage;
+                let Some(size) = (match asset.storage {
+                    Storage::Packaged => {
+                        project.asset_payload(&asset.path).map(|b| b.len() as u64).or_else(|| project.local_library.packaged_size(&asset.sha256))
+                    }
+                    Storage::LibraryRelative => project.linked_model_size(&asset.sha256),
+                }) else {
+                    continue;
+                };
+                // Aliases of one file share a row and all their reference designators.
+                let (_, refs) = records.entry(asset.sha256.clone()).or_insert_with(|| {
+                    let mut record = crate::board::model_states::imported_record(asset, size);
+                    record.library.clone_from(&library);
+                    if let Some(name) = fp
+                        .imported_body_models
+                        .iter()
+                        .find(|body| body.asset.as_ref() == Some(&asset.id))
+                        .and_then(|body| body.source_path.as_deref())
+                        .and_then(|path| path.rsplit(['/', '\\']).next())
+                    {
+                        let name = name.trim().chars().take(64).collect::<String>();
+                        if !name.is_empty() && !name.chars().any(char::is_control) {
+                            record.name = name.trim_end().into();
+                        }
+                    }
+                    (Arc::new(record), BTreeSet::new())
+                });
+                refs.extend(used_by.iter().cloned());
+            }
+        }
+        if !records.is_empty() {
+            inventory.packaged_library = Some(library.clone());
+            for (record, refs) in records.into_values() {
+                if refs.is_empty() {
+                    inventory.insert(Definition::Model(record.clone()), "")?;
+                }
+                for reference in refs {
+                    inventory.insert(Definition::Model(record.clone()), &reference)?;
+                }
+            }
+        }
+        for entry in inventory.entries.values_mut() {
+            entry.used_by.remove("");
+        }
+        inventory.group_symbols();
+        inventory.group_footprints()?;
+        inventory.imported_components(project, &library)?;
+        // Preserve every pinned address for exact lookups and project edits. Only the
+        // browser combines imported dependencies into one library with kind subfolders.
+        if inventory.packaged_library.is_some() || !inventory.imported_parts.is_empty() {
+            inventory.imported_collections.insert(library, "KiCad import");
+        }
+        inventory.imported_collections.values_mut().for_each(|name| *name = "KiCad import");
+        inventory.load_local(&project.local_library)?;
+        Ok(inventory)
+    }
+
     /// Iterate exact revisions in stable address order, without collapsing older project pins.
     pub fn entries(&self) -> impl Iterator<Item = &Entry> {
-        self.entries.values()
+        self.entries.values().filter(|e| !self.aliases.contains_key(&e.item.key))
     }
 
     /// Resolve only this project's saved record, even if a registered source conflicts or is offline.
@@ -140,22 +237,42 @@ impl Inventory {
             .footprint()
     }
 
+    /// Project overlays are built in key order from the inventory. Look up their
+    /// own highest revision even if another registration shadows that address.
+    pub(super) fn latest_key<'a>(&self, pinned: &Key, catalog: &'a Catalog) -> Option<&'a Key> {
+        let first = Key { revision: 0, ..pinned.clone() };
+        let last = Key { revision: u32::MAX, ..pinned.clone() };
+        if self.imported_collections.contains_key(&pinned.library) {
+            let source = catalog.sources.get(&format!("project:{}", pinned.library))?;
+            let end = source.items.partition_point(|item| item.key <= last);
+            return source.items[..end].last().filter(|item| item.key >= first).map(|item| &item.key);
+        }
+        catalog.registered_index.as_ref().unwrap_or(&catalog.index).range(first..=last).next_back().map(|(key, _)| key)
+    }
+
     /// Distinguish deliberate project variants, source absence and same-address content conflicts.
     /// Newer source revisions are information only; this method never adopts an update.
     /// Exact and latest-revision lookups use the catalog index without scanning unrelated records.
     pub fn status(&self, item: &Item, catalog: &Catalog) -> &'static str {
-        if item.key.library.starts_with("project-") || self.imported_collections.contains_key(&item.key.library) {
+        if item.key.library.starts_with("project-") {
+            return "Project-only";
+        }
+        if self.imported_collections.contains_key(&item.key.library) {
+            // Imported identifiers are project scoped. An external source with a matching
+            // name cannot propose an update to one of these definitions.
+            if let Some(latest) = self.latest_key(&item.key, catalog)
+                && latest.revision > item.key.revision
+            {
+                return if catalog.conflicting(latest) || catalog.conflicting(&item.key) { "Conflict" } else { "Update available" };
+            }
             return "Project-only";
         }
         if catalog.conflicting(&item.key) {
             return "Conflict";
         }
-        let mut first = item.key.clone();
-        first.revision = 0;
-        let mut last = item.key.clone();
-        last.revision = u32::MAX;
-        let highest = catalog.index.range(first..=last).next_back().map_or(0, |(key, _)| key.revision);
-        let exact = catalog.index.get(&item.key).and_then(|(source, index)| catalog.sources.get(source)?.items.get(*index));
+        let highest = self.latest_key(&item.key, catalog).map_or(0, |key| key.revision);
+        let registered = catalog.registered_index.as_ref().unwrap_or(&catalog.index);
+        let exact = registered.get(&item.key).and_then(|(source, index)| catalog.sources.get(source)?.items.get(*index));
         if let Some(candidate) = exact {
             let matches = match (&item.definition, &candidate.definition) {
                 (Definition::Symbol(pinned), Definition::Symbol(source)) => matches_pinned(pinned, source),

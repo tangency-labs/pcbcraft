@@ -322,6 +322,7 @@ fn add_pad_columns(s: &mut Session, count: i64) {
             machining: Vec::new(),
             process: None,
             castellated: false,
+            finished_hole: None,
         })
         .collect();
     d.validate().unwrap();

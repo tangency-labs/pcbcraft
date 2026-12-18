@@ -50,6 +50,7 @@ pub const AVAILABLE_REVISIONS: &str = "library.available_revisions";
 /// Review selected instances' updates that keep every connection, without editing the project.
 pub const PREVIEW_ADOPTION: &str = "library.preview_adoption";
 /// Advance selected instances' immutable pins in one revision-checked edit.
+pub const SAVE_PROJECT_ITEM: &str = "library.save_project_item";
 pub const APPLY_ADOPTION: &str = "library.apply_adoption";
 
 const ADOPTION_INSTANCES: Param =
@@ -116,7 +117,7 @@ const SOURCE: Param = Param {
     required: true,
     kind: ParamKind::LibrarySource,
 };
-pub(crate) const COMMANDS: [Command; 22] = [
+pub(crate) const COMMANDS: [Command; 23] = [
     Command {
         id: PREVIEW_PIN_REMAP,
         title: "Preview symbol pin remap",
@@ -289,6 +290,20 @@ pub(crate) const COMMANDS: [Command; 22] = [
         title: "Preview library adoption",
         summary: "Review drawing, name and default-value changes for selected instances; changed connections are refused. No project edit.",
         params: &[ADOPTION_INSTANCES, crate::EXPECTED_REVISION],
+    },
+    Command {
+        id: SAVE_PROJECT_ITEM,
+        title: "Save project library item",
+        summary: "Save a new item or revision to the imported project library without changing placed instances.",
+        params: &[
+            crate::EXPECTED_REVISION,
+            Param {
+                name: "draft",
+                summary: "Project UUID (owner), optional exact base key, kind and native body",
+                required: true,
+                kind: ParamKind::ProjectLibraryDraft,
+            },
+        ],
     },
     Command {
         id: APPLY_ADOPTION,
@@ -979,6 +994,9 @@ pub struct Catalog {
     assertions: BTreeMap<Reference, Arc<lifecycle::Assertion>>,
     /// Exact available definitions are indexed once per source generation.
     index: BTreeMap<Key, (String, usize)>,
+    /// Before a project overlay adds dependency pins, retain the actual registrations
+    /// for update discovery. Synthetic records may resolve dependencies only.
+    registered_index: Option<BTreeMap<Key, (String, usize)>>,
     field_conflicts: BTreeSet<String>,
     /// Read-only resolution is cached by exact identity and invalidated on every catalog mutation.
     resolved_parts: BTreeMap<Key, OnceLock<Result<ResolvedPart, String>>>,
@@ -1743,7 +1761,7 @@ impl Session {
         Arc::make_mut(&mut self.libraries).mark_unavailable(id);
     }
 
-    /// Execute validated library commands. Adoption alone can edit the project and history.
+    /// Execute validated library commands. Adoption and local saves can edit the project and history.
     /// Revision discovery treats the saved dependency closure as input, so inconsistent pins
     /// are InvalidParams even when the command has no parameter fields.
     pub(crate) fn library_command(&mut self, id: &str, params: &Value) -> Result<Value, CommandError> {
@@ -1850,6 +1868,20 @@ impl Session {
             AVAILABLE_REVISIONS => {
                 let project = self.project.as_ref().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
                 updates::inspect(project, &self.libraries, self.revision()).map_err(CommandError::InvalidParams)
+            }
+            SAVE_PROJECT_ITEM => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Draft {
+                    owner: uuid::Uuid,
+                    base: Option<Key>,
+                    kind: Kind,
+                    body: Value,
+                }
+                self.check_revision(params)?;
+                let draft: Draft = serde_json::from_value(params["draft"].clone()).map_err(|e| CommandError::InvalidParams(e.to_string()))?;
+                let key = self.commit_import_item(draft.owner, draft.base.as_ref(), draft.kind, draft.body).map_err(CommandError::InvalidParams)?;
+                Ok(json!({"revision":self.revision(),"key":key}))
             }
             PREVIEW_ADOPTION | APPLY_ADOPTION => updates::adopt::run(self, params, id == APPLY_ADOPTION),
             WHERE_USED => {
