@@ -125,7 +125,12 @@ impl Part {
             let label = view.footprint_definition(&footprint.id).map_or(legacy, |definition| definition.assembly_label());
             let place = |local| placed_point(footprint.position, footprint.rotation, footprint.bottom, local);
             // Counterclockwise on screen; board Y grows downward.
-            let (sin, cos) = f64::from(label.rotation).to_radians().sin_cos();
+            let rotation = if view.silkscreen().text_readability.flips_footprint_text(footprint.rotation, footprint.bottom, label.rotation) {
+                (label.rotation + 180) % 360
+            } else {
+                label.rotation
+            };
+            let (sin, cos) = f64::from(rotation).to_radians().sin_cos();
             let along = Point {
                 x_nm: label.position.x_nm + (1_000_000. * cos).round() as i64,
                 y_nm: label.position.y_nm - (1_000_000. * sin).round() as i64,

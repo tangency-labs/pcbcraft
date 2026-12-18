@@ -261,6 +261,15 @@ that holds a relation's footprint is shorted, the merge is refused with
 lost reference would be refused with `remap_required` or `would_lose` and
 `details.rows`.
 
+`pcb.straighten_tracks` takes an explicit `board`, `expected_revision` and either
+`tracks` (unique UUIDs) or `target` (a net class target, for every track of that net),
+and removes detours and needless corners in one undo step. With `dry_run` true it only
+reports. The result is `revision` plus `straighten_tracks`: `nets`, one entry per net
+(nets that share a name are listed apart), with `name` and `before` and `after` objects of `length_nm`, `corners` and `segments`, the `removed`, `reshaped` and
+`added` UUIDs, `after` track records, `skipped` tracks with a `reason`, `changed` and
+`dry_run`. A dry run leaves `added` empty and gives new tracks no `id`. See
+[Straighten tracks](../pcb/straighten-tracks.md).
+
 `pcb.set_via_stitch_group` requires an explicit `board` UUID, `expected_revision`
 and `vias` (unique UUIDs of existing vias), plus exactly one of `group` (a non-nil
 UUID the caller chooses) or `clear: true`. It puts the vias into that stitch group,
@@ -766,6 +775,19 @@ that pin share it, so they stay connected. Selected wires, and wires attached to
 deleted net label, are still removed. The editor passes the person's **Keep wires
 on delete** preference, on by default; other clients choose per request, and the
 preference itself is `keep_wires_on_delete` in `app.set_preferences`.
+
+`schematic.capture_block` and `schematic.insert_block` are headless-only commands
+for standalone [reusable schematic blocks](../schematic/reusable-blocks.md)
+(`.pcblock`, `pcbcraft-block/1`). `schematic.capture_block` is read-only
+(available with `--read-only`) and returns `block` text with `revision` even
+when `inspect: false`; omit `items` to capture the addressed sheet subtree, or
+supply `items` and optional `objects` to capture a selection.
+`schematic.insert_block` takes `text`, `x_nm`, `y_nm`, `expected_revision` and
+optional `sheet` and `dry_run`. With `dry_run: true`, it validates and prepares
+the exact candidate without editing and retains `block_preview` even when
+`inspect: false`; committing inserts an independent copy with fresh references
+and isolated local nets in one undo step. Live editors omit both commands from
+their catalogs and refuse them with `unavailable`.
 
 `schematic.align_symbols` and `schematic.distribute_symbols` move `symbols` along one
 `axis` so their origins line up or are evenly spaced, with attached wiring kept

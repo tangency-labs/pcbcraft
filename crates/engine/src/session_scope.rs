@@ -84,6 +84,7 @@ pub fn is_read_command(id: &str) -> bool {
             | clipboard_text::LABELS
             | clipboard_text::OUTLINE
             | clipboard::COPY
+            | clipboard::blocks::CAPTURE
             | board::clipboard::COPY
             | sheets::page::LIST_TEMPLATES
             | parameters::LIST
@@ -105,6 +106,7 @@ pub fn is_read_command(id: &str) -> bool {
             | board::impedance::CALCULATE_IMPEDANCE
             | PREVIEW_ASSEMBLY_PROFILE
             | board::class_rules::ROUTE_RULES
+            | board::census::CENSUS
             | board::circular_guide::INSPECT_GUIDES
             | board::replication::MATCH_BLOCK_TARGETS
             | board::region::INSPECT_REGION

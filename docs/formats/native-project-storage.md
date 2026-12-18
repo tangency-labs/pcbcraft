@@ -163,6 +163,9 @@ formats for [symbols](../libraries/symbol-schema.md),
 Placing a version-5 symbol in an older project adopts the folder and occurrence
 metadata in the placement edit. Portable board setup exports use
 [`pcbcraft-setup-profile/6`](../pcb/board-materials.md#silkscreen-and-portable-setup-profiles).
+Standalone reusable schematic blocks use `.pcblock` files with format
+[`pcbcraft-block/1`](../schematic/reusable-blocks.md), wrapping native
+schematic-only documents without altering the project or sheet write formats.
 
 ## Bundled library address migration
 
@@ -693,7 +696,7 @@ least one named group in `setup.stackup.layer_groups`. It retains every earlier 
 circular copper and footprint locks. Within `setup.stackup`, `layer_groups` stores
 only authored named groups (group UUID, name and copper-layer UUIDs); derived
 groups are computed and never stored. Earlier headers reject `layer_groups`, even
-when empty. In formats 42, 43, 59–73, 75 and 79–93 the field is optional and disappears when the last
+when empty. In formats 42, 43, 59–73, 75 and 79–94 the field is optional and disappears when the last
 group is removed. Formats 27–33, 36 and 38–40 remain unsupported.
 
 ### Via stitch groups
@@ -710,7 +713,7 @@ entries, driving relations, unconnected-island area limits,
 requires at least one grouped via. Format 87 also accepts the member, without
 requiring it, when a dimension stores a slanted edge, and so does
 [format 88](#solder-mask-rules) and [format 89](#matching-group-path-members),
-[format 90](#dimension-follow-setting), [format 91](#code-drawings), [format 92](#parallel-run-limits) and [format 93](#matching-group-pair-members). Every other header,
+[format 90](#dimension-follow-setting), [format 91](#code-drawings), [format 92](#parallel-run-limits), [format 93](#matching-group-pair-members) and [format 94](#silkscreen-text-readability). Every other header,
 including formats 80, 82, 83, 84 and 85, refuses the member, so a release whose
 newest board format is 85 or lower reports a grouped board as saved by a newer
 release. Boards without a
@@ -728,7 +731,7 @@ Boards whose rules set a [minimum solder mask sliver](../pcb/board-rules.md) use
 accepts every format 87 record, each optional, slanted relation witnesses, via
 stitch groups and drawing arcs included, and requires the rule.
 [Format 89](#matching-group-path-members), [format 90](#dimension-follow-setting),
-[format 91](#code-drawings), [format 92](#parallel-run-limits) and [format 93](#matching-group-pair-members) also accept the rule. The writer selects those formats first when their features are present.
+[format 91](#code-drawings), [format 92](#parallel-run-limits), [format 93](#matching-group-pair-members) and [format 94](#silkscreen-text-readability) also accept the rule. The writer selects those formats first when their features are present.
 Builds whose newest board format is 87 or lower
 report such a board as saved by a newer release. Boards without the rule keep their
 format and bytes, and clearing it returns the board to the format its other records
@@ -736,10 +739,10 @@ need.
 
 ### Matching-group path members
 
-Boards with a [matching group](#matching-groups) that lists a `path` member use
+Unless readable reference text is enabled, boards with a [matching group](#matching-groups) that lists a `path` member use
 `pcbcraft-board/89`. It accepts every format 88 record, each optional, solder mask
 rules, slanted relation witnesses, via stitch groups and drawing arcs included, and
-requires a path member. [Format 90](#dimension-follow-setting), [format 91](#code-drawings), [format 92](#parallel-run-limits) and [format 93](#matching-group-pair-members) also accept path members. Every earlier header
+requires a path member. [Format 90](#dimension-follow-setting), [format 91](#code-drawings), [format 92](#parallel-run-limits), [format 93](#matching-group-pair-members) and [format 94](#silkscreen-text-readability) also accept path members. Every earlier header
 refuses them. Path members take precedence over the earlier formats. Builds
 whose newest board format is 88 or lower report such a board as saved by a newer
 release. Groups of nets alone keep their format and bytes, and removing the last path
@@ -752,7 +755,7 @@ A board set to [Keep layout](../pcb/placement-dimensions.md#keep-layout) stores
 format 89 record, each optional (the solder mask rule, slanted relation witnesses, via stitch
 groups and drawing arcs included), and requires the field. The field has no other value: Least
 movement, the default, is never stored, and every header but this one, [format 91](#code-drawings),
-[format 92](#parallel-run-limits) and [format 93](#matching-group-pair-members) refuses the field. The writer checks for this setting right after codes, so it takes precedence over the format any other record
+[format 92](#parallel-run-limits), [format 93](#matching-group-pair-members) and [format 94](#silkscreen-text-readability) refuses the field. The writer checks for this setting right after codes, so it takes precedence over the format any other record
 selects.
 Builds whose newest board format is 89 or lower report such a board as saved by a newer
 release. Boards with Least movement keep their format and bytes, and returning to it returns
@@ -765,33 +768,52 @@ centre of the code, no stroke, fill, arcs or text, and a `code` record with `sym
 `content`, the `error_correction` level and `module_nm`, the side of one square. `rotation_deg`
 (90, 180 or 270, counterclockwise after mirroring), `mirrored` and `inverted` are saved only when
 set. The printed squares are derived and never saved. Format 91 accepts every format 90 record, each
-optional, Keep layout, path members and solder mask rules included, and requires a code. [Format 92](#parallel-run-limits) and
-[format 93](#matching-group-pair-members) also accept codes; every other header refuses them. The writer checks for a code right after parallel run
+optional, Keep layout, path members and solder mask rules included, and requires a code. [Format 92](#parallel-run-limits),
+[format 93](#matching-group-pair-members) and [format 94](#silkscreen-text-readability) also accept codes; every other header refuses them. The writer checks for a code right after parallel run
 limits. Builds whose newest board format is 90 or lower report such a board
 as saved by a newer release, and removing the last code returns the board to the format its other
 records need.
 
 ### Parallel run limits
 
-Boards whose rules have a [parallel run limit](../pcb/board-rules.md#parallel-runs) use
+Unless readable reference text, a pair member or a pair skew limit takes precedence, boards whose rules have a [parallel run limit](../pcb/board-rules.md#parallel-runs) use
 `pcbcraft-board/92` and a nonempty `parallel_runs` list in the rules. Each limit has `classes`
 (two net-class UUIDs, null for any net), `layers` (`same` or `neighboring`), `gap_nm` and
 `length_nm`. At most 64 limits are accepted, none of them twice. A class that the project does not
 have is accepted on load; the design check reports that the limit was not checked. Format 92
 accepts every format 91 record, each optional, QR codes, Keep layout, path members and the solder mask rule
-included, and requires a limit. [Format 93](#matching-group-pair-members) also accepts limits; every other header refuses
+included, and requires a limit. [Format 93](#matching-group-pair-members) and [format 94](#silkscreen-text-readability) also accept limits; every other header refuses
 the list. The writer checks for limits right after pair members and pair skew limits. Builds whose newest board format is 91 or lower report such a board as saved by a newer
 release, and removing the last limit returns the board to the format its other records need.
 
 ### Matching-group pair members
 
-Boards with a [matching group](#matching-groups) that lists a `pair` member or sets
+Unless readable reference text is enabled, boards with a [matching group](#matching-groups) that lists a `pair` member or sets
 `max_pair_skew_nm` use `pcbcraft-board/93`. It accepts every format 92 record, each optional,
 parallel run limits, QR codes, Keep layout, path members and solder mask rules included, and
-requires a pair member or a skew limit. Every other header refuses both. The writer checks for them
-first. Builds whose newest board format is 92 or lower report such a board as saved by a newer
+requires a pair member or a skew limit. Earlier headers refuse both. The writer checks for them
+after readability. Builds whose newest board format is 92 or lower report such a board as saved by a newer
 release. Removing the last pair member and skew limit returns the board to the format its other
 records need.
+
+### Silkscreen text readability
+
+A board's `silkscreen` settings may include an optional `text_readability`
+field (`"bottom_or_right"` or `"bottom_or_left"`). When omitted (equivalent to
+`"off"`), generated reference designators follow their footprint orientation.
+When set to `"bottom_or_right"` or `"bottom_or_left"`, PCBCraft flips rotated
+reference designators 180° in place for display, Gerber silkscreen export and
+assembly drawings whenever their effective board orientation would otherwise
+read upside-down, without mutating the stored footprint rotation or local text
+override.
+
+Board format `pcbcraft-board/94` accepts every format 93 record, each optional
+(pair members and skew limits, parallel run limits, QR codes, Keep layout, path members, solder mask rules, slanted relation witnesses, via stitch groups, drawing arcs,
+reference intent and exact review lineage included), and adds
+`silkscreen.text_readability`. It is written only when `text_readability` is
+non-default, and it requires a non-default value; `"off"` is omitted and never
+written. Earlier headers refuse `text_readability`, so boards leaving
+readability off keep their earlier header and bytes.
 
 ### Straight-via teardrop intents
 
@@ -802,7 +824,7 @@ parameters. Vertices, net membership and rule reports are never written to the
 board. Encoding orders the records by UUID; decoding rejects duplicate
 identities/sites, dangling attachments and unrepresentable parameters or shapes.
 Older board formats reject the new array. Format 37 does not permit circular
-tracks. Formats 42, 43, 59–73, 75 and 79–93 store teardrops as an optional array.
+tracks. Formats 42, 43, 59–73, 75 and 79–94 store teardrops as an optional array.
 See [straight via teardrops](../pcb/teardrop-records.md) for the command and current limits.
 
 ### Curved board drawings
@@ -823,7 +845,7 @@ and returns to format 85 with the arcs unchanged when its last stitch group is
 removed. A board where a dimension stores a slanted edge saves the arcs under
 format 87 (88 with a [solder mask rule](#solder-mask-rules), 89 with a
 [matching-group path member](#matching-group-path-members), 90 with
-[Keep layout](#dimension-follow-setting), 91 with a [code](#code-drawings), 92 with [parallel run limits](#parallel-run-limits), or 93 with [a pair member or pair skew limit](#matching-group-pair-members)). Empty `arcs` arrays and drawing arcs under headers other than 85 to 93
+[Keep layout](#dimension-follow-setting), 91 with a [code](#code-drawings), 92 with [parallel run limits](#parallel-run-limits), 93 with [a pair member or pair skew limit](#matching-group-pair-members), or 94 with [readable text](#silkscreen-text-readability)). Empty `arcs` arrays and drawing arcs under headers other than 85 to 94
 are refused.
 Without a slanted edge, removing
 all drawing arcs restores format 84 (with exact reference review lineage), 83 (with
@@ -847,14 +869,14 @@ Repeated `locked` members, null and nonboolean `locked` values are refused.
 Format 34 works with or without setup when the other records allow it. For example,
 material reports, via assignments, stack fields, assembly profile adoptions,
 origin, rules, zones, silkscreen and copper retain their existing validation.
-Formats 34, 35, 37, 41, 42, 43, 59–73, 75 and 79–93 accept active locks. Readers of other formats
+Formats 34, 35, 37, 41, 42, 43, 59–73, 75 and 79–94 accept active locks. Readers of other formats
 accept an explicit `false` on an otherwise valid placement. Fresh canonical
 encoding omits false. Native Save can retain an unchanged current board
 document verbatim, including explicit false.
 
 Historical format 26 requires [circular copper records](../pcb/circular-copper-records.md)
 and rejects active footprint locks. Format 34 requires an active footprint lock
-and rejects arcs. Format 35 requires both features. Formats 42, 43, 59–73, 75 and 79–93 allow them
+and rejects arcs. Format 35 requires both features. Formats 42, 43, 59–73, 75 and 79–94 allow them
 to be added or removed independently.
 
 The codecs store the flag alongside the existing placement ID, pose and pinned
@@ -896,7 +918,9 @@ match the file name; names are 1 to 80 trimmed non-control characters, not `Base
 and unique without regard to case among the project's at most 128 variants. A component absent from `population` follows its
 Base do-not-populate attribute. A choice for a component that no longer exists is
 kept as written. The diagnostic single-file writer refuses variants rather than
-losing them.
+losing them. Reusable `.pcblock` blocks never carry the source project's
+variants: block capture omits them and block decoding refuses a block that
+lists any.
 
 A variant with field overrides or substituted parts is written as
 `pcbcraft-variant/2`; a variant with neither keeps `pcbcraft-variant/1` and its
@@ -984,7 +1008,7 @@ content. It supports optional origin, rules, zones and earlier fields. Extended
 stack fields, explicit via assignments, material reports, circular copper arcs
 and footprint locks require at least formats 23, 24, 25, 26 and 34, respectively.
 These higher formats accept adoptions, and headers before 22 reject them.
-Adoptions are optional in formats 42, 43, 59–73, 75 and 79–93.
+Adoptions are optional in formats 42, 43, 59–73, 75 and 79–94.
 
 The project retains at most 64 identities (including retired watermarks), 128
 content revisions and 4096 corrections across retained revisions. An edit retires
@@ -1003,7 +1027,7 @@ Board format `pcbcraft-board/23` adds the stack fields: copper-stratum roles, ba
 copper and the tolerance and basis of finished copper thickness, and the stackup's
 declared finished board thickness, tolerance and minimum. It accepts a placement
 origin, assembly profile adoptions, board rules and every earlier physical field, and requires at least one of
-the new fields. Older headers, including 21, reject them. Formats 42, 43, 59–73, 75 and 79–93 support
+the new fields. Older headers, including 21, reject them. Formats 42, 43, 59–73, 75 and 79–94 support
 these fields when present. The [current setup profile format](../pcb/board-materials.md#silkscreen-and-portable-setup-profiles)
 also supports them as optional records. Historical profile versions 2, 3 and 5
 retain their original validation rules.
@@ -1012,7 +1036,7 @@ Board format `pcbcraft-board/24` adds optional scoped `net_assignment` objects t
 vias and requires at least one assignment. It accepts optional assembly profile
 adoptions, extended stack fields and earlier board fields; no derived membership
 is saved. Earlier headers, including assembly-profile board/22 and stack board/23,
-reject via intent. Formats 42, 43, 59–73, 75 and 79–93 omit the assignment in Automatic mode.
+reject via intent. Formats 42, 43, 59–73, 75 and 79–94 omit the assignment in Automatic mode.
 Null and nil addresses are refused. Historical unresolved
 targets remain readable. See [via net assignments](../pcb/via-net-assignments.md).
 
@@ -1020,7 +1044,7 @@ Board format `pcbcraft-board/25` adds thermal conductivity, thermal expansion,
 dielectric strength and CTI reports to embedded materials. It supports every earlier
 field, including stack fields, assigned via intent, assembly profiles, a placement origin and board rules, and
 requires at least one such report. Older headers reject them. Formats 26, 34 and
-35 can retain reports. Reports are optional in formats 42, 43, 59–73, 75 and 79–93.
+35 can retain reports. Reports are optional in formats 42, 43, 59–73, 75 and 79–94.
 Historical setup profile version 3 requires at least one report. Current
 setup profiles make them optional. See [thermal and insulation reports](../pcb/board-materials.md#thermal-and-insulation-reports).
 
@@ -1030,7 +1054,7 @@ Board format `pcbcraft-board/20` adds a required nonempty `zones` array and acce
 all board/19 fields, with board rules optional. A zone board with a placement
 origin uses at least format 21; assembly profiles, extended stack fields, assigned
 vias, material reports, circular copper arcs and footprint locks require at least
-historical formats 22, 23, 24, 25, 26 and 34, respectively. Formats 42, 43, 59–73, 75 and 79–93 preserve
+historical formats 22, 23, 24, 25, 26 and 34, respectively. Formats 42, 43, 59–73, 75 and 79–94 preserve
 all of these records when present. An absent array in board/20, an empty or
 null zone array in any supported format,
 or zones in a format below 20, is refused. Zones are
@@ -1042,9 +1066,9 @@ and retired identities. Inspection reports their state without retargeting them.
 The [zone guide](../pcb/copper-zone-outlines.md#storage-and-limits) defines the integer
 geometry and settings bounds. Options require priority, thermal gap, spoke width,
 connection style and minimum island area; omitted clearance inherits the board's
-rules. Formats 59–73, 75 and 79–93 also require the island-removal boolean, even when false.
+rules. Formats 59–73, 75 and 79–94 also require the island-removal boolean, even when false.
 Formats 73, 81 and 82 require a nonzero `min_unconnected_island_area_nm2` limit.
-Formats 83–93 accept it optionally.
+Formats 83–94 accept it optionally.
 Format 43 and earlier formats do not accept that field and load with
 connection-based island removal off. Explicit stored null and unknown fields
 are refused. Diagnostic single-file encoding refuses zone intent; folders,
@@ -1087,14 +1111,14 @@ lineage included), and
 adds segments on slanted edges: both ends differ in x and in y. It is written
 only when a stored witness is slanted, in any row state, and it requires one.
 [Format 88](#solder-mask-rules) and [format 89](#matching-group-path-members),
-[format 90](#dimension-follow-setting), [format 91](#code-drawings), [format 92](#parallel-run-limits) and [format 93](#matching-group-pair-members) accept slanted witnesses without requiring one.
+[format 90](#dimension-follow-setting), [format 91](#code-drawings), [format 92](#parallel-run-limits), [format 93](#matching-group-pair-members) and [format 94](#silkscreen-text-readability) accept slanted witnesses without requiring one.
 Every other header refuses a slanted witness. A board whose dimensions use only
 axis edges keeps its earlier header and bytes.
 
 ### Test-point records
 
 Board format `pcbcraft-board/43` introduced an optional `test_points` array
-to the format 42 vocabulary. Formats 59–73, 75 and 79–93 retain it unchanged. It is written only when at least one placed
+to the format 42 vocabulary. Formats 59–73, 75 and 79–94 retain it unchanged. It is written only when at least one placed
 pad or via carries a test-point mark, and is never stored empty. Each record has
 a `target` of the form
 `{"kind":"pad","footprint":"footprint-7","pad":"1"}` or
@@ -1140,7 +1164,7 @@ multi-layer zone, or to `pcbcraft-board/82` with a zone minimum width or a
 driving relation. Format 71 also accepts the format 68 records, including via
 protection. Earlier headers, including formats 69 and 70, refuse
 `matching_groups`, and format 71 requires at least one group; formats 72, 73,
-75 and 79–93 accept groups without requiring them. Builds that predate format 71
+75 and 79–94 accept groups without requiring them. Builds that predate format 71
 identify a grouped board as a newer board format. A board that also has a
 [via stitch group](#via-stitch-groups) uses `pcbcraft-board/86`, which accepts
 matching groups without requiring them.
@@ -1193,7 +1217,7 @@ so saving a project does not advance the format of an existing pinned footprint.
 | `variants/<variant-uuid>.json` | `pcbcraft-variant/1` or `/2` | One named assembly variant of the project: its fitted choices, and with `/2` its field overrides and substituted parts. See [assembly variants](#assembly-variants). |
 | `<layout_root>/boards/<folder>/instances.json` | `pcbcraft-instances/12` | Board UUID, one circuit use and one occurrence per sheet, optional net registry and either membership representation. See [board instance records](#board-instance-records). |
 | `sheets/<sheet-uuid>.json` | `pcbcraft-sheet/10` (`/11` with explicit parent pin positions, `/14` with multi-line text notes, `/15` with buses or bus entries, `/12` with a locked wire, `/16` with a locked wire and a multi-line note, `/17` with a locked wire and buses or bus entries, `/18` with drawings, `/19` with drawings and buses or bus entries, `/20` with drawings and a locked wire; `/13` is unassigned) | Sheet UUID, hierarchy, named anchors, unit placements, junctions and wires, with optional appearance, intent and page records. Versions /1–/9 remain readable. See [current sheet records](#current-sheet-records). |
-| `<layout_root>/boards/<folder>/board.json` (historically `board.json`) | `pcbcraft-board/59`–`/73`, `/75`, `/79`–`/93` (`/73` with an unconnected island area limit; `/81` when it also has multilayer zones but no zone minimum width or driving dimension; `/82` when it also has a zone minimum width or a driving dimension; `/83` with reference intent; `/84` with exact reviewed lineage; `/85` whenever a board drawing has circular-arc edges; `/86` with via stitch groups; `/87` when a dimension stores a slanted edge; `/88` with a solder mask rule; `/89` with a matching-group path member; `/90` when dimensions keep the layout; `/91` with a QR code; `/92` with a parallel run limit; `/93` with a matching-group pair member or pair skew limit; also reads `/1`–`/26`, `/34`, `/35`, `/37`, `/41`, `/42` and `/43`) | Footprints; version 2 adds layer/stackup setup, version 3 adds material reports and construction; version 4 supports footprint orientation; version 5 adds pinned physical footprint references and terminal mappings; version 6 stores physical silkscreen settings; version 7 separates component package assignments from placements; version 8 is the earlier local rectangle; version 9 stores layer-addressed Board Outline graphics; version 10 explicitly enables accepted update baselines; version 11 distinguishes pending desired package assignments from accepted geometry; version 12 stores copper tracks; version 13 adds through vias; version 14 adds bottom-side footprints; version 15 adds local reference offsets and printed text/appearance overrides; version 16 adds physical stroke widths on non-copper graphics; version 17 adds multi-pad and NC mappings; version 18 adds copper locks; version 19 adds board defaults; version 20 adds authored zone outlines; version 21 adds the placement origin; version 22 adds explicit assembly output profile revision adoptions; version 23 adds copper roles, base copper, copper thickness qualifiers and finished board thickness; version 24 adds explicit via net intent with optional profile and stack fields; version 25 adds thermal conductivity, thermal expansion, dielectric strength and CTI reports with optional earlier fields; version 26 adds exact circular copper tracks; version 34 adds placed-footprint lock metadata (storage only), with reports and earlier fields optional; version 35 carries arcs and active footprint locks together; version 37 adds straight-via teardrop intents and does not permit arcs; version 41 adds named copper-layer groups (written only when named groups exist) and retains earlier extensions; version 42 consolidates the vocabulary with optional records; version 43 adds optional test-point marks; version 59 adds the explicit zone island-removal policy; version 60 adds board-local footprint pad overrides; version 61 adds board-only footprints; version 62 adds filled silkscreen polygons; version 63 adds zone holes; version 64 adds copper-pour keepouts; version 65 adds standalone silkscreen text; version 66 adds local nets; version 67 adds windowed paste openings in pad overrides; version 68 adds via protection; version 69 adds the zone fill minimum width; version 70 adds copper zones on several layers; version 71 adds length-matching groups; version 72 versions solder mask stackup entries; version 73 adds a zone's unconnected-island area limit; version 75 adds zone fill minimum widths to version 79, for boards that also have multi-layer zones, length-matching groups or solder mask entries; version 79 carries multi-layer zones with length-matching groups or solder mask entries; version 80 adds driving board relations with the version 75 and 79 records optional; version 81 carries that island area limit with multi-layer zones; version 82 carries island area limits together with zone fill minimum widths or driving relations; version 83 adds reference intent (plane defaults, profiles and reviewed net lineage) carrying the whole ladder below; version 84 records exact branch fingerprints in reviewed lineage; version 85 adds circular-arc edges on non-copper board drawings; version 86 adds via stitch groups with every version 85 record optional; version 87 adds relation witnesses on slanted edges with every version 86 record optional |
+| `<layout_root>/boards/<folder>/board.json` (historically `board.json`) | `pcbcraft-board/59`–`/73`, `/75`, `/79`–`/94` (`/73` with an unconnected island area limit; `/81` when it also has multilayer zones but no zone minimum width or driving dimension; `/82` when it also has a zone minimum width or a driving dimension; `/83` with reference intent; `/84` with exact reviewed lineage; `/85` whenever a board drawing has circular-arc edges; `/86` with via stitch groups; `/87` when a dimension stores a slanted edge; `/88` with a solder mask rule; `/89` with a matching-group path member; `/90` when dimensions keep the layout; `/91` with a QR code; `/92` with a parallel run limit; `/93` with a matching-group pair member or pair skew limit; `/94` with readable reference text; also reads `/1`–`/26`, `/34`, `/35`, `/37`, `/41`, `/42` and `/43`) | Footprints; version 2 adds layer/stackup setup, version 3 adds material reports and construction; version 4 supports footprint orientation; version 5 adds pinned physical footprint references and terminal mappings; version 6 stores physical silkscreen settings; version 7 separates component package assignments from placements; version 8 is the earlier local rectangle; version 9 stores layer-addressed Board Outline graphics; version 10 explicitly enables accepted update baselines; version 11 distinguishes pending desired package assignments from accepted geometry; version 12 stores copper tracks; version 13 adds through vias; version 14 adds bottom-side footprints; version 15 adds local reference offsets and printed text/appearance overrides; version 16 adds physical stroke widths on non-copper graphics; version 17 adds multi-pad and NC mappings; version 18 adds copper locks; version 19 adds board defaults; version 20 adds authored zone outlines; version 21 adds the placement origin; version 22 adds explicit assembly output profile revision adoptions; version 23 adds copper roles, base copper, copper thickness qualifiers and finished board thickness; version 24 adds explicit via net intent with optional profile and stack fields; version 25 adds thermal conductivity, thermal expansion, dielectric strength and CTI reports with optional earlier fields; version 26 adds exact circular copper tracks; version 34 adds placed-footprint lock metadata (storage only), with reports and earlier fields optional; version 35 carries arcs and active footprint locks together; version 37 adds straight-via teardrop intents and does not permit arcs; version 41 adds named copper-layer groups (written only when named groups exist) and retains earlier extensions; version 42 consolidates the vocabulary with optional records; version 43 adds optional test-point marks; version 59 adds the explicit zone island-removal policy; version 60 adds board-local footprint pad overrides; version 61 adds board-only footprints; version 62 adds filled silkscreen polygons; version 63 adds zone holes; version 64 adds copper-pour keepouts; version 65 adds standalone silkscreen text; version 66 adds local nets; version 67 adds windowed paste openings in pad overrides; version 68 adds via protection; version 69 adds the zone fill minimum width; version 70 adds copper zones on several layers; version 71 adds length-matching groups; version 72 versions solder mask stackup entries; version 73 adds a zone's unconnected-island area limit; version 75 adds zone fill minimum widths to version 79, for boards that also have multi-layer zones, length-matching groups or solder mask entries; version 79 carries multi-layer zones with length-matching groups or solder mask entries; version 80 adds driving board relations with the version 75 and 79 records optional; version 81 carries that island area limit with multi-layer zones; version 82 carries island area limits together with zone fill minimum widths or driving relations; version 83 adds reference intent (plane defaults, profiles and reviewed net lineage) carrying the whole ladder below; version 84 records exact branch fingerprints in reviewed lineage; version 85 adds circular-arc edges on non-copper board drawings; version 86 adds via stitch groups with every version 85 record optional; version 87 adds relation witnesses on slanted edges with every version 86 record optional |
 | `library/symbols/<library>/<symbol>.r<revision>.json` | `pcbcraft-symbol/1` | One full pinned symbol copy, including its library ID |
 | `library/footprints/<library>/<footprint>.r<revision>.json` | [Footprint versions](../libraries/footprint-schema.md#compatibility-and-versioning) | One pinned physical footprint definition with copper lands, finished openings, provenance, and any authored assembly orientation statement or assembly label settings |
 | `library/models/<library>/<model>.r<revision>.json` | `pcbcraft-model/1` (accepted only with `project.json` format `pcbcraft-project/70`–`/76` or `/78`) | One pinned 3D model record bound by a pinned part's package; never its geometry bytes |
@@ -1574,7 +1598,7 @@ history, Undo clears the lock but keeps that saved metadata. Lock inspection
 always reports a boolean, including false. See [Properties and shared commands](../quickstart.md#designator-locks).
 
 Ordinary Apply validates the model but does not encode the entire native project.
-Adding a lock can push an otherwise valid document over the 16 MiB per-document
+Adding a lock can push an otherwise valid document over the 18 MiB per-document
 or 48 MiB document-set limit. Preview performs both encodes after ordinary command
 validation and refuses if either does not fit, without changing the live project.
 A successful Apply is therefore not a promise that Save will fit: a refused Save
@@ -1962,7 +1986,7 @@ format instead of dropping retained physical state.
 
 Board format 11 retains that baseline while allowing desired assignments to differ
 from accepted placements. Format 11 requires pending package intent.
-Formats 42, 43, 59–73, 75 and 79–93 support both states. Apply or resetting intent removes the difference. Desired
+Formats 42, 43, 59–73, 75 and 79–94 support both states. Apply or resetting intent removes the difference. Desired
 mappings validate against live logical terminals and pinned package pads, while
 accepted footprint mappings validate independently against historical terminals.
 `pcb.apply_footprint_revision` replaces one matching desired and accepted package
@@ -1995,7 +2019,7 @@ The radius is derived from center/start, not stored. Each arc occupies one line
 in UUID order, at most 4,096 per board. End radial error is at most 1 nm inclusive;
 zero radius, zero sweep, full circles, invalid dimensions/layers and duplicate
 copper IDs are rejected with exact integer predicates. Formats 26 and 35 require
-nonempty `arcs`. Formats 41, 42, 43, 59–73, 75 and 79–93 support arcs as an optional array.
+nonempty `arcs`. Formats 41, 42, 43, 59–73, 75 and 79–94 support arcs as an optional array.
 Native documents and archives round-trip the exact records; the diagnostic
 single-file writer refuses them. Copper connectivity, ratsnest, via inspection,
 engine short detection, shared clearance queries, DRC and zone refill evaluate
@@ -2274,7 +2298,7 @@ comments. A first save of a manifest-less archive intentionally adds the manifes
 | Bound | Limit |
 |---|---|
 | Legacy single JSON document | 4 MiB |
-| Each split JSON document | 16 MiB |
+| Each split JSON document | 18 MiB |
 | Each binary asset payload | 8 MiB |
 | All split documents and assets combined, apart from model assets | 48 MiB |
 | Each embedded model asset | 64 MiB |
@@ -2284,7 +2308,14 @@ comments. A first save of a manifest-less archive intentionally adds the manifes
 | Packed file | 512 MiB |
 
 These bounds supplement existing symbol, wire, geometry and library-definition
-limits; separating files does not remove those model constraints.
+limits; separating files does not remove those model constraints. A command-built
+regression combines 65,536 tracks, 16,384 vias, 16,384 pads in 4,096 footprints
+and 64 copper layers. It checks that 18 MiB is the smallest whole-MiB per-document
+budget for this fixture, that the total documents and packed file remain within
+their unchanged limits, and that decoding and re-encoding yields identical
+canonical document and archive bytes. This is not a filesystem no-op Save test.
+Documents larger than 16 MiB need a reader with the raised byte limit. No saved
+fields, format versions or model admission limits change.
 
 ## Folder publication and recovery
 
@@ -2434,6 +2465,51 @@ and all snapshot checkpoints, the affected target must contain either the
 complete old or the complete new project. The other target must be unchanged.
 The driver removes the overlay and stops at the first error or timeout.
 
+## Local history of saved versions
+
+When a desktop Save replaces an existing project, a background writer tries to
+keep the previous saved version in the per-user recovery directory. It does not
+copy unfinished edits, create an entry on the first save, or record an unchanged
+save. Save As does not replace or record the source. The writer can also copy the
+previous `.pc` archive to `<name>.pc.bak` beside it. It creates a new backup only
+at an unused path and rotates it only when its private record matches the
+current backup bytes. The writer checks that the archive is still the file that
+Save published, not a later save with identical bytes. A queued backup keeps a
+temporary `.pcbcraft-backup-*` hard link, not an open archive handle. If the
+filesystem does not support hard links, only the sibling backup is skipped.
+The link is removed when the job finishes or is dropped; abrupt process exit
+can leave one behind. Unrelated or modified backups are left alone.
+Neither the history store nor the backup is needed to finish saving. Pending
+history can be skipped if the app closes, the queue is full, the store is busy,
+or the disk cannot accept another entry.
+
+The store groups versions by project UUID, so copies with the same UUID share a
+list. Folder documents share objects by SHA-256; archive versions keep the
+original package bytes. By default the list retains the newest 20 versions for
+up to 30 days after replacement. Set `PCBCRAFT_HISTORY_VERSIONS` (1–100) or
+`PCBCRAFT_HISTORY_DAYS` (1–365) before starting the app and CLI to change those
+limits. Expired entries are hidden immediately and their unshared objects are
+removed on the next recorded save of that project.
+
+```text
+pcbcraft-cli project.list_history PROJECT_UUID
+pcbcraft-cli project.restore_history PROJECT_UUID VERSION_ID new-copy.pc
+pcbcraft-cli project.export_history PROJECT_UUID VERSION_ID new-folder
+```
+
+Use the UUID from the current project's `project.json` (inside a `.pc` archive
+for packed projects). The list returns JSON with each version's ID, format and
+replacement time (`saved_until`, Unix milliseconds). Each displaced version has
+its own entry, even when earlier versions contain the same bytes. Restore preserves
+archive bytes and the stored folder documents; export always writes a portable
+project folder. For older folders whose contents are normalized on open, history
+retains the normalized documents (for example, the old `project.pc` entry is
+restored as `project.json`), not the original legacy file layout. Use an unused
+destination outside existing project folders, then open the restored copy to
+inspect it. Neither command overwrites a current project or adopts the copy into
+a running editor. History browsing in the app and over MCP is not yet
+available.
+
 ## Unsaved-work recovery store
 
 The save transaction above protects saved files. `pcbcraft_storage::recovery`
@@ -2503,6 +2579,12 @@ or journal open, for example while reading the entry, publishing over it fails
 there; recovery can read the previous recorded state, or the new snapshot
 already holds the state supplied for publication. The writer tries another
 snapshot at the next edit.
+
+Before replacing a recovery snapshot, the writer reads back the staged file
+and loads it with the same snapshot decoder used at restart. The packed bytes,
+publication generation and loaded documents must match the intended snapshot.
+If verification fails, the previous snapshot and journal stay in place. This
+check does not protect against later damage to files already published.
 
 A single edit can exceed the 64 MiB frame payload limit, for example when
 embedding 3D models. In that case the writer publishes the edited project as a
