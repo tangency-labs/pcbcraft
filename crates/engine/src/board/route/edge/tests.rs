@@ -187,6 +187,10 @@ fn edge_route_checks_existing_circular_copper_without_editing_it() {
         assert_eq!((session.revision(), session.undo.len(), session.redo.len()), state);
         if start_y == -19_150_000 {
             assert!(matches!(result, Err(CommandError::InvalidParams(msg)) if msg.contains("copper clearance")));
+            let placement = json!({"board":params["board"],"expected_revision":session.revision(),"layer":params["layer"],
+                "width_nm":params["width_nm"],"points":[p(-10_000_000,-19_400_000),p(0,-19_400_000)],"replacements":[]});
+            assert!(matches!(session.apply(ADD_TRACKS, &placement), Err(CommandError::InvalidParams(msg)) if msg.contains("copper clearance")));
+            assert!(std::sync::Arc::ptr_eq(&before, &session.snapshot().unwrap()));
         } else {
             session.apply(ADD_TRACKS, &result.unwrap()["edge_route_plan"]["placement"]).unwrap();
             assert_eq!(view(&session).tracks().len(), 1);
