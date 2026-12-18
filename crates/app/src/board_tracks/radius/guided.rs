@@ -517,14 +517,16 @@ mod tests {
             let ctx = egui::Context::default();
             let hover = |state: &mut State| {
                 let events = vec![egui::Event::PointerMoved(egui::pos2(600., 500.))];
-                let output = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), events, ..Default::default() }, |ui| {
+                let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), events, ..Default::default() }, |ui| {
                     let response = ui.allocate_rect(rect, egui::Sense::click());
                     let result = super::super::interact(ui, &response, &camera, state, input);
                     assert!(result.error.is_none());
                 });
+                output.textures_delta.clear();
                 assert!(!state.preparation.committing());
+                let expected = ["blocked", "150000", "400000", "200000"];
                 output.shapes.iter().any(|shape| {
-                    matches!(&shape.shape, egui::Shape::Text(text) if ["blocked", "150000", "400000", "200000"].iter().all(|s| text.galley.text().contains(*s)))
+                    matches!(&shape.shape, egui::Shape::Text(text) if expected.iter().all(|s| text.galley.text().contains(*s)))
                 })
             };
             state.width_nm = 400_000;
