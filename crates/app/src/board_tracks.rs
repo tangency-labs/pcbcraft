@@ -2456,7 +2456,7 @@ fn visible_arc_ranges(center: Pos2, radius: f64, start: f64, sweep: f64, rect: R
 }
 
 /// Sample visible parts only. The native contact and clearance queries use the exact circle.
-fn paint_arc(
+pub(super) fn paint_arc(
     painter: &egui::Painter,
     camera: &Camera,
     rect: Rect,

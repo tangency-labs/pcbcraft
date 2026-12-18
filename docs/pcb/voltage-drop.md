@@ -30,6 +30,18 @@ specify how it divides among branches. A trial temperature rise is an explicit
 resistivity assumption, not a thermal prediction. The voltage budget is
 optional; without one the check does not make a pass/fail judgment.
 
+If a load cannot reach the source, the trial is **Unsupported**. The card lists
+all islands outside the source component, even those with no requested load.
+Match the legend colors to visible copper and pin rings on Layout. Hover over
+an island to see its pins. Closing the card or changing the board removes the
+highlight; run again after an edit.
+
+On this refusal, `voltage_drop.islands` contains one entry per disconnected
+component: `pins` (footprint:pad names), `objects` (unique track, arc, via and
+zone UUIDs), and `fills` (zone UUID, layer UUID and zero-based retained island
+index triples). A zone can contribute separate pieces to different components.
+Other outcomes return an empty array.
+
 Start with the per-load results and the **Via current** table. If a budget is given, an interval that crosses
 it is inconclusive; no optimistic-bound finding alone is not a pass. When the net changes layers through vias, the **Via current** table lists each via's solved current, share of parallel layer-change vias, IPC-2221 barrel capacity range, utilization, and status (`Within limit`, `Straddles limit`, or `Over limit`), and lets you sort by utilization or by current. Choose a
 listed straight track to center and select it, edit **Properties → Width**, then

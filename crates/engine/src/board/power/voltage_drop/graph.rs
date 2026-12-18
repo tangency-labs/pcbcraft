@@ -185,6 +185,8 @@ pub(crate) struct CopperEdge {
 
 /// One track or arc on the net with its full centerline or swept length.
 pub(crate) struct MemberTrack {
+    id: Uuid,
+    start: Point,
     pub layer: Uuid,
     pub kind: EdgeKind,
     pub length_nm: f64,
@@ -280,7 +282,55 @@ pub(crate) struct Topology {
     pub stackup: StackupFacts,
 }
 
+/// A physical component. A single zone UUID may contribute distinct fill islands.
+#[derive(Default, serde::Serialize)]
+pub(crate) struct Island {
+    pins: Vec<String>,
+    objects: BTreeSet<Uuid>,
+    fills: Vec<(Uuid, Uuid, usize)>,
+}
+
 impl Topology {
+    /// Consume the original junctions only on an unreachable-load refusal. Join
+    /// resistive spans as well as contacts, before discarding the source component.
+    /// Compacted edges alone miss shorted tracks, single-contact vias and fill.
+    pub(crate) fn disconnected(mut self, source: &str) -> Vec<Island> {
+        for edge in self.edges {
+            self.builder.join(edge.from, edge.to);
+        }
+        let source = self.builder.nodes[&NodeKey::Pad(source.to_owned())];
+        let source = self.builder.root(source);
+        let mut groups = BTreeMap::<usize, Island>::new();
+        for track in self.tracks {
+            let node = self.builder.nodes[&NodeKey::Point { layer: track.layer, x: track.start.x_nm, y: track.start.y_nm }];
+            groups.entry(self.builder.root(node)).or_default().objects.insert(track.id);
+        }
+        for via in self.vias {
+            if via.contacted.is_empty() {
+                let node = self.builder.parent.len();
+                self.builder.parent.push(node);
+                groups.entry(node).or_default().objects.insert(via.id);
+            }
+        }
+        for (key, node) in std::mem::take(&mut self.builder.nodes) {
+            let root = self.builder.root(node);
+            match key {
+                NodeKey::Pad(name) => groups.entry(root).or_default().pins.push(name),
+                NodeKey::ViaLayer { via, .. } => {
+                    groups.entry(root).or_default().objects.insert(via);
+                }
+                NodeKey::Zone { zone, layer, island } => {
+                    let group = groups.entry(root).or_default();
+                    group.objects.insert(zone);
+                    group.fills.push((zone, layer, island));
+                }
+                NodeKey::Point { .. } => {}
+            }
+        }
+        groups.remove(&source);
+        groups.into_values().collect()
+    }
+
     /// Model refusals found while placing contacts; see [`RoutedGraph::refusals`].
     pub(crate) fn refusals(&self) -> &[String] {
         &self.builder.refusals
@@ -334,19 +384,27 @@ impl Topology {
 /// copper resistivity for every edge. Edges on a layer without a finished copper
 /// thickness and barrels without a stackup distance are left out with a reason;
 /// an infeasible via drill is a refusal.
-pub(crate) fn build(view: BoardView<'_>, membership: usize, persistent_net: Option<Uuid>, rise_k: f64) -> Result<RoutedGraph, CommandError> {
+pub(crate) fn build(
+    view: BoardView<'_>,
+    membership: usize,
+    persistent_net: Option<Uuid>,
+    rise_k: f64,
+) -> Result<(RoutedGraph, Topology), CommandError> {
     let mut topology = topology(view, membership, persistent_net, ZoneCopper::JoinFilled)?;
     if topology.capped {
         // Pad membership survives the cap — the request's pads are still on the
         // net — so the cap refusal is reported instead of a pad lookup failure.
-        return Ok(RoutedGraph {
-            node_count: topology.builder.parent.len(),
-            edges: Vec::new(),
-            pads: topology.raw_pads(),
-            via_drills_nm: BTreeMap::new(),
-            refusals: topology.builder.refusals,
-            reasons: Vec::new(),
-        });
+        return Ok((
+            RoutedGraph {
+                node_count: topology.builder.parent.len(),
+                edges: Vec::new(),
+                pads: topology.raw_pads(),
+                via_drills_nm: BTreeMap::new(),
+                refusals: std::mem::take(&mut topology.builder.refusals),
+                reasons: Vec::new(),
+            },
+            topology,
+        ));
     }
     if topology.tracks.iter().any(|track| topology.stackup.thickness(track.layer).is_none()) {
         topology.builder.reason("a layer's finished copper thickness is unspecified");
@@ -360,8 +418,7 @@ pub(crate) fn build(view: BoardView<'_>, membership: usize, persistent_net: Opti
         drills.insert(via.id, via.drill_nm);
     }
     let mut kept: Vec<(usize, usize, GraphEdge)> = Vec::new();
-    let edges = std::mem::take(&mut topology.edges);
-    for edge in edges {
+    for edge in &topology.edges {
         let graph_edge = |pessimistic_ohm: f64, optimistic_ohm: f64| GraphEdge {
             from: 0,
             to: 0,
@@ -396,7 +453,9 @@ pub(crate) fn build(view: BoardView<'_>, membership: usize, persistent_net: Opti
     }
     let (node_count, edges, pads) = topology.compact(kept);
     let edges = edges.into_iter().map(|(from, to, edge)| GraphEdge { from, to, ..edge }).collect();
-    Ok(RoutedGraph { node_count, edges, pads, via_drills_nm: drills, refusals: topology.builder.refusals, reasons: topology.builder.reasons })
+    let refusals = std::mem::take(&mut topology.builder.refusals);
+    let reasons = std::mem::take(&mut topology.builder.reasons);
+    Ok((RoutedGraph { node_count, edges, pads, via_drills_nm: drills, refusals, reasons }, topology))
 }
 
 /// How [`topology`] treats same-net zone copper.
@@ -578,10 +637,10 @@ pub(crate) fn topology_in(
                 let id = identity(&item.name)?;
                 if let Some(track) = tracks.get(&id) {
                     let length_nm = track_length_nm(track);
-                    member_tracks.push(MemberTrack { layer: track.layer, kind: EdgeKind::Track, length_nm });
+                    member_tracks.push(MemberTrack { id, start: track.start, layer: track.layer, kind: EdgeKind::Track, length_nm });
                 } else if let Some(arc) = arcs.get(&id) {
                     let length_nm = item.contour.arc_geometry().map_or(0., |geometry| geometry.radius() * geometry.sweep());
-                    member_tracks.push(MemberTrack { layer: arc.layer, kind: EdgeKind::Arc, length_nm });
+                    member_tracks.push(MemberTrack { id, start: arc.start, layer: arc.layer, kind: EdgeKind::Arc, length_nm });
                 }
             }
             ObjectKind::Via => {

@@ -518,7 +518,8 @@ impl Session {
             loads.push((name, current));
         }
         let name = view.net_membership_name(membership);
-        let graph = voltage_drop::graph::build(view, membership, persistent, rise_k)?;
+        let (graph, topology) = voltage_drop::graph::build(view, membership, persistent, rise_k)?;
+        let mut islands = Vec::new();
 
         // Resolve the pads against the graph before solving; the status branches below
         // share one report frame so every outcome stays inspectable.
@@ -618,14 +619,11 @@ impl Session {
                     Vec::new(),
                     Vec::new(),
                 ),
-                Err(voltage_drop::FlowError::UnreachableLoad) => (
-                    "unsupported",
-                    Some(vec!["a load pad is not reachable from the source through routed copper".to_owned()]),
-                    Vec::new(),
-                    Vec::new(),
-                    Vec::new(),
-                    Vec::new(),
-                ),
+                Err(voltage_drop::FlowError::UnreachableLoad) => {
+                    islands = topology.disconnected(&source);
+                    let reason = "a load pad is not reachable from the source through routed copper";
+                    ("unsupported", Some(vec![reason.to_owned()]), Vec::new(), Vec::new(), Vec::new(), Vec::new())
+                }
             }
         };
 
@@ -655,6 +653,7 @@ impl Session {
                 },
                 "status": status,
                 "reasons": reason.unwrap_or_default(),
+                "islands": islands,
                 "method": {
                     "name": "dc_network_v1",
                     "resistivity": {

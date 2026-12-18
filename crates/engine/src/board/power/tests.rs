@@ -1316,6 +1316,35 @@ pub(crate) mod command {
             let report = &reply["voltage_drop"];
             assert_eq!(report["status"], "unsupported");
             assert!(report["reasons"][0].as_str().unwrap().contains("not reachable"));
+            let pin = |pad: &Value| format!("{}:{}", pad["footprint"].as_str().unwrap(), pad["pad"].as_str().unwrap());
+            assert_eq!(report["islands"], json!([{"pins":[pin(&spare)],"objects":[],"fills":[]}]));
+
+            // Reverse the trial: the unrequested outer pin belongs to the same U-shaped island.
+            let reply = drop_query(&mut session, &target, &spare, &[(source, "0.5")]).unwrap();
+            let islands = reply["voltage_drop"]["islands"].as_array().unwrap();
+            assert_eq!(islands.len(), 1);
+            let (_, pads, _) = net_pads(&session);
+            let mut pins = [pin(&pads[0].1), pin(&pads[2].1)];
+            pins.sort();
+            let objects: std::collections::BTreeSet<_> = view(&session).tracks().iter().map(|track| track.id).collect();
+            assert_eq!(islands[0]["pins"], json!(pins));
+            assert_eq!(islands[0]["objects"], json!(objects));
+        }
+
+        /// Report even an island with no requested load, excluding the source itself.
+        #[test]
+        fn disconnected_unrequested_pad_is_also_reported() {
+            let mut session = routed_fixture();
+            let board = view(&session).target.board;
+            known_thickness(&mut session, board);
+            let (_, pads, target) = net_pads(&session);
+            let reply = drop_query(&mut session, &target, &pads[0].1, &[(pads[1].1.clone(), "0.5")]).unwrap();
+            let islands = reply["voltage_drop"]["islands"].as_array().unwrap();
+            assert_eq!(islands.len(), 2);
+            for (_, pad, _) in &pads[1..] {
+                let pin = format!("{}:{}", pad["footprint"].as_str().unwrap(), pad["pad"].as_str().unwrap());
+                assert!(islands.iter().any(|island| island["pins"] == json!([pin])));
+            }
         }
 
         /// A second parallel route between the same pads refuses to split current.

@@ -15,6 +15,12 @@ use pcbcraft_engine::{
 /// Construct a single routed source/load connection through board commands and the accepted netlist.
 #[cfg(not(target_arch = "wasm32"))]
 fn fixture() -> (Harness<'static, PcbApp>, BoardTarget, Uuid, PadAddress, PadAddress) {
+    trial_fixture(false)
+}
+
+/// A partial track leaves the far pad disconnected from the seed and its pad.
+#[cfg(not(target_arch = "wasm32"))]
+fn trial_fixture(partial: bool) -> (Harness<'static, PcbApp>, BoardTarget, Uuid, PadAddress, PadAddress) {
     let mut h = crate::tests::harness();
     h.set_size(egui::vec2(1550., 1000.));
     h.state_mut().browser.open = false;
@@ -56,6 +62,7 @@ fn fixture() -> (Harness<'static, PcbApp>, BoardTarget, Uuid, PadAddress, PadAdd
         let address = |pad: Value| serde_json::from_value(pad).unwrap();
         (layer, wire.from.position, wire.to.position, address(wire.from.pad.inspect()), address(wire.to.pad.inspect()))
     };
+    let to = if partial { pcbcraft_engine::schematic::Point { x_nm: from.x_nm.midpoint(to.x_nm), y_nm: from.y_nm.midpoint(to.y_nm) } } else { to };
     edit(&mut h, ADD_TRACKS, json!({"board":target.board,"layer":layer,"width_nm":250000,"points":[from,to]}));
     let track = h.state().session.project().unwrap().board_view(target).unwrap().tracks()[0].clone();
     h.run();
@@ -72,6 +79,37 @@ fn fixture() -> (Harness<'static, PcbApp>, BoardTarget, Uuid, PadAddress, PadAdd
     h.state_mut().automation.observing = true;
     h.run();
     (h, target, track.id, first, second)
+}
+
+/// A refused trial highlights the disconnected stub and its pin, never a stale board.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn disconnected_island_overlay_follows_trial_lifetime() {
+    let (mut h, target, track, load, source) = trial_fixture(true);
+    let app = h.state_mut();
+    let root = app.session.history_root_revision();
+    let revision = app.session.revision();
+    let view = &mut app.views.active;
+    let card = &mut view.board.voltage_drop;
+    card.bind(Opening { board: target, root }, &mut app.session, track);
+    let draft = card.draft.as_mut().unwrap();
+    draft.source = Some(source);
+    draft.loads.push(Load { pad: load, current: "500 mA".into() });
+    card.run(&mut app.session);
+    let islands = card.current_islands(target, root, revision);
+    assert_eq!(islands.len(), 1, "{card:?}");
+    assert_eq!(islands[0].objects, [track]);
+    let board = app.session.project().unwrap().board_view(target).unwrap();
+    let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1550., 1000.));
+    let output = egui::Context::default().run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
+        card.paint_islands(ui.painter(), rect, &view.camera, board, &BTreeSet::new(), root, revision);
+    });
+    assert!(output.shapes.iter().any(|item| matches!(&item.shape, egui::Shape::LineSegment { stroke, .. } if stroke.color == island_color(0))));
+    assert!(output.shapes.iter().any(|item| matches!(&item.shape, egui::Shape::Circle(circle) if circle.stroke.color == island_color(0))));
+    assert!(card.current_islands(target, root, revision + 1).is_empty());
+    assert!(card.current_islands(target, root + 1, revision).is_empty());
+    card.open = false;
+    assert!(card.current_islands(target, root, revision).is_empty());
 }
 
 /// Exercise the production editor dispatcher and issue the same authority as the real endpoint.
