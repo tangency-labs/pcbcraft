@@ -63,6 +63,15 @@ impl Ready {
     }
 }
 
+/// How a planned section bends on its way to the target.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Bend {
+    /// 45° or 90° corners.
+    pub(super) posture: Posture,
+    /// The other leg comes first: the diagonal one at 45°, the vertical one at 90°.
+    pub(super) flipped: bool,
+}
+
 /// Retain one coalesced search, reusable obstacle preparation and the latest valid preview.
 #[derive(Default)]
 pub(super) struct Planning {
@@ -103,7 +112,7 @@ impl Planning {
         self.generation = self.generation.wrapping_add(1);
     }
     /// Freeze a clicked target until its matching plan completes, or coalesce pointer previews.
-    pub(super) fn request(&mut self, draft: &Draft, board: BoardTarget, at: Point, flipped: bool, sizes: (i64, i64, i64), action: Option<Action>) {
+    pub(super) fn request(&mut self, draft: &Draft, board: BoardTarget, at: Point, bend: Bend, sizes: (i64, i64, i64), action: Option<Action>) {
         if self.committing() {
             return;
         }
@@ -143,8 +152,8 @@ impl Planning {
             layer,
             origin: draft.points.first().copied().map(|point| (point, start_layer)),
             width_nm: sizes.0,
-            posture: Posture::Diagonal,
-            flipped,
+            posture: bend.posture,
+            flipped: bend.flipped,
             previous: Vec::new(),
         };
         let mut key = Key {
@@ -164,7 +173,8 @@ impl Planning {
             && ready.key.prefix_widths == key.prefix_widths
             && ready.key.changes == key.changes
             && ready.key.sizes == key.sizes
-            && ready.key.request.flipped == flipped
+            && ready.key.request.posture == bend.posture
+            && ready.key.request.flipped == bend.flipped
             && ready.key.request.layer == layer
         {
             key.request.previous = ready.plan.points.clone();
@@ -229,7 +239,7 @@ impl Planning {
         &mut self,
         draft: &Draft,
         sizes: (i64, i64, i64),
-        flipped: bool,
+        bend: Bend,
         last_preview: Option<(Point, bool)>,
     ) -> bool {
         if self.committing() {
@@ -246,7 +256,8 @@ impl Planning {
             || wanted.key.changes != draft.changes
             || wanted.key.sizes != sizes
             || wanted.key.request.layer != layer
-            || wanted.key.request.flipped != flipped
+            || wanted.key.request.posture != bend.posture
+            || wanted.key.request.flipped != bend.flipped
             || wanted.key.request.mode != draft.mode
             || wanted.key.request.merge_same_net != draft.merge_same_net
         {
@@ -262,6 +273,7 @@ impl Planning {
                     && visible.key.changes == wanted.key.changes
                     && visible.key.sizes == wanted.key.sizes
                     && visible.key.request.layer == wanted.key.request.layer
+                    && visible.key.request.posture == wanted.key.request.posture
                     && visible.key.request.flipped == wanted.key.request.flipped
                     && visible.key.request.mode == wanted.key.request.mode
                     && visible.key.request.merge_same_net == wanted.key.request.merge_same_net
@@ -364,6 +376,11 @@ impl Planning {
         }
         let widths = draft.widths(path.len(), width, plan.and_then(|plan| plan.narrowed));
         (path, widths)
+    }
+
+    /// Only a reached tail represents copper. Check the retained display, not a newer request.
+    pub(super) fn guide_only(&self, draft: &Draft, width: i64) -> bool {
+        self.displayed(draft, width).is_some_and(|plan| plan.outcome != Outcome::Reached)
     }
 
     /// A superseded result may still draw a path while replanning but cannot flag old blockers.
@@ -594,6 +611,21 @@ impl Planning {
             _ => None,
         }
     }
+    /// Pending via layer only when `preview(draft, width)` targets the current reached via
+    /// request, preventing a pending via from attaching to a stale displayed path's endpoint
+    /// while a new via target is still planning.
+    pub(super) fn preview_via_layer(&self, draft: &Draft, width: i64) -> Option<&str> {
+        let layer = self.via_layer()?;
+        if !self.current_ready() {
+            return None;
+        }
+        let wanted = self.wanted.as_ref()?;
+        let matches_displayed = match self.visible.as_ref().filter(|_| self.displayed(draft, width).is_some()) {
+            Some(visible) => visible.key == wanted.key,
+            None => self.ready.as_ref().is_some_and(|ready| ready.plan.points.len() <= 1),
+        };
+        matches_displayed.then_some(layer)
+    }
     /// Request frames while searching or retiring a superseded worker, never after an error.
     pub(super) fn busy(&self) -> bool {
         self.queue.busy() || (self.wanted.is_some() && !self.submitted && self.error.is_none())
@@ -650,6 +682,52 @@ mod tests {
         (s, view, draft)
     }
 
+    /// A blocked guide can end on the destination without contributing copper to the ratsnest.
+    #[test]
+    fn blocked_guide_keeps_live_ratsnest_at_fixed_head() {
+        let (s, view, mut draft) = fixture();
+        let sizes = (250_000, 600_000, 300_000);
+        let head = Point { x_nm: 1_000_000, y_nm: 0 };
+        let goal = Point { x_nm: 5_000_000, y_nm: 0 };
+        for with_prefix in [false, true] {
+            if with_prefix {
+                draft.points.push(head);
+            }
+            let mut state = State { draft: Some(draft.clone()), width_nm: sizes.0, ..Default::default() };
+            let fixed = with_prefix.then(|| state.live_route_preview().unwrap());
+            state.planning.request(&draft, view.board.target.unwrap(), goal, Bend::default(), sizes, None);
+            for _ in 0..100 {
+                state.planning.poll(&s, view.input(&s), Some(&draft.layer), sizes, None);
+                if state.planning.ready.is_some() {
+                    break;
+                }
+            }
+            assert_eq!(state.live_route_preview().unwrap().tip, goal);
+            // Keep the same points and a reached ready result; only the displayed verdict changes.
+            let last_legal = *draft.points.last().unwrap();
+            state.planning.visible.as_mut().unwrap().plan.outcome = Outcome::Blocked { last_legal };
+            assert_eq!(draft.displayed_route(&state.planning, sizes.0).path.last(), Some(&goal));
+            assert_eq!(state.live_route_preview(), fixed);
+        }
+    }
+
+    /// Radius alone changes the live cache key; transient arc IDs do not change it on repaint.
+    #[test]
+    fn rounded_route_cache_key_tracks_the_displayed_radius() {
+        let (_, _, mut draft) = fixture();
+        draft.points.extend([Point { x_nm: 10_000_000, y_nm: 0 }, Point { x_nm: 10_000_000, y_nm: 10_000_000 }]);
+        let mut state = State { draft: Some(draft), width_nm: 250_000, ..Default::default() };
+        state.corner_radius.select(4_000_000).unwrap();
+        let rounded = state.live_route_preview().unwrap();
+        assert_eq!(rounded.arcs.len(), 1);
+        assert_eq!(rounded.segments[0].2.x_nm, 6_000_000);
+        assert_eq!(rounded, state.live_route_preview().unwrap());
+        state.corner_radius.select(1_000_000).unwrap();
+        let smaller = state.live_route_preview().unwrap();
+        assert_eq!(smaller.tip, rounded.tip);
+        assert_ne!(smaller, rounded);
+    }
+
     /// The checkbox revokes old previews, follows the request/commit, and cannot alter fixed vertices.
     #[test]
     fn same_net_merge_policy_is_captured_and_locked_with_the_gesture() {
@@ -659,11 +737,11 @@ mod tests {
         assert!(!state.merge_same_net);
         let sizes = (250_000, 600_000, 300_000);
         let at = Point { x_nm: 5_000_000, y_nm: 0 };
-        state.planning.request(state.draft.as_ref().unwrap(), view.board.target.unwrap(), at, false, sizes, None);
+        state.planning.request(state.draft.as_ref().unwrap(), view.board.target.unwrap(), at, Bend::default(), sizes, None);
         assert!(!state.planning.wanted.as_ref().unwrap().key.request.merge_same_net);
         assert!(state.select_same_net_merge(true));
         assert!(state.planning.wanted.is_none());
-        state.planning.request(state.draft.as_ref().unwrap(), view.board.target.unwrap(), at, false, sizes, None);
+        state.planning.request(state.draft.as_ref().unwrap(), view.board.target.unwrap(), at, Bend::default(), sizes, None);
         assert!(state.planning.wanted.as_ref().unwrap().key.request.merge_same_net);
         state.draft.as_mut().unwrap().points.push(at);
         assert!(!state.select_same_net_merge(false));
@@ -702,7 +780,7 @@ mod tests {
         let sizes = (250_000, 600_000, 300_000);
         let a = Point { x_nm: 1_000_000, y_nm: 0 };
         let b = Point { x_nm: 5_000_000, y_nm: 0 };
-        p.request(&draft, view.board.target.unwrap(), a, false, sizes, None);
+        p.request(&draft, view.board.target.unwrap(), a, Bend::default(), sizes, None);
         for _ in 0..100 {
             p.poll(&s, view.input(&s), Some(&draft.layer), sizes, Some(Ok(())));
             if p.current_ready() {
@@ -715,11 +793,11 @@ mod tests {
         assert_eq!(p.preview(&draft, sizes.0).0.last(), Some(&a));
         // Exercise the deferred branch even when this clear target could finish inline.
         p.inline_source = None;
-        p.request(&draft, view.board.target.unwrap(), b, false, sizes, Some(Action::Vertex { finish: true }));
+        p.request(&draft, view.board.target.unwrap(), b, Bend::default(), sizes, Some(Action::Vertex { finish: true }));
         assert!(!p.current_ready());
         assert!(!p.validation_current());
         assert_eq!(p.preview(&draft, sizes.0).0.last(), Some(&a));
-        p.request(&draft, view.board.target.unwrap(), Point { x_nm: 9_000_000, y_nm: 0 }, false, sizes, None);
+        p.request(&draft, view.board.target.unwrap(), Point { x_nm: 9_000_000, y_nm: 0 }, Bend::default(), sizes, None);
         let mut result = None;
         for _ in 0..100 {
             p.mark_preparation_requested();
@@ -742,7 +820,7 @@ mod tests {
             let mut p = Planning::default();
             let sizes = (250_000, 600_000, 300_000);
             if warm {
-                p.request(&draft, view.board.target.unwrap(), Point { x_nm: 1_000_000, y_nm: 0 }, false, sizes, None);
+                p.request(&draft, view.board.target.unwrap(), Point { x_nm: 1_000_000, y_nm: 0 }, Bend::default(), sizes, None);
                 for _ in 0..100 {
                     p.poll(&s, view.input(&s), Some(&draft.layer), sizes, None);
                     if p.current_ready() {
@@ -751,7 +829,14 @@ mod tests {
                 }
                 assert!(p.current_ready());
             }
-            p.request(&draft, view.board.target.unwrap(), Point { x_nm: 5_000_000, y_nm: 0 }, false, sizes, Some(Action::Vertex { finish: true }));
+            p.request(
+                &draft,
+                view.board.target.unwrap(),
+                Point { x_nm: 5_000_000, y_nm: 0 },
+                Bend::default(),
+                sizes,
+                Some(Action::Vertex { finish: true }),
+            );
             // Warm planning may finish inline, but still cannot adopt before validation.
             assert!(p.poll(&s, view.input(&s), Some(&draft.layer), sizes, None).is_none());
             match mode {
@@ -792,7 +877,7 @@ mod tests {
         let mut p = Planning::default();
         let sizes = (250_000, 600_000, 300_000);
         let target = Point { x_nm: 5_000_000, y_nm: 0 };
-        p.request(&draft, view.board.target.unwrap(), target, false, sizes, Some(Action::Vertex { finish: true }));
+        p.request(&draft, view.board.target.unwrap(), target, Bend::default(), sizes, Some(Action::Vertex { finish: true }));
         for _ in 0..100 {
             assert!(p.poll(&s, view.input(&s), Some(&draft.layer), sizes, None).is_none());
         }
@@ -813,7 +898,7 @@ mod tests {
         let mut p = Planning::default();
         let sizes = (250_000, 600_000, 300_000);
         let good = Point { x_nm: 2_000_000, y_nm: 0 };
-        p.request(&draft, view.board.target.unwrap(), good, false, sizes, None);
+        p.request(&draft, view.board.target.unwrap(), good, Bend::default(), sizes, None);
         for _ in 0..100 {
             p.poll(&s, view.input(&s), Some(&draft.layer), sizes, None);
             if p.current_ready() {
@@ -825,7 +910,7 @@ mod tests {
         assert_eq!(visible.0.last(), Some(&good));
         // Retain the old display while the deliberately exhausted replacement is deferred.
         p.inline_source = None;
-        p.request(&draft, view.board.target.unwrap(), Point { x_nm: 5_000_000, y_nm: 0 }, false, sizes, None);
+        p.request(&draft, view.board.target.unwrap(), Point { x_nm: 5_000_000, y_nm: 0 }, Bend::default(), sizes, None);
         // Use an actual exhausted engine job; only its caller-supplied budget differs.
         let wanted = p.wanted.as_ref().unwrap();
         let job = s.prepare_route_plan(p.context.as_ref().unwrap(), wanted.key.request.clone(), 1).unwrap();
@@ -841,7 +926,14 @@ mod tests {
         assert!(!p.current_ready());
         assert!(p.current_path().is_none(), "display fallback cannot authorize validation");
         assert_eq!(p.preview(&draft, sizes.0), visible, "a failed search must not erase legal geometry");
-        p.request(&draft, view.board.target.unwrap(), Point { x_nm: 5_000_000, y_nm: 0 }, false, sizes, Some(Action::Vertex { finish: true }));
+        p.request(
+            &draft,
+            view.board.target.unwrap(),
+            Point { x_nm: 5_000_000, y_nm: 0 },
+            Bend::default(),
+            sizes,
+            Some(Action::Vertex { finish: true }),
+        );
         assert!(p.poll(&s, view.input(&s), Some(&draft.layer), sizes, Some(Ok(()))).unwrap().is_err());
         assert!(s.project().unwrap().board_view(view.board.target.unwrap()).unwrap().tracks().is_empty());
         p.cancel();
@@ -859,7 +951,7 @@ mod tests {
         let mut p = Planning::default();
         let sizes = (250_000, 600_000, 300_000);
         let target = Point { x_nm: 5_000_000, y_nm: 0 };
-        p.request(&draft, view.board.target.unwrap(), target, false, sizes, None);
+        p.request(&draft, view.board.target.unwrap(), target, Bend::default(), sizes, None);
         assert!(p.current_path().is_none());
         for _ in 0..100 {
             p.poll(&s, view.input(&s), Some(&draft.layer), sizes, None);
@@ -881,7 +973,7 @@ mod tests {
             .unwrap()
             .id
             .to_string();
-        p.request(&draft, view.board.target.unwrap(), head, false, sizes, Some(Action::Via(next.clone())));
+        p.request(&draft, view.board.target.unwrap(), head, Bend::default(), sizes, Some(Action::Via(next.clone())));
         for _ in 0..100 {
             assert!(p.poll(&s, view.input(&s), Some(&draft.layer), sizes, None).is_none());
             if p.current_ready() {
@@ -911,7 +1003,7 @@ mod tests {
         let mut p = Planning::default();
         let sizes = (250_000, 600_000, 300_000);
         let goal = Point { x_nm: 5_000_000, y_nm: 2_000_000 };
-        p.request(&draft, view.board.target.unwrap(), goal, false, sizes, None);
+        p.request(&draft, view.board.target.unwrap(), goal, Bend::default(), sizes, None);
         for _ in 0..100 {
             p.poll(&s, view.input(&s), Some(&draft.layer), sizes, None);
             if p.current_ready() {
@@ -922,7 +1014,7 @@ mod tests {
         assert_eq!(full.len(), 3, "elbow should produce two sections: {full:?}");
         let first_end = full[1];
         p.mark_preparation_requested();
-        assert!(p.request_next_section_on_current(&draft, sizes, false, Some((goal, true))));
+        assert!(p.request_next_section_on_current(&draft, sizes, Bend::default(), Some((goal, true))));
         // Even with full-path validation Ok, retargeting must require fresh validation of the single leg.
         assert!(p.poll(&s, view.input(&s), Some(&draft.layer), sizes, Some(Ok(()))).is_none());
         assert!(!p.validation_current(), "full-path validation cannot authorize the single-section target");
@@ -952,7 +1044,7 @@ mod tests {
         // failure -> second button click off canvas must treat mismatched last_preview (B, true)
         // as uncontacted and keep routing open at A.
         let mut p = Planning::default();
-        p.request(&draft, view.board.target.unwrap(), goal, false, sizes, None);
+        p.request(&draft, view.board.target.unwrap(), goal, Bend::default(), sizes, None);
         for _ in 0..100 {
             p.poll(&s, view.input(&s), Some(&draft.layer), sizes, None);
             if p.current_ready() {
@@ -964,7 +1056,7 @@ mod tests {
         let first_end = full[1];
         assert_ne!(first_end, goal);
         p.inline_source = None;
-        assert!(p.request_next_section_on_current(&draft, sizes, false, Some((goal, true))));
+        assert!(p.request_next_section_on_current(&draft, sizes, Bend::default(), Some((goal, true))));
         assert!(p.poll(&s, view.input(&s), Some(&draft.layer), sizes, None).is_none());
         assert_eq!(p.wanted.as_ref().unwrap().key.request.target, first_end);
 
@@ -978,7 +1070,7 @@ mod tests {
         assert_eq!(p.wanted.as_ref().unwrap().key.request.target, first_end);
 
         // Second button click while pointer stays off canvas (last_preview still holds (goal, true)).
-        assert!(p.request_next_section_on_current(&draft, sizes, false, Some((goal, true))));
+        assert!(p.request_next_section_on_current(&draft, sizes, Bend::default(), Some((goal, true))));
         for _ in 0..100 {
             assert!(p.poll(&s, view.input(&s), Some(&draft.layer), sizes, None).is_none());
             if p.current_ready() {
@@ -994,7 +1086,7 @@ mod tests {
         // 2) Matching contacted single-section target preserves finishing.
         let mut single = Planning::default();
         let straight = Point { x_nm: 3_000_000, y_nm: 0 };
-        single.request(&draft, view.board.target.unwrap(), straight, false, sizes, None);
+        single.request(&draft, view.board.target.unwrap(), straight, Bend::default(), sizes, None);
         for _ in 0..100 {
             single.poll(&s, view.input(&s), Some(&draft.layer), sizes, None);
             if single.current_ready() {
@@ -1002,7 +1094,7 @@ mod tests {
             }
         }
         assert_eq!(single.current_path(), Some(vec![draft.points[0], straight]));
-        assert!(single.request_next_section_on_current(&draft, sizes, false, Some((straight, true))));
+        assert!(single.request_next_section_on_current(&draft, sizes, Bend::default(), Some((straight, true))));
         single.mark_preparation_requested();
         let adopted = single.poll(&s, view.input(&s), Some(&draft.layer), sizes, Some(Ok(()))).unwrap().unwrap();
         assert_eq!(adopted.points, vec![draft.points[0], straight]);
@@ -1010,7 +1102,7 @@ mod tests {
 
         // 3) Explicit Enter during the retried first-section action still finishes.
         let mut with_enter = Planning::default();
-        with_enter.request(&draft, view.board.target.unwrap(), goal, false, sizes, None);
+        with_enter.request(&draft, view.board.target.unwrap(), goal, Bend::default(), sizes, None);
         for _ in 0..100 {
             with_enter.poll(&s, view.input(&s), Some(&draft.layer), sizes, None);
             if with_enter.current_ready() {
@@ -1018,13 +1110,13 @@ mod tests {
             }
         }
         with_enter.inline_source = None;
-        assert!(with_enter.request_next_section_on_current(&draft, sizes, false, Some((goal, true))));
+        assert!(with_enter.request_next_section_on_current(&draft, sizes, Bend::default(), Some((goal, true))));
         assert!(with_enter.poll(&s, view.input(&s), Some(&draft.layer), sizes, None).is_none());
         with_enter.queue.cancel();
         with_enter.error = Some("Route planning worker saturated".into());
         with_enter.retryable = true;
         assert!(with_enter.poll(&s, view.input(&s), Some(&draft.layer), sizes, None).unwrap().is_err());
-        assert!(with_enter.request_next_section_on_current(&draft, sizes, false, Some((goal, true))));
+        assert!(with_enter.request_next_section_on_current(&draft, sizes, Bend::default(), Some((goal, true))));
         with_enter.finish_pending_vertex();
         for _ in 0..100 {
             assert!(with_enter.poll(&s, view.input(&s), Some(&draft.layer), sizes, None).is_none());
@@ -1048,7 +1140,7 @@ mod tests {
         let a = Point { x_nm: 2_000_000, y_nm: 2_000_000 };
         let b = Point { x_nm: 6_000_000, y_nm: 1_000_000 };
 
-        p.request(&draft, view.board.target.unwrap(), a, false, sizes, None);
+        p.request(&draft, view.board.target.unwrap(), a, Bend::default(), sizes, None);
         for _ in 0..100 {
             p.poll(&s, view.input(&s), Some(&draft.layer), sizes, None);
             if p.current_ready() {
@@ -1060,11 +1152,11 @@ mod tests {
 
         // Start planning target B while preview A remains displayed.
         p.inline_source = None;
-        p.request(&draft, view.board.target.unwrap(), b, false, sizes, None);
+        p.request(&draft, view.board.target.unwrap(), b, Bend::default(), sizes, None);
         assert!(!p.current_ready());
         assert_eq!(p.preview(&draft, sizes.0).0.last(), Some(&a));
         assert!(
-            !p.request_next_section_on_current(&draft, sizes, false, Some((b, false))),
+            !p.request_next_section_on_current(&draft, sizes, Bend::default(), Some((b, false))),
             "must refuse while target B is still planning behind displayed preview A"
         );
         assert!(!p.committing());
@@ -1082,7 +1174,7 @@ mod tests {
         }
         assert_eq!(p.preview(&draft, sizes.0).0.last(), Some(&a));
         assert!(
-            !p.request_next_section_on_current(&draft, sizes, false, Some((b, false))),
+            !p.request_next_section_on_current(&draft, sizes, Bend::default(), Some((b, false))),
             "must refuse when displayed preview A is not current for exhausted target B"
         );
         assert!(!p.committing());
@@ -1117,7 +1209,7 @@ mod tests {
         // Test both off-canvas button (`request_next_section_on_current`) and on-canvas (`request`).
         for use_on_current in [true, false] {
             let mut p = Planning::default();
-            p.request(&draft, view.board.target.unwrap(), goal, false, sizes, None);
+            p.request(&draft, view.board.target.unwrap(), goal, Bend::default(), sizes, None);
             for _ in 0..100 {
                 p.poll(&s, view.input(&s), Some(&draft.layer), sizes, None);
                 if p.ready.is_some() {
@@ -1131,16 +1223,16 @@ mod tests {
             let first_end = ready.plan.points[1];
 
             // Finish track on this blocked preview is refused.
-            p.request(&draft, view.board.target.unwrap(), goal, false, sizes, Some(Action::Vertex { finish: true }));
+            p.request(&draft, view.board.target.unwrap(), goal, Bend::default(), sizes, Some(Action::Vertex { finish: true }));
             p.finish_pending_vertex();
             assert!(p.poll(&s, view.input(&s), Some(&draft.layer), sizes, None).unwrap().is_err());
             assert!(!p.committing());
 
             // Reusing the same preview for Place next section must leave routing open.
             if use_on_current {
-                assert!(p.request_next_section_on_current(&draft, sizes, false, Some((goal, false))));
+                assert!(p.request_next_section_on_current(&draft, sizes, Bend::default(), Some((goal, false))));
             } else {
-                p.request(&draft, view.board.target.unwrap(), goal, false, sizes, Some(Action::NextSection { finish_if_single: false }));
+                p.request(&draft, view.board.target.unwrap(), goal, Bend::default(), sizes, Some(Action::NextSection { finish_if_single: false }));
             }
             assert!(p.poll(&s, view.input(&s), Some(&draft.layer), sizes, None).is_none());
             for _ in 0..100 {
@@ -1161,7 +1253,7 @@ mod tests {
 
         // Explicit Enter during the new Place next section action still finishes.
         let mut p = Planning::default();
-        p.request(&draft, view.board.target.unwrap(), goal, false, sizes, None);
+        p.request(&draft, view.board.target.unwrap(), goal, Bend::default(), sizes, None);
         for _ in 0..100 {
             p.poll(&s, view.input(&s), Some(&draft.layer), sizes, None);
             if p.ready.is_some() {
@@ -1169,11 +1261,11 @@ mod tests {
             }
         }
         let first_end = p.ready.as_ref().unwrap().plan.points[1];
-        p.request(&draft, view.board.target.unwrap(), goal, false, sizes, Some(Action::Vertex { finish: true }));
+        p.request(&draft, view.board.target.unwrap(), goal, Bend::default(), sizes, Some(Action::Vertex { finish: true }));
         p.finish_pending_vertex();
         assert!(p.poll(&s, view.input(&s), Some(&draft.layer), sizes, None).unwrap().is_err());
 
-        assert!(p.request_next_section_on_current(&draft, sizes, false, Some((goal, false))));
+        assert!(p.request_next_section_on_current(&draft, sizes, Bend::default(), Some((goal, false))));
         p.finish_pending_vertex();
         assert!(p.poll(&s, view.input(&s), Some(&draft.layer), sizes, None).is_none());
         for _ in 0..100 {
@@ -1201,7 +1293,7 @@ mod tests {
         // Helper that reaches the multi-section preview `[H, A, B]` and retargets to `A`.
         let retarget = || {
             let mut p = Planning::default();
-            p.request(&draft, view.board.target.unwrap(), goal, false, sizes, None);
+            p.request(&draft, view.board.target.unwrap(), goal, Bend::default(), sizes, None);
             for _ in 0..100 {
                 p.poll(&s, view.input(&s), Some(&draft.layer), sizes, None);
                 if p.current_ready() {
@@ -1212,7 +1304,7 @@ mod tests {
             assert_eq!(base_plan.points.len(), 3, "elbow preview should have two sections: {:?}", base_plan.points);
             let first_end = base_plan.points[1];
             p.inline_source = None;
-            assert!(p.request_next_section_on_current(&draft, sizes, false, Some((goal, false))));
+            assert!(p.request_next_section_on_current(&draft, sizes, Bend::default(), Some((goal, false))));
             assert!(p.poll(&s, view.input(&s), Some(&draft.layer), sizes, None).is_none());
             p.queue.cancel();
             let replan_key = p.wanted.as_ref().unwrap().key.clone();
@@ -1233,7 +1325,7 @@ mod tests {
         assert!(!p.committing());
 
         // After refusal, a normal click at the same target may still adopt the bent route.
-        p.request(&draft, view.board.target.unwrap(), first_end, false, sizes, Some(Action::Vertex { finish: false }));
+        p.request(&draft, view.board.target.unwrap(), first_end, Bend::default(), sizes, Some(Action::Vertex { finish: false }));
         assert!(p.current_ready());
         p.mark_preparation_requested();
         let adopted = p.poll(&s, view.input(&s), Some(&draft.layer), sizes, Some(Ok(()))).unwrap().unwrap();
@@ -1257,7 +1349,7 @@ mod tests {
         p.error = Some("Route planning worker saturated".into());
         p.retryable = true;
         assert!(p.poll(&s, view.input(&s), Some(&draft.layer), sizes, None).unwrap().is_err());
-        assert!(p.request_next_section_on_current(&draft, sizes, false, Some((goal, false))));
+        assert!(p.request_next_section_on_current(&draft, sizes, Bend::default(), Some((goal, false))));
         assert!(p.committing());
         p.accept(replan_key, Ok(Some(bent_plan)));
         assert!(!p.current_ready());
@@ -1265,5 +1357,98 @@ mod tests {
         assert_eq!(err, "First section cannot be placed as a single leg.");
         assert!(!p.committing());
         assert_eq!(p.wanted.as_ref().unwrap().key.request.target, first_end, "retry refusal must not retarget onto an unpreviewed bend");
+    }
+
+    /// A pending via must attach only when the displayed preview path matches the current reached
+    /// via request, never to a stale displayed path's endpoint while a new target is planning.
+    #[test]
+    fn pending_via_does_not_attach_to_stale_displayed_route_preview() {
+        let (s, view, draft) = fixture();
+        let back = s
+            .project()
+            .unwrap()
+            .board_view(view.board.target.unwrap())
+            .unwrap()
+            .layers()
+            .into_iter()
+            .find(|l| l.purpose == LayerPurpose::Copper && l.id.to_string() != draft.layer)
+            .unwrap()
+            .id
+            .to_string();
+        let sizes = (250_000, 600_000, 300_000);
+        let goal_a = Point { x_nm: 5_000_000, y_nm: 0 };
+        let goal_b = Point { x_nm: 8_000_000, y_nm: 3_000_000 };
+
+        let mut p = Planning::default();
+        p.request(&draft, view.board.target.unwrap(), goal_a, Bend::default(), sizes, None);
+        for _ in 0..100 {
+            p.poll(&s, view.input(&s), Some(&draft.layer), sizes, None);
+            if p.current_ready() {
+                break;
+            }
+        }
+        assert!(p.current_ready());
+        assert_eq!(p.preview(&draft, sizes.0).0.last(), Some(&goal_a));
+
+        // Request a via at B without completing it inline: visible still holds A while wanted is B.
+        p.inline_source = None;
+        p.request(&draft, view.board.target.unwrap(), goal_b, Bend::default(), sizes, Some(Action::Via(back.clone())));
+        assert_eq!(p.via_layer(), Some(back.as_str()));
+        assert_eq!(p.preview(&draft, sizes.0).0.last(), Some(&goal_a));
+        assert_eq!(p.preview_via_layer(&draft, sizes.0), None, "pending via must not attach to stale endpoint A");
+        assert!(draft.displayed_route(&p, sizes.0).changes.is_empty(), "neither paint pass should see a via at A");
+
+        // Once B's plan is current and displayed, the pending via attaches to B.
+        for _ in 0..100 {
+            p.poll(&s, view.input(&s), Some(&draft.layer), sizes, None);
+            if p.current_ready() {
+                break;
+            }
+        }
+        assert!(p.current_ready());
+        assert_eq!(p.preview(&draft, sizes.0).0.last(), Some(&goal_b));
+        assert_eq!(p.preview_via_layer(&draft, sizes.0), Some(back.as_str()), "pending via should attach once B is displayed");
+        let route = draft.displayed_route(&p, sizes.0);
+        assert_eq!(route.changes, [(route.path.len() - 1, back.clone())]);
+        assert_eq!(route.path.last(), Some(&goal_b));
+
+        // A one-point via request at a fixed vertex leaves stale multi-point `visible` on screen;
+        // preview_via_layer must refuse to attach the via to that stale tail's endpoint, while
+        // allowing a one-point via when no stale tail is displayed (preview ends at `head`).
+        let mut draft2 = draft.clone();
+        let head = Point { x_nm: 2_000_000, y_nm: 0 };
+        draft2.points.push(head);
+        draft2.mode = Mode::Shove;
+        let mut p2 = Planning::default();
+        p2.request(&draft2, view.board.target.unwrap(), goal_b, Bend::default(), sizes, None);
+        for _ in 0..100 {
+            p2.poll(&s, view.input(&s), Some(&draft2.layer), sizes, None);
+            if p2.current_ready() {
+                break;
+            }
+        }
+        assert!(p2.current_ready());
+        p2.request(&draft2, view.board.target.unwrap(), head, Bend::default(), sizes, Some(Action::Via(back.clone())));
+        for _ in 0..100 {
+            p2.poll(&s, view.input(&s), Some(&draft2.layer), sizes, None);
+            if p2.current_ready() {
+                break;
+            }
+        }
+        assert!(p2.current_ready());
+        assert_eq!(p2.preview(&draft2, sizes.0).0.last(), Some(&goal_b));
+        assert_eq!(p2.preview_via_layer(&draft2, sizes.0), None, "stale displayed tail must not receive fixed-head via");
+
+        let mut p3 = Planning::default();
+        p3.request(&draft2, view.board.target.unwrap(), head, Bend::default(), sizes, Some(Action::Via(back.clone())));
+        for _ in 0..100 {
+            p3.poll(&s, view.input(&s), Some(&draft2.layer), sizes, None);
+            if p3.current_ready() {
+                break;
+            }
+        }
+        assert!(p3.current_ready());
+        assert_eq!(p3.preview(&draft2, sizes.0).0.last(), Some(&head));
+        assert_eq!(p3.preview_via_layer(&draft2, sizes.0), Some(back.as_str()), "fixed-head via attaches when preview ends at head");
     }
 }

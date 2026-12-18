@@ -99,7 +99,7 @@ impl Review {
             return;
         }
         ui.heading("Available library revisions");
-        ui.label("Choose instances to review their non-geometric updates.");
+        ui.label("Choose instances to review their updates. Connections always stay the same.");
         let mut count = 0;
         for entry in self.list["instances"].as_array().into_iter().flatten() {
             let supported = entry["items"]
@@ -181,6 +181,9 @@ fn show_changes(ui: &mut egui::Ui, report: &Value) {
         for field in row["fields"].as_array().into_iter().flatten() {
             let text = |key: &str| field[key].as_str().unwrap_or_default();
             ui.label(format!("{}: {} → {}", text("field"), text("before"), text("after")));
+        }
+        if row["drawing_changed"] == true {
+            ui.label("Drawing changed; pins and connection points stay the same.");
         }
     }
 }

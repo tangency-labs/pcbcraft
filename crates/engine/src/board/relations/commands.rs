@@ -22,6 +22,7 @@ pub(crate) const APPLY: &str = "pcb.apply_relation_preview";
 pub(crate) const CANCEL: &str = "pcb.cancel_relation_preview";
 pub(crate) const LIST: &str = "pcb.relations";
 pub(crate) const FEATURES: &str = "pcb.feature_catalog";
+pub(crate) const FOLLOW: &str = "pcb.set_dimension_follow";
 const RESULT_BYTES: usize = 8 * 1024 * 1024;
 
 pub(crate) const REMAP_CHOICES: Param = p("remap_choices", Parameter::Remaps, false);
@@ -90,6 +91,17 @@ pub(crate) const FEATURES_COMMAND: Command = Command {
     params: &[crate::BOARD, Param { name: "fp", kind: ParamKind::FootprintId, required: false, summary: "Native placed footprint ID." }],
 };
 
+pub(crate) const FOLLOW_COMMAND: Command = Command {
+    id: FOLLOW,
+    title: "Set Dimension Follow",
+    summary: "Choose how a turn keeps this board's placement dimensions, in one undo step. least_movement (the default) moves the fewest parts. keep_layout turns a part by 90, 180 or 270 degrees together with every part tied to it by driving or edge-to-edge dimensions, as one rigid group, and turns its driving dimensions with it: horizontal and vertical swap on quarter turns and signed values follow the new direction. In keep_layout, another angle, or a turn that a dimension from the board origin holds, is refused with that dimension named. Moves are the same in both modes.",
+    params: &[
+        crate::BOARD,
+        crate::EXPECTED_REVISION,
+        Param { name: "mode", required: true, kind: ParamKind::Relation(Parameter::Follow), summary: "least_movement or keep_layout" },
+    ],
+};
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Parameter {
     Id,
@@ -99,6 +111,8 @@ pub(crate) enum Parameter {
     Draft,
     Edit,
     Intent,
+    /// A board follow mode, `least_movement` or `keep_layout`.
+    Follow,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -152,6 +166,10 @@ enum Source {
     Transform,
     #[serde(rename = "pcb.align_footprints")]
     Align,
+    #[serde(rename = "pcb.arrange_on_circle")]
+    ArrangeOnCircle,
+    #[serde(rename = "pcb.swap_footprints")]
+    Swap,
     #[serde(rename = "pcb.add_drawing")]
     AddDrawing,
     #[serde(rename = "pcb.set_drawing")]
@@ -168,6 +186,8 @@ enum Source {
     SetPadProperties,
 }
 
+/// The intents in their published order. A new one goes last, as the published alternatives may
+/// only be appended to.
 const SOURCES: &[Source] = &[
     Source::BoardCut,
     Source::BoardDelete,
@@ -186,14 +206,11 @@ const SOURCES: &[Source] = &[
     Source::Assign,
     Source::Part,
     Source::SetPadProperties,
+    Source::Swap,
+    Source::ArrangeOnCircle,
 ];
 
 impl Source {
-    /// Whether this preview intent supports boards containing circular copper arcs.
-    fn supports_arcs(self) -> bool {
-        matches!(self, Self::BoardCut | Self::BoardDelete | Self::Move)
-    }
-
     /// Map only enumerated commands to their native handlers; never execute arbitrary requests.
     fn id(self) -> &'static str {
         match self {
@@ -207,6 +224,8 @@ impl Source {
             Self::Move => crate::board::movement::MOVE_ITEMS,
             Self::Transform => crate::SET_FOOTPRINT_TRANSFORM,
             Self::Align => crate::ALIGN_FOOTPRINTS,
+            Self::ArrangeOnCircle => crate::ARRANGE_ON_CIRCLE,
+            Self::Swap => crate::SWAP_FOOTPRINTS,
             Self::AddDrawing => crate::ADD_DRAWING,
             Self::SetDrawing => crate::SET_DRAWING,
             Self::DeleteDrawing => crate::DELETE_DRAWING,
@@ -290,6 +309,7 @@ impl Parameter {
                     "choice":{"oneOf":alternatives}}), &["relation","pick","choice"])})
             }
             Self::Draft => draft_schema(),
+            Self::Follow => json!({"type":"string","enum":["least_movement","keep_layout"]}),
             Self::Edit => object(
                 json!({"repick":draft_schema(),"suppressed":{"type":"boolean"},"label":{"anyOf":[crate::point_schema(),{"type":"null"}]},
                 "driving":{"type":"boolean"},"value_nm":{"type":"integer","minimum":1,"maximum":2 * super::MAX_WITNESS_NM}}),
@@ -322,6 +342,9 @@ impl Parameter {
     /// Validate actual typed envelopes, not merely an outer object check. An intent may carry
     /// neither the outer `expected_revision` nor a native `dry_run`.
     pub(crate) fn validate(self, value: &Value) -> Result<(), &'static str> {
+        if let Self::Follow = self {
+            return serde_json::from_value::<super::Follow>(value.clone()).map(drop).map_err(|_| "must be least_movement or keep_layout");
+        }
         let valid = match self {
             Self::Id => id(value).is_ok(),
             Self::Ids | Self::RemapIds => value
@@ -335,6 +358,7 @@ impl Parameter {
             }),
             Self::Intent => super::wire::object::<_, Intent>(value.clone())
                 .is_ok_and(|i| !i.params.contains_key("expected_revision") && !i.params.contains_key("dry_run")),
+            Self::Follow => false,
         };
         valid.then_some(()).ok_or("must be a bounded typed relation input")
     }
@@ -445,8 +469,8 @@ impl Session {
         self.project.as_ref().is_some_and(|p| {
             p.board_target().is_some()
                 && match command {
-                    LIST | FEATURES => true,
-                    ADD | EDIT | DELETE => p.board.arcs.is_empty() && p.board.teardrops.is_empty(),
+                    LIST | FEATURES | FOLLOW => true,
+                    ADD | EDIT | DELETE => p.board.teardrops.is_empty(),
                     PREVIEW => true,
                     APPLY => self.current_relation_preview().is_some(),
                     _ => false,
@@ -516,6 +540,7 @@ impl Session {
                 transaction::bounded_result(result, limit)
             }
             ADD | EDIT | DELETE => self.edit_relation(id, params, limit),
+            FOLLOW => self.set_dimension_follow(params, limit),
             _ => Err(CommandError::Unknown(id.into())),
         }
     }
@@ -536,9 +561,6 @@ impl Session {
         args.remove("expected_revision");
         let snapshot = self.snapshot().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
         let target = snapshot.resolve_board(args.get("board").and_then(Value::as_str))?;
-        if !snapshot.board.arcs.is_empty() && !source.supports_arcs() {
-            return Err(transaction::reason("arc_board", crate::board::arc::UNSUPPORTED, Value::Null));
-        }
         if native.params.iter().any(|p| p.name == "board") && args.get("board").is_none_or(Value::is_string) {
             args.insert("board".into(), json!(target.board));
         }
@@ -617,9 +639,6 @@ impl Session {
         self.check_revision(params)?;
         let project = self.open_project()?;
         project.resolve_board(params.get("board").and_then(Value::as_str))?;
-        if !project.board.arcs.is_empty() {
-            return Err(transaction::reason("arc_board", crate::board::arc::UNSUPPORTED, Value::Null));
-        }
         if !project.board.teardrops.is_empty() {
             return Err(CommandError::Unavailable(crate::board::teardrop::UNSUPPORTED.into()));
         }
@@ -703,6 +722,28 @@ impl Session {
     }
 }
 
+impl Session {
+    /// Set how a turn keeps the board's dimensions, as one undo step. The current mode is a
+    /// no-op that keeps the revision; nothing on the board moves.
+    fn set_dimension_follow(&mut self, params: &Value, limit: usize) -> Result<Value, CommandError> {
+        self.check_revision(params)?;
+        let project = self.open_project()?;
+        project.resolve_board(params.get("board").and_then(Value::as_str))?;
+        let mode: super::Follow = serde_json::from_value(params["mode"].clone()).map_err(invalid)?;
+        if project.board.dimension_follow == mode {
+            return transaction::bounded_result(json!({"revision":self.revision}), limit);
+        }
+        let mut next = project.clone();
+        Arc::make_mut(&mut next.board).dimension_follow = mode;
+        let prepared = self.prepare_with(next, &RelationInput::default())?;
+        prepared.disclosure.require_no_decisions()?;
+        let response = transaction::bounded_result(json!({"revision":(self.revision + 1).max(prepared.highest)}), limit)?;
+        self.publish(prepared);
+        self.report_committed(FOLLOW, params);
+        Ok(response)
+    }
+}
+
 /// Move the driven parts of `motion` on the candidate and carry their track ends, refusing a
 /// locked part with the dimension named or a part that would leave the coordinate range.
 fn place(
@@ -728,5 +769,5 @@ fn place(
 
 /// Route only the P1.1 engine contracts and leave unrelated dispatch untouched.
 pub(crate) fn handles(id: &str) -> bool {
-    matches!(id, ADD | EDIT | DELETE | PREVIEW | APPLY | CANCEL | LIST | FEATURES)
+    matches!(id, ADD | EDIT | DELETE | PREVIEW | APPLY | CANCEL | LIST | FEATURES | FOLLOW)
 }

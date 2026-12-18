@@ -31,6 +31,11 @@ a working graphical session; a headless shell can run the checks and MCP example
 described below. See [Contributing](../CONTRIBUTING.md) for the toolchain and
 browser build commands.
 
+On desktop, choose **STM32 LED Controller** under **Example projects** on Home, then
+select [**3D render**](pcb-layout-workflow.md#preview-the-board-in-3d) in the
+workspace picker. The project includes its component models, so you can
+inspect the populated board offline.
+
 The Assistant uses `pcbcraft-cli` beside the desktop app to reach the open
 project. Build both binaries in the same profile; for a release build, add
 `--release` to both Cargo commands.
@@ -259,6 +264,8 @@ the same `VCC` net name, which can be changed before placement.
    On the desktop, **Preferences → Saving** sets how often unsaved work is
    copied to your recovery folder and whether a project that already has a
    folder or file is saved on a timer. Both are off by default.
+   To retrieve a previous **saved** version, use the [local history CLI commands](formats/native-project-storage.md#local-history-of-saved-versions)
+   to restore a copy, then open it. This is separate from recovery of unsaved edits.
 
 The status bar shows the grid point under the pointer; click its unit, or press
 **Ctrl+U**, to read coordinates and the grid in mm instead of mil. The wheel zooms
@@ -293,6 +300,13 @@ views and windows. Grid opacity affects visible grids in both workspaces; displa
 changes leave snapping and each view's spacing unchanged. Schematic and PCB views
 remember their snap spacing separately, so changing one editor's grid does not
 replace the other's startup choice.
+
+Use **+** beside the project title to open
+another view. Select a tab to focus its pane or use **View layout** to arrange
+the panes in columns, rows or a grid. Double-click a split header to maximize
+that pane. **Restore split panes** returns to the previous layout.
+To close a pane, click **×** on its tab or middle-click the tab. The last
+view in the main window stays open.
 
 To compare views, choose **View → Split**, pan one pane, and select a symbol:
 the other pane highlights it while keeping its own selection. **View → Preferences**
@@ -488,14 +502,13 @@ that view and leaves the other views in place. Select a symbol or a footprint ma
 check the counterpart's amber highlight. Each view keeps its own edit selection,
 zoom and position, with optional panning under **View → Preferences**.
 
-Both workspaces use the same **Browser**, with **Sheets** and **Boards** under the
-project. Ordinary clicks stay in the current workspace: document rows from the
-other workspace expand or collapse for inspection. To switch from a Browser row,
-right-click and choose **Open in Schematic** or **Open in PCB layout**. Object
-rows select and center within their workspace. On symbol, net and footprint rows, a
-double click or the **Zoom to Selection** context action also frames the object (a net
-row frames one of its wires, if the net has a wire on the sheet). Their **Show in…** context action explicitly opens another
-workspace. The workspace picker remains available.
+The **Browser** follows the focused pane. In Schematic, expand **Sheets** to find
+symbols and nets. In PCB Layout, expand **Boards** to find footprints, highlight
+nets or activate a board layer. Use the workspace picker to switch editors.
+Double-click a symbol, schematic net or footprint to frame it, or choose
+**Zoom to Selection** from its context menu. A schematic net frames one of its
+wires when available.
+
 In the board workspace, Properties shows its stored reference, value, definition
 and unit-aware coordinate readouts.
 
@@ -658,22 +671,19 @@ Saving retains drawing and layer identities without moving footprints or creatin
 a copper stackup. Open paths are editing geometry, and this slice does not check
 closure across drawings, edge clearance or manufacturing validity.
 
-The interactive route tool supports straight segments only. `pcb.set_arc_tracks`
+The Track tool routes straight segments. `pcb.set_arc_tracks`
 replaces the board's complete list of exact circular records in the open project.
-Save the project separately to write those changes to disk. Boards containing
-arcs support viewing and navigation in PCB Layout when they have no saved
-teardrop intents; a board containing both displays an unsupported-geometry
-notice. The shared clearance query, DRC and zone refill handle arcs on their
+Save the project separately to write those changes to disk. A board cannot hold
+arcs and saved teardrop intents together. The shared clearance query, DRC and zone refill handle arcs on their
 copper layers, and fabrication writes
 [native Gerber arcs](pcb/circular-copper-records.md#gerber-export).
 Board clipboard commands and `pcb.transform_arc_tracks` support arcs; a
 clipboard selection may include footprints, but a fragment cannot combine arcs
 with pinned non-plated holes, plated slots or device supply ranges.
-`pcb.move_items` supports arcs only when no footprint is selected. Canvas
-editing remains unavailable on arc boards.
+Other board edits work beside arcs, but a footprint cannot move while an arc ends
+on one of its pads.
 See [circular copper records](pcb/circular-copper-records.md) for these
-commands and their limits. Undo or remove the records to resume ordinary PCB
-editing.
+commands and the few edits that are still refused.
 
 To route a track, activate a copper layer and press **X**. The crosshair follows
 the pointer, and the target marker shows nearby grid points and copper contacts.
@@ -745,7 +755,8 @@ adoption, so establish that starting point before editing its schematic.
 Share the entire project folder or its `.pc` archive, rather than the entry
 point alone. Used symbol definitions are pinned so the recipient does not need
 your source library. The folder is the Git-friendly working form; opening and
-saving a current project without edits preserves its document bytes. The
+saving a current project without edits preserves its document bytes. Each split JSON
+file can be up to 18 MiB in either form; older readers refuse documents over 16 MiB. The
 [storage guide](formats/native-project-storage.md) explains the compatibility break and failed
 or interrupted saves.
 
@@ -865,8 +876,8 @@ part rather than separately updating its drawing dependencies. See
 for the result contract. For one placed instance, pass the reported `board`
 and `part_instance` to `library.preview_footprint_revision`. The
 [pad preview](libraries/native-library-sources.md#preview-footprint-pad-changes) shows what
-would change and which straight track ends or through vias would lose contact;
-standalone circular track ends are not checked. Nothing changes until you
+would change and which straight or circular track ends or through vias would lose
+contact. Nothing changes until you
 [apply the reviewed revision](libraries/native-library-sources.md#apply-a-reviewed-footprint-revision)
 with `pcb.apply_footprint_revision`. Pass the successful unfiltered preview's
 board, instance, revision and acceptance digest plus a complete terminal map.
@@ -955,7 +966,9 @@ For a round plated hole, choose **Through hole** and enter a positive drill
 smaller than the land. For an obround cut-out, choose **Plated slot**, then set
 its finished width, overall length and independent rotation (in degrees, up to 3 decimal places).
 The entire opening must fit inside the copper. Corner radius is zero for
-rectangular and circular lands. Fabrication export does not yet machine slots.
+rectangular and circular lands. Fabrication export writes slots to the drill files.
+**Hole tolerance** and **Press-fit** state what a hole must hold after plating; see
+[hole tolerance and press-fit](libraries/footprint-schema-v14.md#hole-tolerance-and-press-fit).
 
 For a symbol, **Library → Remap pins…** renumbers logical terminals. To swap two
 pins, enter each other's numbers and choose **Preview current nets** before

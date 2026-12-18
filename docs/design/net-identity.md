@@ -98,7 +98,7 @@ use a surviving fallback in that continuation when available. If none survives,
 choose a new primary from that continuation using the canonical creation rule;
 record it and at most three new fallbacks in the same transaction. Do not require
 a historical fallback to exist before retaining an otherwise unique continuation.
-If several meaningful branches remain without a unique anchored continuation,
+If several meaningful branches remain without a unique anchored or named continuation,
 expose the ambiguity. Any user
 resolution becomes stored state rather than being repeated on reopen.
 
@@ -157,8 +157,16 @@ When a net splits into several meaningful networks, the branch containing its
 surviving primary anchor retains the old ID. Other branches receive fresh IDs
 and lineage to the source net. If there is only one meaningful continuation,
 it retains the ID even when the primary anchor is among the detached bare
-terminals. If several branches remain and no persisted anchor establishes a
-unique continuation, record that ambiguity instead of choosing the largest
+terminals. If the primary anchor is lost and several branches remain, the one
+branch that still carries the net's authored name (its surviving same-name
+labels, ports or power symbols) retains the ID, before any fallback is
+consulted: fallbacks are not refreshed when labels join, so a lone fallback can
+be the pin that left with the deleted label. Deleting the primary label of a pin
+that stays wired to other parts therefore leaves the ID on the other same-name
+labels, and wiring that pin back later is a continuation, not a merge. When the
+name does not pick one branch, the one branch holding the surviving fallbacks
+retains the ID. If no persisted anchor or name establishes a unique
+continuation, record that ambiguity instead of choosing the largest
 branch or a UUID/traversal-order winner. Inspection must show which endpoint
 memberships continued or moved to each new identity.
 

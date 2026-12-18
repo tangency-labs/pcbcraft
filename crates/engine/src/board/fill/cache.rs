@@ -190,8 +190,12 @@ impl BoardView<'_> {
     }
 
     /// Drain the same calculation synchronously for explicit headless checking/refill. UI
-    /// owners schedule FillJob instead of calling this from layout or paint.
-    pub(crate) fn fill_for_check(self) -> Result<Arc<Fill>, String> {
+    /// owners schedule FillJob instead of calling this from layout or paint. A completed fill is
+    /// reused, and the result stays readable through [`Self::filled_zones`].
+    ///
+    /// # Errors
+    /// Returns why the fill failed, that pours were removed, or that the fill changed meanwhile.
+    pub fn fill_for_check(self) -> Result<Arc<Fill>, String> {
         self.fill_reporting(&mut |_| {})
     }
 
