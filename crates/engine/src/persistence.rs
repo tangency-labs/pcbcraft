@@ -395,7 +395,7 @@ pub(crate) fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(des
 
 /// Accept a flag that is written only when set: `true` reads as set, and an explicit `false`
 /// is malformed, so an older format cannot carry the member by spelling it as unset.
-fn only_true<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+pub(crate) fn only_true<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
     if bool::deserialize(deserializer)? { Ok(true) } else { Err(serde::de::Error::custom("an unset flag is omitted, not written as false")) }
 }
 

@@ -923,6 +923,7 @@ fn board_cases(coverage: &mut Coverage) {
                 Edit,
                 json!({"settings":{"text_height_nm":1_100_000,"stroke_width_nm":150_000,"pad_clearance_nm":250_000},"expected_revision":null}),
             ),
+            ("pcb.straighten_tracks", Payload("straighten_tracks"), json!({"tracks":[track],"dry_run":true,"expected_revision":null})),
             // The 5 mm track holds two bumps at 0.25 mm spacing; they rise toward +y, clear of
             // the board edge and the footprint.
             (
@@ -1104,11 +1105,25 @@ fn replication_cases(coverage: &mut Coverage) {
         footprints.push(placed.iter().find(|fp| fp["component"] == *component).unwrap()["id"].clone());
     }
     seed(&mut s, "pcb.initialize_update_baseline", json!({}));
+    // The two connected nets each have a surface pad a bare-board probe can reach.
+    let mut probed = Session::default();
+    probed.open_snapshot(s.snapshot().unwrap());
+    seed(&mut probed, "pcb.initialize_board_setup", json!({"copper_layers":2,"resolve_existing_footprints":true}));
+    let choose = json!({"purpose":"fabrication","side":"top","spacing_nm":100_000,"land_nm":100_000,"expected_revision":null});
+    coverage.run(&probed, &[("pcb.choose_test_points", EditReport("test_points"), choose)]);
     let params = json!({"footprints":[footprints[0], footprints[1]]});
     let expected = s.execute("pcb.match_block_targets", &params).unwrap();
     assert_eq!(expected["block"]["targets"].as_array().unwrap().len(), 1);
     assert_eq!(expected["block"]["targets"][0]["parts"].as_array().unwrap().len(), 2);
-    coverage.run(&s, &[("pcb.match_block_targets", Payload("block"), params)]);
+    let target = &expected["block"]["targets"][0]["parts"];
+    let copy = json!({"items":{"footprints":[footprints[0], footprints[1]]},"targets":[{"parts":target,"at":{"x_nm":10_000_000,"y_nm":5_000_000}}],"expected_revision":null});
+    coverage.run(
+        &s,
+        &[
+            ("pcb.match_block_targets", Payload("block"), params),
+            ("pcb.copy_block_layout", EditWith(&["dragged_tracks", "courtyard_overlaps", "block_layout"]), copy),
+        ],
+    );
 }
 
 /// Compare circular arc transforms on a seeded arc board without affecting straight-copper cases.

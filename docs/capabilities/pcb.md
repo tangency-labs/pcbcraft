@@ -106,6 +106,9 @@
   or footprints that [share chosen properties](../pcb/select-matching.md) with one object.
 - Modify › Merge Tracks and `pcb.merge_tracks` merge collinear and stacked duplicate segments with
   free shared ends in one undo step.
+- Modify › Straighten Tracks… and `pcb.straighten_tracks` remove detours and needless corners from
+  selected tracks, or from a whole net through the command, between the points a route must keep.
+  The change of each net is shown first. See [Straighten tracks](../pcb/straighten-tracks.md).
 - `pcb.replace_track_path` replaces one connected run of segments with a new path between the
   same two ends, such as a meander, in one undo step, with the short, lock and rule-area checks
   of `pcb.add_tracks`. It has no canvas tool yet.
@@ -268,7 +271,8 @@
   courtyard gap and orientation, and refuses a spot that is blocked or off the board
   ([placing next to a pad](../automation/board-commands.md#placing-a-footprint-next-to-a-pad)).
 - Read-only [matching of repeated blocks](../pcb/match-repeated-blocks.md) by accepted parts and
-  connectivity (`pcb.match_block_targets`).
+  connectivity (`pcb.match_block_targets`), and `pcb.copy_block_layout` to
+  [place and route them like the source](../pcb/match-repeated-blocks.md#copy-the-layout).
 - F, Modify › Flip or `pcb.set_footprint_transform` flips footprints onto back copper and technical
   layers. Board format 14 stores the side.
 - The view-only ruler (Inspect › Measure, Ctrl+Shift+M) snaps to pads, track ends and vias.
@@ -354,6 +358,8 @@
   list marked test points for each test purpose with board revision, coordinate origin, units,
   same-side probe clearance and spacing findings, optional density findings, and digest
   metadata for checking staleness.
+- [Choose test points](../pcb/test-points.md) for many nets at once from existing pads and vias,
+  with limits for probe spacing, land size, parts and the board edge. MCP only.
 
 ### Remaining scope
 
