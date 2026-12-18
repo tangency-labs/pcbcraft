@@ -1117,6 +1117,9 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         (required, _) => check_project_field(&project.format, "model_storage", required, !required).map(|_| Default::default())?,
     };
     let variant_format = project.format == VARIANT_PROJECT_FORMAT;
+    // Check the original envelope, before variant and model headers are normalized below.
+    // Every feature envelope selected by project_write_format_for inherits the base rule record.
+    let supports_rules = project.format == CURRENT_PROJECT_FORMAT || variant_format || model_format;
     let variant_ids = match (variant_format, model_format, project.assembly_variants.take()) {
         (true, _, Some(ids)) | (_, true, Some(ids)) if !ids.is_empty() => {
             // Bound the registry before any variant document is decoded for it.
@@ -1145,9 +1148,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     }
     let mut compact_part_groups = project.format == COMPACT_PART_GROUP_PROJECT_FORMAT;
     let current_format = project.format == CURRENT_PROJECT_FORMAT;
-    // Design rules are an optional record of the current envelope; earlier headers refuse them.
-    if !current_format && project.design_rules.is_some() {
-        return Err(format!("{ENTRY_POINT}: design_rules requires {CURRENT_PROJECT_FORMAT}"));
+    if !supports_rules && project.design_rules.is_some() {
+        return Err(format!("{ENTRY_POINT}: design_rules requires {CURRENT_PROJECT_FORMAT} or a supported extension of it"));
     }
     let design_rules = project.design_rules.take().map(crate::design_rules::decode).transpose()?.unwrap_or_default();
     let local_library = match documents.get(LOCAL_LIBRARY_PATH) {

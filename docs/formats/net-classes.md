@@ -182,9 +182,9 @@ apply class-to-class entries yet; they still use each object's own clearance.
 | `net_classes.inspect` | No parameters; returns `net_classes` and unchanged session `revision` without preparing connectivity |
 | `net_classes.resolve` | Required `classes` UUID array, optional `board` UUID and optional `other_classes`; returns `resolution` and unchanged session `revision` |
 
-The command API version does not change: `clearance_to` is optional, `class_pairs`
-is omitted when no entry applies, and the new removal refusal applies only to
-references created by `clearance_to`.
+The command API version does not change: `clearance_to` is optional and `class_pairs`
+is omitted when no entry applies. Even with `rebind`, removal is refused if another
+class's `clearance_to` or a design rule's scope names the class.
 
 Both queries return their data through MCP `execute` even with `inspect: false`.
 Normal project inspection includes a nonempty `net_classes` catalog. Commands
