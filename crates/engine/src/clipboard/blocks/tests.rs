@@ -563,9 +563,8 @@ fn read_only_session_allows_block_capture_and_refuses_insert() {
     }
 }
 
-/// Capturing only one placed unit of a multi-unit part is refused without mutating state.
-#[test]
-fn capture_rejects_partial_multi_unit_part() {
+/// Place both amplifier units with bare shared supplies 3 and 4.
+fn dual_amplifier_source() -> Session {
     let mut session = Session::default();
     session.apply("project.new", &json!({"name":"Multi-unit source"})).unwrap();
     let symbol = include_str!("../../../../../examples/native-parts/symbols/dual-amplifier.json");
@@ -588,7 +587,65 @@ fn capture_rejects_partial_multi_unit_part() {
     let first = session.project().unwrap().symbols()[0].clone();
     apply(&mut session, crate::PLACE_UNIT, json!({"component":first.component_id(),"unit":"b","x_nm":25_400_000,"y_nm":0}));
 
+    session
+}
+
+/// Contacting one appearance of a shared pin connects both units, but not a different pin.
+#[test]
+fn bare_shared_supply_is_one_copied_terminal() {
+    let mut source = dual_amplifier_source();
+    let root = source.project().unwrap().sheet_target();
+    let text = capture_wired_selection(&mut source, root);
+    for bridge in [false, true] {
+        let mut target = bus_context("");
+        let gnd = target.libraries.latest_symbol("power", "gnd").unwrap();
+        for y in [0, 10_160_000].into_iter().take(if bridge { 2 } else { 1 }) {
+            apply(
+                &mut target,
+                crate::PLACE_SYMBOL,
+                json!({
+                    "library":"power","definition":"gnd","definition_revision":gnd.revision(),
+                    "definition_digest":crate::library::sources::symbol_digest(&gnd).unwrap(),"value":"GND","x_nm":0,"y_nm":y
+                }),
+            );
+        }
+        let before = target.snapshot().unwrap();
+        let contact = before.symbols()[0].pins()[0];
+        let mut params = json!({"text":text,"x_nm":contact.x_nm,"y_nm":contact.y_nm+5_080_000,"expected_revision":target.revision()});
+        for dry_run in [true, false] {
+            params["dry_run"] = json!(dry_run);
+            let result = target.execute(INSERT, &params);
+            if bridge {
+                assert!(matches!(result, Err(CommandError::InvalidParams(reason)) if reason.contains("merge copied electrical groups")));
+            } else {
+                result.unwrap();
+            }
+            if dry_run || bridge {
+                assert!(Arc::ptr_eq(&before, &target.snapshot().unwrap()));
+            }
+        }
+        if !bridge {
+            let docs = crate::persistence::encode_documents(target.snapshot().unwrap()).unwrap();
+            let reopened = crate::persistence::decode_documents(&docs).unwrap();
+            let graph = reopened.electrical_connectivity();
+            let ground = graph.net_index_for(reopened.symbols()[0].terminals()[0]).unwrap();
+            assert_eq!(reopened.symbols().len(), 3);
+            for unit in &reopened.symbols()[1..] {
+                let supply = unit.terminals().into_iter().find(|pin| pin.number() == "3").unwrap();
+                assert_eq!(graph.net_index_for(supply).unwrap(), ground);
+            }
+            target.apply("edit.undo", &Value::Null).unwrap();
+            assert_eq!(target.project().unwrap().symbols().len(), 1);
+        }
+    }
+}
+
+/// Capturing only one placed unit of a multi-unit part is refused without mutating state.
+#[test]
+fn capture_rejects_partial_multi_unit_part() {
+    let mut session = dual_amplifier_source();
     let before = session.snapshot().unwrap();
+    let first = &before.symbols()[0];
     let revision = session.revision();
     let history = (session.undo.len(), session.redo.len());
     let params = json!({"name":"Partial package","items":{"symbols":[first.id()],"wires":[]},"expected_revision":revision});

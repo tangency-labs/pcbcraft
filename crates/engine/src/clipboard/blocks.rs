@@ -937,10 +937,14 @@ fn check_placement_contacts(next: &Project, first_id: u64) -> Result<(), Command
             groups.insert(end, index);
         }
     }
-    // Bare pins are distinct groups even though they have no net row until contacted.
-    for (offset, &pin) in isolated.unconnected.iter().enumerate() {
-        if copied(Terminal(pin)) {
-            groups.insert(Terminal(pin), isolated.nets.len() + offset);
+    // Bare pins have no net row until contacted. Match build_linked: repeated drawings
+    // of one component terminal become aliases as soon as any appearance is contacted.
+    let owners: HashMap<_, _> = next.all_symbols().filter(|s| s.ordinal >= first_id).map(|s| (s.ordinal, s.component)).collect();
+    let mut bare = HashMap::new();
+    for (offset, pin) in isolated.unconnected.iter().enumerate() {
+        if let Some(&component) = owners.get(&pin.symbol) {
+            let group = bare.entry((component, pin.number())).or_insert(isolated.nets.len() + offset);
+            groups.insert(Terminal(*pin), *group);
         }
     }
     let placed = next.borrowed_electrical_connectivity();
