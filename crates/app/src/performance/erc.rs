@@ -3,7 +3,7 @@
 
 use super::*;
 
-/// Verify summary totals and truncation invariants on one shared ERC report.
+/// Check the internal consistency of totals and truncation flags in one ERC report.
 fn verify_summary(report: &pcbcraft_engine::erc::Report) -> Result<()> {
     let rule_findings: usize = report.rules.iter().map(|rule| rule.total_findings).sum();
     if rule_findings != report.total_findings {
@@ -34,7 +34,7 @@ fn verify_summary(report: &pcbcraft_engine::erc::Report) -> Result<()> {
 
 /// Measure shared whole-project ERC (`pcbcraft_engine::erc::run`) over a saved performance
 /// artifact twice after each decode. Cold denotes the first run, not a guarantee of empty
-/// connectivity caches. Verify byte-identical JSON and exact totals outside timed boundaries.
+/// connectivity caches. Check for byte-identical JSON and consistent totals outside the timers.
 pub fn run(artifact_json: &str, environment: Environment, iterations: usize) -> Result<serde_json::Value> {
     environment.validate()?;
     if !(1..=1000).contains(&iterations) {
@@ -114,7 +114,7 @@ pub fn run(artifact_json: &str, environment: Environment, iterations: usize) -> 
             "rules": rules,
         },
         "metrics": samples.into_iter().map(|(id, values)| Metric::new(&id, values)).collect::<Vec<_>>(),
-        "correctness": "byte-identical JSON across first and repeat runs; exact rule and overall totals preserved under detail capping; read-only snapshot",
+        "correctness": "byte-identical JSON across first and repeat runs; internal consistency checks on overall totals, per-rule totals and retained no-connect details; read-only snapshot",
         "unmeasured": [
             "compositor presentation",
             "interactive ERC navigator rendering",

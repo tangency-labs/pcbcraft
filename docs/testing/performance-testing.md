@@ -798,10 +798,11 @@ freshly decoded performance artifact, emitting a
 `pcbcraft-erc-performance/1` report with raw samples (`erc.decode_cold`,
 `erc.run_cold`, `erc.run_warm`), nearest-rank p50/p95/p99/max quantiles,
 schematic geometry (`sheets`, `symbols`, `components`, `nets`, `max_net_pins`),
-and per-rule ERC summary totals. Determinism (byte-identical ERC JSON across first
-and repeat runs) and exact rule and overall totals under detail capping are
-verified outside the timed boundaries; no machine-dependent wall-clock threshold
-is asserted.
+and per-rule ERC summary totals. Outside the timers, the harness compares ERC
+JSON byte for byte across first and repeat runs. It checks overall totals against
+per-rule sums and no-connect totals and truncation flags against retained details.
+These consistency checks do not compare totals with independently expected
+counts. The harness sets no machine-dependent timing threshold.
 
 For project-capacity ERC measurement within the shipping limits
 (`MAX_SHEETS = 64`, `MAX_SYMBOLS = 4096`), decompress the checked-in
