@@ -150,11 +150,7 @@ fn build_overview_cache(view: BoardView<'_>, fill: Option<&Fill>) -> OverviewCac
         .flat_map(|zone| zone.islands.iter())
         .map(|island| island.mesh.vertices_nm.len())
         .sum();
-    let per_pour_cap = if total_fill_vertices <= MAX_OVERVIEW_FILL_VERTICES {
-        usize::MAX
-    } else {
-        MAX_OVERVIEW_FILL_VERTICES / entries.len().max(1)
-    };
+    let per_pour_cap = if total_fill_vertices <= MAX_OVERVIEW_FILL_VERTICES { usize::MAX } else { MAX_OVERVIEW_FILL_VERTICES / entries.len().max(1) };
 
     let mut pour_keys = Vec::with_capacity(entries.len());
     let mut pours = Vec::with_capacity(entries.len());
@@ -478,11 +474,8 @@ impl State {
                             let mut overview_shown_height = 0.0_f32;
                             if let Some(overview) = self.cache.as_ref().map(|c| &c.overview).filter(|ov| ov.bounds.is_finite()) {
                                 let row_colors: BTreeMap<PourKey, Color32> = self.rows.iter().map(|r| (r.key, r.layer_color)).collect();
-                                let colors: Vec<Color32> = overview
-                                    .pour_keys
-                                    .iter()
-                                    .map(|key| row_colors.get(key).copied().unwrap_or(Color32::TRANSPARENT))
-                                    .collect();
+                                let colors: Vec<Color32> =
+                                    overview.pour_keys.iter().map(|key| row_colors.get(key).copied().unwrap_or(Color32::TRANSPARENT)).collect();
                                 let highlighted_index = self.highlighted.and_then(|key| overview.pour_keys.iter().position(|k| *k == key));
                                 let highlighted_row = self.highlighted.and_then(|key| self.rows.iter().find(|r| r.key == key));
                                 let highlighted_label = highlighted_row.map(|r| (r.net.as_str(), r.layer.as_str(), r.layer_color));
@@ -1549,10 +1542,9 @@ pub(crate) mod tests {
             .filter(|clipped| ov.contains_rect(clipped.clip_rect.shrink(0.5)))
             .map(|clipped| match &clipped.shape {
                 egui::Shape::LineSegment { stroke, .. } if (stroke.width - 1.0).abs() < 0.01 => 1,
-                egui::Shape::Vec(list) => list
-                    .iter()
-                    .filter(|shape| matches!(shape, egui::Shape::LineSegment { stroke, .. } if (stroke.width - 1.0).abs() < 0.01))
-                    .count(),
+                egui::Shape::Vec(list) => {
+                    list.iter().filter(|shape| matches!(shape, egui::Shape::LineSegment { stroke, .. } if (stroke.width - 1.0).abs() < 0.01)).count()
+                }
                 _ => 0,
             })
             .sum()
@@ -1574,11 +1566,7 @@ pub(crate) mod tests {
         let (bottom, bottom_name, target_a) = {
             let p = h.state().session.project().unwrap();
             let v = p.board_view(p.board_target().unwrap()).unwrap();
-            let bottom = v
-                .layers()
-                .into_iter()
-                .find(|l| l.purpose == LayerPurpose::Copper && l.id != top)
-                .unwrap();
+            let bottom = v.layers().into_iter().find(|l| l.purpose == LayerPurpose::Copper && l.id != top).unwrap();
             let registry = p.inspect_net_registry().unwrap();
             let target = json!({"kind":"derived","anchor":registry["nets"].as_array().unwrap()[0]["anchor"]});
             (bottom.id, bottom.name, target)
@@ -1589,13 +1577,7 @@ pub(crate) mod tests {
         edit(&mut h, ADD_ZONE, json!({"layer":bottom,"target":target_a,"points":pour_c,"options":options_c}));
         let zone_c = {
             let p = h.state().session.project().unwrap();
-            p.board_view(p.board_target().unwrap())
-                .unwrap()
-                .zones()
-                .iter()
-                .find(|z| z.id != zone_a && z.id != zone_b)
-                .unwrap()
-                .id
+            p.board_view(p.board_target().unwrap()).unwrap().zones().iter().find(|z| z.id != zone_a && z.id != zone_b).unwrap().id
         };
         assert_eq!(h.state_mut().session.execute(REFILL_ZONES, &json!({})).unwrap()["zone_fill"]["result"]["state"], "ready");
 
@@ -1714,10 +1696,7 @@ pub(crate) mod tests {
             .collect();
         let overview = OverviewCache {
             bounds: Rect::from_min_max(pos2(0.0, 0.0), pos2(34.0, 23.0)),
-            outlines: vec![chrome::OutlineLoop {
-                points: vec![pos2(0.0, 0.0), pos2(34.0, 0.0), pos2(34.0, 23.0), pos2(0.0, 23.0)],
-                closed: true,
-            }],
+            outlines: vec![chrome::OutlineLoop { points: vec![pos2(0.0, 0.0), pos2(34.0, 0.0), pos2(34.0, 23.0), pos2(0.0, 23.0)], closed: true }],
             pour_keys: rows.iter().map(|r| r.key).collect(),
             pours,
         };
