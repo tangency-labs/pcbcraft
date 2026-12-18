@@ -263,6 +263,66 @@ fn bridges(parts: &[SeriesPart], adjacency: &BTreeMap<usize, Vec<usize>>, start:
     found
 }
 
+/// One step of the search in [`parts_between`]: the net, the part it was reached by with the number
+/// of open parts before it, and the next adjacency index.
+type Frame = (usize, Option<(usize, usize)>, usize);
+
+/// Every part on any chain from `from_net` to `to_net` that crosses no net twice.
+///
+/// With one more part joining the two end nets, these are the parts that lie on a cycle with it:
+/// its biconnected component. One depth-first search finds that component (Tarjan's algorithm
+/// with an explicit stack), starting along the extra part. Each net and part is visited a bounded
+/// number of times, whatever the number of chains.
+fn parts_between(parts: &[SeriesPart], from_net: usize, to_net: usize) -> Vec<usize> {
+    if from_net == to_net {
+        return Vec::new();
+    }
+    let adjacency = adjacency(parts);
+    // Each discovered net's discovery order and lowest order reachable from its subtree.
+    let mut order: BTreeMap<usize, (usize, usize)> = BTreeMap::from([(from_net, (0, 0)), (to_net, (1, 0))]);
+    // The parts walked so far that may still share a component with the extra part.
+    let mut open: Vec<usize> = Vec::new();
+    // The extra part leads to the first frame.
+    let mut stack: Vec<Frame> = vec![(to_net, None, 0)];
+    while let Some(frame) = stack.last_mut() {
+        let (net, via, cursor) = *frame;
+        let (discovered, low) = order.get(&net).copied().unwrap_or_default();
+        if let Some(&part) = adjacency.get(&net).and_then(|edges| edges.get(cursor)) {
+            frame.2 += 1;
+            if via.is_some_and(|(via, _)| via == part) {
+                continue;
+            }
+            let entry = parts[part].pad_on(net).unwrap_or_default();
+            let other = parts[part].pads[1 - entry].1;
+            match order.get(&other) {
+                Some(&(earlier, _)) if earlier < discovered => {
+                    open.push(part);
+                    order.insert(net, (discovered, low.min(earlier)));
+                }
+                // Already walked from the other side.
+                Some(_) => {}
+                None => {
+                    let next = order.len();
+                    order.insert(other, (next, next));
+                    stack.push((other, Some((part, open.len())), 0));
+                    open.push(part);
+                }
+            }
+            continue;
+        }
+        stack.pop();
+        let (Some((_, before)), Some(&(parent, _, _))) = (via, stack.last()) else { continue };
+        if let Some((discovered, parent_low)) = order.get_mut(&parent) {
+            *parent_low = (*parent_low).min(low);
+            if low >= *discovered {
+                // Nothing below `parent` leads past it, so no chain comes back from there.
+                open.truncate(before);
+            }
+        }
+    }
+    open
+}
+
 /// A second chain from `from_net` to `to_net` besides `chosen`, if one exists.
 ///
 /// Another chain that never crosses a net twice exists exactly when some part
@@ -491,9 +551,23 @@ impl<'a> PlacedFootprints<'a> {
         })
     }
 
-    /// Choose the series chain from `from` to `to`: the parts named in `through`, or else the only
-    /// chain between the pads' nets. See [`signal_path`] for the errors.
-    fn select(&self, from: &str, to: &str, through: Option<&[Value]>) -> Result<Selection, CommandError> {
+    /// The nets that a path between two `footprint:pad` geometry names can run on: those of both
+    /// pads and of every series part on any chain between them, however many there are. A part
+    /// waiting for removal by Update PCB still counts, by the board's pad nets, since its copper
+    /// is still on the board. Fails as [`signal_path`] does for equal, unplaced and unconnected
+    /// pads, and when no chain joins the pads.
+    pub(crate) fn chain_nets(&self, from: &str, to: &str) -> Result<BTreeSet<usize>, CommandError> {
+        let [from_net, to_net] = self.end_nets(from, to)?;
+        let parts = self.automatic_parts(from, to, true);
+        let between = parts_between(&parts, from_net, to_net);
+        if between.is_empty() && from_net != to_net {
+            return Err(CommandError::Unavailable("No chain of two-pad series parts joins the pads.".into()));
+        }
+        Ok(between.into_iter().flat_map(|part| parts[part].pads.iter().map(|pad| pad.1)).chain([from_net, to_net]).collect())
+    }
+
+    /// The nets of both end pads. Fails for equal, unplaced and unconnected pads.
+    fn end_nets(&self, from: &str, to: &str) -> Result<[usize; 2], CommandError> {
         if from == to {
             return Err(CommandError::InvalidParams("The from and to pads must differ.".into()));
         }
@@ -507,7 +581,29 @@ impl<'a> PlacedFootprints<'a> {
                 .ok_or_else(|| CommandError::NotFound(format!("The {role} pad is not placed on this board.")))?;
             pad.net_membership.ok_or_else(|| CommandError::InvalidParams(format!("The {role} pad is on no net.")))
         };
-        let (from_net, to_net) = (net_of(from, "from")?, net_of(to, "to")?);
+        Ok([net_of(from, "from")?, net_of(to, "to")?])
+    }
+
+    /// Every part that an automatic chain between two pads can use: those that qualify as series
+    /// parts, without the parts that carry the end pads, and without the parts that wait for
+    /// removal unless `pending` keeps them.
+    fn automatic_parts(&self, from: &str, to: &str, pending: bool) -> Vec<SeriesPart> {
+        let ends = [split_pad(from).0, split_pad(to).0];
+        self.footprints
+            .iter()
+            .filter(|placed| (pending || !placed.pending_removal) && !ends.contains(&placed.id.as_str()))
+            .filter_map(|placed| match classify(placed) {
+                Qualifies::Yes(part) => Some(part),
+                Qualifies::No(_) => None,
+            })
+            .collect()
+    }
+
+    /// Choose the series chain from `from` to `to`: the parts named in `through`, or else the only
+    /// chain between the pads' nets. See [`signal_path`] for the errors.
+    fn select(&self, from: &str, to: &str, through: Option<&[Value]>) -> Result<Selection, CommandError> {
+        let footprints = &self.footprints;
+        let [from_net, to_net] = self.end_nets(from, to)?;
         let name = |net: usize| net_name(self.view, net);
         let ends = [split_pad(from).0, split_pad(to).0];
 
@@ -536,12 +632,7 @@ impl<'a> PlacedFootprints<'a> {
                 }
             }
         } else {
-            parts.extend(footprints.iter().filter(|placed| !placed.pending_removal && !ends.contains(&placed.id.as_str())).filter_map(|placed| {
-                match classify(placed) {
-                    Qualifies::Yes(part) => Some(part),
-                    Qualifies::No(_) => None,
-                }
-            }));
+            parts = self.automatic_parts(from, to, false);
         }
         let chain = match refusal {
             Some((status, reasons)) => Chain::Refused(status, reasons, Vec::new()),

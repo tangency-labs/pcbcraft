@@ -433,7 +433,7 @@ impl PcbApp {
         let (mut submit, mut cancel) = (false, false);
         let closing = shell::dialog_width(ctx, "outline_corners_dialog", edit.title(), 460.0, |ui| {
             if edit.supports_round {
-                pcbcraft_chrome::settings::segmented(ui, &mut edit.style, &[(CornerStyle::Chamfer, "Chamfer"), (CornerStyle::Round, "Round")]);
+                pcbcraft_chrome::settings::segmented(ui, &mut edit.style, &[(CornerStyle::Chamfer, "Chamfer"), (CornerStyle::Round, "Fillet")]);
             }
             let round = edit.style == CornerStyle::Round;
             ui.add_space(6.0);

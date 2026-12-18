@@ -753,7 +753,8 @@ adoption, so establish that starting point before editing its schematic.
 Share the entire project folder or its `.pc` archive, rather than the entry
 point alone. Used symbol definitions are pinned so the recipient does not need
 your source library. The folder is the Git-friendly working form; opening and
-saving a current project without edits preserves its document bytes. The
+saving a current project without edits preserves its document bytes. Each split JSON
+file can be up to 18 MiB in either form; older readers refuse documents over 16 MiB. The
 [storage guide](formats/native-project-storage.md) explains the compatibility break and failed
 or interrupted saves.
 
@@ -963,7 +964,9 @@ For a round plated hole, choose **Through hole** and enter a positive drill
 smaller than the land. For an obround cut-out, choose **Plated slot**, then set
 its finished width, overall length and independent rotation (in degrees, up to 3 decimal places).
 The entire opening must fit inside the copper. Corner radius is zero for
-rectangular and circular lands. Fabrication export does not yet machine slots.
+rectangular and circular lands. Fabrication export writes slots to the drill files.
+**Hole tolerance** and **Press-fit** state what a hole must hold after plating; see
+[hole tolerance and press-fit](libraries/footprint-schema-v14.md#hole-tolerance-and-press-fit).
 
 For a symbol, **Library → Remap pins…** renumbers logical terminals. To swap two
 pins, enter each other's numbers and choose **Preview current nets** before

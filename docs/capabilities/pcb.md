@@ -106,6 +106,9 @@
   or footprints that [share chosen properties](../pcb/select-matching.md) with one object.
 - Modify › Merge Tracks and `pcb.merge_tracks` merge collinear and stacked duplicate segments with
   free shared ends in one undo step.
+- Modify › Straighten Tracks… and `pcb.straighten_tracks` remove detours and needless corners from
+  selected tracks, or from a whole net through the command, between the points a route must keep.
+  The change of each net is shown first. See [Straighten tracks](../pcb/straighten-tracks.md).
 - `pcb.replace_track_path` replaces one connected run of segments with a new path between the
   same two ends, such as a meander, in one undo step, with the short, lock and rule-area checks
   of `pcb.add_tracks`. It has no canvas tool yet.
@@ -122,6 +125,56 @@
   minimum [solder mask sliver](../pcb/board-rules.md#solder-mask-sliver) between same-side mask
   openings, optional limits on [parallel runs](../pcb/board-rules.md#parallel-runs) of two nets,
   unrouted connections, board edges and courtyard overlap. Findings appear in the results card, canvas and status.
+- `pcb.calculate_impedance` is read-only. To resolve Dk from the board stackup, supply
+  `selector.report_index` or conditions such as `selector.frequency_hz` to select one pinned report,
+  even when only one report contains Dk. An empty `selector` object selects nothing. Omit unused
+  criteria rather than setting them to `null`. Frequency must be a positive integer in Hz and
+  `report_index` is a 0-based `u32` index. When supplied, `width_nm`
+  and `gap_nm` must be positive integer nanometers within the board coordinate range; `forward` requires
+  `width_nm` (plus `gap_nm` for differential topologies), `inverse_width` requires `target_z0_milliohm` for
+  single-ended topologies or `gap_nm` and `target_zdiff_milliohm` for differential topologies, and
+  `inverse_gap` requires a differential topology with `width_nm` and `target_zdiff_milliohm`. A missing
+  or invalid request parameter, such as `width_nm` in `forward` mode, an inverse target, or an
+  unknown copper layer UUID, is refused with an invalid-parameters error. Missing or
+  ambiguous stackup, material or cover inputs return `missing_input` with `reasons`, structured
+  `missing_inputs` and no `estimate`. A request gives either `cross_section` or `signal_layer`,
+  `reference_layers` and `topology`, never both. The
+  [published command contract](../schemas/command-contracts.json) describes both forms.
+  The command also checks relationships the schema cannot express. For a stackup request,
+  `signal_layer` must not occur in `reference_layers`. For a confirmed `symmetric_stripline`
+  section, the front and back spans must have equal `dielectric_thickness_nm`. Violating either
+  requirement is an invalid-parameters error. When present, `selector`, each `reference_spans`
+  entry and the `cover.coated` payload must be objects, not positional arrays. A bare surface uses
+  `cover: "uncoated"` in a confirmed section.
+  Surface microstrip requires an outer signal layer; stripline references must bracket the signal. Each
+  reference must be separated from the signal by exactly one dielectric gap and no copper. Stripline
+  provenance identifies each reference and gap by physical side, with separate heights; symmetric
+  stripline requires equal heights. Stack geometries that break those rules, crossed spans and
+  embedded microstrip (which needs the other side's dielectric model) return `unsupported` with
+  `reasons`, no `estimate` or `cross_section`, and never reach a solver. Even with complete supported
+  inputs, the command currently returns `unsupported`: this interface does not yet ship a numeric
+  solver. A complete result returns the typed `cross_section` it used: signal copper thickness, Dk, one
+  dielectric span per reference side, and for surface topologies the cover. Pass that `cross_section`
+  back with a new `width_nm` or `gap_nm` to try another trial without resolving the stackup again; it
+  replaces `signal_layer`, `reference_layers`, `topology`, `selector` and the cover inputs.
+  The error names a missing required field in `cross_section`, but a value of the wrong type
+  can produce an error without the field name. For a coated surface in a stackup request, the cover
+  height and Dk come from `cover_height_nm` and `cover_dk_millionths` when given (source `request`),
+  otherwise from that side's
+  solder mask recorded in the [stackup](../pcb/board-materials.md) (source `stackup_mask`, rule
+  `recorded_mask_thickness_as_cover_over_copper`); an unrecorded mask is `missing_input`, never zero.
+  A cover value that is known keeps its value and source in `inputs.cover` (with `source: "unknown"`)
+  even while the other is missing. Set `uncoated` to declare a bare surface (`inputs.cover.source: "none"`).
+  Both commands return `{revision, impedance}` with `version`, `board`, `status`, `reasons` and
+  `method`. An unsupported inner-layer estimate omits `inputs`. Report-level `width_nm` and `band`
+  belong to `pcb.estimate_impedance` only. For `pcb.calculate_impedance`, `status` is `estimated` (a
+  built-in closed-form estimate), `qualified` (field-solved for this cross-section), `external` (an
+  imported value), `missing_input` or `unsupported`; only the first three carry an `estimate`. Its
+  `method` block lists the method's name, sources, assumptions, scope/validity, numeric error limits,
+  supported structures, accuracy and the laminate-to-cover rule; a structure the method does not list
+  is `unsupported` without running it, and a section the method reports outside its validity range is
+  `unsupported` with no `estimate`. An optional `model` input is returned separately as
+  `requested_model`; it does not select a method.
 - `pcb.placement_report` reports total airwire length, crossings between airwires and
   per-net and per-footprint airwire lengths, and capacitor-to-IC distances on supply
   nets, from the accepted ratsnest, read-only, so
@@ -218,7 +271,8 @@
   courtyard gap and orientation, and refuses a spot that is blocked or off the board
   ([placing next to a pad](../automation/board-commands.md#placing-a-footprint-next-to-a-pad)).
 - Read-only [matching of repeated blocks](../pcb/match-repeated-blocks.md) by accepted parts and
-  connectivity (`pcb.match_block_targets`).
+  connectivity (`pcb.match_block_targets`), and `pcb.copy_block_layout` to
+  [place and route them like the source](../pcb/match-repeated-blocks.md#copy-the-layout).
 - F, Modify › Flip or `pcb.set_footprint_transform` flips footprints onto back copper and technical
   layers. Board format 14 stores the side.
 - The view-only ruler (Inspect › Measure, Ctrl+Shift+M) snaps to pads, track ends and vias.
@@ -300,10 +354,12 @@
 - [Shared command](../automation/board-commands.md#test-point-marks) to mark placed pads and vias
   for assembly or bare-board testing, independently by board face, with undo/redo and native
   save/reopen.
+- [Choose test points](../pcb/test-points.md) for many nets at once from existing pads and vias,
+  with limits for probe spacing, land size, parts and the board edge. MCP only.
 
 ### Remaining scope
 
-- No fixture report, probe-access validation, variant filtering or editor controls yet.
+- No fixture report, check of hand-marked points, variant filtering or editor controls yet.
 
 ## Footprint locks
 

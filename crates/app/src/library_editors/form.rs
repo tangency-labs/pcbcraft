@@ -6,6 +6,9 @@ use pcbcraft_chrome::{automation, controls};
 /// Shown below the reference offset fields when the default pad clearance trims the reference.
 pub(super) const REFERENCE_CLIPPED: &str = "This reference may violate the default pad clearance";
 
+/// Both limits of a tolerance when it is first turned on: 0.05 mm.
+const DEFAULT_TOLERANCE_NM: i64 = 50_000;
+
 /// Shown below Fill when None is chosen for artwork whose stroke is zero, which Apply refuses.
 pub(super) const UNFILLED_NEEDS_STROKE: &str = "Set a stroke above 0 mm to remove the fill";
 
@@ -154,6 +157,8 @@ impl Draft {
                 self.numbers.retain(|field, _| !field.starts_with(".assembly_label."));
             }
         }
+        // Shown as its own checkboxes; see `finished_hole`.
+        hidden.push("finished_hole");
         if pad {
             hidden.extend(["copper", "pad_stack", "opposite_copper"]);
             if self.value["pad"]["shape"] != "rounded_rectangle" {
@@ -196,7 +201,12 @@ impl Draft {
                     fields.remove("plated_slot");
                     hidden.retain(|field| *field != "drill_nm");
                 }
-                self.numbers.retain(|path, _| path != ".pad.drill_nm" && !path.starts_with(".pad.plated_slot."));
+                // An SMD pad has no hole, so typed hole limits would stay pending with no field
+                // to apply or reset them; drilled pad types keep them.
+                let smd = kind == "smd";
+                self.numbers.retain(|path, _| {
+                    path != ".pad.drill_nm" && !path.starts_with(".pad.plated_slot.") && !(smd && path.starts_with(".hole.tolerance."))
+                });
             }
         }
         let old_shape = self.value["pad"]["shape"].clone();
@@ -206,6 +216,7 @@ impl Draft {
         }
         if self.kind == Kind::Footprint {
             self.footprint_fill(ui, scope);
+            self.finished_hole(ui, expanded, scope);
         }
         if pad && self.value["pad"]["shape"] != old_shape {
             self.value["pad"]["corner_radius_nm"] = json!(if self.value["pad"]["shape"] == "rounded_rectangle" {
@@ -235,6 +246,55 @@ impl Draft {
                         fields.insert(key.into(), value);
                     }
                 }
+            }
+        }
+    }
+
+    /// Show the tolerance of the selected pad's plated hole or non-plated hole, and whether a
+    /// plated one is press-fit. Both are absent until turned on, so an ordinary hole keeps its
+    /// record unchanged. A pad without a hole shows nothing. The controls are published as
+    /// `{scope}:hole:tolerance` and `{scope}:hole:press_fit`, the limits as
+    /// `{scope}:field:hole.tolerance.plus_nm` and `minus_nm`.
+    fn finished_hole(&mut self, ui: &mut Ui, expanded: bool, scope: &str) {
+        let pad = self.value["type"] == "pad";
+        let key = match self.value["type"].as_str() {
+            Some("pad") if self.value["pad"].get("plated_slot").is_some() || self.value["pad"]["copper"] == "all_copper" => "pad",
+            Some("non_plated_hole") => "hole",
+            _ => return,
+        };
+        let path = ".hole.tolerance";
+        let mut hole = self.value[key].get("finished_hole").cloned().unwrap_or_else(|| json!({}));
+        let mut toleranced = hole.get("tolerance").is_some();
+        if controls::named_checkbox(ui, &mut toleranced, "Hole tolerance", format!("{scope}:hole:tolerance")).changed() {
+            self.numbers.retain(|field, _| !field.starts_with(path));
+            if let Some(hole) = hole.as_object_mut() {
+                if toleranced {
+                    hole.insert("tolerance".into(), json!({"plus_nm": DEFAULT_TOLERANCE_NM, "minus_nm": DEFAULT_TOLERANCE_NM}));
+                } else {
+                    hole.remove("tolerance");
+                }
+            }
+        }
+        if let Some(tolerance) = hole.get_mut("tolerance") {
+            fields(ui, tolerance, &mut self.numbers, path, expanded, &[], scope);
+        }
+        if pad {
+            let mut press_fit = hole["press_fit"] == true;
+            if controls::named_checkbox(ui, &mut press_fit, "Press-fit", format!("{scope}:hole:press_fit")).changed()
+                && let Some(hole) = hole.as_object_mut()
+            {
+                if press_fit {
+                    hole.insert("press_fit".into(), json!(true));
+                } else {
+                    hole.remove("press_fit");
+                }
+            }
+        }
+        if let Some(fields) = self.value[key].as_object_mut() {
+            if hole.as_object().is_some_and(|hole| hole.is_empty()) {
+                fields.remove("finished_hole");
+            } else {
+                fields.insert("finished_hole".into(), hole);
             }
         }
     }
@@ -309,6 +369,11 @@ impl Draft {
                 if let Some(layout) = defaults.pointer_mut(&format!("/field_layout/{id}")) {
                     resolve(layout, &self.numbers, &format!("{FIELD_LAYOUT}.{id}")).map_err(|error| format!("{title}: {error}"))?;
                 }
+            }
+        }
+        for key in ["pad", "hole"] {
+            if let Some(tolerance) = value.get_mut(key).and_then(|part| part.pointer_mut("/finished_hole/tolerance")) {
+                resolve(tolerance, &self.numbers, ".hole.tolerance")?;
             }
         }
         resolve(&mut value, &self.numbers, "")?;
@@ -533,6 +598,10 @@ fn label(path: &str) -> String {
         return label(setting.strip_prefix("offset.").unwrap_or(setting));
     }
     let path = path.trim_start_matches('.');
+    // Short, so both limits stay readable beside their fields under Hole tolerance.
+    if let Some(limit) = path.strip_prefix("hole.tolerance.") {
+        return if limit == "plus_nm" { "Plus (mm)" } else { "Minus (mm)" }.into();
+    }
     if let Some(axis) = path.strip_prefix("footprint_reference.offset.") {
         return if axis == "x_nm" { "Reference X offset (mm)" } else { "Reference Y offset (mm)" }.into();
     }
@@ -756,6 +825,8 @@ fn priority(key: &str) -> usize {
         "corner_radius_nm",
         "copper",
         "drill_nm",
+        "plus_nm",
+        "minus_nm",
         "rotation",
         "graphic",
         "purpose",
@@ -985,8 +1056,13 @@ mod slot_form_tests {
         assert_eq!(error, "Slot Rotation (°) must be at least 0° and less than 360°.");
     }
 }
-/// Remove copper data incompatible with a staged pad type while retaining valid process openings.
+/// Remove copper and hole data incompatible with a staged pad type while retaining valid process openings.
 fn reconcile_pad_type(pad: &mut Value, kind: &str) {
+    if kind == "smd"
+        && let Some(pad) = pad.as_object_mut()
+    {
+        pad.remove("finished_hole");
+    }
     use pcbcraft_engine::board::padstack::{CopperSelector, LayerFeature, PadStack};
     if kind == "through_hole" {
         return;
@@ -1034,6 +1110,81 @@ mod pad_type_tests {
         let LayerFeature::Shape { land } = &pad.pad_stack.as_ref().unwrap().copper[0].feature else { panic!("expected custom copper") };
         assert_eq!((pad.width_nm, pad.height_nm), (2_400_000, 1_800_000));
         assert_eq!((land.geometry.width_nm, land.geometry.height_nm), (pad.width_nm, pad.height_nm));
+    }
+
+    /// Tolerance and press-fit are off until chosen, take typed lengths, and go away again
+    /// without leaving an empty record. A pad without a hole does not offer them.
+    #[test]
+    fn hole_tolerance_and_press_fit_are_chosen_on_a_pad_with_a_hole() {
+        use egui_kittest::{Harness, kittest::Queryable};
+        use pcbcraft_engine::{
+            authoring::Primitive,
+            board::{
+                definition::CopperBinding,
+                finished_hole::{FinishedHole, Tolerance},
+            },
+        };
+        let show = |draft: Draft| {
+            let mut h = Harness::builder()
+                .with_size(egui::vec2(900., 1400.))
+                .build_ui_state(|ui, draft| Draft::show(draft, ui, true, false, "test_definition"), draft);
+            h.run();
+            h
+        };
+        let mut item = Item::new(Kind::Footprint).unwrap();
+        let h = show(Draft::new(&item, Some(1), 0));
+        assert!(h.query_by_label("Hole tolerance").is_none() && h.query_by_label("Press-fit").is_none());
+
+        let Some(Primitive::Pad { pad }) = item.objects.get_mut(&1) else { panic!("the new footprint starts with a pad") };
+        (pad.copper, pad.drill_nm) = (CopperBinding::AllCopper, Some(pad.width_nm.min(pad.height_nm) / 2));
+        let mut h = show(Draft::new(&item, Some(1), 0));
+        let finished = |h: &Harness<'_, Draft>| match h.state().action() {
+            Ok(Action::Replace { primitive: Primitive::Pad { pad }, .. }) => Ok(pad.finished_hole),
+            Ok(other) => panic!("expected a pad, got {other:?}"),
+            Err(error) => Err(error),
+        };
+        assert_eq!(finished(&h), Ok(None));
+        h.get_by_label("Hole tolerance").click();
+        h.run();
+        h.get_by_label("Press-fit").click();
+        h.run();
+        let fit = |plus_nm, minus_nm| FinishedHole { tolerance: Some(Tolerance { plus_nm, minus_nm }), press_fit: true };
+        assert_eq!(finished(&h), Ok(Some(fit(DEFAULT_TOLERANCE_NM, DEFAULT_TOLERANCE_NM))));
+        h.state_mut().numbers.insert(".hole.tolerance.plus_nm".into(), ("0.05".into(), "0.09".into()));
+        assert_eq!(finished(&h), Ok(Some(fit(90_000, DEFAULT_TOLERANCE_NM))));
+        h.state_mut().numbers.insert(".hole.tolerance.minus_nm".into(), ("0.05".into(), "wide".into()));
+        assert!(finished(&h).unwrap_err().starts_with("Minus (mm)"));
+        h.get_by_label("Hole tolerance").click();
+        h.run();
+        assert_eq!(finished(&h), Ok(Some(FinishedHole { tolerance: None, press_fit: true })));
+        h.get_by_label("Press-fit").click();
+        h.run();
+        assert_eq!(finished(&h), Ok(None));
+    }
+
+    /// Switching a toleranced pad to SMD drops its typed hole limits with the hole, so nothing
+    /// stays pending without a field to apply or reset it.
+    #[test]
+    fn switching_a_toleranced_pad_to_smd_clears_its_typed_limits() {
+        use egui_kittest::{Harness, kittest::Queryable};
+        use pcbcraft_engine::{authoring::Primitive, board::definition::CopperBinding};
+        let mut item = Item::new(Kind::Footprint).unwrap();
+        let Some(Primitive::Pad { pad }) = item.objects.get_mut(&1) else { panic!("the new footprint starts with a pad") };
+        (pad.copper, pad.drill_nm) = (CopperBinding::AllCopper, Some(pad.width_nm.min(pad.height_nm) / 2));
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(900., 1400.))
+            .build_ui_state(|ui, draft| Draft::show(draft, ui, true, false, "test_definition"), Draft::new(&item, Some(1), 0));
+        h.run();
+        h.get_by_label("Hole tolerance").click();
+        h.run();
+        h.state_mut().numbers.insert(".hole.tolerance.plus_nm".into(), ("0.05".into(), "0.09".into()));
+        h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Pad type").click();
+        h.run();
+        h.query_all_by_label("SMD").last().unwrap().click();
+        h.run();
+        assert_eq!(h.state().value["pad"]["copper"], "component_side");
+        assert!(!h.state().numbers.keys().any(|path| path.starts_with(".hole.")), "{:?}", h.state().numbers);
+        assert!(h.query_by_label("Hole tolerance").is_none());
     }
 
     /// Keep editable process apertures while removing only copper the new pad type cannot use.
@@ -1158,6 +1309,7 @@ mod assembly_label_form_tests {
                 opposite_copper: None,
                 pad_stack: None,
                 process: None,
+                finished_hole: None,
             },
         };
         session.execute(session.revision(), Action::Insert { primitive: pad("1", 99_000_000, 200_000) }).unwrap();

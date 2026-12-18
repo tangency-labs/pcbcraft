@@ -183,6 +183,29 @@ fn compact_list_commands_keeps_the_headless_catalog_within_its_budget() {
             assert!(!full.first.is_empty(), "tier 1 keeps the top commands");
             assert!(escaped_size(&reply) < 50_000, "{} escaped characters", escaped_size(&reply));
 
+            let mut summaries = full.first;
+            let mut page = reply;
+            while let Some(cursor) = page["structuredContent"].get("next_cursor") {
+                page = call(&mut s, "list_commands", json!({"cursor": cursor, "detail": false}));
+                assert!(size(&page) <= COMPACT_LIST_BUDGET);
+                let entries = body(&page);
+                assert!(!entries.as_array().unwrap().is_empty());
+                for entry in entries.as_array().unwrap() {
+                    let id = entry["id"].as_str().unwrap();
+                    assert!(entry["summary"].is_string());
+                    assert_eq!(entry.get("allowed"), (!scope.admits(id)).then_some(&json!(false)));
+                    summaries.push(id.to_owned());
+                }
+                assert!(summaries.len() <= catalog.commands().len());
+            }
+            let expected: Vec<_> = catalog
+                .by_rank()
+                .iter()
+                .map(|&i| catalog.commands()[i]["id"].as_str().unwrap())
+                .filter(|id| !allowed_only || scope.admits(id))
+                .collect();
+            assert_eq!(summaries, expected);
+
             let mut saw = (false, false);
             for budget in [30_000, 20_000, 12_000, 8_000, 5_000, 3_000, 1_500, 800] {
                 let reply = compact_list_commands(&catalog, Some(scope), allowed_only, budget);
@@ -228,6 +251,96 @@ fn synthetic(count: usize, namespaces: usize) -> Vec<Value> {
         .collect();
     commands.extend(SEEDED_USAGE_ORDER[..3].iter().map(|id| json!({"id": id, "title": format!("Seeded {id}"), "summary": "A seeded command."})));
     commands
+}
+
+#[test]
+fn compact_pages_deliver_each_ranked_summary_once() {
+    for count in [0, 5_000] {
+        let commands = synthetic(count, 40);
+        let catalog = Fixed(commands.clone()).catalog().unwrap();
+        let mut server = Server::new(Box::new(Fixed(commands)));
+        let mut page = call(&mut server, "list_commands", json!({"detail": false}));
+        let explicit = call(&mut server, "list_commands", json!({"detail": false, "allowed_only": false, "filter": ""}));
+        assert_eq!(page.to_string(), explicit.to_string());
+        assert_eq!(page["structuredContent"].get("next_cursor").is_some(), count > 0);
+        let mut seen = 0;
+        loop {
+            assert!(size(&page) <= COMPACT_LIST_BUDGET);
+            let entries = body(&page);
+            assert_eq!(entries, page["structuredContent"]["commands"]);
+            let before = seen;
+            for entry in entries.as_array().unwrap() {
+                if before == 0 && (entry.get("more").is_some() || entry.get("title").is_some()) {
+                    continue;
+                }
+                let command = &catalog.commands()[catalog.by_rank()[seen]];
+                assert_eq!(entry["id"], command["id"]);
+                let summary = command["summary"].as_str().unwrap();
+                assert_eq!(entry["summary"], summary.split_inclusive(". ").next().unwrap().trim_end());
+                seen += 1;
+            }
+            assert!(seen > before);
+            let Some(cursor) = page["structuredContent"].get("next_cursor") else { break };
+            page = call(&mut server, "list_commands", json!({"cursor": cursor, "if_none_match": catalog.revision()}));
+        }
+        assert_eq!(seen, catalog.commands().len());
+    }
+}
+
+#[test]
+fn compact_cursor_rejects_a_rank_tie_reordered_across_the_page_boundary() {
+    let mut commands = synthetic(5_000, 40);
+    let catalog = Fixed(commands.clone()).catalog().unwrap();
+    let mut server = Server::new(Box::new(Fixed(commands.clone())));
+    let first = call(&mut server, "list_commands", json!({"detail": false}));
+    let cutoff = check(&catalog, &first, None, false, COMPACT_LIST_BUDGET).first.len();
+    let last = catalog.by_rank()[cutoff - 1];
+    let pending = catalog.by_rank()[cutoff];
+    assert_eq!(catalog.rank(last), None);
+    assert_eq!(catalog.rank(pending), None);
+    commands.swap(last, pending);
+
+    let mut reordered = Server::new(Box::new(Fixed(commands)));
+    let cursor = &first["structuredContent"]["next_cursor"];
+    let reply = call(&mut reordered, "list_commands", json!({"cursor": cursor}));
+    let result = &reply["structuredContent"];
+    assert_eq!(result["catalog_revision"], catalog.revision());
+    assert_eq!(result["catalog_changed"], true);
+    let message = result["message"].as_str().unwrap();
+    assert!(message.contains("first page"));
+    assert!(message.contains("cursor"));
+    assert!(message.contains("if_none_match"));
+    assert!(result.get("commands").is_none());
+    assert!(size(&reply) <= COMPACT_LIST_BUDGET);
+}
+
+#[test]
+fn compact_cursor_rejects_catalog_and_scope_changes_and_invalid_input() {
+    let commands = synthetic(600, 4);
+    let mut server = Server::new(Box::new(Fixed(commands.clone())));
+    let first = call(&mut server, "list_commands", json!({"detail": false}));
+    let cursor = first["structuredContent"]["next_cursor"].as_str().unwrap();
+    let mut changed = Server::new(Box::new(Fixed(synthetic(601, 4))));
+    let stale = call(&mut changed, "list_commands", json!({"cursor": cursor}));
+    let catalog = Fixed(commands).catalog().unwrap();
+    let scoped = compact_list_commands(&catalog, Some(SessionScope::Edit), false, COMPACT_LIST_BUDGET);
+    let other_scope = call(&mut server, "list_commands", json!({"cursor": scoped["structuredContent"]["next_cursor"]}));
+    for reply in [stale, other_scope] {
+        assert_eq!(reply["structuredContent"]["catalog_changed"], true);
+        assert!(reply["structuredContent"]["message"].as_str().unwrap().contains("first page"));
+        assert!(size(&reply) <= COMPACT_LIST_BUDGET);
+    }
+    let mut fields: Value = serde_json::from_str(cursor).unwrap();
+    fields[3] = json!(9999);
+    let out_of_range = fields.to_string();
+    fields[3] = json!(1);
+    fields[4] = json!("broken");
+    let bad_order = fields.to_string();
+    for bad in ["", "broken", "[]", &out_of_range, &bad_order] {
+        let reply = call(&mut server, "list_commands", json!({"cursor": bad}));
+        assert_eq!(reply["structuredContent"]["error"]["code"], "invalid_params");
+        assert!(size(&reply) <= COMPACT_LIST_BUDGET);
+    }
 }
 
 /// A 5,000-command catalog stays within 40,000 characters in `list_commands(detail: false)`

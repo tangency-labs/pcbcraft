@@ -275,8 +275,16 @@ pub fn table(ui: &mut Ui, headers: &[&str], rows: &[TableEntry], select: impl Fn
 /// Reuse the selectable table while revealing a keyboard-selected row within its scroll area.
 /// The empty-state note fits within the header, which can still scroll in a narrow pane.
 /// Callers bound the result set, optionally supply names in row order, and own selection policy.
-pub fn table_with_reveal(ui: &mut Ui, headers: &[&str], rows: &[TableEntry], reveal: bool, handles: &[String], select: impl FnMut(ItemAction)) {
-    item_table(ui, headers, rows, reveal, handles, &[], select);
+/// Returns whether any table row or branch disclosure button currently has keyboard focus.
+pub fn table_with_reveal(
+    ui: &mut Ui,
+    headers: &[&str],
+    rows: &[TableEntry],
+    reveal: bool,
+    handles: &[String],
+    select: impl FnMut(ItemAction),
+) -> bool {
+    item_table(ui, headers, rows, reveal, handles, &[], select)
 }
 
 /// The selectable table with a row context menu: a secondary click on display row `i` opens
@@ -287,6 +295,7 @@ pub fn table_with_menus(ui: &mut Ui, headers: &[&str], rows: &[TableEntry], menu
 }
 
 /// Draw the selectable table shared by [`table_with_reveal`] and [`table_with_menus`].
+/// Returns whether any table row or branch disclosure button currently has keyboard focus.
 fn item_table(
     ui: &mut Ui,
     headers: &[&str],
@@ -295,7 +304,7 @@ fn item_table(
     handles: &[String],
     menus: &[&[RowMenuItem<'_>]],
     mut select: impl FnMut(ItemAction),
-) {
+) -> bool {
     ui.spacing_mut().scroll.floating = false;
     ui.spacing_mut().scroll.bar_width = Tokens::get().space_6;
     let columns: Vec<_> = headers
@@ -303,6 +312,7 @@ fn item_table(
         .enumerate()
         .map(|(i, label)| kit::Column::new(label, if i == 0 { 2.0 } else { 1.0 }).flex().min_content_width(if i == 0 { 160.0 } else { 95.0 }))
         .collect();
+    let mut focused = false;
     egui::ScrollArea::vertical().id_salt("library_table_vertical").auto_shrink([false, false]).show(ui, |ui| {
         kit::table_custom(ui, "library_items", &columns, "No matching items", |ui, table| {
             table.headers(ui, |_, _| false);
@@ -324,13 +334,14 @@ fn item_table(
                                 }
                                 if let Some(open) = entry.branch {
                                     let (_, rect) = ui.allocate_space(vec2(Tokens::get().space_16, Tokens::get().control_height));
-                                    fold = kit::panel_disclosure_button_at(
+                                    let disclosure = kit::panel_disclosure_button_at(
                                         ui,
                                         rect,
                                         open,
                                         &format!("{} {}", if open { "Collapse" } else { "Expand" }, cell),
-                                    )
-                                    .clicked();
+                                    );
+                                    focused |= disclosure.has_focus();
+                                    fold = disclosure.clicked();
                                 }
                             }
                             ui.add(
@@ -343,6 +354,7 @@ fn item_table(
                         });
                     }
                 });
+                focused |= response.has_focus();
                 if let Some(handle) = handle {
                     crate::automation::publish(ui, &response, handle);
                     if ui.is_rect_visible(response.rect) {
@@ -364,6 +376,7 @@ fn item_table(
             }
         });
     });
+    focused
 }
 
 /// The display order of a sortable table: one sorted column, or the listed order.
