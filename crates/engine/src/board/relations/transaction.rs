@@ -328,7 +328,12 @@ pub(crate) fn verify_final_with_contacts(
         if let Some((base, prior)) = previous.zip(prior).filter(|(_, prior)| prior.refs == row.refs && matches!(prior.state, State::Ok {})) {
             for (pick, old_ref) in prior.refs.iter().enumerate() {
                 let offered = catalog::correspondence(base, &final_resolver, old_ref);
-                let choice = choices.remove(&(row.id, pick as u8));
+                // Deferring a package can restore the resolved original pick and binding.
+                // Ignore obsolete decisions before a redundant re-pick can rewrite the literal.
+                let choice = choices.remove(&(row.id, pick as u8)).filter(|choice| {
+                    let redirected = matches!(choice, RemapChoice::Repick { reference } if reference != old_ref);
+                    !input.narrowed || offered.as_ref() != Some(old_ref) || redirected
+                });
                 repick |= matches!(choice, Some(RemapChoice::Repick { .. }));
                 explicit_model |= matches!(choice, Some(RemapChoice::Correspond | RemapChoice::Repick { .. }));
                 let mut binding_change = None;
@@ -336,9 +341,6 @@ pub(crate) fn verify_final_with_contacts(
                     (None, Some(RemapChoice::Correspond)) => {
                         return Err(CommandError::InvalidParams("that correspondence is no longer offered".into()));
                     }
-                    // A deferred package change can restore the original pick. Its staged
-                    // loss no longer applies; fresh previews still reject redundant choices.
-                    (Some(new), Some(RemapChoice::KeepLost)) if input.narrowed && &new == old_ref => Some(new),
                     // Automatic address equality is not pair compatibility. An explicit re-pick
                     // may fix the ordered pair on the candidate even when this old pick resolves.
                     (Some(new), Some(RemapChoice::Correspond | RemapChoice::KeepLost)) if &new == old_ref => {

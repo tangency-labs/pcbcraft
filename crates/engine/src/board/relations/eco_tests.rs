@@ -447,6 +447,47 @@ fn a_eco_locked_removal_previews_with_relations_and_remap_choices_and_applies_re
     assert!(project.board.baseline.as_ref().unwrap().components.contains_key(&added_part));
 }
 
+/// Deferring the binding and definition changes restores both original relation picks.
+#[test]
+fn a_eco_narrowed_apply_ignores_redundant_repick_and_correspondence() {
+    let mut s = fixture(true);
+    let pad = pick(&mut s, 0, "pad.center", Some("1"));
+    let body = pick(&mut s, 1, "fp.origin", None);
+    let first = add(&mut s, "horizontal", origin(), pad.clone());
+    let second = add(&mut s, "horizontal", origin(), body);
+    let fps = s.project().unwrap().board.footprints();
+    let (mapped, replaced) = (fps[0].component, fps[1].component);
+    let package = crate::board::definition::basic_components("resistor-0402").unwrap();
+    run(
+        &mut s,
+        crate::ASSIGN_FOOTPRINT,
+        json!({"component":format!("component-{mapped}"),"library":package.library,
+            "definition":package.id,"definition_revision":package.revision,"mapping":{"1":"2","2":"1"}}),
+    )
+    .unwrap();
+    assign_resistor(&mut s, replaced, "resistor-0402");
+    run(&mut s, crate::PLACE_RESISTOR, json!({"x_nm":30_000_000,"y_nm":0})).unwrap();
+    let added = *s.project().unwrap().components.keys().next_back().unwrap();
+    assign_resistor(&mut s, added, "resistor-0402");
+    let repick = json!({"relation":first,"pick":1,"choice":{"kind":"repick","reference":pad}});
+    let correspond = json!({"relation":second,"pick":1,"choice":{"kind":"correspond"}});
+    let full = preview(&mut s, json!({"remap_choices":[repick,correspond]}), &CHECKED);
+    assert_eq!(full["relation_detail"]["remaps"].as_array().unwrap().len(), 2);
+    let deferred = [choice_for(&full, "mapping", mapped), choice_for(&full, "package", replaced)];
+    for (choice, message) in [(repick, "requires a changed pad binding"), (correspond, "does not name a changed reference")] {
+        let args = json!({"exclude_changes":deferred,"remap_choices":[choice]});
+        let err = unchanged(&mut s, |s| run(s, update::PREVIEW_UPDATE, args));
+        assert!(err.to_string().contains(message), "{err}");
+    }
+    let relations = s.project().unwrap().board.relations.clone();
+    run(&mut s, update::APPLY_UPDATE, json!({"plan_token":full["plan_token"],"exclude_changes":deferred})).unwrap();
+    let board = &s.project().unwrap().board;
+    assert_eq!(board.relations, relations);
+    assert!(board.baseline.as_ref().unwrap().components.contains_key(&added));
+    let remaining = preview(&mut s, json!({}), &CHECKED);
+    assert_eq!(remaining["changes"]["components"], json!([{"kind":"mapping","component":mapped},{"kind":"package","component":replaced}]));
+}
+
 /// Partial Apply on a board with relations checks exact subset consent against what the
 /// full preview already disclosed and rejects missing, extra, or duplicate IDs.
 #[test]
