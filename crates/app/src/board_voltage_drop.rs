@@ -561,7 +561,8 @@ impl Report {
     fn parse(value: Value, draft: &Draft) -> Result<Self, String> {
         let Answer { revision, voltage_drop: report } =
             serde_json::from_value(value).map_err(|error| format!("Invalid voltage-drop report: {error}"))?;
-        if report.version != 1
+        // Never interpret a scenario report with a missing or false marker as bounds.
+        if !matches!((report.version, report.uniform_plating_scenarios_only), (1, false) | (2, true))
             || report.board != draft.opening.board
             || revision != draft.prepared.revision
             || report.net.target != draft.prepared.voltage_drop_context.net.target
