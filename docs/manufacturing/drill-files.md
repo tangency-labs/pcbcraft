@@ -33,7 +33,34 @@ XNC standard comments (`; #@! TF.…`): `FileFunction,Plated,1,N,PTH` or
 plus `GenerationSoftware` and a deterministic `SameCoordinates` GUID derived
 from the resolved export frame (origin, axis convention and unit), matching the
 Gerber layers of that export. Readers that ignore attributes see ordinary
-comments. Tool and hole attributes are not written yet.
+comments.
+
+### Hole tolerance and press-fit
+
+Holes of one size with different
+[tolerances or press-fit marks](../libraries/footprint-schema-v14.md#hole-tolerance-and-press-fit)
+get a tool each, the ordinary holes first. The tool carries Gerber aperture
+attributes as XNC tool attributes: `.DrillTolerance` with the plus and minus
+tolerance in millimetres (Gerber 2026.05 §5.6.11), and `.AperFunction` for a
+press-fit hole:
+
+```
+T2C1.000
+; #@! TA.AperFunction,ComponentDrill,PressFit
+; #@! TA.DrillTolerance,0.09,0.06
+T3C1.000
+; #@! TD
+```
+
+`TD` ends the attributes, so they apply to that tool only. A one-sided tolerance
+has a 0. A toleranced size off the 0.001 mm tool grid keeps its finished range:
+the tolerance is written from the rounded tool size, and export stops with the
+reason when the tolerance is narrower than that rounding. The Manufacturing view
+shows both beside the tool. Other tools have no
+attributes, and a board without tolerances or press-fit has none at all. Many fabricators
+work from the drawing or the order notes, so state critical tolerances there too.
+
+### Slots
 
 Straight plated and non-plated slots are written in their drill file as routed
 slots (Ucamco XNC 2021.11 §§3.6–3.12): the tool for the slot's finished width,

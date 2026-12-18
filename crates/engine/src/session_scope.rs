@@ -1,8 +1,9 @@
 //! Runtime authority for command dispatch. Project snapshots do not carry permission to edit.
 
 use crate::{
-    CANCEL_BOARD_SETUP_PREVIEW, CANCEL_UPDATE, CHECK_ASSEMBLY, CHECK_DESIGN, CommandError, EXPORT_ASSEMBLY, EXPORT_FABRICATION, INSPECT_LAYER_GROUPS,
-    PREVIEW_ASSEMBLY_PROFILE, PREVIEW_BOARD_SETUP, PREVIEW_UPDATE, Session, annotation, board, clipboard, clipboard_text, command, erc,
+    CANCEL_BOARD_SETUP_PREVIEW, CANCEL_UPDATE, CHECK_ASSEMBLY, CHECK_DESIGN, CommandError, EXPORT_ASSEMBLY, EXPORT_FABRICATION, INSPECT_JUNCTION,
+    INSPECT_LAYER_GROUPS, INSPECT_PAD_OPENINGS, PREVIEW_ASSEMBLY_PROFILE, PREVIEW_BOARD_SETUP, PREVIEW_UPDATE, Session, annotation, board, clipboard,
+    clipboard_text, command, erc,
     library::{check, sources},
     net_classes, netlist, nets, no_connect, parameters, part_groups, part_instances, sheet_split, sheets,
 };
@@ -63,7 +64,8 @@ impl Session {
 /// not write files, and netlist comparison only reads the text it is given. Annotation
 /// preview keeps its proposal and Apply token only in the session. Running ERC replaces only
 /// the session's runtime report. Sheet split and wire
-/// cleanup previews cache no proposal, and zone fill inspection starts no pour. The symbol
+/// cleanup previews cache no proposal, junction inspection previews a detach on a disposable
+/// candidate, and zone fill inspection starts no pour. The symbol
 /// overlap check only measures drawings in the open snapshot, and sheet inspection only reads
 /// one sheet of it. The fabrication connectivity check only reads the package it is given.
 /// Library checks only report findings. Lifecycle lookup and inspection, and symbol definition reads, only read exact pinned or loaded content.
@@ -82,6 +84,7 @@ pub fn is_read_command(id: &str) -> bool {
             | clipboard_text::LABELS
             | clipboard_text::OUTLINE
             | clipboard::COPY
+            | clipboard::blocks::CAPTURE
             | board::clipboard::COPY
             | sheets::page::LIST_TEMPLATES
             | parameters::LIST
@@ -90,6 +93,7 @@ pub fn is_read_command(id: &str) -> bool {
             | sheet_split::PREVIEW
             | sheet_split::PREVIEW_MERGE
             | crate::wire::cleanup::PREVIEW
+            | INSPECT_JUNCTION
             | netlist::EXPORT_NETLIST
             | netlist::COMPARE_NETLIST
             | netlist::EXPORT_BOARD_NETLIST
@@ -99,8 +103,10 @@ pub fn is_read_command(id: &str) -> bool {
             | PREVIEW_BOARD_SETUP
             | CANCEL_BOARD_SETUP_PREVIEW
             | INSPECT_LAYER_GROUPS
+            | board::impedance::CALCULATE_IMPEDANCE
             | PREVIEW_ASSEMBLY_PROFILE
             | board::class_rules::ROUTE_RULES
+            | board::census::CENSUS
             | board::circular_guide::INSPECT_GUIDES
             | board::replication::MATCH_BLOCK_TARGETS
             | board::region::INSPECT_REGION
@@ -123,9 +129,11 @@ pub fn is_read_command(id: &str) -> bool {
             | CHECK_ASSEMBLY
             | board::drc::capability::CHECK_CAPABILITY
             | EXPORT_FABRICATION
+            | INSPECT_PAD_OPENINGS
             | EXPORT_ASSEMBLY
             | board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING
             | board::specctra::EXPORT_SPECCTRA_DSN
+            | board::fabrication::ipc2581::EXPORT_IPC2581
             | board::fabrication::review::connectivity::CHECK_CONNECTIVITY
             | crate::INSPECT_VARIANTS
             | crate::BOM

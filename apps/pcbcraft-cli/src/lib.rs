@@ -58,6 +58,12 @@ const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FO
                         Open an unsaved recovery copy and serve MCP on stdin and stdout.
        pcbcraft-cli recovery discard ENTRY_ID
                         Permanently remove just the specified recovery entry.
+       pcbcraft-cli project.list_history PROJECT_UUID
+                        List previous saves as JSON, most recent first.
+       pcbcraft-cli project.restore_history PROJECT_UUID VERSION_ID DESTINATION
+                        Restore the original format to an unused destination.
+       pcbcraft-cli project.export_history PROJECT_UUID VERSION_ID DESTINATION
+                        Export the version as a new project folder.
        pcbcraft-cli convert SOURCE DESTINATION
                         Convert a previous split project to a new destination. A .pc destination
                         creates a ZIP package; other names create a new project folder.
@@ -131,6 +137,14 @@ pub fn run(args: Vec<OsString>) -> ExitCode {
             recovery_command(action)
         }
         [command, flag] if command == "mcp" && flag == "--recovery" => recovery::Workspace::new().and_then(|workspace| serve(Box::new(workspace))),
+        [command, project] if command == "project.list_history" => history_store(project).and_then(|store| {
+            let entries = serde_json::to_string(&store.list()?).map_err(|error| error.to_string())?;
+            println!("{entries}");
+            Ok(())
+        }),
+        [command, project, id, destination] if command == "project.restore_history" || command == "project.export_history" => {
+            materialize_history(command, project, id, Path::new(destination))
+        }
         [command, flag, target, options @ ..] if command == "mcp" && (flag == "--connect" || flag == "--connection-file") => {
             let explicit_port = flag == "--connect";
             match connect_options(options, explicit_port) {
@@ -581,6 +595,23 @@ fn recovery_command(action: RecoveryAction<'_>) -> Result<(), String> {
     }
 }
 
+/// Use the same per-project store and retention as desktop Save.
+fn history_store(project: &std::ffi::OsStr) -> Result<pcbcraft_storage::history::Store, String> {
+    pcbcraft_storage::history::Store::configured(project.to_str().ok_or("Expected a project UUID.")?)
+}
+
+/// Restore or export an explicit version without opening or altering a live session.
+fn materialize_history(command: &std::ffi::OsStr, project: &std::ffi::OsStr, id: &std::ffi::OsStr, destination: &Path) -> Result<(), String> {
+    let store = history_store(project)?;
+    let id = id.to_str().ok_or("Expected a history version ID.")?;
+    if command == "project.restore_history" {
+        store.restore(id, destination)?;
+    } else {
+        store.export(id, destination)?;
+    }
+    println!("History version written to {}", destination.display());
+    Ok(())
+}
 /// Read headless options in either order, refusing duplicates and all live-only options.
 fn headless_options(mut options: &[OsString]) -> Option<(SessionScope, Option<&Path>)> {
     let (mut scope, mut path) = (SessionScope::Edit, None);
@@ -612,13 +643,25 @@ struct Opened {
 /// Edit scope opens through the desktop's reader and keeps the baseline for `file.save`. The
 /// writer lock is taken only while reading, and again only while a save checks the baseline
 /// and publishes; it is never held for the session, so the desktop can open and save the same
-/// project meanwhile, after which this session's `file.save` is refused.
+/// project meanwhile, after which this session's `file.save` is refused. Duplicate references
+/// warrant a warning, but a failed stderr write must not prevent MCP startup.
 fn load_project(path: &Path, scope: SessionScope) -> Result<Opened, String> {
     let opened = match scope {
         SessionScope::ReadOnly => pcbcraft_storage::preview(path).map(|project| Opened { project, saved: None }),
         SessionScope::Edit => open_for_edit(path),
-    };
-    opened.map_err(|error| format!("could not open {}: {error}", path.display()))
+    }
+    .map_err(|error| format!("could not open {}: {error}", path.display()))?;
+    let duplicates = opened.project.duplicate_references();
+    if !duplicates.is_empty() {
+        let listed =
+            duplicates.iter().map(|group| format!("{} ({})", group.reference, group.part_instances.join(", "))).collect::<Vec<_>>().join("; ");
+        let _ = writeln!(
+            io::stderr(),
+            "pcbcraft-cli: warning: {} has duplicate references: {listed}. Run `annotate.preview` with `options.reset_duplicates: true` and `annotate.apply` to repair them.",
+            path.display()
+        );
+    }
+    Ok(opened)
 }
 
 /// Open `path` (made absolute against the working folder) through the desktop's reader and
@@ -1446,5 +1489,51 @@ mod tests {
         for flags in [["--token-file", "another.token"], ["--connection-file", "another.json"], ["--connect", "12345"]] {
             assert_eq!(connect_options(&options(&flags), false), None);
         }
+    }
+
+    /// Headless CLI opens a project containing duplicate displayed references (in both read-only
+    /// and edit scopes), reports the duplicates through `inspect_project`, and allows saving even
+    /// while duplicates remain.
+    #[test]
+    fn headless_opens_and_saves_project_with_duplicate_references() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let path = root.join("merged");
+        let mut base = pcbcraft_engine::Session::default();
+        base.apply("project.new", &json!({})).unwrap();
+        let sheet = base.project().unwrap().sheet_target().id();
+        for (x_nm, reference) in [(0, "R5"), (4_000_000, "R6")] {
+            let rev = base.revision();
+            base.apply(pcbcraft_engine::PLACE_RESISTOR, &json!({"sheet":sheet,"x_nm":x_nm,"y_nm":0,"expected_revision":rev})).unwrap();
+            let symbol = base.project().unwrap().symbols().last().unwrap().id();
+            let rev = base.revision();
+            base.apply(
+                pcbcraft_engine::SET_SYMBOL_FIELDS,
+                &json!({"sheet":sheet,"symbol":symbol,"reference":reference,"value":"1k","expected_revision":rev}),
+            )
+            .unwrap();
+        }
+        let mut docs = pcbcraft_engine::persistence::encode_documents(base.snapshot().unwrap()).unwrap();
+        let mut entry: Value = serde_json::from_slice(&docs[ENTRY_POINT]).unwrap();
+        entry["components"][1]["reference"] = json!("R5");
+        docs.insert(ENTRY_POINT.into(), serde_json::to_vec(&entry).unwrap());
+        for (relative, bytes) in docs {
+            let file = path.join(relative);
+            if let Some(parent) = file.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(file, bytes).unwrap();
+        }
+
+        let ro = load_project(&path, SessionScope::ReadOnly).unwrap();
+        assert_eq!(ro.project.duplicate_references().len(), 1);
+        let opened = load_project(&path, SessionScope::Edit).unwrap();
+        assert_eq!(opened.project.duplicate_references().len(), 1);
+        let mut session = headless(SessionScope::Edit, Some(path.as_path()), Some(opened));
+        let inspected = pcbcraft_mcp::call_tool(&mut session, "inspect_project", &json!({}), None);
+        let inspected: Value = serde_json::from_str(inspected["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(inspected["project"]["duplicate_references"][0]["reference"], "R5");
+        let saved = save(&mut session);
+        assert_ne!(saved["isError"], true, "{saved}");
     }
 }

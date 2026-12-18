@@ -470,7 +470,9 @@ fn drag_target<'a>(
         .map(|d| (d, None))
         .or_else(|| selected.and_then(handle))
         .or_else(|| drawings.iter().rev().find_map(handle))
-        .or_else(|| selected.filter(|drawing| canvas.hit_body(pointer, path(drawing))).map(|drawing| (drawing, None)))
+        // The polygon body test closes arcs with imaginary chords. Curved paths
+        // are moved by their ink or center grip, never by this straight-path fallback.
+        .or_else(|| selected.filter(|drawing| drawing.arcs.is_empty() && canvas.hit_body(pointer, path(drawing))).map(|drawing| (drawing, None)))
 }
 
 /// Describe an insertion or removal on the selected path. The cursor position is captured
@@ -1198,6 +1200,66 @@ mod tests {
     use super::*;
     use crate::tests::{click, click_canvas_at, harness};
     use egui_kittest::kittest::Queryable;
+
+    #[test]
+    fn fillet_picking_and_translation_follow_the_sweep() {
+        let mut h = harness();
+        h.set_size(egui::vec2(1400., 900.));
+        h.state_mut().run("project.new", &json!({"create_board":true}));
+        h.run();
+        click(&mut h, "Choose workspace");
+        click(&mut h, "PCB Layout");
+        click(&mut h, "Activate layer Board Outline");
+        let layer = h.state().views.active.board.active_layer.clone().unwrap();
+        let rev = h.state().session().revision();
+        let pt = |x_nm, y_nm| Point { x_nm, y_nm };
+        let points = [pt(0, 0), pt(20_000_000, 0), pt(20_000_000, 20_000_000), pt(0, 20_000_000)];
+        h.state_mut().run(pcbcraft_engine::ADD_DRAWING, &json!({"layer":layer,"points":points,"closed":true,"expected_revision":rev}));
+        let id = h.state().session().project().unwrap().boards().next().unwrap().drawings()[0].id;
+        let rev = h.state().session().revision();
+        h.state_mut().run(
+            pcbcraft_engine::EDIT_OUTLINE_CORNERS,
+            &json!({"drawing":id,"corners":[0],"size_nm":2_000_000,"style":"fillet","expected_revision":rev}),
+        );
+        let rect = h.get_by_label("PCB canvas").rect();
+        let view = h.state().session().project().unwrap().boards().next().unwrap();
+        let drawings = view.drawings();
+        let drawing = &drawings[0];
+        let mut camera = h.state().views.active.camera.clone();
+        camera.set_zoom(5.);
+        let state = &h.state().views.active.board.drawing;
+        for mirrored in [false, true] {
+            camera.set_mirrored(mirrored);
+            for (point, expected) in [(pt(585_786, 585_786), true), (pt(1_000_000, 1_000_000), false)] {
+                let at = camera.screen(point, rect);
+                assert_eq!(hit(at, &camera, rect, view, drawing), expected);
+                assert_eq!(edge_choices(state, view, &BTreeSet::new(), at, &camera, rect).next(), expected.then_some(id));
+                for selected in [None, Some(drawing)] {
+                    let target = drag_target(at, &camera, rect, view, selected, &drawings);
+                    assert_eq!(target.map(|(d, handle)| (d.id, handle.is_none())), expected.then_some((id, true)));
+                }
+            }
+        }
+        let source = h.state().views.active.input(h.state().session()).unwrap();
+        let drag = Drag::new(Canvas { camera: &camera, rect }, path(drawing), rect.center(), None);
+        let mut edit = Edit { source, drawing: drawing.clone(), drag, held: true, handle: None, radial: None };
+        for dx in [5_000_000, 10_000_000] {
+            for (p, original) in edit.drag.points.iter_mut().zip(&drawing.points) {
+                p.x_nm = original.x_nm + dx;
+            }
+            let preview = edit.preview().unwrap();
+            assert_eq!(preview.arcs[0].center, pt(2_000_000 + dx, 2_000_000));
+            assert_eq!(preview.points[..2], [pt(dx, 2_000_000), pt(dx + 2_000_000, 0)]);
+            assert_eq!(preview.arcs[0].direction, drawing.arcs[0].direction);
+            assert_eq!(preview.arc_geometry(&preview.arcs[0]).unwrap().sweep(), drawing.arc_geometry(&drawing.arcs[0]).unwrap().sweep());
+        }
+        let preview = edit.preview().unwrap();
+        let command = update_path(source, false, &preview);
+        h.state_mut().run(command.id, &command.params);
+        let committed = &h.state().session().project().unwrap().boards().next().unwrap().drawings()[0];
+        assert_eq!(committed.points, preview.points);
+        assert_eq!(committed.arcs, preview.arcs);
+    }
 
     /// Two accepted nets share separate pads on each resistor, so crossing the first part's
     /// pads exercises a real engine refusal without a stale revision or invalid layer.

@@ -17,7 +17,7 @@ pub(crate) enum Bridge {
 }
 
 /// Accept changed schematic membership through the same reviewed operation as GUI and MCP.
-fn accept_update(s: &mut Session) {
+pub(crate) fn accept_update(s: &mut Session) {
     let board = view(s).target.board;
     s.apply(PREVIEW_UPDATE, &json!({"board":board,"expected_revision":s.revision()})).unwrap();
     let token = s.cached_board_update().unwrap().plan_token;

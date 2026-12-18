@@ -482,6 +482,69 @@ extends the source manager in [native-library-sources.md](../libraries/native-li
 The manifest format and package directory layout need a storage review before
 implementation.
 
+## Component model libraries
+
+**Proposed direction for [#86](https://github.com/tangency-labs/pcbcraft/issues/86).**
+When someone places a resistor with a supported 0603 package, the desktop
+3D view should show the resistor offline without asking for a STEP file.
+The package binding identifies the model and its alignment. A footprint name
+alone cannot establish the body height, pin count or even which component
+occupies the pads. If the package has no binding, offer compatible candidates
+for review and respect an explicit no-body choice.
+
+### Three ways to supply models
+
+1. **Standard packages.** Generate common bodies from dimensioned families.
+   Start with a small set of chip resistors and capacitors in Basic components,
+   then cover families such as SOIC, QFN, QFP and BGA. Publish a distinct model
+   for each supported geometry, including body height and lead arrangement.
+   Ship the starter records and STEP assets with the desktop app so the first
+   board works offline. Additional sizes can ship in library packs.
+2. **Official and community libraries.** Let authors maintain their own
+   repositories of parts, symbols, footprints and STEP models. A proposed
+   `pcbcraft-parts` index would list releases, authors, licenses, download
+   locations and archive checksums. Users could browse before installing a
+   selected, verified data pack. Authors could also distribute packs directly.
+   This follows the [SolidCraft parts index](https://github.com/tangency-labs/solidcraft-parts).
+3. **Manufacturer-specific generators.** For families where the ordering code
+   determines the shape, resolve the exact variant from cited manufacturer
+   dimensions. Reject ambiguous codes. Check the generated body, pin spacing,
+   seating plane and orientation against the source drawing before publication.
+   A qualified vendor STEP file can supply the same package binding when its
+   license permits. See [SolidCraft's catalog generators](https://github.com/tangency-labs/solidcraft-part-generators).
+
+For both kinds of generator, SolidCraft can build and validate STEP files
+during library publication. Record the recipe version, inputs, sources,
+license and output digest. Publish ordinary native records and verified
+geometry so installing a pack or opening a board never runs a recipe or
+requires the SolidCraft application. All three paths use the same
+[package bindings and frames](3d-model-records.md#component-pose) and
+[Link or Embed policy](#3d-model-storage).
+
+### Git delivery and project updates
+
+The planned [Git connector](https://github.com/tangency-labs/pcbcraft/issues/93)
+can deliver any of these libraries. A team should be able to register a private
+repository and subfolder directly, without publishing a release or joining
+the public index. Resolve a chosen branch or tag to a commit and keep the
+repository origin, commit, path and content fingerprints as provenance.
+Credentials stay in the user's environment. Use a managed cache and preserve
+the last verified copy if a fetch fails.
+
+[Fetch part with dependencies](https://github.com/tangency-labs/pcbcraft/issues/341)
+should resolve the exact package, symbol, footprint and model records even
+when they live in different repositories. Verify STEP bytes against the pinned
+size and hash. Refreshing a source can offer a new revision. Only a
+[reviewed project update](https://github.com/tangency-labs/pcbcraft/issues/312)
+changes the project's pins, with Undo restoring the previous selection.
+
+For an end-to-end check, place a bundled 0603 offline, install a community
+pack, then fetch a manufacturer-specific part whose model lives in a second
+private repository. Move the source tag and refresh. Confirm that the existing
+board stays unchanged until adoption, that Undo restores the old geometry,
+and that an offline reopen still displays permitted embedded models. A missing
+linked asset should leave the board editable and identify the affected part.
+
 ## 3D model storage
 
 Models are post-MVP (#86), but this proposes how a project holds them. A

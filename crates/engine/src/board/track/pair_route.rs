@@ -1248,6 +1248,7 @@ fn candidate_with_via_bends(source: &Source, params: &Value, round_vias: bool, r
     Ok(CandidateEdit {
         candidate: Some(next),
         added,
+        displaced: Default::default(),
         route: RouteIndex::new(),
         replacements: None,
         report: Some(report),

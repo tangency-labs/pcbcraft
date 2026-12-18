@@ -457,8 +457,11 @@ fn command_search_matches_engine_ranking_and_eda_synonyms() {
     search(&mut h, "airwire");
     let Dialog::CommandSearch(box_state) = &h.state().dialog else { panic!("airwire search open") };
     let airwire = box_state.matched_ids();
-    assert!(airwire.iter().take(3).any(|&id| id == "view.set_ratsnest_visibility"), "expected ratsnest toggle in top 3: {airwire:?}");
-    assert!(airwire.iter().take(3).any(|&id| id == "pcb.placement_report"), "expected placement report in top 3: {airwire:?}");
+    // Four dedicated ratsnest view commands (visibility, net, class, class color) plus placement report.
+    assert!(airwire.iter().take(5).any(|&id| id == "view.set_ratsnest_visibility"), "expected ratsnest toggle in top 5: {airwire:?}");
+    assert!(airwire.iter().take(5).any(|&id| id == "view.set_ratsnest_class"), "expected ratsnest class visibility in top 5: {airwire:?}");
+    assert!(airwire.iter().take(5).any(|&id| id == "view.set_ratsnest_class_color"), "expected ratsnest class color in top 5: {airwire:?}");
+    assert!(airwire.iter().take(5).any(|&id| id == "pcb.placement_report"), "expected placement report in top 5: {airwire:?}");
     h.key_press(Key::Escape);
     h.run();
 

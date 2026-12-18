@@ -313,7 +313,10 @@ holes, airwires, the footprint origin, selection, hover, route clearance markers
 and design rule markers. Each card pictures a
 small board in its colours. The first card, **Follow interface theme**, uses the
 scheme made for the interface theme in use, or **Classic** with a dark interface
-and **Light** with a light one when the theme has none. The built-in schemes are
+and **Light** with a light one when the theme has none. An imported theme that
+sets its own 3D viewport colour, directly or through an option it turns on by
+default, gets a scheme drawn from its colours the same
+way; a colour the file leaves out comes from its light or dark base. The built-in schemes are
 Classic, Dark, Light, Realistic and Colour-blind safe, then one for each of the
 interface themes 1-bit, 1-bit Dark, Akari, Amber Phosphor, Blueprint,
 Catppuccin Mocha, CGA, Clay, Clay Dark, Cupertino, Graphite, Green Phosphor,
@@ -369,8 +372,7 @@ placement and hierarchical labels together. Analyze contains checks, annotation
 and reports; Libraries contains editors and source management; View contains
 panels, navigation and editor layout. Unavailable tools are disabled and appear
 in caption menus on compact windows. **Fit** and **Net Inspector** also have
-quick actions beside the tabs. **Analyze → Annotate** reviews and applies designators for placeholders or
-unlocked parts (excluding duplicate references, which are left unchanged), following Browser page order for sheets with selectable within-sheet traversal, anchor and per-sheet numbering; see
+quick actions beside the tabs. **Analyze → Annotate** reviews and applies designators for placeholders, unlocked parts, or duplicate references (**Reset duplicates only**), following Browser page order for sheets with selectable within-sheet traversal, anchor and per-sheet numbering. When an opened project contains duplicate references (for example after a Git merge), a notice lists them and points to **Reset duplicates only** until they are repaired; see
 [schematic annotation](schematic/annotation.md#review-in-the-editor).
 
 Choose **Capture → Symbol** or press **A** to open the **Parts Catalog** and
@@ -582,6 +584,33 @@ geometry as the canvas preview and commits one undo step. Optional `connect_ends
 up to two of that wire’s degree-one junction IDs to join to exact stationary pin or wire contacts;
 ordinary geometry-only commands omit it. These commands are available in
 headless MCP and through the live desktop connection.
+
+Right-click a junction dot, or a wire leg that ends at a junction where two or more wire
+ends meet, for **Detach Branch…** (if both ends of the leg qualify, the nearer junction is
+used). If an overlapping wire opens a different menu at the dot, right-click an exposed
+leg of the junction instead. Hovering the row highlights the leg and marks the end that will come free. The
+dialog lists every branch at that junction by direction and far end, such as “Down to R1
+pin 1”, with the wire you clicked chosen. If the split cannot be previewed, the dialog
+explains why, clears the free-end mark and disables **Detach**. You can still choose
+another branch. A valid preview marks the end that will come free and shows what stays
+connected at the junction and what separates with the branch. If another route keeps
+the branch connected, the dialog says so. Long pin and label lists show the first five
+names and a count of the rest. **Detach** gives only that wire end its own free end at the same point:
+nothing moves, the wire keeps its far-end connection and the junction keeps its other
+branches. It is one undoable edit. If a connected net loses its last name, the editor
+warns you and shows the generated name.
+
+Up and Down choose a branch. Enter cannot confirm a new choice before its preview
+has appeared, even if you hold Enter down while changing branches. After checking
+the preview, press Enter again to detach. Enter on Cancel or Close cancels instead,
+as does Esc.
+If the project changes or the view you started from closes, the dialog explains why
+Detach is disabled. Cancel and reopen **Detach Branch…** from an open schematic view
+to inspect the current branches. Agents use the read-only
+`schematic.inspect_junction` with `junction` (and optionally `wire`) for the same branch
+list and preview, then `schematic.detach_junction_branch` with `junction`, `wire` and
+`expected_revision` set to the inspection's `revision_exact` string. In multi-sheet
+projects, pass the junction's sheet ID as `sheet` to both commands.
 
 Selecting a segment also shows square handles on its wire’s corners and free ends. Drag a handle
 to reshape it in place: a straight segment slides across its direction, a corner drags the
@@ -1043,7 +1072,16 @@ them at even angles around a point ([details](pcb/arrange-on-circle.md)). Each i
 undo step. With exactly two selected, **Swap Parts** exchanges their positions, rotations
 and sides in one undo step: each part's origin lands where the other's was. Attached track
 ends follow their pads as in a move, so a swap that would join two nets is refused, and so
-is one with a locked part. With one footprint selected, Properties edits its **X**, **Y** and
+is one with a locked part. **Copy Layout to Matching Blocks…** finds parts elsewhere on the
+board that are connected like the selected ones, and places and routes them the same way.
+Select the laid-out parts with their tracks and vias, choose the blocks in the form and press
+**Copy Layout**. In each block, the part with the most pads stays in place, so put that part
+where you want the block first. Parts that only shared supplies connect, such as
+decoupling capacitors, are matched by their place in the schematic; clear the checkbox if the
+drawing misleads. The form lists parts without a match, which stay where they are, parts outside the
+chosen blocks that driving dimensions move along, and any clearance errors the copy would make. The whole copy is one undo step. See
+[Match repeated blocks](pcb/match-repeated-blocks.md#copy-the-layout). With one footprint
+selected, Properties edits its **X**, **Y** and
 **Rotation** exactly (in the display units and whole degrees) and switches its **Side**
 between Top and Bottom; each change is one undo step through the same transform command
 as M, R and F, keeping the other values. **F** (or **Layout → Modify → Flip**) moves the hovered or selected
@@ -1215,9 +1253,9 @@ include these graphics, while DRC reports a missing closed outline and copper
 outside it, inside a cut-out or too close to an edge. Routing and teardrops treat a
 cut-out edge like the outer board edge. To edit a closed outer contour
 or cutout, choose **Draw → Corners → Round** or **Chamfer**. You can also
-right-click a corner to edit just that join. Round fits a tangent arc of the
-entered radius between two straight edges. Chamfer cuts back both edges by
-the entered distance. Preview the selected corners before applying them in
+right-click a corner to edit just that join. In the dialog, **Fillet** fits a
+tangent arc of the entered radius between two straight edges. **Chamfer** cuts
+back both edges by the entered distance. Preview the selected corners before applying them in
 one undo step. Leave some straight length between adjacent edits.
 
 Click a rounded corner and edit its radius on the canvas to move both tangent
@@ -1554,22 +1592,54 @@ width into one segment per run, in one undo step. Two segments join only at an
 end where no other track ends and no via or pad touches, so junctions and
 connections stay where they are; locked segments are left alone.
 
+When parts have moved, a route can keep corners and detours it no longer needs.
+Select its tracks (**U** extends the selection along the route) and choose
+**Layout → Modify → Straighten Tracks…**. The dialog lists the length and the
+corners of each net before and after, and the canvas shows the new routes.
+**Straighten** applies them in one undo step; **Cancel** changes nothing. Widths,
+layers and 45° corners stay, and so does every connection to a pad, via, branch
+or zone. Other nets and parts never move. Locked tracks, differential pairs and
+length-matched nets are left alone, and the dialog says so. A net that you tuned
+by hand without a matching group is straightened like any other, so lock its
+tracks first. See [Straighten tracks](pcb/straighten-tracks.md).
+
 When re-routing an existing connection through `pcb.add_tracks`, passing
-`remove_loops: true` deletes the redundant old segments, arcs included (and any now-redundant
-internal vias, reporting any removed authored teardrops in `removed_teardrops`)
-of the cycle closed by the new route in the same undo step, leaving pad
-connectivity and copper outside the cycle unchanged; a ring that already had two
-old paths keeps both. Loop removal keeps and reports old paths that are wider
-than the new route, contain locked copper, or contain an internal via with an
-explicit net assignment (including board-local net assignments) or a test-point
-mark, or a segment whose board-local net no pad, via or new copper on the same
-island also carries (every such old segment is kept, so the island never loses
-that net), or copper that touches a copper pour of the same net (or of a net
-that cannot be confirmed), since the pour may connect it to other pads. Locked
-copper is reported in place of the wider-path reason when a path has both.
-Previewing loop removals without changing the board requires both
-`remove_loops: true` and `dry_run: true`, with `replacements` and `via_moves`
-omitted.
+`remove_loops: true` deletes the redundant old span (and any now-redundant
+internal vias unless `remove_vias: false` is set, reporting any removed authored
+teardrops in `removed_teardrops`) of the cycle closed by the new route in the
+same undo step, splitting straight segments at interior contact points so
+surviving outer tails stay intact (a teardrop on a split segment moves to the
+tail that still ends at its via) while pad connectivity and copper outside the
+cycle remain unchanged; a ring that already had two old paths keeps both. Loop
+removal works alongside `replacements` and `via_moves` (excluding displaced
+copper from loop removal) and keeps and reports old paths that are wider than
+the new route, contain locked copper, contain an internal via with an explicit
+net assignment (including board-local net assignments) or a test-point mark,
+contain a segment whose board-local net no pad, via or new copper on the same
+island also carries (such a segment is kept whenever it would be deleted whole,
+so the island never loses that net; a segment that is only split keeps the
+assignment on its surviving tails), touch a copper pour of the same net (or
+of a net that cannot be confirmed), since the pour may connect them to other
+pads, or (when `remove_vias: false`) contain an internal old via. Locked copper is
+reported in place of the wider-path reason when a path has both. If removing the
+planned paths would disconnect surviving copper, if a materialized split tail
+would touch copper outside the island, or if that split-tail external-copper
+check reaches its narrow-phase pair cap, the island keeps all of its old copper
+instead of failing with `cap_exceeded`. If the split tails would put the board
+above 65,536 tracks, the new route stays and the island keeps all its old
+tracks and vias. Circular tracks can be removed whole (`removed_arcs`), but
+only straight segments can be split.
+
+A split tail that newly violates a footprint rule area rejects the **entire
+route** in preview and on apply, even if the new route itself misses the area.
+This can happen if rounding moves the tail into the area or the tail loses a
+pad-net exception. An exact subsegment can keep an existing violation.
+
+To preview loop removal without changing the board, set both `remove_loops: true`
+and `dry_run: true`. The preview returns the same `loop_removal` diff fields
+(including `split_tracks` and `kept_vias`), but newly allocated IDs are
+provisional. Use `split_tracks[].kept_tracks` from the applied response for
+the actual tail IDs.
 
 The **Tracks** and **Vias**
 selection filters turn picking of each off, by click, drag, U or box, and drop that kind

@@ -378,6 +378,11 @@ impl Planning {
         (path, widths)
     }
 
+    /// Only a reached tail represents copper. Check the retained display, not a newer request.
+    pub(super) fn guide_only(&self, draft: &Draft, width: i64) -> bool {
+        self.displayed(draft, width).is_some_and(|plan| plan.outcome != Outcome::Reached)
+    }
+
     /// A superseded result may still draw a path while replanning but cannot flag old blockers.
     pub(super) fn collisions(&self) -> Option<&BTreeSet<String>> {
         let ready = self.ready.as_ref()?;
@@ -606,6 +611,21 @@ impl Planning {
             _ => None,
         }
     }
+    /// Pending via layer only when `preview(draft, width)` targets the current reached via
+    /// request, preventing a pending via from attaching to a stale displayed path's endpoint
+    /// while a new via target is still planning.
+    pub(super) fn preview_via_layer(&self, draft: &Draft, width: i64) -> Option<&str> {
+        let layer = self.via_layer()?;
+        if !self.current_ready() {
+            return None;
+        }
+        let wanted = self.wanted.as_ref()?;
+        let matches_displayed = match self.visible.as_ref().filter(|_| self.displayed(draft, width).is_some()) {
+            Some(visible) => visible.key == wanted.key,
+            None => self.ready.as_ref().is_some_and(|ready| ready.plan.points.len() <= 1),
+        };
+        matches_displayed.then_some(layer)
+    }
     /// Request frames while searching or retiring a superseded worker, never after an error.
     pub(super) fn busy(&self) -> bool {
         self.queue.busy() || (self.wanted.is_some() && !self.submitted && self.error.is_none())
@@ -660,6 +680,52 @@ mod tests {
             via_rules: None,
         };
         (s, view, draft)
+    }
+
+    /// A blocked guide can end on the destination without contributing copper to the ratsnest.
+    #[test]
+    fn blocked_guide_keeps_live_ratsnest_at_fixed_head() {
+        let (s, view, mut draft) = fixture();
+        let sizes = (250_000, 600_000, 300_000);
+        let head = Point { x_nm: 1_000_000, y_nm: 0 };
+        let goal = Point { x_nm: 5_000_000, y_nm: 0 };
+        for with_prefix in [false, true] {
+            if with_prefix {
+                draft.points.push(head);
+            }
+            let mut state = State { draft: Some(draft.clone()), width_nm: sizes.0, ..Default::default() };
+            let fixed = with_prefix.then(|| state.live_route_preview().unwrap());
+            state.planning.request(&draft, view.board.target.unwrap(), goal, Bend::default(), sizes, None);
+            for _ in 0..100 {
+                state.planning.poll(&s, view.input(&s), Some(&draft.layer), sizes, None);
+                if state.planning.ready.is_some() {
+                    break;
+                }
+            }
+            assert_eq!(state.live_route_preview().unwrap().tip, goal);
+            // Keep the same points and a reached ready result; only the displayed verdict changes.
+            let last_legal = *draft.points.last().unwrap();
+            state.planning.visible.as_mut().unwrap().plan.outcome = Outcome::Blocked { last_legal };
+            assert_eq!(draft.displayed_route(&state.planning, sizes.0).path.last(), Some(&goal));
+            assert_eq!(state.live_route_preview(), fixed);
+        }
+    }
+
+    /// Radius alone changes the live cache key; transient arc IDs do not change it on repaint.
+    #[test]
+    fn rounded_route_cache_key_tracks_the_displayed_radius() {
+        let (_, _, mut draft) = fixture();
+        draft.points.extend([Point { x_nm: 10_000_000, y_nm: 0 }, Point { x_nm: 10_000_000, y_nm: 10_000_000 }]);
+        let mut state = State { draft: Some(draft), width_nm: 250_000, ..Default::default() };
+        state.corner_radius.select(4_000_000).unwrap();
+        let rounded = state.live_route_preview().unwrap();
+        assert_eq!(rounded.arcs.len(), 1);
+        assert_eq!(rounded.segments[0].2.x_nm, 6_000_000);
+        assert_eq!(rounded, state.live_route_preview().unwrap());
+        state.corner_radius.select(1_000_000).unwrap();
+        let smaller = state.live_route_preview().unwrap();
+        assert_eq!(smaller.tip, rounded.tip);
+        assert_ne!(smaller, rounded);
     }
 
     /// The checkbox revokes old previews, follows the request/commit, and cannot alter fixed vertices.
@@ -1291,5 +1357,98 @@ mod tests {
         assert_eq!(err, "First section cannot be placed as a single leg.");
         assert!(!p.committing());
         assert_eq!(p.wanted.as_ref().unwrap().key.request.target, first_end, "retry refusal must not retarget onto an unpreviewed bend");
+    }
+
+    /// A pending via must attach only when the displayed preview path matches the current reached
+    /// via request, never to a stale displayed path's endpoint while a new target is planning.
+    #[test]
+    fn pending_via_does_not_attach_to_stale_displayed_route_preview() {
+        let (s, view, draft) = fixture();
+        let back = s
+            .project()
+            .unwrap()
+            .board_view(view.board.target.unwrap())
+            .unwrap()
+            .layers()
+            .into_iter()
+            .find(|l| l.purpose == LayerPurpose::Copper && l.id.to_string() != draft.layer)
+            .unwrap()
+            .id
+            .to_string();
+        let sizes = (250_000, 600_000, 300_000);
+        let goal_a = Point { x_nm: 5_000_000, y_nm: 0 };
+        let goal_b = Point { x_nm: 8_000_000, y_nm: 3_000_000 };
+
+        let mut p = Planning::default();
+        p.request(&draft, view.board.target.unwrap(), goal_a, Bend::default(), sizes, None);
+        for _ in 0..100 {
+            p.poll(&s, view.input(&s), Some(&draft.layer), sizes, None);
+            if p.current_ready() {
+                break;
+            }
+        }
+        assert!(p.current_ready());
+        assert_eq!(p.preview(&draft, sizes.0).0.last(), Some(&goal_a));
+
+        // Request a via at B without completing it inline: visible still holds A while wanted is B.
+        p.inline_source = None;
+        p.request(&draft, view.board.target.unwrap(), goal_b, Bend::default(), sizes, Some(Action::Via(back.clone())));
+        assert_eq!(p.via_layer(), Some(back.as_str()));
+        assert_eq!(p.preview(&draft, sizes.0).0.last(), Some(&goal_a));
+        assert_eq!(p.preview_via_layer(&draft, sizes.0), None, "pending via must not attach to stale endpoint A");
+        assert!(draft.displayed_route(&p, sizes.0).changes.is_empty(), "neither paint pass should see a via at A");
+
+        // Once B's plan is current and displayed, the pending via attaches to B.
+        for _ in 0..100 {
+            p.poll(&s, view.input(&s), Some(&draft.layer), sizes, None);
+            if p.current_ready() {
+                break;
+            }
+        }
+        assert!(p.current_ready());
+        assert_eq!(p.preview(&draft, sizes.0).0.last(), Some(&goal_b));
+        assert_eq!(p.preview_via_layer(&draft, sizes.0), Some(back.as_str()), "pending via should attach once B is displayed");
+        let route = draft.displayed_route(&p, sizes.0);
+        assert_eq!(route.changes, [(route.path.len() - 1, back.clone())]);
+        assert_eq!(route.path.last(), Some(&goal_b));
+
+        // A one-point via request at a fixed vertex leaves stale multi-point `visible` on screen;
+        // preview_via_layer must refuse to attach the via to that stale tail's endpoint, while
+        // allowing a one-point via when no stale tail is displayed (preview ends at `head`).
+        let mut draft2 = draft.clone();
+        let head = Point { x_nm: 2_000_000, y_nm: 0 };
+        draft2.points.push(head);
+        draft2.mode = Mode::Shove;
+        let mut p2 = Planning::default();
+        p2.request(&draft2, view.board.target.unwrap(), goal_b, Bend::default(), sizes, None);
+        for _ in 0..100 {
+            p2.poll(&s, view.input(&s), Some(&draft2.layer), sizes, None);
+            if p2.current_ready() {
+                break;
+            }
+        }
+        assert!(p2.current_ready());
+        p2.request(&draft2, view.board.target.unwrap(), head, Bend::default(), sizes, Some(Action::Via(back.clone())));
+        for _ in 0..100 {
+            p2.poll(&s, view.input(&s), Some(&draft2.layer), sizes, None);
+            if p2.current_ready() {
+                break;
+            }
+        }
+        assert!(p2.current_ready());
+        assert_eq!(p2.preview(&draft2, sizes.0).0.last(), Some(&goal_b));
+        assert_eq!(p2.preview_via_layer(&draft2, sizes.0), None, "stale displayed tail must not receive fixed-head via");
+
+        let mut p3 = Planning::default();
+        p3.request(&draft2, view.board.target.unwrap(), head, Bend::default(), sizes, Some(Action::Via(back.clone())));
+        for _ in 0..100 {
+            p3.poll(&s, view.input(&s), Some(&draft2.layer), sizes, None);
+            if p3.current_ready() {
+                break;
+            }
+        }
+        assert!(p3.current_ready());
+        assert_eq!(p3.preview(&draft2, sizes.0).0.last(), Some(&head));
+        assert_eq!(p3.preview_via_layer(&draft2, sizes.0), Some(back.as_str()), "fixed-head via attaches when preview ends at head");
     }
 }

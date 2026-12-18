@@ -312,6 +312,41 @@ optional. Its editable draft uses `pcbcraft-library-item/17`. Other footprints
 keep their format and bytes. KiCad keepouts have no such exception, so an
 imported area starts without one.
 
+## Hole tolerance and press-fit
+
+A pad with a drill or a plated slot can state what the hole must hold after
+plating. A non-plated hole can have a tolerance too, as alignment pins need:
+
+```json
+"finished_hole": {
+  "tolerance": {"plus_nm": 90000, "minus_nm": 60000},
+  "press_fit": true
+}
+```
+
+- `tolerance` is the allowed deviation from the hole size, 0 to 1 mm in each
+  direction and above 0 in at least one. The minus value is smaller than the
+  hole. On a slot it applies to the width.
+- `press_fit` says that a contact is pressed into the hole without solder. It
+  needs a plated hole.
+- Leave out what does not apply; a hole without requirements has no
+  `finished_hole`. Non-plated slots cannot have one.
+
+In the Footprint Editor, select a pad with a hole or a non-plated hole and turn
+on **Hole tolerance** or **Press-fit**. KiCad import does not set them.
+
+Holes of one size with different requirements become
+[separate drill tools](../manufacturing/drill-files.md#hole-tolerance-and-press-fit).
+A pad changed on one board keeps the requirements of its footprint, and
+`pcb.set_pad_properties` refuses to change them there.
+
+A footprint with such a hole uses
+[`pcbcraft-footprint/25`](../schemas/footprint-v25.schema.json): format 24 plus
+`finished_hole`, with filled silkscreen and
+[rule areas that allow pad nets](#allow-the-nets-of-some-pads) optional. Its
+editable draft uses `pcbcraft-library-item/18`. Other footprints keep their
+format and bytes.
+
 ## Reference assets
 
 Format 14 stores model offsets, rotations, scales, opacity and visibility.

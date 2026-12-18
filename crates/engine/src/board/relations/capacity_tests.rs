@@ -15,6 +15,15 @@ use std::sync::Arc;
 /// on reopen when that baseline holds their component packages.
 pub(super) fn fill_board(s: &Session, slack: usize) -> Arc<Project> {
     let mut p = s.project().unwrap().clone();
+    let target = MAX_DOCUMENT_BYTES - slack;
+    let baseline_budget = if target > update::MAX_BASELINE_BYTES - 2 * 1024 * 1024 {
+        crate::board::track::capacity_tests::add_unrouted_board_padding(&mut p, 36);
+        let path = p.board_document_path().unwrap();
+        let base_bytes = encode_documents(Arc::new(p.clone())).unwrap()[&path].len();
+        target - base_bytes
+    } else {
+        target
+    };
     let board = Arc::make_mut(&mut p.board);
     let mut baseline = board.baseline.as_deref().cloned().expect("fill the board of a session with an accepted baseline");
     baseline.format = update::DISPLAY_FORMAT.into();
@@ -27,7 +36,7 @@ pub(super) fn fill_board(s: &Session, slack: usize) -> Arc<Project> {
     }
     let package = update::Package::from_assignment(board.assignments.values().next().unwrap());
     let start = 1000;
-    let entries = ((MAX_DOCUMENT_BYTES - slack) / 62_000) as u64;
+    let entries = (baseline_budget / 62_000) as u64;
     for i in start..start + entries {
         baseline.components.insert(
             i,
@@ -97,7 +106,7 @@ fn a_f1_board_size_fit_overflow_inactive_and_native_control() {
         let args = |text: String| json!({"footprint":ids[2],"appearance":{"text":text}});
         let big = args("z".repeat(128));
         let err = unchanged(&mut s, |s| run(s, crate::SET_FOOTPRINT_REFERENCE_TEXT, big.clone()));
-        assert!(err.to_string().contains("16 MiB limit"), "{err}");
+        assert!(err.to_string().contains(&format!("{} MiB limit", MAX_DOCUMENT_BYTES >> 20)), "{err}");
         assert_eq!(bytes(&s), before);
         run(&mut s, crate::SET_FOOTPRINT_REFERENCE_TEXT, args("a".repeat(40))).unwrap();
         let saved = bytes(&s);

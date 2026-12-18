@@ -15,7 +15,7 @@ use crate::{
 };
 
 /// Whether a command can remove or disconnect the last name of a net: deleting or moving a text
-/// or hierarchical label, deleting a power symbol or a selection, Cut, and moving a symbol or
+/// or hierarchical label, detaching a branch, deleting a power symbol or a selection, Cut, or moving a symbol or
 /// selection off its wires. A move that stays connected refuses to pull a label off a wire.
 pub(crate) fn may_remove_names(id: &str, params: &Value) -> bool {
     matches!(
@@ -24,6 +24,7 @@ pub(crate) fn may_remove_names(id: &str, params: &Value) -> bool {
             | super::SET
             | crate::hierarchy::DELETE_LABEL
             | crate::hierarchy::EDIT_LABEL
+            | crate::DETACH_JUNCTION_BRANCH
             | crate::DELETE_ITEMS
             | crate::DELETE_SYMBOL
             | crate::clipboard::CUT

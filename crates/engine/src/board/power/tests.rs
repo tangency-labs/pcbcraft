@@ -1341,6 +1341,7 @@ pub(crate) mod command {
                     center: local,
                     diameter_nm: 400_000,
                     machining: vec![Operation::Counterbore { side, diameter_nm: 1_000_000, depth_nm: 300_000 }],
+                    finished_hole: None,
                 });
                 session.open_snapshot(snapshot);
                 view(&session).require_post_machining_support().unwrap();
@@ -2227,6 +2228,7 @@ pub(crate) mod command {
             assert_eq!(session.revision(), rev_before, "voltage drop analysis must be read-only");
             let report_2a = &reply_2a["voltage_drop"];
             assert_eq!(report_2a["status"], "calculated", "reasons: {}", report_2a["reasons"]);
+            assert_eq!(report_2a["version"], 2, "calculated v1 promises bounds, not scenarios");
             assert_eq!(report_2a["uniform_plating_scenarios_only"], true);
             let request = json!({"target":target,"source":source,"loads":[{"target":load,"current":{"value":"2","unit":"A"}}],
                 "temperature_rise":{"value":"10","unit":"K"},"source_voltage":{"value":"5","unit":"V"}});
@@ -2275,6 +2277,7 @@ pub(crate) mod command {
             let reply_1 = drop_query(&mut session, &target, &source, &[(load.clone(), "10")]).unwrap();
             let report_1 = &reply_1["voltage_drop"];
             assert_eq!(report_1["status"], "calculated", "reasons: {}", report_1["reasons"]);
+            assert_eq!(report_1["version"], 1);
             assert_eq!(report_1["uniform_plating_scenarios_only"], false);
             let vias_1 = report_1["vias"].as_array().unwrap();
             assert_eq!(vias_1.len(), 1);

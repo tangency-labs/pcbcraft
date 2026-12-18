@@ -446,6 +446,26 @@ impl Directory {
     }
 }
 
+/// Compare open regular files. The caller's hard link keeps the original identity from being
+/// recycled between publication and this comparison, without holding an open archive handle.
+#[cfg(unix)]
+pub(super) fn same_open_file(first: &File, second: &File) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let (a, b) = (first.metadata()?, second.metadata()?);
+    Ok(a.ino() != 0 && a.dev() == b.dev() && a.ino() == b.ino())
+}
+
+#[cfg(windows)]
+pub(super) fn same_open_file(first: &File, second: &File) -> io::Result<bool> {
+    let a = windows_identity(first)?;
+    Ok(a.1 != 0 && a == windows_identity(second)?)
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(super) fn same_open_file(_: &File, _: &File) -> io::Result<bool> {
+    Ok(false)
+}
+
 /// The directory retained by a split preview, also used to confirm its decoded payloads.
 #[derive(Debug)]
 pub struct PreviewFolder(pub(super) Directory);

@@ -1342,7 +1342,8 @@ fn named_input_moves_a_sheet_pin_by_its_menu_and_by_a_drag() {
 /// Wait for a named click's accepted UI pass before inspecting or sending more input.
 fn click_handle(h: &mut Harness<'_, PcbApp>, handle: &str) {
     command(h, "ui.click", json!({"window":0,"target":{"handle":handle}})).unwrap();
-    assert_eq!(finish(h)["state"], "completed");
+    let result = finish(h);
+    assert_eq!(result["state"], "completed", "clicking {handle}: {result}");
     h.run();
 }
 
@@ -4243,6 +4244,19 @@ pub(crate) fn exercise_diagnostic_controls(h: &mut Harness<'_, PcbApp>) {
     }
     click_handle(h, &format!("{PREFIX}:stderr"));
     click_handle(h, &format!("{PREFIX}:stderr:warn"));
+    // The settings worker temporarily disables the level controls and shows a
+    // status row above Review. Wait for the final layout before aiming the click.
+    let deadline = Instant::now() + std::time::Duration::from_secs(3);
+    let stderr = format!("{PREFIX}:stderr");
+    loop {
+        h.step();
+        let controls = command(h, "ui.handles", json!({"window":0,"prefix":stderr})).unwrap();
+        if controls["handles"].as_array().unwrap().iter().any(|t| t["name"] == stderr && t["enabled"] == true) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "logging settings did not settle: {controls}");
+    }
+    h.run();
     assert!(listed["handles"].as_array().unwrap().iter().any(|t| t["name"] == format!("{PREFIX}:clear") && t["enabled"] == false));
     click_handle(h, &format!("{PREFIX}:review"));
 }

@@ -16,12 +16,14 @@ use std::sync::{
 use uuid::Uuid;
 
 pub mod nets;
+pub mod return_via;
 
 #[cfg(test)]
 mod tests;
 
 pub use super::fill::coverage::{Coverage, EdgeMargin, Finding, FindingKind, MatchingComponent, Method, State};
 pub use super::reference_intent::{ReferenceSide as Side, ReferenceTarget};
+pub use return_via::{NearestVia, ReturnViaCheck, ReturnViaEvidence, ReturnViaFinding, ReturnViaReport, ReturnViaTransition, TransitionOutcome};
 
 /// Check geometric evidence for a straight track against explicit layer and net references.
 pub const CHECK: &str = "pcb.check_reference_copper";
@@ -62,6 +64,9 @@ pub struct Report {
     pub profile: Option<Uuid>,
     pub fill_generation: Option<u64>,
     pub references: Vec<ResultRow>,
+    /// Present only when the request supplied `maximum_return_via_distance_nm`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub return_via_distance: Option<ReturnViaReport>,
 }
 
 impl Report {
@@ -127,25 +132,29 @@ pub(crate) fn references_schema() -> Value {
     json!({"type":"object","additionalProperties":false,"anyOf":[{"required":["above"]},{"required":["below"]}],"properties":{"above":target,"below":target}})
 }
 
-/// Capture one and only one selection source; approval to inspect an old profile is not approval
+/// Capture at most one selection source; approval to inspect an old profile is not approval
 /// to reuse its historical net UUID in a new manual comparison.
-fn selection(params: &Value, view: BoardView<'_>, signal_layer: Uuid) -> Result<(Option<Uuid>, Sides), CommandError> {
+fn selection(params: &Value, view: BoardView<'_>, signal_layer: Uuid, allow_unmapped_source: bool) -> Result<(Option<Uuid>, Sides), CommandError> {
     match (params.get("profile"), params.get("references")) {
         (Some(_), None) => {
             let profile = uuid(params, "profile")?;
-            let mapping = view
-                .reference_intent()
-                .profile(profile)
-                .ok_or_else(|| CommandError::NotFound("Unknown board-local reference profile.".into()))?
-                .signal(signal_layer)
-                .ok_or_else(|| CommandError::Unavailable("The selected profile does not define references for the track's layer.".into()))?;
-            Ok((Some(profile), Sides { above: mapping.above, below: mapping.below }))
+            let record =
+                view.reference_intent().profile(profile).ok_or_else(|| CommandError::NotFound("Unknown board-local reference profile.".into()))?;
+            match record.signal(signal_layer) {
+                Some(mapping) => Ok((Some(profile), Sides { above: mapping.above, below: mapping.below })),
+                None if allow_unmapped_source => Ok((Some(profile), Sides { above: None, below: None })),
+                None => Err(CommandError::Unavailable("The selected profile does not define references for the track's layer.".into())),
+            }
         }
         (None, Some(references)) => {
             let sides: Sides =
                 serde_json::from_value(references.clone()).map_err(|error| CommandError::InvalidParams(format!("`references`: {error}")))?;
             sides.validate_manual(view, signal_layer)?;
             Ok((None, sides))
+        }
+        (None, None) if allow_unmapped_source && view.reference_intent().profiles().is_empty() => {
+            // Let the transition planner report both missing mappings without fabricating coverage rows.
+            Ok((None, Sides { above: None, below: None }))
         }
         _ => Err(CommandError::InvalidParams("Provide exactly one of `profile` or `references`.".into())),
     }
@@ -232,7 +241,11 @@ pub struct Job {
     minimum_edge_margin_nm: Option<i64>,
     pending: std::vec::IntoIter<(Side, ReferenceTarget, Basis)>,
     rows: Vec<ResultRow>,
+    expected_rows: usize,
+    return_via_plan: Option<return_via::Plan>,
+    return_via_report: Option<ReturnViaReport>,
     total: usize,
+    taken: bool,
     fill_generation: Option<u64>,
     canceled: Arc<AtomicBool>,
 }
@@ -247,6 +260,10 @@ impl Session {
     /// [`crate::schematic::MAX_CENTER_NM`] inclusive (otherwise [`CommandError::InvalidParams`]
     /// is returned). Passing `0` requests an edge-margin result and is distinct from omitting
     /// the parameter.
+    ///
+    /// The optional `maximum_return_via_distance_nm` parameter follows the same range validation
+    /// and measures straight-route layer-change stitching via distance against the board's saved
+    /// reference profiles and the same captured fill.
     pub fn reference_check_job(&self, params: &Value) -> Result<Job, CommandError> {
         self.authorize_command(CHECK)?;
         self.refuse_stale(CHECK, params)?;
@@ -267,13 +284,9 @@ impl Session {
             .and_then(|index| tracks.get(index))
             .cloned()
             .ok_or_else(|| CommandError::NotFound("Choose an existing straight track on the addressed board.".into()))?;
-        let (profile, sides) = selection(params, view, track.layer)?;
-        let minimum_edge_margin_nm = match params.get("minimum_edge_margin_nm") {
-            None => None,
-            Some(value) => Some(value.as_i64().filter(|n| (0..=crate::schematic::MAX_CENTER_NM).contains(n)).ok_or_else(|| {
-                CommandError::InvalidParams("`minimum_edge_margin_nm` must be a length from 0 to the board coordinate range.".into())
-            })?),
-        };
+        let minimum_edge_margin_nm = optional_rule_length(params, "minimum_edge_margin_nm")?;
+        let maximum_return_via_distance_nm = optional_rule_length(params, "maximum_return_via_distance_nm")?;
+        let (profile, sides) = selection(params, view, track.layer, maximum_return_via_distance_nm.is_some())?;
         let mut fill = None;
         let pending: Vec<_> = sides
             .iter()
@@ -289,6 +302,8 @@ impl Session {
                 (side, reference, basis)
             })
             .collect();
+        let return_via_plan =
+            maximum_return_via_distance_nm.map(|required_nm| return_via::Plan::capture(view, &track, profile, &sides, required_nm, &mut fill));
         let (fill_authority, fill_slot_stamp, fill_generation) = match fill {
             Some((authority, FillObservation::Ready { stamp, .. })) => {
                 let generation = stamp.generation;
@@ -299,7 +314,8 @@ impl Session {
             None => (snapshot.fill_authority(), None, None),
         };
         let effective = view.effective_rules();
-        let total = pending.len();
+        let expected_rows = pending.len();
+        let total = expected_rows + usize::from(return_via_plan.is_some());
         Ok(Job {
             source: Source {
                 snapshot,
@@ -315,8 +331,12 @@ impl Session {
             profile,
             minimum_edge_margin_nm,
             pending: pending.into_iter(),
-            rows: Vec::with_capacity(total),
+            rows: Vec::with_capacity(expected_rows),
+            expected_rows,
+            return_via_plan,
+            return_via_report: None,
             total,
+            taken: false,
             fill_generation,
             canceled: Arc::new(AtomicBool::new(false)),
         })
@@ -340,9 +360,10 @@ impl Job {
         &self.source
     }
 
-    /// Stage progress counts at most two references, never a whole-board sweep.
+    /// Stage progress counts at most two references plus an optional return-via step, never a whole-board sweep.
     pub fn progress(&self) -> Progress {
-        Progress { stage: "Checking reference copper", completed: self.total - self.pending.len(), total: self.total }
+        let completed = self.rows.len() + usize::from(self.return_via_report.is_some());
+        Progress { stage: "Checking reference copper", completed, total: self.total }
     }
 
     /// A worker samples this flag between geometric operations; canceled results are not published.
@@ -350,19 +371,26 @@ impl Job {
         self.canceled.clone()
     }
 
-    /// Evaluate at most one reference, preserving failures as unavailable evidence.
+    /// Evaluate at most one reference or the return-via check, preserving failures as unavailable evidence.
     pub fn step(&mut self) -> bool {
         if self.canceled.load(Ordering::Acquire) || !self.source.fill_current() {
             return true;
         }
-        let Some((side, reference, basis)) = self.pending.next() else { return true };
-        let evidence = match basis {
-            Basis::Observation(evidence) => evidence,
-            Basis::NoAuthoredZones => self.analyze(reference, None),
-            Basis::CurrentFill(fill) => self.analyze(reference, Some(&fill)),
-        };
-        self.rows.push(ResultRow { side, reference, evidence });
-        self.pending.len() == 0
+        if let Some((side, reference, basis)) = self.pending.next() {
+            let evidence = match basis {
+                Basis::Observation(evidence) => evidence,
+                Basis::NoAuthoredZones => self.analyze(reference, None),
+                Basis::CurrentFill(fill) => self.analyze(reference, Some(&fill)),
+            };
+            self.rows.push(ResultRow { side, reference, evidence });
+            return self.pending.len() == 0 && self.return_via_plan.is_none();
+        }
+        if let Some(plan) = self.return_via_plan.take()
+            && let Some(view) = self.source.snapshot.board_view(self.source.target())
+        {
+            self.return_via_report = plan.evaluate(view, &self.canceled);
+        }
+        true
     }
 
     /// Evaluate the projection against captured retained fill, or an authored layer known to have no zones.
@@ -378,7 +406,13 @@ impl Job {
 
     /// Take only a complete, still-authoritative report, once; hosts also check session authority.
     pub fn take_report(&mut self) -> Option<Report> {
-        (self.rows.len() == self.total && !self.rows.is_empty() && !self.canceled.load(Ordering::Acquire) && self.source.fill_current()).then(|| {
+        (!self.taken
+            && self.rows.len() == self.expected_rows
+            && self.return_via_plan.is_none()
+            && !self.canceled.load(Ordering::Acquire)
+            && self.source.fill_current())
+        .then(|| {
+            self.taken = true;
             Report {
                 board: self.source.target(),
                 track: self.track.id,
@@ -386,8 +420,21 @@ impl Job {
                 profile: self.profile,
                 fill_generation: self.fill_generation,
                 references: std::mem::take(&mut self.rows),
+                return_via_distance: self.return_via_report.take(),
             }
         })
+    }
+}
+
+/// Validate an optional request-local length parameter within the board coordinate range.
+fn optional_rule_length(params: &Value, name: &str) -> Result<Option<i64>, CommandError> {
+    match params.get(name) {
+        None => Ok(None),
+        Some(value) => value
+            .as_i64()
+            .filter(|n| (0..=crate::schematic::MAX_CENTER_NM).contains(n))
+            .map(Some)
+            .ok_or_else(|| CommandError::InvalidParams(format!("`{name}` must be a length from 0 to the board coordinate range."))),
     }
 }
 
