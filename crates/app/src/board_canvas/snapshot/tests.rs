@@ -88,7 +88,7 @@ fn chosen_layers_replace_the_default_ones() {
     assert!(render_layout(view(&session), &unknown, [400, 300]).unwrap_err().contains("not on this board"));
 }
 
-/// The earlier copy has a tiny silk line on a layer that no longer exists.
+/// Only the silk line should show by default among three layers missing from the current board.
 #[test]
 fn comparison_picture_respects_old_layers_and_clips_the_hollow_rim() {
     use serde_json::json;
@@ -99,11 +99,13 @@ fn comparison_picture_respects_old_layers_and_clips_the_hollow_rim() {
     let outline = layer(view(&session), LayerPurpose::Outline, None);
     let setup = json!({"copper_layers": 2, "resolve_existing_footprints": true, "expected_revision": session.revision()});
     session.execute(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &setup).unwrap();
-    let silk = layer(view(&session), LayerPurpose::Silkscreen, Some(Side::Front));
-    assert!(!current.board_view(target).unwrap().layers().iter().any(|layer| layer.id == silk));
-    let line = json!({"layer": silk, "closed": false, "stroke_nm": 100_000, "expected_revision": session.revision(),
-        "points": [{"x_nm": 0, "y_nm": -100_000}, {"x_nm": 0, "y_nm": 100_000}]});
-    session.execute(pcbcraft_engine::ADD_DRAWING, &line).unwrap();
+    for (purpose, x) in [(LayerPurpose::Silkscreen, 0), (LayerPurpose::Courtyard, -16 * MM), (LayerPurpose::Fabrication, 16 * MM)] {
+        let id = layer(view(&session), purpose, Some(Side::Front));
+        assert!(!current.board_view(target).unwrap().layers().iter().any(|layer| layer.id == id));
+        let line = json!({"layer": id, "closed": false, "stroke_nm": 100_000, "expected_revision": session.revision(),
+            "points": [{"x_nm": x, "y_nm": -100_000}, {"x_nm": x, "y_nm": 100_000}]});
+        session.execute(pcbcraft_engine::ADD_DRAWING, &line).unwrap();
+    }
     let earlier = session.snapshot().unwrap();
     let marked = |left: i64, layers, x| {
         let region = [Point { x_nm: left * MM, y_nm: -32 * MM }, Point { x_nm: (left + 64) * MM, y_nm: 32 * MM }];
@@ -113,6 +115,8 @@ fn comparison_picture_respects_old_layers_and_clips_the_hollow_rim() {
         picture.image.pixel(x, 32) != plain.image.pixel(x, 32)
     };
     assert!(marked(-32, None, 34));
+    assert!(!marked(-32, None, 18), "earlier courtyard");
+    assert!(!marked(-32, None, 50), "earlier fabrication");
     assert!(!marked(-32, Some(vec![outline]), 34));
     // At one pixel per millimetre the centre is two pixels left of the picture.
     assert!(marked(2, None, 0));
