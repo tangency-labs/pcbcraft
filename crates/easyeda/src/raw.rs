@@ -81,11 +81,17 @@ fn split_line(line: &str, number: usize) -> Result<(Value, Option<Value>), Error
     if line.len() > MAX_LINE_BYTES {
         return Err(Error::TooLarge(format!("line {number} exceeds {} MiB", MAX_LINE_BYTES >> 20)));
     }
-    let Some((header, payload)) = line.split_once("||") else {
+    // Parse the header object first so a `||` inside a string value (such as an id) is not
+    // mistaken for the separator.
+    let mut stream = serde_json::Deserializer::from_str(line).into_iter::<Value>();
+    let header = match stream.next() {
+        Some(Ok(header)) => header,
+        Some(Err(error)) => return Err(Error::Syntax { line: number, message: format!("invalid record header: {error}") }),
+        None => return Err(Error::Syntax { line: number, message: "record has no header".into() }),
+    };
+    let Some(payload) = line[stream.byte_offset()..].strip_prefix("||") else {
         return Err(Error::Syntax { line: number, message: "record has no `||` separator".into() });
     };
-    let header: Value =
-        serde_json::from_str(header).map_err(|error| Error::Syntax { line: number, message: format!("invalid record header: {error}") })?;
     if !header.is_object() {
         return Err(Error::Syntax { line: number, message: "record header must be a JSON object".into() });
     }
@@ -163,7 +169,11 @@ pub(crate) fn parse(text: &str) -> Result<Project, Error> {
                     document.rows[existing] = row;
                     document.active[existing] = true;
                 }
-                None => document.active[existing] = false,
+                None => {
+                    // Keep the deletion's ticket so a delayed older update stays rejected.
+                    document.rows[existing].ticket = ticket;
+                    document.active[existing] = false;
+                }
             }
         } else {
             let index = document.rows.len();

@@ -448,6 +448,9 @@ fn keyed_string(parts: &[Value], index: usize, kind: &str) -> Result<String, Err
 
 /// The numeric code of a keyed id whose first part must equal `kind`.
 fn keyed_code(parts: &[Value], kind: &str) -> Result<u32, Error> {
+    if parts.first().and_then(Value::as_str) != Some(kind) {
+        return Err(Error::InvalidRecord(format!("{kind} keyed id does not start with {kind:?}")));
+    }
     let value = parts.get(1).ok_or_else(|| Error::InvalidRecord(format!("{kind} keyed id is missing its layer code")))?;
     let code = integer(value, "layer code")?;
     u32::try_from(code).map_err(|_| Error::InvalidRecord(format!("{kind} layer code is out of range")))

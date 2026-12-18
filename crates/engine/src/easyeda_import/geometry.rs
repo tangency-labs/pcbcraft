@@ -65,7 +65,8 @@ struct SourceArc {
 
 /// Derive the circle center and signed sweep (Y-up) from start, end and sweep.
 fn source_arc(start: SourcePoint, end: SourcePoint, sweep_degrees: f64) -> Result<SourceArc, String> {
-    if !sweep_degrees.is_finite() || sweep_degrees.abs() < 0.01 || (sweep_degrees.abs() - 360.0).abs() < 0.01 {
+    // A sweep of one turn or more cannot be rebuilt from endpoints, center and direction alone.
+    if !sweep_degrees.is_finite() || sweep_degrees.abs() < 0.01 || sweep_degrees.abs() > 360.0 - 0.01 {
         return Err("degenerate arc sweep".into());
     }
     let (dx, dy) = (end.x - start.x, end.y - start.y);
@@ -105,6 +106,21 @@ fn arc_pieces(radius_mil: f64, sweep_radians: f64) -> Result<usize, String> {
     Ok((pieces as usize).max(1))
 }
 
+/// Number of chord pieces that keep a cubic within the flattening tolerance (at least 24).
+///
+/// The chord error of a cubic is at most 3M / (4 n²), where M bounds the second differences of
+/// its control points. Fails when the budget of 4096 pieces would be exceeded.
+fn cubic_steps(from: SourcePoint, c1: SourcePoint, c2: SourcePoint, to: SourcePoint) -> Result<usize, String> {
+    let second = |a: SourcePoint, b: SourcePoint, c: SourcePoint| (a.x - 2.0 * b.x + c.x).hypot(a.y - 2.0 * b.y + c.y);
+    let bound = second(from, c1, c2).max(second(c1, c2, to));
+    let tolerance_mil = CHORD_TOLERANCE_NM / NM_PER_MIL;
+    let needed = (3.0 * bound / (4.0 * tolerance_mil)).sqrt().ceil();
+    if !needed.is_finite() || needed > 4096.0 {
+        return Err("curved path exceeds the chord budget".into());
+    }
+    Ok((needed as usize).max(24))
+}
+
 /// Sample one point along a source arc; the exact authored endpoint is used at the end.
 fn arc_sample(arc: SourceArc, fraction: f64, end: SourcePoint) -> SourcePoint {
     if fraction >= 1.0 {
@@ -140,9 +156,11 @@ pub(super) fn flatten(path: &SinglePath, force_closed: bool) -> Result<Flattened
             }
             point(*center)?;
             length_nm(*radius)?;
-            let mut points = Vec::with_capacity(96);
-            for index in 0..96 {
-                let angle = TAU * index as f64 / 96.0;
+            // Enough chords to meet the tolerance; never fewer than the historical 96.
+            let pieces = arc_pieces(*radius, TAU)?.max(96);
+            let mut points = Vec::with_capacity(pieces);
+            for index in 0..pieces {
+                let angle = TAU * index as f64 / pieces as f64;
                 let p = SourcePoint { x: center.x + radius * angle.cos(), y: center.y + radius * angle.sin() };
                 points.push(point(p)?);
             }
@@ -250,7 +268,7 @@ pub(super) fn flatten(path: &SinglePath, force_closed: bool) -> Result<Flattened
                     }
                     PathSegment::Cubic { c1, c2, to } => {
                         curved = true;
-                        let steps = 24usize;
+                        let steps = cubic_steps(current, *c1, *c2, *to)?;
                         for step in 1..=steps {
                             let t = step as f64 / steps as f64;
                             let u = 1.0 - t;
@@ -402,7 +420,7 @@ pub(super) fn exact(path: &SinglePath, force_closed: bool) -> Result<ExactPath, 
                     }
                     PathSegment::Cubic { c1, c2, to } => {
                         curved_approximated = true;
-                        let steps = 24usize;
+                        let steps = cubic_steps(current, *c1, *c2, *to)?;
                         for step in 1..=steps {
                             let t = step as f64 / steps as f64;
                             let u = 1.0 - t;

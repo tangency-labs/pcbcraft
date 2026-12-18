@@ -4290,6 +4290,8 @@ impl PcbApp {
             self.repaint_editors(ctx);
         }
         #[cfg(not(target_arch = "wasm32"))]
+        self.clear_idle_import_loading();
+        #[cfg(not(target_arch = "wasm32"))]
         self.begin_startup_live_mcp(ctx);
         self.finish_waiting(ctx);
         #[cfg(not(target_arch = "wasm32"))]

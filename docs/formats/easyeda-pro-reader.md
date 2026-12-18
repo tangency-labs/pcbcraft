@@ -88,6 +88,11 @@ connectivity, copper or an exact supported fabrication feature cannot be
 represented: unsupported pads (polygon, special layer-specific shapes, non-normal
 function, opposite-layer footprint pads, offset holes, non-round hole shapes,
 unsupported pad layers), invalid component identities or duplicate/missing
-footprints, unsupported board copper polylines/arcs/fills/slots/cutouts, unknown
-board primitive types, fractional/unsupported stack configurations, and invalid
-native validation results. A refused import publishes no partial project.
+footprints, footprint primitives on copper layers, unsupported board copper
+polylines/arcs/fills/slots/cutouts, plated holes without an annular ring, board
+outline lines that cannot be represented, fractional/unsupported stack
+configurations, and invalid native validation results. A refused import publishes
+no partial project.
+
+Unknown record types and documentation-layer graphics that cannot be represented are
+not refused; the import reports them as omissions.

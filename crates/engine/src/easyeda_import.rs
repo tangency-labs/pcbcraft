@@ -333,6 +333,7 @@ fn convert(mut imported: Imported, source: &EasyedaProject) -> Result<Imported, 
         .chain(board_doc.primitives.polys.iter().map(|poly| poly.layer))
         .chain(board_doc.primitives.fills.iter().map(|fill| fill.layer))
         .chain(board_doc.primitives.texts.iter().map(|text| text.layer))
+        .chain(board_doc.primitives.arcs.iter().map(|arc| arc.layer))
         .filter(|code| !layer_map.contains_key(code))
         .collect();
     for code in extra_codes {
@@ -398,6 +399,7 @@ fn convert(mut imported: Imported, source: &EasyedaProject) -> Result<Imported, 
             referenced_footprints.insert(fp);
         }
     }
+    let mut definition_owners = BTreeMap::<String, String>::new();
     for uuid in referenced_footprints {
         let Some(source_fp) = footprints.get(&uuid) else {
             continue;
@@ -405,6 +407,12 @@ fn convert(mut imported: Imported, source: &EasyedaProject) -> Result<Imported, 
         let definition_key = format!("footprint:{uuid}");
         match build_footprint_definition(source_fp, &uuid, &board_doc, &board_doc.rules, &mut imported.report, &mut record_ids) {
             Ok(built) => {
+                // Distinct source UUIDs can sanitize to one native id (`abc.def` and `abc_def`);
+                // sharing one definition between different footprints would be silently wrong.
+                if let Some(other) = definition_owners.insert(built.definition.id.clone(), uuid.clone()) {
+                    refusals.add(format!("footprints {other:?} and {uuid:?} map to the same native definition id {:?}", built.definition.id));
+                    continue;
+                }
                 definition_pad_ids.insert(definition_key.clone(), built.pad_ids);
                 definition_layer4.insert(definition_key, built.layer4);
                 definitions.insert(uuid.clone(), built.definition);
@@ -495,6 +503,14 @@ fn convert(mut imported: Imported, source: &EasyedaProject) -> Result<Imported, 
                 continue;
             }
         };
+        // Each definition is built once from board-side (top/bottom) mask and paste rules. A
+        // bottom placement would need those reversed per placement, which the native pad
+        // stack cannot express here, so refuse when the rules differ by side.
+        let rules = &board_doc.rules;
+        if bottom && (rules.solder_mask_top != rules.solder_mask_bottom || rules.paste_top != rules.paste_bottom) {
+            refusals.add(format!("component {designator:?}: bottom placement with different top and bottom mask or paste rules is unsupported"));
+            continue;
+        }
         let next_id = next_identity(&mut next)?;
         let reference = reference_styles.remove(&component.id).or_else(|| {
             let attrs = attrs_by_parent.get(&component.id);
@@ -733,6 +749,8 @@ fn convert(mut imported: Imported, source: &EasyedaProject) -> Result<Imported, 
         } else if let Some(&layer) = layer_map.get(&line.layer) {
             match make_straight_drawing(line.start, line.end, line.width, layer, line.layer == 11, &mut record_ids, "board line") {
                 Ok(drawing) => drawing_items.push(drawing),
+                // A board-outline line that cannot be represented would leave a wrong profile.
+                Err(why) if line.layer == 11 => refusals.add(format!("board outline line {}: {why}", line.id)),
                 Err(why) => imported.report.note(&format!("board line {} left out: {why}", line.id)),
             }
         } else {
@@ -807,6 +825,13 @@ fn convert(mut imported: Imported, source: &EasyedaProject) -> Result<Imported, 
     }
     // Board text strings.
     for text in &board_doc.primitives.texts {
+        // Copper lettering is conductive geometry; omitting it would change the board.
+        if copper_codes.contains(&text.layer) {
+            if !text.text.trim().is_empty() {
+                refusals.add(format!("board text {:?} on copper layer {} is unsupported", text.text, text.layer));
+            }
+            continue;
+        }
         let Some(&layer) = layer_map.get(&text.layer) else {
             imported.report.add(&format!("board text on EasyEDA layer {} left out", text.layer), 1);
             continue;
@@ -842,11 +867,10 @@ fn convert(mut imported: Imported, source: &EasyedaProject) -> Result<Imported, 
             if via.via_type != "NORMAL" && via.via_type != "SUTURE" {
                 return Err(format!("unsupported via type {}", via.via_type));
             }
-            if !via.rule_name.is_empty() && !matches!(via.rule_name.as_str(), "Default" | "Through" | "via") {
-                // A named via rule could define a blind/buried span; only a normal through via is native.
-                if via.via_type == "NORMAL" {
-                    // Keep through vias; rule spans cannot change a NORMAL via's all-layer span.
-                }
+            // A NORMAL via keeps its all-layer span whatever its named rule; the native via has no
+            // per-via solder-mask expansion, so an authored one is reported as omitted.
+            if via.top_solder_expansion.is_some() || via.bottom_solder_expansion.is_some() {
+                imported.report.add("via solder-mask expansion overrides left out", 1);
             }
             let at = geometry::point(via.center)?;
             let diameter_nm = geometry::length_nm(via.via_diameter)?;
@@ -992,7 +1016,6 @@ fn note_unsupported_board_records(document: &Document, report: &mut Report) {
         "X_NET_GROUP",
         "IMAGE",
         "OBJ",
-        "TEARDROP",
         "FPC_FILL",
         "SHELL",
         "SHELL_CUT",
@@ -1404,9 +1427,8 @@ fn convert_pad(pad: &Pad, rules: &Rules, report: &mut Report) -> Result<Converte
                     let diameter = geometry::length_nm(hole.width)?;
                     if pad.plated {
                         if diameter >= width_nm.min(height_nm) {
-                            extra_non_plated.push(CircularNpth { center, diameter_nm: diameter, machining: Vec::new(), finished_hole: None });
-                            report.note("plated EasyEDA hole without an annular ring converted to a non-plated mechanical hole");
-                            return Ok(ConvertedPad { pad: None, extra_non_plated, extra_slots });
+                            // Plating is a fabrication property; do not silently drop it.
+                            return Err("plated hole has no annular ring and cannot be represented as a plated native drill".into());
                         }
                         drill_nm = Some(diameter);
                         copper = CopperBinding::AllCopper;
@@ -1656,6 +1678,7 @@ fn build_footprint_definition(
     for pad in &source.primitives.pads {
         *pad_counts.entry(pad.number.clone()).or_default() += 1;
     }
+    let mut next_fallback = 1usize;
     for (index, pad) in source.primitives.pads.iter().enumerate() {
         let converted = convert_pad(pad, rules, report);
         match converted {
@@ -1664,11 +1687,20 @@ fn build_footprint_definition(
                 let valid = crate::schematic::PinNumber::new(&number).is_some();
                 let duplicate = pad_counts.get(&pad.number).copied().unwrap_or(0) > 1;
                 if !valid || duplicate || !used_numbers.insert(number.clone()) {
-                    let fallback = (1..=2 * source.primitives.pads.len() + 8).map(|candidate| format!("P{}", candidate)).find(|candidate| {
-                        crate::schematic::PinNumber::new(candidate).is_some()
-                            && !used_numbers.contains(candidate)
-                            && !source.primitives.pads.iter().any(|other| other.number == *candidate)
-                    });
+                    // One counter advances across the footprint, so earlier candidates are not rescanned.
+                    let fallback_limit = 2 * source.primitives.pads.len() + 8;
+                    let mut fallback = None;
+                    while next_fallback <= fallback_limit {
+                        let candidate = format!("P{next_fallback}");
+                        next_fallback += 1;
+                        if crate::schematic::PinNumber::new(&candidate).is_some()
+                            && !used_numbers.contains(&candidate)
+                            && !pad_counts.contains_key(&candidate)
+                        {
+                            fallback = Some(candidate);
+                            break;
+                        }
+                    }
                     let Some(fallback) = fallback else {
                         refusals.push(format!("footprint {title:?}: pad {:?} has no unused physical pad identity", pad.number));
                         continue;
@@ -1680,7 +1712,10 @@ fn build_footprint_definition(
                 if let Some(mut rect) = converted.pad {
                     rect.number = number.clone();
                     pad_ids.insert(pad.id.clone(), number.clone());
-                    pad_ids.entry(format!("num:{}", pad.number)).or_insert(number);
+                    // The number fallback is only safe when the source number names exactly one land.
+                    if !duplicate {
+                        pad_ids.entry(format!("num:{}", pad.number)).or_insert(number);
+                    }
                     definition.pads.push(rect);
                 }
                 definition.non_plated_holes.extend(converted.extra_non_plated);
@@ -1888,6 +1923,11 @@ fn build_footprint_definition(
         }
     }
     for (layer, count) in unsupported_layers {
+        // Copper cannot be dropped silently: the footprint would lose conductive geometry.
+        if matches!(layer, 1 | 2 | 15..=46) {
+            refusals.push(format!("footprint {title:?}: {count} primitive(s) on copper layer {layer} cannot be represented"));
+            continue;
+        }
         let name = layer_name(layer).to_owned();
         note_layer(layer, &name, count, report);
     }
@@ -1986,11 +2026,21 @@ fn full_circle_graphic(path: &SinglePath, stroke_nm: i64, filled: bool) -> Optio
     let mut current = *start;
     let mut centers: Vec<Point> = Vec::new();
     let mut sweep = 0.0;
+    let mut direction = 0.0f64;
     for segment in segments {
         let pcbcraft_easyeda::pcb::PathSegment::Arc { to, sweep_degrees } = segment else { return None };
+        // A retraced arc (opposite direction) is not a revolution.
+        if direction != 0.0 && direction.signum() != sweep_degrees.signum() {
+            return None;
+        }
+        direction = *sweep_degrees;
         centers.push(geometry::circle_center(current, *to, *sweep_degrees).ok()?);
         sweep += sweep_degrees.abs();
         current = *to;
+    }
+    // The revolution must return to where it started.
+    if (current.x - start.x).abs() > 1e-6 || (current.y - start.y).abs() > 1e-6 {
+        return None;
     }
     if (sweep - 360.0).abs() > 1.0
         || centers.windows(2).any(|pair| pair[0].x_nm.abs_diff(pair[1].x_nm) > 2 || pair[0].y_nm.abs_diff(pair[1].y_nm) > 2)
@@ -2151,11 +2201,10 @@ fn collect_pad_nets(rows: &[PadNet]) -> BTreeMap<String, Vec<(String, String, St
     let mut result: BTreeMap<String, Vec<(String, String, String)>> = BTreeMap::new();
     for row in rows {
         let entry = result.entry(row.component_id.clone()).or_default();
-        // Keep the last authored mapping for the same pad id; conflicting names are caught by
-        // the converter when both carry different nonempty nets.
-        if let Some(existing) = entry.iter_mut().find(|(pad_id, pad_number, _)| *pad_id == row.pad_id && *pad_number == row.pad_number) {
-            existing.2.clone_from(&row.net_name);
-        } else {
+        // Drop only exact repeats. Rows for one pad that name different nets are all kept so the
+        // converter's conflict check refuses them instead of silently taking the last one.
+        let repeat = entry.iter().any(|(pad_id, pad_number, net)| *pad_id == row.pad_id && *pad_number == row.pad_number && *net == row.net_name);
+        if !repeat {
             entry.push((row.pad_id.clone(), row.pad_number.clone(), row.net_name.clone()));
         }
     }

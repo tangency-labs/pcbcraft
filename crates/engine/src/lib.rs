@@ -9841,7 +9841,7 @@ impl Session {
         let name = if params.get("name").is_some() { name_param(params)? } else { UNTITLED.to_owned() };
         let text = params["text"].as_str().ok_or_else(|| CommandError::InvalidParams("`text` must be a string".into()))?;
         let imported = easyeda_import::import_standalone(&name, text)?;
-        self.change(Project::clone(&imported.project))?;
+        self.change_replacing(Project::clone(&imported.project))?;
         self.erc = None;
         Ok(imported.report)
     }
@@ -11590,14 +11590,27 @@ impl Session {
         input: &board::relations::RelationInput,
         reconcile: impl FnOnce(&mut Project, Option<&Project>) -> Result<(), CommandError>,
     ) -> Result<board::relations::Prepared, CommandError> {
+        self.prepare_with_source(self.project.as_ref(), project, input, reconcile)
+    }
+
+    /// Prepare `project` against an explicit predecessor `source`. A whole-project replacement
+    /// passes `None` so the replaced project's lock guards and relations do not constrain the
+    /// fresh candidate; size checks still compare with the open project.
+    fn prepare_with_source(
+        &self,
+        source: Option<&Arc<Project>>,
+        project: Project,
+        input: &board::relations::RelationInput,
+        reconcile: impl FnOnce(&mut Project, Option<&Project>) -> Result<(), CommandError>,
+    ) -> Result<board::relations::Prepared, CommandError> {
         use board::relations::{self, RelationStage};
         #[cfg(test)]
         relations::probes::hit(relations::probes::Op::Prepare(self.relation_stage));
         let (mut project, highest) = phase_timing::timed("core", || {
-            Self::prepare_core_from_snapshot(self.project.as_ref(), self.defer_net_reconciliation, project, reconcile)
+            Self::prepare_core_from_snapshot(source, self.defer_net_reconciliation, project, reconcile)
         })?;
         self.embed_new_model_pins(&mut project);
-        let previous = self.project.as_deref().filter(|p| p.same_document(&project));
+        let previous = source.map(Arc::as_ref).filter(|p| p.same_document(&project));
         let outer = self.relation_stage == RelationStage::Outer;
         let had_relations = previous.is_some_and(|p| p.board.relations.is_some());
         let disclosure = if outer {
@@ -11741,6 +11754,20 @@ impl Session {
             prepared.disclosure.require_no_decisions()?;
             phase_timing::timed("publish", || self.publish(prepared));
         }
+        Ok(())
+    }
+
+    /// Publish `project` as a replacement of the open project, prepared without the open project
+    /// as its editing predecessor. Re-importing identical source regenerates the same project
+    /// and record IDs, which `change` would reject against locked items of the replaced
+    /// project. The open snapshot stays in history for Undo, and a failure changes nothing.
+    fn change_replacing(&mut self, project: Project) -> Result<(), CommandError> {
+        if self.relation_capture.is_some() {
+            return self.change(project);
+        }
+        let prepared = self.prepare_with_source(None, project, &board::relations::RelationInput::default(), Project::reconcile_nets)?;
+        prepared.disclosure.require_no_decisions()?;
+        self.publish(prepared);
         Ok(())
     }
 
