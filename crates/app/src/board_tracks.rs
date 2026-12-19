@@ -1551,11 +1551,8 @@ fn route_menu(
     ui: &mut Ui,
     draft: Option<&Draft>,
     via: bool,
-    mode: Mode,
+    (mode, merge_same_net, can_change_mode, can_change_policy): (Mode, bool, bool, bool),
     (corners, corners_key, radius_keys): (Posture, &str, &[String; 2]),
-    merge_same_net: bool,
-    can_change_mode: bool,
-    can_change_policy: bool,
     next_section_hovered: &mut bool,
 ) -> Option<RouteAction> {
     let keys = egui::Modifiers { ctrl: ui.input(|input| input.modifiers.ctrl), ..egui::Modifiers::NONE };
@@ -1844,11 +1841,8 @@ pub(super) fn interact(
                 ui,
                 state.draft.as_ref(),
                 paired_layer(view, layer, hidden).is_some(),
-                state.mode,
+                (state.mode, state.merge_same_net, can_change_mode, can_change_policy),
                 (state.corners, &state.corners_key, &state.radius_keys),
-                state.merge_same_net,
-                can_change_mode,
-                can_change_policy,
                 &mut state.next_section_menu_hovered,
             )
         })

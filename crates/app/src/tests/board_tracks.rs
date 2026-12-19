@@ -10237,7 +10237,7 @@ fn opposite_silk_precedes_active_track() {
 fn push_mode_route_switched_to_walkaround_after_three_segments_keeps_prefix_and_commits() {
     let mut h = routable();
     let p = |x_nm, y_nm| Point { x_nm, y_nm };
-    let layer = active_layer(&h);
+    let layer = layer_named(&h, "Top");
     let rev = h.state().session.revision();
     // Place an unlocked obstacle track across the shove path in open canvas space.
     let rail_pts = [p(-2_000_000, -7_620_000), p(12_000_000, -7_620_000)];
