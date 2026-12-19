@@ -930,6 +930,8 @@ impl BoardView<'_> {
     }
 
     /// Check authored track/via dimensions without preparing connectivity or changing state.
+    /// A hatched zone whose lines are narrower than the board's minimum track width, which
+    /// import or a later rule change can leave, is reported as a track width finding on the zone.
     fn check_dimensions(self, rules: Rules, context: Option<&super::class_rules::Context>, found: &mut Findings) {
         let tracks = self.tracks().iter().map(|track| (track.id, track.width_nm, midpoint(track.start, track.end)));
         let arcs = self.arc_tracks().iter().map(|arc| (arc.id, arc.width_nm, arc.start));
@@ -944,6 +946,20 @@ impl BoardView<'_> {
                     nets: Vec::new(),
                 });
             }
+        }
+        for zone in self.zones() {
+            let Some(hatch) = zone.options.hatch.filter(|hatch| hatch.line_width_nm < rules.min_track_width_nm) else { continue };
+            found.push(Violation {
+                kind: Kind::TrackWidth,
+                message: format!(
+                    "Hatch lines are {} wide, below the {} minimum",
+                    mm(hatch.line_width_nm as f64),
+                    mm(rules.min_track_width_nm as f64)
+                ),
+                at: zone.points.first().copied().unwrap_or(Point { x_nm: 0, y_nm: 0 }),
+                items: vec![zone.id.to_string()],
+                nets: Vec::new(),
+            });
         }
         for via in self.vias() {
             let rules = context.map_or(rules, |context| context.limits_for(&via.id.to_string(), rules));
