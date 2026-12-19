@@ -17,6 +17,8 @@ mod assembly_export;
 #[cfg(not(target_arch = "wasm32"))]
 mod autosave;
 #[cfg(not(target_arch = "wasm32"))]
+mod board_mass;
+#[cfg(not(target_arch = "wasm32"))]
 mod board_statistics;
 // The browser build has no Assistant, which both tests expect.
 #[cfg(not(target_arch = "wasm32"))]
@@ -26,6 +28,7 @@ mod board_colors;
 mod board_dimension;
 mod board_dimensions;
 mod board_drawing;
+mod board_dxf;
 mod board_fill;
 pub(crate) use board_fill::board as fill_harness;
 mod board_code;

@@ -175,6 +175,7 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::Variants(_) => ("variants", Some("Assembly variants"), fixed(dialog_target!("variants", "close"))),
         Dialog::Bom(_) => ("bom", Some("Bill of materials"), fixed(dialog_target!("bom", "close"))),
         Dialog::Statistics(_) => ("statistics", Some("Board statistics"), fixed(dialog_target!("statistics", "close"))),
+        Dialog::Mass(_) => ("mass", Some("Board mass"), fixed(dialog_target!("mass", "close"))),
         Dialog::FabricationCheck(_) => ("fabrication_check", Some("Fabrication check"), fixed(dialog_target!("fabrication_check", "close"))),
         Dialog::AddLibrary(_) => (ADD_LIBRARY, None, None),
         Dialog::ViaZoneNet(_) => (VIA_ZONE_NET, None, None),
@@ -237,6 +238,7 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::BoardSetup(_) => ("board_setup", Some("Board setup"), fixed(dialog_target!("board_setup", "cancel"))),
         Dialog::SchematicPdf(_) => ("schematic_pdf", Some("Export Schematic PDF"), fixed(dialog_target!("schematic_pdf", "cancel"))),
         Dialog::OutputSetup(draft) => ("output_setup", Some("Output Setup"), owned(draft.dismiss_target())),
+        Dialog::Dxf(draft) => ("export_dxf", Some("Export DXF"), owned(draft.dismiss_target())),
         Dialog::BoardProperties(edit) => ("board_properties", None, owned(edit.dismiss_target())),
         Dialog::BoardRules(_) => ("board_rules", Some("Board Rules"), fixed(dialog_target!("board_rules", "cancel"))),
         Dialog::Rules(_) => ("rules", Some("Rules"), fixed(dialog_target!("rules", "cancel"))),
@@ -411,6 +413,7 @@ mod tests {
             | Dialog::Variants(_)
             | Dialog::Bom(_)
             | Dialog::Statistics(_)
+            | Dialog::Mass(_)
             | Dialog::FabricationCheck(_)
             | Dialog::NoConnects(_)
             | Dialog::Sheet(_)
@@ -454,6 +457,7 @@ mod tests {
             | Dialog::CopyLayout(_)
             | Dialog::ArrangeCircle(_)
             | Dialog::OutputSetup(_)
+            | Dialog::Dxf(_)
             | Dialog::SchematicPdf(_)
             | Dialog::BoardProperties(_)
             | Dialog::EditFields(_)

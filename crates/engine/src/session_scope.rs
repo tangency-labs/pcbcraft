@@ -119,6 +119,7 @@ pub fn is_read_command(id: &str) -> bool {
             | board::power::VOLTAGE_DROP_CONTEXT
             | board::placement_report::PLACEMENT_REPORT
             | board::statistics::STATISTICS
+            | board::mass::BOARD_MASS
             | board::model_states::INSPECT_MODEL_STATES
             | board::route_length::MEASURE_ROUTES
             | board::route_length::MEASURE_SIGNAL_PATH
@@ -136,6 +137,7 @@ pub fn is_read_command(id: &str) -> bool {
             | INSPECT_PAD_OPENINGS
             | EXPORT_ASSEMBLY
             | board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING
+            | board::dxf::EXPORT_DXF
             | board::fabrication::drawing::EXPORT_FABRICATION_DRAWING
             | board::specctra::EXPORT_SPECCTRA_DSN
             | board::fabrication::ipc2581::EXPORT_IPC2581

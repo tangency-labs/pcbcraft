@@ -976,6 +976,7 @@ impl PcbApp {
             self.bom_tool(),
             self.variants_tool(),
             self.statistics_tool(),
+            self.mass_tool(),
             self.fabrication_check_tool(),
             #[cfg(not(target_arch = "wasm32"))]
             RibbonTool {
@@ -992,16 +993,17 @@ impl PcbApp {
             Some(0) => self.open_bom(),
             Some(1) => self.open_variants(),
             Some(2) => self.open_statistics(),
-            Some(3) => self.open_fabrication_check(),
+            Some(3) => self.open_mass(),
+            Some(4) => self.open_fabrication_check(),
             #[cfg(not(target_arch = "wasm32"))]
-            Some(4) => {
+            Some(5) => {
                 self.message = self.compare_board(ui.ctx(), view, None).err();
             }
             _ => {}
         }
     }
 
-    /// Expose setup, package review and saved output recipes from the PCB Layout workspace.
+    /// Expose setup, DXF export, package review and saved output recipes from the PCB Layout workspace.
     fn board_manufacture_tab(&mut self, ui: &mut Ui) {
         let board = self.views.active.board.target.map(|target| target.board);
         let setup_tool = self.output_setup_tool();
@@ -1062,12 +1064,13 @@ impl PcbApp {
             active: matches!(self.dialog, Dialog::TestPoints(_)),
             menu_check: None,
         };
-        match workspace::ribbon_group_with_named_menu(ui, "Fabrication", &[setup_tool, review, test_points], &recipe_tools) {
+        match workspace::ribbon_group_with_named_menu(ui, "Fabrication", &[setup_tool, self.dxf_tool(), review, test_points], &recipe_tools) {
             Some(0) => self.begin_output_setup(),
-            Some(1) => self.message = self.enter_workspace(ui.ctx(), "manufacturing", Placement::Here).err(),
-            Some(2) => self.begin_choose_test_points(),
+            Some(1) => self.begin_dxf(),
+            Some(2) => self.message = self.enter_workspace(ui.ctx(), "manufacturing", Placement::Here).err(),
+            Some(3) => self.begin_choose_test_points(),
             Some(index) => {
-                if let Some((recipe, _, _, _)) = recipes.get(index - 3) {
+                if let Some((recipe, _, _, _)) = recipes.get(index - 4) {
                     self.export_fabrication_recipe(ui.ctx(), *recipe);
                 }
             }

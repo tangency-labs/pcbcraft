@@ -170,7 +170,7 @@ struct Obstacle {
 
 /// Convert the existing physical core plus radius, without approximating pad shapes a second
 /// time or rounding odd copper widths. All generation and contact checks call this adapter.
-fn region(contour: &Contour, margin: i64) -> Result<Regions, String> {
+pub(super) fn region(contour: &Contour, margin: i64) -> Result<Regions, String> {
     if let Some(material) = contour.resolved_regions() {
         if material.is_empty() {
             return Err("Compound material could not be placed in the board coordinate range.".into());

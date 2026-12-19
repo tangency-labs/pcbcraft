@@ -1424,7 +1424,8 @@ check the design. **Generate fabrication drawing** in the same form saves a PDF 
 outline, the [drill table and the stackup](manufacturing/fabrication-drawing.md) for the
 fabricator. **Generate assembly drawing** saves the board's
 [assembly drawing](manufacturing/assembly-drawings.md#in-the-editor) PDF, with notes from the
-chosen User layer.
+chosen User layer. **Export DXF** beside Output Setup saves chosen layers and the
+holes as a [DXF drawing](manufacturing/dxf-export.md) for mechanical CAD.
 
 Choose **Manufacturing** from the workspace picker, or from **Manufacture →
 Fabrication** in PCB Layout. In Manufacturing, **Open ZIP** opens a PCBcraft

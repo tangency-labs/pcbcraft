@@ -792,6 +792,7 @@ impl PcbApp {
         }
         let report = match &self.dialog {
             Dialog::Statistics(report) => Some(report.view),
+            Dialog::Mass(report) => Some(report.view),
             Dialog::FabricationCheck(edit) => Some(edit.view),
             _ => None,
         };
