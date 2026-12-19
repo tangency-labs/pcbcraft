@@ -1307,6 +1307,29 @@ fn git_history_merge_enforces_revision_cap_on_manifest_only_snapshot() {
     catalog.install("personal", Arc::new(same_source)).unwrap();
     assert_eq!(catalog.observed["personal"].len(), MAX_FILES);
 
+    // A manifest-only Git snapshot retaining an already-observed key with a conflicting
+    // fingerprint is refused without changing the prior registration or catalog generation.
+    let generation = catalog.generation();
+    let snapshot = catalog.sources["personal"].clone();
+    let existing_key = initial.items()[0].key.clone();
+    let conflicting_hex = if existing_hex.starts_with('0') { format!("1{}", &existing_hex[1..]) } else { format!("0{}", &existing_hex[1..]) };
+    let mut conflicting_history = GitHistory::default();
+    conflicting_history.items.push((existing_key.clone(), conflicting_hex));
+    let mut conflicting_source = NativeSource::load(&manifest_only).unwrap();
+    conflicting_source.set_git_origin(GitOrigin {
+        origin: "https://example.invalid/lib.git".into(),
+        commit: "c".repeat(40),
+        folder: String::new(),
+        snapshot_sha256: "3".repeat(64),
+    });
+    conflicting_source.extend_git_history(conflicting_history).unwrap();
+    let error = catalog.install("personal", Arc::new(conflicting_source)).unwrap_err();
+    assert!(matches!(error, CommandError::InvalidParams(message) if message.contains("Conflicting Git revision history")), "{error}");
+    assert_eq!(catalog.generation(), generation);
+    assert!(Arc::ptr_eq(&catalog.sources["personal"], &snapshot));
+    assert_eq!(catalog.observed["personal"].len(), MAX_FILES);
+    assert_eq!(catalog.observed["personal"].get(&existing_key), Some(&Some(initial.items()[0].digest)));
+
     // A manifest-only Git snapshot introducing one distinct retained key exceeds MAX_FILES and
     // leaves the previous registration and generation unchanged.
     let generation = catalog.generation();
@@ -1331,7 +1354,8 @@ fn git_history_merge_enforces_revision_cap_on_manifest_only_snapshot() {
 }
 
 /// Offline restore never overwrites a live source already loaded under the same ID (for example
-/// via `library.load_source` after startup deferred an older cached snapshot).
+/// via `library.load_source` after startup deferred an older cached snapshot), and keeps the
+/// deferred snapshot ready to restore offline if that temporary live occupant is later removed.
 #[test]
 fn offline_restore_does_not_overwrite_live_source_installed_under_same_id() {
     let mut consumer = resistor_documents();
@@ -1350,9 +1374,16 @@ fn offline_restore_does_not_overwrite_live_source_installed_under_same_id() {
 
     let errors = session.restore_git_sources(&mut deferred);
     assert!(errors.is_empty(), "{errors:?}");
-    assert!(deferred.is_empty(), "superseded deferred entry should be dropped");
+    assert!(deferred.contains_key("shared-id"), "occupied deferred entry must stay retained for later offline restore");
     assert_eq!(session.libraries().generation(), live_generation);
     assert!(Arc::ptr_eq(&session.libraries().sources["shared-id"], &live_source));
+
+    // Removing the temporary live occupant lets the retained deferred Git snapshot restore offline.
+    session.execute(REMOVE, &json!({"source":"shared-id"})).unwrap();
+    let errors = session.restore_git_sources(&mut deferred);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(deferred.is_empty(), "deferred Git snapshot should install once live occupant is removed");
+    assert!(session.libraries().sources["shared-id"].git.is_some());
 }
 
 /// The session has no source-count cap: forty distinct external libraries load and stay searchable.

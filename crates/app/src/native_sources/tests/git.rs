@@ -957,10 +957,11 @@ fn startup_git_cache_revalidates_across_unrelated_generation_change_and_respects
     assert!(!app.session.libraries().source_items("git-startup").is_empty());
 
     // 2. If a live engine load installs a different source under the same ID while startup cache
-    //    read is in flight, the stale startup snapshot must not overwrite the live occupant.
-    let mut app = PcbApp { library_sources: Sources::restore(Some(saved)), ..Default::default() };
+    //    read is in flight, the stale startup snapshot must not overwrite the live occupant, and
+    //    stays deferred so removing the temporary live occupant restores the Git snapshot offline.
+    let mut app = PcbApp { library_sources: Sources::restore(Some(saved.clone())), ..Default::default() };
     app.library_sources.git.test_cache = Some(cache.clone());
-    app.set_git_cache_lease(Some(CacheLease::open(cache).unwrap()));
+    app.set_git_cache_lease(Some(CacheLease::open(cache.clone()).unwrap()));
     app.library_sources.poll(&mut app.session, &ctx);
     assert!(app.library_sources.job.is_some());
     let live_docs = documents();
@@ -971,8 +972,167 @@ fn startup_git_cache_revalidates_across_unrelated_generation_change_and_respects
         app.library_sources.poll(&mut app.session, &ctx);
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
+    app.library_sources.poll(&mut app.session, &ctx);
     let loaded = app.session.libraries().inspect();
     let row = loaded.as_array().unwrap().iter().find(|s| s["source"] == "git-startup").unwrap();
     assert_eq!(row["library"], "workshop", "live engine source must not be overwritten by startup Git cache");
     assert_eq!(row["available"], true);
+    assert!(app.library_sources.deferred.contains_key("git-startup"));
+
+    // Engine-only removal of the temporary live occupant lets the saved Git connection restore
+    // offline on the next poll without contacting the deleted remote.
+    app.session.execute(sources::REMOVE, &json!({"source": "git-startup"})).unwrap();
+    app.library_sources.poll(&mut app.session, &ctx);
+    let loaded = app.session.libraries().inspect();
+    let row = loaded.as_array().unwrap().iter().find(|s| s["source"] == "git-startup").unwrap();
+    assert_eq!(row["library"], "native-parts-demo");
+    assert_eq!(row["available"], true);
+    assert!(row["git"].is_object());
+    assert_eq!(app.library_sources.statuses.get("git-startup").map(String::as_str), Some("Available"));
+    assert!(app.library_sources.deferred.is_empty());
+
+    // 3. If a live engine source already occupies the saved ID before startup pops `pending`, a
+    //    missing cache file does not mark the live source unavailable or bump its generation; once
+    //    the live occupant is removed, the queued startup read runs normally.
+    let cache_file = fs::read_dir(&cache)
+        .unwrap()
+        .flatten()
+        .find(|entry| entry.file_name().to_str().is_some_and(|name| name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit())))
+        .unwrap()
+        .path();
+    let saved_cache_bytes = fs::read(&cache_file).unwrap();
+    fs::remove_file(&cache_file).unwrap();
+    let mut app = PcbApp { library_sources: Sources::restore(Some(saved)), ..Default::default() };
+    app.library_sources.git.test_cache = Some(cache.clone());
+    app.set_git_cache_lease(Some(CacheLease::open(cache.clone()).unwrap()));
+    app.session.execute(sources::LOAD, &json!({"source": "git-startup", "documents": documents()})).unwrap();
+    let live_gen = app.session.libraries().generation();
+    app.library_sources.poll(&mut app.session, &ctx);
+    assert!(app.library_sources.job.is_none(), "pending startup read should skip an ID occupied by a live source");
+    assert!(app.session.libraries().has_available_source("git-startup"));
+    assert_eq!(app.session.libraries().generation(), live_gen);
+
+    // Even if a startup Git cache read is already in flight with a missing cache file when a live
+    // source occupies the same ID, the Err arm must not mark the live source unavailable.
+    app.library_sources.load_path("git-startup".into(), locator, &ctx, live_gen).unwrap();
+    let start = std::time::Instant::now();
+    while app.library_sources.busy() {
+        assert!(start.elapsed().as_secs() < 10);
+        app.library_sources.poll(&mut app.session, &ctx);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(app.session.libraries().has_available_source("git-startup"));
+    assert_eq!(app.session.libraries().generation(), live_gen);
+
+    // Restoring the cache file and removing the temporary live occupant lets the pending startup
+    // registration load offline.
+    fs::write(&cache_file, &saved_cache_bytes).unwrap();
+    app.session.execute(sources::REMOVE, &json!({"source": "git-startup"})).unwrap();
+    app.library_sources.poll(&mut app.session, &ctx);
+    let start = std::time::Instant::now();
+    while app.library_sources.busy() {
+        assert!(start.elapsed().as_secs() < 10);
+        app.library_sources.poll(&mut app.session, &ctx);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let loaded = app.session.libraries().inspect();
+    let row = loaded.as_array().unwrap().iter().find(|s| s["source"] == "git-startup").unwrap();
+    assert_eq!(row["library"], "native-parts-demo");
+    assert_eq!(row["available"], true);
+}
+
+/// Refresh records the cache verification outcome for the checked locator even when an unrelated
+/// catalog generation change discards the stale refresh result, and never applies that outcome to
+/// a removed or replaced locator.
+#[test]
+fn git_refresh_records_cache_verification_across_unrelated_generation_change() {
+    use crate::native_sources::git::{CacheLease, PREFIX};
+
+    let root = tempfile::tempdir().unwrap();
+    let remote = root.path().join("upstream");
+    let cache = root.path().join("snapshots");
+    fs::create_dir(&remote).unwrap();
+    git(&remote, &["init", "--quiet", "--template="], "");
+    for (rel, text) in [
+        ("library.json", include_str!("../../../../../examples/native-parts/library.json")),
+        ("symbols/resistor.json", include_str!("../../../../../examples/native-parts/symbols/resistor.json")),
+        ("footprints/resistor-0603.json", include_str!("../../../../../examples/native-parts/footprints/resistor-0603.json")),
+        ("categories/resistor.json", include_str!("../../../../../examples/native-parts/categories/resistor.json")),
+        ("parts/resistor.json", include_str!("../../../../../examples/native-parts/parts/resistor.json")),
+    ] {
+        let path = remote.join("native").join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    revision(&remote, None);
+    let selection = Selection { origin: remote.to_str().unwrap().into(), reference: "refs/heads/stable".into(), folder: "native".into() };
+    let cancel = AtomicBool::new(false);
+    let (source, snapshot) = fetch(&cache, selection, None, &cancel, |_| {}).unwrap();
+    let snapshot_json = serde_json::to_string(&snapshot).unwrap();
+    let locator = format!("{PREFIX}{snapshot_json}");
+    let cache_file = fs::read_dir(&cache)
+        .unwrap()
+        .flatten()
+        .find(|entry| entry.file_name().to_str().is_some_and(|name| name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit())))
+        .unwrap()
+        .path();
+    let original_cache = fs::read(&cache_file).unwrap();
+
+    let mut app = PcbApp::default();
+    app.library_sources.git.test_cache = Some(cache.clone());
+    app.set_git_cache_lease(Some(CacheLease::open(cache).unwrap()));
+    app.session.install_library_source("git-refresh", Arc::new(source)).unwrap();
+    app.library_sources.registered.push(Registration {
+        source: "git-refresh".into(),
+        path: locator,
+        name: "Native Parts Demo".into(),
+        writable: false,
+    });
+    app.library_sources.statuses.insert("git-refresh".into(), "Available".into());
+    let ctx = egui::Context::default();
+
+    // 1. Local cache edit detected during Refresh + unrelated built-in toggle before polling:
+    //    stale refresh result is discarded, but cache_unverified is recorded for the matching locator.
+    fs::write(&cache_file, "edited locally").unwrap();
+    let before_gen = app.session.libraries().generation();
+    app.library_sources.refresh_git(&ctx, before_gen, "git-refresh".into(), &snapshot_json).unwrap();
+    app.session.set_builtin_library_enabled("basic-components", false).unwrap();
+    let toggled_gen = app.session.libraries().generation();
+    let start = std::time::Instant::now();
+    while app.library_sources.busy() {
+        assert!(start.elapsed().as_secs() < 10);
+        app.library_sources.poll(&mut app.session, &ctx);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(app.session.libraries().generation(), toggled_gen);
+    assert!(app.library_sources.is_git_cache_unverified("git-refresh"));
+
+    // 2. Restoring the cache and refreshing across another unrelated generation change clears
+    //    cache_unverified while still discarding stale fetched data.
+    fs::write(&cache_file, &original_cache).unwrap();
+    app.library_sources.refresh_git(&ctx, toggled_gen, "git-refresh".into(), &snapshot_json).unwrap();
+    app.session.set_builtin_library_enabled("basic-components", true).unwrap();
+    let restored_gen = app.session.libraries().generation();
+    let start = std::time::Instant::now();
+    while app.library_sources.busy() {
+        assert!(start.elapsed().as_secs() < 10);
+        app.library_sources.poll(&mut app.session, &ctx);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(app.session.libraries().generation(), restored_gen);
+    assert!(!app.library_sources.is_git_cache_unverified("git-refresh"));
+
+    // 3. If the registration was replaced with a different locator before polling, the stale
+    //    worker's cache failure must NOT mark the replacement locator unverified.
+    fs::write(&cache_file, "edited again").unwrap();
+    app.library_sources.refresh_git(&ctx, restored_gen, "git-refresh".into(), &snapshot_json).unwrap();
+    app.library_sources.registered[0].path = format!("{PREFIX}{{\"replaced\":true}}");
+    app.session.set_builtin_library_enabled("basic-components", false).unwrap();
+    let start = std::time::Instant::now();
+    while app.library_sources.busy() {
+        assert!(start.elapsed().as_secs() < 10);
+        app.library_sources.poll(&mut app.session, &ctx);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(!app.library_sources.is_git_cache_unverified("git-refresh"));
 }
