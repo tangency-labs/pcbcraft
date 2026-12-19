@@ -188,7 +188,7 @@ fn current_width_uses_one_owner_and_prefers_finished_copper() {
 }
 
 /// The worked example: 3 A at a 10 K rise on outer copper resolves to about 1.367 mm over
-/// 35 µm of stated base foil and about 0.999 mm over a 47.9 µm minimum finished thickness,
+/// 35 µm of stated base foil and about 1.040 mm over a fictional 46 µm minimum finished thickness,
 /// and the report names the method, constants, copper basis and both intent inputs.
 #[test]
 fn three_amp_class_target_resolves_the_worked_example_widths() {
@@ -227,12 +227,12 @@ fn three_amp_class_target_resolves_the_worked_example_widths() {
     assert!(derived["thickness_basis"].is_null());
     assert_eq!(derived["source"]["net_classes"], json!([power]));
 
-    setup["stackup"]["strata"][0]["thickness_nm"] = json!(47_900);
+    setup["stackup"]["strata"][0]["thickness_nm"] = json!(46_000);
     setup["stackup"]["strata"][0]["thickness_basis"] = json!("minimum");
     apply(&mut s, crate::SET_BOARD_SETUP, json!({"board":board,"setup":setup}));
     let finished = s.execute(INSPECT, &query).unwrap();
-    assert!(within_one_percent(&finished["value_nm"], 999_000.), "{finished}");
-    assert_eq!(finished["derived"]["thickness_nm"], 47_900);
+    assert_eq!(finished["value_nm"], 1_040_134, "{finished}");
+    assert_eq!(finished["derived"]["thickness_nm"], 46_000);
     assert_eq!(finished["derived"]["thickness_source"], "finished");
     assert_eq!(finished["derived"]["thickness_basis"], "minimum");
 }
