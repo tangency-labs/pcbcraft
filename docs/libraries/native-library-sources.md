@@ -38,7 +38,64 @@ Library supports the normal split, open-beside, detach, dock and window paths,
 including beside a Symbol Editor. Like definition editor panes, Library panes
 are runtime workspaces excluded from saved project arrangements.
 
-**Add library** offers a library folder or a `pcbcraft-library-bundle/1` bundle.
+**Add library** opens a native library folder or a `pcbcraft-library-bundle/1` bundle.
+On desktop, **Add connection +** beside **Add library** opens a provider choice
+(currently **Git** only) and walks through the shared connection setup flow:
+choose provider, enter provider fields, test and preview before saving, then
+**Save** or **Cancel**.
+
+To connect a Git library, go to **Parts Library → Add connection + → Git** and
+enter a credential-free HTTPS repository URL or absolute repository path,
+`refs/heads/main` or `refs/tags/release` (substitute your branch or tag), and the
+optional subfolder containing `library.json`. Private repositories need no release
+or index. Install Git and configure authentication in your environment first;
+terminal prompts are disabled. Git URL rewrites are refused; use the destination
+address directly. HTTPS certificate verification is required. **Test & preview**
+resolves the selection to an immutable commit, validates the library against the
+current catalog and shows the library name, origin, resolved revision, any errors
+and which origin details travel with a shared project (including a local path if
+you choose one) before you **Save**. Validation errors keep your entries so you
+can edit them, and **Cancel** leaves existing sources unchanged. Never put secrets
+in the address.
+
+The Library workspace and Parts Catalog read the same verified native records.
+After saving, selecting the Git connection in **Parts Library** shows its origin,
+current resolved revision and offline availability, with **Refresh** and
+**Disconnect** actions in the Sources ribbon. If **Refresh** detects local edits to
+the cached snapshot, the already-loaded catalog stays in memory while the header
+reports that its cache cannot reopen offline until a later verification succeeds.
+On placement, the project records
+each definition's origin, exact commit, folder, file and fingerprints. **Refresh**
+fetches a new offer, not a project edit. Review project updates separately. The
+last snapshot reopens from the personal OS cache without contacting the remote.
+Cached sources that do not load on their own are
+first tried together, without any that would break a part that already resolves.
+Sources that fail beside the others are taken out together with every source that
+disputes one of them, and the rest is tried once more, so neither of two disputing
+sources is chosen. Each one still left is then tried alone and loads when no other cached source that
+also loads alone disputes it. Two such sources that dispute each other both stay
+unavailable; neither is chosen. This repeats while sources load, so a provider lets
+its dependents load. Sources that need each other stay unavailable while another
+cached source fails only because a third one failed; remove or refresh the failing
+source. A source that stays unavailable keeps its cache and shows why. A conflict names the
+record. It also names the other source when the restore can tell which one holds it,
+but not when the source would break a record that already resolves. Refresh or disconnect it, or remove the source that disputes it. Each registration remembers up to 8,192 distinct
+revision fingerprints, including records omitted by later commits. A full history
+refuses new revisions rather than forgetting old ones. A moved tag, unverifiable branch advance, changed
+revision, local cache edit or failed fetch does not replace a working library.
+**Disconnect** unregisters it without modifying a checkout or previously placed
+project items. Only native JSON records
+are fetched into the snapshot, not external model or image payloads.
+Before a fetch, cleanup can reclaim unused snapshots. It keeps the registrations
+read at startup and any submitted for saving during this session. If desktop
+instances overlap, cleanup waits until a later launch with no other instance.
+
+Use **Cancel fetch** during acquisition to stop Git and its transport helpers. Live MCP clients with an enabled local connection and credential use `app.library_source`
+with the required `view` ID (from `inspect_editor`), `action: git`, `origin`, `reference` and optional `folder` to register a Git source directly without the GUI preview (bounded by the desktop account's Git access and the connector's transport checks); `action: refresh` (with `view` and `source`) and `action: cancel_git` (with `view`) also require `view` to refresh a registered connection or stop the active fetch. Follow `inspect_editor.library_git`
+and `library.list_sources`. One worker reads at most 128 levels of Git history,
+with a 120-second Git deadline and 256 MiB pack budget. Branch updates beyond
+that history window are refused rather than guessed.
+
 A folder contains `library.json` and optional flat `symbols/`, `footprints/`,
 `categories/`, `parts/`, `manufacturer-parts/`, `models/`, and `lifecycle-assertions/` directories. A
 `models/assets/` folder beside the [model records](../design/3d-model-records.md)
@@ -683,7 +740,7 @@ Select a symbol or footprint in a writable library and choose **Edit** to open
 that exact revision in its existing editor. **Edit copy** creates a derivative
 under a fresh item identity and is also available for read-only libraries.
 **New → Symbol / Footprint** starts an independent draft. Generic-part authoring,
-comparison, export and Git/remote connections remain separate work.
+comparison, export and remote catalog connections remain separate work.
 Both definition editors use the shared editor zoom range up to 102400%, with the
 same pointer anchoring and pan controls as PCB layout. Fit uses the available
 canvas around panels without magnifying its screen margin with tiny artwork.
@@ -777,7 +834,7 @@ reader. Project commands and editing remain independent of the reader.
 
 Native part/category definitions and exact dependency resolution are described
 in [part-schema.md](part-schema.md). Native part selection pins its complete dependency closure into project
-instances. Reviewed project updates, additional library authoring tools, Git/providers and
+instances. Reviewed project updates, additional library authoring tools, remote providers and
 external-format imports remain separate work. The native source, assignment and
 offline handoff behavior is the bounded library MVP in #92.
 

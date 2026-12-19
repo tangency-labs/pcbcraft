@@ -10768,7 +10768,7 @@ impl Session {
                     .libraries
                     .latest_symbol("basic-components", "resistor")
                     .ok_or_else(|| CommandError::Unavailable("Basic components has no resistor symbol".to_owned()))?;
-                self.place_symbol(resistor, params)?;
+                self.place_symbol_from(resistor, params, true)?;
             }
             part_instances::PLACE_PART => self.place_library_part(params)?,
             part_instances::SET_PART => self.edit_library_part(params)?,
@@ -10803,7 +10803,7 @@ impl Session {
                 {
                     return Err(CommandError::InvalidParams("symbol content changed; search the library again".into()));
                 }
-                self.place_symbol(definition, params)?;
+                self.place_symbol_from(definition, params, true)?;
             }
             CONNECT_PINS => self.connect_pins(params)?,
             DRAW_WIRE => self.draw_wire(params)?,
@@ -11157,6 +11157,10 @@ impl Session {
     /// selection qualifiers retain the compatibility behavior of reusing saved definitions.
     /// Placing a version-5 or later symbol adopts current project storage in the same undoable edit.
     fn place_symbol(&mut self, definition: Arc<SymbolDefinition>, params: &Value) -> Result<(), CommandError> {
+        self.place_symbol_from(definition, params, false)
+    }
+
+    fn place_symbol_from(&mut self, definition: Arc<SymbolDefinition>, params: &Value, catalog: bool) -> Result<(), CommandError> {
         self.check_revision(params)?;
         let project = self.open_project()?;
         if project.all_symbols().count() >= MAX_SYMBOLS {
@@ -11249,8 +11253,7 @@ impl Session {
         });
         project.sheet_mut().connectivity = Arc::default();
         let project = project.healed(self.open_project()?, self.revision(), wire::auto_heal(params))?;
-        self.change(project)?;
-        Ok(())
+        if catalog { self.change_from_catalog(project) } else { self.change(project) }
     }
 
     /// Move a placement as one undo step, retaining connections by default. With `disconnect`,
@@ -11985,6 +11988,9 @@ impl Session {
             Self::prepare_core_from_snapshot(self.project.as_ref(), self.defer_net_reconciliation, project, reconcile)
         })?;
         self.embed_new_model_pins(&mut project);
+        // Drop unused pins before certification. Ordinary edits (notably paste) never
+        // acquire provenance from coincidental matches in the destination catalog.
+        self.libraries.pin_git(self.project.as_deref(), &mut project, false).map_err(CommandError::InvalidParams)?;
         let previous = self.project.as_deref().filter(|p| p.same_document(&project));
         let outer = self.relation_stage == RelationStage::Outer;
         let had_relations = previous.is_some_and(|p| p.board.relations.is_some());
@@ -12064,6 +12070,12 @@ impl Session {
         candidate.drawings = before.board.drawings.clone();
         candidate.outline = before.board.outline;
         Self::board_changed_beyond_reference_intent(&before.board, &Arc::new(candidate))
+    }
+
+    /// Only edits that actually resolved definitions from this catalog may acquire pins.
+    fn change_from_catalog(&mut self, mut project: Project) -> Result<(), CommandError> {
+        self.libraries.pin_git(self.project.as_deref(), &mut project, true).map_err(CommandError::InvalidParams)?;
+        self.change(project)
     }
 
     /// A preview's private session captures one prepared candidate; ordinary callers publish
