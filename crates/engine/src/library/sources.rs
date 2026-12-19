@@ -755,6 +755,34 @@ impl Refusal {
     }
 }
 
+/// Rounds of one joint try in an offline restore: the libraries together, then once more without
+/// the ones that failed beside them.
+const GIT_RESTORE_ROUNDS: usize = 2;
+
+/// I7 Bounded. With D libraries deferred at the start of an offline restore, the restore runs at
+/// most D passes. One pass stages at most `GIT_RESTORE_CHECKS * D` libraries and makes at most
+/// `GIT_RESTORE_CHECKS * D` `validate_git` calls: each library is staged and validated at most
+/// [`GIT_RESTORE_ROUNDS`] times in the batch of step 1, once alone in step 2, and at most
+/// [`GIT_RESTORE_ROUNDS`] times when the libraries picked in step 2 are published together.
+const GIT_RESTORE_CHECKS: usize = 2 * GIT_RESTORE_ROUNDS + 1;
+
+/// The work of one offline restore pass, counted against [`GIT_RESTORE_CHECKS`].
+#[derive(Clone, Copy, Debug, Default)]
+struct RestoreWork {
+    /// Libraries staged on a candidate catalog, each with its check of live consumers.
+    stagings: usize,
+    /// `validate_git` calls.
+    validations: usize,
+}
+
+impl RestoreWork {
+    /// Validate `source` on the candidate catalog it is staged in, and count the validation.
+    fn validate(&mut self, candidate: &Catalog, source: &NativeSource) -> Result<(), CommandError> {
+        self.validations += 1;
+        candidate.validate_git(source)
+    }
+}
+
 /// The suffix that names the registration holding the other side of a conflict, when known.
 fn in_source(holder: Option<&String>) -> String {
     holder.map(|id| format!(" in library source {id}")).unwrap_or_default()
@@ -2075,9 +2103,9 @@ impl Session {
     /// 1. All of them are tried together as one batch on the live catalog. A library that breaks a
     ///    part, symbol category or manufacturer record that already resolves is taken out. When
     ///    members fail to validate on the batch, all of them are taken out at once, together with
-    ///    every member that disputes one of them, and the rest is tried again together. The batch is
-    ///    installed as a whole once every member validates on it. Of two members that dispute each
-    ///    other, either both stay or both leave, so the batch never chooses one of them.
+    ///    every member that disputes one of them, and the rest is tried once more together. The
+    ///    batch is installed as a whole when every member validates on it. Of two members that
+    ///    dispute each other, either both stay or both leave, so the batch never chooses one of them.
     /// 2. Each library still left is tried alone on the resulting catalog. It is installed when it
     ///    validates alone and no other library that validates alone in the same pass disputes it.
     ///    Two such libraries that dispute each other both stay out.
@@ -2086,31 +2114,38 @@ impl Session {
     ///
     /// Every library that is not installed stays in `deferred`, and the result says why. Only fully
     /// validated catalogs are published. The project, its pins, the cached snapshots and any
-    /// checkout are never touched, and nothing is read from disk or the network.
+    /// checkout are never touched, and nothing is read from disk or the network. [`GIT_RESTORE_CHECKS`]
+    /// bounds the work of one pass.
     pub fn restore_git_sources(&mut self, deferred: &mut BTreeMap<String, Arc<NativeSource>>) -> BTreeMap<String, String> {
         self.restore_git_passes(deferred).0
     }
 
-    /// The restore and the number of passes it ran. A pass that does not end the restore installs
-    /// at least one library, so `deferred.len()` passes always suffice; that is the cap.
-    fn restore_git_passes(&mut self, deferred: &mut BTreeMap<String, Arc<NativeSource>>) -> (BTreeMap<String, String>, usize) {
+    /// The restore, the number of passes it ran and the most work one pass did. A pass that does
+    /// not end the restore installs at least one library, so `deferred.len()` passes always
+    /// suffice; that is the cap on passes.
+    fn restore_git_passes(&mut self, deferred: &mut BTreeMap<String, Arc<NativeSource>>) -> (BTreeMap<String, String>, usize, RestoreWork) {
         let mut errors = BTreeMap::new();
         let mut passes = 0;
+        let mut busiest = RestoreWork::default();
         for _ in 0..deferred.len() {
             passes += 1;
-            let batch = self.restore_git_batch(deferred, &mut errors);
-            let alone = self.restore_git_alone(deferred, &mut errors);
+            let mut work = RestoreWork::default();
+            let batch = self.restore_git_batch(deferred, &mut errors, &mut work);
+            let alone = self.restore_git_alone(deferred, &mut errors, &mut work);
+            busiest.stagings = busiest.stagings.max(work.stagings);
+            busiest.validations = busiest.validations.max(work.validations);
             if !(batch || alone) || deferred.is_empty() {
                 break;
             }
         }
         errors.retain(|id, _| deferred.contains_key(id));
-        (errors, passes)
+        (errors, passes, busiest)
     }
 
     /// Stage one deferred library on `base`. The catalog can refuse the snapshot itself, or staging
     /// it can break a consumer that resolves in the live catalog. `base` itself is never changed.
-    fn git_stage(&self, base: &Catalog, id: &str, source: &Arc<NativeSource>) -> Result<Catalog, Refusal> {
+    fn git_stage(&self, base: &Catalog, id: &str, source: &Arc<NativeSource>, work: &mut RestoreWork) -> Result<Catalog, Refusal> {
+        work.stagings += 1;
         if source.git.is_none() {
             return Err(Refusal::Install("Not a Git snapshot".into()));
         }
@@ -2128,22 +2163,27 @@ impl Session {
     /// dispute (a field meaning is not compared on a category whose key already conflicts), so this
     /// keeps the batch from choosing between two disputing libraries whatever validation notices. A
     /// library that breaks a live record is not counted: it never validates alone, so it cannot be
-    /// chosen. The rest is staged again together. Every further round has fewer libraries, so
-    /// `ids.len()` rounds always suffice; that is the cap. Each id leaves in at most one round and is
-    /// compared with at most `ids.len()` staged libraries, so a call makes at most `ids.len()^2`
-    /// dispute comparisons.
+    /// chosen. The rest is staged and validated once more and published if every one of them
+    /// validates. Otherwise the call publishes nothing, and the libraries that validated in that
+    /// second round stay deferred with the name of one that failed beside them.
+    ///
+    /// The cap is [`GIT_RESTORE_ROUNDS`] rounds. A round stages and validates each id at most once,
+    /// puts each id on the dispute worklist at most once and compares it with at most `ids.len()`
+    /// staged libraries.
     fn restore_git_together(
         &mut self,
         mut ids: Vec<String>,
         deferred: &mut BTreeMap<String, Arc<NativeSource>>,
         errors: &mut BTreeMap<String, String>,
+        work: &mut RestoreWork,
     ) -> bool {
-        for _ in 0..ids.len() {
+        let mut beside = String::new();
+        for _ in 0..GIT_RESTORE_ROUNDS {
             let mut candidate = (*self.libraries).clone();
             let mut staged = Vec::new();
             let mut refused = Vec::new();
             for id in ids {
-                match self.git_stage(&candidate, &id, &deferred[&id]) {
+                match self.git_stage(&candidate, &id, &deferred[&id], work) {
                     Ok(next) => {
                         candidate = next;
                         staged.push(id);
@@ -2162,7 +2202,7 @@ impl Session {
             }
             let mut failed = BTreeSet::new();
             for id in &staged {
-                if let Err(error) = candidate.validate_git(&deferred[id]) {
+                if let Err(error) = work.validate(&candidate, &deferred[id]) {
                     errors.insert(id.clone(), error.to_string());
                     failed.insert(id.clone());
                 }
@@ -2187,26 +2227,41 @@ impl Session {
                 deferred.retain(|id, _| !staged.contains(id));
                 return true;
             }
+            beside = failed.first().cloned().unwrap_or_default();
             staged.retain(|id| !failed.contains(id));
             ids = staged;
+        }
+        // The second round failed too: the libraries that validated in it stay deferred.
+        for id in ids {
+            errors.insert(id, format!("Not restored: cached library {beside} failed beside it. Refresh or remove one of them."));
         }
         false
     }
 
     /// Step 1: one batch of every deferred library, without the ones that break a live consumer
-    /// and, round by round, without the ones that fail to validate on the batch.
-    fn restore_git_batch(&mut self, deferred: &mut BTreeMap<String, Arc<NativeSource>>, errors: &mut BTreeMap<String, String>) -> bool {
+    /// and, for a second round, without the ones that fail to validate on the batch.
+    fn restore_git_batch(
+        &mut self,
+        deferred: &mut BTreeMap<String, Arc<NativeSource>>,
+        errors: &mut BTreeMap<String, String>,
+        work: &mut RestoreWork,
+    ) -> bool {
         let ids: Vec<_> = deferred.keys().cloned().collect();
-        self.restore_git_together(ids, deferred, errors)
+        self.restore_git_together(ids, deferred, errors, work)
     }
 
     /// Step 2: each deferred library alone on the live catalog. Installs, together, the ones that
     /// validate alone and that no other alone-valid library of this pass disputes.
-    fn restore_git_alone(&mut self, deferred: &mut BTreeMap<String, Arc<NativeSource>>, errors: &mut BTreeMap<String, String>) -> bool {
+    fn restore_git_alone(
+        &mut self,
+        deferred: &mut BTreeMap<String, Arc<NativeSource>>,
+        errors: &mut BTreeMap<String, String>,
+        work: &mut RestoreWork,
+    ) -> bool {
         let mut alone = Vec::new();
         for (id, source) in deferred.iter() {
-            let staged = self.git_stage(&self.libraries, id, source).map_err(Refusal::message);
-            match staged.and_then(|staged| staged.validate_git(source).map_err(|error| error.to_string())) {
+            let staged = self.git_stage(&self.libraries, id, source, work).map_err(Refusal::message);
+            match staged.and_then(|staged| work.validate(&staged, source).map_err(|error| error.to_string())) {
                 Ok(()) => alone.push(id.clone()),
                 Err(error) => {
                     errors.insert(id.clone(), error);
@@ -2225,7 +2280,7 @@ impl Session {
             }
         }
         // Libraries that do not dispute each other validate together; publication checks that anyway.
-        !picks.is_empty() && self.restore_git_together(picks, deferred, errors)
+        !picks.is_empty() && self.restore_git_together(picks, deferred, errors, work)
     }
 
     /// Override the catalog's total-data budget, so host tests can reach it without loading a GiB.
