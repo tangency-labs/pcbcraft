@@ -64,8 +64,15 @@ fn every_connected_net_gets_one_point_and_a_second_run_adds_none() {
     assert_eq!(chosen.len(), names.len());
     assert!(chosen.iter().all(|(flags, _)| *flags == Flags { assembly: None, fabrication: Some(Sides::Top) }), "{chosen:?}");
 
+    let per_net = |report: &Value, kept: usize, added: usize| {
+        let rows = report["marked"].as_array().unwrap();
+        assert!(rows.len() == names.len() && rows.iter().all(|row| row["kept"] == json!(kept) && row["added"] == json!(added)), "{report:#}");
+    };
+    per_net(&report, 0, 1);
+
     let again = choose(&mut session, "fabrication", "top", json!({}));
     assert_eq!((&again["kept"], &again["added"], &again["short"]), (&json!(names.len()), &json!([]), &json!([])), "{again:#}");
+    per_net(&again, 1, 0);
     assert_eq!(session.revision(), before + 1);
     session.apply("edit.undo", &Value::Null).unwrap();
     assert!(marks(&session).is_empty());
@@ -282,4 +289,28 @@ fn malformed_requests_are_refused() {
     params.as_object_mut().unwrap().remove("land_nm");
     assert!(session.execute(CHOOSE_TEST_POINTS, &params).is_err());
     assert_eq!(session.revision(), before);
+}
+
+/// A surface pad is open on its part's face only; a via is open where its protection says so.
+#[test]
+fn probe_faces_follow_copper_and_solder_mask() {
+    let mut session = routed_fixture();
+    let (at, _) = shared_pad(&session);
+    let via = open_via(&mut session, at);
+    let target = {
+        let board = view(&session);
+        let footprint = board.footprints().next().unwrap();
+        let surface = ProbeFaces { copper: [true, false], open: [true, false] };
+        assert_eq!(board.pad_probe_faces(&footprint, &footprint.pads[0].number), surface);
+        assert!(board.pad_test_points(&footprint.id).is_none());
+        board.target.board
+    };
+    let faces = |session: &Session| {
+        let board = view(session);
+        board.via_probe_faces(board.vias().iter().find(|item| item.id == via).unwrap())
+    };
+    assert_eq!(faces(&session), ProbeFaces { copper: [true; 2], open: [true; 2] });
+    let tent = json!({"board":target,"vias":[via],"protection":"tented_top","expected_revision":session.revision()});
+    session.apply(SET_VIA_PROTECTION, &tent).unwrap();
+    assert_eq!(faces(&session), ProbeFaces { copper: [true; 2], open: [false, true] });
 }
