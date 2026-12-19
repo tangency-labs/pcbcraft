@@ -623,4 +623,3 @@ fn multi_unit_local_symbol_updates_all_placed_units_and_reports_delta() {
     session.apply("edit.redo", &Value::Null).unwrap();
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), saved);
 }
-
