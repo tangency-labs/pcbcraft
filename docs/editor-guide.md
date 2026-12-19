@@ -1333,7 +1333,8 @@ to each other or to copper of another net. With the optional
 [minimum solder mask sliver](pcb/board-rules.md#solder-mask-sliver) set, it reports
 neighbouring mask openings on one side that leave too narrow a strip of mask between
 them. With [parallel run limits](pcb/board-rules.md#parallel-runs), it reports nets that run side
-by side, closer than a gap, for too long. Courtyards on the same side are
+by side, closer than a gap, for too long. With [decoupling ties](pcb/decoupling.md), it reports
+capacitors too far from the supply pins they serve. Courtyards on the same side are
 compared by their actual rectangle and closed-polyline shapes after rotation and flip,
 so empty space between separate courtyard elements or inside a concave outline is free.
 Courtyards that only touch at an edge or corner pass; overlap and containment are
@@ -1424,7 +1425,8 @@ check the design. **Generate fabrication drawing** in the same form saves a PDF 
 outline, the [drill table and the stackup](manufacturing/fabrication-drawing.md) for the
 fabricator. **Generate assembly drawing** saves the board's
 [assembly drawing](manufacturing/assembly-drawings.md#in-the-editor) PDF, with notes from the
-chosen User layer.
+chosen User layer. **Export DXF** beside Output Setup saves chosen layers and the
+holes as a [DXF drawing](manufacturing/dxf-export.md) for mechanical CAD.
 
 Choose **Manufacturing** from the workspace picker, or from **Manufacture →
 Fabrication** in PCB Layout. In Manufacturing, **Open ZIP** opens a PCBcraft
