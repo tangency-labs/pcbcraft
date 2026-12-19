@@ -1127,10 +1127,14 @@ the same split codec. When desktop **Recovery snapshots** is enabled, opening
 or editing a board whose encoded state selects format 96 can record a format-96
 snapshot or edit before the first Save. Restarting in an older build refuses to
 replay that entry even while the saved project and any backup remain readable.
-A decode refusal leaves the entry intact; choose **Keep for later** and reopen
-it with a format-96-capable build rather than confirming **Discard**, because
-discarding permanently deletes recorded unsaved edits that are not in the
-backup.
+A decode refusal leaves the entry intact. Choose **Keep for later** rather
+than **Discard**: the backup does not include those unsaved edits.
+
+Before opening another project, recover the entry with a build that reads
+format 96 or copy the recovery files to a separate location. **Keep for later**
+does not prevent automatic cleanup. Opening another project with recovery
+enabled can delete an unlocked entry without asking if it is more than 14 days
+old or falls outside the newest 16 entries.
 
 The single-document diagnostic encoder still refuses relations. As with other
 non-teardrop board edits, relation edits are refused while teardrops exist.
