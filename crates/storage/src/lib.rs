@@ -29,6 +29,7 @@ mod model_format_tests;
 #[cfg(test)]
 mod model_storage_tests;
 mod trash;
+pub mod versions;
 
 /// Return the plain `C:\…` spelling of a Windows `\\?\C:\…` path when Windows reads that spelling
 /// as the same path, and `path` unchanged otherwise (#154). `std::fs::canonicalize` produces the
