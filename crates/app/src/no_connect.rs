@@ -456,6 +456,15 @@ impl PcbApp {
                             Row { target: None, label, summary, positions, issue: Some(finding.rule) }
                         }));
                     }
+                    if let Some(check) = ran_report.missing_pull() {
+                        built.extend(check.findings.iter().map(|finding| {
+                            let label = finding.net_name.clone();
+                            let summary =
+                                format!("{label} · {} open-collector/emitter pin(s) without a pull resistor (warning)", finding.total_open_pins);
+                            let positions = finding.open_pins.iter().flat_map(|pin| &pin.appearances).map(Navigation::from).collect();
+                            Row { target: None, label, summary, positions, issue: Some(finding.rule) }
+                        }));
+                    }
                     inspection.cached = Some(CachedRows { report: Arc::clone(ran_report), project: snapshot.clone(), rows: built });
                     #[cfg(test)]
                     {
@@ -504,7 +513,8 @@ impl PcbApp {
                     + ran.bus().map_or(0, |report| report.findings.len().min(BUS_ROWS))
                     + pairing.map_or(0, |report| report.findings.len())
                     + ran.multiply_driven().map_or(0, |report| report.findings.len())
-                    + ran.undriven_input().map_or(0, |report| report.findings.len());
+                    + ran.undriven_input().map_or(0, |report| report.findings.len())
+                    + ran.missing_pull().map_or(0, |report| report.findings.len());
                 ui.label(format!("Showing {shown_markers} marker records and {shown_findings} findings."));
             }
             let count = rows.len();

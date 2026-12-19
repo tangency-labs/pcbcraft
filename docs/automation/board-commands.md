@@ -258,6 +258,17 @@ The rules, in this order, are:
   Each finding lists up to 64 involved `drivers` with sheet positions,
   `total_drivers` and `drivers_truncated`. The report keeps up to 256 findings
   with exact `total_findings` and `total_errors`.
+- `missing_pull`: `result.missing_pull_check` warns once per wired or named net
+  with an `open_collector` or `open_emitter` pin and no pull element. An `output`
+  or `power_out` pin on the net exempts it, since it drives both levels;
+  `tri_state` and `bidirectional` pins do not. A net with a declared supply is
+  held by it. A pull element is a part with exactly two `passive` pins, one on
+  the net and the other on a net with a declared supply. A declared supply is a
+  power symbol's terminal or a `power_out` pin, never a net or label name. Rail
+  polarity is not checked, and passives with more than two pins, such as
+  resistor arrays, are not recognised. Each finding lists up to 64 open pins
+  with sheet positions, `total_open_pins` and `open_pins_truncated`. The report
+  keeps up to 256 findings with exact totals.
 
 Two runs on one revision return identical bytes.
 

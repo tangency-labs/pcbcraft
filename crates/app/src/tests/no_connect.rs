@@ -970,7 +970,7 @@ fn erc_dialog_current_state_lists_the_session_report() {
     let check = report.no_connect().unwrap();
     assert_eq!((check.total_markers, check.total_findings), (1, 3));
     h.get_by_label(&format!(
-        "Revision {revision} · No-connect and unconnected pins · Bus names and entries · Unmatched hierarchical labels · Undriven input nets · Conflicting drivers"
+        "Revision {revision} · No-connect and unconnected pins · Bus names and entries · Unmatched hierarchical labels · Undriven input nets · Conflicting drivers · Missing pull resistors"
     ));
     h.get_by_label("No-connect markers: 1 · Findings: 3");
     assert!(h.query_by_label("No problems found.").is_none());
@@ -1044,6 +1044,12 @@ fn erc_dialog_navigates_to_conflicting_outputs() {
     check_driver_row("output", "2 conflicting drivers (error)");
 }
 
+/// Two wired open-collector outputs with no pull resistor produce a navigable warning.
+#[test]
+fn erc_dialog_navigates_to_open_collectors_without_a_pull() {
+    check_driver_row("open_collector", "2 open-collector/emitter pin(s) without a pull resistor (warning)");
+}
+
 fn check_driver_row(kind: &str, summary: &str) {
     use pcbcraft_engine::{CONNECT_PINS, library::sources};
 
@@ -1078,10 +1084,10 @@ fn check_driver_row(kind: &str, summary: &str) {
     assert_eq!(status, pcbcraft_engine::erc::Status::Current);
     assert_eq!(report.no_connect().unwrap().total_findings, 0);
     assert_eq!(report.total_findings, 1);
-    let name = if kind == "input" {
-        &report.undriven_input().unwrap().findings[0].net_name
-    } else {
-        &report.multiply_driven().unwrap().findings[0].net_name
+    let name = match kind {
+        "input" => &report.undriven_input().unwrap().findings[0].net_name,
+        "open_collector" => &report.missing_pull().unwrap().findings[0].net_name,
+        _ => &report.multiply_driven().unwrap().findings[0].net_name,
     };
     h.get_by_label("No-connect markers: 0 · Findings: 1");
     h.get_by_label(&format!("{name} · {summary}"));

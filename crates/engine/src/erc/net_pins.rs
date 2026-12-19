@@ -2,7 +2,7 @@
 
 use crate::{
     Project, SheetTarget, no_connect,
-    schematic::{ElectricalType, PartInstance},
+    schematic::{ElectricalType, PartInstance, PinDefinition, Terminal},
 };
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -23,7 +23,39 @@ pub(super) struct LogicalPin<'a> {
     pub(super) electrical_type: ElectricalType,
 }
 
-type Order = (u64, usize);
+/// A logical pin's canonical position: its part's ordinal and its index in the part definition.
+pub(super) type Order = (u64, usize);
+
+/// Each definition and placed pin, indexed once, rather than scanning a large part's entire pin
+/// list for every terminal on a high-fan-out net.
+pub(super) struct PinIndex<'a> {
+    pins: BTreeMap<(u64, &'a str), (&'a PartInstance, usize, &'a PinDefinition)>,
+    owners: BTreeMap<u64, u64>,
+}
+
+impl<'a> PinIndex<'a> {
+    pub(super) fn new(project: &'a Project) -> Self {
+        let mut pins = BTreeMap::new();
+        for part in project.components() {
+            for (index, pin) in part.definition.pins().iter().enumerate() {
+                pins.insert((part.ordinal, pin.number.as_str()), (part, index, pin));
+            }
+        }
+        let owners = project.all_symbols().map(|symbol| (symbol.ordinal, symbol.component)).collect();
+        Self { pins, owners }
+    }
+
+    /// The part, logical pin index and pin definition behind one placed terminal.
+    pub(super) fn logical(&self, terminal: &'a Terminal) -> Option<(&'a PartInstance, usize, &'a PinDefinition)> {
+        let &component = self.owners.get(&terminal.symbol)?;
+        self.pins.get(&(component, terminal.number())).copied()
+    }
+
+    /// The logical pin index of one of a part's terminal numbers.
+    fn index(&self, component: u64, number: &str) -> Option<usize> {
+        self.pins.get(&(component, number)).map(|&(_, index, _)| index)
+    }
+}
 
 pub(super) struct Net {
     pub key: String,
@@ -56,15 +88,7 @@ pub(super) fn findings<C, F>(
         NetScope::WiredOrNamed => Some(project.wired_nets(electrical)),
     };
     let net_ids = project.persistent_net_ids().unwrap_or_else(|_| vec![None; electrical.nets.len()]);
-    // Index each definition and placed pin once, rather than scanning a large part's
-    // entire pin list for every terminal on a high-fan-out net.
-    let mut pins = BTreeMap::new();
-    for part in project.components() {
-        for (index, pin) in part.definition.pins().iter().enumerate() {
-            pins.insert((part.ordinal, pin.number.as_str()), (part, index, pin));
-        }
-    }
-    let owners: BTreeMap<_, _> = project.all_symbols().map(|symbol| (symbol.ordinal, symbol.component)).collect();
+    let pins = PinIndex::new(project);
     let mut total_findings = 0;
     let mut ranked = BTreeMap::new();
     for (index, terminals) in electrical.nets.iter().enumerate() {
@@ -74,8 +98,7 @@ pub(super) fn findings<C, F>(
         }
         let mut logical_pins: BTreeMap<(u64, usize), LogicalPin<'_>> = BTreeMap::new();
         for terminal in terminals {
-            let Some(&component) = owners.get(&terminal.symbol) else { continue };
-            let Some(&(part, pin_index, pin)) = pins.get(&(component, terminal.number())) else { continue };
+            let Some((part, pin_index, pin)) = pins.logical(terminal) else { continue };
             logical_pins.entry((part.ordinal, pin_index)).or_insert_with(|| LogicalPin {
                 part,
                 pin_number: &pin.number,
@@ -117,7 +140,7 @@ pub(super) fn findings<C, F>(
         let Some(view) = project.for_sheet(sheet.target) else { continue };
         for symbol in view.symbols() {
             for (pin, at) in symbol.unit_definition().pins().iter().zip(symbol.pins()) {
-                let Some(&(_, index, _)) = pins.get(&(symbol.component, pin.number.as_str())) else { continue };
+                let Some(index) = pins.index(symbol.component, &pin.number) else { continue };
                 let Some(items) = locations.get_mut(&(symbol.component, index)) else { continue };
                 let appearance = no_connect::Appearance { sheet: sheet.target, symbol: symbol.id(), at };
                 items.push((sheet.target, symbol.ordinal, appearance));
