@@ -38,21 +38,34 @@ Library supports the normal split, open-beside, detach, dock and window paths,
 including beside a Symbol Editor. Like definition editor panes, Library panes
 are runtime workspaces excluded from saved project arrangements.
 
-**Add library** offers a library folder, a `pcbcraft-library-bundle/1` bundle or, on desktop, **Connect Git…**.
+**Add library** opens a native library folder or a `pcbcraft-library-bundle/1` bundle.
+On desktop, **Add connection +** beside **Add library** opens a provider choice
+(currently **Git** only) and walks through the shared connection setup flow:
+choose provider, enter provider fields, test and preview before saving, then
+**Save** or **Cancel**.
 
-For Git, enter a credential-free HTTPS repository URL or absolute repository path,
+To connect a Git library, go to **Parts Library → Add connection + → Git** and
+enter a credential-free HTTPS repository URL or absolute repository path,
 `refs/heads/main` or `refs/tags/release` (substitute your branch or tag), and the
 optional subfolder containing `library.json`. Private repositories need no release
 or index. Install Git and configure authentication in your environment first;
 terminal prompts are disabled. Git URL rewrites are refused; use the destination
-address directly. HTTPS certificate verification is required. The origin, including a local path if you choose one,
-will be visible in shared project provenance. Never put secrets in the address.
+address directly. HTTPS certificate verification is required. **Test & preview**
+resolves the selection to an immutable commit, validates the library against the
+current catalog and shows the library name, origin, resolved revision, any errors
+and which origin details travel with a shared project (including a local path if
+you choose one) before you **Save**. Validation errors keep your entries so you
+can edit them, and **Cancel** leaves existing sources unchanged. Never put secrets
+in the address.
 
 The Library workspace and Parts Catalog read the same verified native records.
-On placement, the project records each definition's origin, exact commit, folder,
-file and fingerprints. **Refresh** fetches a new offer, not a project edit. Review
-project updates separately. The last snapshot reopens from the personal OS cache
-without contacting the remote. Cached sources that do not load on their own are
+After saving, selecting the Git connection in **Parts Library** shows its origin,
+current resolved revision and offline availability, with **Refresh** and
+**Disconnect** actions in the Sources ribbon. On placement, the project records
+each definition's origin, exact commit, folder, file and fingerprints. **Refresh**
+fetches a new offer, not a project edit. Review project updates separately. The
+last snapshot reopens from the personal OS cache without contacting the remote.
+Cached sources that do not load on their own are
 first tried together, without any that would break a part that already resolves.
 Sources that fail beside the others are taken out together with every source that
 disputes one of them, and the rest is tried once more, so neither of two disputing
@@ -63,11 +76,12 @@ its dependents load. Sources that need each other stay unavailable while another
 cached source fails only because a third one failed; remove or refresh the failing
 source. A source that stays unavailable keeps its cache and shows why. A conflict names the
 record. It also names the other source when the restore can tell which one holds it,
-but not when the source would break a record that already resolves. Refresh or remove it, or remove the source that disputes it. Each registration remembers up to 8,192 distinct
+but not when the source would break a record that already resolves. Refresh or disconnect it, or remove the source that disputes it. Each registration remembers up to 8,192 distinct
 revision fingerprints, including records omitted by later commits. A full history
 refuses new revisions rather than forgetting old ones. A moved tag, unverifiable branch advance, changed
 revision, local cache edit or failed fetch does not replace a working library.
-**Remove** unregisters it without modifying a checkout. Only native JSON records
+**Disconnect** unregisters it without modifying a checkout or previously placed
+project items. Only native JSON records
 are fetched into the snapshot, not external model or image payloads.
 Before a fetch, cleanup can reclaim unused snapshots. It keeps the registrations
 read at startup and any submitted for saving during this session. If desktop
