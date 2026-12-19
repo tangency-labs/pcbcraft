@@ -523,6 +523,50 @@
           "item": {
             "type": "object"
           },
+          "paste": {
+            "additionalProperties": false,
+            "properties": {
+              "area_ratio_min_milli": {
+                "maximum": 10000,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "coverage_max_ppm": {
+                "maximum": 10000000,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "coverage_min_ppm": {
+                "maximum": 9999999,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "exposed_pads": {
+                "additionalProperties": {
+                  "items": {
+                    "maxLength": 64,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "maxItems": 64,
+                  "type": "array"
+                },
+                "maxProperties": 256,
+                "propertyNames": {
+                  "maxLength": 129,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              "stencil_thickness_nm": {
+                "maximum": 1000000,
+                "minimum": 10000,
+                "type": "integer"
+              }
+            },
+            "type": "object"
+          },
           "record": {
             "type": "object"
           },
@@ -570,6 +614,22 @@
                 "enum": [
                   "error",
                   "warning"
+                ],
+                "type": "string"
+              },
+              "paste.pad.coverage": {
+                "enum": [
+                  "error",
+                  "warning",
+                  "info"
+                ],
+                "type": "string"
+              },
+              "paste.window.area_ratio": {
+                "enum": [
+                  "error",
+                  "warning",
+                  "info"
                 ],
                 "type": "string"
               },

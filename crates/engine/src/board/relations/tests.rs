@@ -1917,6 +1917,10 @@ fn a_eco_compat_exact_base_command_contracts() {
                 assert!(severity.remove("symbol.contact.mixed").is_some());
                 // The optional missing-courtyard warning adds one more override the same way.
                 assert!(severity.remove("footprint.courtyard.missing").is_some());
+                // The optional paste coverage and window area-ratio warnings add two overrides and the `paste` options object.
+                assert!(severity.remove("paste.pad.coverage").is_some());
+                assert!(severity.remove("paste.window.area_ratio").is_some());
+                assert!(props.remove("paste").is_some());
             }
             update::PREVIEW_UPDATE => {
                 assert!(props.remove("remap_choices").is_some());

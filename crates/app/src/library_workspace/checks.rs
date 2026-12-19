@@ -162,9 +162,9 @@ fn omitted_notice(listed: usize, omitted: u64) -> Option<String> {
     })
 }
 
-/// Format the rule, revision-qualified subject and measured/allowed count outside the render loop.
-/// The subject is a footprint pad, a package's pad or terminal, or a symbol contact with the
-/// number, name (when it has one) and electrical type of every terminal it joins.
+/// Format the rule, revision-qualified subject and measured/allowed quantity outside the render
+/// loop. The subject is a footprint, pad, paste window, package pad or terminal, or symbol
+/// contact with the number, name (when it has one) and electrical type of every terminal it joins.
 fn finding_text(finding: &Value) -> String {
     let subject = &finding["subject"];
     let identity = |label: &str| {
@@ -173,7 +173,11 @@ fn finding_text(finding: &Value) -> String {
     };
     let text = |field| subject[field].as_str().unwrap_or_default();
     let target = if subject["footprint"].is_object() {
-        subject["number"].as_str().map_or_else(|| identity("footprint"), |number| format!("{} · pad {number}", identity("footprint")))
+        match (subject["number"].as_str(), subject["window"].as_u64()) {
+            (Some(number), Some(window)) => format!("{} · pad {number} · window {window}", identity("footprint")),
+            (Some(number), None) => format!("{} · pad {number}", identity("footprint")),
+            (None, _) => identity("footprint"),
+        }
     } else if subject["symbol"].is_object() {
         let terminals: Vec<_> = subject["terminals"]
             .as_array()
@@ -193,15 +197,21 @@ fn finding_text(finding: &Value) -> String {
         let pad_or_terminal = subject["terminal"].as_str().map_or_else(|| format!("pad {}", text("number")), |n| format!("terminal {n}"));
         format!("{} · {} · {}", identity("part"), text("package"), pad_or_terminal)
     };
-    format!(
-        "{} · {}: {} (count {}, {} {})",
-        finding["severity"].as_str().unwrap_or_default(),
-        finding["rule"].as_str().unwrap_or_default(),
-        target,
-        finding["measured"]["value"],
-        finding["limit"]["comparator"].as_str().unwrap_or_default(),
-        finding["limit"]["value"],
-    )
+    let comparator = finding["limit"]["comparator"].as_str().unwrap_or_default();
+    let measurement = match finding["measured"]["unit"].as_str() {
+        Some("ppm") => {
+            let measured = finding["measured"]["value"].as_i64().unwrap_or(0) as f64 / 10_000.0;
+            let limit = finding["limit"]["value"].as_i64().unwrap_or(0) as f64 / 10_000.0;
+            format!("{measured:.1}%, {comparator} {limit:.1}%")
+        }
+        Some("milli") => {
+            let measured = finding["measured"]["value"].as_i64().unwrap_or(0) as f64 / 1_000.0;
+            let limit = finding["limit"]["value"].as_i64().unwrap_or(0) as f64 / 1_000.0;
+            format!("ratio {measured:.2}, {comparator} {limit:.2}")
+        }
+        _ => format!("count {}, {comparator} {}", finding["measured"]["value"], finding["limit"]["value"]),
+    };
+    format!("{} · {}: {} ({measurement})", finding["severity"].as_str().unwrap_or_default(), finding["rule"].as_str().unwrap_or_default(), target,)
 }
 
 #[cfg(test)]
@@ -410,5 +420,43 @@ mod tests {
             "limit": {"value": 1, "unit": "count", "comparator": "min"}
         });
         assert_eq!(finding_text(&finding), "warning · footprint.courtyard.missing: acme/r0603 r1 (count 0, min 1)");
+    }
+
+    /// Paste coverage (`ppm`) and window area-ratio (`milli`) findings format with percent and
+    /// decimal ratio units and name the pad and 1-based window index.
+    #[test]
+    fn finding_text_formats_paste_coverage_and_window_area_ratio() {
+        use serde_json::json;
+
+        let coverage = json!({
+            "rule": "paste.pad.coverage",
+            "severity": "warning",
+            "subject": {
+                "kind": "pad",
+                "footprint": {"library": "acme", "id": "qfn16-ep", "revision": 1},
+                "number": "EP",
+                "source": {"kind": "document", "path": "footprints/qfn16-ep.json"}
+            },
+            "occurrences": [{"index": 16, "ordinal": 1}],
+            "measured": {"value": 1_000_000, "unit": "ppm"},
+            "limit": {"value": 800_000, "unit": "ppm", "comparator": "max"}
+        });
+        assert_eq!(finding_text(&coverage), "warning · paste.pad.coverage: acme/qfn16-ep r1 · pad EP (100.0%, max 80.0%)");
+
+        let area_ratio = json!({
+            "rule": "paste.window.area_ratio",
+            "severity": "warning",
+            "subject": {
+                "kind": "paste_window",
+                "footprint": {"library": "acme", "id": "qfn16-ep", "revision": 1},
+                "number": "EP",
+                "window": 3,
+                "source": {"kind": "document", "path": "footprints/qfn16-ep.json"}
+            },
+            "occurrences": [{"index": 16, "ordinal": 1}],
+            "measured": {"value": 416, "unit": "milli"},
+            "limit": {"value": 660, "unit": "milli", "comparator": "min"}
+        });
+        assert_eq!(finding_text(&area_ratio), "warning · paste.window.area_ratio: acme/qfn16-ep r1 · pad EP · window 3 (ratio 0.42, min 0.66)");
     }
 }

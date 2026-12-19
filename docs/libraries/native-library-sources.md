@@ -620,17 +620,21 @@ findings are listed.
 
 The result has `capture_digest`, the SHA-256 of the canonical capture, the
 `stage` that ran, `findings`, `counts` of findings per severity (`error`,
-`warning`, `info`), `blocks_publish`, `truncated`, `omitted` and `totals`, the
-number of findings of each rule that ran. A report with no findings, listed or
-omitted, is clean. Findings are sorted by rule and exact
-identity, independent of document or authored order. Each finding has `rule`, its `severity` in this run, a
-`subject` (`kind` is `footprint`, `pad`, `terminal`, `package_pad` or `contact`, with its exact
-footprint, part or symbol reference and a `source` whose `kind` is `document` with its
-`path`, `draft` or `catalog`; a `contact` also has the symbol `unit`, the shared
-position `at_nm` and the `terminals` there, each with its pin number `terminal`, its
-`name` (or null) and its `electrical_type`),
+`warning`, `info`), `blocks_publish`, `truncated`, `omitted`, `totals` (the
+number of findings of each rule that ran), and when paste rules run, any
+default `assumptions` and `exposed_pad_basis` (`"largest_pad_heuristic"` or
+`"explicit"`). A report with no findings, listed or omitted, is clean. Findings
+are sorted by rule and exact identity, independent of document or authored order.
+Each finding has `rule`, its `severity` in this run, a `subject` (`kind` is
+`footprint`, `pad`, `paste_window`, `terminal`, `package_pad` or `contact`, with
+its exact footprint, part or symbol reference and a `source` whose `kind` is
+`document` with its `path`, `draft` or `catalog`; a `paste_window` also has the
+pad `number` and 1-based `window` index; a `contact` also has the symbol `unit`,
+the shared position `at_nm` and the `terminals` there, each with its pin number
+`terminal`, its `name` (or null) and its `electrical_type`),
 the authored pad `occurrences` it involves (`index` and 1-based `ordinal`), the
-`measured` count, the `limit` and its `basis` in these documents.
+`measured` quantity (`count`, `ppm` or `milli`), the `limit` and its `basis`
+(`project_rule` or `standard`).
 
 | Rule | Reports |
 | --- | --- |
@@ -641,21 +645,32 @@ the authored pad `occurrences` it involves (`index` and 1-based `ordinal`), the
 | `package.pad.repeated` | A package assigns the same pad number more than once. |
 | `symbol.contact.mixed` | Terminals share one pin position in a unit of a transported symbol (`pcbcraft-symbol/7` and later) but do not belong together: they have different names or different electrical types, for example a `power_out` with a `power_in`. The measured count is the number of groups the contact joins. Terminals with the same name and electrical type form one group and stay silent whatever their pin numbers, such as GND pins 1, 2 and 3; unnamed terminals of one type form one group of their own. |
 | `footprint.courtyard.missing` | A footprint with `courtyard_required: true` and at least one pad draws no courtyard outline. |
+| `paste.pad.coverage` | An exposed component-side pad's total paste coverage is outside the configured band (project default 50–80%, `500_000`–`800_000` ppm; raw unclipped coverage). Through-hole and `all_copper` pads are skipped. |
+| `paste.window.area_ratio` | A split paste window (`pad_stack.mounting_paste_openings`) has a stencil aperture area ratio below the configured minimum (default 0.66 = `660` milli per IPC-7525 §3.2.1.1, p. 9, using an assumed typical 0.12 mm = `120_000` nm stencil thickness). |
 
 Every rule has a severity (`error`, `warning` or `info`), the stages it runs at
 (`edit`, `publish` and `place`) and whether it is required. Every rule runs at
 every stage. The five footprint and package rules are required errors.
 `symbol.contact.mixed` is an optional warning, because such a symbol loads and
 publishes; symbols resolved only from the loaded catalog are not checked for it.
-`footprint.courtyard.missing` is also an optional warning. The optional `stage` parameter
+`footprint.courtyard.missing`, `paste.pad.coverage` and `paste.window.area_ratio`
+are also optional warnings. The optional `stage` parameter
 (default `edit`) runs only the rules for that stage. `blocks_publish` is true
 when a finding is an error from a rule that also runs at `publish`.
+
+The optional `paste` parameter tunes `paste.pad.coverage` and
+`paste.window.area_ratio` for one run without changing the capture digest:
+`coverage_min_ppm` (default `500_000`), `coverage_max_ppm` (default `800_000`),
+`stencil_thickness_nm` (default `120_000`, 10 µm–1 mm), `area_ratio_min_milli`
+(default `660`), and `exposed_pads` (optional map from footprint ID or
+`library/id` to pad numbers, overriding the largest-pad heuristic; unknown
+footprints or pads return `invalid_params`).
 
 The optional `severity` parameter maps rule IDs to a severity for this run, for
 example `{"package.pad.repeated": "warning"}`. Discovery lists each registered
 rule and its allowed override values. An unknown rule or `info` for a required
 rule returns `invalid_params`. The five required rules accept `error` or
-`warning`; `symbol.contact.mixed` and `footprint.courtyard.missing` also accept `info`. Overrides change only the report, never the capture digest,
+`warning`; `symbol.contact.mixed`, `footprint.courtyard.missing`, `paste.pad.coverage` and `paste.window.area_ratio` also accept `info`. Overrides change only the report, never the capture digest,
 loading or publication. An override applies to every finding of the rule in that run;
 a single intentional contact cannot be acknowledged on its own yet. Rules are registered by ID; user-written rules are not
 supported yet.

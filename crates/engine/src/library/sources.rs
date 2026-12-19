@@ -547,6 +547,12 @@ pub(crate) const COMMANDS: [Command; 25] = [
                 required: false,
                 kind: ParamKind::CheckSeverities,
             },
+            Param {
+                name: "paste",
+                summary: "Paste coverage band (ppm), stencil thickness (nm), minimum area ratio (milli) and optional explicit exposed pads",
+                required: false,
+                kind: ParamKind::CheckPaste,
+            },
         ],
     },
     Command {

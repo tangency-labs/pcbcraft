@@ -1176,7 +1176,9 @@ fn aggregate_report_lists_a_prefix_and_counts_the_rest() -> Result<(), Box<dyn s
             "package.pad.not_in_footprint": 0,
             "package.pad.repeated": 0,
             "symbol.contact.mixed": 0,
-            "footprint.courtyard.missing": 0
+            "footprint.courtyard.missing": 0,
+            "paste.pad.coverage": 0,
+            "paste.window.area_ratio": 0
         })
     );
     assert!(serde_json::to_vec(&two)?.len() <= limit);
@@ -1648,6 +1650,60 @@ fn check_place_stage_and_info_findings() {
         let value = serde_json::to_value(&report).unwrap();
         assert_eq!(value["findings"][0]["severity"], "info");
         assert_eq!(value["counts"], json!({"error":0,"warning":0,"info":1}));
+    }
+}
+
+#[test]
+fn paste_coverage_and_window_ratio_use_resolved_openings() {
+    let mut fixture = fixture();
+    let mut doc: Value = serde_json::from_str(&fixture.documents[&fixture.footprint_path]).unwrap();
+    doc["format"] = json!(CURRENT_FORMAT);
+    doc["pads"] = json!([{
+        "number":"EP", "center":{"x_nm":0,"y_nm":0}, "width_nm":2_000_000,"height_nm":2_000_000,
+        "shape":"rectangle", "rotation":0, "copper":"component_side"
+    }]);
+    let run = |fixture: &mut Fixture, doc: &Value, paste: Value| {
+        let docs = edited(fixture, |_| doc.to_string());
+        fixture.session.execute(CHECK, &json!({"documents":docs,"paste":paste})).unwrap()
+    };
+    let full = run(&mut fixture, &doc, json!({}));
+    assert_eq!(full["findings"].as_array().unwrap().len(), 1);
+    assert_eq!(full["exposed_pad_basis"], "largest_pad_heuristic");
+    let finding = &full["findings"][0];
+    assert_eq!(finding["rule"], "paste.pad.coverage");
+    assert_eq!(finding["subject"]["number"], "EP");
+    assert_eq!(finding["measured"], json!({"value":1_000_000,"unit":"ppm"}));
+    assert_eq!(finding["limit"], json!({"value":800_000,"unit":"ppm","comparator":"max"}));
+    let custom = run(&mut fixture, &doc, json!({"coverage_max_ppm":1_000_000}));
+    assert_eq!(custom["findings"], json!([]));
+    assert_eq!(full["capture_digest"], custom["capture_digest"]);
+    doc["process"] = json!({"paste_margin_nm":-200_000});
+    assert_eq!(run(&mut fixture, &doc, json!({}))["findings"], json!([])); // 64%
+    doc["pads"][0]["process"] = json!({"paste_margin_nm":100_000});
+    assert_eq!(run(&mut fixture, &doc, json!({}))["findings"][0]["measured"]["value"], 1_210_000);
+    doc["pads"][0]["pad_stack"] = json!({"mounting_paste":{"kind":"omitted"}});
+    let empty = run(&mut fixture, &doc, json!({}));
+    assert_eq!(empty["findings"][0]["measured"]["value"], 0);
+    assert_eq!(empty["findings"][0]["limit"], json!({"value":500_000,"unit":"ppm","comparator":"min"}));
+    let window = |x, w, h| json!({"geometry":{"shape":"rectangle","width_nm":w,"height_nm":h,"rotation":0},"offset":{"x_nm":x,"y_nm":0}});
+    doc["pads"][0]["pad_stack"] = json!({"mounting_paste_openings":[window(-500_000,800_000,1_625_000),window(500_000,800_000,1_625_000)]});
+    assert_eq!(run(&mut fixture, &doc, json!({}))["findings"], json!([])); // 65%
+    doc["pads"][0]["pad_stack"]["mounting_paste_openings"][1] = window(500_000,200_000,200_000);
+    let split = run(&mut fixture, &doc, json!({"exposed_pads":{}}));
+    assert_eq!(split["exposed_pad_basis"], "explicit");
+    assert_eq!(split["findings"].as_array().unwrap().len(), 1);
+    let ratio = &split["findings"][0];
+    assert_eq!(ratio["rule"], "paste.window.area_ratio");
+    assert_eq!(ratio["subject"]["window"], 2);
+    assert_eq!(ratio["measured"], json!({"value":416,"unit":"milli"}));
+    assert_eq!(ratio["limit"], json!({"value":660,"unit":"milli","comparator":"min"}));
+    assert_eq!(ratio["basis"]["doc"], "IPC-7525");
+    assert_eq!(run(&mut fixture, &doc, json!({"exposed_pads":{},"stencil_thickness_nm":75_000}))["findings"], json!([]));
+    let id = fixture.footprint.id.clone();
+    let both = run(&mut fixture, &doc, json!({"exposed_pads":{(id):["EP"]}}));
+    assert_eq!(both["counts"]["warning"], 2);
+    for invalid in [json!({"exposed_pads":{"missing":["EP"]}}), json!({"stencil_thickness_nm":0}), json!({"coverage_min_ppm":800_000})] {
+        assert!(matches!(fixture.session.execute(CHECK, &json!({"documents":fixture.documents,"paste":invalid})), Err(CommandError::InvalidParams(_))));
     }
 }
 

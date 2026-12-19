@@ -638,6 +638,32 @@ the fields. Drafts without either keep `pcbcraft-library-item/1`, `/3`, `/4`,
 `/9`, `/10` or `/11` and their bytes, and removing the last band and the flag
 returns a draft to that format.
 
+### Paste coverage
+
+`library.check` checks thermal-pad paste coverage and split paste-window
+stencil release using exact copper and aperture areas (never bounding-box
+approximations) in fixed-point arithmetic:
+
+- **Exposed-pad coverage (`paste.pad.coverage`):** By default, the checker
+  flags an exposed pad when its total mounting-side paste coverage falls
+  outside **50% to 80%** (`500_000` to `800_000` ppm). That band is a project
+  default, not a published standard value. Coverage is reported raw without
+  capping at 100%, and through-hole or `all_copper` pads (which receive no
+  default paste) are skipped. When `paste.exposed_pads` is omitted, the
+  checker identifies a footprint's exposed pad with a largest-pad heuristic
+  (the single largest component-side pad with copper area at least `1 mm²` and
+  at least twice the next largest pad) and records `exposed_pad_basis` as
+  `"largest_pad_heuristic"` (or `"explicit"` when supplied).
+- **Split paste-window area ratio (`paste.window.area_ratio`):** For each
+  explicit paste window in `pad_stack.mounting_paste_openings`, the checker
+  computes the stencil aperture area ratio `area / (perimeter × thickness)`
+  (rounded down in thousandths, `milli`) and flags windows below **0.66**
+  (`660` milli), following the general stencil design guideline of greater
+  than 0.66 for area ratio in IPC-7525 §3.2.1.1 (p. 9; thermal-pad stencil
+  context in IPC-7093 §7.2.4.2, p. 76). The default stencil thickness of
+  **0.12 mm** (`120_000` nm) is an assumed typical value, not a standard, and
+  can be overridden via `paste.stencil_thickness_nm`.
+
 The board-local appearance fields above extend the first format-15 implementation
 before its release. Later changes to the released board contract require their
 own version and compatibility review.
