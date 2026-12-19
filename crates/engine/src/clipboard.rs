@@ -224,6 +224,8 @@ impl Fragment {
         fragment.rating_rules = Arc::default();
         fragment.erc_waivers = Arc::default();
         fragment.simulation_setups = Arc::default();
+        fragment.review_comments = Arc::default();
+        fragment.owns_comments = false;
         fragment.page_reference_settings = None;
         fragment.sheets = Arc::new(sheets);
         fragment.sheet_index = 0;
