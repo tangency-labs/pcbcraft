@@ -485,3 +485,210 @@ fn shared_bend_borrows_from_both_fans() {
         }
     }
 }
+
+/// The board net membership of the pad at `address`.
+fn membership(s: &Session, address: &Value) -> usize {
+    let footprint = view(s).footprints().find(|footprint| footprint.id == address["footprint"]).unwrap();
+    footprint.pads.into_iter().find(|pad| pad.number == address["pad"]).and_then(|pad| pad.net_membership).unwrap()
+}
+
+/// Save the nets of two rows as the differential pair `name`.
+fn save_pair(f: &mut Fixture, name: &str, rows: [usize; 2]) -> Uuid {
+    use crate::nets::{ClassTarget, State};
+    let nets = rows.map(|row| {
+        let anchor = json!({"symbol":f.s.project().unwrap().symbols[row].id(),"terminal":"2"});
+        apply(&mut f.s, crate::nets::PROMOTE, json!({"anchor":anchor}));
+        let wanted = membership(&f.s, &f.starts[row]);
+        let (project, board) = (f.s.project().unwrap(), view(&f.s));
+        let on_row = |net: Uuid| {
+            let target = ClassTarget::Persistent { project: project.id, scope: project.net_scope(), net };
+            matches!(crate::board::power::resolve_net_membership(project, board, &target), Ok((found, _)) if found == wanted)
+        };
+        project.net_registry.records.iter().find(|record| matches!(record.state, State::Active {}) && on_row(record.id)).unwrap().id
+    });
+    let pair = crate::nets::new_pair_id().unwrap();
+    apply(&mut f.s, crate::nets::CREATE_PAIR, json!({"pair":pair,"name":name,"positive":nets[0],"negative":nets[1]}));
+    pair
+}
+
+/// The edge-to-edge gaps between neighbouring lanes, left to right, on each of the last `segments`
+/// segments of a route without ends.
+fn run_gaps(reply: &Value, segments: usize) -> Vec<Vec<f64>> {
+    let mut nets: Vec<&Value> = reply["route_bundle"]["nets"].as_array().unwrap().iter().collect();
+    nets.sort_by_key(|net| net["lane"].as_u64().unwrap());
+    let run = |net: &Value| {
+        let points: Vec<Point> = serde_json::from_value(net["points"].clone()).unwrap();
+        assert!(points.len() > segments, "{net}");
+        let half = net["width_nm"].as_f64().unwrap() / 2.;
+        points[points.len() - segments - 1..].windows(2).map(|leg| PadContour::capsule(leg[0], leg[1], half)).collect::<Vec<_>>()
+    };
+    let runs: Vec<_> = nets.into_iter().map(run).collect();
+    runs.windows(2).map(|pair| pair[0].iter().zip(&pair[1]).map(|(a, b)| a.gap(b)).collect()).collect()
+}
+
+/// No clearance, short or unconnected violation between the tracks of a route.
+fn assert_clean(s: &Session) {
+    let report = view(s).check_design(Rules::default());
+    for kind in [Kind::Clearance, Kind::Short] {
+        assert_eq!(report.counts.get(&kind).copied().unwrap_or(0), 0, "{kind:?}");
+    }
+}
+
+/// Two pairs in one bundle keep their own gap and lie farther from each other, on straight runs and
+/// after a 45° bend. The report names the pairs and their lanes.
+#[test]
+fn pairs_keep_their_gap_while_the_bundle_spreads() {
+    let mut f = fixture(4, 1_200_000, p(40 * MM, 5 * MM));
+    let pairs = [save_pair(&mut f, "TX", [0, 1]), save_pair(&mut f, "RX", [3, 2])];
+    // The bends go right by 45° and back.
+    let mut params = request(&f, &[p(10 * MM, 6_800_000), p(16 * MM, 6_800_000), p(22 * MM, 12_800_000), p(28 * MM, 12_800_000)]);
+    (params["gap_nm"], params["pair_gap_nm"]) = (json!(600_000), json!(200_000));
+    let reply = route(&mut f.s, params).unwrap();
+    for (gaps, asked) in run_gaps(&reply, 3).iter().zip([200_000., 600_000., 200_000.]) {
+        assert!(gaps.iter().all(|gap| (asked - 0.1..asked + 4.).contains(gap)), "{asked}: {gaps:?}");
+    }
+    let report = &reply["route_bundle"];
+    assert_eq!((&report["gap_nm"], &report["pair_gap_nm"]), (&json!(600_000), &json!(200_000)));
+    let row =
+        |pair: Uuid, name: &str, positive: usize, negative: usize| json!({"pair":pair,"name":name,"positive_lane":positive,"negative_lane":negative});
+    let coupled = report["coupled_pairs"].as_array().unwrap();
+    assert_eq!(coupled.len(), 2);
+    assert!(coupled.contains(&row(pairs[0], "TX", 0, 1)) && coupled.contains(&row(pairs[1], "RX", 3, 2)), "{coupled:?}");
+    // The bundle of 1.6 mm, centre to centre, is centred on the centerline.
+    let end = |index: usize| serde_json::from_value::<Vec<Point>>(report["nets"][index]["points"].clone()).unwrap().last().unwrap().y_nm;
+    assert!((end(0) - 12_000_000).abs() <= 4 && (end(3) - 13_600_000).abs() <= 4, "{} {}", end(0), end(3));
+    assert_clean(&f.s);
+}
+
+/// Rounded bends keep both gaps: neighbours turn about one centre, and each gap holds through the
+/// arcs, also with a pair gap at the clearance.
+#[test]
+fn rounded_bends_keep_both_gaps() {
+    let mut f = fixture(4, 1_200_000, p(40 * MM, 5 * MM));
+    save_pair(&mut f, "TX", [0, 1]);
+    save_pair(&mut f, "RX", [2, 3]);
+    let mut params = request(&f, &[p(10 * MM, 6_800_000), p(18 * MM, 6_800_000), p(18 * MM, 20 * MM)]);
+    (params["gap_nm"], params["pair_gap_nm"], params["corner_radius_nm"]) = (json!(600_000), json!(200_000), json!(MM));
+    let reply = route(&mut f.s, params).unwrap();
+    let nets = reply["route_bundle"]["nets"].as_array().unwrap();
+    // The shared bend is the last arc of every track.
+    let bend = |net: &Value| {
+        let ids: Vec<Uuid> = serde_json::from_value(net["arc_ids"].clone()).unwrap();
+        let board = view(&f.s);
+        let contour =
+            |id: &Uuid| PadContour::from_arc(ArcGeometry::from_track(board.arc_tracks().iter().find(|arc| arc.id == *id).unwrap()).unwrap());
+        let arcs = net["arcs"].as_array().unwrap();
+        let corner: Point = serde_json::from_value(net["points"].as_array().unwrap().iter().rev().nth(1).unwrap().clone()).unwrap();
+        let index = arcs.iter().position(|arc| arc["corner"] == json!(corner)).unwrap();
+        contour(&ids[index])
+    };
+    for ((pair, straight), asked) in nets.windows(2).zip(run_gaps(&reply, 2)).zip([200_000., 600_000., 200_000.]) {
+        let gap = bend(&pair[0]).gap(&bend(&pair[1]));
+        assert!((asked..asked + 14.).contains(&gap), "{asked}: {gap}");
+        assert!(straight.iter().all(|gap| (asked..asked + 14.).contains(gap)), "{asked}: {straight:?}");
+    }
+    assert_clean(&f.s);
+}
+
+/// Single nets beside a pair keep the bundle's gap, also when the request lists them in another order,
+/// and a bundle with ends and a sideways step closes up to the pads again.
+#[test]
+fn a_pair_and_single_nets_share_a_bundle() {
+    let mut f = fixture(4, 1_200_000, p(40 * MM, 8 * MM));
+    save_pair(&mut f, "CLK", [1, 2]);
+    let mut params = request(&f, &[p(10 * MM, 6_800_000), p(14 * MM, 6_800_000), p(30 * MM, 9_800_000), p(35 * MM, 9_800_000)]);
+    (params["gap_nm"], params["pair_gap_nm"]) = (json!(500_000), json!(250_000));
+    params["starts"] = json!([f.starts[2], f.starts[0], f.starts[3], f.starts[1]]);
+    params["sideways_steps"] = json!([{"at":1}]);
+    let reply = route(&mut f.s, params.clone()).unwrap();
+    for (gaps, asked) in run_gaps(&reply, 1).iter().zip([500_000., 250_000., 500_000.]) {
+        assert!(gaps.iter().all(|gap| (asked - 0.1..asked + 4.).contains(gap)), "{asked}: {gaps:?}");
+    }
+    let coupled = &reply["route_bundle"]["coupled_pairs"];
+    assert_eq!((&coupled[0]["positive_lane"], &coupled[0]["negative_lane"]), (&json!(1), &json!(2)));
+    f.s.apply("edit.undo", &Value::Null).unwrap();
+    params["ends"] = json!([f.ends[2], f.ends[0], f.ends[3], f.ends[1]]);
+    route(&mut f.s, params).unwrap();
+    assert_clean(&f.s);
+}
+
+/// A pair whose nets have another one between them cannot keep its gap, and is refused by name. With
+/// only one of its nets in the bundle it is no pair there.
+#[test]
+fn a_pair_must_lie_in_neighbouring_lanes() {
+    let mut f = fixture(3, 1_200_000, p(40 * MM, 5 * MM));
+    save_pair(&mut f, "USB_D", [0, 2]);
+    let line = [p(10 * MM, 6_200_000), p(20 * MM, 6_200_000)];
+    let mut params = request(&f, &line);
+    params["gap_nm"] = json!(300_000);
+    route(&mut f.s, params.clone()).unwrap();
+    f.s.apply("edit.undo", &Value::Null).unwrap();
+    params["pair_gap_nm"] = json!(200_000);
+    let between = view(&f.s).net_membership_name(membership(&f.s, &f.starts[1])).unwrap();
+    let error = refused(&mut f, params.clone());
+    assert!(error.contains("pair USB_D") && error.contains(&format!("{between} lies between")), "{error}");
+    params["starts"] = json!([f.starts[0], f.starts[1]]);
+    let reply = route(&mut f.s, params).unwrap();
+    assert_eq!(reply["route_bundle"]["coupled_pairs"], json!([]));
+    assert!((run_gaps(&reply, 1)[0][0] - 300_000.).abs() < 1., "an ordinary track");
+}
+
+/// Each gap must keep the clearance on its own, and a refusal names the parameter at fault.
+#[test]
+fn each_gap_is_held_to_the_clearance() {
+    let mut f = fixture(3, 1_200_000, p(40 * MM, 5 * MM));
+    save_pair(&mut f, "USB_D", [0, 1]);
+    let line = [p(10 * MM, 6_200_000), p(20 * MM, 6_200_000)];
+    let with = |f: &Fixture, gap_nm: i64, pair_gap_nm: i64| {
+        let mut params = request(f, &line);
+        (params["gap_nm"], params["pair_gap_nm"]) = (json!(gap_nm), json!(pair_gap_nm));
+        params
+    };
+    for radius_nm in [None, Some(MM)] {
+        let mut params = with(&f, 300_000, 199_999);
+        if let Some(radius_nm) = radius_nm {
+            params["corner_radius_nm"] = json!(radius_nm);
+        }
+        let error = refused(&mut f, params);
+        assert!(error.contains("pair_gap_nm 199999 is below the 200000 nm clearance between"), "{error}");
+    }
+    let params = with(&f, 150_000, 300_000);
+    let error = refused(&mut f, params);
+    assert!(error.contains("gap_nm 150000 is below the 200000 nm clearance") && !error.contains("pair_gap_nm"), "{error}");
+    for gap_nm in [0, -1] {
+        let params = with(&f, 300_000, gap_nm);
+        let error = refused(&mut f, params);
+        assert!(error.contains("pair_gap_nm") && error.contains("above"), "{error}");
+    }
+}
+
+/// Saving a pair changes nothing for a request without `pair_gap_nm`, and the same gap for both lays
+/// the tracks where one gap does.
+#[test]
+fn without_a_pair_gap_a_saved_pair_is_routed_as_before() {
+    let mut f = fixture(4, 1_200_000, p(40 * MM, 5 * MM));
+    let mut params = request(&f, &[p(10 * MM, 6_800_000), p(16 * MM, 6_800_000), p(22 * MM, 12_800_000)]);
+    (params["gap_nm"], params["corner_radius_nm"], params["dry_run"]) = (json!(400_000), json!(MM), json!(true));
+    let before = route(&mut f.s, params.clone()).unwrap();
+    save_pair(&mut f, "USB_D", [1, 2]);
+    let after = route(&mut f.s, params.clone()).unwrap();
+    params["pair_gap_nm"] = json!(400_000);
+    let same = route(&mut f.s, params).unwrap();
+    assert_eq!(before["route_bundle"], after["route_bundle"]);
+    assert_eq!((&after["route_bundle"]["pair_gap_nm"], &after["route_bundle"]["coupled_pairs"]), (&Value::Null, &json!([])));
+    assert_eq!(same["route_bundle"]["nets"], before["route_bundle"]["nets"]);
+}
+
+/// The span counts each neighbour's own gap, whatever their order.
+#[test]
+fn the_span_adds_up_the_gaps_of_all_neighbours() {
+    let pair = |members| spacing::Coupled { id: Uuid::nil(), name: "P".into(), members };
+    let spacing = Spacing::with_pairs(600_000, 150_000, vec![pair([0, 1]), pair([3, 2])]);
+    assert_eq!(bundle_span_nm(&[200_000; 5], &spacing.gaps(5), 0), 4 * 200_000 + 2 * 150_000 + 2 * 600_000);
+    assert_eq!(bundle_span_nm(&[200_000; 5], &spacing.gaps(5), MM), 4 * 200_006 + 2 * 150_000 + 2 * 600_000);
+    assert_eq!(spacing.gaps(4), [150_000, 150_000, 600_000]);
+    assert_eq!((spacing.between(2, 3), spacing.between(1, 2)), (150_000, 600_000));
+    assert!(spacing.check_order(&[4, 1, 0, 2, 3]).is_ok());
+    assert_eq!(spacing.check_order(&[0, 1, 3, 4, 2]), Err(Refusal::Parted { members: [3, 2], between: 4 }));
+    assert_eq!(Spacing::uniform(100).gaps(3), [100, 100]);
+}

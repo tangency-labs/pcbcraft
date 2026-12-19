@@ -22007,6 +22007,11 @@
             "format": "uuid",
             "type": "string"
           },
+          "pair_gap_nm": {
+            "maximum": 987300000,
+            "minimum": 1,
+            "type": "integer"
+          },
           "sideways_steps": {
             "items": {
               "additionalProperties": false,

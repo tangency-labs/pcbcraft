@@ -730,7 +730,8 @@ with via barrels and each net's routed length; see
 [Differential pairs](pcb/route-planning.md#differential-pairs).
 
 `pcb.route_bundle` routes 2 to 32 nets side by side along one centerline, `gap_nm`
-apart, in one undo step. `starts` lists a pad, via or track end for each net and
+apart, in one undo step. `pair_gap_nm` gives the two nets of each saved differential pair
+a gap of their own. `starts` lists a pad, via or track end for each net and
 `ends` optionally the matching far ends. Tracks keep the order of their starts; an
 order that would make two nets cross is refused and names them. See
 [Several nets side by side](pcb/route-planning.md#several-nets-side-by-side).

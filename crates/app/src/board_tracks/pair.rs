@@ -739,7 +739,7 @@ fn converges_at_pads(track: &[Point]) -> bool {
 /// The gap a pair starts with where no choice was made: the copper clearance, or
 /// [`FALLBACK_GAP_NM`] where the rules allow zero, a gap `pcb.route_pair` refuses. The clearance
 /// itself, zero included, still sets the halo and the checks.
-fn default_gap(clearance_nm: i64) -> i64 {
+pub(super) fn default_gap(clearance_nm: i64) -> i64 {
     if clearance_nm > 0 { clearance_nm } else { FALLBACK_GAP_NM }
 }
 

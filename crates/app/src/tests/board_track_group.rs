@@ -14,7 +14,12 @@ fn group<'h>(h: &'h Harness<'_, PcbApp>) -> &'h BundleTool {
 
 /// Two parts whose pads share two nets, with the tool armed from its key.
 fn armed<'a>() -> Harness<'a, PcbApp> {
-    let mut h = pair_board(false);
+    armed_on(false)
+}
+
+/// [`armed`], with the two nets saved as a differential pair when `pair`.
+fn armed_on<'a>(pair: bool) -> Harness<'a, PcbApp> {
+    let mut h = pair_board(pair);
     h.key_press_modifiers(Modifiers::SHIFT, Key::X);
     h.run();
     assert!(group(&h).tool && !h.state().views.active.board.tracks.tool, "Shift+X arms the group tool only");
@@ -293,6 +298,54 @@ fn the_track_gap_steps_while_the_preview_is_live() {
     assert_eq!(gap(&h), first, "steps down stop at the clearance");
 }
 
+/// The gap within a pair has a field and a request parameter of its own while both nets of the pair are
+/// picked, starts at their clearance, and stays where it is when the track gap steps.
+#[test]
+fn stepping_the_track_gap_keeps_the_gap_within_pairs() {
+    const FIELD: &str = "Gap within each differential pair";
+    let mut h = crowded_board(true);
+    h.key_press_modifiers(Modifiers::SHIFT, Key::X);
+    h.run();
+    let [left, other] = [0, BYSTANDER.x_nm].map(|x| footprint_at(&h, x));
+    // The gap and the pair gap of the request for a point beside the pads.
+    let gaps = |h: &mut Harness<'_, PcbApp>| {
+        let pos = at(h, p(4_000_000, -4_000_000));
+        h.hover_at(pos);
+        h.run();
+        let request = group(h).requested().expect("a request for the pointer");
+        (request["gap_nm"].as_i64().unwrap(), request.get("pair_gap_nm").map(|gap| gap.as_i64().unwrap()))
+    };
+    for footprint in [&left, &other] {
+        let pad = pad_center(&h, footprint, "1");
+        click_board(&mut h, pad);
+    }
+    assert_eq!(group(&h).progress(), (2, false), "{:?}", h.state().message);
+    assert_eq!(gaps(&mut h).1, None, "one net of a pair is an ordinary track");
+    assert!(h.query_by_label(FIELD).is_none());
+
+    let partner = pad_center(&h, &left, "2");
+    click_board(&mut h, partner);
+    assert_eq!(group(&h).progress(), (3, false), "{:?}", h.state().message);
+    let clearance = {
+        let project = h.state().session.project().unwrap();
+        project.board_view(project.board_target().unwrap()).unwrap().effective_rules().values.clearance_nm
+    };
+    assert_eq!(gaps(&mut h), (clearance, Some(clearance)));
+    assert!(h.query_by_label(FIELD).is_some());
+    let mut before = clearance;
+    for pair_gap in [clearance, clearance + 50_000] {
+        h.state_mut().views.active.board.tracks.bundle.select(Size::PairGap, pair_gap).unwrap();
+        h.key_press_modifiers(Modifiers::ALT, Key::Period);
+        h.run();
+        let (gap, within) = gaps(&mut h);
+        assert!(gap > before && within == Some(pair_gap), "{gap} {within:?}");
+        before = gap;
+    }
+    click_board(&mut h, partner);
+    assert_eq!(gaps(&mut h), (before, None), "the pair is no longer complete");
+    assert!(h.query_by_label(FIELD).is_none());
+}
+
 /// A pad of another net can be picked until the route leaves its pads. Then the far pads of the picked
 /// nets are marked as ends, and the other pad is refused with the name of its net.
 #[test]
@@ -359,18 +412,33 @@ fn an_open_chooser_keeps_the_group() {
 /// into the open ends of the first half, and others spread to them and end exactly on them.
 #[test]
 fn a_group_routed_from_both_sides_meets_in_the_middle() {
-    let mut h = armed();
+    meet_in_the_middle(false);
+}
+
+/// A differential pair in a group meets its other half at the gap within pairs, not at the track gap.
+#[test]
+fn a_pair_in_a_group_meets_in_the_middle_at_its_own_gap() {
+    meet_in_the_middle(true);
+}
+
+/// Route the two nets halfway from the left with the command, then the rest with the tool from the
+/// right, at the same gap and at another one, with sharp and with rounded bends.
+fn meet_in_the_middle(pair: bool) {
+    let mut h = armed_on(pair);
     let [left, right] = [0, PITCH].map(|x| footprint_at(&h, x));
     let (middle, line) = (PITCH / 2, -2_547_300);
     let gap = {
         let project = h.state().session.project().unwrap();
         project.board_view(project.board_target().unwrap()).unwrap().effective_rules().values.clearance_nm
     };
-    let half = json!({
+    let mut half = json!({
         "layer": h.state().views.active.board.active_layer, "centerline": [p(0, 0), p(0, line), p(middle, line)], "gap_nm": gap,
         "starts": [{"footprint":left,"pad":"1"}, {"footprint":left,"pad":"2"}],
         "expected_revision": h.state().session.revision(),
     });
+    if pair {
+        (half["gap_nm"], half["pair_gap_nm"]) = (json!(gap * 3), json!(gap));
+    }
     h.state_mut().run(ROUTE_BUNDLE, &half);
     assert_eq!(h.state().message, None);
     h.run();
@@ -382,7 +450,7 @@ fn a_group_routed_from_both_sides_meets_in_the_middle() {
         let case = format!("gap {gap_nm}, radius {radius_nm}");
         let revision = h.state().session.revision();
         let tool = &mut h.state_mut().views.active.board.tracks.bundle;
-        tool.select(Size::Gap, gap_nm).unwrap();
+        tool.select(if pair { Size::PairGap } else { Size::Gap }, gap_nm).unwrap();
         tool.select(Size::Radius, radius_nm).unwrap();
         for number in ["1", "2"] {
             let pad = pad_center(&h, &right, number);

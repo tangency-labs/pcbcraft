@@ -5754,6 +5754,12 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 kind: ParamKind::CopperGap,
             },
             Param {
+                name: "pair_gap_nm",
+                required: false,
+                summary: "Edge-to-edge gap between the two nets of each saved differential pair in the bundle, in integer nanometers; gap_nm then separates the pairs and single tracks. Both nets must lie in neighbouring lanes. Omit to use gap_nm between all neighbours",
+                kind: ParamKind::CopperGap,
+            },
+            Param {
                 name: "width_nm",
                 required: false,
                 summary: "Width of every track in integer nanometers; omit to use each net's preferred width",
