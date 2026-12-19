@@ -29,6 +29,7 @@ mod model_format_tests;
 #[cfg(test)]
 mod model_storage_tests;
 mod trash;
+pub mod versions;
 
 /// Return the plain `C:\…` spelling of a Windows `\\?\C:\…` path when Windows reads that spelling
 /// as the same path, and `path` unchanged otherwise (#154). `std::fs::canonicalize` produces the
@@ -580,6 +581,12 @@ mod tests {
         save(&root, Some(&empty), &authored, &mut |_| Ok(())).unwrap();
         assert_eq!(load(&root).unwrap(), authored);
         assert_eq!(fs::read(variants.join("README.md")).unwrap(), notes);
+    }
+
+    /// A project with decoupling settings owns its `comments` folder only once it has had a comment.
+    #[test]
+    fn a_decoupling_project_owns_comments_from_the_first_one() {
+        check_comments_folder_ownership("pcbcraft-project/80", "decoupling", serde_json::json!({"max_distance_nm":3_000_000}));
     }
 
     /// An older project whose layout root is named `variants` keeps unrelated files in it and
