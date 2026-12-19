@@ -1312,7 +1312,10 @@ fn git_history_merge_enforces_revision_cap_on_manifest_only_snapshot() {
     let generation = catalog.generation();
     let snapshot = catalog.sources["personal"].clone();
     let existing_key = initial.items()[0].key.clone();
-    let conflicting_hex = if existing_hex.starts_with('0') { format!("1{}", &existing_hex[1..]) } else { format!("0{}", &existing_hex[1..]) };
+    let conflicting_hex = match existing_hex.strip_prefix('0') {
+        Some(rest) => format!("1{rest}"),
+        None => format!("0{}", &existing_hex[1..]),
+    };
     let mut conflicting_history = GitHistory::default();
     conflicting_history.items.push((existing_key.clone(), conflicting_hex));
     let mut conflicting_source = NativeSource::load(&manifest_only).unwrap();
