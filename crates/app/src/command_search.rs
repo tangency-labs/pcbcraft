@@ -314,12 +314,13 @@ impl PcbApp {
     }
 
     /// Deliver a single file through the same desktop picker or browser download as the menus.
-    fn save_searched_file(&mut self, ctx: &Context, id: &str, reply: &Value) -> Result<(), String> {
+    pub(super) fn save_searched_file(&mut self, ctx: &Context, id: &str, reply: &Value) -> Result<(), String> {
         use base64::Engine as _;
         let kind = match id {
             pcbcraft_engine::schematic_pdf::EXPORT_PDF => Kind::Schematic,
             assembly::drawing::EXPORT_ASSEMBLY_DRAWING => Kind::Drawing,
             pcbcraft_engine::EXPORT_BOM => Kind::Bom,
+            pcbcraft_engine::EXPORT_VARIANT_MATRIX => Kind::Matrix,
             pcbcraft_engine::COMPARE_BOM if reply.get("file").is_some() => Kind::Bom,
             _ => return Ok(()),
         };

@@ -134,6 +134,27 @@ fn a_field_edit_across_several_parts_is_previewed_and_applied_as_one_undo_step()
     assert_eq!(bytes(&h), after);
 }
 
+/// A matrix pick selects both units but must not center the blank gap at high zoom.
+#[test]
+fn variant_matrix_reveals_a_unit_of_a_spread_out_part() {
+    let mut h = editor();
+    let before = bytes(&h);
+    let app = h.state_mut();
+    app.views.active.camera.set_zoom(32.);
+    app.open_variants();
+    h.run();
+    click(&mut h, "U1");
+    h.run();
+    let app = h.state();
+    let view = &app.views.active;
+    assert_eq!(view.schematic.selection.symbols.len(), 2);
+    let project = app.session.project().unwrap();
+    assert!(project.symbols().iter().any(|unit| {
+        project.reference(unit) == "U1" && view.camera.shows(egui::Rect::from_pos(view.camera.screen(unit.position, egui::Rect::ZERO)))
+    }));
+    assert_eq!(bytes(&h), before);
+}
+
 /// The two-unit amplifier is one row; editing its value changes the one component both units
 /// share, in one change.
 #[test]
