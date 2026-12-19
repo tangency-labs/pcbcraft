@@ -33,6 +33,17 @@ pub(super) struct Edit {
     running: Option<Running>,
 }
 
+/// Sets the shared cancellation flag when dropped, so Cancel stops a running worker at its next
+/// step.
+#[derive(Debug)]
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
 /// An export on its worker thread, with where its file is offered when it finishes.
 #[derive(Debug)]
 struct Running {
@@ -40,15 +51,8 @@ struct Running {
     name: String,
     /// The folder the save dialog opens in.
     directory: Option<PathBuf>,
-    /// Set on drop so Cancel stops a running worker at its next step.
-    cancel: Arc<AtomicBool>,
+    _cancel: CancelOnDrop,
     result: Receiver<Result<step_export::Export, String>>,
-}
-
-impl Drop for Running {
-    fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Relaxed);
-    }
 }
 
 #[cfg(test)]
@@ -157,7 +161,7 @@ impl PcbApp {
                 }
             })
             .map_err(|error| format!("Could not start the STEP export. {error}"))?;
-        Ok(Running { name: format!("{stem}.step"), directory, cancel, result })
+        Ok(Running { name: format!("{stem}.step"), directory, _cancel: CancelOnDrop(cancel), result })
     }
 
     /// Hand a finished export's file to the export slot. Parts with no readable model are named
@@ -193,7 +197,7 @@ mod tests {
     fn dropping_running_sets_the_cancel_flag() {
         let cancel = Arc::new(AtomicBool::new(false));
         let (_send, result) = mpsc::sync_channel(1);
-        let running = Running { name: "board.step".into(), directory: None, cancel: Arc::clone(&cancel), result };
+        let running = Running { name: "board.step".into(), directory: None, _cancel: CancelOnDrop(Arc::clone(&cancel)), result };
         assert!(!cancel.load(Ordering::Relaxed));
         drop(running);
         assert!(cancel.load(Ordering::Relaxed));
