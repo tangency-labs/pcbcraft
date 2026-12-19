@@ -504,7 +504,7 @@ impl PcbApp {
                             connection_triggered = trigger.clicked();
                             #[cfg(not(target_arch = "wasm32"))]
                             egui::Popup::menu(trigger).frame(menu::frame()).show(|ui| {
-                                if let Some(choice) = chrome::connection_choices(ui, &crate::native_sources::connection::PROVIDER_LABELS) {
+                                if let Some(choice) = chrome::connection_choices(ui, &crate::native_sources::connection::PROVIDER_CHOICES) {
                                     connect_provider = crate::native_sources::connection::PROVIDERS.get(choice).copied();
                                 }
                             });
