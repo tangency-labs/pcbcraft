@@ -343,10 +343,8 @@ impl State {
             f64::from(canvas.height()),
         );
         let bodied = self.bodies.as_deref().map(Bodies::footprints).unwrap_or_default();
-        let unbodied: BTreeSet<String> = board
-            .footprint_ids()
-            .filter(|id| pick::footprint_number(id).is_some_and(|footprint| !bodied.contains(&footprint)))
-            .collect();
+        let unbodied: BTreeSet<String> =
+            board.footprint_ids().filter(|id| pick::footprint_number(id).is_some_and(|footprint| !bodied.contains(&footprint))).collect();
         let pads = pick::pad_faces(board, &self.stock, &unbodied);
         pick::pick(origin, direction, self.bodies.as_deref(), &pads, self.visibility.substrate.then_some(&substrate))
     }
