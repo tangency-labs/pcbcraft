@@ -77,18 +77,18 @@ fn two_edits_are_one_undo_and_one_redo_and_round_trip() {
     let documents = persistence::encode_documents(after_project.clone()).unwrap();
     let decoded = persistence::decode_documents(&documents).unwrap();
     assert!(decoded.same_document(&after_project));
-    assert_same_content(&decoded, &after_project);
+    assert_same_content(&after_project, &decoded);
     assert_eq!(persistence::encode_documents(decoded).unwrap(), documents);
 
     // One Undo step reverts both edits.
     session.execute("edit.undo", &json!({})).unwrap();
-    assert_same_content(&session.snapshot().unwrap(), &before_project);
+    assert_same_content(&before_project, &session.snapshot().unwrap());
     assert_eq!(session.undo.len(), before.undo);
     assert_eq!(session.redo.len(), 1);
 
     // One Redo step restores both edits.
     session.execute("edit.redo", &json!({})).unwrap();
-    assert_same_content(&session.snapshot().unwrap(), &after_project);
+    assert_same_content(&after_project, &session.snapshot().unwrap());
     assert_eq!(session.undo.len(), before.undo + 1);
     assert_eq!(session.redo.len(), 0);
 }
