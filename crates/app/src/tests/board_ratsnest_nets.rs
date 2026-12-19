@@ -1086,6 +1086,13 @@ fn route_from_coincident_bottom_pad_updates_only_the_snapped_net() {
     let tip = h.state().views.active.board.tracks.live_route_preview().unwrap().tip;
     assert_eq!(h.state().views.active.board.tracks.lined_up_for_test(), (Some(tip), Some(pad(3).center)));
     assert!(airwires(&h).is_empty(), "an airwire would fill the gaps of the alignment line");
+    // Also in each frame while the pointer moves and the planned route may still end behind it.
+    for step in 1..=10 {
+        h.hover_at(start.lerp(end, 0.5 + step as f32 * 0.02));
+        h.step();
+        assert_eq!(h.state().views.active.board.tracks.lined_up_for_test().1, Some(pad(3).center));
+        assert!(airwires(&h).is_empty(), "step {step}");
+    }
     h.hover_at(start.lerp(end, 0.5) + egui::vec2(0., 20.));
     h.run_steps(60);
     assert_eq!(h.state().views.active.board.tracks.lined_up_for_test().1, None);

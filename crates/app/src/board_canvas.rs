@@ -1088,9 +1088,12 @@ pub(super) fn show(
                 }
                 None => None,
             };
-            routed_net
-                .filter(|&net_idx| net_needs_live_build(net_idx, &state.ratsnest_nets, &state.ratsnest_classes, &mut class_cache))
-                .and_then(|net_idx| state.live_ratsnest_cache.route_lines(project, source, conn, net_idx, preview).map(|lines| (net_idx, lines)))
+            routed_net.filter(|&net_idx| net_needs_live_build(net_idx, &state.ratsnest_nets, &state.ratsnest_classes, &mut class_cache)).and_then(
+                |net_idx| {
+                    let head = preview.tip;
+                    state.live_ratsnest_cache.route_lines(project, source, conn, net_idx, preview).map(|lines| (net_idx, head, lines))
+                },
+            )
         } else {
             state.live_ratsnest_cache.clear_route();
             None
@@ -1148,7 +1151,7 @@ pub(super) fn show(
             };
 
         for (index, line) in ratsnest.lines.iter().enumerate() {
-            if live_route_lines.as_ref().is_some_and(|(net_idx, _)| line.net == *net_idx) {
+            if live_route_lines.as_ref().is_some_and(|(net_idx, ..)| line.net == *net_idx) {
                 continue;
             }
             if live_move_lines.as_ref().is_some_and(|(nets, _)| nets.binary_search(&line.net).is_ok()) {
@@ -1157,12 +1160,13 @@ pub(super) fn show(
             let net_id = airwire_nets.as_ref().and_then(|nets| nets.get(index).copied().flatten());
             paint_line(line, net_id, live_move_lines.is_none(), false);
         }
-        if let Some((_, lines)) = &live_route_lines {
-            // The dashed alignment line already joins these two points. An airwire under it would fill its gaps.
-            let aligned = state.tracks.alignment(&response);
+        if let Some((_, head, lines)) = &live_route_lines {
+            // The dashed alignment line stands in for the airwire from the route's head to the same pad, which
+            // would fill its gaps. The head can be a few frames behind the pointer the dashed line ends at.
+            let aligned = state.tracks.alignment(&response).map(|[pad, _]| pad);
             let covered = |line: &&pcbcraft_engine::board::ratsnest::Airwire| {
                 let ends = [line.from.position, line.to.position];
-                aligned.is_some_and(|[pad, at]| ends == [pad, at] || ends == [at, pad])
+                aligned.is_some_and(|pad| ends == [pad, *head] || ends == [*head, pad])
             };
             for line in lines.iter().filter(|line| !covered(line)) {
                 let net_id = connectivity.as_deref().and_then(|conn| conn.airwire_net(line));

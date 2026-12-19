@@ -977,7 +977,7 @@ impl State {
 
     /// The end pad's centre and the previewed point of a single track that lies level with it, while
     /// [`paint_draft`] shows the dashed line between them: not with the pointer outside the canvas or
-    /// with the route menu open. The canvas leaves out the airwire between the same two points.
+    /// with the route menu open. The canvas then leaves out the airwire from the route's head to that pad.
     pub(super) fn alignment(&self, response: &Response) -> Option<[Point; 2]> {
         if self.draft.is_none() || menu_anchor(response).is_some() || draft_pointer(response).is_none() {
             return None;
