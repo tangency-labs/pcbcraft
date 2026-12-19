@@ -59,6 +59,9 @@ struct Transaction {
     poisoned: bool,
 }
 
+/// The `actual` document id of a stale adoption whose live project was closed.
+const CLOSED: &str = "closed";
+
 fn refused(reason: &str) -> HostError {
     HostError::CommandFailed { command: "plugin.run".into(), reason: reason.into() }
 }
@@ -130,7 +133,9 @@ impl Transaction {
                 document_id: format!("{}:{}", self.base.id(), self.scratch.history_root_revision()),
                 revision: self.revision.to_string(),
             };
-            let actual = token(live).ok_or_else(|| refused("stale_revision: the project was closed"))?;
+            // A closed project is stale too. Token parts must be non-empty, and "closed"
+            // cannot equal a `<project id>:<root revision>` document id.
+            let actual = token(live).unwrap_or_else(|| DesignToken { document_id: CLOSED.into(), revision: live.revision().to_string() });
             return Err(HostError::StaleRevision { expected, actual });
         }
         let highest = candidate.highest_id();
