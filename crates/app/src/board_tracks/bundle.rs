@@ -14,11 +14,12 @@
 //! own, which the steps of the track gap leave alone.
 //!
 //! **End pads.** A click on another pad of one of the nets finishes there. Every other net ends on its
-//! pad nearest to the clicked one: pads of the same footprint first, then any footprint. Clicking
+//! pad nearest to the clicked one: pads of the same footprint first, then any footprint. A point near
+//! the horizontal or vertical line through the middle of such a row of pads moves onto it. Clicking
 //! where tracks of all the nets end in the open side by side joins them there.
 use super::course::{Candidates, EndPads, Hit, NoEnd, Pad, Refusal, Sizes, Style, corner_arc, course_to, grid_from, pad_at, same_route, with_arcs};
 use super::open_pairs::{Approach, Meeting, OpenGroup, Wanted, open_groups};
-use super::pair::default_gap;
+use super::pair::{default_gap, to_middles};
 use super::planning::Bend;
 use super::radius_step::{CornerRadius, GapSteps, Note, label_at, stepped_gap};
 use super::*;
@@ -56,6 +57,8 @@ struct Draft {
     steps: Vec<SidewaysStep>,
     /// The pads it can end on, once found.
     ends: Option<EndPads>,
+    /// The middle of each row of pads that a click on one of `ends` would finish on.
+    rows: Vec<Point>,
     /// The nets that open ends were last looked up for, and the places where tracks of all of them
     /// end in the open for this route to meet.
     open: (Vec<usize>, Vec<OpenGroup>),
@@ -124,11 +127,27 @@ fn middle(points: impl Iterator<Item = Point>) -> Point {
 /// Open ends offered to the group, with how its tracks meet them or why they cannot.
 type Offer<'a> = (&'a OpenGroup, Result<Meeting, String>);
 
+/// How a free point lines up with the middle of a row of end pads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OnRow {
+    /// The middle of the row.
+    row: Point,
+    /// Whether the point has the row's x, and whether it has its y.
+    axes: (bool, bool),
+}
+
+impl OnRow {
+    /// Whether `at` still lies on every line through the row that the point was moved onto.
+    fn keeps(&self, at: Point) -> bool {
+        (!self.axes.0 || at.x_nm == self.row.x_nm) && (!self.axes.1 || at.y_nm == self.row.y_nm)
+    }
+}
+
 /// What lies under the pointer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Target {
-    /// A point for the centerline.
-    Free(Point),
+    /// A point for the centerline, and the row of end pads it lines up with, if any.
+    Free(Point, Option<OnRow>),
     /// The pads the tracks end on, in the order of the members.
     Pads(Vec<Pad>),
     /// Open ends of tracks of every net, and how the tracks meet them.
@@ -199,7 +218,7 @@ pub(crate) struct BundleTool {
     pub(crate) notice: Option<String>,
     /// A free click, and whether it finishes the route, held until the dry run for exactly that
     /// course passes, so a refused vertex is never fixed.
-    pending: Option<(Point, bool, Style)>,
+    pending: Option<((Point, Option<OnRow>), bool, Style)>,
     #[cfg(test)]
     pub(crate) hold_click: bool,
     /// The latest dry-run request, so painting can tell a current preview from an older one.
@@ -330,6 +349,7 @@ impl BundleTool {
         }
         if draft.points.is_empty() {
             draft.ends = None;
+            draft.rows.clear();
             return;
         }
         if draft.ends.is_some() {
@@ -340,6 +360,7 @@ impl BundleTool {
         draft.ends = Some(EndPads::new(layer, &pads, |net, pad| {
             draft.members.iter().all(|member| member.membership == net || pads.nearest(member.membership, pad).is_ok())
         }));
+        draft.rows = end_rows(&pads, &draft.members);
     }
 
     /// The pads the route in progress can end on; `None` while pads are still picked.
@@ -634,6 +655,39 @@ fn end_pads(view: BoardView<'_>, layer: Uuid, draft: &Draft, hit: &Hit) -> Resul
     draft.members.iter().map(nearest).collect()
 }
 
+/// The middle of the pads that the tracks of `members` would end on, for each of `pads` that a click
+/// could choose, each place once.
+fn end_rows(pads: &Candidates, members: &[Member]) -> Vec<Point> {
+    let row = |net: usize, pad: &Pad| {
+        let end = |member: &Member| if member.membership == net { Some(pad.center) } else { Some(pads.nearest(member.membership, pad).ok()?.center) };
+        members.iter().map(end).collect::<Option<Vec<Point>>>().map(|ends| middle(ends.into_iter()))
+    };
+    let mut rows: Vec<Point> = Vec::new();
+    for net in members.iter().map(|member| member.membership) {
+        rows.extend(pads.on(net).filter_map(|pad| row(net, pad)));
+    }
+    rows.sort_unstable_by_key(|at| (at.x_nm, at.y_nm));
+    rows.dedup();
+    rows
+}
+
+/// The one of `rows` on the visible canvas that is nearest to the pointer. Lines through all the rows of a
+/// large board would hold the pointer nearly everywhere.
+fn nearest_row(rows: &[Point], pointer: Pos2, camera: &Camera, rect: Rect) -> Option<Point> {
+    let distance = |row: Point| camera.screen(row, rect).distance(pointer);
+    rows.iter().copied().filter(|row| rect.contains(camera.screen(*row, rect))).min_by(|a, b| distance(*a).total_cmp(&distance(*b)))
+}
+
+/// The free centerline point under the pointer: the grid point (see [`grid_from`]), moved onto the
+/// [`nearest_row`] or the horizontal or vertical line through it as [`to_middles`] does for a pair. With
+/// `snap_to_grid` false (Ctrl held) the exact pointer position is used.
+fn free_point(pointer: Pos2, camera: &Camera, rect: Rect, draft: &Draft, snap_to_grid: bool) -> Target {
+    let at = grid_from(pointer, camera, rect, draft.middle(), snap_to_grid);
+    let Some(row) = nearest_row(&draft.rows, pointer, camera, rect).filter(|_| snap_to_grid) else { return Target::Free(at, None) };
+    let (at, axes) = to_middles(pointer, camera, rect, at, (&[row], &[]));
+    Target::Free(at, (axes != (false, false)).then_some(OnRow { row, axes }))
+}
+
 /// The target under the pointer. A click is refused where end pads cannot be found and, once the
 /// route left its pads, on the copper of a pad of another net. Near the `open` ends that the tracks can
 /// join, the route runs to them.
@@ -645,7 +699,7 @@ fn target_at(
     (draft, open): (&Draft, &[Offer<'_>]),
     snap_to_grid: bool,
 ) -> (Target, Option<Refusal>) {
-    let free = Target::Free(grid_from(pointer, camera, rect, draft.middle(), snap_to_grid));
+    let free = free_point(pointer, camera, rect, draft, snap_to_grid);
     let Ok(layer) = Uuid::parse_str(&draft.layer) else { return (free, None) };
     let hit = pad_at(pointer, camera, rect, view, layer);
     if !hit.as_ref().is_some_and(|hit| hit.over)
@@ -671,17 +725,40 @@ fn target_at(
 
 /// The centerline to `target`, with its sideways steps. `None` over a pad to pick.
 fn course(draft: &Draft, target: &Target, style: Style) -> Option<(Vec<Point>, Vec<SidewaysStep>)> {
-    let (to, free) = match target {
-        Target::Free(point) => (*point, true),
-        Target::Pads(pads) => (middle(pads.iter().map(|pad| pad.center)), false),
+    match target {
+        Target::Free(point, on_row) => Some(free_course((&draft.course(), &draft.steps), *point, *on_row, style)),
+        Target::Pads(pads) => Some(course_to(&draft.course(), &draft.steps, middle(pads.iter().map(|pad| pad.center)), style, false)),
         Target::Open(group, meeting) => {
             let (low, high) = bounds(draft.members.iter().map(|member| member.pad.center))?;
             let approach = Approach::new(style, high.x_nm - low.x_nm > high.y_nm - low.y_nm, meeting.room_nm);
-            return Some(group.course(&draft.course(), &draft.steps, approach));
+            Some(group.course(&draft.course(), &draft.steps, approach))
         }
-        Target::Pick(_) => return None,
-    };
-    Some(course_to(&draft.course(), &draft.steps, to, style, free))
+        Target::Pick(_) => None,
+    }
+}
+
+/// The fixed vertices and steps extended to the free `point`. A short leg beside the route's line is left
+/// out as for any free point, unless that would take the point off the row of end pads it lines up
+/// with; where rounded bends have no room for that leg, it is left out all the same.
+fn free_course((points, steps): (&[Point], &[SidewaysStep]), point: Point, on_row: Option<OnRow>, style: Style) -> (Vec<Point>, Vec<SidewaysStep>) {
+    let settled = course_to(points, steps, point, style, true);
+    let lost = |on_row: OnRow| settled.0.last().is_some_and(|end| !on_row.keeps(*end));
+    if style.offset || !on_row.is_some_and(lost) {
+        return settled;
+    }
+    let exact = Style { sizes: Sizes { pitch_nm: 0, ..style.sizes }, ..style };
+    let exact = course_to(points, steps, point, exact, true);
+    if arcs_fit(&exact.0[points.len().saturating_sub(1)..], style) { exact } else { settled }
+}
+
+/// Whether every leg of `line` has room for a rounded bend of the whole group at both its ends. Always
+/// true with sharp corners.
+fn arcs_fit(line: &[Point], style: Style) -> bool {
+    let Sizes { span_nm, radius_nm, .. } = style.sizes;
+    // How much of a leg an arc takes up: the tangent of half the turn times the radius in the middle.
+    let turn = if style.bend.posture == Posture::Orthogonal { 1. } else { std::f64::consts::FRAC_PI_8.tan() };
+    let room = 2. * turn * (radius_nm as f64 + span_nm as f64 / 2.);
+    radius_nm <= 0 || line.windows(2).all(|leg| ((leg[1].x_nm - leg[0].x_nm) as f64).hypot((leg[1].y_nm - leg[0].y_nm) as f64) >= room)
 }
 
 /// The `pcb.route_bundle` parameters for the fixed centerline extended to `target`. The width is left
@@ -739,7 +816,7 @@ fn commit(state: &State, board: Uuid, target: Option<Target>) -> Result<Command,
     }
     let target = match (target, draft.points.last()) {
         (Some(target), _) => target,
-        (None, Some(last)) => Target::Free(*last),
+        (None, Some(last)) => Target::Free(*last, None),
         (None, None) => return Err("Fix at least one point of the route before finishing it.".into()),
     };
     let params = params(tool, &target, state.corners, board, false).ok_or("Fix at least one point of the route before finishing it.")?;
@@ -838,6 +915,7 @@ fn pick_box(state: &mut State, view: BoardView<'_>, source: ViewInput, layer: &s
         points: Vec::new(),
         steps: Vec::new(),
         ends: None,
+        rows: Vec::new(),
         open: Default::default(),
     });
     let mut refusal = if empty { Some("The box holds no pad with a net on this layer.".to_owned()) } else { None };
@@ -1058,9 +1136,9 @@ pub(super) fn interact(
             Ok(command) => out.command = Some(command),
             Err(error) => out.error = Some(error),
         },
-        Target::Free(_) if draft.members.len() < 2 => out.error = Some("Pick at least two pads on different nets.".into()),
-        Target::Free(at) => {
-            state.bundle.pending = Some((at, response.double_clicked() && left, state.bundle.style(state.corners)));
+        Target::Free(..) if draft.members.len() < 2 => out.error = Some("Pick at least two pads on different nets.".into()),
+        Target::Free(at, on_row) => {
+            state.bundle.pending = Some(((at, on_row), response.double_clicked() && left, state.bundle.style(state.corners)));
             settle_click(state, view.target.board, &mut out);
             if state.bundle.pending.is_some() {
                 ui.ctx().request_repaint();
@@ -1080,8 +1158,8 @@ fn settle_click(state: &mut State, board: Uuid, out: &mut Interaction) {
     if state.bundle.hold_click {
         return;
     }
-    let Some((at, finish, style)) = state.bundle.pending else { return };
-    let target = Target::Free(at);
+    let Some(((at, on_row), finish, style)) = state.bundle.pending else { return };
+    let target = Target::Free(at, on_row);
     let Some(request) = params(&state.bundle, &target, corners, board, true) else {
         state.bundle.pending = None;
         return;
@@ -1119,8 +1197,8 @@ pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardV
     if state.preparation.committing() || Some(draft.layer.as_str()) != active {
         return;
     }
-    if let Some((at, _, _)) = state.bundle.pending {
-        (state.bundle.target, state.bundle.off_route) = (Some(Target::Free(at)), None);
+    if let Some(((at, on_row), _, _)) = state.bundle.pending {
+        (state.bundle.target, state.bundle.off_route) = (Some(Target::Free(at, on_row)), None);
     } else if let Some(pointer) = menu_anchor(response).or_else(|| response.hover_pos()).filter(|point| rect.contains(*point)) {
         let snap_to_grid = !response.ctx.input(|input| input.modifiers.ctrl);
         // A click on a pad whose group cannot find its ends is refused, so nothing is previewed there.
@@ -1158,7 +1236,7 @@ pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardV
 
 /// Paint the draft: the tracks of the latest validated preview with their clearance halo (dimmed while
 /// a newer request is pending or was refused), the centerline, markers on the picked and the end pads,
-/// the box of a drag, and the routing crosshair.
+/// the line to a row of end pads that the route lines up with, the box of a drag, and the routing crosshair.
 pub(super) fn paint(
     painter: &egui::Painter,
     response: &Response,
@@ -1220,7 +1298,15 @@ pub(super) fn paint(
                 aim = Some((middle(pads.iter().map(|pad| pad.center)), true));
             }
             // A click fixes the settled point that the guide ends on, not the pointer's grid point.
-            Some(Target::Free(point)) => aim = Some((settled.unwrap_or(*point), false)),
+            Some(Target::Free(point, on_row)) => {
+                let end = settled.unwrap_or(*point);
+                // A point lined up with a row of end pads shows the line to the middle of the row.
+                if let Some(OnRow { row, .. }) = on_row.filter(|on_row| on_row.keeps(end) && on_row.row != end) {
+                    pcbcraft_chrome::board::airwire(painter, camera.screen(end, rect), camera.screen(row, rect));
+                    pcbcraft_chrome::board::drawing_target(painter, camera.screen(row, rect));
+                }
+                aim = Some((end, false));
+            }
             Some(Target::Pick(pad)) => aim = Some((pad.center, true)),
             None => {}
         }
@@ -1241,5 +1327,46 @@ pub(super) fn paint(
             Some(reason) => label_at(painter, pointer, reason),
             None => tool.note.paint(painter, pointer),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MM: i64 = 1_000_000;
+
+    fn p(x_nm: i64, y_nm: i64) -> Point {
+        Point { x_nm, y_nm }
+    }
+
+    /// Only the row nearest the pointer counts, and only while it is on the canvas.
+    #[test]
+    fn the_nearest_visible_row_is_lined_up_with() {
+        let camera = Camera::default();
+        let rect = Rect::from_min_size(egui::pos2(0., 0.), egui::vec2(1000., 800.));
+        let [near, far, outside] = [(600., 400.), (200., 100.), (700., 900.)].map(|(x, y)| camera.unsnapped(egui::pos2(x, y), rect));
+        let rows = [far, outside, near];
+        assert_eq!(nearest_row(&rows, egui::pos2(650., 780.), &camera, rect), Some(near), "the one below the canvas is nearer");
+        assert_eq!(nearest_row(&rows, egui::pos2(200., 300.), &camera, rect), Some(far));
+        assert_eq!(nearest_row(&[outside], egui::pos2(700., 790.), &camera, rect), None);
+    }
+
+    /// A row a little beside the route's line is reached with a short 45° leg instead of being missed by
+    /// that little, unless rounded bends have no room there.
+    #[test]
+    fn a_course_stays_on_the_line_to_a_row() {
+        let fixed = [p(0, 0), p(0, -2 * MM)];
+        let at = p(50_000, -6 * MM);
+        let on_row = Some(OnRow { row: p(50_000, -20 * MM), axes: (true, false) });
+        let end = |on_row, radius_nm| {
+            let sizes = Sizes { pitch_nm: 400_000, span_nm: 1_200_000, radius_nm };
+            let (line, steps) = free_course((&fixed, &[]), at, on_row, Style { bend: Bend::default(), offset: false, sizes });
+            assert!(steps.is_empty() && line.starts_with(&fixed), "{line:?}");
+            line[line.len() - 1]
+        };
+        assert_eq!(end(None, 0), p(0, -6 * MM), "a free point runs straight on");
+        assert_eq!(end(on_row, 0), at);
+        assert_eq!(end(on_row, 500_000), p(0, -6 * MM), "no room for the arcs");
     }
 }

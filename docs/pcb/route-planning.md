@@ -889,7 +889,10 @@ on the view's copper worker, and finishing is one undo step.
    was and shows why.
 3. Click another pad of one of the nets to finish there. Every other net ends on its pad nearest to the
    clicked one, on the same footprint if it has one there. The pads of these nets are outlined once the
-   route has left its start, and a click on a pad of another net is refused with the name of its net. **Enter**, **End** or a double-click finishes
+   route has left its start, and a click on a pad of another net is refused with the name of its net.
+   Near the horizontal or vertical line through the middle of the row of these pads nearest the pointer, a free
+   point snaps onto the line, which is drawn to that middle, so the group runs straight into the row.
+   **Ctrl** turns this off along with the grid. **Enter**, **End** or a double-click finishes
    at the last vertex without end pads.
 4. To route a group from both sides, finish the first half beside its last vertex and start the second
    at the other pads. Where tracks of all the nets end in the open side by side on this layer, their ends

@@ -393,6 +393,43 @@ fn a_pad_of_another_net_explains_why_the_group_cannot_end_there() {
     assert!(ends.len() == 2 && ends.contains(&(other, "2".to_owned())), "{ends:?}");
 }
 
+/// Near the line through the middle of the end pads a vertex moves onto it, so the group then runs straight
+/// into them. Ctrl turns that off, and farther away the grid counts.
+#[test]
+fn a_vertex_lines_up_with_the_row_of_end_pads() {
+    let mut h = armed();
+    // No grid point lies on the line.
+    assert!(h.state_mut().views.active.camera.set_snap_nm(150_000));
+    pick_left(&mut h);
+    let up = -2_550_000;
+    click_board(&mut h, p(0, up));
+    settled(&mut h);
+    assert_eq!(group(&h).progress(), (2, true), "{:?}", h.state().message);
+    let last = |h: &mut Harness<'_, PcbApp>, beside_px: f32| {
+        let pos = at(h, p(PITCH, up)) + egui::vec2(beside_px, 0.);
+        h.hover_at(pos);
+        h.run();
+        let line: Vec<Point> = serde_json::from_value(group(h).requested().unwrap()["centerline"].clone()).unwrap();
+        line[line.len() - 1]
+    };
+    assert_ne!(last(&mut h, -30.).x_nm, PITCH, "too far from the line");
+    assert_eq!(last(&mut h, -5.), p(PITCH, up));
+    h.event(egui::Event::ModifiersChanged(Modifiers::CTRL));
+    assert_ne!(last(&mut h, -5.).x_nm, PITCH, "Ctrl takes the pointer's own position");
+    h.event(egui::Event::ModifiersChanged(Modifiers::NONE));
+    assert_eq!(last(&mut h, -5.), p(PITCH, up));
+
+    let pos = at(&h, p(PITCH, up)) + egui::vec2(-5., 0.);
+    click_canvas_at(&mut h, pos);
+    h.run_steps(20);
+    settled(&mut h);
+    assert_eq!(group(&h).fixed_centerline().0.last(), Some(&p(PITCH, up)));
+    let end = pad_center(&h, &footprint_at(&h, PITCH), "2");
+    previewed(&mut h, end);
+    let line: Vec<Point> = serde_json::from_value(group(&h).requested().unwrap()["centerline"].clone()).unwrap();
+    assert_eq!(line[line.len() - 2..], [p(PITCH, up), p(PITCH, 0)], "straight into the row");
+}
+
 /// A menu or chooser open elsewhere pauses the tool but keeps the picked pads and vertices.
 #[test]
 fn an_open_chooser_keeps_the_group() {
