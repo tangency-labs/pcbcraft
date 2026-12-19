@@ -98,6 +98,8 @@ mod model_preview;
 #[cfg(not(target_arch = "wasm32"))]
 mod native_cache;
 mod native_part_properties;
+#[cfg(not(target_arch = "wasm32"))]
+mod native_picker;
 mod native_sources;
 #[cfg(not(target_arch = "wasm32"))]
 mod native_viewport;
@@ -4269,13 +4271,15 @@ impl PcbApp {
     /// a logic-only native pass. Repaint hosts when adoption or finishing a job changes them.
     fn project_file_tick(&mut self, ctx: &egui::Context) {
         self.handle_close_request(ctx);
-        self.poll_manufacturing(ctx);
         #[cfg(not(target_arch = "wasm32"))]
         self.poll_render(ctx);
         // The desktop command line's open starts once, before this frame's poll can report it.
         #[cfg(not(target_arch = "wasm32"))]
         self.begin_startup_open(ctx);
         let update = self.files.poll(&mut self.session, ctx);
+        // Validate automatic ZIP reads against the project adopted this tick, even when
+        // both workers finish before the same frame and the review pane survives the switch.
+        self.poll_manufacturing(ctx);
         // A command-line startup open that failed also prints its error once to the launching
         // terminal, the same line the status bar shows; result-free frames leave the arming
         // intact. Only begin_startup_open arms it, so picker and recents opens never print.
@@ -4410,13 +4414,17 @@ impl PcbApp {
         self.adopt_opened_library(&ctx);
         self.sync_library_bindings();
         match self.fabrication_exports.poll() {
-            Some((kind, Ok(board_outputs::Outcome::Saved(_)))) => self.file_notice = Some(format!("Saved {}", kind.label())),
+            Some(board_outputs::Completed { kind, result: Ok(board_outputs::Outcome::Saved(_)) }) => {
+                // A later save replaces the previous review status, not unrelated errors.
+                self.message.take_if(|message| message.starts_with(manufacturing::EXPORT_OPEN_ERROR));
+                self.file_notice = Some(format!("Saved {}", kind.label()));
+            }
             #[cfg(any(test, target_arch = "wasm32"))]
-            Some((kind, Ok(board_outputs::Outcome::DownloadRequested))) => {
+            Some(board_outputs::Completed { kind, result: Ok(board_outputs::Outcome::DownloadRequested) }) => {
                 self.file_notice = Some(format!("Requested {} download; check your browser", kind.label()));
             }
-            Some((_, Ok(board_outputs::Outcome::Cancelled))) | None => {}
-            Some((_, Err(error))) => self.message = Some(error),
+            Some(board_outputs::Completed { result: Ok(board_outputs::Outcome::Cancelled), .. }) | None => {}
+            Some(board_outputs::Completed { result: Err(error), .. }) => self.message = Some(error),
         }
         self.project_file_tick(&ctx);
         #[cfg(target_arch = "wasm32")]
@@ -4449,6 +4457,9 @@ impl PcbApp {
         self.detached_editor(&ctx);
         self.finish_editor_drag(&ctx);
         self.finish_view_actions(&ctx);
+        // Immediate child viewports publish this frame's input only during detached_editor.
+        self.open_saved_fabrication_when_ready(&ctx);
+        self.repaint_for_saved_fabrication(&ctx);
         self.poll_copper_preparations(&ctx);
         self.poll_zone_fills(&ctx);
         #[cfg(not(target_arch = "wasm32"))]

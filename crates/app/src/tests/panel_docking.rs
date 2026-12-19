@@ -541,3 +541,72 @@ fn live_card_collapse_matches_the_header_toggles_and_leaves_the_document_alone()
         assert_eq!((h.state().session.available("edit.undo"), h.state().session.available("edit.redo")), history);
     }
 }
+
+/// Automatic Manufacturing review must wait out an active panel header drag or floating edge
+/// resize, letting the drop, resize or Escape finish before opening the saved ZIP once.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn automatic_review_waits_for_a_panel_drag_and_resize() {
+    for cancel in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = fixture(true);
+        manufacturing::prepare_resistor_board_for_export(&mut h);
+        manufacturing::queue_canvas_export(&mut h);
+        let editor = h.state().views.active.id();
+        assert_eq!(h.state().views.active.panels[FILTERS].position(), Position::Right);
+        let from = h.get_by_label("Move Selection filters").rect().center();
+        let canvas = h.get_by_label("PCB canvas").rect();
+        let to = egui::pos2(canvas.left() + 20., canvas.center().y);
+        h.drag_at(from);
+        h.run();
+        h.hover_at(to);
+        h.run();
+        assert!(h.state().views.active.panels[FILTERS].is_dragging());
+        assert_eq!(h.state().views.active.panels[FILTERS].position(), Position::Floating);
+        manufacturing::finish_canvas_export(&mut h, dir.path());
+        assert!(h.state().views.active.panels[FILTERS].is_dragging());
+        assert_eq!(h.state().views.active.panels[FILTERS].position(), Position::Floating);
+        if cancel {
+            h.key_press(Key::Escape);
+            h.run();
+            assert!(!h.state().views.active.panels[FILTERS].is_dragging());
+            assert_eq!(h.state().views.active.panels[FILTERS].position(), Position::Right);
+            assert!(h.state().fabrication_exports.auto_open_pending());
+            h.drop_at(to);
+            h.run();
+            assert_eq!(h.state().views.view(editor).unwrap().panels[FILTERS].position(), Position::Right);
+        } else {
+            h.drop_at(to);
+            h.run();
+            assert_eq!(h.state().views.view(editor).unwrap().panels[FILTERS].position(), Position::Left);
+        }
+        manufacturing::assert_canvas_review(&mut h, editor);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = fixture(true);
+    h.set_size(egui::vec2(1800., 950.));
+    h.run();
+    manufacturing::prepare_resistor_board_for_export(&mut h);
+    manufacturing::queue_canvas_export(&mut h);
+    let ctx = h.ctx.clone();
+    h.state_mut().place_library_workspace(&ctx, pcbcraft_chrome::workspace::Placement::Here).unwrap();
+    h.run();
+    let editor = h.state().views.active.id();
+    click(&mut h, "Preview position");
+    click(&mut h, "Float");
+    let before = h.get_by_label("Resize Preview width").rect().right() - h.get_by_label("Resize Preview width from left").rect().left();
+    let edge = h.get_by_label("Resize Preview width").rect().center();
+    let target = edge - egui::vec2(80., 0.);
+    h.drag_at(edge);
+    h.run();
+    h.hover_at(target);
+    h.run();
+    assert!(h.state().views.active.panels[PROPERTIES].is_dragging());
+    manufacturing::finish_canvas_export(&mut h, dir.path());
+    assert!(h.state().views.active.panels[PROPERTIES].is_dragging());
+    h.drop_at(target);
+    h.run();
+    let width = h.state().views.view(editor).unwrap().panels[PROPERTIES].saved_state().size.unwrap()[0];
+    assert!(width < before - 40.0, "floating resize must commit before review opens: before={before} width={width}");
+    manufacturing::assert_canvas_review(&mut h, editor);
+}
