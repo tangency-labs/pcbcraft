@@ -1081,6 +1081,263 @@ impl BoardFragment {
         }
         Ok((next, selected))
     }
+
+    /// Place `slots.len()` array copies of the captured footprints onto `destination` in one
+    /// candidate transaction, reusing [`Fragment::placed`] for every schematic counterpart so
+    /// each copy receives a fresh stable footprint ID, a fresh schematic component and symbol,
+    /// and a renumbered reference designator following the existing paste rules.
+    pub(super) fn place_footprint_copies(
+        &self,
+        destination: &Project,
+        first_id: u64,
+        slots: &[Vec<CopyPlacement>],
+    ) -> Result<(Project, Vec<PlacedCopy>), CommandError> {
+        let target = destination.resolve_board(None)?;
+        destination.board_view(target).ok_or_else(|| invalid("board unavailable"))?.require_no_teardrops().map_err(CommandError::Unavailable)?;
+        if let Some(accepted) = &destination.board.baseline {
+            let current =
+                super::update::Baseline::proposed(destination, &super::update::Baseline::current_choices(destination), accepted.source.clone())
+                    .map_err(invalid)?;
+            if !super::update::preview(accepted, &current).map_err(invalid)?.is_noop() {
+                return Err(invalid("Review the destination's pending PCB update before duplicating footprints."));
+            }
+            if self.footprints.iter().any(|f| f.library.is_none()) {
+                return Err(invalid("assign physical native packages before duplicating legacy markers into an accepted board"));
+            }
+        }
+
+        let mut next = destination.clone();
+        let mut cursor = first_id.max(destination.allocation_high_water().saturating_add(1));
+
+        // Precompute non-overlapping schematic placement anchors for each circuit's copies.
+        let mut circuit_anchors = Vec::with_capacity(self.circuits.len());
+        for circuit in &self.circuits {
+            let sheet = next.resolve_sheet(Some(&circuit.source_sheet.to_string()))?;
+            let projection = next.for_sheet(sheet).ok_or_else(|| invalid("destination sheet unavailable"))?;
+            let anchors = plan_schematic_anchors(&projection, &circuit.fragment, slots.len())?;
+            circuit_anchors.push(anchors);
+        }
+
+        let policy = PasteOptions { preserve_references: false, net_name_suffix: String::new(), quarter_turns: 0, reuse_sheets: false };
+        let mut slot_components = Vec::with_capacity(slots.len());
+        let slot_anchors: Vec<Vec<Point>> =
+            (0..slots.len()).map(|slot_index| circuit_anchors.iter().map(|anchors| anchors[slot_index]).collect()).collect();
+        for anchors in &slot_anchors {
+            let mut components = BTreeMap::new();
+            for (circuit, &at) in self.circuits.iter().zip(anchors) {
+                let sheet = next.resolve_sheet(Some(&circuit.source_sheet.to_string()))?;
+                let projection = next.for_sheet(sheet).ok_or_else(|| invalid("destination sheet unavailable"))?;
+                let before = projection.symbols().len();
+                let (candidate, _) = circuit.fragment.placed(&projection, at, cursor, &policy)?;
+                for (source, copy) in circuit.fragment.project.symbols().iter().zip(&candidate.symbols()[before..]) {
+                    components.insert(source.component, copy.component);
+                }
+                cursor = candidate.allocation_high_water().checked_add(1).ok_or_else(|| invalid("footprint array exhausts object IDs"))?;
+                next = candidate;
+            }
+            slot_components.push(components);
+        }
+
+        for circuit in &self.circuits {
+            let sheet = next.resolve_sheet(Some(&circuit.source_sheet.to_string()))?;
+            let projection = next.for_sheet(sheet).ok_or_else(|| invalid("destination sheet unavailable"))?;
+            let fragment = &circuit.fragment.project;
+            connectivity::validate_names(fragment, fragment, circuit.source_page, &projection, None, "")?;
+        }
+        next.sheet_index = 0;
+
+        if let Some(accepted) = destination.board.baseline.as_ref() {
+            next.reconcile_nets(Some(destination))?;
+            let source = super::update::capture_source(&next)?;
+            let proposed = super::update::Baseline::proposed(&next, &super::update::Baseline::current_choices(&next), source).map_err(invalid)?;
+            next = super::update::apply_candidate(&next, accepted, &proposed).map_err(invalid)?.0;
+        }
+        cursor = cursor.max(next.allocation_high_water().saturating_add(1));
+
+        let sources: BTreeMap<u64, &Footprint> = self.footprints.iter().map(|f| (f.id, f)).collect();
+        let mut placed = Vec::with_capacity(slots.iter().map(Vec::len).sum());
+        let mut added_footprints = BTreeSet::new();
+        for (slot, components) in slots.iter().zip(&slot_components) {
+            for item in slot {
+                let source = sources
+                    .get(&item.source_footprint)
+                    .ok_or_else(|| invalid(format!("missing captured source footprint-{}", item.source_footprint)))?;
+                let component = *components
+                    .get(&source.component)
+                    .ok_or_else(|| invalid(format!("missing schematic counterpart for footprint-{}", source.id)))?;
+                let mut copy = (*source).clone();
+                copy.id = crate::clipboard::allocate(&mut cursor)?;
+                copy.component = component;
+                copy.locked = false;
+                copy.test_points.clear();
+                copy.x_nm = item.at.x_nm;
+                copy.y_nm = item.at.y_nm;
+                copy.rotation = item.rotation % 360;
+                let reference = next.components.get(&component).map(|part| part.reference().to_owned()).unwrap_or_default();
+                added_footprints.insert(format!("footprint-{}", copy.id));
+                placed.push(PlacedCopy {
+                    footprint: copy.id,
+                    component,
+                    reference,
+                    source_footprint: source.id,
+                    at: item.at,
+                    rotation: copy.rotation,
+                    bottom: copy.bottom,
+                });
+                Arc::make_mut(&mut next.board).append(copy).map_err(invalid)?;
+            }
+        }
+
+        if let Some(join) = super::track::short_for_copper_edit(&next, &BTreeSet::new(), &added_footprints).map_err(invalid)? {
+            return Err(join.refuse(|a, b| format!("arrayed footprint copper would connect nets {a} and {b}"), &Default::default()));
+        }
+        if !placed.is_empty() {
+            next.numeric_id_high_water = Some(next.allocation_high_water().max(cursor.saturating_sub(1)));
+        }
+        Ok((next, placed))
+    }
+}
+
+/// One planned copy of a source footprint inside an array slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct CopyPlacement {
+    pub(super) source_footprint: u64,
+    pub(super) at: Point,
+    pub(super) rotation: u16,
+}
+
+/// One placed footprint copy with its newly created schematic counterpart.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct PlacedCopy {
+    pub(super) footprint: u64,
+    pub(super) component: u64,
+    pub(super) reference: String,
+    pub(super) source_footprint: u64,
+    pub(super) at: Point,
+    pub(super) rotation: u16,
+    pub(super) bottom: bool,
+}
+
+const ARRAY_SCHEMATIC_GRID_NM: i64 = 2_540_000;
+const ARRAY_SCHEMATIC_MARGIN_NM: i64 = 12_700_000;
+const ARRAY_SCHEMATIC_MIN_CELL_NM: i64 = 25_400_000;
+
+fn snap_grid_floor(value: i64) -> i64 {
+    value.div_euclid(ARRAY_SCHEMATIC_GRID_NM).saturating_mul(ARRAY_SCHEMATIC_GRID_NM)
+}
+
+fn snap_grid_ceil(value: i64) -> i64 {
+    let rem = value.rem_euclid(ARRAY_SCHEMATIC_GRID_NM);
+    if rem == 0 { value } else { value.saturating_add(ARRAY_SCHEMATIC_GRID_NM - rem) }
+}
+
+/// Bounding box `[min_x, min_y, max_x, max_y]` of all authored points on `project`'s active sheet.
+fn sheet_content_bounds(project: &Project) -> Option<[i64; 4]> {
+    let mut bounds: Option<[i64; 4]> = None;
+    let mut include = |point: Point| {
+        bounds = Some(match bounds {
+            None => [point.x_nm, point.y_nm, point.x_nm, point.y_nm],
+            Some([min_x, min_y, max_x, max_y]) => [min_x.min(point.x_nm), min_y.min(point.y_nm), max_x.max(point.x_nm), max_y.max(point.y_nm)],
+        });
+    };
+    for symbol in project.symbols() {
+        include(symbol.position);
+    }
+    for wire in project.wires() {
+        for endpoint in wire.endpoints() {
+            if let Some(point) = project.endpoint_position(endpoint) {
+                include(point);
+            }
+        }
+        if let Some(bends) = &wire.bends {
+            for &point in bends {
+                include(point);
+            }
+        }
+    }
+    for label in project.net_labels() {
+        include(label.at);
+    }
+    for label in project.hierarchical_labels() {
+        include(label.at);
+    }
+    for block in project.sheet_symbols() {
+        include(block.at);
+    }
+    for text in project.texts() {
+        include(text.at);
+    }
+    for graphic in project.graphics() {
+        for point in graphic.shape.points() {
+            include(point);
+        }
+    }
+    bounds
+}
+
+/// Plan `count` deterministic, grid-aligned, non-overlapping schematic paste anchors on `sheet`
+/// for copies of `fragment`, staying inside `[-MAX_CENTER_NM, MAX_CENTER_NM]`.
+fn plan_schematic_anchors(sheet: &Project, fragment: &Fragment, count: usize) -> Result<Vec<Point>, CommandError> {
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let anchor = fragment.anchor();
+    let [fmin_x, fmin_y, fmax_x, fmax_y] = sheet_content_bounds(&fragment.project).unwrap_or([anchor.x_nm, anchor.y_nm, anchor.x_nm, anchor.y_nm]);
+    let [smin_x, smin_y, smax_x, smax_y] = sheet_content_bounds(sheet).unwrap_or([0, 0, 0, 0]);
+    let frag_w = fmax_x.saturating_sub(fmin_x).max(0);
+    let frag_h = fmax_y.saturating_sub(fmin_y).max(0);
+    let cell_w = snap_grid_ceil(frag_w.saturating_add(ARRAY_SCHEMATIC_MARGIN_NM)).max(ARRAY_SCHEMATIC_MIN_CELL_NM);
+    let cell_h = snap_grid_ceil(frag_h.saturating_add(ARRAY_SCHEMATIC_MARGIN_NM)).max(ARRAY_SCHEMATIC_MIN_CELL_NM);
+    let offset_x = snap_grid_ceil(anchor.x_nm.saturating_sub(fmin_x).max(0));
+    let offset_y = snap_grid_ceil(anchor.y_nm.saturating_sub(fmin_y).max(0));
+    let cols = ((count as f64).sqrt().ceil() as usize).clamp(1, 16);
+    let rows = count.div_ceil(cols);
+    let total_w = (cols as i64).saturating_mul(cell_w);
+    let total_h = (rows as i64).saturating_mul(cell_h);
+    let limit = crate::schematic::MAX_CENTER_NM;
+
+    let candidates = [
+        // Below existing sheet content.
+        (snap_grid_floor(smin_x), snap_grid_ceil(smax_y.saturating_add(ARRAY_SCHEMATIC_MARGIN_NM))),
+        // Right of existing sheet content.
+        (snap_grid_ceil(smax_x.saturating_add(ARRAY_SCHEMATIC_MARGIN_NM)), snap_grid_floor(smin_y)),
+        // Above existing sheet content.
+        (snap_grid_floor(smin_x), snap_grid_floor(smin_y.saturating_sub(ARRAY_SCHEMATIC_MARGIN_NM).saturating_sub(total_h))),
+        // Left of existing sheet content.
+        (snap_grid_floor(smin_x.saturating_sub(ARRAY_SCHEMATIC_MARGIN_NM).saturating_sub(total_w)), snap_grid_floor(smin_y)),
+        // Centered fallback when existing content spans near sheet limits.
+        (snap_grid_floor(-total_w / 2), snap_grid_floor(-total_h / 2)),
+    ];
+
+    for (start_x, start_y) in candidates {
+        let mut points = Vec::with_capacity(count);
+        let mut fits = true;
+        for index in 0..count {
+            let col = (index % cols) as i64;
+            let row = (index / cols) as i64;
+            let Some(ax) = col.checked_mul(cell_w).and_then(|dx| start_x.checked_add(dx)).and_then(|x| x.checked_add(offset_x)) else {
+                fits = false;
+                break;
+            };
+            let Some(ay) = row.checked_mul(cell_h).and_then(|dy| start_y.checked_add(dy)).and_then(|y| y.checked_add(offset_y)) else {
+                fits = false;
+                break;
+            };
+            let min_x = ax.saturating_add(fmin_x.saturating_sub(anchor.x_nm));
+            let max_x = ax.saturating_add(fmax_x.saturating_sub(anchor.x_nm));
+            let min_y = ay.saturating_add(fmin_y.saturating_sub(anchor.y_nm));
+            let max_y = ay.saturating_add(fmax_y.saturating_sub(anchor.y_nm));
+            if ax.abs() > limit || ay.abs() > limit || min_x < -limit || max_x > limit || min_y < -limit || max_y > limit {
+                fits = false;
+                break;
+            }
+            points.push(Point { x_nm: ax, y_nm: ay });
+        }
+        if fits {
+            return Ok(points);
+        }
+    }
+    Err(invalid("Not enough room on the schematic sheet to place all array copies."))
 }
 
 impl Session {

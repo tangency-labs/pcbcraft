@@ -76,6 +76,7 @@ mod example_projects;
 mod external_clipboard;
 mod fabrication_check;
 mod field_actions;
+mod footprint_array;
 mod footprint_assignment;
 mod hierarchy;
 mod home;
@@ -464,6 +465,8 @@ enum Dialog {
     CopyLayout(Box<copy_layout::Edit>),
     /// Places around a circle for the selected footprints, before they are applied.
     ArrangeCircle(Box<arrange_circle::Edit>),
+    /// Grid or circular array placement for the selected footprints, before it is applied.
+    FootprintArray(Box<footprint_array::Edit>),
     /// Disposable layer/stackup edits retain their originating board and revision.
     BoardSetup(Box<board_setup::Edit>),
     OutputSetup(Box<output_setup::Draft>),
@@ -1663,6 +1666,7 @@ impl PcbApp {
             Dialog::TestPoints(edit) => self.views.owner(edit.view),
             Dialog::CopyLayout(edit) => self.views.owner(edit.view),
             Dialog::ArrangeCircle(edit) => self.views.owner(edit.view),
+            Dialog::FootprintArray(edit) => self.views.owner(edit.view),
             Dialog::SchematicPdf(edit) => self.views.owner(edit.view),
             Dialog::BoardRenumber(edit) => self.views.owner(edit.source.view()),
             Dialog::StraightenTracks(edit) => self.views.owner(edit.source.view()),
@@ -3945,6 +3949,7 @@ impl PcbApp {
             Dialog::TestPoints(edit) => self.test_points_dialog(ctx, edit),
             Dialog::CopyLayout(edit) => self.copy_layout_dialog(ctx, edit),
             Dialog::ArrangeCircle(edit) => self.arrange_circle_dialog(ctx, edit),
+            Dialog::FootprintArray(edit) => self.footprint_array_dialog(ctx, edit),
             Dialog::BoardSetup(edit) => self.board_setup_dialog(ctx, edit),
             Dialog::OutputSetup(draft) => self.output_setup_dialog(ctx, draft),
             Dialog::SchematicPdf(edit) => self.schematic_pdf_dialog(ctx, edit),

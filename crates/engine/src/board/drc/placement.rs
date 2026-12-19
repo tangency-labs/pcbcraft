@@ -71,23 +71,47 @@ impl BoardView<'_> {
             }
             Err(message) => reasons.push(format!("footprint rule areas cannot be checked: {message}")),
         }
+        if let Some(reason) = self.outline_conflict(&target, courtyard.as_ref(), false) {
+            reasons.push(reason);
+        }
+        reasons
+    }
+
+    /// Why `footprint` leaves the board's closed outline, or `None` when the board has no closed
+    /// outline or the placement stays within it. Falls back to the footprint origin when it has
+    /// neither a courtyard nor pads.
+    pub(crate) fn leaves_board_outline(self, footprint: &str) -> Option<String> {
+        let target = self.footprint(footprint)?;
+        let courtyard = Courtyard::capture(&target);
+        self.outline_conflict(&target, courtyard.as_ref(), true)
+    }
+
+    fn outline_conflict(self, target: &FootprintView<'_>, courtyard: Option<&Courtyard>, check_origin_fallback: bool) -> Option<String> {
         let outline = self.outline_edges();
         if let Some((_, _, error)) = &outline.cutout_error {
             // As for copper, an unresolved outline leaves no spot that is known to be on the board.
-            reasons.push(format!("board outline cannot be checked: {}", error.trim_end_matches('.')));
-        } else if !outline.polygons.is_empty() {
-            let contours = match &courtyard {
-                Some(courtyard) => courtyard.contours(),
-                None => copper_bounds(&target)
-                    .map(|[x, y, x2, y2]| Contour::quadrilateral([(x, y), (x2, y), (x2, y2), (x, y2)].map(|(x_nm, y_nm)| Point { x_nm, y_nm })))
-                    .into_iter()
-                    .collect(),
-            };
-            if contours.iter().any(|contour| !outline.contains(contour) || edge_gap(&outline.edges, contour).1) {
-                reasons.push(if courtyard.is_some() { "courtyard leaves the board" } else { "pad copper leaves the board" }.to_owned());
-            }
+            return Some(format!("board outline cannot be checked: {}", error.trim_end_matches('.')));
         }
-        reasons
+        if outline.polygons.is_empty() {
+            return None;
+        }
+        let contours: Vec<Contour> = match courtyard {
+            Some(courtyard) => courtyard.contours(),
+            None => copper_bounds(target)
+                .map(|[x, y, x2, y2]| Contour::quadrilateral([(x, y), (x2, y), (x2, y2), (x, y2)].map(|(x_nm, y_nm)| Point { x_nm, y_nm })))
+                .into_iter()
+                .collect(),
+        };
+        if contours.is_empty() {
+            if check_origin_fallback && !outline.on_board(target.position) {
+                return Some("leaves the board outline".to_owned());
+            }
+            return None;
+        }
+        if contours.iter().any(|contour| !outline.contains(contour) || edge_gap(&outline.edges, contour).1) {
+            return Some(if courtyard.is_some() { "courtyard leaves the board" } else { "pad copper leaves the board" }.to_owned());
+        }
+        None
     }
 }
 

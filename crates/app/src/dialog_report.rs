@@ -230,6 +230,7 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::OutlineCorners(edit) => ("outline_corners", Some(edit.title()), owned(edit.dismiss_target())),
         Dialog::StraightenTracks(edit) => ("straighten_tracks", Some("Straighten Tracks"), owned(edit.dismiss_target())),
         Dialog::ArrangeCircle(edit) => ("arrange_circle", Some("Arrange on Circle"), owned(edit.dismiss_target())),
+        Dialog::FootprintArray(edit) => ("footprint_array", Some("Place Footprint Array"), owned(edit.dismiss_target())),
         Dialog::SelectMatching(edit) => ("select_matching", Some("Select Matching"), owned(edit.dismiss_target())),
         Dialog::ArtworkImport(edit) => ("artwork_import", Some("Import Artwork"), owned(edit.dismiss_target())),
         Dialog::TestPoints(edit) => ("test_points", Some("Choose Test Points"), owned(edit.dismiss_target())),
@@ -453,6 +454,7 @@ mod tests {
             | Dialog::TestPoints(_)
             | Dialog::CopyLayout(_)
             | Dialog::ArrangeCircle(_)
+            | Dialog::FootprintArray(_)
             | Dialog::OutputSetup(_)
             | Dialog::SchematicPdf(_)
             | Dialog::BoardProperties(_)

@@ -69,7 +69,15 @@
   Place › Via (Ctrl+Shift+X, or Command+Shift+X on macOS) places a standalone via, with a native
   physical-X fallback for non-Latin keyboards.
 - MCP can place [linear and circular arrays of standalone plated vias](../pcb-layout-workflow.md#place-a-via-array)
-  in one edit. Footprint arrays are not supported.
+  in one edit.
+- Modify › Place Array… and `pcb.place_footprint_array` repeat a selection of unlocked footprints
+  in a bounded grid (rows, columns, signed row/column pitch and corner anchor) or circular
+  (count, center, even or set angle step, direction and optional copy rotation) array in the
+  board-zero or saved placement-origin frame. Each copy receives a fresh stable footprint
+  identity and its own new schematic counterpart with paste-renumbered references, keeps the
+  source side and rotation, supports dry-run preview, refuses locked or out-of-bounds/off-board
+  placements by name, applies in one undo step and survives save and reopen. Arrays of tracks,
+  zones, drawings and linked parametric array objects are not supported.
 - [Explicit via net assignments](../pcb/via-net-assignments.md) use searchable placement and
   Properties choosers with bounded result pages, automatic contact inheritance, a net menu at the
   click point when zones of several nets overlap, unresolved-target diagnostics and same-board

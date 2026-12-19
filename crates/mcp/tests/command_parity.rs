@@ -1066,6 +1066,17 @@ fn placement_cases(coverage: &mut Coverage) {
     );
     let circle = json!({"footprints":footprints,"center":{"x_nm":0,"y_nm":0},"radius_nm":20_000_000,"facing":"center","expected_revision":null});
     coverage.run(&s, &[("pcb.arrange_on_circle", EditWith(&["dragged_tracks", "courtyard_overlaps", "placement"]), circle)]);
+    let array = json!({
+        "footprints":[footprints[0]],
+        "kind":"grid",
+        "rows":2,
+        "columns":3,
+        "column_pitch_nm":5_080_000,
+        "row_pitch_nm":2_540_000,
+        "anchor":"top_left",
+        "expected_revision":null
+    });
+    coverage.run(&s, &[("pcb.place_footprint_array", EditWith(&["courtyard_overlaps", "placement"]), array)]);
 
     // Two footprints stacked at one point put each reference over the other's pads and
     // reference, so tidying them moves at least one reference.
