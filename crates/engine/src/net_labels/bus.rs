@@ -23,8 +23,17 @@ pub const MAX_WIDTH: usize = 64;
 /// Largest range index; four decimal digits keep member names short.
 const MAX_INDEX: u32 = 9999;
 
-/// Expand a bus name into its member names in written order, or explain why it is not a bus.
-pub fn members(name: &str) -> Result<Vec<String>, String> {
+/// Parsed form of a validated bus name `PREFIX[FIRST..LAST]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Spec<'a> {
+    pub(crate) prefix: &'a str,
+    pub(crate) first: u32,
+    pub(crate) last: u32,
+    pub(crate) width: usize,
+}
+
+/// Parse and validate a bus name `PREFIX[FIRST..LAST]`.
+pub(crate) fn parse(name: &str) -> Result<Spec<'_>, String> {
     let (prefix, rest) = name.split_once('[').ok_or("a bus name has the form PREFIX[FIRST..LAST], for example D[0..7]")?;
     let range = rest.strip_suffix(']').ok_or("a bus name ends with its closing bracket, as in D[0..7]")?;
     if prefix.is_empty() {
@@ -45,7 +54,16 @@ pub fn members(name: &str) -> Result<Vec<String>, String> {
     if span as usize >= MAX_WIDTH {
         return Err(format!("a bus carries at most {MAX_WIDTH} members"));
     }
-    Ok((0..=span).map(|step| if first <= last { first + step } else { first - step }).map(|i| format!("{prefix}{i}")).collect())
+    Ok(Spec { prefix, first, last, width: span as usize + 1 })
+}
+
+/// Expand a bus name into its member names in written order, or explain why it is not a bus.
+pub fn members(name: &str) -> Result<Vec<String>, String> {
+    let spec = parse(name)?;
+    Ok((0..spec.width as u32)
+        .map(|step| if spec.first <= spec.last { spec.first + step } else { spec.first - step })
+        .map(|i| format!("{}{i}", spec.prefix))
+        .collect())
 }
 
 /// Parse one range bound: 1–4 decimal digits, no sign and no leading zero.

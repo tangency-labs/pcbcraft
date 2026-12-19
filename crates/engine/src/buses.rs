@@ -285,6 +285,72 @@ pub struct Analysis {
     pub entries: Vec<EntryState>,
 }
 
+/// One recorded bus-range member set (`[lo..=hi]`) with its authored label and width.
+#[derive(Clone, Debug)]
+pub(crate) struct LabelRange {
+    bounds: (u32, u32),
+    label: String,
+    width: usize,
+}
+
+/// Tracks whether the conflicting bus labels on one bus group are exactly two member sets of
+/// the same bus name with different widths, in bounded O(1) memory per group.
+#[derive(Clone, Debug, Default)]
+pub(crate) enum WidthConflict {
+    #[default]
+    Empty,
+    /// Every label recorded so far shares `prefix` and `first.bounds`.
+    One { prefix: String, first: LabelRange },
+    /// Every label recorded so far shares `prefix` and matches either `first` or `second`, whose
+    /// widths differ.
+    DifferentWidths { prefix: String, first: LabelRange, second: LabelRange },
+    /// Different bus names, equal-width disjoint ranges, three or more distinct ranges, or an
+    /// unparseable label.
+    Other,
+}
+
+impl WidthConflict {
+    /// Fold one touching bus label name into the conflict state in label-ID order.
+    pub(crate) fn record(&mut self, name: &str) {
+        let Ok(spec) = bus::parse(name) else {
+            *self = Self::Other;
+            return;
+        };
+        let bounds = (spec.first.min(spec.last), spec.first.max(spec.last));
+        match std::mem::take(self) {
+            Self::Empty => {
+                *self = Self::One { prefix: spec.prefix.to_owned(), first: LabelRange { bounds, label: name.to_owned(), width: spec.width } };
+            }
+            Self::One { prefix, first } if prefix == spec.prefix => {
+                if first.bounds == bounds {
+                    *self = Self::One { prefix, first };
+                } else if first.width != spec.width {
+                    *self = Self::DifferentWidths { prefix, first, second: LabelRange { bounds, label: name.to_owned(), width: spec.width } };
+                } else {
+                    *self = Self::Other;
+                }
+            }
+            Self::DifferentWidths { prefix, first, second } if prefix == spec.prefix && (first.bounds == bounds || second.bounds == bounds) => {
+                *self = Self::DifferentWidths { prefix, first, second };
+            }
+            _ => {
+                *self = Self::Other;
+            }
+        }
+    }
+
+    /// Plain-language width-mismatch message, or `None` for any other conflict kind.
+    pub(crate) fn into_message(self) -> Option<String> {
+        match self {
+            Self::DifferentWidths { first, second, .. } => Some(format!(
+                "Bus labels {} ({} members) and {} ({} members) have different widths",
+                first.label, first.width, second.label, second.width
+            )),
+            Self::Empty | Self::One { .. } | Self::Other => None,
+        }
+    }
+}
+
 /// One check finding, on the sheet where the bus or entry is drawn.
 #[derive(Clone, Debug, Serialize)]
 pub struct Finding {
@@ -300,6 +366,10 @@ pub struct Finding {
     /// conflict. Omitted when empty.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub names: Vec<String>,
+    /// Plain-language detail when conflicting bus labels are ranges of the same bus name with
+    /// different widths. Omitted otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
 }
 
 /// The bus rule's result: every finding counted, the first [`MAX_FINDINGS`] listed.
@@ -611,21 +681,42 @@ impl Project {
         };
         let analysis = view.bus_analysis();
         for (group, indices) in analysis.groups.iter().zip(view.bus_groups()) {
-            let (rule, severity, names) = match group.status {
+            let (rule, severity, names, message) = match group.status {
                 BusStatus::Named => continue,
-                BusStatus::Unnamed => ("bus_unnamed", "warning", Vec::new()),
-                BusStatus::LabelConflict => ("bus_label_conflict", "error", group.labels.clone()),
+                BusStatus::Unnamed => ("bus_unnamed", "warning", Vec::new(), None),
+                BusStatus::LabelConflict => {
+                    let mut conflict = WidthConflict::default();
+                    for id in &group.labels {
+                        let parsed = schematic::wiring::parse_id(id, "net-label-");
+                        if let Some(label) = view.net_labels().iter().find(|label| Some(label.id) == parsed) {
+                            conflict.record(&label.name);
+                        } else {
+                            conflict = WidthConflict::Other;
+                            break;
+                        }
+                    }
+                    ("bus_label_conflict", "error", group.labels.clone(), conflict.into_message())
+                }
             };
             let Some(&first) = indices.first() else { continue };
             let bus = &view.buses[first];
             let object = bus.object_id();
             let at = bus.points.first().copied().unwrap_or(Point { x_nm: 0, y_nm: 0 });
-            add(Finding { key: format!("{rule}/{object}"), rule, severity, sheet: target, object, at, names });
+            add(Finding { key: format!("{rule}/{object}"), rule, severity, sheet: target, object, at, names, message });
         }
         for entry in analysis.entries {
             let Some((rule, severity)) = entry.status.finding() else { continue };
             let at = if matches!(entry.status, EntryStatus::OffBus | EntryStatus::SeveralBuses) { entry.at } else { entry.wire_end };
-            add(Finding { key: format!("{rule}/{}", entry.id), rule, severity, sheet: target, object: entry.id, at, names: entry.names });
+            add(Finding {
+                key: format!("{rule}/{}", entry.id),
+                rule,
+                severity,
+                sheet: target,
+                object: entry.id,
+                at,
+                names: entry.names,
+                message: None,
+            });
         }
     }
 }

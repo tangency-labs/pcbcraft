@@ -269,7 +269,8 @@ registered rules are:
 - `bus`: result `{"bus_check": ...}`, listing bus and bus entry findings with
   `key`, `rule`, `severity`, `sheet`, `object` and `at`. A finding also has
   `names` when it has any: the bus label IDs for `bus_label_conflict`, otherwise
-  the net or member names involved (see
+  the net or member names involved, and `message` when a `bus_label_conflict`
+  comes from ranges of the same bus name with different widths (see
   [bus wires and entries](../schematic/net-labels.md#bus-wires-and-entries)).
 - `hierarchy_pairing`: result `{"hierarchy_pairing": ...}`, containing
   `unmatched_hierarchical_label` errors for hierarchical labels on sheets without a

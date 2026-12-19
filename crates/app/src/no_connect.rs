@@ -293,7 +293,8 @@ fn bus_findings(ui: &mut Ui, report: &pcbcraft_engine::buses::Report) {
     ui.label(shell::dim(format!("{} · Findings: {}", erc::BUS.title, report.total_findings)));
     for finding in report.findings.iter().take(BUS_ROWS) {
         let names = if finding.names.is_empty() { String::new() } else { format!(" ({})", finding.names.join(", ")) };
-        ui.label(format!("{} · {} · {}{names}", finding.severity, finding.rule.replace('_', " "), finding.object));
+        let detail = finding.message.as_deref().map_or(String::new(), |message| format!(" · {message}"));
+        ui.label(format!("{} · {} · {}{names}{detail}", finding.severity, finding.rule.replace('_', " "), finding.object));
     }
     if report.total_findings > BUS_ROWS {
         ui.label(shell::dim(format!("{} more bus findings", report.total_findings - BUS_ROWS)));

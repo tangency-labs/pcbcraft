@@ -145,8 +145,10 @@ electrical rules check report what does not fit:
 | `bus_entry_several_buses` | error | The entry's bus end touches buses that are not joined. |
 | `bus_entry_several_nets` | error | The entry's wire end touches several nets, such as two wires crossing without a junction. |
 
-Labels that list the same members in another order agree. Open bus ends and
-open entry ends show the dangling-end mark.
+Labels that list the same members in another order agree. When conflicting
+labels are ranges of the same bus name with different widths, such as `D[0..7]`
+and `D[0..15]`, the `bus_label_conflict` finding names both labels and their
+widths. Open bus ends and open entry ends show the dangling-end mark.
 
 `schematic.draw_bus` takes `points`; `schematic.set_bus` replaces a bus's points
 and `schematic.delete_bus` removes it. `schematic.place_bus_entry` takes the bus

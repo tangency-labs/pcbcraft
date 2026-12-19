@@ -99,6 +99,7 @@ pub(super) struct BusWork {
     query_horiz: BTreeMap<i64, Vec<i64>>,
     point_groups: BTreeMap<(i64, i64), BTreeSet<usize>>,
     group_labels: Vec<Vec<String>>,
+    group_width_conflict: Vec<buses::WidthConflict>,
     group_status: Vec<buses::BusStatus>,
     group_members: Vec<Vec<String>>,
     group_first_member_set: Vec<BTreeSet<String>>,
@@ -141,6 +142,7 @@ impl BusWork {
             || pop_vec_map(&mut self.query_horiz)
             || pop_set_map(&mut self.point_groups)
             || pop_nested_vec(&mut self.group_labels)
+            || self.group_width_conflict.pop().is_some()
             || self.group_status.pop().is_some()
             || pop_nested_vec(&mut self.group_members)
             || pop_set_vec(&mut self.group_first_member_set)
@@ -417,6 +419,7 @@ impl BusWork {
             meter.visit().await;
             observe(g);
             self.group_labels.push(Vec::new());
+            self.group_width_conflict.push(buses::WidthConflict::default());
             self.group_status.push(buses::BusStatus::Unnamed);
             self.group_members.push(Vec::new());
             self.group_first_member_set.push(BTreeSet::new());
@@ -456,6 +459,7 @@ impl BusWork {
                 meter.visit().await;
                 observe(g);
                 self.group_labels[g].push(label.object_id());
+                self.group_width_conflict[g].record(&label.name);
                 if !valid_members {
                     continue;
                 }
@@ -507,7 +511,8 @@ impl BusWork {
                 let object = bus.object_id();
                 let at = bus.points.first().copied().unwrap_or(Point { x_nm: 0, y_nm: 0 });
                 let names = if take_labels { std::mem::take(&mut self.group_labels[g]) } else { Vec::new() };
-                self.findings.push(buses::Finding { key: format!("{rule}/{object}"), rule, severity, sheet: target, object, at, names });
+                let message = if take_labels { std::mem::take(&mut self.group_width_conflict[g]).into_message() } else { None };
+                self.findings.push(buses::Finding { key: format!("{rule}/{object}"), rule, severity, sheet: target, object, at, names, message });
             } else {
                 self.truncated = true;
             }
@@ -798,6 +803,7 @@ impl BusWork {
                         object: id,
                         at,
                         names: std::mem::take(&mut self.entry_names_out),
+                        message: None,
                     });
                 } else {
                     self.truncated = true;
@@ -862,6 +868,9 @@ mod tests {
         member_map.insert(0, members.clone());
         work.point_groups.insert((0, 0), groups);
         work.group_labels.push(labels.clone());
+        for _ in 0..ENTRIES {
+            work.group_width_conflict.push(buses::WidthConflict::default());
+        }
         work.group_members.push(members);
         work.group_first_member_set.push(first_set);
         work.member_nets.push(member_map);
@@ -874,15 +883,17 @@ mod tests {
             object: "bus-1".into(),
             at: Point { x_nm: 0, y_nm: 0 },
             names: labels,
+            message: None,
         });
 
         let mut steps = 0usize;
         while work.retire_one() {
             steps += 1;
         }
-        assert_eq!(steps, ENTRIES * 7, "retire_one must pop each nested entry one at a time");
+        assert_eq!(steps, ENTRIES * 8, "retire_one must pop each nested entry one at a time");
         assert!(work.point_groups.is_empty());
         assert!(work.group_labels.is_empty());
+        assert!(work.group_width_conflict.is_empty());
         assert!(work.group_members.is_empty());
         assert!(work.group_first_member_set.is_empty());
         assert!(work.member_nets.is_empty());
