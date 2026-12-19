@@ -49,6 +49,23 @@ fn two_tracks() -> (Harness<'static, crate::PcbApp>, BoardTarget, [Selection; 2]
     (h, target, selections, submitted)
 }
 
+/// Automatic review must wait for a reference check even outside the current render slot.
+/// Explicit cancellation releases that hold immediately, without waiting for worker teardown.
+#[test]
+fn automatic_review_waits_for_another_views_reference_check() {
+    let (mut h, target, _, submitted) = two_tracks();
+    let app = h.state_mut();
+    let owner = app.views.active.id();
+    let other = app.views.open_beside(owner).unwrap();
+    assert!(!app.views.has_pending_input(&app.session));
+    app.views.active.board.reference_check.run(&app.session, target, submitted);
+    assert!(app.views.active.board.reference_check.pending());
+    app.views.bind(other);
+    assert!(app.views.has_pending_input(&app.session));
+    app.views.view_mut(owner).unwrap().board.reference_check.cancel();
+    assert!(!app.views.has_pending_input(&app.session));
+}
+
 /// A saved profile drives the card end to end: the picker lists only profiles addressing the
 /// selected signal layer, the check submits the profile, and the report carries its identity.
 #[test]

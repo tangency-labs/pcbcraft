@@ -456,6 +456,29 @@
         "type": "object"
       }
     },
+    "library.apply_local_footprint": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "item": {
+            "type": "object"
+          },
+          "part_instance": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "part_instance",
+          "item",
+          "expected_revision"
+        ],
+        "type": "object"
+      }
+    },
     "library.available_revisions": {
       "params": {
         "additionalProperties": false,
@@ -1640,6 +1663,28 @@
         "required": [
           "board",
           "part_instance"
+        ],
+        "type": "object"
+      }
+    },
+    "library.preview_local_footprint": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "item": {
+            "type": "object"
+          },
+          "part_instance": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "part_instance",
+          "item"
         ],
         "type": "object"
       }
@@ -4859,6 +4904,30 @@
           "expected_revision",
           "group",
           "name"
+        ],
+        "type": "object"
+      }
+    },
+    "part_instances.find_group_candidates": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "field": {
+            "maxLength": 64,
+            "minLength": 1,
+            "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f\\u0020\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000](?:[^\\u0000-\\u001f\\u007f-\\u009f]*[^\\u0000-\\u001f\\u007f-\\u009f\\u0020\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000])?(?![\\s\\S])",
+            "type": "string"
+          },
+          "pattern": {
+            "maxLength": 200,
+            "minLength": 1,
+            "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]+(?![\\s\\S])",
+            "type": "string"
+          }
+        },
+        "required": [
+          "field",
+          "pattern"
         ],
         "type": "object"
       }
@@ -9238,6 +9307,31 @@
                   "none"
                 ]
               },
+              "hatch": {
+                "additionalProperties": false,
+                "properties": {
+                  "angle_mdeg": {
+                    "maximum": 89999,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "gap_nm": {
+                    "maximum": 10000000,
+                    "minimum": 10000,
+                    "type": "integer"
+                  },
+                  "line_width_nm": {
+                    "maximum": 10000000,
+                    "minimum": 10000,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "line_width_nm",
+                  "gap_nm"
+                ],
+                "type": "object"
+              },
               "min_island_area_nm2": {
                 "maximum": 1000000000000000000,
                 "minimum": 0,
@@ -10077,6 +10171,31 @@
                   "none"
                 ]
               },
+              "hatch": {
+                "additionalProperties": false,
+                "properties": {
+                  "angle_mdeg": {
+                    "maximum": 89999,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "gap_nm": {
+                    "maximum": 10000000,
+                    "minimum": 10000,
+                    "type": "integer"
+                  },
+                  "line_width_nm": {
+                    "maximum": 10000000,
+                    "minimum": 10000,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "line_width_nm",
+                  "gap_nm"
+                ],
+                "type": "object"
+              },
               "min_island_area_nm2": {
                 "maximum": 1000000000000000000,
                 "minimum": 0,
@@ -10215,6 +10334,15 @@
               "type": "string"
             },
             "maxItems": 4096,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "exclude_changes": {
+            "items": {
+              "maximum": 4294967295,
+              "minimum": 1,
+              "type": "integer"
+            },
             "type": "array",
             "uniqueItems": true
           },
@@ -10392,6 +10520,26 @@
           "mapping",
           "expected_revision"
         ],
+        "type": "object"
+      }
+    },
+    "pcb.board_statistics": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "format": {
+            "enum": [
+              "csv",
+              "json"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [],
         "type": "object"
       }
     },
@@ -18618,6 +18766,31 @@
                   "none"
                 ]
               },
+              "hatch": {
+                "additionalProperties": false,
+                "properties": {
+                  "angle_mdeg": {
+                    "maximum": 89999,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "gap_nm": {
+                    "maximum": 10000000,
+                    "minimum": 10000,
+                    "type": "integer"
+                  },
+                  "line_width_nm": {
+                    "maximum": 10000000,
+                    "minimum": 10000,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "line_width_nm",
+                  "gap_nm"
+                ],
+                "type": "object"
+              },
               "min_island_area_nm2": {
                 "maximum": 1000000000000000000,
                 "minimum": 0,
@@ -20960,6 +21133,15 @@
           "board": {
             "format": "uuid",
             "type": "string"
+          },
+          "exclude_changes": {
+            "items": {
+              "maximum": 4294967295,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "type": "array",
+            "uniqueItems": true
           },
           "expected_revision": {
             "minimum": 0,
@@ -29186,6 +29368,31 @@
                   "solid",
                   "none"
                 ]
+              },
+              "hatch": {
+                "additionalProperties": false,
+                "properties": {
+                  "angle_mdeg": {
+                    "maximum": 89999,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "gap_nm": {
+                    "maximum": 10000000,
+                    "minimum": 10000,
+                    "type": "integer"
+                  },
+                  "line_width_nm": {
+                    "maximum": 10000000,
+                    "minimum": 10000,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "line_width_nm",
+                  "gap_nm"
+                ],
+                "type": "object"
               },
               "min_island_area_nm2": {
                 "maximum": 1000000000000000000,
@@ -37897,6 +38104,27 @@
         "required": [
           "path",
           "view"
+        ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
+    "app.library_apply_local_footprint": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "document": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "document",
+          "expected_revision"
         ],
         "type": "object"
       },

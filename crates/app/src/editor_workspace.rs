@@ -261,6 +261,11 @@ impl EditorViews {
         self.active.schematic.text_edit.is_some() || self.rest.values().any(|view| view.schematic.text_edit.is_some())
     }
 
+    /// Protect unfinished input in the active view and in other native hosts.
+    pub(super) fn has_pending_input(&self, session: &Session) -> bool {
+        self.active.has_pending_input(session) || self.rest.values().any(|view| view.has_pending_input(session))
+    }
+
     /// Visit every view, including hidden panes, for shared-project invalidation and preferences.
     pub(super) fn all_mut(&mut self) -> impl Iterator<Item = &mut EditorView> {
         std::iter::once(&mut self.active).chain(self.rest.values_mut()).map(Box::as_mut)
