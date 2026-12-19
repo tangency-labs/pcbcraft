@@ -839,6 +839,19 @@ fn create_non_collision_rename_error_does_not_classify_as_destination_exists() {
     let destination = dir.path().join("fab");
     assert_eq!(publish_package_folder(&destination, &old, PackageMode::Create).unwrap(), PackagePublication::Published);
 
+    let staging_error = publish_with(
+        &destination,
+        &new,
+        PackageMode::Create,
+        None,
+        None,
+        |_, _| Err(io::ErrorKind::AlreadyExists.into()),
+        |_, _, _, _| panic!("staging failed before rename"),
+        File::sync_all,
+    )
+    .unwrap_err();
+    assert!(matches!(staging_error, PublishError::Failed(_)));
+
     let non_collision = publish_with(
         &destination,
         &new,

@@ -322,6 +322,7 @@ mod native {
         let stage = Stage::begin_with_excluded_root(parent, &destination, excluded_root)
             .map_err(|err| PublishError::Failed(format!("Could not prepare fabrication staging: {err}")))?;
         let display_stage = stage.package_display_path();
+        let mut collision = None;
         let published = (|| {
             let mode_ceiling = match mode {
                 PackageMode::Create => 0o600,
@@ -338,14 +339,13 @@ mod native {
             };
             populate(stage.slot_fd(), &display_stage, run, mode_ceiling, after_write)?;
             stage.verify_outside_project(name, excluded_root)?;
-            rename(stage.slot_fd(), stage.parent_fd(), name, mode)
+            rename(stage.slot_fd(), stage.parent_fd(), name, mode).inspect_err(|err| {
+                if mode == PackageMode::Create && err.kind() == io::ErrorKind::AlreadyExists {
+                    collision = observe_existing_package_at(stage.parent_fd(), name);
+                }
+            })
         })();
         if let Err(err) = published {
-            let collision = if mode == PackageMode::Create && err.kind() == io::ErrorKind::AlreadyExists {
-                observe_existing_package_at(stage.parent_fd(), name)
-            } else {
-                None
-            };
             let (cleanup, _parent_fd) = stage.clean();
             let error = format!("Fabrication package not published: {err}");
             let message = match cleanup {
