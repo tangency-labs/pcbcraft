@@ -162,8 +162,10 @@ authored library items go through publication of a new revision.
 The project entry point and native library authoring use fixed current write
 formats for [symbols](../libraries/symbol-schema.md),
 [footprints](../libraries/footprint-schema.md) and [parts](../libraries/part-schema.md).
-Placing a version-5 symbol in an older project adopts the folder and occurrence
-metadata in the placement edit. Portable board setup exports use
+Placing a version-5 or later symbol, including a version-12 symbol with swap
+groups, in an older project adopts any missing folder, occurrence and numeric
+allocation metadata as part of the placement edit. Existing pinned symbols keep
+their format and revision. Portable board setup exports use
 [`pcbcraft-setup-profile/6`](../pcb/board-materials.md#silkscreen-and-portable-setup-profiles).
 Standalone reusable schematic blocks use `.pcblock` files with format
 [`pcbcraft-block/1`](../schematic/reusable-blocks.md), wrapping native
@@ -1494,12 +1496,15 @@ All appearances of the same part terminal share the selection. Omission uses the
 primary function. Empty, null, duplicate or unresolved records are refused; at
 most 4,096 selections may be stored per project.
 
-Projects can pin version-5 symbols with or without an explicit selection.
+Projects can pin version-5 or later symbols, including version-12 symbols with
+swap groups, with or without an explicit selection.
 Project/62 composes with part-group memberships and assembly
 profiles without changing board, sheet, or instance document headers. Placing a
-version-5 symbol and changing pin functions require current storage; neither edit
-migrates projects. Pin function Preview and Apply both reject a changed selection
-that would exceed the native document size limits. A rejected edit does not
+version-5 or later symbol adopts missing storage metadata in the same edit; no
+separate migration command is needed and existing pinned symbols are not rewritten.
+Changing a pin function requires that the project already have current storage.
+Pin function Preview and Apply both reject a changed selection that would exceed
+the native document size limits. A rejected edit does not
 advance the revision or add an undo step. Single-document diagnostic export
 refuses choices rather than omitting them.
 
