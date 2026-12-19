@@ -632,6 +632,10 @@ impl PcbApp {
         {
             flow.on_preview_outcome(outcome);
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if !matches!(&self.dialog, crate::Dialog::AddConnection(flow) if flow.has_staged_preview()) {
+            self.library_sources.clear_staged_git_preview();
+        }
         #[cfg(target_arch = "wasm32")]
         if let Err(error) = self.library_sources.persist_browser() {
             self.message = Some(error);
