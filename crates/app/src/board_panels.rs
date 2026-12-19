@@ -511,8 +511,13 @@ impl PcbApp {
                     });
                     if let [footprint] = selected.as_slice() {
                         let enabled = settings_enabled && !state.editing_footprint();
-                        decoupling_edit =
-                            crate::decoupling_ties::placement_constraints(ui, &project, target, footprint, (unit, view_id, revision), enabled);
+                        let source = (unit, view_id, revision);
+                        let outcome =
+                            crate::decoupling_ties::placement_constraints(ui, &project, &footprint.component, Some(target), source, enabled);
+                        if outcome.editing {
+                            mark_property_edit(ui);
+                        }
+                        decoupling_edit = outcome.edit;
                     }
                     if names_pending {
                         property(ui, "Net names", "Schematic update pending");
