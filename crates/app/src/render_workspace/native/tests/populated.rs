@@ -209,7 +209,7 @@ fn selection_boxes_resolve_only_unbodied_highlighted_footprints() {
     edit(
         &mut h.state_mut().session,
         pcbcraft_engine::PLACE_FOOTPRINT,
-        json!({"symbol":bare_symbol,"definition":"generic-through-hole-2","pin_1_pad":1,"x_nm":20_000_000,"y_nm":20_000_000}),
+        json!({"symbol":bare_symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":20_000_000,"y_nm":20_000_000}),
     );
     let bare = pick::footprint_number(&last_footprint(&h.state().session)).unwrap();
     let ctx = h.ctx.clone();
