@@ -717,7 +717,25 @@ fn collapse_mitres(tracks: &[Track], corners: &mut Vec<Corner>, bends: &mut Vec<
         bends_by_inner_track.entry(inner.incoming.0).or_default().push(bend_idx);
         bends_by_inner_track.entry(inner.outgoing.0).or_default().push(bend_idx);
     }
-    let mut pair_candidates: Vec<(f64, usize, usize, usize, usize, Corner, Corner, f64)> = Vec::new();
+    struct PairMitreCandidate {
+        length: f64,
+        inner_mitre: usize,
+        outer_mitre: usize,
+        b1: usize,
+        b2: usize,
+        inner: Corner,
+        outer: Corner,
+        pitch_nm: f64,
+    }
+    struct AddedPairMitre {
+        inner: Corner,
+        outer: Corner,
+        pair: Uuid,
+        name: String,
+        pitch_nm: f64,
+        positive_outer: bool,
+    }
+    let mut pair_candidates: Vec<PairMitreCandidate> = Vec::new();
     for (inner_mitre, list) in bends_by_inner_track {
         if list.len() != 2 || list[0] == list[1] {
             continue;
@@ -744,9 +762,18 @@ fn collapse_mitres(tracks: &[Track], corners: &mut Vec<Corner>, bends: &mut Vec<
             continue;
         }
         let length = norm(vector(tracks[inner_mitre].start, tracks[inner_mitre].end));
-        pair_candidates.push((length, inner_mitre, outer_mitre, b1, b2, c_in, c_out, new_pitch));
+        pair_candidates.push(PairMitreCandidate {
+            length,
+            inner_mitre,
+            outer_mitre,
+            b1,
+            b2,
+            inner: c_in,
+            outer: c_out,
+            pitch_nm: new_pitch,
+        });
     }
-    pair_candidates.sort_by(|x, y| x.0.total_cmp(&y.0).then_with(|| x.1.cmp(&y.1)));
+    pair_candidates.sort_by(|x, y| x.length.total_cmp(&y.length).then_with(|| x.inner_mitre.cmp(&y.inner_mitre)));
 
     let mut consumed_corners: BTreeSet<usize> = BTreeSet::new();
     let mut mitre_tracks: BTreeSet<usize> = BTreeSet::new();
@@ -771,26 +798,33 @@ fn collapse_mitres(tracks: &[Track], corners: &mut Vec<Corner>, bends: &mut Vec<
     }
 
     let mut consumed_bends: BTreeSet<usize> = BTreeSet::new();
-    let mut added_pairs: Vec<(Corner, Corner, Uuid, String, f64, bool)> = Vec::new();
-    for (_, inner_mitre, outer_mitre, b1, b2, c_in, c_out, pitch_nm) in pair_candidates {
-        let ids = [bends[b1].inner, bends[b2].inner, bends[b1].outer, bends[b2].outer];
-        let legs = [c_in.incoming.0, c_in.outgoing.0, c_out.incoming.0, c_out.outgoing.0];
-        if consumed_bends.contains(&b1)
-            || consumed_bends.contains(&b2)
+    let mut added_pairs: Vec<AddedPairMitre> = Vec::new();
+    for cand in pair_candidates {
+        let ids = [bends[cand.b1].inner, bends[cand.b2].inner, bends[cand.b1].outer, bends[cand.b2].outer];
+        let legs = [cand.inner.incoming.0, cand.inner.outgoing.0, cand.outer.incoming.0, cand.outer.outgoing.0];
+        if consumed_bends.contains(&cand.b1)
+            || consumed_bends.contains(&cand.b2)
             || ids.iter().any(|i| consumed_corners.contains(i))
-            || leg_tracks.contains(&inner_mitre)
-            || leg_tracks.contains(&outer_mitre)
+            || leg_tracks.contains(&cand.inner_mitre)
+            || leg_tracks.contains(&cand.outer_mitre)
             || legs.iter().any(|t| mitre_tracks.contains(t))
         {
             continue;
         }
-        consumed_bends.insert(b1);
-        consumed_bends.insert(b2);
+        consumed_bends.insert(cand.b1);
+        consumed_bends.insert(cand.b2);
         consumed_corners.extend(ids);
-        mitre_tracks.insert(inner_mitre);
-        mitre_tracks.insert(outer_mitre);
+        mitre_tracks.insert(cand.inner_mitre);
+        mitre_tracks.insert(cand.outer_mitre);
         leg_tracks.extend(legs);
-        added_pairs.push((c_in, c_out, bends[b1].pair, bends[b1].name.clone(), pitch_nm, bends[b1].positive_outer));
+        added_pairs.push(AddedPairMitre {
+            inner: cand.inner,
+            outer: cand.outer,
+            pair: bends[cand.b1].pair,
+            name: bends[cand.b1].name.clone(),
+            pitch_nm: cand.pitch_nm,
+            positive_outer: bends[cand.b1].positive_outer,
+        });
     }
 
     if consumed_corners.is_empty() {
@@ -813,12 +847,12 @@ fn collapse_mitres(tracks: &[Track], corners: &mut Vec<Corner>, bends: &mut Vec<
         }
     }
     next_corners.extend(added_singles);
-    for (c_in, c_out, pair, name, pitch_nm, positive_outer) in added_pairs {
+    for added in added_pairs {
         let inner = next_corners.len();
-        next_corners.push(c_in);
+        next_corners.push(added.inner);
         let outer = next_corners.len();
-        next_corners.push(c_out);
-        next_bends.push(Bend { pair, name, inner, outer, pitch_nm, positive_outer });
+        next_corners.push(added.outer);
+        next_bends.push(Bend { pair: added.pair, name: added.name, inner, outer, pitch_nm: added.pitch_nm, positive_outer: added.positive_outer });
     }
 
     // Restore deterministic board order and remap bend indices to match.
@@ -832,7 +866,7 @@ fn collapse_mitres(tracks: &[Track], corners: &mut Vec<Corner>, bends: &mut Vec<
         inv[old_idx] = new_idx;
     }
     let mut slots: Vec<Option<Corner>> = next_corners.into_iter().map(Some).collect();
-    *corners = order.into_iter().map(|old_idx| slots[old_idx].take().unwrap()).collect();
+    *corners = order.into_iter().filter_map(|old_idx| slots[old_idx].take()).collect();
     for bend in &mut next_bends {
         bend.inner = inv[bend.inner];
         bend.outer = inv[bend.outer];
@@ -1162,7 +1196,15 @@ fn shorten(
     remainders: Remainders,
     name: impl Fn(&Track) -> String,
 ) -> Result<(Vec<Track>, BTreeMap<usize, f64>), CommandError> {
-    let mut ends: BTreeMap<usize, Vec<(Point, Point, Point, f64, f64, &Planned)>> = BTreeMap::new();
+    struct EndCut<'a> {
+        joint: Point,
+        corner_at: Point,
+        tangent: Point,
+        consumed_nm: f64,
+        fixed_nm: f64,
+        plan: &'a Planned,
+    }
+    let mut ends: BTreeMap<usize, Vec<EndCut<'_>>> = BTreeMap::new();
     let mut mitre_dropped: BTreeSet<usize> = BTreeSet::new();
     for plan in planned {
         let tangent = plan.radius_nm * (plan.corner.deflection() / 2.).tan();
@@ -1173,51 +1215,51 @@ fn shorten(
             }
             None => (plan.consumed.0 * plan.offset_nm / plan.radius_nm, plan.consumed.1 * plan.offset_nm / plan.radius_nm),
         };
-        ends.entry(plan.corner.incoming.0).or_default().push((
-            plan.corner.incoming_joint(),
-            plan.corner.at,
-            plan.arc.start,
-            plan.consumed.0,
-            fixed_in,
+        ends.entry(plan.corner.incoming.0).or_default().push(EndCut {
+            joint: plan.corner.incoming_joint(),
+            corner_at: plan.corner.at,
+            tangent: plan.arc.start,
+            consumed_nm: plan.consumed.0,
+            fixed_nm: fixed_in,
             plan,
-        ));
-        ends.entry(plan.corner.outgoing.0).or_default().push((
-            plan.corner.outgoing_joint(),
-            plan.corner.at,
-            plan.arc.end,
-            plan.consumed.1,
-            fixed_out,
+        });
+        ends.entry(plan.corner.outgoing.0).or_default().push(EndCut {
+            joint: plan.corner.outgoing_joint(),
+            corner_at: plan.corner.at,
+            tangent: plan.arc.end,
+            consumed_nm: plan.consumed.1,
+            fixed_nm: fixed_out,
             plan,
-        ));
+        });
     }
     let mut next = tracks.to_vec();
     let mut dropped = BTreeMap::new();
     for (&index, cuts) in &ends {
         let original = &tracks[index];
         let track = &mut next[index];
-        for &(joint, _, tangent, _, _, _) in cuts {
-            if original.start == joint {
-                track.start = tangent;
+        for cut in cuts {
+            if original.start == cut.joint {
+                track.start = cut.tangent;
             } else {
-                track.end = tangent;
+                track.end = cut.tangent;
             }
         }
         let along = dot(vector(track.start, track.end), vector(original.start, original.end));
         let rest = norm(vector(track.start, track.end));
         let meeting = match cuts.as_slice() {
-            [(.., first), (.., second)] => meeting_tolerance(norm(vector(original.start, original.end)), first.radius_nm + second.radius_nm),
+            [first, second] => meeting_tolerance(norm(vector(original.start, original.end)), first.plan.radius_nm + second.plan.radius_nm),
             _ => MIN_REMAINING_NM,
         };
         let meeting = meeting.min((original.width_nm as f64 / 4.).max(MIN_REMAINING_NM));
         if along < 0. && rest > meeting {
             let cuts: Vec<Cut> = cuts
                 .iter()
-                .map(|(_, at, _, cut, fixed_nm, plan)| Cut {
-                    at: *at,
-                    length_nm: *cut,
-                    radius_nm: plan.radius_nm,
-                    offset_nm: plan.offset_nm,
-                    fixed_nm: *fixed_nm,
+                .map(|cut| Cut {
+                    at: cut.corner_at,
+                    length_nm: cut.consumed_nm,
+                    radius_nm: cut.plan.radius_nm,
+                    offset_nm: cut.plan.offset_nm,
+                    fixed_nm: cut.fixed_nm,
                 })
                 .collect();
             return Err(does_not_fit(norm(vector(original.start, original.end)), &cuts, requested, &name(original)));
