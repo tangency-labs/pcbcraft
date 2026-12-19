@@ -478,13 +478,13 @@ pub fn test_point_stroke() -> Stroke {
     Stroke::new(2., Tokens::get().accent)
 }
 
-/// Ring a test point just outside its land of `radius` screen pixels, with a smallest size that
-/// stays visible when zoomed out. A halo in the canvas background separates the ring from the
-/// copper round it. A `proposed` point, not marked yet, is dashed.
+/// Ring a test point just outside the round land of `radius` screen pixels that a probe meets,
+/// with a smallest size that stays visible when zoomed out; a long pad reaches past it. A thin
+/// halo in the canvas background separates the ring from copper without cutting its track off. A `proposed` point, not marked yet, is dashed.
 pub fn test_point_ring(p: &Painter, center: Pos2, radius: f32, proposed: bool) {
     let radius = radius.max(3.) + 2.;
     let stroke = test_point_stroke();
-    p.circle_stroke(center, radius, Stroke::new(stroke.width + 2., canvas_scheme::active().background));
+    p.circle_stroke(center, radius, Stroke::new(stroke.width + 1., canvas_scheme::active().background));
     if !proposed {
         p.circle_stroke(center, radius, stroke);
         return;

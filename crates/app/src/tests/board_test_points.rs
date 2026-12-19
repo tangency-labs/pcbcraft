@@ -310,7 +310,7 @@ fn the_context_menu_marks_and_removes_a_test_point() {
 fn the_form_counts_kept_and_new_points_per_net() {
     let mut h = open_board();
     let board = h.state().views.active.board.target.unwrap().board;
-    let (pad, net) = {
+    let (pad, net, center) = {
         let view = h.state().session.project().unwrap().boards().next().unwrap();
         // A net with two pads, so the form covers it.
         let pads: Vec<_> = view
@@ -319,12 +319,16 @@ fn the_form_counts_kept_and_new_points_per_net() {
             .filter(|(_, pad)| pad.net.is_some())
             .collect();
         let (part, pad) = pads.iter().find(|(_, pad)| pads.iter().filter(|(_, other)| other.net == pad.net).count() == 2).unwrap();
-        (json!({"kind":"pad","footprint":part,"pad":pad.number}), pad.net.clone().unwrap())
+        (json!({"kind":"pad","footprint":part,"pad":pad.number}), pad.net.clone().unwrap(), pad.center)
     };
     edit(&mut h, pcbcraft_engine::SET_TEST_POINT, json!({"board":board,"target":pad,"purpose":"fabrication","sides":"top"}));
-    h.run();
+    show_point(&mut h, center);
+    assert_eq!(ring_centers(&h).len(), 1);
     open_form(&mut h);
+    // The form starts with the assembled board, which does not count this mark.
+    assert!(ring_centers(&h).is_empty());
     choose(&mut h, "Test", "Bare board");
+    assert_eq!(ring_centers(&h).len(), 1);
     choose(&mut h, "Probe from", "Top");
     retype(&mut h, "Smallest land (mm)", "0.1");
     retype(&mut h, "Probe spacing (mm)", "0.1");

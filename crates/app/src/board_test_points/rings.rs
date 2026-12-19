@@ -17,14 +17,18 @@ const REACH: f32 = 8.;
 pub(crate) struct Rings {
     /// Whether marks on the top and on the bottom face are drawn.
     shown: [bool; 2],
+    /// The only test whose marks are drawn, as `pcb.set_test_point` names it, or both.
+    purpose: Option<&'static str>,
     /// Screen center and land radius of each ring.
     rings: Vec<(Pos2, f32)>,
 }
 
 impl Rings {
     /// Start a frame, or `None` while the view hides test points or both outer copper layers. A
-    /// face without a copper layer, as on a board without a layer setup, counts as shown.
-    pub(crate) fn new(board: BoardView<'_>, state: &BoardState) -> Option<Self> {
+    /// face without a copper layer, as on a board without a layer setup, counts as shown. With a
+    /// `purpose`, as while the Test Points form is open for it, marks for the other test are left
+    /// out: the form does not count them.
+    pub(crate) fn new(board: BoardView<'_>, state: &BoardState, purpose: Option<&'static str>) -> Option<Self> {
         if !state.test_points_visible() {
             return None;
         }
@@ -33,16 +37,19 @@ impl Rings {
             [copper.next(), copper.last()]
         });
         let shown = faces.map(|layer| layer.is_none_or(|layer| !state.hidden_layers.contains(&layer.to_string())));
-        shown.contains(&true).then(|| Self { shown, rings: Vec::new() })
+        shown.contains(&true).then(|| Self { shown, purpose, rings: Vec::new() })
     }
 
-    /// Whether either purpose marks a face that is shown.
+    /// Whether a drawn purpose marks a face that is shown.
     fn draws(&self, flags: Flags) -> bool {
         let [top, bottom] = self.shown;
-        [flags.assembly, flags.fabrication].into_iter().flatten().any(|sides| match sides {
-            Sides::Top => top,
-            Sides::Bottom => bottom,
-            Sides::Both => top || bottom,
+        let marks = [("assembly", flags.assembly), ("fabrication", flags.fabrication)];
+        marks.into_iter().filter(|(purpose, _)| self.purpose.is_none_or(|only| only == *purpose)).filter_map(|(_, sides)| sides).any(|sides| {
+            match sides {
+                Sides::Top => top,
+                Sides::Bottom => bottom,
+                Sides::Both => top || bottom,
+            }
         })
     }
 

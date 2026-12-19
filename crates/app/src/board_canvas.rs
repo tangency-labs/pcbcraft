@@ -1203,7 +1203,7 @@ pub(super) fn show(
         state.live_ratsnest_cache.clear();
     }
     let (mut openings, mut slots) = (Vec::new(), Vec::new());
-    let mut test_points = crate::board_test_points::rings::Rings::new(project, state);
+    let mut test_points = crate::board_test_points::rings::Rings::new(project, state, overlays.test_points.map(|edit| edit.purpose()));
     let marquee = state.box_drag.as_ref().and_then(|drag| {
         let release = pointer_release(&response, drag.button);
         let pointer = rect.clamp(release.or_else(|| ui.input(|i| i.pointer.interact_pos()))?);

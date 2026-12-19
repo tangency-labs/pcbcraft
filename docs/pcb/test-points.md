@@ -13,9 +13,11 @@ limits. The fields start with common values for spring probes; take the real one
 test house. If parts were selected, **Nets** offers only their nets.
 
 The form shows how many points it would mark and rings them on the canvas with dashes. Points
-that are already marked have a solid ring. **Marked nets** counts the kept and the new points
-of each net, and the list below it shows each net that stays short with the reasons. **Mark Test Points** marks them in one undo step. If the form
-says that nets stay short, try the other side next: points that are already marked count.
+that are already marked for the same test have a solid ring; marks for the other test are hidden
+while the form is open. **Marked nets** counts the kept and the new points of each net, and the
+list below it shows each net that stays short with the reasons. **Mark Test Points** marks them in
+one undo step. If the form says that nets stay short, try the other side next: points that are
+already marked count.
 The controls have live MCP targets (`test_points:VIEW_ID:…`).
 
 ## See the marked points

@@ -142,6 +142,11 @@ impl Edit {
         self.result.as_ref().map_or(&[], |choice| &choice.added)
     }
 
+    /// The test the form marks points for, as `pcb.set_test_point` names it.
+    pub(super) fn purpose(&self) -> &'static str {
+        self.purpose
+    }
+
     /// Ring each point that would be added, at the size of its open copper. The dashes tell it
     /// from the points the board already has.
     pub(super) fn paint_canvas(&self, painter: &egui::Painter, rect: Rect, camera: &crate::canvas_camera::Camera) {
@@ -208,6 +213,7 @@ fn choice(reply: &Value) -> Choice {
     let (nets, kept) = (count(&report["nets"]), count(&report["kept"]));
     let mut summary = vec![match added.len() {
         0 if short.is_empty() => "Every net has enough test points.".to_owned(),
+        0 if kept > 0 => "No more pads or vias fit these limits.".to_owned(),
         0 => "No pad or via fits these limits.".to_owned(),
         1 => format!("Marks 1 test point. Nets checked: {nets}"),
         added => format!("Marks {added} test points. Nets checked: {nets}"),
