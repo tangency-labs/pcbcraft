@@ -1222,16 +1222,20 @@ const ARRAY_SCHEMATIC_GRID_NM: i64 = 2_540_000;
 const ARRAY_SCHEMATIC_MARGIN_NM: i64 = 12_700_000;
 const ARRAY_SCHEMATIC_MIN_CELL_NM: i64 = 25_400_000;
 
-fn snap_grid_floor(value: i64) -> i64 {
-    value.div_euclid(ARRAY_SCHEMATIC_GRID_NM).saturating_mul(ARRAY_SCHEMATIC_GRID_NM)
+fn snap_grid_floor_i128(value: i128) -> i128 {
+    let grid = ARRAY_SCHEMATIC_GRID_NM as i128;
+    value.div_euclid(grid) * grid
 }
 
-fn snap_grid_ceil(value: i64) -> i64 {
-    let rem = value.rem_euclid(ARRAY_SCHEMATIC_GRID_NM);
-    if rem == 0 { value } else { value.saturating_add(ARRAY_SCHEMATIC_GRID_NM - rem) }
+fn snap_grid_ceil_i128(value: i128) -> i128 {
+    let grid = ARRAY_SCHEMATIC_GRID_NM as i128;
+    let rem = value.rem_euclid(grid);
+    if rem == 0 { value } else { value + (grid - rem) }
 }
 
-/// Bounding box `[min_x, min_y, max_x, max_y]` of all authored points on `project`'s active sheet.
+/// Bounding box `[min_x, min_y, max_x, max_y]` of all authored geometry on `project`'s active
+/// sheet, including symbol body drawings, symbol terminal positions, wires, junctions, labels,
+/// sheet-symbol extents and pins, texts, graphics, buses, and bus entries.
 fn sheet_content_bounds(project: &Project) -> Option<[i64; 4]> {
     let mut bounds: Option<[i64; 4]> = None;
     let mut include = |point: Point| {
@@ -1242,6 +1246,18 @@ fn sheet_content_bounds(project: &Project) -> Option<[i64; 4]> {
     };
     for symbol in project.symbols() {
         include(symbol.position);
+        let [lo, hi] = crate::schematic::fields::field_body_bounds(symbol);
+        include(Point { x_nm: symbol.position.x_nm.saturating_add(lo.x_nm), y_nm: symbol.position.y_nm.saturating_add(lo.y_nm) });
+        include(Point { x_nm: symbol.position.x_nm.saturating_add(hi.x_nm), y_nm: symbol.position.y_nm.saturating_add(hi.y_nm) });
+        if let Some(extent) = crate::schematic::overlaps::symbol_extent(symbol) {
+            include(extent.min);
+            include(extent.max);
+        }
+        for terminal in symbol.terminals() {
+            if let Some(point) = project.terminal_position(terminal) {
+                include(point);
+            }
+        }
     }
     for wire in project.wires() {
         for endpoint in wire.endpoints() {
@@ -1255,6 +1271,9 @@ fn sheet_content_bounds(project: &Project) -> Option<[i64; 4]> {
             }
         }
     }
+    for (_, point) in project.junctions() {
+        include(point);
+    }
     for label in project.net_labels() {
         include(label.at);
     }
@@ -1263,6 +1282,11 @@ fn sheet_content_bounds(project: &Project) -> Option<[i64; 4]> {
     }
     for block in project.sheet_symbols() {
         include(block.at);
+        let size = project.sheet_symbol_size(block);
+        include(Point { x_nm: block.at.x_nm.saturating_add(size.x_nm), y_nm: block.at.y_nm.saturating_add(size.y_nm) });
+        for pin in project.sheet_pins(block) {
+            include(pin.at);
+        }
     }
     for text in project.texts() {
         include(text.at);
@@ -1272,70 +1296,111 @@ fn sheet_content_bounds(project: &Project) -> Option<[i64; 4]> {
             include(point);
         }
     }
+    for bus in project.buses() {
+        for &point in &bus.points {
+            include(point);
+        }
+    }
+    for entry in project.bus_entries() {
+        include(entry.at);
+        include(entry.wire_end());
+    }
     bounds
 }
 
 /// Plan `count` deterministic, grid-aligned, non-overlapping schematic paste anchors on `sheet`
-/// for copies of `fragment`, staying inside `[-MAX_CENTER_NM, MAX_CENTER_NM]`.
+/// for copies of `fragment`, staying strictly disjoint from existing sheet content and inside
+/// `[-MAX_CENTER_NM, MAX_CENTER_NM]`.
 fn plan_schematic_anchors(sheet: &Project, fragment: &Fragment, count: usize) -> Result<Vec<Point>, CommandError> {
     if count == 0 {
         return Ok(Vec::new());
     }
     let anchor = fragment.anchor();
     let [fmin_x, fmin_y, fmax_x, fmax_y] = sheet_content_bounds(&fragment.project).unwrap_or([anchor.x_nm, anchor.y_nm, anchor.x_nm, anchor.y_nm]);
-    let [smin_x, smin_y, smax_x, smax_y] = sheet_content_bounds(sheet).unwrap_or([0, 0, 0, 0]);
-    let frag_w = fmax_x.saturating_sub(fmin_x).max(0);
-    let frag_h = fmax_y.saturating_sub(fmin_y).max(0);
-    let cell_w = snap_grid_ceil(frag_w.saturating_add(ARRAY_SCHEMATIC_MARGIN_NM)).max(ARRAY_SCHEMATIC_MIN_CELL_NM);
-    let cell_h = snap_grid_ceil(frag_h.saturating_add(ARRAY_SCHEMATIC_MARGIN_NM)).max(ARRAY_SCHEMATIC_MIN_CELL_NM);
-    let offset_x = snap_grid_ceil(anchor.x_nm.saturating_sub(fmin_x).max(0));
-    let offset_y = snap_grid_ceil(anchor.y_nm.saturating_sub(fmin_y).max(0));
+    let sheet_bounds = sheet_content_bounds(sheet);
+    let margin = ARRAY_SCHEMATIC_MARGIN_NM as i128;
+    let min_cell = ARRAY_SCHEMATIC_MIN_CELL_NM as i128;
+    let frag_w = (fmax_x as i128 - fmin_x as i128).max(0);
+    let frag_h = (fmax_y as i128 - fmin_y as i128).max(0);
+    let cell_w = snap_grid_ceil_i128(frag_w + margin).max(min_cell);
+    let cell_h = snap_grid_ceil_i128(frag_h + margin).max(min_cell);
+    let rel_min_x = fmin_x as i128 - anchor.x_nm as i128;
+    let rel_max_x = fmax_x as i128 - anchor.x_nm as i128;
+    let rel_min_y = fmin_y as i128 - anchor.y_nm as i128;
+    let rel_max_y = fmax_y as i128 - anchor.y_nm as i128;
+    let offset_x = snap_grid_ceil_i128((-rel_min_x).max(0));
+    let offset_y = snap_grid_ceil_i128((-rel_min_y).max(0));
     let cols = ((count as f64).sqrt().ceil() as usize).clamp(1, 16);
     let rows = count.div_ceil(cols);
-    let total_w = (cols as i64).saturating_mul(cell_w);
-    let total_h = (rows as i64).saturating_mul(cell_h);
-    let limit = crate::schematic::MAX_CENTER_NM;
+    let last_col = (cols - 1) as i128;
+    let last_row = (rows - 1) as i128;
+    let max_copy_x_off = last_col * cell_w + offset_x + rel_max_x;
+    let max_copy_y_off = last_row * cell_h + offset_y + rel_max_y;
+    let limit = crate::schematic::MAX_CENTER_NM as i128;
 
-    let candidates = [
-        // Below existing sheet content.
-        (snap_grid_floor(smin_x), snap_grid_ceil(smax_y.saturating_add(ARRAY_SCHEMATIC_MARGIN_NM))),
-        // Right of existing sheet content.
-        (snap_grid_ceil(smax_x.saturating_add(ARRAY_SCHEMATIC_MARGIN_NM)), snap_grid_floor(smin_y)),
-        // Above existing sheet content.
-        (snap_grid_floor(smin_x), snap_grid_floor(smin_y.saturating_sub(ARRAY_SCHEMATIC_MARGIN_NM).saturating_sub(total_h))),
-        // Left of existing sheet content.
-        (snap_grid_floor(smin_x.saturating_sub(ARRAY_SCHEMATIC_MARGIN_NM).saturating_sub(total_w)), snap_grid_floor(smin_y)),
-        // Centered fallback when existing content spans near sheet limits.
-        (snap_grid_floor(-total_w / 2), snap_grid_floor(-total_h / 2)),
-    ];
+    let candidates: Vec<(i128, i128)> = match sheet_bounds {
+        Some([smin_x, smin_y, smax_x, smax_y]) => {
+            let (smin_x, smin_y, smax_x, smax_y) = (smin_x as i128, smin_y as i128, smax_x as i128, smax_y as i128);
+            let clamp_start_x = |preferred: i128| {
+                let max_start = snap_grid_floor_i128(limit - max_copy_x_off);
+                let min_start = snap_grid_ceil_i128(-limit - (offset_x + rel_min_x));
+                preferred.min(max_start).max(min_start)
+            };
+            let clamp_start_y = |preferred: i128| {
+                let max_start = snap_grid_floor_i128(limit - max_copy_y_off);
+                let min_start = snap_grid_ceil_i128(-limit - (offset_y + rel_min_y));
+                preferred.min(max_start).max(min_start)
+            };
+            vec![
+                // Below existing sheet content.
+                (clamp_start_x(snap_grid_floor_i128(smin_x)), snap_grid_ceil_i128(smax_y + margin)),
+                // Right of existing sheet content.
+                (snap_grid_ceil_i128(smax_x + margin), clamp_start_y(snap_grid_floor_i128(smin_y))),
+                // Above existing sheet content.
+                (clamp_start_x(snap_grid_floor_i128(smin_x)), snap_grid_floor_i128(smin_y - margin - max_copy_y_off)),
+                // Left of existing sheet content.
+                (snap_grid_floor_i128(smin_x - margin - max_copy_x_off), clamp_start_y(snap_grid_floor_i128(smin_y))),
+            ]
+        }
+        None => vec![(snap_grid_floor_i128(-max_copy_x_off / 2), snap_grid_floor_i128(-max_copy_y_off / 2))],
+    };
 
     for (start_x, start_y) in candidates {
         let mut points = Vec::with_capacity(count);
         let mut fits = true;
+        let mut placed_bounds: Option<[i128; 4]> = None;
         for index in 0..count {
-            let col = (index % cols) as i64;
-            let row = (index / cols) as i64;
-            let Some(ax) = col.checked_mul(cell_w).and_then(|dx| start_x.checked_add(dx)).and_then(|x| x.checked_add(offset_x)) else {
-                fits = false;
-                break;
-            };
-            let Some(ay) = row.checked_mul(cell_h).and_then(|dy| start_y.checked_add(dy)).and_then(|y| y.checked_add(offset_y)) else {
-                fits = false;
-                break;
-            };
-            let min_x = ax.saturating_add(fmin_x.saturating_sub(anchor.x_nm));
-            let max_x = ax.saturating_add(fmax_x.saturating_sub(anchor.x_nm));
-            let min_y = ay.saturating_add(fmin_y.saturating_sub(anchor.y_nm));
-            let max_y = ay.saturating_add(fmax_y.saturating_sub(anchor.y_nm));
+            let col = (index % cols) as i128;
+            let row = (index / cols) as i128;
+            let ax = start_x + col * cell_w + offset_x;
+            let ay = start_y + row * cell_h + offset_y;
+            let min_x = ax + rel_min_x;
+            let max_x = ax + rel_max_x;
+            let min_y = ay + rel_min_y;
+            let max_y = ay + rel_max_y;
             if ax.abs() > limit || ay.abs() > limit || min_x < -limit || max_x > limit || min_y < -limit || max_y > limit {
                 fits = false;
                 break;
             }
-            points.push(Point { x_nm: ax, y_nm: ay });
+            placed_bounds = Some(match placed_bounds {
+                None => [min_x, min_y, max_x, max_y],
+                Some([bx0, by0, bx1, by1]) => [bx0.min(min_x), by0.min(min_y), bx1.max(max_x), by1.max(max_y)],
+            });
+            points.push(Point { x_nm: ax as i64, y_nm: ay as i64 });
         }
-        if fits {
-            return Ok(points);
+        if !fits {
+            continue;
         }
+        if let (Some([smin_x, smin_y, smax_x, smax_y]), Some([pmin_x, pmin_y, pmax_x, pmax_y])) = (sheet_bounds, placed_bounds) {
+            let separated = pmin_y >= smax_y as i128 + margin
+                || pmax_y <= smin_y as i128 - margin
+                || pmin_x >= smax_x as i128 + margin
+                || pmax_x <= smin_x as i128 - margin;
+            if !separated {
+                continue;
+            }
+        }
+        return Ok(points);
     }
     Err(invalid("Not enough room on the schematic sheet to place all array copies."))
 }

@@ -1,8 +1,9 @@
 use super::*;
 use crate::{
-    ADD_DRAWING, INITIALIZE_BOARD_SETUP, INITIALIZE_UPDATE_BASELINE, PLACE_FOOTPRINT, PLACE_RESISTOR, PREVIEW_UPDATE, SET_FOOTPRINT_TRANSFORM,
-    SET_PLACEMENT_ORIGIN,
+    ADD_DRAWING, INITIALIZE_BOARD_SETUP, INITIALIZE_UPDATE_BASELINE, PLACE_FOOTPRINT, PLACE_RESISTOR, PLACE_SYMBOL, PREVIEW_UPDATE,
+    SET_FOOTPRINT_TRANSFORM, SET_PLACEMENT_ORIGIN,
     persistence::{decode_documents, encode_documents},
+    schematic::overlaps::CHECK as CHECK_SYMBOL_OVERLAPS,
 };
 use std::sync::Arc;
 
@@ -472,6 +473,28 @@ fn refusals_name_object_and_leave_board_unchanged() {
         .unwrap();
     assert_eq!(s_out.project().unwrap().board.footprints.len(), 2);
 
+    // Multi-copy array where earlier copies fit inside the outline and a later copy leaves it
+    // refuses naming the source footprint and exact slot, leaving the board unchanged.
+    let before_multi_rev = s_out.revision();
+    let before_multi_docs = encode_documents(s_out.snapshot().unwrap()).unwrap();
+    let err_multi = run(
+        &mut s_out,
+        PLACE_FOOTPRINT_ARRAY,
+        json!({
+            "footprints": [ids_out[0]],
+            "kind": "grid",
+            "rows": 2,
+            "columns": 2,
+            "column_pitch_nm": -5 * MM,
+            "row_pitch_nm": 20 * MM,
+        }),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err_multi.contains(&ids_out[0]) && err_multi.contains("R1") && err_multi.contains("row 1, column 0"), "{err_multi}");
+    assert_eq!(s_out.revision(), before_multi_rev);
+    assert_eq!(encode_documents(s_out.snapshot().unwrap()).unwrap(), before_multi_docs);
+
     // 5. Circular center coinciding with source footprint names the footprint.
     let err_center = run(
         &mut s_out,
@@ -519,4 +542,116 @@ fn accepted_board_baseline_and_execute_without_inspection() {
     // Undo restores baseline and removes all 3 copies cleanly.
     s.apply("edit.undo", &json!({})).unwrap();
     assert_eq!(s.project().unwrap().board.footprints.len(), 1);
+}
+
+/// Arraying a tall multi-pin symbol (`header-8`) must account for full symbol body drawings and
+/// pin positions so copied schematic counterparts neither overlap the source nor short any pins
+/// onto the source part or adjacent copies.
+#[test]
+fn multi_pin_header_array_has_no_schematic_overlaps_or_pin_shorts() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board": true})).unwrap();
+    run(&mut s, INITIALIZE_BOARD_SETUP, json!({"copper_layers": 2})).unwrap();
+
+    let definition = s.libraries().latest_symbol("basic-components", "header-8").unwrap();
+    let digest = crate::library::sources::symbol_digest(&definition).unwrap();
+    run(
+        &mut s,
+        PLACE_SYMBOL,
+        json!({
+            "library": "basic-components",
+            "definition": "header-8",
+            "definition_revision": definition.revision(),
+            "definition_digest": digest,
+            "x_nm": 0,
+            "y_nm": 0,
+        }),
+    )
+    .unwrap();
+    let symbol_id = s.project().unwrap().symbols().last().unwrap().id();
+    run(
+        &mut s,
+        PLACE_FOOTPRINT,
+        json!({
+            "symbol": symbol_id,
+            "definition": "header-1x08-254",
+            "mapping": {"1":"1","2":"2","3":"3","4":"4","5":"5","6":"6","7":"7","8":"8"},
+            "x_nm": 10 * MM,
+            "y_nm": 10 * MM,
+        }),
+    )
+    .unwrap();
+    let fp_id = format!("footprint-{}", s.project().unwrap().board.footprints[0].id);
+
+    run(
+        &mut s,
+        PLACE_FOOTPRINT_ARRAY,
+        json!({
+            "footprints": [fp_id],
+            "kind": "grid",
+            "rows": 2,
+            "columns": 3,
+            "column_pitch_nm": 10 * MM,
+            "row_pitch_nm": 25 * MM,
+            "anchor": "top_left",
+        }),
+    )
+    .unwrap();
+
+    let overlaps = s.execute(CHECK_SYMBOL_OVERLAPS, &json!({})).unwrap();
+    assert_eq!(overlaps["overlap_check"]["total_groups"], json!(0), "unexpected schematic overlap: {overlaps}");
+    assert_eq!(overlaps["overlap_check"]["total_symbols"], json!(0), "unexpected schematic overlap: {overlaps}");
+
+    let project = s.project().unwrap();
+    assert_eq!(project.symbols().len(), 6);
+    let mut pin_coords = BTreeSet::new();
+    for symbol in project.symbols() {
+        for terminal in symbol.terminals() {
+            let point = project.terminal_position(terminal).expect("terminal position");
+            assert!(
+                pin_coords.insert((point.x_nm, point.y_nm)),
+                "pin {terminal:?} at ({}, {}) collided with another symbol pin",
+                point.x_nm,
+                point.y_nm
+            );
+        }
+    }
+    assert_eq!(pin_coords.len(), 48);
+    assert!(
+        project.connectivity().nets.is_empty(),
+        "unwired arrayed headers must not short onto any shared net: {:?}",
+        project.connectivity().nets
+    );
+}
+
+/// When existing schematic sheet content spans near all four sheet limits so no disjoint region
+/// fits within `[-MAX_CENTER_NM, MAX_CENTER_NM]`, array placement must refuse cleanly without
+/// dropping copies onto existing center content or mutating the board.
+#[test]
+fn schematic_sheet_without_non_overlapping_room_refuses_cleanly() {
+    let (mut s, ids) = board_with_resistors(&[(10 * MM, 10 * MM)]);
+    let edge = 385 * 2_540_000; // 977.9 mm (on grid, leaving 9.4 mm < 12.7 mm margin on every side)
+    run(&mut s, PLACE_RESISTOR, json!({"x_nm": -edge, "y_nm": -edge})).unwrap();
+    run(&mut s, PLACE_RESISTOR, json!({"x_nm": edge, "y_nm": edge})).unwrap();
+
+    let before_rev = s.revision();
+    let before_docs = encode_documents(s.snapshot().unwrap()).unwrap();
+    let err = run(
+        &mut s,
+        PLACE_FOOTPRINT_ARRAY,
+        json!({
+            "footprints": [ids[0]],
+            "kind": "grid",
+            "rows": 1,
+            "columns": 2,
+            "column_pitch_nm": 5 * MM,
+        }),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("Not enough room on the schematic sheet"), "{err}");
+    assert_eq!(s.revision(), before_rev);
+    assert_eq!(s.project().unwrap().board.footprints.len(), 1);
+    assert_eq!(s.project().unwrap().symbols().len(), 3);
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before_docs);
 }

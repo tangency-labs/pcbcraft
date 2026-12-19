@@ -571,17 +571,18 @@ impl Session {
         let fragment = BoardFragment::capture(project, &selection, false)?;
         let (next, placed) = fragment.place_footprint_copies(project, self.next_object_id()?, &slots)?;
 
-        // Check every placed copy against any closed Board Outline on the destination board.
+        // Check every placed copy against any closed Board Outline on the destination board,
+        // computing the outline and footprint net index once for the whole batch.
         let next_view = next.board_view(target).ok_or_else(|| invalid("board unavailable"))?;
-        let source_labels: BTreeMap<u64, String> = sources.iter().map(|f| (f.id, footprint_label(project, f))).collect();
-        let per_slot = sources.len();
-        for (copy_index, copy) in placed.iter().enumerate() {
-            let meta = slot_metas[copy_index / per_slot];
-            let fp_id = format!("footprint-{}", copy.footprint);
-            if let Some(reason) = next_view.leaves_board_outline(&fp_id) {
-                let label = &source_labels[&copy.source_footprint];
-                return Err(invalid(format!("Copy of {label} at {} {reason}.", meta.describe())));
-            }
+        let copy_ids: Vec<String> = placed.iter().map(|copy| format!("footprint-{}", copy.footprint)).collect();
+        if let Some((copy_index, reason)) = next_view.first_leaving_board_outline(&copy_ids) {
+            let copy = &placed[copy_index];
+            let meta = slot_metas[copy_index / sources.len()];
+            let label = by_id
+                .get(&copy.source_footprint)
+                .map(|f| footprint_label(project, f))
+                .unwrap_or_else(|| format!("footprint-{}", copy.source_footprint));
+            return Err(invalid(format!("Copy of {label} at {} {reason}.", meta.describe())));
         }
 
         let next = crate::clipboard::validate_candidate(next)?;

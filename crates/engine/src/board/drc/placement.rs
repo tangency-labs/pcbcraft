@@ -1,11 +1,12 @@
 //! Placement checks for one footprint where it stands: courtyard overlaps with other
 //! placements on its side, footprint rule areas and the board outline. They use the same
 //! courtyard decisions as DRC, so a spot that passes here adds no courtyard finding there.
-use super::{BoardView, CopperKeepouts, Findings, Restriction, courtyard::Courtyard, edge_gap};
+use super::{BoardView, CopperKeepouts, Findings, Outline, Restriction, courtyard::Courtyard, edge_gap};
 use crate::{
     board::{geometry::Contour, view::FootprintView},
     schematic::Point,
 };
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Bounds `[min_x, min_y, max_x, max_y]` of the placement's courtyard graphics on its side, in
 /// board nanometers, or `None` when the footprint has no courtyard.
@@ -77,42 +78,66 @@ impl BoardView<'_> {
         reasons
     }
 
-    /// Why `footprint` leaves the board's closed outline, or `None` when the board has no closed
-    /// outline or the placement stays within it. Falls back to the footprint origin when it has
-    /// neither a courtyard nor pads.
-    pub(crate) fn leaves_board_outline(self, footprint: &str) -> Option<String> {
-        let target = self.footprint(footprint)?;
-        let courtyard = Courtyard::capture(&target);
-        self.outline_conflict(&target, courtyard.as_ref(), true)
+    /// Index and reason for the first footprint in `footprints` (in slice order) that leaves the
+    /// board's closed outline, or `None` when the board has no closed outline or every listed
+    /// placement stays within it. Computes [`Self::outline_edges`] and the footprint net index
+    /// once for the whole batch. Falls back to a footprint's origin when it has neither a
+    /// courtyard nor pads.
+    pub(crate) fn first_leaving_board_outline(self, footprints: &[String]) -> Option<(usize, String)> {
+        let outline = self.outline_edges();
+        if outline.cutout_error.is_none() && outline.polygons.is_empty() {
+            return None;
+        }
+        if let Some((_, _, error)) = &outline.cutout_error {
+            // As for copper, an unresolved outline leaves no spot that is known to be on the board.
+            return footprints
+                .iter()
+                .position(|fp| self.footprint(fp).is_some())
+                .map(|index| (index, format!("board outline cannot be checked: {}", error.trim_end_matches('.'))));
+        }
+        let requested: BTreeSet<String> = footprints.iter().cloned().collect();
+        let resolved: BTreeMap<String, FootprintView<'_>> = self.footprints_for_ids(&requested).map(|fp| (fp.id.clone(), fp)).collect();
+        for (index, id) in footprints.iter().enumerate() {
+            let Some(target) = resolved.get(id) else { continue };
+            let courtyard = Courtyard::capture(target);
+            if let Some(reason) = outline_conflict_with(&outline, target, courtyard.as_ref(), true) {
+                return Some((index, reason));
+            }
+        }
+        None
     }
 
     fn outline_conflict(self, target: &FootprintView<'_>, courtyard: Option<&Courtyard>, check_origin_fallback: bool) -> Option<String> {
         let outline = self.outline_edges();
-        if let Some((_, _, error)) = &outline.cutout_error {
-            // As for copper, an unresolved outline leaves no spot that is known to be on the board.
-            return Some(format!("board outline cannot be checked: {}", error.trim_end_matches('.')));
-        }
-        if outline.polygons.is_empty() {
-            return None;
-        }
-        let contours: Vec<Contour> = match courtyard {
-            Some(courtyard) => courtyard.contours(),
-            None => copper_bounds(target)
-                .map(|[x, y, x2, y2]| Contour::quadrilateral([(x, y), (x2, y), (x2, y2), (x, y2)].map(|(x_nm, y_nm)| Point { x_nm, y_nm })))
-                .into_iter()
-                .collect(),
-        };
-        if contours.is_empty() {
-            if check_origin_fallback && !outline.on_board(target.position) {
-                return Some("leaves the board outline".to_owned());
-            }
-            return None;
-        }
-        if contours.iter().any(|contour| !outline.contains(contour) || edge_gap(&outline.edges, contour).1) {
-            return Some(if courtyard.is_some() { "courtyard leaves the board" } else { "pad copper leaves the board" }.to_owned());
-        }
-        None
+        outline_conflict_with(&outline, target, courtyard, check_origin_fallback)
     }
+}
+
+fn outline_conflict_with(outline: &Outline, target: &FootprintView<'_>, courtyard: Option<&Courtyard>, check_origin_fallback: bool) -> Option<String> {
+    if let Some((_, _, error)) = &outline.cutout_error {
+        // As for copper, an unresolved outline leaves no spot that is known to be on the board.
+        return Some(format!("board outline cannot be checked: {}", error.trim_end_matches('.')));
+    }
+    if outline.polygons.is_empty() {
+        return None;
+    }
+    let contours: Vec<Contour> = match courtyard {
+        Some(courtyard) => courtyard.contours(),
+        None => copper_bounds(target)
+            .map(|[x, y, x2, y2]| Contour::quadrilateral([(x, y), (x2, y), (x2, y2), (x, y2)].map(|(x_nm, y_nm)| Point { x_nm, y_nm })))
+            .into_iter()
+            .collect(),
+    };
+    if contours.is_empty() {
+        if check_origin_fallback && !outline.on_board(target.position) {
+            return Some("leaves the board outline".to_owned());
+        }
+        return None;
+    }
+    if contours.iter().any(|contour| !outline.contains(contour) || edge_gap(&outline.edges, contour).1) {
+        return Some(if courtyard.is_some() { "courtyard leaves the board" } else { "pad copper leaves the board" }.to_owned());
+    }
+    None
 }
 
 /// Bounds `[min_x, min_y, max_x, max_y]` of the placement's effective pad copper, or `None`

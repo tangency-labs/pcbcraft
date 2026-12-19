@@ -147,6 +147,48 @@ fn invalid_fields_and_cancel_leave_board_unchanged() {
 }
 
 #[test]
+fn stale_preview_refreshes_on_revision_change() {
+    let (mut h, source_id) = open_one();
+    let initial_fp_ids: std::collections::BTreeSet<String> =
+        h.state().session.project().unwrap().boards().next().unwrap().footprints().map(|fp| fp.id).collect();
+    let old_pos = h.state().session.project().unwrap().boards().next().unwrap().footprint(&source_id).unwrap().position;
+    let shifted_y = old_pos.y_nm + 10_000_000;
+
+    // Advance the session revision while the dialog is open by moving the source footprint.
+    let rev = h.state().session.revision();
+    h.state_mut()
+        .session
+        .apply(
+            "pcb.set_footprint_transform",
+            &json!({"footprint": source_id, "x_nm": old_pos.x_nm, "y_nm": shifted_y, "rotation": 0, "expected_revision": rev}),
+        )
+        .unwrap();
+    let moved_rev = h.state().session.revision();
+    assert!(moved_rev > rev);
+
+    // Next frame refreshes the stale dry-run preview against the new revision.
+    h.run();
+    h.get_by_label_contains("Adds 5 footprints");
+
+    click(&mut h, "Place");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert_eq!(h.state().message, None);
+    let board = h.state().session.project().unwrap().boards().next().unwrap();
+    let added_positions: std::collections::BTreeSet<(i64, i64)> =
+        board.footprints().filter(|fp| !initial_fp_ids.contains(&fp.id)).map(|fp| (fp.position.x_nm, fp.position.y_nm)).collect();
+    let expected: std::collections::BTreeSet<(i64, i64)> = [
+        (old_pos.x_nm + 5_080_000, shifted_y),
+        (old_pos.x_nm + 10_160_000, shifted_y),
+        (old_pos.x_nm, shifted_y + 2_540_000),
+        (old_pos.x_nm + 5_080_000, shifted_y + 2_540_000),
+        (old_pos.x_nm + 10_160_000, shifted_y + 2_540_000),
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(added_positions, expected);
+}
+
+#[test]
 fn the_form_owns_its_window_and_empty_selection_opens_nothing() {
     let (h, _) = open_one();
     assert_eq!(h.state().window_dialog_host(), Some(h.state().views.main));
