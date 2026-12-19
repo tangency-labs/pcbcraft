@@ -1156,14 +1156,25 @@ fn add_connection_connects_git_library_for_workspace_and_parts_catalog() {
     use std::io::Write;
     use std::process::{Command, Stdio};
 
-    fn git(root: &std::path::Path, args: &[&str], input: &str) -> String {
+    fn git(root: &std::path::Path, empty_config: &std::path::Path, args: &[&str], input: &str) -> String {
         let mut command = Command::new("git");
         for (key, _) in std::env::vars_os() {
             if key.to_string_lossy().to_ascii_uppercase().starts_with("GIT_") {
                 command.env_remove(key);
             }
         }
-        let mut child = command.current_dir(root).args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let mut child = command
+            .current_dir(root)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_SYSTEM", empty_config)
+            .env("GIT_CONFIG_GLOBAL", empty_config)
+            .arg("-c")
+            .arg(format!("core.excludesFile={}", empty_config.display()))
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
         child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
         let output = child.wait_with_output().unwrap();
         assert!(output.status.success(), "git {args:?} failed");
@@ -1173,8 +1184,10 @@ fn add_connection_connects_git_library_for_workspace_and_parts_catalog() {
     let root = tempfile::tempdir().unwrap();
     let remote = root.path().join("upstream");
     let cache = root.path().join("snapshots");
+    let empty_config = root.path().join("empty.gitconfig");
     std::fs::create_dir(&remote).unwrap();
-    git(&remote, &["init", "--quiet", "--template="], "");
+    std::fs::write(&empty_config, "").unwrap();
+    git(&remote, &empty_config, &["init", "--quiet", "--template="], "");
     let manifest = include_str!("../../../../examples/native-parts/library.json")
         .replace("\"parts-demo\"", "\"git-demo\"")
         .replace("\"Native Parts Demo\"", "\"Fixture Git Parts\"");
@@ -1195,15 +1208,16 @@ fn add_connection_connects_git_library_for_workspace_and_parts_catalog() {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, text).unwrap();
     }
-    git(&remote, &["add", "native"], "");
-    let tree = git(&remote, &["write-tree"], "");
+    git(&remote, &empty_config, &["add", "native"], "");
+    let tree = git(&remote, &empty_config, &["write-tree"], "");
     let author = "Fixture <fixture@example.invalid> 1700000000 +0000";
     let commit = git(
         &remote,
+        &empty_config,
         &["hash-object", "-w", "-t", "commit", "--stdin"],
         &format!("tree {tree}\nauthor {author}\ncommitter {author}\n\nInitial fixture\n"),
     );
-    git(&remote, &["update-ref", "refs/heads/stable", &commit], "");
+    git(&remote, &empty_config, &["update-ref", "refs/heads/stable", &commit], "");
 
     let mut h = fixture(1800.);
     h.state_mut().set_git_cache_lease(Some(crate::native_sources::git::CacheLease::open(cache).unwrap()));
@@ -1340,6 +1354,41 @@ fn add_connection_connects_git_library_for_workspace_and_parts_catalog() {
     assert!(!h.get_by_label("Refresh Git connection").accesskit_node().is_disabled());
     assert!(!h.get_by_label("Disconnect Git connection").accesskit_node().is_disabled());
 
+    // Local edits to the cache file fail Refresh verification: the in-memory catalog entry stays
+    // loaded, and the header reports that its cache cannot reopen offline until re-verified.
+    let cache_file = std::fs::read_dir(&cache)
+        .unwrap()
+        .flatten()
+        .find(|entry| entry.file_name().to_str().is_some_and(|name| name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit())))
+        .unwrap()
+        .path();
+    let original_cache = std::fs::read(&cache_file).unwrap();
+    std::fs::write(&cache_file, "edited locally").unwrap();
+    let run_refresh = |h: &mut Harness<'_, PcbApp>| {
+        h.get_by_label("Refresh Git connection").click();
+        let start = std::time::Instant::now();
+        loop {
+            h.step();
+            if !h.state().library_sources.busy() {
+                break;
+            }
+            assert!(start.elapsed() < std::time::Duration::from_secs(10), "timed out waiting for Git refresh");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        h.run();
+    };
+    run_refresh(&mut h);
+    assert!(h.query_by_label(&format!("Revision {commit} (refs/heads/stable) · Loaded in memory; cache cannot reopen offline")).is_some());
+    assert!(h.query_by_label(&format!("Revision {commit} (refs/heads/stable) · Available offline (cached)")).is_none());
+
+    // Restoring the cache and Refreshing clears the unverified state, even if the remote is unreachable.
+    std::fs::write(&cache_file, &original_cache).unwrap();
+    let moved_remote = root.path().join("upstream-offline");
+    std::fs::rename(&remote, &moved_remote).unwrap();
+    run_refresh(&mut h);
+    assert!(h.query_by_label(&format!("Revision {commit} (refs/heads/stable) · Available offline (cached)")).is_some());
+    std::fs::rename(&moved_remote, &remote).unwrap();
+
     // Parts Catalog browses the exact same connected Git source.
     let ctx = h.ctx.clone();
     let view = h.state().views.active.id().0;
@@ -1360,6 +1409,132 @@ fn add_connection_connects_git_library_for_workspace_and_parts_catalog() {
     assert!(h.state().library_sources.registered.is_empty());
     assert!(h.state().session.libraries().search("Git fixture resistor", Some(Kind::Part)).is_empty());
     assert!(remote.join("native/library.json").is_file(), "disconnecting must leave the repository intact");
+}
+
+/// Saving a Git connection selects the new source in the initiating Library pane (even when a
+/// different pane is active in the main host), and if that initiating pane closed before Save
+/// completes, keeps the registration without changing another Library pane's selection.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[allow(clippy::unwrap_used)]
+fn add_connection_selects_saved_source_in_initiating_library_pane_only() {
+    use crate::native_sources::connection::{Preview, PreviewOutcome, Provider, SaveOutcome, Staged};
+
+    let mut h = fixture(1800.);
+    let ctx = h.ctx.clone();
+    let main_view = h.state().views.active.id();
+    let detached_view = h.state_mut().place_library_view(&ctx, main_view, Placement::Window).unwrap();
+    let detached_host = h.state().views.owner(detached_view).unwrap();
+    // Main window shows Schematic while the detached window shows Parts Library.
+    h.state_mut().run_window_command(&ctx, "app.set_workspace", &json!({"view":main_view.0,"workspace":"schematic"})).unwrap();
+    h.run();
+
+    let docs = pcbcraft_engine::library::sources::Documents::from([
+        (
+            "library.json".into(),
+            include_str!("../../../../examples/native-parts/library.json")
+                .replace("\"parts-demo\"", "\"git-pane\"")
+                .replace("\"Native Parts Demo\"", "\"Pane Git Parts\""),
+        ),
+        (
+            "symbols/resistor.json".into(),
+            include_str!("../../../../examples/native-parts/symbols/resistor.json").replace("\"parts-demo\"", "\"git-pane\""),
+        ),
+    ]);
+    let source = Arc::new(pcbcraft_engine::library::sources::NativeSource::load(&docs).unwrap());
+    let locator = format!(
+        "{}{}",
+        crate::native_sources::git::PREFIX,
+        json!({
+            "selection": {"origin": "https://example.invalid/pane.git", "reference": "refs/heads/main", "folder": ""},
+            "commit": "a".repeat(40),
+            "object": "a".repeat(40),
+            "digest": "b".repeat(64)
+        })
+    );
+    let snapshot: pcbcraft_storage::library::git::Snapshot =
+        serde_json::from_str(locator.strip_prefix(crate::native_sources::git::PREFIX).unwrap()).unwrap();
+
+    // Case 1: Add connection opened while detached Library host is bound, then main host binding
+    // is restored (as detached_editor does) before Save finishes.
+    let main_host = h.state().views.main;
+    h.state_mut().bind_editor_host(detached_host);
+    h.state_mut().open_connection_flow(Some(Provider::Git));
+    h.state_mut().bind_editor_host(main_host);
+    let generation = h.state().session.libraries().generation();
+    if let Dialog::AddConnection(flow) = &mut h.state_mut().dialog {
+        assert_eq!(flow.view(), Some(detached_view));
+        flow.on_preview_outcome(PreviewOutcome::Ready(Box::new(Preview {
+            library_name: "Pane Git Parts".into(),
+            library_id: "git-pane".into(),
+            origin: "https://example.invalid/pane.git".into(),
+            folder: String::new(),
+            reference: "refs/heads/main".into(),
+            revision: "a".repeat(40),
+            item_count: 1,
+            shared_origin_note: "",
+            error: None,
+            staged: Staged::Git(crate::native_sources::git::StagedConnection::for_test(
+                snapshot.clone(),
+                locator.clone(),
+                "Pane Git Parts".into(),
+                generation,
+            )),
+        })));
+        flow.begin_save_for_test();
+    } else {
+        panic!("expected AddConnection dialog");
+    }
+    h.state_mut().finish_connection_save(
+        &ctx,
+        SaveOutcome::Ready { source_id: "git-pane-1".into(), source: source.clone(), locator: locator.clone(), generation },
+    );
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert_eq!(h.state().views.view(detached_view).and_then(|v| v.library.as_ref()).and_then(|s| s.source.as_deref()), Some("git-pane-1"));
+    assert!(h.state().views.view(main_view).and_then(|v| v.library.as_ref()).is_none());
+
+    // Case 2: Caption-menu route (Action::AddConnection) also captures the initiating detached
+    // Library pane, and closing that pane before Save keeps the registration without changing
+    // another open Library pane.
+    let other_view = h.state_mut().place_library_view(&ctx, main_view, Placement::Beside).unwrap();
+    h.state_mut().select_library_source(Some(other_view), "git-pane-1".into());
+    h.state_mut().bind_editor_host(detached_host);
+    h.state_mut().library_source_action(&ctx, Action::AddConnection, None, None).unwrap();
+    h.state_mut().bind_editor_host(main_host);
+    let generation = h.state().session.libraries().generation();
+    if let Dialog::AddConnection(flow) = &mut h.state_mut().dialog {
+        assert_eq!(flow.view(), Some(detached_view));
+    } else {
+        panic!("expected AddConnection dialog from Action::AddConnection");
+    }
+    // Close the initiating detached window before Save finishes.
+    h.state_mut().close_editor_host(detached_host, &ctx);
+    assert!(h.state().views.owner(detached_view).is_none());
+    let mut flow = crate::native_sources::connection::Flow::for_provider(Provider::Git).with_view(detached_view);
+    flow.on_preview_outcome(PreviewOutcome::Ready(Box::new(Preview {
+        library_name: "Pane Git Parts".into(),
+        library_id: "git-pane".into(),
+        origin: "https://example.invalid/pane.git".into(),
+        folder: String::new(),
+        reference: "refs/heads/main".into(),
+        revision: "a".repeat(40),
+        item_count: 1,
+        shared_origin_note: "",
+        error: None,
+        staged: Staged::Git(crate::native_sources::git::StagedConnection::for_test(snapshot, locator.clone(), "Pane Git Parts".into(), generation)),
+    })));
+    flow.begin_save_for_test();
+    h.state_mut().dialog = Dialog::AddConnection(Box::new(flow));
+    h.state_mut().finish_connection_save(
+        &ctx,
+        SaveOutcome::Ready { source_id: "git-pane-2".into(), source, locator, generation },
+    );
+    assert!(h.state().library_sources.registered.iter().any(|r| r.source == "git-pane-2"));
+    assert_eq!(
+        h.state().views.view(other_view).and_then(|v| v.library.as_ref()).and_then(|s| s.source.as_deref()),
+        Some("git-pane-1"),
+        "closing the initiating pane must not alter another Library pane's selection"
+    );
 }
 
 /// Read-only cameras own wheel and drag only over their canvas, remain independent,

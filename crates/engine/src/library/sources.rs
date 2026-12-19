@@ -1614,6 +1614,10 @@ impl Catalog {
     fn source_available(&self, id: &str) -> bool {
         !self.unavailable.contains(id) && !self.disabled_builtin.contains(id)
     }
+    /// Whether `id` is currently loaded and available in the catalog.
+    pub fn has_available_source(&self, id: &str) -> bool {
+        self.sources.contains_key(id) && self.source_available(id)
+    }
     /// Resolve the latest unambiguous native symbol through the same index as an exact revision.
     pub fn latest_symbol(&self, library: &str, id: &str) -> Option<Arc<SymbolDefinition>> {
         self.sources
@@ -1771,6 +1775,11 @@ impl Catalog {
                     .ok_or_else(|| CommandError::InvalidParams("Invalid Git history digest".into()))?;
             }
             observed.entry(key.clone()).or_insert(Some(digest));
+            if observed.len() > MAX_FILES {
+                return Err(CommandError::CapExceeded(format!(
+                    "Source update refused. A registration can remember at most {MAX_FILES} distinct revisions. Remove and re-add the source to reset its history."
+                )));
+            }
         }
         for item in &source.items {
             observed
@@ -2124,6 +2133,8 @@ impl Session {
     /// not end the restore installs at least one library, so `deferred.len()` passes always
     /// suffice; that is the cap on passes.
     fn restore_git_passes(&mut self, deferred: &mut BTreeMap<String, Arc<NativeSource>>) -> (BTreeMap<String, String>, usize, RestoreWork) {
+        // Never overwrite a live source already loaded under the same ID (e.g. via library.load_source).
+        deferred.retain(|id, _| !self.libraries.has_available_source(id));
         let mut errors = BTreeMap::new();
         let mut passes = 0;
         let mut busiest = RestoreWork::default();
@@ -2131,12 +2142,25 @@ impl Session {
         for _ in 0..libraries {
             passes += 1;
             let mut work = RestoreWork::default();
-            let batch = self.restore_git_batch(deferred, &mut errors, &mut work);
-            let alone = self.restore_git_alone(deferred, &mut errors, &mut work);
+            let mut batch_errors = BTreeMap::new();
+            let mut alone_errors = BTreeMap::new();
+            let batch = self.restore_git_batch(deferred, &mut batch_errors, &mut work);
+            let alone = self.restore_git_alone(deferred, &mut alone_errors, &mut work);
             debug_assert!(work.stagings.max(work.validations) <= GIT_RESTORE_CHECKS * libraries, "{work:?}");
             busiest.stagings = busiest.stagings.max(work.stagings);
             busiest.validations = busiest.validations.max(work.validations);
             if !(batch || alone) || deferred.is_empty() {
+                for id in deferred.keys() {
+                    let message = match (batch_errors.remove(id), alone_errors.remove(id)) {
+                        (Some(joint), Some(alone)) if joint.starts_with("Conflicting") && !alone.starts_with("Conflicting") => {
+                            format!("{}; alone: {alone}", joint.trim_end_matches('.'))
+                        }
+                        (_, Some(alone)) => alone,
+                        (Some(joint), None) => joint,
+                        (None, None) => continue,
+                    };
+                    errors.insert(id.clone(), message);
+                }
                 break;
             }
         }

@@ -682,10 +682,17 @@ impl PcbApp {
         self.session.libraries().inspect().as_array().into_iter().flatten().any(|s| s["source"] == id && s["git"].is_object())
     }
 
-    /// Select a newly connected source in the active Library workspace pane.
+    /// Select a newly connected source in the initiating Library workspace pane if it is still
+    /// open as a Library pane. When `view` is `Some` and the pane closed or switched workspaces,
+    /// keep the registration without changing another pane.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn select_library_source(&mut self, id: String) {
-        if let Some(state) = self.views.active.library.as_mut() {
+    pub(crate) fn select_library_source(&mut self, view: Option<ViewId>, id: String) {
+        let target = match view {
+            Some(view) if self.views.owner(view).is_some() => self.views.view_mut(view).and_then(|v| v.library.as_mut()),
+            Some(_) => None,
+            None => self.views.active.library.as_mut(),
+        };
+        if let Some(state) = target {
             let counts = state.tree_cache.counts(self.session.libraries(), &id);
             state.project = None;
             state.project_library = None;
@@ -899,7 +906,8 @@ impl PcbApp {
                         return Err("Finish the current library operation first.".into());
                     }
                     self.library_sources.clear_staged_git_preview();
-                    self.dialog = Dialog::AddConnection(Box::new(crate::native_sources::connection::Flow::choose_provider()));
+                    let flow = crate::native_sources::connection::Flow::choose_provider().with_view(self.views.active.id());
+                    self.dialog = Dialog::AddConnection(Box::new(flow));
                     Ok(())
                 }
             }
@@ -1502,8 +1510,14 @@ impl PcbApp {
                     .on_hover_text(location);
             }
             let available = data.is_some_and(|s| s["available"] == true);
-            let availability = if available {
+            #[cfg(not(target_arch = "wasm32"))]
+            let cache_unverified = self.library_sources.git.cache_unverified.contains(source);
+            #[cfg(target_arch = "wasm32")]
+            let cache_unverified = false;
+            let availability = if available && !cache_unverified {
                 "Available offline (cached)"
+            } else if available {
+                "Loaded in memory; cache cannot reopen offline"
             } else {
                 self.library_sources.statuses.get(source).map(String::as_str).unwrap_or("Unavailable offline")
             };
