@@ -946,7 +946,7 @@ fn free_point(pointer: Pos2, camera: &Camera, rect: Rect, draft: &Draft, snap_to
 /// keeping its other coordinate; unchanged when none is that near. A point of `lines` is never
 /// snapped onto, only lined up with. Distances are measured on screen from the pointer, so a
 /// rotated or mirrored view aligns the same way.
-fn to_middles(pointer: Pos2, camera: &Camera, rect: Rect, at: Point, (middles, lines): (&[Point], &[Point])) -> (Point, (bool, bool)) {
+pub(super) fn to_middles(pointer: Pos2, camera: &Camera, rect: Rect, at: Point, (middles, lines): (&[Point], &[Point])) -> (Point, (bool, bool)) {
     let near = |point: Point| camera.screen(point, rect).distance(pointer);
     if let Some(middle) = middles.iter().copied().filter(|middle| near(*middle) <= SNAP_PX).min_by(|a, b| near(*a).total_cmp(&near(*b))) {
         return (middle, (true, true));
