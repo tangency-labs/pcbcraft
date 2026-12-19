@@ -167,7 +167,7 @@ fn chords(center: Point, start: Point, end: Point, direction: Direction) -> Vec<
     std::iter::once(start).chain(between).chain([end]).collect()
 }
 
-/// Draw one mark over the board. Objects that are gone and earlier places are dashed, so the
+/// Draw one mark over the board. Old places are dashed (hollow for subpixel paths), so the
 /// colour is not the only difference. `chosen` marks are drawn at full strength.
 pub(crate) fn paint(painter: &Painter, camera: &Camera, canvas: Rect, hidden: &BTreeSet<String>, mark: &Mark, tone: Tone, chosen: bool) {
     if mark.hidden(hidden) {
@@ -178,7 +178,20 @@ pub(crate) fn paint(painter: &Painter, camera: &Camera, canvas: Rect, hidden: &B
     let stroke = Stroke::new(if chosen { 3. } else { 1.5 }, color);
     let screen = |points: &[Point]| -> Vec<egui::Pos2> { points.iter().map(|&point| camera.screen(point, canvas)).collect() };
     let line = |points: Vec<egui::Pos2>| {
-        if !canvas.intersects(Rect::from_points(&points).expand(stroke.width)) {
+        let bounds = Rect::from_points(&points);
+        // A hollow subpixel marker reaches beyond the path by its radius plus half a stroke.
+        let collapsed = !points.is_empty() && bounds.width().max(bounds.height()) < 1.;
+        let margin = if collapsed && tone.dashed() { 2.5 * stroke.width } else { stroke.width };
+        if !canvas.intersects(bounds.expand(margin)) {
+            return;
+        }
+        // A collapsed path has no room for dashes. Keep old places hollow and new ones solid.
+        if collapsed {
+            if tone.dashed() {
+                painter.circle_stroke(bounds.center(), 2. * stroke.width, stroke);
+            } else {
+                painter.circle_filled(bounds.center(), stroke.width, color);
+            }
             return;
         }
         if tone.dashed() {
@@ -218,6 +231,11 @@ pub(crate) fn paint(painter: &Painter, camera: &Camera, canvas: Rect, hidden: &B
 }
 
 impl Mark {
+    /// Layer-independent marks remain visible even with an empty selection.
+    pub(super) fn on_layers(&self, shown: &[Uuid]) -> bool {
+        self.layers.is_empty() || self.layers.iter().any(|layer| shown.contains(layer))
+    }
+
     /// Whether every layer the mark is on is hidden.
     pub(super) fn hidden(&self, hidden: &BTreeSet<String>) -> bool {
         !self.layers.is_empty() && self.layers.iter().all(|layer| hidden.contains(&layer.to_string()))
