@@ -7,7 +7,7 @@ use super::{Capacitor, optional_length, pin_label, row_state_text};
 use crate::ViewId;
 use egui::Ui;
 use pcbcraft_chrome::{
-    automation, controls, properties, shell,
+    Tokens, automation, controls, properties, shell,
     units::{self, Unit},
 };
 use pcbcraft_engine::{
@@ -101,10 +101,16 @@ pub(crate) fn placement_constraints(
             let noun = if row.pins.len() == 1 { "pin" } else { "pins" };
             let (state, over) = row_state_text(row, unit);
             let text = format!("{noun} {} · {state}", row.pins.join(", "));
-            properties::field(ui, &row.capacitor_reference, |ui| if over { ui.label(shell::error(text.as_str())) } else { ui.label(text) });
+            properties::field(ui, &row.capacitor_reference, |ui| ui.label(state_text(text, over)));
         }
     });
     edit
+}
+
+/// A measured state at the size of the other values, in the error colour when the capacitor is too far away.
+fn state_text(text: String, over: bool) -> egui::RichText {
+    let text = egui::RichText::new(text);
+    if over { text.color(Tokens::get().error) } else { text }
 }
 
 /// The reference of part `id` (`component-N`): from the capacitor's choices, else the project,
@@ -137,7 +143,7 @@ fn capacitor_fields(
     properties::field(ui, "Decouples", |ui| ui.label(stored.as_deref().unwrap_or("Not set")));
     if let Some(row) = row {
         let (state, over) = row_state_text(row, unit);
-        properties::field(ui, "Distance", |ui| if over { ui.label(shell::error(state.as_str())) } else { ui.label(state) });
+        properties::field(ui, "Distance", |ui| ui.label(state_text(state, over)));
     }
 
     // One pin per entry, of every part the capacitor shares a net with.
@@ -163,8 +169,12 @@ fn capacitor_fields(
     };
     let before = value.clone();
     let shown: Vec<(&str, String)> = options.iter().map(|(key, text)| (key.as_str(), text.clone())).collect();
-    properties::named_choice(ui, "Pin", (scope, "pin"), &mut value, &shown, &format!("{scope}:pin"))
-        .on_hover_text("The supply pin this capacitor decouples. Layout › Modify › Decoupling edits several at once.");
+    // A long pin name is cut in the picker, which would otherwise widen the panel. The list shows it whole.
+    let picker = ui.scope(|ui| {
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+        properties::named_choice(ui, "Pin", (scope, "pin"), &mut value, &shown, &format!("{scope}:pin"))
+    });
+    picker.inner.on_hover_text("The supply pin this capacitor decouples. Layout › Modify › Decoupling edits several at once.");
     if value != before
         && value != STORED
         && let Some((part, pin)) = value.split_once(':')
@@ -183,7 +193,7 @@ fn capacitor_fields(
     let hint = default_nm.map_or_else(|| "No limit".to_owned(), |limit| format!("Default {}", units::label(limit, unit)));
     let tied = capacitor.tie.as_ref();
     let response = ui
-        .add_enabled_ui(tied.is_some(), |ui| properties::text_hint(ui, &format!("Max distance ({})", unit.symbol()), &mut draft.text, &hint))
+        .add_enabled_ui(tied.is_some(), |ui| properties::text_hint(ui, &format!("Limit ({})", unit.symbol()), &mut draft.text, &hint))
         .inner
         .on_hover_text("Blank uses the project's default distance.");
     automation::publish(ui, &response, format!("{scope}:limit"));
@@ -197,7 +207,7 @@ fn capacitor_fields(
         && draft.text != model
         && let Some((part, pins)) = tied
     {
-        match optional_length(&draft.text, unit, "Max distance") {
+        match optional_length(&draft.text, unit, "Limit") {
             Ok(limit) if limit == capacitor.limit_nm => draft.text = model.clone(),
             Ok(limit) => edit = Some(json!({"ties":[{"capacitor":capacitor.id,"part":part,"pins":pins,"max_distance_nm":limit}]})),
             Err(error) => draft.error = Some(error),

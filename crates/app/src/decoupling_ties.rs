@@ -427,12 +427,16 @@ impl PcbApp {
 
 /// Draw each measured tie as a line between its pads with the distance between their edges.
 pub(super) fn paint(p: &egui::Painter, rect: egui::Rect, camera: &crate::canvas_camera::Camera, unit: Unit, rows: Vec<Row>) {
-    for row in rows {
-        if let State::Measured { distance_nm, capacitor, pin } = &row.state {
-            let [from, to] = [capacitor.at, pin.at].map(|at| camera.screen(at, rect));
-            pcbcraft_chrome::board::decoupling_tie(p, from, to, &units::label(*distance_nm, unit), row.too_far());
-        }
-    }
+    let ties: Vec<_> = rows
+        .iter()
+        .filter_map(|row| match &row.state {
+            State::Measured { distance_nm, capacitor, pin } => {
+                Some(([capacitor.at, pin.at].map(|at| camera.screen(at, rect)), units::label(*distance_nm, unit), row.too_far()))
+            }
+            _ => None,
+        })
+        .collect();
+    pcbcraft_chrome::board::decoupling_ties(p, &ties);
 }
 
 /// The part, the pins of a single capacitor, and the two limits.

@@ -174,7 +174,7 @@ fn properties_show_the_tie_of_a_selected_capacitor() {
     assert!(h.query_all_by_label(&format!("{} pins 1, 2", references[1])).next().is_some());
     h.get_by_label_contains("over 1");
     h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Pin");
-    h.get_by_label("Max distance (mm)");
+    h.get_by_label("Limit (mm)");
     assert!(!h.get_by_label("Clear tie").accesskit_node().is_disabled());
 }
 
@@ -197,7 +197,7 @@ fn properties_edit_the_tie_one_step_at_a_time() {
     h.run();
 
     let revision = h.state().session.revision();
-    enter(&mut h, "Max distance (mm)", "20");
+    enter(&mut h, "Limit (mm)", "20");
     h.key_press(Key::Enter);
     h.run();
     assert_eq!((h.state().message.clone(), h.state().session.revision()), (None, revision + 1));
