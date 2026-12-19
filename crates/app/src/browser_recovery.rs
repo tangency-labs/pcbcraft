@@ -435,15 +435,7 @@ pub(crate) struct Recorder {
 
 impl Default for Recorder {
     fn default() -> Self {
-        Self {
-            store: None,
-            lock: TabLock::Failed(None),
-            pending: Arc::default(),
-            attached: false,
-            entry: None,
-            leftover: Vec::new(),
-            notice: None,
-        }
+        Self { store: None, lock: TabLock::Failed(None), pending: Arc::default(), attached: false, entry: None, leftover: Vec::new(), notice: None }
     }
 }
 
@@ -514,8 +506,9 @@ impl Recorder {
         let result = match &mut self.entry {
             Some(live) if Arc::ptr_eq(&live.recorded, &project) => Ok(()),
             Some(live) => live.record(store.as_ref(), Arc::clone(&project), edit.as_ref().filter(|edit| Arc::ptr_eq(&edit.project, &project))),
-            None => Live::start(store.as_ref(), &tab, project, session.history_root_revision(), &mut self.leftover)
-                .map(|live| self.entry = Some(live)),
+            None => {
+                Live::start(store.as_ref(), &tab, project, session.history_root_revision(), &mut self.leftover).map(|live| self.entry = Some(live))
+            }
         };
         if let Err(error) = result {
             log::warn!("recovery: {error}");
