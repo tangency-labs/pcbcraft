@@ -2356,3 +2356,93 @@ fn library_header_matches_git_identity_before_reporting_offline_cached() {
     h.run();
     assert!(h.query_by_label(&format!("Revision {commit} (refs/heads/stable) · Available offline (cached)")).is_some());
 }
+
+/// Copy a library folder tree, for a test that changes it on disk.
+#[allow(clippy::unwrap_used)]
+fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+/// A live `app.library_source` refresh with `wait: true` replies only once the source has
+/// reloaded, with its counts, or with the load error, with or without a Library pane; `wait` is
+/// refused for other actions and for a source with no registered folder, which would open the
+/// picker.
+#[test]
+#[allow(clippy::unwrap_used)]
+fn waited_library_refresh_replies_with_counts_or_the_load_error() {
+    use std::time::{Duration, Instant};
+    let ctx = egui::Context::default();
+    let mut app = PcbApp::default();
+    app.run("project.new", &json!({}));
+    app.place_library_workspace(&ctx, Placement::Here).unwrap();
+    let view = app.views.active.id().0;
+    let temp = tempfile::tempdir().unwrap();
+    let shelf = temp.path().join("shelf");
+    copy_tree(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/native-parts")), &shelf);
+    app.run_window_command(&ctx, "app.library_source", &json!({"view":view,"action":"add","path":shelf.to_str().unwrap()})).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while app.library_sources.busy() && Instant::now() < deadline {
+        app.poll_library_sources(&ctx);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let source = app.library_sources.registered.iter().find(|r| r.path == shelf.to_str().unwrap()).unwrap().source.clone();
+    let catalog_row = |app: &PcbApp| app.session.libraries().inspect().as_array().unwrap().iter().find(|s| s["source"] == source).cloned().unwrap();
+    let footprints = catalog_row(&app)["footprints"].as_u64().unwrap();
+    assert!(footprints > 0);
+
+    // Drive one waited refresh through the live path and return its reply.
+    let refresh = |app: &mut PcbApp, params: Value| {
+        let body = json!({"method":"engine.execute","params":{"command":"app.library_source","params":params,"inspect":false}});
+        let (replies, _cancel) = app.begin_test_live_request(&ctx, body);
+        let held = app.library_sources.busy();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Ok(reply) = replies.try_recv() {
+                return (held, reply);
+            }
+            assert!(Instant::now() < deadline, "the waited refresh never replied");
+            app.poll_remote_library_waits(&ctx);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+
+    // One footprint fewer on disk: the reply carries the reloaded counts, not the old ones. A
+    // script refreshes without a Library pane, so this one names no view.
+    let removed = std::fs::read_dir(shelf.join("footprints")).unwrap().next().unwrap().unwrap().path();
+    std::fs::remove_file(&removed).unwrap();
+    let (held, reply) = refresh(&mut app, json!({"action":"refresh","source":source,"wait":true}));
+    assert!(held, "the reply was not held while the source reloaded: {reply}");
+    let loaded = &reply["result"]["library_source"];
+    assert_eq!(loaded["state"], "available", "{reply}");
+    assert_eq!(loaded["source"], source.as_str());
+    assert_eq!(loaded["footprints"], footprints - 1, "{reply}");
+    assert_eq!(loaded["footprints"], catalog_row(&app)["footprints"]);
+    assert_eq!(loaded["models"], catalog_row(&app)["models"]);
+    assert!(!app.library_sources.busy());
+
+    // A folder that no longer reads as a library: the error is the load failure.
+    std::fs::remove_file(shelf.join("library.json")).unwrap();
+    let (_, reply) = refresh(&mut app, json!({"view":view,"action":"refresh","source":source,"wait":true}));
+    let error = reply["error"].as_str().unwrap_or_default();
+    assert!(error.contains("did not reload"), "{reply}");
+    assert_eq!(reply["code"], "unavailable", "{reply}");
+
+    for (params, reason) in [
+        (json!({"view":view,"action":"remove","source":source,"wait":true}), "wait applies only to refresh"),
+        (json!({"view":view,"action":"refresh","source":"no-such-source","wait":true}), "registered on this desktop"),
+        (json!({"action":"refresh","source":"no-such-source","wait":true}), "registered on this desktop"),
+    ] {
+        let error = app.run_window_command(&ctx, "app.library_source", &params).unwrap_err();
+        assert!(error.contains(reason), "{params}: {error}");
+    }
+    assert!(app.library_sources.registered.iter().any(|r| r.source == source), "a refused wait must not remove the source");
+}

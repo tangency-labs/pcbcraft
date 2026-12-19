@@ -42120,6 +42120,9 @@
           "view": {
             "minimum": 0,
             "type": "integer"
+          },
+          "wait": {
+            "type": "boolean"
           }
         },
         "required": [

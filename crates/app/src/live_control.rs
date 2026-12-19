@@ -65,7 +65,7 @@ mod design_check;
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 const EDITOR_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long the copied-configuration endpoint waits for a design or reference check, prepared
-/// copper edit, footprint revision, package completion or model import sent with `wait: true`. These run on a background worker while the window
+/// copper edit, footprint revision, package completion, model import or library refresh sent with `wait: true`. These run on a background worker while the window
 /// keeps responding, so they are not held to [`EDITOR_TIMEOUT`] (#794).
 const DEFERRED_JOB_TIMEOUT: Duration = Duration::from_secs(600);
 /// The `--wait` written into the copied configuration. It outlasts [`DEFERRED_JOB_TIMEOUT`] so the
@@ -541,13 +541,40 @@ fn is_netlist_comparison(body: &Value) -> bool {
 /// frame that receives it. Such a job publishes only through its commit grant or is read-only, so
 /// an expired one has changed nothing.
 fn is_deferred_job(body: &Value) -> bool {
-    CheckKind::from_request(body).is_some() || is_copper_job(body) || is_package_completion(body) || is_pair_job(body) || is_netlist_comparison(body) || is_waited_model_import(body)
+    CheckKind::from_request(body).is_some()
+        || is_copper_job(body)
+        || is_package_completion(body)
+        || is_pair_job(body)
+        || is_netlist_comparison(body)
+        || LibraryWait::requested(body).is_some()
 }
 
-/// An `app.library_import_model` call with `wait: true`: its reply is held, with the deferred
-/// wait, until the import worker finishes, instead of returning as soon as the import starts.
-fn is_waited_model_import(body: &Value) -> bool {
-    body["method"] == "engine.execute" && body["params"]["command"] == "app.library_import_model" && body["params"]["params"]["wait"] == true
+/// A library job whose live reply waits for its background worker when sent with `wait: true`,
+/// instead of returning as soon as the worker starts. The editor answers before the deadline (see
+/// [`LIBRARY_WAIT_ANSWER_MARGIN`]), so the endpoint's "nothing changed" expiry reply is not sent
+/// for a job that may still finish.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LibraryWait {
+    /// `app.library_import_model`: waits for the model import worker.
+    ModelImport,
+    /// `app.library_source` with `action: "refresh"`: waits for the source's background read.
+    SourceRefresh,
+}
+
+impl LibraryWait {
+    /// The waited library job `body` asks for, or `None` when it is another request or does not
+    /// set `wait: true`. A refresh is the only `app.library_source` action that can wait.
+    fn requested(body: &Value) -> Option<Self> {
+        let call = &body["params"];
+        if body["method"] != "engine.execute" || call["params"]["wait"] != true {
+            return None;
+        }
+        match call["command"].as_str()? {
+            "app.library_import_model" => Some(Self::ModelImport),
+            "app.library_source" if call["params"]["action"] == "refresh" => Some(Self::SourceRefresh),
+            _ => None,
+        }
+    }
 }
 
 impl std::fmt::Debug for LiveControl {
@@ -815,15 +842,62 @@ fn screenshot_token(body: &Value, result: &Result<Value, Failure>) -> Option<u64
     result["screenshot"].as_u64()
 }
 
-/// Live requests whose `app.library_import_model` with `wait: true` started an import, waiting
-/// for it to finish: the request, whether it came from the Assistant's chat, the endpoint's
-/// port and the import's ticket from `publisher.model_job`.
+/// Live library jobs sent with `wait: true` whose dispatch started a background worker, held until
+/// the worker finishes (see [`LibraryWait`]).
 #[derive(Debug, Default)]
-pub(super) struct RemoteModelImports(Vec<(Request, bool, u16, u64)>);
+pub(super) struct RemoteLibraryWaits(Vec<HeldLibraryWait>);
 
-/// A held import still running this close to its connection's deadline is answered with why,
-/// since the endpoint closes an expired request's socket without a reply.
-const MODEL_IMPORT_ANSWER_MARGIN: Duration = Duration::from_millis(500);
+/// One held library job: the request, whether it came from the Assistant's chat, the endpoint's
+/// port and the worker it waits for.
+#[derive(Debug)]
+pub(super) struct HeldLibraryWait {
+    request: Request,
+    chat: bool,
+    port: u16,
+    job: WaitedJob,
+}
+
+/// The background worker a held library request waits for, with what its answer needs.
+#[derive(Debug)]
+enum WaitedJob {
+    /// A model import, by its ticket from `publisher.model_job`.
+    ModelImport { ticket: u64 },
+    /// A source read, by its ticket from `library_sources.running_read`, with the source ID and
+    /// the successful dispatch reply that the answer extends.
+    SourceRefresh { ticket: u64, source: String, reply: Value },
+}
+
+impl WaitedJob {
+    /// The reason given to a request that expired or whose connection closed. The job carries
+    /// on, so the message says where its result appears.
+    fn cancelled(&self) -> &'static str {
+        match self {
+            Self::ModelImport { .. } => {
+                "Model import request expired or its connection closed; the import continues and its result appears in library_editors.notice"
+            }
+            Self::SourceRefresh { .. } => {
+                "Library refresh request expired or its connection closed; the refresh continues and its status appears in the Library workspace"
+            }
+        }
+    }
+
+    /// The reason given to a request whose job is still running at its connection's reply time,
+    /// saying how to follow the job up.
+    fn still_running(&self) -> &'static str {
+        match self {
+            Self::ModelImport { .. } => {
+                "The model import is still running at this connection's reply time; wait until library_editors.publication.busy is false, then read library_editors.notice"
+            }
+            Self::SourceRefresh { .. } => {
+                "The library source is still reloading at this connection's reply time; poll library.search or library.available_revisions until it answers"
+            }
+        }
+    }
+}
+
+/// A held library job still running this close to its connection's deadline is answered with
+/// why, since the endpoint would otherwise close the request or answer that nothing changed.
+const LIBRARY_WAIT_ANSWER_MARGIN: Duration = Duration::from_millis(500);
 
 /// One deferred mutation shares the checker worker limit and retains an authenticated lease.
 #[derive(Debug, Default)]
@@ -1176,15 +1250,22 @@ impl PcbApp {
     /// Answer a dispatched request, except an accepted `ui.screenshot`, which is held until its
     /// picture is ready. `chat`: the request came from the Assistant's chat.
     pub(super) fn answer_or_hold(&mut self, request: Request, result: Result<Value, Failure>, chat: bool) {
-        // A started import asked to wait is answered when it finishes; see `poll_remote_model_imports`.
-        if result.is_ok()
-            && is_waited_model_import(request.body())
-            && let Some(ticket) = self.library_editors.publisher.model_job
-        {
-            let port = self.live_control.as_ref().map_or(0, LiveControl::port);
-            self.remote_model_imports.0.push((request, chat, port, ticket));
-            return;
-        }
+        // A started library job asked to wait is answered when its worker finishes; see
+        // `poll_remote_library_waits`.
+        let result = match result {
+            Ok(reply) => match LibraryWait::requested(request.body()) {
+                Some(wait) => match self.started_library_job(wait, reply) {
+                    Ok(job) => {
+                        let port = self.live_control.as_ref().map_or(0, LiveControl::port);
+                        self.remote_library_waits.0.push(HeldLibraryWait { request, chat, port, job });
+                        return;
+                    }
+                    Err(reply) => Ok(reply),
+                },
+                None => Ok(reply),
+            },
+            result => result,
+        };
         match screenshot_token(request.body(), &result) {
             Some(token) => {
                 request.with_timing(|timing| {
@@ -1247,50 +1328,116 @@ impl PcbApp {
         }
     }
 
-    /// Answer held `app.library_import_model` requests sent with `wait: true` once their import
-    /// has finished: with `{"model_import": {state: "saved", model: {source, library, id, revision,
-    /// name, sha256, size_bytes}, notice}}`, or with the refusal or failure as an error. A request
-    /// that expired, or whose endpoint or chat turn ended, is answered as cancelled (the import
-    /// itself continues, and its result stays in `library_editors.notice`); one still running
-    /// near its connection's deadline is answered with why. Runs on painted and unpainted passes.
-    pub(super) fn poll_remote_model_imports(&mut self, ctx: &egui::Context) {
-        if self.remote_model_imports.0.is_empty() {
+    /// Answer held library jobs sent with `wait: true` once their worker has finished, with the
+    /// reply [`Self::finished_library_job`] builds. A request that expired, or whose endpoint or
+    /// chat turn ended, is answered as cancelled while the job carries on; one still running near
+    /// its connection's deadline is answered with why. Runs on painted and unpainted passes.
+    pub(super) fn poll_remote_library_waits(&mut self, ctx: &egui::Context) {
+        if self.remote_library_waits.0.is_empty() {
             return;
         }
-        // A hidden window does not run the painted pass that finishes library publications.
+        // A hidden window does not run the painted pass that finishes these workers.
         self.poll_library_publication(ctx);
+        self.poll_library_sources(ctx);
         let now = Instant::now();
-        let held = std::mem::take(&mut self.remote_model_imports.0);
-        for (request, chat, port, ticket) in held {
+        let held = std::mem::take(&mut self.remote_library_waits.0);
+        for HeldLibraryWait { request, chat, port, job } in held {
             let valid = !request.expired_at(now)
                 && if chat {
                     self.assistant.turn_open() && self.assistant.generation() == Some(request.generation())
                 } else {
                     self.live_control.as_ref().is_some_and(|live| live.port() == port && live.current() == request.generation())
                 };
-            let publisher = &mut self.library_editors.publisher;
             if !valid {
-                request.answer(Err(Failure::new(
-                    ErrorCode::Cancelled,
-                    "Model import request expired or its connection closed; the import continues and its result appears in library_editors.notice",
-                )));
-            } else if let Some((_, outcome)) = publisher.model_outcome.take_if(|(done, _)| *done == ticket) {
-                request.answer(outcome.map(|import| json!({"model_import": import})).map_err(Failure::from));
-            } else if publisher.model_job != Some(ticket) {
-                request.answer(Err(Failure::new(
-                    ErrorCode::NoReply,
-                    "The model import finished without reporting a result; see library_editors.notice",
-                )));
-            } else if request.deadline.saturating_duration_since(now) <= MODEL_IMPORT_ANSWER_MARGIN {
-                request.answer(Err(Failure::new(
-                    ErrorCode::Unavailable,
-                    "The model import is still running at this connection's reply time; wait until library_editors.publication.busy is false, then read library_editors.notice",
-                )));
-            } else {
-                self.remote_model_imports.0.push((request, chat, port, ticket));
-                ctx.request_repaint_after(Duration::from_millis(50));
+                request.answer(Err(Failure::new(ErrorCode::Cancelled, job.cancelled())));
+                continue;
+            }
+            match self.finished_library_job(job) {
+                Ok(outcome) => request.answer(outcome),
+                Err(job) if request.deadline.saturating_duration_since(now) <= LIBRARY_WAIT_ANSWER_MARGIN => {
+                    request.answer(Err(Failure::new(ErrorCode::Unavailable, job.still_running())));
+                }
+                Err(job) => {
+                    self.remote_library_waits.0.push(HeldLibraryWait { request, chat, port, job });
+                    ctx.request_repaint_after(Duration::from_millis(50));
+                }
             }
         }
+    }
+
+    /// The worker a waited library job's dispatch just started, or the dispatch reply back when
+    /// none is running (nothing was started), so the request is answered at once.
+    fn started_library_job(&self, wait: LibraryWait, reply: Value) -> Result<WaitedJob, Value> {
+        match wait {
+            LibraryWait::ModelImport => match self.library_editors.publisher.model_job {
+                Some(ticket) => Ok(WaitedJob::ModelImport { ticket }),
+                None => Err(reply),
+            },
+            LibraryWait::SourceRefresh => match self.library_sources.running_read() {
+                Some((ticket, source)) => Ok(WaitedJob::SourceRefresh { ticket, source: source.to_owned(), reply }),
+                None => Err(reply),
+            },
+        }
+    }
+
+    /// The answer to a held library job whose worker has finished, or the job back while it
+    /// runs. A model import answers `{"model_import": {state: "saved", model: {source, library,
+    /// id, revision, name, sha256, size_bytes}, notice}}` or its refusal or failure, and
+    /// `no_reply` if it ended without an outcome. A refresh answers its dispatch reply plus
+    /// `library_source` (see [`Self::refreshed_source`]) or the source's load error.
+    fn finished_library_job(&mut self, job: WaitedJob) -> Result<Result<Value, Failure>, WaitedJob> {
+        match job {
+            WaitedJob::ModelImport { ticket } => {
+                let publisher = &mut self.library_editors.publisher;
+                if let Some((_, outcome)) = publisher.model_outcome.take_if(|(done, _)| *done == ticket) {
+                    Ok(outcome.map(|import| json!({"model_import": import})).map_err(Failure::from))
+                } else if publisher.model_job != Some(ticket) {
+                    Ok(Err(Failure::new(ErrorCode::NoReply, "The model import finished without reporting a result; see library_editors.notice")))
+                } else {
+                    Err(WaitedJob::ModelImport { ticket })
+                }
+            }
+            WaitedJob::SourceRefresh { ticket, source, mut reply } => {
+                if self.library_sources.finished_reads() < ticket {
+                    return Err(WaitedJob::SourceRefresh { ticket, source, reply });
+                }
+                Ok(self.refreshed_source(&source).map(|row| {
+                    reply["library_source"] = row;
+                    reply
+                }))
+            }
+        }
+    }
+
+    /// The outcome of the finished read of `source`: its catalog counts when it is available,
+    /// otherwise its status (the load error, or why the result was discarded) as a failure.
+    fn refreshed_source(&self, source: &str) -> Result<Value, Failure> {
+        let status = self.library_sources.statuses.get(source).map(String::as_str);
+        if status != Some("Available") {
+            let why = status.map_or_else(
+                || format!("Library source `{source}` was removed while it reloaded"),
+                |status| format!("Library source `{source}` did not reload: {status}"),
+            );
+            return Err(Failure::new(ErrorCode::Unavailable, why));
+        }
+        let catalog = self.session.libraries().inspect();
+        let row = catalog
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|row| row["source"] == source)
+            .ok_or_else(|| Failure::new(ErrorCode::Unavailable, format!("Library source `{source}` is not in the catalog after reloading")))?;
+        let count = |field: &str| row[field].as_u64().unwrap_or(0);
+        Ok(json!({
+            "source": source,
+            "name": row["name"],
+            "state": "available",
+            "symbols": count("symbols"),
+            "footprints": count("footprints"),
+            "models": count("models"),
+            "parts": count("parts"),
+            "problems": row["problems"].as_array().map_or(0, Vec::len),
+        }))
     }
 
     /// Recognize read-only checks that must run on the shared snapshot worker.
@@ -2830,15 +2977,23 @@ mod tests {
         assert_eq!(waits.for_request(&other), waits.command);
     }
 
-    /// Only a model import that asks to wait is held for the deferred wait; the default import
-    /// still replies within the short command wait once its worker starts.
+    /// Only a model import or a library refresh that asks to wait is held for the deferred wait;
+    /// other source actions, and either job without `wait`, keep the short command wait.
     #[test]
-    fn waited_model_imports_are_deferred_jobs() {
+    fn waited_library_jobs_are_deferred_jobs() {
         let waits = Waits { command: Duration::from_millis(100), deferred: Duration::from_secs(30) };
         let import = |wait: Value| json!({"method":"engine.execute","params":{"command":"app.library_import_model","params":{"wait":wait}}});
+        let source = |action: &str, wait: Value| json!({"method":"engine.execute","params":{"command":"app.library_source","params":{"action":action,"wait":wait}}});
         assert_eq!(waits.for_request(&import(json!(true))), waits.deferred);
-        for not_waiting in [json!(false), Value::Null] {
-            assert_eq!(waits.for_request(&import(not_waiting)), waits.command);
+        assert_eq!(waits.for_request(&source("refresh", json!(true))), waits.deferred);
+        for not_waiting in [
+            import(json!(false)),
+            import(Value::Null),
+            source("refresh", json!(false)),
+            source("refresh", Value::Null),
+            source("remove", json!(true)),
+        ] {
+            assert_eq!(waits.for_request(&not_waiting), waits.command);
         }
     }
 

@@ -1615,7 +1615,7 @@ fn waited_model_import_replies_with_the_saved_model_or_the_refusal() {
     let answer = |app: &mut PcbApp, reply: std::sync::mpsc::Receiver<Value>| {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            app.poll_remote_model_imports(&ctx);
+            app.poll_remote_library_waits(&ctx);
             if let Ok(answer) = reply.try_recv() {
                 return answer;
             }

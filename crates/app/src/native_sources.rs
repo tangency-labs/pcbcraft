@@ -106,6 +106,9 @@ pub(super) struct Sources {
     /// command can't cancel or confirm it before or after its review dialog opens.
     #[cfg(not(target_arch = "wasm32"))]
     item_delete_command: &'static str,
+    /// How many source reads have finished, whatever their outcome. Reads run one at a time,
+    /// so the running read is number `finished + 1`; see [`Self::running_read`].
+    finished: u64,
 }
 
 impl Sources {
@@ -388,6 +391,26 @@ impl Sources {
         self.job.is_some()
     }
 
+    /// The running read's ticket and source, if a read is running. Its ticket is at most
+    /// [`Self::finished_reads`] once it has finished, cancelled and discarded results included.
+    pub(super) fn running_read(&self) -> Option<(u64, &str)> {
+        self.job.as_ref().map(|job| (self.finished + 1, job.source.as_str()))
+    }
+
+    /// How many source reads have finished; compare a ticket from [`Self::running_read`].
+    pub(super) fn finished_reads(&self) -> u64 {
+        self.finished
+    }
+
+    /// End the running read, counting it as finished.
+    fn take_job(&mut self) -> Option<Job> {
+        let job = self.job.take();
+        if job.is_some() {
+            self.finished += 1;
+        }
+        job
+    }
+
     /// Shared desktop and live-editor exclusion. Adoption reads the catalog before editing
     /// the project, so even an ordinary refresh (not an install) must finish first.
     pub(super) fn command_refusal(&self, command: &str) -> Option<&'static str> {
@@ -542,7 +565,7 @@ impl Sources {
             let preserve = false;
             match result {
                 Ok(result) => {
-                    if let Some(job) = self.job.take()
+                    if let Some(job) = self.take_job()
                         && self.statuses.contains_key(&job.source)
                     {
                         #[cfg(not(target_arch = "wasm32"))]
@@ -650,7 +673,7 @@ impl Sources {
                     }
                 }
                 Err(TryRecvError::Disconnected) => {
-                    if let Some(job) = self.job.take()
+                    if let Some(job) = self.take_job()
                         && self.statuses.contains_key(&job.source)
                     {
                         #[cfg(not(target_arch = "wasm32"))]

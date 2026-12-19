@@ -629,7 +629,7 @@ pub struct PcbApp {
     #[cfg(not(target_arch = "wasm32"))]
     remote_screenshots: live_control::RemoteScreenshots,
     #[cfg(not(target_arch = "wasm32"))]
-    remote_model_imports: live_control::RemoteModelImports,
+    remote_library_waits: live_control::RemoteLibraryWaits,
     files: project_files::ProjectFiles,
     file_notice: Option<String>,
     /// The refusal last shown in the status bar, in the display units.
@@ -4641,7 +4641,7 @@ impl PcbApp {
         self.poll_remote_package_completion(ctx);
         self.poll_remote_netlist_comparison(ctx);
         self.poll_remote_screenshots(ctx);
-        self.poll_remote_model_imports(ctx);
+        self.poll_remote_library_waits(ctx);
         // Finish library and zone fill workers a hidden window started, before the next request.
         self.poll_library_sources(ctx);
         self.poll_model_previews(ctx);
@@ -4762,7 +4762,7 @@ impl PcbApp {
             self.poll_remote_package_completion(&ctx);
             self.poll_remote_netlist_comparison(&ctx);
             self.poll_remote_screenshots(&ctx);
-            self.poll_remote_model_imports(&ctx);
+            self.poll_remote_library_waits(&ctx);
             self.poll_live_control(&ctx);
         }
         self.poll_route_previews();

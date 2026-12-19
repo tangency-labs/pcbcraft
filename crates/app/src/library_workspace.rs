@@ -1006,6 +1006,25 @@ impl PcbApp {
         self.library_checks.start(ctx, folder, self.session.library_check_job(), catalog)
     }
 
+    /// Refuse `wait: true` unless it can be honoured: only `refresh` waits, and only for a source
+    /// whose folder is registered on this desktop, so the refresh starts a background read rather
+    /// than the folder picker an unregistered source would open. The live endpoint then holds the
+    /// reply until the read ends. Requests without `wait: true` always pass.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn check_waited_refresh(&self, action: &Action, source: Option<&str>, params: &Value) -> Result<(), String> {
+        if params["wait"] != true {
+            return Ok(());
+        }
+        if !matches!(action, Action::Refresh) {
+            return Err("wait applies only to refresh".into());
+        }
+        let id = source.ok_or("Choose a library first")?;
+        if !self.library_sources.registered.iter().any(|r| r.source == id && !r.path.is_empty()) {
+            return Err(format!("wait needs a library folder registered on this desktop; `{id}` has none, so refresh would ask for a folder"));
+        }
+        Ok(())
+    }
+
     /// Live source management invokes the same host operations and confirmations as the ribbon.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn library_workspace_command(&mut self, ctx: &egui::Context, id: &str, params: &Value) -> Result<(), String> {
@@ -1018,6 +1037,7 @@ impl PcbApp {
                     if ["path", "name", "library_id", "license"].iter().any(|field| params.get(*field).is_some()) {
                         return Err("refresh takes only source; path, name, library_id and license apply to new, add and relocate".into());
                     }
+                    self.check_waited_refresh(&Action::Refresh, Some(source), params)?;
                     self.library_source_action(ctx, Action::Refresh, Some(source.to_owned()), None)
                 }
                 (Some("refresh"), None) => Err("refresh without a view needs source, a registration ID from inspect_editor".into()),
@@ -1092,6 +1112,7 @@ impl PcbApp {
                 .as_str()
                 .map(str::to_owned)
                 .or_else(|| self.views.view(view).and_then(|v| v.library.as_ref()).and_then(|s| s.source.clone()));
+            self.check_waited_refresh(&action, source.as_deref(), params)?;
             self.bind_editor_host(host);
             self.activate_editor(ctx, view);
             let result = match path {
