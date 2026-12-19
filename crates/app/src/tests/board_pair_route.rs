@@ -1159,7 +1159,8 @@ fn pair_preview_reports_uncoupled_lengths_at_both_ends() {
         click_board(&mut h, p(x, y));
     }
     let right = footprint_at(&h, PITCH);
-    hover_until_previewed(&mut h, pad_center(&h, &right, "1"));
+    let right_pad = pad_center(&h, &right, "1");
+    hover_until_previewed(&mut h, right_pad);
     let end_request = h.state().views.active.board.tracks.pair.requested().unwrap().clone();
     let end_reply = h.state_mut().session.execute(ROUTE_PAIR, &end_request).unwrap();
     for unit in [Unit::Mm, Unit::Mil] {
@@ -1236,7 +1237,8 @@ fn finished_pair_keeps_the_length_readout_until_undo_or_next_edit() {
     // Finish again and verify starting a new draft clears the prior finished readout.
     let revision = h.state().session.revision();
     let left = footprint_at(&h, 0);
-    click_board(&mut h, pad_center(&h, &left, "2"));
+    let left_pad = pad_center(&h, &left, "2");
+    click_board(&mut h, left_pad);
     for (x, y) in VERTICES {
         click_board(&mut h, p(x, y));
     }
@@ -1250,7 +1252,7 @@ fn finished_pair_keeps_the_length_readout_until_undo_or_next_edit() {
     }
     h.run();
     assert!(pair_readout(&h).is_some(), "finished readout is shown before starting a new draft");
-    click_board(&mut h, pad_center(&h, &left, "2"));
+    click_board(&mut h, left_pad);
     assert_eq!(pair_readout(&h), None, "starting a new draft clears the prior finished readout");
     h.key_press(Key::Escape);
     h.run();
@@ -1345,7 +1347,7 @@ fn usb_pair_from_mcu_to_connector_meets_the_breakout_and_finish_test() {
     );
     assert_eq!(h.state().message, None, "create USB_DIFF net class");
     let class_id = h.state().session.project().unwrap().net_classes().definitions.iter().find(|c| c.name == "USB_DIFF").unwrap().id;
-    let project_id = h.state().session.project().unwrap().id;
+    let project_id = h.state().session.project().unwrap().id();
     let scope = h.state().session.project().unwrap().net_scope();
     for net in [&d_plus, &d_minus] {
         let net_uuid = uuid::Uuid::parse_str(net).unwrap();
@@ -1370,7 +1372,8 @@ fn usb_pair_from_mcu_to_connector_meets_the_breakout_and_finish_test() {
     // 1. One start click on MCU D+ (pin 7) breaks out both legs at rule width and gap.
     h.key_press(Key::Num6);
     h.run();
-    click_board(&mut h, pad_center(&h, &mcu, "7"));
+    let mcu_dp = pad_center(&h, &mcu, "7");
+    click_board(&mut h, mcu_dp);
     assert_eq!(h.state().message, None);
     let pair = &h.state().views.active.board.tracks.pair;
     assert_eq!(pair.size(Size::Width), rule_width_nm, "adopts class width rule");
