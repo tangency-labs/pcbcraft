@@ -882,6 +882,7 @@ fn board_cases(coverage: &mut Coverage) {
             ),
             ("pcb.export_assembly_drawing", Payload("file"), json!({})),
             ("pcb.export_fabrication", Payload("fabrication"), json!({})),
+            ("pcb.export_fabrication_drawing", Payload("file"), json!({})),
             ("pcb.export_ipc2581", Payload("ipc2581"), json!({})),
             ("pcb.export_specctra_dsn", Payload("specctra_dsn"), json!({})),
             (
