@@ -254,7 +254,10 @@ fn clean_at(parent_fd: &File, marker_name: &str, dir_name: &str, tag: &str, disp
     let dir_path = display_parent.join(dir_name);
     if let Some(dir) = stat_at(parent_fd, dir_name)? {
         let parent_stat = fstat(parent_fd)?;
-        if FileType::from_raw_mode(dir.st_mode) != FileType::Directory || dir.st_uid != uid || dir.st_mode & 0o077 != 0 || dir.st_dev != parent_stat.st_dev
+        if FileType::from_raw_mode(dir.st_mode) != FileType::Directory
+            || dir.st_uid != uid
+            || dir.st_mode & 0o077 != 0
+            || dir.st_dev != parent_stat.st_dev
         {
             return Err(unknown_stage(&dir_path));
         }
@@ -262,7 +265,8 @@ fn clean_at(parent_fd: &File, marker_name: &str, dir_name: &str, tag: &str, disp
             unlinkat(parent_fd, marker_name, AtFlags::empty())?;
             return Ok(());
         }
-        let slot_fd = File::from(openat(parent_fd, dir_name, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())?);
+        let slot_fd =
+            File::from(openat(parent_fd, dir_name, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())?);
         let slot_stat = fstat(&slot_fd)?;
         if slot_stat.st_dev != dir.st_dev || slot_stat.st_ino != dir.st_ino || slot_stat.st_uid != uid || slot_stat.st_mode & 0o077 != 0 {
             return Err(unknown_stage(&dir_path));
