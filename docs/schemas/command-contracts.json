@@ -34612,6 +34612,14 @@
         "type": "object"
       }
     },
+    "schematic.inspect_rating_rules": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {},
+        "required": [],
+        "type": "object"
+      }
+    },
     "schematic.inspect_sheet": {
       "params": {
         "additionalProperties": false,
@@ -37457,6 +37465,67 @@
         "required": [
           "expected_revision",
           "marked"
+        ],
+        "type": "object"
+      }
+    },
+    "schematic.set_rating_rules": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "dry_run": {
+            "type": "boolean"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rules": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "category": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "id": {
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "library": {
+                      "minLength": 1,
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "library",
+                    "id"
+                  ],
+                  "type": "object"
+                },
+                "field": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "percent": {
+                  "maximum": 100,
+                  "minimum": 1,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "category",
+                "field",
+                "percent"
+              ],
+              "type": "object"
+            },
+            "maxItems": 256,
+            "type": "array"
+          }
+        },
+        "required": [
+          "expected_revision",
+          "rules"
         ],
         "type": "object"
       }

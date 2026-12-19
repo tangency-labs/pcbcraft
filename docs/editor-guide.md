@@ -502,7 +502,9 @@ The check is a snapshot of one revision: after a project edit, or an Undo or Red
 dialog hides its rows and says the schematic changed until you choose **Run again**.
 MCP reads the same report. ERC checks no-connect markers and open endpoints,
 [bus names and entries](schematic/net-labels.md#bus-wires-and-entries),
-and [hierarchical labels on sheets without a parent placement](schematic/hierarchical-sheets.md).
+[hierarchical labels on sheets without a parent placement](schematic/hierarchical-sheets.md),
+and, for part categories with a rating rule, [voltage ratings](schematic/voltage-ratings.md)
+against the declared net voltages. Parts it cannot compare are listed as not checked.
 Choose **Show** to navigate to an unmatched label finding. Parent sheet-pin mismatch,
 boundary direction, type-conflict and power-driver checks are not part of this report.
 See the [identity and storage contract](schematic/no-connect-markers.md).

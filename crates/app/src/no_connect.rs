@@ -365,6 +365,21 @@ impl PcbApp {
             .collect()
     }
 
+    /// List parts over their voltage limit, then the parts that could not be compared, in the
+    /// engine's own words.
+    fn voltage_rating_rows(report: &erc::voltage_rating::Report) -> Vec<Row> {
+        let row = |reference: &str, message: &str, appearances: &[Appearance], issue| Row {
+            target: None,
+            label: reference.to_owned(),
+            summary: message.to_owned(),
+            positions: appearances.iter().map(Navigation::from).collect(),
+            issue,
+        };
+        let over = report.findings.iter().map(|finding| row(&finding.reference, &finding.message, &finding.appearances, Some(finding.rule)));
+        let not_checked = report.not_checked.iter().map(|part| row(&part.reference, &part.message, &part.appearances, None));
+        over.chain(not_checked).collect()
+    }
+
     /// Arm repeated marking at current view authority, releasing prior selection and highlights.
     /// Escape/right-click cancels normally without changing authored state.
     pub(super) fn begin_no_connect(&mut self) {
@@ -397,6 +412,11 @@ impl PcbApp {
     /// project data, history or revision; MCP's `schematic.erc_report` then returns the same report.
     pub(super) fn run_erc(&mut self) {
         let Some(source) = self.views.active.input(&self.session) else { return };
+        self.run_erc_from(source);
+    }
+
+    /// Run ERC and show its report as [`Self::run_erc`] does, for a given sheet view.
+    pub(super) fn run_erc_from(&mut self, source: ViewInput) {
         self.run(erc::RUN, &json!({}));
         if self.message.is_none() {
             self.dialog = Dialog::NoConnects(Box::new(Inspection::new(source)));
@@ -424,6 +444,10 @@ impl PcbApp {
         let current_report = ran.as_ref().filter(|_| current).map(|(report, _)| report);
         let no_connect = current_report.and_then(|report| report.no_connect());
         let pairing = current_report.and_then(|report| report.hierarchy_pairing());
+        // Without a part to compare, the dialog does not claim that ratings were checked.
+        let ratings = current_report
+            .and_then(|report| report.voltage_rating())
+            .filter(|report| report.total_within_limit + report.total_findings + report.total_not_checked > 0);
         let snapshot = self.session.snapshot();
         let rows: &[Row] = match current_report {
             Some(ran_report) => {
@@ -456,6 +480,9 @@ impl PcbApp {
                             Row { target: None, label, summary, positions, issue: Some(finding.rule) }
                         }));
                     }
+                    if let Some(ratings) = ratings {
+                        built.extend(Self::voltage_rating_rows(ratings));
+                    }
                     inspection.cached = Some(CachedRows { report: Arc::clone(ran_report), project: snapshot.clone(), rows: built });
                     #[cfg(test)]
                     {
@@ -469,16 +496,27 @@ impl PcbApp {
                 &[]
             }
         };
-        let (mut navigate, mut remove, mut close, mut rerun) = (None::<Navigation>, None::<Attachment>, false, false);
+        let (mut navigate, mut remove, mut close, mut rerun, mut ratings_form) = (None::<Navigation>, None::<Attachment>, false, false, false);
         let closing = shell::dialog_width(ctx, "erc_report", "Electrical rules check", 540., |ui| {
             match (&ran, current_report) {
                 (Some((ran, _)), Some(_)) => {
-                    let rule_titles = ran.rules.iter().map(|rule| rule.title).collect::<Vec<_>>().join(" · ");
+                    let rule_titles = ran
+                        .rules
+                        .iter()
+                        .filter(|rule| ratings.is_some() || rule.result.voltage_rating().is_none())
+                        .map(|rule| rule.title)
+                        .collect::<Vec<_>>()
+                        .join(" · ");
                     ui.label(shell::dim(format!("Revision {} · {rule_titles}", ran.revision)));
                     let total_markers = no_connect.map_or(0, |report| report.total_markers);
                     ui.label(format!("No-connect markers: {total_markers} · Findings: {}", ran.total_findings));
+                    let not_checked = ratings.map_or(0, |report| report.total_not_checked);
+                    if let Some(ratings) = ratings {
+                        let (within, over) = (ratings.total_within_limit, ratings.total_findings);
+                        ui.label(format!("Voltage ratings: {within} within limit · {over} over · {not_checked} not checked"));
+                    }
                     let buses = ran.bus().filter(|buses| buses.total_findings > 0);
-                    if ran.total_findings == 0 && total_markers == 0 {
+                    if ran.total_findings == 0 && total_markers == 0 && not_checked == 0 {
                         ui.label("No problems found.");
                     }
                     if let Some(buses) = buses {
@@ -504,8 +542,13 @@ impl PcbApp {
                     + ran.bus().map_or(0, |report| report.findings.len().min(BUS_ROWS))
                     + pairing.map_or(0, |report| report.findings.len())
                     + ran.multiply_driven().map_or(0, |report| report.findings.len())
-                    + ran.undriven_input().map_or(0, |report| report.findings.len());
+                    + ran.undriven_input().map_or(0, |report| report.findings.len())
+                    + ratings.map_or(0, |report| report.findings.len());
                 ui.label(format!("Showing {shown_markers} marker records and {shown_findings} findings."));
+                // Unchecked parts are not findings, so their own list says when it is cut short.
+                if let Some(ratings) = ratings.filter(|report| report.not_checked.len() < report.total_not_checked) {
+                    ui.label(format!("Showing {} of {} parts not checked.", ratings.not_checked.len(), ratings.total_not_checked));
+                }
             }
             let count = rows.len();
             let row_height = Tokens::get().control_height * 2. + Tokens::get().space_8;
@@ -529,12 +572,19 @@ impl PcbApp {
             });
             ui.horizontal(|ui| {
                 rerun = ui.add_enabled_ui(input.is_some(), |ui| controls::button(ui, "Run again")).inner.clicked();
+                ratings_form =
+                    controls::named_button(ui, input.is_some(), "Voltage ratings…", crate::dialog_target!("no_connect_check", "voltage_ratings"))
+                        .clicked();
                 close = controls::named_button(ui, true, "Close", crate::dialog_target!("no_connect_check", "close")).clicked();
             });
         });
         if rerun && input.is_some() {
             self.run(erc::RUN, &json!({}));
             self.dialog = Dialog::NoConnects(inspection);
+            return;
+        }
+        if ratings_form && let Some(source) = input {
+            self.begin_rating_rules(source);
             return;
         }
         if current && let (Some(source), Some(target)) = (input, remove) {
