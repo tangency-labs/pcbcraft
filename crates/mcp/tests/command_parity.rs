@@ -299,6 +299,10 @@ impl Coverage {
             if params.get("expected_revision") == Some(&Value::Null) {
                 params["expected_revision"] = json!(revision);
             }
+            if id == "pcb.apply_reference_rename" {
+                let report = pair.same_reply("engine.execute", json!({"command":"pcb.preview_reference_renumber","params":{"board":params["board"],"expected_revision":revision},"inspect":false}));
+                params["token"] = report["back_annotation_preview"]["token"].clone();
+            }
             let list_parameters = |pair: &mut Pair| {
                 pair.same_reply("engine.execute", json!({"command":"parameter.list","params":{"scope":"project"}}))["parameters"].clone()
             };
@@ -500,6 +504,7 @@ fn schematic_cases(coverage: &mut Coverage) {
     let sheet = &state["project"]["sheets"][0]["id"];
     let label = &state["project"]["schematic"]["net_labels"][0]["id"];
     let wire = &state["project"]["schematic"]["wires"][0]["id"];
+    let comment = seed(&mut s, "comment.add", json!({"object":{"symbol":a},"text":"Check the value","author":"Ada"}))["comment"].clone();
     let line = json!({"kind":"line","points":[{"x_nm":0,"y_nm":20_320_000},{"x_nm":5_080_000,"y_nm":20_320_000}]});
     let drawn = seed(&mut s, "schematic.place_graphic", json!({"shape":line}));
     let graphic = drawn["project"]["schematic"]["graphics"][0]["id"].clone();
@@ -577,6 +582,7 @@ fn schematic_cases(coverage: &mut Coverage) {
             ("parameter.set", ParameterEdit, json!({"scope":"project","name":"TITLE","value":"Parity","expected_revision":null})),
             ("part_groups.create", Allocate(&[&["/project/part_groups/groups/0/id"]]), json!({"name":"Inputs","expected_revision":null})),
             ("part_groups.inspect", Read, json!({})),
+            ("part_instances.find_group_candidates", Payload("candidates"), json!({"field":"Rating","pattern":"HV*"})),
             ("part_instances.inspect_groups", Read, json!({"part_instance":part})),
             ("project.export_netlist", Payload("netlist"), json!({})),
             ("project.rename", Edit, json!({"name":"Renamed project"})),
@@ -631,6 +637,9 @@ fn schematic_cases(coverage: &mut Coverage) {
             ("sheet.set_template", Edit, json!({"sheet":sheet,"template":null,"expected_revision":null})),
             ("simulation.set_setup", Edit, json!({"sheet":sheet,"configuration":{"playback_speed":2.0},"expected_revision":null})),
             ("template.list", Read, json!({})),
+            ("comment.delete", EditReport("comment"), json!({"comment":comment,"expected_revision":null})),
+            ("comment.list", Payload("comments"), json!({"resolved":false})),
+            ("comment.set_resolved", EditReport("comment"), json!({"comment":comment,"resolved":true,"expected_revision":null})),
         ],
     );
     // Run history commands against history created by the adapters, not the fixture session.
@@ -647,6 +656,28 @@ fn schematic_cases(coverage: &mut Coverage) {
         assert_eq!(reply["can_redo"], can_redo);
         assert!(coverage.0.insert(command));
     }
+}
+
+/// Allocate once per session for creation, then share a seeded identity for edits and reads.
+fn design_rule_cases(coverage: &mut Coverage) {
+    let mut s = Session::default();
+    s.execute("project.new", &json!({})).unwrap();
+    let mut definition = json!({
+        "name":"Clearance", "kind":"clearance_nm", "scope":{}, "priority":0,
+        "value_nm":200_000, "enabled":{"live":true,"full":true}
+    });
+    coverage.run(&s, &[("rules.create", Allocate(&[&["/project/design_rules/0/id"]]), json!({"definition":definition,"expected_revision":null}))]);
+    let rule = seed(&mut s, "rules.create", json!({"definition":definition}))["project"]["design_rules"][0]["id"].clone();
+    definition["value_nm"] = json!(300_000);
+    coverage.run(
+        &s,
+        &[
+            ("rules.inspect", Payload("rules"), json!({})),
+            ("rules.kinds", Payload("kinds"), json!({})),
+            ("rules.update", Edit, json!({"rule":rule,"definition":definition,"expected_revision":null})),
+            ("rules.remove", Edit, json!({"rule":rule,"expected_revision":null})),
+        ],
+    );
 }
 
 /// Draw a T-junction so both adapters inspect and detach the same branch; the fresh free end
@@ -776,6 +807,7 @@ fn board_cases(coverage: &mut Coverage) {
     coverage.run(
         &s,
         &[
+            ("pcb.check_heights", Payload("height_check"), json!({"board":board,"max_nm":2_000_000,"heights":{}})),
             ("pcb.export_netlist", Payload("netlist"), json!({"board":board,"dry_run":true})),
             (
                 "pcb.calculate_impedance",
@@ -789,6 +821,7 @@ fn board_cases(coverage: &mut Coverage) {
                     "width_nm": 300_000,
                 }),
             ),
+            ("pcb.board_statistics", Payload("statistics"), json!({"board":board,"format":"csv"})),
         ],
     );
     let layers = state["project"]["boards"][0]["layers"].as_array().unwrap();
@@ -821,6 +854,15 @@ fn board_cases(coverage: &mut Coverage) {
         json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":6_000_000,"y_nm":8_000_000}),
     );
     let footprint = &state["project"]["board"]["footprints"][0]["id"];
+    seed(&mut s, "schematic.set_symbol_fields", json!({"symbol":symbol,"reference":"R9"}));
+    coverage.run(
+        &s,
+        &[
+            ("pcb.preview_reference_renumber", Payload("back_annotation_preview"), json!({"board":board,"expected_revision":null})),
+            ("pcb.apply_reference_rename", Edit, json!({"board":board,"expected_revision":null})),
+        ],
+    );
+    seed(&mut s, "schematic.set_symbol_fields", json!({"symbol":symbol,"reference":"R1"}));
     let items = json!({"footprints":[footprint]});
     let mut setup = state["project"]["board"]["setup"].clone();
     setup["layers"].as_array_mut().unwrap().iter_mut().find(|layer| layer["id"] == *copper).unwrap()["name"] = json!("Signal copper");
@@ -840,6 +882,7 @@ fn board_cases(coverage: &mut Coverage) {
             ),
             ("pcb.export_assembly_drawing", Payload("file"), json!({})),
             ("pcb.export_fabrication", Payload("fabrication"), json!({})),
+            ("pcb.export_fabrication_drawing", Payload("file"), json!({})),
             ("pcb.export_ipc2581", Payload("ipc2581"), json!({})),
             ("pcb.export_specctra_dsn", Payload("specctra_dsn"), json!({})),
             (
@@ -1209,6 +1252,7 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
             "pcb.check_design",
             "pcb.check_reference_copper",
             "pcb.delete_tracks",
+            "pcb.escape_pads",
             "pcb.move_tracks",
             "pcb.reshape_tracks",
             "pcb.set_arc_tracks",
@@ -1303,6 +1347,7 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
             "schematic.move_wire_segment",
         ],
     ),
+    ("each reply allocates its own ID and time", &["comment.add", "comment.reply"]),
     ("requires each adapter's own reviewed annotation plan", &["annotate.apply"]),
     ("no paired pin-table input and diagnostic expectations", &["library.preview_pin_table"]),
     ("no paired fixture with a net spanning sheets", &["nets.sheet_overview", "project.page_references"]),
@@ -1403,6 +1448,7 @@ fn command_parity_catalog_and_successful_cases() {
     assert_eq!(uncovered.len(), catalog().len(), "duplicate catalog IDs");
     assert!(uncovered.iter().all(|id| !is_window_command(id)), "window command in the project catalog");
     let mut coverage = Coverage::default();
+    design_rule_cases(&mut coverage);
     schematic_cases(&mut coverage);
     junction_cases(&mut coverage);
     project_library_case(&mut coverage);
@@ -1414,6 +1460,7 @@ fn command_parity_catalog_and_successful_cases() {
     placement_cases(&mut coverage);
     assembly_cases(&mut coverage);
     replication_cases(&mut coverage);
+    local_footprint_cases(&mut coverage);
     for id in coverage.0 {
         assert!(uncovered.remove(id), "successful case {id} is not in the catalog");
     }
@@ -1518,4 +1565,105 @@ fn circular_guide_cases(coverage: &mut Coverage) {
             ),
         ],
     );
+}
+
+/// Preview and apply a project-local footprint variant across both dispatchers, canonicalizing
+/// only the fresh `footprint-<simple-uuid>` identity minted independently by each session.
+fn local_footprint_cases(coverage: &mut Coverage) {
+    /// Replace exact string values without changing object keys and return the number of replacements.
+    fn replace_id(value: &mut Value, needle: &str, replacement: &str) -> usize {
+        match value {
+            Value::String(text) if text == needle => {
+                *text = replacement.to_owned();
+                1
+            }
+            Value::Array(items) => items.iter_mut().map(|item| replace_id(item, needle, replacement)).sum(),
+            Value::Object(map) => map.values_mut().map(|item| replace_id(item, needle, replacement)).sum(),
+            _ => 0,
+        }
+    }
+    let mut s = Session::default();
+    s.execute("project.new", &json!({"create_board":true})).unwrap();
+    let placed = seed(&mut s, "schematic.place_resistor", json!({"x_nm":0,"y_nm":0}));
+    let component = placed["project"]["components"][0]["id"].as_str().unwrap().to_owned();
+    let package = placed["footprint_catalog"].as_array().unwrap().iter().find(|entry| entry["id"] == "resistor-0402").unwrap().clone();
+    seed(
+        &mut s,
+        "pcb.assign_footprint",
+        json!({
+            "component":component,
+            "library":package["library"],
+            "definition":package["id"],
+            "definition_revision":package["revision"],
+            "mapping":{"1":"1","2":"2"}
+        }),
+    );
+    seed(&mut s, "pcb.place_assigned_footprint", json!({"component":component,"x_nm":1_000_000,"y_nm":2_000_000}));
+    let view = s.project().unwrap().boards().next().unwrap();
+    let footprint_id = view.footprint_ids().next().unwrap();
+    let pinned = view.footprint_definition(&footprint_id).unwrap();
+    let mut draft = engine::authoring::Item::from_footprint(pinned).unwrap();
+    for primitive in draft.objects.values_mut() {
+        if let engine::authoring::Primitive::Pad { pad } = primitive
+            && pad.number == "1"
+        {
+            pad.width_nm += 250_000;
+        }
+    }
+    let item = serde_json::to_value(&draft).unwrap();
+
+    let mut pair = Pair::open(&s);
+    let before = pair.inspect();
+    let before_text = before.to_string();
+    let revision = before["revision"].as_u64().unwrap();
+    let params = json!({"part_instance":component,"item":item,"expected_revision":revision});
+
+    let normalize_local_id = |reply: &mut Value, label: &str| -> String {
+        let raw = reply["local_footprint"]["id"].as_str().expect("local footprint id").to_owned();
+        let uuid = raw.strip_prefix("footprint-").expect("footprint- prefix");
+        assert_eq!(uuid.len(), 32, "{label}: {raw}");
+        assert!(uuid.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)), "{label}: {raw}");
+        assert_ne!(uuid, "00000000000000000000000000000000", "{label}: {raw}");
+        assert!(!before_text.contains(&raw), "{label}: reused existing identity {raw}");
+        reply["local_footprint"]["id"] = json!("<allocated-local-footprint>");
+        raw
+    };
+
+    let (mut headless_preview, mut live_preview) =
+        pair.replies("engine.execute", &json!({"command":"library.preview_local_footprint","params":params,"inspect":false}));
+    let h_preview_id = normalize_local_id(&mut headless_preview, "/local_footprint/id (preview headless)");
+    let l_preview_id = normalize_local_id(&mut live_preview, "/local_footprint/id (preview live)");
+    assert_ne!(h_preview_id, l_preview_id);
+    assert_eq!(headless_preview, live_preview, "library.preview_local_footprint reply");
+    assert_eq!(headless_preview["applied"], false);
+    assert_eq!(headless_preview["revision"], revision);
+    assert!(headless_preview["delta"].is_object());
+    assert_eq!(pair.inspect(), before);
+    assert!(coverage.0.insert("library.preview_local_footprint"));
+
+    let (mut headless_apply, mut live_apply) =
+        pair.replies("engine.execute", &json!({"command":"library.apply_local_footprint","params":params,"inspect":false}));
+    let h_apply_id = normalize_local_id(&mut headless_apply, "/local_footprint/id (apply headless)");
+    let l_apply_id = normalize_local_id(&mut live_apply, "/local_footprint/id (apply live)");
+    assert_ne!(h_apply_id, l_apply_id);
+    assert_eq!(headless_apply, live_apply, "library.apply_local_footprint reply");
+    assert_eq!(headless_apply["applied"], true);
+    assert_eq!(headless_apply["revision"], revision + 1);
+
+    let (mut headless_after, mut live_after) = pair.replies("project.inspect", &json!({}));
+    assert_eq!(headless_after["project"]["board"]["footprints"][0]["definition"], h_apply_id);
+    assert_eq!(live_after["project"]["board"]["footprints"][0]["definition"], l_apply_id);
+    assert!(replace_id(&mut headless_after, &h_apply_id, "<allocated-local-footprint>") >= 1);
+    assert!(replace_id(&mut live_after, &l_apply_id, "<allocated-local-footprint>") >= 1);
+    assert_eq!(headless_after, live_after, "library.apply_local_footprint inspect");
+    assert_eq!(headless_after["revision"], revision + 1);
+    assert_eq!(headless_after["can_undo"], true);
+    assert_ne!(headless_after["project"], before["project"]);
+
+    let undone = pair.same_reply("engine.execute", json!({"command":"edit.undo","params":{}}));
+    assert_eq!(undone, pair.inspect());
+    assert_eq!(undone["revision"], revision + 2);
+    assert_eq!(undone["project"], before["project"]);
+    assert_eq!(undone["can_undo"], false);
+    assert!(coverage.0.insert("library.apply_local_footprint"));
 }
