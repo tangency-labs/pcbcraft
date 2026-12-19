@@ -1041,7 +1041,7 @@ Modify and board setup/synchronization. Alignment and distribution are available
 in the Modify menu. Draw contains Line and Rectangle, which use the active layer.
 Analyze contains checks, measurement, cross-probing, the BOM report and
 [Compare](pcb/board-object-diff.md), which shows changes since an earlier copy; Manufacture contains
-fabrication outputs; Libraries contains library editors and sources; View contains
+fabrication outputs and [choosing test points](pcb/test-points.md); Libraries contains library editors and sources; View contains
 panels, navigation, Flip view and window layout.
 
 **Active layer**, **Track / line width** and **Via pad / drill** stay visible as
@@ -1234,10 +1234,16 @@ and circles along their curves. Compound paths with arcs still use straight
 chords on the canvas. Moving a curved drawing translates its arc centers.
 The 3D viewer samples curved board outlines for the substrate and clips mask
 and silkscreen to the same profile. A circle inside a larger outline leaves
-a through cutout. Boards that combine footprint-owned outline paths and
-curved board outlines still require a straight profile. Exact STEP substrate
-generation refuses curved board outlines, and fabrication export refuses
-curved drawings on any layer.
+a through cutout. If a footprint contributes any outline path, even a closed
+cutout, all open and closed Board Outline drawings must be straight. Exact STEP substrate
+generation refuses curved board outlines. Fabrication export plots closed
+outlines, cut-outs, mask, paste, adhesive and silkscreen curves as native
+Gerber arcs (`G02`/`G03` with `G75*`). Export omits documentation layers.
+Without footprint outline paths, it also omits open Board Outline paths.
+With an open footprint outline segment, all open outline paths must join
+into closed loops. Gerber plots those loops, but export fails if even an
+unrelated outline path has an unmatched endpoint.
+Manufacturing ZIP review displays arcs as short strokes.
 Copper zone fill is unavailable with a curved closed **Board Outline**, including
 curved cut-outs; curved artwork on other layers does not block pouring.
 A closed Board Outline drawn inside another is a cut-out, a hole through the board,
@@ -1260,7 +1266,7 @@ one undo step. Leave some straight length between adjacent edits.
 
 Click a rounded corner and edit its radius on the canvas to move both tangent
 points along the adjoining edges. The board stores the resulting arc. Curved
-outlines currently prevent fabrication export and whole-board pours.
+outlines currently prevent whole-board pours, but export as Gerber arcs.
 
 To route copper, select a copper layer such as **Top** and press **X** or use
 **Layout → Route → Track**. Set **Track / line width** in the persistent controls in the display units
@@ -1346,13 +1352,14 @@ the objects the view's selection filters allow, while framing covers them all. I
 changes the project, its revision or Undo history. Each row is a live target named
 `board_drc:{view}:finding:{index}`, where `index` is the finding's position in the
 whole report, counted from 0, so the same name means the same finding on every page. The
-status bar shows the result, and an edit marks it out of date until **Run again**.
+card identifies the checked revision and the status bar summarizes its findings.
+An edit removes the report, its navigation targets and its canvas markers. Choose
+**Run again** to check the new revision.
 The card shows stage progress and **Cancel check** while work is pending. Pan and
 zoom remain usable. **Esc** cancels unfinished work when the canvas owns keyboard
 input; closing the card or leaving its view also cancels it. **Run again** keeps
 only the latest queued request. An edit, rule change or
-project reopening discards obsolete completions, and stale findings stop drawing
-canvas markers. Desktop checks run on bounded workers; the browser advances the
+project reopening discards obsolete completions. Desktop checks run on bounded workers; the browser advances the
 same engine checker in cooperative batches. Live MCP `pcb.check_design` waits for
 its report without blocking editor input, and fails if its source changes or its
 request expires. A headless command still returns its report directly. The card
@@ -1360,7 +1367,7 @@ lists 1,000 findings at a time; `counts` and `total` always cover every finding.
 When there are more, a row above the list shows the listed range and the total, such
 as "1001–2000 of 2500 findings", with **Previous page** and **Next page** (live
 targets `board_drc:{view}:page:previous` and `:next`). The buttons are disabled at
-the first and last page, while a check runs and once the result is out of date. A
+the first and last page respectively and while a check runs. A
 page runs the same read-only check again for the current board and lists the requested
 part of the same finding order, continuing after the last finding of the page before it,
 so the totals stay the same and late pages need no more memory than early ones; an
@@ -1394,13 +1401,28 @@ pads on the corresponding outer copper layer; paste includes only surface-mount 
 not through-hole pads. Neither adds process expansion. Vias receive no automatic mask
 opening, but authored mask artwork can open them. The shape approximations below also
 apply to these openings. Generation needs a board setup and a resolvable origin. Including Board Outline
-requires at least one closed loop. Each closed path, including a
-cutout, gets its own loop in the profile file. Export omits open Board Outline paths
-and leaves them in the design. Repeated generation from the same captured inputs and
-exporter build produces the same archive. The stem determines filenames, and exporter
+requires at least one closed loop. Each closed contour, including a cutout,
+gets its own loop in the profile file. Only closed contours are plotted.
+Footprint outline paths require straight Board Outline drawings, and an open
+footprint segment requires all open outline paths to form closed loops.
+Repeated generation from the same captured inputs and exporter build produces
+the same archive. The stem determines filenames, and exporter
 versions appear in the Gerber header. Saving can be cancelled, busy or fail at the
-destination; generation alone is not a successful save. Run DRC first: outputs do not
-check the design. **Generate assembly drawing** in the same form saves the board's
+destination; generation alone is not a successful save. On desktop,
+**Open in Manufacturing after an output run** is on by default and opens or
+focuses the Manufacturing workspace with the saved ZIP once saving completes.
+Automatic review waits for pending design rules and reference copper checks to
+finish or be canceled. It also waits while you edit a Pair width or gap, even
+before picking the first pad, or type a new length or zone value in PCB
+Properties. Press Enter to apply the value before review opens. If you switch
+projects while the ZIP is loading, the previous project's automatic read won't
+replace the displayed package or report an error. Clear the option to show only
+the save notice. This per-user preference is saved with
+your app settings, is never stored in the project, output recipes or archive,
+and does not change the exported ZIP. Run DRC first: outputs do not
+check the design. **Generate fabrication drawing** in the same form saves a PDF with the
+outline, the [drill table and the stackup](manufacturing/fabrication-drawing.md) for the
+fabricator. **Generate assembly drawing** saves the board's
 [assembly drawing](manufacturing/assembly-drawings.md#in-the-editor) PDF, with notes from the
 chosen User layer.
 
@@ -1713,6 +1735,27 @@ the folder after archiving. If the folder is in a Git working tree, contains oth
 files, or has changed on disk, PCBcraft saves the archive and explains why it
 kept the original folder. On Windows, a folder that can't go to the Recycle Bin,
 for example on a network drive, is also kept instead of being deleted.
+
+**File → Version History…** has two tabs. It opens on **Local History**, which lists the
+versions that earlier saves replaced. PCBcraft keeps them on this computer whether or not
+Git is installed or the project is in a repository; see [local history of saved
+versions](formats/native-project-storage.md#local-history-of-saved-versions) for how many
+are kept and for how long. Each row shows the start of the version's ID, when a later save replaced that
+version and whether it was a folder or a `.pc` archive. Choose one, and the dialog says where **Restore
+as Copy** will write it: a separate project beside the open one, named after it and the
+version, such as `Board (earlier version 3f2a9c1b)`. The open project and its files are not
+changed; open the copy with **File → Open** to look at it. A project that has never been
+saved has nowhere to write the copy yet.
+
+**Git History** lists the Git commits that changed the open project, newest first, with
+their tags, author and date. Choose one and press **Restore** to bring back the whole
+project as it was in that commit. This restore replaces the open project's content in
+one undo step, and the saved files change only when you save. PCBcraft uses the installed
+`git` to read the local repository. It creates no commits and changes no branch. The
+project must be saved in a Git repository; commits that changed only other files are not
+listed. When Git is missing or the project is not in a repository, this tab says so and
+Local History still works.
+
 Ordinary hand-zipped project folders open too, including those without a manifest.
 The browser uploads and downloads current `.pc` archives. Version 0.1.0 breaks
 older project layouts; see the [release notes](../CHANGELOG.md).
@@ -1738,4 +1781,7 @@ and any violations in existing copper. Rule edits make previous checks and route
 drafts out of date. See [board-rules.md](pcb/board-rules.md) for units, local size
 choices, provenance and file compatibility. **Analyze → Rules → Differential pairs…**
 [authors pair intent](pcb/net-class-editor.md#differential-pairs) independently of board
-rules and does not change routing.
+rules and does not change routing. **Analyze → Matching Groups** in the PCB editor
+[edits length-matching groups](pcb/net-class-editor.md#matching-groups) of nets and
+pairs, with each member's routed length, deviation, pair skew and status from the
+matching-group report.
