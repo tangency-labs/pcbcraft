@@ -510,8 +510,7 @@ fn large_overlapping_jumper_component_paginates_within_cursor_limit() {
         .collect();
     let group_ranges = [(0, 128), (127, 255), (254, 382), (381, 509), (508, 636), (635, 763), (762, 890), (889, 1017), (1016, 1024)];
     let group_names: Vec<String> = (0..group_ranges.len()).map(|i| format!("g{i}")).collect();
-    let group_slices: Vec<Vec<&str>> =
-        group_ranges.iter().map(|&(start, end)| pad_names[start..end].iter().map(String::as_str).collect()).collect();
+    let group_slices: Vec<Vec<&str>> = group_ranges.iter().map(|&(start, end)| pad_names[start..end].iter().map(String::as_str).collect()).collect();
     let group_defs: Vec<(&str, &[&str])> = group_names.iter().zip(&group_slices).map(|(name, pads)| (name.as_str(), pads.as_slice())).collect();
 
     let wide = footprint_def("jumper-fixture", "jumper-1024", &pad_specs, &group_defs);
@@ -533,9 +532,8 @@ fn large_overlapping_jumper_component_paginates_within_cursor_limit() {
     s.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers": 2, "expected_revision": s.revision()})).unwrap();
 
     let unconnected_wide: Vec<&str> = pad_names[2..].iter().map(String::as_str).collect();
-    for (index, (def_id, place_x, unconnected)) in [("jumper-1024", 10_000_000_i64, unconnected_wide.as_slice()), ("jumper-tail", 100_000_000, &[])]
-        .into_iter()
-        .enumerate()
+    for (index, (def_id, place_x, unconnected)) in
+        [("jumper-1024", 10_000_000_i64, unconnected_wide.as_slice()), ("jumper-tail", 100_000_000, &[])].into_iter().enumerate()
     {
         let sym_x = i64::try_from(index).unwrap() * 20_000_000;
         s.apply(PLACE_RESISTOR, &json!({"x_nm": sym_x, "y_nm": 0, "expected_revision": s.revision()})).unwrap();
@@ -560,11 +558,8 @@ fn large_overlapping_jumper_component_paginates_within_cursor_limit() {
             assign["unconnected_pads"] = json!(unconnected);
         }
         s.apply(ASSIGN_FOOTPRINT, &assign).unwrap();
-        s.apply(
-            PLACE_ASSIGNED_FOOTPRINT,
-            &json!({"component": component, "x_nm": place_x, "y_nm": 10_000_000, "expected_revision": s.revision()}),
-        )
-        .unwrap();
+        s.apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component": component, "x_nm": place_x, "y_nm": 10_000_000, "expected_revision": s.revision()}))
+            .unwrap();
     }
     s.apply(INITIALIZE_BASELINE, &json!({"expected_revision": s.revision()})).unwrap();
 
