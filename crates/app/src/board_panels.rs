@@ -9,6 +9,7 @@ use pcbcraft_engine::board::{
     correspondence::Source,
     setup::{Layer, LayerPurpose, Stratum},
 };
+pub(crate) mod pour_inspector;
 pub(super) mod properties;
 use properties::{copper_properties, footprint_transform};
 
