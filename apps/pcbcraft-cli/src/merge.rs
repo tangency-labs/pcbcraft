@@ -51,14 +51,16 @@ pub fn preference(options: &[OsString]) -> Option<Option<Side>> {
 /// returned and the output stays at `output`, so a second run refuses it until it is removed.
 pub fn merge([base, ours, theirs]: [&Path; 3], output: &Path, prefer: Option<Side>) -> Result<Outcome, String> {
     let replaced = replaced_package(ours, output)?;
-    if replaced.is_none() {
-        outside_inputs(output, [base, ours, theirs])?;
-    }
-    let our_documents = match &replaced {
-        Some(package) => documents(ours, decode_packed(&package.bytes)?.project)?,
+    let (our_documents, our_folder) = match &replaced {
+        Some(package) => (documents(ours, decode_packed(&package.bytes)?.project)?, None),
         None => read(ours)?,
     };
-    let merged = match project_merge::merge(&read(base)?, &our_documents, &read(theirs)?, prefer) {
+    let (base_documents, base_folder) = read(base)?;
+    let (their_documents, their_folder) = read(theirs)?;
+    if replaced.is_none() {
+        outside_folders(output, [(base, base_folder), (ours, our_folder), (theirs, their_folder)])?;
+    }
+    let merged = match project_merge::merge(&base_documents, &our_documents, &their_documents, prefer) {
         Ok(merged) => merged,
         Err(Refusal::Conflicts(conflicts)) => return Ok(Outcome::Conflicts(conflicts.iter().map(ToString::to_string).collect())),
         Err(Refusal::Invalid(message)) => return Err(message),
@@ -80,9 +82,23 @@ pub fn merge([base, ours, theirs]: [&Path; 3], output: &Path, prefer: Option<Sid
 }
 
 /// The documents of the project at `path`, as this version saves them, so copies saved by
-/// different versions compare equal where nothing was edited.
-fn read(path: &Path) -> Result<Documents, String> {
-    documents(path, pcbcraft_storage::preview(path).map_err(|error| format!("could not open {}: {error}", path.display()))?)
+/// different versions compare equal where nothing was edited, and the resolved folder that holds
+/// it. The folder is the project's own whether `path` names it or its entry file; a package has
+/// none.
+fn read(path: &Path) -> Result<(Documents, Option<PathBuf>), String> {
+    let (project, split) = pcbcraft_storage::preview_with_folder_root(path).map_err(|error| format!("could not open {}: {error}", path.display()))?;
+    let folder = split.map(|_| resolve(if path.is_dir() { path } else { parent(path) })).transpose()?;
+    Ok((documents(path, project)?, folder))
+}
+
+/// The folder `path` is in: the current one for a bare name.
+fn parent(path: &Path) -> &Path {
+    path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new("."))
+}
+
+/// `path` with symbolic links followed, or an error that names it.
+fn resolve(path: &Path) -> Result<PathBuf, String> {
+    fs::canonicalize(path).map_err(|error| format!("could not open {}: {error}", path.display()))
 }
 
 /// `project`, read from `path`, in the current document formats.
@@ -90,23 +106,14 @@ fn documents(path: &Path, project: Arc<Project>) -> Result<Documents, String> {
     prepare_opened(project).and_then(encode_documents).map_err(|error| format!("could not read {}: {error}", path.display()))
 }
 
-/// Refuse a new `output` inside any input project folder, where the next open of that project
-/// would find an unexpected file or a second entry point. The nearest existing folder above
-/// `output` is resolved, following symbolic links, and compared with each resolved folder input;
-/// package inputs have no folder to protect. An unresolvable path is an error.
-fn outside_inputs(output: &Path, inputs: [&Path; 3]) -> Result<(), String> {
-    let resolve = |path: &Path| fs::canonicalize(path).map_err(|error| format!("could not open {}: {error}", path.display()));
-    let mut above = output.parent();
-    let parent = loop {
-        match above {
-            Some(folder) if folder.as_os_str().is_empty() => break resolve(Path::new("."))?,
-            Some(folder) if fs::metadata(folder).is_ok() => break resolve(folder)?,
-            Some(folder) => above = folder.parent(),
-            None => break resolve(Path::new("."))?,
-        }
-    };
-    for input in inputs.into_iter().filter(|input| input.is_dir()) {
-        if parent.starts_with(resolve(input)?) {
+/// Refuse a new `output` inside the resolved project folder of any input, where the next open of
+/// that project would find an unexpected file or a second entry point. The nearest existing
+/// folder above `output` is resolved, following symbolic links, and compared with each folder;
+/// package inputs have none to protect. An unresolvable path is an error.
+fn outside_folders(output: &Path, inputs: [(&Path, Option<PathBuf>); 3]) -> Result<(), String> {
+    let above = resolve(parent(output).ancestors().find(|folder| fs::metadata(folder).is_ok()).unwrap_or(Path::new(".")))?;
+    for (input, folder) in inputs {
+        if folder.is_some_and(|folder| above.starts_with(folder)) {
             return Err(format!("{} is inside the input project {}; choose an output outside it", output.display(), input.display()));
         }
     }
@@ -125,7 +132,6 @@ fn replaced_package(ours: &Path, output: &Path) -> Result<Option<Package>, Strin
     if fs::symlink_metadata(output).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) {
         return Ok(None);
     }
-    let resolve = |path: &Path| fs::canonicalize(path).map_err(|error| format!("could not open {}: {error}", path.display()));
     let path = resolve(output)?;
     if path != resolve(ours)? {
         return Err(format!("{} already exists; choose an unused output", output.display()));

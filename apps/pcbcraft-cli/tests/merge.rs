@@ -285,7 +285,22 @@ fn an_output_inside_an_input_folder_is_refused() {
         assert_eq!(result.status.code(), Some(1), "{output}: {}", text(&result.stderr));
         assert!(text(&result.stderr).contains("is inside the input project"), "{output}: {}", text(&result.stderr));
     }
+    // An entry file names the same project folder as the folder itself.
+    for (index, output) in ["base/project.pc", "ours/project.pc", "theirs/project.pc"].into_iter().enumerate() {
+        let mut args = ["merge", "base", "ours", "theirs", output];
+        let entry = format!("{}/project.json", args[index + 1]);
+        args[index + 1] = &entry;
+        let result = run(dir.path(), &args);
+        assert_eq!(result.status.code(), Some(1), "{entry}: {}", text(&result.stderr));
+        assert!(text(&result.stderr).contains("is inside the input project"), "{entry}: {}", text(&result.stderr));
+    }
     assert_eq!(before, Vec::from(["base", "ours", "theirs"].map(listing)));
+    for name in ["base", "ours", "theirs"] {
+        pcbcraft_storage::open(&path(name)).unwrap();
+    }
+    // Beside the folder is fine, also with entry files as inputs.
+    let output = run(dir.path(), &["merge", "base/project.json", "ours/project.json", "theirs/project.json", "beside.pc"]);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
     let output = run(dir.path(), &["merge", "base", "ours", "theirs", "merged.pc"]);
     assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
 }

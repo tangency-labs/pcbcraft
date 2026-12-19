@@ -6,10 +6,10 @@
 pcbcraft-cli merge BASE OURS THEIRS OUTPUT [--ours|--theirs]
 ```
 
-`BASE` is the version both copies started from. Each input is a project folder or a `.pc` package.
-They are read without a lock and never changed. `OUTPUT` is a new `.pc` package or a new project
-folder outside every input project folder, since that project would no longer open with an extra
-file in it. It may also name the package `OURS`, which is then replaced.
+`BASE` is the version both copies started from. Each input is a project folder, the
+`project.json` in it, or a `.pc` package. They are read without a lock and never changed. `OUTPUT`
+is a new `.pc` package or a new project folder outside every input project folder, since that
+project would no longer open with an extra file in it. It may also name the package `OURS`, which is then replaced.
 
 A failed write leaves `OUTPUT` as it was, with one exception below. A new folder is written under a
 hidden name beside it and renamed into place when it is complete. On Linux and macOS that rename
