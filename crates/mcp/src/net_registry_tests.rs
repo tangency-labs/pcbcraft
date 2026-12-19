@@ -113,12 +113,8 @@ fn part_group_commands_share_live_and_headless_behavior() {
     assert!(report.get("project").is_none());
     assert_eq!(report["part_groups"]["groups"][0]["id"], json!(group));
     let revision = editor.session.revision();
-    let edit = json!({
-        "command": groups::SET_GROUPS,
-        "version": 1,
-        "inspect": false,
-        "params": {"part_instance": part_instance, "groups": [group], "expected_revision": revision},
-    });
+    let edit =
+        json!({"command":groups::SET_GROUPS,"inspect":false,"params":{"part_instance":part_instance,"groups":[group],"expected_revision":revision}});
     run(&mut editor, &mut headless, edit);
     let query = json!({"command":groups::INSPECT_GROUPS,"inspect":false,"params":{}});
     let report = run(&mut editor, &mut headless, query);
@@ -243,7 +239,7 @@ fn sheet_overview_mcp_reports_only_crossing_via_links() {
 /// The live fixture exercises the editor adapter, not an OS-window rendering test.
 #[test]
 fn bulk_class_commands_keep_live_headless_preview_and_undo_parity() {
-    use pcbcraft_engine::{net_classes, part_groups};
+    use pcbcraft_engine::{command_api::COMMAND_API_VERSION, net_classes, part_groups};
     let mut setup = circuit(4);
     apply(&mut setup, CONNECT_PINS, json!({"from":{"symbol":"symbol-4","terminal":"1"},"to":{"symbol":"symbol-5","terminal":"1"}}));
     apply(&mut setup, net_classes::CREATE, json!({"name":"PWR","rules":{}}));
@@ -276,7 +272,8 @@ fn bulk_class_commands_keep_live_headless_preview_and_undo_parity() {
         let mut params = json!({"expected_revision":editor.session.revision(),"dry_run":true});
         params[field] = entries;
         for inspect in [false, true] {
-            let preview = run(&mut editor, &mut headless, json!({"command":command,"version":1,"params":params,"inspect":inspect}));
+            let request = json!({"command":command,"version":COMMAND_API_VERSION,"params":params,"inspect":inspect});
+            let preview = run(&mut editor, &mut headless, request);
             assert!(preview["assignments"].is_array());
             assert!(Arc::ptr_eq(&project, &editor.session.snapshot().unwrap()));
         }
@@ -390,10 +387,12 @@ fn oversized_assignment_request_is_refused_before_live_dispatch() {
     });
     let request = json!({"command":nets::SET_CLASSES_BULK,"inspect":false,"params":{"targets":vec![row;400],"dry_run":true}});
     let first = json!({"token":token.secret(),"method":"engine.execute","params":request});
-    assert!(serde_json::to_vec(&first).unwrap().len() > 65_536);
+    let size = serde_json::to_vec(&first).unwrap().len();
+    assert!(size > 65_536);
     let reply = crate::tools::call_tool(&mut remote, "execute", &request, None);
     assert_eq!(reply["isError"], true);
-    assert!(reply["content"][0]["text"].as_str().unwrap().contains("first control request is too large"), "{reply}");
+    let expected = format!("first control request is {size} bytes, over the 65536-byte limit");
+    assert!(reply["content"][0]["text"].as_str().unwrap().contains(&expected), "{reply}");
     assert!(matches!(listener.accept(Duration::from_secs(1)), Err(error) if error.kind() == ErrorKind::WouldBlock));
 }
 
@@ -1153,12 +1152,8 @@ fn class_assignments_share_live_headless_targets_queries_and_rejection() {
     for id in [nets::SET_CLASSES, nets::INSPECT_CLASSES] {
         assert!(catalog.as_array().unwrap().iter().any(|command| command["id"] == id));
     }
-    let request = json!({
-        "command": nets::SET_CLASSES,
-        "version": 1,
-        "inspect": false,
-        "params": {"target": target, "classes": [class], "expected_revision": live.session.revision()},
-    });
+    let request =
+        json!({"command":nets::SET_CLASSES,"inspect":false,"params":{"target":target,"classes":[class],"expected_revision":live.session.revision()}});
     live.blocked = true;
     assert!(call_editor(&mut live, &json!({"method":"engine.execute","params":request})).is_err());
     assert!(Arc::ptr_eq(&project, &live.session.snapshot().unwrap()));

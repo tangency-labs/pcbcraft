@@ -114,7 +114,7 @@ edited or reopened.
 
 ## Bulk membership
 
-`part_instances.set_groups_bulk` adds bulk membership to command API 1.
+`part_instances.set_groups_bulk` adds bulk membership to command API 4.
 `part_instances` contains 1–4096 complete-set entries. Every instance and group
 is validated before publication;
 duplicate instance addresses refuse the request. A valid-size bulk array reports

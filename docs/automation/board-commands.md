@@ -370,7 +370,7 @@ add/remove edits, use `nets.set_properties`, which accepts up to 64 targets and
 can promote eligible derived nets. `part_instances.set_groups` takes
 `part_instance` and `groups`; `part_instances.set_groups_bulk` takes
 `part_instances: [{part_instance, groups}, …]`. The bulk commands are additive
-to command API 1. The engine accepts arrays of 1–4096 rows; transport byte limits may
+to command API 4. The engine accepts arrays of 1–4096 rows; transport byte limits may
 require fewer rows. An authenticated live request must fit in 64 KiB including
 the authentication envelope, and a stdio request must fit in 16 MiB. Both limits
 exclude the line terminator. The 1,000 persistent-net engine fixture is not a

@@ -28,7 +28,7 @@ assignments; on an unpromoted derived network it is a no-op. Clearing a set keep
 an already promoted net ID. Identical class sets retain their origins and do not
 create history steps.
 
-`nets.set_classes_bulk` adds bulk assignment to command API 1. A request takes
+`nets.set_classes_bulk` adds bulk assignment to command API 4. A request takes
 `expected_revision` and a `targets` array of 1–4096 complete `{target, classes}`
 entries. Bulk edits and all assignment previews require registered nets, whether
 addressed by UUID or by an anchor on a registered net.
