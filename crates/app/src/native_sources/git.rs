@@ -228,6 +228,12 @@ impl Sources {
         self.git.save_outcome = None;
     }
 
+    /// Whether a loaded Git source's on-disk cache failed verification (for example due to local
+    /// edits detected during Refresh) and therefore cannot reopen offline.
+    pub(crate) fn is_git_cache_unverified(&self, source: &str) -> bool {
+        self.git.cache_unverified.contains(source)
+    }
+
     pub(crate) fn git_status(&self) -> serde_json::Value {
         let active = self.git.active.as_ref();
         let ids = self

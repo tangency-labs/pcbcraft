@@ -1283,7 +1283,7 @@ fn git_history_merge_enforces_revision_cap_on_manifest_only_snapshot() {
     // A manifest-only Git snapshot retaining an already-observed key fits within MAX_FILES.
     let manifest_only: Documents = Documents::from([("library.json".into(), files["library.json"].clone())]);
     let mut same_history = GitHistory::default();
-    same_history.items.insert(existing_key, existing_hex.clone());
+    same_history.items.push((existing_key, existing_hex.clone()));
     let mut same_source = NativeSource::load(&manifest_only).unwrap();
     same_source.set_git_origin(GitOrigin {
         origin: "https://example.invalid/lib.git".into(),
@@ -1300,7 +1300,7 @@ fn git_history_merge_enforces_revision_cap_on_manifest_only_snapshot() {
     let generation = catalog.generation();
     let snapshot = catalog.sources["personal"].clone();
     let mut extra_history = GitHistory::default();
-    extra_history.items.insert(Key { library: "local-demo".into(), kind: Kind::Model, id: "sot-23".into(), revision: (MAX_FILES + 1) as u32 }, existing_hex);
+    extra_history.items.push((Key { library: "local-demo".into(), kind: Kind::Model, id: "sot-23".into(), revision: (MAX_FILES + 1) as u32 }, existing_hex));
     let mut over_cap = NativeSource::load(&manifest_only).unwrap();
     over_cap.set_git_origin(GitOrigin {
         origin: "https://example.invalid/lib.git".into(),

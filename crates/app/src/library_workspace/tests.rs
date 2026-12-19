@@ -1220,7 +1220,7 @@ fn add_connection_connects_git_library_for_workspace_and_parts_catalog() {
     git(&remote, &empty_config, &["update-ref", "refs/heads/stable", &commit], "");
 
     let mut h = fixture(1800.);
-    h.state_mut().set_git_cache_lease(Some(crate::native_sources::git::CacheLease::open(cache).unwrap()));
+    h.state_mut().set_git_cache_lease(Some(crate::native_sources::git::CacheLease::open(cache.clone()).unwrap()));
     h.run();
 
     // Add connection + sits beside Add library in the Sources ribbon.
