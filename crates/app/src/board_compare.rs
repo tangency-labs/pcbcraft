@@ -765,6 +765,7 @@ impl PcbApp {
                     &self.keymap,
                     None,
                     None,
+                    false,
                 )
             })
         });

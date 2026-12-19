@@ -169,11 +169,16 @@ pub(super) fn target_at(project: &Project, camera: &Camera, rect: Rect, pointer:
 }
 
 /// Draw the original attachment-centered cross independently of symbol body geometry and fields.
-fn cross(painter: &Painter, center: Pos2, step: f32, color: egui::Color32) {
+fn cross(painter: &Painter, center: Pos2, step: f32, color: egui::Color32, hatched: bool) {
     let radius = radius(step);
     for direction in [-1., 1.] {
         let offset = vec2(radius, direction * radius);
-        painter.line_segment([center - offset, center + offset], Stroke::new(2., color));
+        let ends = [center - offset, center + offset];
+        if hatched {
+            pcbcraft_chrome::preview_style::hatched_segment(painter, ends, 2., color);
+        } else {
+            painter.line_segment(ends, Stroke::new(2., color));
+        }
     }
 }
 
@@ -234,6 +239,7 @@ impl Mark<'_> {
 /// The connectivity projection retains logical aliases wired on another sheet, so repeated
 /// appearances of the same pin share their conflict color.
 /// `painted` receives each mark as it is drawn, so the editor can name it for accessibility.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn paint(
     painter: &Painter,
     project: &Project,
@@ -241,6 +247,9 @@ pub(super) fn paint(
     rect: Rect,
     selected: &Selection,
     highlighted: &Selection,
+    hatch_unconfirmed_previews: bool,
+    preview_symbols: &std::collections::BTreeSet<String>,
+    preview_attachments: &std::collections::BTreeSet<(Attachment, i64, i64)>,
     mut painted: impl FnMut(Mark<'_>),
 ) {
     for symbol in project.symbols() {
@@ -253,13 +262,16 @@ pub(super) fn paint(
             }
             let connected = project.connectivity().net_index_for(terminal).is_some();
             let incompatible = symbol.unit_definition().pins().get(index).is_some_and(|pin| project.effective_pin(part, pin).1 != *expected);
+            let target = Attachment::Pin(pcbcraft_engine::no_connect::Target { part: symbol.component_id(), terminal: terminal.number().into() });
+            let hatched = hatch_unconfirmed_previews
+                && (preview_symbols.contains(&symbol.id()) || preview_attachments.contains(&(target.clone(), at.x_nm, at.y_nm)));
             cross(
                 painter,
                 center,
                 camera.unit_step(),
                 if connected || incompatible { Tokens::drawing().error } else { Tokens::drawing().schematic_no_connect },
+                hatched,
             );
-            let target = Attachment::Pin(pcbcraft_engine::no_connect::Target { part: symbol.component_id(), terminal: terminal.number().into() });
             if selected.no_connects.contains(&target) {
                 selection_outline(painter, center, camera.unit_step(), Tokens::drawing().accent);
             } else if highlighted.no_connects.contains(&target) {
@@ -273,10 +285,12 @@ pub(super) fn paint(
         if !rect.contains(center) {
             continue;
         }
-        cross(painter, center, camera.unit_step(), if conflict { Tokens::drawing().error } else { Tokens::drawing().schematic_no_connect });
-        if selected.no_connects.contains(&Attachment::WireEnd(target.clone())) {
+        let attachment = Attachment::WireEnd(target.clone());
+        let hatched = hatch_unconfirmed_previews && preview_attachments.contains(&(attachment.clone(), at.x_nm, at.y_nm));
+        cross(painter, center, camera.unit_step(), if conflict { Tokens::drawing().error } else { Tokens::drawing().schematic_no_connect }, hatched);
+        if selected.no_connects.contains(&attachment) {
             selection_outline(painter, center, camera.unit_step(), Tokens::drawing().accent);
-        } else if highlighted.no_connects.contains(&Attachment::WireEnd(target.clone())) {
+        } else if highlighted.no_connects.contains(&attachment) {
             selection_outline(painter, center, camera.unit_step(), Tokens::drawing().schematic_highlight);
         }
         painted(Mark::WireEnd { target: &target, center });
@@ -285,10 +299,22 @@ pub(super) fn paint(
 
 /// Replace the system arrow with the no-connect cursor at the pointer or its exact attachment target.
 /// The cross center is the click point; moving the cursor never authors a detached marker.
-pub(super) fn preview(painter: &Painter, project: &Project, camera: &Camera, rect: Rect, pointer: Pos2, selected: &Selection) -> Option<Attachment> {
+pub(super) fn preview(
+    painter: &Painter,
+    project: &Project,
+    camera: &Camera,
+    rect: Rect,
+    pointer: Pos2,
+    selected: &Selection,
+    hatch_unconfirmed_previews: bool,
+) -> Option<Attachment> {
     let target = target_at(project, camera, rect, pointer, selected);
     let center = target.as_ref().map_or(pointer, |pick| camera.screen(pick.at, rect));
     painter.ctx().set_cursor_icon(egui::CursorIcon::None);
+    if hatch_unconfirmed_previews && target.is_some() {
+        let r = radius(camera.unit_step());
+        pcbcraft_chrome::preview_style::hatched_circle(painter, center, r.max(4.0), 0.0, Tokens::get().schematic_no_connect, None);
+    }
     pcbcraft_chrome::cursor::no_connect(painter, center);
     target.map(|pick| pick.target)
 }

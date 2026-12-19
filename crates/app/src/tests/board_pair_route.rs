@@ -315,6 +315,32 @@ fn the_first_click_fixes_the_join_and_slash_switches_where_the_tracks_converge()
     assert_eq!(h.state().views.active.board.tracks.pair.fixed_centerline(), Some([p(0, 0)].as_slice()), "Backspace takes the join and its stub");
 }
 
+#[test]
+fn undo_rebuilds_pair_preview_ink_before_rehover() {
+    let mut h = pair_board(true);
+    h.state_mut().preferences.hatch_unconfirmed_previews = true;
+    start_pair(&mut h);
+    let join = p(0, -1_270_000);
+    hover_until_previewed(&mut h, join);
+    click_board(&mut h, join);
+    let fixed = |h: &Harness<'_, PcbApp>| h.state().views.active.board.tracks.pair.fixed_tracks().map(|paths| paths.map(<[Point]>::to_vec));
+    let stub_paths = fixed(&h).unwrap();
+    let next = p(0, -2_540_000);
+    hover_until_previewed(&mut h, next);
+    click_board(&mut h, next);
+    let extended = fixed(&h).unwrap();
+    assert_ne!(extended, stub_paths);
+    h.key_press(Key::Backspace);
+    h.run();
+    hover_until_previewed(&mut h, next);
+    assert_eq!(fixed(&h), Some(stub_paths));
+    assert_eq!(h.state().views.active.board.tracks.pair.preview_tracks().unwrap().map(<[Point]>::to_vec), extended);
+    h.key_press(Key::Backspace);
+    h.run();
+    hover_until_previewed(&mut h, join);
+    assert_eq!(fixed(&h), None, "the re-hovered join must hatch from the pads");
+}
+
 /// Escape drops an unfinished pair route without editing and keeps the tool armed; a second
 /// Escape disarms it. Backspace removes the last fixed vertex.
 #[test]

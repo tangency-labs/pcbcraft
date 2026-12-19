@@ -38,6 +38,7 @@ pub mod part_form;
 pub mod pcb_update;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod preview;
+pub mod preview_style;
 pub mod properties;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod render_workspace;
