@@ -1,13 +1,13 @@
 # KiCad symbol libraries
 
-PCBcraft can read KiCad symbol libraries and convert their symbols one at a
-time into native symbols. This is the first step of the read-only KiCad library
-connector ([#338](https://github.com/tangency-labs/pcbcraft/issues/338)). It is
-an engine capability without UI or MCP commands so far. Registering a library as
-a source, browsing it in Parts Library and the Parts Catalog, and pinning a
-symbol when it is placed follow in later steps, as the
-[library sources model](../design/library-sources.md#kicad-libraries-and-vendor-downloads)
-describes.
+PCBcraft can read KiCad symbol libraries, index them for search and convert
+their symbols one at a time into native symbols. This is the engine side of
+importing KiCad symbols into a native library
+([#338](https://github.com/tangency-labs/pcbcraft/issues/338)). It has no UI or
+MCP commands so far. Choosing symbols in an **Import from KiCad…** window and
+publishing them into a native library follow in later steps. Persistent
+connections to external sources are left to a later connector framework; see the
+[library sources model](../design/library-sources.md#kicad-libraries-and-vendor-downloads).
 
 The original files are only read, never changed.
 
@@ -36,6 +36,29 @@ others:
 A packed library is refused as a whole only when its file is larger than
 64 MiB, isn't well-formed or isn't a symbol library. Either kind of library is
 refused when it holds more than 2,000,000 items.
+
+### Indexing a library for import
+
+`SymbolIndex` in `pcbcraft_kicad::symbol_library` reads a library once, with the
+same limits and notes as reading it whole, and keeps of each symbol only what a
+search shows: its name, the symbol it extends, its description (`Description`,
+or `ki_description` when that is blank), its keywords and its footprint, each at
+most 2,048 characters, and where it is written. It also keeps the library's text.
+A library therefore costs about its file size, however many symbols it has.
+
+`SymbolIndex::read` reads chosen symbols in full: each one and the symbols up
+its `extends` chain, and nothing else of the library. The result is exactly what
+reading the whole library gives for those symbols, content revision included.
+
+The index knows without reading a symbol whether its file can't be read or its
+`extends` chain is broken. Other refusals, such as a jumper pin group, show only
+when the symbol is converted.
+
+`KicadSymbolLibrary` in `pcbcraft_engine::kicad_import::symbol_library::import`
+holds an index and converts one symbol at a time, under the native IDs described
+under [converting a symbol](#converting-a-symbol). The size of the other symbols
+doesn't matter for converting one. `pcbcraft_storage::kicad::load_symbol_library`
+reads a library from disk into one, on a worker.
 
 ### Symbols that extend another
 
@@ -96,8 +119,10 @@ The footprint and the filters are candidates only. Nothing checks that a
 footprint's pads match the symbol's pins.
 
 The native ID is made from the symbol's name. Names that differ only in case or
-punctuation give the same ID; a caller converting several symbols must keep
-them distinct.
+punctuation give the same ID. `KicadSymbolLibrary` keeps them distinct: symbols
+whose names map to the same ID, such as `+3V3` and `-3V3`, each get `-` and six
+hex digits of the SHA-256 of their exact name, so the IDs don't depend on the
+order of the library.
 
 A symbol is refused, with a reason that names what stopped it, when:
 
