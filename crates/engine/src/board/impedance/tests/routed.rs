@@ -196,10 +196,17 @@ fn two_layer_net_reports_two_groups_matching_direct_solves() {
     let z0_inner = groups[1]["result"]["estimate"]["z0_ohms"].as_f64().unwrap();
     assert!(z0_inner > 20.0 && z0_inner < 120.0, "unexpected inner Z0: {z0_inner}");
 
-    // Neither top-level nor any group may ever claim qualified or field-solved.
-    let serialized = report.to_string().to_lowercase();
-    assert!(!serialized.contains("\"qualified\""));
-    assert!(!serialized.contains("field-solved"));
+    // Neither top-level nor any group may ever claim qualified or external status.
+    assert_ne!(report["status"], "qualified");
+    assert_eq!(report["label"], UNVERIFIED_LABEL);
+    for group in groups {
+        assert_ne!(group["status"], "qualified");
+        assert_ne!(group["result"]["status"], "qualified");
+        assert_ne!(group["result"]["status"], "external");
+        if let Some(label) = group["result"].get("label") {
+            assert_eq!(label, UNVERIFIED_LABEL);
+        }
+    }
 }
 
 /// Multiple straight tracks and a circular arc sharing `(layer, width_nm)` merge into one group,
