@@ -123,7 +123,11 @@ pub fn export(project: &Project, board: BoardView<'_>, catalog: Option<&Catalog>
             } else {
                 continue;
             };
-            excluded.push(Part { reference: label(&footprint.reference, &footprint.id), footprint: footprint.id.clone(), reason: Some(reason.into()) });
+            excluded.push(Part {
+                reference: label(&footprint.reference, &footprint.id),
+                footprint: footprint.id.clone(),
+                reason: Some(reason.into()),
+            });
         }
     }
     let skipped: BTreeSet<&str> = excluded.iter().map(|part| part.footprint.as_str()).collect();
@@ -183,7 +187,11 @@ pub fn export(project: &Project, board: BoardView<'_>, catalog: Option<&Catalog>
     Ok(Export {
         target: built.target,
         thickness_nm: built.thickness_nm,
-        components: built.components.into_iter().map(|component| Part { reference: component.name, footprint: component.footprint, reason: None }).collect(),
+        components: built
+            .components
+            .into_iter()
+            .map(|component| Part { reference: component.name, footprint: component.footprint, reason: None })
+            .collect(),
         excluded,
         unbound,
         copper_layers: copper.into_iter().map(|(layer, _)| layer).collect(),
@@ -205,7 +213,12 @@ impl Models {
     /// Bind one footprint to its model. One model at unit or repeated scale is shared with the
     /// other footprints using it; several bodies are moved into the footprint frame and written
     /// as the footprint's own part.
-    fn bind(&mut self, placed: &[PlacedModel], local: &BTreeMap<usize, Result<Vec<Body>, String>>, uses: &[(usize, ModelPlacement)]) -> Result<Binding, String> {
+    fn bind(
+        &mut self,
+        placed: &[PlacedModel],
+        local: &BTreeMap<usize, Result<Vec<Body>, String>>,
+        uses: &[(usize, ModelPlacement)],
+    ) -> Result<Binding, String> {
         let bodies = |index: usize| read_bodies(local, index);
         if let [(index, placement)] = uses {
             let key = (*index, placement.scale_ppm.map(|s| [s.x, s.y, s.z]));
@@ -213,7 +226,8 @@ impl Models {
                 Some(&model) => model,
                 None => {
                     let scale = scale(placement);
-                    let scaled = bodies(*index)?.iter().map(|body| body.transformed(&scale)).collect::<GeometryResult<Vec<_>>>().map_err(|e| e.to_string())?;
+                    let scaled =
+                        bodies(*index)?.iter().map(|body| body.transformed(&scale)).collect::<GeometryResult<Vec<_>>>().map_err(|e| e.to_string())?;
                     self.parts.push((part_name(&placed[*index].record), scaled));
                     self.shared.insert(key, self.parts.len() - 1);
                     self.parts.len() - 1
