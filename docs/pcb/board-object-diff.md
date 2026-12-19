@@ -28,6 +28,12 @@ A headless MCP session compares its board with an earlier copy of the project
 through [`file.compare_board`](../automation/headless-mcp.md). It opens the
 earlier copy read-only and changes neither version.
 
+For a PNG, pass the same absolute path as `compare_to` to `pcb.render_layout`
+in an edit-scope session. This shows *Both versions* marks, including zone
+cutout edges, on the current layout. The picture uses the requested region and
+layer visibility, not the report's row limit. Use `file.compare_board` for
+values and changes with no location to mark.
+
 The engine function behind it, `board::diff::compare`, takes two immutable
 project revisions and an explicit board address. The address must identify the
 same project and physical board in both revisions.

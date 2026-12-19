@@ -158,6 +158,54 @@ fn native_part_selection_is_atomic_offline_and_shared_by_its_package() {
     }
 }
 
+/// A blocked package change must retain the absence of live intent across partial Apply and save/reopen.
+#[test]
+fn selective_board_update_does_not_restore_cleared_part_package() {
+    use crate::board::update::{APPLY_UPDATE, PREVIEW_UPDATE};
+
+    let mut session = fixture(true);
+    let params = placement(&session, false);
+    apply(&mut session, PLACE_PART, params);
+    let old = session.project().unwrap().components().next().unwrap().id();
+    let old_id: u64 = old.strip_prefix("component-").unwrap().parse().unwrap();
+    let preview = |session: &mut Session| {
+        session.execute(PREVIEW_UPDATE, &json!({"expected_revision":session.revision()})).unwrap()["board_update_preview"].clone()
+    };
+    let first = preview(&mut session);
+    apply(&mut session, APPLY_UPDATE, json!({"plan_token":first["plan_token"]}));
+    let project = session.project().unwrap();
+    assert!(project.board.footprints().is_empty());
+    assert_eq!(project.footprint_assignments()[0]["pending_update"], false);
+
+    apply(&mut session, SET_PART, json!({"component":old,"package":null}));
+    assert!(session.project().unwrap().footprint_assignments().is_empty());
+    let mut params = placement(&session, false);
+    params["x_nm"] = json!(10_000_000);
+    apply(&mut session, PLACE_PART, params);
+    let independent = session.project().unwrap().components().last().unwrap().id();
+    let partial = preview(&mut session);
+    let blocker = json!([{"kind":"missing_package","component":old_id}]);
+    assert_eq!(partial["changes"]["blockers"], blocker);
+    apply(&mut session, APPLY_UPDATE, json!({"plan_token":partial["plan_token"],"exclude_changes":[]}));
+
+    let project = session.snapshot().unwrap();
+    let assignments = project.footprint_assignments();
+    assert_eq!(assignments.len(), 1);
+    assert_eq!(assignments[0]["component"], independent);
+    assert_eq!(assignments[0]["pending_update"], false);
+    assert!(project.board.baseline.as_ref().unwrap().components[&old_id].package.is_some());
+    assert_eq!(preview(&mut session)["changes"]["blockers"], blocker);
+
+    let docs = encode_documents(project).unwrap();
+    let reopened = decode_documents(&docs).unwrap();
+    assert_eq!(encode_documents(reopened.clone()).unwrap(), docs);
+    assert_eq!(reopened.footprint_assignments(), assignments);
+    session.open_snapshot(reopened);
+    let pending = preview(&mut session);
+    assert_eq!(pending["changes"]["blockers"], blocker);
+    assert_eq!(pending["changes"]["components"], json!([{"kind":"package","component":old_id}]));
+}
+
 /// Part placement and package edits use their real native inner assignments, not a second relation preparation.
 #[test]
 fn a_nest_native_part_placement_and_package_edit_prepare_only_outer() {
