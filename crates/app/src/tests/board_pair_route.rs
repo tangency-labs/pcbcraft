@@ -1463,7 +1463,8 @@ fn stale_draft_readout_is_suppressed_before_next_interact_on_edit_undo_and_layer
 
     // 2. Undo while a preview is open suppresses the status bar readout on that same frame.
     let left = footprint_at(&h, 0);
-    click_board(&mut h, pad_center(&h, &left, "2"));
+    let start = pad_center(&h, &left, "2");
+    click_board(&mut h, start);
     click_board(&mut h, p(0, -1_270_000));
     hover_until_previewed(&mut h, p(0, -2_540_000));
     h.run();
@@ -1477,7 +1478,7 @@ fn stale_draft_readout_is_suppressed_before_next_interact_on_edit_undo_and_layer
     h.run();
 
     // 3. An external active-layer change suppresses pair_readout before canvas interact drops the draft.
-    click_board(&mut h, pad_center(&h, &left, "2"));
+    click_board(&mut h, start);
     click_board(&mut h, p(0, -1_270_000));
     hover_until_previewed(&mut h, p(0, -2_540_000));
     h.run();
@@ -1532,7 +1533,8 @@ fn pair_readout_clears_immediately_on_via_backspace_size_select_and_offset_toggl
     h.key_press(Key::Escape);
     h.run();
     let left = footprint_at(&h, 0);
-    click_board(&mut h, pad_center(&h, &left, "2"));
+    let start = pad_center(&h, &left, "2");
+    click_board(&mut h, start);
     click_board(&mut h, p(0, -1_270_000));
     let preview_pt = p(3_810_000, -3_810_000);
     for (size, delta) in [(Size::Width, 50_000), (Size::Gap, 50_000), (Size::Radius, 200_000)] {
@@ -1560,7 +1562,7 @@ fn pair_readout_clears_immediately_on_via_backspace_size_select_and_offset_toggl
     h.run();
     let before_offset = pair_readout(&h).expect("validated preview before offset toggle");
     assert!(h.query_by_label(before_offset.as_str()).is_some());
-    let ctx = h.ctx().clone();
+    let ctx = h.ctx.clone();
     h.state_mut().views.active.board.tracks.pair.toggle_offset(&ctx);
     assert_eq!(pair_readout(&h), None, "toggle_offset clears preview readout immediately before next dry run");
     h.step();
