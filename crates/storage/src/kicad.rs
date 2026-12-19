@@ -228,28 +228,27 @@ fn read_board(board: &Path) -> Result<String, String> {
     Ok(text)
 }
 
-/// Read the KiCad symbol library at `path` as a browse-only catalog source, and return it with
-/// the path that names the library: a `.kicad_sym` file, or a `.kicad_symdir` folder, which a
-/// file inside it also stands for. The library is named after that path without its extension.
+/// Read the KiCad symbol library at `path` for import, as an index of its symbols that converts
+/// each only when asked for, and return it with the path that names the library: a `.kicad_sym`
+/// file, or a `.kicad_symdir` folder, which a file inside it also stands for.
 ///
 /// An unpacked library reads its regular `.kicad_sym` files only, in name order; symlinks and
 /// other entries are skipped, and an entry whose type can't be read, or a symbol file whose name isn't UTF-8,
 /// refuses the library. It may hold at most
 /// [`MAX_FILES`](pcbcraft_engine::library::sources::MAX_FILES) of them, and the file, or the
 /// folder's files together, at most
-/// [`MAX_BYTES`](pcbcraft_engine::kicad_import::symbol_library::source::MAX_BYTES). A file that
+/// [`MAX_BYTES`](pcbcraft_engine::kicad_import::symbol_library::import::MAX_BYTES). A file that
 /// can't be opened or isn't UTF-8, or a library over either limit, refuses the whole library;
 /// a file that isn't a valid symbol file refuses only its own symbol. A packed library must be
 /// a regular file: a link, folder, pipe or device is refused before it is opened, so a read
 /// can't wait on it. Nothing is written or locked. Call from a worker.
-pub fn load_symbol_library(path: &Path) -> Result<(pcbcraft_engine::library::sources::NativeSource, std::path::PathBuf), String> {
+pub fn load_symbol_library(path: &Path) -> Result<(pcbcraft_engine::kicad_import::symbol_library::import::KicadSymbolLibrary, std::path::PathBuf), String> {
     use pcbcraft_engine::{
-        kicad_import::symbol_library::source::{MAX_BYTES, read_packed, read_unpacked},
+        kicad_import::symbol_library::import::{KicadSymbolLibrary, MAX_BYTES},
         library::sources::MAX_FILES,
     };
     let inside = path.parent().filter(|parent| parent.extension().is_some_and(|extension| extension == "kicad_symdir") && path.is_file());
     let root = inside.unwrap_or(path);
-    let name = root.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_default();
     let too_large = || format!("{}: a KiCad symbol library may hold at most {} MiB", root.display(), MAX_BYTES >> 20);
     let read = |file: &Path, remaining: usize| -> Result<String, String> {
         let mut bytes = Vec::new();
@@ -283,14 +282,14 @@ pub fn load_symbol_library(path: &Path) -> Result<(pcbcraft_engine::library::sou
             remaining -= text.len();
             files.push((file, text));
         }
-        read_unpacked(files.iter().map(|(file, text)| (file.as_str(), text.as_str())), &name)?
+        KicadSymbolLibrary::unpacked(files)?
     } else {
         // Like a native folder, only a regular file is read: opening a pipe or device could wait
         // forever and hold the app's only library read.
         if !std::fs::symlink_metadata(root).map_err(|error| format!("{}: {error}", root.display()))?.is_file() {
             return Err(format!("{}: a KiCad symbol library must be a regular file", root.display()));
         }
-        read_packed(&read(root, MAX_BYTES)?, &name)?
+        KicadSymbolLibrary::packed(read(root, MAX_BYTES)?)?
     };
     Ok((source, root.to_path_buf()))
 }

@@ -796,30 +796,18 @@ pub fn type_filter(ui: &mut Ui, current: &mut usize) {
     *current = TYPES.iter().position(|s| *s == value).unwrap_or(0);
 }
 
-/// What **Add library** reads: a native folder, a native bundle or a KiCad symbol library.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AddChoice {
-    Folder,
-    Bundle,
-    KicadSymbols,
-}
-
-/// The single acquisition action leads to folder/bundle selection on either platform, and to a
-/// KiCad symbol library where `kicad` allows it (the desktop app). Returns the chosen row.
-pub fn add_choices(ui: &mut Ui, kicad: bool) -> Option<AddChoice> {
+/// The single acquisition action leads to folder/bundle selection on either platform.
+pub fn add_choices(ui: &mut Ui) -> (bool, bool) {
     ui.set_min_width(Tokens::get().control_height * 8.0);
     ui.spacing_mut().item_spacing.y = 0.0;
     let folder = crate::MenuItem::new("Choose folder…")
         .tool_icon(crate::workspace::ToolIcon::LibraryFolder(crate::workspace::LibraryFolderAction::Add))
         .show(ui);
     let bundle = crate::MenuItem::new("Choose bundle…").tool_icon(crate::workspace::ToolIcon::Shared("library")).show(ui);
-    let kicad = crate::MenuItem::new("KiCad symbol library…").tool_icon(crate::workspace::ToolIcon::Shared("library")).enabled(kicad).show(ui);
     crate::menu::separator(ui);
     crate::MenuItem::new("Connect Git…").enabled(false).show(ui);
     crate::MenuItem::new("Connect remote catalog…").enabled(false).show(ui);
-    [(folder, AddChoice::Folder), (bundle, AddChoice::Bundle), (kicad, AddChoice::KicadSymbols)]
-        .into_iter()
-        .find_map(|(clicked, choice)| clicked.then_some(choice))
+    (folder, bundle)
 }
 
 /// Main item titles use the same interface introduction face as the app's catalog forms.

@@ -29,46 +29,10 @@ pub(crate) fn fits(registered: &[Registration], registration: &Registration) -> 
 pub(crate) const MAX_PATH_BYTES: usize = 4096;
 pub(crate) const PATH_LIMIT_MESSAGE: &str = "Choose a UTF-8 folder path of at most 4096 bytes.";
 
-/// The saved form of a native library folder: a [`path_locator`] that [`kicad_locator`] doesn't
-/// claim. The registration keeps only the path, so a native folder ending in `.kicad_symdir`
-/// would load as a KiCad library after a restart; it is refused before it registers.
-#[cfg(not(target_arch = "wasm32"))]
+/// The saved form of a library folder. Refuses a path that is not UTF-8 or longer than
+/// `MAX_PATH_BYTES`, so every folder that registers also survives `Sources::restore`.
 pub(crate) fn folder_locator(path: &std::path::Path) -> Result<String, String> {
-    if kicad_locator(path) {
-        return Err(
-            "A native library folder can't end in .kicad_sym or .kicad_symdir, which mark KiCad libraries. Rename the folder and choose it again."
-                .into(),
-        );
-    }
-    path_locator(path)
-}
-
-/// The saved form of a registered path. Refuses a path that is not UTF-8 or longer than
-/// `MAX_PATH_BYTES`, so every path that registers also survives `Sources::restore`.
-#[cfg(not(target_arch = "wasm32"))]
-fn path_locator(path: &std::path::Path) -> Result<String, String> {
     path.to_str().filter(|s| s.len() <= MAX_PATH_BYTES).map(str::to_owned).ok_or_else(|| PATH_LIMIT_MESSAGE.into())
-}
-
-/// Whether a registered or requested path names a KiCad symbol library rather than a native
-/// folder: a `.kicad_sym` file or a `.kicad_symdir` folder. The saved registration keeps only
-/// the path, so its extension tells the two apart. Pure path logic, available in the browser.
-pub(crate) fn kicad_locator(path: &std::path::Path) -> bool {
-    path.extension().is_some_and(|extension| extension == "kicad_sym" || extension == "kicad_symdir")
-}
-
-/// Read a KiCad symbol library on a worker. It is never writable: PCBCraft only reads it.
-#[cfg(not(target_arch = "wasm32"))]
-fn read_kicad(path: &std::path::Path, picked: &std::sync::OnceLock<String>) -> LoadResult {
-    let (source, root) = pcbcraft_storage::kicad::load_symbol_library(path).inspect_err(|_| {
-        if let Some(name) = path.file_name() {
-            let _ = picked.set(name.to_string_lossy().into_owned());
-        }
-    })?;
-    if let Some(name) = root.file_name() {
-        let _ = picked.set(name.to_string_lossy().into_owned());
-    }
-    Ok(Some((Arc::new(source), Some(path_locator(&root)?), false)))
 }
 
 /// Personal locators never enter project documents. Browser registrations retain names only.
@@ -216,12 +180,8 @@ impl Sources {
             .name("pcbcraft-native-library".into())
             .spawn(move || {
                 let root = std::path::Path::new(&path);
-                let result = if kicad_locator(root) {
-                    read_kicad(root, &std::sync::OnceLock::new())
-                } else {
-                    let writable = pcbcraft_storage::library::writable(root);
-                    pcbcraft_storage::library::load(root).map(|source| Some((Arc::new(source), Some(path), writable)))
-                };
+                let writable = pcbcraft_storage::library::writable(root);
+                let result = pcbcraft_storage::library::load(root).map(|source| Some((Arc::new(source), Some(path), writable)));
                 let _ = send.send(result);
                 ctx.request_repaint();
             })
@@ -267,43 +227,6 @@ impl Sources {
             .map_err(|e| e.to_string())?;
         let previous_status = self.statuses.insert(source.clone(), "Loading…".into());
         self.job = Some(Job { source, previous_status, receive, generation, installing: false, picked: Some(picked), empty: Some(empty) });
-        Ok(())
-    }
-
-    /// Open a desktop file picker for a KiCad symbol library inside the worker, or read `path`
-    /// without one when a live client names it. A file inside a `.kicad_symdir` folder adds the
-    /// whole folder. Cancel preserves registration, catalog and prior status, as for folders.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn pick_kicad(
-        &mut self,
-        source: String,
-        ctx: &egui::Context,
-        generation: u64,
-        path: Option<std::path::PathBuf>,
-    ) -> Result<(), String> {
-        if self.job.is_some() || self.mutation.is_some() {
-            return Err("A library read is already running".into());
-        }
-        let (send, receive) = mpsc::channel();
-        let ctx = ctx.clone();
-        let picked = Arc::new(std::sync::OnceLock::new());
-        let picked_name = picked.clone();
-        std::thread::Builder::new()
-            .name("pcbcraft-kicad-library".into())
-            .spawn(move || {
-                let chosen = path.or_else(|| {
-                    rfd::FileDialog::new().set_title("KiCad symbol library").add_filter("KiCad symbol library", &["kicad_sym"]).pick_file()
-                });
-                let result = match chosen {
-                    Some(path) => read_kicad(&path, &picked_name),
-                    None => Ok(None),
-                };
-                let _ = send.send(result);
-                ctx.request_repaint();
-            })
-            .map_err(|e| e.to_string())?;
-        let previous_status = self.statuses.insert(source.clone(), "Loading…".into());
-        self.job = Some(Job { source, previous_status, receive, generation, installing: false, picked: Some(picked), empty: None });
         Ok(())
     }
 
@@ -475,14 +398,7 @@ impl Sources {
                                 let (path, writable) = if cfg!(target_arch = "wasm32") { (Some(String::new()), false) } else { (path, writable) };
                                 let registration =
                                     path.map(|path| Registration { source: job.source.clone(), path, name: source.name().to_owned(), writable });
-                                // Checked before installing, as the catalog would refuse it, so the clash
-                                // doesn't mark this source unavailable or replace a loaded one.
-                                if let Some(clash) = session.libraries().library_clash(&job.source, &source) {
-                                    if let Some(name) = picked {
-                                        self.failed_names.insert(job.source.clone(), name);
-                                    }
-                                    self.statuses.insert(job.source, clash);
-                                } else if registration.as_ref().is_some_and(|registration| !self.fits(registration)) {
+                                if registration.as_ref().is_some_and(|registration| !self.fits(registration)) {
                                     // Refused before installing, so the saved list stays loadable and a loaded
                                     // source keeps its catalog, path and history.
                                     if let Some(name) = picked {

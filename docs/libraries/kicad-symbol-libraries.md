@@ -1,65 +1,15 @@
 # KiCad symbol libraries
 
-PCBcraft can read KiCad symbol libraries, convert their symbols one at a time
-into native symbols, and offer a library for browsing in Parts Library and the
-Parts Catalog. This is part of the read-only KiCad library connector
-([#338](https://github.com/tangency-labs/pcbcraft/issues/338)). Placing a
-symbol from a KiCad library and pinning it into the project follow in a later
-step, as the
-[library sources model](../design/library-sources.md#kicad-libraries-and-vendor-downloads)
-describes.
+PCBcraft can read KiCad symbol libraries, index them for search and convert
+their symbols one at a time into native symbols. This is the engine side of
+importing KiCad symbols into a native library
+([#338](https://github.com/tangency-labs/pcbcraft/issues/338)). It has no UI or
+MCP commands so far. Choosing symbols in an **Import from KiCad…** window and
+publishing them into a native library follow in later steps. Persistent
+connections to external sources are left to a later connector framework; see the
+[library sources model](../design/library-sources.md#kicad-libraries-and-vendor-downloads).
 
 The original files are only read, never changed.
-
-## Adding a library
-
-On desktop, **Add library › KiCad symbol library…** in Parts Library opens a
-file picker for `.kicad_sym` files. Choosing a packed library file adds it;
-choosing any file inside an unpacked `.kicad_symdir` folder adds the whole
-folder. A live client does the same with `app.library_source` and an `add`
-action whose `path` names the file, the folder or a file in it. The browser app
-doesn't read KiCad libraries.
-
-The library is read on a worker and becomes a source like a native folder:
-
-- **Name and ID.** It is named after the file or folder without its extension,
-  such as `Device`, with the library ID `kicad-` and the name's native ID, such
-  as `kicad-device`. The license reads *Not stated; see the KiCad library's own
-  terms*, because KiCad files don't state one.
-- **Symbols.** Every symbol that [converts](#converting-a-symbol) is offered as
-  revision 1 of a native symbol under its native ID. Symbols whose names map to
-  the same ID, such as `+3V3` and `-3V3`, all get `-` and six hex digits of the
-  SHA-256 of their exact name, so the IDs don't depend on the order of the
-  library. A refused symbol is left out and named with its reason in the
-  source's problems, after what the library as a whole left out. A library
-  without symbols loads with the problem *the library has no symbols*.
-- **Browse only.** Search, preview and the source's problems work as for a
-  native library. The Parts Catalog's **Place** stays disabled, and placing a
-  symbol or validating a part that uses one is refused with *Symbols from a
-  KiCad library can be previewed but not placed yet.* `library.list_sources`
-  reports that text as the source's `placement_refusal`.
-- **Changes.** The catalog keeps no revision history for a KiCad library, so
-  after an edit **Refresh** shows the changed symbol rather than a conflict.
-- **One ID, one library.** Another library with the same library ID, such as
-  `Device.kicad_sym` from another KiCad version or a native folder, is refused
-  with *Another loaded library already uses the ID …*, whichever loads first and
-  also through `library.load`. Otherwise the two would hide each other's
-  symbols as conflicts, or the native symbols couldn't be placed.
-- **Files.** The registration keeps only the path, and its extension marks it
-  as KiCad, so a native library folder can't end in `.kicad_sym` or
-  `.kicad_symdir`: **Add library**, **Relocate**, **New library** and bundle
-  installation refuse such a folder. A native folder registered under that name
-  by an earlier version loads as KiCad; rename it, **Remove** the entry and add
-  the folder again.
-  **Relocate** and **Delete** are refused, and **Remove** only takes the
-  library off the list. A library may hold at most 64 MiB, and an unpacked one
-  at most 8,192 symbol files; a file that can't be opened or isn't UTF-8
-  refuses the library. Its converted symbols must fit a native source: 32 MiB,
-  and 8,191 symbols beside the manifest. The largest library bundled with
-  KiCad 10, `MCU_ST_STM32F4`, converts to 10.4 MiB.
-- **Copies.** **Edit copy** makes an editable native copy under a new identity
-  in a writable library, as for any read-only source. The copy keeps the
-  library's *Not stated* license until it is changed.
 
 ## Reading a library
 
@@ -86,6 +36,29 @@ others:
 A packed library is refused as a whole only when its file is larger than
 64 MiB, isn't well-formed or isn't a symbol library. Either kind of library is
 refused when it holds more than 2,000,000 items.
+
+### Indexing a library for import
+
+`SymbolIndex` in `pcbcraft_kicad::symbol_library` reads a library once, with the
+same limits and notes as reading it whole, and keeps of each symbol only what a
+search shows: its name, the symbol it extends, its description (`Description`,
+or `ki_description` when that is blank), its keywords and its footprint, each at
+most 2,048 characters, and where it is written. It also keeps the library's text.
+A library therefore costs about its file size, however many symbols it has.
+
+`SymbolIndex::read` reads chosen symbols in full: each one and the symbols up
+its `extends` chain, and nothing else of the library. The result is exactly what
+reading the whole library gives for those symbols, content revision included.
+
+The index knows without reading a symbol whether its file can't be read or its
+`extends` chain is broken. Other refusals, such as a jumper pin group, show only
+when the symbol is converted.
+
+`KicadSymbolLibrary` in `pcbcraft_engine::kicad_import::symbol_library::import`
+holds an index and converts one symbol at a time, under the native IDs described
+under [converting a symbol](#converting-a-symbol). The size of the other symbols
+doesn't matter for converting one. `pcbcraft_storage::kicad::load_symbol_library`
+reads a library from disk into one, on a worker.
 
 ### Symbols that extend another
 
@@ -146,8 +119,10 @@ The footprint and the filters are candidates only. Nothing checks that a
 footprint's pads match the symbol's pins.
 
 The native ID is made from the symbol's name. Names that differ only in case or
-punctuation give the same ID; a caller converting several symbols must keep
-them distinct.
+punctuation give the same ID. `KicadSymbolLibrary` keeps them distinct: symbols
+whose names map to the same ID, such as `+3V3` and `-3V3`, each get `-` and six
+hex digits of the SHA-256 of their exact name, so the IDs don't depend on the
+order of the library.
 
 A symbol is refused, with a reason that names what stopped it, when:
 

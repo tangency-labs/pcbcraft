@@ -13,6 +13,9 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+/// The largest KiCad symbol library, packed file or unpacked files together, in bytes.
+pub use pcbcraft_kicad::symbol_library::MAX_BYTES;
+
 /// A KiCad symbol library opened for import; see the module documentation.
 #[derive(Debug, Clone)]
 pub struct KicadSymbolLibrary {

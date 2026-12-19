@@ -261,10 +261,8 @@ impl PartsBrowser {
         Ok(part)
     }
     /// Click, Enter and drag all retain the same package, MPN and canonical primary requirement.
-    /// A browse-only library, such as a KiCad library, captures nothing: Place, Enter and
-    /// dragging a row all start here.
     pub(super) fn capture_placement(&self, entry: &Entry, value: &str) -> Option<Placement> {
-        if !valid_value(value) || self.browse_only.contains(&entry.0.library) {
+        if !valid_value(value) {
             return None;
         }
         let part = if self.selected == Some(entry.key()) {

@@ -52,6 +52,17 @@ fn native_ids_and_library_problems() {
     assert_eq!(empty.problems(), ["the library has no symbols"]);
 }
 
+/// Names sharing a native ID each get a suffix from their exact name, whatever their order.
+#[test]
+fn names_sharing_a_native_id_get_stable_suffixes() {
+    let forward = native_ids(["+3V3", "-3V3", "GND"].into_iter());
+    assert_eq!(forward[2], "gnd");
+    assert!(forward[0].starts_with("3v3-") && forward[1].starts_with("3v3-") && forward[0] != forward[1], "{forward:?}");
+    assert_eq!(forward[0].len(), "3v3-".len() + 6);
+    let backward = native_ids(["-3V3", "+3V3"].into_iter());
+    assert_eq!((&backward[1], &backward[0]), (&forward[0], &forward[1]));
+}
+
 /// Previewing or importing one symbol converts that symbol only, even when the library's other
 /// symbols together are larger than a native library may be (review of #1471).
 #[test]

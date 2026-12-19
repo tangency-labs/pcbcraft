@@ -127,8 +127,7 @@ shared panel adapter supports exact dock slots while preserving the existing
 canvas-card spacing elsewhere. Runtime drag ownership remains with the pane
 between frames. Shared pane headers are clipped separately from workspace
 content, and every workspace uses the same native-window resize epilogue.
-Add library opens a trigger-anchored Craft menu with full-width action rows:
-folder, bundle and, on desktop, [KiCad symbol library](kicad-symbol-libraries.md#adding-a-library);
+Add library opens a trigger-anchored Craft menu with full-width action rows;
 Git and remote connections remain disabled.
 
 

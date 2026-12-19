@@ -630,10 +630,7 @@ mod live {
                 Self::ZipMember => "must be the exact ZIP member name".to_owned(),
                 Self::Path => "must be an absolute path of at most 4096 characters".to_owned(),
                 Self::LibraryFolderPath => {
-                    format!(
-                        "must be an absolute folder or KiCad symbol library path of at most {} UTF-8 bytes",
-                        crate::native_sources::MAX_PATH_BYTES
-                    )
+                    format!("must be an absolute folder path of at most {} UTF-8 bytes", crate::native_sources::MAX_PATH_BYTES)
                 }
                 Self::Query => "must be library search text of at most 512 bytes".into(),
                 Self::Name => "must be a name".to_owned(),
@@ -859,7 +856,7 @@ mod live {
         WindowCommand {
             id: "app.library_source",
             title: "Manage Library Source",
-            summary: "Run Library workspace source management. New/add/relocate open native pickers unless path names the folder; add with a path to a `.kicad_sym` file or `.kicad_symdir` folder adds that KiCad symbol library read-only and browse-only; export uses a native picker; Delete requires the same folder/count confirmation as the GUI. No project edits.",
+            summary: "Run Library workspace source management. New/add/relocate open native pickers unless path names the folder; export uses a native picker; Delete requires the same folder/count confirmation as the GUI. No project edits.",
             params: &[
                 VIEW,
                 Param {
@@ -871,7 +868,7 @@ mod live {
                 Param { name: "source", summary: "Registration ID, defaults to selected source", required: false, kind: Kind::Name },
                 Param {
                     name: "path",
-                    summary: "Desktop only: absolute library folder for new, add or relocate, used instead of the picker; at most 4096 UTF-8 bytes. New, as the folder picker, makes an empty folder the library and refuses an occupied one. For add, a `.kicad_sym` file, a `.kicad_symdir` folder or a file in one names a KiCad symbol library",
+                    summary: "Desktop only: absolute library folder for new, add or relocate, used instead of the picker; at most 4096 UTF-8 bytes. New, as the folder picker, makes an empty folder the library and refuses an occupied one",
                     required: false,
                     kind: Kind::LibraryFolderPath,
                 },

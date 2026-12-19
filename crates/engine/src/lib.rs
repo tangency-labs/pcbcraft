@@ -10797,9 +10797,6 @@ impl Session {
                     None => self.libraries.latest_symbol(library, id),
                 }
                 .ok_or_else(|| CommandError::NotFound("unknown symbol definition".into()))?;
-                if let Some(reason) = self.libraries.placement_refusal(library) {
-                    return Err(CommandError::InvalidParams(reason.to_owned()));
-                }
                 if !legacy
                     && params["definition_digest"].as_str()
                         != Some(library::sources::symbol_digest(&definition).map_err(CommandError::InvalidParams)?.as_str())

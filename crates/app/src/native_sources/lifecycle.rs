@@ -56,10 +56,13 @@ impl PcbApp {
             .frame(pcbcraft_chrome::menu::frame())
             .open_bool(&mut open)
             .show(|ui| {
-                choice = pcbcraft_chrome::library_workspace::add_choices(ui, !crate::IN_BROWSER);
+                let (folder, bundle) = pcbcraft_chrome::library_workspace::add_choices(ui);
+                if folder || bundle {
+                    choice = Some(folder);
+                }
             });
-        if let Some(choice) = choice {
-            self.message = self.acquire_library(ctx, source, choice, None).err();
+        if let Some(folder) = choice {
+            self.message = self.acquire_library(ctx, source, folder, None).err();
         } else if open {
             self.dialog = Dialog::AddLibrary(source);
             return;
@@ -69,30 +72,24 @@ impl PcbApp {
     /// Folder and bundle choices share availability validation before launching a picker.
     /// Only a new folder addition (no existing `source`) chosen in the picker offers **Create a
     /// library here** for an empty folder; reopening an existing source, or a live client's `path`,
-    /// keeps the ordinary load error. `path` names the folder, or the KiCad library file or
-    /// folder, instead of opening the picker; a bundle ignores it. A KiCad library is read only
-    /// on the desktop.
+    /// keeps the ordinary load error. `path` names the folder instead of opening the picker; it
+    /// applies only to `folder`.
     pub(crate) fn acquire_library(
         &mut self,
         ctx: &egui::Context,
         source: Option<String>,
-        choice: pcbcraft_chrome::library_workspace::AddChoice,
+        folder: bool,
         path: Option<std::path::PathBuf>,
     ) -> Result<(), String> {
-        use pcbcraft_chrome::library_workspace::AddChoice;
         if self.library_sources.busy() || self.library_mutation_busy() || (source.is_none() && !self.library_sources.can_add()) {
             return Err("Finish the current library operation before adding another library".into());
         }
         let offer_create = source.is_none() && path.is_none();
         let source = source.unwrap_or_else(|| self.library_sources.next_source(&self.session));
-        let generation = self.session.libraries().generation();
-        match choice {
-            AddChoice::Folder => self.library_sources.pick_folder(source, ctx, generation, offer_create, path),
-            AddChoice::Bundle => self.library_sources.add_bundle(source, ctx, self.session.libraries().clone()),
-            #[cfg(not(target_arch = "wasm32"))]
-            AddChoice::KicadSymbols => self.library_sources.pick_kicad(source, ctx, generation, path),
-            #[cfg(target_arch = "wasm32")]
-            AddChoice::KicadSymbols => Err("KiCad libraries need the desktop app".into()),
+        if folder {
+            self.library_sources.pick_folder(source, ctx, self.session.libraries().generation(), offer_create, path)
+        } else {
+            self.library_sources.add_bundle(source, ctx, self.session.libraries().clone())
         }
     }
     /// Inspect the writable folder on a worker before naming its path/count in confirmation.
@@ -119,9 +116,6 @@ impl PcbApp {
             }
             let registration =
                 self.library_sources.registered.iter().find(|r| r.source == source).ok_or("Only registered folder libraries can be deleted")?.clone();
-            if super::kicad_locator(std::path::Path::new(&registration.path)) {
-                return Err("PCBCraft never deletes a KiCad library's files".into());
-            }
             let generation = self.session.libraries().generation();
             let (send, receive) = mpsc::channel();
             let ctx = ctx.clone();

@@ -140,9 +140,6 @@ pub(crate) struct PartsBrowser {
     /// A placement-filter change made in the Filters menu, for the host to save.
     filter_edit: Option<library::filter::Filter>,
     selected: Option<Key>,
-    /// Libraries whose symbols can be previewed but not placed, such as KiCad libraries, as of
-    /// this frame's catalog; [`Self::capture_placement`] captures nothing from them.
-    browse_only: std::collections::BTreeSet<String>,
     value: String,
     part: Option<pcbcraft_engine::part_instances::Selection>,
     source: Option<ViewInput>,
@@ -178,7 +175,6 @@ impl Default for PartsBrowser {
             manufacturer_only: false,
             filter_edit: None,
             selected: None,
-            browse_only: Default::default(),
             value: String::new(),
             part: None,
             source: None,
@@ -431,13 +427,6 @@ impl PartsBrowser {
         let owner = if expanded { *self.source.get_or_insert(source) } else { source };
         let catalog_results = self.catalog_results(libraries);
         let sources = &catalog_results.sources;
-        self.browse_only = sources
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|source| source["placement_refusal"].is_string())
-            .filter_map(|source| source["library"].as_str().map(str::to_owned))
-            .collect();
         let categories = self.category_rows(&catalog_results);
         if !categories.iter().any(|(category, _, _)| *category == self.category) {
             self.category = CategoryFilter::All;
@@ -720,8 +709,7 @@ impl PartsBrowser {
     }
 
     /// Keep definition metadata and custom rail names in the full preview pane; compact mode
-    /// uses the same tile painter and name field without duplicating this large preview. Above
-    /// the metadata it names why a browse-only library's symbol can't be placed.
+    /// uses the same tile painter and name field without duplicating this large preview.
     fn preview(&mut self, ui: &mut Ui, entries: &[Entry], sources: &serde_json::Value, catalog: &library::sources::Catalog) {
         let Some(entry) = entries.iter().find(|e| Some(e.key()) == self.selected) else {
             return;
@@ -759,11 +747,6 @@ impl PartsBrowser {
                 );
             }
             egui::ScrollArea::vertical().id_salt("catalog_preview_metadata").auto_shrink([false, false]).show(ui, |ui| {
-                // Why Place is disabled for a browse-only library, such as a KiCad library; first,
-                // so it shows without scrolling.
-                if let Some(reason) = catalog.placement_refusal(&entry.0.library) {
-                    ui.label(egui::RichText::new(reason).small().color(pcbcraft_chrome::Tokens::get().text_dim));
-                }
                 let field = properties::text(ui, "Value", &mut self.value);
                 self.focus_ids.push(field.id);
                 self.part_controls(ui, catalog);

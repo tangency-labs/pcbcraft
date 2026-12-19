@@ -605,22 +605,3 @@ fn folder_path_over_restore_byte_limit_is_refused_before_registration() {
     let result = manager.job.as_ref().unwrap().receive.recv().unwrap();
     assert_eq!(result.err().as_deref(), Some(PATH_LIMIT_MESSAGE));
 }
-
-/// A native library folder ending in `.kicad_symdir` is refused before it registers: the saved
-/// path alone would send it to the KiCad loader after a restart. Its files stay unchanged.
-#[cfg(not(target_arch = "wasm32"))]
-#[test]
-fn native_folder_with_the_kicad_folder_suffix_is_refused_before_registration() {
-    let session = Session::default();
-    let mut manager = Sources::default();
-    let root = tempfile::tempdir().unwrap();
-    let folder = root.path().join("Native.kicad_symdir");
-    std::fs::create_dir(&folder).unwrap();
-    let manifest = pcbcraft_engine::authoring::publishing::new_library("native", "Native", "MIT OR Apache-2.0").unwrap();
-    std::fs::write(folder.join("library.json"), &manifest).unwrap();
-    manager.pick_folder("native-1".into(), &egui::Context::default(), session.libraries().generation(), false, Some(folder.clone())).unwrap();
-    let result = manager.job.as_ref().unwrap().receive.recv().unwrap();
-    let error = result.expect_err("the folder is refused");
-    assert!(error.contains(".kicad_symdir"), "{error}");
-    assert_eq!(std::fs::read_to_string(folder.join("library.json")).unwrap(), manifest);
-}

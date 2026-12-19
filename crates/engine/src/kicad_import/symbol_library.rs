@@ -175,7 +175,6 @@ fn default_fields(symbol: &pcbcraft_kicad::schematic::LibSymbol, report: &mut Re
 }
 
 pub mod import;
-pub mod source;
 
 #[cfg(test)]
 mod tests;
