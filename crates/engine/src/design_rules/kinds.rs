@@ -45,8 +45,13 @@ fn dimension(property: Property) -> Value {
     } else {
         "minimum"
     };
+    let targets: &[&str] = if property == Property::ClearanceNm {
+        &["project", "board", "net_class", "net", "class_pair"]
+    } else {
+        &["project", "board", "net_class", "net"]
+    };
     json!({
-        "kind":property, "owner":"design_rule", "targets":["project","board","net_class","net"],
+        "kind":property, "owner":"design_rule", "targets":targets,
         "unit":"nm", "minimum":minimum, "maximum":maximum, "role":role, "authoring_command":CREATE
     })
 }
