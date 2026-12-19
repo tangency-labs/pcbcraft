@@ -5341,7 +5341,12 @@ fn proposing_a_parallel_run_fix_matches_over_headless_and_live() {
     setup.apply(pcbcraft_engine::board::update::INITIALIZE_BASELINE, &json!({"expected_revision":rev})).unwrap();
     let board = setup.project().unwrap().board_target().unwrap();
     let view = setup.project().unwrap().board_view(board).unwrap();
-    let layer = view.layers().into_iter().find(|l| l.purpose == pcbcraft_engine::board::setup::LayerPurpose::Copper).unwrap().id;
+    let layer = view
+        .layers()
+        .into_iter()
+        .find(|l| l.purpose == pcbcraft_engine::board::setup::LayerPurpose::Copper && l.side == Some(pcbcraft_engine::board::setup::Side::Front))
+        .unwrap()
+        .id;
     let pad = |y_mm: i64| {
         let f = setup
             .project()
