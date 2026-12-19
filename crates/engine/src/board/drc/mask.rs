@@ -193,6 +193,7 @@ impl SliverCheck {
             message: format!("{side} solder mask sliver {} is below the {} rule", mm(sliver.gap), mm(limit)),
             at: sliver.at,
             items: names(sliver.openings),
+            clearance: None,
             nets: Vec::new(),
         })
     }
@@ -205,6 +206,7 @@ fn unavailable(reason: &str, at: Point, items: Vec<String>) -> Violation {
         message: format!("Solder mask sliver could not be checked: {reason}"),
         at,
         items,
+        clearance: None,
         nets: Vec::new(),
     }
 }
