@@ -104,8 +104,46 @@ pub fn rows<T>(ui: &mut Ui, id: &str, title: &str, headings: [&str; 2], items: &
 /// The host supplies edit text and enabled state; this adapter retains shared styling and the
 /// contextual accessible name without parsing values or acquiring document authority.
 pub fn length_field(ui: &mut Ui, text: &mut String, enabled: bool, name: impl Into<String>) -> egui::Response {
+    text_field(ui, text, enabled, name)
+}
+
+/// A single-line text input as wide as its row, in the interface font, drawn like
+/// [`length_field`] so a name and a length in one form look alike. `name` is its accessible
+/// name; the host owns the text, its validation and any live target.
+pub fn text_field(ui: &mut Ui, text: &mut String, enabled: bool, name: impl Into<String>) -> egui::Response {
     ui.add_enabled_ui(enabled, |ui| {
         ui.add_sized(vec2(ui.available_width(), Tokens::get().control_height), crate::properties::input(text)).accessible_name(name)
+    })
+    .inner
+}
+
+/// Draw `add`'s inputs in the toolkit's form scope (`kit::scope`), which gives text and length
+/// inputs the form's control fill and border, so they read as fields in every theme, including
+/// light themes whose field fill matches the dialog body. Shared settings bodies restore the
+/// host style for their content; a form whose fields need the frame wraps them in this.
+pub fn fields<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    kit::scope(ui, add)
+}
+
+/// One vertical scroll area filling the space `ui` offers, for a column of a form that scrolls
+/// independently of its neighbours. The scrollbar takes its own width beside the content
+/// instead of floating over the controls, and the viewport is described for UI automation so
+/// `ui.scroll` reaches it. `to_top` scrolls it back to the top this frame, as a reopened dialog
+/// does; scroll areas inside keep the theme's own style.
+pub fn scroll_column<R>(ui: &mut Ui, id_salt: impl std::hash::Hash + std::fmt::Debug, to_top: bool, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let mut area = egui::ScrollArea::vertical().id_salt(id_salt).auto_shrink([false, false]);
+    if to_top {
+        area = area.vertical_scroll_offset(0.);
+    }
+    let scroll = ui.spacing().scroll;
+    ui.scope(|ui| {
+        ui.spacing_mut().scroll.floating = false;
+        area.show(ui, |ui| {
+            ui.spacing_mut().scroll = scroll;
+            crate::workspace::describe_scroll_viewport(ui);
+            add(ui)
+        })
+        .inner
     })
     .inner
 }
@@ -118,6 +156,63 @@ fn cell<R>(ui: &mut Ui, width: f32, height: f32, add: impl FnOnce(&mut Ui) -> R)
         add(ui)
     })
     .inner
+}
+
+/// One row of a [`table`]: its accessible name, the live target suffix, its cell texts in
+/// column order, whether it is selected and optional hover text such as a status reason.
+pub struct TableRow {
+    pub name: String,
+    pub target: String,
+    pub cells: Vec<String>,
+    pub selected: bool,
+    pub hover: Option<String>,
+}
+
+/// A selectable read-only table inside a form, on the shared table card with its headings,
+/// row rules and selection fill. `columns` are `(heading, weight)` pairs; no column gets
+/// narrower than its heading or its widest cell, so no text is elided: a card too narrow for
+/// them scrolls sideways instead. Cells are plain labels that leave clicks to the row, so the
+/// whole row selects and stays readable by accessibility. The table adds no vertical scroll
+/// area, keeping the form's single scroll owner, as [`rows`] does. Each row is published as
+/// `{handle}:{target}`. Returns the index of the row clicked this frame; the host owns the
+/// selection and every value shown.
+pub fn table(ui: &mut Ui, id: &str, columns: &[(&str, f32)], empty: &str, rows: &[TableRow], handle: &str) -> Option<usize> {
+    let t = solidcraft_theme::Tokens::get();
+    let heading_font = crate::fonts::semibold(t.font_small);
+    let body_font = egui::TextStyle::Body.resolve(ui.style());
+    let measure = |text: &str, font: &egui::FontId| ui.painter().layout_no_wrap(text.to_owned(), font.clone(), t.text).size().x.ceil();
+    let columns: Vec<_> = columns
+        .iter()
+        .enumerate()
+        .map(|(index, (heading, weight))| {
+            let cells = rows.iter().filter_map(|row| row.cells.get(index)).map(|text| measure(text, &body_font) + t.space_16);
+            let width = cells.fold(measure(heading, &heading_font), f32::max);
+            kit::Column::new(heading, *weight).flex().min_content_width(width)
+        })
+        .collect();
+    let mut clicked = None;
+    kit::table_custom(ui, id, &columns, empty, |ui, table| {
+        table.headers(ui, |_, _| false);
+        for (index, row) in rows.iter().enumerate() {
+            let response = table.row(ui, &row.name, row.selected, |cells| {
+                for text in &row.cells {
+                    cells.cell(|ui| {
+                        crate::theme::selected_row_text(ui, row.selected);
+                        ui.add(egui::Label::new(text.as_str()).selectable(false).truncate());
+                    });
+                }
+            });
+            crate::automation::publish(ui, &response, format!("{handle}:{}", row.target));
+            let response = match &row.hover {
+                Some(hover) => response.on_hover_text(hover.as_str()),
+                None => response,
+            };
+            if response.clicked() {
+                clicked = Some(index);
+            }
+        }
+    });
+    clicked
 }
 
 /// Present actual resolution conflicts as a shared semantic warning above the affected rows.

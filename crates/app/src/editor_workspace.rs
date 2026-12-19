@@ -261,6 +261,11 @@ impl EditorViews {
         self.active.schematic.text_edit.is_some() || self.rest.values().any(|view| view.schematic.text_edit.is_some())
     }
 
+    /// Protect unfinished input in the active view and in other native hosts.
+    pub(super) fn has_pending_input(&self, session: &Session) -> bool {
+        self.active.has_pending_input(session) || self.rest.values().any(|view| view.has_pending_input(session))
+    }
+
     /// Visit every view, including hidden panes, for shared-project invalidation and preferences.
     pub(super) fn all_mut(&mut self) -> impl Iterator<Item = &mut EditorView> {
         std::iter::once(&mut self.active).chain(self.rest.values_mut()).map(Box::as_mut)
@@ -1987,6 +1992,13 @@ impl PcbApp {
                 // Keep the trial next to the board without covering Width, Layers or DRC.
                 let trial_area = workspace::catalog::uncovered(area, &covered);
                 covered.push(self.voltage_drop_card(ui, trial_area, self.views.active.id()));
+            }
+
+            if self.views.active.board.pour_inspector.open {
+                // Keep Pour Inspector clear of existing board cards and consume Up/Down stepping
+                // before the board pane's nudge handler runs in the same frame.
+                let pour_area = workspace::catalog::uncovered(area, &covered);
+                covered.push(self.pour_inspector_panel(ui, pour_area));
             }
         }
         #[cfg(not(target_arch = "wasm32"))]

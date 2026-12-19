@@ -960,12 +960,14 @@ fn reviewed_board_updates_share_headless_and_live_authority_rules() {
     let headless_report = headless.call("engine.execute", params.clone()).unwrap()["board_update_preview"].clone();
     let live_report = call_editor(&mut editor, &json!({"method":"engine.execute","params":params})).unwrap()["board_update_preview"].clone();
     assert_eq!(headless_report["changes"], live_report["changes"]);
+    assert_eq!(headless_report["change_choices"], live_report["change_choices"]);
     assert_eq!(headless_report["source"]["content_digest"], live_report["source"]["content_digest"]);
     assert_ne!(headless_report["plan_token"], live_report["plan_token"]);
     assert_eq!(headless.call("project.inspect", json!({})).unwrap()["project"], before["project"]);
     let foreign = json!({"method":"engine.execute","params":{"command":APPLY_UPDATE,"params":{"plan_token":headless_report["plan_token"],"expected_revision":revision}}});
     assert!(call_editor(&mut editor, &foreign).is_err());
-    let own = json!({"method":"engine.execute","params":{"command":APPLY_UPDATE,"params":{"plan_token":live_report["plan_token"],"expected_revision":revision}}});
+    let own = json!({"method":"engine.execute","params":{"command":APPLY_UPDATE,"params":{
+        "plan_token":live_report["plan_token"],"expected_revision":revision,"exclude_changes":[]}}});
     editor.blocked = true;
     assert!(call_editor(&mut editor, &own).unwrap_err().message().contains("dialog"));
     editor.blocked = false;
@@ -973,7 +975,11 @@ fn reviewed_board_updates_share_headless_and_live_authority_rules() {
     assert_eq!(adopted["project"]["board"]["accepted_baseline"]["component_count"], 1);
     assert!(adopted["board_update_preview"].is_null());
     let adopted = headless
-        .call("engine.execute", json!({"command":APPLY_UPDATE,"params":{"plan_token":headless_report["plan_token"],"expected_revision":revision}}))
+        .call(
+            "engine.execute",
+            json!({"command":APPLY_UPDATE,"params":{
+            "plan_token":headless_report["plan_token"],"expected_revision":revision,"exclude_changes":[]}}),
+        )
         .unwrap();
     assert_eq!(adopted["project"]["board"]["accepted_baseline"]["component_count"], 1);
     assert!(
@@ -1880,7 +1886,11 @@ fn discovery_reports_the_api_version_and_catalog_revision() {
         structured.as_object_mut().unwrap().remove("commands");
         structured
     };
-    assert_eq!(without_commands(&compact), without_commands(&listed));
+    assert!(listed["structuredContent"].get("next_cursor").is_none(), "the detailed list is complete");
+    // A catalog too long for one compact page continues at `next_cursor`.
+    let mut compact_reply = without_commands(&compact);
+    compact_reply.as_object_mut().unwrap().remove("next_cursor");
+    assert_eq!(compact_reply, without_commands(&listed));
     assert_eq!(compact["structuredContent"]["commands"], body(&compact));
     let compact = body(&compact);
     let folded: u64 = compact.as_array().unwrap().iter().filter_map(|line| line["more"].as_u64()).sum();
@@ -5952,6 +5962,7 @@ fn pad_opening_inspection_covers_shapes_process_overrides_and_windowed_paste() -
         copper: CopperBinding::ComponentSide,
         corner_radius_nm,
         drill_nm: None,
+        castellated: false,
         plated_slot: None,
         finished_hole: None,
         machining: Vec::new(),

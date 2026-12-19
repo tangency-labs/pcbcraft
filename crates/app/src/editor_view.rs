@@ -899,6 +899,8 @@ pub(super) struct BoardState {
     pub(super) drawing: crate::board_drawing::State,
     pub(super) zones: crate::board_drawing::State,
     pub(super) tracks: crate::board_tracks::State,
+    /// A focused Properties field whose changed text expires if the panel is hidden.
+    pub(super) editing_property: bool,
     pub(super) router_settings_open: bool,
     pub(super) router_settings_collapsed: bool,
     /// The last design rules check run from this view, with its card and focused finding.
@@ -911,6 +913,8 @@ pub(super) struct BoardState {
     pub(super) compare: crate::board_compare::State,
     /// A request-local voltage-drop trial and result, tied to this board view.
     pub(super) voltage_drop: crate::board_voltage_drop::Card,
+    /// Read-only Pour Inspector table with Up/Down canvas highlight stepping.
+    pub(super) pour_inspector: crate::board_panels::pour_inspector::State,
     /// The view-only ruler and whether its tool is armed.
     pub(super) measure: crate::board_measure::Measure,
     /// The Dimension tool, its Driving choice and a refused driving add offered as a reference.
@@ -1749,6 +1753,43 @@ impl EditorView {
         }
     }
 
+    /// Input and checks that suspending this view would discard, including completed work
+    /// still waiting to be polled. Merely arming a tool does not hold up review.
+    /// Hidden inspectors may not repaint after suspension; count only drafts still owned by this input.
+    pub(super) fn has_pending_input(&self, session: &Session) -> bool {
+        use crate::schematic_canvas::Tool;
+        let board = &self.board;
+        #[cfg(not(target_arch = "wasm32"))]
+        if board.reference_check.pending() {
+            return true;
+        }
+        board.drc.pending()
+            || board.editing_property
+            || self.input(session).is_some_and(|input| {
+                board.reference.has_pending_edit(input) || self.schematic.properties.has_pending_edit(input, &self.schematic.selection)
+            })
+            || board.draft.is_some()
+            || board.reference_drag.is_some()
+            || board.movement.has_pending_edit()
+            || board.placement.is_some()
+            || board.clipboard.active()
+            || board.drawing.source().is_some()
+            || board.zones.source().is_some()
+            || board.box_drag.is_some()
+            || board.measure.awaiting_end()
+            || board.tracks.has_pending_edit()
+            || board.dimension.first_name().is_some()
+            || self.panels.iter().any(pcbcraft_chrome::workspace::panels::Panel::is_dragging)
+            || self.library.as_ref().is_some_and(crate::library_workspace::State::is_resizing)
+            || self.schematic.clipboard.active()
+            || self.schematic.text_edit.is_some()
+            || match &self.schematic.tool {
+                None | Some(Tool::NoConnect { .. } | Tool::BusEntry { .. } | Tool::Wire { start: None, .. }) => false,
+                Some(Tool::Bus { points, .. } | Tool::Graphic { draft: crate::sheet_graphics::Draft::Draw { points, .. }, .. }) => !points.is_empty(),
+                Some(_) => true,
+            }
+    }
+
     /// Drop unfinished gestures without altering selection or the document.
     pub(super) fn cancel_gesture(&mut self) {
         if self.board.drc.cancel() {
@@ -1765,6 +1806,7 @@ impl EditorView {
         self.board.tracks.cancel();
         self.board.measure.cancel();
         self.board.dimension.cancel();
+        self.board.editing_property = false;
         self.board.draft = None;
         self.board.reference_drag = None;
         self.board.placement = None;
@@ -1792,6 +1834,9 @@ impl EditorView {
         self.parked_camera.cancel_zoom();
         for panel in &mut self.panels {
             panel.cancel_drag();
+        }
+        if let Some(library) = &mut self.library {
+            library.cancel_resize();
         }
         // A filter, workspace or document change makes the last gesture's hint stale.
         self.schematic.filter_hint = None;
@@ -1831,6 +1876,7 @@ impl EditorView {
             {
                 self.simulation = None;
             }
+            self.board.pour_inspector = Default::default();
             self.sheet = None;
             // Another document's nets never match, and a stale "show only" would hide every airwire.
             self.board.ratsnest_nets = RatsnestNets::default();
