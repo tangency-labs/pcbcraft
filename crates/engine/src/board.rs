@@ -85,6 +85,7 @@ pub mod round_corners;
 pub mod route;
 pub mod route_length;
 pub mod route_quality;
+pub mod routing_proposal;
 pub mod rules;
 pub mod setup;
 #[cfg(test)]

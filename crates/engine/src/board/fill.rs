@@ -31,6 +31,7 @@ pub(super) use cache::CheckerFill;
 pub use cache::FillJob;
 pub(crate) use cache::{Cache, CapturedZoneFill, Observation as FillObservation, SlotStamp};
 use cuts::{Cuts, near};
+pub use inspect::{ZoneMetrics, summarize_fill};
 use templates::{Keepout, Memo, Thermal};
 
 /// Subtract display openings with the same local grouping used by copper fill. Only
@@ -234,7 +235,7 @@ pub(super) fn zone_contacts(fill: &Fill, zone: Uuid, layers: &[Uuid], object: &O
 }
 
 /// Clip without translating a kernel refusal into empty material.
-fn clip(a: &Regions, b: &Regions, operation: Operation) -> Result<Regions, String> {
+pub(super) fn clip(a: &Regions, b: &Regions, operation: Operation) -> Result<Regions, String> {
     a.boolean(b, operation).map_err(|e| e.to_string())
 }
 
@@ -318,12 +319,54 @@ fn obstacles(view: BoardView<'_>, geometry: &BoardGeometry) -> Result<Vec<Obstac
 
 /// Resolve the same closed components and nested cutouts used by DRC and fabrication.
 /// Missing closure or a curved boundary makes fill unavailable; neither zone outlines nor arc chords substitute.
-fn board_region(view: BoardView<'_>) -> Result<Regions, String> {
+pub(super) fn board_region(view: BoardView<'_>) -> Result<Regions, String> {
     let (stock, _) = view.outline_edges().closed_material()?;
     if stock.is_empty() {
         return Err("Zone fill needs a closed Board Outline.".into());
     }
     Ok(stock)
+}
+
+/// Choose a camera target on retained copper, falling back to the authored zone when
+/// unfilled. Mesh centroids are only candidates: check against the analytic region so
+/// chord approximations, holes and rounding cannot put the camera in empty space.
+pub fn pour_center(zone: &Zone, filled: Option<&ZoneFill>) -> Option<Point> {
+    let outline = zone_material(zone).ok()?;
+    let [left, top, right, bottom] = outline.bounds_nm()?;
+    let center = [((left + right) / 2.0).round() as i64, ((top + bottom) / 2.0).round() as i64];
+    let inside = |region: &Regions, point| matches!(region.contains(point), Ok(Some(true)));
+    let islands = filled.map_or(&[][..], |fill| fill.islands.as_slice());
+    let [x_nm, y_nm] = if islands.iter().any(|island| inside(&island.region, center)) {
+        center
+    } else {
+        mesh_center(islands.iter().map(|island| (&island.region, &island.mesh))).or_else(|| {
+            if inside(&outline, center) {
+                return Some(center);
+            }
+            let mesh = outline.display_mesh(5_000).ok()?;
+            mesh_center([(&outline, &mesh)])
+        })?
+    };
+    Some(Point { x_nm, y_nm })
+}
+
+fn mesh_center<'a>(meshes: impl IntoIterator<Item = (&'a Regions, &'a DisplayMesh)>) -> Option<[i64; 2]> {
+    let mut best = None;
+    let mut largest = 0.0;
+    for (region, mesh) in meshes {
+        for triangle in &mesh.triangles {
+            let [[ax, ay], [bx, by], [cx, cy]] = triangle.map(|index| mesh.vertices_nm[index as usize]);
+            let area = ((bx - ax) * (cy - ay) - (cx - ax) * (by - ay)).abs();
+            if area > largest {
+                let point = [((ax + bx + cx) / 3.0).round() as i64, ((ay + by + cy) / 3.0).round() as i64];
+                if matches!(region.contains(point), Ok(Some(true))) {
+                    best = Some(point);
+                    largest = area;
+                }
+            }
+        }
+    }
+    best
 }
 
 /// Keep the simple-polygon fast path for zones with no internal cutouts.
