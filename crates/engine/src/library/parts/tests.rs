@@ -457,10 +457,14 @@ fn banked_bga_project_preserves_identity_and_maps_across_consumers_and_round_tri
         );
     }
 
-    // 5. Supported ERC reports exact registered rules (power/type rules remain unavailable) and tracks no-connects.
+    // 5. Supported ERC reports every registered rule and tracks no-connects. The pin-type rules see the
+    // bidirectional io pins and the power_in supply pin on the cross-sheet VDD_CORE net: one driver, no
+    // input receivers and no conflicting driver pair, so they add no findings.
     let erc = session.execute(crate::erc::RUN, &json!({})).unwrap();
     let erc_rules: Vec<&str> = erc["erc_report"]["rules"].as_array().unwrap().iter().map(|r| r["rule"].as_str().unwrap()).collect();
-    assert_eq!(erc_rules, ["no_connect", "bus", "hierarchy_pairing"]);
+    assert_eq!(erc_rules, ["no_connect", "bus", "hierarchy_pairing", "undriven_input", "multiply_driven"]);
+    assert_eq!(erc["erc_report"]["rules"][3]["total_findings"], 0);
+    assert_eq!(erc["erc_report"]["rules"][4]["total_findings"], 0);
     assert_eq!(erc["erc_report"]["total_findings"], 1020);
     assert_eq!(erc["erc_report"]["rules"][0]["truncated"], true);
     apply(&mut session, crate::no_connect::SET, json!({"target":{"part":component_id,"terminal":s15_p0.number()},"marked":true}));
