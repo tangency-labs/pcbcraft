@@ -11,6 +11,22 @@ use serde_json::json;
 
 const ROWS_PER_PAGE: usize = 8;
 
+/// Availability of the pair editor's chooser index for endpoint labels in the review list.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum ChooserIndex<'a> {
+    Ready(&'a choices::Index),
+    Loading,
+    Failed(&'a str),
+}
+
+/// Outcome of one review frame returned to the hosting pair dialog.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ReviewFrame {
+    pub(super) close: bool,
+    pub(super) busy: bool,
+    pub(super) retry_choices: bool,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct Review {
     custom: bool,
@@ -55,17 +71,17 @@ impl Review {
         self.job.progress()
     }
 
-    /// Return `(close_review, still_busy)`. Build only on explicit input through the bounded
-    /// worker queue, and discard results whenever the originating view or revision changes.
+    /// Build only on explicit input through the bounded worker queue, and discard results
+    /// whenever the originating view or revision changes.
     pub(super) fn show(
         &mut self,
         ctx: &egui::Context,
         session: &Session,
         revision: u64,
         current: bool,
-        index: Option<&choices::Index>,
+        chooser: ChooserIndex<'_>,
         scope: &str,
-    ) -> (bool, bool) {
+    ) -> ReviewFrame {
         if !current {
             self.cancel();
         } else if let Some(done) = self.job.poll()
@@ -93,6 +109,7 @@ impl Review {
         let busy = self.job.busy();
         let mut back = false;
         let mut changed = false;
+        let mut retry_choices = false;
         let target = crate::dialog_target!("differential_pairs");
         let action = catalog::settings_form(ctx, target, "Review pair suggestions", "Build review list", current && !busy, |ui| {
             let back_button = controls::button(ui, "Back to pairs");
@@ -123,7 +140,7 @@ impl Review {
                     && !busy
                     && let Some(report) = &self.report
                 {
-                    show_report(ui, report, &mut self.page, index, scope);
+                    show_report(ui, report, &mut self.page, chooser, scope, &mut retry_choices);
                 }
             });
         });
@@ -134,13 +151,14 @@ impl Review {
         }
         if back || action.close {
             self.cancel();
-            return (true, false);
+            return ReviewFrame { close: true, busy: false, retry_choices: false };
         }
         if current && action.primary && !self.job.busy() {
             self.start(session, revision);
+            retry_choices |= matches!(chooser, ChooserIndex::Failed(_));
             ctx.request_repaint();
         }
-        (false, self.job.busy())
+        ReviewFrame { close: false, busy: self.job.busy(), retry_choices }
     }
 
     /// Admit the same revision-checked catalog query as MCP on the background worker queue.
@@ -166,9 +184,19 @@ impl Review {
 }
 
 /// Page through the whole result without laying out thousands of rows in one frame.
-fn show_report(ui: &mut egui::Ui, report: &PairProposal, page: &mut usize, index: Option<&choices::Index>, scope: &str) {
+fn show_report(ui: &mut egui::Ui, report: &PairProposal, page: &mut usize, chooser: ChooserIndex<'_>, scope: &str, retry_choices: &mut bool) {
     let total = report.pairs.len() + report.skipped.len();
     ui.label(format!("Suggested pairs: {} · Skipped nets: {}", report.pairs.len(), report.skipped.len()));
+    if !report.pairs.is_empty()
+        && let ChooserIndex::Failed(error) = chooser
+    {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(shell::error(format!("Chooser labels unavailable: {error}")));
+            let retry = controls::button(ui, "Retry chooser labels");
+            automation::publish(ui, &retry, format!("{scope}:retry_choices"));
+            *retry_choices |= retry.clicked();
+        });
+    }
     let pages = total.div_ceil(ROWS_PER_PAGE);
     if pages > 1 {
         ui.horizontal_wrapped(|ui| {
@@ -194,13 +222,19 @@ fn show_report(ui: &mut egui::Ui, report: &PairProposal, page: &mut usize, index
                 let summary = format!("{}: {}{p} (+), {}{n} (−)", pair.name, pair.name, pair.name);
                 ui.label(&summary).on_hover_text(&summary);
                 for (role, id) in [("Positive", pair.positive), ("Negative", pair.negative)] {
-                    if let Some(index) = index {
-                        if let Some(label) = index.label(id) {
-                            let text = format!("{role} chooser: {label}");
-                            ui.label(&text).on_hover_text(&text);
+                    match chooser {
+                        ChooserIndex::Ready(index) => {
+                            if let Some(label) = index.label(id) {
+                                let text = format!("{role} chooser: {label}");
+                                ui.label(&text).on_hover_text(&text);
+                            }
                         }
-                    } else {
-                        ui.label(format!("{role} chooser: Preparing chooser label…"));
+                        ChooserIndex::Loading => {
+                            ui.label(format!("{role} chooser: Preparing chooser label…"));
+                        }
+                        ChooserIndex::Failed(_) => {
+                            ui.label(format!("{role} chooser: Unavailable"));
+                        }
                     }
                 }
             } else if let Some(net) = report.skipped.get(row - report.pairs.len()) {

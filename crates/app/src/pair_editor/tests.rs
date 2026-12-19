@@ -914,8 +914,8 @@ fn custom_pair_review_can_go_back_at_minimum_viewport() {
     let mut h = Harness::builder().with_context_setup(pcbcraft_chrome::install).with_size(egui::vec2(640., 400.)).build_ui_state(
         |ui, (session, review, back): &mut (Session, review::Review, bool)| {
             let revision = session.revision();
-            let (done, _) = review.show(ui.ctx(), session, revision, true, None, "differential_pairs:0:review");
-            *back |= done;
+            let frame = review.show(ui.ctx(), session, revision, true, review::ChooserIndex::Loading, "differential_pairs:0:review");
+            *back |= frame.close;
         },
         (session, review::Review::default(), false),
     );
@@ -956,8 +956,8 @@ fn large_pair_review_steps_incrementally_and_cancels_cleanly() {
     let mut h = Harness::builder().with_context_setup(pcbcraft_chrome::install).with_size(egui::vec2(800., 600.)).build_ui_state(
         |ui, (session, review, back): &mut (Session, review::Review, bool)| {
             let revision = session.revision();
-            let (done, _) = review.show(ui.ctx(), session, revision, true, None, "differential_pairs:0:review");
-            *back |= done;
+            let frame = review.show(ui.ctx(), session, revision, true, review::ChooserIndex::Loading, "differential_pairs:0:review");
+            *back |= frame.close;
         },
         (session, review::Review::default(), false),
     );
@@ -977,4 +977,143 @@ fn large_pair_review_steps_incrementally_and_cancels_cleanly() {
     assert!(!h.state().1.busy());
     assert_eq!(h.state().0.revision(), revision);
     assert!(Arc::ptr_eq(&h.state().0.snapshot().unwrap(), &project));
+}
+
+/// Build a board with promoted `CLK_P` and `CLK_N` labels and return their expected chooser labels.
+fn labeled_pair_review_fixture() -> (Harness<'static, PcbApp>, String, String) {
+    let (mut h, _) = fixture().unwrap();
+    let sheet = h.state().session.project().unwrap().sheet_target().id();
+    for (i, name) in [(0, "CLK_P"), (1, "CLK_N")] {
+        let app = h.state_mut();
+        app.run(
+            pcbcraft_engine::net_labels::ADD,
+            &json!({"sheet":sheet,"name":name,"style":"local","x_nm":i*2_540_000,"y_nm":40_640_000,"expected_revision":app.session.revision()}),
+        );
+        assert!(app.message.is_none(), "{:?}", app.message);
+        let id = app.session.project().unwrap().net_labels().last().unwrap().object_id();
+        app.run(nets::PROMOTE, &json!({"sheet":sheet,"anchor":{"net_label":id},"expected_revision":app.session.revision()}));
+        assert!(app.message.is_none(), "{:?}", app.message);
+    }
+    let mut live = PcbApp::default();
+    live.session.open_snapshot(h.state().session.snapshot().unwrap());
+    let result = mcp(&mut live, nets::PROPOSE_PAIRS, json!({})).unwrap();
+    let positive: Uuid = serde_json::from_value(result["pair_proposal"]["pairs"][0]["positive"].clone()).unwrap();
+    let negative: Uuid = serde_json::from_value(result["pair_proposal"]["pairs"][0]["negative"].clone()).unwrap();
+    (h, choice_label("CLK_P", positive), choice_label("CLK_N", negative))
+}
+
+/// Deliver a terminal chooser completion into the open pair editor, dropping any prior index.
+fn inject_chooser_failure(h: &mut Harness<'_, PcbApp>, schedule_failure: Option<jobs::ScheduleFailure>, message: &str) {
+    let Dialog::Pairs(edit) = &mut h.state_mut().dialog else { panic!("expected open pair dialog") };
+    edit.choices.cancel();
+    while edit.choices.poll().is_some() {}
+    edit.index = None;
+    edit.pages = None;
+    edit.query_key = None;
+    edit.retry_choices = false;
+    edit.choice_error = None;
+    edit.finish_choice(jobs::Completion {
+        id: edit.choice_generation,
+        source: (),
+        report: Err(message.into()),
+        schedule_failure,
+        queue_wait_ns: 0,
+        run_ns: 0,
+    });
+}
+
+/// Wait until the open review finishes its proposal job and the pair editor recovers its chooser index.
+fn wait_for_review_and_index(h: &mut Harness<'_, PcbApp>) {
+    for _ in 0..128 {
+        if matches!(
+            &h.state().dialog,
+            Dialog::Pairs(edit) if edit.index.is_some()
+                && !edit.choices.busy()
+                && !edit.retry_choices
+                && edit.review.as_ref().is_some_and(|review| !review.busy())
+        ) {
+            h.run();
+            return;
+        }
+        h.step();
+    }
+    panic!("pair review or chooser index did not recover: {:?}", h.state().dialog);
+}
+
+/// When the initial chooser capture fails for worker capacity, the pair editor retries capture
+/// automatically so the suggestion review resolves real endpoint chooser labels instead of
+/// staying stuck on pending placeholders.
+#[test]
+fn pair_review_recovers_after_retryable_chooser_capacity_failure() {
+    let (mut h, positive_choice, negative_choice) = labeled_pair_review_fixture();
+    let before = bytes(h.state()).unwrap();
+    let revision = h.state().session.revision();
+    click_tab(&mut h, "Analyze");
+    click(&mut h, "Edit net classes, assignments and board defaults.");
+    click(&mut h, "Differential pairs…");
+    inject_chooser_failure(
+        &mut h,
+        Some(jobs::ScheduleFailure::Capacity),
+        "Snapshot worker capacity reached; retry after a running job completes",
+    );
+    assert!(matches!(&h.state().dialog, Dialog::Pairs(edit) if edit.index.is_none() && edit.retry_choices && edit.choice_error.is_none()));
+    click(&mut h, "Review pair suggestions…");
+    click(&mut h, "Build review list");
+    wait_for_review_and_index(&mut h);
+    assert!(h.query_by_label("Positive chooser: Preparing chooser label…").is_none());
+    assert!(h.query_by_label("Negative chooser: Preparing chooser label…").is_none());
+    h.get_by_label(&format!("Positive chooser: {positive_choice}"));
+    h.get_by_label(&format!("Negative chooser: {negative_choice}"));
+    click(&mut h, "Back to pairs");
+    wait_for_choices(&mut h);
+    assert_eq!(bytes(h.state()).unwrap(), before);
+    assert_eq!(h.state().session.revision(), revision);
+}
+
+/// A non-retryable chooser capture failure surfaces an explicit error with a retry action in
+/// both the review and the pair form instead of leaving pending labels indefinitely, and
+/// recovers cleanly on Retry or rebuilding the review.
+#[test]
+fn pair_review_displays_non_retryable_chooser_failure_and_recovers_on_retry_or_rebuild() {
+    const FAILURE: &str = "Snapshot worker stopped before completing";
+    let (mut h, positive_choice, negative_choice) = labeled_pair_review_fixture();
+    open(&mut h);
+    click(&mut h, "Review pair suggestions…");
+    click(&mut h, "Build review list");
+    wait_for_review(&mut h);
+
+    inject_chooser_failure(&mut h, None, FAILURE);
+    h.run();
+    assert!(h.query_by_label("Positive chooser: Preparing chooser label…").is_none());
+    assert!(h.query_by_label("Negative chooser: Preparing chooser label…").is_none());
+    h.get_by_label(&format!("Chooser labels unavailable: {FAILURE}"));
+    h.get_by_label("Positive chooser: Unavailable");
+    h.get_by_label("Negative chooser: Unavailable");
+    click(&mut h, "Retry chooser labels");
+    wait_for_review_and_index(&mut h);
+    assert!(h.query_by_label(&format!("Chooser labels unavailable: {FAILURE}")).is_none());
+    assert!(h.query_by_label("Positive chooser: Unavailable").is_none());
+    h.get_by_label(&format!("Positive chooser: {positive_choice}"));
+    h.get_by_label(&format!("Negative chooser: {negative_choice}"));
+
+    // Rebuilding the review after a failed chooser capture also recovers the index.
+    inject_chooser_failure(&mut h, None, FAILURE);
+    h.run();
+    h.get_by_label(&format!("Chooser labels unavailable: {FAILURE}"));
+    click(&mut h, "Build review list");
+    wait_for_review_and_index(&mut h);
+    assert!(h.query_by_label(&format!("Chooser labels unavailable: {FAILURE}")).is_none());
+    h.get_by_label(&format!("Positive chooser: {positive_choice}"));
+    h.get_by_label(&format!("Negative chooser: {negative_choice}"));
+
+    // Returning to the pair form also shows a non-retryable chooser failure with a retry action.
+    click(&mut h, "Back to pairs");
+    wait_for_choices(&mut h);
+    inject_chooser_failure(&mut h, None, FAILURE);
+    h.run();
+    assert!(h.query_by_label("Preparing pair choices…").is_none());
+    h.get_by_label(&format!("Choices unavailable: {FAILURE}"));
+    click(&mut h, "Retry choices");
+    wait_for_choices(&mut h);
+    assert!(h.query_by_label(&format!("Choices unavailable: {FAILURE}")).is_none());
 }
