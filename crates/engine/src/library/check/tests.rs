@@ -1689,7 +1689,7 @@ fn paste_coverage_and_window_ratio_use_resolved_openings() {
     let window = |x, w, h| json!({"geometry":{"shape":"rectangle","width_nm":w,"height_nm":h,"rotation":0},"offset":{"x_nm":x,"y_nm":0}});
     doc["pads"][0]["pad_stack"] = json!({"mounting_paste_openings":[window(-500_000,800_000,1_625_000),window(500_000,800_000,1_625_000)]});
     assert_eq!(run(&mut fixture, &doc, json!({}))["findings"], json!([])); // 65%
-    doc["pads"][0]["pad_stack"]["mounting_paste_openings"][1] = window(500_000,200_000,200_000);
+    doc["pads"][0]["pad_stack"]["mounting_paste_openings"][1] = window(500_000, 200_000, 200_000);
     let split = run(&mut fixture, &doc, json!({"exposed_pads":{}}));
     assert_eq!(split["exposed_pad_basis"], "explicit");
     assert_eq!(split["findings"].as_array().unwrap().len(), 1);
@@ -1704,7 +1704,10 @@ fn paste_coverage_and_window_ratio_use_resolved_openings() {
     let both = run(&mut fixture, &doc, json!({"exposed_pads":{(id):["EP"]}}));
     assert_eq!(both["counts"]["warning"], 2);
     for invalid in [json!({"exposed_pads":{"missing":["EP"]}}), json!({"stencil_thickness_nm":0}), json!({"coverage_min_ppm":800_000})] {
-        assert!(matches!(fixture.session.execute(CHECK, &json!({"documents":fixture.documents,"paste":invalid})), Err(CommandError::InvalidParams(_))));
+        assert!(matches!(
+            fixture.session.execute(CHECK, &json!({"documents":fixture.documents,"paste":invalid})),
+            Err(CommandError::InvalidParams(_))
+        ));
     }
 }
 
