@@ -391,7 +391,8 @@ impl CliHeadless {
         let target = picture_board(&project, &params)?;
         let board = project.board_view(target).ok_or_else(|| Failure::new(ErrorCode::NotFound, "the addressed board is unavailable"))?;
         let catalog = self.inner.model_catalog();
-        let export = step_export::export(&project, board, Some(&*catalog), options).map_err(|error| Failure::new(ErrorCode::Unavailable, error.to_string()))?;
+        let export = step_export::export(&project, board, Some(&*catalog), options)
+            .map_err(|error| Failure::new(ErrorCode::Unavailable, error.to_string()))?;
         write_new_file(&path, &export.step).map_err(|message| Failure::new(ErrorCode::Unavailable, message))?;
         let mut reply = export.summary();
         reply["path"] = json!(path.display().to_string());
