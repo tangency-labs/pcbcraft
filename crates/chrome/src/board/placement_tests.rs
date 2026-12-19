@@ -57,3 +57,18 @@ fn dimension_label_backing_follows_the_canvas_scheme() {
     canvas_scheme::apply(None);
     assert_eq!(fill, Some(canvas_scheme::light().background.gamma_multiply(0.85)));
 }
+
+/// Over copper in the error colour, the tie's dashes lie on an opaque strip and its label on an opaque chip,
+/// both in the canvas background.
+#[test]
+fn a_decoupling_tie_stays_readable_over_copper() {
+    let shapes = painted(|p| decoupling_tie(p, pos2(50., 200.), pos2(250., 200.), "1 mm", true));
+    let background = canvas_scheme::active().background;
+    assert!(background.is_opaque());
+    let strip =
+        shapes.iter().position(|shape| matches!(shape, Shape::LineSegment { stroke, .. } if stroke.color == background && stroke.width > 1.5));
+    let dash =
+        shapes.iter().position(|shape| matches!(shape, Shape::LineSegment { stroke, .. } if stroke.color == canvas_scheme::active().drc_error));
+    assert!(strip.is_some() && strip < dash, "the strip lies behind the dashes");
+    assert!(shapes.iter().any(|shape| matches!(shape, Shape::Rect(rect) if rect.fill == background)));
+}

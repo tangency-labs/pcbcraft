@@ -400,18 +400,22 @@ pub fn placement_relation(p: &Painter, a: Pos2, b: Pos2) {
 }
 
 /// Join a decoupling capacitor's pad to the pin it serves, with the distance beside the middle.
-/// The line is dashed and takes the error colour when the capacitor is too far away.
+/// The line is dashed and takes the error colour when the capacitor is too far away. A strip in the
+/// canvas background lies behind the dashes and the label has an opaque chip, so both can be read over
+/// copper of the same colour.
 pub fn decoupling_tie(p: &Painter, a: Pos2, b: Pos2, label: &str, too_far: bool) {
     let t = Tokens::plain();
     let scheme = canvas_scheme::active();
     let color = if too_far { scheme.drc_error } else { scheme.text };
     if let Some((start, end)) = clip_span(a, b, p.clip_rect()) {
         let [dash, gap] = RELATION_DASH;
-        p.extend(Shape::dashed_line(&[a + (b - a) * start, a + (b - a) * end], Stroke::new(1.5, color), dash, gap));
+        let ends = [a + (b - a) * start, a + (b - a) * end];
+        p.line_segment(ends, Stroke::new(4.5, scheme.background));
+        p.extend(Shape::dashed_line(&ends, Stroke::new(1.5, color), dash, gap));
     }
     let galley = p.layout_no_wrap(label.to_owned(), FontId::proportional(t.font_small), color);
     let rect = Rect::from_center_size(a + (b - a) / 2. - vec2(0., galley.size().y / 2. + t.space_4), galley.size() + vec2(t.space_8, t.space_4));
-    p.rect_filled(rect, t.radius_sm, scheme.background.gamma_multiply(0.85));
+    p.rect(rect, t.radius_sm, scheme.background, Stroke::new(1., color), egui::StrokeKind::Inside);
     p.galley(rect.center() - galley.size() / 2., galley, color);
 }
 
