@@ -1129,7 +1129,9 @@ fn erc_dialog_and_live_mcp_read_the_same_report() {
     assert_eq!(read, json!({"revision":shown.revision,"status":"current","erc_report":serde_json::to_value(&*shown).unwrap()}));
     assert!(Arc::ptr_eq(&shown, &h.state().session.erc_report().unwrap().0), "reading never reruns");
     let check = &read["erc_report"]["rules"][0]["result"]["no_connect_check"];
-    let titles = read["erc_report"]["rules"].as_array().unwrap().iter().map(|rule| rule["title"].as_str().unwrap()).collect::<Vec<_>>().join(" · ");
+    // The dialog leaves out voltage ratings while no part was compared.
+    let titles = read["erc_report"]["rules"].as_array().unwrap().iter().filter(|rule| rule["rule"] != "voltage_rating");
+    let titles = titles.map(|rule| rule["title"].as_str().unwrap()).collect::<Vec<_>>().join(" · ");
     h.get_by_label(&format!("Revision {} · {titles}", read["revision"]));
     h.get_by_label(&format!("No-connect markers: {} · Findings: {}", check["total_markers"], read["erc_report"]["total_findings"]));
     let findings = check["findings"].as_array().unwrap();
@@ -1235,7 +1237,7 @@ fn erc_dialog_without_a_schematic_view_disables_actions_and_stays_open() {
     assert!(Arc::ptr_eq(&shown, &h.state().session.erc_report().unwrap().0));
 }
 
-/// Tab moves through the finding rows in order, then Run again and Close; Escape closes the
+/// Tab moves through the finding rows in order, then Run again, Voltage ratings and Close; Escape closes the
 /// dialog and keeps the session's report.
 #[test]
 fn erc_dialog_keyboard_focus_moves_through_rows_then_actions() {
@@ -1245,7 +1247,7 @@ fn erc_dialog_keyboard_focus_moves_through_rows_then_actions() {
     h.get_by_label("Show J1 pin 2").focus();
     h.run();
     assert!(h.get_by_label("Show J1 pin 2").is_focused());
-    for next in ["Show J1 pin 3", "Show J1 pin 4", "Show J1 pin 1", "Remove marker", "Run again", "Close"] {
+    for next in ["Show J1 pin 3", "Show J1 pin 4", "Show J1 pin 1", "Remove marker", "Run again", "Voltage ratings…", "Close"] {
         h.key_press(Key::Tab);
         h.run();
         assert!(h.get_by_label(next).is_focused(), "Tab reaches {next}");
@@ -1400,4 +1402,32 @@ fn erc_dialog_lists_hierarchy_pairing_findings_and_navigates() {
     open_erc(&mut h);
     h.get_by_label("No-connect markers: 0 · Findings: 0");
     h.get_by_label("No problems found.");
+}
+
+/// A run whose only finding a waiver accepts says how many findings were waived instead of
+/// claiming that nothing was found.
+#[test]
+fn erc_dialog_counts_waived_findings_instead_of_no_problems() {
+    use pcbcraft_engine::{erc, hierarchy::ADD_LABEL, sheets::CREATE_SHEET};
+    let mut app = PcbApp::default();
+    app.parts.open = false;
+    app.properties_open = false;
+    app.run("project.new", &json!({}));
+    app.run(CREATE_SHEET, &json!({"name": "Sub", "expected_revision": app.session.revision()}));
+    let sub = app.session.project().unwrap().sheets().find(|sheet| sheet.name == "Sub").unwrap().target;
+    app.run(ADD_LABEL, &json!({"sheet": sub.id(), "name": "CLK", "direction": "input", "x_nm": 5_080_000, "y_nm": 2_540_000, "expected_revision": app.session.revision()}));
+    app.run(erc::RUN, &json!({}));
+    let key = app.session.erc_report().unwrap().0.hierarchy_pairing().unwrap().findings[0].key.clone();
+    app.run(
+        erc::waivers::WAIVE,
+        &json!({"finding": {"key": key}, "reason": "Driven by the test fixture", "expected_revision": app.session.revision()}),
+    );
+    assert_eq!(app.message, None);
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    open_erc(&mut h);
+    h.get_by_label("No-connect markers: 0 · Findings: 0");
+    h.get_by_label("Waived: 1 · Stale waivers: 0");
+    assert!(h.query_by_label("No problems found.").is_none(), "an accepted finding is still reported");
+    assert_eq!(h.state().session.erc_report().unwrap().0.waived[0].reason, "Driven by the test fixture");
 }

@@ -226,6 +226,10 @@ enum ParamKind {
     NoConnectTargets,
     LogicalPartTerminal,
     PinFunction,
+    /// The project's whole list of voltage rating rules.
+    RatingRules,
+    /// The identity of one ERC finding.
+    ErcFinding,
     Flag,
     /// A terminal, named label or hierarchical port, excluding junction/geometry anchors.
     NetTarget,
@@ -718,6 +722,8 @@ impl ParamKind {
             Self::LogicalPartTerminal => {
                 json!({"type":"object","properties":{"part":{"type":"string","pattern":"^component-[1-9][0-9]*$"},"terminal":{"type":"string","pattern":"^[A-Za-z0-9+_-]{1,8}$"}},"required":["part","terminal"],"additionalProperties":false})
             }
+            Self::RatingRules => erc::voltage_rating::rules_schema(),
+            Self::ErcFinding => erc::waivers::finding_schema(),
             Self::PinFunction => json!({"type":["string","null"],"minLength":1,"maxLength":pin_functions::MAX_NAME}),
             Self::NoConnectTargets => json!({"type":"array","minItems":1,"maxItems":no_connect::MAX_MARKERS,"items":Self::PartTerminal.schema()}),
             Self::PartTerminal => {
@@ -2169,6 +2175,10 @@ impl ParamKind {
             Self::LogicalPartTerminal if no_connect::Target::parse(value).is_some() => Ok(()),
             Self::LogicalPartTerminal => Err("must be a logical {part, terminal} address"),
             Self::PinFunction if value.is_null() || value.as_str().is_some_and(pin_functions::valid_name) => Ok(()),
+            Self::ErcFinding if erc::waivers::valid_finding(value) => Ok(()),
+            Self::ErcFinding => Err("must be a finding's key, with the sheet of a bus finding"),
+            Self::RatingRules if erc::voltage_rating::valid_rules(value) => Ok(()),
+            Self::RatingRules => Err("must contain rating rules, each with a category, a field and a percentage from 1 to 100"),
             Self::PinFunction => Err("must be a trimmed pin function name or null"),
             Self::ParameterValue if value.is_null() || value.as_str().is_some_and(|v| v.len() <= parameters::MAX_VALUE_LEN) => Ok(()),
             Self::ParameterText if value.as_str().is_some_and(|v| v.len() <= parameters::MAX_TEXT_LEN) => Ok(()),
@@ -2901,6 +2911,56 @@ const CATALOG: &[Command] = &[
                 summary: "Exact alternate name; null restores the primary function",
             },
             Param { name: "dry_run", kind: ParamKind::Flag, required: false, summary: "Report without changing the project or history" },
+        ],
+    },
+    Command {
+        id: erc::voltage_rating::SET,
+        title: "Set Voltage Rating Rules",
+        summary: "Choose, per part category, the field that holds the voltage rating and the percentage of it that may be used. The list replaces the project's earlier rules; an empty list removes them. The electrical rules check compares each part of those categories with the declared working voltages of its nets.",
+        params: &[
+            EXPECTED_REVISION,
+            Param {
+                name: "rules",
+                kind: ParamKind::RatingRules,
+                required: true,
+                summary: "One rule per category: its library and id, the voltage field with the rating, and the usable percentage of the rating, such as 50 for 50 % derating",
+            },
+            Param { name: "dry_run", kind: ParamKind::Flag, required: false, summary: "Report without changing the project or history" },
+        ],
+    },
+    Command {
+        id: erc::voltage_rating::INSPECT,
+        title: "Inspect Voltage Rating Rules",
+        summary: "List the voltage rating rules and every part category used in the project that has a voltage field, with its fields and part count.",
+        params: &[],
+    },
+    Command {
+        id: erc::waivers::WAIVE,
+        title: "Waive ERC Finding",
+        summary: "Accept one finding of the electrical rules check with a reason, in one undo step. It leaves the counts and is listed under waived. It counts again when the circuit behind it changes, and the waiver is then listed under stale_waivers. Waiving a finding again replaces its reason.",
+        params: &[
+            EXPECTED_REVISION,
+            Param {
+                name: "finding",
+                kind: ParamKind::ErcFinding,
+                required: true,
+                summary: "The finding's key from schematic.run_erc. For a bus finding, also the sheet UUID from its sheet field",
+            },
+            Param { name: "reason", kind: ParamKind::Text, required: true, summary: "Why the finding is accepted, 1 to 500 characters on one line" },
+        ],
+    },
+    Command {
+        id: erc::waivers::REMOVE,
+        title: "Remove ERC Waiver",
+        summary: "Remove one waiver in one undo step, so its finding counts again.",
+        params: &[
+            EXPECTED_REVISION,
+            Param {
+                name: "finding",
+                kind: ParamKind::ErcFinding,
+                required: true,
+                summary: "The id of a waived entry, or the finding of a stale waiver, from schematic.run_erc",
+            },
         ],
     },
     Command {
@@ -7895,6 +7955,10 @@ pub struct Project {
     components: Arc<BTreeMap<u64, PartInstance>>,
     /// Part-owned choices kept separately to share the component table across selection edits.
     pin_functions: Arc<pin_functions::Selections>,
+    /// Which category field holds the voltage rating, and how much of it may be used.
+    rating_rules: Arc<erc::voltage_rating::Rules>,
+    /// Accepted ERC findings, in finding order.
+    erc_waivers: Arc<Vec<erc::waivers::Waiver>>,
     /// Derived index of each placed component unit to its symbol ID.
     units: Arc<BTreeMap<(u64, String), u64>>,
     /// Whether labels show the other pages of their signals; none while they do not.
@@ -8771,6 +8835,10 @@ impl Session {
             | library::sources::PREVIEW_LOCAL_FOOTPRINT
             | library::sources::APPLY_LOCAL_FOOTPRINT
             | pin_functions::SET
+            | erc::voltage_rating::SET
+            | erc::voltage_rating::INSPECT
+            | erc::waivers::WAIVE
+            | erc::waivers::REMOVE
             | no_connect::SET
             | no_connect::CHECK
             | erc::RUN
@@ -9102,6 +9170,8 @@ impl Session {
             if !p.net_classes.definitions.is_empty() { inspected["net_classes"] = json!(p.net_classes()); }
             if !p.model_storage.is_default() { inspected["model_storage"] = p.model_storage.inspect(); }
             if let Some(settings) = p.page_reference_settings { inspected["page_references"] = json!(settings); }
+            if !p.rating_rules.is_empty() { inspected["rating_rules"] = json!(p.rating_rules); }
+            if !p.erc_waivers.is_empty() { inspected["erc_waivers"] = json!(p.erc_waivers); }
             if !p.part_groups.groups.is_empty() { inspected["part_groups"] = json!(p.part_groups()); }
             if !p.output_recipes().is_empty() { inspected["output_recipes"] = json!(p.output_recipes()); }
             if !p.simulation_setups.is_empty() { inspected["simulation_setups"] = json!(p.simulation_setups.as_ref()); }
@@ -9610,6 +9680,19 @@ impl Session {
         if matches!(id, parameters::LIST | parameters::RESOLVE) {
             self.validate_project_command(id, params)?;
             return self.parameter_query(id, params);
+        }
+        if id == erc::voltage_rating::INSPECT {
+            self.validate_project_command(id, params)?;
+            return self.rating_rules_query(params);
+        }
+        if id == erc::voltage_rating::SET {
+            self.validate_project_command(id, params)?;
+            let before = self.revision;
+            let report = self.set_rating_rules(params)?;
+            if self.revision != before {
+                self.report_committed(id, params);
+            }
+            return Ok(report);
         }
         if id == pin_functions::SET {
             self.validate_project_command(id, params)?;
@@ -10468,6 +10551,10 @@ impl Session {
                 | netlist::EXPORT_NETLIST
                 | netlist::COMPARE_NETLIST
                 | pin_functions::SET
+                | erc::voltage_rating::SET
+                | erc::voltage_rating::INSPECT
+                | erc::waivers::WAIVE
+                | erc::waivers::REMOVE
                 | no_connect::SET
                 | no_connect::CHECK
                 | erc::RUN
@@ -10624,6 +10711,8 @@ impl Session {
                     sheet_index: 0,
                     components: Arc::default(),
                     pin_functions: Arc::default(),
+                    rating_rules: Arc::default(),
+                    erc_waivers: Arc::default(),
                     units: Arc::default(),
                     page_reference_settings: None,
                     page_references: Arc::default(),
@@ -10670,6 +10759,14 @@ impl Session {
             }
             board::identity::CREATE_BOARD => self.create_board(params)?,
             no_connect::SET => self.set_no_connect(params)?,
+            erc::waivers::WAIVE => self.waive_erc_finding(params)?,
+            erc::waivers::REMOVE => self.remove_erc_waiver(params)?,
+            erc::voltage_rating::SET => {
+                self.set_rating_rules(params)?;
+            }
+            erc::voltage_rating::INSPECT => {
+                self.rating_rules_query(params)?;
+            }
             pin_functions::SET => {
                 self.set_pin_function(params)?;
             }

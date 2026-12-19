@@ -360,6 +360,12 @@ const DISMISS_OPENERS: &[(&str, Opener)] = &[
     ("variants", |h| h.state_mut().open_variants()),
     ("bom", |h| h.state_mut().open_bom()),
     ("no_connect_check", |h| h.state_mut().run_erc()),
+    ("rating_rules", |h| {
+        let app = h.state_mut();
+        if let Some(source) = app.views.active.input(&app.session) {
+            app.begin_rating_rules(source);
+        }
+    }),
     ("sheet", |h| {
         let app = h.state_mut();
         app.begin_sheet_edit(app.views.active.id(), pcbcraft_engine::sheets::CREATE_SHEET, None);
@@ -439,6 +445,12 @@ fn each_opened_dialog_reports_a_unique_dismiss_target_that_closes_it_without_edi
         assert_eq!(named, 1, "{kind}: {handles}");
         let before = document_state(&h);
         click_handle(&mut h, &dismiss);
+        // The rating rules open from the ERC dialog and go back to it.
+        if *kind == "rating_rules" {
+            assert_eq!(inspected_dialog(&h)["kind"], "no_connect_check");
+            h.state_mut().dialog = crate::Dialog::None;
+            h.run();
+        }
         assert!(inspected_dialog(&h).is_null(), "{kind} stayed open: {}", inspected_dialog(&h));
         assert_eq!(document_state(&h), before, "{kind}");
     }

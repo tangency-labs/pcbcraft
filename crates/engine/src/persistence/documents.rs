@@ -85,6 +85,14 @@ pub const PAGE_REFERENCE_PROJECT_FORMAT: &str = "pcbcraft-project/78";
 /// comment on, also after the last one is deleted, because the project then still owns its
 /// `comments` folder. Earlier readers report a newer file instead of dropping the comments.
 pub(crate) const COMMENT_PROJECT_FORMAT: &str = "pcbcraft-project/79";
+/// Project/79 with every one of its records optional, plus the required `rating_rules` list. Written
+/// only while the project has rating rules.
+pub const RATING_PROJECT_FORMAT: &str = "pcbcraft-project/81";
+/// Project/81 with every one of its records optional, rating rules included, plus the required
+/// `erc_waivers` list. Written only while the project has ERC waivers.
+pub const WAIVER_PROJECT_FORMAT: &str = "pcbcraft-project/82";
+/// Formats after project/79. They own the `comments` folder only when their `comments` field is true.
+const COMMENT_FLAG_FORMATS: &[&str] = &[RATING_PROJECT_FORMAT, WAIVER_PROJECT_FORMAT];
 /// Project-relative file owned by an entry point with authored Simulation settings.
 pub const SIMULATION_SETUP_PATH: &str = "simulation.json";
 const SIMULATION_SETUP_FORMAT: &str = "pcbcraft-project-simulation/1";
@@ -435,13 +443,15 @@ pub fn project_owns_variants(entry: &[u8]) -> bool {
                     | ALTERNATES_PROJECT_FORMAT
                     | PAGE_REFERENCE_PROJECT_FORMAT
                     | COMMENT_PROJECT_FORMAT
+                    | RATING_PROJECT_FORMAT
+                    | WAIVER_PROJECT_FORMAT
             ) && header.assembly_variants.is_some())
     })
 }
 
 /// Whether this entry point claims the Simulation setup member of its folder or archive:
-/// `pcbcraft-project/74` always does, and `/75`, `/76`, `/78` and `/79` do when their `simulation_setup`
-/// field is true.
+/// `pcbcraft-project/74` always does, and `/75`, `/76`, `/78`, `/79`, `/81` and `/82` do when their
+/// `simulation_setup` field is true.
 pub fn project_owns_simulation_setup(entry: &[u8]) -> bool {
     #[derive(Deserialize)]
     struct Header {
@@ -453,15 +463,29 @@ pub fn project_owns_simulation_setup(entry: &[u8]) -> bool {
         header.format == SIMULATION_SETUP_PROJECT_FORMAT
             || (matches!(
                 header.format.as_str(),
-                CLASS_THERMAL_PROJECT_FORMAT | ALTERNATES_PROJECT_FORMAT | PAGE_REFERENCE_PROJECT_FORMAT | COMMENT_PROJECT_FORMAT
+                CLASS_THERMAL_PROJECT_FORMAT
+                    | ALTERNATES_PROJECT_FORMAT
+                    | PAGE_REFERENCE_PROJECT_FORMAT
+                    | COMMENT_PROJECT_FORMAT
+                    | RATING_PROJECT_FORMAT
+                    | WAIVER_PROJECT_FORMAT
             ) && header.simulation_setup == Some(true))
     })
 }
 
-/// Whether this entry point owns the top-level `comments` folder, as every `pcbcraft-project/79`
-/// does. In other projects that folder belongs to the user.
+/// Whether this entry point owns the top-level `comments` folder: `pcbcraft-project/79` always
+/// does, and `/81` and `/82` do when their `comments` field is true. In other projects that folder
+/// belongs to the user.
 pub fn project_owns_comments(entry: &[u8]) -> bool {
-    document_format(entry).as_deref() == Some(COMMENT_PROJECT_FORMAT)
+    #[derive(Deserialize)]
+    struct Header {
+        format: String,
+        #[serde(default)]
+        comments: Option<bool>,
+    }
+    serde_json::from_slice::<Header>(entry).is_ok_and(|header| {
+        header.format == COMMENT_PROJECT_FORMAT || (COMMENT_FLAG_FORMATS.contains(&header.format.as_str()) && header.comments == Some(true))
+    })
 }
 
 /// Whether any placed part in the project pins a 3D model record.
@@ -487,11 +511,17 @@ struct EnvelopeNeeds {
     alternates: bool,
     page_references: bool,
     comments: bool,
+    rating_rules: bool,
+    erc_waivers: bool,
 }
 
 /// Select the oldest current envelope that represents all authored data.
 fn project_write_format_for(needs: &EnvelopeNeeds) -> &'static str {
-    if needs.comments {
+    if needs.erc_waivers {
+        WAIVER_PROJECT_FORMAT
+    } else if needs.rating_rules {
+        RATING_PROJECT_FORMAT
+    } else if needs.comments {
         COMMENT_PROJECT_FORMAT
     } else if needs.page_references {
         PAGE_REFERENCE_PROJECT_FORMAT
@@ -539,6 +569,8 @@ fn project_write_format(project: &Project) -> &'static str {
         alternates: project.components.values().any(|part| !part.alternates.is_empty()),
         page_references: project.page_reference_settings.is_some(),
         comments: project.owns_comments,
+        rating_rules: !project.rating_rules.is_empty(),
+        erc_waivers: !project.erc_waivers.is_empty(),
     })
 }
 
@@ -640,9 +672,18 @@ struct ProjectDocument {
     assembly_variants: Option<Vec<Uuid>>,
     #[serde(default, deserialize_with = "present")]
     model_storage: Option<crate::part_instances::model_storage::Stored>,
-    /// Project/78, which requires it, and /79: how page references are shown.
+    /// Project/78, which requires it, and later: how page references are shown.
     #[serde(default, deserialize_with = "present")]
     page_references: Option<crate::page_references::Settings>,
+    /// After project/79 only: true when the project owns its `comments` folder, otherwise omitted.
+    #[serde(default, deserialize_with = "present")]
+    comments: Option<bool>,
+    /// Project/81, which requires it, and later: the voltage rating rules.
+    #[serde(default, deserialize_with = "present")]
+    rating_rules: Option<crate::erc::voltage_rating::Rules>,
+    /// Project/82 only, which requires it: accepted ERC findings.
+    #[serde(default, deserialize_with = "present")]
+    erc_waivers: Option<Vec<crate::erc::waivers::Waiver>>,
     /// Project/75 and later: true when the Simulation setup document exists, otherwise omitted.
     #[serde(default, deserialize_with = "present")]
     simulation_setup: Option<bool>,
@@ -747,7 +788,9 @@ impl ProjectDocument {
             | CLASS_THERMAL_PROJECT_FORMAT
             | ALTERNATES_PROJECT_FORMAT
             | PAGE_REFERENCE_PROJECT_FORMAT
-            | COMMENT_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
+            | COMMENT_PROJECT_FORMAT
+            | RATING_PROJECT_FORMAT
+            | WAIVER_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
             OUTPUT_RECIPE_PROJECT_FORMAT => ASSEMBLY_PROFILE_PROJECT_FORMAT,
             RECIPE_LOCK_PROJECT_FORMAT => DESIGNATOR_LOCK_PROJECT_FORMAT,
             RECIPE_PIN_FUNCTION_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
@@ -1023,13 +1066,14 @@ pub fn is_document_path(path: &str) -> bool {
     }
 }
 
-/// Read the project's comment documents. Only the comment header owns them; another header with
-/// one is refused rather than opened without it. A board layout stored below `comments` is not one.
+/// Read the project's comment documents. `owned` says whether the entry point owns them; one in
+/// another project is refused rather than opened without it. A board layout stored below
+/// `comments` is not one.
 fn decode_comments(documents: &Documents, owned: bool) -> Result<crate::review_comments::Comments, String> {
     let mut comments = crate::review_comments::Comments::new();
     for (path, bytes) in documents.iter().filter(|(path, _)| path.strip_prefix("comments/").is_some_and(|name| !name.contains('/'))) {
         if !owned {
-            return Err(format!("{path}: review comments require {COMMENT_PROJECT_FORMAT}."));
+            return Err(format!("{path}: review comments require {COMMENT_PROJECT_FORMAT}, or the comments field in a later format."));
         }
         refuse_newer_tag(path, bytes, crate::review_comments::FORMAT)?;
         let comment = crate::review_comments::Comment::decode(bytes).map_err(|error| format!("{path}: {error}"))?;
@@ -1076,6 +1120,9 @@ fn decode_comments(documents: &Documents, owned: bool) -> Result<crate::review_c
 /// reads each `comments/<id>.json` as one review comment. A header without any comment document is
 /// accepted as a project without comments. It is also written after the last comment is deleted,
 /// so a comment that another branch adds is still read after a merge.
+/// Project/81 accepts every project/79 record, each optional, and requires `rating_rules`. Project/82
+/// makes that optional too and requires `erc_waivers`. Both own the comment documents only when their
+/// `comments` field is true; false is refused, and so is the field in project/79 and earlier.
 /// Board format 24 requires explicit via intent and accepts optional extended stack fields
 /// and assembly profile adoptions. Earlier headers refuse via intent.
 /// Board format 25 requires a thermal/insulation material report and accepts assigned vias,
@@ -1117,30 +1164,79 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     // with thermal settings; its `simulation_setup` field says whether the setup document exists.
     // Project/76 accepts every project/75 record, class thermal settings optional too, and requires
     // a component with alternate parts. Project/78 makes those optional as well and requires
-    // `page_references`. Project/79 makes that optional too, and owns the review comments.
+    // `page_references`. Project/79 makes that optional too and owns the review comments. Project/81
+    // takes every one of those records as optional, its `comments` field says whether it owns the
+    // review comments, and it requires `rating_rules`.
+    // Project/82 does the same with the rating rules optional too, and requires `erc_waivers`.
+    let waiver_format = project.format == WAIVER_PROJECT_FORMAT;
+    let erc_waivers = match (waiver_format, project.erc_waivers.take()) {
+        (true, Some(waivers)) if !waivers.is_empty() => {
+            crate::erc::waivers::validate(&waivers).map_err(|error| format!("{ENTRY_POINT}: {error}."))?;
+            waivers
+        }
+        (true, Some(_)) => return Err(format!("{ENTRY_POINT}: erc_waivers must hold at least one waiver.")),
+        (false, None) => Vec::new(),
+        (required, _) => check_project_field(&project.format, "erc_waivers", required, !required).map(|()| Vec::new())?,
+    };
+    let rating_format = waiver_format || project.format == RATING_PROJECT_FORMAT;
+    let rating_rules = match (rating_format, project.rating_rules.take()) {
+        (true, None) if waiver_format => Default::default(),
+        (true, Some(rules)) if !rules.is_empty() => {
+            rules.validate().map_err(|error| format!("{ENTRY_POINT}: {error}."))?;
+            rules
+        }
+        (true, Some(_)) => return Err(format!("{ENTRY_POINT}: rating_rules must hold at least one rule.")),
+        (false, None) => crate::erc::voltage_rating::Rules::default(),
+        (required, _) => check_project_field(&project.format, "rating_rules", required, !required).map(|()| Default::default())?,
+    };
     let comment_format = project.format == COMMENT_PROJECT_FORMAT;
+    let owns_comments = match (project.format.as_str(), project.comments) {
+        (COMMENT_PROJECT_FORMAT, None) => true,
+        (format, Some(true)) if COMMENT_FLAG_FORMATS.contains(&format) => true,
+        (format, Some(false)) if COMMENT_FLAG_FORMATS.contains(&format) => {
+            return Err(format!("{ENTRY_POINT}: comments is true or omitted."));
+        }
+        (format, Some(_)) => return Err(format!("{ENTRY_POINT}: comments not allowed in {format}.")),
+        (_, None) => false,
+    };
     let page_reference_format = project.format == PAGE_REFERENCE_PROJECT_FORMAT;
-    let page_references = match (page_reference_format || comment_format, project.page_references.take()) {
+    // The formats that accept every earlier record, each of them optional.
+    let open_format = page_reference_format || comment_format || rating_format;
+    let page_references = match (open_format, project.page_references.take()) {
         (true, Some(settings)) => Some(settings.validate().map_err(|error| format!("{ENTRY_POINT}: {error}."))?),
         (false, None) => None,
-        (true, None) if comment_format => None,
+        (true, None) if !page_reference_format => None,
         (required, _) => check_project_field(&project.format, "page_references", required, !required).map(|()| None)?,
     };
     let class_thermal_format = project.format == CLASS_THERMAL_PROJECT_FORMAT;
     let alternates_format = project.format == ALTERNATES_PROJECT_FORMAT;
-    // The formats that accept every earlier record, each of them optional.
-    let open_format = page_reference_format || comment_format;
     let variable_format = open_format || alternates_format || class_thermal_format || project.format == VARIABLE_NET_PROJECT_FORMAT;
     let setup_format = match (project.format.as_str(), project.simulation_setup) {
         (SIMULATION_SETUP_PROJECT_FORMAT, None)
-        | (CLASS_THERMAL_PROJECT_FORMAT | ALTERNATES_PROJECT_FORMAT | PAGE_REFERENCE_PROJECT_FORMAT | COMMENT_PROJECT_FORMAT, Some(true)) => true,
-        (CLASS_THERMAL_PROJECT_FORMAT | ALTERNATES_PROJECT_FORMAT | PAGE_REFERENCE_PROJECT_FORMAT | COMMENT_PROJECT_FORMAT, Some(false)) => {
+        | (
+            CLASS_THERMAL_PROJECT_FORMAT
+            | ALTERNATES_PROJECT_FORMAT
+            | PAGE_REFERENCE_PROJECT_FORMAT
+            | COMMENT_PROJECT_FORMAT
+            | RATING_PROJECT_FORMAT
+            | WAIVER_PROJECT_FORMAT,
+            Some(true),
+        ) => true,
+        (
+            CLASS_THERMAL_PROJECT_FORMAT
+            | ALTERNATES_PROJECT_FORMAT
+            | PAGE_REFERENCE_PROJECT_FORMAT
+            | COMMENT_PROJECT_FORMAT
+            | RATING_PROJECT_FORMAT
+            | WAIVER_PROJECT_FORMAT,
+            Some(false),
+        ) => {
             return Err(format!("{ENTRY_POINT}: simulation_setup is true or omitted."));
         }
         (format, Some(_)) => return Err(format!("{ENTRY_POINT}: simulation_setup not allowed in {format}.")),
         (_, None) => false,
     };
-    let review_comments = decode_comments(documents, comment_format)?;
+    let review_comments = decode_comments(documents, owns_comments)?;
     // Checked first, so an earlier header names the alternates rather than a later rule.
     match (alternates_format, project.components.iter().any(|part| part.alternates.is_some())) {
         (false, true) if !open_format => return Err(format!("{ENTRY_POINT}: Alternate parts require {ALTERNATES_PROJECT_FORMAT}.")),
@@ -1161,7 +1257,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         }
         (true, false) | (false, true) => {
             return Err(format!(
-                "{SIMULATION_SETUP_PATH} and {SIMULATION_SETUP_PROJECT_FORMAT}, or simulation_setup in {CLASS_THERMAL_PROJECT_FORMAT}, {PAGE_REFERENCE_PROJECT_FORMAT} or {COMMENT_PROJECT_FORMAT}, require each other."
+                "{SIMULATION_SETUP_PATH} and {SIMULATION_SETUP_PROJECT_FORMAT}, or simulation_setup in {CLASS_THERMAL_PROJECT_FORMAT}, {PAGE_REFERENCE_PROJECT_FORMAT}, {COMMENT_PROJECT_FORMAT}, {RATING_PROJECT_FORMAT} or {WAIVER_PROJECT_FORMAT}, require each other."
             ));
         }
         (false, false) => Default::default(),
@@ -1860,6 +1956,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         pin_functions: Arc::default(),
         units: Arc::default(),
         page_reference_settings: None,
+        rating_rules: Arc::default(),
+        erc_waivers: Arc::default(),
         page_references: Arc::default(),
         schematic_packages: Arc::default(),
         board: Arc::default(),
@@ -2983,8 +3081,10 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     project_data.lifecycle = Arc::new(lifecycle);
     project_data.simulation_setups = Arc::new(simulation_setups);
     project_data.review_comments = Arc::new(review_comments);
-    project_data.owns_comments = comment_format;
+    project_data.owns_comments = owns_comments;
     project_data.page_reference_settings = page_references;
+    project_data.rating_rules = Arc::new(rating_rules);
+    project_data.erc_waivers = Arc::new(erc_waivers);
     project_data.layout = storage_layout;
     project_data.prefer_compact_part_groups = compact_part_groups;
     let wires_by_id: BTreeMap<u64, &Wire> = if layouts.iter().any(|(_, _, _, _, generated, _)| !generated.is_empty()) {
@@ -3332,6 +3432,17 @@ fn parse<T: serde::de::DeserializeOwned>(documents: &Documents, path: &str) -> R
     serde_json::from_slice(bytes).map_err(|error| format!("{path}: {error}"))
 }
 
+/// Write a list of project records with one record per line, so a changed record changes one line.
+fn write_records(out: &mut Vec<u8>, name: &str, records: &[impl Serialize]) -> Result<(), String> {
+    writeln!(out, "  \"{name}\": [").map_err(|error| error.to_string())?;
+    for (index, record) in records.iter().enumerate() {
+        let comma = if index + 1 == records.len() { "" } else { "," };
+        writeln!(out, "    {}{comma}", json(record)?).map_err(|error| error.to_string())?;
+    }
+    out.extend_from_slice(b"  ],\n");
+    Ok(())
+}
+
 /// A project document whose format tag names the release that wrote it.
 trait Versioned {
     /// The newest format of this document's family that this build reads.
@@ -3341,7 +3452,7 @@ trait Versioned {
 }
 
 impl Versioned for ProjectDocument {
-    const NEWEST: &'static str = COMMENT_PROJECT_FORMAT;
+    const NEWEST: &'static str = WAIVER_PROJECT_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -3972,6 +4083,8 @@ impl DocumentsEncoder {
                         alternates: self.header.has_alternates,
                         page_references: p.page_reference_settings.is_some(),
                         comments: p.owns_comments,
+                        rating_rules: !p.rating_rules.is_empty(),
+                        erc_waivers: !p.erc_waivers.is_empty(),
                     });
                     for (id, bytes) in crate::review_comments::encoded(p.review_comments())? {
                         self.documents.insert(comment_path(id), bytes);
@@ -4051,8 +4164,23 @@ impl DocumentsEncoder {
                     if let Some(settings) = p.page_reference_settings {
                         writeln!(self.bytes, "  \"page_references\": {},", json(&settings)?).map_err(|e| e.to_string())?;
                     }
-                    // /75, /76, /78 and /79 own the setup document only through this flag; /74 owns it implicitly.
-                    if (p.net_classes.has_thermal() || self.header.has_alternates || p.page_reference_settings.is_some() || p.owns_comments)
+                    // /81 and /82 own the `comments` folder only through this flag; /79 owns it implicitly.
+                    if p.owns_comments && (!p.rating_rules.is_empty() || !p.erc_waivers.is_empty()) {
+                        self.bytes.extend_from_slice(b"  \"comments\": true,\n");
+                    }
+                    if !p.rating_rules.is_empty() {
+                        write_records(&mut self.bytes, "rating_rules", &p.rating_rules)?;
+                    }
+                    if !p.erc_waivers.is_empty() {
+                        write_records(&mut self.bytes, "erc_waivers", &p.erc_waivers)?;
+                    }
+                    // /75, /76, /78, /79, /81 and /82 own the setup document only through this flag; /74 owns it implicitly.
+                    if (p.net_classes.has_thermal()
+                        || self.header.has_alternates
+                        || p.page_reference_settings.is_some()
+                        || p.owns_comments
+                        || !p.rating_rules.is_empty()
+                        || !p.erc_waivers.is_empty())
                         && !p.simulation_setups.is_empty()
                     {
                         self.bytes.extend_from_slice(b"  \"simulation_setup\": true,\n");
