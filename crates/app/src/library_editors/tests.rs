@@ -4093,6 +4093,76 @@ fn edit_symbol_in_project_applies_to_every_selected_instance() {
     assert!(app.session.project().unwrap().symbols().iter().all(|s| s.definition.library == "basic-components"));
 }
 
+/// Right-clicking a placed symbol (even from a read-only library) offers "Edit Symbol in This
+/// Project…". Selecting symbols that share one definition keeps it enabled, while mixed symbol
+/// definitions disable it. Closing the forked draft without applying cancels cleanly with no
+/// project edit.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn schematic_context_menu_offers_edit_symbol_in_project_and_cancel_leaves_project_unchanged() {
+    let (mut app, _ctx, symbols) = two_shared_symbols(false);
+    app.run(pcbcraft_engine::PLACE_SYMBOL, &json!({"definition":"capacitor","x_nm":40_000_000,"y_nm":0,"expected_revision":app.session.revision()}));
+    let capacitor = app.session.project().unwrap().symbols().last().unwrap().id();
+    let before = app.session.snapshot().unwrap();
+    let rev_before = app.session.revision();
+    app.automation.observing = true;
+    let mut h = Harness::builder().with_size(egui::vec2(1600.0, 900.0)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    let at = |h: &Harness<'_, PcbApp>, id: &str| {
+        let view = &h.state().views.active;
+        let project = view.snapshot(&h.state().session).unwrap();
+        view.camera.screen(project.symbol(id).unwrap().position, h.get_by_label("Schematic canvas").rect())
+    };
+    let right_click = |h: &mut Harness<'_, PcbApp>, pos: egui::Pos2| {
+        h.hover_at(pos);
+        h.run();
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, modifiers: egui::Modifiers::NONE });
+            h.run();
+        }
+    };
+    let menu_enabled = |h: &mut Harness<'_, PcbApp>, suffix: &str| -> Option<bool> {
+        let ctx = h.ctx.clone();
+        let handles = h.state_mut().automation_command(&ctx, "ui.handles", &json!({"window":0})).unwrap();
+        let found = handles["handles"].as_array().unwrap().iter().find(|item| item["name"].as_str().unwrap().ends_with(suffix))?;
+        found["enabled"].as_bool()
+    };
+
+    // Mixed definitions disable "Edit Symbol in This Project…".
+    h.state_mut().select(pcbcraft_engine::selection::Selection {
+        symbols: [symbols[0].0.clone(), capacitor].into(),
+        ..pcbcraft_engine::selection::Selection::default()
+    });
+    h.run();
+    let pos0 = at(&h, &symbols[0].0);
+    right_click(&mut h, pos0);
+    assert_eq!(menu_enabled(&mut h, ":Edit Symbol in This Project…"), Some(false));
+    h.key_press(egui::Key::Escape);
+    h.run();
+
+    // Two symbols sharing one read-only built-in definition enable the row and target both.
+    h.state_mut().select(pcbcraft_engine::selection::Selection {
+        symbols: [symbols[0].0.clone(), symbols[1].0.clone()].into(),
+        ..pcbcraft_engine::selection::Selection::default()
+    });
+    h.run();
+    right_click(&mut h, pos0);
+    assert_eq!(menu_enabled(&mut h, ":Edit Library Symbol…"), Some(false));
+    assert_eq!(menu_enabled(&mut h, ":Edit Symbol in This Project…"), Some(true));
+    crate::tests::click(&mut h, "Edit Symbol in This Project…");
+    h.run();
+    let doc_id = h.state().library_editors.active.unwrap();
+    let target = h.state().library_editors.documents[&doc_id].local_target.clone().unwrap();
+    assert_eq!(target.instances, vec![symbols[0].1.clone(), symbols[1].1.clone()]);
+
+    // Cancelling by closing the draft without applying leaves the project untouched.
+    let ctx = h.ctx.clone();
+    h.state_mut().run_window_command(&ctx, "app.library_close", &json!({"document":doc_id,"discard":true})).unwrap();
+    assert!(h.state().library_editors.documents.is_empty());
+    assert_eq!(h.state().session.revision(), rev_before);
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+}
+
 /// A live project edit can replace a symbol without changing its unit or terminal IDs.
 /// An earlier editor fork must not overwrite that replacement or claim to originate from it.
 #[cfg(not(target_arch = "wasm32"))]

@@ -2169,7 +2169,7 @@ symbols are identified by their IDs and revisions; paths locate those identities
 
 Symbols placed from a registered native source also retain an optional
 `provenance` object with `library_name` and `license`. Project-only variants
-write `pcbcraft-symbol/10` and require `provenance.origin`, an object with
+write `pcbcraft-symbol/12` and require `provenance.origin`, an object with
 `library`, `id` and `revision` naming the exact fork base. Older symbol formats
 do not accept the origin field. The record contains portable attribution, not a
 personal registration ID or machine path. A new placement refuses different content under an already pinned
