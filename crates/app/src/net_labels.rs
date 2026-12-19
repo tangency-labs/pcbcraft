@@ -658,6 +658,8 @@ impl PcbApp {
         if net_rules {
             self.begin_net_rules();
         }
+        self.views.active.schematic.properties.changed_inspector =
+            (edit.read().as_ref() != Ok(&current.label)).then(|| (edit.source, self.views.active.schematic.selection.clone()));
         self.views.active.schematic.properties.net_draft = Some(edit);
         self.views.active.schematic.properties.rect = rect;
         Some(rect)

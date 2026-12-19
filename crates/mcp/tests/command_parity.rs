@@ -813,6 +813,7 @@ fn board_cases(coverage: &mut Coverage) {
                     "width_nm": 300_000,
                 }),
             ),
+            ("pcb.board_statistics", Payload("statistics"), json!({"board":board,"format":"csv"})),
         ],
     );
     let layers = state["project"]["boards"][0]["layers"].as_array().unwrap();
