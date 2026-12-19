@@ -6480,6 +6480,12 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 kind: ParamKind::PreviousRoute,
             },
             Param {
+                name: "trace",
+                required: false,
+                summary: "Trace mode: recorded pointer samples between from and to, followed in 45° legs with mitred corners within one track width, walking round copper they cross. Walkaround mode and the diagonal posture only; not with previous",
+                kind: ParamKind::PreviousRoute,
+            },
+            Param {
                 name: "budget",
                 required: false,
                 summary: "Maximum planning probes (4,096 by default for walkaround, 65,536 for shove and shove_vias)",
