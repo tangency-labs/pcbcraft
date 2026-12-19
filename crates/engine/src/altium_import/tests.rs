@@ -340,3 +340,48 @@ fn preserves_source_reference_prefix_for_annotation_and_avoids_collisions() -> R
     );
     Ok(())
 }
+
+#[test]
+fn refuses_variable_syntax_in_net_labels_and_keeps_other_names_literal() -> Result<(), Box<dyn std::error::Error>> {
+    let base = "\
+|HEADER=Literal net label test
+|RECORD=1|PARTCOUNT=2|CURRENTPARTID=1|DISPLAYMODECOUNT=1|LOCATION.X=0|LOCATION.Y=0
+|RECORD=34|OWNERINDEX=0|TEXT=R1
+|RECORD=2|OWNERINDEX=0|OWNERPARTID=1|DESIGNATOR=1|LOCATION.X=0|LOCATION.Y=0|PINLENGTH=5|PINCONGLOMERATE=0|ELECTRICAL=4
+";
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"name": "Keep this project"}))?;
+    let saved = snapshot(&session)?;
+    let revision = session.revision();
+
+    for (record, label, project_name) in [
+        (25, "${PROJECTNAME}", "Demo"),
+        (25, "${PROJECTNAME}", "${PROJECTNAME}"),
+        (25, "${CUSTOM}", "Demo"),
+        (25, "NET_${PROJECTNAME}", "Demo"),
+        (25, "A@@B${unclosed", "Demo"),
+        (17, "${PROJECTNAME}", "Demo"),
+    ] {
+        let sheet = format!("{base}|RECORD={record}|LOCATION.X=5|LOCATION.Y=0|TEXT={label}\n");
+        let error = import(&sheet, project_name).unwrap_err();
+        assert!(matches!(error, CommandError::InvalidParams(_)), "label={label}: {error}");
+        assert!(error.to_string().contains("cannot be kept literal in the native format"), "label={label}: {error}");
+        assert!(!error.to_string().contains("differs in the native project"), "expected pre-scratch refusal for {label}: {error}");
+
+        let session_err = session.execute(IMPORT, &json!({"name": project_name, "text": sheet})).unwrap_err();
+        assert!(session_err.to_string().contains("cannot be kept literal in the native format"), "{session_err}");
+        assert_eq!(session.revision(), revision);
+        assert!(Arc::ptr_eq(&saved, &snapshot(&session)?));
+    }
+
+    for label in ["SIG", "$SIG", "@project.Name", "~{RESET}"] {
+        let sheet = format!("{base}|RECORD=25|LOCATION.X=5|LOCATION.Y=0|TEXT={label}\n");
+        let imported = import(&sheet, "Demo")?;
+        let connectivity = imported.project.connectivity();
+        assert_eq!(connectivity.nets.len(), 1);
+        assert!(connectivity.net_names(0).iter().any(|name| name == label), "label={label}");
+        let renamed = imported.project.renamed("Renamed")?;
+        assert!(renamed.connectivity().net_names(0).iter().any(|name| name == label), "renamed label={label}");
+    }
+    Ok(())
+}

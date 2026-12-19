@@ -74,6 +74,12 @@ pub fn import(text: &str, name: &str) -> Result<Imported, CommandError> {
         NetReadError::Sheet { reason, .. } if reason.ends_with("limit exceeded") => CommandError::CapExceeded(error.to_string()),
         _ => refusal(error),
     })?;
+    // Native net labels interpret `${...}` as text-variable syntax with no literal escape.
+    for label in sheet.labels.values() {
+        if label.contains("${") {
+            return Err(refusal(format!("net label {label:?} contains '${{' and cannot be kept literal in the native format")));
+        }
+    }
     let mut report = Report::default();
     for (&what, &count) in &sheet.omissions {
         report.add(what, count);
