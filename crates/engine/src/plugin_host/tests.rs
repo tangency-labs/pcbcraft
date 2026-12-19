@@ -183,13 +183,16 @@ fn two_edits_are_one_history_entry_and_one_recovery_snapshot() {
     let before = Before::capture(&live);
     let mut host = host(&live);
     host.begin_transaction().unwrap();
-    host.run_command(PLACE_SYMBOL, &resistor(before.revision)).unwrap();
-    rename(&mut host);
+    let first = host.run_command(PLACE_SYMBOL, &resistor(before.revision)).unwrap();
+    let second = host.run_command("project.rename", &json!({"name":"Guest"})).unwrap();
+    let observed = second["revision"].as_u64().unwrap();
+    assert!(observed > first["revision"].as_u64().unwrap());
     before.unchanged(&live);
     assert!(recovery.0.lock().unwrap().is_empty());
     host.commit_transaction().unwrap();
     assert!(host.commit_transaction().is_err());
     let mut session = live.lock().unwrap();
+    assert_eq!(session.revision(), observed);
     let adopted = session.snapshot().unwrap();
     assert_eq!(adopted.name, "Guest");
     assert_eq!(adopted.symbols().len(), 1);
@@ -216,6 +219,36 @@ fn two_edits_are_one_history_entry_and_one_recovery_snapshot() {
     session.execute("edit.redo", &json!({})).unwrap();
     assert_same_content(&adopted, &session.snapshot().unwrap());
     assert_eq!((session.undo.len(), session.redo.len()), (1, 0));
+}
+
+#[test]
+fn committed_revision_stays_at_or_above_observed_scratch_revisions() {
+    let live = open();
+    let mut host = host(&live);
+
+    // One-edit path keeps live.revision() + 1.
+    let single_base = live.lock().unwrap().revision();
+    host.begin_transaction().unwrap();
+    let single = host.run_command("project.rename", &json!({"name":"Once"})).unwrap();
+    assert_eq!(single["revision"].as_u64(), Some(single_base + 1));
+    host.commit_transaction().unwrap();
+    assert_eq!(live.lock().unwrap().revision(), single_base + 1);
+
+    // Multi-edit run without object ID allocation still advances to the highest observed revision.
+    let multi_base = live.lock().unwrap().revision();
+    host.begin_transaction().unwrap();
+    let first = host.run_command("project.rename", &json!({"name":"First"})).unwrap()["revision"].as_u64().unwrap();
+    let second = host.run_command("project.rename", &json!({"name":"Second"})).unwrap()["revision"].as_u64().unwrap();
+    assert_eq!(first, multi_base + 1);
+    assert_eq!(second, multi_base + 2);
+    assert_eq!(host.transaction.as_ref().unwrap().scratch.snapshot().unwrap().highest_id(), 0);
+    host.commit_transaction().unwrap();
+    assert_eq!(live.lock().unwrap().revision(), second);
+
+    // A subsequent live edit gets a fresh revision strictly above every revision the plugin saw.
+    let after = live.lock().unwrap().execute("project.rename", &json!({"name":"After"})).unwrap()["revision"].as_u64().unwrap();
+    assert_eq!(after, second + 1);
+    assert!(after > first && after > second);
 }
 
 #[test]
