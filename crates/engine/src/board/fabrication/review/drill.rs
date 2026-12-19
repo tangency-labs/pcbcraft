@@ -1,9 +1,11 @@
 use super::{CoordinateFrame, Layer, LayerRole, Mark, Tool, add, decimal, xy};
+use crate::board::finished_hole::{FinishedHole, Tolerance};
 use std::collections::BTreeMap;
 
 /// Read the writer's absolute metric Excellon drill hits and tool declarations.
 /// Require one TYPE declaration and agreement with any XNC file function.
-/// Legacy files lack XNC attributes. Motion modes for routing or slots are unsupported.
+/// Read the tolerance and press-fit attributes of the tools they precede.
+/// Accept the writer’s bounded linear slot cycle and legacy files without XNC attributes.
 pub(super) fn read(text: &str, budget: &mut usize) -> Result<(Layer, CoordinateFrame), String> {
     let mut lines = text.lines();
     if lines.next() != Some("M48") {
@@ -13,6 +15,7 @@ pub(super) fn read(text: &str, budget: &mut usize) -> Result<(Layer, CoordinateF
     let mut frame = None;
     let mut function = None;
     let mut tools = BTreeMap::<u32, Tool>::new();
+    let mut finished = FinishedHole::default();
     loop {
         let record = lines.next().ok_or("Incomplete Excellon header")?;
         if let Some(value) = record.strip_prefix("; #@! TF.SameCoordinates,") {
@@ -27,6 +30,19 @@ pub(super) fn read(text: &str, budget: &mut usize) -> Result<(Layer, CoordinateF
             }
             continue;
         }
+        if let Some(value) = record.strip_prefix("; #@! TA.DrillTolerance,") {
+            let (plus, minus) = value.split_once(',').ok_or("Invalid drill tolerance")?;
+            finished.tolerance = Some(Tolerance { plus_nm: decimal(plus)?, minus_nm: decimal(minus)? });
+            continue;
+        }
+        if let Some(value) = record.strip_prefix("; #@! TA.AperFunction,") {
+            finished.press_fit = value == "ComponentDrill,PressFit";
+            continue;
+        }
+        if record == "; #@! TD" {
+            finished = FinishedHole::default();
+            continue;
+        }
         match record {
             "%" => break,
             "FMAT,2" => format = true,
@@ -39,7 +55,12 @@ pub(super) fn read(text: &str, budget: &mut usize) -> Result<(Layer, CoordinateF
                 let (number, diameter) = c.strip_prefix('T').and_then(|s| s.split_once('C')).ok_or("Unsupported Excellon header record")?;
                 let number = number.parse::<u32>().map_err(|_| "Invalid drill tool number")?;
                 let diameter_nm = decimal(diameter)?;
-                if number == 0 || diameter_nm <= 0 || tools.len() >= 65_536 || tools.insert(number, Tool { number, diameter_nm, hits: 0 }).is_some() {
+                let finished_hole = (finished != FinishedHole::default()).then_some(finished);
+                if number == 0
+                    || diameter_nm <= 0
+                    || tools.len() >= 65_536
+                    || tools.insert(number, Tool { number, diameter_nm, finished_hole, hits: 0 }).is_some()
+                {
                     return Err("Invalid or duplicate drill tool".into());
                 }
             }
@@ -66,20 +87,32 @@ pub(super) fn read(text: &str, budget: &mut usize) -> Result<(Layer, CoordinateF
             }
             active = Some(number);
         } else {
-            let center = xy(record, decimal)?;
             let tool = active.and_then(|id| tools.get_mut(&id)).ok_or("No active drill tool")?;
-            add(&mut marks, Mark::Stroke { ends: [center; 2], diameter_nm: tool.diameter_nm }, budget)?;
+            let ends = if let Some(start) = record.strip_prefix("G00") {
+                let start = xy(start, decimal)?;
+                if lines.next() != Some("M15") {
+                    return Err("Expected tool down for a linear slot".into());
+                }
+                let end = xy(lines.next().and_then(|line| line.strip_prefix("G01")).ok_or("Missing linear slot endpoint")?, decimal)?;
+                if start == end || lines.next() != Some("M16") || lines.next() != Some("G05") {
+                    return Err("Invalid linear slot or missing return to drill mode".into());
+                }
+                [start, end]
+            } else {
+                [xy(record, decimal)?; 2]
+            };
+            add(&mut marks, Mark::Stroke { ends, diameter_nm: tool.diameter_nm }, budget)?;
             tool.hits += 1;
         }
     }
     if lines.any(|line| !line.trim().is_empty()) {
         return Err("Unexpected records after Excellon end".into());
     }
-    let layer = Layer { name: String::new(), role, marks, tools: tools.into_values().collect() };
+    let layer = Layer { name: String::new(), role, copper: None, marks, tools: tools.into_values().collect(), pads: Vec::new() };
     Ok((layer, frame.unwrap_or(CoordinateFrame::Legacy)))
 }
 
-/// Recognize the writer's round through-hole file functions, including the copper layer span.
+/// Recognize the writer's drill and rout through-hole file functions, including the copper layer span.
 fn file_function(value: &str) -> Result<LayerRole, String> {
     let fields: Vec<_> = value.splitn(5, ',').collect();
     let [plating, "1", last, kind] = fields.as_slice() else {

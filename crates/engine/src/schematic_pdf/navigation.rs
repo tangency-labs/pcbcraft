@@ -2,13 +2,17 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::{Project, schematic::WireEndpoint};
+use crate::{Project, page_references::References, schematic::WireEndpoint};
 
 use super::occurrences::Visit;
 
 pub(super) struct Navigation {
     children: BTreeMap<(usize, u64), usize>,
     next_pages: BTreeMap<WireEndpoint, usize>,
+    /// The first page of each sheet.
+    pages: BTreeMap<uuid::Uuid, usize>,
+    /// The page references with this export's page numbers, when the project shows them.
+    pub(super) references: Option<References>,
 }
 
 impl Navigation {
@@ -17,7 +21,20 @@ impl Navigation {
     pub(super) fn new(project: &Project, visits: &[Visit<'_>], sheets: &[Project]) -> Self {
         let children = visits.iter().enumerate().filter_map(|(page, visit)| Some((visit.parent?, page))).collect();
         let next_pages = net_destinations(project, sheets);
-        Self { children, next_pages }
+        let mut pages = BTreeMap::new();
+        for (page, visit) in visits.iter().enumerate() {
+            pages.entry(visit.sheet.target.id()).or_insert(page);
+        }
+        let references = project.page_reference_settings().map(|_| {
+            let numbered = visits.iter().enumerate().filter(|(page, visit)| pages.get(&visit.sheet.target.id()) == Some(page));
+            References::collect(project, numbered.map(|(page, visit)| (page + 1, visit.sheet.target)))
+        });
+        Self { children, next_pages, pages, references }
+    }
+
+    /// The page that shows the sheet with this UUID.
+    pub(super) fn sheet(&self, sheet: uuid::Uuid) -> Option<usize> {
+        self.pages.get(&sheet).copied()
     }
 
     /// Look up an authored sheet symbol on this page, not its display name or definition ID.

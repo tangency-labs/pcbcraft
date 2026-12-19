@@ -64,8 +64,78 @@ impl Cuts {
         self.tree.candidates(bounds, BOUND_RESERVE_NM)
     }
 
+    /// Subtract every clearance cut from the zone's stock. If the kernel refuses to relate
+    /// boundaries that touch or nearly touch (#1177), retry with every cut grown by each
+    /// [`TANGENT_RETRY_GROWTH_NM`] step in turn. Growth only removes more copper, so a retried
+    /// fill keeps at least the requested clearance and lies at most the last step further
+    /// from it. Cancellation and other errors are returned unchanged, without a retry.
+    pub(super) fn subtract_zone_clearances(&self, stock: Regions, canceled: Option<&AtomicBool>) -> Result<Regions, String> {
+        let exact = match self.subtract_exact_clearances(stock.clone(), canceled) {
+            Ok(material) => return Ok(material),
+            Err(error) if near_coincidence_refusal(&error) => error,
+            Err(error) => return Err(error),
+        };
+        let mut failures = Vec::new();
+        for growth in TANGENT_RETRY_GROWTH_NM {
+            check_cancel(canceled)?;
+            let grown = self.grown(growth, canceled).map_err(|error| format!("{exact}; growing clearance cuts by {growth} nm: {error}"))?;
+            match grown.subtract_exact_clearances(stock.clone(), canceled) {
+                Ok(material) => return Ok(material),
+                Err(error) if near_coincidence_refusal(&error) => failures.push(format!("cuts grown by {growth} nm: {error}")),
+                Err(error) => return Err(format!("{exact}; cuts grown by {growth} nm: {error}")),
+            }
+        }
+        Err(format!("{exact}; {}", failures.join("; ")))
+    }
+
+    /// The same cuts, each expanded outward by `growth_nm` with rounded corners. Holes in a
+    /// cut shrink by the same distance. An offset the kernel refuses is an error.
+    fn grown(&self, growth_nm: i64, canceled: Option<&AtomicBool>) -> Result<Self, String> {
+        let mut shapes = Vec::with_capacity(self.shapes.len());
+        for shape in &self.shapes {
+            check_cancel(canceled)?;
+            shapes.push(shape.offset_line_arc(growth_nm).map_err(|error| error.to_string())?);
+        }
+        Ok(Self::new(shapes))
+    }
+
+    /// Prefer a local retry for a group whose union the kernel cannot classify.
+    /// If the local retry also fails, preserve the reverse-order whole-zone recovery.
+    fn subtract_exact_clearances(&self, stock: Regions, canceled: Option<&AtomicBool>) -> Result<Regions, String> {
+        let Some(bounds) = stock.bounds_nm() else { return Ok(stock) };
+        if let Some(material) = stock.difference_many(&self.shapes) {
+            return Ok(material);
+        }
+        let combined_error = match self.subtract_grouped(stock.clone(), canceled, true) {
+            Ok(material) => return Ok(material),
+            Err(error) if order_dependent_refusal(&error) => error,
+            Err(error) => return Err(error),
+        };
+        self.subtract_individually(stock, self.candidates(bounds), canceled)
+            .map_err(|error| format!("{combined_error}; individual clearance cut: {error}"))
+    }
+
+    /// Subtract the exact cutters in reverse source order. Different intermediate
+    /// boundaries can avoid a kernel refusal without changing the requested difference.
+    fn subtract_individually(&self, mut stock: Regions, indices: Vec<usize>, canceled: Option<&AtomicBool>) -> Result<Regions, String> {
+        for index in indices.into_iter().rev() {
+            check_cancel(canceled)?;
+            stock = clip(&stock, &self.shapes[index], Operation::Difference)?;
+            if stock.is_empty() {
+                break;
+            }
+        }
+        Ok(stock)
+    }
+
     /// Subtraction only needs cutters that can reach this operand's envelope.
     pub(super) fn subtract(&self, stock: Regions, canceled: Option<&AtomicBool>) -> Result<Regions, String> {
+        self.subtract_grouped(stock, canceled, false)
+    }
+
+    /// Group nearby cutters. A zone may cut an uncombinable component separately
+    /// before applying the other components, whose source envelopes are disjoint.
+    fn subtract_grouped(&self, mut stock: Regions, canceled: Option<&AtomicBool>, retry_components: bool) -> Result<Regions, String> {
         let Some(bounds) = stock.bounds_nm() else { return Ok(stock) };
         let candidates = self.candidates(bounds);
         if candidates.is_empty() {
@@ -93,10 +163,22 @@ impl Cuts {
                     break;
                 }
             }
-            let ids = if inside { &mut enclosed } else { &mut boundary };
-            ids.push(groups.len());
-            let shapes: Vec<_> = group.into_iter().map(|i| self.shapes[i].clone()).collect();
-            groups.push(union(&shapes)?);
+            let shapes: Vec<_> = group.iter().map(|&i| self.shapes[i].clone()).collect();
+            match union(&shapes) {
+                Ok(combined) => {
+                    let ids = if inside { &mut enclosed } else { &mut boundary };
+                    ids.push(groups.len());
+                    groups.push(combined);
+                }
+                Err(error) if retry_components && order_dependent_refusal(&error) => {
+                    stock =
+                        self.subtract_individually(stock, group, canceled).map_err(|cause| format!("{error}; individual component cut: {cause}"))?;
+                    if stock.is_empty() {
+                        return Ok(stock);
+                    }
+                }
+                Err(error) => return Err(error),
+            }
         }
         check_cancel(canceled)?;
         if !enclosed.is_empty() {
@@ -123,6 +205,31 @@ impl Cuts {
         }
         subtract_groups(stock, groups, canceled)
     }
+}
+
+/// Restrict the alternate Boolean ordering to the kernel refusals it addresses: a point
+/// the kernel cannot classify, or a result loop left open where a cutter's vertex meets
+/// another boundary (#856). Subtracting the cutters one at a time builds different
+/// intermediate boundaries; other errors are returned unchanged.
+fn order_dependent_refusal(error: &str) -> bool {
+    error.contains("compute_point_parameters: no single nearest point") || error.contains("boundary loop that does not close")
+}
+
+/// Grow the clearance cuts by these distances, in order, when the kernel cannot relate
+/// boundaries that touch or nearly touch (#1177). Two cuts whose offsets are exactly
+/// tangent, or overlap by a few nanometres near coordinates of about 100 mm, can share
+/// vertices the kernel's topology intersector relates twice. Growing every cut moves such
+/// a contact tens of nanometres into a clear crossing. The second step covers a contact
+/// that the first growth itself makes tangent. Both stay within the 100 nm limit to which
+/// fabrication output writes the fill.
+pub(super) const TANGENT_RETRY_GROWTH_NM: [i64; 2] = [20, 100];
+
+/// Kernel refusals that a slightly different boundary arrangement can avoid: the
+/// topology intersector relating one entity to two others where boundaries touch or
+/// nearly touch (#1177), and the order-dependent refusals above. Budget, cancellation and
+/// other errors are not retried.
+fn near_coincidence_refusal(error: &str) -> bool {
+    error.contains("relating the operands' entities failed") || error.contains("already related") || order_dependent_refusal(error)
 }
 
 /// Envelopes in separate components cannot influence each other's Boolean operands.
@@ -200,6 +307,11 @@ fn subtract_groups(mut stock: Regions, groups: Vec<Regions>, canceled: Option<&A
 
 /// Keep the original exact Boolean path for small, overlapping, boundary or uncertain cuts.
 fn difference(stock: &Regions, cutters: &[Regions]) -> Result<Regions, String> {
+    if cutters.len() > 1
+        && let Some(result) = stock.difference_many(cutters)
+    {
+        return Ok(result);
+    }
     clip(stock, &union(cutters)?, Operation::Difference)
 }
 
@@ -210,36 +322,101 @@ fn union(regions: &[Regions]) -> Result<Regions, String> {
     }
 }
 
-/// Evaluate a spoke over its local stock. Its overlap with the body is exactly the
-/// spoke's remaining material after subtracting the nearby thermal gaps. At publication
-/// subtract each gap minus the accepted spokes, the same set expression as adding
-/// those spokes back after clearing all gaps.
+/// A spoke reaches the plane if material survives the gaps, stock and foreign cuts.
+/// Subtract accepted raw spokes from the gaps: final zone assembly still clips their
+/// contribution to stock and excludes foreign material. If reordering these Booleans
+/// fails, retry in the original order with clipped spokes.
+///
+/// Each candidate names the index of its pad in `bodies`. The second result counts, per
+/// pad, the spokes that reach the fill from that pad (see `reaches`); an index outside
+/// `bodies` is an error, never a silently uncounted spoke.
 pub(super) fn thermal_gaps(
     stock: Option<&Regions>,
     foreign: &Cuts,
     gaps: Vec<Regions>,
-    candidates: impl IntoIterator<Item = Result<Regions, String>>,
+    bodies: &[Regions],
+    candidates: impl IntoIterator<Item = (usize, Result<Regions, String>)>,
     canceled: Option<&AtomicBool>,
-) -> Result<Vec<Regions>, String> {
+) -> Result<(Vec<Regions>, Vec<usize>), String> {
     let gaps = Cuts::new(gaps);
-    let mut connected = Vec::new();
-    for candidate in candidates {
+    let mut spokes = Vec::new();
+    for (pad, candidate) in candidates {
         check_cancel(canceled)?;
         let spoke = candidate?;
+        if pad >= bodies.len() {
+            return Err("A thermal spoke has no pad.".into());
+        }
+        spokes.push((pad, spoke));
+    }
+
+    let clip_spoke = |spoke: Regions| {
         let clipped = match (stock, spoke.bounds_nm()) {
             (Some(stock), Some(bounds)) if !stock.covers_box(bounds).map_err(|e| e.to_string())? => clip(&spoke, stock, Operation::Intersection)?,
             _ => spoke,
         };
-        let clipped = foreign.subtract(clipped, canceled)?;
-        if !gaps.subtract(clipped.clone(), canceled)?.is_empty() {
-            connected.push(clipped);
+        foreign.subtract(clipped, canceled)
+    };
+    let calculate = |clip_first: bool| -> Result<(Vec<Regions>, Vec<usize>), String> {
+        let mut connected = Vec::new();
+        let mut reached = vec![0; bodies.len()];
+        for (pad, spoke) in &spokes {
+            check_cancel(canceled)?;
+            let pad = *pad;
+            let body = &bodies[pad];
+            if clip_first {
+                let clipped = clip_spoke(spoke.clone())?;
+                if !gaps.subtract(clipped.clone(), canceled)?.is_empty() {
+                    if reaches(&clipped, body, &gaps, canceled)? {
+                        reached[pad] += 1;
+                    }
+                    connected.push(clipped);
+                }
+            } else {
+                let outside_gaps = gaps.subtract(spoke.clone(), canceled)?;
+                if !outside_gaps.is_empty() && !clip_spoke(outside_gaps)?.is_empty() {
+                    let within_stock = match (stock, spoke.bounds_nm()) {
+                        (Some(stock), Some(bounds)) => stock.covers_box(bounds).map_err(|e| e.to_string())?,
+                        _ => true,
+                    };
+                    let clear_of_foreign = spoke.bounds_nm().is_none_or(|bounds| foreign.candidates(bounds).is_empty());
+                    let counts = if within_stock && clear_of_foreign {
+                        reaches(spoke, body, &gaps, canceled)?
+                    } else {
+                        reaches(&clip_spoke(spoke.clone())?, body, &gaps, canceled)?
+                    };
+                    if counts {
+                        reached[pad] += 1;
+                    }
+                    connected.push(spoke.clone());
+                }
+            }
+        }
+        let connected = Cuts::new(connected);
+        let mut shapes = Vec::with_capacity(gaps.shapes.len());
+        for gap in &gaps.shapes {
+            check_cancel(canceled)?;
+            shapes.push(connected.subtract(gap.clone(), canceled)?);
+        }
+        Ok((shapes, reached))
+    };
+    match calculate(false) {
+        Ok(result) => Ok(result),
+        Err(first) => {
+            check_cancel(canceled)?;
+            calculate(true).map_err(|second| format!("{first}; original thermal clipping order: {second}"))
         }
     }
-    let connected = Cuts::new(connected);
-    let mut shapes = Vec::with_capacity(gaps.shapes.len());
-    for gap in gaps.shapes {
+}
+
+/// A spoke connects its pad only through one connected piece that touches the pad and
+/// also leaves every thermal gap. Foreign copper that severs the spoke inside the gap can
+/// leave an accepted stub outside it, but that stub does not count for the pad.
+pub(super) fn reaches(spoke: &Regions, body: &Regions, gaps: &Cuts, canceled: Option<&AtomicBool>) -> Result<bool, String> {
+    for piece in spoke.islands() {
         check_cancel(canceled)?;
-        shapes.push(connected.subtract(gap, canceled)?);
+        if !clip(&piece, body, Operation::Intersection)?.is_empty() && !gaps.subtract(piece, canceled)?.is_empty() {
+            return Ok(true);
+        }
     }
-    Ok(shapes)
+    Ok(false)
 }

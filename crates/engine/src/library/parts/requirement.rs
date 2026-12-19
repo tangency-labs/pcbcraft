@@ -87,7 +87,23 @@ fn compare(a: &Value, b: &Value) -> Option<Ordering> {
 /// Publish the shared command envelope; category-dependent meaning is validated after resolution.
 pub fn requirements_schema() -> serde_json::Value {
     use serde_json::json;
-    let value = json!({"type":"object","required":["type","value"],"properties":{"type":{"enum":["quantity","integer","choice","text","boolean"]},"value":{},"unit":{"type":"string"}},"additionalProperties":false});
+    requirements_envelope(
+        json!({"type":"object","required":["type","value"],"properties":{"type":{"enum":["quantity","integer","choice","text","boolean"]},"value":{},"unit":{"type":"string"}},"additionalProperties":false}),
+    )
+}
+
+/// Publish the same envelope with value shapes that match the parser: a quantity requires its `unit`,
+/// and the other value types carry only `type` and `value`.
+pub fn unit_requirements_schema() -> serde_json::Value {
+    use serde_json::json;
+    let quantity = json!({"type":"object","required":["type","value","unit"],"properties":{"type":{"const":"quantity"},"value":{"type":"string"},"unit":{"type":"string"}},"additionalProperties":false});
+    let other = json!({"type":"object","required":["type","value"],"properties":{"type":{"enum":["integer","choice","text","boolean"]},"value":{}},"additionalProperties":false});
+    requirements_envelope(json!({"oneOf":[quantity,other]}))
+}
+
+/// Wrap one value shape in the operator branches every requirements parameter shares.
+fn requirements_envelope(value: serde_json::Value) -> serde_json::Value {
+    use serde_json::json;
     let branches = [
         json!({"type":"object","required":["operator","value"],"properties":{"operator":{"enum":["exact","at_least","at_most"]},"value":value},"additionalProperties":false}),
         json!({"type":"object","required":["operator","minimum","maximum"],"properties":{"operator":{"const":"range"},"minimum":value,"maximum":value},"additionalProperties":false}),
