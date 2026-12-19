@@ -1160,8 +1160,7 @@ impl PcbApp {
         if self.session.revision() != revision {
             self.autosave.command_took(started.elapsed());
         }
-        let references: Vec<&str> =
-            applied["instances"].as_array().into_iter().flatten().filter_map(|row| row["reference"].as_str()).collect();
+        let references: Vec<&str> = applied["instances"].as_array().into_iter().flatten().filter_map(|row| row["reference"].as_str()).collect();
         let reference = if references.is_empty() { target.reference.clone() } else { references.join(", ") };
         let _ = self.library_editors.close(id, true);
         self.library_editors.notice = None;
@@ -1572,9 +1571,7 @@ impl PcbApp {
                 }
                 Intent::Open => self.open_library_picker(&ctx),
                 Intent::Publish => active.ok_or("No active library item.".into()).and_then(|id| self.begin_library_publish(id)),
-                Intent::ApplyLocal => {
-                    active.ok_or("No active library item.".into()).and_then(|id| self.apply_local_document(&ctx, id, None))
-                }
+                Intent::ApplyLocal => active.ok_or("No active library item.".into()).and_then(|id| self.apply_local_document(&ctx, id, None)),
                 Intent::Copy => active.ok_or("No active library item.".into()).and_then(|id| self.copy_library_document(&ctx, id)),
                 Intent::Remap => active.ok_or("No active library item.".into()).and_then(|id| self.begin_library_pin_remap(id)),
                 Intent::PinTable => active.ok_or("No active library item.".into()).and_then(|id| self.begin_library_pin_table(id)),

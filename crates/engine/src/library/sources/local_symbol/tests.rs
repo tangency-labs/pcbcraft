@@ -306,10 +306,7 @@ fn shared_instances_take_one_variant_and_stale_or_mixed_sets_are_refused() {
     let (a, b) = (part_instance_key(&first).unwrap(), part_instance_key(&second).unwrap());
     assert_eq!(after.components[&a].definition, after.components[&b].definition);
     assert!(Arc::ptr_eq(&after.components[&a].definition, &after.components[&b].definition));
-    assert_eq!(
-        after.components[&a].part.as_ref().unwrap().resolved.definition,
-        after.components[&b].part.as_ref().unwrap().resolved.definition
-    );
+    assert_eq!(after.components[&a].part.as_ref().unwrap().resolved.definition, after.components[&b].part.as_ref().unwrap().resolved.definition);
 
     // The draft forked before Apply names the replaced symbol.
     let revision = session.revision();
@@ -323,9 +320,8 @@ fn shared_instances_take_one_variant_and_stale_or_mixed_sets_are_refused() {
     let revision = session.revision();
     session.execute(APPLY_LOCAL_SYMBOL, &json!({"instances":[first],"item":stale,"expected_revision":revision})).unwrap();
     let mixed = session.snapshot().unwrap();
-    let err = session
-        .execute(APPLY_LOCAL_SYMBOL, &json!({"instances":[first, second],"item":draft,"expected_revision":session.revision()}))
-        .unwrap_err();
+    let err =
+        session.execute(APPLY_LOCAL_SYMBOL, &json!({"instances":[first, second],"item":draft,"expected_revision":session.revision()})).unwrap_err();
     assert!(matches!(&err, CommandError::InvalidParams(msg) if msg.contains("uses another symbol revision")), "{err:?}");
     assert!(Arc::ptr_eq(&mixed, &session.snapshot().unwrap()));
 }
@@ -340,17 +336,13 @@ fn uncleared_mpn_is_refused_until_explicitly_cleared() {
     let rev = session.revision();
     let reference = before.components[&part_instance_key(&first).unwrap()].reference().to_owned();
     let err = session.execute(APPLY_LOCAL_SYMBOL, &json!({"instances":[second, first],"item":draft_json,"expected_revision":rev})).unwrap_err();
-    assert!(
-        matches!(&err, CommandError::InvalidParams(msg) if msg.starts_with(&reference) && msg.contains("clear that selection")),
-        "{err:?}"
-    );
+    assert!(matches!(&err, CommandError::InvalidParams(msg) if msg.starts_with(&reference) && msg.contains("clear that selection")), "{err:?}");
     assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
 
     // Explicitly clear the MPN selection; applying the same local variant now succeeds.
     session.apply(SET_PART, &json!({"component":first,"manufacturer":null,"expected_revision":session.revision()})).unwrap();
-    let applied = session
-        .execute(APPLY_LOCAL_SYMBOL, &json!({"instances":[first],"item":draft_json,"expected_revision":session.revision()}))
-        .unwrap();
+    let applied =
+        session.execute(APPLY_LOCAL_SYMBOL, &json!({"instances":[first],"item":draft_json,"expected_revision":session.revision()})).unwrap();
     assert_eq!(applied["applied"], true);
     assert!(applied["instances"][0]["local_part"].is_object());
 }

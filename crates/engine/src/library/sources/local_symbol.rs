@@ -111,12 +111,7 @@ pub(super) fn run(session: &mut Session, params: &Value, apply: bool) -> Result<
                 id: resolved.definition.id.clone(),
                 revision: resolved.definition.revision,
             };
-            let next = Selection {
-                resolved,
-                package: selection.package.clone(),
-                manufacturer: None,
-                requirements: selection.requirements.clone(),
-            };
+            let next = Selection { resolved, package: selection.package.clone(), manufacturer: None, requirements: selection.requirements.clone() };
             next.validate().map_err(|reason| CommandError::InvalidParams(format!("{}: {reason}", instance.reference())))?;
             selections.insert(instance.ordinal, next);
             (Some(origin_key), Some(local_key))
