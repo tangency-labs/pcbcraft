@@ -192,16 +192,32 @@ lists references without building a replacement.
 A rebind copies the membership index and only the per-part sets that actually
 change; untouched sets stay shared across Undo snapshots. A current maximum of
 4,096 instances times 256 groups has 1,048,576 UUID memberships, or **16 MiB of
-UUID payload alone** (not total heap/RSS). Up to 1,000 retained history slots plus
-the current state also retain their distinct index and catalog allocations.
-Changed set allocations count once per distinct generation, not once per Arc
-reference; if 1,001 separate full-size set generations were retained, that UUID
-payload sum alone would be **16,016 MiB**. This conditional sum is not a measured
-peak or a demonstrated removal-only sequence: catalog capacity, intervening edits
-and sharing determine what is reachable. Index node/vector/string overhead and
-temporary candidate/validation/encoding allocations are additional and unmeasured.
-The shared per-part-set representation predates this removal extension; it avoids
-copying every untouched dense set on each single-part membership edit.
+UUID payload alone** (not total heap/RSS), and one rebind can allocate all of it
+again.
+
+Undo therefore keeps a byte budget for memberships as well as its 1,000-step
+limit. Each Undo step records the membership bytes it keeps that the next
+snapshot toward the current state does not share: its copied index (24 bytes
+per allocated index entry) and the UUID payload of each set allocation the next
+snapshot does not reuse. A set held by several steps counts once, in the step
+nearest the current state. When a new edit takes this sum above **256 MiB**,
+the oldest Undo steps are dropped until it fits, so a workflow of dense rebinds
+keeps fewer than 1,000 steps. The newest step always stays, so the edit just
+made can be undone; one step holds at most about 16.2 MiB (an index of at most
+192 KiB after vector growth, plus 16 MiB of sets). A single-part membership
+edit keeps at most about 196 KiB (its index plus one 4 KiB set), so 1,000 of
+them stay within the budget. Undo and Redo move existing snapshots and allocate
+no memberships.
+
+After each new edit, the membership allocations held by Undo, Redo and the
+current state together stay below about 273 MiB (256 MiB of history plus one
+full current index and set space), instead of the earlier conditional sum of
+16,016 MiB for 1,001 full-size set generations. Allocator and reference-count
+headers, the group catalog, net registries, other project data and temporary
+candidate, validation and encoding allocations are not counted. These are
+arithmetic bounds, not measurements. The shared per-part-set representation
+predates this removal extension; it avoids copying every untouched dense set on
+each single-part membership edit.
 
 ### Dense membership
 
