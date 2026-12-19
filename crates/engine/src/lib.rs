@@ -331,6 +331,7 @@ enum ParamKind {
     BlockFootprintIds,
     CircleFootprintIds,
     PartIds,
+    BoardUpdateChangeIds,
     ResolveExistingFootprints,
     BoardRotation,
     PadNumber,
@@ -1166,6 +1167,7 @@ impl ParamKind {
                 json!({"type":"array","minItems":1,"maxItems":MAX_SYMBOLS,"uniqueItems":true,"items":{"type":"string","pattern":"^component-[1-9][0-9]*$"}})
             }
             Self::FootprintIds => json!({"type":"array","minItems":1,"maxItems":MAX_SYMBOLS,"uniqueItems":true,"items":Self::FootprintId.schema()}),
+            Self::BoardUpdateChangeIds => json!({"type":"array","uniqueItems":true,"items":{"type":"integer","minimum":1,"maximum":u32::MAX}}),
             Self::CircleFootprintIds => json!({
                 "type":"array",
                 "minItems":2,
@@ -2196,6 +2198,7 @@ impl ParamKind {
                 Ok(())
             }
             Self::PartIds if board::assignment::component_ids(value).is_some() => Ok(()),
+            Self::BoardUpdateChangeIds if board::update::parse_exclude_changes(value).is_ok() => Ok(()),
             Self::ResolveExistingFootprints if value.is_boolean() => Ok(()),
             Self::PadNumber if matches!(value.as_u64(), Some(1 | 2)) => Ok(()),
             Self::PadAddress if board::track::pad_address(value).is_some() => Ok(()),
@@ -2291,6 +2294,7 @@ impl ParamKind {
             Self::BoardRotation => Err("must be a whole-degree orientation from 0 through 359"),
             Self::FootprintId => Err("must identify a placed footprint"),
             Self::PartIds => Err("must contain unique component IDs within the symbol limit"),
+            Self::BoardUpdateChangeIds => Err("must be an array of unique positive board update change IDs"),
             Self::FootprintIds => Err("must contain unique placed footprint IDs within the symbol limit"),
             Self::CircleFootprintIds => Err("must contain 2 to 512 unique placed footprint IDs"),
             Self::BlockFootprintIds => Err("must contain 1 to 256 unique placed footprint IDs"),
@@ -4049,7 +4053,17 @@ const CATALOG: &[Command] = &[
         id: PREVIEW_UPDATE,
         title: "Preview Board Update",
         summary: "Freeze a complete schematic-to-board change list and issue a session-local Apply token without changing the design or history.",
-        params: &[BOARD, EXPECTED_REVISION, board::relations::commands::REMAP_CHOICES],
+        params: &[
+            BOARD,
+            EXPECTED_REVISION,
+            board::relations::commands::REMAP_CHOICES,
+            Param {
+                required: false,
+                name: "exclude_changes",
+                summary: "Preview-local change IDs to defer. Supplying the list, even [], consents to applying only the unblocked changes of a blocked preview; relation details then cover that subset",
+                kind: ParamKind::BoardUpdateChangeIds,
+            },
+        ],
     },
     Command {
         id: PREVIEW_REFERENCE_RENAME,
@@ -4065,8 +4079,20 @@ const CATALOG: &[Command] = &[
     Command {
         id: APPLY_UPDATE,
         title: "Apply Board Update",
-        summary: "Accept one current preview atomically, preserving unchanged footprint placement. Stale, replaced or foreign-session tokens are refused.",
-        params: &[BOARD, EXPECTED_REVISION, UPDATE_PLAN_TOKEN, board::relations::commands::ACCEPT_LOSS, board::relations::commands::CONFIRM_REMAPS],
+        summary: "Accept one current preview atomically, preserving unchanged footprint placement and optionally excluding named changes. A blocked preview is refused unless Preview or Apply supplied exclude_changes. The reply's board_update_result says whether the board is complete and how many changes remain. Stale, replaced or foreign-session tokens are refused.",
+        params: &[
+            BOARD,
+            EXPECTED_REVISION,
+            UPDATE_PLAN_TOKEN,
+            board::relations::commands::ACCEPT_LOSS,
+            board::relations::commands::CONFIRM_REMAPS,
+            Param {
+                required: false,
+                name: "exclude_changes",
+                summary: "Preview-local change IDs to defer, added to the preview's own exclusions. Supplying the list, even [], consents to applying only the unblocked changes; omitted on both calls, a blocked preview is refused",
+                kind: ParamKind::BoardUpdateChangeIds,
+            },
+        ],
     },
     library::sources::FOOTPRINT_REVISION_COMMAND,
     Command {
@@ -9021,6 +9047,8 @@ impl Session {
     /// still through or along a symbol body or over a pin after the cleanup, and
     /// `wire_cleanup.skipped_locked_wires`, the selected locked wires it left as drawn.
     /// `schematic.place_part` adds `placed_part`, naming the new part and each placed unit's symbol ID.
+    /// `pcb.apply_update` adds `board_update_result`: `complete` when no preview change is left
+    /// pending, and `remaining_changes`, the preview rows left blocked or excluded.
     /// An edit that leaves a named net connected but without any label or power symbol adds
     /// `net_names_lost`.
     /// `schematic.place_symbol`, `schematic.place_part`, `schematic.place_unit` and `schematic.place_resistor`
@@ -9572,6 +9600,13 @@ impl Session {
             }
             return Ok(reply);
         }
+        if id == APPLY_UPDATE {
+            let outcome = self.board_update_apply_outcome(params);
+            self.apply(id, params)?;
+            let mut result = inspect(self);
+            result["board_update_result"] = outcome.unwrap_or(Value::Null);
+            return Ok(result);
+        }
         self.apply(id, params)?;
         if id == wire::cleanup::CLEAN_UP {
             let mut result = self.inspect();
@@ -9617,7 +9652,8 @@ impl Session {
     /// returns the published `track_ids`, `via_ids` and `replacement_track_ids`, while a preview
     /// publishes nothing and returns no created IDs. A dry run of `project.set_variant_overrides` or
     /// `project.set_variant_substitution` returns its preview as `execute` does, which carries no
-    /// project inspection. Every other command returns the revision from [`Self::apply`].
+    /// project inspection. `pcb.apply_update` adds `board_update_result` as `execute` does.
+    /// Every other command returns the revision from [`Self::apply`].
     /// Scope and stale-revision refusals come first, as in `execute`.
     /// A reply to an edit that left a named net connected but unnamed carries `net_names_lost`.
     /// As in `execute`, `schematic.place_symbol`, `schematic.place_part`, `schematic.place_unit` and `schematic.place_resistor`
@@ -9674,6 +9710,11 @@ impl Session {
             }
             reply["net_changes"] = net_changes;
             return Ok(reply);
+        }
+        if id == APPLY_UPDATE {
+            let outcome = self.board_update_apply_outcome(params);
+            let revision = self.apply(id, params)?;
+            return Ok(json!({"revision":revision,"board_update_result":outcome}));
         }
         if !reports_dragged_tracks(id, params) {
             return self.apply(id, params).map(|revision| json!({"revision":revision}));
@@ -11733,12 +11774,35 @@ impl Session {
         self.prepare_with_reconcile(project, input, Project::reconcile_nets)
     }
 
+    /// Share full edit preparation while allowing callers that run `encode_documents`
+    /// themselves to avoid encoding the board document twice.
+    pub(crate) fn prepare_with_board_check(
+        &self,
+        project: Project,
+        input: &board::relations::RelationInput,
+        check_board_size: bool,
+    ) -> Result<board::relations::Prepared, CommandError> {
+        self.prepare_with_board_check_and_reconcile(project, input, check_board_size, Project::reconcile_nets)
+    }
+
     /// Variant of [`Self::prepare_with`] that runs a caller-supplied net reconciliation step
     /// (for example carrying relocated label anchors across a sheet merge).
     fn prepare_with_reconcile(
         &self,
         project: Project,
         input: &board::relations::RelationInput,
+        reconcile: impl FnOnce(&mut Project, Option<&Project>) -> Result<(), CommandError>,
+    ) -> Result<board::relations::Prepared, CommandError> {
+        self.prepare_with_board_check_and_reconcile(project, input, true, reconcile)
+    }
+
+    /// Shared preparation with an optional board size check and a caller-supplied net
+    /// reconciliation step.
+    fn prepare_with_board_check_and_reconcile(
+        &self,
+        project: Project,
+        input: &board::relations::RelationInput,
+        check_board_size: bool,
         reconcile: impl FnOnce(&mut Project, Option<&Project>) -> Result<(), CommandError>,
     ) -> Result<board::relations::Prepared, CommandError> {
         use board::relations::{self, RelationStage};
@@ -11756,18 +11820,26 @@ impl Session {
         } else {
             relations::Disclosure::default()
         };
+        let check_size = |project: &Project| {
+            if check_board_size {
+                Self::check_snapshot_size(self.project.as_deref(), project, outer)
+            } else {
+                board::zones::validate(project).map_err(CommandError::InvalidParams)?;
+                board::teardrop::validate(project).map_err(CommandError::InvalidParams)
+            }
+        };
         let certify = input.review || disclosure.affected;
         let native = !outer || (!had_relations && project.board.relations.is_none());
         if native && !certify {
             // Preserve the native pre-watermark guard order for ordinary never-opted-in edits.
-            phase_timing::timed("size_check", || Self::check_snapshot_size(self.project.as_deref(), &project, outer))?;
+            phase_timing::timed("size_check", || check_size(&project))?;
         }
         let project = phase_timing::timed("watermark", || self.retain_allocation_watermark(Arc::new(project)));
         let digest = if certify {
             Some(phase_timing::timed("certify", || relations::certify(project.clone()))?)
         } else {
             if !native {
-                phase_timing::timed("size_check", || Self::check_snapshot_size(self.project.as_deref(), &project, outer))?;
+                phase_timing::timed("size_check", || check_size(&project))?;
             }
             None
         };

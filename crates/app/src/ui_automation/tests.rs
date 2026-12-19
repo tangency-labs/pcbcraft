@@ -3156,6 +3156,80 @@ fn named_update_pcb_creates_board_and_can_close_review() {
     assert!(matches!(h.state().dialog, crate::Dialog::None));
 }
 
+/// Update PCB exposes selectable row checkboxes and disabled blocked choices by report-scoped handles.
+#[test]
+fn named_update_pcb_selective_choices_toggle_and_respect_blockers() {
+    let mut h = ready();
+    let package = h.state().session.project().unwrap().footprint_catalog().into_iter().find(|p| p.id == "resistor-0402").unwrap();
+    let assign = |h: &mut Harness<'_, PcbApp>, component: String| {
+        let revision = h.state().session.revision();
+        h.state_mut()
+            .session
+            .apply(
+                pcbcraft_engine::ASSIGN_FOOTPRINT,
+                &json!({"component":component,"library":package.library,"definition":package.id,"definition_revision":package.revision,"mapping":{"1":"1","2":"2"},"expected_revision":revision}),
+            )
+            .unwrap();
+    };
+    let r1 = h.state().session.project().unwrap().components().next().unwrap().id();
+    assign(&mut h, r1.clone());
+    let mut r2 = String::new();
+    for (x_nm, assigned) in [(10_000_000_i64, true), (20_000_000_i64, false)] {
+        let revision = h.state().session.revision();
+        h.state_mut().session.apply(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm":x_nm,"y_nm":0,"expected_revision":revision})).unwrap();
+        if assigned {
+            r2 = h.state().session.project().unwrap().components().last().unwrap().id();
+            assign(&mut h, r2.clone());
+        }
+    }
+    let app = h.state_mut();
+    app.views.sync(&app.session);
+    h.run();
+
+    let view = h.state().views.active.id();
+    h.state_mut().begin_board_update(view).unwrap();
+    h.run();
+    click_handle(&mut h, "board_update:primary");
+
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"board_update:report:"})).unwrap();
+    let rows = handles["handles"].as_array().unwrap();
+    let enabled_choices: Vec<String> = rows
+        .iter()
+        .filter(|row| row["name"].as_str().is_some_and(|name| name.ends_with(":choice")) && row["enabled"] == true)
+        .filter_map(|row| row["name"].as_str().map(str::to_owned))
+        .collect();
+    let blocked_choices: Vec<String> = rows
+        .iter()
+        .filter(|row| row["name"].as_str().is_some_and(|name| name.ends_with(":choice")) && row["enabled"] == false)
+        .filter_map(|row| row["name"].as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(enabled_choices.len(), 2, "{handles}");
+    assert_eq!(blocked_choices.len(), 1, "{handles}");
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":blocked_choices[0]})).unwrap_err().contains("disabled"));
+
+    click_handle(&mut h, &enabled_choices[1]);
+    click_handle(&mut h, "board_update:place_new");
+    click_handle(&mut h, "board_update:primary");
+
+    let assignments = h.state().session.project().unwrap().footprint_assignments();
+    let accepted: Vec<_> = assignments
+        .iter()
+        .filter(|a| a["placed"] == false && a["pending_update"] != true && a["pending_removal"] != true)
+        .filter_map(|a| a["component"].as_str())
+        .collect();
+    let pending: Vec<_> = assignments.iter().filter(|a| a["pending_update"] == true).filter_map(|a| a["component"].as_str()).collect();
+    assert_eq!(accepted, [r1.as_str()]);
+    assert_eq!(pending, [r2.as_str()]);
+
+    let applied_handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"board_update:report:"})).unwrap();
+    assert!(
+        applied_handles["handles"].as_array().unwrap().iter().all(|row| !row["name"].as_str().is_some_and(|name| name.ends_with(":choice"))),
+        "{applied_handles}"
+    );
+    click_handle(&mut h, "board_update:close");
+    assert!(matches!(h.state().dialog, crate::Dialog::None));
+}
+
 /// Named copper fields retire with their selection and retain the ordinary lock and edit guards.
 #[test]
 fn named_copper_properties_follow_the_current_selection() {
