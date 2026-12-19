@@ -942,6 +942,40 @@ fn report_revision_staleness_is_limited_to_the_exporting_opening() {
     assert!(!session.check_test_point_report_staleness(Some(&board), &mut earlier).unwrap());
 }
 
+/// Uppercase hex in a saved digest or opening is checked like its lowercase form: an unchanged
+/// board stays fresh, and a revision advance in the exporting opening still stales the report.
+#[test]
+fn report_staleness_ignores_hex_case_of_digest_and_opening() {
+    let (mut session, board) = board_with_u1();
+    let board = board.to_string();
+    let request = json!({"board":board,"purpose":"assembly"});
+    let set_origin = |session: &mut Session, x_nm: i64| {
+        apply(session, SET_PLACEMENT_ORIGIN, json!({"board":board,"origin":{"kind":"point","x_nm":x_nm,"y_nm":0}}));
+    };
+    set_origin(&mut session, 1_000_000);
+    let exported = session.execute(EXPORT_TEST_POINTS, &request).unwrap();
+    let uppercase = |report: &Value, field: &str| {
+        let mut report = report.clone();
+        let text = report["test_points"]["header"][field].as_str().unwrap().to_owned();
+        assert_ne!(text, text.to_ascii_uppercase(), "{field} should contain a hex letter");
+        report["test_points"]["header"][field] = json!(text.to_ascii_uppercase());
+        report
+    };
+
+    let mut upper_digest = uppercase(&uppercase(&exported, "board_digest"), "opening");
+    assert!(!session.check_test_point_report_staleness(Some(&board), &mut upper_digest).unwrap());
+    assert_eq!(upper_digest["test_points"]["header"]["stale"], false);
+
+    // Advance the revision while restoring the same board inputs, so only the opening rule applies.
+    set_origin(&mut session, 2_000_000);
+    set_origin(&mut session, 1_000_000);
+    let again = session.execute(EXPORT_TEST_POINTS, &request).unwrap();
+    assert_eq!(again["test_points"]["header"]["board_digest"], exported["test_points"]["header"]["board_digest"]);
+    let mut upper_opening = uppercase(&exported, "opening");
+    assert!(session.check_test_point_report_staleness(Some(&board), &mut upper_opening).unwrap());
+    assert_eq!(upper_opening["test_points"]["header"]["stale"], true);
+}
+
 /// A session that exported a report of another project and edited it past `revision`.
 fn session_past(revision: u64) -> Session {
     let mut busy = Session::default();
