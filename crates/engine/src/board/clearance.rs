@@ -84,6 +84,14 @@ impl Authority {
     pub(crate) fn view(&self) -> Option<BoardView<'_>> {
         self.snapshot.board_view(self.target)
     }
+    /// The immutable project snapshot captured by this authority.
+    pub(crate) fn snapshot(&self) -> &Arc<Project> {
+        &self.snapshot
+    }
+    /// Check after copying pour policy: explicit changes always replace the token, even on refill.
+    pub(super) fn fill_is_current(&self) -> bool {
+        Arc::ptr_eq(&self.fill_authority, &self.snapshot.fill_authority())
+    }
     /// Completed zone fill of the captured board under this capture's pour authority, read
     /// without starting, claiming or waiting for fill work. `None` means pours are pending,
     /// failed or removed, or that a repour, removal or source change has replaced the fill
@@ -419,6 +427,10 @@ impl ClearanceQuery {
     /// Captured source, opening, board, revision and effective rule.
     pub fn authority(&self) -> &Authority {
         &self.authority
+    }
+    /// Copper layer identities captured for the board in this query.
+    pub(crate) fn copper_layers(&self) -> &[Uuid] {
+        &self.copper_layers
     }
     /// Identity of this prepared query, for results that carry its snapshot-local indices.
     pub(crate) fn binding(&self) -> QueryBinding {

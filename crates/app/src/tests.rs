@@ -74,7 +74,7 @@ mod issue_report;
 mod kicad_import;
 mod label_pins;
 #[cfg(not(target_arch = "wasm32"))]
-mod manufacturing;
+pub(super) mod manufacturing;
 mod mirror;
 mod multiple_sheets;
 mod multiunit;

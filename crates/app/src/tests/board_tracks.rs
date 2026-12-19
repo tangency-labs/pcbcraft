@@ -46,10 +46,10 @@ fn radius_tool_places_a_true_arc_and_cancels_the_next_pickup() {
     assert_eq!(arc.radius_squared_nm2().unwrap(), 2_540_000_i128.pow(2));
     let after = encode_documents(snapshot).unwrap();
     click_route(&mut h, Point { x_nm: 1_270_000, y_nm: -7_620_000 });
-    assert!(h.state().views.active.board.tracks.radius.has_start());
+    assert!(h.state().views.active.board.tracks.radius.has_pending_input());
     h.key_press(Key::Escape);
     h.run();
-    assert!(!h.state().views.active.board.tracks.radius.has_start());
+    assert!(!h.state().views.active.board.tracks.radius.has_pending_input());
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), after);
     h.state_mut().run("edit.undo", &json!({}));
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
@@ -1657,6 +1657,42 @@ fn backspace_undoes_a_via_and_vias_select_and_delete() {
     h.run();
     assert!(vias(&h).is_empty());
     assert_eq!(tracks(&h).len(), 2, "deleting the via keeps its tracks");
+}
+
+/// Both the marquee release and the final ruler click must release deferred review.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn automatic_review_waits_for_marquee_release_or_ruler_end() {
+    for ruler in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = manufacturing::pending_canvas_export();
+        let board = h.state().views.active.id();
+        if ruler {
+            let line = airwires(&h)[0].clone();
+            h.key_press_modifiers(Modifiers::COMMAND | Modifiers::SHIFT, Key::M);
+            h.run();
+            assert!(!h.state().views.active.board.measure.awaiting_end());
+            let start = at(&h, line.from.position);
+            click_canvas_at(&mut h, start);
+            manufacturing::finish_canvas_export(&mut h, dir.path());
+            assert!(h.state().views.active.board.measure.awaiting_end());
+            let end = at(&h, line.to.position);
+            click_canvas_at(&mut h, end);
+        } else {
+            let from = at(&h, Point { x_nm: 2_540_000, y_nm: -1_270_000 });
+            let to = at(&h, Point { x_nm: 5_080_000, y_nm: -3_810_000 });
+            h.hover_at(from);
+            h.run();
+            h.drag_at(from);
+            h.run();
+            h.hover_at(to);
+            h.run();
+            manufacturing::finish_canvas_export(&mut h, dir.path());
+            assert!(h.state().views.active.board.box_drag.is_some());
+            h.drop_at(to);
+        }
+        manufacturing::assert_canvas_review(&mut h, board);
+    }
 }
 
 /// Delete pressed while track input is disabled is dropped, not replayed later. A box-selection
@@ -3366,6 +3402,36 @@ fn finish_drc(h: &mut Harness<'_, PcbApp>) {
     panic!("checker did not complete");
 }
 
+/// Deliver a save before the first checker poll. Only completion or explicit Escape may
+/// release focus for the one-shot review, and a published report must survive the switch.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn automatic_review_waits_for_drc_completion_or_escape() {
+    for cancel in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = manufacturing::pending_canvas_export();
+        let ctx = h.ctx.clone();
+        h.run();
+        let app = h.state_mut();
+        let board = app.views.active.id();
+        app.run_drc();
+        let path = dir.path().join("canvas.zip");
+        std::fs::write(&path, app.fabrication_exports.captured.as_ref().unwrap().1.bytes()).unwrap();
+        app.fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Saved(path))).unwrap();
+        app.fabrication_exports.poll().unwrap();
+        app.open_saved_fabrication_when_ready(&ctx);
+        assert_eq!(app.views.active.id(), board);
+        assert!(app.fabrication_exports.auto_open_pending());
+        assert!(app.views.active.board.drc.pending());
+        if cancel {
+            h.key_press(Key::Escape);
+        }
+        finish_drc(&mut h);
+        manufacturing::assert_canvas_review(&mut h, board);
+        assert_eq!(h.state().views.active.board.drc.report().is_some(), !cancel);
+    }
+}
+
 #[test]
 fn drc_unfill_revokes_footprint_probe_without_a_revision_change() {
     let mut h = routable();
@@ -4719,6 +4785,7 @@ fn mixed_via_sizes_are_read_only_in_properties() {
 #[test]
 fn outputs_export_one_archive_of_fabrication_files() {
     let mut h = routable();
+    h.state_mut().preferences.open_manufacturing_after_export = false;
     click(&mut h, "Manufacture");
     click(&mut h, "Configure fabrication outputs");
     click(&mut h, "Generate ZIP");
@@ -4820,6 +4887,7 @@ fn recipe_harness<'a>() -> Harness<'a, PcbApp> {
 #[test]
 fn manufacture_menu_exports_saved_output_recipe_archive() {
     let mut h = recipe_harness();
+    h.state_mut().preferences.open_manufacturing_after_export = false;
     let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
     click(&mut h, "Manufacture");
     click(&mut h, "Fabrication menu");
@@ -4860,6 +4928,7 @@ fn manufacture_menu_exports_saved_output_recipe_archive() {
 #[test]
 fn manufacturing_pane_opens_a_saved_recipe_archive() {
     let mut h = recipe_harness();
+    h.state_mut().preferences.open_manufacturing_after_export = false;
     click(&mut h, "Manufacture");
     click(&mut h, "Fabrication menu");
     click(&mut h, "Prototype");
@@ -9594,6 +9663,38 @@ fn circular_board_demo_routes_the_edge_and_the_hole() {
     let view = h.state().session.project().unwrap().board_view(target).unwrap();
     assert_eq!(view.arc_tracks().len(), 1);
     assert_eq!(view.arc_tracks()[0].center, Point { x_nm: 20_000_000, y_nm: 20_000_000 });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn automatic_review_waits_for_a_picked_circle_before_the_first_endpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = manufacturing::pending_canvas_export();
+    let board = h.state().views.active.id();
+    // Curved drawings cannot be exported yet. Add a circular cutout after queueing the ZIP.
+    let layer = layer_named(&h, "Board Outline");
+    let revision = h.state().session.revision();
+    let center = Point { x_nm: 20_000_000, y_nm: 20_000_000 };
+    h.state_mut().run(
+        engine::ADD_DRAWING,
+        &json!({"layer":layer,"expected_revision":revision,"closed":true,"stroke_nm":100_000,
+            "points":[{"x_nm":17_000_000,"y_nm":20_000_000},{"x_nm":23_000_000,"y_nm":20_000_000}],
+            "arcs":[{"edge":0,"center":center,"direction":"clockwise"},{"edge":1,"center":center,"direction":"clockwise"}]}),
+    );
+    h.run();
+    assert_eq!(h.state().session.revision(), revision + 1);
+    click_tab(&mut h, "Layout");
+    h.query_all_by_label("Fit board").next().unwrap().click();
+    h.run();
+    h.state_mut().start_circle_route();
+    h.run();
+    click(&mut h, "Close");
+    assert!(!h.state().views.active.board.tracks.has_pending_edit());
+    click_route(&mut h, Point { x_nm: 23_000_000, y_nm: 20_000_000 });
+    manufacturing::finish_canvas_export(&mut h, dir.path());
+    assert!(h.state().views.active.board.tracks.has_pending_edit());
+    h.key_press(Key::Escape);
+    manufacturing::assert_canvas_review(&mut h, board);
 }
 
 /// Free clicks place concentric copper and continue from its endpoint without another

@@ -653,6 +653,28 @@ fn inspected_pad_highlights_its_copper_instead_of_drawing_a_ring() {
     assert_eq!(fills(&h, base), 1);
 }
 
+/// A paused, unparsable dimension must hold review even though the pad still equals the model.
+#[test]
+fn unfinished_pad_width_blocks_review() {
+    let mut h = super::board_tracks::routable();
+    let view = h.state().views.active.id();
+    h.state_mut().set_selection_filters(view, &json!({"pads":true})).unwrap();
+    h.run();
+    let (_, at) = first_pad(&h);
+    click_at(&mut h, at, Modifiers::NONE);
+    assert!(!h.state().views.active.board.editing_property);
+    h.get_by_role_and_label(egui::Role::SpinButton, "Width").click();
+    h.run();
+    h.key_press_modifiers(Modifiers::COMMAND, egui::Key::A);
+    h.run();
+    h.get_by_role_and_label(egui::Role::SpinButton, "Width").type_text("-");
+    h.run_steps(3);
+    assert!(h.state().views.active.board.editing_property);
+    h.key_press(egui::Key::Escape);
+    h.run();
+    assert!(!h.state().views.active.board.editing_property);
+}
+
 /// An inspected pad exposes its own edit scope and can restore its footprint default.
 #[test]
 fn selected_pad_properties_can_reset_the_placed_override() {

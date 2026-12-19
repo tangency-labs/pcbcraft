@@ -1295,6 +1295,14 @@ the notice's SHA-256 is
 This preserves the emoji coverage supplied by egui before 0.37 moved it to
 platform providers. Fonts are data, and no egui 0.36 code dependency is retained.
 
+The shortcut symbol fallback uses John Slegers’ Emoji Icon Font from
+`epaint_default_fonts` 0.37.0 in the pinned SolidCraft revision
+`dd93d97dabb9425838c3523bcd2a2a827ea37c09`. The unmodified
+`emoji-icon-font.ttf` (SHA-256
+`f426bec371f484646d002717e2c555a95cd5145e635d83a48bbef83f3abf18ca`)
+is provided by the crate. Its [MIT notice](crates/chrome/assets/fonts/emoji-icon-font-mit-license.txt)
+is also available in the About dialog.
+
 Shared Preferences dropdowns draw their chevron from `solidcraft-look`'s
 embedded icon set at the same pinned revision, under the licence recorded above.
 

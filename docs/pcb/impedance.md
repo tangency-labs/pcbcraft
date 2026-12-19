@@ -98,6 +98,10 @@ impedance:
 | Substrate Dk | 3.5 to 4.8 |
 | Cover Dk | 3.0 to 4.2 |
 
+A trace over a [hatched zone](copper-zone-outlines.md#hatched-fill) on the next
+copper layer is `unsupported`, because that plane has openings. For a trace that
+is not drawn yet, this applies when every zone on that layer is hatched.
+
 A trace on an inner layer is `unsupported` because it is stripline. With a
 `target` it still reports the undecided `band` described below.
 

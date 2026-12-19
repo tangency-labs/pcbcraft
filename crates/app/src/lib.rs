@@ -93,11 +93,14 @@ mod library_workspace;
 mod live_control;
 mod live_editor;
 mod manufacturing;
+mod matching_group_editor;
 #[cfg(not(target_arch = "wasm32"))]
 mod model_preview;
 #[cfg(not(target_arch = "wasm32"))]
 mod native_cache;
 mod native_part_properties;
+#[cfg(not(target_arch = "wasm32"))]
+mod native_picker;
 mod native_sources;
 #[cfg(not(target_arch = "wasm32"))]
 mod native_viewport;
@@ -465,6 +468,8 @@ enum Dialog {
     BoardRules(Box<board_rules::Edit>),
     Rules(Box<net_class_editor::Edit>),
     Pairs(Box<pair_editor::Edit>),
+    /// A board's length-matching groups with their routed-length report, bound to its source view.
+    MatchingGroups(Box<matching_group_editor::Edit>),
     /// Sparse schematic wire appearance owned by one captured net identity and revision.
     /// Expanded selection properties retain their originating view and revision.
     EditFields(Box<properties::Edit>),
@@ -2064,19 +2069,48 @@ impl PcbApp {
                 active: self.views.active.filters_open,
                 menu_check: Some(CheckKind::Toggle),
             },
+            RibbonTool {
+                icon: ToolIcon::Zone,
+                label: "Pours",
+                description: "Toggle Pour Inspector",
+                shortcut: "",
+                enabled: has_project && board_nets,
+                active: has_project && board_nets && self.views.active.board.pour_inspector.open,
+                menu_check: Some(CheckKind::Toggle),
+            },
         ];
-        let toggled = match workspace::ribbon_group(ui, "Panels", &panels) {
-            Some(0) => Some(Panel::Browser),
-            Some(1) => Some(Panel::Parts),
-            Some(2) => Some(Panel::Nets),
-            Some(3) => Some(Panel::Properties),
-            Some(4) => Some(Panel::Filters),
-            _ => None,
-        };
-        if let Some(panel) = toggled
-            && let Err(error) = self.set_panel(ui.ctx(), panel, !self.panel_open(panel))
-        {
-            self.message = Some(error);
+        match workspace::ribbon_group(ui, "Panels", &panels) {
+            Some(0) => {
+                if let Err(error) = self.set_panel(ui.ctx(), Panel::Browser, !self.panel_open(Panel::Browser)) {
+                    self.message = Some(error);
+                }
+            }
+            Some(1) => {
+                if let Err(error) = self.set_panel(ui.ctx(), Panel::Parts, !self.panel_open(Panel::Parts)) {
+                    self.message = Some(error);
+                }
+            }
+            Some(2) => {
+                if let Err(error) = self.set_panel(ui.ctx(), Panel::Nets, !self.panel_open(Panel::Nets)) {
+                    self.message = Some(error);
+                }
+            }
+            Some(3) => {
+                if let Err(error) = self.set_panel(ui.ctx(), Panel::Properties, !self.panel_open(Panel::Properties)) {
+                    self.message = Some(error);
+                }
+            }
+            Some(4) => {
+                if let Err(error) = self.set_panel(ui.ctx(), Panel::Filters, !self.panel_open(Panel::Filters)) {
+                    self.message = Some(error);
+                }
+            }
+            Some(5) => {
+                let next = !self.views.active.board.pour_inspector.open;
+                self.views.active.board.pour_inspector.set_open(next);
+                self.repaint_editors(ui.ctx());
+            }
+            _ => {}
         }
         workspace::ribbon_separator(ui);
         // Zoom steps and Zoom to selection drive the sheet or board camera; other panes keep Fit.
@@ -3899,6 +3933,7 @@ impl PcbApp {
             Dialog::BoardRules(edit) => self.board_rules_dialog(ctx, edit),
             Dialog::Rules(edit) => self.rules_dialog(ctx, edit),
             Dialog::Pairs(edit) => self.pair_dialog(ctx, edit),
+            Dialog::MatchingGroups(edit) => self.matching_groups_dialog(ctx, edit),
             Dialog::Sheet(edit) => self.sheet_dialog(ctx, edit),
             Dialog::Hierarchy(edit) => self.hierarchy_dialog(ctx, edit),
             Dialog::SplitSheet(edit) => self.split_sheet_dialog(ctx, edit),
@@ -4288,13 +4323,15 @@ impl PcbApp {
     /// a logic-only native pass. Repaint hosts when adoption or finishing a job changes them.
     fn project_file_tick(&mut self, ctx: &egui::Context) {
         self.handle_close_request(ctx);
-        self.poll_manufacturing(ctx);
         #[cfg(not(target_arch = "wasm32"))]
         self.poll_render(ctx);
         // The desktop command line's open starts once, before this frame's poll can report it.
         #[cfg(not(target_arch = "wasm32"))]
         self.begin_startup_open(ctx);
         let update = self.files.poll(&mut self.session, ctx);
+        // Validate automatic ZIP reads against the project adopted this tick, even when
+        // both workers finish before the same frame and the review pane survives the switch.
+        self.poll_manufacturing(ctx);
         // A command-line startup open that failed also prints its error once to the launching
         // terminal, the same line the status bar shows; result-free frames leave the arming
         // intact. Only begin_startup_open arms it, so picker and recents opens never print.
@@ -4429,13 +4466,17 @@ impl PcbApp {
         self.adopt_opened_library(&ctx);
         self.sync_library_bindings();
         match self.fabrication_exports.poll() {
-            Some((kind, Ok(board_outputs::Outcome::Saved(_)))) => self.file_notice = Some(format!("Saved {}", kind.label())),
+            Some(board_outputs::Completed { kind, result: Ok(board_outputs::Outcome::Saved(_)) }) => {
+                // A later save replaces the previous review status, not unrelated errors.
+                self.message.take_if(|message| message.starts_with(manufacturing::EXPORT_OPEN_ERROR));
+                self.file_notice = Some(format!("Saved {}", kind.label()));
+            }
             #[cfg(any(test, target_arch = "wasm32"))]
-            Some((kind, Ok(board_outputs::Outcome::DownloadRequested))) => {
+            Some(board_outputs::Completed { kind, result: Ok(board_outputs::Outcome::DownloadRequested) }) => {
                 self.file_notice = Some(format!("Requested {} download; check your browser", kind.label()));
             }
-            Some((_, Ok(board_outputs::Outcome::Cancelled))) | None => {}
-            Some((_, Err(error))) => self.message = Some(error),
+            Some(board_outputs::Completed { result: Ok(board_outputs::Outcome::Cancelled), .. }) | None => {}
+            Some(board_outputs::Completed { result: Err(error), .. }) => self.message = Some(error),
         }
         self.project_file_tick(&ctx);
         #[cfg(target_arch = "wasm32")]
@@ -4469,6 +4510,9 @@ impl PcbApp {
         self.detached_editor(&ctx);
         self.finish_editor_drag(&ctx);
         self.finish_view_actions(&ctx);
+        // Immediate child viewports publish this frame's input only during detached_editor.
+        self.open_saved_fabrication_when_ready(&ctx);
+        self.repaint_for_saved_fabrication(&ctx);
         self.poll_copper_preparations(&ctx);
         self.poll_zone_fills(&ctx);
         #[cfg(not(target_arch = "wasm32"))]

@@ -46,6 +46,7 @@ fn manufacturing_reviews_export_beside_pcb_and_preserves_project() {
     let before = h.state().session.snapshot().unwrap();
     let revision = h.state().session.revision();
     let board = h.state().views.active.id();
+    h.state_mut().preferences.open_manufacturing_after_export = false;
     click_tab(&mut h, "Manufacture");
     click_ribbon(&mut h, "Configure fabrication outputs", "Fabrication", "Output Setup");
     assert!(h.state().fabrication_exports.captured.is_none());
@@ -554,4 +555,1238 @@ fn an_assembly_drawing_refusal_shows_the_engine_reason_in_the_status_bar() {
     let reason = "Draw a closed Board Outline before generating an assembly drawing.";
     let shown = h.get_by_label_contains(reason).rect();
     assert!(shown.top() > 900. - 48., "reason drawn at {shown:?}, not in the bottom status bar");
+}
+
+#[derive(Default)]
+struct PreferencesStorage(std::collections::BTreeMap<String, String>);
+
+impl eframe::Storage for PreferencesStorage {
+    fn get_string(&self, key: &str) -> Option<String> {
+        self.0.get(key).cloned()
+    }
+    fn set_string(&mut self, key: &str, value: String) {
+        self.0.insert(key.to_owned(), value);
+    }
+    fn remove_string(&mut self, key: &str) {
+        self.0.remove(key);
+    }
+    fn flush(&mut self) {}
+}
+
+/// Start a fresh board workspace through the real `PcbApp::new` constructor backed by `storage`.
+fn board_with_storage<'a>(storage: &'a PreferencesStorage) -> Harness<'a, PcbApp> {
+    let mut h = Harness::builder().with_max_steps(64).with_size(egui::vec2(1400.0, 900.0)).build_eframe(|cc| {
+        cc.storage = Some(storage);
+        let mut app = PcbApp::new(cc);
+        app.home = false;
+        app.properties_open = false;
+        app.parts.set_repeat(false);
+        for view in app.views.all_mut() {
+            view.filters_open = false;
+        }
+        app
+    });
+    h.run();
+    resistor_with_board_at_origin(&mut h);
+    let app = h.state_mut();
+    app.browser.open = false;
+    app.run(
+        pcbcraft_engine::PLACE_FOOTPRINT,
+        &json!({"symbol":"symbol-2","definition":"generic-through-hole-2","pin_1_pad":2,"x_nm":0,"y_nm":0,"expected_revision":2}),
+    );
+    let revision = app.session.revision();
+    app.session
+        .apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":revision}))
+        .unwrap();
+    h.run();
+    click(&mut h, "Choose workspace");
+    click(&mut h, "PCB Layout");
+    let outline = h
+        .state()
+        .session
+        .project()
+        .and_then(|p| p.board_view(p.board_target()?))
+        .unwrap()
+        .layers()
+        .iter()
+        .find(|layer| layer.name == "Board Outline")
+        .unwrap()
+        .id;
+    let at = |x_nm, y_nm| json!({"x_nm": x_nm, "y_nm": y_nm});
+    let revision = h.state().session.revision();
+    h.state_mut()
+        .session
+        .apply(
+            pcbcraft_engine::ADD_DRAWING,
+            &json!({
+                "layer": outline,
+                "points": [at(-4_000_000, -3_000_000), at(4_000_000, -3_000_000), at(4_000_000, 3_000_000), at(-4_000_000, 3_000_000)],
+                "closed": true,
+                "expected_revision": revision,
+            }),
+        )
+        .unwrap();
+    let revision = h.state().session.revision();
+    h.state_mut()
+        .session
+        .apply(
+            pcbcraft_engine::ADD_VIA,
+            &json!({"at":at(2_500_000,1_000_000),"via_diameter_nm":700_000,"via_drill_nm":356_000,"expected_revision":revision}),
+        )
+        .unwrap();
+    h.run();
+    h
+}
+
+/// Output Setup's "Open in Manufacturing after an output run" option defaults ON on a fresh
+/// profile, opens/focuses Manufacturing with all exported layers when ON, shows only the notice
+/// when OFF, produces byte-identical fabrication ZIPs on vs off, persists across app restarts in
+/// `eframe::Storage`, and never appears in project files or output recipes.
+#[test]
+fn output_setup_opens_manufacturing_after_export_by_default_and_persists_per_user() {
+    let fresh_storage = PreferencesStorage::default();
+    let mut h = board_with_storage(&fresh_storage);
+    let ctx = h.ctx.clone();
+
+    let board = h.state().views.active.id();
+    let before_revision = h.state().session.revision();
+    let before_docs = pcbcraft_engine::persistence::encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let option_label = "Open in Manufacturing after an output run";
+
+    // Fresh profile defaults to ON: generating opens Manufacturing with every layer of the ZIP.
+    assert!(h.state().preferences().open_manufacturing_after_export);
+    click_tab(&mut h, "Manufacture");
+    click_ribbon(&mut h, "Configure fabrication outputs", "Fabrication", "Output Setup");
+    assert_eq!(h.get_by_label(option_label).accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
+    click(&mut h, "Generate ZIP");
+    let on_bytes = h.state().fabrication_exports.captured.as_ref().unwrap().1.bytes().to_vec();
+    let expected_package = pcbcraft_engine::board::fabrication::review::Package::read(&on_bytes).unwrap();
+    assert!(expected_package.layers.len() >= 10, "expected full 2-layer board outputs: {}", expected_package.layers.len());
+    let expected_layers: Vec<(String, Value)> =
+        expected_package.layers.iter().map(|layer| (layer.name.clone(), serde_json::to_value(layer.role).unwrap())).collect();
+
+    let on_path = dir.path().join("on.zip");
+    std::fs::write(&on_path, &on_bytes).unwrap();
+    h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Saved(on_path))).unwrap();
+    h.run();
+    let view = h.state().views.active.id();
+    assert_ne!(view, board);
+    assert!(h.state().views.active.manufacturing.is_some());
+    assert!(h.state().views.view(board).is_some());
+    assert!(h.query_by_label("Saved fabrication ZIP").is_some());
+    assert_eq!(h.state().message, None);
+    let inspect = |app: &PcbApp| inspect_pane(app, view);
+    for _ in 0..120 {
+        h.run();
+        if !inspect(h.state())["package"].is_null() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let state = inspect(h.state());
+    assert!(state["error"].is_null(), "{state:#}");
+    assert_eq!(state["package"]["filename"], "on.zip", "{state:#}");
+    let loaded_layers: Vec<(String, Value)> = state["package"]["layers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|layer| (layer["filename"].as_str().unwrap().to_owned(), layer["role"].clone()))
+        .collect();
+    assert_eq!(loaded_layers, expected_layers, "Manufacturing pane must load every layer of the run");
+    for label in ["Top copper", "Bottom copper", "Board outline", "Plated drill"] {
+        assert!(h.query_by_label(label).is_some(), "missing layer label {label}");
+    }
+    assert_eq!(h.state().session.revision(), before_revision);
+    assert_eq!(pcbcraft_engine::persistence::encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before_docs);
+
+    // Re-exporting while Manufacturing is already open reuses and focuses it; Cancel leaves the
+    // saved preference untouched.
+    h.state_mut().activate_editor(&ctx, board);
+    h.run();
+    assert_eq!(h.state().views.active.id(), board);
+    click_ribbon(&mut h, "Configure fabrication outputs", "Fabrication", "Output Setup");
+    assert_eq!(h.get_by_label(option_label).accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
+    click(&mut h, option_label);
+    click(&mut h, "Cancel");
+
+    click_ribbon(&mut h, "Configure fabrication outputs", "Fabrication", "Output Setup");
+    assert_eq!(h.get_by_label(option_label).accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
+    click(&mut h, "Generate ZIP");
+    let second_path = dir.path().join("second.zip");
+    std::fs::write(&second_path, &on_bytes).unwrap();
+    h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Saved(second_path))).unwrap();
+    for _ in 0..120 {
+        h.run();
+        if inspect(h.state())["package"]["filename"] == "second.zip" {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(h.state().views.active.id(), view, "existing Manufacturing pane should be reused and focused");
+    assert_eq!(h.state().views.hosts[&h.state().views.host].layout.visible_views().len(), 2, "must not open a duplicate Manufacturing pane");
+
+    // Disabling the option leaves exported ZIP bytes identical, keeps focus on PCB Layout without
+    // reloading Manufacturing, and never writes the preference into project files or recipes.
+    h.state_mut().activate_editor(&ctx, board);
+    h.run();
+    click_ribbon(&mut h, "Configure fabrication outputs", "Fabrication", "Output Setup");
+    click(&mut h, option_label);
+    assert_eq!(h.get_by_label(option_label).accesskit_node().toggled(), Some(egui::accesskit::Toggled::False));
+    click(&mut h, "Generate ZIP");
+    let off_bytes = h.state().fabrication_exports.captured.as_ref().unwrap().1.bytes().to_vec();
+    assert_eq!(on_bytes, off_bytes, "viewer option must leave exported fabrication ZIP bytes identical");
+    assert_eq!(h.state().session.revision(), before_revision);
+    assert_eq!(pcbcraft_engine::persistence::encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before_docs);
+
+    let off_path = dir.path().join("off.zip");
+    std::fs::write(&off_path, &off_bytes).unwrap();
+    h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Saved(off_path))).unwrap();
+    h.run();
+    assert_eq!(h.state().views.active.id(), board);
+    assert!(h.query_by_label("Saved fabrication ZIP").is_some());
+    assert_eq!(h.state().message, None);
+    assert_eq!(inspect(h.state())["package"]["filename"], "second.zip");
+
+    // Saving an output recipe while the option is OFF still leaves the option out of every project file.
+    click_ribbon(&mut h, "Configure fabrication outputs", "Fabrication", "Output Setup");
+    assert_eq!(h.get_by_label(option_label).accesskit_node().toggled(), Some(egui::accesskit::Toggled::False));
+    click(&mut h, "Save recipe");
+    click(&mut h, "Cancel");
+    let project_docs = pcbcraft_engine::persistence::encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    assert!(project_docs.values().any(|bytes| String::from_utf8_lossy(bytes).contains("\"Fabrication\"")));
+    for (file, bytes) in &project_docs {
+        let text = String::from_utf8_lossy(bytes);
+        assert!(!text.contains("open_manufacturing_after_export"), "{file} must not store the user setting");
+        assert!(!text.contains("open_in_viewer"), "{file} must not store the user setting");
+    }
+
+    // Persist preferences to eframe::Storage and restart the app: OFF survives restart and opens no pane.
+    let mut saved_off = PreferencesStorage::default();
+    eframe::App::save(h.state_mut(), &mut saved_off);
+    let saved_prefs = saved_off.0.get(crate::PREFERENCES_KEY).expect("preferences saved to app storage");
+    assert!(saved_prefs.contains("\"open_manufacturing_after_export\":false"), "{saved_prefs}");
+    drop(h);
+
+    let mut restarted = board_with_storage(&saved_off);
+    let restarted_board = restarted.state().views.active.id();
+    assert!(!restarted.state().preferences().open_manufacturing_after_export);
+    click_tab(&mut restarted, "Manufacture");
+    click_ribbon(&mut restarted, "Configure fabrication outputs", "Fabrication", "Output Setup");
+    assert_eq!(restarted.get_by_label(option_label).accesskit_node().toggled(), Some(egui::accesskit::Toggled::False));
+    click(&mut restarted, "Generate ZIP");
+    let restarted_off_bytes = restarted.state().fabrication_exports.captured.as_ref().unwrap().1.bytes().to_vec();
+    let restarted_off_path = dir.path().join("off-after-restart.zip");
+    std::fs::write(&restarted_off_path, &restarted_off_bytes).unwrap();
+    restarted.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Saved(restarted_off_path))).unwrap();
+    restarted.run();
+    assert_eq!(restarted.state().views.active.id(), restarted_board);
+    assert!(restarted.state().views.active.manufacturing.is_none());
+    assert!(!restarted.state().views.is_split());
+    assert!(restarted.query_by_label("Saved fabrication ZIP").is_some());
+    assert_eq!(restarted.state().message, None);
+
+    // Turning it back ON also persists across a subsequent restart.
+    click_ribbon(&mut restarted, "Configure fabrication outputs", "Fabrication", "Output Setup");
+    click(&mut restarted, option_label);
+    assert_eq!(restarted.get_by_label(option_label).accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
+    click(&mut restarted, "Generate ZIP");
+    restarted.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Cancelled)).unwrap();
+    restarted.run();
+    let mut saved_on = PreferencesStorage::default();
+    eframe::App::save(restarted.state_mut(), &mut saved_on);
+    drop(restarted);
+
+    let mut restarted_on = board_with_storage(&saved_on);
+    assert!(restarted_on.state().preferences().open_manufacturing_after_export);
+    click_tab(&mut restarted_on, "Manufacture");
+    click_ribbon(&mut restarted_on, "Configure fabrication outputs", "Fabrication", "Output Setup");
+    assert_eq!(restarted_on.get_by_label(option_label).accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
+}
+
+/// Running a saved fabrication recipe from Manufacture → Fabrication also honours the per-user
+/// "Open in Manufacturing after an output run" setting (default ON opens Manufacturing; OFF shows
+/// only the notice).
+#[test]
+fn manufacture_menu_recipe_export_respects_manufacturing_viewer_preference() {
+    let storage = PreferencesStorage::default();
+    let mut h = board_with_storage(&storage);
+    let board = h.state().views.active.id();
+    let dir = tempfile::tempdir().unwrap();
+
+    click_tab(&mut h, "Manufacture");
+    click_ribbon(&mut h, "Configure fabrication outputs", "Fabrication", "Output Setup");
+    click(&mut h, "Save recipe");
+    click(&mut h, "Cancel");
+
+    // Default ON: running the saved recipe opens Manufacturing with the saved ZIP's layers.
+    click(&mut h, "Fabrication menu");
+    click(&mut h, "Fabrication");
+    let bytes = h.state().fabrication_exports.captured.as_ref().unwrap().1.bytes().to_vec();
+    let path = dir.path().join("recipe-on.zip");
+    std::fs::write(&path, &bytes).unwrap();
+    h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Saved(path))).unwrap();
+    h.run();
+    let view = h.state().views.active.id();
+    assert_ne!(view, board);
+    assert!(h.state().views.active.manufacturing.is_some());
+    let inspect = |app: &PcbApp| inspect_pane(app, view);
+    for _ in 0..120 {
+        h.run();
+        if !inspect(h.state())["package"].is_null() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(inspect(h.state())["package"]["filename"], "recipe-on.zip");
+
+    // OFF: running the saved recipe leaves focus on PCB Layout and does not reload Manufacturing.
+    let ctx = h.ctx.clone();
+    h.state_mut().activate_editor(&ctx, board);
+    h.state_mut().preferences.open_manufacturing_after_export = false;
+    h.run();
+    click(&mut h, "Fabrication menu");
+    click(&mut h, "Fabrication");
+    let off_path = dir.path().join("recipe-off.zip");
+    std::fs::write(&off_path, &bytes).unwrap();
+    h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Saved(off_path))).unwrap();
+    h.run();
+    assert_eq!(h.state().views.active.id(), board);
+    assert!(h.query_by_label("Saved fabrication ZIP").is_some());
+    assert_eq!(inspect(h.state())["package"]["filename"], "recipe-on.zip");
+}
+
+/// Cancelling a fabrication save or exporting an assembly drawing PDF never opens Manufacturing,
+/// even while "Open in Manufacturing after an output run" is on.
+#[test]
+fn output_setup_viewer_option_ignores_cancelled_exports_and_assembly_drawings() {
+    let mut h = board_harness();
+    assembly_drawing_board(&mut h, true);
+    click(&mut h, "Choose workspace");
+    click(&mut h, "PCB Layout");
+    let board = h.state().views.active.id();
+    let option_label = "Open in Manufacturing after an output run";
+
+    click_tab(&mut h, "Manufacture");
+    click_ribbon(&mut h, "Configure fabrication outputs", "Fabrication", "Output Setup");
+    assert_eq!(h.get_by_label(option_label).accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
+    click(&mut h, "Generate assembly drawing");
+    let (pdf_name, _) = h.state().fabrication_exports.captured_file.clone().expect("assembly drawing PDF captured");
+    h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Saved(pdf_name.into()))).unwrap();
+    h.run();
+    assert_eq!(h.state().views.active.id(), board);
+    assert!(h.state().views.active.manufacturing.is_none());
+    assert!(!h.state().views.is_split());
+    assert_eq!(h.state().message, None);
+
+    click_ribbon(&mut h, "Configure fabrication outputs", "Fabrication", "Output Setup");
+    assert_eq!(h.get_by_label(option_label).accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
+    click(&mut h, "Generate ZIP");
+    h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Cancelled)).unwrap();
+    h.run();
+    assert_eq!(h.state().views.active.id(), board);
+    assert!(h.state().views.active.manufacturing.is_none());
+    assert!(!h.state().views.is_split());
+    assert_eq!(h.state().message, None);
+}
+
+/// A fabrication save that finishes after New Project shows only the notice: the archive belongs
+/// to the replaced project, so Manufacturing neither opens nor takes focus, and it is not the
+/// new project's latest export. An ordinary edit to the same project during the save still opens
+/// Manufacturing.
+#[test]
+fn a_fabrication_save_finished_after_new_project_does_not_open_manufacturing() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // Same project, edited while the save runs: Manufacturing opens.
+    let storage = PreferencesStorage::default();
+    let mut h = board_with_storage(&storage);
+    let board = h.state().views.active.id();
+    click_tab(&mut h, "Manufacture");
+    click_ribbon(&mut h, "Configure fabrication outputs", "Fabrication", "Output Setup");
+    click(&mut h, "Generate ZIP");
+    let bytes = h.state().fabrication_exports.captured.as_ref().unwrap().1.bytes().to_vec();
+    let revision = h.state().session.revision();
+    h.state_mut()
+        .session
+        .apply(
+            pcbcraft_engine::ADD_VIA,
+            &json!({"at":{"x_nm":-2_500_000,"y_nm":-1_000_000},"via_diameter_nm":700_000,"via_drill_nm":356_000,"expected_revision":revision}),
+        )
+        .unwrap();
+    let edited = dir.path().join("edited.zip");
+    std::fs::write(&edited, &bytes).unwrap();
+    h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Saved(edited.clone()))).unwrap();
+    h.run();
+    assert_ne!(h.state().views.active.id(), board);
+    assert!(h.state().views.active.manufacturing.is_some());
+    assert_eq!(h.state().fabrication_exports.latest(&h.state().session), Some(edited.as_path()));
+    drop(h);
+
+    // New Project while the save runs: only the notice appears.
+    let storage = PreferencesStorage::default();
+    let mut h = board_with_storage(&storage);
+    click_tab(&mut h, "Manufacture");
+    click_ribbon(&mut h, "Configure fabrication outputs", "Fabrication", "Output Setup");
+    click(&mut h, "Generate ZIP");
+    let bytes = h.state().fabrication_exports.captured.as_ref().unwrap().1.bytes().to_vec();
+    let opening = h.state().session.history_root_revision();
+    h.state_mut().run("project.new", &json!({"name":"Replacement","create_board":true}));
+    h.run();
+    assert_eq!(h.state().session.history_root_revision(), opening, "New Project keeps the opening revision");
+    let focused = h.state().views.active.id();
+    let stale = dir.path().join("stale.zip");
+    std::fs::write(&stale, &bytes).unwrap();
+    h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Saved(stale))).unwrap();
+    h.run();
+    assert_eq!(h.state().views.active.id(), focused);
+    assert!(h.state().views.active.manufacturing.is_none());
+    assert!(!h.state().views.is_split());
+    assert!(h.query_by_label("Saved fabrication ZIP").is_some());
+    assert_eq!(h.state().fabrication_exports.latest(&h.state().session), None);
+}
+
+/// Start a save before switching to another tool or workspace.
+pub(crate) fn pending_canvas_export() -> Harness<'static, PcbApp> {
+    let mut h = super::board_tracks::routable();
+    queue_canvas_export(&mut h);
+    h
+}
+
+/// Place the starter resistor footprint and initialize 2-layer board setup so Output Setup can export.
+pub(crate) fn prepare_resistor_board_for_export(h: &mut Harness<'_, PcbApp>) {
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::PLACE_FOOTPRINT,
+        &json!({"symbol":"symbol-2","definition":"generic-through-hole-2","pin_1_pad":2,"x_nm":0,"y_nm":0,"expected_revision":revision}),
+    );
+    let revision = h.state().session.revision();
+    h.state_mut()
+        .session
+        .apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":revision}))
+        .unwrap();
+    h.run();
+}
+
+/// Give a configured canvas fixture a closed outline and start its real fabrication save.
+pub(crate) fn queue_canvas_export(h: &mut Harness<'_, PcbApp>) {
+    let outline = super::board_tracks::layer_named(h, "Board Outline");
+    let revision = h.state().session.revision();
+    let p = |x: i64, y: i64| json!({"x_nm":x,"y_nm":y});
+    h.state_mut().run(
+        pcbcraft_engine::ADD_DRAWING,
+        &json!({"layer":outline,"closed":true,"expected_revision":revision,"points":[
+            p(-40_000_000,-30_000_000),p(40_000_000,-30_000_000),p(40_000_000,30_000_000),p(-40_000_000,30_000_000)
+        ]}),
+    );
+    h.run();
+    click_tab(h, "Manufacture");
+    click_ribbon(h, "Configure fabrication outputs", "Fabrication", "Output Setup");
+    click(h, "Generate ZIP");
+    assert!(h.state().fabrication_exports.captured.is_some(), "{:?}", h.state().message);
+}
+
+/// Deliver a real ZIP without advancing the frame that decides whether to open it.
+fn deliver_canvas_export(h: &mut Harness<'_, PcbApp>, dir: &std::path::Path) {
+    let path = dir.join("canvas.zip");
+    std::fs::write(&path, h.state().fabrication_exports.captured.as_ref().unwrap().1.bytes()).unwrap();
+    h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Saved(path))).unwrap();
+}
+
+/// Deliver the save while a canvas gesture still owns focus.
+pub(crate) fn finish_canvas_export(h: &mut Harness<'_, PcbApp>, dir: &std::path::Path) {
+    let view = h.state().views.active.id();
+    deliver_canvas_export(h, dir);
+    h.run_steps(3);
+    assert_eq!(h.state().views.active.id(), view);
+    assert!(h.state().fabrication_exports.auto_open_pending());
+}
+
+/// Review consumes the request once; returning focus to the editor must stick.
+pub(crate) fn assert_canvas_review(h: &mut Harness<'_, PcbApp>, editor: ViewId) {
+    h.run_steps(3);
+    let view = h.state().views.active.id();
+    assert_ne!(view, editor);
+    assert_eq!(wait_for_pane(h, view, |state| state["reading"] == false)["package"]["filename"], "canvas.zip");
+    let ctx = h.ctx.clone();
+    h.state_mut().activate_editor(&ctx, editor);
+    h.run();
+    assert_eq!(h.state().views.active.id(), editor);
+}
+
+/// Complete a real archive while Preferences owns focus and leave the modal open.
+fn save_during_preferences(h: &mut Harness<'_, PcbApp>, path: &std::path::Path) {
+    let board = h.state().views.active.id();
+    click_tab(h, "Manufacture");
+    click_ribbon(h, "Configure fabrication outputs", "Fabrication", "Output Setup");
+    click(h, "Generate ZIP");
+    std::fs::write(path, h.state().fabrication_exports.captured.as_ref().unwrap().1.bytes()).unwrap();
+    h.state_mut().open_preferences();
+    h.run();
+    h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Saved(path.to_owned()))).unwrap();
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::Preferences(_)));
+    assert_eq!(h.state().views.active.id(), board);
+    assert!(!h.state().views.is_split());
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().fabrication_exports.latest(&h.state().session), Some(path));
+}
+
+#[test]
+fn closing_preferences_opens_the_saved_fabrication_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = PreferencesStorage::default();
+    let mut h = board_with_storage(&storage);
+    let board = h.state().views.active.id();
+    save_during_preferences(&mut h, &dir.path().join("deferred.zip"));
+    click(&mut h, "Cancel");
+    h.run();
+    let view = h.state().views.active.id();
+    assert_ne!(view, board);
+    let state = wait_for_pane(&mut h, view, |state| state["reading"] == false);
+    assert_eq!(state["package"]["filename"], "deferred.zip");
+    let ctx = h.ctx.clone();
+    h.state_mut().activate_editor(&ctx, board);
+    h.run();
+    assert_eq!(h.state().views.active.id(), board, "later frames must not refocus Manufacturing");
+}
+
+/// Last export takes precedence even when the theme picker outlives Preferences.
+#[test]
+fn manual_last_export_prevents_deferred_reload_and_refocus() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = PreferencesStorage::default();
+    let mut h = board_with_storage(&storage);
+    let board = h.state().views.active.id();
+    save_during_preferences(&mut h, &dir.path().join("manual.zip"));
+    let sender = h.state_mut().theme_import.stand_in(1);
+    click(&mut h, "Cancel");
+    click(&mut h, "Choose workspace");
+    click(&mut h, "Open Manufacturing beside current view");
+    let view = h.state().views.active.id();
+    assert!(h.state().fabrication_exports.auto_open_pending());
+    click(&mut h, "Open the last saved fabrication ZIP");
+    let state = wait_for_pane(&mut h, view, |state| state["reading"] == false);
+    assert_eq!(state["package"]["filename"], "manual.zip");
+    let layer = &state["package"]["layers"][0];
+    let visible = !layer["visible"].as_bool().unwrap();
+    let ctx = h.ctx.clone();
+    h.state_mut()
+        .run_window_command(&ctx, "app.set_fabrication_layer", &json!({"view":view.0,"filename":layer["filename"],"visible":visible}))
+        .unwrap();
+    h.state_mut().activate_editor(&ctx, board);
+    sender.send(Ok(None)).unwrap();
+    h.run_steps(3);
+    assert_eq!(h.state().views.active.id(), board);
+    assert!(!h.state().fabrication_exports.auto_open_pending());
+    let state = inspect_pane(h.state(), view);
+    assert_eq!(state["reading"], false);
+    assert_eq!(state["package"]["layers"][0]["visible"], visible);
+}
+
+#[test]
+fn replacing_the_project_while_preferences_is_open_discards_the_saved_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = PreferencesStorage::default();
+    let mut h = board_with_storage(&storage);
+    save_during_preferences(&mut h, &dir.path().join("old.zip"));
+    h.state_mut().run("project.new", &json!({"name":"Replacement","create_board":true}));
+    click(&mut h, "Cancel");
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert_eq!(h.state().fabrication_exports.latest(&h.state().session), None);
+    assert!(h.state().views.active.manufacturing.is_none());
+    assert!(!h.state().views.is_split());
+}
+
+/// Wait for comparison, project, library, theme, scheme and setup pickers, even after their receiver closes.
+#[test]
+fn native_pickers_keep_focus_until_dismissed_then_open_the_saved_zip_once() {
+    enum Picker {
+        Compare,
+        ClosedCompare,
+        AbandonedProject,
+        Library,
+        Theme,
+        Scheme,
+        OpenSetup,
+        SaveSetup,
+        AbandonedSetup,
+    }
+    use Picker::*;
+    for picker in [Compare, ClosedCompare, AbandonedProject, Library, Theme, Scheme, OpenSetup, SaveSetup, AbandonedSetup] {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = PreferencesStorage::default();
+        let mut h = board_with_storage(&storage);
+        let board = h.state().views.active.id();
+        let path = dir.path().join("picker.zip");
+        click_tab(&mut h, "Manufacture");
+        click_ribbon(&mut h, "Configure fabrication outputs", "Fabrication", "Output Setup");
+        click(&mut h, "Generate ZIP");
+        std::fs::write(&path, h.state().fabrication_exports.captured.as_ref().unwrap().1.bytes()).unwrap();
+        let dismiss: Box<dyn FnOnce()> = match picker {
+            Compare | ClosedCompare => {
+                let ctx = h.ctx.clone();
+                let compare = &mut h.state_mut().views.active.board.compare;
+                let finish = compare.hold_picker(&ctx);
+                let closed = matches!(picker, ClosedCompare);
+                if closed {
+                    compare.close();
+                }
+                Box::new(move || assert_eq!(finish(), !closed))
+            }
+            AbandonedProject => {
+                let ctx = h.ctx.clone();
+                let app = h.state_mut();
+                let finish = app.files.stall_open_picker(&ctx, app.session.revision());
+                app.files.abandon(None).unwrap();
+                assert!(!app.files.busy());
+                Box::new(move || assert!(finish()))
+            }
+            Library => Box::new(h.state_mut().library_editors.hold_picker()),
+            Theme => {
+                let sender = h.state_mut().theme_import.stand_in(1);
+                Box::new(move || assert!(sender.send(Ok(None)).is_ok()))
+            }
+            Scheme => {
+                let sender = h.state_mut().canvas_scheme_files.stand_in(1);
+                Box::new(move || assert!(sender.send(Ok(crate::canvas_scheme_files::Outcome::Cancelled)).is_ok()))
+            }
+            OpenSetup | SaveSetup | AbandonedSetup => {
+                let ctx = h.ctx.clone();
+                h.state_mut().place_simulation(&ctx, pcbcraft_chrome::workspace::Placement::Here).unwrap();
+                let project = h.state().session.snapshot().unwrap();
+                let flow = h.state_mut().views.active.simulation.as_mut().unwrap();
+                let finish = flow.hold_setup_picker(&ctx, &project, matches!(picker, SaveSetup));
+                if matches!(picker, AbandonedSetup) {
+                    // The panel stops polling and drops its receiver before the worker exits.
+                    assert!(flow.deactivate());
+                    Box::new(move || drop(finish))
+                } else {
+                    Box::new(finish)
+                }
+            }
+        };
+        h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Saved(path))).unwrap();
+        h.run_steps(3);
+        assert!(matches!(h.state().dialog, Dialog::None));
+        assert!(h.state().fabrication_exports.auto_open_pending());
+        assert_eq!(h.state().views.active.id(), board);
+        assert!(!h.state().views.is_split());
+        dismiss();
+        h.run_steps(3);
+        let view = h.state().views.active.id();
+        assert_ne!(view, board);
+        assert_eq!(wait_for_pane(&mut h, view, |state| state["reading"] == false)["package"]["filename"], "picker.zip");
+        let ctx = h.ctx.clone();
+        h.state_mut().activate_editor(&ctx, board);
+        h.run();
+        assert_eq!(h.state().views.active.id(), board);
+    }
+}
+
+/// Review waits for QR placement to commit or be cancelled after the dialog closes.
+#[test]
+fn automatic_review_waits_for_qr_placement_after_the_dialog_closes() {
+    for place in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = PreferencesStorage::default();
+        let mut h = board_with_storage(&storage);
+        let board = h.state().views.active.id();
+        let path = dir.path().join("code.zip");
+        click_tab(&mut h, "Manufacture");
+        click_ribbon(&mut h, "Configure fabrication outputs", "Fabrication", "Output Setup");
+        click(&mut h, "Generate ZIP");
+        std::fs::write(&path, h.state().fabrication_exports.captured.as_ref().unwrap().1.bytes()).unwrap();
+        click_tab(&mut h, "Draw");
+        click(&mut h, "Place a QR code on silkscreen");
+        let role = egui::accesskit::Role::MultilineTextInput;
+        h.get_by_role_and_label(role, "Text").click();
+        h.run();
+        clear_name(&mut h);
+        h.get_by_role_and_label(role, "Text").type_text("A1");
+        h.run();
+        h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Saved(path))).unwrap();
+        h.run_steps(3);
+        assert!(matches!(h.state().dialog, Dialog::Code(_)));
+        click(&mut h, "Place");
+        h.run_steps(3);
+        assert!(matches!(h.state().dialog, Dialog::None));
+        assert_eq!(h.state().views.active.id(), board);
+        assert!(h.state().views.active.board.drawing.source().is_some());
+        assert!(!h.state().views.is_split());
+        if place {
+            let cursor = h.get_by_label("PCB canvas").rect().center();
+            click_canvas_at(&mut h, cursor);
+        } else {
+            h.key_press(Key::Escape);
+        }
+        h.run();
+        let drawings = h.state().session.project().unwrap().boards().next().unwrap().drawings();
+        let code = drawings.into_iter().find_map(|drawing| drawing.code);
+        assert_eq!(code.map(|code| code.content), place.then(|| "A1".to_owned()));
+        let view = h.state().views.active.id();
+        assert_ne!(view, board);
+        assert_eq!(wait_for_pane(&mut h, view, |state| state["reading"] == false)["package"]["filename"], "code.zip");
+        let ctx = h.ctx.clone();
+        h.state_mut().activate_editor(&ctx, board);
+        h.run();
+        assert_eq!(h.state().views.active.id(), board);
+    }
+}
+
+/// Both compact and expanded catalogs keep the drag until the component lands.
+#[test]
+fn automatic_review_waits_for_a_catalog_drop() {
+    for compact in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = pending_canvas_export();
+        click(&mut h, "Choose workspace");
+        click(&mut h, "Schematic");
+        let editor = h.state().views.active.id();
+        h.key_press(Key::A);
+        h.run();
+        if compact {
+            click(&mut h, "Dock Parts Catalog");
+        }
+        h.get_by_label("Capacitor").scroll_to_me();
+        h.run();
+        let from = h.get_by_label("Capacitor").rect().center();
+        let to = h.get_by_label("Schematic canvas").rect().center() + egui::vec2(100., 0.);
+        h.drag_at(from);
+        h.run();
+        h.hover_at(from + egui::vec2(8., 0.));
+        h.run();
+        h.hover_at(to);
+        h.run();
+        let revision = h.state().session.revision();
+        finish_canvas_export(&mut h, dir.path());
+        assert_eq!(h.state().parts.open, compact);
+        assert!(egui::DragAndDrop::payload::<crate::PartDrag>(&h.ctx).is_some());
+        h.drop_at(to);
+        assert_canvas_review(&mut h, editor);
+        assert_eq!(h.state().session.revision(), revision + 1);
+    }
+}
+
+/// The first character must reach a pristine field before the save can switch panes.
+#[test]
+fn automatic_review_preserves_first_pair_keystroke_on_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = pending_canvas_export();
+    let editor = h.state().views.active.id();
+    h.state_mut().start_route_pair();
+    h.run();
+    h.get_by_label("Differential pair track width").focus();
+    h.run();
+    assert!(!h.state().views.active.board.tracks.has_pending_edit());
+    h.input_mut().events.push(egui::Event::Text("7".into()));
+    finish_canvas_export(&mut h, dir.path());
+    assert!(h.state().views.active.board.tracks.pair.edited[0]);
+    h.state_mut().views.active.board.tracks.cancel();
+    assert_canvas_review(&mut h, editor);
+}
+
+/// Dispatch Delete to the selected copper before opening the saved archive once.
+#[test]
+fn automatic_review_preserves_delete_on_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = pending_canvas_export();
+    let editor = h.state().views.active.id();
+    let top = h.state().views.active.board.active_layer.clone().unwrap();
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::ADD_TRACKS,
+        &json!({"layer":top,"width_nm":250_000,"points":[{"x_nm":0,"y_nm":2_540_000},{"x_nm":7_620_000,"y_nm":2_540_000}],"expected_revision":revision}),
+    );
+    h.run();
+    let id = super::board_tracks::tracks(&h)[0].id;
+    h.state_mut().views.active.board.tracks.selected.insert(id);
+    h.key_press(Key::Delete);
+    deliver_canvas_export(&mut h, dir.path());
+    assert_canvas_review(&mut h, editor);
+    assert!(super::board_tracks::tracks(&h).is_empty());
+}
+
+/// An outstanding menu Paste retains its destination until the empty response releases it.
+#[test]
+fn automatic_review_waits_for_clipboard_response() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = pending_canvas_export();
+    let editor = h.state().views.active.id();
+    let ctx = h.ctx.clone();
+    h.state_mut().request_clipboard(&ctx, false);
+    finish_canvas_export(&mut h, dir.path());
+    assert!(h.state().clipboard_request.is_some());
+    h.input_mut().events.push(egui::Event::Paste(String::new()));
+    assert_canvas_review(&mut h, editor);
+    assert!(h.state().clipboard_request.is_none());
+}
+
+/// A pristine inspector is idle; an unapplied symbol Value survives completion until Apply.
+#[test]
+fn automatic_review_waits_for_schematic_properties() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = PreferencesStorage::default();
+    let mut h = board_with_storage(&storage);
+    click_tab(&mut h, "Manufacture");
+    click_ribbon(&mut h, "Configure fabrication outputs", "Fabrication", "Output Setup");
+    click(&mut h, "Generate ZIP");
+    click(&mut h, "Choose workspace");
+    click(&mut h, "Schematic");
+    let editor = h.state().views.active.id();
+    h.state_mut().properties_open = true;
+    h.state_mut().select(pcbcraft_engine::selection::Selection::one_symbol("symbol-2".into()));
+    h.run();
+    assert!(!h.state().views.active.has_pending_input(&h.state().session));
+    h.get_by_label("Value").click();
+    h.run();
+    h.key_press_modifiers(egui::Modifiers::COMMAND, Key::A);
+    h.get_by_label("Value").type_text("4.7k");
+    h.run();
+    finish_canvas_export(&mut h, dir.path());
+    assert_eq!(h.get_by_label("Value").value().as_deref(), Some("4.7k"));
+    click(&mut h, "Apply changes");
+    assert_canvas_review(&mut h, editor);
+    assert_eq!(h.state().session.inspect()["project"]["schematic"]["symbols"][0]["value"], "4.7k");
+}
+
+/// Switching tabs expires a dirty Value. Review must open once without repainting the hidden inspector.
+#[test]
+fn automatic_review_ignores_expired_properties_in_a_hidden_tab() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = PreferencesStorage::default();
+    let mut h = board_with_storage(&storage);
+    click(&mut h, "Choose workspace");
+    click(&mut h, "Schematic");
+    let schematic = h.state().views.active.id();
+    h.state_mut().properties_open = true;
+    h.state_mut().select(pcbcraft_engine::selection::Selection::one_symbol("symbol-2".into()));
+    h.run();
+    h.get_by_label("Value").click();
+    h.run();
+    h.key_press_modifiers(egui::Modifiers::COMMAND, Key::A);
+    h.get_by_label("Value").type_text("4.7k");
+    h.run();
+    assert!(h.state().views.active.has_pending_input(&h.state().session));
+    click(&mut h, "Choose workspace");
+    click(&mut h, "PCB Layout");
+    let board = h.state().views.active.id();
+    assert_ne!(board, schematic);
+    assert!(h.state().views.view(schematic).is_some());
+    click_tab(&mut h, "Manufacture");
+    click_ribbon(&mut h, "Configure fabrication outputs", "Fabrication", "Output Setup");
+    click(&mut h, "Generate ZIP");
+    deliver_canvas_export(&mut h, dir.path());
+    assert_canvas_review(&mut h, board);
+}
+
+/// Focus alone is idle, but review must wait for changed radius text to commit before cancelling Track.
+#[test]
+fn automatic_review_waits_for_changed_track_radius() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = pending_canvas_export();
+    let editor = h.state().views.active.id();
+    click(&mut h, "Layout");
+    click(&mut h, "Route tracks on the active copper layer");
+    h.get_by_label("Track corner radius").focus();
+    h.run();
+    assert!(!h.state().views.active.board.tracks.has_pending_edit());
+    clear_name(&mut h);
+    h.get_by_label("Track corner radius").type_text("0.425 mm");
+    h.run();
+    finish_canvas_export(&mut h, dir.path());
+    h.key_press(Key::Enter);
+    assert_canvas_review(&mut h, editor);
+    assert_eq!(h.state().views.active.board.tracks.corner_radius.requested(), Some(425_000));
+}
+
+/// Turning Split off remembers the review pane; a save should restore that exact pane.
+#[test]
+fn automatic_review_reuses_parked_manufacturing() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = pending_canvas_export();
+    let ctx = h.ctx.clone();
+    let editor = h.state().views.active.id();
+    h.state_mut().place_manufacturing(&ctx, pcbcraft_chrome::workspace::Placement::Beside).unwrap();
+    let pane = h.state().views.active.id();
+    let host = h.state().views.host;
+    let original = h.state().views.hosts[&host].layout.views();
+    h.state_mut().activate_editor(&ctx, editor);
+    h.state_mut().split_editors(&ctx, false);
+    assert!(h.state().views.owner(pane).is_none());
+    deliver_canvas_export(&mut h, dir.path());
+    h.run_steps(3);
+    assert_eq!(h.state().views.active.id(), pane);
+    assert_eq!(h.state().views.hosts[&host].layout.views(), original);
+    assert_eq!(h.state().views.hosts[&host].layout.visible_views().len(), 2);
+    assert_canvas_review(&mut h, editor);
+}
+
+/// Pair can own uncommitted ribbon text before the first pad. Enter must apply it
+/// before review disarms the tool; explicit cancellation must not resurrect it.
+#[test]
+fn automatic_review_waits_for_pair_size_edits_before_pickup() {
+    use crate::board_tracks::pair::Size;
+    for (index, size, label) in [(0, Size::Width, "Differential pair track width"), (1, Size::Gap, "Differential pair gap")] {
+        for cancel in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut h = pending_canvas_export();
+            let editor = h.state().views.active.id();
+            h.state_mut().start_route_pair();
+            h.run();
+            h.get_by_label(label).focus();
+            h.run();
+            let focus = h.ctx.memory(|memory| memory.focused()).expect("pair size field has focus");
+            let pair = &h.state().views.active.board.tracks.pair;
+            assert!(pair.tool && !pair.routing() && pair.editing[index]);
+            assert!(!h.state().views.active.board.tracks.has_pending_edit(), "focus alone is idle");
+            clear_name(&mut h);
+            h.get_by_label(label).type_text("0.425 mm");
+            h.run();
+            finish_canvas_export(&mut h, dir.path());
+            assert_eq!(h.ctx.memory(|memory| memory.focused()), Some(focus));
+            let pair = &h.state().views.active.board.tracks.pair;
+            assert!(pair.tool && !pair.routing() && pair.editing[index] && pair.edited[index]);
+            assert_eq!(pair.text[index], "0.425 mm");
+            assert_eq!(pair.chosen(size), None);
+            if cancel {
+                h.state_mut().views.active.board.tracks.cancel();
+            } else {
+                h.key_press(Key::Enter);
+            }
+            assert_canvas_review(&mut h, editor);
+            assert_eq!(h.state().views.active.board.tracks.pair.chosen(size), (!cancel).then_some(425_000));
+            assert!(!h.state().fabrication_exports.auto_open_pending());
+        }
+    }
+}
+
+/// An old edit on one field and focus on the other are not a pending edit.
+#[test]
+fn automatic_review_opens_with_an_idle_pair_tool() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = pending_canvas_export();
+    let editor = h.state().views.active.id();
+    h.state_mut().start_route_pair();
+    h.run();
+    let width = "Differential pair track width";
+    h.get_by_label(width).focus();
+    h.run();
+    clear_name(&mut h);
+    h.get_by_label(width).type_text("0.425 mm");
+    h.run();
+    h.get_by_label("Differential pair gap").focus();
+    h.run();
+    let pair = &h.state().views.active.board.tracks.pair;
+    assert!(pair.tool && pair.edited[0] && pair.editing[1] && !pair.edited[1]);
+    assert_eq!(pair.chosen(crate::board_tracks::pair::Size::Width), Some(425_000));
+    deliver_canvas_export(&mut h, dir.path());
+    assert_canvas_review(&mut h, editor);
+}
+
+#[test]
+fn automatic_review_waits_for_a_typed_inline_reference_to_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = PreferencesStorage::default();
+    let mut h = board_with_storage(&storage);
+    let path = dir.path().join("inline.zip");
+    click_tab(&mut h, "Manufacture");
+    click_ribbon(&mut h, "Configure fabrication outputs", "Fabrication", "Output Setup");
+    click(&mut h, "Generate ZIP");
+    std::fs::write(&path, h.state().fabrication_exports.captured.as_ref().unwrap().1.bytes()).unwrap();
+    click(&mut h, "Choose workspace");
+    click(&mut h, "Schematic");
+    let schematic = h.state().views.active.id();
+    let source = h.state().views.active.input(&h.state().session).unwrap();
+    h.state_mut().begin_inline_text(source, crate::inline_text::Target::Symbol { symbol: "symbol-2".into(), field: "reference".into() });
+    h.run();
+    clear_name(&mut h);
+    h.get_by_label("Edit Reference").type_text("R42");
+    h.run();
+    let focus = h.ctx.memory(|memory| memory.focused()).expect("inline draft has focus");
+    h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Saved(path))).unwrap();
+    h.run_steps(3);
+    assert_eq!(h.ctx.memory(|memory| memory.focused()), Some(focus));
+    assert!(h.state().views.editing_text());
+    assert_eq!(h.state().views.active.id(), schematic);
+    assert!(!h.state().views.is_split());
+    h.key_press(Key::Enter);
+    h.run();
+    assert_eq!(h.state().session.project().unwrap().components().next().unwrap().reference(), "R42");
+    let view = h.state().views.active.id();
+    assert_ne!(view, schematic);
+    assert_eq!(wait_for_pane(&mut h, view, |state| state["reading"] == false)["package"]["filename"], "inline.zip");
+    let ctx = h.ctx.clone();
+    h.state_mut().activate_editor(&ctx, schematic);
+    h.run();
+    assert_eq!(h.state().views.active.id(), schematic);
+}
+
+#[test]
+fn modal_catalog_keeps_search_focus_until_it_becomes_compact() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = PreferencesStorage::default();
+    let mut h = board_with_storage(&storage);
+    let path = dir.path().join("catalog.zip");
+    click_tab(&mut h, "Manufacture");
+    click_ribbon(&mut h, "Configure fabrication outputs", "Fabrication", "Output Setup");
+    click(&mut h, "Generate ZIP");
+    std::fs::write(&path, h.state().fabrication_exports.captured.as_ref().unwrap().1.bytes()).unwrap();
+    click(&mut h, "Choose workspace");
+    click(&mut h, "Schematic");
+    h.key_press(egui::Key::A);
+    h.run_steps(4);
+    let schematic = h.state().views.active.id();
+    let focus = h.ctx.memory(|memory| memory.focused()).expect("catalog search has focus");
+    assert!(h.state().parts.is_modal());
+    assert!(matches!(h.state().dialog, Dialog::None));
+    h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Saved(path))).unwrap();
+    h.run();
+    assert_eq!(h.ctx.memory(|memory| memory.focused()), Some(focus));
+    assert_eq!(h.state().views.active.id(), schematic);
+    assert!(!h.state().views.is_split());
+    let ctx = h.ctx.clone();
+    h.state_mut().parts.set_compact(&ctx, true);
+    h.run();
+    let view = h.state().views.active.id();
+    assert_ne!(view, schematic);
+    assert_eq!(wait_for_pane(&mut h, view, |state| state["reading"] == false)["package"]["filename"], "catalog.zip");
+    h.state_mut().activate_editor(&ctx, schematic);
+    h.run();
+    assert_eq!(h.state().views.active.id(), schematic);
+}
+
+/// Queue another save of the captured board with automatic review disabled.
+fn queue_off_save(h: &mut Harness<'_, PcbApp>) {
+    let ctx = h.ctx.clone();
+    let app = h.state_mut();
+    let source = crate::board_outputs::Source {
+        board: app.session.project().unwrap().board_target().unwrap(),
+        opening: app.session.history_root_revision(),
+        kind: crate::board_outputs::Kind::Fabrication,
+    };
+    let (name, archive) = app.fabrication_exports.captured.clone().unwrap();
+    app.fabrication_exports.start(&ctx, source, name, archive, None, false).unwrap();
+}
+
+/// Cancelling the second save releases the first review; replacing the ZIP with review off discards it.
+#[test]
+fn pending_save_defers_review_until_replacement_or_cancellation() {
+    use crate::board_outputs::Outcome;
+    for cancel in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = PreferencesStorage::default();
+        let mut h = board_with_storage(&storage);
+        let board = h.state().views.active.id();
+        let path = dir.path().join("pending.zip");
+        save_during_preferences(&mut h, &path);
+        h.state_mut().dialog = Dialog::None;
+        queue_off_save(&mut h);
+        h.run();
+        assert!(h.state().fabrication_exports.busy());
+        assert_eq!(h.state().views.active.id(), board);
+        assert!(!h.state().views.is_split());
+        let outcome = if cancel { Outcome::Cancelled } else { Outcome::Saved(path) };
+        h.state_mut().fabrication_exports.complete_captured(Ok(outcome)).unwrap();
+        h.run();
+        if cancel {
+            let view = h.state().views.active.id();
+            assert_eq!(wait_for_pane(&mut h, view, |state| state["reading"] == false)["package"]["filename"], "pending.zip");
+        } else {
+            assert_eq!(h.state().views.active.id(), board);
+            assert!(!h.state().views.is_split());
+            assert!(h.query_by_label("Saved fabrication ZIP").is_some());
+        }
+    }
+}
+
+/// Hold delivery across New Project or a reopen with the pane and its previous package still live.
+/// An expired save remains automatic; a manual read is independent of the project.
+#[test]
+fn project_switch_discards_automatic_package_and_error_but_not_manual_reads() {
+    use crate::board_outputs::Outcome;
+    enum Read {
+        Success,
+        Failure,
+        SupersededFailure,
+        SameBoardReopened,
+        SameTickOpen,
+        Manual,
+    }
+    use Read::*;
+    for read in [Success, Failure, SupersededFailure, SameBoardReopened, SameTickOpen, Manual] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = pending_canvas_export();
+        let ctx = h.ctx.clone();
+        let board = h.state().views.active.id();
+        let previous = dir.path().join("previous.zip");
+        let next = dir.path().join("next.zip");
+        std::fs::write(&previous, h.state().fabrication_exports.captured.as_ref().unwrap().1.bytes()).unwrap();
+        if matches!(read, Failure | SupersededFailure) {
+            std::fs::create_dir(&next).unwrap();
+        } else {
+            std::fs::copy(&previous, &next).unwrap();
+        }
+        h.state_mut().place_manufacturing(&ctx, pcbcraft_chrome::workspace::Placement::Beside).unwrap();
+        let view = h.state().views.active.id();
+        open_package(&mut h, view, &previous);
+        let app = h.state_mut();
+        if matches!(read, Manual) {
+            app.fabrication_exports.complete_captured(Ok(Outcome::Cancelled)).unwrap();
+            app.fabrication_exports.poll().unwrap();
+            app.open_fabrication_package(&ctx, view, Some(next.clone())).unwrap();
+        } else {
+            app.fabrication_exports.complete_captured(Ok(Outcome::Saved(next.clone()))).unwrap();
+            app.fabrication_exports.poll().unwrap();
+            app.open_saved_fabrication_when_ready(&ctx);
+        }
+        assert_eq!(inspect_pane(app, view)["reading"], true);
+        if matches!(read, SupersededFailure) {
+            queue_off_save(&mut h);
+            h.state_mut().fabrication_exports.complete_captured(Ok(Outcome::Saved(next))).unwrap();
+            h.state_mut().fabrication_exports.poll().unwrap();
+        }
+        // No frame (and therefore no reader poll) between dispatch and replacement.
+        let app = h.state_mut();
+        app.activate_editor(&ctx, board);
+        if matches!(read, SameTickOpen) {
+            // Both workers have succeeded before a single tick can poll either one.
+            let incoming = dir.path().join("incoming");
+            let mut source = pcbcraft_engine::Session::default();
+            source.apply("project.new", &json!({"name":"Incoming","create_board":true})).unwrap();
+            let docs = pcbcraft_engine::persistence::encode_documents(source.snapshot().unwrap()).unwrap();
+            pcbcraft_storage::save(&incoming, None, &docs, &mut |_| Ok(())).unwrap();
+            app.files.open_path_for_test(&incoming.join("project.json"), app.session.revision());
+            app.manufacturing_files.wait_for_ready_read().unwrap();
+            app.project_file_tick(&ctx);
+            assert_eq!(app.session.project().unwrap().name, "Incoming");
+            let state = inspect_pane(app, view);
+            assert_eq!(state["reading"], false);
+            assert_eq!(state["package"]["filename"], "previous.zip");
+            assert!(app.fabrication_exports.latest(&app.session).is_none());
+            continue;
+        }
+        if matches!(read, SameBoardReopened) {
+            app.session.open_snapshot(app.session.snapshot().unwrap());
+            app.views.bind_opened_project(&app.session);
+        } else {
+            app.run("project.new", &json!({"name":"Replacement","create_board":true}));
+            assert_eq!(app.session.project().unwrap().name, "Replacement");
+        }
+        app.message = Some("Replacement status".into());
+        assert_eq!(inspect_pane(app, view)["reading"], true);
+        let state = wait_for_pane(&mut h, view, |state| state["reading"] == false);
+        assert_eq!(state["reading"], false);
+        assert_eq!(state["package"]["filename"], if matches!(read, Manual) { "next.zip" } else { "previous.zip" });
+        assert!(state["error"].is_null());
+        assert_eq!(h.state().message.as_deref(), Some("Replacement status"));
+    }
+}
+
+/// Delivery checks the project opening and board identity, not the edit revision.
+#[test]
+fn automatic_package_read_survives_an_edit_after_dispatch() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = PreferencesStorage::default();
+    let mut h = board_with_storage(&storage);
+    save_during_preferences(&mut h, &dir.path().join("edited.zip"));
+    let ctx = h.ctx.clone();
+    let app = h.state_mut();
+    app.dialog = Dialog::None;
+    app.open_saved_fabrication_when_ready(&ctx);
+    let view = app.views.active.id();
+    assert_eq!(inspect_pane(app, view)["reading"], true);
+    let revision = app.session.revision();
+    app.session
+        .apply(
+            pcbcraft_engine::ADD_VIA,
+            &json!({"at":{"x_nm":-2_500_000,"y_nm":-1_000_000},"via_diameter_nm":700_000,"via_drill_nm":356_000,"expected_revision":revision}),
+        )
+        .unwrap();
+    let state = wait_for_pane(&mut h, view, |state| state["reading"] == false);
+    assert_eq!(state["package"]["filename"], "edited.zip");
+}
+
+/// Reproduce a late reader deterministically by replacing the destination after the
+/// ON save but before the worker can open it. The replacement is itself a valid ZIP.
+#[test]
+fn automatic_read_ignores_another_runs_archive_at_the_same_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = PreferencesStorage::default();
+    let mut h = board_with_storage(&storage);
+    let path = dir.path().join("same.zip");
+    save_during_preferences(&mut h, &path);
+    let revision = h.state().session.revision();
+    h.state_mut()
+        .session
+        .apply(
+            pcbcraft_engine::ADD_VIA,
+            &json!({"at":{"x_nm":-2_500_000,"y_nm":-1_000_000},"via_diameter_nm":700_000,"via_drill_nm":356_000,"expected_revision":revision}),
+        )
+        .unwrap();
+    let replacement = export_package(&mut h, &path);
+    assert_ne!(replacement, h.state().fabrication_exports.captured.as_ref().unwrap().1.bytes());
+    pcbcraft_engine::board::fabrication::review::Package::read(&replacement).unwrap();
+    let ctx = h.ctx.clone();
+    h.state_mut().dialog = Dialog::None;
+    h.state_mut().open_saved_fabrication_when_ready(&ctx);
+    let view = h.state().views.active.id();
+    assert_eq!(inspect_pane(h.state(), view)["reading"], true);
+    let state = wait_for_pane(&mut h, view, |state| state["reading"] == false);
+    assert!(state["package"].is_null());
+    assert!(state["error"].is_null());
+}
+
+#[test]
+fn superseded_read_failure_stays_in_its_pane_after_a_same_path_off_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = PreferencesStorage::default();
+    let mut h = board_with_storage(&storage);
+    let path = dir.path().join("same.zip");
+    save_during_preferences(&mut h, &path);
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    let ctx = h.ctx.clone();
+    h.state_mut().dialog = Dialog::None;
+    // Start the reader but do not poll it until the next save is ready to deliver.
+    h.state_mut().open_saved_fabrication_when_ready(&ctx);
+    let view = h.state().views.active.id();
+    assert_eq!(inspect_pane(h.state(), view)["reading"], true);
+    queue_off_save(&mut h);
+    h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Saved(path.clone()))).unwrap();
+    h.run();
+    let state = wait_for_pane(&mut h, view, |state| state["reading"] == false);
+    assert_eq!(state["error"], "Choose a regular fabrication ZIP file.");
+    assert!(h.get_by_label("Saved fabrication ZIP").rect().top() > 900. - 48.);
+    queue_off_save(&mut h);
+    h.state_mut().message = Some("Unrelated error".into());
+    h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Saved(path))).unwrap();
+    h.run();
+    assert!(h.query_by_label("Unrelated error").is_some());
+}
+
+#[test]
+fn automatic_open_failure_shows_both_results_in_the_status_bar() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = PreferencesStorage::default();
+    let mut h = board_with_storage(&storage);
+    let path = dir.path().join("replaced.zip");
+    save_during_preferences(&mut h, &path);
+    // A directory replacing the saved ZIP gives a deterministic native reader error.
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    click(&mut h, "Cancel");
+    h.run();
+    let view = h.state().views.active.id();
+    let state = wait_for_pane(&mut h, view, |state| state["reading"] == false);
+    assert_eq!(state["reading"], false);
+    let status = h.get_by_label("Saved fabrication ZIP. Manufacturing could not open it: Choose a regular fabrication ZIP file.").rect();
+    assert!(status.top() > 900. - 48., "expected the combined message in the bottom status bar: {status:?}");
+    queue_off_save(&mut h);
+    h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Saved(path))).unwrap();
+    h.run();
+    assert!(h.get_by_label("Saved fabrication ZIP").rect().top() > 900. - 48.);
+    assert_eq!(inspect_pane(h.state(), view)["reading"], false);
+    assert_eq!(h.state().message, None);
 }

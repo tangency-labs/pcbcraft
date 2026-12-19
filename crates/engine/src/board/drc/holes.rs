@@ -325,7 +325,7 @@ fn violation(kind: Kind, message: String, a: (&str, &Contour), b: (&str, &Contou
         (Some(arc), None) => arc_gap_midpoint(second.1, arc),
         _ => first.1.gap_midpoint(second.1),
     };
-    Violation { kind, message, at, items: vec![first.0.to_owned(), second.0.to_owned()], nets: Vec::new() }
+    Violation { kind, message, at, items: vec![first.0.to_owned(), second.0.to_owned()], clearance: None, nets: Vec::new() }
 }
 
 /// Mark the middle of the gap between a hole and a circular copper sweep. The hole core is

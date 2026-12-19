@@ -26,19 +26,20 @@ edit. Existing footprints without an accepted baseline require **Use current
 state**, which records today's logical/package inputs; it cannot reconstruct an
 earlier accepted state. Cancelling a later preview does not undo either action.
 
-The dialog has an Options section above one scrollable **Changes to Be Applied**
-report. Errors, warnings, actions and infos have independent Show filters;
-unfiltered totals remain visible even when errors are hidden. Legacy net renames and origin updates start checked like other changes. Uncheck a change
+The dialog groups the report into **Errors**, **Warnings**, **Changes** and
+**Details**. Each heading shows a count. Collapsing a group leaves its selection
+intact. Use **Place new footprints after updating** to start placement on Apply.
+Legacy net renames and origin updates start checked like other changes. Uncheck a change
 to leave it for the next review. Rows that would leave invalid connections or
 mappings if separated share a checkbox choice. Missing packages and pad-override
 conflicts skip the affected changes without blocking independent checked changes;
 **Update PCB** stays enabled while at least one unblocked change remains checked.
 A checked removal of a locked footprint refuses the whole update and names the
 footprint; uncheck it to apply the rest. A package replacement keeps the footprint's lock.
-Missing-package errors provide **Assign footprint**. To highlight affected parts
+Missing-package errors show **Assign footprint** without a checkbox. To highlight affected parts
 without changing the plan, use **Reveal affected parts** on a selectable row or
 activate the message on other rows. **Copy report** copies the complete report,
-including hidden categories. Closing the dialog cancels the preview without
+including collapsed groups. Closing the dialog cancels the preview without
 authoring changes.
 
 Assigning a package returns to the review. If you had unchecked any changes,
@@ -94,6 +95,13 @@ Ordinary project inspection includes a smaller cached-preview summary.
 `changes.added_nets`, then `changes.promoted_nets` (when present). Each entry has a positive `id` valid only within this plan;
 rows with the same ID are one choice. A `blocked_by` component ID links to a
 blocker in the report, such as a missing package or pad-override conflict.
+
+For UI automation, report handles ending in `:row:<index>:choice` identify
+visible checkboxes. A missing footprint has an assignment action without a
+checkbox, so a list with no disabled choices can still have blockers. Read
+`changes.blockers` from the preview for the complete list. The status line
+counts each selected or applied choice ID once, even when it spans several rows.
+
 When `exclude_changes` is passed to `pcb.preview_update` with unique choice IDs,
 the preview still reports the full `changes` and `change_choices`. A checked
 candidate can include `candidate_digest` and `intent_digest` for the selected
@@ -252,15 +260,17 @@ and undoable; accepted history and its package assets remain until reconciled.
 ## Reveal parts from the review
 
 Use **Reveal affected parts** on a selectable change row, or activate the
-message on non-selectable rows, to highlight the affected symbols and existing
-footprints in open editors without selecting them for editing; clicking a
+message on non-selectable rows. The dialog shows each affected symbol’s sheet
+and coordinates, along with its PCB position or **Not placed on PCB**.
+The same action highlights the affected symbols and existing
+footprints in open editors without selecting them for editing. Clicking a
 selectable change row's text toggles its checkbox instead. Connection
 messages reveal the parts at their ends, not the net itself. A proposed
 addition has no board geometry before it is placed. Another schematic pane
 can reveal the owning sheet; the pane that opened the review stays on its
 original document. The frozen plan remains open and **Assign footprint**
 is still a separate action. If the design changes while the applied report
-is open, its rows can still be read, filtered and copied. Choose **Review
+is open, its rows can still be read, collapsed and copied. Choose **Review
 again** before navigating from a report on the changed design.
 
 ## Physical membership and exclusion

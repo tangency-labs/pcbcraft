@@ -177,6 +177,19 @@ enum Action {
 }
 
 impl State {
+    /// Keep the worker side alive even if closing the card drops the receiver.
+    #[cfg(test)]
+    pub(super) fn hold_picker(&mut self, ctx: &egui::Context) -> impl FnOnce() -> bool + use<> {
+        let (send, receive) = mpsc::sync_channel(1);
+        self.reading = Some(receive);
+        self.open = true;
+        let picker = crate::native_picker::NativePicker::start(ctx);
+        move || {
+            drop(picker);
+            send.send(Ok(None)).is_ok()
+        }
+    }
+
     /// Read a copy on a worker: `path`, or the file the person picks, starting in `directory`.
     /// Refused while another copy is being read. Dismissing the picker keeps the current copy.
     fn read(&mut self, ctx: &egui::Context, path: Option<PathBuf>, directory: Option<PathBuf>) -> Result<(), String> {
@@ -184,11 +197,13 @@ impl State {
             return Err("Finish opening the other copy first.".into());
         }
         let (send, receive) = mpsc::sync_channel(1);
+        let picker = path.is_none().then(|| crate::native_picker::NativePicker::start(ctx));
         let ctx = ctx.clone();
         std::thread::Builder::new()
             .name("board-compare-read".into())
             .spawn(move || {
                 let path = path.or_else(|| pick(directory.as_deref()));
+                drop(picker);
                 let read = |path: PathBuf| match pcbcraft_storage::preview(&path) {
                     Ok(project) => Ok(Some(Earlier { path, project })),
                     Err(error) => Err(format!("Could not open {}: {error}", path.display())),
