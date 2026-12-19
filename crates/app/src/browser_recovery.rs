@@ -418,6 +418,23 @@ pub(crate) enum TabLock {
     Failed(Option<&'static str>),
 }
 
+/// A recovered source entry this tab still holds because its own entry has not replaced it yet.
+#[derive(Debug)]
+struct Adopted {
+    project_id: uuid::Uuid,
+    root: u64,
+    claim: Claim,
+}
+
+/// Remove a claimed source entry that is no longer needed; keep the claim (and its entry lock)
+/// in `retiring` if storage refuses removal so later frames try again until it succeeds.
+fn retire_claim(claim: Claim, retiring: &mut Vec<Claim>, what: &str) {
+    if let Err(error) = claim.remove() {
+        log::warn!("recovery: could not remove {what}, trying again: {error}");
+        retiring.push(claim);
+    }
+}
+
 /// This tab's recorder. It keeps an entry only while the project has unsaved changes and this
 /// tab's writer Web Lock is confirmed held.
 #[derive(Debug)]
@@ -427,15 +444,33 @@ pub(crate) struct Recorder {
     pending: Arc<Pending>,
     attached: bool,
     entry: Option<Live>,
+    /// The recovered source entry this tab adopted before its own entry could replace it.
+    /// Kept while the recovered project remains open (so an interruption preserves it), and
+    /// removed once this tab's own entry holds the project or the project is closed, replaced
+    /// or saved.
+    adopted: Option<Adopted>,
     /// Entries of this tab it no longer keeps but could not remove; removal is tried again on
     /// every frame, also once recording has stopped, until it succeeds.
     leftover: Vec<String>,
+    /// Claimed source entries this tab no longer keeps but could not remove yet; each claim
+    /// stays held (keeping its entry lock) until removal succeeds on a later frame.
+    retiring: Vec<Claim>,
     notice: Option<String>,
 }
 
 impl Default for Recorder {
     fn default() -> Self {
-        Self { store: None, lock: TabLock::Failed(None), pending: Arc::default(), attached: false, entry: None, leftover: Vec::new(), notice: None }
+        Self {
+            store: None,
+            lock: TabLock::Failed(None),
+            pending: Arc::default(),
+            attached: false,
+            entry: None,
+            adopted: None,
+            leftover: Vec::new(),
+            retiring: Vec::new(),
+            notice: None,
+        }
     }
 }
 
@@ -456,8 +491,19 @@ impl Recorder {
     }
 
     /// The project and history root the stored entry holds, once it holds one.
+    #[cfg(test)]
     pub(crate) fn stored(&self) -> Option<(uuid::Uuid, u64)> {
         self.entry.as_ref().map(|live| (live.project_id, live.root))
+    }
+
+    /// Take ownership of the source entry `claim` for a recovered project opened at
+    /// `(project_id, root)`. The source stays in storage while the project remains open without
+    /// a replacement entry (so a tab close or crash preserves it), and is removed once this
+    /// tab's own entry holds the project or the project is closed, replaced or saved.
+    pub(crate) fn adopt(&mut self, project_id: uuid::Uuid, root: u64, claim: Claim) {
+        if let Some(previous) = self.adopted.replace(Adopted { project_id, root, claim }) {
+            retire_claim(previous.claim, &mut self.retiring, "the previous recovered entry");
+        }
     }
 
     /// Advance a pending writer lock once the browser settles it.
@@ -478,6 +524,12 @@ impl Recorder {
         if let Some(store) = &self.store {
             self.leftover.retain(|id| remove_entry(store.as_ref(), id).is_err());
         }
+        self.retiring.retain(|claim| claim.remove().is_err());
+        let current = session.snapshot().filter(|_| dirty);
+        let target = current.as_ref().map(|project| (project.id(), session.history_root_revision()));
+        if let Some(adopted) = self.adopted.take_if(|adopted| target != Some((adopted.project_id, adopted.root))) {
+            retire_claim(adopted.claim, &mut self.retiring, "the recovered entry of a saved or closed project");
+        }
         let (Some(store), TabLock::Held(tab)) = (self.store.clone(), &self.lock) else {
             if let TabLock::Failed(Some(reason)) = self.lock
                 && dirty
@@ -494,25 +546,27 @@ impl Recorder {
             session.observe_edits(Some(self.pending.clone()));
         }
         let edit = self.pending.take();
-        let current = session.snapshot().filter(|_| dirty);
-        let target = current.as_ref().map(|project| (project.id(), session.history_root_revision()));
         if let Some(live) = self.entry.take_if(|live| target != Some((live.project_id, live.root)))
             && let Err(error) = remove_entry(store.as_ref(), &live.id)
         {
             log::warn!("recovery: could not remove the entry of a saved or closed project: {error}");
             self.leftover.push(live.id);
         }
-        let Some(project) = current.filter(|_| self.notice.is_none()) else { return };
-        let result = match &mut self.entry {
-            Some(live) if Arc::ptr_eq(&live.recorded, &project) => Ok(()),
-            Some(live) => live.record(store.as_ref(), Arc::clone(&project), edit.as_ref().filter(|edit| Arc::ptr_eq(&edit.project, &project))),
-            None => {
-                Live::start(store.as_ref(), &tab, project, session.history_root_revision(), &mut self.leftover).map(|live| self.entry = Some(live))
+        if let Some(project) = current.filter(|_| self.notice.is_none()) {
+            let root = session.history_root_revision();
+            let result = match &mut self.entry {
+                Some(live) if Arc::ptr_eq(&live.recorded, &project) => Ok(()),
+                Some(live) => live.record(store.as_ref(), Arc::clone(&project), edit.as_ref().filter(|edit| Arc::ptr_eq(&edit.project, &project))),
+                None => Live::start(store.as_ref(), &tab, project, root, &mut self.leftover).map(|live| self.entry = Some(live)),
+            };
+            if let Err(error) = result {
+                log::warn!("recovery: {error}");
+                self.notice = Some(format!("{OFF}: {error}"));
             }
-        };
-        if let Err(error) = result {
-            log::warn!("recovery: {error}");
-            self.notice = Some(format!("{OFF}: {error}"));
+        }
+        let replaced = self.entry.as_ref().map(|live| (live.project_id, live.root));
+        if let Some(adopted) = self.adopted.take_if(|adopted| replaced == Some((adopted.project_id, adopted.root))) {
+            retire_claim(adopted.claim, &mut self.retiring, "the recovered entry");
         }
     }
 }
@@ -799,8 +853,12 @@ export function recoveryHeld() {
     thread_local! {
         /// Lock names any tab held at the last refresh.
         static HELD: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
-        /// Entry lock names this tab holds (claimed or being pruned).
+        /// Entry lock names this tab holds (claimed, retiring, or being pruned).
         static OWN: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+        /// Entry lock names acquired specifically for the currently running offer operation so
+        /// `held` does not treat that operation's own lock as held by another caller, while
+        /// still reporting adopted or retiring claims held by this tab as in use.
+        static ACTIVE: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
         /// This tab's confirmed writer lock name, set only once the browser grants it.
         static TAB_LOCK: RefCell<Option<String>> = const { RefCell::new(None) };
         /// Entries whose lock this tab took to remove them for retention.
@@ -876,17 +934,22 @@ export function recoveryHeld() {
         super::TabLock::Pending(recv)
     }
 
-    /// Whether this tab holds `name` as its confirmed writer lock, or another tab held `name` at
-    /// the last refresh. Entry locks this tab took for Recover, Discard or retention (`OWN`) are
-    /// excluded so this tab can act on an entry it claimed.
+    /// Whether this tab holds `name` as its confirmed writer lock or as an adopted/retiring
+    /// entry claim, or another tab held `name` at the last refresh. Only the lock(s) acquired
+    /// for the currently running offer operation (`ACTIVE`) are excluded so that operation can
+    /// act on its own target entry or retention candidates.
     pub(crate) fn held(name: &str) -> bool {
         if TAB_LOCK.with_borrow(|tab| tab.as_deref() == Some(name)) {
             return true;
         }
-        !OWN.with_borrow(|own| own.contains(name)) && HELD.with_borrow(|held| held.contains(name))
+        if ACTIVE.with_borrow(|active| active.contains(name)) {
+            return false;
+        }
+        OWN.with_borrow(|own| own.contains(name)) || HELD.with_borrow(|held| held.contains(name))
     }
 
     pub(crate) fn release(name: &str) {
+        ACTIVE.with_borrow_mut(|active| active.remove(name));
         if OWN.with_borrow_mut(|own| own.remove(name)) {
             release_js(name);
         }
@@ -913,6 +976,7 @@ export function recoveryHeld() {
                 return Err(super::BUSY.into());
             }
             OWN.with_borrow_mut(|own| own.insert(name.clone()));
+            ACTIVE.with_borrow_mut(|active| active.insert(name.clone()));
         }
         let refreshed = refresh_held().await;
         if let (Err(_), Some(name)) = (&refreshed, &name) {
@@ -923,14 +987,15 @@ export function recoveryHeld() {
 
     /// Take the entry lock of each entry retention would remove now, then read which locks are
     /// held. An entry another tab claimed in the meantime keeps its lock there, so this tab
-    /// does not get it and [`super::list`] does not remove the entry. [`end_retention`] gives
+    /// does not get it and [`super::list`] does not remove the entry. [`end_operation`] gives
     /// the locks up.
     pub(crate) async fn prepare_retention(store: &Shared) -> Result<(), String> {
         refresh_held().await?;
         for id in super::retention_candidates(store.as_ref(), &held)? {
             let name = super::entry_lock(&id);
             if hold(&name).await {
-                OWN.with_borrow_mut(|own| own.insert(name));
+                OWN.with_borrow_mut(|own| own.insert(name.clone()));
+                ACTIVE.with_borrow_mut(|active| active.insert(name));
                 PRUNING.with_borrow_mut(|pruning| pruning.insert(id));
             }
         }
@@ -942,8 +1007,11 @@ export function recoveryHeld() {
         PRUNING.with_borrow(|pruning| pruning.contains(id))
     }
 
-    /// Give up the entry locks taken for retention.
-    pub(crate) fn end_retention() {
+    /// End the current offer operation: clear active operation locks and give up entry locks
+    /// taken for retention. Claimed entry locks stay in `OWN` until their [`super::Claim`]
+    /// drops.
+    pub(crate) fn end_operation() {
+        ACTIVE.with_borrow_mut(HashSet::clear);
         for id in PRUNING.with_borrow_mut(std::mem::take) {
             release(&super::entry_lock(&id));
         }

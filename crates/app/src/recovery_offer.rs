@@ -135,10 +135,8 @@ pub(super) struct Startup {
     confirm: Option<String>,
     error: Option<String>,
     auto_offer: AutoOffer,
+    #[cfg(not(target_arch = "wasm32"))]
     source: Option<(u64, uuid::Uuid, Claim)>,
-    /// Removing the browser source failed once; later attempts stay quiet.
-    #[cfg(target_arch = "wasm32")]
-    source_failed: bool,
 }
 
 impl Startup {
@@ -212,6 +210,7 @@ impl Startup {
     }
 
     /// Drop a claim after its session was replaced, preserving the old recovery files.
+    #[cfg(not(target_arch = "wasm32"))]
     fn keep_only_current(&mut self, session: &pcbcraft_engine::Session) {
         if let Some((root, id, _)) = &self.source
             && (session.history_root_revision() != *root || !session.project().is_some_and(|project| project.id() == *id))
@@ -223,26 +222,6 @@ impl Startup {
     /// Whether the recovery dialog is currently showing its discard confirmation step.
     pub(crate) fn confirming_discard(&self) -> bool {
         self.confirm.is_some()
-    }
-
-    /// In the browser, the source of recovered work is removed as soon as this tab's own entry
-    /// holds the recovered project, so a later start offers the work once, not twice. Saving
-    /// in the browser is a download, which never removes it otherwise. A failed removal keeps
-    /// the claim, and with it the entry's lock, and is tried again on the next frame.
-    #[cfg(target_arch = "wasm32")]
-    pub(super) fn kept_elsewhere(&mut self, stored: Option<(uuid::Uuid, u64)>) {
-        let Some((root, id, claim)) = &self.source else { return };
-        if stored != Some((*id, *root)) {
-            return;
-        }
-        match claim.remove() {
-            Ok(()) => self.source = None,
-            Err(error) if !self.source_failed => {
-                log::warn!("Could not remove the recovered entry, trying again: {error}");
-                self.source_failed = true;
-            }
-            Err(_) => {}
-        }
     }
 
     /// Quit gives an already-started cleanup a brief opportunity to finish, but cannot be
@@ -321,7 +300,7 @@ fn worker<T: 'static>(ctx: &egui::Context, hold: Hold, operation: impl FnOnce() 
             Hold::Retention(store) => web::prepare_retention(store).await,
         };
         let result = prepared.and_then(|()| operation());
-        web::end_retention();
+        web::end_operation();
         let _ = send.send(result);
         wake.request_repaint();
     });
@@ -341,6 +320,7 @@ impl PcbApp {
     /// Consume startup I/O only after ordinary file jobs; a stale recovery read never replaces
     /// a project opened while it was running. Save and Close do not wait for a scan.
     pub(super) fn poll_startup_recovery(&mut self, ctx: &egui::Context) {
+        #[cfg(not(target_arch = "wasm32"))]
         self.recovery.keep_only_current(&self.session);
         if self.session.project().is_some() {
             self.recovery.auto_offer = AutoOffer::Done;
@@ -439,10 +419,13 @@ impl PcbApp {
         if !self.files.adopt_recovery(&mut self.session, opening.prepared) {
             return;
         }
-        self.recovery.source = Some((self.session.history_root_revision(), opening.project_id, opening.claim));
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.recovery.source = Some((self.session.history_root_revision(), opening.project_id, opening.claim));
+        }
         #[cfg(target_arch = "wasm32")]
         {
-            self.recovery.source_failed = false;
+            self.browser_recovery.adopt(opening.project_id, self.session.history_root_revision(), opening.claim);
         }
         self.views.bind_opened_project(&self.session);
         for view in self.views.all_mut() {

@@ -4365,7 +4365,6 @@ impl PcbApp {
             // Every frame, so the entry holds each edit before the tab can be closed or killed.
             let dirty = self.files.dirty(&self.session);
             self.browser_recovery.tick(&mut self.session, dirty);
-            self.recovery.kept_elsewhere(self.browser_recovery.stored());
         }
         self.views.sync(&self.session);
         self.sync_arrangements(&ctx);

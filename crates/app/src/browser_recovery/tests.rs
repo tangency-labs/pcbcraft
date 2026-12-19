@@ -649,3 +649,129 @@ fn id_parts_handles_legacy_and_64_bit_tab_tokens() {
     assert_eq!(id_parts(&format!("{uuid}-no-stamp-hyphen")), (Some(uuid), Some("no")));
     assert_eq!(id_parts("not-a-uuid-0000beef-1a"), (None, None));
 }
+
+/// When Recover succeeds but the new tab has no room for a replacement entry, the source entry
+/// stays while the project remains open (and on interruption), and is removed if the project
+/// is deliberately closed or replaced after Don't Save.
+#[test]
+fn adopted_source_is_removed_on_dont_save_when_storage_was_too_full_to_replace() {
+    let make_source = |memory: &Memory, name: &str| {
+        let store = shared(memory);
+        let mut session = new_project(name);
+        let mut writer = other_tab(store.clone(), "0000beef");
+        writer.tick(&mut session, true);
+        session.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+        writer.tick(&mut session, true);
+        let id = writer.entry.as_ref().unwrap().id.clone();
+        let saved = documents(&session);
+        drop(writer);
+        (store, id, saved)
+    };
+
+    // Interruption (tab dropped while recovered project is still open) preserves the source.
+    let memory = Memory::default();
+    let (store, source_id, saved) = make_source(&memory, "TightQuota");
+    memory.fill_up(0);
+    let (claim, recovered) = recover(&store, &source_id, NOBODY).unwrap();
+    let mut session = Session::default();
+    session.open_snapshot(recovered.project);
+    let mut recorder = other_tab(store.clone(), "0000cafe");
+    recorder.adopt(session.project().unwrap().id(), session.history_root_revision(), claim);
+    recorder.tick(&mut session, true);
+    assert_eq!(recorder.stored(), None);
+    assert!(recorder.notice().unwrap().starts_with(OFF));
+    assert!(recorder.adopted.is_some());
+    assert!(memory.keys().contains(&key(&source_id, "pc")));
+    session.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":20 * GRID_NM,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+    recorder.tick(&mut session, true);
+    assert!(recorder.adopted.is_some());
+    drop(recorder);
+    let (_, after_kill) = recover(&store, &source_id, NOBODY).unwrap();
+    assert_eq!(encode_documents(after_kill.project).unwrap(), saved);
+
+    // Deliberate Close Project (Don't Save) removes the held source even though recording stopped.
+    let (claim, recovered) = recover(&store, &source_id, NOBODY).unwrap();
+    let mut session = Session::default();
+    session.open_snapshot(recovered.project);
+    let mut recorder = other_tab(store.clone(), "0000face");
+    recorder.adopt(session.project().unwrap().id(), session.history_root_revision(), claim);
+    recorder.tick(&mut session, true);
+    assert!(recorder.notice().unwrap().starts_with(OFF));
+    assert!(recorder.adopted.is_some());
+    session.close_project();
+    recorder.tick(&mut session, false);
+    assert!(recorder.adopted.is_none());
+    assert!(recorder.retiring.is_empty());
+    assert!(memory.keys().is_empty());
+    assert!(list(&store, None, NOBODY, ALL).unwrap().is_empty());
+
+    // Deliberate replacement with New Project (Don't Save) also removes the held source.
+    let memory = Memory::default();
+    let (store, source_id, _) = make_source(&memory, "Replaced");
+    memory.fill_up(0);
+    let (claim, recovered) = recover(&store, &source_id, NOBODY).unwrap();
+    let mut session = Session::default();
+    session.open_snapshot(recovered.project);
+    let mut recorder = other_tab(store.clone(), "0000d00d");
+    recorder.adopt(session.project().unwrap().id(), session.history_root_revision(), claim);
+    recorder.tick(&mut session, true);
+    assert!(recorder.notice().unwrap().starts_with(OFF));
+    assert!(recorder.adopted.is_some());
+    session.apply("project.new", &json!({"name":"Fresh"})).unwrap();
+    recorder.tick(&mut session, true);
+    assert!(recorder.adopted.is_none());
+    assert!(recorder.retiring.is_empty());
+    assert!(memory.keys().is_empty());
+    assert_eq!(recorder.stored(), None);
+}
+
+/// Normal recovery removes the source once the tab's own entry holds the recovered project;
+/// if storage refuses removal (including on Don't Save before the writer lock settles), the
+/// claim stays in `retiring` until a later frame removes it.
+#[test]
+fn adopted_source_is_removed_on_replacement_and_retries_failed_removal() {
+    let memory = Memory::default();
+    let store = shared(&memory);
+    let mut first = new_project("Handoff");
+    let mut tab1 = other_tab(store.clone(), "0000beef");
+    tab1.tick(&mut first, true);
+    let source_id = tab1.entry.as_ref().unwrap().id.clone();
+    drop(tab1);
+
+    // With room, storing the replacement entry removes the source immediately.
+    let (claim, recovered) = recover(&store, &source_id, NOBODY).unwrap();
+    let mut second = Session::default();
+    second.open_snapshot(recovered.project);
+    let mut tab2 = other_tab(store.clone(), "0000cafe");
+    tab2.adopt(second.project().unwrap().id(), second.history_root_revision(), claim);
+    tab2.tick(&mut second, true);
+    let replacement_id = tab2.entry.as_ref().unwrap().id.clone();
+    assert_ne!(replacement_id, source_id);
+    assert!(tab2.adopted.is_none());
+    assert!(tab2.retiring.is_empty());
+    assert!(!memory.keys().contains(&key(&source_id, "pc")));
+    assert!(memory.keys().contains(&key(&replacement_id, "pc")));
+    drop(tab2);
+
+    // While the writer lock is still pending and storage refuses removal, Don't Save moves the
+    // claim into `retiring` and retries on later frames until removal succeeds.
+    let (claim, recovered) = recover(&store, &replacement_id, NOBODY).unwrap();
+    let mut third = Session::default();
+    third.open_snapshot(recovered.project);
+    let (_send, recv) = std::sync::mpsc::channel();
+    let mut tab3 = Recorder::with_lock(store.clone(), TabLock::Pending(recv));
+    tab3.adopt(third.project().unwrap().id(), third.history_root_revision(), claim);
+    tab3.tick(&mut third, true);
+    assert!(tab3.adopted.is_some());
+    assert!(memory.keys().contains(&key(&replacement_id, "pc")));
+    memory.refuse_removal(true);
+    third.close_project();
+    tab3.tick(&mut third, false);
+    assert!(tab3.adopted.is_none());
+    assert_eq!(tab3.retiring.len(), 1);
+    assert!(memory.keys().contains(&key(&replacement_id, "pc")));
+    memory.refuse_removal(false);
+    tab3.tick(&mut third, false);
+    assert!(tab3.retiring.is_empty());
+    assert!(memory.keys().is_empty());
+}

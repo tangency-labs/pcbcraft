@@ -2691,9 +2691,11 @@ The browser offer uses the same dialog and wording. Saving in the browser is a
 download, which never confirms that the project was kept, so a recovered
 entry is removed instead once the tab's own recovery entry holds the recovered
 project: the work is then kept once, in the new entry. Until then, and when the
-tab cannot write its own entry, the source stays for a later start. **Discard**
-removes every key of the selected entry. Another tab cannot recover or discard
-an entry while this tab has it open.
+tab cannot write its own entry, the source stays while the project remains open
+(and if the tab closes or crashes), and is removed if the project is closed or
+replaced after **Don't Save**. **Discard** removes every key of the selected
+entry. Another tab cannot recover or discard an entry while this tab has it
+open.
 
 ### Recovery snapshots and timed saves
 
