@@ -2,15 +2,17 @@ name: Clear follow-up label
 
 on:
   # Metadata only. Never check out or execute PR code in this privileged job.
-  pull_request_target:
-    types: [ready_for_review]
+  workflow_run:
+    workflows: [CI]
+    types: [requested]
 
 permissions: {}
 
 jobs:
   clear-label:
+    if: github.event.workflow_run.event == 'pull_request' && !endsWith(github.event.workflow_run.display_title, ' (labels)')
     concurrency:
-      group: clear-followup-label-${{ github.event.number }}
+      group: clear-followup-label-${{ github.event.workflow_run.head_repository.id }}-${{ github.event.workflow_run.head_sha }}
       cancel-in-progress: false
     permissions:
       pull-requests: write
@@ -100,19 +102,51 @@ jobs:
                       continue
                   raise SystemExit(result.stderr.strip() or f"Failed to remove label from PR #{number} (exit {result.returncode}).")
 
+          def originating_pr(repository, event):
+              """Match PR CI by exact source and GitHub association or the CI test merge."""
+              run = event.get("workflow_run") or {}
+              source = run.get("head_repository") or {}
+              owner = (source.get("owner") or {}).get("login")
+              branch = run.get("head_branch")
+              base = event.get("repository") or {}
+              if (event.get("action") != "requested" or base.get("full_name") != repository
+                      or run.get("event") != "pull_request" or run.get("path") != ".github/workflows/ci.yml"
+                      or not owner or not source.get("id") or not branch or not run.get("head_sha")):
+                  return None
+
+              # Fork runs often omit pull_requests. Never infer the PR from its branch alone.
+              # CI names the synthetic merge SHA, which changes with the target base.
+              associated = {pr["number"] for pr in run.get("pull_requests") or []}
+              merge = re.fullmatch(r"CI: ([0-9a-f]{40})", run.get("display_title") or "")
+              if not merge:
+                  return None
+              raw = subprocess.check_output(
+                  ["gh", "api", "-X", "GET", f"repos/{repository}/pulls",
+                   "-f", "state=open", "-f", f"head={owner}:{branch}", "-F", "per_page=100"],
+                  text=True,
+              )
+              candidates = json.loads(raw)
+              if len(candidates) >= 100:
+                  return None
+              matches = [
+                  pr["number"] for pr in candidates
+                  if pr["state"] == "open" and pr["base"]["repo"]["id"] == base["id"]
+                  and (pr["head"].get("repo") or {}).get("id") == source["id"]
+                  and pr["head"]["ref"] == branch and pr["head"]["sha"] == run["head_sha"]
+                  and (pr["number"] in associated if associated else pr.get("merge_commit_sha") == merge[1])
+              ]
+              return matches[0] if len(matches) == 1 else None
+
           def main():
               repository = os.environ.get("GITHUB_REPOSITORY", "")
               if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository) or ".." in repository:
                   raise SystemExit(f"Invalid GITHUB_REPOSITORY: {repository!r}")
               with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as source:
                   event = json.load(source)
-              number = event.get("number")
-              pr = event.get("pull_request") or {}
-              if (event.get("action") != "ready_for_review"
-                      or type(number) is not int or number < 1 or number != pr.get("number")
-                      or event["repository"]["full_name"] != repository
-                      or pr["base"]["repo"]["id"] != event["repository"]["id"]):
-                  raise SystemExit("Expected a ready-for-review event for this repository.")
+              number = originating_pr(repository, event)
+              if number is None:
+                  print("No unique originating PR for this CI request.")
+                  return
               remove_label(repository, number)
 
           if __name__ == "__main__":

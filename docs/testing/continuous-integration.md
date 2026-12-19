@@ -35,11 +35,17 @@ uses GitHub's API to match the open PR to the source branch and exact revision.
 It reads PR metadata without checking out contributor code or using CI
 artifacts. New and reopened issues trigger triage directly.
 
-The **Clear follow-up label** workflow handles `pull_request_target` only on
-`ready_for_review`. GitHub supplies the PR number directly, including for forks.
-The trusted workflow has only `pull-requests: write` and must never check out
-or run contributor code, consume PR artifacts or interpolate PR data into shell
-commands. It runs independently of CI and leaves formal reviews unchanged.
+The **Clear follow-up label** workflow listens for PR CI requests through
+`workflow_run` and skips runs marked `(labels)`. It matches the source repository,
+branch and head commit to an open PR in this repository. When GitHub omits the
+associated PRs on a fork run, the merge SHA in CI's `CI: <sha>` run name must
+also match the current test merge. An ambiguous or stale lookup skips cleanup.
+A subsequent PR CI request can pick up a missed transition.
+
+The trusted job has only `pull-requests: write` and must never check out or run
+contributor code, consume PR artifacts or interpolate PR data into shell
+commands. CI provides the trigger only. Readiness comes from the PR timeline,
+and formal reviews remain unchanged.
 
 Before each deletion, including one retry after a transient error, it checks
 that the PR is open, out of Draft and still carries `review: needs follow-up`.
