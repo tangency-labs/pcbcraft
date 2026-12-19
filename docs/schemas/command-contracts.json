@@ -40990,6 +40990,28 @@
       },
       "scope": "window"
     },
+    "view.go_to_part_or_pin": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "query": {
+            "maxLength": 80,
+            "minLength": 1,
+            "type": "string"
+          },
+          "view": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "view",
+          "query"
+        ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
     "view.highlight_net": {
       "params": {
         "additionalProperties": false,
