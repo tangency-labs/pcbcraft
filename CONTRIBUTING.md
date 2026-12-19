@@ -122,9 +122,12 @@ the claim by commenting on the issue. Someone else can claim the work once the
 release is recorded. If you stop working on a claimed issue, leave a comment
 releasing it so someone else can pick it up.
 
-Check your open PRs for `review: needs follow-up` before claiming new work.
-Follow the [re-review instructions](AGENTS.md#re-review-flagged-prs) on any PR a
-maintainer has labeled.
+Before claiming new work, [check your open PRs](AGENTS.md#re-review-flagged-prs)
+for outstanding feedback even if `review: needs follow-up` is absent. Convert
+your PR to Draft as you start fixes, then mark it Ready for review after
+verification. Automation clears the earlier label so you can request another
+look without label permissions. Maintainers still decide whether the feedback
+has been addressed.
 
 ### Keep the change focused
 
@@ -213,8 +216,9 @@ The `ci` profile keeps debug assertions and overflow checks, uses line-table deb
 information for workspace code and optimizes dependencies. It leaves ordinary
 development/debugger builds unchanged. [Continuous integration](docs/testing/continuous-integration.md)
 describes the PR stages, Windows coverage, cache ownership and optional runner
-labels. Draft PRs skip CI. Ordinary code PR pushes receive repository checks and
-a quick compile; after review, `approved-for-ci` enables affected native packages
+labels. Draft PRs skip CI. Ordinary code PRs run repository checks, formatting and
+Clippy across all native workspace targets with warnings treated as errors.
+After review, `approved-for-ci` enables tests for affected native packages
 and their dependents. Passing selected checks report success without an approval
 error. Windows, browser packaging, WASI, doctests and the opt-in harness are
 deferred to main, merge groups and manual CI runs. Manifest/lockfile changes

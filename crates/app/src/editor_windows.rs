@@ -177,6 +177,10 @@ pub(super) struct HostPanels {
     pub(super) nets: bool,
     pub(super) properties: bool,
     pub(super) ribbon: usize,
+    /// Whether the schematic Browser card is folded to its header.
+    pub(super) browser_collapsed: bool,
+    /// Whether the Net Inspector card is folded to its header.
+    pub(super) nets_collapsed: bool,
 }
 
 /// A viewport's identity belongs to its host, independently of the views displayed inside it.
@@ -449,6 +453,8 @@ impl PcbApp {
                 nets: self.net_inspector.open,
                 properties: self.properties_open,
                 ribbon: self.ribbon_tab,
+                browser_collapsed: self.browser.collapsed,
+                nets_collapsed: self.net_inspector.collapsed,
             };
         }
         let fresh = Panels::default();
@@ -461,6 +467,8 @@ impl PcbApp {
             nets: panels.nets.open,
             properties: panels.properties,
             ribbon: panels.ribbon,
+            browser_collapsed: panels.browser.collapsed,
+            nets_collapsed: panels.nets.collapsed,
         }
     }
 
@@ -561,14 +569,52 @@ impl PcbApp {
             Dialog::SplitSheet(edit) => {
                 self.views.bind(edit.source.view());
             }
-            #[cfg(not(target_arch = "wasm32"))]
+            Dialog::MergeSheet(edit) => {
+                self.views.bind(edit.source.view());
+            }
             Dialog::CommandSearch(search) => {
                 if let Some(view) = search.view {
                     self.views.bind(view);
                 }
             }
+            Dialog::ReplaceText(edit) => {
+                self.views.bind(edit.source.view());
+            }
+            Dialog::LabelPins(edit) => {
+                self.views.bind(edit.source.view());
+            }
             Dialog::WireCleanup(edit) => {
                 self.views.bind(edit.source.view());
+            }
+            Dialog::DetachBranch(edit) => {
+                self.views.bind(edit.source.view());
+            }
+            Dialog::OutlineCorners(edit) => {
+                self.views.bind(edit.source.view());
+            }
+            Dialog::StraightenTracks(edit) => {
+                self.views.bind(edit.source.view());
+            }
+            Dialog::SelectMatching(edit) => {
+                self.views.bind(edit.source.view());
+            }
+            Dialog::Code(edit) => {
+                self.views.bind(edit.source.view());
+            }
+            Dialog::ArtworkImport(edit) => {
+                self.views.bind(edit.view);
+            }
+            Dialog::CopyLayout(edit) => {
+                self.views.bind(edit.view);
+            }
+            Dialog::SchematicPdf(edit) => {
+                self.views.bind(edit.view);
+            }
+            Dialog::ArrangeCircle(edit) => {
+                self.views.bind(edit.view());
+            }
+            Dialog::ViaZoneNet(choice) => {
+                self.views.bind(choice.source().view());
             }
             _ => {}
         }

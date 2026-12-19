@@ -75,6 +75,20 @@ pub(super) fn marker_legend(names: &[&str]) -> String {
     }
 }
 
+/// Name the selected locked wires cleanup leaves as drawn: the first few IDs, then how many
+/// more. `None` when no locked wire was selected.
+pub(super) fn skipped_note(ids: &[u64]) -> Option<String> {
+    /// IDs listed before the rest is only counted.
+    const LISTED: usize = 8;
+    let listed = ids.iter().take(LISTED).map(|ordinal| format!("wire-{ordinal}")).collect::<Vec<_>>().join(", ");
+    let noun = if ids.len() == 1 { "locked wire" } else { "locked wires" };
+    match ids.len().saturating_sub(LISTED) {
+        _ if ids.is_empty() => None,
+        0 => Some(format!("Skipped {} {noun}: {listed}.", ids.len())),
+        more => Some(format!("Skipped {} {noun}: {listed} and {more} more.", ids.len())),
+    }
+}
+
 /// "1 wire", "3 wires": counts in the summary line.
 fn count(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
@@ -150,6 +164,9 @@ impl PcbApp {
                 }
                 Ok(review) if review.cleanup.wires.is_empty() => {
                     ui.label("Cleanup found no better route for the selected wires.");
+                    if let Some(note) = skipped_note(&review.cleanup.skipped_locked) {
+                        ui.label(note);
+                    }
                 }
                 Ok(review) => {
                     let (before, after) = (review.cleanup.before, review.cleanup.after);
@@ -158,6 +175,9 @@ impl PcbApp {
                         count(review.cleanup.wires.len(), "wire", "wires"),
                         count(review.selected, "selected wire", "selected wires")
                     ));
+                    if let Some(note) = skipped_note(&review.cleanup.skipped_locked) {
+                        ui.label(note);
+                    }
                     ui.label(format!("Bends: {} → {}", before.bends, after.bends));
                     ui.label(format!("Crossings: {} → {}", before.crossings, after.crossings));
                     let focus: Vec<Point> = review.cleanup.wires.iter().flat_map(|wire| wire.before.iter().chain(&wire.after).copied()).collect();

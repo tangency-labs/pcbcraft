@@ -12,7 +12,8 @@ function accepts(name) {
 }
 
 test('candidate field names reject controls everywhere and Unicode whitespace only at the edges', () => {
-    for (const cp of [0, 9, 10, 13, 31, 32, 127, 133, 159, 160, 0x1680,
+    for (const cp of [...Array.from({ length: 33 }, (_, i) => i),
+        ...Array.from({ length: 34 }, (_, i) => 0x7f + i), 0x1680,
         ...Array.from({ length: 11 }, (_, i) => 0x2000 + i), 0x200b, 0x2028, 0x2029,
         0x202f, 0x205f, 0x3000, 0xfeff, 0x1f600]) {
         const c = String.fromCodePoint(cp);

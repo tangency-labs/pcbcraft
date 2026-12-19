@@ -22,9 +22,9 @@ pub(crate) fn validate_field(field: &str) -> Result<(), String> {
 /// Bound synchronous result preparation independently of the larger live transport limit.
 const MAX_PREVIEW_BYTES: usize = 256 * 1024;
 
-/// Bound synchronous input work even when the glob produces no rows. UTF-8 byte lengths
-/// upper-bound scalar comparisons and are available without walking the strings.
-const MAX_SCAN_UNITS: usize = 128 * 1024;
+/// Cover every validated part, even with all 64 names and the one selected value at
+/// Metadata::validate's scalar limits, each scalar taking four UTF-8 bytes.
+const MAX_SCAN_UNITS: usize = crate::schematic::MAX_SYMBOLS * (1 + 64 * (1 + 4 * MAX_FIELD_NAME_CHARS) + 4 * 2048);
 
 impl Session {
     /// List every part instance whose optional field named exactly `field` has a value matching
@@ -42,8 +42,9 @@ impl Session {
         let mut rows = Vec::new();
         let mut remaining = MAX_SCAN_UNITS;
         let mut charge = |units: usize| -> Result<(), CommandError> {
-            remaining =
-                remaining.checked_sub(units).ok_or_else(|| CommandError::CapExceeded("Candidate preview exceeds its field scan budget.".into()))?;
+            remaining = remaining
+                .checked_sub(units)
+                .ok_or_else(|| CommandError::CapExceeded("Candidate preview exceeds the project limits for parts and optional fields.".into()))?;
             Ok(())
         };
         for (key, part) in project.part_instance_map().iter() {

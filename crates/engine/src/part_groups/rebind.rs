@@ -47,7 +47,15 @@ impl GroupRebindJob {
         if cancelled() {
             return Ok(None);
         }
-        let (candidate, highest) = Session::prepare_snapshot_change(&self.source, candidate)?;
+        let (candidate, highest) = Session::prepare_change_from_snapshot(
+            Some(before),
+            self.source.revision(),
+            self.source.defer_net_reconciliation,
+            self.source.relation_stage,
+            candidate,
+            Project::reconcile_nets,
+            crate::board::relations::Disclosure::require_no_decisions,
+        )?;
         let candidate = Project::with_allocation_watermark(Arc::new(candidate), before.numeric_id_high_water);
         Ok((!cancelled()).then_some(PreparedGroupRebind { job: self, candidate, highest }))
     }

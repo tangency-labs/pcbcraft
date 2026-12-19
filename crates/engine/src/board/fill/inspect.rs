@@ -114,6 +114,7 @@ fn vertices(boundary: &Boundary) -> usize {
 /// bounds touch `region`; selected islands are returned whole in order until the next one
 /// would exceed `max_points`, after which every remaining selected island is counted in
 /// `omitted_islands` and `truncated` is true. Zones with no returned island are left out.
+/// A zone on several layers has one entry per layer, each naming its `layer`.
 ///
 /// # Errors
 /// Returns the geometry kernel's message when a retained boundary has a free-form curve,

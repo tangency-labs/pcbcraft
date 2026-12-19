@@ -187,19 +187,25 @@ fn legacy_memberships_keep_their_bytes_above_four_thousand_records() {
     }
 }
 
+/// Place a full sheet, discarding placement history one row at a time.
+fn maximum_parts(board: bool) -> Session {
+    let (mut s, _) = parts(0, board);
+    for index in 0..crate::schematic::MAX_SYMBOLS {
+        let spacing = 12 * crate::schematic::GRID_NM;
+        apply(&mut s, crate::PLACE_RESISTOR, json!({"x_nm":(index % 64) as i64*spacing,"y_nm":(index / 64) as i64*spacing}));
+        if index % 64 == 63 {
+            s.open_snapshot(s.snapshot().unwrap());
+        }
+    }
+    s
+}
+
 /// Dense accepted membership, including the full 4096-by-256 space, saves through both native
 /// homes under the existing byte limits. Canonical compact output is byte-identical after reopen.
 #[test]
 fn maximum_memberships_save_and_reload_in_both_storage_homes() {
     for board in [false, true] {
-        let (mut s, _) = parts(0, board);
-        for index in 0..crate::schematic::MAX_SYMBOLS {
-            let spacing = 12 * crate::schematic::GRID_NM;
-            apply(&mut s, crate::PLACE_RESISTOR, json!({"x_nm":(index % 64) as i64*spacing,"y_nm":(index / 64) as i64*spacing}));
-            if index % 64 == 63 {
-                s.open_snapshot(s.snapshot().unwrap());
-            }
-        }
+        let mut s = maximum_parts(board);
         let ids: Vec<_> = s.project().unwrap().part_instance_addresses().collect();
         let groups: Vec<_> = (0..MAX_GROUPS).map(|index| create(&mut s, &format!("Group {index}"))).collect();
         s.open_snapshot(s.snapshot().unwrap());
@@ -769,6 +775,7 @@ fn part_groups_round_trip_with_every_project_23_record() {
                 assert!(records.get("compact_part_group_memberships").is_none());
                 assert_eq!(records["net_registry"], home["net_registry"]);
             }
+            crate::design_rules::tests::rules_ride_along(&mut s);
         }
     }
 }

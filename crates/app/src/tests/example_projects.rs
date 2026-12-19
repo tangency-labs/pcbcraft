@@ -142,6 +142,44 @@ fn reopening_an_example_over_edits_asks_then_restores_the_original() {
     assert!(!h.state().files.has_location(&h.state().session));
 }
 
+/// Reopening the same bundled example after allocating a new object retains the raised
+/// allocation watermark without leaving the reopened example marked dirty.
+#[test]
+fn reopening_an_example_after_allocation_stays_clean() {
+    let mut h = home_with_targets();
+    let ctx = h.ctx.clone();
+    h.state_mut().run_window_command(&ctx, "file.open_example", &json!({"example": "dual-led"})).unwrap();
+    finish_file(&mut h);
+    let initial_symbols = h.state().session.project().unwrap().symbols().len();
+    let revision = h.state().session.revision();
+    let place = json!({"definition": "resistor", "x_nm": 25_400_000, "y_nm": 0, "expected_revision": revision});
+    h.state_mut().run(pcbcraft_engine::PLACE_SYMBOL, &place);
+    h.run();
+    assert!(h.state().files.dirty(&h.state().session));
+    assert_eq!(h.state().session.project().unwrap().symbols().len(), initial_symbols + 1);
+
+    h.state_mut().show_home();
+    h.run();
+    h.get_by_label(&card("dual-led")).click();
+    h.run_steps(2);
+    assert!(matches!(h.state().dialog, Dialog::SaveChanges(Then::OpenExample("dual-led"))));
+    h.get_by_label("Don't Save").click();
+    h.run_steps(2);
+    finish_file(&mut h);
+
+    assert_eq!(h.state().session.project().unwrap().symbols().len(), initial_symbols);
+    assert!(!h.state().files.dirty(&h.state().session), "reopened example must start clean even with a raised allocation watermark");
+    assert!(!h.state().files.has_location(&h.state().session));
+
+    h.state_mut().show_home();
+    h.run();
+    h.get_by_label(&card("sensor-node")).click();
+    h.run_steps(2);
+    assert!(matches!(h.state().dialog, Dialog::None), "clean reopened example must not ask to save again");
+    finish_file(&mut h);
+    assert_eq!(h.state().session.project().unwrap().name, "Sensor node · MCU and I²C");
+}
+
 /// The live command takes only a stable ID and, like `file.open`, refuses to replace unsaved
 /// work instead of asking; a refused request changes nothing.
 #[test]

@@ -81,10 +81,32 @@ matches any run of characters (including none), `?` exactly one, and every other
 character only itself. Label, port and power names count, including every alias
 of a net with several; generated numbers and display names never match. Each
 registered match is returned under `candidates` with its persistent `target`, the
-matching `names` and its current complete `classes`, sorted by name. Matching
-meaningful nets without a saved identity are listed under `unregistered` with a
-derived target. Including one in an explicit assignment can give it a saved
-identity; review these matches separately before including them.
+matching `names` and its current complete `classes`, sorted by name (with a
+deterministic target tie-breaker). Matching meaningful nets without a saved
+identity are listed under `unregistered` with a derived target. Including one in
+an explicit assignment can give it a saved identity; review these matches
+separately before including them.
+
+Replies are paged across the combined deterministic order (`candidates` followed
+by `unregistered`) so broad patterns such as `*` stay strictly bounded. Optional
+`offset` (default `0`), `name_offset` (default `0`), `limit` (`1`–`1000`,
+default `200`) and `max_bytes` (`16000`–`1000000`, default `32000`) bound each
+page's entry count and exact compact JSON reply byte length (`bytes <= max_bytes`
+on every page). If a single net has more matching aliases than fit within the
+remaining page budget, it is deferred to the next page when earlier entries are
+already on the page, or split across pages when it starts the page: split
+entries include `name_offset` and `total_names`, and `next` includes
+`name_offset` so callers can retrieve every matching alias deterministically
+within `max_bytes`. Each reply includes `total`, `total_candidates`,
+`total_unregistered`, `offset`, `returned`, `bytes` (the exact compact JSON byte
+length of the reply) and `next`: when more matches remain, `next` is
+`{"offset": <n>, "expected_revision": <rev>}` (plus `"name_offset": <m>` when
+continuing a split alias list); on the final page it is `null`. Request the next
+page by passing the fields of `next` with the same `pattern` (omitting
+`name_offset` when `next` omits it). A nonzero `offset` or `name_offset` without
+`expected_revision`, or an out-of-range `name_offset`, is refused as invalid
+parameters, and a mismatched `expected_revision` is refused with
+`stale_revision` so pages never silently mix different revisions.
 
 The query returns the unchanged `revision` and saves no pattern or history step.
 To assign a class, pass the chosen `target` objects as `targets` to
@@ -127,11 +149,20 @@ A preview without a rebind succeeds and lists those references instead.
 An optional `rebind` UUID replaces that class on every current and historical
 authored assignment with a different existing class, preserving each origin and
 collapsing identical destination bindings, and removes the old definition atomically.
+Rebinding also updates parallel run limits. Removal is refused even with `rebind`
+if another class names the old class in a
+[class-to-class clearance entry](net-classes.md#class-to-class-clearance)
+or a [design rule](../pcb/design-rules.md) scope names it.
+The preview lists net assignments, not board limits, clearance entries or design rules.
 Undo/Redo restores the exact
-definitions, bindings, origins and identities. A protection refusal preserves the
-readable message and lists each authored referencing net record once, including
-its project and registry scope, as a typed `net_assignment` reference. MCP returns these under
+definitions, bindings, origins and identities. A removal without `rebind` that is
+refused for authored assignments preserves the readable message and lists each
+authored referencing net record once, including its project and registry scope, as a
+typed `net_assignment` reference. MCP returns these under
 `structuredContent.error.details.references` with the existing `code: "invalid_params"` and `isError: true`.
+Other removal refusals, such as a design rule scope or `clearance_to` entry that
+blocks a removal with `rebind`, carry no `details.references`; use the `dry_run`
+preview to list the assignments.
 `dry_run: true` on the removal command returns `references` and the unchanged
 `revision`, even with `inspect: false`. It requires the current `expected_revision`
 and validates the source and any supplied replacement, preserving the snapshot,
@@ -164,10 +195,12 @@ Schematic-only bindings remain under `schematic_instances.net_registry`.
 Board-owned bindings use the [current instance format](native-project-storage.md#board-instance-records)
 alongside optional numbers, memberships and pairs. First-board creation moves
 the live registry and requalifies its anchors without changing net IDs or
-binding origins. Physical `board.json` bytes and accepted connectivity baselines
-remain independent of classification edits. Like other successful document edits,
-a real classification edit clears a pending runtime board-update preview/plan;
-it does not apply that plan or change the accepted physical board data.
+binding origins. Assignment-only edits leave `board.json` bytes unchanged.
+In contrast, `net_classes.remove` with `rebind` can rewrite class IDs in
+`rules.parallel_runs` in `board.json` and coalesce duplicate limits, even when
+no net is assigned to the removed class. Like other successful document edits,
+both operations clear a pending runtime board-update preview or plan without
+applying it or changing the accepted connectivity baseline.
 
 Each record permits at most 4,096 binding pairs, with the existing 4,096-record
 and 8 MiB registry limits still enforced. Missing classes/origins, duplicate or
