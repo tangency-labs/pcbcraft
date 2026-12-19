@@ -25,7 +25,7 @@ const MAX_ANCESTOR_STEPS: usize = 4096;
 /// and bind every staging, cleanup, commit and sync operation to that opened parent fd.
 pub(super) struct Stage {
     lock: File,
-    slot: Option<File>,
+    slot: File,
     marker_name: String,
     dir_name: String,
     tag: String,
@@ -36,6 +36,7 @@ impl Stage {
     /// Under the parent lock, validate the parent directory and optional project-exclusion
     /// boundary, then recover only the marked slot for this exact destination name.
     /// Never scan for temporary directories or adopt an unmarked, occupied slot.
+    #[cfg(test)]
     pub(super) fn begin(parent: &Path, destination: &Path) -> io::Result<Self> {
         Self::begin_with_excluded_root(parent, destination, None)
     }
@@ -91,7 +92,7 @@ impl Stage {
                 });
             }
         };
-        Ok(Self { lock, slot: Some(slot), marker_name, dir_name, tag, display_parent })
+        Ok(Self { lock, slot, marker_name, dir_name, tag, display_parent })
     }
 
     /// The validated, exclusively locked parent directory handle.
@@ -101,7 +102,7 @@ impl Stage {
 
     /// The private marked `.stage` directory handle opened through `parent_fd`.
     pub(super) fn slot_fd(&self) -> &File {
-        self.slot.as_ref().expect("staging slot remains open until cleanup")
+        &self.slot
     }
 
     /// Re-verify that this bound parent handle and destination leaf remain outside `excluded_root`.
@@ -118,10 +119,13 @@ impl Stage {
     }
 
     /// Reclaim a marked slot only if it still holds the expected private shape. Keep both
-    /// marker and unexpected data on refusal. The marker alone is also a valid state.
-    pub(super) fn clean(&mut self) -> io::Result<()> {
-        let _ = self.slot.take();
-        clean_at(&self.lock, &self.marker_name, &self.dir_name, &self.tag, &self.display_parent)
+    /// marker and unexpected data on refusal. Returns the still-locked parent directory handle
+    /// so the caller can sync it before releasing the parent lock.
+    pub(super) fn clean(self) -> (io::Result<()>, File) {
+        let Self { lock, slot, marker_name, dir_name, tag, display_parent } = self;
+        drop(slot);
+        let result = clean_at(&lock, &marker_name, &dir_name, &tag, &display_parent);
+        (result, lock)
     }
 }
 
@@ -301,9 +305,9 @@ fn clean_at(parent_fd: &File, marker_name: &str, dir_name: &str, tag: &str, disp
 /// Enumerate every entry name directly inside an already-opened directory fd, skipping `.` and `..`.
 pub(super) fn read_dir_names(dir_fd: &File) -> io::Result<Vec<OsString>> {
     let iter_fd = openat(dir_fd, ".", OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())?;
-    let mut dir = Dir::new(iter_fd)?;
+    let dir = Dir::new(iter_fd)?;
     let mut names = Vec::new();
-    while let Some(entry) = dir.next() {
+    for entry in dir {
         let entry = entry?;
         let raw = entry.file_name().to_bytes();
         if raw == b"." || raw == b".." {
