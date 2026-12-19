@@ -816,6 +816,16 @@ fn board_cases(coverage: &mut Coverage) {
             ("pcb.board_statistics", Payload("statistics"), json!({"board":board,"format":"csv"})),
         ],
     );
+    let mut routed = Session::default();
+    routed.execute("project.new", &json!({"create_board":true})).unwrap();
+    let ra = seed(&mut routed, "schematic.place_resistor", json!({"x_nm":0,"y_nm":0}))["project"]["schematic"]["symbols"][0]["id"].clone();
+    let rb = seed(&mut routed, "schematic.place_resistor", json!({"x_nm":25_400_000,"y_nm":0}))["project"]["schematic"]["symbols"][1]["id"].clone();
+    let r_net = seed(&mut routed, "schematic.connect_pins", json!({"from":{"symbol":ra,"terminal":"1"},"to":{"symbol":rb,"terminal":"1"}}));
+    let r_setup = seed(&mut routed, "pcb.initialize_board_setup", json!({"copper_layers":2}));
+    let r_board = &r_setup["project"]["boards"][0]["id"];
+    let r_reg = routed.project().unwrap().inspect_net_registry().unwrap();
+    let r_target = json!({"kind":"persistent","project":r_net["project"]["id"],"scope":r_reg["scope"],"net":r_reg["nets"][0]["id"]});
+    coverage.run(&routed, &[("pcb.solve_routed_net", Payload("routed_impedance"), json!({"board":r_board,"target":r_target}))]);
     let layers = state["project"]["boards"][0]["layers"].as_array().unwrap();
     let outline = &layers.iter().find(|l| l["purpose"] == "outline").unwrap()["id"];
     let copper = &layers.iter().find(|l| l["purpose"] == "copper").unwrap()["id"];

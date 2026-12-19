@@ -88,11 +88,11 @@ fn four_layer_fixture() -> FourLayerFixture {
 
 /// Add a single polyline of tracks on one layer and return the IDs of newly added tracks.
 fn add_tracks(session: &mut Session, board: Uuid, layer: Uuid, width_nm: i64, points: &[Point]) -> Vec<Uuid> {
-    let before = view(session).tracks().len();
+    let before: std::collections::BTreeSet<Uuid> = view(session).tracks().iter().map(|track| track.id).collect();
     session
         .apply(ADD_TRACKS, &json!({"board": board, "layer": layer, "points": points, "width_nm": width_nm, "expected_revision": session.revision()}))
         .unwrap();
-    view(session).tracks()[before..].iter().map(|track| track.id).collect()
+    view(session).tracks().iter().map(|track| track.id).filter(|id| !before.contains(id)).collect()
 }
 
 /// Add a through via at `at`.

@@ -219,8 +219,8 @@ fn routed_net_solve_matches_direct_headless_and_live() {
     assert_eq!(expected["routed_impedance"]["label"], UNVERIFIED_LABEL);
 
     let mut headless = Server::new(Box::new(Headless::with_scope(SessionScope::ReadOnly, Some(snapshot.clone()))));
-    let commands = body(&call(&mut headless, "list_commands", json!({})));
-    assert!(commands["commands"].as_array().unwrap().iter().any(|cmd| cmd["id"] == SOLVE_ROUTED_NET));
+    let commands = body(&call(&mut headless, "list_commands", json!({"detail": false})));
+    assert!(commands.as_array().unwrap().iter().any(|cmd| cmd["id"] == SOLVE_ROUTED_NET));
     let before = body(&call(&mut headless, "inspect_project", json!({})));
     let call_params = json!({"command": SOLVE_ROUTED_NET, "params": params, "inspect": false});
     let headless_reply = call(&mut headless, "execute", call_params.clone());
