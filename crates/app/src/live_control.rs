@@ -1755,7 +1755,7 @@ impl PcbApp {
         let belongs = |request: &Request| open && Some(request.generation()) == current;
         let stopped = |what: &str| format!("No reply is in progress (it was stopped, or a new chat started), so {what} did not run.");
         for (approval, answer) in self.assistant.take_answers() {
-            let crate::assistant::Source::Tool { request, command } = approval.source else { continue };
+            let crate::assistant::Source::Tool { request, command, .. } = approval.source else { continue };
             if answer == crate::assistant::Answer::Deny {
                 request.answer(Err(Failure::new(ErrorCode::Denied, format!("The person denied `{command}`. Ask them before trying again."))));
             } else if !belongs(&request) {
@@ -1775,9 +1775,12 @@ impl PcbApp {
         };
         let method = request.body()["method"].as_str().unwrap_or_default().to_owned();
         let command = request.body()["params"]["command"].as_str().map(str::to_owned);
-        let verdict = crate::assistant::gate(self.assistant.mode(), &method, command.as_deref(), |command| self.assistant.always_allowed(command));
-        match (verdict, command) {
-            (crate::assistant::Verdict::Ask, Some(command)) if !request.expired() => {
+        let params = &request.body()["params"]["params"];
+        let scope = command.as_deref().map(|command| crate::assistant::approval_scope(command, params).to_owned());
+        let mode = self.assistant.mode();
+        let verdict = crate::assistant::gate(mode, &method, command.as_deref(), params, |scope| self.assistant.always_allowed(scope));
+        match (verdict, command, scope) {
+            (crate::assistant::Verdict::Ask, Some(command), Some(scope)) if !request.expired() => {
                 let detail = if request.authority.has_setup_upload() {
                     let params = &request.body()["params"]["params"];
                     let board = params["board"]
@@ -1791,7 +1794,7 @@ impl PcbApp {
                     let params = request.body()["params"]["params"].to_string();
                     if params == "null" { String::new() } else { params.chars().take(300).collect() }
                 };
-                self.assistant.hold(request, command, detail);
+                self.assistant.hold(request, command, scope, detail);
                 self.repaint_editors(ctx);
             }
             _ => self.run_chat_request(ctx, request),
