@@ -2,7 +2,7 @@ use web_time::{SystemTime, UNIX_EPOCH};
 
 /// Format the wall clock at whole-second UTC precision. An unsupported clock
 /// value cannot represent the capture and is refused rather than replaced.
-pub(super) fn format_utc(time: SystemTime) -> Option<String> {
+pub(crate) fn format_utc(time: SystemTime) -> Option<String> {
     let seconds = time.duration_since(UNIX_EPOCH).ok()?.as_secs();
     // Midnight at 10000-01-01 is outside the four-digit year representation.
     if seconds >= 253_402_300_800 {
