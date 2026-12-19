@@ -321,6 +321,8 @@ fn moved_git_records_keep_their_identity_across_folders_and_restart() {
                 receive,
                 picked: None,
                 empty: None,
+                startup: false,
+                git_locator: None,
             });
             let path = format!("git-snapshot:{}", serde_json::to_string(snapshot).unwrap());
             send.send(Ok(Some((Arc::new(source.clone()), Some(path.clone()), false)))).unwrap();
@@ -475,6 +477,8 @@ fn check_provider_refresh(folder_consumer: bool) {
         receive,
         picked: None,
         empty: None,
+        startup: false,
+        git_locator: None,
     });
     send.send(Ok(Some((Arc::new(removed.reopen(&cache).unwrap()), Some(path), false)))).unwrap();
     let ctx = egui::Context::default();
@@ -619,6 +623,8 @@ fn standalone_git_symbol_keeps_its_category_across_refresh_and_offline_reopen() 
             receive,
             picked: None,
             empty: None,
+            startup: false,
+            git_locator: None,
         });
         send.send(Ok(Some((Arc::new(removed), Some(path), false)))).unwrap();
         let ctx = egui::Context::default();
@@ -666,6 +672,8 @@ fn git_inspection_retains_only_latest_unregistered_failure() {
             receive,
             picked: None,
             empty: None,
+            startup: false,
+            git_locator: None,
         });
         if n % 2 == 0 {
             send.send(Err("x".repeat(2048))).unwrap();
@@ -709,6 +717,8 @@ fn git_worker_preserves_registration_on_auth_error_and_late_cancel() {
             receive,
             picked: None,
             empty: None,
+            startup: false,
+            git_locator: None,
         });
         if late_cancel {
             send.send(Ok(Some((original.clone(), Some("git-snapshot:new".into()), false)))).unwrap();
