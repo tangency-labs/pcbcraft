@@ -10433,6 +10433,26 @@
         "type": "object"
       }
     },
+    "pcb.board_statistics": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "format": {
+            "enum": [
+              "csv",
+              "json"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
     "pcb.calculate_impedance": {
       "params": {
         "additionalProperties": false,
