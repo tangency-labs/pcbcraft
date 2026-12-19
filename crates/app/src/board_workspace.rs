@@ -1063,11 +1063,21 @@ impl PcbApp {
                 )
             })
             .collect();
-        match workspace::ribbon_group_with_named_menu(ui, "Fabrication", &[setup_tool, review], &recipe_tools) {
+        let test_points = RibbonTool {
+            icon: ToolIcon::Pad,
+            label: "Test Points",
+            description: "Choose test points for many nets from existing pads and vias",
+            shortcut: "",
+            enabled: board.is_some() && matches!(self.dialog, Dialog::None | Dialog::TestPoints(_)),
+            active: matches!(self.dialog, Dialog::TestPoints(_)),
+            menu_check: None,
+        };
+        match workspace::ribbon_group_with_named_menu(ui, "Fabrication", &[setup_tool, review, test_points], &recipe_tools) {
             Some(0) => self.begin_output_setup(),
             Some(1) => self.message = self.enter_workspace(ui.ctx(), "manufacturing", Placement::Here).err(),
+            Some(2) => self.begin_choose_test_points(),
             Some(index) => {
-                if let Some((recipe, _, _, _)) = recipes.get(index - 2) {
+                if let Some((recipe, _, _, _)) = recipes.get(index - 3) {
                     self.export_fabrication_recipe(ui.ctx(), *recipe);
                 }
             }
@@ -1537,6 +1547,10 @@ impl PcbApp {
                 .reference_check
                 .location(&self.session, project.target, Self::reference_check_selection(view, project))
                 .filter(|location| !view.board.hidden_layers.contains(&location.layer.to_string())),
+            test_points: match &self.dialog {
+                Dialog::TestPoints(edit) if edit.view == id => Some(edit),
+                _ => None,
+            },
             straighten: match &self.dialog {
                 // A proposal made from an earlier project snapshot is not drawn.
                 Dialog::StraightenTracks(edit) if source.is_some_and(|source| edit.source == source) && edit.prepared_current(&self.session) => {

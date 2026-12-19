@@ -628,6 +628,9 @@ impl PcbApp {
             Dialog::Decoupling(edit) => {
                 self.views.bind(edit.view());
             }
+            Dialog::TestPoints(edit) => {
+                self.views.bind(edit.view);
+            }
             Dialog::CopyLayout(edit) => {
                 self.views.bind(edit.view);
             }
