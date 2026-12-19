@@ -1065,9 +1065,10 @@ pub fn is_document_path(path: &str) -> bool {
 /// formats 92 to 95 accept. Format 93 accepts every format 92 record, each optional, and requires
 /// a matching-group pair member or pair skew limit, which earlier formats refuse. Format 94 adds required
 /// non-default text readability to the optional format 93 vocabulary. Format 95 accepts every
-/// format 94 record, each optional, and requires a hatched zone. Only formats
-/// 88 to 95 accept the solder mask rule, only formats 89 to 95 accept path members, and only
-/// formats 87 to 95 accept slanted witnesses.
+/// format 94 record, each optional, and requires a hatched zone. Format 96 accepts every format 95
+/// record, each optional, and requires at least one non-default drill or slot limit. Only formats
+/// 88 to 96 accept the solder mask rule, only formats 89 to 96 accept path members, and only
+/// formats 87 to 96 accept slanted witnesses.
 pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     check_documents(documents)?;
     let mut project: ProjectDocument = parse_versioned(documents, ENTRY_POINT)?;
@@ -5340,7 +5341,7 @@ impl BoardHeaderSteps {
 /// The pad-override marker preserves the format-60 flag when a newer feature (reference intent,
 /// a drawing arc, a via stitch group, a slanted dimension, a solder mask rule, a matching-group
 /// path member, Keep layout, a code, a parallel run limit, or a matching-group pair member or pair
-/// skew limit, readable text, or a hatched zone) takes precedence and there are no remaining pad overrides to recover it from.
+/// skew limit, readable text, a hatched zone, or a drill or slot limit) takes precedence and there are no remaining pad overrides to recover it from.
 fn board_metadata_tail(bytes: &mut impl Write, project: &Project, checks: &BoardChecks) -> Result<(), String> {
     let board = &project.board;
     if board.pad_override_format
