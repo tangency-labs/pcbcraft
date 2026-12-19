@@ -691,13 +691,7 @@ impl Sources {
                 // only after the whole call; a later catalog change or a removal runs it again.
                 let mut errors = session.restore_git_sources(&mut self.deferred);
                 for id in ids {
-                    let status = match errors.remove(&id) {
-                        Some(error) => error,
-                        None => {
-                            self.git.cache_unverified.remove(&id);
-                            "Available".into()
-                        }
-                    };
+                    let status = errors.remove(&id).unwrap_or_else(|| "Available".into());
                     self.statuses.insert(id, status);
                 }
             }
