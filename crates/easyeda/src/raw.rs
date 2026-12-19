@@ -102,7 +102,7 @@ fn split_line(line: &str, number: usize) -> Result<(Value, Option<Value>), Error
     let body: Value =
         serde_json::from_str(payload).map_err(|error| Error::Syntax { line: number, message: format!("invalid record payload: {error}") })?;
     if body.is_null() {
-        return Ok((header, None));
+        return Err(Error::Syntax { line: number, message: "record payload must not be literal null".into() });
     }
     Ok((header, Some(body)))
 }
@@ -110,10 +110,12 @@ fn split_line(line: &str, number: usize) -> Result<(Value, Option<Value>), Error
 /// Parse an `.epru` text, resolving duplicate identifiers by ticket and dropping deleted atoms.
 ///
 /// Atom updates and tombstones are replayed for every document, including currently deleted
-/// ones; deletion is applied only when the documents are emitted. A `DELETE_DOC` record whose
-/// payload is not an object, or whose `isDelete` is present but not a boolean (including
-/// `null`), is a syntax error rather than a restore. A present `ticket` that is not an unsigned
-/// integer is a syntax error; a missing one reads as 0.
+/// ones; deletion is applied only when the documents are emitted. An empty payload is a
+/// tombstone for an atom and clears a `DELETE_DOC` deletion; a payload that is literal `null`
+/// is a syntax error rather than a tombstone or restore. A `DELETE_DOC` record whose payload is
+/// not an object, or whose `isDelete` is present but not a boolean (including `null`), is a
+/// syntax error rather than a restore. A present `ticket` that is not an unsigned integer is a
+/// syntax error; a missing one reads as 0.
 pub(crate) fn parse(text: &str) -> Result<Project, Error> {
     let mut documents: Vec<PendingDocument> = Vec::new();
     // Per document: whether it is deleted, and the ticket of the newest deletion-status record.
@@ -161,10 +163,10 @@ pub(crate) fn parse(text: &str) -> Result<Project, Error> {
         };
         let status_ticket = deleted.last().map_or(0, |status| status.1);
         if kind == "DELETE_DOC" {
-            // An empty payload or object clears a deletion; a newer record always wins, so a
-            // clearing record restores a deleted document and a later deletion removes it
-            // again. A malformed payload is refused even when the record is outdated, so it can
-            // never be read as a restore.
+            // An empty payload or object clears a deletion; literal `null` was rejected while
+            // splitting the line. A newer record always wins, so a clearing record restores a
+            // deleted document and a later deletion removes it again. A malformed payload is
+            // refused even when the record is outdated, so it can never be read as a restore.
             let is_delete = match body.as_ref() {
                 None => false,
                 Some(Value::Object(map)) => match map.get("isDelete") {

@@ -35,8 +35,8 @@ const SOURCE: &str = "easyeda-schematic-import";
 const LIBRARY_PREFIX: &str = "easyeda-";
 /// Where a page's top-left content corner is put on the shifted sheet.
 const MARGIN_NM: i64 = 50_800_000;
-/// Room kept around a page's content for symbol bodies and text that extend past the positions
-/// the page layout is measured from, so the paper is chosen with space to spare.
+/// Room kept around a page's retained content for stroke widths and text that extends past the
+/// measured symbol geometry, so the paper is chosen with space to spare.
 const PAD_NM: i64 = 25_400_000;
 /// The longest symbol ID the loader takes.
 const MAX_SYMBOL_ID: usize = 64;
@@ -49,17 +49,22 @@ const MAX_DRAWING: usize = 256;
 /// The most points one native polyline holds.
 const MAX_POINTS: usize = 64;
 
+/// Axis-aligned native nanometre bounds as `(min, max)` corners.
+type Bounds = ((i64, i64), (i64, i64));
+
 /// One converted symbol part: its native document and where its pins are.
 struct Converted {
     id: String,
     text: String,
     /// `(terminal, symbol-local position in nm)` in the native frame.
     pins: Vec<(String, (i64, i64))>,
-    /// Each pin's symbol-local position in EasyEDA units, parallel to `pins`, so a placed pin is
-    /// rounded once from its absolute position, the same way a wire end is.
+    /// Each pin's symbol-local position in EasyEDA units, parallel to `pins`, used to detect a
+    /// source wire contact that native placement cannot reproduce exactly.
     units: Vec<(f64, f64)>,
     /// Whether it is a power symbol, whose placed value names the net.
     power: bool,
+    /// Native symbol-local bounds of its pins and retained drawings in nm.
+    bounds: Option<Bounds>,
 }
 
 /// Convert EasyEDA nanometres from a schematic unit count.
@@ -154,6 +159,7 @@ fn convert_part(
     let mut exact = false;
     let mut shared = false;
     let mut positions = BTreeSet::new();
+    let mut bounds: Option<Bounds> = None;
     let authored: BTreeSet<&str> = part.pins.iter().map(|pin| pin.number.as_str()).collect();
     let mut spare = (1..).map(|n: u32| n.to_string()).filter(|n| !authored.contains(n.as_str()));
     for pin in &part.pins {
@@ -175,6 +181,7 @@ fn convert_part(
         if !within(&[at]) {
             return Err(format!("pin {number} is more than {} mm from the symbol's origin", reach / 1_000_000));
         }
+        include_point(&mut bounds, at);
         exact |= !legacy_pin_offset(at.0, at.1);
         shared |= !positions.insert(at);
         let mut saved = json!({"terminal": number, "at_nm": [at.0, at.1]});
@@ -197,6 +204,10 @@ fn convert_part(
             break;
         }
         if let Some(entry) = graphic_entry(graphic, &within, report) {
+            if let Some((min, max)) = graphic_bounds(&entry) {
+                include_point(&mut bounds, min);
+                include_point(&mut bounds, max);
+            }
             drawing.push(entry);
         }
     }
@@ -222,7 +233,46 @@ fn convert_part(
         let Some((terminal, _)) = pins.first() else { return Err("a power symbol needs a pin".into()) };
         doc["behavior"] = json!({"type": "power", "terminal": terminal});
     }
-    Ok(Converted { id, text: doc.to_string(), pins, units, power })
+    Ok(Converted { id, text: doc.to_string(), pins, units, power, bounds })
+}
+
+/// Grow optional axis-aligned `bounds` to include `point`.
+fn include_point(bounds: &mut Option<Bounds>, point: (i64, i64)) {
+    *bounds = Some(match *bounds {
+        Some((min, max)) => ((min.0.min(point.0), min.1.min(point.1)), (max.0.max(point.0), max.1.max(point.1))),
+        None => (point, point),
+    });
+}
+
+/// The axis-aligned native nanometre bounds of one converted symbol drawing entry.
+fn graphic_bounds(entry: &Value) -> Option<Bounds> {
+    let geometry = entry.get("graphic")?.get("geometry")?;
+    let point = |value: &Value| Some((value.get("x_nm")?.as_i64()?, value.get("y_nm")?.as_i64()?));
+    let around = |center: (i64, i64), radius: i64| {
+        ((center.0.saturating_sub(radius), center.1.saturating_sub(radius)), (center.0.saturating_add(radius), center.1.saturating_add(radius)))
+    };
+    let pair = |a: (i64, i64), b: (i64, i64)| ((a.0.min(b.0), a.1.min(b.1)), (a.0.max(b.0), a.1.max(b.1)));
+    match geometry.get("type")?.as_str()? {
+        "rectangle" => Some(pair(point(geometry.get("min")?)?, point(geometry.get("max")?)?)),
+        "circle" | "arc" => Some(around(point(geometry.get("center")?)?, geometry.get("radius_nm")?.as_i64()?)),
+        "line" => Some(pair(point(geometry.get("from")?)?, point(geometry.get("to")?)?)),
+        "polyline" => {
+            let mut bounds = None;
+            for at in geometry.get("points")?.as_array()? {
+                include_point(&mut bounds, point(at)?);
+            }
+            bounds
+        }
+        "text" => {
+            let at = point(geometry.get("at")?)?;
+            // Native symbol text starts at its anchor and is horizontal; allow one height per
+            // character as a conservative width so the fitted paper holds it.
+            let height = geometry.get("height_nm")?.as_i64()?;
+            let width = (geometry.get("text")?.as_str()?.chars().count() as i64).saturating_mul(height);
+            Some(((at.0, at.1), (at.0.saturating_add(width), at.1.saturating_add(height))))
+        }
+        _ => None,
+    }
 }
 
 /// How a pin's lead is drawn, from the connection point toward the body.
@@ -379,7 +429,11 @@ fn pose(at: (f64, f64), rotation: i64, mirror: bool) -> (f64, f64) {
 struct Placed {
     symbol: u64,
     power: bool,
+    /// Placed terminal positions in the native sheet frame.
     pins: Vec<(String, Point)>,
+    /// The same pins rounded from their source absolute positions as wire endpoints are, used to
+    /// refuse a source contact that native pin placement cannot reproduce.
+    source_pins: Vec<(String, Point)>,
 }
 
 /// The scratch session and the sheet being built.
@@ -511,6 +565,9 @@ pub(super) fn import(name: &str, source: &EasyedaProject) -> Result<Imported, Co
     refusals.check(super::SCHEMATIC_REFUSED, &report)?;
 
     for page in &pages {
+        check_wire_pieces(page)?;
+    }
+    for page in &pages {
         let ports = page_ports(page, &converted, &by_part, &symbols);
         for (wire, net) in lost_wire_names(page, &ports) {
             refusals.add(format!(
@@ -520,10 +577,7 @@ pub(super) fn import(name: &str, source: &EasyedaProject) -> Result<Imported, Co
             ));
         }
     }
-    for page in &pages {
-        check_wire_pieces(page)?;
-    }
-    let layouts = pages.iter().map(page_layout).collect::<Result<Vec<_>, _>>()?;
+    let layouts = pages.iter().map(|page| page_layout(page, &converted, &by_part, &symbols)).collect::<Result<Vec<_>, _>>()?;
     for (page, layout) in pages.iter().zip(&layouts) {
         if !layout.holds {
             refusals.add(format!("page {:?}: its content is larger than the largest paper (A0) a sheet can take", page.title));
@@ -619,8 +673,9 @@ fn find_root(parent: &mut [usize], mut x: usize) -> usize {
 /// A name survives only through a power or net port on the same electrical net as the wire, so
 /// a matching port elsewhere on the page doesn't count. Pieces connect where they share an end
 /// or one's end lies on another; a wire group made of several unconnected runs needs a port on
-/// every run. Automatic names (starting with `$`) are never refused. A page with a diagonal
-/// wire or an unusable coordinate reports nothing here: those are refused with their own reason.
+/// every run, and a named wire with no pieces has no run to carry its name. Automatic names
+/// (starting with `$`) are never refused. A page with a diagonal wire or an unusable coordinate
+/// reports nothing here: those are refused with their own reason.
 fn lost_wire_names(page: &PageDocument, ports: &BTreeSet<(String, Point)>) -> Vec<(String, String)> {
     let mut polylines: Vec<Vec<Point>> = Vec::new();
     for wire in &page.wires {
@@ -669,7 +724,7 @@ fn lost_wire_names(page: &PageDocument, ports: &BTreeSet<(String, Point)>) -> Ve
             };
             roots.insert(find_root(&mut parent, node));
         }
-        if roots.iter().any(|root| !carried.contains(&(net, *root))) {
+        if roots.is_empty() || roots.iter().any(|root| !carried.contains(&(net, *root))) {
             lost.push((wire.id.clone(), net.to_owned()));
         }
     }
@@ -678,10 +733,11 @@ fn lost_wire_names(page: &PageDocument, ports: &BTreeSet<(String, Point)>) -> Ve
 
 /// The sheet titles for the pages, in page order.
 ///
-/// Each title is the cleaned page title, or `Page N` when it is empty. Sheet names must differ
-/// ignoring case, so a later page that repeats an earlier title gets a ` (2)`-style suffix that
-/// no other page's title and no earlier suffix already uses; every title that is unique already
-/// is kept as written. Each rename is reported.
+/// Each title is normalized by `clean_label` to its trimmed, control-free, 200-character form,
+/// or `Page N` when nothing remains; that final name is reserved before collisions are checked.
+/// Sheet names must differ ignoring case, so a later page that repeats an earlier normalized
+/// title gets a ` (2)`-style suffix that no other page's title and no earlier suffix already
+/// uses; every title that is unique already is kept as written. Each rename is reported.
 fn sheet_titles(pages: &[PageDocument], report: &mut Report) -> Vec<String> {
     let wanted: Vec<String> = pages.iter().enumerate().map(|(index, page)| clean_label(&page.title, &format!("Page {}", index + 1))).collect();
     let reserved: BTreeSet<String> = wanted.iter().map(|title| title.to_lowercase()).collect();
@@ -859,33 +915,45 @@ struct Layout {
 /// How far a page moves, and the paper that holds it.
 ///
 /// Positions are absolute sheet coordinates, and a new sheet's paper is centered on the origin,
-/// so the content is moved to a fixed place and the paper is then fitted around it with
-/// [`Page::around`], the smallest size that holds the content with room to spare. `holds` is
+/// so the retained content is moved to a fixed place and the paper is then fitted around it with
+/// [`Page::around`], the smallest size that holds the content with room to spare. Retained
+/// content is the wires and the placed components' pins and retained symbol drawings; page text
+/// and pinless frames are left out by the placement pass and do not size the paper. `holds` is
 /// false when even the largest paper doesn't.
 ///
 /// # Errors
 /// Fails when a coordinate or the shift can't be held in nanometres.
-fn page_layout(page: &PageDocument) -> Result<Layout, CommandError> {
-    let mut bounds: Option<((i64, i64), (i64, i64))> = None;
-    let mut include = |x: f64, y: f64| -> Result<(), CommandError> {
-        let (x, y) = (checked_nm(x).ok_or_else(out_of_range)?, checked_nm(y).ok_or_else(out_of_range)?);
-        bounds = Some(match bounds {
-            Some((min, max)) => ((min.0.min(x), min.1.min(y)), (max.0.max(x), max.1.max(y))),
-            None => ((x, y), (x, y)),
-        });
-        Ok(())
-    };
+fn page_layout(
+    page: &PageDocument,
+    converted: &BTreeMap<VariantKey, Converted>,
+    by_part: &BTreeMap<String, Vec<String>>,
+    symbols: &BTreeMap<String, SymbolDocument>,
+) -> Result<Layout, CommandError> {
+    let mut bounds: Option<Bounds> = None;
     for component in &page.components {
-        include(component.x, component.y)?;
+        let Some(symbol_uuid) = symbol_uuid(component, by_part) else { continue };
+        let Some(symbol) = converted.get(&variant_key(&symbol_uuid, component, part_of(symbols, &symbol_uuid, component))) else {
+            continue;
+        };
+        let (x, y) = (checked_nm(component.x).ok_or_else(out_of_range)?, checked_nm(component.y).ok_or_else(out_of_range)?);
+        include_point(&mut bounds, (x, y));
+        let rotation = component.rotation.rem_euclid(360.0);
+        if rotation.fract() != 0.0 || ![0.0, 90.0, 180.0, 270.0].contains(&rotation) || (component.mirror && (rotation as i64) % 180 != 0) {
+            continue;
+        }
+        let turns = (rotation as i64 / 90) as u8;
+        if let Some(((min_x, min_y), (max_x, max_y))) = symbol.bounds {
+            for local in [(min_x, min_y), (min_x, max_y), (max_x, min_y), (max_x, max_y)] {
+                let (dx, dy) = crate::schematic::place(local.0, local.1, turns, component.mirror);
+                include_point(&mut bounds, (x.checked_add(dx).ok_or_else(out_of_range)?, y.checked_add(dy).ok_or_else(out_of_range)?));
+            }
+        }
     }
     for wire in &page.wires {
         for (a, b) in &wire.pieces {
-            include(a.0, a.1)?;
-            include(b.0, b.1)?;
+            include_point(&mut bounds, (checked_nm(a.0).ok_or_else(out_of_range)?, checked_nm(a.1).ok_or_else(out_of_range)?));
+            include_point(&mut bounds, (checked_nm(b.0).ok_or_else(out_of_range)?, checked_nm(b.1).ok_or_else(out_of_range)?));
         }
-    }
-    for text in &page.texts {
-        include(text.x, text.y)?;
     }
     let Some((min, max)) = bounds else { return Ok(Layout { shift: (0, 0), page: None, holds: true }) };
     let shift = (MARGIN_NM.checked_sub(min.0).ok_or_else(out_of_range)?, MARGIN_NM.checked_sub(min.1).ok_or_else(out_of_range)?);
@@ -1021,13 +1089,21 @@ fn place_components(
             builder.apply(MIRROR_SYMBOL, json!({"symbol": crate::schematic::symbol_id(ordinal), "axis": "horizontal"}), "mirroring a symbol")?;
         }
         set_reference(builder, component, ordinal, symbol, devices, references, report)?;
-        // Round each pin once from its absolute position, as a wire end is, so they agree.
+        // Native placement keeps the rounded origin and adds each transformed rounded local pin
+        // offset; keep the source-rounded position too, since wire endpoints are rounded from
+        // absolute positions and an endpoint contact that differs must be refused.
         let mut pins = Vec::with_capacity(symbol.pins.len());
-        for ((terminal, _), local) in symbol.pins.iter().zip(&symbol.units) {
-            let (dx, dy) = pose(*local, turns, component.mirror);
-            pins.push((terminal.clone(), point_of(component.x + dx, component.y + dy, shift)?));
+        let mut source_pins = Vec::with_capacity(symbol.pins.len());
+        for ((terminal, local), unit) in symbol.pins.iter().zip(&symbol.units) {
+            let (dx, dy) = pose(*unit, turns, component.mirror);
+            let source = point_of(component.x + dx, component.y + dy, shift)?;
+            let (local_x, local_y) = crate::schematic::place(local.0, local.1, (turns / 90) as u8, component.mirror);
+            let native =
+                Point { x_nm: at.x_nm.checked_add(local_x).ok_or_else(out_of_range)?, y_nm: at.y_nm.checked_add(local_y).ok_or_else(out_of_range)? };
+            pins.push((terminal.clone(), native));
+            source_pins.push((terminal.clone(), source));
         }
-        placed.push(Placed { symbol: ordinal, power: symbol.power, pins });
+        placed.push(Placed { symbol: ordinal, power: symbol.power, pins, source_pins });
     }
     if !annotated_pass {
         report.add("EasyEDA sheet frames and title blocks (symbols without pins) left out", frames);
@@ -1125,9 +1201,27 @@ fn wire_page(
     }
     // A pin joins a wire only at a wire end; a pin under a wire's interior stays apart.
     let ends: BTreeSet<Point> = segments.iter().flat_map(|(a, b)| [*a, *b]).collect();
+    // A source wire end that touches a pin must still touch its placed terminal. If the two
+    // roundings differ, a terminal anchor would resolve to another coordinate and either fail
+    // the native wire check or lose the connection, so refuse the mismatch explicitly.
+    for p in placed {
+        for ((terminal, source), (_, native)) in p.source_pins.iter().zip(&p.pins) {
+            if source != native && ends.contains(source) {
+                refusals.add(format!(
+                    "page {:?}: pin {terminal} of symbol {} touches a wire at ({:.2}, {:.2}) mm in the EasyEDA source, but its placed terminal is at ({:.2}, {:.2}) mm; the contact cannot be represented exactly",
+                    page.title,
+                    crate::schematic::symbol_id(p.symbol),
+                    source.x_nm as f64 / 1e6,
+                    source.y_nm as f64 / 1e6,
+                    native.x_nm as f64 / 1e6,
+                    native.y_nm as f64 / 1e6
+                ));
+            }
+        }
+    }
     // A native wire attaches every pin on its route, and a native power terminal joins every
     // route through its point; a pin under a wire's interior stays apart in the source, so it
-    // is refused rather than joined to that wire.
+    // is refused rather than joined to that wire. The check uses the native terminal positions.
     for (at, here) in &pins_at {
         let inside = |(a, b): &(Point, Point)| {
             let between = |v: i64, p: i64, q: i64| v > p.min(q) && v < p.max(q);
@@ -1442,8 +1536,12 @@ mod tests {
 
     #[test]
     fn too_many_wire_pieces_are_refused_before_planning() {
-        let mut extra = String::from(r#"{"type":"WIRE","ticket":50,"id":"w9"}||{}|"#);
-        extra.push('\n');
+        let mut extra = String::from(concat!(
+            r#"{"type":"WIRE","ticket":50,"id":"w9"}||{}|"#,
+            "\n",
+            r#"{"type":"ATTR","ticket":51,"id":"w9n"}||{"parentId":"w9","key":"NET","value":"SIG"}|"#,
+            "\n",
+        ));
         for i in 0..4100 {
             extra.push_str(&format!(
                 r#"{{"type":"LINE","ticket":{},"id":"l{i}"}}||{{"lineGroup":"w9","startX":{i},"startY":500,"endX":{},"endY":500}}|"#,
@@ -1453,7 +1551,38 @@ mod tests {
             extra.push('\n');
         }
         let error = import_standalone("Demo", &page(&extra)).unwrap_err().to_string();
-        assert!(error.contains("wire pieces") || error.contains("lines"), "{error}");
+        assert!(error.contains("wire pieces"), "{error}");
+    }
+
+    #[test]
+    fn a_named_wire_with_no_pieces_refuses_its_name() {
+        let extra = concat!(
+            r#"{"type":"WIRE","ticket":50,"id":"w9"}||{}|"#,
+            "\n",
+            r#"{"type":"ATTR","ticket":51,"id":"w9n"}||{"parentId":"w9","key":"NET","value":"SIG"}|"#,
+            "\n",
+        );
+        let error = import_standalone("Demo", &page(extra)).unwrap_err().to_string();
+        assert!(error.contains("wire w9") && error.contains("SIG"), "{error}");
+    }
+
+    #[test]
+    fn a_wire_end_contact_that_rounds_apart_from_its_pin_is_refused() {
+        let text = page("")
+            .replace(
+                r#"{"type":"PIN","ticket":6,"id":"p2"}||{"partId":"R.1","x":20,"y":0,"length":10,"rotation":180}|"#,
+                r#"{"type":"PIN","ticket":6,"id":"p2"}||{"partId":"R.1","x":20,"y":0.000002,"length":10,"rotation":180}|"#,
+            )
+            .replace(
+                r#"{"type":"COMPONENT","ticket":32,"id":"c1"}||{"partId":"R.1","x":100,"y":100,"rotation":0,"isMirror":false}|"#,
+                r#"{"type":"COMPONENT","ticket":32,"id":"c1"}||{"partId":"R.1","x":100,"y":300.000002,"rotation":0,"isMirror":false}|"#,
+            )
+            .replace(
+                r#"{"type":"LINE","ticket":42,"id":"l1"}||{"lineGroup":"w1","startX":120,"startY":100,"endX":140,"endY":100}|"#,
+                r#"{"type":"LINE","ticket":42,"id":"l1"}||{"lineGroup":"w1","startX":120,"startY":300.000004,"endX":140,"endY":300.000004}|"#,
+            );
+        let error = import_standalone("Demo", &text).unwrap_err().to_string();
+        assert!(error.contains("pin 2") && error.contains("contact cannot be represented"), "{error}");
     }
 
     #[test]
@@ -1550,6 +1679,45 @@ mod tests {
         assert_eq!(names, vec!["Main".to_owned(), "main (2)".to_owned()]);
         let notes: Vec<_> = imported.report.notes().map(|(note, _)| note.to_owned()).collect();
         assert!(notes.iter().any(|note| note.contains("main (2)")), "{notes:?}");
+    }
+
+    #[test]
+    fn page_titles_normalize_before_reserving_names() {
+        let second = page("").replace("page-1", "page-2").replace(r#"{"title":"Main"}"#, r#"{"title":"Main \u0001"}"#);
+        let both = page("")
+            + &second.split_once(r#"{"type":"DOCHEAD","ticket":30}"#).map(|(_, rest)| format!(r#"{{"type":"DOCHEAD","ticket":30}}{rest}"#)).unwrap();
+        let imported = import_standalone("Demo", &both).unwrap();
+        let names: Vec<String> = imported.project.sheets().map(|sheet| sheet.name.to_owned()).collect();
+        assert_eq!(names, vec!["Main".to_owned(), "Main (2)".to_owned()]);
+        let notes: Vec<_> = imported.report.notes().map(|(note, _)| note.to_owned()).collect();
+        assert!(notes.iter().any(|note| note.contains("Main (2)")), "{notes:?}");
+    }
+
+    #[test]
+    fn omitted_page_text_and_pinless_frames_do_not_size_the_paper() {
+        let text = page(concat!(r#"{"type":"TEXT","ticket":50,"id":"t1"}||{"x":100000,"y":100000,"value":"far away"}|"#, "\n",)).replace(
+            r#""partId":"A4.1","x":0,"y":0,"rotation":0,"isMirror":false"#,
+            r#""partId":"A4.1","x":100000,"y":100000,"rotation":0,"isMirror":false"#,
+        );
+        let imported = import_standalone("Demo", &text).unwrap();
+        let sheet = imported.project.sheets().next().unwrap();
+        let page = imported.project.for_sheet(sheet.target).unwrap().page().unwrap();
+        assert_eq!(page.paper().as_str(), "a4");
+        let notes: Vec<_> = imported.report.notes().map(|(note, _)| note.to_owned()).collect();
+        assert!(notes.iter().any(|note| note.contains("page text left out")), "{notes:?}");
+        assert!(notes.iter().any(|note| note.contains("sheet frames")), "{notes:?}");
+    }
+
+    #[test]
+    fn symbol_bodies_size_the_paper() {
+        let text = page("").replace(
+            r#"{"partId":"R.1","dotX1":-10,"dotY1":5,"dotX2":10,"dotY2":-5}"#,
+            r#"{"partId":"R.1","dotX1":-393,"dotY1":5,"dotX2":393,"dotY2":-5}"#,
+        );
+        let imported = import_standalone("Demo", &text).unwrap();
+        let sheet = imported.project.sheets().next().unwrap();
+        let page = imported.project.for_sheet(sheet.target).unwrap().page().unwrap();
+        assert_eq!(page.paper().as_str(), "a3");
     }
 
     #[test]

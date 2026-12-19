@@ -77,7 +77,8 @@ const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FO
                         Also import footprints, routed copper, and the outline from the matching .kicad_pcb file.
        pcbcraft-cli import-easyeda SOURCE DESTINATION
                         Import an EasyEDA Pro .epru row database or .epro2 archive board as a new project
-                        at DESTINATION and list what was left out or converted.
+                        at an unused DESTINATION and list what was left out or converted. If writing
+                        fails, open DESTINATION to verify or recover what remains, or choose a new path.
        pcbcraft-cli export-easyeda PROJECT OUTPUT.epru
                         Write the board as an EasyEDA Pro .epru row database to a new file and list what
                         it leaves out. The project is read without a lock and never changed.
@@ -594,7 +595,7 @@ fn import_kicad(source: &Path, board: Option<&Path>, destination: &Path) -> Resu
 
 /// Print a "written" confirmation and the notes through fallible writes. A closed pipe is an
 /// error, not a panic, and its message says the file or project was already written.
-fn report_import(what: &str, destination: &Path, notes: impl Iterator<Item = (&str, usize)>) -> Result<(), String> {
+fn report_import<'a>(what: &str, destination: &Path, notes: impl Iterator<Item = (&'a str, usize)>) -> Result<(), String> {
     use std::io::Write;
     let mut text = format!("{what} written to {}\n", destination.display());
     for (note, count) in notes {
@@ -608,9 +609,20 @@ fn report_import(what: &str, destination: &Path, notes: impl Iterator<Item = (&s
 
 /// Import an EasyEDA Pro `.epru` or `.epro2` board through the shared conformance path and write
 /// the result as a new project; what was left out or converted is printed.
+///
+/// The destination must be unused. If publication fails part way, the destination may already
+/// exist or contain a recoverable or partial project; the error directs the caller to inspect
+/// it and choose a new path instead of retrying the same spot.
 fn import_easyeda(source: &Path, destination: &Path) -> Result<(), String> {
     let imported = pcbcraft_storage::easyeda::import_project(source)?;
-    pcbcraft_storage::conversion::create(imported.project, destination, pcbcraft_storage::conversion::encoding_for(destination))?;
+    pcbcraft_storage::conversion::create(imported.project, destination, pcbcraft_storage::conversion::encoding_for(destination)).map_err(
+        |error| {
+            format!(
+                "Could not write the imported project to {}: {error} Open that destination to verify or recover a project left there, or choose a new unused destination.",
+                destination.display()
+            )
+        },
+    )?;
     report_import("Imported project", destination, imported.report.notes())
 }
 
@@ -1796,5 +1808,7 @@ mod tests {
         let text = std::fs::read_to_string(&exported).unwrap();
         assert!(text.contains(r#""docType":"PCB""#) && text.contains("\"LINE\""), "{text}");
         assert!(checks::export_easyeda(&destination, &exported).is_err());
+        let error = import_easyeda(&source, &destination).unwrap_err();
+        assert!(error.contains("never replaced") && error.contains("new unused destination"), "{error}");
     }
 }

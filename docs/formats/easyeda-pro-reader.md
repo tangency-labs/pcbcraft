@@ -18,13 +18,17 @@ not committed.
 - `.epru` is a line-oriented database. Each line contains an outer JSON header and
   an optional inner JSON body separated by `||`, with an optional trailing `|`.
   Records are resolved per document and identifier: a larger `ticket` replaces an
-  earlier record, and an empty body deletes it. `DOCHEAD` starts each document;
+  earlier record, and an empty body deletes it. A literal JSON `null` payload is a
+  syntax error rather than a deletion or restore. `DOCHEAD` starts each document;
   `DELETE_DOC` with `isDelete: true` removes its document, and a newer `DELETE_DOC`
-  without it (an empty payload) restores the document. A deletion keeps its ticket,
-  so a delayed older update of the same record stays rejected.
+  without it (an empty payload or `isDelete: false`) restores the document. A
+  deletion keeps its ticket, so a delayed older update stays rejected.
 - `.epro2` is a ZIP container. The reader accepts `project2.json` metadata and one
   `.epru` row database, ignores auxiliary members such as images, and bounds the
-  archive entry count, metadata size and row-database size before allocating.
+  archive entry count, metadata size and row-database size before allocating. The
+  declared directory-entry count is checked only for an end record the pinned ZIP
+  parser can accept, so an earlier record-like byte sequence in an archive comment
+  cannot trigger the cap.
   Fill, pour, region and outline paths accept either an array of sub-paths or one flat
   single-path array, as EasyEDA writes for single-contour shapes.
 - The reader bounds each physical line (16 MiB), record count (1,000,000),
@@ -94,10 +98,15 @@ hands over only the finished project.
   native canvas, angles counter-clockwise on screen. A pin's `x`/`y` is its connection
   point and its rotation points toward the body (0 right, 90 up, 180 left, 270 down).
   Each page is shifted as a whole and given the smallest paper (A4 to A0, landscape
-  preferred) that holds its content with room to spare, so tall pages are not left
-  below the default paper; a page larger than A0 is refused. Sheets take their page's
-  title; titles that repeat ignoring case get a ` (2)`-style suffix and each rename is
-  reported. The project name follows the same rule as the board import.
+  preferred) that holds its retained content—the wires and each placed component's pins
+  and retained symbol drawings (including a conservative bound for symbol text)—with
+  room to spare, so tall pages and large symbol bodies are not left below the default
+  paper. Page text and pinless frames are left out and do not size the paper; retained
+  content larger than A0 is refused. Sheet titles are normalized by removing control
+  characters, cutting to 200 characters and trimming again, with an empty result
+  falling back to `Page N`; normalized titles that repeat ignoring case get a ` (2)`-style
+  suffix and each rename is reported. The project name follows the same rule as the board
+  import.
 - **Symbols**: every `SYMBOL` part a component uses becomes one native symbol in a
   disposable library source: pins (name, number, `Pin Type`), rectangles, circles,
   polylines, arcs through three points and single-line text. Closed convex outlines keep
@@ -117,11 +126,14 @@ hands over only the finished project.
 - **Named wires**: a wire group's `NET` name is kept only through a power or net port that
   carries the same name and is connected to the wire's own net; a name no such port carries
   (other than automatic names starting with `$`) would be lost, so the import is refused
-  naming the wire. A port of that name on a different net does not count.
+  naming the wire. A named wire with no pieces has no run to carry its name and is refused
+  too. A port of that name on a different net does not count.
 - **Wires**: horizontal and vertical wires, split where another wire ends on them and
-  joined at pins that meet a wire end. A pin under the middle of a wire does not connect
-  in EasyEDA and the native wire would connect it, so that case is refused. Pins of two
-  parts at one point connect without a wire.
+  joined at pins that meet a wire end. A source wire end that touches a pin is refused when
+  the rounded wire endpoint and the native placed terminal differ, because the contact
+  cannot be preserved exactly. A pin under the middle of a wire does not connect in EasyEDA
+  and the native wire would connect it, so that case is refused. Pins of two parts at one
+  point connect without a wire.
 
 Left out and reported: sheet frames and title blocks (symbols with no pins), page text,
 graphics, images and other page records, symbol primitives with no counterpart, and text
@@ -129,11 +141,34 @@ that is multi-line or longer than 128 characters. Refused: diagonal wires, other
 quarter-turn rotations, a mirror with a quarter turn, a component with no or an unknown
 symbol, two `SYMBOL` documents with one UUID, a symbol with more pins than the native
 limit (1024), pin numbers the native format cannot hold, a power or net port on the middle
-of a wire, a wire name no port carries, and anything the symbol loader refuses.
+of a wire, a wire endpoint contact whose placed pin terminal rounds apart from it, a wire
+name no port carries, and anything the symbol loader refuses.
 
 The connectivity was compared with the file's own geometry on two private multi-page
 projects (72 and 66 nets): every net matched. Those projects are not committed; the tests
 use small synthetic pages.
+
+## CLI project creation and recovery
+
+`pcbcraft-cli import-easyeda SOURCE DESTINATION` writes the imported project through the
+shared native conversion writer, so `DESTINATION` must be a new path and an existing file
+or folder is never replaced. The file is read and the project prepared before writing
+starts, but publication has the writer's recovery states:
+
+- A folder destination is created before its save journal is staged. An interruption can
+  leave a reserved folder that has no recoverable project, and a failure after the journal
+  is committed can leave a destination a normal open recovers or replays. The CLI never
+  resumes or deletes a failed destination.
+- A packed `.pc` destination is installed before its parent folder is synced. On Unix a
+  final sync failure can report an error although the archive is already visible; an
+  existing archive is never overwritten.
+- Every existing destination, including one left by a failed or interrupted import, blocks
+  a retry at the same path.
+
+If creation reports an error, open or verify the destination to recover or keep a project
+left there, or choose a new unused destination; do not assume a same-path retry will
+replace it. The CLI error text says so. The desktop import keeps the project in memory
+until the editor saves it, so this applies to the CLI writer.
 
 ## Explicitly reported or refused data
 

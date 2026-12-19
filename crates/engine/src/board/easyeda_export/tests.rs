@@ -139,3 +139,48 @@ fn a_castellated_pad_is_refused() {
     });
     assert!(error.contains("pad 2") && error.contains("castellated"), "{error}");
 }
+
+/// A pour that connects separate routed islands would be omitted by the export and change
+/// connectivity, so the board is refused rather than written with a zone finding.
+#[test]
+fn a_zone_that_connects_separate_islands_is_refused() {
+    let session = crate::board::fill::tests::fixture(crate::board::zones::Connection::Solid, 0);
+    let project = session.project().unwrap();
+    let view = project.boards().next().unwrap();
+    let error = view.easyeda_pro().unwrap_err();
+    assert!(error.contains("separate routed copper islands") && error.contains("does not write pours"), "{error}");
+}
+
+/// EasyEDA layer codes stop at 34 copper layers, so a thicker stackup is refused.
+#[test]
+fn more_than_34_copper_layers_are_refused() {
+    for count in [36, 64] {
+        let error = refused_after(|board| {
+            board.setup = Some(crate::board::setup::BoardSetup::preset(count).unwrap());
+        });
+        assert!(error.contains("34 copper layers") && error.contains(&count.to_string()), "{error}");
+    }
+}
+
+/// Plugging or filling a via cannot be written as an ordinary via, whether the requirement is
+/// on the via or inherited from the board default.
+#[test]
+fn via_filling_and_capping_are_refused() {
+    use crate::board::via_protection::ViaProtection;
+    for protection in [ViaProtection::Plugged, ViaProtection::Filled, ViaProtection::FilledCapped] {
+        let inherited = refused_after(|board| board.via_protection = Some(protection));
+        assert!(inherited.contains("plugging") && inherited.contains("filling"), "{protection:?}: {inherited}");
+        let direct = refused_after(|board| {
+            board.via_protection = None;
+            board.vias[0].protection = Some(protection);
+        });
+        assert!(direct.contains("plugging") && direct.contains("filling"), "{protection:?}: {direct}");
+    }
+    // Open and tented requirements remain exportable in this slice.
+    for protection in [ViaProtection::Open, ViaProtection::TentedTop, ViaProtection::TentedBottom, ViaProtection::Tented] {
+        let mut imported = import_standalone("Round Trip", SOURCE).unwrap();
+        let project = std::sync::Arc::make_mut(&mut imported.project);
+        std::sync::Arc::make_mut(&mut project.board).via_protection = Some(protection);
+        assert!(project.boards().next().unwrap().easyeda_pro().is_ok(), "{protection:?}");
+    }
+}

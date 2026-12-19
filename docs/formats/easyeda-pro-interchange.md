@@ -20,7 +20,8 @@ archives. This page is the entry point; each direction has its own contract.
   operation with addressed reasons and publishes or writes nothing partial.
   Everything else that is left out or approximated is listed in the report.
 - **Read-only inputs, new outputs.** Imports never modify the source. Exports never
-  overwrite an existing file and leave nothing behind on failure.
+  overwrite an existing file. A failed CLI import can leave a destination to verify or
+  recover; see [CLI project creation and recovery](easyeda-pro-reader.md#cli-project-creation-and-recovery).
 - **Deterministic.** The same source gives the same project identities, and the same
   project gives the same output bytes.
 - **Sources.** Written from the public EasyEDA Pro format reference and black-box

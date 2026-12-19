@@ -226,9 +226,13 @@ fn import_loaded(name: &str, source: &EasyedaProject) -> Result<Imported, Comman
 }
 
 /// Clamp a user-facing label to a bounded single-line name.
+///
+/// Control characters are removed, the result is cut to 200 characters, trailing whitespace left
+/// by the removal or cut is trimmed, and an empty result becomes `fallback`.
 fn clean_label(text: &str, fallback: &str) -> String {
-    let cleaned: String = text.trim().chars().filter(|character| !character.is_control()).take(200).collect();
-    if cleaned.is_empty() { fallback.to_owned() } else { cleaned }
+    let cleaned: String = text.chars().filter(|character| !character.is_control()).take(200).collect();
+    let cleaned = cleaned.trim();
+    if cleaned.is_empty() { fallback.to_owned() } else { cleaned.to_owned() }
 }
 
 /// Clamp a footprint definition identifier to the native ASCII id grammar.
@@ -273,24 +277,18 @@ fn convert(mut imported: Imported, source: &EasyedaProject) -> Result<Imported, 
         }
     }
     let mut devices = BTreeMap::<String, DeviceDocument>::new();
-    // Device UUIDs shared by documents that name different footprints cannot be resolved; they are
-    // removed from the lookup and refused only when a component relies on them.
+    // Device UUIDs shared by documents that name different footprints cannot be resolved for
+    // footprint lookup. The last document still supplies field-expression attributes as before;
+    // components without an explicit footprint that rely on an ambiguous UUID are refused.
     let mut ambiguous_devices = BTreeSet::<String>::new();
     for document in source.documents.iter().filter(|document| document.doc_type == "DEVICE") {
         if let Ok(device) = pcb::device_document(document) {
-            if ambiguous_devices.contains(&device.uuid) {
-                continue;
+            if let Some(existing) = devices.get(&device.uuid)
+                && existing.attributes.get("Footprint") != device.attributes.get("Footprint")
+            {
+                ambiguous_devices.insert(device.uuid.clone());
             }
-            match devices.get(&device.uuid) {
-                Some(existing) if existing.attributes.get("Footprint") != device.attributes.get("Footprint") => {
-                    devices.remove(&device.uuid);
-                    ambiguous_devices.insert(device.uuid.clone());
-                }
-                Some(_) => {}
-                None => {
-                    devices.insert(device.uuid.clone(), device);
-                }
-            }
+            devices.insert(device.uuid.clone(), device);
         }
     }
 
@@ -664,6 +662,9 @@ fn convert(mut imported: Imported, source: &EasyedaProject) -> Result<Imported, 
         // board silkscreen lettering at its authored position.
         if let Some(attrs) = attrs_by_parent.get(&component.id) {
             for (key, attr) in attrs {
+                if drawing_items.exceeded {
+                    break;
+                }
                 if key == "Designator" || !attr.value_visible {
                     continue;
                 }
@@ -868,6 +869,9 @@ fn convert(mut imported: Imported, source: &EasyedaProject) -> Result<Imported, 
                 refusals.add(format!("board line {}: {why}", line.id));
             }
         } else if let Some(&layer) = layer_map.get(&line.layer) {
+            if drawing_items.exceeded {
+                continue;
+            }
             match make_straight_drawing(line.start, line.end, line.width, layer, line.layer == 11, &mut record_ids, "board line") {
                 Ok(drawing) => drawing_items.push(drawing),
                 // A board-outline line that cannot be represented would leave a wrong profile.
@@ -882,6 +886,9 @@ fn convert(mut imported: Imported, source: &EasyedaProject) -> Result<Imported, 
     for arc in &board_doc.primitives.arcs {
         if arc.layer == 12 {
             refusals.add(format!("board slot/cutout arc {} is unsupported", arc.id));
+            continue;
+        }
+        if drawing_items.exceeded {
             continue;
         }
         let converted = convert_standalone_arc(arc, &copper_codes, &copper_ids, &layer_map, &mut record_ids);
@@ -904,6 +911,9 @@ fn convert(mut imported: Imported, source: &EasyedaProject) -> Result<Imported, 
             refusals.add(format!("board copper polyline {} is unsupported; use tracks or vias", poly.id));
             continue;
         }
+        if drawing_items.exceeded {
+            continue;
+        }
         if is_outline {
             match exact_drawings_for_path(&poly.path, false, layer_map.get(&11).copied(), poly.width, true, &mut record_ids, "outline") {
                 Ok((items, _)) => drawing_items.append(items),
@@ -924,8 +934,11 @@ fn convert(mut imported: Imported, source: &EasyedaProject) -> Result<Imported, 
         }
     }
     // BOARD singleton outline rows.
-    for (index, complex) in board_doc.outline.iter().enumerate() {
+    'outlines: for (index, complex) in board_doc.outline.iter().enumerate() {
         for (sub_index, path) in complex.0.iter().enumerate() {
+            if drawing_items.exceeded {
+                break 'outlines;
+            }
             match exact_drawings_for_path(path, true, layer_map.get(&11).copied(), 0.0, true, &mut record_ids, "outline") {
                 Ok((items, _)) => drawing_items.append(items),
                 Err(why) => refusals.add(format!("board outline {index}/{sub_index}: {why}")),
@@ -950,7 +963,13 @@ fn convert(mut imported: Imported, source: &EasyedaProject) -> Result<Imported, 
             imported.report.add(&format!("board fill on EasyEDA layer {} left out", fill.layer), 1);
             continue;
         }
+        if drawing_items.exceeded {
+            continue;
+        }
         for (sub_index, path) in fill.path.0.iter().enumerate() {
+            if drawing_items.exceeded {
+                break;
+            }
             match filled_drawing(path, layer, fill.width, fill.id.clone(), &mut record_ids, &mut imported.report) {
                 Ok(drawing) => drawing_items.push(drawing),
                 Err(why) => imported.report.note(&format!("board fill {} subpath {} left out: {why}", fill.id, sub_index)),
@@ -975,6 +994,9 @@ fn convert(mut imported: Imported, source: &EasyedaProject) -> Result<Imported, 
             continue;
         }
         if text.text.trim().is_empty() {
+            continue;
+        }
+        if drawing_items.exceeded {
             continue;
         }
         match make_board_text(
@@ -2372,27 +2394,31 @@ struct DrawingBudget {
     items: Vec<Drawing>,
     stroked_points: usize,
     filled_points: usize,
-    /// Set once a drawing would have exceeded the native item or point limits.
+    text_chars: usize,
+    /// Set once a drawing would have exceeded the native item, point or text limits.
     exceeded: bool,
 }
 
 impl DrawingBudget {
-    /// Retain `drawing` unless it would exceed the native item or point limits; once exceeded,
-    /// nothing more is kept and the final validation reports the refusal.
+    /// Retain `drawing` unless it would exceed the native item, point or text limits; once
+    /// exceeded, nothing more is kept and the final validation reports the refusal.
     fn push(&mut self, drawing: Drawing) {
         if self.exceeded {
             return;
         }
         let (stroked, filled) = if drawing.filled { (0, drawing.points.len()) } else { (drawing.points.len(), 0) };
+        let text_chars = drawing.text.as_ref().map_or(0, |text| text.content.chars().count());
         if self.items.len() >= board::drawing::MAX_ITEMS
             || self.stroked_points + stroked > board::drawing::MAX_TOTAL_POINTS
             || self.filled_points + filled > board::drawing::MAX_TOTAL_FILLED_POINTS
+            || self.text_chars.saturating_add(text_chars) > board::drawing::MAX_TOTAL_TEXT_CHARS
         {
             self.exceeded = true;
             return;
         }
         self.stroked_points += stroked;
         self.filled_points += filled;
+        self.text_chars += text_chars;
         self.items.push(drawing);
     }
 
@@ -2961,6 +2987,31 @@ mod tests {
     }
 
     #[test]
+    fn ambiguous_device_footprints_keep_device_attributes_for_text() {
+        let footprint_doc = r#"{"type":"DOCHEAD","ticket":10}||{"docType":"FOOTPRINT","uuid":"fp1234567890abcdef"}|"#;
+        let placed = PLACED_FOOTPRINT.replace(
+            footprint_doc,
+            &format!(
+                "{}\n{}\n{footprint_doc}",
+                r#"{"type":"ATTR","ticket":20,"id":"attr-device"}||{"parentId":"comp1","layerId":3,"key":"Device","value":"dev1","valueVisible":false,"fontFamily":"default","fontSize":40,"strokeWidth":4,"origin":"CENTER_MIDDLE","angle":0,"mirror":false}|"#,
+                r#"{"type":"ATTR","ticket":21,"id":"attr-value"}||{"parentId":"comp1","layerId":3,"key":"Value","value":"={Value}","valueVisible":true,"fontFamily":"default","fontSize":40,"strokeWidth":4,"origin":"CENTER_MIDDLE","angle":0,"mirror":false,"x":1,"y":2}|"#,
+            ),
+        );
+        let text = format!(
+            "{placed}{}\n{}\n{}\n{}\n",
+            r#"{"type":"DOCHEAD","ticket":22}||{"docType":"DEVICE","uuid":"dev1"}|"#,
+            r#"{"type":"META","ticket":23,"id":"META"}||{"title":"First","attributes":{"Footprint":"fp1234567890abcdef","Value":"FIRST"}}|"#,
+            r#"{"type":"DOCHEAD","ticket":24}||{"docType":"DEVICE","uuid":"dev1"}|"#,
+            r#"{"type":"META","ticket":25,"id":"META"}||{"title":"Second","attributes":{"Footprint":"fp-other","Value":"SECOND"}}|"#,
+        );
+        let imported = import_standalone("Device Text", &text).unwrap();
+        let view = imported.project.boards().next().unwrap();
+        let texts: Vec<_> = view.drawings().into_iter().filter_map(|drawing| drawing.text.map(|text| text.content)).collect();
+        assert!(texts.iter().any(|content| content == "SECOND"), "{texts:?}");
+        assert!(!texts.iter().any(|content| content == "={Value}" || content == "FIRST"), "{texts:?}");
+    }
+
+    #[test]
     fn drawing_budget_stops_retaining_past_the_item_limit() {
         let drawing = |index: usize| Drawing {
             id: Uuid::from_u128(index as u128 + 1),
@@ -2979,6 +3030,38 @@ mod tests {
         }
         assert!(budget.exceeded);
         assert_eq!(budget.items.len(), board::drawing::MAX_ITEMS);
+    }
+
+    #[test]
+    fn drawing_budget_counts_text_characters_and_stops() {
+        let text_drawing = |index: usize, content: &str| Drawing {
+            id: Uuid::from_u128(index as u128 + 1),
+            layer: Uuid::from_u128(1),
+            points: vec![Point { x_nm: 0, y_nm: 0 }],
+            closed: false,
+            filled: false,
+            stroke_nm: Some(100_000),
+            arcs: Vec::new(),
+            text: Some(DrawingText {
+                content: content.to_owned(),
+                height_nm: 1_000_000,
+                width_nm: 1_000_000,
+                rotation_mdeg: 0,
+                horizontal: TextAlign::Middle,
+                vertical: VerticalAlign::Middle,
+                mirrored: false,
+            }),
+            code: None,
+        };
+        let mut budget = DrawingBudget::default();
+        budget.push(text_drawing(1, &"é".repeat(4096)));
+        assert!(!budget.exceeded);
+        assert_eq!(budget.items.len(), 1);
+        budget.push(text_drawing(2, "x"));
+        assert!(budget.exceeded);
+        assert_eq!(budget.items.len(), 1);
+        budget.push(text_drawing(3, "y"));
+        assert_eq!(budget.items.len(), 1);
     }
 
     #[test]

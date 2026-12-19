@@ -112,7 +112,9 @@ mod tests {
     #[test]
     fn export_refuses_unknown_extensions_and_existing_files() {
         let dir = tempfile::tempdir().unwrap();
-        let project = pcbcraft_engine::Project::default();
+        let mut session = pcbcraft_engine::Session::default();
+        session.apply("project.new", &serde_json::json!({})).unwrap();
+        let project = session.project().unwrap();
         assert!(export_schematic(&project, &dir.path().join("out.txt")).unwrap_err().contains("choose a .epro2"));
         let taken = dir.path().join("taken.epro2");
         std::fs::write(&taken, "x").unwrap();

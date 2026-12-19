@@ -59,39 +59,101 @@ pub fn read_epru(text: &str) -> Result<Project, Error> {
     raw::parse(text)
 }
 
-/// Entry count declared by the end-of-central-directory record (or its ZIP64 counterpart), read
-/// before the ZIP library indexes the central directory.
+/// Entry count declared by an eligible end-of-central-directory record (or its ZIP64
+/// counterpart), read before the ZIP library indexes the central directory.
 ///
-/// Returns `None` when no record is found or it is truncated; the ZIP library then reports the
-/// damage itself. The result is advisory only and is used to refuse oversized directories early.
+/// Candidates whose comment runs past the archive or that the pinned ZIP parser would reject
+/// (multi-disk records, invalid offsets or malformed ZIP64 metadata) are skipped so a fake
+/// record in a comment cannot supply a count. Returns `None` when no eligible record is found
+/// or it is truncated; the ZIP library then reports the damage itself. The result is advisory
+/// only and is used to refuse oversized directories early.
 fn declared_entry_count(bytes: &[u8]) -> Option<u64> {
     const EOCD: [u8; 4] = [0x50, 0x4b, 0x05, 0x06];
     const LOCATOR: [u8; 4] = [0x50, 0x4b, 0x06, 0x07];
     const ZIP64_EOCD: [u8; 4] = [0x50, 0x4b, 0x06, 0x06];
+    // Smallest ZIP64 end record size the pinned parser accepts.
+    const ZIP64_MIN_RECORD: u64 = 40;
+    // Signature plus record-size field, and the complete fixed ZIP64 end record.
+    const ZIP64_OVERHEAD: u64 = 12;
+    const ZIP64_FIXED_BYTES: usize = 56;
     let u16_at = |at: usize| bytes.get(at..at + 2).map(|b| u64::from(u16::from_le_bytes([b[0], b[1]])));
+    let u32_at = |at: usize| bytes.get(at..at + 4).map(|b| u64::from(u32::from_le_bytes([b[0], b[1], b[2], b[3]])));
     let u64_at = |at: usize| bytes.get(at..at + 8).map(|b| u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]));
+    // Resolve the entry count from a ZIP64 end record named by a locator before `eocd`.
+    // Returns `None` when the locator or record is ineligible and the parser skips the EOCD.
+    let zip64_count = |eocd: usize| -> Option<u64> {
+        let locator = eocd.checked_sub(20)?;
+        let disk_with_central_directory = u32_at(locator + 4)?;
+        let record_offset = u64_at(locator + 8)?;
+        let disks = u32_at(locator + 16)?;
+        if record_offset >= locator as u64 || disks > 1 {
+            return None;
+        }
+        let start = usize::try_from(record_offset).ok()?;
+        let mut at = start;
+        while at < locator {
+            if bytes.get(at..at + 4) == Some(&ZIP64_EOCD) && at + ZIP64_FIXED_BYTES <= bytes.len() {
+                let record_size = u64_at(at + 4)?;
+                let expected = (locator - at) as u64;
+                if record_size >= ZIP64_MIN_RECORD && record_size.saturating_add(ZIP64_OVERHEAD) == expected {
+                    let disk_number = u32_at(at + 16)?;
+                    let record_disk = u32_at(at + 20)?;
+                    let on_disk = u64_at(at + 24)?;
+                    let files = u64_at(at + 32)?;
+                    let directory_offset = u64_at(at + 48)?;
+                    let has_room = (at as u64) >= files.saturating_mul(46).saturating_add(directory_offset);
+                    if disk_number == 0 && record_disk == disk_with_central_directory && on_disk == files && has_room {
+                        return Some(files);
+                    }
+                }
+            }
+            at += 1;
+        }
+        None
+    };
     // The record is at least 22 bytes and may be followed by a comment of up to 65535 bytes.
     let last = bytes.len().checked_sub(22)?;
     let first = last.saturating_sub(usize::from(u16::MAX));
-    // A candidate counts only when its declared comment ends inside the archive, so a fake record
-    // embedded in a genuine ZIP comment (whose own comment length overruns the file) is skipped.
-    let eocd = (first..=last)
-        .rev()
-        .find(|&at| bytes[at..].starts_with(&EOCD) && u16_at(at + 20).is_some_and(|comment| (at as u64) + 22 + comment <= bytes.len() as u64))?;
-    let total = u16_at(eocd + 10)?;
-    if total != u64::from(u16::MAX) {
+    for at in (first..=last).rev() {
+        if !bytes[at..].starts_with(&EOCD) {
+            continue;
+        }
+        let Some(comment) = u16_at(at + 20) else { continue };
+        // A candidate counts only when its declared comment ends inside the archive, so a fake
+        // record embedded in a genuine ZIP comment (whose own comment length overruns the
+        // file) is skipped.
+        if (at as u64).saturating_add(22).saturating_add(comment) > bytes.len() as u64 {
+            continue;
+        }
+        let Some(disk) = u16_at(at + 4) else { continue };
+        let Some(disk_with_cd) = u16_at(at + 6) else { continue };
+        let Some(on_disk) = u16_at(at + 8) else { continue };
+        let Some(total) = u16_at(at + 10) else { continue };
+        let Some(cd_size) = u32_at(at + 12) else { continue };
+        let Some(cd_offset) = u32_at(at + 16) else { continue };
+        let may_be_zip64 = total == u64::from(u16::MAX) || cd_size == u64::from(u32::MAX) || cd_offset == u64::from(u32::MAX);
+        if may_be_zip64 && at >= 20 && bytes[at - 20..].starts_with(&LOCATOR) {
+            // The pinned parser follows a present locator; an invalid ZIP64 record skips this
+            // EOCD record rather than falling back to ZIP32 fields.
+            if let Some(count) = zip64_count(at) {
+                return Some(count);
+            }
+            continue;
+        }
+        // ZIP32 candidates require a single-disk record with matching entry counts and a
+        // central-directory offset before the end record.
+        if disk != 0 || disk_with_cd != 0 || on_disk != total {
+            continue;
+        }
+        if total == 0 && cd_offset > at as u64 {
+            continue;
+        }
+        if total != 0 && cd_offset >= at as u64 {
+            continue;
+        }
         return Some(total);
     }
-    // A saturated count means the real one is in the ZIP64 record named by the locator.
-    let locator = eocd.checked_sub(20)?;
-    if !bytes[locator..].starts_with(&LOCATOR) {
-        return Some(total);
-    }
-    let zip64 = usize::try_from(u64_at(locator + 8)?).ok()?;
-    if !bytes.get(zip64..)?.starts_with(&ZIP64_EOCD) {
-        return Some(total);
-    }
-    u64_at(zip64 + 32)
+    None
 }
 
 /// Read a `.epro2` ZIP archive from its bytes without extracting files.
@@ -180,10 +242,22 @@ mod tests {
         let head = r#"{"type":"DOCHEAD","ticket":1}||{"docType":"PCB","uuid":"p"}|"#;
         let delete = r#"{"type":"DELETE_DOC","ticket":3,"id":"d"}||{"isDelete":true}|"#;
         let clear = r#"{"type":"DELETE_DOC","ticket":4,"id":"d"}||{}|"#;
+        let empty = r#"{"type":"DELETE_DOC","ticket":4,"id":"d"}|||"#;
+        let false_flag = r#"{"type":"DELETE_DOC","ticket":4,"id":"d"}||{"isDelete":false}|"#;
         let again = r#"{"type":"DELETE_DOC","ticket":5,"id":"d"}||{"isDelete":true}|"#;
         assert!(read_epru(&format!("{head}\n{delete}\n")).unwrap().documents.is_empty());
-        assert_eq!(read_epru(&format!("{head}\n{delete}\n{clear}\n")).unwrap().documents.len(), 1);
-        assert!(read_epru(&format!("{head}\n{delete}\n{clear}\n{again}\n")).unwrap().documents.is_empty());
+        for restoring in [clear, empty, false_flag] {
+            assert_eq!(read_epru(&format!("{head}\n{delete}\n{restoring}\n")).unwrap().documents.len(), 1, "{restoring}");
+            assert!(read_epru(&format!("{head}\n{delete}\n{restoring}\n{again}\n")).unwrap().documents.is_empty());
+        }
+        // A literal `null` payload is malformed, not a clearing payload.
+        for line in [
+            r#"{"type":"DELETE_DOC","ticket":4,"id":"d"}||null|"#,
+            r#"{"type":"DELETE_DOC","ticket":4,"id":"d"}|| null |"#,
+            r#"{"type":"LINE","ticket":4,"id":"a"}||null|"#,
+        ] {
+            assert!(matches!(read_epru(&format!("{head}\n{line}\n")), Err(Error::Syntax { line: 2, .. })), "{line}");
+        }
     }
 
     /// A malformed `isDelete` is an error, not a restore.
@@ -376,8 +450,11 @@ mod tests {
         let mut bytes = archive(&[("A.epru", head)]);
         assert_eq!(declared_entry_count(&bytes), Some(1));
         let eocd = bytes.len() - 22;
-        // Claim 2000 entries in the end record; the library would report a damaged archive.
-        bytes[eocd + 10..eocd + 12].copy_from_slice(&2000u16.to_le_bytes());
+        // Claim 2000 entries on this disk and in total in the end record; the library would
+        // report a damaged archive.
+        let claimed = 2000u16.to_le_bytes();
+        bytes[eocd + 8..eocd + 10].copy_from_slice(&claimed);
+        bytes[eocd + 10..eocd + 12].copy_from_slice(&claimed);
         assert!(matches!(read_epro2(&bytes), Err(Error::TooLarge(_))));
     }
 
@@ -392,6 +469,27 @@ mod tests {
         fake[10..12].copy_from_slice(&2000u16.to_le_bytes());
         // The fake record claims a comment that runs past the end of the file.
         fake[20..22].copy_from_slice(&5u16.to_le_bytes());
+        bytes[eocd + 20..eocd + 22].copy_from_slice(&22u16.to_le_bytes());
+        bytes.extend_from_slice(&fake);
+        assert_eq!(declared_entry_count(&bytes), Some(1));
+        assert!(read_epro2(&bytes).is_ok());
+    }
+
+    /// A complete EOCD-like record in the comment with a nonzero disk number and too many
+    /// entries is skipped by the ZIP parser, so the precheck must skip it as well.
+    #[test]
+    fn epro2_skips_an_ineligible_end_record_inside_the_archive_comment() {
+        let head = concat!(r#"{"type":"DOCHEAD","ticket":1}||{"docType":"PCB","uuid":"0123456789abcdef"}|"#, "\n").as_bytes();
+        let mut bytes = archive(&[("A.epru", head)]);
+        let eocd = bytes.len() - 22;
+        let mut fake = [0u8; 22];
+        fake[..4].copy_from_slice(&[0x50, 0x4b, 0x05, 0x06]);
+        // Nonzero disk fields make this candidate ineligible for the single-disk parser.
+        fake[4..6].copy_from_slice(&1u16.to_le_bytes());
+        fake[6..8].copy_from_slice(&1u16.to_le_bytes());
+        fake[8..10].copy_from_slice(&2000u16.to_le_bytes());
+        fake[10..12].copy_from_slice(&2000u16.to_le_bytes());
+        // The genuine EOCD comment holds the complete fake record, ending at the file end.
         bytes[eocd + 20..eocd + 22].copy_from_slice(&22u16.to_le_bytes());
         bytes.extend_from_slice(&fake);
         assert_eq!(declared_entry_count(&bytes), Some(1));

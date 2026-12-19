@@ -5,15 +5,16 @@
 //! nanometres in the board's Y-down frame become EasyEDA mil in its Y-up frame, and rotations
 //! keep the counter-clockwise convention. The file holds one `PCB` document (board outline,
 //! top-side components with designator and footprint attributes, pad nets, tracks and vias) and
-//! one `FOOTPRINT` document per distinct footprint definition used. Anything the file cannot
-//! carry in this slice is reported as a finding, and anything that would change copper or
-//! connectivity when left out refuses the export instead.
+//! one `FOOTPRINT` document per distinct footprint definition used. Artwork, stackup details and
+//! pours that do not alter connectivity are reported as findings; anything that would change
+//! supported copper or connectivity when left out refuses the export instead.
 
 use super::{
     definition::{CopperBinding, PadShape},
     fabrication::{Output, file_part},
     setup::{LayerPurpose, Stratum},
     user_artwork::{Artwork, LayerRef},
+    via_protection::ViaProtection,
     view::BoardView,
 };
 use crate::{CommandError, Session, schematic::Point};
@@ -115,11 +116,13 @@ impl BoardView<'_> {
     /// Fails without a board setup or a single closed straight-edged Board Outline (further
     /// closed contours such as cut-outs refuse), for a footprint placed on the bottom side, for a
     /// footprint with non-plated holes or mechanical slots, for any board-local pad override, for
-    /// routed circular arcs, and for a pad this slice cannot express exactly (non-round holes,
-    /// slots, polygon or compound lands, per-layer pad stacks, bottom-only or partial copper).
-    /// Silkscreen, mask and paste artwork, zones, text and stackup thicknesses are left out and
-    /// reported in the findings. The output depends only on the
-    /// board, so the same board gives the same bytes.
+    /// routed circular arcs, for more than 34 copper layers, for vias requiring plugging or
+    /// filling, for copper zones whose fill would join otherwise separate routed islands, and for
+    /// a pad this slice cannot express exactly (non-round holes, slots, polygon or compound lands,
+    /// per-layer pad stacks, bottom-only or partial copper). Silkscreen, mask and paste artwork,
+    /// zones that do not change connectivity, text and stackup thicknesses are left out and
+    /// reported in the findings. The output depends only on the board, so the same board gives
+    /// the same bytes.
     pub fn easyeda_pro(self) -> Result<Export, String> {
         let project = self.project();
         let setup = self.setup().ok_or("Initialize the board setup before exporting an EasyEDA Pro board.")?;
@@ -138,6 +141,9 @@ impl BoardView<'_> {
             .collect();
         if copper.len() < 2 {
             return Err("The board setup needs at least two copper layers to export.".into());
+        }
+        if copper.len() > 34 {
+            return Err(format!("EasyEDA Pro supports at most 34 copper layers; this board has {}, so it cannot be exported exactly.", copper.len()));
         }
         let last = copper.len() - 1;
         let codes: BTreeMap<Uuid, u32> = copper
@@ -173,8 +179,20 @@ impl BoardView<'_> {
         }
         left_out(&mut findings, "open_outline", profile.len() - closed.len(), "open Board Outline paths");
 
-        // Names come from direct pad contacts and authored via assignments on routed copper alone,
-        // so a completed zone fill cannot change the bytes of the same board.
+        // Omitted pours must not change physical connectivity. A zone that joins separate routed
+        // islands would do so, so refuse it; a redundant or isolated zone is only reported.
+        if super::fill::zones_change_connectivity(self)
+            .map_err(|reason| format!("Copper zone connectivity could not be checked before EasyEDA Pro export: {reason}"))?
+        {
+            return Err(format!(
+                "This board can't be exported to EasyEDA Pro exactly: its {} copper zone(s) connect otherwise separate routed copper islands, and this export does not write pours, so the connection would be lost.",
+                self.zones().len()
+            ));
+        }
+
+        // Names come from direct pad contacts, local net assignments on imported standalone
+        // copper and authored via assignments on routed copper alone, so a completed zone fill
+        // cannot change the bytes of the same board.
         let nets = self.routed_copper_presentation()?.names;
         let mut rows = Rows::new();
         let pcb_uuid = short_id(&format!("pcb:{}:{}", project.name, self.name()));
@@ -334,6 +352,15 @@ impl BoardView<'_> {
         }
         let mut vias = 0usize;
         for via in self.vias() {
+            if self
+                .via_protection(via)
+                .is_some_and(|protection| matches!(protection, ViaProtection::Plugged | ViaProtection::Filled | ViaProtection::FilledCapped))
+            {
+                return Err(format!(
+                    "This board can't be exported to EasyEDA Pro exactly: via {} requires plugging or filling, which EasyEDA Pro export cannot write yet.",
+                    via.id
+                ));
+            }
             let (x, y) = mil_point(via.at);
             rows.record(
                 "VIA",

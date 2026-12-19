@@ -128,7 +128,9 @@
   hierarchies, projects with matching boards, and standalone routed boards.
 - [EasyEDA Pro board import](../formats/easyeda-pro-reader.md) reads `.epru` row
   databases and `.epro2` archives through `pcbcraft-cli import-easyeda` and the desktop
-  Home and File import actions. Headless MCP (`project.import_easyeda_board`) accepts
+  Home and File import actions. The CLI writes to an unused destination and directs a
+  caller to verify or recover a destination left by a failed write, or choose a new path.
+  Headless MCP (`project.import_easyeda_board`) accepts
   `.epru` UTF-8 text up to 8 MiB only, and the live window command
   `file.import_easyeda` starts the desktop import. Supported
   pads, routed copper, outline, silkscreen and process artwork import as a standalone
