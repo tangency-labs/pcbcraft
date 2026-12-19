@@ -15003,6 +15003,19 @@
         "type": "object"
       }
     },
+    "pcb.export_fabrication_drawing": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
     "pcb.export_ipc2581": {
       "params": {
         "additionalProperties": false,
@@ -40400,6 +40413,46 @@
       },
       "scope": "window"
     },
+    "file.restore_local_version": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "destination": {
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "id": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "destination",
+          "id"
+        ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
+    "file.restore_version": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "commit": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "commit"
+        ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
     "file.save": {
       "params": {
         "additionalProperties": false,
@@ -40430,6 +40483,15 @@
           "path",
           "format"
         ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
+    "file.versions": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {},
+        "required": [],
         "type": "object"
       },
       "scope": "window"
@@ -41145,6 +41207,28 @@
         },
         "required": [
           "view"
+        ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
+    "view.go_to_part_or_pin": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "query": {
+            "maxLength": 80,
+            "minLength": 1,
+            "type": "string"
+          },
+          "view": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "view",
+          "query"
         ],
         "type": "object"
       },
