@@ -187,7 +187,11 @@ In the desktop live endpoint, an explicit rebind captures the open snapshot and
 prepares its replacement on a background worker. Reconstruction checks for
 cancellation between part instances. The editor rechecks the source and request
 authority before publishing the prepared edit as a single Undo step. A dry run
-lists references without building a replacement.
+lists references without building a replacement. In the desktop Assistant's
+**Ask every time** mode, a remembered **Always allow** grant for plain
+`part_groups.remove` does not cover an explicit `rebind`: bulk rebind uses its
+own remembered approval scope (`part_groups.remove#rebind`), while **Allow**
+covers only that held request.
 
 A rebind copies the membership index and only the per-part sets that actually
 change; untouched sets stay shared across Undo snapshots. A current maximum of
