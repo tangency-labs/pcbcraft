@@ -589,6 +589,10 @@ pub struct PcbApp {
     outline_corner_memory: board_outline_corners::Memory,
     /// The one fabrication export that may be saving at a time.
     fabrication_exports: board_outputs::Exports,
+    /// Post-save status-bar detail for the active STEP assembly export, appended only when
+    /// saving completes and cleared on cancellation or failure.
+    #[cfg(not(target_arch = "wasm32"))]
+    step_export_note: Option<String>,
     /// Fabrication profiles the fabrication check window last had open, kept until the app closes.
     fabrication_profiles: Vec<Arc<pcbcraft_engine::board::fabrication_profile::FabricationProfile>>,
     /// The one profile check that may be running at a time.
@@ -4440,6 +4444,7 @@ impl PcbApp {
         self.sync_arrangements(&ctx);
         #[cfg(not(target_arch = "wasm32"))]
         {
+            self.finish_step_export_notice();
             self.library_checks.poll(&self.session.libraries().cache_identity());
             self.poll_remote_check(&ctx);
             self.poll_remote_copper(&ctx);

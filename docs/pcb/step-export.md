@@ -41,20 +41,29 @@ never change the project.
 
 ## What is reported
 
-Every route reports the parts written, the parts left out by the
-do-not-populate option (with `do_not_populate` or `pending_removal`), and the
-placed footprints that got no body (`unbound`) with the reason, in the words
-of the [model states](../design/3d-model-records.md#model-states) where they
+An unbound part never fails the export, and a model with a refused solid is
+left out whole rather than written in part. Unbound reasons follow the words of
+the [model states](../design/3d-model-records.md#model-states) where they
 apply: no model is bound, the package has no 3D body, the project does not pin
 the model record, the project does not carry the model bytes, the bytes differ
-from the record, or the STEP reader refused one of its solids. An unbound part
-never fails the export; a model with a refused solid is left out whole rather
-than written in part.
+from the record, or the STEP reader refused one of its solids.
 
-In the editor the export runs in the background: the form shows a progress
-line until the file is ready, then the system Save dialog asks where to put it.
-**Cancel** closes the form, signals an export still running to stop at its next
-step and drops its result.
+- **MCP (`pcb.export_step`)** returns structured lists of `components` (each
+  written part's reference and placement ID), `excluded` (parts left out by
+  `exclude_dnp`, each with `do_not_populate` or `pending_removal`), and
+  `unbound` (each placed footprint that got no body, with `reason`), together
+  with `copper_layers`, `thickness_nm`, `bytes` and `path`.
+- **CLI (`pcbcraft-cli export-step`)** prints the written component count, the
+  written copper layer names when `--copper` is set, the excluded references
+  when `--exclude-dnp` leaves parts out, and one line per unbound footprint
+  with its reason.
+- **Editor (`File → Export STEP…`)** runs the export in the background: the
+  form shows a progress line until the file is ready, then the system Save
+  dialog asks where to put it. **Cancel** closes the form, signals an export
+  still running to stop at its next step and drops its result. Once saving
+  completes, the status bar confirms `Saved STEP assembly` and names any
+  unbound references (`No 3D model was written for …`); cancelling the Save
+  dialog leaves no saved or unbound notice.
 
 ## Refusals
 
