@@ -637,6 +637,9 @@ impl PcbApp {
             Dialog::ArrangeCircle(edit) => {
                 self.views.bind(edit.view());
             }
+            Dialog::Waive(draft) => {
+                self.views.bind(draft.view);
+            }
             Dialog::ViaZoneNet(choice) => {
                 self.views.bind(choice.source().view());
             }

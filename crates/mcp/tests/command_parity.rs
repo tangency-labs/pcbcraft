@@ -79,6 +79,24 @@ impl Pair {
     }
 }
 
+/// Read the one board's waivers through both adapters: the findings they accept and the stale
+/// ones, without the ID each adapter gave them.
+fn list_waivers(pair: &mut Pair) -> [Value; 2] {
+    let request = json!({"command":"pcb.check_design","params":{},"inspect":false});
+    let (mut headless, mut live) = pair.replies("engine.execute", &request);
+    for reply in [&mut headless, &mut live] {
+        for entry in reply["design_check"]["waived"].as_array_mut().into_iter().flatten() {
+            entry["waiver"] = json!("<waiver>");
+        }
+        for entry in reply["design_check"]["stale_waivers"].as_array_mut().into_iter().flatten() {
+            entry["waiver"]["id"] = json!("<waiver>");
+        }
+    }
+    let [headless, live] = [headless, live].map(|reply| ["waived", "stale_waivers"].map(|list| reply["design_check"][list].clone()));
+    assert_eq!(headless, live, "waivers");
+    headless
+}
+
 /// Seed an in-memory fixture using the same command schemas as a client.
 fn seed(session: &mut Session, command: &str, mut params: Value) -> Value {
     params["expected_revision"] = json!(session.revision());
@@ -101,6 +119,8 @@ enum Mode {
     ParameterEdit,
     /// A variant edit whose authored choices are visible through `project.inspect_variants`.
     VariantEdit,
+    /// A DRC waiver edit whose waivers are visible through `pcb.check_design`.
+    WaiverEdit,
     /// Compare a topology deletion, matching only fresh capture UUIDs in inspection.
     CaptureEdit,
     /// The same comparison, with the edit itself returning only the revision.
@@ -120,7 +140,7 @@ enum Mode {
 }
 use Mode::{
     Allocate, AllocateWith, CaptureEdit, CaptureRevision, Cut, Edit, EditReport, EditWith, ParameterEdit, Payload, PreparedClipboard, Read, Revision,
-    VariantEdit,
+    VariantEdit, WaiverEdit,
 };
 
 /// Paths within a group are aliases of one fresh UUID. Different groups may not alias.
@@ -309,8 +329,10 @@ impl Coverage {
             let list_variants =
                 |pair: &mut Pair| pair.same_reply("engine.execute", json!({"command":"project.inspect_variants","params":{}}))["variants"].clone();
             let variants_before = matches!(mode, VariantEdit).then(|| list_variants(&mut pair));
+            let waivers_before = matches!(mode, WaiverEdit).then(|| list_waivers(&mut pair));
             let parameters_before = matches!(mode, ParameterEdit).then(|| list_parameters(&mut pair));
-            let inspect = matches!(mode, Read | Edit | EditWith(_) | ParameterEdit | VariantEdit | CaptureEdit | PreparedClipboard { .. });
+            let inspect =
+                matches!(mode, Read | Edit | EditWith(_) | ParameterEdit | VariantEdit | WaiverEdit | CaptureEdit | PreparedClipboard { .. });
             let request = json!({"command":id,"params":params,"inspect":inspect});
             let (mut reply, captured_after) = match mode {
                 Payload(payload @ ("radius_route" | "guide_route")) => {
@@ -384,6 +406,7 @@ impl Coverage {
                 | EditWith(_)
                 | ParameterEdit
                 | VariantEdit
+                | WaiverEdit
                 | CaptureEdit
                 | CaptureRevision
                 | Revision
@@ -399,6 +422,8 @@ impl Coverage {
                         assert_eq!(list_parameters(&mut pair), expected, "{id} did not store the requested value");
                     } else if let Some(before) = &variants_before {
                         assert_ne!(*before, list_variants(&mut pair), "{id} did not change variants");
+                    } else if let Some(before) = &waivers_before {
+                        assert_ne!(*before, list_waivers(&mut pair), "{id} did not change waivers");
                     } else {
                         assert_ne!(before["project"], after["project"], "{id} did not change the project");
                     }
@@ -408,13 +433,16 @@ impl Coverage {
                     if let Some(before) = variants_before {
                         assert_eq!(list_variants(&mut pair), before, "{id} variant change was not undone in one step");
                     }
+                    if let Some(before) = waivers_before {
+                        assert_eq!(list_waivers(&mut pair), before, "{id} waiver change was not undone in one step");
+                    }
                     if let Some(before) = parameters_before {
                         assert_eq!(list_parameters(&mut pair), before, "{id} parameter change was not undone in one step");
                     }
                 }
             }
             match mode {
-                Edit | ParameterEdit | VariantEdit | CaptureEdit => assert_eq!(reply, after, "{id} did not return project inspection"),
+                Edit | ParameterEdit | VariantEdit | WaiverEdit | CaptureEdit => assert_eq!(reply, after, "{id} did not return project inspection"),
                 EditWith(fields) => {
                     for field in fields {
                         let extra = reply.as_object_mut().and_then(|object| object.remove(*field));
@@ -982,6 +1010,13 @@ fn board_cases(coverage: &mut Coverage) {
     let stitch_group = "11111111-1111-4111-8111-111111111111";
     coverage.run(&s, &[("pcb.set_via_stitch_group", Edit, json!({"board":board,"vias":[via],"group":stitch_group,"expected_revision":null}))]);
     seed(&mut s, "pcb.set_via_stitch_group", json!({"board":board,"vias":[via],"group":stitch_group}));
+    let finding = json!({"kind":"track_width","message":"","at":{"x_nm":4_000_000,"y_nm":3_000_000},"items":[track],"measure":{"value":1,"limit":2}});
+    coverage.run(&s, &[("pcb.waive_finding", WaiverEdit, json!({"board":board,"finding":finding,"reason":"Accepted","expected_revision":null}))]);
+    let mut waived = Session::default();
+    waived.open_snapshot(s.snapshot().unwrap());
+    seed(&mut waived, "pcb.waive_finding", json!({"board":board,"finding":finding,"reason":"Accepted"}));
+    let waiver = waived.execute("pcb.check_design", &json!({})).unwrap()["design_check"]["stale_waivers"][0]["waiver"]["id"].clone();
+    coverage.run(&waived, &[("pcb.remove_waiver", WaiverEdit, json!({"board":board,"waiver":waiver,"expected_revision":null}))]);
     coverage.run(&s, &[("pcb.remove_stitch_group", Edit, json!({"board":board,"group":stitch_group,"expected_revision":null}))]);
     // A signal path through a named series resistor: pad 1 of the first resistor shares a net
     // with pad 1 of the series part, whose pad 2 shares another net with pad 1 of the last one.
