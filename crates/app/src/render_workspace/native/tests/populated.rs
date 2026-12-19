@@ -566,15 +566,8 @@ fn unbodied_fallback_stays_aligned_with_displayed_frame_during_rebuild() {
         partial_req.revision = app.session.revision();
         state.request = Some(partial_req);
         let (bounds, thickness, _) = state.mesh.as_ref().unwrap();
-        let partial_mesh = pack_scene(
-            Arc::clone(&mid_snapshot),
-            partial_req,
-            *bounds,
-            state.stock,
-            *thickness,
-            GpuScene::default(),
-            state.bodies.clone(),
-        );
+        let partial_mesh =
+            pack_scene(Arc::clone(&mid_snapshot), partial_req, *bounds, state.stock, *thickness, GpuScene::default(), state.bodies.clone());
         let (_sender, receiver) = mpsc::channel();
         let (frames, partial) = mpsc::sync_channel(1);
         app.render_worker.pending =
