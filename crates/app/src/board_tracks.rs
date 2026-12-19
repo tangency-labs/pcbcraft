@@ -975,6 +975,16 @@ impl State {
         self.draft.is_some() && !self.pair.tool && !self.via_tool && (draft_pointer(response).is_some() || self.next_section_hovered)
     }
 
+    /// The end pad's centre and the previewed point of a single track that lies level with it, while
+    /// [`paint_draft`] shows the dashed line between them: not with the pointer outside the canvas or
+    /// with the route menu open. The canvas leaves out the airwire between the same two points.
+    pub(super) fn alignment(&self, response: &Response) -> Option<[Point; 2]> {
+        if self.draft.is_none() || menu_anchor(response).is_some() || draft_pointer(response).is_none() {
+            return None;
+        }
+        Some([self.lined_up?, self.preview_target?.0])
+    }
+
     /// Current live route preview geometry for recomputing the routed net's MST ratsnest while
     /// routing. A blocked guide contributes neither a tail nor a pending via. With no fixed
     /// segment behind it, leave the accepted tree in place.
@@ -3262,9 +3272,8 @@ pub(super) fn paint_draft(
     if menu_anchor.is_none()
         && let Some((pointer, at, contacted)) = cursor_target
     {
-        if let Some(centre) = state.lined_up.filter(|_| state.draft.is_some()) {
-            let centre = camera.screen(centre, rect);
-            pcbcraft_chrome::board::drawing_alignment(painter, [centre, camera.screen(at, rect)]);
+        if let Some(points) = state.alignment(response) {
+            pcbcraft_chrome::board::drawing_alignment(painter, points.map(|point| camera.screen(point, rect)));
         }
         painter.ctx().set_cursor_icon(egui::CursorIcon::None);
         pcbcraft_chrome::cursor::track(painter, pointer, camera.screen(at, rect), contacted);

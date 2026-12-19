@@ -1158,7 +1158,13 @@ pub(super) fn show(
             paint_line(line, net_id, live_move_lines.is_none(), false);
         }
         if let Some((_, lines)) = &live_route_lines {
-            for line in lines.iter() {
+            // The dashed alignment line already joins these two points. An airwire under it would fill its gaps.
+            let aligned = state.tracks.alignment(&response);
+            let covered = |line: &&pcbcraft_engine::board::ratsnest::Airwire| {
+                let ends = [line.from.position, line.to.position];
+                aligned.is_some_and(|[pad, at]| ends == [pad, at] || ends == [at, pad])
+            };
+            for line in lines.iter().filter(|line| !covered(line)) {
                 let net_id = connectivity.as_deref().and_then(|conn| conn.airwire_net(line));
                 paint_line(line, net_id, false, true);
             }
