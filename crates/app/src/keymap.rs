@@ -329,7 +329,7 @@ const fn read_only(id: &'static str, section: &'static str, label: &'static str,
 /// Actions whose default shortcut came after users could save their own, with the scope it applies
 /// in. On load, a saved shortcut of another action that uses such a default keeps it, and the newer
 /// action starts unbound until the chord is free again.
-const NEWER_DEFAULTS: [(&str, Scope); 7] = [
+const NEWER_DEFAULTS: [(&str, Scope); 9] = [
     (BOARD_ROUTE_PAIR, Scope::Board),
     (BOARD_ROUTE_GROUP, Scope::Board),
     (BOARD_ROUTE_OFFSET, Scope::Board),
