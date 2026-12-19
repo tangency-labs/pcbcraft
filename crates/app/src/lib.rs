@@ -2052,19 +2052,48 @@ impl PcbApp {
                 active: self.views.active.filters_open,
                 menu_check: Some(CheckKind::Toggle),
             },
+            RibbonTool {
+                icon: ToolIcon::Zone,
+                label: "Pours",
+                description: "Toggle Pour Inspector",
+                shortcut: "",
+                enabled: has_project && board_nets,
+                active: has_project && board_nets && self.views.active.board.pour_inspector.open,
+                menu_check: Some(CheckKind::Toggle),
+            },
         ];
-        let toggled = match workspace::ribbon_group(ui, "Panels", &panels) {
-            Some(0) => Some(Panel::Browser),
-            Some(1) => Some(Panel::Parts),
-            Some(2) => Some(Panel::Nets),
-            Some(3) => Some(Panel::Properties),
-            Some(4) => Some(Panel::Filters),
-            _ => None,
-        };
-        if let Some(panel) = toggled
-            && let Err(error) = self.set_panel(ui.ctx(), panel, !self.panel_open(panel))
-        {
-            self.message = Some(error);
+        match workspace::ribbon_group(ui, "Panels", &panels) {
+            Some(0) => {
+                if let Err(error) = self.set_panel(ui.ctx(), Panel::Browser, !self.panel_open(Panel::Browser)) {
+                    self.message = Some(error);
+                }
+            }
+            Some(1) => {
+                if let Err(error) = self.set_panel(ui.ctx(), Panel::Parts, !self.panel_open(Panel::Parts)) {
+                    self.message = Some(error);
+                }
+            }
+            Some(2) => {
+                if let Err(error) = self.set_panel(ui.ctx(), Panel::Nets, !self.panel_open(Panel::Nets)) {
+                    self.message = Some(error);
+                }
+            }
+            Some(3) => {
+                if let Err(error) = self.set_panel(ui.ctx(), Panel::Properties, !self.panel_open(Panel::Properties)) {
+                    self.message = Some(error);
+                }
+            }
+            Some(4) => {
+                if let Err(error) = self.set_panel(ui.ctx(), Panel::Filters, !self.panel_open(Panel::Filters)) {
+                    self.message = Some(error);
+                }
+            }
+            Some(5) => {
+                let next = !self.views.active.board.pour_inspector.open;
+                self.views.active.board.pour_inspector.set_open(next);
+                self.repaint_editors(ui.ctx());
+            }
+            _ => {}
         }
         workspace::ribbon_separator(ui);
         // Zoom steps and Zoom to selection drive the sheet or board camera; other panes keep Fit.
