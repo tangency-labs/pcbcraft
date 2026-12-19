@@ -301,7 +301,7 @@ fn bulk_class_commands_keep_live_headless_preview_and_undo_parity() {
         invalid["params"][field].as_array_mut().unwrap().push(json!({}));
         for (request, code) in [(stale, "stale_revision"), (invalid, "invalid_params")] {
             let reply = remote_tool(&mut editor, &request);
-            assert_eq!(reply, crate::tools::call_tool(&mut headless, "execute", &request));
+            assert_eq!(reply, crate::tools::call_tool(&mut headless, "execute", &request, None));
             assert_eq!(reply["isError"], true);
             assert_eq!(reply["structuredContent"]["error"]["code"], code, "{reply}");
             assert!(Arc::ptr_eq(&changed, &editor.session.snapshot().unwrap()));
@@ -391,7 +391,7 @@ fn oversized_assignment_request_is_refused_before_live_dispatch() {
     let request = json!({"command":nets::SET_CLASSES_BULK,"inspect":false,"params":{"targets":vec![row;400],"dry_run":true}});
     let first = json!({"token":token.secret(),"method":"engine.execute","params":request});
     assert!(serde_json::to_vec(&first).unwrap().len() > 65_536);
-    let reply = crate::tools::call_tool(&mut remote, "execute", &request);
+    let reply = crate::tools::call_tool(&mut remote, "execute", &request, None);
     assert_eq!(reply["isError"], true);
     assert!(reply["content"][0]["text"].as_str().unwrap().contains("first control request is too large"), "{reply}");
     assert!(matches!(listener.accept(Duration::from_secs(1)), Err(error) if error.kind() == ErrorKind::WouldBlock));
