@@ -731,7 +731,9 @@ value, orientation, X/Y position and footprint. Coordinates accept mm, mil or
 inch suffixes; bare numbers use the current display unit. Changing display units
 reformats valid drafts without applying or rounding away their stored coordinates.
 **Apply changes** commits all fields in one undo
-step. **More properties**, **E** over the body or away from text with one symbol selected,
+step. For a capacitor, or a part that capacitors are tied to, **Placement constraints**
+shows its [decoupling ties](pcb/decoupling.md#in-properties).
+**More properties**, **E** over the body or away from text with one symbol selected,
 or a double-click on the body opens the expanded form. **General** combines
 reference, value, field visibility, datasheet, description, manufacturer,
 manufacturer part number and named custom fields;
