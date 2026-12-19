@@ -1,9 +1,23 @@
 # Choose test points
 
-`pcb.choose_test_points` marks existing pads and vias as test points, so that
-each net can be probed. It never adds or moves copper. To mark or clear a single
+**Manufacture → Fabrication → Test Points** in PCB Layout marks existing pads and vias
+as test points, so that each net can be probed. It never adds or moves copper. Agents use
+`pcb.choose_test_points`. To mark or clear a single
 pad or via, use
 [`pcb.set_test_point`](../automation/board-commands.md#test-point-marks).
+
+## In the editor
+
+Say whether the assembled or the bare board is tested and from which side, and enter the
+limits. The fields start with common values for spring probes; take the real ones from your
+test house. If parts were selected, **Nets** offers only their nets.
+
+The form shows how many points it would mark, rings them on the canvas and lists each net that
+stays short with the reasons. **Mark Test Points** marks them in one undo step. If the form
+says that nets stay short, try the other side next: points that are already marked count.
+The controls have live MCP targets (`test_points:VIEW_ID:…`).
+
+## The command
 
 ```json
 {"purpose":"assembly","side":"bottom","spacing_nm":1900000,"land_nm":800000,
