@@ -4039,6 +4039,7 @@ dependencies = [
  "craft-plugin-wasm",
  "geo-index",
  "getrandom 0.3.4",
+ "pcbcraft-altium-ascii",
  "pcbcraft-geometry",
  "pcbcraft-kicad",
  "pcbcraft-text",
