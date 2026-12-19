@@ -16,6 +16,7 @@ pub mod clipboard_text;
 pub mod command_api;
 pub mod command_rank;
 pub mod command_search;
+pub mod decoupling;
 pub mod design_rules;
 pub mod edits;
 pub mod erc;
@@ -226,6 +227,10 @@ enum ParamKind {
     NoConnectTargets,
     LogicalPartTerminal,
     PinFunction,
+    /// Decoupling ties to add or replace.
+    DecouplingTies,
+    /// A longest decoupling distance, or null for none.
+    DecouplingLimit,
     Flag,
     /// A terminal, named label or hierarchical port, excluding junction/geometry anchors.
     NetTarget,
@@ -724,6 +729,8 @@ impl ParamKind {
             Self::LogicalPartTerminal => {
                 json!({"type":"object","properties":{"part":{"type":"string","pattern":"^component-[1-9][0-9]*$"},"terminal":{"type":"string","pattern":"^[A-Za-z0-9+_-]{1,8}$"}},"required":["part","terminal"],"additionalProperties":false})
             }
+            Self::DecouplingTies => decoupling::ties_schema(),
+            Self::DecouplingLimit => json!({"type":["integer","null"],"minimum":1,"maximum":schematic::MAX_CENTER_NM}),
             Self::PinFunction => json!({"type":["string","null"],"minLength":1,"maxLength":pin_functions::MAX_NAME}),
             Self::NoConnectTargets => json!({"type":"array","minItems":1,"maxItems":no_connect::MAX_MARKERS,"items":Self::PartTerminal.schema()}),
             Self::PartTerminal => {
@@ -2194,6 +2201,10 @@ impl ParamKind {
             Self::LogicalPartTerminal if no_connect::Target::parse(value).is_some() => Ok(()),
             Self::LogicalPartTerminal => Err("must be a logical {part, terminal} address"),
             Self::PinFunction if value.is_null() || value.as_str().is_some_and(pin_functions::valid_name) => Ok(()),
+            Self::DecouplingTies if decoupling::valid_ties(value) => Ok(()),
+            Self::DecouplingTies => Err("must be a list of 1 to 4096 decoupling ties"),
+            Self::DecouplingLimit if value.is_null() || value.as_i64().is_some_and(|limit| (1..=schematic::MAX_CENTER_NM).contains(&limit)) => Ok(()),
+            Self::DecouplingLimit => Err("must be a distance from 1 nm within the coordinate range, or null"),
             Self::PinFunction => Err("must be a trimmed pin function name or null"),
             Self::ParameterValue if value.is_null() || value.as_str().is_some_and(|v| v.len() <= parameters::MAX_VALUE_LEN) => Ok(()),
             Self::ParameterText if value.as_str().is_some_and(|v| v.len() <= parameters::MAX_TEXT_LEN) => Ok(()),
@@ -2927,6 +2938,34 @@ const CATALOG: &[Command] = &[
             },
             Param { name: "dry_run", kind: ParamKind::Flag, required: false, summary: "Report without changing the project or history" },
         ],
+    },
+    Command {
+        id: decoupling::EDIT,
+        title: "Edit Decoupling Ties",
+        summary: "Add, replace or remove the ties from decoupling capacitors to the supply pins they serve, and set the default longest distance. One tie per capacitor; with several pins the nearest one counts. Reports every tie with its distance on the board. Undoable.",
+        params: &[
+            EXPECTED_REVISION,
+            Param {
+                name: "ties",
+                kind: ParamKind::DecouplingTies,
+                required: false,
+                summary: "Ties to add or replace: the capacitor and the part as component-N, the part's pin numbers, and an optional longest distance; without one the default applies",
+            },
+            Param { name: "remove", kind: ParamKind::PartIds, required: false, summary: "Capacitors whose ties to remove" },
+            Param {
+                name: "default_max_distance_nm",
+                kind: ParamKind::DecouplingLimit,
+                required: false,
+                summary: "Longest distance of ties without their own; null for none",
+            },
+            Param { name: "dry_run", kind: ParamKind::Flag, required: false, summary: "Report without changing the project or history" },
+        ],
+    },
+    Command {
+        id: decoupling::INSPECT,
+        title: "Inspect Decoupling Ties",
+        summary: "List each decoupling capacitor with the pins it serves, its longest allowed distance and the measured one, pad edge to pad edge between pads on the same net.",
+        params: &[BOARD],
     },
     Command {
         id: no_connect::SET,
@@ -7985,6 +8024,8 @@ pub struct Project {
     components: Arc<BTreeMap<u64, PartInstance>>,
     /// Part-owned choices kept separately to share the component table across selection edits.
     pin_functions: Arc<pin_functions::Selections>,
+    /// Which supply pins each decoupling capacitor serves.
+    decoupling: Arc<decoupling::Decoupling>,
     /// Derived index of each placed component unit to its symbol ID.
     units: Arc<BTreeMap<(u64, String), u64>>,
     /// Whether labels show the other pages of their signals; none while they do not.
@@ -8169,6 +8210,10 @@ impl Project {
             let component = Arc::make_mut(&mut self.components).remove(&id);
             if self.pin_functions.owner(id).is_some() {
                 Arc::make_mut(&mut self.pin_functions).remove(id);
+            }
+            // A tie to a part that goes away stays, so the check can report it.
+            if self.decoupling.tie(id).is_some() {
+                Arc::make_mut(&mut self.decoupling).remove(id);
             }
             Arc::make_mut(&mut self.schematic_packages).remove_component(id);
             Arc::make_mut(&mut self.board).remove_component(id, component.as_ref());
@@ -8861,6 +8906,8 @@ impl Session {
             | library::sources::PREVIEW_LOCAL_FOOTPRINT
             | library::sources::APPLY_LOCAL_FOOTPRINT
             | pin_functions::SET
+            | decoupling::EDIT
+            | decoupling::INSPECT
             | no_connect::SET
             | no_connect::CHECK
             | erc::RUN
@@ -9195,6 +9242,7 @@ impl Session {
             if !p.net_classes.definitions.is_empty() { inspected["net_classes"] = json!(p.net_classes()); }
             if !p.model_storage.is_default() { inspected["model_storage"] = p.model_storage.inspect(); }
             if let Some(settings) = p.page_reference_settings { inspected["page_references"] = json!(settings); }
+            if !p.decoupling.is_empty() { inspected["decoupling"] = json!(p.decoupling()); }
             if !p.part_groups.groups.is_empty() { inspected["part_groups"] = json!(p.part_groups()); }
             if !p.output_recipes().is_empty() { inspected["output_recipes"] = json!(p.output_recipes()); }
             if !p.simulation_setups.is_empty() { inspected["simulation_setups"] = json!(p.simulation_setups.as_ref()); }
@@ -9707,6 +9755,19 @@ impl Session {
         if matches!(id, parameters::LIST | parameters::RESOLVE) {
             self.validate_project_command(id, params)?;
             return self.parameter_query(id, params);
+        }
+        if id == decoupling::INSPECT {
+            self.validate_project_command(id, params)?;
+            return self.decoupling_query(params);
+        }
+        if id == decoupling::EDIT {
+            self.validate_project_command(id, params)?;
+            let before = self.revision;
+            let report = self.edit_decoupling(params)?;
+            if self.revision != before {
+                self.report_committed(id, params);
+            }
+            return Ok(report);
         }
         if id == pin_functions::SET {
             self.validate_project_command(id, params)?;
@@ -10572,6 +10633,8 @@ impl Session {
                 | netlist::EXPORT_NETLIST
                 | netlist::COMPARE_NETLIST
                 | pin_functions::SET
+                | decoupling::EDIT
+                | decoupling::INSPECT
                 | no_connect::SET
                 | no_connect::CHECK
                 | erc::RUN
@@ -10728,6 +10791,7 @@ impl Session {
                     sheet_index: 0,
                     components: Arc::default(),
                     pin_functions: Arc::default(),
+                    decoupling: Arc::default(),
                     units: Arc::default(),
                     page_reference_settings: None,
                     page_references: Arc::default(),
@@ -10774,6 +10838,12 @@ impl Session {
             }
             board::identity::CREATE_BOARD => self.create_board(params)?,
             no_connect::SET => self.set_no_connect(params)?,
+            decoupling::EDIT => {
+                self.edit_decoupling(params)?;
+            }
+            decoupling::INSPECT => {
+                self.decoupling_query(params)?;
+            }
             pin_functions::SET => {
                 self.set_pin_function(params)?;
             }
