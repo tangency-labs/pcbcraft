@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Bound thread fan-out and per-worker scratch even for oversized public requests.
 #[cfg(not(target_arch = "wasm32"))]
-const MAX_WORKERS: usize = 16;
+pub(crate) const MAX_WORKERS: usize = 16;
 
 /// Default worker request: available parallelism on native targets, `1` on WebAssembly.
 /// Each pass further limits this request to at most 16 workers.

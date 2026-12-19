@@ -397,6 +397,8 @@ struct ZoneSources<'a> {
     footprint_keepouts: &'a [(PourKeepout, BTreeSet<Uuid>)],
     /// Other zones keep clear of a hatched zone as a whole and never pour into its openings.
     solids: &'a Solids,
+    /// Per-zone worker budget for independent internal batches (`1` when peer zones already run in parallel).
+    workers: usize,
 }
 
 /// Generate one zone on one of its copper layers, `(zone, layer)`, against an immutable board
@@ -417,7 +419,7 @@ fn zone_fill(
     canceled: Option<&AtomicBool>,
 ) -> Result<(ZoneFill, Vec<Problem>, Vec<Regions>), String> {
     let mut problems = Vec::new();
-    let ZoneSources { objects, footprint_keepouts, solids } = *sources;
+    let ZoneSources { objects, footprint_keepouts, solids, workers } = *sources;
     let rules = view.effective_rules().values;
     let clearance = zone.options.clearance_nm.unwrap_or(rules.clearance_nm).max(rules.clearance_nm) + CLEARANCE_RESERVE_NM;
     let outline = zone_material(zone)?;
@@ -470,7 +472,7 @@ fn zone_fill(
     // Expansion is independent, but folding a plane into preceding keepouts
     // depends on the order of those keepouts.
     for group in expansions.chunks(batch::LIMIT) {
-        let expanded = batch::ordered(group, |&(id, region, margin)| {
+        let expanded = batch::ordered(group, workers, |&(id, region, margin)| {
             check_cancel(canceled)?;
             keep_away(region, margin).map_err(|e| format!("expanding zone {id} for clearance: {e}"))
         });
@@ -613,7 +615,7 @@ fn zone_fill(
             let regions =
                 if solid.is_empty() { result.islands.iter().map(|island| &island.region).collect::<Vec<_>>() } else { solid.iter().collect() };
             let retained: Vec<_> = regions.into_iter().zip(&result.islands).map(|(region, island)| (region, island.contacts.as_slice())).collect();
-            templates::recount_retained_spokes(&thermals, &pads, &mut spokes, &removed_pad_contacts, &retained, canceled)?;
+            templates::recount_retained_spokes(&thermals, &pads, &mut spokes, &removed_pad_contacts, &retained, workers, canceled)?;
         }
         starved_thermals(view, (zone, layer), pads.into_iter().map(|index| &objects[index]).zip(spokes), &mut problems);
     }
@@ -804,7 +806,9 @@ pub(in crate::board) fn compute_cancellable(
     compute_cancellable_with_workers(view, super::parallel::default_worker_count(), canceled, report)
 }
 
-/// [`compute_cancellable`] using at most `workers` native threads for physical island contact work.
+/// [`compute_cancellable`] using at most `workers` native threads (`0` requests available
+/// cores, capped at 16; WebAssembly always runs single-threaded) for physical island
+/// contacts and independent zone fill batches.
 fn compute_cancellable_with_workers(
     view: BoardView<'_>,
     workers: usize,
@@ -844,14 +848,33 @@ fn compute_cancellable_with_workers(
     zones.sort_by_key(|z| (std::cmp::Reverse(z.options.priority), z.id));
     let names = crate::nets::NetNames::new(view.project());
     let mut completed = 0;
+    #[cfg(test)]
+    let caller_thread = std::thread::current().id();
+    #[cfg(test)]
+    let off_thread_zones = std::sync::atomic::AtomicUsize::new(0);
+    #[cfg(test)]
+    let mut max_zone_group = 0usize;
+    #[cfg(test)]
+    let mut max_inner_workers = 0usize;
     // Peers reserve one another's authored outlines. Only higher priorities
     // contribute finished islands. Publish a bounded batch in canonical order
     // before moving on, retaining one progress callback per authored zone.
     for priority in zones.chunk_by(|a, b| a.options.priority == b.options.priority) {
-        for group in batch::zone_groups(priority) {
+        for group in batch::zone_groups(priority, workers) {
+            let outer_workers = batch::active_workers(workers, group.len());
+            let inner_workers = if outer_workers > 1 { 1 } else { workers };
+            #[cfg(test)]
+            {
+                max_zone_group = max_zone_group.max(group.len());
+                max_inner_workers = max_inner_workers.max(inner_workers);
+            }
             // A group sees the hatched outlines of the groups before it, like their fills.
-            let sources = ZoneSources { objects: &objects, footprint_keepouts: &footprint_keepouts, solids: &solids };
-            let results = batch::ordered(group, |&zone| {
+            let sources = ZoneSources { objects: &objects, footprint_keepouts: &footprint_keepouts, solids: &solids, workers: inner_workers };
+            let results = batch::ordered(group, outer_workers, |&zone| {
+                #[cfg(test)]
+                if std::thread::current().id() != caller_thread {
+                    off_thread_zones.fetch_add(1, Ordering::Relaxed);
+                }
                 check_cancel(canceled)?;
                 if view.project().zone_net_state(zone.net) != "active" {
                     return Ok(None);
@@ -902,6 +925,10 @@ fn compute_cancellable_with_workers(
             }
         }
     }
+    #[cfg(test)]
+    FILL_BATCH_TRACE.with(|last| {
+        last.set(Some(FillBatchTrace { max_zone_group, off_thread_zones: off_thread_zones.load(Ordering::Relaxed), max_inner_workers }));
+    });
     join_contacts(&geometry.members, root, &mut fill, canceled)?;
     Ok(Arc::new(fill))
 }
@@ -1037,8 +1064,17 @@ fn is_canceled(canceled: Option<&AtomicBool>) -> bool {
 #[cfg(test)]
 mod class_thermal_tests;
 #[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct FillBatchTrace {
+    max_zone_group: usize,
+    off_thread_zones: usize,
+    max_inner_workers: usize,
+}
+
+#[cfg(test)]
 thread_local! {
     static FILL_WORKER_REQUEST: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    static FILL_BATCH_TRACE: std::cell::Cell<Option<FillBatchTrace>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]

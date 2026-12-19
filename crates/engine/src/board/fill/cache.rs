@@ -204,7 +204,8 @@ impl BoardView<'_> {
         self.fill_reporting(&mut |_| {})
     }
 
-    /// [`Self::fill_for_check`] using at most `workers` native threads on a cache miss.
+    /// [`Self::fill_for_check`] using at most `workers` native threads on a cache miss
+    /// (`0` requests available cores, capped at 16; WebAssembly always runs single-threaded).
     ///
     /// # Errors
     /// Returns why the fill failed, that pours were removed, or that the fill changed meanwhile.

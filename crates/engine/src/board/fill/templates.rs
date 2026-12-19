@@ -336,11 +336,12 @@ pub(super) fn recount_retained_spokes(
     counts: &mut [usize],
     removed: &BTreeSet<usize>,
     retained: &[(&Regions, &[usize])],
+    workers: usize,
     canceled: Option<&AtomicBool>,
 ) -> Result<(), String> {
     let gaps = std::sync::OnceLock::new();
     let pending: Vec<_> = thermals.iter().zip(pad_indices).enumerate().filter(|(i, (_, index))| counts[*i] != 0 && removed.contains(index)).collect();
-    let results = batch::ordered(&pending, |&(_, (thermal, index))| {
+    let results = batch::ordered(&pending, workers, |&(_, (thermal, index))| {
         check_cancel(canceled)?;
         let islands: Vec<_> = retained.iter().filter(|(_, contacts)| contacts.contains(index)).map(|(region, _)| *region).collect();
         if islands.is_empty() {
@@ -513,7 +514,7 @@ mod tests {
         // direction, but count the two retained pieces of the east direction only once.
         let retained = [(&east, [7].as_slice()), (&second_east, [7].as_slice())];
         let mut counts = [2];
-        recount_retained_spokes(&[thermal], &[7], &mut counts, &BTreeSet::from([7]), &retained, None).unwrap();
+        recount_retained_spokes(&[thermal], &[7], &mut counts, &BTreeSet::from([7]), &retained, 1, None).unwrap();
         assert_eq!(counts, [1]);
     }
 }
