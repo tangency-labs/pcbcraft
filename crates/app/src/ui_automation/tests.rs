@@ -3489,6 +3489,9 @@ fn named_test_point_choices_edit_the_selected_via_and_pad() {
             board.pad_test_points(&part).and_then(|marks| marks.get(&number).copied())
         };
         let scope = format!("test_point:{}:{part}:{number}", view.0);
+        // The pad's own fields can leave the second choice below the card's visible body.
+        h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Test point, bare board").scroll_to_me();
+        h.run();
         click_handle(&mut h, &format!("{scope}:fabrication"));
         click_handle(&mut h, &format!("{scope}:fabrication:top"));
         assert_eq!(pad_mark(&h), Some(Flags { assembly: None, fabrication: Some(Sides::Top) }));
