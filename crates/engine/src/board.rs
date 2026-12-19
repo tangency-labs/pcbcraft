@@ -90,6 +90,7 @@ pub mod silkscreen;
 pub mod slot;
 pub mod spacing_tables;
 pub mod specctra;
+pub mod statistics;
 pub mod stitch;
 pub mod teardrop;
 pub mod test_points;

@@ -56,6 +56,10 @@
   **Problems** lists missing and conflicting part numbers, wrong footprints and empty required
   fields, and goes to the part (`project.check_bom`).
   See [BOM and placement files](../manufacturing/bom-and-placement.md).
+- **Board statistics** from **Analyze → Reports → Statistics** in PCB Layout: board size and area,
+  thickness, holes by size, parts per side, object counts and the smallest track, drill, annular
+  ring and clearance, saved as CSV or JSON; agents use `pcb.board_statistics`. The clearance
+  leaves out zone copper. See [Board statistics](../pcb/board-statistics.md).
 - **BOM and placement ZIP** from the BOM table's **Export assembly ZIP**
   and [`pcb.export_assembly`](../manufacturing/bom-and-placement.md): a per-part BOM, a grouped
   BOM and a placement CSV in one ZIP with a manifest, honoring do-not-populate and the BOM,
