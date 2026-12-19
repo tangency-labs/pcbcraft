@@ -54,11 +54,12 @@ file and fingerprints. **Refresh** fetches a new offer, not a project edit. Revi
 project updates separately. The last snapshot reopens from the personal OS cache
 without contacting the remote. Cached sources that do not load on their own are
 first tried together, without any that would break a part that already resolves.
-Each one still left is then tried alone and loads when no other cached source that
+Sources that fail beside the others are taken out together and the rest is tried
+again, so two sources that dispute each other both drop out. Each one still left is then tried alone and loads when no other cached source that
 also loads alone disputes it. Two such sources that dispute each other both stay
 unavailable; neither is chosen. This repeats while sources load, so a provider lets
-its dependents load. A source that stays unavailable keeps its cache and shows why.
-Refresh or remove it, or remove the source that disputes it. Each registration remembers up to 8,192 distinct
+its dependents load. A source that stays unavailable keeps its cache and shows why. A conflict names the
+record and, when it is known, the source that holds it. Refresh or remove it, or remove the source that disputes it. Each registration remembers up to 8,192 distinct
 revision fingerprints, including records omitted by later commits. A full history
 refuses new revisions rather than forgetting old ones. A moved tag, unverifiable branch advance, changed
 revision, local cache edit or failed fetch does not replace a working library.
