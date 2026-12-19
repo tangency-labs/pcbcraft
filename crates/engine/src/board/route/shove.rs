@@ -504,8 +504,7 @@ fn project_prior_vias(
 ) -> Result<(ClearanceQuery, BTreeSet<usize>, Vec<Replacement>), CommandError> {
     let view = query.authority().view().ok_or_else(|| CommandError::Unavailable("Missing board.".into()))?;
     let via_map: BTreeMap<Uuid, Point> = via_moves.iter().map(|m| (m.via, m.at)).collect();
-    let moved_centers: BTreeSet<(i64, i64)> =
-        view.vias().iter().filter(|v| via_map.contains_key(&v.id)).map(|v| (v.at.x_nm, v.at.y_nm)).collect();
+    let moved_centers: BTreeSet<(i64, i64)> = view.vias().iter().filter(|v| via_map.contains_key(&v.id)).map(|v| (v.at.x_nm, v.at.y_nm)).collect();
     let tracks_by_id: BTreeMap<Uuid, _> = view.tracks().iter().map(|t| (t.id, t)).collect();
     let mut prior_via_tracks = Vec::new();
     let mut via_track_map: BTreeMap<Uuid, [Point; 2]> = BTreeMap::new();

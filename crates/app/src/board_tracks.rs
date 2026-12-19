@@ -636,10 +636,7 @@ impl State {
     /// A held gesture or latched publication keeps its captured mode; an active route prefix
     /// may switch mode for subsequent legs while keeping its fixed copper and displacements.
     pub(super) fn can_change_mode(&self) -> bool {
-        self.segment.is_none()
-            && self.moving.is_none()
-            && !self.preparation.committing()
-            && !self.planning.committing()
+        self.segment.is_none() && self.moving.is_none() && !self.preparation.committing() && !self.planning.committing()
     }
     /// A held gesture, fixed prefix or latched publication keeps its captured policy.
     pub(super) fn can_change_policy(&self) -> bool {

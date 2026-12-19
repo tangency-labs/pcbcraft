@@ -762,16 +762,7 @@ fn collapse_mitres(tracks: &[Track], corners: &mut Vec<Corner>, bends: &mut Vec<
             continue;
         }
         let length = norm(vector(tracks[inner_mitre].start, tracks[inner_mitre].end));
-        pair_candidates.push(PairMitreCandidate {
-            length,
-            inner_mitre,
-            outer_mitre,
-            b1,
-            b2,
-            inner: c_in,
-            outer: c_out,
-            pitch_nm: new_pitch,
-        });
+        pair_candidates.push(PairMitreCandidate { length, inner_mitre, outer_mitre, b1, b2, inner: c_in, outer: c_out, pitch_nm: new_pitch });
     }
     pair_candidates.sort_by(|x, y| x.length.total_cmp(&y.length).then_with(|| x.inner_mitre.cmp(&y.inner_mitre)));
 

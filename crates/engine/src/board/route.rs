@@ -281,9 +281,7 @@ fn validate_displaced(
             let expected_start = start.unwrap_or(track.start);
             let expected_end = end.unwrap_or(track.end);
             if replacement.points.len() != 2 || replacement.points[0] != expected_start || replacement.points[1] != expected_end {
-                return Err(CommandError::InvalidParams(
-                    "Each track ending on a moved via must move that endpoint to the via's new center.".into(),
-                ));
+                return Err(CommandError::InvalidParams("Each track ending on a moved via must move that endpoint to the via's new center.".into()));
             }
         }
     }

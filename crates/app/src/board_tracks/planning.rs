@@ -121,11 +121,8 @@ impl Planning {
             return;
         };
         let head = draft.points.last().copied().unwrap_or(at);
-        let (replacements, via_moves) = if draft.shove_prefix_dirty {
-            (Vec::new(), Vec::new())
-        } else {
-            (draft.replacements.clone(), draft.via_moves.clone())
-        };
+        let (replacements, via_moves) =
+            if draft.shove_prefix_dirty { (Vec::new(), Vec::new()) } else { (draft.replacements.clone(), draft.via_moves.clone()) };
         let request = Request {
             mode: draft.mode,
             merge_same_net: draft.merge_same_net,
@@ -1474,10 +1471,8 @@ mod tests {
             Point { x_nm: 6_000_000, y_nm: 1_000_000 },
         ];
         draft.points = pts.to_vec();
-        let repl = Replacement {
-            track: Uuid::from_u128(42),
-            points: vec![Point { x_nm: 0, y_nm: 5_000_000 }, Point { x_nm: 8_000_000, y_nm: 5_000_000 }],
-        };
+        let repl =
+            Replacement { track: Uuid::from_u128(42), points: vec![Point { x_nm: 0, y_nm: 5_000_000 }, Point { x_nm: 8_000_000, y_nm: 5_000_000 }] };
         let via_move = ViaMove { via: Uuid::from_u128(99), at: Point { x_nm: 3_000_000, y_nm: 4_000_000 } };
         draft.replacements = vec![repl.clone()];
         draft.via_moves = vec![via_move];

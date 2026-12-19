@@ -2499,11 +2499,8 @@ fn mid_route_shove_vias_to_walkaround_and_back_to_shove_keeps_via_move() {
     let moved_at = plan1.via_moves[0].at;
     assert_ne!(moved_at, at);
 
-    let fixed1: Vec<FixedCopper> = plan1
-        .points
-        .windows(2)
-        .map(|w| FixedCopper::Segment { start: w[0], end: w[1], layer: layers[0], width_nm: 250_000 })
-        .collect();
+    let fixed1: Vec<FixedCopper> =
+        plan1.points.windows(2).map(|w| FixedCopper::Segment { start: w[0], end: w[1], layer: layers[0], width_nm: 250_000 }).collect();
     let head1 = *plan1.points.last().unwrap();
 
     // Switch to Walkaround with prior via move + follower replacements.

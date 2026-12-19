@@ -10241,10 +10241,7 @@ fn push_mode_route_switched_to_walkaround_after_three_segments_keeps_prefix_and_
     let rev = h.state().session.revision();
     // Place an unlocked obstacle track across the shove path in open canvas space.
     let rail_pts = [p(-2_000_000, -7_620_000), p(12_000_000, -7_620_000)];
-    h.state_mut().run(
-        pcbcraft_engine::ADD_TRACKS,
-        &json!({"layer": layer, "width_nm": 250_000, "points": rail_pts, "expected_revision": rev}),
-    );
+    h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer": layer, "width_nm": 250_000, "points": rail_pts, "expected_revision": rev}));
     h.run();
     assert_eq!(h.state().message, None);
     let rail = tracks(&h).into_iter().find(|t| t.start == rail_pts[0] && t.end == rail_pts[1]).unwrap();
