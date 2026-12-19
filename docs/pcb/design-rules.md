@@ -142,10 +142,30 @@ omits the record, so its bytes are unchanged. Board documents do not change. See
 
 ### Opening a project in a build that reads only `/1`
 
-Such a build refuses the whole project, or a recovery entry, once it holds a
-net-scoped rule. Nothing is lost: open the project or recover the entry in a
-build that reads `/2`, and use Save As to make a separate copy. In the copy,
-remove each rule with a `nets` term, or replace its `nets` term with a board or
-class term, and save. The copy then uses `/1`. Removing only the `nets` term can
-make a rule apply to more objects, so check each replacement before saving.
-Keep the original project, which still holds the latest work.
+Such a build refuses a project once it holds a net-scoped rule, and refuses a
+recovery entry if either its recovery snapshot or its final replayed state holds
+one (even if a later journaled edit removed the last net-scoped rule). A refused
+open does not delete the project or recovery entry.
+
+- **From a saved project:** Open the project in a build that reads `/2`, and use
+  Save As to write a separate compatibility copy at a new destination while
+  keeping the original untouched.
+- **From a recovery entry:** Recover the entry in a build that reads `/2`.
+  Before editing any rules, use Save As to write a first, unchanged recovery
+  export holding the latest work. On desktop, completing that first Save As of
+  the current recovered state adopts that destination and starts removing the
+  source recovery entry
+  ([opening abandoned work](../formats/native-project-storage.md#opening-abandoned-work)),
+  so this first export becomes the only durable copy of the original net-scoped
+  definitions. Confirm that the save succeeded and verify that this unchanged
+  export opens intact with its net-scoped rules in a `/2` build before
+  converting anything. Then use Save As again to write a separate compatibility
+  copy at a second destination—do not edit the first export in place and
+  overwrite it with Save.
+
+In the compatibility copy, remove each rule with a `nets` term, or replace its
+`nets` term with a board or class term, and save that copy. It then uses `/1`;
+verify that it opens in the `/1` build. Removing only the `nets` term can make a
+rule apply to more objects, so check each replacement before saving. Keep the
+original project (or the verified first recovery export), which still holds the
+net-scoped definitions.
