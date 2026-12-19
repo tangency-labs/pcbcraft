@@ -66,6 +66,7 @@ fn native_part_library() -> Documents {
                     footprint: Reference { library: LIB.into(), id: "sensor-std".into(), revision: 1 },
                     mapping: BTreeMap::from([("1".into(), vec!["1".into()]), ("2".into(), vec!["2".into()])]),
                     unconnected_pads: Vec::new(),
+                    model: None,
                 },
             ),
             (
@@ -75,6 +76,7 @@ fn native_part_library() -> Documents {
                     footprint: Reference { library: LIB.into(), id: "sensor-alt".into(), revision: 1 },
                     mapping: BTreeMap::from([("1".into(), vec!["1".into()]), ("2".into(), vec!["2".into()])]),
                     unconnected_pads: Vec::new(),
+                    model: None,
                 },
             ),
         ]),
