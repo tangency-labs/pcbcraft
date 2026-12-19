@@ -2613,7 +2613,7 @@ const SYMBOL_FIELD_EDITS: [&str; 9] =
 /// Assign a pinned generic footprint and record its physical pad mapping.
 pub const PLACE_FOOTPRINT: &str = "pcb.place_footprint";
 pub use board::assignment::{ASSIGN_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINTS};
-pub use board::back_annotation::PREVIEW_REFERENCE_RENAME;
+pub use board::back_annotation::{APPLY_REFERENCE_RENAME, PREVIEW_REFERENCE_RENAME, PREVIEW_REFERENCE_RENUMBER};
 pub use board::near::PLACE_NEAR_PAD;
 pub use board::replication::layout::COPY_BLOCK_LAYOUT;
 pub use board::transform::circle::{self as footprint_circle, ARRANGE_ON_CIRCLE};
@@ -4068,6 +4068,22 @@ const CATALOG: &[Command] = &[
                 summary: "Preview-local change IDs to defer. Supplying the list, even [], consents to applying only the unblocked changes of a blocked preview; relation details then cover that subset",
                 kind: ParamKind::BoardUpdateChangeIds,
             },
+        ],
+    },
+    Command {
+        id: PREVIEW_REFERENCE_RENUMBER,
+        title: "Preview Board Renumbering",
+        summary: "Preview renumbering by board position. Review the changes and pass the returned token to Apply at this revision.",
+        params: &[Param { required: true, name: "board", summary: "UUID of the physical board", kind: ParamKind::BoardId }, EXPECTED_REVISION],
+    },
+    Command {
+        id: APPLY_REFERENCE_RENAME,
+        title: "Apply Board Renumbering",
+        summary: "Apply reviewed board renumbering. Rename shared parts in one undo step without moving board objects.",
+        params: &[
+            Param { required: true, name: "board", summary: "UUID of the physical board", kind: ParamKind::BoardId },
+            Param { required: true, name: "token", summary: "Exact proposal from pcb.preview_reference_renumber", kind: ParamKind::Text },
+            EXPECTED_REVISION,
         ],
     },
     Command {
@@ -8740,6 +8756,8 @@ impl Session {
             | INITIALIZE_UPDATE_BASELINE
             | PREVIEW_UPDATE
             | PREVIEW_REFERENCE_RENAME
+            | PREVIEW_REFERENCE_RENUMBER
+            | APPLY_REFERENCE_RENAME
             | APPLY_UPDATE
             | APPLY_FOOTPRINT_REVISION
             | CANCEL_UPDATE
@@ -9158,6 +9176,10 @@ impl Session {
         if id == annotation::PREVIEW {
             self.validate_project_command(id, params)?;
             return self.preview_annotation(params);
+        }
+        if id == PREVIEW_REFERENCE_RENUMBER {
+            self.validate_project_command(id, params)?;
+            return self.reference_batch(params).map(|(report, _)| report);
         }
         if id == PREVIEW_REFERENCE_RENAME {
             self.validate_project_command(id, params)?;
@@ -10145,6 +10167,8 @@ impl Session {
                     | board::specctra::EXPORT_SPECCTRA_DSN
                     | board::fabrication::ipc2581::EXPORT_IPC2581
                     | PREVIEW_REFERENCE_RENAME
+                    | PREVIEW_REFERENCE_RENUMBER
+                    | APPLY_REFERENCE_RENAME
                     | board::reference_check::CHECK
                     // Reads model bytes only, never copper, so arcs and teardrops never block it.
                     | board::model_states::INSPECT_MODEL_STATES
@@ -10190,6 +10214,8 @@ impl Session {
             INITIALIZE_UPDATE_BASELINE
                 | PREVIEW_UPDATE
                 | PREVIEW_REFERENCE_RENAME
+                | PREVIEW_REFERENCE_RENUMBER
+                | APPLY_REFERENCE_RENAME
                 | APPLY_UPDATE
                 | APPLY_FOOTPRINT_REVISION
                 | PLACE_ASSIGNED_FOOTPRINT
@@ -10417,6 +10443,8 @@ impl Session {
                 | INITIALIZE_UPDATE_BASELINE
                 | PREVIEW_UPDATE
                 | PREVIEW_REFERENCE_RENAME
+                | PREVIEW_REFERENCE_RENUMBER
+                | APPLY_REFERENCE_RENAME
                 | APPLY_UPDATE
                 | APPLY_FOOTPRINT_REVISION
                 | CANCEL_UPDATE
@@ -10740,6 +10768,10 @@ impl Session {
             ASSIGN_FOOTPRINT => self.assign_footprint(params)?,
             INITIALIZE_UPDATE_BASELINE => self.initialize_update_baseline(params)?,
             PREVIEW_UPDATE => self.preview_board_update(params)?,
+            PREVIEW_REFERENCE_RENUMBER => {
+                self.reference_batch(params)?;
+            }
+            APPLY_REFERENCE_RENAME => self.apply_reference_batch(params)?,
             PREVIEW_REFERENCE_RENAME => {
                 self.preview_reference_rename(params)?;
             }

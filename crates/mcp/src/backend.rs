@@ -837,6 +837,7 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::PREVIEW_UPDATE
                 | pcbcraft_engine::annotation::PREVIEW
                 | pcbcraft_engine::PREVIEW_REFERENCE_RENAME
+                | pcbcraft_engine::PREVIEW_REFERENCE_RENUMBER
                 | pcbcraft_engine::sheet_split::PREVIEW
                 | pcbcraft_engine::sheet_split::PREVIEW_MERGE
                 | pcbcraft_engine::wire::cleanup::PREVIEW

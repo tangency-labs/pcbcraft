@@ -41,6 +41,7 @@ mod board_properties;
 mod board_reference;
 #[cfg(not(target_arch = "wasm32"))]
 mod board_reference_check;
+mod board_renumber;
 mod board_rules;
 mod board_select_matching;
 mod board_setup;
@@ -429,6 +430,8 @@ enum Dialog {
     Footprint(Box<footprint_assignment::Edit>),
     /// A captured engine-owned schematic-to-PCB update review.
     BoardUpdate(Box<board_update::Edit>),
+    /// A separate preview for board-ordered schematic reference renumbering.
+    BoardRenumber(Box<board_renumber::Edit>),
     /// Reviews the engine's annotation proposal and applies only that reviewed token.
     Annotate(Box<annotation_review::Edit>),
     BoardColor(board_appearance::Edit),
@@ -1658,6 +1661,7 @@ impl PcbApp {
             Dialog::SchematicPdf(edit) => self.views.owner(edit.view),
             #[cfg(not(target_arch = "wasm32"))]
             Dialog::StepExport(edit) => self.views.owner(edit.view),
+            Dialog::BoardRenumber(edit) => self.views.owner(edit.source.view()),
             Dialog::StraightenTracks(edit) => self.views.owner(edit.source.view()),
             Dialog::CommandSearch(search) => search.view.and_then(|view| self.views.owner(view)),
             _ => None,
@@ -2232,6 +2236,10 @@ impl PcbApp {
             self.message = self.begin_board_update(source).err();
             return;
         }
+        if action == Action::RenumberReferences {
+            self.message = self.begin_board_renumber(source).err();
+            return;
+        }
         if let Action::SetPage { sheet, paper, orientation } = action {
             let params =
                 json!({"sheet":sheet.id(),"paper":paper.as_str(),"orientation":orientation.as_str(),"expected_revision":self.session.revision()});
@@ -2247,7 +2255,12 @@ impl PcbApp {
             return;
         };
         let valid = match &action {
-            Action::CloseProject | Action::ManageSheet { .. } | Action::SetPage { .. } | Action::SetTemplate { .. } | Action::UpdatePcb => false,
+            Action::CloseProject
+            | Action::ManageSheet { .. }
+            | Action::SetPage { .. }
+            | Action::SetTemplate { .. }
+            | Action::UpdatePcb
+            | Action::RenumberReferences => false,
             Action::HighlightNet { board, membership } => {
                 project.board_view(*board).is_some_and(|view| view.net_membership_name(*membership).is_some())
             }
@@ -2287,7 +2300,8 @@ impl PcbApp {
             | Action::ManageSheet { .. }
             | Action::SetPage { .. }
             | Action::SetTemplate { .. }
-            | Action::UpdatePcb => {}
+            | Action::UpdatePcb
+            | Action::RenumberReferences => {}
             Action::Schematic { pick, zoom, .. } => {
                 if let Some(source) = self.views.active.input(&self.session) {
                     let at = pick.at;
@@ -3909,6 +3923,7 @@ impl PcbApp {
             Dialog::LibrarySimulationModel(draft) => self.library_simulation_model_dialog(ctx, draft),
             Dialog::Footprint(edit) => self.footprint_assignment_dialog(ctx, *edit),
             Dialog::BoardUpdate(edit) => self.board_update_dialog(ctx, edit),
+            Dialog::BoardRenumber(edit) => self.board_renumber_dialog(ctx, edit),
             Dialog::Annotate(edit) => self.annotation_dialog(ctx, edit),
             Dialog::BoardColor(edit) => self.board_color_dialog(ctx, edit),
             #[cfg(not(target_arch = "wasm32"))]
