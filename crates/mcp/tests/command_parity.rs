@@ -1032,11 +1032,7 @@ fn bus_selection_cases(coverage: &mut Coverage) {
     seed(&mut s, pcbcraft_engine::board::update::INITIALIZE_BASELINE, json!({}));
     coverage.run(
         &s,
-        &[(
-            pcbcraft_engine::board::bus_selection::RESOLVE_BUS,
-            Payload("members"),
-            json!({"board":board,"bus":{"name":"D[0..1]"},"expected_revision":null}),
-        )],
+        &[("pcb.resolve_bus_connections", Payload("members"), json!({"board":board,"bus":{"name":"D[0..1]"},"expected_revision":null}))],
     );
 }
 
