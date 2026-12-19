@@ -91,8 +91,7 @@ read at startup and any submitted for saving during this session. If desktop
 instances overlap, cleanup waits until a later launch with no other instance.
 
 Use **Cancel fetch** during acquisition to stop Git and its transport helpers. Live MCP clients with an enabled local connection and credential use `app.library_source`
-with `action: git`, `origin`, `reference` and optional `folder` to register a Git source directly without the GUI preview (bounded by the desktop account's Git access and the connector's transport checks); use `refresh` with
-the source ID or `cancel_git` to stop the active fetch. Follow `inspect_editor.library_git`
+with the required `view` ID (from `inspect_editor`), `action: git`, `origin`, `reference` and optional `folder` to register a Git source directly without the GUI preview (bounded by the desktop account's Git access and the connector's transport checks); `action: refresh` (with `view` and `source`) and `action: cancel_git` (with `view`) also require `view` to refresh a registered connection or stop the active fetch. Follow `inspect_editor.library_git`
 and `library.list_sources`. One worker reads at most 128 levels of Git history,
 with a 120-second Git deadline and 256 MiB pack budget. Branch updates beyond
 that history window are refused rather than guessed.
