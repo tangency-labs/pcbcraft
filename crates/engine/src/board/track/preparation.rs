@@ -33,6 +33,7 @@ pub fn is_copper_edit(command: &str) -> bool {
             | super::straighten::STRAIGHTEN_TRACKS
             | super::tune::TUNE_TRACK_LENGTH
             | super::tune_pair::TUNE_PAIR_LENGTH
+            | super::parallel_fix::PROPOSE_PARALLEL_RUN_FIX
             | super::pair_route::ROUTE_PAIR
             | super::bundle_route::ROUTE_BUNDLE
             | crate::board::radius_route::ROUTE_RADIUS
@@ -1493,6 +1494,13 @@ impl CopperEditJob {
             self.command = REPLACE_TRACK_PATH;
             self.params = Arc::new(plan.replace);
             self.tune = Some(("tune_pair_length", plan.report));
+            return Ok(false);
+        }
+        if self.command == super::parallel_fix::PROPOSE_PARALLEL_RUN_FIX {
+            let plan = super::parallel_fix::plan(&self.context.source, &self.params)?;
+            self.command = REPLACE_TRACK_PATH;
+            self.params = Arc::new(plan.replace);
+            self.tune = Some(("propose_parallel_run_fix", plan.report));
             return Ok(false);
         }
         if self.command == unroute::UNROUTE_CONNECTION && self.phase == 0 {

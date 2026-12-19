@@ -81,6 +81,13 @@ fn resolve_run(tracks: &[Track], ids: &[Uuid]) -> Result<Run, CommandError> {
     Ok(Run { order, ends: (first, last), layer, width_nm })
 }
 
+/// Resolve `ids` to one unbranched chain of unlocked tracks on one layer, returning the ordered
+/// track IDs, the two free ends, and the shared width when uniform.
+pub(super) fn resolve_chain(tracks: &[Track], ids: &[Uuid]) -> Result<(Vec<Uuid>, (Point, Point), Option<i64>), CommandError> {
+    let run = resolve_run(tracks, ids)?;
+    Ok((run.order, run.ends, run.width_nm))
+}
+
 /// Remove the addressed run from `tracks` and append the new path's segments, recording their
 /// fresh IDs in `added`. The path's first and last points must be the run's two free ends
 /// exactly, in either order. `layer` and `width_nm` default to the run's own; a run of mixed

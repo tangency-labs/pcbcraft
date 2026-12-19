@@ -79,8 +79,9 @@ pub use board::rules::SET_RULES;
 pub use board::stitch::{REMOVE_STITCH_GROUP, SET_VIA_STITCH_GROUP};
 pub use board::test_points::{SET_TEST_POINT, choose::CHOOSE_TEST_POINTS};
 pub use board::track::{
-    ADD_TRACKS, ADD_VIA, ADD_VIA_ARRAY, DELETE_TRACKS, FANOUT_PADS, MERGE_TRACKS, MOVE_TRACKS, REPLACE_TRACK_PATH, RESHAPE_TRACKS, ROUTE_BUNDLE,
-    ROUTE_PAIR, SET_COPPER_LOCKED, SET_TRACK_WIDTH, SET_VIA_SIZE, STRAIGHTEN_TRACKS, TUNE_PAIR_LENGTH, TUNE_TRACK_LENGTH, UNROUTE_CONNECTION,
+    ADD_TRACKS, ADD_VIA, ADD_VIA_ARRAY, DELETE_TRACKS, FANOUT_PADS, MERGE_TRACKS, MOVE_TRACKS, PROPOSE_PARALLEL_RUN_FIX, REPLACE_TRACK_PATH,
+    RESHAPE_TRACKS, ROUTE_BUNDLE, ROUTE_PAIR, SET_COPPER_LOCKED, SET_TRACK_WIDTH, SET_VIA_SIZE, STRAIGHTEN_TRACKS, TUNE_PAIR_LENGTH,
+    TUNE_TRACK_LENGTH, UNROUTE_CONNECTION,
 };
 pub use board::via_nets::SET_VIA_NET;
 pub use board::via_protection::SET_VIA_PROTECTION;
@@ -533,6 +534,8 @@ enum ParamKind {
     HoleSpacing,
     SolderMask,
     ParallelRuns,
+    /// Two scoped net targets identifying a pair of nets with a parallel-run violation.
+    ParallelRunNets,
     PlacementOrigin,
     /// A complete fabrication profile document.
     FabricationProfile,
@@ -984,6 +987,7 @@ impl ParamKind {
             Self::HoleSpacing => board::rules::hole_spacing_schema(),
             Self::SolderMask => board::rules::solder_mask_schema(),
             Self::ParallelRuns => board::rules::parallel_runs_schema(),
+            Self::ParallelRunNets => json!({"type":"array","minItems":2,"maxItems":2,"items":Self::ClassTarget.schema()}),
             Self::PlacementOrigin => board::origin::schema(),
             Self::FabricationProfile => board::drc::capability::profile_schema(),
             Self::TestPointTarget => board::test_points::target_schema(),
@@ -1862,6 +1866,15 @@ impl ParamKind {
             Self::FabricationProfile => Err("must be a fabrication profile document"),
             Self::ParallelRuns if board::rules::parse_parallel_runs(value).is_ok() => Ok(()),
             Self::ParallelRuns => Err("must list at most 64 different limits, each with two classes (UUID or null), layers, gap_nm and length_nm"),
+            Self::ParallelRunNets => match value.as_array() {
+                Some(items) if items.len() == 2 => {
+                    for item in items {
+                        nets::ClassTarget::parse(item).map_err(|_| "each entry must be a scoped persistent net or current derived anchor")?;
+                    }
+                    Ok(())
+                }
+                _ => Err("must list exactly two scoped net targets"),
+            },
             Self::PlacementOrigin if board::origin::parse(value).is_ok() => Ok(()),
             Self::PlacementOrigin => Err("must be a board_zero, outline_lower_left or in-range point origin, or null to reset"),
             Self::PlacedPadProperties if board::padstack::valid_properties(value) => Ok(()),
@@ -2549,6 +2562,12 @@ impl Command {
                 {"required": ["add_length_nm"], "not": {"anyOf": [&target, &group[0], &group[1]]}},
                 {"required": ["target_length_nm"], "not": {"anyOf": [&group[0], &group[1], &add]}},
                 {"required": ["group", "member"], "not": {"anyOf": [&target, &add]}}
+            ]);
+        }
+        if self.id == PROPOSE_PARALLEL_RUN_FIX {
+            schema["oneOf"] = json!([
+                {"required": ["nets"], "not": {"required": ["tracks"]}},
+                {"required": ["tracks"], "not": {"required": ["nets"]}}
             ]);
         }
         schema
@@ -5621,6 +5640,45 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 name: "dry_run",
                 required: false,
                 summary: "Plan, check and report both meandered tracks without changing revision or history",
+                kind: ParamKind::Flag,
+            },
+        ],
+    },
+    Command {
+        id: PROPOSE_PARALLEL_RUN_FIX,
+        title: "Propose Parallel Run Spacing Fix",
+        summary: "Propose or apply a geometric spacing fix for a same-layer parallel-run DRC violation between two nets, in one undo step through pcb.replace_track_path. Moves the excess parallel stretch of one net's straight track run outward with 45-degree transitions to the smallest applicable gap at which the violated saved parallel-run limit(s) stop applying, checks clearance, board edge, footprint rule areas and contacts, and self-verifies the result against the parallel-run check. This is a geometric spacing helper and estimates no coupling or crosstalk. Refused with the board unchanged if no same-layer violation exists, the tracks are locked, neighbouring layers or arc tracks are involved, the two nets are a differential pair, or no room is available (naming the blocking object). Defaults to dry_run: true; pass dry_run: false to apply.",
+        params: &[
+            BOARD,
+            EXPECTED_REVISION,
+            Param {
+                name: "nets",
+                required: false,
+                summary: "Two distinct scoped net targets with a parallel-run violation; give either nets or tracks",
+                kind: ParamKind::ParallelRunNets,
+            },
+            Param {
+                name: "tracks",
+                required: false,
+                summary: "Distinct track UUIDs naming copper on both nets of a parallel-run violation (such as the items from a parallel_run DRC finding); give either tracks or nets",
+                kind: ParamKind::TrackIds,
+            },
+            Param {
+                name: "layer",
+                required: false,
+                summary: "Copper layer UUID when the two nets violate parallel-run limits on more than one layer",
+                kind: ParamKind::DrawingId,
+            },
+            Param {
+                name: "move_net",
+                required: false,
+                summary: "Scoped net target choosing which of the two nets to space outward; omitted tries both nets and picks the first with room",
+                kind: ParamKind::ClassTarget,
+            },
+            Param {
+                name: "dry_run",
+                required: false,
+                summary: "Plan, self-check and report the spacing proposal without changing the board, revision or history (default true); pass false to apply as one undo step",
                 kind: ParamKind::Flag,
             },
         ],
@@ -8837,6 +8895,7 @@ impl Session {
             | STRAIGHTEN_TRACKS
             | TUNE_TRACK_LENGTH
             | TUNE_PAIR_LENGTH
+            | PROPOSE_PARALLEL_RUN_FIX
             | ROUTE_PAIR
             | ROUTE_BUNDLE
             | board::radius_route::ROUTE_RADIUS
@@ -9556,6 +9615,10 @@ impl Session {
             self.validate_project_command(id, params)?;
             return self.tune_pair_length(params);
         }
+        if id == PROPOSE_PARALLEL_RUN_FIX {
+            self.validate_project_command(id, params)?;
+            return self.propose_parallel_run_fix(params);
+        }
         if id == ROUTE_PAIR {
             self.validate_project_command(id, params)?;
             return self.route_pair(params);
@@ -10274,6 +10337,7 @@ impl Session {
                 | STRAIGHTEN_TRACKS
                 | TUNE_TRACK_LENGTH
                 | TUNE_PAIR_LENGTH
+                | PROPOSE_PARALLEL_RUN_FIX
                 | ROUTE_PAIR
                 | ROUTE_BUNDLE
                 | board::radius_route::ROUTE_RADIUS
@@ -10974,6 +11038,10 @@ impl Session {
             TUNE_PAIR_LENGTH => {
                 self.validate_project_command(id, params)?;
                 self.tune_pair_length(params)?;
+            }
+            PROPOSE_PARALLEL_RUN_FIX => {
+                self.validate_project_command(id, params)?;
+                self.propose_parallel_run_fix(params)?;
             }
             ROUTE_PAIR => {
                 self.validate_project_command(id, params)?;

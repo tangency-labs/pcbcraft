@@ -2089,7 +2089,7 @@ mod holes;
 pub(in crate::board) use holes::drilled_holes;
 mod mask;
 mod mask_bridge;
-mod parallel;
+pub(in crate::board) mod parallel;
 pub(crate) mod placement;
 mod silkscreen;
 /// Crossings take precedence on the board; outside, attribute by distance, then drawing ID.

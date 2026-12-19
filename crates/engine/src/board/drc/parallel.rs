@@ -221,9 +221,7 @@ impl ParallelCheck {
 
     /// Whether `limit` covers these two nets, in either order.
     fn covers(&self, limit: &Limit, nets: [usize; 2]) -> bool {
-        let member = |class: Option<Uuid>, net: usize| class.is_none_or(|class| self.classes.get(&net).is_some_and(|own| own.contains(&class)));
-        let [a, b] = limit.classes;
-        (member(a, nets[0]) && member(b, nets[1])) || (member(b, nets[0]) && member(a, nets[1]))
+        limit_covers(&self.classes, limit, nets)
     }
 
     /// Add the stretches two pieces of different nets share under every limit that covers them.
@@ -254,12 +252,7 @@ impl ParallelCheck {
     fn finding(&self, view: BoardView<'_>, geometry: &BoardGeometry, net: usize, key: Key, runs: &Runs) -> Option<Violation> {
         let (index, other, upper, lower) = key;
         let limit = self.limits.get(index)?;
-        let covered = runs.stretches.each_ref().map(|stretches| {
-            let placed = stretches.iter().filter_map(|(piece, stretch)| self.pieces.get(*piece).map(|piece| (piece.layer, piece.path, *stretch)));
-            Coverage::new(placed)
-        });
-        let [own, others] = covered.each_ref().map(Coverage::length);
-        let (length, noise) = if others.0 > own.0 { others } else { own };
+        let (covered, length, noise, _) = evaluate_runs(&self.pieces, runs);
         if length <= limit.length + noise {
             return None;
         }
@@ -294,6 +287,263 @@ impl ParallelCheck {
             nets: nets.into(),
         })
     }
+}
+
+/// Whether `limit` covers these two nets, in either order.
+fn limit_covers(classes: &BTreeMap<usize, BTreeSet<Uuid>>, limit: &Limit, nets: [usize; 2]) -> bool {
+    let member = |class: Option<Uuid>, net: usize| class.is_none_or(|class| classes.get(&net).is_some_and(|own| own.contains(&class)));
+    let [a, b] = limit.classes;
+    (member(a, nets[0]) && member(b, nets[1])) || (member(b, nets[0]) && member(a, nets[1]))
+}
+
+/// Evaluate one pair's accumulated stretches with [`Coverage`]: returns `(length, noise, [net0, net1])`
+/// where `length` is the longer of the two nets' covered lengths, matching [`ParallelCheck::finding`].
+fn evaluate_runs(pieces: &[Piece], runs: &Runs) -> ([Coverage; 2], f64, f64, [f64; 2]) {
+    let covered = runs.stretches.each_ref().map(|stretches| {
+        let placed = stretches.iter().filter_map(|(piece, stretch)| pieces.get(*piece).map(|piece| (piece.layer, piece.path, *stretch)));
+        Coverage::new(placed)
+    });
+    let [own, others] = covered.each_ref().map(Coverage::length);
+    let (length, noise) = if others.0 > own.0 { others } else { own };
+    (covered, length, noise, [own.0, others.0])
+}
+
+/// One valid saved parallel-run limit that applies to a pair of nets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::board) struct ApplicableLimit {
+    pub(in crate::board) index: usize,
+    pub(in crate::board) layers: ParallelLayers,
+    pub(in crate::board) gap_nm: i64,
+    pub(in crate::board) length_nm: i64,
+}
+
+/// One stretch of a single track or arc participating in a parallel run.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::board) struct TrackStretch {
+    /// Index into `geometry.items`.
+    pub(in crate::board) item: usize,
+    /// Straight track UUID, or `None` when the piece is an arc.
+    pub(in crate::board) track_id: Option<Uuid>,
+    /// Arc track UUID, or `None` when the piece is a straight track.
+    pub(in crate::board) arc_id: Option<Uuid>,
+    /// Copper layer UUID of this piece.
+    pub(in crate::board) layer: Uuid,
+    /// `[from_nm, to_nm]` along the track or arc centreline.
+    pub(in crate::board) span: [f64; 2],
+}
+
+/// Measured parallel run for one applicable limit and one layer (or pair of neighbouring layers)
+/// between the two requested nets, using the exact [`ParallelCheck`] rules.
+#[derive(Clone, Debug)]
+pub(in crate::board) struct LimitEvaluation {
+    pub(in crate::board) limit: ApplicableLimit,
+    /// Copper layer UUIDs: `[layer, layer]` for `Same`, `[upper, lower]` for `Neighboring`.
+    pub(in crate::board) layer_ids: [Uuid; 2],
+    /// The longer of the two nets' covered parallel lengths, and its float tolerance.
+    pub(in crate::board) length_nm: f64,
+    pub(in crate::board) noise_nm: f64,
+    /// Individual covered lengths for `[nets[0], nets[1]]`.
+    pub(in crate::board) net_lengths_nm: [f64; 2],
+    /// Smallest copper-edge distance across the facing stretches.
+    pub(in crate::board) gap_nm: f64,
+    /// Whether this evaluation violates the limit (`length_nm > limit.length_nm + noise_nm`).
+    pub(in crate::board) violated: bool,
+    /// Participating stretches for `[nets[0], nets[1]]`.
+    pub(in crate::board) stretches: [Vec<TrackStretch>; 2],
+}
+
+/// Result of inspecting one pair of nets under the saved parallel-run rules.
+#[derive(Clone, Debug)]
+pub(in crate::board) struct PairAnalysis {
+    pub(in crate::board) is_differential_pair: bool,
+    pub(in crate::board) unavailable_limits: Vec<String>,
+    pub(in crate::board) applicable_limits: Vec<ApplicableLimit>,
+    pub(in crate::board) evaluations: Vec<LimitEvaluation>,
+}
+
+/// Inspect one pair of distinct nets `[net_a, net_b]` using the same limit matching, facing and
+/// coverage rules as [`ParallelCheck`]. Only tracks and arcs belonging to those two nets are
+/// measured.
+pub(in crate::board) fn analyze_pair(
+    view: BoardView<'_>,
+    geometry: &BoardGeometry,
+    context: Option<&crate::board::class_rules::Context>,
+    rules: &[ParallelRun],
+    nets: [usize; 2],
+) -> PairAnalysis {
+    let mut unavailable_limits = Vec::new();
+    let mut limits = Vec::new();
+    for (index, rule) in rules.iter().enumerate() {
+        let known = rule.classes.iter().flatten().all(|class| view.net_class_name(*class).is_some());
+        if !known {
+            unavailable_limits.push(format!("Parallel run limit {} was not checked: its net class no longer exists", index + 1));
+            continue;
+        }
+        limits.push((
+            index,
+            rule,
+            Limit { classes: rule.classes, layers: rule.layers, gap: rule.gap_nm as f64, length: rule.length_nm as f64 },
+        ));
+    }
+    let order = view.setup().map(crate::board::padstack::copper_order).unwrap_or_default();
+    let mut classes = BTreeMap::<usize, BTreeSet<Uuid>>::new();
+    let mut pieces = Vec::new();
+    let mut sources: Vec<(Option<Uuid>, Option<Uuid>)> = Vec::new();
+    let mut add = |item: usize, layer: Uuid, width_nm: i64, path: Path, track_id: Option<Uuid>, arc_id: Option<Uuid>| {
+        let (Some(object), Some(layer)) = (geometry.items.get(item), order.iter().position(|id| *id == layer)) else { return };
+        let [net] = object.intended_nets[..] else { return };
+        if net != nets[0] && net != nets[1] {
+            return;
+        }
+        if let Some(policy) = context.and_then(|context| context.object(item)) {
+            classes.entry(net).or_default().extend(policy.bindings.iter().map(|binding| binding.class));
+        }
+        pieces.push(Piece { net, layer, path, half: width_nm as f64 / 2., item });
+        sources.push((track_id, arc_id));
+    };
+    let tracks = geometry.lands.len();
+    for (index, track) in view.tracks().iter().enumerate() {
+        if track.start != track.end {
+            add(tracks + index, track.layer, track.width_nm, Path::Line(track.start, track.end), Some(track.id), None);
+        }
+    }
+    let arcs = tracks + view.tracks().len() + view.vias().len();
+    for (index, arc) in view.arc_tracks().iter().enumerate() {
+        if let Ok(shape) = ArcGeometry::from_track(arc) {
+            add(arcs + index, arc.layer, arc.width_nm, Path::Arc(shape), None, Some(arc.id));
+        }
+    }
+    let is_differential_pair = pair_memberships(view).contains(&(nets[0], nets[1]));
+    let applicable: Vec<(usize, ApplicableLimit, Limit)> = limits
+        .into_iter()
+        .filter(|(_, _, limit)| limit_covers(&classes, limit, nets))
+        .map(|(index, rule, limit)| {
+            (index, ApplicableLimit { index, layers: rule.layers, gap_nm: rule.gap_nm, length_nm: rule.length_nm }, limit)
+        })
+        .collect();
+    let applicable_limits: Vec<ApplicableLimit> = applicable.iter().map(|(_, info, _)| *info).collect();
+    if is_differential_pair || applicable.is_empty() {
+        return PairAnalysis { is_differential_pair, unavailable_limits, applicable_limits, evaluations: Vec::new() };
+    }
+    let side_a: Vec<usize> = (0..pieces.len()).filter(|&i| pieces[i].net == nets[0]).collect();
+    let side_b: Vec<usize> = (0..pieces.len()).filter(|&i| pieces[i].net == nets[1]).collect();
+    // Key: (position in `applicable`, upper copper stack index, lower copper stack index).
+    let mut runs_map: BTreeMap<(usize, usize, usize), Runs> = BTreeMap::new();
+    for &a in &side_a {
+        let first = pieces[a];
+        for &b in &side_b {
+            let second = pieces[b];
+            let layer_diff = first.layer.abs_diff(second.layer);
+            let layers = match layer_diff {
+                0 => ParallelLayers::Same,
+                1 => ParallelLayers::Neighboring,
+                _ => continue,
+            };
+            let upper = first.layer.min(second.layer);
+            let lower = first.layer.max(second.layer);
+            for (pos, (_, _, limit)) in applicable.iter().enumerate() {
+                if limit.layers != layers {
+                    continue;
+                }
+                let sides = [(a, first.faces(&second, limit.gap)), (b, second.faces(&first, limit.gap))];
+                for (side, (piece, facing)) in sides.into_iter().enumerate() {
+                    let Some((stretches, gap)) = facing else { continue };
+                    let runs = runs_map.entry((pos, upper, lower)).or_default();
+                    runs.stretches[side].extend(stretches.into_iter().map(|stretch| (piece, stretch)));
+                    runs.gap = Some(runs.gap.map_or(gap, |known| known.min(gap)));
+                }
+            }
+        }
+    }
+    let evaluations = runs_map
+        .into_iter()
+        .filter_map(|((pos, upper, lower), runs)| {
+            let (_, info, limit) = &applicable[pos];
+            let layer_ids = [*order.get(upper)?, *order.get(lower)?];
+            let (_, length_nm, noise_nm, net_lengths_nm) = evaluate_runs(&pieces, &runs);
+            let stretches = runs.stretches.map(|list| {
+                list.into_iter()
+                    .filter_map(|(piece_idx, span)| {
+                        let piece = pieces.get(piece_idx)?;
+                        let &(track_id, arc_id) = sources.get(piece_idx)?;
+                        Some(TrackStretch { item: piece.item, track_id, arc_id, layer: *order.get(piece.layer)?, span })
+                    })
+                    .collect()
+            });
+            Some(LimitEvaluation {
+                limit: *info,
+                layer_ids,
+                length_nm,
+                noise_nm,
+                net_lengths_nm,
+                gap_nm: runs.gap.unwrap_or_default(),
+                violated: length_nm > limit.length + noise_nm,
+                stretches,
+            })
+        })
+        .collect();
+    PairAnalysis { is_differential_pair, unavailable_limits, applicable_limits, evaluations }
+}
+
+/// Violated parallel-run lengths involving `net` against every net other than `exclude_other`,
+/// keyed by `(limit_index, other_net, upper_layer_id, lower_layer_id)`. Used so spacing one
+/// net away from `exclude_other` does not introduce or worsen a parallel-run violation with a
+/// third net.
+pub(in crate::board) fn net_violations_excluding(
+    view: BoardView<'_>,
+    geometry: &BoardGeometry,
+    context: Option<&crate::board::class_rules::Context>,
+    rules: &[ParallelRun],
+    net: usize,
+    exclude_other: usize,
+) -> BTreeMap<(usize, usize, Uuid, Uuid), f64> {
+    let check = ParallelCheck::new(view, geometry, context, rules);
+    if check.limits.is_empty() || check.pieces.is_empty() {
+        return BTreeMap::new();
+    }
+    let order = view.setup().map(crate::board::padstack::copper_order).unwrap_or_default();
+    let mut runs_map: BTreeMap<Key, Runs> = BTreeMap::new();
+    let [same, neighboring] = check.reach;
+    for (a, &first) in check.pieces.iter().enumerate() {
+        if first.net != net {
+            continue;
+        }
+        let beside = [first.layer.checked_sub(1), first.layer.checked_add(1)].into_iter().flatten().map(|layer| (layer, neighboring));
+        let near = std::iter::once((first.layer, same))
+            .chain(beside)
+            .filter_map(|(layer, reach)| Some((check.layers.get(layer)?, reach?)))
+            .flat_map(|((own, tree), reach)| tree.candidates(first.bounds(), reach).into_iter().map(|index| own[index]));
+        for b in near {
+            let second = check.pieces[b];
+            if second.net == net || second.net == exclude_other || check.pairs.contains(&(first.net, second.net)) {
+                continue;
+            }
+            let layers = if first.layer == second.layer { ParallelLayers::Same } else { ParallelLayers::Neighboring };
+            for (index, limit) in check.limits.iter().enumerate() {
+                if limit.layers != layers || !limit_covers(&check.classes, limit, [first.net, second.net]) {
+                    continue;
+                }
+                let sides = [(a, first.faces(&second, limit.gap)), (b, second.faces(&first, limit.gap))];
+                for (side, (piece, facing)) in sides.into_iter().enumerate() {
+                    let Some((stretches, gap)) = facing else { continue };
+                    let key = (index, second.net, first.layer.min(second.layer), first.layer.max(second.layer));
+                    let runs = runs_map.entry(key).or_default();
+                    runs.stretches[side].extend(stretches.into_iter().map(|stretch| (piece, stretch)));
+                    runs.gap = Some(runs.gap.map_or(gap, |known| known.min(gap)));
+                }
+            }
+        }
+    }
+    let mut violated = BTreeMap::new();
+    for ((index, other, upper, lower), runs) in runs_map {
+        let Some(limit) = check.limits.get(index) else { continue };
+        let (Some(&upper_id), Some(&lower_id)) = (order.get(upper), order.get(lower)) else { continue };
+        let (_, length, noise, _) = evaluate_runs(&check.pieces, &runs);
+        if length > limit.length + noise {
+            violated.insert((index, other, upper_id, lower_id), length);
+        }
+    }
+    violated
 }
 
 /// Both orders of every two memberships that the nets of one differential pair have on this
