@@ -11,20 +11,27 @@ use pcbcraft_engine::{
 use pcbcraft_geometry::substrate::BoardMesh;
 use solidcore_record::Vec3;
 use solidcraft_viewport::vec::{Bounds, Vec3Ops};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 /// Cap expanded geometry across the board, including repeated placements.
 const MAX_TRIANGLES: usize = 1_000_000;
 
 type Triangle = ([Vec3; 3], Option<[u8; 4]>);
 
+#[derive(Clone)]
 struct Group {
     record: Arc<ModelRecord>,
     local: Arc<Vec<Triangle>>,
+    /// The box around `local`, in the model's own frame, for culling picks and framing parts.
+    local_bounds: Bounds,
     placements: Vec<ModelPlacement>,
 }
 
-#[derive(Default)]
+/// Progressive snapshots share each group's model and triangles through `Arc`.
+#[derive(Clone, Default)]
 pub(super) struct Bodies {
     groups: BTreeMap<ModelGroupKey, Group>,
     center: Option<Vec3>,
@@ -136,7 +143,11 @@ impl Bodies {
                 if kept > 0 {
                     remaining -= kept * local.len();
                     let placements = model.placements[..kept].to_vec();
-                    result.groups.insert(model.group_key(), Group { record: Arc::clone(&model.record), local, placements });
+                    let local_bounds = local.iter().flat_map(|(points, _)| points).fold(Bounds::EMPTY, |mut bounds, &point| {
+                        bounds.add(point);
+                        bounds
+                    });
+                    result.groups.insert(model.group_key(), Group { record: Arc::clone(&model.record), local, local_bounds, placements });
                 }
             }
         });
@@ -179,6 +190,68 @@ impl Bodies {
             }
         }
     }
+
+    /// The footprints that show at least one body.
+    pub(super) fn footprints(&self) -> BTreeSet<u64> {
+        self.groups
+            .values()
+            .filter(|group| !group.local_bounds.is_empty())
+            .flat_map(|group| group.placements.iter().map(|placement| placement.footprint))
+            .collect()
+    }
+
+    /// The scene-space box around a footprint's bodies: the box of each body's own corners as
+    /// placed, which holds every triangle drawn for it. Empty when the footprint shows no body.
+    pub(super) fn footprint_bounds(&self, footprint: u64) -> Bounds {
+        let mut bounds = Bounds::EMPTY;
+        let Some(center) = self.center else { return bounds };
+        for group in self.groups.values().filter(|group| !group.local_bounds.is_empty()) {
+            for &placement in group.placements.iter().filter(|placement| placement.footprint == footprint) {
+                let transform = pose(placement, self.thickness, center);
+                for corner in corners(&group.local_bounds) {
+                    bounds.add(transform(corner));
+                }
+            }
+        }
+        bounds
+    }
+
+    /// The footprint whose body the ray from `origin` along the unit `direction` meets first, and
+    /// how far along the ray. Both faces of a triangle count, since some models are open shells.
+    /// A placement whose box the ray misses, or meets beyond a nearer hit, is not tested further.
+    pub(super) fn pick(&self, origin: Vec3, direction: Vec3) -> Option<(u64, f64)> {
+        let center = self.center?;
+        let mut best: Option<(u64, f64)> = None;
+        for group in self.groups.values().filter(|group| !group.local_bounds.is_empty()) {
+            for &placement in &group.placements {
+                let transform = pose(placement, self.thickness, center);
+                let mut placed = Bounds::EMPTY;
+                for corner in corners(&group.local_bounds) {
+                    placed.add(transform(corner));
+                }
+                let Some((near, _)) = super::pick::ray_box(origin, direction, &placed) else { continue };
+                if best.is_some_and(|(_, distance)| near > distance) {
+                    continue;
+                }
+                for (triangle, _) in group.local.iter() {
+                    if let Some(distance) = super::pick::ray_triangle(origin, direction, triangle.map(&transform))
+                        && best.is_none_or(|(_, nearest)| distance < nearest)
+                    {
+                        best = Some((placement.footprint, distance));
+                    }
+                }
+            }
+        }
+        best
+    }
+}
+
+/// The eight corners of a non-empty box.
+pub(super) fn corners(bounds: &Bounds) -> [Vec3; 8] {
+    let Bounds { min, max } = *bounds;
+    std::array::from_fn(|i| {
+        Vec3::new(if i & 1 == 0 { min.x } else { max.x }, if i & 2 == 0 { min.y } else { max.y }, if i & 4 == 0 { min.z } else { max.z })
+    })
 }
 
 /// The reader has applied the source frame. Apply T · Rz · side · alignment

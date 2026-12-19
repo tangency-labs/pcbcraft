@@ -1,4 +1,4 @@
-use super::{components::Bodies, gpu, raytrace};
+use super::{components::Bodies, gpu, pick, raytrace};
 use crate::{Dialog, PcbApp, ViewId, editor_layout::HostId, editor_windows};
 use eframe::egui_wgpu::RenderState;
 use egui::{Context, Rect, Ui, emath::GuiRounding};
@@ -10,7 +10,10 @@ use pcbcraft_chrome::{
 };
 use pcbcraft_engine::{
     Project, Session,
-    board::{fill::Fill, view::BoardTarget},
+    board::{
+        fill::Fill,
+        view::{BoardTarget, BoardView},
+    },
 };
 use solidcraft_viewport::{Camera, StandardView, vec::Bounds};
 use solidcraft_viewport_gpu::view::{GpuScene, SceneSlot};
@@ -90,6 +93,8 @@ impl Progress {
 struct Mesh {
     bodies: Option<Arc<Bodies>>,
     bounds: Bounds,
+    /// The substrate's box before centring, whose centre is the scene origin.
+    stock: Bounds,
     thickness: Thickness,
     scene: GpuScene,
 }
@@ -110,6 +115,10 @@ pub(crate) struct State {
     request: Option<Request>,
     displayed: Option<Request>,
     mesh: Option<(Bounds, Thickness, SceneSlot)>,
+    /// The displayed substrate's box before centring, for picking and highlighting parts.
+    stock: Bounds,
+    /// Selected parts' box to frame on the next paint, clear of the cards and the bar.
+    frame: Option<Bounds>,
     empty: bool,
     error: Option<String>,
     pipeline: Option<gpu::Pipeline>,
@@ -204,6 +213,9 @@ impl State {
             self.request = None;
             self.displayed = None;
             self.mesh = None;
+            self.bodies = None;
+            self.stock = Bounds::EMPTY;
+            self.frame = None;
             self.partial_fit = None;
             self.error = None;
             if previous.is_some() {
@@ -310,7 +322,55 @@ impl State {
     /// Fit the displayed board on the next paint with the pane's current aspect ratio.
     pub(crate) fn fit(&mut self) {
         self.fit = true;
+        self.frame = None;
         self.trace.clear_frames();
+    }
+
+    /// The displayed substrate's box in the scene frame, once a board is displayed.
+    fn substrate(&self) -> Option<Bounds> {
+        let center = self.stock.center();
+        (self.mesh.is_some() && !self.stock.is_empty()).then(|| Bounds { min: self.stock.min - center, max: self.stock.max - center })
+    }
+
+    /// The footprint whose displayed part is under `pointer` on `canvas`, seen through this
+    /// pane's camera. The substrate hides what is behind it unless it is hidden itself.
+    fn pick_at(&self, board: BoardView<'_>, canvas: Rect, pointer: egui::Pos2) -> Option<u64> {
+        let substrate = self.substrate()?;
+        let (origin, direction) = self.camera.ray(
+            f64::from(pointer.x - canvas.left()),
+            f64::from(pointer.y - canvas.top()),
+            f64::from(canvas.width()),
+            f64::from(canvas.height()),
+        );
+        let bodied = self.bodies.as_deref().map(Bodies::footprints).unwrap_or_default();
+        let unbodied: BTreeSet<String> =
+            board.footprint_ids().filter(|id| pick::footprint_number(id).is_some_and(|footprint| !bodied.contains(&footprint))).collect();
+        let pads = pick::pad_faces(board, &self.stock, &unbodied);
+        pick::pick(origin, direction, self.bodies.as_deref(), &pads, self.visibility.substrate.then_some(&substrate))
+    }
+
+    /// The box around each of `footprints` as displayed: its bodies, or its lands without one.
+    /// Avoids board geometry resolution when every highlighted footprint already has a body, and
+    /// resolves only unbodied highlighted footprints otherwise.
+    fn selection_boxes(&self, board: BoardView<'_>, footprints: &BTreeSet<u64>) -> Vec<Bounds> {
+        if footprints.is_empty() || self.substrate().is_none() {
+            return Vec::new();
+        }
+        let mut missing = BTreeSet::new();
+        let mut boxes = Vec::with_capacity(footprints.len());
+        for &footprint in footprints {
+            let bounds = self.bodies.as_deref().map_or(Bounds::EMPTY, |bodies| bodies.footprint_bounds(footprint));
+            if !bounds.is_empty() {
+                boxes.push(bounds);
+            } else {
+                missing.insert(pick::footprint_id(footprint));
+            }
+        }
+        if missing.is_empty() {
+            return boxes;
+        }
+        let pads = pick::pad_faces(board, &self.stock, &missing);
+        pick::footprint_boxes(self.bodies.as_deref(), &pads, footprints)
     }
 
     /// Describe this read-only presentation to live clients.
@@ -464,6 +524,7 @@ fn build_progressive(
     let cache = cache.as_mut().ok_or("Board geometry is unavailable.")?;
     let (bounds, scene) = cache.scene(board, request, input.fill.as_deref(), &input.colors)?;
     let thickness = cache.thickness;
+    let stock = cache.stock_bounds();
     let mut last: Option<Instant> = None;
     let bodies = request.visibility.components.then(|| {
         cache.components(project, &input.catalog, input.bodies.as_deref(), |partial| {
@@ -471,17 +532,15 @@ fn build_progressive(
             if last.is_some_and(|time| time.elapsed() < Duration::from_millis(150)) {
                 return;
             }
-            send(pack_scene(bounds, thickness, scene.clone(), Some(partial)));
+            send(pack_scene(bounds, stock, thickness, scene.clone(), Some(Arc::new(partial.clone()))));
             last = Some(Instant::now());
         })
     });
-    let mut mesh = pack_scene(bounds, thickness, scene, bodies.as_deref());
-    mesh.bodies = bodies;
-    Ok(mesh)
+    Ok(pack_scene(bounds, stock, thickness, scene, bodies))
 }
 
 /// Append component geometry in the same order for intermediate and complete frames.
-fn pack_scene(mut bounds: Bounds, thickness: Thickness, mut scene: GpuScene, bodies: Option<&Bodies>) -> Mesh {
+fn pack_scene(mut bounds: Bounds, stock: Bounds, thickness: Thickness, mut scene: GpuScene, bodies: Option<Arc<Bodies>>) -> Mesh {
     if let Some(bodies) = &bodies {
         let slot = solidcraft_viewport_gpu::view::PaletteIndex(super::scene::Material::Component as u32);
         bodies.visit(|points, normal, color| {
@@ -492,13 +551,67 @@ fn pack_scene(mut bounds: Bounds, thickness: Thickness, mut scene: GpuScene, bod
             }
         });
     }
-    Mesh { bodies: None, bounds, thickness, scene }
+    Mesh { bodies, bounds, stock, thickness, scene }
 }
 
 impl PcbApp {
     pub(crate) fn inspect_render_state(&self, state: &State) -> serde_json::Value {
         let progress = state.request.filter(|_| state.trace.pending).and_then(|request| self.render_worker.raytrace.progress(request));
         state.inspect(progress)
+    }
+
+    /// Describe 3D pane `id`, including the footprints whose parts it highlights.
+    pub(crate) fn inspect_render(&self, id: ViewId, state: &State) -> serde_json::Value {
+        let mut inspection = self.inspect_render_state(state);
+        inspection["selected_footprints"] = serde_json::json!(self.views.render_highlight(id, &self.session));
+        inspection
+    }
+
+    /// Select in PCB Layout the part under `pointer` on 3D pane `id`'s `canvas`, as a click there
+    /// does: the part alone, or with Shift, Ctrl or Command added to the parts the pane highlights
+    /// (Ctrl or Command on a highlighted part removes it). A plain click over empty space clears
+    /// the selection. Selection is view state only and makes no undo step.
+    pub(crate) fn click_render(
+        &mut self,
+        ctx: &Context,
+        id: ViewId,
+        canvas: Rect,
+        pointer: egui::Pos2,
+        modifiers: egui::Modifiers,
+    ) -> Result<(), String> {
+        let snapshot = self.session.snapshot();
+        let state = self.views.view(id).and_then(|view| view.render.as_ref()).ok_or("Choose a 3D render pane.")?;
+        let board = snapshot.as_deref().zip(state.target).and_then(|(project, target)| project.board_view(target));
+        let hit = board.and_then(|board| state.pick_at(board, canvas, pointer));
+        let current = self.views.render_highlight(id, &self.session);
+        let Some(selection) = pick::clicked_selection(&current, hit, modifiers).filter(|selection| hit.is_some() || *selection != current) else {
+            return Ok(());
+        };
+        self.views.select_from_render(id, selection, &self.session, self.preferences.selection_follow)?;
+        self.repaint_editors(ctx);
+        Ok(())
+    }
+
+    /// Frame the parts 3D pane `id` highlights on its next paint, clear of the cards and the
+    /// navigation bar. The camera is view state only; the project and its history are unchanged.
+    pub(crate) fn zoom_render_to_selection(&mut self, ctx: &Context, id: ViewId) -> Result<(), String> {
+        let highlight: BTreeSet<u64> = self.views.render_highlight(id, &self.session).iter().filter_map(|id| pick::footprint_number(id)).collect();
+        if highlight.is_empty() {
+            return Err("Select something in this view first".into());
+        }
+        let snapshot = self.session.snapshot();
+        let state = self.views.view_mut(id).and_then(|view| view.render.as_mut()).ok_or("The addressed view closed")?;
+        let board = snapshot.as_deref().zip(state.target).and_then(|(project, target)| project.board_view(target));
+        let frame = pick::union(&board.map_or_else(Vec::new, |board| state.selection_boxes(board, &highlight)));
+        if frame.is_empty() {
+            return Err("The 3D view has not shown the selected parts yet".into());
+        }
+        state.fit = false;
+        state.partial_fit = None;
+        state.frame = Some(frame);
+        state.trace.clear_frames();
+        self.repaint_editors(ctx);
+        Ok(())
     }
 
     pub(crate) fn set_render_presentation(&mut self, ctx: &Context, view: ViewId, command: &str, params: &serde_json::Value) -> Result<(), String> {
@@ -610,9 +723,11 @@ impl PcbApp {
                     if complete {
                         // Refit the final bounds only if the user kept the automatic framing.
                         state.fit |= state.partial_fit.take() == Some(state.camera);
-                        state.bodies = mesh.bodies;
                     }
+                    // Picking and selection must follow the triangles on screen, even during import.
+                    state.bodies = mesh.bodies;
                     state.empty = mesh.scene.tris.is_empty();
+                    state.stock = mesh.stock;
                     state.mesh = Some((mesh.bounds, mesh.thickness, Arc::new(Mutex::new(Some(mesh.scene)))));
                     state.error = None;
                     if let Some(pipeline) = pipeline {
@@ -807,6 +922,10 @@ impl PcbApp {
         let focused = self.views.active.id() == id;
         let (name, blocked) = (self.canvas_name(id, "3D canvas"), self.navigation_blocked());
         let mut bar_rect = Rect::NOTHING;
+        // The parts PCB Layout or the schematic selects on this board, and what the pointer asks
+        // of them; acted on once the pane's state is released.
+        let highlight: BTreeSet<u64> = self.views.render_highlight(id, &self.session).iter().filter_map(|id| pick::footprint_number(id)).collect();
+        let (mut clicked, mut frame_selection) = (None, false);
         let Some(state) = self.views.view_mut(id).and_then(|view| view.render.as_mut()) else { return };
         let snapshot = self.session.snapshot();
         if let Some(project) = snapshot.as_deref()
@@ -914,7 +1033,8 @@ impl PcbApp {
         });
         let input = snapshot.as_ref().map(|project| SceneInput {
             catalog: self.session.model_catalog(),
-            bodies: state.bodies.clone(),
+            // Partial snapshots are for interaction only, not for reuse or ray tracing.
+            bodies: state.displayed.and(state.bodies.clone()),
             project: Arc::clone(project),
             fill: completed_fill.map(|(_, fill)| fill),
             colors: Arc::clone(&state.colors),
@@ -948,16 +1068,19 @@ impl PcbApp {
             pcbcraft_chrome::canvas_scheme::classic().background.lerp_to_gamma(tokens.backdrop, 0.6),
         );
         // The bar sits clear of the cards, the compass and what the window floats over the pane;
-        // the view has no selection to frame. Fit and the notices keep above it.
-        let cards = [browser, layers_panel, filters_panel, navigator].into_iter().chain(covered.iter().copied()).collect::<Vec<_>>();
-        let bar = canvas_navigation::layout(workspace::catalog::uncovered(canvas, &cards), false);
+        // Zoom to Selection frames the parts the pane highlights. Fit and the notices keep above it.
+        let mut cards = [browser, layers_panel, filters_panel, navigator].into_iter().chain(covered.iter().copied()).collect::<Vec<_>>();
+        let bar = canvas_navigation::layout(workspace::catalog::uncovered(canvas, &cards), true);
+        cards.push(bar.rect);
         let clear = workspace::catalog::uncovered(canvas, &[bar.rect]);
         if let Some((bounds, thickness, scene)) = state.mesh.as_ref()
             && let Some(pipeline) = state.pipeline.as_ref()
         {
             let nominal_thickness = *thickness == Thickness::NominalFallback;
+            let scene_bounds = *bounds;
             let notices = if bar.rect.is_positive() { Rect::from_min_max(canvas.min, egui::pos2(canvas.right(), bar.rect.top())) } else { canvas };
-            let dragging = navigate(ui, canvas, [browser, layers_panel, filters_panel, navigator], &mut state.camera);
+            let Gesture { dragging, click } = navigate(ui, canvas, &cards, &mut state.camera);
+            clicked = click;
             let compass_held = ui.is_enabled()
                 && ui.input(|input| input.pointer.primary_down() && input.pointer.press_origin().is_some_and(|origin| navigator.contains(origin)));
             let navigating = dragging || compass_held;
@@ -967,6 +1090,9 @@ impl PcbApp {
             if std::mem::take(&mut state.fit) {
                 fit_clear(&mut state.camera, bounds, canvas, clear);
                 state.partial_fit = (state.displayed.is_none() && updating).then_some(state.camera);
+            } else if let Some(frame) = state.frame.take() {
+                fit_clear(&mut state.camera, &frame, canvas, clear);
+                state.partial_fit = None;
             }
             let pose = raytrace::Pose::for_viewport(state.camera, pixels);
             if !navigating
@@ -976,6 +1102,12 @@ impl PcbApp {
                 painter.image(texture.id(), image_rect, Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
             } else {
                 gpu::paint(ui, canvas, &state.camera, bounds, state.key, scene, pipeline);
+            }
+            if let Some(board) = board {
+                let boxes = state.selection_boxes(board, &highlight);
+                for outline in selection_outlines(canvas, &state.camera, &scene_bounds, &boxes) {
+                    painter.add(egui::Shape::convex_polygon(outline, tokens.accent.gamma_multiply(0.2), egui::Stroke::new(1.5, tokens.accent)));
+                }
             }
             // Keep the same compass and input in both rendering modes.
             let (right, up, back) = state.camera.basis();
@@ -999,8 +1131,10 @@ impl PcbApp {
                 ui.ctx().request_repaint();
             }
             bar_rect = bar.rect;
-            if let Some(command) = crate::editor_workspace::pane_navigation(ui, blocked, id, &bar, &name, false, false) {
-                if navigate_bar(&mut state.camera, command) {
+            if let Some(command) = crate::editor_workspace::pane_navigation(ui, blocked, id, &bar, &name, !highlight.is_empty(), false) {
+                if command == canvas_navigation::Command::ZoomToSelection {
+                    frame_selection = true;
+                } else if navigate_bar(&mut state.camera, command) {
                     state.fit();
                 }
                 ui.ctx().request_repaint();
@@ -1079,6 +1213,14 @@ impl PcbApp {
         }
         if let Some(layer) = color_layer {
             self.begin_layer_color(id, layer.to_string());
+        }
+        if let Some((pointer, modifiers)) = clicked
+            && let Err(error) = self.click_render(ui.ctx(), id, canvas, pointer, modifiers)
+        {
+            self.message = Some(error);
+        }
+        if frame_selection && let Err(error) = self.zoom_to_selection(ui.ctx(), id) {
+            self.message = Some(error);
         }
         self.note_navigation_bar(bar_rect);
     }
@@ -1204,8 +1346,27 @@ fn fit_clear(camera: &mut Camera, bounds: &Bounds, canvas: Rect, clear: Rect) {
     }
 }
 
+/// The screen outlines of `boxes` in the scene frame, seen through `camera` on `canvas`. A box
+/// with a corner behind the camera is left out; `scene` sizes the depth range only.
+fn selection_outlines(canvas: Rect, camera: &Camera, scene: &Bounds, boxes: &[Bounds]) -> Vec<Vec<egui::Pos2>> {
+    let (w, h) = (f64::from(canvas.width()), f64::from(canvas.height()));
+    let radius = scene.diagonal().max(1.0);
+    boxes
+        .iter()
+        .filter_map(|bounds| {
+            let points = super::components::corners(bounds)
+                .into_iter()
+                .map(|corner| camera.to_screen(corner, w, h, radius).map(|(x, y, _)| canvas.min + egui::vec2(x as f32, y as f32)))
+                .collect::<Option<Vec<_>>>()?;
+            let outline = pick::hull(points);
+            (!outline.is_empty()).then_some(outline)
+        })
+        .collect()
+}
+
 /// Step the orbit camera's distance by the editors' zoom step for a navigation bar command;
 /// true when the command asks for Fit, which needs the displayed bounds and the pane's aspect.
+/// Zoom to Selection is the pane's own: it frames the highlighted parts.
 fn navigate_bar(camera: &mut Camera, command: canvas_navigation::Command) -> bool {
     let step = f64::from(crate::canvas_camera::ZOOM_STEP);
     match command {
@@ -1217,12 +1378,22 @@ fn navigate_bar(camera: &mut Camera, command: canvas_navigation::Command) -> boo
     false
 }
 
-/// Read pointer motion from this canvas only. Left drag orbits, middle drag pans.
-fn navigate(ui: &Ui, canvas: Rect, controls: [Rect; 4], camera: &mut Camera) -> bool {
+/// What the pointer did on the canvas in one frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Gesture {
+    /// A canvas drag is under way, so the view is moving.
+    dragging: bool,
+    /// Where a primary click landed clear of the controls, with the modifiers held.
+    click: Option<(egui::Pos2, egui::Modifiers)>,
+}
+
+/// Read pointer motion from this canvas only. Left drag orbits, middle drag pans, and a left
+/// click that does not move past the drag threshold is reported for picking.
+fn navigate(ui: &Ui, canvas: Rect, controls: &[Rect], camera: &mut Camera) -> Gesture {
     if !ui.is_enabled() {
-        return false;
+        return Gesture::default();
     }
-    let response = ui.interact(canvas, ui.scope_id().with("orbit_board"), egui::Sense::drag());
+    let response = ui.interact(canvas, ui.scope_id().with("orbit_board"), egui::Sense::click_and_drag());
     let (origin, hovered, scroll, button_held) = ui.input(|input| {
         (
             input.pointer.press_origin(),
@@ -1244,7 +1415,15 @@ fn navigate(ui: &Ui, canvas: Rect, controls: [Rect; 4], camera: &mut Camera) -> 
     if response.contains_pointer() && hovered.is_some_and(|point| !over_controls(point)) && scroll != 0.0 {
         camera.zoom_at((-f64::from(scroll) * 0.003).exp(), None);
     }
-    button_held && response.is_pointer_button_down_on() && canvas_gesture
+    // egui clears press_origin on release. The response owns the click; exclude overlays
+    // at its interaction position rather than requiring a button still held down.
+    let click = response
+        .clicked_by(egui::PointerButton::Primary)
+        .then(|| response.interact_pointer_pos())
+        .flatten()
+        .filter(|&point| !over_controls(point))
+        .map(|point| (point, ui.input(|input| input.modifiers)));
+    Gesture { dragging: button_held && response.is_pointer_button_down_on() && canvas_gesture, click }
 }
 
 /// Look from the opposite side without changing the pivot, magnification or screen up.
@@ -1417,11 +1596,13 @@ mod tests {
         for (id, params) in [
             ("view.center", json!({"view":view,"at":{"x_nm":0,"y_nm":0}})),
             ("view.zoom", json!({"view":view,"zoom_percent":200})),
-            ("view.zoom_to_selection", json!({"view":view})),
             ("view.set_render_orientation", json!({"view":schematic.0,"orientation":"top"})),
         ] {
             assert!(run(app, id, params).is_err(), "{id} should refuse the addressed workspace");
         }
+        // The pane frames its highlighted parts; with nothing selected it refuses like a canvas.
+        assert_eq!(run(app, "view.zoom_to_selection", json!({"view":view})), Err("Select something in this view first".to_owned()));
+        assert!(app.views.view(render).unwrap().render.as_ref().unwrap().frame.is_none());
         assert_eq!(app.views.view(render).unwrap().render.as_ref().unwrap().camera, camera);
         for card in ["browser", "layers", "visibility_filters"] {
             run(app, "view.set_render_card", json!({"view":view,"card":card,"collapsed":true})).unwrap();
@@ -1477,6 +1658,152 @@ mod tests {
 
         assert_eq!(app.views.view(schematic).unwrap().camera.saved_state(), other_camera);
         assert_eq!(app.session.inspect(), project_before);
+    }
+
+    /// Clicking a part in the 3D view selects its footprint in PCB Layout as view state only; the
+    /// pane highlights and frames what PCB Layout or the schematic selects on its board, and
+    /// agents reach the same selection through `view.select_footprints` on the pane.
+    #[test]
+    fn render_clicks_select_footprints_in_pcb_layout() {
+        use crate::editor_view::Workspace;
+        let mut h = harness();
+        h.state_mut().start_new_project_in(Workspace::Board);
+        populated::populate(&mut h.state_mut().session);
+        let ctx = h.ctx.clone();
+        let layout = h.state().views.active.id();
+        h.state_mut().place_render(&ctx, Placement::Beside).unwrap();
+        let render = h.state().views.active.id();
+        assert_ne!(render, layout);
+        wait_for_preview(&mut h);
+        let [front, back] = populated::placements(&h.state().session);
+        let app = h.state_mut();
+        let (project_before, revision) = (app.session.inspect(), app.session.revision());
+        let canvas = Rect::from_min_size(egui::pos2(100., 50.), egui::vec2(800., 600.));
+        // Where the centre of a part's face toward the camera shows when looking from `view`.
+        let aim = |app: &mut PcbApp, footprint: u64, view: StandardView| {
+            let state = app.views.view_mut(render).unwrap().render.as_mut().unwrap();
+            let bounds = state.mesh.as_ref().unwrap().0;
+            state.camera.set_view(view);
+            fit_clear(&mut state.camera, &bounds, canvas, canvas);
+            let part = state.bodies.as_ref().unwrap().footprint_bounds(footprint);
+            let z = if state.camera.basis().2.z > 0. { part.max.z } else { part.min.z };
+            let (x, y, _) = state.camera.to_screen(Vec3::new(part.center().x, part.center().y, z), 800., 600., bounds.diagonal()).unwrap();
+            canvas.min + egui::vec2(x as f32, y as f32)
+        };
+        let ids = |numbers: &[u64]| numbers.iter().map(|&number| pick::footprint_id(number)).collect::<BTreeSet<_>>();
+        let selected = |app: &PcbApp| app.views.view(layout).unwrap().board.probe_footprints();
+
+        let top = aim(app, front, StandardView::Top);
+        let input_ctx = Context::default();
+        let mut pointer_frame = |events, controls: &[Rect]| {
+            let mut click = None;
+            let input = egui::RawInput { screen_rect: Some(canvas), events, ..Default::default() };
+            let mut output = input_ctx.run_ui(input, |ui| {
+                let state = app.views.view_mut(render).unwrap().render.as_mut().unwrap();
+                click = navigate(ui, canvas, controls, &mut state.camera).click;
+            });
+            output.textures_delta.clear();
+            click
+        };
+        let button =
+            |pressed| egui::Event::PointerButton { pos: top, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        // Register the canvas, then press and release on separate frames, first under a card.
+        let card = [Rect::from_center_size(top, egui::vec2(20., 20.))];
+        assert!(pointer_frame(vec![egui::Event::PointerMoved(top)], &card).is_none());
+        assert!(pointer_frame(vec![button(true)], &card).is_none());
+        assert!(pointer_frame(vec![button(false)], &card).is_none());
+        assert!(pointer_frame(vec![button(true)], &[]).is_none());
+        let (point, modifiers) = pointer_frame(vec![button(false)], &[]).expect("a canvas click on release");
+        app.click_render(&ctx, render, canvas, point, modifiers).unwrap();
+        assert_eq!(selected(app), ids(&[front]));
+        assert_eq!(app.views.render_highlight(render, &app.session), ids(&[front]));
+        let bottom = aim(app, back, StandardView::Bottom);
+        app.click_render(&ctx, render, canvas, bottom, egui::Modifiers::SHIFT).unwrap();
+        assert_eq!(selected(app), ids(&[front, back]), "Shift adds the part under the pointer");
+        app.click_render(&ctx, render, canvas, bottom, egui::Modifiers::COMMAND).unwrap();
+        assert_eq!(selected(app), ids(&[front]), "Command removes a selected part");
+        // From below the board hides the top part, so a plain click there selects nothing.
+        let hidden = aim(app, front, StandardView::Bottom);
+        app.click_render(&ctx, render, canvas, hidden, egui::Modifiers::NONE).unwrap();
+        assert!(selected(app).is_empty());
+        assert_eq!((app.session.inspect(), app.session.revision()), (project_before.clone(), revision), "selection is view state");
+
+        let run = |app: &mut PcbApp, id: &str, params: serde_json::Value| app.run_window_command(&ctx, id, &params);
+        run(app, "view.select_footprints", json!({"view":render.0,"footprints":[pick::footprint_id(back)]})).unwrap();
+        assert_eq!(selected(app), ids(&[back]));
+        let inspection = crate::window_commands::inspect_editor(app);
+        let inspected = &inspection["views"].as_array().unwrap().iter().find(|entry| entry["id"] == render.0).unwrap()["render"];
+        assert_eq!(inspected["selected_footprints"], json!([pick::footprint_id(back)]));
+        let unknown = json!(["footprint-999999"]);
+        assert_eq!(
+            run(app, "view.select_footprints", json!({"view":render.0,"footprints":unknown})),
+            run(app, "view.select_footprints", json!({"view":layout.0,"footprints":unknown})),
+            "the pane refuses as PCB Layout does"
+        );
+        let reference = run(app, "view.select_footprints", json!({"view":render.0,"footprints":[pick::footprint_id(back)],"element":"reference"}));
+        assert!(reference.unwrap_err().contains("needs a PCB view"));
+        assert_eq!(selected(app), ids(&[back]));
+
+        // Zoom to Selection frames the highlighted part's box on the pane's next paint, and a
+        // subsequent Fit or compass Home clears the pending selection frame (and vice versa).
+        let camera = app.views.view(render).unwrap().render.as_ref().unwrap().camera;
+        run(app, "view.zoom_to_selection", json!({"view":render.0})).unwrap();
+        let state = app.views.view(render).unwrap().render.as_ref().unwrap();
+        assert_eq!(state.frame, Some(state.bodies.as_ref().unwrap().footprint_bounds(back)));
+        assert!(!state.fit);
+        assert_eq!(state.camera, camera);
+        run(app, "view.fit", json!({"view":render.0})).unwrap();
+        let state = app.views.view(render).unwrap().render.as_ref().unwrap();
+        assert!(state.fit, "view.fit must request a board fit");
+        assert!(state.frame.is_none(), "view.fit must clear a pending Zoom to Selection frame");
+        run(app, "view.zoom_to_selection", json!({"view":render.0})).unwrap();
+        let state = app.views.view(render).unwrap().render.as_ref().unwrap();
+        assert_eq!(state.frame, Some(state.bodies.as_ref().unwrap().footprint_bounds(back)));
+        assert!(!state.fit, "view.zoom_to_selection must clear a pending board fit");
+        assert!(state.partial_fit.is_none());
+        // Direct State::fit (used by compass Home, nav bar Fit and F key) also clears state.frame.
+        app.views.view_mut(render).unwrap().render.as_mut().unwrap().fit();
+        let state = app.views.view(render).unwrap().render.as_ref().unwrap();
+        assert!(state.fit);
+        assert!(state.frame.is_none());
+
+        // The highlight keeps its part through a move and its undo.
+        let moved = json!({"footprint":pick::footprint_id(back),"x_nm":0,"y_nm":20000000,"rotation":0,"side":"back","expected_revision":app.session.revision()});
+        app.session.apply("pcb.set_footprint_transform", &moved).unwrap();
+        assert_eq!(app.views.render_highlight(render, &app.session), ids(&[back]));
+        app.session.execute("edit.undo", &serde_json::Value::Null).unwrap();
+        assert_eq!(app.views.render_highlight(render, &app.session), ids(&[back]));
+        assert_eq!(app.session.inspect()["project"], project_before["project"]);
+
+        // A schematic selection highlights its parts on the pane's board; clicking a highlighted
+        // part in 3D still selects it in PCB Layout, and with no PCB Layout of that board open
+        // a click on any part explains how to select from 3D.
+        let symbol = app.session.inspect()["project"]["schematic"]["symbols"][0]["id"].clone();
+        let schematic = app.views.open_beside(layout).unwrap();
+        app.views.bind(schematic);
+        app.views.active.switch(Workspace::Schematic, &app.session);
+        app.views.bind(render);
+        run(app, "view.select", json!({"view":schematic.0,"items":{"symbols":[symbol.clone()],"wires":[]}})).unwrap();
+        assert_eq!(app.views.render_highlight(render, &app.session), ids(&[front]));
+        assert_eq!(selected(app), ids(&[back]), "schematic cross-probe does not change PCB selection");
+        let top = aim(app, front, StandardView::Top);
+        app.click_render(&ctx, render, canvas, top, egui::Modifiers::NONE).unwrap();
+        assert_eq!(selected(app), ids(&[front]), "clicking a schematic-highlighted part selects it in PCB Layout");
+        app.views.bind(layout);
+        app.views.active.switch(Workspace::Schematic, &app.session);
+        app.views.bind(render);
+        run(app, "view.select", json!({"view":layout.0,"items":{"symbols":[symbol],"wires":[]}})).unwrap();
+        assert_eq!(app.views.render_highlight(render, &app.session), ids(&[front]));
+        let top = aim(app, front, StandardView::Top);
+        assert_eq!(
+            app.click_render(&ctx, render, canvas, top, egui::Modifiers::NONE),
+            Err("Open PCB Layout for this board to select its parts from 3D.".to_owned())
+        );
+        let bottom = aim(app, back, StandardView::Bottom);
+        assert_eq!(
+            app.click_render(&ctx, render, canvas, bottom, egui::Modifiers::NONE),
+            Err("Open PCB Layout for this board to select its parts from 3D.".to_owned())
+        );
     }
 
     #[test]
@@ -1631,7 +1958,12 @@ mod tests {
         let (frames, partial) = mpsc::sync_channel(1);
         app.render_worker.pending =
             Some(PreviewJob { request, receiver, partial, progress: Progress::new(&ctx, app.views.host, "Loading 3D components…") });
-        let frame = || (Mesh { bodies: None, bounds: Bounds::EMPTY, thickness: Thickness::NominalFallback, scene: GpuScene::default() }, None);
+        let frame = || {
+            (
+                Mesh { bodies: None, bounds: Bounds::EMPTY, stock: Bounds::EMPTY, thickness: Thickness::NominalFallback, scene: GpuScene::default() },
+                None,
+            )
+        };
         frames.send(frame()).unwrap();
         app.poll_render(&ctx);
         let state = app.views.active.render.as_ref().unwrap();

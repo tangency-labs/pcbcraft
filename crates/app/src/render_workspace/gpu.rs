@@ -87,6 +87,16 @@ impl PreviewCache {
         })
     }
 
+    /// The substrate's box in board/1 millimetres before centring. Its centre is the origin of
+    /// the scene frame, and its top and bottom are the board's front and back faces.
+    pub(super) fn stock_bounds(&self) -> Bounds {
+        let mut bounds = Bounds::EMPTY;
+        for &[x, y, z] in &self.stock.positions_nm {
+            bounds.add(Vec3::new(x as f64, y as f64, z as f64) * 1e-6);
+        }
+        bounds
+    }
+
     /// Reject cache entries after edits, project replacement, or a different board target.
     pub(super) fn matches(&self, project: &Arc<Project>, request: super::native::Request) -> bool {
         self.project.as_ptr() == Arc::as_ptr(project) && self.target == request.target && self.revision == request.revision
