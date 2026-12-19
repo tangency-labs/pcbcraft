@@ -1167,8 +1167,9 @@ fn opposite_fabrication_artwork_falls_back_to_courtyard_then_bounds_and_keeps_mo
 /// non-plated holes and mechanical slots, rotating and mirroring cleanly with the part.
 #[test]
 fn bounds_fallback_uses_effective_pad_overrides_with_holes_and_slots() {
-    use crate::board::definition::{AssemblyLabel, CURRENT_FORMAT, CircularNpth, MechanicalSlot};
+    use crate::board::definition::{AssemblyLabel, CURRENT_FORMAT, CircularNpth};
     use crate::board::padstack::SET_PAD_PROPERTIES;
+    use crate::board::slot::MechanicalSlot;
     let point = |x_nm, y_nm| Point { x_nm, y_nm };
 
     // Case 1: rotated front bounds-only 0402 whose right pad is widened from 0.6 mm to 1.2 mm.

@@ -2337,6 +2337,7 @@ fn opposite_fabrication_artwork_does_not_suppress_fallback_or_shift_body_centre(
 /// non-plated holes and mechanical slots.
 #[test]
 fn body_with_fabrication_layer_uses_effective_pads_with_holes_and_slots() {
+    use crate::board::slot::MechanicalSlot;
     let point = |x_nm, y_nm| Point { x_nm, y_nm };
     let mut definition = (*basic_components("resistor-0402").unwrap()).clone();
     definition.format = CURRENT_FORMAT.into();
