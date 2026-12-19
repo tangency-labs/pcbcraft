@@ -5037,11 +5037,41 @@ fn drill_census_keeps_an_unreadable_file_apart_from_missing_holes() {
     assert_eq!(session.revision(), revision);
 }
 
-/// Renumbering a tool changes neither the hit count nor the diameter; 99 is valid but 100 is not.
+/// The census reads every tool number the writer can emit: an export with more than 99 tools
+/// in one drill file (`T100` and up) is counted and matches, rather than failing read-back.
 #[test]
-fn drill_census_rejects_tool_numbers_above_xnc_limit_without_changing_hit_count() {
+fn drill_census_counts_exports_with_more_than_99_tools() {
+    use crate::board::definition::CircularNpth;
+    // 101 non-plated holes, each with its own 0.010 mm diameter step, so the writer emits T1..T101.
+    let holes: Vec<CircularNpth> = (0..101_i64)
+        .map(|index| CircularNpth {
+            center: Point { x_nm: 6_000_000 + (index % 11) * 3_000_000, y_nm: 6_000_000 + (index / 11) * 3_000_000 },
+            diameter_nm: 500_000 + index * 10_000,
+            machining: Vec::new(),
+            finished_hole: None,
+        })
+        .collect();
+    let s = drill_fixture(&holes);
+    let fabrication = view(&s).fabrication().unwrap();
+    let npth = file(&fabrication.files, "-NPTH.drl");
+    assert!(npth.contains("\nT100C1.490\n") && npth.contains("\nT101C1.500\n"), "{npth}");
+    let census = fabrication.drill_census.unwrap();
+    assert!(census.parse_errors.is_empty(), "{:?}", census.parse_errors);
+    assert!(census.matched);
+    assert!(census.mismatches.is_empty());
+    assert_eq!((census.board_non_plated_total, census.file_non_plated_total), (101, Some(101)));
+    let non_plated: Vec<_> = census.entries.iter().filter(|row| row.plating == DrillPlating::NonPlated).collect();
+    assert_eq!(non_plated.iter().map(|row| row.tool).collect::<Vec<_>>(), (1..=101).collect::<Vec<_>>());
+    assert!(non_plated.iter().all(|row| (row.board_count, row.file_count) == (1, Some(1))));
+    assert_eq!((non_plated[99].diameter_mm.as_str(), non_plated[100].diameter_mm.as_str()), ("1.490", "1.500"));
+}
+
+/// Renumbering a tool changes neither the hit count nor the diameter: any tool number from 1 up
+/// is read, and tool 0 is a parse error.
+#[test]
+fn drill_census_reads_any_positive_tool_number_without_changing_hit_count() {
     let s = drill_fixture(&[]);
-    let with_tool = |number: u32| {
+    let with_tool = |number: usize| {
         view(&s)
             .fabrication_with_drill_hook(|pth, _| {
                 assert!(pth.contains("\nT1C0.300\n"), "fixture must declare the targeted tool");
@@ -5052,14 +5082,16 @@ fn drill_census_rejects_tool_numbers_above_xnc_limit_without_changing_hit_count(
             .drill_census
             .unwrap()
     };
-    let valid = with_tool(99);
-    assert!(valid.parse_errors.is_empty());
-    assert!(!valid.matched, "the chart still calls for T1, not T99");
-    assert_eq!(valid.mismatches.iter().map(|row| row.tool).collect::<Vec<_>>(), [1, 99]);
-    assert_eq!((valid.board_plated_total, valid.file_plated_total), (3, Some(3)));
-    let invalid = with_tool(100);
+    for number in [99, 100, 1000] {
+        let valid = with_tool(number);
+        assert!(valid.parse_errors.is_empty(), "T{number}: {:?}", valid.parse_errors);
+        assert!(!valid.matched, "the chart still calls for T1, not T{number}");
+        assert_eq!(valid.mismatches.iter().map(|row| row.tool).collect::<Vec<_>>(), [1, number]);
+        assert_eq!((valid.board_plated_total, valid.file_plated_total), (3, Some(3)));
+    }
+    let invalid = with_tool(0);
     assert!(!invalid.matched);
-    assert_eq!(invalid.parse_errors, vec!["plated drill file: invalid tool declaration: T100C0.300"]);
+    assert_eq!(invalid.parse_errors, vec!["plated drill file: invalid tool declaration: T0C0.300"]);
     assert_eq!((invalid.board_plated_total, invalid.file_plated_total), (3, None));
     assert!(invalid.mismatches.is_empty());
 }

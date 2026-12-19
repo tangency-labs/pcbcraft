@@ -176,7 +176,9 @@ fn parse_drill_file_counts(text: &str, expected_plating: DrillPlating) -> Result
         DrillPlating::Plated => ("Plated", "PTH"),
         DrillPlating::NonPlated => ("NonPlated", "NPTH"),
     };
-    let mut tools: BTreeMap<u32, i64> = BTreeMap::new();
+    // Tool numbers are read as the writer numbers them (`T1`, `T2`, ... one per tool, with no
+    // upper limit), so an export with more than 99 tools is still counted.
+    let mut tools: BTreeMap<usize, i64> = BTreeMap::new();
     let mut counts = Counts::new();
     let (mut unit, mut header, mut drilling, mut current_tool, mut ended) = (false, true, false, None, false);
     let mut file_function_count: usize = 0;
@@ -216,9 +218,9 @@ fn parse_drill_file_counts(text: &str, expected_plating: DrillPlating) -> Result
                 _ => {
                     let (number, diameter) =
                         line.strip_prefix('T').and_then(|rest| rest.split_once('C')).ok_or_else(|| format!("not a header command: {line}"))?;
-                    let number: u32 = number.parse().map_err(|_| format!("tool number: {line}"))?;
+                    let number: usize = number.parse().map_err(|_| format!("tool number: {line}"))?;
                     let diameter_nm = parse_drill_diameter_nm(diameter).ok_or_else(|| format!("tool diameter: {line}"))?;
-                    if !unit || !(1..=99).contains(&number) || tools.insert(number, diameter_nm).is_some() {
+                    if !unit || number == 0 || tools.insert(number, diameter_nm).is_some() {
                         return Err(format!("invalid tool declaration: {line}"));
                     }
                 }
@@ -251,11 +253,11 @@ fn parse_drill_file_counts(text: &str, expected_plating: DrillPlating) -> Result
             "G05" => drilling = true,
             "M30" => ended = true,
             _ if line.starts_with('T') => {
-                let number: u32 = line.get(1..).unwrap_or_default().parse().map_err(|_| format!("tool selection: {line}"))?;
+                let number: usize = line.get(1..).unwrap_or_default().parse().map_err(|_| format!("tool selection: {line}"))?;
                 let Some(&diameter_nm) = tools.get(&number) else {
                     return Err(format!("selected an undefined tool: {line}"));
                 };
-                current_tool = Some((number as usize, diameter_nm));
+                current_tool = Some((number, diameter_nm));
             }
             _ => {
                 let (x, y) = line.strip_prefix('X').and_then(|rest| rest.split_once('Y')).ok_or_else(|| format!("not a body command: {line}"))?;

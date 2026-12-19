@@ -86,7 +86,8 @@ non-plated totals, ordered per-tool `entries`, any `mismatches`, and
 `parse_errors` if a drill file could not be read. An unreadable file is kept
 apart from one with missing holes: its file total and per-tool file counts are
 null and its tools are not listed as mismatches, while the other drill file is
-still compared. Read-back rejects coordinates
-in exponent notation and tool numbers outside 1–99, even if the hole counts
+still compared. Read-back reads every tool number the export writes, including
+`T100` and above when a file has more than 99 tools. It rejects coordinates
+in exponent notation and tool number 0, even if the hole counts
 would otherwise match. A census error is reported without changing the exported
 files.
