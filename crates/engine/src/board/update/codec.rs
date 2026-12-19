@@ -1,8 +1,8 @@
 //! Shared baseline codec for standalone files and embedded board history.
 
 use super::{
-    Baseline, DISPLAY_FORMAT, FORMAT, MAX_BASELINE_BYTES, MULTIPAD_FORMAT, NET_ORIGIN_FORMAT, NetState, Package, PartInstanceState, QUANTITY_FORMAT,
-    TerminalKey, strictly_sorted,
+    Baseline, DISPLAY_FORMAT, FORMAT, MAX_BASELINE_BYTES, MAX_BASELINE_NETS, MULTIPAD_FORMAT, NET_ORIGIN_FORMAT, NetState, Package,
+    PartInstanceState, QUANTITY_FORMAT, TerminalKey, strictly_sorted,
 };
 use crate::{MAX_OBJECT_ID, MAX_SYMBOLS, library::parts::Value, schematic::PinNumber};
 use std::{
@@ -59,7 +59,7 @@ impl BaselineValidation {
                     self.component = 0;
                     self.item = 0;
                     self.phase += 1;
-                    if self.phase == 3 && baseline.nets.len() > MAX_SYMBOLS * 64 {
+                    if self.phase == 3 && baseline.nets.len() > MAX_BASELINE_NETS {
                         return Err(noncanonical());
                     }
                 }
@@ -241,6 +241,8 @@ impl BaselineEncoding {
         let mut bytes = BaselineStream { dest, raw_bytes: &mut self.raw_bytes, embedded };
         let result = match self.phase {
             1 => {
+                #[cfg(test)]
+                super::BASELINE_ENCODE_CALLS.set(super::BASELINE_ENCODE_CALLS.get() + 1);
                 write!(
                     bytes,
                     "{{\n  \"format\": \"{}\",\n  \"project\": \"{}\",\n  \"board\": \"{}\",\n  \"source\": ",

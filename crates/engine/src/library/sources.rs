@@ -4,6 +4,7 @@ mod deletion;
 mod export;
 pub mod inventory;
 pub mod lifecycle;
+mod local_footprint;
 mod model_assets;
 pub use model_assets::ModelAssetError;
 mod read_symbol;
@@ -50,6 +51,7 @@ pub const AVAILABLE_REVISIONS: &str = "library.available_revisions";
 /// Review selected instances' updates that keep every connection, without editing the project.
 pub const PREVIEW_ADOPTION: &str = "library.preview_adoption";
 /// Advance selected instances' immutable pins in one revision-checked edit.
+pub const SAVE_PROJECT_ITEM: &str = "library.save_project_item";
 pub const APPLY_ADOPTION: &str = "library.apply_adoption";
 
 const ADOPTION_INSTANCES: Param =
@@ -59,6 +61,10 @@ const ADOPTION_INSTANCES: Param =
 pub const WHERE_USED: &str = "library.where_used";
 /// Read-only pad geometry and endpoint preview for one placed part instance.
 pub const PREVIEW_FOOTPRINT_REVISION: &str = "library.preview_footprint_revision";
+/// Validate a forked footprint variant for one part instance without editing the project.
+pub const PREVIEW_LOCAL_FOOTPRINT: &str = "library.preview_local_footprint";
+/// Apply a validated project-local footprint variant to one part instance in one undo step.
+pub const APPLY_LOCAL_FOOTPRINT: &str = "library.apply_local_footprint";
 /// Resolve a part's exact dependencies and validate its typed values and complete package maps.
 pub const RESOLVE_PART: &str = "library.resolve_part";
 /// Review package terminal-to-pad maps and inspect all pads and terminals in natural order.
@@ -116,7 +122,7 @@ const SOURCE: Param = Param {
     required: true,
     kind: ParamKind::LibrarySource,
 };
-pub(crate) const COMMANDS: [Command; 22] = [
+pub(crate) const COMMANDS: [Command; 25] = [
     Command {
         id: PREVIEW_PIN_REMAP,
         title: "Preview symbol pin remap",
@@ -289,6 +295,20 @@ pub(crate) const COMMANDS: [Command; 22] = [
         title: "Preview library adoption",
         summary: "Review drawing, name and default-value changes for selected instances; changed connections are refused. No project edit.",
         params: &[ADOPTION_INSTANCES, crate::EXPECTED_REVISION],
+    },
+    Command {
+        id: SAVE_PROJECT_ITEM,
+        title: "Save project library item",
+        summary: "Save a new item or revision to the imported project library without changing placed instances.",
+        params: &[
+            crate::EXPECTED_REVISION,
+            Param {
+                name: "draft",
+                summary: "Project UUID (owner), optional exact base key, kind and native body",
+                required: true,
+                kind: ParamKind::ProjectLibraryDraft,
+            },
+        ],
     },
     Command {
         id: APPLY_ADOPTION,
@@ -527,6 +547,31 @@ pub(crate) const COMMANDS: [Command; 22] = [
                 required: false,
                 kind: ParamKind::CheckSeverities,
             },
+        ],
+    },
+    Command {
+        id: PREVIEW_LOCAL_FOOTPRINT,
+        title: "Preview Project-only footprint variant",
+        summary: "Preview a Project-only footprint variant for one part. Validates a forked footprint draft without editing the project or any external library.",
+        params: &[
+            Param { name: "part_instance", summary: "Target part instance ID", required: true, kind: ParamKind::Text },
+            Param { name: "item", summary: "Captured native footprint authoring envelope", required: true, kind: ParamKind::AuthoringItem },
+            Param {
+                name: "expected_revision",
+                summary: "Optional project revision check before previewing",
+                required: false,
+                kind: ParamKind::Revision,
+            },
+        ],
+    },
+    Command {
+        id: APPLY_LOCAL_FOOTPRINT,
+        title: "Apply Project-only footprint variant",
+        summary: "Apply a Project-only footprint variant to one part. Pins a local footprint (and derived local part when applicable) in one undoable edit.",
+        params: &[
+            Param { name: "part_instance", summary: "Target part instance ID", required: true, kind: ParamKind::Text },
+            Param { name: "item", summary: "Captured native footprint authoring envelope", required: true, kind: ParamKind::AuthoringItem },
+            crate::EXPECTED_REVISION,
         ],
     },
 ];
@@ -979,6 +1024,9 @@ pub struct Catalog {
     assertions: BTreeMap<Reference, Arc<lifecycle::Assertion>>,
     /// Exact available definitions are indexed once per source generation.
     index: BTreeMap<Key, (String, usize)>,
+    /// Before a project overlay adds dependency pins, retain the actual registrations
+    /// for update discovery. Synthetic records may resolve dependencies only.
+    registered_index: Option<BTreeMap<Key, (String, usize)>>,
     field_conflicts: BTreeSet<String>,
     /// Read-only resolution is cached by exact identity and invalidated on every catalog mutation.
     resolved_parts: BTreeMap<Key, OnceLock<Result<ResolvedPart, String>>>,
@@ -1316,6 +1364,16 @@ impl Catalog {
                 reference_images: BTreeMap::new(),
                 model_reader: None,
             });
+            let source = if super::bundled_files::MODELS.iter().any(|(library, _, _)| *library == id) {
+                source.with_model_reader(move |record| {
+                    super::bundled_model_bytes(record)
+                        .filter(|_| record.library == id)
+                        .map(|bytes| bytes.to_vec())
+                        .ok_or_else(|| "Model is not bundled with this library.".to_owned())
+                })
+            } else {
+                source
+            };
             // Embedded registrations are bounded by this repository's delivery adapter.
             let source_id = format!("bundled-{id}");
             catalog.builtin.insert(source_id.clone());
@@ -1733,7 +1791,8 @@ impl Session {
         Arc::make_mut(&mut self.libraries).mark_unavailable(id);
     }
 
-    /// Execute validated library commands. Adoption alone can edit the project and history.
+    /// Execute validated library commands. Adoption, local saves and [`APPLY_LOCAL_FOOTPRINT`]
+    /// can edit the project and history; previews do not commit changes.
     /// Revision discovery treats the saved dependency closure as input, so inconsistent pins
     /// are InvalidParams even when the command has no parameter fields.
     pub(crate) fn library_command(&mut self, id: &str, params: &Value) -> Result<Value, CommandError> {
@@ -1841,6 +1900,20 @@ impl Session {
                 let project = self.project.as_ref().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
                 updates::inspect(project, &self.libraries, self.revision()).map_err(CommandError::InvalidParams)
             }
+            SAVE_PROJECT_ITEM => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Draft {
+                    owner: uuid::Uuid,
+                    base: Option<Key>,
+                    kind: Kind,
+                    body: Value,
+                }
+                self.check_revision(params)?;
+                let draft: Draft = serde_json::from_value(params["draft"].clone()).map_err(|e| CommandError::InvalidParams(e.to_string()))?;
+                let key = self.commit_import_item(draft.owner, draft.base.as_ref(), draft.kind, draft.body).map_err(CommandError::InvalidParams)?;
+                Ok(json!({"revision":self.revision(),"key":key}))
+            }
             PREVIEW_ADOPTION | APPLY_ADOPTION => updates::adopt::run(self, params, id == APPLY_ADOPTION),
             WHERE_USED => {
                 let kind = serde_json::from_value(params["kind"].clone()).map_err(|error| CommandError::InvalidParams(error.to_string()))?;
@@ -1856,6 +1929,7 @@ impl Session {
                 let project = self.project.as_ref().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
                 updates::preview_footprint(project, &self.libraries, self.revision(), params)
             }
+            PREVIEW_LOCAL_FOOTPRINT | APPLY_LOCAL_FOOTPRINT => local_footprint::run(self, params, id == APPLY_LOCAL_FOOTPRINT),
             PARSE_QUANTITY => {
                 let quantity: super::parts::Quantity =
                     serde_json::from_value(params["quantity"].clone()).map_err(|error| CommandError::InvalidParams(error.to_string()))?;

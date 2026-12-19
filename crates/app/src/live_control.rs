@@ -1893,22 +1893,32 @@ fn send_live_reply(
     request_bytes: usize,
 ) {
     trace.result(&response);
-    if client_requested_timing {
-        if let Some(fields) = response.as_object_mut()
-            && let Ok(encoded) = serde_json::to_value(editor_timing)
-        {
-            fields.insert(WIRE_TIMING_KEY.to_owned(), encoded);
-        }
-        trace.sent(peer.send(&response).is_ok());
-        return;
+    if client_requested_timing
+        && let Some(fields) = response.as_object_mut()
+        && let Ok(encoded) = serde_json::to_value(editor_timing)
+    {
+        fields.insert(WIRE_TIMING_KEY.to_owned(), encoded);
     }
-    let Some(sink) = timing_sink else {
+    let record = !client_requested_timing && timing_sink.is_some();
+    let ok = response.get("result").is_some();
+    let started = record.then(Instant::now);
+    let send = if let Some(encoded) = pcbcraft_mcp::live::inspected_edit_frame(method, command, &mut response) {
+        encoded.and_then(|frame| {
+            let serialize_ns = started.map_or(0, elapsed_ns);
+            let writing = record.then(Instant::now);
+            peer.send_frame(&frame)?;
+            Ok(craft_control::loopback::SendTiming { serialize_ns, write_ns: writing.map_or(0, elapsed_ns), bytes: frame.len() })
+        })
+    } else if record {
+        peer.send_timed(&response)
+    } else {
         trace.sent(peer.send(&response).is_ok());
         return;
     };
-    let ok = response.get("result").is_some();
-    let send = peer.send_timed(&response);
     trace.sent(send.is_ok());
+    let Some(sink) = timing_sink.filter(|_| record) else {
+        return;
+    };
     let (serialize_extra_ns, send_ns, reply_bytes) = match send {
         Ok(timing) => (timing.serialize_ns, timing.write_ns, timing.bytes),
         Err(_) => (0, 0, 0),
@@ -2090,7 +2100,7 @@ fn serve_peer(
     let (reply, response) = mpsc::sync_channel(1);
     let budget = wait.for_request(&body);
     let deferred = is_deferred_job(&body);
-    let method = if timed { body["method"].as_str().unwrap_or("<unknown>").to_owned() } else { String::new() };
+    let method = body["method"].as_str().unwrap_or("<unknown>").to_owned();
     let command = body["params"]["command"].as_str().map(str::to_owned);
     let deadline = Instant::now() + budget;
     let staged = setup.is_some();
@@ -2528,6 +2538,40 @@ mod copper_tests {
     use super::*;
     use pcbcraft_engine::board::setup::{LayerPurpose, Side};
     use std::net::{Ipv4Addr, TcpStream};
+
+    /// Exercise the real wire limit after a committed copper edit. Pad only the inspection
+    /// to avoid constructing a huge board just to hit the socket boundary.
+    #[test]
+    fn oversized_edit_keeps_created_ids_on_the_live_socket() {
+        use craft_control::loopback::Connection;
+        for timed in [false, true] {
+            let (mut app, ctx, mut body) = fixture();
+            body["params"].as_object_mut().unwrap().remove("inspect");
+            if timed {
+                body[WIRE_TIMING_KEY] = true.into();
+            }
+            let live = app.live_control.as_ref().unwrap();
+            let timeout = Duration::from_secs(10);
+            let mut peer = Connection::connect(live.port, &live.token, body, timeout).unwrap();
+            let request = live.requests.recv_timeout(timeout).unwrap();
+            let before = app.session.revision();
+            let mut result = request.dispatch(&mut app, &ctx).unwrap();
+            assert_eq!(app.session.revision(), before + 1);
+            assert!(result["project"].is_object());
+            let ids = result["track_ids"].clone();
+            assert_eq!(ids.as_array().unwrap().len(), 1);
+            result["project"]["padding"] = Value::String("x".repeat(pcbcraft_mcp::live::MAX_REPLY_BYTES));
+            request.answer(Ok(result));
+            let reply = peer.receive(pcbcraft_mcp::live::MAX_REPLY_BYTES).unwrap().unwrap();
+            assert_eq!(reply["result"]["revision"], before + 1);
+            assert_eq!(reply["result"]["track_ids"], ids);
+            assert_eq!(reply["result"]["inspection_omitted"], true);
+            assert!(reply["result"].get("project").is_none());
+            assert_eq!(reply.get(WIRE_TIMING_KEY).is_some(), timed);
+            app.session.apply("edit.undo", &Value::Null).unwrap();
+            assert!(app.session.project().unwrap().boards().next().unwrap().tracks().is_empty());
+        }
+    }
 
     /// Existing commands provide a board and front copper for top-side pads. The layer
     /// catalog is sorted by ID, so its first copper layer can be the back.

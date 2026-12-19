@@ -165,6 +165,7 @@ fn describe(dialog: &Dialog) -> Option<Description> {
             use crate::kicad_import_ui::Status;
             match status {
                 // The worker holds UI input, so `file.abandon` stops it instead; see `dialog_report`.
+                Status::Options { .. } => ("kicad_import", Some("Import KiCad"), fixed("file:import:kicad:cancel")),
                 Status::Loading => ("kicad_import", Some("Import"), None),
                 Status::Failed(_) => ("kicad_import", Some("KiCad Import Failed"), fixed("file:import:kicad:close")),
                 _ => ("kicad_import", Some("KiCad Import Report"), fixed("file:import:kicad:close")),
@@ -173,6 +174,8 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::ComponentTable(_) => ("component_table", Some("Component fields"), fixed(dialog_target!("component_table", "close"))),
         Dialog::Variants(_) => ("variants", Some("Assembly variants"), fixed(dialog_target!("variants", "close"))),
         Dialog::Bom(_) => ("bom", Some("Bill of materials"), fixed(dialog_target!("bom", "close"))),
+        Dialog::Statistics(_) => ("statistics", Some("Board statistics"), fixed(dialog_target!("statistics", "close"))),
+        Dialog::FabricationCheck(_) => ("fabrication_check", Some("Fabrication check"), fixed(dialog_target!("fabrication_check", "close"))),
         Dialog::AddLibrary(_) => (ADD_LIBRARY, None, None),
         Dialog::ViaZoneNet(_) => (VIA_ZONE_NET, None, None),
         Dialog::CommandSearch(_) => (COMMAND_SEARCH, Some("Search commands"), None),
@@ -202,6 +205,7 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::SplitSheet(edit) => ("split_sheet", Some("Move to New Sheet"), owned(edit.dismiss_target())),
         Dialog::MergeSheet(edit) => ("merge_sheet", Some("Merge into Parent Sheet"), owned(edit.dismiss_target())),
         Dialog::WireCleanup(edit) => ("wire_cleanup", Some("Clean Up Wires"), owned(edit.dismiss_target())),
+        Dialog::ReplaceText(edit) => ("replace_text", Some("Find and Replace"), owned(edit.dismiss_target())),
         Dialog::LabelPins(edit) => ("label_pins", Some("Label Pins"), owned(edit.dismiss_target())),
         Dialog::NetLabel(_) => ("net_label", None, fixed("net_label_properties:cancel")),
         Dialog::Text(_) => ("text", None, fixed("sheet_text_properties:cancel")),
@@ -214,15 +218,18 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::Zone(_) => ("zone", Some("New Zone"), fixed(dialog_target!("zone", "cancel"))),
         Dialog::CopperPour(_) => ("copper_pour", Some("Pouring copper"), fixed(dialog_target!("copper_pour", "cancel"))),
         Dialog::ViaNet(_) => ("via_net", Some("Choose via net"), fixed("via_net_picker:cancel")),
+        Dialog::DetachBranch(_) => ("detach_junction_branch", Some("Detach Branch"), fixed("detach_junction_branch:cancel")),
         Dialog::RoutingSize(edit) => ("routing_size", None, owned(edit.dismiss_target())),
         Dialog::ViewPreset(edit) => ("view_preset", None, owned(edit.dismiss_target())),
         #[cfg(not(target_arch = "wasm32"))]
         Dialog::Template(_) => ("project_template", Some("New from Template"), fixed(crate::project_template::DISMISS)),
         Dialog::Code(_) => ("board_code", Some("New QR Code"), fixed(dialog_target!("board_code", "cancel"))),
         Dialog::OutlineCorners(edit) => ("outline_corners", Some(edit.title()), owned(edit.dismiss_target())),
+        Dialog::StraightenTracks(edit) => ("straighten_tracks", Some("Straighten Tracks"), owned(edit.dismiss_target())),
         Dialog::ArrangeCircle(edit) => ("arrange_circle", Some("Arrange on Circle"), owned(edit.dismiss_target())),
         Dialog::SelectMatching(edit) => ("select_matching", Some("Select Matching"), owned(edit.dismiss_target())),
         Dialog::ArtworkImport(edit) => ("artwork_import", Some("Import Artwork"), owned(edit.dismiss_target())),
+        Dialog::CopyLayout(edit) => ("copy_layout", Some("Copy Layout to Matching Blocks"), owned(edit.dismiss_target())),
         Dialog::BoardSetup(_) => ("board_setup", Some("Board setup"), fixed(dialog_target!("board_setup", "cancel"))),
         Dialog::SchematicPdf(_) => ("schematic_pdf", Some("Export Schematic PDF"), fixed(dialog_target!("schematic_pdf", "cancel"))),
         Dialog::OutputSetup(draft) => ("output_setup", Some("Output Setup"), owned(draft.dismiss_target())),
@@ -231,6 +238,7 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::Rules(_) => ("rules", Some("Rules"), fixed(dialog_target!("rules", "cancel"))),
         Dialog::Pairs(_) => ("differential_pairs", Some("Differential pairs"), fixed(dialog_target!("differential_pairs", "cancel"))),
         Dialog::EditFields(_) => ("symbol_properties", None, fixed("edit_fields:cancel")),
+        Dialog::LocalFootprint(_) => ("local_footprint", Some("Review loose ends"), fixed(dialog_target!("local_footprint", "cancel"))),
         Dialog::LibraryClose(id) => (
             "library_close",
             Some(if id.is_some() { "Close library item?" } else { "Unsaved library items" }),
@@ -246,6 +254,8 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::LibraryPinTable(draft) => ("library_pin_table", Some("Pin table preview"), owned(draft.dismiss_target())),
         Dialog::LibraryPinList(_) => ("library_pin_list", Some("Pin table"), fixed("library_pin_list:cancel")),
         Dialog::LibrarySimulationModel(_) => ("library_simulation_model", Some("Simulation model"), fixed("library_simulation_model:cancel")),
+        #[cfg(not(target_arch = "wasm32"))]
+        Dialog::FootprintModel(_) => ("footprint_model", Some("Footprint 3D model"), owned("footprint_model:cancel".to_owned())),
         Dialog::LibraryLandPattern(draft) => ("library_land_pattern", Some("Check land pattern deviation"), owned(draft.dismiss_target())),
         Dialog::LibraryPublish(_) => ("library_publish", None, fixed("library_publish:cancel")),
         Dialog::PartReference(_) => ("part_reference", None, fixed("part_reference_picker:cancel")),
@@ -395,6 +405,8 @@ mod tests {
             | Dialog::ComponentTable(_)
             | Dialog::Variants(_)
             | Dialog::Bom(_)
+            | Dialog::Statistics(_)
+            | Dialog::FabricationCheck(_)
             | Dialog::NoConnects(_)
             | Dialog::Sheet(_)
             | Dialog::Text(_)
@@ -415,6 +427,8 @@ mod tests {
             | Dialog::SplitSheet(_)
             | Dialog::MergeSheet(_)
             | Dialog::WireCleanup(_)
+            | Dialog::ReplaceText(_)
+            | Dialog::DetachBranch(_)
             | Dialog::LabelPins(_)
             | Dialog::Footprint(_)
             | Dialog::BoardColor(_)
@@ -424,9 +438,11 @@ mod tests {
             | Dialog::RoutingSize(_)
             | Dialog::ViewPreset(_)
             | Dialog::OutlineCorners(_)
+            | Dialog::StraightenTracks(_)
             | Dialog::SelectMatching(_)
             | Dialog::Code(_)
             | Dialog::ArtworkImport(_)
+            | Dialog::CopyLayout(_)
             | Dialog::ArrangeCircle(_)
             | Dialog::OutputSetup(_)
             | Dialog::SchematicPdf(_)
@@ -434,6 +450,7 @@ mod tests {
             | Dialog::EditFields(_)
             | Dialog::LibraryArray(_)
             | Dialog::LibraryCourtyard(_)
+            | Dialog::LocalFootprint(_)
             | Dialog::LibraryPinRemap(_)
             | Dialog::LibraryPinTable(_)
             | Dialog::LibraryPinList(_)
@@ -442,9 +459,12 @@ mod tests {
             | Dialog::LibraryPublish(_)
             | Dialog::PartReference(_) => Checked::Source,
             #[cfg(not(target_arch = "wasm32"))]
-            Dialog::DeleteLibraryItem(_) | Dialog::Template(_) | Dialog::BrowseRenderBoard(_) | Dialog::Agent { .. } | Dialog::ModelImport(_) => {
-                Checked::Source
-            }
+            Dialog::DeleteLibraryItem(_)
+            | Dialog::Template(_)
+            | Dialog::BrowseRenderBoard(_)
+            | Dialog::Agent { .. }
+            | Dialog::FootprintModel(_)
+            | Dialog::ModelImport(_) => Checked::Source,
         }
     }
 

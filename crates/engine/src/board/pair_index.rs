@@ -242,6 +242,12 @@ impl PairIndex {
         self.next_in(self.bounds[source], source, search)
     }
 
+    /// Visit one branch or one leaf entry for an external target's bounds, emitting every indexed
+    /// item whose four-axis bounds overlap `target`.
+    pub(super) fn next_for(&self, target: Bounds, search: &mut Search) -> Hit {
+        self.next_in(target, self.len(), search)
+    }
+
     /// Query the same broad phase for an external contour. Visit only overlapping bounds,
     /// stopping on the first exact match from the caller's native contact predicate.
     pub(super) fn any_overlapping(&self, contour: &Contour, search: &mut Search, mut matches: impl FnMut(usize) -> bool) -> bool {

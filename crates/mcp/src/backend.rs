@@ -694,8 +694,24 @@ impl Backend for Headless {
         let save = if self.save.is_some() { "; file.save writes back to the project this session opened, in edit scope" } else { "" };
         let save_as = if self.save_as.is_some() { "; file.save_as writes a new project copy in edit scope" } else { "" };
         let compare = if self.read_copy.is_some() { "; file.compare_board compares the board with another saved copy in edit scope" } else { "" };
+        let duplicates = self
+            .session
+            .project()
+            .map(Project::duplicate_references)
+            .filter(|groups| !groups.is_empty())
+            .map(|groups| {
+                let listed = groups
+                    .iter()
+                    .map(|group| format!("{} ({})", group.reference, group.part_instances.join(", ")))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                format!(
+                    ". Warning: opened project has duplicate references: {listed}. Run `annotate.preview` with `options.reset_duplicates: true` and `annotate.apply` to repair them"
+                )
+            })
+            .unwrap_or_default();
         format!(
-            "a headless session in this process with scope `{}`, not an open window. Window commands (view., window., arrangement., app. and file.) need a live editor{save}{save_as}{compare}",
+            "a headless session in this process with scope `{}`, not an open window. Window commands (view., window., arrangement., app. and file.) need a live editor{save}{save_as}{compare}{duplicates}",
             self.session.scope().as_str()
         )
     }
@@ -765,13 +781,16 @@ fn read_command_keeps_result(id: &str) -> bool {
 }
 
 /// Whether an `engine.execute` call with `inspect: false` suppresses the trailing inspection
-/// and runs [`Session::execute_without_inspection`].
+/// and runs [`Session::execute_without_inspection`], which replies with the revision only.
+/// Previews, read commands and the commands listed below answer with their own report, such as
+/// [`pcbcraft_engine::STRAIGHTEN_TRACKS`]'s per-net change, so `inspect: false` keeps that report.
 fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
     let pair_preview = matches!(id, pcbcraft_engine::nets::CREATE_PAIR | pcbcraft_engine::nets::UPDATE_PAIR | pcbcraft_engine::nets::REMOVE_PAIR)
         && params["params"]["dry_run"].as_bool() == Some(true);
     params["inspect"].as_bool() == Some(false)
         && !pair_preview
         && !pcbcraft_engine::is_document_preview(id, &params["params"])
+        && !(id == pcbcraft_engine::clipboard::blocks::INSERT && params["params"]["dry_run"].as_bool() == Some(true))
         && !pcbcraft_engine::schematic::align::is_preview(id, &params["params"])
         && !(id == pcbcraft_engine::ADD_TRACKS
             && (params["params"]["remove_loops"].as_bool() == Some(true) || params["params"]["dry_run"].as_bool() == Some(true)))
@@ -780,6 +799,8 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
         && !matches!(
             id,
             pcbcraft_engine::nets::INSPECT_CLASSES
+                | pcbcraft_engine::design_rules::INSPECT
+                | pcbcraft_engine::design_rules::KINDS
                 | pcbcraft_engine::nets::FIND_CLASS_CANDIDATES
                 | pcbcraft_engine::nets::intent::INSPECT
                 | pcbcraft_engine::nets::SHEET_OVERVIEW
@@ -792,6 +813,7 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::board::matching_objects::FIND_MATCHING
                 | pcbcraft_engine::board::power::VOLTAGE_DROP
                 | pcbcraft_engine::board::placement_report::PLACEMENT_REPORT
+                | pcbcraft_engine::board::statistics::STATISTICS
                 | pcbcraft_engine::board::model_states::INSPECT_MODEL_STATES
                 | pcbcraft_engine::board::route_length::MEASURE_ROUTES
                 | pcbcraft_engine::board::route_length::MEASURE_SIGNAL_PATH
@@ -813,32 +835,39 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::sheet_split::PREVIEW
                 | pcbcraft_engine::sheet_split::PREVIEW_MERGE
                 | pcbcraft_engine::wire::cleanup::PREVIEW
+                | pcbcraft_engine::INSPECT_JUNCTION
                 | pcbcraft_engine::PREVIEW_ASSEMBLY_PROFILE
                 | pcbcraft_engine::PREVIEW_BOARD_SETUP
                 | pcbcraft_engine::INSPECT_LAYER_GROUPS
+                | pcbcraft_engine::board::impedance::CALCULATE_IMPEDANCE
                 | pcbcraft_engine::COMPLETE_PACKAGES
                 | pcbcraft_engine::part_instances::SET_FIELDS
                 | pcbcraft_engine::JOIN_WIRES
                 | pcbcraft_engine::schematic::place_fields::PLACE_FIELDS
+                | pcbcraft_engine::schematic::replace_text::REPLACE_TEXT
                 | pcbcraft_engine::schematic::label_pins::LABEL_PINS
                 | pcbcraft_engine::wire::route::ROUTE_WIRE
                 | pcbcraft_engine::no_connect::CHECK
                 | pcbcraft_engine::pin_functions::SET
                 | pcbcraft_engine::CHECK_DESIGN
                 | pcbcraft_engine::CHECK_ASSEMBLY
+                | pcbcraft_engine::CHECK_HEIGHTS
                 | pcbcraft_engine::board::drc::capability::CHECK_CAPABILITY
                 | pcbcraft_engine::REFILL_ZONES
                 | pcbcraft_engine::UNFILL_ZONES
                 | pcbcraft_engine::board::fill::INSPECT_FILL
                 | pcbcraft_engine::EXPORT_FABRICATION
+                | pcbcraft_engine::INSPECT_PAD_OPENINGS
                 | pcbcraft_engine::board::arc::SET_ARCS
                 | pcbcraft_engine::board::arc::TRANSFORM_ARCS
                 | pcbcraft_engine::board::round_corners::ROUND_CORNERS
                 | pcbcraft_engine::MERGE_TRACKS
                 | pcbcraft_engine::EDIT_OUTLINE_CORNERS
+                | pcbcraft_engine::CHOOSE_TEST_POINTS
                 | pcbcraft_engine::board::artwork_import::IMPORT_ARTWORK
                 | pcbcraft_engine::SET_OUTLINE_DIMENSION
                 | pcbcraft_engine::REPLACE_TRACK_PATH
+                | pcbcraft_engine::STRAIGHTEN_TRACKS
                 | pcbcraft_engine::TUNE_TRACK_LENGTH
                 | pcbcraft_engine::TUNE_PAIR_LENGTH
                 | pcbcraft_engine::ROUTE_PAIR
@@ -859,9 +888,12 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::library::sources::AVAILABLE_REVISIONS
                 | pcbcraft_engine::library::sources::PREVIEW_ADOPTION
                 | pcbcraft_engine::library::sources::APPLY_ADOPTION
+                | pcbcraft_engine::library::sources::SAVE_PROJECT_ITEM
                 | pcbcraft_engine::library::sources::WHERE_USED
                 | pcbcraft_engine::library::sources::PREVIEW_FOOTPRINT_REVISION
                 | pcbcraft_engine::library::sources::lifecycle::ADOPT
+                | pcbcraft_engine::library::sources::PREVIEW_LOCAL_FOOTPRINT
+                | pcbcraft_engine::library::sources::APPLY_LOCAL_FOOTPRINT
                 | pcbcraft_engine::library::sources::RESOLVE_PART
                 | pcbcraft_engine::library::sources::REVIEW_PACKAGE_MAP
                 | pcbcraft_engine::library::sources::PARSE_QUANTITY

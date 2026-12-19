@@ -121,6 +121,7 @@ impl PcbApp {
         let mut apply = false;
         let mut cancel = false;
         let mut edit_library = false;
+        let mut edit_model = false;
         let placed = crate::library_editors::placed::Placed::Footprint(edit.footprint.clone());
         let library_refusal = if !current {
             Some("The board changed. Reopen Properties first.".to_owned())
@@ -145,11 +146,22 @@ impl PcbApp {
                         if roomy {
                             ui.columns(2, |columns| {
                                 columns[0].add_enabled_ui(can_edit, |ui| pose_fields(ui, pose, unit, &handle));
-                                footprint_preview(&mut columns[1], footprint.clone(), edit.source, board.setup(), *pose);
+                                footprint_preview(&mut columns[1], footprint.clone(), edit.source, board, *pose);
                             });
                         } else {
                             ui.add_enabled_ui(can_edit, |ui| pose_fields(ui, pose, unit, &handle));
-                            footprint_preview(ui, footprint.clone(), edit.source, board.setup(), *pose);
+                            footprint_preview(ui, footprint.clone(), edit.source, board, *pose);
+                        }
+                        if !crate::IN_BROWSER {
+                            edit_model = pcbcraft_chrome::controls::named_button(
+                                ui,
+                                current && edit.edit().is_none(),
+                                "Edit package 3D model…",
+                                format!("{handle}:package_model"),
+                            )
+                            .on_hover_text("Open the generic part in Parts Library. Read-only parts open as copies.")
+                            .on_disabled_hover_text("Apply or cancel pending changes first.")
+                            .clicked();
                         }
                         let kind = pcbcraft_engine::authoring::Kind::Footprint;
                         edit_library = crate::library_editors::placed::properties_button(ui, kind, &handle, library_refusal.as_deref());
@@ -203,10 +215,11 @@ impl PcbApp {
         if closing || cancel {
             return;
         }
-        if edit_library {
+        if edit_library || edit_model {
             // A field left by this very click commits after the button was drawn as enabled.
             edit.error = match edit.edit() {
                 Some(_) => Some("Apply or cancel the pending change first.".into()),
+                None if edit_model => self.edit_placed_package(ctx, &footprint.component).err(),
                 None => self.request_placed_library_item(ctx, edit.source.view(), placed).err(),
             };
             if edit.error.is_none() {
@@ -356,10 +369,10 @@ fn footprint_preview(
     ui: &mut Ui,
     mut footprint: FootprintView<'_>,
     source: ViewInput,
-    setup: Option<&pcbcraft_engine::board::setup::BoardSetup>,
+    board: pcbcraft_engine::board::view::BoardView<'_>,
     pose: Pose,
 ) {
-    crate::board_canvas::preview_footprint(&mut footprint, source, setup, pose.position, pose.rotation, pose.bottom);
+    crate::board_canvas::preview_footprint(&mut footprint, source, board, pose.position, pose.rotation, pose.bottom);
     let points = footprint
         .pads
         .iter()
