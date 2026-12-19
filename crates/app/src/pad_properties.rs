@@ -16,7 +16,9 @@ use serde_json::{Value, json};
 /// Shown when a placed castellated pad is inspected read-only because overrides are unsupported.
 pub(super) const CASTELLATED_OVERRIDE_NOTICE: &str = "Board-local pad overrides do not support castellated pads.";
 
-/// Read and stage the selected pad's board-local properties until Apply or Reset.
+/// Edit the selected pad: its board-local properties are staged until Apply or Reset, and its
+/// test point changes at once, also on a locked part, keeping what is staged. Returns the
+/// command and its parameters, without board and revision.
 pub(super) fn placed(
     ui: &mut Ui,
     board: BoardView<'_>,
@@ -25,7 +27,7 @@ pub(super) fn placed(
     view: crate::editor_view::ViewId,
     revision: u64,
     enabled: bool,
-) -> Option<Value> {
+) -> Option<(&'static str, Value)> {
     let (footprint, number) = address;
     let handle = format!("pad_inspector:{}:{footprint}:{number}", view.0);
     let auth = board.pad_properties(footprint, number)?;
@@ -46,6 +48,9 @@ pub(super) fn placed(
     if castellated {
         ui.label(shell::dim(CASTELLATED_OVERRIDE_NOTICE));
     }
+    let object = crate::board_test_points::marks::Object::Pad { footprint: footprint.to_owned(), pad: number.to_owned() };
+    let mark =
+        ui.add_enabled_ui(enabled, |ui| crate::board_test_points::marks::field(ui, view, &object, board, std::slice::from_ref(&placement))).inner;
     ui.add_enabled_ui(enabled && !auth.locked && !castellated, |ui| {
         egui::ScrollArea::vertical().id_salt(id).max_height(440.).show(ui, |ui| {
             default_fields(ui, id, &mut draft, unit, &handle);
@@ -69,8 +74,11 @@ pub(super) fn placed(
     if draft != *auth.effective {
         crate::board_panels::mark_property_edit(ui);
     }
-    ui.data_mut(|data| data.insert_temp(id, (revision, draft)));
-    action
+    // The mark makes the next revision, which the staged fields move on to.
+    let staged_at = if mark.is_some() { revision + 1 } else { revision };
+    ui.data_mut(|data| data.insert_temp(id, (staged_at, draft)));
+    mark.map(|params| (pcbcraft_engine::SET_TEST_POINT, params))
+        .or_else(|| action.map(|params| (pcbcraft_engine::board::padstack::SET_PAD_PROPERTIES, params)))
 }
 
 /// Name each physical copper layer while keeping library selectors relative to mounting.

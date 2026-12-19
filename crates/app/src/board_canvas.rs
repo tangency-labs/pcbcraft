@@ -435,6 +435,11 @@ pub(super) fn show(
     let properties_pointer = if context_click { routed.or_else(|| response.interact_pointer_pos()) } else { response.interact_pointer_pos() };
     let properties_hit = (double_click || context_click).then(|| properties_pointer.and_then(properties_at)).flatten();
     let enabled = enabled && !(double_click && properties_hit.is_some());
+    // The pad is offered with the default filters too, where a click selects its footprint.
+    let test_pad = properties_pointer
+        .filter(|_| context_click && (filters.pads || filters.footprints))
+        .and_then(pad_at)
+        .and_then(|pad| crate::board_test_points::marks::Object::pad(pad, project));
     let copper_pick = response.clicked() || state.tracks.connected_requested || state.tracks.drag_segment_requested;
     let over_pad = response.hover_pos().filter(|_| filters.pads || (copper_pick && hovered.is_some())).and_then(pad_at);
     let pad_hover = over_pad.filter(|_| filters.pads);
@@ -634,6 +639,9 @@ pub(super) fn show(
         let copper = properties_pointer.filter(|_| context_click && !on_pad).and_then(|pointer| {
             crate::board_tracks::copper_at(pointer, camera, rect, project, &state.hidden_layers, copper_kinds, state.active_layer.as_deref())
         });
+        let via = || copper.filter(|id| project.vias().iter().any(|via| via.id == *id)).map(crate::board_test_points::marks::Object::Via);
+        // Like picking: a via in a pad comes first unless pads are selectable.
+        state.test_point_menu = source.zip(via().or(test_pad));
         let footprint = || properties_pointer.filter(|_| context_click).and_then(&hit).map(|footprint| footprint.id.clone());
         state.matching_menu = source.zip(copper.map(|id| id.to_string()).or_else(footprint).or_else(|| sole_selected(state)));
     }
@@ -1195,6 +1203,7 @@ pub(super) fn show(
         state.live_ratsnest_cache.clear();
     }
     let (mut openings, mut slots) = (Vec::new(), Vec::new());
+    let mut test_points = crate::board_test_points::rings::Rings::new(project, state);
     let marquee = state.box_drag.as_ref().and_then(|drag| {
         let release = pointer_release(&response, drag.button);
         let pointer = rect.clamp(release.or_else(|| ui.input(|i| i.pointer.interact_pos()))?);
@@ -1246,6 +1255,9 @@ pub(super) fn show(
         // Lands lowered beneath the tracks are already painted; a previewed footprint is the
         // working object and keeps full strength on top, as dragged tracks do.
         inks.apply(&footprint, &mut pads, false, &mut pad_outlines);
+        if let Some(rings) = &mut test_points {
+            rings.footprint(project, &footprint, state, camera, rect);
+        }
         let reference_bounds = reference_bounds(&p, camera, rect, project, state, &footprint, bounds, appearance);
         let selected = selected_reference.as_ref() == Some(&footprint.id);
         let selected_footprint = state.selection.contains(&footprint.id) || pose.is_some() || selected;
@@ -1289,6 +1301,10 @@ pub(super) fn show(
     p.extend(edit_guides);
     let mechanical_context = if drag_ends.is_some() { &context } else { &p };
     paint_openings(&p, mechanical_context, openings);
+    if let Some(mut rings) = test_points {
+        rings.vias(project, state, camera, rect);
+        rings.paint(mechanical_context);
+    }
     for (at, focused) in overlays.drc {
         let at = camera.screen(*at, rect);
         if rect.contains(at) {
@@ -1436,6 +1452,16 @@ pub(super) fn show(
                         out.library_footprint = Some(id);
                         return;
                     }
+                }
+                pcbcraft_chrome::menu::separator(ui);
+            }
+            if let Some((owner, object)) = &state.test_point_menu
+                && *owner == source
+            {
+                if let Some(mut params) = crate::board_test_points::marks::menu(ui, source.view(), object, project, footprints, active_side) {
+                    params["expected_revision"] = serde_json::json!(source.revision);
+                    out.track_edit = Some(crate::board_drawing::Command::new(source, pcbcraft_engine::SET_TEST_POINT, params));
+                    return;
                 }
                 pcbcraft_chrome::menu::separator(ui);
             }

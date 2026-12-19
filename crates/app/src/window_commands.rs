@@ -1560,6 +1560,12 @@ mod live {
             ],
         },
         WindowCommand {
+            id: "view.set_test_point_visibility",
+            title: "Show Test Points",
+            summary: "Show or hide the rings round marked test points in one PCB view, as View > Display does. Project data and undo are unchanged.",
+            params: &[VIEW, Param { name: "visible", summary: "Ring marked pads and vias", required: true, kind: Kind::Bool }],
+        },
+        WindowCommand {
             id: "view.set_dim_inactive_layers",
             title: "Dim Inactive Layers",
             summary: "Dim copper that is not on the active layer in one PCB view, as the Layers card does. Dimmed copper stays visible and selectable; project data and undo are unchanged.",
@@ -2464,6 +2470,7 @@ mod live {
                     board.insert("dim_inactive_layers".into(), json!(view.board.dim_inactive_layers()));
                     board.insert("dimensions_visible".into(), json!(view.board.dimensions_visible()));
                     board.insert("relations_visible".into(), json!(view.board.relations_visible()));
+                    board.insert("test_points_visible".into(), json!(view.board.test_points_visible()));
                     board.insert("compare".into(), view.board.compare.inspect());
                 }
                 entry["selected_hierarchy"] = json!(view.schematic.selected_hierarchy.map(|(kind, id)| json!({"kind": kind.name(), "id": kind.object_id(id)})));
@@ -2902,6 +2909,11 @@ mod live {
                     if let Some(visible) = relations {
                         state.board.set_relations_visible(visible);
                     }
+                }
+                ("view.set_test_point_visibility", Some((view, _)), _) => {
+                    let state =
+                        self.views.view_mut(view).filter(|view| view.workspace == Workspace::Board).ok_or("The addressed view must show a board")?;
+                    state.board.set_test_points_visible(params["visible"].as_bool() == Some(true));
                 }
                 ("view.set_dim_inactive_layers", Some((view, _)), _) => {
                     let state =

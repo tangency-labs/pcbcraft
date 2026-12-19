@@ -143,3 +143,195 @@ fn a_saved_name_refreshes_the_proposal() {
     let Dialog::TestPoints(edit) = &h.state().dialog else { panic!("the form is open") };
     assert!(edit.previewed(&after) && !edit.previewed(&before));
 }
+
+/// The first footprint's pad "1": its address for `pcb.set_test_point` and its center.
+fn first_pad(h: &Harness<'_, PcbApp>) -> (serde_json::Value, pcbcraft_engine::schematic::Point) {
+    let board = h.state().session.project().unwrap().boards().next().unwrap();
+    let footprint = board.footprints().next().unwrap();
+    let center = footprint.pads.iter().find(|pad| pad.number == "1").unwrap().center;
+    (json!({"kind":"pad","footprint":footprint.id,"pad":"1"}), center)
+}
+
+/// Set or clear the assembly mark of an object through the engine command.
+fn set_mark(h: &mut Harness<'_, PcbApp>, target: &serde_json::Value, sides: serde_json::Value) {
+    let board = h.state().views.active.board.target.unwrap().board;
+    edit(h, pcbcraft_engine::SET_TEST_POINT, json!({"board":board,"target":target,"purpose":"assembly","sides":sides}));
+    h.run();
+}
+
+/// Screen centers of the solid test point rings on the canvas in the last frame.
+fn ring_centers(h: &Harness<'_, PcbApp>) -> Vec<egui::Pos2> {
+    let canvas = h.get_by_label("PCB canvas").rect();
+    let stroke = pcbcraft_chrome::board::test_point_stroke();
+    let rings = h.output().shapes.iter().filter(|shape| shape.clip_rect == canvas);
+    rings
+        .filter_map(|shape| match &shape.shape {
+            egui::Shape::Circle(circle) if circle.stroke == stroke => Some(circle.center),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Frame the board and put `at` in the middle of the canvas, clear of the panels.
+fn show_point(h: &mut Harness<'_, PcbApp>, at: pcbcraft_engine::schematic::Point) {
+    h.query_all_by_label("Fit board").next().unwrap().click();
+    h.run();
+    h.state_mut().views.active.camera.center_on(at);
+    h.run();
+}
+
+/// The screen position of a board point.
+fn on_screen(h: &Harness<'_, PcbApp>, at: pcbcraft_engine::schematic::Point) -> egui::Pos2 {
+    h.state().views.active.camera.screen(at, h.get_by_label("PCB canvas").rect())
+}
+
+/// Right-click a board point.
+fn right_click(h: &mut Harness<'_, PcbApp>, at: pcbcraft_engine::schematic::Point) {
+    let pos = on_screen(h, at);
+    h.hover_at(pos);
+    h.run();
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, modifiers: Modifiers::NONE });
+        h.run();
+    }
+}
+
+/// A mark has a ring at its pad while the view shows test points and the marked side's copper.
+#[test]
+fn a_marked_pad_is_ringed_until_it_is_hidden_or_cleared() {
+    let mut h = open_board();
+    let (pad, center) = first_pad(&h);
+    show_point(&mut h, center);
+    assert!(ring_centers(&h).is_empty());
+    set_mark(&mut h, &pad, json!("top"));
+    let at = on_screen(&h, center);
+    let rings = ring_centers(&h);
+    assert!(matches!(rings.as_slice(), [ring] if ring.distance(at) < 0.5), "{rings:?} at {at:?}");
+
+    click_tab(&mut h, "View");
+    click(&mut h, "Display menu");
+    click(&mut h, "Show test points");
+    assert!(ring_centers(&h).is_empty(), "the overlay is off");
+    h.state_mut().views.active.board.set_test_points_visible(true);
+    h.run();
+    assert_eq!(ring_centers(&h).len(), 1);
+
+    let layer = |h: &Harness<'_, PcbApp>, name: &str| {
+        let board = h.state().session.project().unwrap().boards().next().unwrap();
+        board.layers().into_iter().find(|layer| layer.name == name).unwrap().id.to_string()
+    };
+    let (top, bottom) = (layer(&h, "Top"), layer(&h, "Bottom"));
+    h.state_mut().views.active.board.hidden_layers.insert(bottom);
+    h.run();
+    assert_eq!(ring_centers(&h).len(), 1, "the mark is on the top");
+    h.state_mut().views.active.board.hidden_layers.insert(top.clone());
+    h.run();
+    assert!(ring_centers(&h).is_empty(), "the marked side is hidden");
+    h.state_mut().views.active.board.hidden_layers.remove(&top);
+    h.run();
+    assert_eq!(ring_centers(&h).len(), 1);
+
+    h.state_mut().views.active.camera.center_on(pcbcraft_engine::schematic::Point { x_nm: 300_000_000, y_nm: 300_000_000 });
+    h.run();
+    assert!(ring_centers(&h).is_empty(), "rings out of view are not drawn");
+    show_point(&mut h, center);
+    set_mark(&mut h, &pad, serde_json::Value::Null);
+    assert!(ring_centers(&h).is_empty());
+}
+
+/// The overlay switch belongs to the view: live control sets it, inspection reports it and a saved
+/// view keeps it, without a change to the project.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn the_test_point_overlay_is_view_local() {
+    let mut h = open_board();
+    let (revision, view) = (h.state().session.revision(), h.state().views.active.id().0);
+    let ctx = h.ctx.clone();
+    h.state_mut().run_window_command(&ctx, "view.set_test_point_visibility", &json!({"view":view,"visible":false})).unwrap();
+    let inspect = crate::window_commands::inspect_editor(h.state());
+    let shown = inspect["views"].as_array().unwrap().iter().find(|row| row["workspace"] == "board").unwrap();
+    assert_eq!(shown["board"]["test_points_visible"], json!(false));
+    let saved = h.state().views.active.saved_state(&h.state().session).unwrap();
+    let mut restored = crate::editor_view::EditorView::from_state(ViewId(99), &saved, &h.state().session);
+    restored.sync(&h.state().session);
+    assert!(!restored.board.test_points_visible());
+    assert!(h.state_mut().run_window_command(&ctx, "view.set_test_point_visibility", &json!({"view":999,"visible":true})).is_err());
+    assert_eq!(h.state().session.revision(), revision);
+}
+
+/// The context menu marks the pad under the pointer with the default selection filters, and then
+/// offers to remove the mark. Each is one undo step.
+#[test]
+fn the_context_menu_marks_and_removes_a_test_point() {
+    let mut h = open_board();
+    let (pad, center) = first_pad(&h);
+    show_point(&mut h, center);
+    assert!(!h.state().views.active.filters.pads);
+    let revision = h.state().session.revision();
+
+    right_click(&mut h, center);
+    assert!(h.query_by_label("Remove Test Point").is_none());
+    click(&mut h, "Mark as Test Point");
+    assert_eq!((h.state().message.clone(), h.state().session.revision(), marked(&h)), (None, revision + 1, 1));
+    assert_eq!(ring_centers(&h).len(), 1);
+    h.state_mut().run("edit.undo", &json!({}));
+    h.run();
+    assert_eq!(marked(&h), 0);
+
+    // The pad has copper on the top only, so that is the side the menu marks.
+    right_click(&mut h, center);
+    click(&mut h, "Mark as Test Point");
+    let project = h.state().session.inspect();
+    let pins = project["project"]["board"]["footprints"][0]["pins"].as_array().unwrap().clone();
+    assert!(pins.iter().any(|pin| pin["test_point"] == json!({"assembly":"top"})), "{pins:?}");
+
+    let revision = h.state().session.revision();
+    right_click(&mut h, center);
+    assert!(h.query_by_label("Mark as Test Point").is_none());
+    click(&mut h, "Remove Test Point");
+    assert_eq!((h.state().session.revision(), marked(&h)), (revision + 1, 0));
+
+    // Two purposes are two marks, so each has its own row.
+    let board = h.state().views.active.board.target.unwrap().board;
+    for purpose in ["assembly", "fabrication"] {
+        edit(&mut h, pcbcraft_engine::SET_TEST_POINT, json!({"board":board,"target":pad,"purpose":purpose,"sides":"top"}));
+    }
+    h.run();
+    right_click(&mut h, center);
+    h.get_by_label("Remove Bare Board Test Point");
+    click(&mut h, "Remove Assembled Board Test Point");
+    let project = h.state().session.inspect();
+    let pins = project["project"]["board"]["footprints"][0]["pins"].as_array().unwrap().clone();
+    assert!(pins.iter().any(|pin| pin["test_point"] == json!({"fabrication":"top"})), "{pins:?}");
+}
+
+/// The form counts kept and new points for each net, and a mark set by hand is kept.
+#[test]
+fn the_form_counts_kept_and_new_points_per_net() {
+    let mut h = open_board();
+    let board = h.state().views.active.board.target.unwrap().board;
+    let (pad, net) = {
+        let view = h.state().session.project().unwrap().boards().next().unwrap();
+        // A net with two pads, so the form covers it.
+        let pads: Vec<_> = view
+            .footprints()
+            .flat_map(|part| part.pads.into_iter().map(move |pad| (part.id.clone(), pad)))
+            .filter(|(_, pad)| pad.net.is_some())
+            .collect();
+        let (part, pad) = pads.iter().find(|(_, pad)| pads.iter().filter(|(_, other)| other.net == pad.net).count() == 2).unwrap();
+        (json!({"kind":"pad","footprint":part,"pad":pad.number}), pad.net.clone().unwrap())
+    };
+    edit(&mut h, pcbcraft_engine::SET_TEST_POINT, json!({"board":board,"target":pad,"purpose":"fabrication","sides":"top"}));
+    h.run();
+    open_form(&mut h);
+    choose(&mut h, "Test", "Bare board");
+    choose(&mut h, "Probe from", "Top");
+    retype(&mut h, "Smallest land (mm)", "0.1");
+    retype(&mut h, "Probe spacing (mm)", "0.1");
+    retype(&mut h, "To board edge (mm)", "0");
+    h.get_by_label("Marked nets: 2");
+    h.get_by_label(&format!("{net}: 1 kept"));
+    assert_eq!(shown(&h), 1);
+    click(&mut h, "Mark Test Points");
+    assert_eq!(marked(&h), 2, "the mark set by hand stays");
+}
