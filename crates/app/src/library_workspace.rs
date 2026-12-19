@@ -1511,7 +1511,7 @@ impl PcbApp {
             }
             let available = data.is_some_and(|s| s["available"] == true);
             #[cfg(not(target_arch = "wasm32"))]
-            let cache_unverified = self.library_sources.git.cache_unverified.contains(source);
+            let cache_unverified = self.library_sources.is_git_cache_unverified(source);
             #[cfg(target_arch = "wasm32")]
             let cache_unverified = false;
             let availability = if available && !cache_unverified {
