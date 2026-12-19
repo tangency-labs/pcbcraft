@@ -1050,6 +1050,23 @@ fn project_new_discards_deferred_and_open_package_replacement_prompts() {
     h.run();
     assert!(matches!(h.state().dialog, Dialog::About));
     assert!(h.state().pending_package.is_some());
+    // Save the project so live `project.new` is permitted rather than refused for unsaved edits.
+    let saved_parent = tempfile::tempdir().unwrap();
+    let saved_root = saved_parent.path().join("clean-project");
+    {
+        let app = h.state_mut();
+        app.files.save_to(&app.session, SaveFormat::Folder, saved_root, &egui::Context::default()).unwrap();
+    }
+    for _ in 0..200 {
+        h.run();
+        if !h.state().files.busy() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(!h.state().files.dirty(&h.state().session));
+    assert!(matches!(h.state().dialog, Dialog::About));
+    assert!(h.state().pending_package.is_some());
     // Close About without painting a frame, then dispatch `project.new` and `edit.undo` live.
     h.state_mut().dialog = Dialog::None;
     let ctx = h.ctx.clone();

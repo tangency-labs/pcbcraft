@@ -53,6 +53,9 @@ impl Stage {
         }
         // Require a directory at open, before even a malformed path can block on a FIFO.
         let lock = File::from(open(parent, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())?);
+        if let Some(root) = excluded_root {
+            ensure_outside_project(&lock, name, root)?;
+        }
         let parent_stat = fstat(&lock)?;
         if parent_stat.st_uid != geteuid().as_raw() || parent_stat.st_mode & 0o022 != 0 {
             return Err(io::Error::other("The fabrication destination parent must be a directory owned by this user and not writable by others."));
