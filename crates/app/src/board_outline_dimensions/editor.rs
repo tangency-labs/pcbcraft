@@ -107,8 +107,12 @@ impl Editor {
         self.picked = self.picked.filter(|(s, _)| Some(*s) == source);
         let handle = dragging.or_else(|| self.picked.map(|(_, h)| h));
         let edge = if let Some(Handle::Edge(i)) = handle { Some(i) } else { None };
-        let placed =
-            if drawing.closed && drawing.arcs.is_empty() { layout(&drawing.points, edge, unit, screen, measure) } else { Default::default() };
+        let rounded = pcbcraft_engine::board::drawing::dimensions::rounded_rect(drawing).is_some();
+        let placed = if drawing.closed && (drawing.arcs.is_empty() || rounded) {
+            layout(&drawing.points, if rounded { None } else { edge }, unit, screen, measure)
+        } else {
+            Default::default()
+        };
         let mut targets = Vec::new();
         let mut add = |field, a, b, chip: Rect, text: String| {
             let frame = sketch::linear(a, b);
@@ -336,15 +340,26 @@ impl Draft {
                 if enter {
                     out.drawing_edit = Some(Command::new(self.source, pcbcraft_engine::SET_OUTLINE_DIMENSION, params.clone()));
                 }
-                board::drawing(
-                    &ui.painter().with_clip_rect(rect),
-                    plan.after.iter().map(|&point| camera.screen(point, rect)).collect(),
-                    true,
-                    None,
-                    false,
-                    true,
-                    pcbcraft_chrome::canvas_scheme::active().selection,
-                );
+                if !plan.arcs.is_empty() {
+                    let mut preview = drawing.clone();
+                    preview.points.clone_from(&plan.after);
+                    preview.arcs.clone_from(&plan.arcs);
+                    let stroke = egui::Stroke::new(1.5, pcbcraft_chrome::canvas_scheme::active().selection);
+                    ui.painter().with_clip_rect(rect).add(egui::Shape::closed_line(
+                        crate::board_outline_corners::render_points(&preview).into_iter().map(|pt| camera.screen(pt, rect)).collect(),
+                        stroke,
+                    ));
+                } else {
+                    board::drawing(
+                        &ui.painter().with_clip_rect(rect),
+                        plan.after.iter().map(|&point| camera.screen(point, rect)).collect(),
+                        true,
+                        None,
+                        false,
+                        true,
+                        pcbcraft_chrome::canvas_scheme::active().selection,
+                    );
+                }
             }
             Some(Ok(Preview::Shape(next))) if next.points != drawing.points => {
                 let painter = ui.painter().with_clip_rect(rect);
