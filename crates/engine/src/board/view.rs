@@ -656,6 +656,11 @@ impl<'a> BoardView<'a> {
         self.project.board.footprints().iter().map(|footprint| format!("footprint-{}", footprint.id))
     }
 
+    /// The stored position of one canonical placement, without resolving its geometry.
+    pub(crate) fn footprint_position(self, id: &str) -> Option<crate::schematic::Point> {
+        self.placement(id).map(|footprint| footprint.reference_point())
+    }
+
     /// Read the stored lock of a canonical placement without resolving geometry or net membership.
     /// Unknown IDs and noncanonical aliases return `None`.
     pub fn footprint_locked(self, id: &str) -> Option<bool> {
