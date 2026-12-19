@@ -87,6 +87,7 @@ pub fn is_read_command(id: &str) -> bool {
             | clipboard::blocks::CAPTURE
             | board::clipboard::COPY
             | sheets::page::LIST_TEMPLATES
+            | crate::erc::voltage_rating::INSPECT
             | crate::review_comments::LIST
             | parameters::LIST
             | parameters::RESOLVE
