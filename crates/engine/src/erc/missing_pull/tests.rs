@@ -83,6 +83,35 @@ fn open_bank() -> String {
     .to_string()
 }
 
+/// A two-pin custom symbol with optional declared simulation model, for testing pull-resistor
+/// recognition independently of bundled definitions.
+fn two_pin_symbol(id: &str, name: &str, second_type: ElectricalType, simulation_model: Option<&str>) -> String {
+    let mut symbol = json!({
+        "format": if simulation_model.is_some() { "pcbcraft-symbol/10" } else { "pcbcraft-symbol/1" },
+        "id": id,
+        "revision": 1,
+        "name": name,
+        "reference_prefix": "R",
+        "default_value": "10k",
+        "terminals": [
+            {"id": "1", "electrical_type": "passive"},
+            {"id": "2", "electrical_type": second_type.as_str()}
+        ],
+        "units": [{
+            "id": "main",
+            "drawing": [{"type": "line", "from_nm": [-2_540_000, 0], "to_nm": [2_540_000, 0]}],
+            "pins": [
+                {"terminal": "1", "at_nm": [-2_540_000, 0]},
+                {"terminal": "2", "at_nm": [2_540_000, 0]}
+            ]
+        }]
+    });
+    if let Some(model) = simulation_model {
+        symbol["simulation"] = json!({"model": model, "terminals": ["1", "2"]});
+    }
+    symbol.to_string()
+}
+
 /// A fresh project with one-pin symbols for every pin type, a switchable pin and the bank.
 fn pin_session() -> Session {
     let mut docs = std::collections::BTreeMap::new();
@@ -94,6 +123,13 @@ fn pin_session() -> Session {
     }
     docs.insert("symbols/switchable.json".to_owned(), pin_symbol("switchable", ElectricalType::Input, Some(ElectricalType::OpenCollector)));
     docs.insert("symbols/open-bank.json".to_owned(), open_bank());
+    docs.insert("symbols/resistor.json".to_owned(), two_pin_symbol("resistor", "Resistor", ElectricalType::Passive, None));
+    docs.insert("symbols/custom-pull.json".to_owned(), two_pin_symbol("custom-pull", "Custom pull", ElectricalType::Passive, Some("resistor")));
+    docs.insert("symbols/custom-cap.json".to_owned(), two_pin_symbol("custom-cap", "Pull resistor", ElectricalType::Passive, Some("capacitor")));
+    docs.insert(
+        "symbols/non-passive-resistor.json".to_owned(),
+        two_pin_symbol("non-passive-resistor", "Non-passive resistor", ElectricalType::Input, Some("resistor")),
+    );
     let mut session = Session::default();
     session.apply("project.new", &json!({})).unwrap();
     session.execute(library::sources::LOAD, &json!({"source": "custom", "documents": docs})).unwrap();
@@ -451,6 +487,101 @@ fn many_open_nets_keep_exact_totals_and_the_first_rows() {
     for (i, finding) in check.findings.iter().enumerate() {
         assert_eq!((finding.total_open_pins, finding.open_pins.len()), (2, 2));
         assert!(finding.open_pins.iter().all(|pin| pin.target.terminal == (i + 1).to_string() && pin.appearances.len() == 1));
+    }
+}
+
+/// A bundled capacitor or other non-resistive two-terminal passive to a supply does not provide a
+/// DC pull; bundled resistor definitions (including IEC and legacy `starter` saves) do.
+#[test]
+fn bundled_capacitor_and_other_non_resistor_passives_to_supply_still_warn() {
+    // Regression: open collector -> input with only a bundled capacitor to GND still floats.
+    let mut session = pin_session();
+    let open = place_pin(&mut session, ElectricalType::OpenCollector, at(0, 0));
+    let input = place_pin(&mut session, ElectricalType::Input, at(0, PITCH_NM));
+    let cap = place_part(&mut session, "capacitor", at(PITCH_NM, 0), None);
+    connect(&mut session, &open, "1", &input, "1");
+    connect(&mut session, &open, "1", &cap, "1");
+    let far = pin_position(&session, None, &cap, 1);
+    place_rail(&mut session, "gnd", far, None);
+    let report = current(&session);
+    assert_eq!(report.total_findings, 1, "a capacitor to GND does not pull an open-collector net");
+    assert_eq!(report.findings[0].total_open_pins, 1);
+    assert_eq!(report.findings[0].open_pins[0].electrical_type, ElectricalType::OpenCollector);
+
+    for (definition, near, far_index, rail) in [
+        ("capacitor", "1", 1, "vcc"),
+        ("capacitor-polarized", "1", 1, "gnd"),
+        ("inductor", "1", 1, "vcc"),
+        ("ferrite-bead", "1", 1, "vcc"),
+        ("fuse", "1", 1, "vcc"),
+        ("diode", "2", 0, "vcc"),
+        ("switch-spst", "1", 1, "vcc"),
+        ("connector", "1", 1, "gnd"),
+    ] {
+        let mut session = pin_session();
+        let open = place_pin(&mut session, ElectricalType::OpenCollector, at(0, 0));
+        let part = place_part(&mut session, definition, at(PITCH_NM, 0), None);
+        connect(&mut session, &open, "1", &part, near);
+        let far = pin_position(&session, None, &part, far_index);
+        place_rail(&mut session, rail, far, None);
+        assert_eq!(current(&session).total_findings, 1, "{definition} to {rail} must not suppress missing_pull");
+    }
+
+    // Positive controls: bundled `resistor` and `resistor-iec` satisfy the pull.
+    for definition in ["resistor", "resistor-iec"] {
+        let mut session = pin_session();
+        let open = place_pin(&mut session, ElectricalType::OpenCollector, at(0, 0));
+        let resistor = place_part(&mut session, definition, at(PITCH_NM, 0), None);
+        connect(&mut session, &open, "1", &resistor, "1");
+        let far = pin_position(&session, None, &resistor, 1);
+        place_rail(&mut session, "vcc", far, None);
+        assert_eq!(current(&session).total_findings, 0, "bundled {definition} to VCC pulls the net");
+    }
+
+    // Legacy `starter` library compatibility: `starter/resistor` pulls, `starter/capacitor` does not.
+    for (id, expected) in [("resistor", 0), ("capacitor", 1)] {
+        let mut session = pin_session();
+        let open = place_pin(&mut session, ElectricalType::OpenCollector, at(0, 0));
+        let legacy = session.libraries().symbol("starter", id, 3).unwrap();
+        let digest = library::sources::symbol_digest(&legacy).unwrap();
+        apply(
+            &mut session,
+            PLACE_SYMBOL,
+            json!({
+                "library": "starter",
+                "definition": id,
+                "definition_revision": legacy.revision(),
+                "definition_digest": digest,
+                "x_nm": PITCH_NM,
+                "y_nm": 0,
+            }),
+        );
+        let placed = newest(&session, None);
+        connect(&mut session, &open, "1", &placed, "1");
+        let far = pin_position(&session, None, &placed, 1);
+        place_rail(&mut session, "vcc", far, None);
+        assert_eq!(current(&session).total_findings, expected, "legacy starter/{id}");
+    }
+}
+
+/// Custom symbols qualify as pull resistors only when they declare `simulation.model = "resistor"`
+/// with two passive terminals; reference prefixes, display names, non-resistor models and
+/// undecorated custom IDs never qualify.
+#[test]
+fn custom_symbols_require_declared_resistor_simulation_model_and_passive_pins() {
+    for (symbol_id, expected, reason) in [
+        ("custom-pull", 0, "declared resistor simulation model with two passive pins pulls the net"),
+        ("custom-cap", 1, "declared capacitor simulation model never pulls even with R prefix and resistor name"),
+        ("resistor", 1, "custom library symbol named Resistor without resistor simulation binding does not pull"),
+        ("non-passive-resistor", 1, "resistor simulation binding with a non-passive pin does not qualify"),
+    ] {
+        let mut session = pin_session();
+        let open = place_pin(&mut session, ElectricalType::OpenCollector, at(0, 0));
+        let part = place_from(&mut session, LIBRARY, symbol_id, at(PITCH_NM, 0), None);
+        connect(&mut session, &open, "1", &part, "1");
+        let far = pin_position(&session, None, &part, 1);
+        place_rail(&mut session, "vcc", far, None);
+        assert_eq!(current(&session).total_findings, expected, "{reason}");
     }
 }
 

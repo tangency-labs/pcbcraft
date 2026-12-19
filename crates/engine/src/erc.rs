@@ -10,7 +10,7 @@
 //! names and bus entry assignments ([`Project::check_buses`]). The third rule reports
 //! hierarchical labels on sheets without a parent sheet-symbol placement ([`hierarchy_pairing::check`]).
 //! The net-level rules follow: undriven inputs ([`undriven_input::check`]), conflicting drivers
-//! ([`multiply_driven::check`]) and open-collector or open-emitter nets without a pull element
+//! ([`multiply_driven::check`]) and open-collector or open-emitter nets without a pull resistor
 //! ([`missing_pull::check`]).
 
 use crate::{CommandError, Project, Session, buses, no_connect};
@@ -63,7 +63,7 @@ pub const UNDRIVEN_INPUT: Rule = Rule { id: undriven_input::RULE_ID, title: "Und
 /// Report conflicting physical drivers once per resolved net.
 pub const MULTIPLY_DRIVEN: Rule = Rule { id: multiply_driven::RULE_ID, title: "Conflicting drivers", evaluate: multiply_driven_rule };
 
-/// Warn once per resolved net with open-collector or open-emitter pins and no pull element.
+/// Warn once per resolved net with open-collector or open-emitter pins and no pull resistor.
 pub const MISSING_PULL: Rule = Rule { id: missing_pull::RULE_ID, title: "Missing pull resistors", evaluate: missing_pull_rule };
 
 /// The registry, in evaluation and report order. Later rules append here.
@@ -115,7 +115,7 @@ pub enum RuleResult {
     UndrivenInputCheck(undriven_input::Report),
     /// Conflicting physical drivers.
     MultiplyDrivenCheck(multiply_driven::Report),
-    /// Open-collector and open-emitter nets without a pull element.
+    /// Open-collector and open-emitter nets without a pull resistor.
     MissingPullCheck(missing_pull::Report),
 }
 
