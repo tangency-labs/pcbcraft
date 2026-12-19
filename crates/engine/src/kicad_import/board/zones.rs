@@ -9,6 +9,7 @@ use crate::{
     },
     kicad_import::Report,
     netlist::TerminalRef,
+    schematic::Point,
 };
 use pcbcraft_geometry::{
     planar::Regions,
@@ -67,12 +68,13 @@ pub(super) fn import(
             omit(report, record, "duplicate copper layer");
             continue;
         }
-        let points = record.points.iter().map(|&point| local(point, false)).collect::<Vec<_>>();
-        let holes = record.holes.iter().map(|ring| ring.iter().map(|&point| local(point, false)).collect::<Vec<_>>()).collect::<Vec<_>>();
+        let mut points = record.points.iter().map(|&point| local(point, false)).collect::<Vec<_>>();
+        let holes: Vec<_> = record.holes.iter().map(|ring| ring.iter().map(|&point| local(point, false)).collect::<Vec<_>>()).collect::<Vec<_>>();
         let defaults = Options::default();
         let options = Options {
             priority: record.priority,
-            clearance_nm: record.clearance_nm,
+            // A written zero leaves the spacing to the design rules, as an unset native value does.
+            clearance_nm: record.clearance_nm.filter(|&clearance| clearance != 0),
             thermal_gap_nm: record.thermal_gap_nm.unwrap_or(defaults.thermal_gap_nm),
             spoke_width_nm: record.spoke_width_nm.unwrap_or(defaults.spoke_width_nm),
             connection: match record.connection {
@@ -86,6 +88,13 @@ pub(super) fn import(
             min_width_nm: min_width(record).unwrap_or(0),
             ..defaults
         };
+        if holes.is_empty()
+            && zones::validate_outline(&points).is_err()
+            && let Some(trimmed) = trim_small_loops(&points, options.min_width_nm).filter(|points| zones::validate_outline(points).is_ok())
+        {
+            points = trimmed;
+            report.note(&format!("{}: outline crossed itself within its minimum fill width; the small loop was trimmed", record.label));
+        }
         let outline = if holes.is_empty() { zones::validate_outline(&points) } else { zones::material(&points, &holes).map(|_| ()) };
         if let Err(why) = outline.and_then(|()| options.validate()) {
             omit(report, record, &why);
@@ -309,6 +318,72 @@ fn cached_region(zone: &SourceZone, layer: &str) -> Result<(Regions, bool), Stri
     Ok((material, normalized.into_iter().any(|collapsed| collapsed)))
 }
 
+/// Remove the spikes and self-crossing loops of a zone outline that fit in a `limit` square, such
+/// as two nearby corners placed in the wrong order. Copper that narrow can't hold the zone's
+/// minimum fill width. Returns `None` when a larger loop or an overlapping edge remains.
+fn trim_small_loops(points: &[Point], limit: i64) -> Option<Vec<Point>> {
+    let fits = |points: &[Point]| {
+        let span = |axis: fn(&Point) -> i64| points.iter().map(axis).max().zip(points.iter().map(axis).min()).is_some_and(|(a, b)| a - b <= limit);
+        span(|p| p.x_nm) && span(|p| p.y_nm)
+    };
+    let mut ring = points.to_vec();
+    // Every pass removes at least one corner.
+    for _ in 0..points.len() {
+        let count = ring.len();
+        if count < 3 {
+            return None;
+        }
+        let spike = (0..count).find(|&i| {
+            let (a, b, c) = (ring[(i + count - 1) % count], ring[i], ring[(i + 1) % count]);
+            let dot = i128::from(b.x_nm - a.x_nm) * i128::from(c.x_nm - b.x_nm) + i128::from(b.y_nm - a.y_nm) * i128::from(c.y_nm - b.y_nm);
+            turn(a, b, c) == 0 && dot <= 0
+        });
+        if let Some(index) = spike {
+            let tip = ring.remove(index);
+            let nearest = [ring[(index + count - 2) % (count - 1)], ring[index % (count - 1)]];
+            if !nearest.iter().any(|&neighbor| fits(&[tip, neighbor])) {
+                return None;
+            }
+            continue;
+        }
+        let crossing = (0..count).find_map(|i| {
+            let last = if i == 0 { count - 1 } else { count };
+            (i + 2..last).find_map(|j| Some((i, j, crossing(ring[i], ring[i + 1], ring[j], ring[(j + 1) % count])?)))
+        });
+        let Some((i, j, at)) = crossing else { return Some(ring) };
+        let inner: Vec<_> = std::iter::once(at).chain(ring[i + 1..=j].iter().copied()).collect();
+        let outer: Vec<_> = std::iter::once(at).chain(ring[j + 1..].iter().copied()).chain(ring[..=i].iter().copied()).collect();
+        ring = match (fits(&inner), fits(&outer)) {
+            (true, false) => outer,
+            (false, true) => inner,
+            _ => return None,
+        };
+        ring.dedup();
+        if ring.len() > 1 && ring.first() == ring.last() {
+            ring.pop();
+        }
+    }
+    None
+}
+
+/// Twice the signed area of a triangle; zero when its corners are in line.
+fn turn(a: Point, b: Point, c: Point) -> i128 {
+    i128::from(b.x_nm - a.x_nm) * i128::from(c.y_nm - a.y_nm) - i128::from(b.y_nm - a.y_nm) * i128::from(c.x_nm - a.x_nm)
+}
+
+/// The nearest whole-nanometre point where two edges cross or touch. `None` when they are apart
+/// or parallel.
+fn crossing(a: Point, b: Point, c: Point, d: Point) -> Option<Point> {
+    let (from, to) = (turn(a, b, c), turn(a, b, d));
+    let apart = |one: i128, other: i128| one.signum() * other.signum() > 0;
+    if from == to || apart(from, to) || apart(turn(c, d, a), turn(c, d, b)) {
+        return None;
+    }
+    let along = from as f64 / (from - to) as f64;
+    let between = |from: i64, to: i64| from + ((to - from) as f64 * along).round() as i64;
+    Some(Point { x_nm: between(c.x_nm, d.x_nm), y_nm: between(c.y_nm, d.y_nm) })
+}
+
 /// The zone's minimum fill width: 0 when the source sets none, or `None` when the native zone
 /// cannot hold the source value.
 fn min_width(record: &SourceZone) -> Option<i64> {
@@ -319,4 +394,36 @@ fn min_width(record: &SourceZone) -> Option<i64> {
 /// Note a skipped record with its original name or net.
 fn omit(report: &mut Report, record: &SourceZone, reason: &str) {
     report.note(&format!("{}: {reason}; zone left out", record.label));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ring(points: &[(i64, i64)]) -> Vec<Point> {
+        points.iter().map(|&(x, y)| Point { x_nm: x * 10_000, y_nm: y * 10_000 }).collect()
+    }
+
+    /// Corners placed out of order leave a spike or a small bow tie, and only that is removed.
+    #[test]
+    fn small_outline_loops_are_trimmed_and_larger_ones_refused() {
+        // The last edge runs back along the first corner's diagonal.
+        let spike = ring(&[(407, 421), (407, 542), (368, 581), (368, 680), (507, 680), (507, 420), (408, 420), (406, 422)]);
+        let trimmed = trim_small_loops(&spike, 250_000).unwrap();
+        assert_eq!(trimmed, spike[..7]);
+        assert!(zones::validate_outline(&spike).is_err() && zones::validate_outline(&trimmed).is_ok());
+
+        // Two corners near the origin are swapped, so the closing edges cross.
+        let bow = ring(&[(0, 1), (300, 0), (300, 200), (0, 200), (0, 0), (1, 1)]);
+        assert!(zones::validate_outline(&bow).is_err());
+        let trimmed = trim_small_loops(&bow, 250_000).unwrap();
+        assert!(zones::validate_outline(&trimmed).is_ok());
+        for corner in &bow[1..4] {
+            assert!(trimmed.contains(corner));
+        }
+        assert!(trim_small_loops(&bow, 0).is_none());
+
+        let figure_eight = ring(&[(0, 0), (300, 200), (300, 0), (0, 200)]);
+        assert!(trim_small_loops(&figure_eight, 250_000).is_none());
+    }
 }
