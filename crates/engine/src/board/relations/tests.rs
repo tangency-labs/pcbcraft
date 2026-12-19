@@ -1038,6 +1038,7 @@ fn a_eco_compat_lazy_checked_and_target() {
                     "plan_token":plan_token,"revision":revision,"project":target.project,"board":target.board,
                     "source":{"capture_id":capture_id,"content_digest":content_digest},
                     "changes":{"components":[{"kind":"removed","component":component}],"removed_nets":[],"added_nets":[],"blockers":[]},
+                    "change_choices":[{"id":1}],
                     "can_apply":true,
                     "component_details":{(format!("component-{component}")):{
                         "accepted":{"library":"basic-components","definition":"resistor","revision":3,"reference":"R3","value":"R",
@@ -1879,6 +1880,10 @@ fn a_eco_compat_exact_base_command_contracts() {
     // The zone layer selectors (#1062) raised the API version from the retained base's 2, and
     // the check command's exclusive-selection oneOf raised it again to 4.
     assert_eq!((base["command_api_version"].as_u64(), current["command_api_version"].as_u64()), (Some(2), Some(4)));
+    // Assembly is absent from the frozen base. Check both current output contracts directly.
+    let assembly = &current["commands"][crate::EXPORT_ASSEMBLY]["params"]["properties"];
+    let fabrication = &current["commands"][board::fabrication::EXPORT_FABRICATION]["params"]["properties"];
+    assert_eq!(assembly.get("configuration").unwrap(), fabrication.get("configuration").unwrap());
     for (name, prior) in base["commands"].as_object().unwrap() {
         let mut now = current["commands"][name].clone();
         without_graphics(&mut now);
@@ -1915,10 +1920,12 @@ fn a_eco_compat_exact_base_command_contracts() {
             }
             update::PREVIEW_UPDATE => {
                 assert!(props.remove("remap_choices").is_some());
+                assert!(props.remove("exclude_changes").is_some());
             }
             update::APPLY_UPDATE => {
                 assert!(props.remove("accept_loss").is_some());
                 assert!(props.remove("confirm_remaps").is_some());
+                assert!(props.remove("exclude_changes").is_some());
             }
             board::track::ADD_TRACKS => {
                 for flag in ["remove_loops", "remove_vias", "dry_run"] {

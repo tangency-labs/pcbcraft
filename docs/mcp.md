@@ -613,6 +613,12 @@ region narrow it, and `limit` bounds the findings and net rows with totals
 reported. The read-only report is identical headless and live and kept with
 `inspect: false`; see [Route quality report](pcb/route-quality.md).
 
+`pcb.board_statistics` reports what a fabrication quote asks for: board size
+and area, thickness, holes by size, parts per side, object counts and the
+smallest track, drill, annular ring and clearance with their location and
+objects. `format` (`csv` or `json`) adds the report as file text; see
+[Board statistics](pcb/board-statistics.md).
+
 `pcb.measure_routes` reports one addressed net's routed length: total and per
 copper layer, track, arc and via counts, and via barrel lengths per layer pair
 from the stackup. Given `from` and `to` pads of the net, it also reports the
@@ -924,5 +930,13 @@ exact circular-arc edges with `edge`, `center` and `direction`. MCP rejects
 repeated `arcs` arguments and repeated members of an arc or its center, in both
 single requests and JSON-RPC batches. A closed path
 without arcs needs at least three vertices; a closed curved path needs at least
-two. `pcb.export_fabrication` refuses boards containing curved drawings rather
-than exporting straight chords.
+two. `pcb.export_fabrication` plots closed outlines, mask, paste, adhesive and silkscreen
+curves as native Gerber arcs (`G02`/`G03` with `G75*`). Export omits documentation-only
+layers and, without footprint outline paths, open Board Outline paths. Any footprint
+outline path, even a closed cutout, rules out curves in open or closed Board Outline
+drawings. With an open footprint outline segment, all open outline paths must join
+into closed loops. Gerber plots those loops, but export fails if even an
+unrelated outline path has an unmatched endpoint. If two endpoints of a plotted arc
+are less than 2 µm apart, export fails without returning partial files.
+`app.open_fabrication_package` displays exported circular strokes as short
+segments; the Gerber files themselves retain their circular interpolation.
