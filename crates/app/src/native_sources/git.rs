@@ -175,7 +175,7 @@ impl Sources {
         Some(roots)
     }
 
-    pub(super) fn clear_staged_git_preview(&mut self) {
+    pub(crate) fn clear_staged_git_preview(&mut self) {
         self.git.staged_preview = None;
     }
 
