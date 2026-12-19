@@ -344,7 +344,7 @@ fn refuses_locked_neighboring_arc_pair_and_no_violation() {
     let mut pair_s = forty_mm_at_015();
     set_rules_with_limits(&mut pair_s, 100_000, &[limit([None, None], "same", 200, 20)]);
     let symbols: Vec<_> = pair_s.project().unwrap().symbols.iter().map(|symbol| symbol.id()).collect();
-    for symbol in [symbols[0], symbols[2]] {
+    for symbol in [&symbols[0], &symbols[2]] {
         apply(&mut pair_s, PROMOTE, json!({"anchor":{"symbol":symbol,"terminal":"2"}}));
     }
     let persistent: Vec<_> = pair_s.project().unwrap().net_registry.records.iter().map(|record| record.id).collect();
