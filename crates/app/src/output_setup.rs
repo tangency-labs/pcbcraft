@@ -484,14 +484,29 @@ impl PcbApp {
         self.dialog = Dialog::OutputSetup(draft);
     }
 
+    /// Whether a deferred or open replacement prompt still belongs to the open view and project.
+    /// Checking the captured board target matches `board_outputs::Source::current`: undoable
+    /// project replacements such as `project.new` or `kicad.import` keep `history_root_revision()`
+    /// and the active view ID unchanged, while their new project ID no longer owns the board.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn package_replacement_current(&self, replace: &ReplacePackage) -> bool {
+        self.views.owner(replace.view).is_some()
+            && self.session.history_root_revision() == replace.opening
+            && self.session.project().is_some_and(|project| project.board_view(replace.run.record().target).is_some())
+    }
+
     /// A different modal may have opened while the folder picker or worker was running.
+    /// Discard a stale prompt even while another modal is open so a later Undo cannot revive it.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn offer_package_replacement(&mut self) {
-        if matches!(self.dialog, Dialog::None)
-            && let Some(replace) = self.pending_package.take()
-            && self.views.owner(replace.view).is_some()
-            && self.session.history_root_revision() == replace.opening
-        {
+        if self.pending_package.as_ref().is_some_and(|replace| !self.package_replacement_current(replace)) {
+            self.pending_package = None;
+            return;
+        }
+        if !matches!(self.dialog, Dialog::None) {
+            return;
+        }
+        if let Some(replace) = self.pending_package.take() {
             self.message = Some(replace.error.clone());
             self.dialog = Dialog::ReplacePackage(replace);
         }
@@ -501,7 +516,8 @@ impl PcbApp {
     /// and let the user explicitly confirm `PackageMode::Replace` on the same captured run.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn replace_package_dialog(&mut self, ctx: &Context, replace: Box<ReplacePackage>) {
-        if self.views.owner(replace.view).is_none() || self.session.history_root_revision() != replace.opening {
+        if !self.package_replacement_current(&replace) {
+            self.message.take_if(|message| message == &replace.error);
             return;
         }
         let scope = format!("replace_package:{}", replace.view.0);
