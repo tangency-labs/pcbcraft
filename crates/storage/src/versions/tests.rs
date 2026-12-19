@@ -14,6 +14,8 @@ fn git(folder: &Path, arguments: &[&str]) -> String {
         .current_dir(folder)
         .args(["-c", "user.name=Ada", "-c", "user.email=ada@example.com", "-c", "commit.gpgSign=false", "-c", "tag.gpgSign=false"])
         .args(["-c", "core.hooksPath=", "-c", "core.autocrlf=false"])
+        // Keep post-commit maintenance locks out of the byte-for-byte repository snapshots.
+        .args(["-c", "maintenance.auto=false"])
         .args(arguments)
         .output()
         .unwrap();
