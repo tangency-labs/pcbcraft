@@ -468,6 +468,18 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
                 }
                 continue;
             }
+            sources::PREVIEW_LOCAL_FOOTPRINT => {
+                // Read-only preview shares the same lookup/validation errors as edit sessions
+                // without ever mutating project state or returning OutOfScope.
+                let item = serde_json::to_value(crate::authoring::Item::new(crate::authoring::Kind::Footprint).unwrap()).unwrap();
+                let params = json!({"part_instance":"component-999","item":item});
+                let expected = control.execute(id, &params).unwrap_err();
+                assert_eq!(expected.code(), ErrorCode::NotFound, "{id}: {expected}");
+                for error in [reader.execute(id, &params).unwrap_err(), reader.apply(id, &params).unwrap_err()] {
+                    assert_eq!((error.code(), error.to_string()), (expected.code(), expected.to_string()), "{id}");
+                }
+                continue;
+            }
             sources::PREVIEW_ADOPTION => {
                 // A read: the built-in resistor has no newer loaded revision, so both hosts must give
                 // the same refusal, never a scope refusal. The successful read-only preview is in

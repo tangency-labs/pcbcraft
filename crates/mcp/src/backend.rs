@@ -891,6 +891,8 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::library::sources::WHERE_USED
                 | pcbcraft_engine::library::sources::PREVIEW_FOOTPRINT_REVISION
                 | pcbcraft_engine::library::sources::lifecycle::ADOPT
+                | pcbcraft_engine::library::sources::PREVIEW_LOCAL_FOOTPRINT
+                | pcbcraft_engine::library::sources::APPLY_LOCAL_FOOTPRINT
                 | pcbcraft_engine::library::sources::RESOLVE_PART
                 | pcbcraft_engine::library::sources::REVIEW_PACKAGE_MAP
                 | pcbcraft_engine::library::sources::PARSE_QUANTITY

@@ -176,6 +176,7 @@ pub fn is_read_command(id: &str) -> bool {
             | sources::CHECK_LAND_PATTERN_DEVIATION
             | sources::GENERATE_LAND_PATTERN_FOOTPRINT
             | sources::PREVIEW_FOOTPRINT_REVISION
+            | sources::PREVIEW_LOCAL_FOOTPRINT
             | sources::PREPARE_PART_PUBLICATION
             | sources::PREPARE_PUBLICATION
             | sources::PREPARE_MODEL_IMPORT

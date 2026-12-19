@@ -457,6 +457,7 @@ enum Dialog {
     EditFields(Box<properties::Edit>),
     /// Closing a definition or quitting protects authoring documents separately from the project.
     LibraryClose(Option<u64>),
+    LocalFootprint(library_editors::LooseEndReview),
     /// Ask before another placed part's library item replaces a changed one in the editor pane.
     LibraryReplace(library_editors::placed::Replacement),
     LibraryProperties(u64, ViewId),
@@ -3821,6 +3822,7 @@ impl PcbApp {
             }
             Dialog::EditFields(edit) => self.symbol_properties_dialog(ctx, *edit),
             Dialog::LibraryClose(id) => self.library_close_dialog(ctx, id),
+            Dialog::LocalFootprint(review) => self.loose_end_dialog(ctx, review),
             Dialog::LibraryReplace(request) => self.library_replace_dialog(ctx, request),
             Dialog::LibraryProperties(id, view) => self.library_properties_dialog(ctx, id, view),
             Dialog::LibraryPublish(draft) => self.library_publish_dialog(ctx, draft),
