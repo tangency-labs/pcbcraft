@@ -62,7 +62,8 @@ impl Scope {
     }
 }
 
-/// One label name conflict. Keys come from the names involved, never report ordering.
+/// One label-name finding: a conflict between names, or a lone global label. Keys come from the
+/// names involved, never report ordering.
 #[derive(Clone, Debug, Serialize)]
 pub struct Finding {
     pub key: String,
@@ -183,7 +184,8 @@ pub(super) fn evaluate(project: &Project, severities: &Severities) -> Report {
 
 impl Project {
     /// Report names that differ only in case, and names used by both a local and a global
-    /// label, over the whole project. Read-only.
+    /// label, over the whole project, at the default severities (lone global labels ignored).
+    /// Read-only.
     pub fn check_label_names(&self) -> Report {
         self.check_label_names_with(&Severities::default())
     }

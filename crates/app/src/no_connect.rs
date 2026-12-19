@@ -762,7 +762,8 @@ impl PcbApp {
         }
     }
 
-    /// Draw one visible label-name finding. Show selects its first listed placement without editing it.
+    /// Draw one visible label-name finding; a lone global label is prefixed with its run severity
+    /// (Error or Warning). Show selects its first listed placement without editing it.
     fn show_label_name_row(ui: &mut Ui, revision: u64, label_index: usize, finding: &label_names::Finding, can_navigate: bool) -> Option<Navigation> {
         let names = finding.names.iter().map(|usage| usage.name.as_str()).collect::<Vec<_>>().join(", ");
         let label = format!("{} {names}", if finding.names.len() > 1 { "names" } else { "name" });

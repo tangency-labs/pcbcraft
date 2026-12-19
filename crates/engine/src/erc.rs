@@ -9,7 +9,8 @@
 //! `schematic.check_no_connects` response stay as they were. Subsequent rules check bus names
 //! and bus entry assignments ([`Project::check_buses`]), unmatched hierarchical labels on
 //! sheets without a parent placement ([`hierarchy_pairing::check`]), undriven inputs, conflicting drivers, connected `no_connect`-type
-//! pins, and conflicting authored net names.
+//! pins, conflicting authored net names and label names, and (when enabled for the run through
+//! `severities`) lone global labels.
 
 use crate::{CommandError, Project, Session, buses, no_connect, schematic::ElectricalType};
 use serde::{Deserialize, Serialize};
@@ -257,7 +258,8 @@ pub enum RuleResult {
     /// Net-name conflicts with exact totals and up to 256 findings, 64 authored names per
     /// finding and 16 placements per name.
     NetNames(net_names::Report),
-    /// Case-only differences and local/global reuse.
+    /// Case-only differences, local/global reuse and, when not ignored for the run, lone global
+    /// labels at that run's severity.
     LabelNames(label_names::Report),
 }
 
