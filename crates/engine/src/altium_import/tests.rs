@@ -335,8 +335,9 @@ fn preserves_source_reference_prefix_for_annotation_and_avoids_collisions() -> R
     let imported = import(ordered, "Out of order references")?;
     let prefixes: BTreeMap<_, _> =
         imported.project.symbols().iter().map(|symbol| (imported.project.reference(symbol), symbol.definition.reference_prefix())).collect();
+    let actual: BTreeMap<_, _> = prefixes.iter().map(|(reference, prefix)| (reference.as_str(), *prefix)).collect();
     assert_eq!(
-        prefixes,
+        actual,
         BTreeMap::from([("R2", "R"), ("R1", "R"), ("R3", "R"), ("123", "U"), ("U1", "U"), ("tp9", "TP"), ("RELAY5", "RELA"), ("R10A", "R")])
     );
     Ok(())
