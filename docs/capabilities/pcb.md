@@ -127,6 +127,12 @@
   Shorts, new violations and incomplete DRC comparisons prevent publication, even when the same
   outline ambiguity appears before and after the proposed edit.
   Diagnostic rule overrides can be previewed but cannot change the limits used for apply.
+  Apply enforces a before-and-after board census gate inside the atomic publication check
+  (`apply_routing_proposal` and `apply_routing_proposal_with_census`), proving by SHA-256
+  record digests, object/layer/lock counts and resolved net memberships that existing
+  footprints, drawings, zones, circular arcs, retained tracks and vias stay untouched and that
+  only the declared tracks and vias are published; any mismatch rolls back publication with no
+  partial edit or history change.
   Removing pours after apply keeps them off through undo and redo until an explicit refill.
 - Modify › Straighten Tracks… and `pcb.straighten_tracks` remove detours and needless corners from
   selected tracks, or from a whole net through the command, between the points a route must keep.
