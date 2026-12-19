@@ -343,6 +343,22 @@ fn live_assignment_preview_checks_the_encoded_reply_boundary() {
     let refused = run(&mut editor, exact - 1).unwrap_err();
     assert_eq!(refused.code(), "cap_exceeded");
     assert_eq!(refused.details()["max_reply_bytes"], exact - 1);
+    // The timed live path checks the same boundary, for bulk and single-part previews alike.
+    let single = json!({"command":part_groups::SET_GROUPS,"inspect":false,"params":{
+        "expected_revision":revision,"dry_run":true,"part_instance":part,"groups":[group],
+    }});
+    for request in [request.clone(), json!({"method":"engine.execute","params":single})] {
+        let expected = headless.call("engine.execute", request["params"].clone()).unwrap();
+        let exact = serde_json::to_vec(&json!({"result":expected})).unwrap().len();
+        let timed = |editor: &mut OpenEditor, budget| {
+            let mut timing = crate::timing::EditorTiming::default();
+            crate::live::call_editor_with_commit_limit_timed(editor, &request, budget, &mut timing, || panic!("preview requested a commit"))
+        };
+        assert_eq!(timed(&mut editor, exact).unwrap(), expected);
+        let refused = timed(&mut editor, exact - 1).unwrap_err();
+        assert_eq!(refused.code(), "cap_exceeded");
+        assert_eq!(refused.details()["max_reply_bytes"], exact - 1);
+    }
     let wire_refusal = remote_reply(&params, |authenticated| {
         let failure = crate::live::call_editor_with_preview_budget(&mut editor, authenticated, exact - 1).unwrap_err();
         json!({"error":failure.message(),"code":failure.code(),"details":failure.details()})
@@ -1626,11 +1642,18 @@ fn track_capacity_shares_live_and_headless_reports() {
     assert!(report["track_capacity"]["findings"].as_array().unwrap().is_empty());
 }
 
-/// Synchronous live hosts authorize effectful bulk assignments after preparation while letting
-/// dry-run previews and all-unchanged requests finish without consuming a commit grant.
+/// Synchronous live hosts, timed or not, authorize effectful bulk assignments after preparation
+/// while letting dry-run previews and all-unchanged requests finish without consuming a commit grant.
 #[test]
 fn live_bulk_assignments_require_host_authorization_and_preserve_history() {
     use pcbcraft_engine::{error_codes::ErrorCode, net_classes as classes, part_groups as groups};
+    fn dispatch(editor: &mut OpenEditor, wire: &Value, timed: bool, authorize: impl FnOnce() -> Result<(), Failure>) -> Result<Value, Failure> {
+        if timed {
+            crate::live::call_editor_with_package_commit_timed(editor, wire, &mut crate::timing::EditorTiming::default(), authorize)
+        } else {
+            crate::live::call_editor_with_package_commit(editor, wire, authorize)
+        }
+    }
     let mut session = circuit(2);
     apply(&mut session, classes::CREATE, json!({"name":"Power","rules":{}}));
     apply(&mut session, groups::CREATE, json!({"name":"HighVoltage"}));
@@ -1648,20 +1671,22 @@ fn live_bulk_assignments_require_host_authorization_and_preserve_history() {
     apply(&mut session, "edit.undo", json!({}));
     let mut editor = OpenEditor { session, blocked: false };
 
-    for (command, effectful_params, noop_params) in [
-        (nets::SET_CLASSES_BULK, json!({"targets":[{"target":target,"classes":[class]}]}), json!({"targets":[{"target":target,"classes":[]}]})),
-        (
-            groups::SET_GROUPS_BULK,
-            json!({"part_instances":[{"part_instance":part,"groups":[group]}]}),
-            json!({"part_instances":[{"part_instance":part,"groups":[]}]}),
-        ),
-    ] {
+    for (timed, command, effectful_params, noop_params) in [false, true].into_iter().flat_map(|timed| {
+        [
+            (nets::SET_CLASSES_BULK, json!({"targets":[{"target":target,"classes":[class]}]}), json!({"targets":[{"target":target,"classes":[]}]})),
+            (
+                groups::SET_GROUPS_BULK,
+                json!({"part_instances":[{"part_instance":part,"groups":[group]}]}),
+                json!({"part_instances":[{"part_instance":part,"groups":[]}]}),
+            ),
+        ]
+        .map(|(command, effectful, noop)| (timed, command, effectful, noop))
+    }) {
         let revision = editor.session.revision();
         let mut denied_params = effectful_params.clone();
         denied_params["expected_revision"] = json!(revision);
         let wire = json!({"method":"engine.execute","params":{"command":command,"inspect":false,"params":denied_params}});
-        let denied =
-            crate::live::call_editor_with_package_commit(&mut editor, &wire, || Err(Failure::new(ErrorCode::Cancelled, "denied"))).unwrap_err();
+        let denied = dispatch(&mut editor, &wire, timed, || Err(Failure::new(ErrorCode::Cancelled, "denied"))).unwrap_err();
         assert_eq!(denied.message(), "denied");
         assert_eq!(editor.session.revision(), revision);
         assert!(Arc::ptr_eq(&before, &editor.session.snapshot().unwrap()));
@@ -1670,7 +1695,7 @@ fn live_bulk_assignments_require_host_authorization_and_preserve_history() {
         preview_params["expected_revision"] = json!(revision);
         preview_params["dry_run"] = json!(true);
         let preview_wire = json!({"method":"engine.execute","params":{"command":command,"inspect":false,"params":preview_params}});
-        let preview = crate::live::call_editor_with_package_commit(&mut editor, &preview_wire, || panic!("preview requested a commit")).unwrap();
+        let preview = dispatch(&mut editor, &preview_wire, timed, || panic!("preview requested a commit")).unwrap();
         assert_eq!(preview["revision"], json!(revision));
         assert_eq!(preview["assignments"].as_array().unwrap().len(), 1);
         assert!(Arc::ptr_eq(&before, &editor.session.snapshot().unwrap()));
@@ -1678,7 +1703,7 @@ fn live_bulk_assignments_require_host_authorization_and_preserve_history() {
         let mut noop = noop_params;
         noop["expected_revision"] = json!(revision);
         let noop_wire = json!({"method":"engine.execute","params":{"command":command,"inspect":false,"params":noop}});
-        let noop_reply = crate::live::call_editor_with_package_commit(&mut editor, &noop_wire, || panic!("no-op requested a commit")).unwrap();
+        let noop_reply = dispatch(&mut editor, &noop_wire, timed, || panic!("no-op requested a commit")).unwrap();
         assert_eq!(noop_reply, json!({"revision":revision}));
         assert!(Arc::ptr_eq(&before, &editor.session.snapshot().unwrap()));
 
@@ -1692,7 +1717,7 @@ fn live_bulk_assignments_require_host_authorization_and_preserve_history() {
         let mut commit_params = effectful_params;
         commit_params["expected_revision"] = json!(editor.session.revision());
         let commit_wire = json!({"method":"engine.execute","params":{"command":command,"inspect":false,"params":commit_params}});
-        let committed = crate::live::call_editor_with_package_commit(&mut editor, &commit_wire, || Ok(())).unwrap();
+        let committed = dispatch(&mut editor, &commit_wire, timed, || Ok(())).unwrap();
         assert_eq!(committed, json!({"revision":editor.session.revision()}));
         apply(&mut editor.session, "edit.undo", json!({}));
         assert!(Arc::ptr_eq(&before, &editor.session.snapshot().unwrap()));
