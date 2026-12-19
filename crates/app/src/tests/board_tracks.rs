@@ -8234,6 +8234,8 @@ fn shove_from_an_unconnected_pad_pushes_both_rails_forward() {
             mode: Mode::Shove,
             merge_same_net: false,
             fixed: Vec::new(),
+            replacements: Vec::new(),
+            via_moves: Vec::new(),
             head: start,
             target: end,
             origin: None,
@@ -10227,4 +10229,77 @@ fn opposite_silk_precedes_active_track() {
     };
     let silk = order(Point { x_nm: -400_000, y_nm: 650_000 }, Point { x_nm: 400_000, y_nm: 650_000 });
     assert!(silk < order(path[0], path[1]));
+}
+
+/// A route started in Shove mode keeps its 3 fixed segments and displaced track after switching
+/// mid-route to Walkaround from the route context menu, commits atomically, and undoes cleanly.
+#[test]
+fn push_mode_route_switched_to_walkaround_after_three_segments_keeps_prefix_and_commits() {
+    let mut h = routable();
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let layer = active_layer(&h);
+    let rev = h.state().session.revision();
+    // Place an unlocked obstacle track across the shove path in open canvas space.
+    let rail_pts = [p(-2_000_000, -7_620_000), p(12_000_000, -7_620_000)];
+    h.state_mut().run(
+        pcbcraft_engine::ADD_TRACKS,
+        &json!({"layer": layer, "width_nm": 250_000, "points": rail_pts, "expected_revision": rev}),
+    );
+    h.run();
+    assert_eq!(h.state().message, None);
+    let rail = tracks(&h).into_iter().find(|t| t.start == rail_pts[0] && t.end == rail_pts[1]).unwrap();
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let revision = h.state().session.revision();
+
+    let v0 = p(1_270_000, -6_350_000);
+    let v1 = p(2_540_000, -6_350_000);
+    let v2 = p(5_080_000, -7_620_000);
+    let v3 = p(7_620_000, -7_620_000);
+    let v4 = p(10_160_000, -6_350_000);
+
+    h.key_press(Key::X);
+    h.run();
+    right_click_route(&mut h, v0);
+    click(&mut h, "Shove tracks");
+    click_route(&mut h, v0);
+    for vertex in [v1, v2, v3] {
+        h.hover_at(at(&h, vertex));
+        h.run_steps(200);
+        click_route(&mut h, vertex);
+        h.run_steps(200);
+    }
+    let prefix = h.state().views.active.board.tracks.fixed_route_points().unwrap().to_vec();
+    assert!(prefix.len() >= 4, "expected at least 3 fixed segments before switching mode: {prefix:?}");
+    let shoved = h.state().views.active.board.tracks.displacements().0.to_vec();
+    assert!(shoved.iter().any(|r| r.track == rail.id), "shove prefix should displace obstacle track: {shoved:?}");
+
+    // Switch mid-route to Walkaround via the route context menu.
+    right_click_route(&mut h, v3);
+    click(&mut h, "Walk around obstacles");
+    h.run();
+    assert_eq!(
+        h.state().views.active.board.tracks.fixed_route_points().unwrap(),
+        prefix.as_slice(),
+        "switching mode mid-route must preserve the fixed prefix"
+    );
+    assert_eq!(
+        h.state().views.active.board.tracks.displacements().0,
+        shoved.as_slice(),
+        "switching mode mid-route must keep already-adopted displacements"
+    );
+
+    // Finish a 4th leg in Walkaround mode and commit in one undo step.
+    h.hover_at(at(&h, v4));
+    h.run_steps(200);
+    click_route(&mut h, v4);
+    h.key_press(Key::Enter);
+    h.run_steps(200);
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().session.revision(), revision + 1);
+    let after = tracks(&h);
+    assert_ne!(after.iter().find(|t| t.id == rail.id).unwrap(), &rail, "displaced neighbor must be published");
+
+    h.state_mut().run("edit.undo", &json!({}));
+    h.run();
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
 }

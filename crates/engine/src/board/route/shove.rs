@@ -2,7 +2,7 @@
 //! The shared compound transaction checks every proposed change before publication.
 use super::*;
 use crate::board::{
-    clearance::Object,
+    clearance::{Object, ObjectKind},
     geometry::Contour,
     track::{
         MAX_TRACKS,
@@ -423,6 +423,8 @@ pub(super) async fn run(query: &ClearanceQuery, request: &Request, budget: usize
         origin: None,
         previous: Vec::new(),
         fixed: Vec::new(),
+        replacements: Vec::new(),
+        via_moves: Vec::new(),
         mode: Mode::Walkaround,
         ..request.clone()
     };
@@ -470,12 +472,99 @@ pub(super) async fn run(query: &ClearanceQuery, request: &Request, budget: usize
         Err(error) => return Err(error),
     };
     let pickup = pickup(query, request)?;
-    if request.mode == Mode::ShoveVias
-        && let Some(plan) = joints::Motion::route(query, &chains, request, &pickup, budget, progress.clone()).await?
-    {
-        return Ok(plan);
+    if request.via_moves.is_empty() {
+        if request.mode == Mode::ShoveVias
+            && let Some(plan) = joints::Motion::route(query, &chains, request, &pickup, budget, progress.clone(), &BTreeSet::new()).await?
+        {
+            return Ok(plan);
+        }
+        return Search::prepare(query, &chains, request, budget, progress, pickup, &BTreeSet::new()).await?.solve(request).await;
     }
-    Search::prepare(query, &chains, request, budget, progress, pickup, &BTreeSet::new()).await?.solve(request).await
+    let (projected, prior_frozen, prior_via_tracks) = project_prior_vias(query, &chains, &request.replacements, &request.via_moves)?;
+    let mut plan = if request.mode == Mode::ShoveVias
+        && let Some(plan) = joints::Motion::route(&projected, &chains, request, &pickup, budget, progress.clone(), &prior_frozen).await?
+    {
+        plan
+    } else {
+        Search::prepare(&projected, &chains, request, budget, progress, pickup, &prior_frozen).await?.solve(request).await?
+    };
+    if plan.outcome == Outcome::Reached || plan.adjusted_target.is_some() {
+        merge_prior_vias(&mut plan, &request.via_moves, prior_via_tracks);
+    }
+    Ok(plan)
+}
+
+/// Project already-accepted through-via moves and their attached endpoint tracks in place so
+/// object indices still align with `chains`, freezing those owners across further shove legs.
+fn project_prior_vias(
+    query: &ClearanceQuery,
+    chains: &Chains,
+    replacements: &[Replacement],
+    via_moves: &[ViaMove],
+) -> Result<(ClearanceQuery, BTreeSet<usize>, Vec<Replacement>), CommandError> {
+    let view = query.authority().view().ok_or_else(|| CommandError::Unavailable("Missing board.".into()))?;
+    let via_map: BTreeMap<Uuid, Point> = via_moves.iter().map(|m| (m.via, m.at)).collect();
+    let moved_centers: BTreeSet<(i64, i64)> =
+        view.vias().iter().filter(|v| via_map.contains_key(&v.id)).map(|v| (v.at.x_nm, v.at.y_nm)).collect();
+    let tracks_by_id: BTreeMap<Uuid, _> = view.tracks().iter().map(|t| (t.id, t)).collect();
+    let mut prior_via_tracks = Vec::new();
+    let mut via_track_map: BTreeMap<Uuid, [Point; 2]> = BTreeMap::new();
+    for replacement in replacements {
+        if let Some(track) = tracks_by_id.get(&replacement.track)
+            && (moved_centers.contains(&(track.start.x_nm, track.start.y_nm)) || moved_centers.contains(&(track.end.x_nm, track.end.y_nm)))
+            && replacement.points.len() == 2
+        {
+            prior_via_tracks.push(replacement.clone());
+            via_track_map.insert(replacement.track, [replacement.points[0], replacement.points[1]]);
+        }
+    }
+    let mut items = query.objects().to_vec();
+    let mut frozen = BTreeSet::new();
+    for (i, item) in items.iter_mut().enumerate() {
+        match item.kind {
+            ObjectKind::Via => {
+                if let Ok(id) = Uuid::parse_str(&item.name)
+                    && let Some(&at) = via_map.get(&id)
+                {
+                    item.at = at;
+                    item.contour = Contour::capsule(at, at, item.contour.radius);
+                    frozen.insert(chains.owner[i]);
+                }
+            }
+            ObjectKind::Track => {
+                if let Ok(id) = Uuid::parse_str(&item.name)
+                    && let Some(&ends) = via_track_map.get(&id)
+                {
+                    item.at = Point { x_nm: ends[0].x_nm / 2 + ends[1].x_nm / 2, y_nm: ends[0].y_nm / 2 + ends[1].y_nm / 2 };
+                    item.contour = Contour::capsule(ends[0], ends[1], item.contour.radius);
+                    frozen.insert(chains.owner[i]);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok((query.with_objects(items)?, frozen, prior_via_tracks))
+}
+
+/// Keep earlier moved vias and their attached track replacements ahead of any new shove deltas.
+fn merge_prior_vias(plan: &mut Plan, prior_vias: &[ViaMove], prior_via_tracks: Vec<Replacement>) {
+    let mut vias = prior_vias.to_vec();
+    for step in std::mem::take(&mut plan.via_moves) {
+        if let Some(existing) = vias.iter_mut().find(|v| v.via == step.via) {
+            *existing = step;
+        } else {
+            vias.push(step);
+        }
+    }
+    plan.via_moves = vias;
+    let mut by_track: BTreeMap<Uuid, Replacement> = prior_via_tracks.into_iter().map(|r| (r.track, r)).collect();
+    for replacement in std::mem::take(&mut plan.replacements) {
+        by_track.insert(replacement.track, replacement);
+    }
+    plan.replacements = by_track.into_values().collect();
+    if let Some(stats) = &mut plan.shove {
+        stats.displaced_tracks = plan.replacements.len();
+    }
 }
 
 /// A previously certified guide is one candidate for the new cursor. The whole
@@ -987,6 +1076,8 @@ impl<'a> Search<'a> {
                         previous: Vec::new(),
                         origin: None,
                         fixed: Vec::new(),
+                        replacements: Vec::new(),
+                        via_moves: Vec::new(),
                         mode: Mode::Walkaround,
                         merge_same_net: request.merge_same_net,
                         posture: displacement_posture,
@@ -1028,6 +1119,8 @@ impl<'a> Search<'a> {
                         mode: Mode::Walkaround,
                         merge_same_net: request.merge_same_net,
                         fixed: Vec::new(),
+                        replacements: Vec::new(),
+                        via_moves: Vec::new(),
                     };
                     if reverse_displacements {
                         std::mem::swap(&mut displaced.head, &mut displaced.target);

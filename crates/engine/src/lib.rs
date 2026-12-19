@@ -6471,6 +6471,18 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 summary: "Already fixed gesture copper. List segments in order from the pickup. Fixed vias may appear anywhere in the array.",
                 kind: ParamKind::RouteFixed,
             },
+            Param {
+                name: "replacements",
+                required: false,
+                summary: "Prior track replacements kept from earlier legs of this gesture (for example after switching routing modes)",
+                kind: ParamKind::TrackReplacements,
+            },
+            Param {
+                name: "via_moves",
+                required: false,
+                summary: "Prior through-via moves kept from earlier legs of this gesture; include their matching endpoint replacements",
+                kind: ParamKind::ViaMoves,
+            },
             Param { name: "posture", required: false, summary: "diagonal (45°, default) or orthogonal (90°)", kind: ParamKind::RoutePosture },
             Param { name: "flipped", required: false, summary: "Start with the elbow's other leg first", kind: ParamKind::Flag },
             Param {

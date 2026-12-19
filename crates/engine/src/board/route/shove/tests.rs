@@ -35,6 +35,8 @@ fn request(s: &Session) -> Request {
         mode: Mode::Shove,
         merge_same_net: false,
         fixed: Vec::new(),
+        replacements: Vec::new(),
+        via_moves: Vec::new(),
     }
 }
 fn query(s: &Session) -> ClearanceQuery {
@@ -2392,4 +2394,263 @@ fn a_directly_locked_via_stays_fixed() {
     }
     assert_eq!(view(&s).vias().iter().find(|v| v.id == via).unwrap().at, at);
     assert!(followers.iter().all(|f| view(&s).tracks().contains(f)));
+}
+
+/// A route started in Shove mode for 3 segments keeps those 3 segments and its shoved track
+/// displacements after switching to Walkaround. Walkaround projects the displaced copper so
+/// later legs avoid the moved copper without colliding with its stale position, and one atomic
+/// `pcb.add_tracks` commits all legs and displacements together with no new DRC finding.
+#[test]
+fn mid_route_shove_to_walkaround_keeps_three_segments_and_displacements() {
+    let mut s = board();
+    let layer = copper_layers(&s)[0];
+    let neighbor = add(&mut s, vec![p(0, 0), p(100, 0)], 250_000)[0];
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let before_drc = view(&s).check_design(crate::board::drc::Rules::default()).violations.len();
+    let q = query(&s);
+
+    // Three fixed segments placed in Shove mode: seg 1 approaches, seg 2 pushes `neighbor`
+    // downward past y = 0, seg 3 advances along the pushed corridor.
+    let segs = [(p(10, 15), p(25, 15)), (p(25, 15), p(45, 2)), (p(45, 2), p(60, 2))];
+    let mut fixed = Vec::new();
+    let mut points = vec![segs[0].0];
+    let mut kept_replacements = Vec::new();
+    for &(from, to) in &segs {
+        let req = Request {
+            head: from,
+            target: to,
+            origin: Some((segs[0].0, layer)),
+            fixed: fixed.clone(),
+            replacements: kept_replacements.clone(),
+            mode: Mode::Shove,
+            ..request(&s)
+        };
+        let plan = s.plan_route(&q, &req, MAX_BUDGET, &|| false).unwrap();
+        assert_eq!(plan.outcome, Outcome::Reached, "shove leg {from:?}->{to:?}: {plan:?}");
+        for leg in plan.points.windows(2) {
+            fixed.push(FixedCopper::Segment { start: leg[0], end: leg[1], layer, width_nm: 250_000 });
+            points.push(leg[1]);
+        }
+        kept_replacements = plan.replacements;
+    }
+    assert!(fixed.len() >= 3, "expected at least 3 fixed segments: {fixed:?}");
+    assert!(kept_replacements.iter().any(|r| r.track == neighbor), "shove prefix should displace neighbor: {kept_replacements:?}");
+
+    // Switch mid-route to Walkaround and route a 4th leg through y = 0 (vacated by `neighbor`)
+    // toward (80, 12). Walkaround sees `neighbor` at its displaced position and preserves the
+    // prior replacements.
+    let head = *points.last().unwrap();
+    let goal = p(80, 12);
+    let walk_req = Request {
+        head,
+        target: goal,
+        origin: Some((segs[0].0, layer)),
+        fixed: fixed.clone(),
+        replacements: kept_replacements.clone(),
+        mode: Mode::Walkaround,
+        ..request(&s)
+    };
+    let walk_plan = s.plan_route(&q, &walk_req, DEFAULT_BUDGET, &|| false).unwrap();
+    assert_eq!(walk_plan.outcome, Outcome::Reached, "walkaround continuation: {walk_plan:?}");
+    assert_eq!(walk_plan.replacements, kept_replacements, "walkaround must retain prior shove replacements");
+    assert_eq!(walk_plan.points.first(), Some(&head));
+    assert_eq!(walk_plan.points.last(), Some(&goal));
+
+    // Commit prefix + walkaround tail + kept displacements in one undo step.
+    let mut full_points = points.clone();
+    full_points.extend(walk_plan.points.iter().skip(1).copied());
+    let rev = s.revision();
+    s.apply(
+        ADD_TRACKS,
+        &json!({
+            "layer": layer,
+            "width_nm": 250_000,
+            "points": full_points,
+            "replacements": walk_plan.replacements,
+            "merge_same_net": false,
+            "expected_revision": rev
+        }),
+    )
+    .unwrap();
+    assert_eq!(s.revision(), rev + 1);
+    let after_drc = view(&s).check_design(crate::board::drc::Rules::default()).violations.len();
+    assert_eq!(after_drc, before_drc, "mixed-mode commit introduced DRC violations");
+
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+}
+
+/// Switching from ShoveVias to Walkaround and back to Shove keeps the already-moved via and its
+/// attached follower tracks across every leg without duplicating track IDs, and commits cleanly.
+#[test]
+fn mid_route_shove_vias_to_walkaround_and_back_to_shove_keeps_via_move() {
+    let mut s = board();
+    let layers = copper_layers(&s);
+    let at = p(50, 0);
+    let (via, _followers) = via_with_followers(&mut s, at, &[(layers[0], p(50, -30), 250_000), (layers[1], p(50, -30), 250_000)]);
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let q = query(&s);
+
+    let leg1 = Request { head: p(20, 3), target: p(65, 3), mode: Mode::ShoveVias, ..request(&s) };
+    let plan1 = s.plan_route(&q, &leg1, MAX_BUDGET, &|| false).unwrap();
+    assert_eq!(plan1.outcome, Outcome::Reached, "{plan1:?}");
+    assert_eq!(plan1.via_moves.len(), 1, "{plan1:?}");
+    assert_eq!(plan1.via_moves[0].via, via);
+    let moved_at = plan1.via_moves[0].at;
+    assert_ne!(moved_at, at);
+
+    let fixed1: Vec<FixedCopper> = plan1
+        .points
+        .windows(2)
+        .map(|w| FixedCopper::Segment { start: w[0], end: w[1], layer: layers[0], width_nm: 250_000 })
+        .collect();
+    let head1 = *plan1.points.last().unwrap();
+
+    // Switch to Walkaround with prior via move + follower replacements.
+    let leg2 = Request {
+        head: head1,
+        target: p(80, 12),
+        origin: Some((p(20, 3), layers[0])),
+        fixed: fixed1.clone(),
+        replacements: plan1.replacements.clone(),
+        via_moves: plan1.via_moves.clone(),
+        mode: Mode::Walkaround,
+        ..request(&s)
+    };
+    let plan2 = s.plan_route(&q, &leg2, DEFAULT_BUDGET, &|| false).unwrap();
+    assert_eq!(plan2.outcome, Outcome::Reached, "{plan2:?}");
+    assert_eq!(plan2.via_moves, plan1.via_moves);
+    assert_eq!(plan2.replacements, plan1.replacements);
+
+    let mut fixed2 = fixed1;
+    fixed2.extend(plan2.points.windows(2).map(|w| FixedCopper::Segment { start: w[0], end: w[1], layer: layers[0], width_nm: 250_000 }));
+    let head2 = *plan2.points.last().unwrap();
+
+    // Switch back to Shove for a 3rd leg; prior via move stays preserved with unique track IDs.
+    let leg3 = Request {
+        head: head2,
+        target: p(95, 12),
+        origin: Some((p(20, 3), layers[0])),
+        fixed: fixed2,
+        replacements: plan2.replacements.clone(),
+        via_moves: plan2.via_moves.clone(),
+        mode: Mode::Shove,
+        ..request(&s)
+    };
+    let plan3 = s.plan_route(&q, &leg3, MAX_BUDGET, &|| false).unwrap();
+    assert_eq!(plan3.outcome, Outcome::Reached, "{plan3:?}");
+    assert_eq!(plan3.via_moves, plan1.via_moves);
+    let ids: BTreeSet<Uuid> = plan3.replacements.iter().map(|r| r.track).collect();
+    assert_eq!(ids.len(), plan3.replacements.len(), "duplicate replacement track IDs: {:?}", plan3.replacements);
+
+    let mut full_points = plan1.points;
+    full_points.extend(plan2.points.into_iter().skip(1));
+    full_points.extend(plan3.points.into_iter().skip(1));
+    let rev = s.revision();
+    s.apply(
+        ADD_TRACKS,
+        &json!({
+            "layer": layers[0],
+            "width_nm": 250_000,
+            "points": full_points,
+            "replacements": plan3.replacements,
+            "via_moves": plan3.via_moves,
+            "merge_same_net": false,
+            "expected_revision": rev
+        }),
+    )
+    .unwrap();
+    assert_eq!(view(&s).vias().iter().find(|v| v.id == via).unwrap().at, moved_at);
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+}
+
+/// `pcb.plan_route` accepts optional `replacements` and `via_moves` for mid-route mode switches
+/// and rejects unknown, locked, or incomplete via-follower displacements.
+#[test]
+fn plan_route_command_accepts_and_validates_prior_displacements() {
+    let mut s = board();
+    let layers = copper_layers(&s);
+    let neighbor = add(&mut s, vec![p(0, 0), p(100, 0)], 250_000)[0];
+    let (via, _followers) = via_with_followers(&mut s, p(50, -20), &[(layers[0], p(50, -40), 250_000)]);
+
+    // Valid shove plan followed by walkaround `pcb.plan_route` carrying its replacements.
+    let first = s
+        .execute(
+            PLAN_ROUTE,
+            &json!({
+                "from": p(20, 10),
+                "to": p(50, 2),
+                "layer": layers[0],
+                "width_nm": 250_000,
+                "mode": "shove",
+                "expected_revision": s.revision()
+            }),
+        )
+        .unwrap();
+    let first_plan = &first["route_plan"];
+    assert_eq!(first_plan["outcome"]["kind"], "reached");
+    let repls = first_plan["replacements"].clone();
+    assert!(!repls.as_array().unwrap().is_empty());
+
+    let second = s
+        .execute(
+            PLAN_ROUTE,
+            &json!({
+                "from": p(50, 2),
+                "to": p(80, 10),
+                "layer": layers[0],
+                "width_nm": 250_000,
+                "mode": "walkaround",
+                "replacements": repls,
+                "expected_revision": s.revision()
+            }),
+        )
+        .unwrap();
+    assert_eq!(second["route_plan"]["outcome"]["kind"], "reached");
+    assert_eq!(second["route_plan"]["replacements"], repls);
+
+    // Unknown track ID in replacements is rejected.
+    let bad_track = s.execute(
+        PLAN_ROUTE,
+        &json!({
+            "from": p(50, 2),
+            "to": p(80, 10),
+            "layer": layers[0],
+            "width_nm": 250_000,
+            "mode": "walkaround",
+            "replacements": [{"track": Uuid::from_u128(999), "points": [p(0, 0), p(10, 0)]}]
+        }),
+    );
+    assert!(matches!(bad_track, Err(CommandError::InvalidParams(_))));
+
+    // Moving a via without moving its attached follower track is rejected.
+    let missing_follower = s.execute(
+        PLAN_ROUTE,
+        &json!({
+            "from": p(50, 2),
+            "to": p(80, 10),
+            "layer": layers[0],
+            "width_nm": 250_000,
+            "mode": "walkaround",
+            "via_moves": [{"via": via, "at": p(55, -20)}]
+        }),
+    );
+    assert!(matches!(missing_follower, Err(CommandError::InvalidParams(_))));
+
+    // Locked track in replacements is rejected.
+    s.apply(SET_COPPER_LOCKED, &json!({"board": view(&s).target.board, "tracks": [neighbor], "locked": true, "expected_revision": s.revision()}))
+        .unwrap();
+    let locked = s.execute(
+        PLAN_ROUTE,
+        &json!({
+            "from": p(50, 2),
+            "to": p(80, 10),
+            "layer": layers[0],
+            "width_nm": 250_000,
+            "mode": "walkaround",
+            "replacements": repls
+        }),
+    );
+    assert!(matches!(locked, Err(CommandError::InvalidParams(_))));
 }

@@ -121,6 +121,11 @@ impl Planning {
             return;
         };
         let head = draft.points.last().copied().unwrap_or(at);
+        let (replacements, via_moves) = if draft.shove_prefix_dirty {
+            (Vec::new(), Vec::new())
+        } else {
+            (draft.replacements.clone(), draft.via_moves.clone())
+        };
         let request = Request {
             mode: draft.mode,
             merge_same_net: draft.merge_same_net,
@@ -147,6 +152,8 @@ impl Planning {
                 );
                 pieces
             },
+            replacements,
+            via_moves,
             head,
             target: at,
             layer,
@@ -1450,5 +1457,63 @@ mod tests {
         assert!(p3.current_ready());
         assert_eq!(p3.preview(&draft2, sizes.0).0.last(), Some(&head));
         assert_eq!(p3.preview_via_layer(&draft2, sizes.0), Some(back.as_str()), "fixed-head via attaches when preview ends at head");
+    }
+
+    /// Switching routing mode mid-route keeps fixed vertices, widths, layer changes, and
+    /// already-adopted displacements, forwards them to subsequent planning requests and `ADD_TRACKS`,
+    /// keeps `merge_same_net` locked, and still refuses mode changes while committing.
+    #[test]
+    fn mid_route_mode_switch_keeps_prefix_and_displacements_while_locking_merge_policy() {
+        let (_, view, mut draft) = fixture();
+        draft.mode = Mode::Shove;
+        draft.merge_same_net = true;
+        let pts = [
+            Point { x_nm: 0, y_nm: 0 },
+            Point { x_nm: 2_000_000, y_nm: 0 },
+            Point { x_nm: 4_000_000, y_nm: 1_000_000 },
+            Point { x_nm: 6_000_000, y_nm: 1_000_000 },
+        ];
+        draft.points = pts.to_vec();
+        let repl = Replacement { track: Uuid::from_u128(42), points: vec![Point { x_nm: 0, y_nm: 5_000_000 }, Point { x_nm: 8_000_000, y_nm: 5_000_000 }] };
+        let via_move = ViaMove { via: Uuid::from_u128(99), at: Point { x_nm: 3_000_000, y_nm: 4_000_000 } };
+        draft.replacements = vec![repl.clone()];
+        draft.via_moves = vec![via_move.clone()];
+
+        let mut state = State { draft: Some(draft), mode: Mode::Shove, merge_same_net: true, ..Default::default() };
+        let sizes = (250_000, 600_000, 300_000);
+        let goal = Point { x_nm: 9_000_000, y_nm: 1_000_000 };
+
+        // Same-net merge policy stays locked once a prefix exists, while routing mode can switch.
+        assert!(!state.can_change_policy());
+        assert!(state.can_change_mode());
+        assert!(!state.select_same_net_merge(false));
+        assert!(state.select_mode(Mode::Walkaround));
+
+        let active = state.draft.as_ref().unwrap();
+        assert_eq!(active.mode, Mode::Walkaround);
+        assert_eq!(active.points, pts);
+        assert_eq!(active.replacements, [repl.clone()]);
+        assert_eq!(active.via_moves, [via_move.clone()]);
+
+        // Planning in Walkaround forwards the kept displacements in the Request.
+        state.planning.request(active, view.board.target.unwrap(), goal, Bend::default(), sizes, None);
+        let req = &state.planning.wanted.as_ref().unwrap().key.request;
+        assert_eq!(req.mode, Mode::Walkaround);
+        assert_eq!(req.fixed.len(), 3);
+        assert_eq!(req.replacements, [repl.clone()]);
+        assert_eq!(req.via_moves, [via_move.clone()]);
+
+        // A latched committing action refuses mode switches until completed or canceled.
+        state.planning.wanted.as_mut().unwrap().action = Some(Action::Vertex { finish: true });
+        assert!(!state.can_change_mode());
+        assert!(!state.select_mode(Mode::Shove));
+
+        // Final ADD_TRACKS payload keeps replacements, via_moves, and merge_same_net even in Walkaround.
+        let draft = state.draft.take().unwrap();
+        let command = add(&mut state, draft).unwrap();
+        assert_eq!(command.params["points"], json!(pts));
+        assert_eq!(command.params["replacements"], json!([repl]));
+        assert_eq!(command.params["via_moves"], json!([via_move]));
+        assert_eq!(command.params["merge_same_net"], true);
     }
 }

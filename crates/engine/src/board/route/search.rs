@@ -52,10 +52,70 @@ pub(super) async fn walk(
     }
 }
 
+/// Project prior track replacements and through-via moves into a read-only obstacle view
+/// so walkaround and highlight legs avoid moved copper without hitting stale ghost positions.
+fn project_displaced(
+    query: &ClearanceQuery,
+    replacements: &[crate::board::track::replacements::Replacement],
+    via_moves: &[ViaMove],
+) -> Result<ClearanceQuery, CommandError> {
+    use crate::board::{clearance::ObjectKind, geometry::Contour};
+    use std::collections::BTreeMap;
+
+    let tracks: BTreeMap<Uuid, &[Point]> = replacements.iter().map(|r| (r.track, r.points.as_slice())).collect();
+    let vias: BTreeMap<Uuid, Point> = via_moves.iter().map(|m| (m.via, m.at)).collect();
+    let mut items = Vec::with_capacity(query.objects().len() + replacements.iter().map(|r| r.points.len().saturating_sub(2)).sum::<usize>());
+    for object in query.objects() {
+        match object.kind {
+            ObjectKind::Track => {
+                if let Ok(id) = Uuid::parse_str(&object.name)
+                    && let Some(&points) = tracks.get(&id)
+                {
+                    let radius = object.contour.radius;
+                    for leg in points.windows(2) {
+                        let mut part = object.clone();
+                        part.contour = Contour::capsule(leg[0], leg[1], radius);
+                        part.at = Point { x_nm: leg[0].x_nm / 2 + leg[1].x_nm / 2, y_nm: leg[0].y_nm / 2 + leg[1].y_nm / 2 };
+                        items.push(part);
+                    }
+                    continue;
+                }
+            }
+            ObjectKind::Via => {
+                if let Ok(id) = Uuid::parse_str(&object.name)
+                    && let Some(&at) = vias.get(&id)
+                {
+                    let mut moved = object.clone();
+                    moved.at = at;
+                    moved.contour = Contour::capsule(at, at, object.contour.radius);
+                    items.push(moved);
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        items.push(object.clone());
+    }
+    query.with_objects(items)
+}
+
 /// Select a read-only solver for inputs already validated by the caller.
 async fn run(query: &ClearanceQuery, request: &Request, budget: usize, progress: Arc<AtomicUsize>) -> Result<Plan, CommandError> {
     match request.mode {
-        Mode::Walkaround | Mode::Highlight => walk(query.into(), request, budget, progress).await,
+        Mode::Walkaround | Mode::Highlight => {
+            if request.replacements.is_empty() && request.via_moves.is_empty() {
+                walk(query.into(), request, budget, progress).await
+            } else {
+                let projected = project_displaced(query, &request.replacements, &request.via_moves)?;
+                let mut plan = walk((&projected).into(), request, budget, progress).await?;
+                if matches!(plan.outcome, Outcome::Reached | Outcome::Blocked { .. }) {
+                    plan.replacements = request.replacements.clone();
+                    plan.replacements.sort_by_key(|r| r.track);
+                    plan.via_moves = request.via_moves.clone();
+                }
+                Ok(plan)
+            }
+        }
         Mode::Shove | Mode::ShoveVias => shove::run(query, request, budget, progress).await,
     }
 }

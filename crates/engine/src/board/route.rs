@@ -61,6 +61,10 @@ pub struct Request {
     pub merge_same_net: bool,
     /// Already fixed gesture copper, checked together with Highlight and shove continuations.
     pub fixed: Vec<FixedCopper>,
+    /// Prior track displacements kept from earlier legs of the same gesture.
+    pub replacements: Vec<super::track::replacements::Replacement>,
+    /// Prior through-via moves kept from earlier legs of the same gesture.
+    pub via_moves: Vec<ViaMove>,
     pub head: Point,
     pub target: Point,
     pub layer: Uuid,
@@ -200,12 +204,88 @@ fn validate(query: &ClearanceQuery, request: &Request, budget: usize) -> Result<
         return Err(CommandError::InvalidParams("Previous routes must contain at most 256 bounded board points.".into()));
     }
     shove::validate_fixed(query, request)?;
+    validate_displaced(query, &request.replacements, &request.via_moves)?;
     super::geometry::Contour::segment(request.head, request.target, request.width_nm)?;
     if request.width_nm < query.authority().rules().values.min_track_width_nm {
         return Err(CommandError::InvalidParams("Track width cannot weaken the board minimum.".into()));
     }
     if !(1..=MAX_BUDGET).contains(&budget) {
         return Err(CommandError::InvalidParams(format!("A route budget must be from 1 to {MAX_BUDGET} probes.")));
+    }
+    Ok(())
+}
+
+/// Validate prior displacements carried across mode switches before projecting copper.
+fn validate_displaced(
+    query: &ClearanceQuery,
+    replacements: &[super::track::replacements::Replacement],
+    via_moves: &[ViaMove],
+) -> Result<(), CommandError> {
+    if replacements.is_empty() && via_moves.is_empty() {
+        return Ok(());
+    }
+    let view = query.authority().view().ok_or_else(|| CommandError::Unavailable("The captured board is no longer available.".into()))?;
+    let mut by_track = std::collections::BTreeMap::new();
+    if replacements.len() > super::track::MAX_TRACKS {
+        return Err(CommandError::InvalidParams("Name each replacement track once, within board limits.".into()));
+    }
+    for replacement in replacements {
+        if replacement.track.is_nil() || by_track.insert(replacement.track, replacement).is_some() {
+            return Err(CommandError::InvalidParams("Name each replacement track once, within board limits.".into()));
+        }
+        if !(2..=super::track::MAX_PATH_POINTS).contains(&replacement.points.len())
+            || replacement.points.iter().any(|p| !crate::wire::valid_point(p))
+            || replacement.points.windows(2).any(|p| p[0] == p[1])
+        {
+            return Err(CommandError::InvalidParams("A replacement needs 2–256 bounded points with distinct neighbors.".into()));
+        }
+    }
+    let tracks: std::collections::BTreeMap<_, _> = view.tracks().iter().map(|t| (t.id, t)).collect();
+    let count = view.tracks().len() + replacements.iter().map(|r| r.points.len() - 2).sum::<usize>();
+    if count > super::track::MAX_TRACKS {
+        return Err(CommandError::InvalidParams("The replacement paths exceed the board track limit.".into()));
+    }
+    for replacement in replacements {
+        let Some(track) = tracks.get(&replacement.track) else {
+            return Err(CommandError::InvalidParams("Unknown replacement track.".into()));
+        };
+        if track.locked {
+            return Err(CommandError::InvalidParams("Locked tracks cannot be replaced.".into()));
+        }
+    }
+    let mut moved_centers = std::collections::BTreeMap::new();
+    let mut seen_vias = std::collections::BTreeSet::new();
+    let vias: std::collections::BTreeMap<_, _> = view.vias().iter().map(|v| (v.id, v)).collect();
+    for step in via_moves {
+        if step.via.is_nil() || !seen_vias.insert(step.via) || !crate::wire::valid_point(&step.at) {
+            return Err(CommandError::InvalidParams("Name each moved via once with bounded board coordinates.".into()));
+        }
+        let Some(via) = vias.get(&step.via) else {
+            return Err(CommandError::InvalidParams("Unknown moved via.".into()));
+        };
+        if via.locked {
+            return Err(CommandError::InvalidParams("Locked vias cannot be moved.".into()));
+        }
+        moved_centers.insert((via.at.x_nm, via.at.y_nm), step.at);
+    }
+    if !moved_centers.is_empty() {
+        for track in view.tracks() {
+            let start = moved_centers.get(&(track.start.x_nm, track.start.y_nm)).copied();
+            let end = moved_centers.get(&(track.end.x_nm, track.end.y_nm)).copied();
+            if start.is_none() && end.is_none() {
+                continue;
+            }
+            let Some(replacement) = by_track.get(&track.id) else {
+                return Err(CommandError::InvalidParams("Every track ending on a moved via must include its replacement.".into()));
+            };
+            let expected_start = start.unwrap_or(track.start);
+            let expected_end = end.unwrap_or(track.end);
+            if replacement.points.len() != 2 || replacement.points[0] != expected_start || replacement.points[1] != expected_end {
+                return Err(CommandError::InvalidParams(
+                    "Each track ending on a moved via must move that endpoint to the via's new center.".into(),
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -258,8 +338,11 @@ impl Session {
         let budget = params.get("budget").map(|_| field(params, "budget")).transpose()?.unwrap_or_else(|| mode.default_probe_budget());
         let merge_same_net = params.get("merge_same_net").and_then(Value::as_bool).unwrap_or(false);
         let fixed: Vec<FixedCopper> = params.get("fixed").map(|_| field(params, "fixed")).transpose()?.unwrap_or_default();
+        let replacements = params.get("replacements").map(super::track::replacements::parse).transpose()?.unwrap_or_default();
+        let via_moves = params.get("via_moves").map(super::track::replacements::via_moves).transpose()?.unwrap_or_default();
         let origin = fixed.iter().find_map(FixedCopper::origin);
-        let request = Request { mode, merge_same_net, fixed, head, target: goal, layer, origin, width_nm, posture, flipped, previous };
+        let request =
+            Request { mode, merge_same_net, fixed, replacements, via_moves, head, target: goal, layer, origin, width_nm, posture, flipped, previous };
         let stale = params.get("expected_revision").is_some_and(|revision| revision.as_u64() != Some(self.revision()));
         let plan = if stale {
             Plan {

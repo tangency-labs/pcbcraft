@@ -171,6 +171,8 @@ fn request(s: &Session, head: Point, target: Point) -> Request {
         mode: Default::default(),
         merge_same_net: false,
         fixed: Vec::new(),
+        replacements: Vec::new(),
+        via_moves: Vec::new(),
         head,
         target,
         layer: copper_layers(s)[0],

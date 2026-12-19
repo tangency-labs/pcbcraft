@@ -561,10 +561,10 @@ impl State {
         self.corners
     }
 
-    /// Change this view's routing policy before fixing vertices. Existing plans and prepared
-    /// candidates are revoked together; a fixed prefix cannot silently change policy.
+    /// Change this view's routing mode. Existing plans and prepared candidates are revoked
+    /// together; an active route keeps its fixed prefix and already-adopted displacements.
     pub(super) fn select_mode(&mut self, mode: Mode) -> bool {
-        if !self.can_change_policy() {
+        if !self.can_change_mode() {
             return false;
         }
         self.mode = mode;
@@ -572,8 +572,13 @@ impl State {
         self.preparation.cancel();
         if let Some(draft) = &mut self.draft {
             draft.mode = mode;
-            draft.replacements.clear();
-            draft.via_moves.clear();
+            if draft.points.len() <= 1 {
+                draft.replacements.clear();
+                draft.via_moves.clear();
+                draft.shove_prefix_dirty = false;
+            } else if !mode.shoves() {
+                draft.shove_prefix_dirty = false;
+            }
         }
         true
     }
@@ -628,13 +633,17 @@ impl State {
             None
         }
     }
-    /// A held gesture, fixed prefix or latched publication keeps its captured policy.
-    pub(super) fn can_change_policy(&self) -> bool {
+    /// A held gesture or latched publication keeps its captured mode; an active route prefix
+    /// may switch mode for subsequent legs while keeping its fixed copper and displacements.
+    pub(super) fn can_change_mode(&self) -> bool {
         self.segment.is_none()
             && self.moving.is_none()
             && !self.preparation.committing()
             && !self.planning.committing()
-            && self.draft.as_ref().is_none_or(|draft| draft.points.len() <= 1)
+    }
+    /// A held gesture, fixed prefix or latched publication keeps its captured policy.
+    pub(super) fn can_change_policy(&self) -> bool {
+        self.can_change_mode() && self.draft.as_ref().is_none_or(|draft| draft.points.len() <= 1)
     }
     /// The visible gesture owns both its replacement tracks and moved via centers. A final
     /// route keeps its captured displacements until its single copper edit is published.
@@ -1519,7 +1528,7 @@ fn route_params(draft: &Draft, sizes: (i64, i64, i64), corner_radius_nm: Option<
     if let Some(widths) = &draft.segment_widths {
         params["segment_widths_nm"] = json!(widths);
     }
-    if draft.mode != Mode::Walkaround {
+    if draft.mode != Mode::Walkaround || !draft.replacements.is_empty() || !draft.via_moves.is_empty() {
         params["replacements"] = json!(draft.replacements);
         if !draft.via_moves.is_empty() {
             params["via_moves"] = json!(draft.via_moves);
@@ -1545,6 +1554,8 @@ fn route_menu(
     mode: Mode,
     (corners, corners_key, radius_keys): (Posture, &str, &[String; 2]),
     merge_same_net: bool,
+    can_change_mode: bool,
+    can_change_policy: bool,
     next_section_hovered: &mut bool,
 ) -> Option<RouteAction> {
     let keys = egui::Modifiers { ctrl: ui.input(|input| input.modifiers.ctrl), ..egui::Modifiers::NONE };
@@ -1582,20 +1593,19 @@ fn route_menu(
         }
     }
     menu::separator(ui);
-    let can_change = draft.is_none_or(|draft| draft.points.len() == 1);
-    if MenuItem::new("Highlight collisions").choice(mode == Mode::Highlight).enabled(can_change).show(ui) {
+    if MenuItem::new("Highlight collisions").choice(mode == Mode::Highlight).enabled(can_change_mode).show(ui) {
         return Some(RouteAction::Highlight);
     }
-    if MenuItem::new("Walk around obstacles").choice(mode == Mode::Walkaround).enabled(can_change).show(ui) {
+    if MenuItem::new("Walk around obstacles").choice(mode == Mode::Walkaround).enabled(can_change_mode).show(ui) {
         return Some(RouteAction::Walkaround);
     }
-    if MenuItem::new("Shove tracks").choice(mode == Mode::Shove).enabled(can_change).show(ui) {
+    if MenuItem::new("Shove tracks").choice(mode == Mode::Shove).enabled(can_change_mode).show(ui) {
         return Some(RouteAction::Shove);
     }
-    if MenuItem::new("Shove tracks and vias").choice(mode == Mode::ShoveVias).enabled(can_change).show(ui) {
+    if MenuItem::new("Shove tracks and vias").choice(mode == Mode::ShoveVias).enabled(can_change_mode).show(ui) {
         return Some(RouteAction::ShoveVias);
     }
-    if mode.shoves() && MenuItem::new("Merge same-net copper").toggle(merge_same_net).enabled(can_change).show(ui) {
+    if mode.shoves() && MenuItem::new("Merge same-net copper").toggle(merge_same_net).enabled(can_change_policy).show(ui) {
         return Some(RouteAction::ToggleMerge);
     }
     menu::separator(ui);
@@ -1827,6 +1837,8 @@ pub(super) fn interact(
         let menu_open = response.context_menu_opened();
         let anchor = menu_anchor(response);
         state.next_section_menu_hovered = false;
+        let can_change_mode = state.can_change_mode();
+        let can_change_policy = state.can_change_policy();
         let action = menu::named_context(response, format!("canvas_menu:{}:route", source.view().0), |ui| {
             route_menu(
                 ui,
@@ -1835,6 +1847,8 @@ pub(super) fn interact(
                 state.mode,
                 (state.corners, &state.corners_key, &state.radius_keys),
                 state.merge_same_net,
+                can_change_mode,
+                can_change_policy,
                 &mut state.next_section_menu_hovered,
             )
         })
@@ -1905,8 +1919,6 @@ pub(super) fn interact(
             state.planning.cancel();
             state.preparation.cancel();
             state.last_preview = None;
-            draft.replacements.clear();
-            draft.via_moves.clear();
             // Undo the most recent step: a via at the last vertex first, then the vertex itself.
             if draft.changes.last().is_some_and(|(at, _)| *at + 1 == draft.points.len()) {
                 draft.changes.pop();
@@ -1919,7 +1931,13 @@ pub(super) fn interact(
                 }
             }
             if let Some(draft) = &mut state.draft {
-                draft.shove_prefix_dirty = draft.mode.shoves() && draft.points.len() >= 2;
+                if draft.points.len() <= 1 {
+                    draft.replacements.clear();
+                    draft.via_moves.clear();
+                    draft.shove_prefix_dirty = false;
+                } else {
+                    draft.shove_prefix_dirty = draft.mode.shoves();
+                }
             }
         }
         if (next_section || action == Some(RouteAction::NextSection)) && state.draft.is_some() {
@@ -2943,7 +2961,7 @@ pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardV
             if let Some(widths) = draft.widths(path.len(), state.width_nm, plan.narrowed) {
                 params["segment_widths_nm"] = json!(widths);
             }
-            if draft.mode != Mode::Walkaround {
+            if draft.mode != Mode::Walkaround || !plan.replacements.is_empty() || !plan.via_moves.is_empty() {
                 params["replacements"] = json!(plan.replacements);
                 if !plan.via_moves.is_empty() {
                     params["via_moves"] = json!(plan.via_moves);

@@ -41,7 +41,7 @@ impl Motion {
             let guide = super::super::posture::elbow(request.head, request.target, request.posture, request.flipped);
             let pickup = pickup(query, request).unwrap();
             let route = gesture_geometry(query, request, &pickup.nets, &guide).unwrap();
-            Self::vias(query, &route, &chains, &pickup, MAX_BUDGET, &AtomicUsize::new(0)).await.unwrap().vias
+            Self::vias(query, &route, &chains, &pickup, MAX_BUDGET, &AtomicUsize::new(0), &BTreeSet::new()).await.unwrap().vias
         });
         let mut cx = Context::from_waker(Waker::noop());
         for _ in 0..MAX_BUDGET {
@@ -61,6 +61,7 @@ impl Motion {
         pickup: &Pickup,
         budget: usize,
         progress: &AtomicUsize,
+        prior_frozen: &BTreeSet<usize>,
     ) -> Result<Self, CommandError> {
         let view = query.authority().view().ok_or_else(|| CommandError::Unavailable("Missing board.".into()))?;
         let mut result = Self::default();
@@ -78,6 +79,7 @@ impl Motion {
                     let item = &query.objects()[i];
                     if item.kind != ObjectKind::Via
                         || pickup.islands.contains(&item.island)
+                        || prior_frozen.contains(&chains.owner[i])
                         || result.contours.contains_key(&i)
                         || (!pickup.nets.is_empty() && pickup.nets == item.intended_nets)
                     {
@@ -114,6 +116,7 @@ impl Motion {
                     }
                     if let Some(track) = chains.tracks.get(&j)
                         && !track.locked
+                        && !prior_frozen.contains(&chains.owner[j])
                         && [track.start, track.end].contains(&item.at)
                         && !result.contours.contains_key(&j)
                     {
@@ -261,12 +264,14 @@ impl Motion {
         pickup: &Pickup,
         budget: usize,
         progress: Arc<AtomicUsize>,
+        prior_frozen: &BTreeSet<usize>,
     ) -> Result<Option<Plan>, CommandError> {
         let guide = super::super::posture::elbow(request.head, request.target, request.posture, request.flipped);
         let route = gesture_geometry(query, request, &pickup.nets, &guide)?;
-        let motion = Self::vias(query, &route, chains, pickup, budget, &progress).await?;
+        let motion = Self::vias(query, &route, chains, pickup, budget, &progress, prior_frozen).await?;
         let Some((projected, frozen)) = motion.projection(query, chains)? else { return Ok(None) };
-        let search = Search::prepare(&projected, chains, request, budget, progress, pickup.clone(), &frozen).await?;
+        let combined: BTreeSet<usize> = prior_frozen.iter().chain(&frozen).copied().collect();
+        let search = Search::prepare(&projected, chains, request, budget, progress, pickup.clone(), &combined).await?;
         // At a fixed vertex the open guide is a single point. The ordinary walker
         // certifies that point before the cascade rechecks the whole fixed prefix.
         let approach = if request.head == request.target { Approach::Walk(request.flipped) } else { Approach::Continue(guide) };
@@ -407,6 +412,8 @@ pub(in crate::board::route) async fn drag(
         layer: primary.layer,
         origin: None,
         fixed,
+        replacements: Vec::new(),
+        via_moves: Vec::new(),
         merge_same_net: false,
         mode: Mode::Shove,
         posture: Posture::Diagonal,
@@ -416,7 +423,7 @@ pub(in crate::board::route) async fn drag(
     let pickup = Pickup { source: origin, nets, islands: BTreeSet::from([island]) };
     let motion = if mode == Mode::ShoveVias {
         let route = gesture_geometry(&projected, &request, &pickup.nets, &[head, target])?;
-        Motion::vias(&projected, &route, &chains, &pickup, budget, &progress).await?
+        Motion::vias(&projected, &route, &chains, &pickup, budget, &progress, &BTreeSet::new()).await?
     } else {
         Motion::default()
     };
@@ -612,6 +619,8 @@ async fn walk_drag(
                 layer: old.layers[0],
                 origin: None,
                 fixed: Vec::new(),
+                replacements: Vec::new(),
+                via_moves: Vec::new(),
                 merge_same_net: false,
                 mode: Mode::Walkaround,
                 posture: Posture::Diagonal,
@@ -743,6 +752,8 @@ mod tests {
                 FixedCopper::Segment { start: at(30_000_000, 30_000_000), end: at(30_000_000, 31_000_000), layer, width_nm: 250_000 },
                 FixedCopper::Segment { start: at(42_000_000, 31_000_000), end: at(43_000_000, 32_000_000), layer, width_nm: 250_000 },
             ],
+            replacements: Vec::new(),
+            via_moves: Vec::new(),
             mode: Mode::Shove,
             merge_same_net: false,
         };
