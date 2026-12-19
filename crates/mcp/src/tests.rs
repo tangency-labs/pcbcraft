@@ -5300,8 +5300,8 @@ fn proposing_a_parallel_run_fix_matches_over_headless_and_live() {
         let rev = setup.revision();
         setup.apply(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm":index as i64 * 10 * MM,"y_nm":0,"expected_revision":rev})).unwrap();
     }
-    let symbols: Vec<_> = setup.project().unwrap().symbols.iter().map(|s| (s.id(), s.component)).collect();
-    let definition = pcbcraft_engine::board::definition::basic_components("resistor-0402").unwrap();
+    let symbols: Vec<_> = setup.project().unwrap().symbols().iter().map(|s| (s.id(), s.component)).collect();
+    let definition = setup.project().unwrap().footprint_catalog().into_iter().find(|d| d.id == "resistor-0402").unwrap();
     for ((_, component), (x, y)) in symbols.iter().zip(places) {
         let component = format!("component-{component}");
         let rev = setup.revision();
