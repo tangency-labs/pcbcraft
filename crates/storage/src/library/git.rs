@@ -73,10 +73,25 @@ impl Snapshot {
 
     /// Verify the entire cached document map before decoding any records.
     pub fn reopen(&self, cache: &Path) -> Result<NativeSource, String> {
-        self.read_cache(cache).map(|(source, _)| source)
+        self.read_cache_checked(cache, None).map(|(source, _)| source)
     }
 
-    fn read_cache(&self, cache: &Path) -> Result<(NativeSource, GitHistory), String> {
+    /// Verify and decode the cached snapshot while polling `cancel` between I/O and decode phases,
+    /// so background save verification can abort cooperatively without blocking cancellation.
+    pub fn reopen_cancellable(&self, cache: &Path, cancel: &AtomicBool) -> Result<NativeSource, String> {
+        self.read_cache_checked(cache, Some(cancel)).map(|(source, _)| source)
+    }
+
+    /// Read, hash-verify, decode and history-check a cached snapshot file, optionally aborting on
+    /// `cancel` between bounded read chunks and decode stages.
+    fn read_cache_checked(&self, cache: &Path, cancel: Option<&AtomicBool>) -> Result<(NativeSource, GitHistory), String> {
+        let check_cancel = || {
+            if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                return Err("Git operation cancelled".into());
+            }
+            Ok(())
+        };
+        check_cancel()?;
         self.selection.validate()?;
         if self.digest.len() != 64 || !oid(&self.digest) || !oid(&self.commit) || !oid(&self.object) {
             return Err("Invalid Git registration".into());
@@ -85,17 +100,26 @@ impl Snapshot {
         if !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
             return Err("Git snapshot unavailable".into());
         }
+        let mut reader = fs::File::open(path).map_err(|e| e.to_string())?.take((MAX_SOURCE_BYTES * 2 + 1) as u64);
         let mut bytes = Vec::new();
-        fs::File::open(path)
-            .map_err(|e| e.to_string())?
-            .take((MAX_SOURCE_BYTES * 2 + 1) as u64)
-            .read_to_end(&mut bytes)
-            .map_err(|e| e.to_string())?;
-        if bytes.len() > MAX_SOURCE_BYTES * 2 || format!("{:x}", Sha256::digest(&bytes)) != self.digest {
-            return Err("Git cache has local edits; refusing refresh".into());
+        let mut chunk = [0u8; 64 * 1024];
+        loop {
+            check_cancel()?;
+            let read = reader.read(&mut chunk).map_err(|e| e.to_string())?;
+            if read == 0 {
+                break;
+            }
+            bytes.extend_from_slice(&chunk[..read]);
         }
+        check_cancel()?;
+        if bytes.len() > MAX_SOURCE_BYTES * 2 || format!("{:x}", Sha256::digest(&bytes)) != self.digest {
+            return Err("Git cache has local edits; refusing to use modified snapshot".into());
+        }
+        check_cancel()?;
         let cached: Cached = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        check_cancel()?;
         let mut source = self.decode(&cached.documents)?;
+        check_cancel()?;
         if source.extend_git_history(cached.history.clone())? != &cached.history {
             return Err("Invalid Git revision history".into());
         }
@@ -286,7 +310,7 @@ pub fn fetch(
 ) -> Result<(NativeSource, Snapshot), String> {
     selection.validate()?;
     progress("Checking Git cache");
-    let old = previous.map(|s| s.read_cache(cache)).transpose()?;
+    let old = previous.map(|s| s.read_cache_checked(cache, Some(cancel))).transpose()?;
     fs::create_dir_all(cache).map_err(|e| e.to_string())?;
     let tmp = tempfile::tempdir_in(cache).map_err(|e| e.to_string())?;
     let git = Fetch { root: tmp.path(), cancel, start: Instant::now() };
