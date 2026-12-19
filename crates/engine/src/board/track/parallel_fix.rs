@@ -587,7 +587,7 @@ pub(crate) fn plan(source: &crate::board::work::Source, params: &Value) -> Resul
     let view = source.snapshot.board_view(source.target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
     let query = ClearanceQuery::for_source(source)?;
     let req = resolve_request(&source.snapshot, view, &query, params)?;
-    let analysis = drc::parallel::analyze_pair(view, query.geometry(), query.class_rules(), &source.effective.parallel_runs, req.nets);
+    let analysis = drc::parallel::analyze_pair(view, query.geometry(), query.authority().class_rules(), &source.effective.parallel_runs, req.nets);
     let layer = select_violated_layer(view, &analysis, req.layer)?;
     let violated_same: Vec<&LimitEvaluation> = analysis
         .evaluations
@@ -648,7 +648,7 @@ pub(crate) fn plan(source: &crate::board::work::Source, params: &Value) -> Resul
             let preexisting_others = drc::parallel::net_violations_excluding(
                 view,
                 query.geometry(),
-                query.class_rules(),
+                query.authority().class_rules(),
                 &source.effective.parallel_runs,
                 mover_net,
                 other_net,

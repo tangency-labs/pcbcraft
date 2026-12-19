@@ -315,8 +315,8 @@ fn refuses_locked_neighboring_arc_pair_and_no_violation() {
     apply(&mut arc_s, ADD_TRACKS, json!({"layer": front, "width_nm": WIDTH, "points": [p0, Point { x_nm: 20 * MM, y_nm: 5 * MM }]}));
     apply(&mut arc_s, ADD_TRACKS, json!({"layer": front, "width_nm": WIDTH, "points": [p1, Point { x_nm: 20 * MM, y_nm: 5_400_000 }]}));
     // Two concentric quarter-circle arcs, radius 20 mm and 19.6 mm (edge gap 0.15 mm, length > 30 mm).
-    let arc_a = Uuid::new_v4();
-    let arc_b = Uuid::new_v4();
+    let arc_a = crate::fresh_id().unwrap();
+    let arc_b = crate::fresh_id().unwrap();
     apply(
         &mut arc_s,
         SET_ARCS,
@@ -343,7 +343,7 @@ fn refuses_locked_neighboring_arc_pair_and_no_violation() {
         let id = reply["net"].as_str().unwrap().parse::<Uuid>().unwrap();
         persistent.push(id);
     }
-    apply(&mut pair_s, CREATE_PAIR, json!({"id": new_pair_id(), "name": "DIFF0", "positive": persistent[0], "negative": persistent[1]}));
+    apply(&mut pair_s, CREATE_PAIR, json!({"id": new_pair_id().unwrap(), "name": "DIFF0", "positive": persistent[0], "negative": persistent[1]}));
     let pair_nets = json!([net_target(&pair_s, 0), net_target(&pair_s, 1)]);
     let err = propose(&mut pair_s, json!({"nets": pair_nets})).unwrap_err().to_string();
     assert!(err.contains("differential pair"), "{err}");
