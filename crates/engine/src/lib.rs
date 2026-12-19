@@ -409,6 +409,8 @@ enum ParamKind {
     MatchObject,
     /// Unique properties two board objects can share.
     MatchProperties,
+    /// Bus selector: `{name, sheet?}` or `{sheet, label}`.
+    BusSelectionTarget,
     /// Unique item kinds of a schematic sheet inspection.
     SheetKinds,
     /// Zero-based record offset of a paged reply.
@@ -852,6 +854,7 @@ impl ParamKind {
                 let names = board::matching_objects::Property::ALL.map(board::matching_objects::Property::as_str);
                 json!({"type":"array","minItems":1,"maxItems":names.len(),"uniqueItems":true,"items":{"enum":names}})
             }
+            Self::BusSelectionTarget => board::bus_selection::target_schema(),
             Self::SheetKinds => {
                 let kinds = schematic::sheet_inspect::KINDS;
                 json!({"type":"array","minItems":1,"maxItems":kinds.len(),"uniqueItems":true,"items":{"enum":kinds}})
@@ -1703,6 +1706,7 @@ impl ParamKind {
                 })
                 .map(|_| ())
                 .ok_or("must list unique properties from net, net_class, layer, width, diameter, drill, footprint, value and side"),
+            Self::BusSelectionTarget => board::bus_selection::validate_target(value),
             Self::SheetKinds => value
                 .as_array()
                 .filter(|kinds| {
@@ -6307,6 +6311,26 @@ evaluates one width or gap trial; returns one status, the method block, the cove
         ],
     },
     Command {
+        id: board::bus_selection::RESOLVE_BUS,
+        title: "Resolve Bus Connections",
+        summary: "Resolve a schematic bus to its board connections and pads. Uses bus name or label ID and preserves written bus order; edits nothing.",
+        params: &[
+            BOARD,
+            Param {
+                name: "bus",
+                required: true,
+                summary: "Bus selector: {\"name\", \"sheet\"?} or {\"sheet\", \"label\"}",
+                kind: ParamKind::BusSelectionTarget,
+            },
+            Param {
+                name: "expected_revision",
+                required: false,
+                summary: "Optional revision to guard against stale reads",
+                kind: ParamKind::Revision,
+            },
+        ],
+    },
+    Command {
         id: board::power::TRACK_CAPACITY,
         title: "Analyze Track Capacity",
         summary: "Check a net's routed tracks against a target current. Uses the published IPC-2221 relationship and the allowed temperature rise. Edits nothing. Vias, pads and zones are not checked and unknown copper thickness stays unknown.",
@@ -8910,6 +8934,7 @@ impl Session {
             | board::circular_guide::INSPECT_GUIDES
             | board::region::INSPECT_REGION
             | board::matching_objects::FIND_MATCHING
+            | board::bus_selection::RESOLVE_BUS
             | board::power::TRACK_CAPACITY
             | board::power::VOLTAGE_DROP
             | board::power::VOLTAGE_DROP_CONTEXT
@@ -9491,6 +9516,10 @@ impl Session {
         if id == board::matching_objects::FIND_MATCHING {
             self.validate_project_command(id, params)?;
             return self.matching_objects(params);
+        }
+        if id == board::bus_selection::RESOLVE_BUS {
+            self.validate_project_command(id, params)?;
+            return self.resolve_bus_connections(params);
         }
         if id == board::via_nets::INSPECT_VIA_CONTACTS {
             self.validate_project_command(id, params)?;
@@ -10378,6 +10407,7 @@ impl Session {
                 | board::circular_guide::INSPECT_GUIDES
                 | board::region::INSPECT_REGION
                 | board::matching_objects::FIND_MATCHING
+                | board::bus_selection::RESOLVE_BUS
                 | board::power::TRACK_CAPACITY
                 | board::power::VOLTAGE_DROP
                 | board::power::VOLTAGE_DROP_CONTEXT
@@ -11014,6 +11044,9 @@ impl Session {
             }
             board::matching_objects::FIND_MATCHING => {
                 self.matching_objects(params)?;
+            }
+            board::bus_selection::RESOLVE_BUS => {
+                self.resolve_bus_connections(params)?;
             }
             board::via_nets::INSPECT_VIA_CONTACTS => {
                 self.inspect_via_contacts(params)?;

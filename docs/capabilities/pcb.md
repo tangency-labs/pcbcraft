@@ -265,6 +265,12 @@
   arcs about one centre, and a segment can step sideways. **Route › Track group** (Shift+X) drives it
   from the canvas: pick the pads, click centerline vertices and finish on the far pads. No layer
   changes yet. See [Several nets side by side](../pcb/route-planning.md#several-nets-side-by-side).
+- `pcb.resolve_bus_connections` resolves a schematic bus label by name (or sheet and label ID) to
+  its board-side member airwires (`{footprint, pad, at}`) and pads (`{footprint, pad}`) in written
+  bus order so callers can orient and project chosen endpoints to `{footprint, pad}` for
+  `pcb.route_bundle`, reporting unmatched members with an explicit status and excluding all nets
+  outside the bus. It is read-only. See
+  [Select a bus for routing](../pcb/route-planning.md#select-a-bus-for-routing).
 - `pcb.route_quality_report` lists, per net, routed length against the pads' minimum spanning
   distance, closed loops, acute and non-45° corners, dangling ends, vias whose tracks stay on one
   layer and via pairs that hop to another layer and back, each with object IDs and a location.
