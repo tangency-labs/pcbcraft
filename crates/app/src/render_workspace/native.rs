@@ -322,6 +322,7 @@ impl State {
     /// Fit the displayed board on the next paint with the pane's current aspect ratio.
     pub(crate) fn fit(&mut self) {
         self.fit = true;
+        self.frame = None;
         self.trace.clear_frames();
     }
 
@@ -329,13 +330,6 @@ impl State {
     fn substrate(&self) -> Option<Bounds> {
         let center = self.stock.center();
         (self.mesh.is_some() && !self.stock.is_empty()).then(|| Bounds { min: self.stock.min - center, max: self.stock.max - center })
-    }
-
-    /// The lands of the footprints `wanted` accepts that show no body, as the pane stands in for
-    /// their missing bodies.
-    fn pads(&self, board: BoardView<'_>, wanted: impl Fn(u64) -> bool) -> Vec<pick::PadFace> {
-        let bodied = self.bodies.as_deref().map(Bodies::footprints).unwrap_or_default();
-        pick::pad_faces(board, &self.stock, |footprint| !bodied.contains(&footprint) && wanted(footprint))
     }
 
     /// The footprint whose displayed part is under `pointer` on `canvas`, seen through this
@@ -348,16 +342,36 @@ impl State {
             f64::from(canvas.width()),
             f64::from(canvas.height()),
         );
-        let pads = self.pads(board, |_| true);
+        let bodied = self.bodies.as_deref().map(Bodies::footprints).unwrap_or_default();
+        let unbodied: BTreeSet<String> = board
+            .footprint_ids()
+            .filter(|id| pick::footprint_number(id).is_some_and(|footprint| !bodied.contains(&footprint)))
+            .collect();
+        let pads = pick::pad_faces(board, &self.stock, &unbodied);
         pick::pick(origin, direction, self.bodies.as_deref(), &pads, self.visibility.substrate.then_some(&substrate))
     }
 
     /// The box around each of `footprints` as displayed: its bodies, or its lands without one.
+    /// Avoids board geometry resolution when every highlighted footprint already has a body, and
+    /// resolves only unbodied highlighted footprints otherwise.
     fn selection_boxes(&self, board: BoardView<'_>, footprints: &BTreeSet<u64>) -> Vec<Bounds> {
         if footprints.is_empty() || self.substrate().is_none() {
             return Vec::new();
         }
-        let pads = self.pads(board, |footprint| footprints.contains(&footprint));
+        let mut missing = BTreeSet::new();
+        let mut boxes = Vec::with_capacity(footprints.len());
+        for &footprint in footprints {
+            let bounds = self.bodies.as_deref().map_or(Bounds::EMPTY, |bodies| bodies.footprint_bounds(footprint));
+            if !bounds.is_empty() {
+                boxes.push(bounds);
+            } else {
+                missing.insert(pick::footprint_id(footprint));
+            }
+        }
+        if missing.is_empty() {
+            return boxes;
+        }
+        let pads = pick::pad_faces(board, &self.stock, &missing);
         pick::footprint_boxes(self.bodies.as_deref(), &pads, footprints)
     }
 
@@ -594,6 +608,8 @@ impl PcbApp {
         if frame.is_empty() {
             return Err("The 3D view has not shown the selected parts yet".into());
         }
+        state.fit = false;
+        state.partial_fit = None;
         state.frame = Some(frame);
         state.trace.clear_frames();
         self.repaint_editors(ctx);
@@ -1076,8 +1092,7 @@ impl PcbApp {
             if std::mem::take(&mut state.fit) {
                 fit_clear(&mut state.camera, bounds, canvas, clear);
                 state.partial_fit = (state.displayed.is_none() && updating).then_some(state.camera);
-            }
-            if let Some(frame) = state.frame.take() {
+            } else if let Some(frame) = state.frame.take() {
                 fit_clear(&mut state.camera, &frame, canvas, clear);
                 state.partial_fit = None;
             }
@@ -1731,12 +1746,28 @@ mod tests {
         assert!(reference.unwrap_err().contains("needs a PCB view"));
         assert_eq!(selected(app), ids(&[back]));
 
-        // Zoom to Selection frames the highlighted part's box on the pane's next paint.
+        // Zoom to Selection frames the highlighted part's box on the pane's next paint, and a
+        // subsequent Fit or compass Home clears the pending selection frame (and vice versa).
         let camera = app.views.view(render).unwrap().render.as_ref().unwrap().camera;
         run(app, "view.zoom_to_selection", json!({"view":render.0})).unwrap();
         let state = app.views.view(render).unwrap().render.as_ref().unwrap();
         assert_eq!(state.frame, Some(state.bodies.as_ref().unwrap().footprint_bounds(back)));
+        assert!(!state.fit);
         assert_eq!(state.camera, camera);
+        run(app, "view.fit", json!({"view":render.0})).unwrap();
+        let state = app.views.view(render).unwrap().render.as_ref().unwrap();
+        assert!(state.fit, "view.fit must request a board fit");
+        assert!(state.frame.is_none(), "view.fit must clear a pending Zoom to Selection frame");
+        run(app, "view.zoom_to_selection", json!({"view":render.0})).unwrap();
+        let state = app.views.view(render).unwrap().render.as_ref().unwrap();
+        assert_eq!(state.frame, Some(state.bodies.as_ref().unwrap().footprint_bounds(back)));
+        assert!(!state.fit, "view.zoom_to_selection must clear a pending board fit");
+        assert!(state.partial_fit.is_none());
+        // Direct State::fit (used by compass Home, nav bar Fit and F key) also clears state.frame.
+        app.views.view_mut(render).unwrap().render.as_mut().unwrap().fit();
+        let state = app.views.view(render).unwrap().render.as_ref().unwrap();
+        assert!(state.fit);
+        assert!(state.frame.is_none());
 
         // The highlight keeps its part through a move and its undo.
         let moved = json!({"footprint":pick::footprint_id(back),"x_nm":0,"y_nm":20000000,"rotation":0,"side":"back","expected_revision":app.session.revision()});

@@ -145,11 +145,14 @@ fn progressive_preview_picks_and_frames_visible_bodies() {
     state.camera.set_view(StandardView::Top);
     fit_clear(&mut state.camera, &part, canvas, canvas);
     let board = app.session.project().unwrap().board_view(request.target).unwrap();
-    let pads = pick::pad_faces(board, &state.stock, |_| true);
+    let all_ids: BTreeSet<String> = board.footprint_ids().collect();
+    let pads = pick::pad_faces(board, &state.stock, &all_ids);
     let (origin, direction) = state.camera.ray(400., 300., 800., 600.);
     assert_eq!(pick::pick(origin, direction, None, &pads, None), None, "between the pads");
+    pick::PAD_FACE_FOOTPRINTS_RESOLVED.with(|count| count.set(0));
     assert_eq!(state.pick_at(board, canvas, canvas.center()), Some(front));
     assert_eq!(state.selection_boxes(board, &BTreeSet::from([front])), vec![part]);
+    assert_eq!(pick::PAD_FACE_FOOTPRINTS_RESOLVED.with(|count| count.get()), 0, "bodied parts must not resolve board pads");
 }
 
 /// Without bodies, a part is picked by its lands on the face it is mounted on.
@@ -161,7 +164,8 @@ fn lands_stand_in_for_hidden_bodies_on_their_own_face() {
     let board = substrate(&mesh);
     let project = s.snapshot().unwrap();
     let view = project.board_view(project.board_target().unwrap()).unwrap();
-    let pads = pick::pad_faces(view, &mesh.stock, |_| true);
+    let all_ids: BTreeSet<String> = view.footprint_ids().collect();
+    let pads = pick::pad_faces(view, &mesh.stock, &all_ids);
     let center = mesh.stock.center();
     for pad in &pads {
         let face = if pad.footprint == back { board.min.z } else { board.max.z };
@@ -184,7 +188,68 @@ fn lands_stand_in_for_hidden_bodies_on_their_own_face() {
     let (x, y) = land(front);
     assert_eq!(boxes.len(), 1);
     assert!(boxes[0].min.x <= x && x <= boxes[0].max.x && boxes[0].min.y <= y && y <= boxes[0].max.y, "{boxes:?}");
-    assert!(pick::pad_faces(view, &mesh.stock, |number| number == back).iter().all(|pad| pad.footprint == back));
+    let only_back = BTreeSet::from([pick::footprint_id(back)]);
+    pick::PAD_FACE_FOOTPRINTS_RESOLVED.with(|count| count.set(0));
+    let back_pads = pick::pad_faces(view, &mesh.stock, &only_back);
+    assert!(!back_pads.is_empty());
+    assert!(back_pads.iter().all(|pad| pad.footprint == back));
+    assert_eq!(pick::PAD_FACE_FOOTPRINTS_RESOLVED.with(|count| count.get()), 1, "only requested unbodied footprint is resolved");
+}
+
+/// Highlighting bodied parts does zero board pad resolution; mixed or unbodied selections
+/// resolve only the highlighted footprints that lack a 3D body, never the rest of the board.
+#[test]
+fn selection_boxes_resolve_only_unbodied_highlighted_footprints() {
+    let mut h = harness();
+    h.state_mut().start_new_project_in(crate::editor_view::Workspace::Board);
+    populate(&mut h.state_mut().session);
+    // Add a third footprint with no bound 3D model alongside the two bodied resistors.
+    edit(&mut h.state_mut().session, pcbcraft_engine::PLACE_RESISTOR, json!({"x_nm":20_000_000,"y_nm":20_000_000}));
+    let bare_symbol = h.state().session.project().unwrap().symbols().last().unwrap().id();
+    edit(
+        &mut h.state_mut().session,
+        pcbcraft_engine::PLACE_FOOTPRINT,
+        json!({"symbol":bare_symbol,"definition":"generic-through-hole-2","pin_1_pad":1,"x_nm":20_000_000,"y_nm":20_000_000}),
+    );
+    let bare = pick::footprint_number(&last_footprint(&h.state().session)).unwrap();
+    let ctx = h.ctx.clone();
+    h.state_mut().place_render(&ctx, Placement::Beside).unwrap();
+    wait_for_preview(&mut h);
+    let app = h.state();
+    let [front, back] = placements(&app.session);
+    assert_ne!(bare, front);
+    assert_ne!(bare, back);
+    let state = app.views.active.render.as_ref().unwrap();
+    let board = app.session.project().unwrap().board_view(state.target.unwrap()).unwrap();
+    let count = || pick::PAD_FACE_FOOTPRINTS_RESOLVED.with(|count| count.get());
+    let reset = || pick::PAD_FACE_FOOTPRINTS_RESOLVED.with(|count| count.set(0));
+
+    // Selecting only bodied footprints skips board pad resolution completely.
+    reset();
+    let bodied_boxes = state.selection_boxes(board, &BTreeSet::from([front, back]));
+    assert_eq!(bodied_boxes.len(), 2);
+    assert_eq!(count(), 0);
+
+    // Selecting a mix of bodied and unbodied resolves only the unbodied footprint.
+    reset();
+    let mixed_boxes = state.selection_boxes(board, &BTreeSet::from([front, bare]));
+    assert_eq!(mixed_boxes.len(), 2);
+    assert_eq!(count(), 1);
+
+    // Picking resolves only unbodied placements (1 of 3), skipping the two bodied parts.
+    let canvas = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800., 600.));
+    reset();
+    let _ = state.pick_at(board, canvas, canvas.center());
+    assert_eq!(count(), 1);
+
+    // When all bodies are hidden, selecting one footprint still resolves only that footprint.
+    let mut hidden_bodies = state.fork();
+    hidden_bodies.mesh = state.mesh.clone();
+    hidden_bodies.stock = state.stock;
+    reset();
+    let single_pad_box = hidden_bodies.selection_boxes(board, &BTreeSet::from([front]));
+    assert_eq!(single_pad_box.len(), 1);
+    assert_eq!(count(), 1);
 }
 
 /// The box a selection highlights and frames follows its part through a move and its undo.

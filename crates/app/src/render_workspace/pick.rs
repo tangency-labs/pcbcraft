@@ -98,19 +98,27 @@ impl PadFace {
     }
 }
 
-/// The pad lands of the footprints `wanted` accepts, on the faces they sit on. `stock` is the
+#[cfg(test)]
+std::thread_local! {
+    pub(super) static PAD_FACE_FOOTPRINTS_RESOLVED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The pad lands of the canonical footprints in `ids`, on the faces they sit on. `stock` is the
 /// substrate's box in board/1 millimetres before centring, as the view builds it: its top is
-/// the front face and its bottom the back face. A land without copper corners uses its authored
-/// size around its centre; a legacy centre-only marker has no land.
-pub(super) fn pad_faces(board: BoardView<'_>, stock: &Bounds, wanted: impl Fn(u64) -> bool) -> Vec<PadFace> {
-    if stock.is_empty() {
+/// the front face and its bottom the back face. Only `ids` are resolved from `board`; an empty
+/// set does no geometry work. A land without copper corners uses its authored size around its
+/// centre; a legacy centre-only marker has no land.
+pub(super) fn pad_faces(board: BoardView<'_>, stock: &Bounds, ids: &BTreeSet<String>) -> Vec<PadFace> {
+    if stock.is_empty() || ids.is_empty() {
         return Vec::new();
     }
     let center = stock.center();
     let (front, back) = (stock.max.z - center.z, stock.min.z - center.z);
     let mut faces = Vec::new();
-    for footprint in board.footprints() {
-        let Some(number) = footprint_number(&footprint.id).filter(|&number| wanted(number)) else { continue };
+    for footprint in board.footprints_for_ids(ids) {
+        #[cfg(test)]
+        PAD_FACE_FOOTPRINTS_RESOLVED.with(|count| count.set(count.get() + 1));
+        let Some(number) = footprint_number(&footprint.id) else { continue };
         for pad in &footprint.pads {
             let points = match pad.copper {
                 Some(corners) => corners.map(|point| (point.x_nm, point.y_nm)),

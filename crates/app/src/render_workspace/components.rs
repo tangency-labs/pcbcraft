@@ -193,7 +193,11 @@ impl Bodies {
 
     /// The footprints that show at least one body.
     pub(super) fn footprints(&self) -> BTreeSet<u64> {
-        self.groups.values().flat_map(|group| group.placements.iter().map(|placement| placement.footprint)).collect()
+        self.groups
+            .values()
+            .filter(|group| !group.local_bounds.is_empty())
+            .flat_map(|group| group.placements.iter().map(|placement| placement.footprint))
+            .collect()
     }
 
     /// The scene-space box around a footprint's bodies: the box of each body's own corners as
