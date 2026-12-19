@@ -325,7 +325,7 @@ fn hidden_lands_do_not_pick_or_outline() {
     assert_eq!(pick_pt(&no_th, pad_point(view, front_smd, "1"), 100.), Some(front_smd));
 
     // Hiding F.Cu (layer bit 0) hides front SMD and front TH face, while B.Cu (bit 1) stays active.
-    let back_only_layers = super::super::scene::layer_bit(1);
+    let back_only_layers = crate::render_workspace::scene::layer_bit(1);
     let back_only = pick::pad_faces(view, &mesh.stock, back_only_layers, Visibility::ALL, &all_ids);
     assert_eq!(pick_pt(&back_only, pad_point(view, front_smd, "1"), 100.), None);
     assert!(pick::footprint_boxes(None, &back_only, &BTreeSet::from([front_smd])).is_empty());

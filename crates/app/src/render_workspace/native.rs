@@ -1977,13 +1977,22 @@ mod tests {
         wait_for_preview_matching(&mut h, |request| request.fill_generation.is_some());
         let app = h.state_mut();
         let request = app.views.active.render.as_ref().unwrap().request.unwrap();
+        let project = app.session.snapshot().unwrap();
         let (sender, receiver) = mpsc::channel();
         let (frames, partial) = mpsc::sync_channel(1);
         app.render_worker.pending =
             Some(PreviewJob { request, receiver, partial, progress: Progress::new(&ctx, app.views.host, "Loading 3D components…") });
         let frame = || {
             (
-                Mesh { bodies: None, bounds: Bounds::EMPTY, stock: Bounds::EMPTY, thickness: Thickness::NominalFallback, scene: GpuScene::default() },
+                Mesh {
+                    project: Arc::clone(&project),
+                    request,
+                    bodies: None,
+                    bounds: Bounds::EMPTY,
+                    stock: Bounds::EMPTY,
+                    thickness: Thickness::NominalFallback,
+                    scene: GpuScene::default(),
+                },
                 None,
             )
         };
