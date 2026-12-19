@@ -63,7 +63,11 @@ impl Folders {
         ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), t.control_height), egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if controls::named_button(ui, true, "Browse…", "file:import:kicad:browse").clicked() {
                 self.error = None;
-                self.picker = start(ui.ctx(), || rfd::FileDialog::new().set_title("Choose KiCad 3D model folder").pick_folder());
+                let picker = crate::native_picker::NativePicker::start(ui.ctx());
+                self.picker = start(ui.ctx(), move || {
+                    let _picker = picker;
+                    rfd::FileDialog::new().set_title("Choose KiCad 3D model folder").pick_folder()
+                });
                 if self.picker.is_none() {
                     self.error = Some("Could not open the folder picker.");
                 }

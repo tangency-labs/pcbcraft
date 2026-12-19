@@ -9,8 +9,21 @@ use pcbcraft_engine::board::{
     correspondence::Source,
     setup::{Layer, LayerPurpose, Stratum},
 };
+pub(crate) mod pour_inspector;
 pub(super) mod properties;
 use properties::{copper_properties, footprint_transform};
+
+/// One transient flag per host, consumed at the end of its Properties pass.
+fn property_edit_key(ui: &Ui) -> Id {
+    Id::unique(("board_property_edit", ui.ctx().viewport_id()))
+}
+
+/// Immediate Properties drafts expire after a hidden pass. Collect only this host's
+/// focused numeric edits and unapplied form changes while painting the panel.
+pub(super) fn mark_property_edit(ui: &Ui) {
+    let key = property_edit_key(ui);
+    ui.data_mut(|data| data.insert_temp(key, true));
+}
 
 impl PcbApp {
     /// Render the focused board's contextual panels inside the host's header-free area, with shared edge anchors.
@@ -18,6 +31,7 @@ impl PcbApp {
     /// Browser picks, layer color and the Board Setup draft remain available without derived copper connectivity.
     /// Dock slots keep Layers, Properties, Router Settings and Selection filters separate on either edge.
     pub(super) fn board_panels(&mut self, ui: &mut Ui, area: Rect) -> ([Rect; 4], Rect) {
+        self.views.active.board.editing_property = false;
         let settings_enabled = matches!(self.dialog, crate::Dialog::None) && !self.project_action_pending() && !self.files.busy();
         let Some(project) = self.session.snapshot() else {
             return ([Rect::NOTHING; 4], Rect::NOTHING);
@@ -26,6 +40,7 @@ impl PcbApp {
         let input = self.views.active.input(&self.session);
         let inspection_labels = crate::inspection_selection::labels(&self.session, &self.views.active.inspection);
         let can_close_project = self.can_close_document();
+        let can_renumber = crate::board_renumber::source_available(&self.views.active);
         let state = &mut self.views.active.board;
         let browser_selection = state.probe_footprints();
         let Some(target) = state.target.and_then(|target| project.board_view(target)) else {
@@ -61,6 +76,7 @@ impl PcbApp {
                         &self.views.active.inspection,
                         &state.hidden_layers,
                         can_close_project,
+                        can_renumber,
                     );
                 },
             )
@@ -255,6 +271,7 @@ impl PcbApp {
                 &net_presentation,
                 ratsnest.as_ref().filter(|_| target.has_accepted_connectivity()),
                 &state.ratsnest_nets,
+                &state.ratsnest_classes,
                 properties_dock,
             );
             (self.net_inspector.rect, false)
@@ -298,6 +315,9 @@ impl PcbApp {
                                 let mut draft = ui.data_mut(|data| data.get_temp::<String>(key)).unwrap_or_else(|| text.content.clone());
                                 let submit = pcbcraft_chrome::properties::text_action(ui, "Silkscreen text", &mut draft, "Apply", Some("board-text"));
                                 ui.data_mut(|data| data.insert_temp(key, draft.clone()));
+                                if draft != text.content {
+                                    mark_property_edit(ui);
+                                }
                                 if submit && draft != text.content {
                                     text.content = draft;
                                     copper_edit = Some((
@@ -498,6 +518,8 @@ impl PcbApp {
                 },
             )
         };
+        let key = property_edit_key(ui);
+        state.editing_property = ui.data_mut(|data| data.remove_temp::<bool>(key)).unwrap_or_default();
         if collapse {
             state.properties_collapsed = !state.properties_collapsed;
         }
@@ -505,7 +527,19 @@ impl PcbApp {
             Some(crate::net_inspector::BoardAction::Ratsnest(change)) => {
                 // The same view-local handler as the board context menu and `view.set_ratsnest_net`.
                 // Success clears an earlier filter error, such as the cap that Show all resolves.
+                let show_all = matches!(change, crate::editor_view::RatsnestChange::All);
                 self.message = state.ratsnest_nets.apply(change).err();
+                if self.message.is_none() && show_all {
+                    state.ratsnest_classes.show_all();
+                }
+                self.repaint_editors(ui.ctx());
+            }
+            Some(crate::net_inspector::BoardAction::RatsnestClass(change)) => {
+                self.message = state.ratsnest_classes.apply_live(change, target.net_classes()).err();
+                self.repaint_editors(ui.ctx());
+            }
+            Some(crate::net_inspector::BoardAction::RatsnestClassColor(class)) => {
+                self.begin_ratsnest_class_color(view_id, class);
                 self.repaint_editors(ui.ctx());
             }
             Some(crate::net_inspector::BoardAction::Highlight(membership)) => {

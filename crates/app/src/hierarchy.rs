@@ -793,7 +793,7 @@ pub(super) fn input(
         || (kind == Kind::SheetPin && keymap.consume(ui.ctx(), crate::keymap::SCHEMATIC_GRAB))
     {
         Some(Action::Move)
-    } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Delete) || i.consume_key(egui::Modifiers::NONE, Key::Backspace)) {
+    } else if keymap.consume_schematic_delete(ui.ctx()) {
         Some(Action::Delete)
     } else {
         None
