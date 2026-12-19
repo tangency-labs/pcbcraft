@@ -1,5 +1,6 @@
 //! Profile import previews stay in the captured form; export owns an immutable draft snapshot.
 use super::*;
+use pcbcraft_chrome::automation;
 use pcbcraft_engine::board::{setup::profile::SetupProfile, silkscreen::Settings};
 
 /// File actions capture or stage a profile without applying the board draft.
@@ -19,8 +20,13 @@ impl Edit {
                 length.value(self.unit).map_err(|error| format!("Invalid {label}: {error}"))?.ok_or_else(|| format!("Enter a {label}."))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        serde_json::from_value(json!({"text_height_nm":values[0],"stroke_width_nm":values[1],"pad_clearance_nm":values[2]}))
-            .map_err(|e| e.to_string())
+        serde_json::from_value(json!({
+            "text_height_nm": values[0],
+            "stroke_width_nm": values[1],
+            "pad_clearance_nm": values[2],
+            "text_readability": self.text_readability,
+        }))
+        .map_err(|e| e.to_string())
     }
     /// The profile page shows editable identity and a human-readable preview of its supported
     /// contents. File operations never mark the project saved or apply a pending draft.
@@ -31,12 +37,16 @@ impl Edit {
         );
         let mut action = None;
         form::card(ui, |ui| {
-            form::text(ui, "Profile name", &mut self.profile_name);
+            form::named_text(ui, "Profile name", &mut self.profile_name, "board_setup:profiles:name");
             ui.horizontal(|ui| {
-                if ui.add_enabled(!busy, pcbcraft_chrome::catalog::button("Import profile…", false)).clicked() {
+                let import = ui.add_enabled(!busy, pcbcraft_chrome::catalog::button("Import profile…", false));
+                automation::publish(ui, &import, "board_setup:profiles:import");
+                if import.clicked() {
                     action = Some(ProfileAction::Import);
                 }
-                if ui.add_enabled(!busy && self.material_edit.is_none(), pcbcraft_chrome::catalog::button("Export profile…", false)).clicked() {
+                let export = ui.add_enabled(!busy && self.material_edit.is_none(), pcbcraft_chrome::catalog::button("Export profile…", false));
+                automation::publish(ui, &export, "board_setup:profiles:export");
+                if export.clicked() {
                     action = Some(ProfileAction::Export);
                 }
             });
@@ -71,6 +81,9 @@ impl Edit {
                     ui.label(&length.text);
                 });
             }
+            form::field(ui, "Keep readable", |ui| {
+                ui.label(readability_label(self.text_readability));
+            });
         });
         if busy {
             ui.spinner();
@@ -107,6 +120,7 @@ impl PcbApp {
                         edit.silkscreen =
                             [profile.silkscreen.text_height_nm, profile.silkscreen.stroke_width_nm, profile.silkscreen.pad_clearance_nm]
                                 .map(|n| Length::new(Some(n), edit.unit));
+                        edit.text_readability = profile.silkscreen.text_readability;
                         edit.profile_name = profile.name.clone();
                         edit.locked.clear();
                         edit.material_edit = None;

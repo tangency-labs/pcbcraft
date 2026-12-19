@@ -1,0 +1,464 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use super::*;
+use crate::{
+    CONNECT_PINS, DRAW_WIRE, PLACE_SYMBOL, Session, SheetTarget, erc,
+    hierarchy::{ADD_LABEL, CREATE_CHILD},
+    library, net_labels,
+    persistence::{decode_documents, encode_documents},
+    pin_functions,
+    schematic::{Point, Wire, WireEndpoint},
+};
+use serde_json::{Value, json};
+use std::sync::Arc;
+
+const LIBRARY: &str = "erc-pull-test";
+/// Terminals on the open-collector bank symbol: more nets than one report lists in detail.
+const BANK: usize = MAX_FINDINGS + 44;
+const PITCH_NM: i64 = 25_400_000;
+
+/// Apply a revision-checked command on the session.
+fn apply(session: &mut Session, command: &str, mut params: Value) {
+    params["expected_revision"] = json!(session.revision());
+    session.apply(command, &params).unwrap();
+}
+
+fn at(x_nm: i64, y_nm: i64) -> Point {
+    Point { x_nm, y_nm }
+}
+
+fn pin_id(electrical_type: ElectricalType) -> String {
+    format!("pin-{}", electrical_type.as_str().replace('_', "-"))
+}
+
+/// A one-pin test symbol of `primary` type, optionally switchable to an `alternate` function.
+fn pin_symbol(id: &str, primary: ElectricalType, alternate: Option<ElectricalType>) -> String {
+    let mut symbol = json!({
+        "format": "pcbcraft-symbol/1",
+        "id": id,
+        "revision": 1,
+        "name": format!("Test {} pin", primary.as_str()),
+        "reference_prefix": "TP",
+        "default_value": primary.as_str(),
+        "terminals": [{"id": "1", "electrical_type": primary.as_str()}],
+        "units": [{
+            "id": "main",
+            "drawing": [{"type": "circle", "center_nm": [0, -1_905_000], "radius_nm": 635_000}],
+            "pins": [{
+                "terminal": "1",
+                "at_nm": [0, 0],
+                "appearance": {
+                    "orientation": "up",
+                    "length_nm": 1_270_000,
+                    "style": "line",
+                    "show_name": false,
+                    "show_number": false,
+                    "name_height_nm": 800_000,
+                    "number_height_nm": 650_000
+                }
+            }]
+        }]
+    });
+    if let Some(alternate) = alternate {
+        symbol["format"] = json!("pcbcraft-symbol/5");
+        symbol["terminals"][0]["alternates"] = json!([{"name": "Open drain", "electrical_type": alternate.as_str()}]);
+    }
+    symbol.to_string()
+}
+
+/// One unit with `BANK` stacked open-collector terminals, for limit tests.
+fn open_bank() -> String {
+    let terminals = (1..=BANK).map(|i| json!({"id": i.to_string(), "electrical_type": "open_collector"})).collect::<Vec<_>>();
+    let pins = (1..=BANK).map(|i| json!({"terminal": i.to_string(), "at_nm": [0, (i as i64 - 1) * 90_000]})).collect::<Vec<_>>();
+    json!({
+        "format": "pcbcraft-symbol/7",
+        "id": "open-bank",
+        "revision": 1,
+        "name": "Open-collector bank",
+        "reference_prefix": "U",
+        "default_value": "Bank",
+        "terminals": terminals,
+        "units": [{"id": "main", "drawing": [{"type": "circle", "center_nm": [0, -1_905_000], "radius_nm": 635_000}], "pins": pins}]
+    })
+    .to_string()
+}
+
+/// A fresh project with one-pin symbols for every pin type, a switchable pin and the bank.
+fn pin_session() -> Session {
+    let mut docs = std::collections::BTreeMap::new();
+    let manifest = json!({"format": "pcbcraft-library/1", "id": LIBRARY, "name": "ERC pull test", "license": "MIT OR Apache-2.0"});
+    docs.insert("library.json".to_owned(), manifest.to_string());
+    for electrical_type in erc::ConnectionKind::PIN_TYPES {
+        let id = pin_id(electrical_type);
+        docs.insert(format!("symbols/{id}.json"), pin_symbol(&id, electrical_type, None));
+    }
+    docs.insert("symbols/switchable.json".to_owned(), pin_symbol("switchable", ElectricalType::Input, Some(ElectricalType::OpenCollector)));
+    docs.insert("symbols/open-bank.json".to_owned(), open_bank());
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    session.execute(library::sources::LOAD, &json!({"source": "custom", "documents": docs})).unwrap();
+    session
+}
+
+/// Place a definition from `source` by exact revision and digest; return the new symbol's ID.
+fn place_from(session: &mut Session, source: &str, id: &str, point: Point, sheet: Option<SheetTarget>) -> String {
+    let definition = session.libraries().latest_symbol(source, id).unwrap();
+    let digest = library::sources::symbol_digest(&definition).unwrap();
+    let mut params = json!({
+        "library": source,
+        "definition": id,
+        "definition_revision": definition.revision(),
+        "definition_digest": digest,
+        "x_nm": point.x_nm,
+        "y_nm": point.y_nm,
+    });
+    if let Some(sheet) = sheet {
+        params["sheet"] = json!(sheet.id());
+    }
+    apply(session, PLACE_SYMBOL, params);
+    newest(session, sheet)
+}
+
+/// Place a one-pin test symbol of the given type on the active sheet.
+fn place_pin(session: &mut Session, electrical_type: ElectricalType, point: Point) -> String {
+    place_from(session, LIBRARY, &pin_id(electrical_type), point, None)
+}
+
+/// Place a bundled basic part, such as `resistor`, on `sheet` or the active sheet.
+fn place_part(session: &mut Session, definition: &str, point: Point, sheet: Option<SheetTarget>) -> String {
+    let mut params = json!({"definition": definition, "x_nm": point.x_nm, "y_nm": point.y_nm});
+    if let Some(sheet) = sheet {
+        params["sheet"] = json!(sheet.id());
+    }
+    apply(session, PLACE_SYMBOL, params);
+    newest(session, sheet)
+}
+
+/// Place a bundled power symbol, such as `vcc` or `gnd`, with its pin at `point`.
+fn place_rail(session: &mut Session, rail: &str, point: Point, sheet: Option<SheetTarget>) -> String {
+    place_from(session, "power", rail, point, sheet)
+}
+
+fn newest(session: &Session, sheet: Option<SheetTarget>) -> String {
+    let project = session.project().unwrap();
+    let sheet = sheet.unwrap_or_else(|| project.sheet_target());
+    project.for_sheet(sheet).unwrap().symbols().last().unwrap().id()
+}
+
+/// The schematic position of a placed symbol's `index`th terminal.
+fn pin_position(session: &Session, sheet: Option<SheetTarget>, symbol: &str, index: usize) -> Point {
+    let project = session.project().unwrap();
+    let view = project.for_sheet(sheet.unwrap_or_else(|| project.sheet_target())).unwrap();
+    let placed = view.symbols().iter().find(|placed| placed.id() == symbol).unwrap();
+    view.terminal_position(placed.terminals()[index]).unwrap()
+}
+
+/// Connect two terminals on the active sheet through the shared `CONNECT_PINS` command.
+fn connect(session: &mut Session, from_symbol: &str, from_pin: &str, to_symbol: &str, to_pin: &str) {
+    apply(session, CONNECT_PINS, json!({"from": {"symbol": from_symbol, "terminal": from_pin}, "to": {"symbol": to_symbol, "terminal": to_pin}}));
+}
+
+fn current(session: &Session) -> Report {
+    session.project().unwrap().check_missing_pulls(session.revision())
+}
+
+/// One open pin wired to pin 1 of a resistor whose pin 2 is still free. Returns the open pin's
+/// symbol and the resistor's symbol.
+fn open_pin_with_resistor(electrical_type: ElectricalType) -> (Session, String, String) {
+    let mut session = pin_session();
+    let open = place_pin(&mut session, electrical_type, at(0, 0));
+    let resistor = place_part(&mut session, "resistor", at(PITCH_NM, 0), None);
+    connect(&mut session, &open, "1", &resistor, "1");
+    (session, open, resistor)
+}
+
+/// Done test: wired open-collector and open-emitter pins with only an input on the net give one
+/// warning listing just the open pins with sheet positions. Running is read-only and
+/// deterministic, the run is the registry's last rule, and a reopened project gives the same report.
+#[test]
+fn open_outputs_without_a_pull_warn_once_and_list_only_open_pins() {
+    let mut session = pin_session();
+    let oc = place_pin(&mut session, ElectricalType::OpenCollector, at(0, 0));
+    let oe = place_pin(&mut session, ElectricalType::OpenEmitter, at(PITCH_NM, 0));
+    let input = place_pin(&mut session, ElectricalType::Input, at(2 * PITCH_NM, 0));
+    connect(&mut session, &oc, "1", &oe, "1");
+    connect(&mut session, &oe, "1", &input, "1");
+    let parts = session.project().unwrap().symbols().iter().map(|symbol| symbol.component_id()).collect::<Vec<_>>();
+
+    let before = session.snapshot().unwrap();
+    let bytes_before = encode_documents(before.clone()).unwrap();
+    let inspected_before = session.inspect();
+    let revision = session.revision();
+    let first = session.execute(erc::RUN, &json!({})).unwrap();
+    let second = session.execute(erc::RUN, &json!({})).unwrap();
+    assert_eq!(serde_json::to_vec(&first).unwrap(), serde_json::to_vec(&second).unwrap());
+    assert_eq!(session.revision(), revision);
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), bytes_before);
+    assert_eq!(session.inspect(), inspected_before);
+
+    let rules = first["erc_report"]["rules"].as_array().unwrap();
+    let last = rules.last().unwrap();
+    assert_eq!(last["rule"], RULE_ID);
+    assert_eq!(last["title"], "Missing pull resistors");
+    assert_eq!(last["total_findings"], 1);
+    assert_eq!(last["result"]["missing_pull_check"]["findings"][0]["severity"], "warning");
+
+    let (report, status) = session.erc_report().unwrap();
+    assert_eq!(status, erc::Status::Current);
+    assert_eq!(report.total_errors(), 0, "a missing pull is a warning");
+    assert_eq!(report.undriven_input().unwrap().total_findings, 0, "the open pins drive the input");
+    assert_eq!(report.multiply_driven().unwrap().total_findings, 0, "open outputs may share a net");
+    let check = report.missing_pull().unwrap();
+    assert_eq!((check.total_findings, check.truncated, check.revision), (1, false, revision));
+    let finding = &check.findings[0];
+    assert_eq!((finding.rule, finding.severity), (RULE_ID, "warning"));
+    assert!(finding.key.starts_with("missing_pull/"), "{}", finding.key);
+    assert_eq!((finding.total_open_pins, finding.open_pins_truncated), (2, false));
+    let listed = finding.open_pins.iter().map(|pin| (pin.target.part.as_str(), pin.electrical_type)).collect::<Vec<_>>();
+    assert_eq!(listed, [(parts[0].as_str(), ElectricalType::OpenCollector), (parts[1].as_str(), ElectricalType::OpenEmitter)]);
+    assert!(finding.open_pins.iter().all(|pin| pin.target.terminal == "1" && !pin.appearances.is_empty()));
+
+    let reopened = decode_documents(&encode_documents(before).unwrap()).unwrap();
+    let rerun = super::check(&reopened, revision);
+    assert_eq!(serde_json::to_value(check).unwrap(), serde_json::to_value(rerun).unwrap());
+}
+
+/// A resistor from the open net to a power symbol is a pull: a pull-up to VCC for an open
+/// collector and a pull-down to GND for an open emitter. Undo brings the warning back.
+#[test]
+fn resistor_to_a_power_symbol_is_a_pull() {
+    for (open, rail) in [(ElectricalType::OpenCollector, "vcc"), (ElectricalType::OpenEmitter, "gnd")] {
+        let (mut session, _, resistor) = open_pin_with_resistor(open);
+        let before = current(&session);
+        assert_eq!(before.total_findings, 1, "{open:?} without its rail");
+        assert_eq!(before.findings[0].total_open_pins, 1);
+        assert_eq!(before.findings[0].open_pins[0].electrical_type, open);
+
+        let far = pin_position(&session, None, &resistor, 1);
+        place_rail(&mut session, rail, far, None);
+        assert_eq!(current(&session).total_findings, 0, "{open:?} pulled to {rail}");
+        session.execute(erc::RUN, &json!({})).unwrap();
+        assert_eq!(session.erc_report().unwrap().0.missing_pull().unwrap().total_findings, 0);
+
+        session.apply("edit.undo", &json!({})).unwrap();
+        assert_eq!(session.erc_report().unwrap().1, erc::Status::Stale);
+        assert_eq!(current(&session).total_findings, 1);
+        session.apply("edit.redo", &json!({})).unwrap();
+        assert_eq!(current(&session).total_findings, 0);
+    }
+}
+
+/// A `power_out` pin is a declared supply, so a resistor to it pulls the net.
+#[test]
+fn resistor_to_a_power_output_is_a_pull() {
+    let (mut session, _, resistor) = open_pin_with_resistor(ElectricalType::OpenCollector);
+    let source = place_pin(&mut session, ElectricalType::PowerOut, at(2 * PITCH_NM, 0));
+    connect(&mut session, &resistor, "2", &source, "1");
+    assert_eq!(current(&session).total_findings, 0);
+}
+
+/// Supplies come from declared behavior and pin types, never names: a label called VCC, a
+/// `power_in` pin and another floating open net are not rails. A three-terminal passive is not
+/// recognised as a pull element, even when it reaches a rail.
+#[test]
+fn names_power_inputs_and_multi_terminal_passives_are_not_pulls() {
+    let (mut session, _, resistor) = open_pin_with_resistor(ElectricalType::OpenCollector);
+    let far = pin_position(&session, None, &resistor, 1);
+    apply(&mut session, net_labels::ADD, json!({"name": "VCC", "style": "local", "x_nm": far.x_nm, "y_nm": far.y_nm}));
+    let named = current(&session);
+    assert_eq!(named.total_findings, 1, "a net called VCC is not a supply");
+
+    let (mut session, _, resistor) = open_pin_with_resistor(ElectricalType::OpenCollector);
+    let load = place_pin(&mut session, ElectricalType::PowerIn, at(2 * PITCH_NM, 0));
+    connect(&mut session, &resistor, "2", &load, "1");
+    assert_eq!(current(&session).total_findings, 1, "a power input does not supply its net");
+
+    // A resistor between two floating open nets pulls neither of them.
+    let (mut session, _, resistor) = open_pin_with_resistor(ElectricalType::OpenCollector);
+    let other = place_pin(&mut session, ElectricalType::OpenEmitter, at(2 * PITCH_NM, 0));
+    connect(&mut session, &resistor, "2", &other, "1");
+    let floating = current(&session);
+    assert_eq!(floating.total_findings, 2);
+    assert_ne!(floating.findings[0].key, floating.findings[1].key);
+
+    let mut session = session_with_potentiometer_pull();
+    assert_eq!(current(&session).total_findings, 1, "resistor arrays and potentiometers are not recognised");
+    let potentiometer = session.project().unwrap().symbols()[1].id();
+    let wiper = pin_position(&session, None, &potentiometer, 1);
+    place_rail(&mut session, "vdd", wiper, None);
+    assert_eq!(current(&session).total_findings, 1);
+}
+
+/// An open-collector pin on potentiometer pin 1 whose pin 3 is tied to VCC.
+fn session_with_potentiometer_pull() -> Session {
+    let mut session = pin_session();
+    let open = place_pin(&mut session, ElectricalType::OpenCollector, at(0, 0));
+    let potentiometer = place_part(&mut session, "potentiometer", at(PITCH_NM, 0), None);
+    connect(&mut session, &open, "1", &potentiometer, "1");
+    let far = pin_position(&session, None, &potentiometer, 2);
+    place_rail(&mut session, "vcc", far, None);
+    session
+}
+
+/// Push-pull drivers set both levels, so their nets need no pull; contention with them is the
+/// conflicting-driver rule's finding. Every other pin type leaves the open net floating.
+#[test]
+fn push_pull_drivers_exempt_the_net_but_other_types_do_not() {
+    use ElectricalType::{Bidirectional, Input, Output, Passive, PowerIn, PowerOut, TriState, Unspecified};
+    for (other, findings) in [(Output, 0), (PowerOut, 0), (TriState, 1), (Bidirectional, 1), (Passive, 1), (Input, 1), (PowerIn, 1), (Unspecified, 1)]
+    {
+        let mut session = pin_session();
+        let open = place_pin(&mut session, ElectricalType::OpenCollector, at(0, 0));
+        let peer = place_pin(&mut session, other, at(PITCH_NM, 0));
+        connect(&mut session, &open, "1", &peer, "1");
+        let report = current(&session);
+        assert_eq!(report.total_findings, findings, "{other:?}");
+        if findings == 1 {
+            let finding = &report.findings[0];
+            assert_eq!(finding.total_open_pins, 1, "{other:?} is not listed");
+            assert_eq!(finding.open_pins[0].electrical_type, ElectricalType::OpenCollector);
+        }
+    }
+}
+
+/// An open pin tied straight to a power symbol is held by that supply.
+#[test]
+fn open_pin_on_a_supply_net_is_not_floating() {
+    let mut session = pin_session();
+    let open = place_pin(&mut session, ElectricalType::OpenEmitter, at(0, 0));
+    let input = place_pin(&mut session, ElectricalType::Input, at(PITCH_NM, 0));
+    connect(&mut session, &open, "1", &input, "1");
+    assert_eq!(current(&session).total_findings, 1);
+    let pin = pin_position(&session, None, &open, 0);
+    place_rail(&mut session, "gnd", pin, None);
+    assert_eq!(current(&session).total_findings, 0);
+}
+
+/// The selected pin function decides the type: selecting an open-drain function on existing
+/// wiring raises the warning and clearing the selection removes it, without rewiring.
+#[test]
+fn selected_open_function_counts_on_existing_wiring() {
+    let mut session = pin_session();
+    let switchable = place_from(&mut session, LIBRARY, "switchable", at(0, 0), None);
+    let input = place_pin(&mut session, ElectricalType::Input, at(PITCH_NM, 0));
+    connect(&mut session, &switchable, "1", &input, "1");
+    let part = session.project().unwrap().symbols()[0].component_id();
+    let wires = session.project().unwrap().wires().to_vec();
+
+    for (function, findings, undriven) in [(None, 0, 1), (Some(json!("Open drain")), 1, 0), (Some(Value::Null), 0, 1)] {
+        if let Some(function) = function {
+            apply(&mut session, pin_functions::SET, json!({"target": {"part": part, "terminal": "1"}, "function": function}));
+        }
+        assert_eq!(session.project().unwrap().wires(), wires.as_slice());
+        let report = erc::run(session.project().unwrap(), session.revision());
+        assert_eq!(report.missing_pull().unwrap().total_findings, findings);
+        assert_eq!(report.undriven_input().unwrap().total_findings, undriven);
+        if findings == 1 {
+            let finding = &report.missing_pull().unwrap().findings[0];
+            assert_eq!(finding.open_pins[0].target.part, part);
+            assert_eq!(finding.open_pins[0].electrical_type, ElectricalType::OpenCollector);
+        }
+    }
+}
+
+/// Rules run over hierarchy-resolved nets: a pull resistor on a child sheet pulls an open pin
+/// on the parent sheet, and the hierarchical interface itself is no pull.
+#[test]
+fn pull_on_a_child_sheet_is_seen_through_the_hierarchy() {
+    let mut session = pin_session();
+    let parent = session.project().unwrap().sheet_target();
+    place_pin(&mut session, ElectricalType::OpenCollector, at(0, 0));
+    apply(&mut session, CREATE_CHILD, json!({"sheet": parent.id(), "name": "PullSheet", "x_nm": 38_100_000, "y_nm": 0}));
+    let child = session.project().unwrap().sheets().nth(1).unwrap().target;
+    apply(&mut session, ADD_LABEL, json!({"sheet": child.id(), "name": "SIG", "direction": "input", "x_nm": 0, "y_nm": 0}));
+    let label_id = session.project().unwrap().for_sheet(child).unwrap().labels[0].id;
+
+    let parent_view = session.project().unwrap().for_sheet(parent).unwrap();
+    let open = parent_view.symbols()[0].terminals()[0];
+    let sheet_pin = WireEndpoint::SheetPin(label_id);
+    let from = parent_view.terminal_position(open).unwrap();
+    let to = parent_view.endpoint_position(sheet_pin).unwrap();
+    let bends = if from.x_nm != to.x_nm && from.y_nm != to.y_nm { vec![at(from.x_nm, to.y_nm)] } else { vec![] };
+    apply(
+        &mut session,
+        DRAW_WIRE,
+        json!({"sheet": parent.id(), "from": open.inspect(), "to": sheet_pin.inspect(), "bends": bends, "auto_heal": false}),
+    );
+
+    let resistor = place_part(&mut session, "resistor", at(PITCH_NM, 0), Some(child));
+    let child_view = session.project().unwrap().for_sheet(child).unwrap();
+    let near = child_view.symbols()[0].terminals()[0];
+    let label = WireEndpoint::Label(label_id);
+    let from = child_view.terminal_position(near).unwrap();
+    let to = child_view.endpoint_position(label).unwrap();
+    let bends = if from.x_nm != to.x_nm && from.y_nm != to.y_nm { vec![at(from.x_nm, to.y_nm)] } else { vec![] };
+    apply(&mut session, DRAW_WIRE, json!({"sheet": child.id(), "from": near.inspect(), "to": label.inspect(), "bends": bends, "auto_heal": false}));
+
+    let before = current(&session);
+    assert_eq!(before.total_findings, 1, "the resistor reaches no supply yet");
+    assert_eq!(before.findings[0].total_open_pins, 1);
+    assert_eq!(before.findings[0].open_pins[0].appearances[0].sheet, parent);
+
+    let far = pin_position(&session, Some(child), &resistor, 1);
+    place_rail(&mut session, "vcc", far, Some(child));
+    assert_eq!(current(&session).total_findings, 0, "the child-sheet pull-up holds the parent net");
+}
+
+/// A high-fan-out open net keeps exact totals when its pin details are capped.
+#[test]
+fn fan_out_caps_open_pin_details_with_exact_totals() {
+    let mut session = pin_session();
+    let mut previous = place_pin(&mut session, ElectricalType::OpenCollector, at(0, 0));
+    for i in 1..=MAX_PINS_PER_FINDING {
+        let next = place_pin(&mut session, ElectricalType::OpenCollector, at(i as i64 * 5_080_000, 0));
+        connect(&mut session, &previous, "1", &next, "1");
+        previous = next;
+    }
+    let report = current(&session);
+    assert_eq!(report.total_findings, 1);
+    let finding = &report.findings[0];
+    assert_eq!(finding.total_open_pins, MAX_PINS_PER_FINDING + 1);
+    assert_eq!(finding.open_pins.len(), MAX_PINS_PER_FINDING);
+    assert!(finding.open_pins_truncated);
+}
+
+/// More open nets than the detail limit keep exact totals, the first rows in canonical order and
+/// byte-identical output across runs.
+#[test]
+fn many_open_nets_keep_exact_totals_and_the_first_rows() {
+    let mut session = pin_session();
+    place_from(&mut session, LIBRARY, "open-bank", at(0, 0), None);
+    place_from(&mut session, LIBRARY, "open-bank", at(PITCH_NM, 0), None);
+    let mut project = session.project().unwrap().clone();
+    let left = project.symbols()[0].terminals();
+    let right = project.symbols()[1].terminals();
+    // Wire matching terminals in one batch, then refresh derived state once.
+    let wires = Arc::make_mut(&mut project.sheet_mut().wires);
+    for (i, (a, b)) in left.into_iter().zip(right).enumerate().rev() {
+        wires.push(Wire { ordinal: 1000 + i as u64, endpoints: [WireEndpoint::Terminal(a), WireEndpoint::Terminal(b)], bends: None, locked: false });
+    }
+    Session::invalidate_derived(None, &mut project);
+    project.reconcile_nets(None).unwrap();
+
+    let report = erc::run(&project, 1);
+    assert_eq!(serde_json::to_vec(&report).unwrap(), serde_json::to_vec(&erc::run(&project, 1)).unwrap());
+    let run = report.rules.last().unwrap();
+    assert_eq!((run.rule, run.total_findings, run.truncated), (RULE_ID, BANK, true));
+    assert_eq!(report.total_errors(), 0);
+    let check = report.missing_pull().unwrap();
+    assert_eq!((check.total_findings, check.findings.len(), check.truncated), (BANK, MAX_FINDINGS, true));
+    for (i, finding) in check.findings.iter().enumerate() {
+        assert_eq!((finding.total_open_pins, finding.open_pins.len()), (2, 2));
+        assert!(finding.open_pins.iter().all(|pin| pin.target.terminal == (i + 1).to_string() && pin.appearances.len() == 1));
+    }
+}
+
+/// Exactly the two open types need a pull and exactly the two push-pull types exempt a net.
+#[test]
+fn classification_covers_every_electrical_type() {
+    let open = erc::ConnectionKind::PIN_TYPES.into_iter().filter(|&kind| is_open(kind)).collect::<Vec<_>>();
+    let push_pull = erc::ConnectionKind::PIN_TYPES.into_iter().filter(|&kind| is_push_pull(kind)).collect::<Vec<_>>();
+    assert_eq!(open, [ElectricalType::OpenCollector, ElectricalType::OpenEmitter]);
+    assert_eq!(push_pull, [ElectricalType::Output, ElectricalType::PowerOut]);
+}

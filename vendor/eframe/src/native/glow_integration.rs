@@ -1058,7 +1058,7 @@ impl GlowWinitRunning<'_> {
                 if let Some(viewport_id) = viewport_id
                     && let Some(viewport) = glutin.viewports.get_mut(&viewport_id)
                 {
-                    viewport.info.occluded = Some(*is_occluded);
+                    crate::native::winit_integration::record_occlusion(&mut viewport.info, *is_occluded);
                 }
             }
 

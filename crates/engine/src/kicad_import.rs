@@ -7,14 +7,26 @@
 //! ever receives the finished project, as one undoable step, or nothing.
 //!
 //! The import is exact or refused. Whatever would change which pins connect refuses the whole
-//! file with a list of up to 20 reasons: sub-sheets, buses, hierarchical labels, diagonal wires, symbols
-//! the native format can't represent, parts shown in another body style than the normal one,
-//! and pins that touch without a wire. The finished project
-//! is checked against KiCad's nets, worked out from the file alone. Text, drawings and other
-//! appearance the native model doesn't hold are left out and listed in the [`Report`].
+//! file with a list of up to 20 reasons, and a count of any others, followed by what the import
+//! would leave out or change, which doesn't block it (#1029): sub-sheets, diagonal buses and
+//! other bus forms with no native counterpart (see [`buses`]), hierarchical labels, every
+//! diagonal wire piece, symbols the native format can't represent, and parts shown in another
+//! body style than the normal one. Buses, bus entries and bus labels join no net and are drawn
+//! after the wiring. The finished project
+//! is checked against KiCad's nets, worked out from the file alone. Sheet text and text boxes
+//! become text notes, one per KiCad text, and graphic lines and rectangles become drawings (see
+//! [`drawings`]). Other drawings and appearance the native model doesn't hold are left out and
+//! listed in the [`Report`].
 
+pub mod board;
+mod buses;
+mod drawings;
 pub mod hierarchy;
+mod notes;
+pub mod project_settings;
+pub mod symbol_library;
 mod symbols;
+mod text_variables;
 mod wiring;
 
 #[cfg(test)]
@@ -26,7 +38,7 @@ use crate::schematic::{MAX_CENTER_NM, SymbolPlacement, Terminal, TextAlign, Wire
 use crate::sheets::page::{Orientation, Page, Paper, SET_PAGE};
 use crate::{CommandError, PLACE_SYMBOL, PLACE_UNIT, Project, Session, SheetTarget};
 use pcbcraft_kicad::Point;
-use pcbcraft_kicad::schematic::{LabelKind, Mirror, PlacedSymbol, Schematic};
+use pcbcraft_kicad::schematic::{Justify, LabelKind, Mirror, PlacedSymbol, Schematic};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -52,13 +64,14 @@ pub const MAX_WIRE_PIECES: usize = 4000;
 /// of the converted documents, so one identity, item and revision always means one content,
 /// as native sources require, and imports of different schematics never conflict.
 const LIBRARY_PREFIX: &str = "kicad-";
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct PlacementState {
     components: BTreeMap<(String, String), ImportedComponent>,
     references: BTreeSet<String>,
     reserved: BTreeSet<String>,
 }
 
+#[derive(Clone)]
 struct ImportedComponent {
     id: u64,
     units: BTreeSet<u32>,
@@ -80,7 +93,7 @@ pub struct Report {
 
 impl Report {
     /// Count one more of `what`.
-    fn note(&mut self, what: &str) {
+    pub fn note(&mut self, what: &str) {
         self.add(what, 1);
     }
 
@@ -112,27 +125,132 @@ pub struct Imported {
     pub report: Report,
 }
 
-/// The reasons a file can't be imported exactly, gathered before any project is built.
+/// The most reasons a refusal names; the rest are only counted.
+const NAMED_REFUSALS: usize = 20;
+
+/// The first line of a refusal of a schematic or a sheet hierarchy.
+const SCHEMATIC_REFUSED: &str = "This KiCad schematic can't be imported exactly:";
+
+/// The line a refusal puts before what the import would leave out or change, none of which
+/// blocks it. Each such item follows on a `left out or changed: …` line, as in a finished
+/// import's report.
+const NOT_BLOCKING: &str = "These don't block the import; they would be left out or changed:";
+
+/// The reasons an import can't be done exactly, gathered in one pass: a sheet's before anything
+/// is built, a hierarchy's sheet by sheet, a board's footprint by footprint and stage by stage.
 #[derive(Default)]
-struct Refusals(Vec<String>);
+struct Refusals {
+    /// The reasons named, in the order they were found, at most [`NAMED_REFUSALS`].
+    named: Vec<String>,
+    /// The distinct reasons found after the named ones were full, counted but not shown.
+    more: BTreeSet<String>,
+    /// Checks that were not run because the reasons found leave too little to check, such as
+    /// connections between parts whose footprints were refused, in the order they were skipped.
+    unchecked: Vec<&'static str>,
+}
 
 impl Refusals {
-    /// Record a reason once; reasons past the twentieth are dropped to keep the message short.
+    /// Record a reason once. The first [`NAMED_REFUSALS`] distinct reasons are named in the
+    /// order they were added; later distinct reasons are only counted, as "and N more", to keep
+    /// the message short.
     fn add(&mut self, reason: String) {
-        if self.0.len() < 20 && !self.0.contains(&reason) {
-            self.0.push(reason);
+        if self.named.contains(&reason) {
+            return;
+        }
+        if self.named.len() < NAMED_REFUSALS {
+            self.named.push(reason);
+        } else {
+            self.more.insert(reason);
         }
     }
 
-    /// An error listing every reason, or `Ok` when there is none.
-    fn check(self) -> Result<(), CommandError> {
-        if self.0.is_empty() {
-            return Ok(());
+    /// Whether no reason has been found.
+    fn is_empty(&self) -> bool {
+        self.named.is_empty()
+    }
+
+    /// Add every reason of `other`, named or only counted there, each led by `address` (such as
+    /// the sheet file and path it was found in), keeping this list's order and cap.
+    fn absorb(&mut self, other: Refusals, address: &str) {
+        for reason in other.named.into_iter().chain(other.more) {
+            self.add(format!("{address}: {reason}"));
         }
-        Err(CommandError::InvalidParams(format!(
-            "This KiCad schematic can't be imported exactly:\n{}",
-            self.0.iter().map(|r| format!("- {r}")).collect::<Vec<_>>().join("\n")
-        )))
+        for check in other.unchecked {
+            self.skip_check(check);
+        }
+    }
+
+    /// Note that `check` was not run because of the reasons already found. Each check is named
+    /// once, at the end of the refusal.
+    fn skip_check(&mut self, check: &'static str) {
+        if !self.unchecked.contains(&check) {
+            self.unchecked.push(check);
+        }
+    }
+
+    /// An error listing the named reasons, then how many more there are, or `Ok` when there is
+    /// none.
+    fn check(self) -> Result<(), CommandError> {
+        if self.is_empty() { Ok(()) } else { Err(self.into_error(SCHEMATIC_REFUSED, &Report::default())) }
+    }
+
+    /// The refusal of an import these reasons block: `title`, a `- ` line for each named reason,
+    /// `- and N more` for those only counted, and the checks that were not run. When `report`
+    /// holds anything, a [`NOT_BLOCKING`] line follows with each item as a
+    /// `left out or changed: … (N×)` line, so blocking and skipped items stay apart. Always
+    /// `invalid_params`, since the file is what has to change.
+    fn into_error(self, title: &str, report: &Report) -> CommandError {
+        let mut lines = vec![title.to_owned()];
+        lines.extend(self.named.iter().map(|r| format!("- {r}")));
+        if !self.more.is_empty() {
+            lines.push(format!("- and {} more", self.more.len()));
+        }
+        if !self.unchecked.is_empty() {
+            lines.push(format!("Checked once these are fixed: {}.", self.unchecked.join("; ")));
+        }
+        if report.notes().next().is_some() {
+            lines.push(NOT_BLOCKING.to_owned());
+            lines.extend(report.notes().map(|(what, count)| format!("  left out or changed: {what} ({count}×)")));
+        }
+        CommandError::InvalidParams(lines.join("\n"))
+    }
+
+    /// Stop the import at `error`, after which nothing further can be checked. A refusal
+    /// (`invalid_params`) joins the reasons already found and the whole list is returned under
+    /// `title`, with `report`'s items as not blocking. Any other error, such as a size limit,
+    /// is returned as it is.
+    fn stop(mut self, error: CommandError, title: &str, report: &Report) -> CommandError {
+        match error {
+            CommandError::InvalidParams(reason) => {
+                self.add(reason);
+                self.into_error(title, report)
+            }
+            other => other,
+        }
+    }
+}
+
+/// Why one sheet wasn't imported: the reasons its file can't be imported exactly, with what the
+/// import had left out or changed by then, or another error.
+enum Blocked {
+    Refused(Refusals, Report),
+    Failed(CommandError),
+}
+
+impl From<CommandError> for Blocked {
+    fn from(error: CommandError) -> Self {
+        Self::Failed(error)
+    }
+}
+
+impl Blocked {
+    /// The error for a sheet imported on its own: the refusal with its not-blocking items, or
+    /// the other error unchanged.
+    fn into_error(self) -> CommandError {
+        match self {
+            Self::Refused(refusals, report) => refusals.into_error(SCHEMATIC_REFUSED, &report),
+            Self::Failed(error) => error,
+        }
     }
 }
 
@@ -167,6 +285,17 @@ fn pose(symbol: &PlacedSymbol) -> Option<(u8, bool)> {
     })
 }
 
+/// A nanometre coordinate in millimetres with at least two decimals and as many more as it needs
+/// to be exact (at most six), so two points that differ anywhere are never written alike:
+/// `2.54`, `2.541`, `0.00`, `-1.000001`.
+fn exact_mm(nm: i64) -> String {
+    let mut text = format!("{:.6}", nm as f64 / 1e6);
+    while text.ends_with('0') && text.len() - text.find('.').unwrap_or(text.len()) > 3 {
+        text.pop();
+    }
+    text
+}
+
 /// Where a pin of a placed symbol connects on the sheet, by KiCad's own rules: the library
 /// point (y upward) turned counterclockwise, mirrored about the symbol's axis, then set on the
 /// y-down sheet at the symbol's origin.
@@ -184,6 +313,21 @@ fn kicad_pin_position(symbol: &PlacedSymbol, at: Point) -> Option<Point> {
     Some(Point { x_nm: symbol.at.x_nm.checked_add(x)?, y_nm: symbol.at.y_nm.checked_sub(y)? })
 }
 
+/// Work completed in the current conversion pass, independent of elapsed time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Progress {
+    Sheet(usize, usize),
+    Symbols(usize, usize),
+    Wires(usize, usize),
+    Labels(usize, usize),
+    CheckSchematic,
+    Models(usize, usize),
+    Footprints(usize, usize),
+    Routes(usize, usize),
+    CheckCopper,
+    Zones,
+}
+
 /// A sheet point as a command parameter.
 fn at(p: Point) -> Value {
     json!({"x_nm": p.x_nm, "y_nm": p.y_nm})
@@ -191,29 +335,51 @@ fn at(p: Point) -> Value {
 
 /// Import `text` as a new project named `name`. Fails, with every reason found, when the file
 /// can't be read or imported exactly; nothing outside the returned value changes either way.
+/// New IDs are seeded by `name` and `text`, so the same input gives the same project.
 pub fn import(text: &str, name: &str) -> Result<Imported, CommandError> {
+    import_with_settings(text, name, None)
+}
+
+/// Import a flat schematic with optional project settings. Electrical variables must be
+/// verifiable from explicitly declared project variables; unsupported contexts are refused.
+pub fn import_with_settings(text: &str, name: &str, settings: Option<&Value>) -> Result<Imported, CommandError> {
     if text.len() > MAX_TEXT_BYTES {
         return Err(CommandError::CapExceeded(format!("A KiCad schematic may be at most {} MiB.", MAX_TEXT_BYTES >> 20)));
     }
+    let _ids = crate::id_entropy::SeededScope::new(&[b"kicad-schematic", name.as_bytes(), text.as_bytes()]);
     let schematic =
         pcbcraft_kicad::read_schematic(text).map_err(|e| CommandError::InvalidParams(format!("The KiCad schematic can't be read: {e}")))?;
-    import_sheet(schematic, name, None, &mut PlacementState::default()).map(|(imported, _)| imported)
+    text_variables::validate_source(&schematic, settings, true)?;
+    let (mut imported, _) = import_sheet(schematic, name, None, &[], &mut PlacementState::default(), &mut |_| {}).map_err(Blocked::into_error)?;
+    text_variables::finish(&mut imported, settings)?;
+    Ok(imported)
 }
 
 type SheetNets = BTreeSet<BTreeSet<hierarchy::Contact>>;
 
+/// Import one sheet: as a new project, or into `scope`'s project at its sheet when part of a
+/// hierarchy, returning the project and, in a hierarchy, the sheet's nets as KiCad joins them.
+///
+/// Every reason the file can't be imported exactly is gathered before anything is built and
+/// returned together as [`Blocked::Refused`], with what the import had left out or changed by
+/// then. A size limit or a failure while building is [`Blocked::Failed`]. `scope`'s project
+/// is never changed: the result is a new snapshot.
 fn import_sheet(
     mut schematic: Schematic,
     name: &str,
     scope: Option<(Arc<Project>, SheetTarget)>,
+    moved: &[hierarchy::MovedPin],
     placement: &mut PlacementState,
-) -> Result<(Imported, SheetNets), CommandError> {
+    progress: &mut dyn FnMut(Progress),
+) -> Result<(Imported, SheetNets), Blocked> {
     let mut interface_labels = Vec::new();
     let mut interface_pins = Vec::new();
+    let mut sheet_pins = Vec::new();
     let hierarchical = scope.is_some();
     if hierarchical {
         // The tree builder has already created the native ports and their repeated anchors.
         interface_pins.extend(schematic.sheets.iter().flat_map(|sheet| sheet.pins.iter().map(|pin| pin.at)));
+        sheet_pins.extend(schematic.sheets.iter().flat_map(|sheet| &sheet.pins).map(|pin| (pin.name.clone(), pin.at)));
         schematic.sheets.clear();
         schematic.labels.retain(|label| {
             if label.kind == LabelKind::Hierarchical {
@@ -253,12 +419,15 @@ fn import_sheet(
         [(schematic.symbols.len(), MAX_SYMBOLS, "placed symbols"), (schematic.labels.len(), crate::net_labels::MAX_LABELS, "labels")]
     {
         if count > limit {
-            return Err(CommandError::CapExceeded(format!("This KiCad schematic has {count} {what}; an import takes at most {limit} for now.")));
+            return Err(
+                CommandError::CapExceeded(format!("This KiCad schematic has {count} {what}; an import takes at most {limit} for now.")).into()
+            );
         }
     }
+    // Bus labels leave the file's labels here, before the label checks, the wiring and the net
+    // check, none of which they take part in.
+    let bus_plan = buses::plan(&mut schematic, &interface_labels, &sheet_pins, &mut refusals);
     refuse_unsupported(&schematic, &mut refusals);
-    report.add("sheet texts left out", schematic.texts.len());
-    report.add("sheet drawings left out", schematic.graphics.len());
 
     // Convert each library symbol a placed symbol uses, under a distinct native ID.
     let mut converted: BTreeMap<&str, symbols::Converted> = BTreeMap::new();
@@ -287,14 +456,16 @@ fn import_sheet(
             return Err(CommandError::CapExceeded(
                 "This KiCad schematic's symbols take more than 2,000,000 points of drawing, pins and units to convert, counting each unit; an import takes at most that for now."
                     .into(),
-            ));
+            )
+            .into());
         }
         // The converted symbols load as one library source, which holds at most this much.
         if bytes > MAX_SYMBOL_BYTES {
             return Err(CommandError::CapExceeded(format!(
                 "This KiCad schematic's symbols come to more than {} MiB as native documents; an import takes at most that for now.",
                 MAX_SYMBOL_BYTES >> 20
-            )));
+            ))
+            .into());
         }
     }
     // Pins are read only for what conversion has bounded, and for the power flags, whose one
@@ -330,8 +501,13 @@ fn import_sheet(
     }
     let segments = match wiring::segments(&schematic.wires.iter().map(|w| w.points.clone()).collect::<Vec<_>>()) {
         Ok(segments) => segments,
-        Err(p) => {
-            refusals.add(format!("a wire at ({:.2} mm, {:.2} mm) is diagonal", p.x_nm as f64 / 1e6, p.y_nm as f64 / 1e6));
+        Err(diagonal) => {
+            // Every diagonal piece in file order, so one attempt names them all.
+            // Both ends, so pieces that share a start stay distinct reasons.
+            let mm = |p: Point| format!("({} mm, {} mm)", exact_mm(p.x_nm), exact_mm(p.y_nm));
+            for (a, b) in diagonal {
+                refusals.add(format!("a wire from {} to {} is diagonal", mm(a), mm(b)));
+            }
             Vec::new()
         }
     };
@@ -357,18 +533,39 @@ fn import_sheet(
         return Err(CommandError::CapExceeded(format!(
             "This KiCad schematic has {} wire pieces; an import takes at most {MAX_WIRE_PIECES} for now.",
             segments.len()
-        )));
+        ))
+        .into());
     }
-    refusals.check()?;
+    // Every reason this file can't be imported exactly is known here, before anything is built.
+    if !refusals.is_empty() {
+        return Err(Blocked::Refused(refusals, report));
+    }
 
     let mut builder = Builder::new(name, &converted, scope)?;
-    let placed = builder.place(&schematic, &converted, &pins, &poses, placement, &mut report)?;
-    builder.wire(&schematic, &segments, &placed, &converted, &pins, &mut report)?;
+    let placed = builder.place(&schematic, &converted, &pins, &poses, placement, &mut report, progress)?;
+    hierarchy::check_stubs(&schematic, moved, &placed, &interface_pins, &interface_labels)?;
+    builder.wire(&schematic, &segments, &placed, &converted, &pins, &bus_plan.entry_wire_ends(), &mut report, progress)?;
+    progress(Progress::CheckSchematic);
+    let room = crate::sheet_text::MAX_TEXTS.saturating_sub(builder.project()?.texts().len());
+    builder.notes(&notes::notes(&schematic.texts, &schematic.text_boxes, room, &mut report))?;
+    let room = crate::sheet_graphics::MAX_GRAPHICS.saturating_sub(builder.project()?.graphics().len());
+    builder.drawings(&drawings::drawings(&schematic.graphics, room, &mut report))?;
+    builder.buses(&bus_plan, &mut report)?;
     builder.page(schematic.paper.as_ref(), &mut report)?;
     let project = builder.session.snapshot().ok_or_else(|| CommandError::InvalidParams("the imported project is missing".into()))?;
     let groups = if hierarchical {
         let sheet = builder.project()?;
-        hierarchy::source_nets(&schematic, &segments, &placed, &converted, &sheet, &interface_labels)?
+        // The expected nets come from the authored wiring, without the stubs of moved pins.
+        let without_stubs;
+        let authored = if moved.is_empty() {
+            &segments
+        } else {
+            let wires = &schematic.wires[..schematic.wires.len().saturating_sub(moved.len())];
+            without_stubs = wiring::segments(&wires.iter().map(|w| w.points.clone()).collect::<Vec<_>>())
+                .map_err(|_| CommandError::InvalidParams("a source wire is diagonal".into()))?;
+            &without_stubs
+        };
+        hierarchy::source_nets(&schematic, authored, &placed, &converted, &sheet, &interface_labels, moved)?
     } else {
         check_nets(&schematic, &segments, &placed, &converted, &project)?;
         BTreeSet::new()
@@ -616,7 +813,8 @@ fn native_value(symbol: &PlacedSymbol) -> Option<String> {
 /// normal one. The import reads and converts the normal style's pins only. KiCad 10.0.8 gives a
 /// part shown in a style its symbol lacks none of the normal style's pins (#503), and how it
 /// counts the styles of a symbol that has more isn't confirmed, so connecting the normal pins
-/// could invent connections.
+/// could invent connections. This is what lets a symbol that declares a De Morgan body (KiCad
+/// 10's `(body_styles demorgan)`) import with that body left out.
 fn refuse_body_styles(schematic: &Schematic, refusals: &mut Refusals) {
     for symbol in schematic.symbols.iter().filter(|symbol| symbol.body_style != 1) {
         refusals.add(format!(
@@ -658,7 +856,7 @@ fn joining_groups(list: &[Vec<String>]) -> Vec<String> {
         .collect()
 }
 
-/// Refuse what changes connectivity and has no native form in this slice: sub-sheets, buses,
+/// Refuse what changes connectivity and has no native form in this slice: sub-sheets,
 /// hierarchical labels, labels the native model can't name, and parts that join their own pins
 /// (KiCad 10 jumpers), named by reference and library symbol. Each list of jumper groups is
 /// read once, however many symbols share it through `extends` and however often they are
@@ -666,9 +864,6 @@ fn joining_groups(list: &[Vec<String>]) -> Vec<String> {
 fn refuse_unsupported(schematic: &Schematic, refusals: &mut Refusals) {
     if !schematic.sheets.is_empty() {
         refusals.add(format!("it has {} sub-sheet(s); only self-contained single-sheet schematics are supported", schematic.sheets.len()));
-    }
-    if !schematic.buses.is_empty() || !schematic.bus_entries.is_empty() {
-        refusals.add("it uses buses, which PCBCraft doesn't have yet (#43)".into());
     }
     if schematic.labels.iter().any(|l| l.kind == LabelKind::Hierarchical) {
         refusals.add("it has hierarchical labels, which belong to sub-sheets".into());
@@ -789,6 +984,25 @@ impl Builder {
         self.session.apply(id, &params).map(|_| ()).map_err(step(what))
     }
 
+    /// Draw each line and rectangle, in order. [`drawings::drawings`] already left out what the
+    /// sheet can't take.
+    fn drawings(&mut self, drawings: &[crate::sheet_graphics::SheetGraphic]) -> Result<(), CommandError> {
+        for drawing in drawings {
+            let params = json!({"shape": drawing.shape, "stroke_width_nm": drawing.stroke_width_nm, "style": drawing.style});
+            self.apply(crate::sheet_graphics::ADD, params, "drawing a line or rectangle")?;
+        }
+        Ok(())
+    }
+
+    /// Place each note, in order. [`notes::notes`] already left out what the sheet can't take.
+    fn notes(&mut self, notes: &[crate::sheet_text::Text]) -> Result<(), CommandError> {
+        for text in notes {
+            let params = json!({"text": text.text, "x_nm": text.at.x_nm, "y_nm": text.at.y_nm, "rotation": text.rotation, "height_nm": text.height_nm, "align": text.align});
+            self.apply(crate::sheet_text::ADD, params, "placing a text note")?;
+        }
+        Ok(())
+    }
+
     /// Give the sheet the file's paper with its top-left corner at the origin, where KiCad
     /// measures every position from, so the drawing sits on the paper as in the file. Without a
     /// paper the sheet can take there (a size other than A4 to A1, which would reach past the
@@ -841,6 +1055,7 @@ impl Builder {
     }
 
     /// Place every symbol, each component's further units, and set references, values and fields.
+    #[allow(clippy::too_many_arguments)]
     fn place(
         &mut self,
         schematic: &Schematic,
@@ -849,6 +1064,7 @@ impl Builder {
         poses: &[Option<(u8, bool)>],
         placement: &mut PlacementState,
         report: &mut Report,
+        progress: &mut dyn FnMut(Progress),
     ) -> Result<Vec<Placed>, CommandError> {
         let mut incoming_units = BTreeMap::<_, BTreeSet<_>>::new();
         for symbol in &schematic.symbols {
@@ -859,7 +1075,8 @@ impl Builder {
         let mut unit_copies = BTreeMap::new();
         let mut local_parts = BTreeMap::new();
         let mut placed = Vec::new();
-        for source in placement_order(schematic) {
+        for (done, source) in placement_order(schematic).into_iter().enumerate() {
+            progress(Progress::Symbols(done, schematic.symbols.len()));
             let (Some(symbol), Some(pose)) = (schematic.symbols.get(source), poses.get(source)) else { continue };
             let (Some(c), Some((turns, mirrored))) = (converted.get(symbol.lib_symbol.as_str()), *pose) else { continue };
             let unit = c.units.get(&symbol.unit).cloned().unwrap_or_else(|| "main".into());
@@ -923,7 +1140,7 @@ impl Builder {
                 }
             }
             if existing.is_none() {
-                self.set_fields(symbol, ordinal, annotated, placement, report)?;
+                self.set_fields(symbol, ordinal, annotated, c.power_terminal.is_some(), placement, report)?;
             } else {
                 let project = self.project()?;
                 let id = crate::schematic::symbol_id(ordinal);
@@ -950,6 +1167,7 @@ impl Builder {
         symbol: &PlacedSymbol,
         ordinal: u64,
         annotated: bool,
+        power: bool,
         placement: &mut PlacementState,
         report: &mut Report,
     ) -> Result<(), CommandError> {
@@ -978,14 +1196,21 @@ impl Builder {
                 .ok_or_else(|| CommandError::CapExceeded("no unreserved automatic reference number is available".into()))?;
         }
         let value = part.value().to_owned();
-        let metadata = metadata(symbol, report)?;
+        let metadata = metadata(symbol, power, report)?;
         let field_layout = field_layouts(symbol, native, report);
         let params = json!({"symbol": crate::schematic::symbol_id(ordinal), "reference": reference, "value": value,
             "metadata": metadata, "field_layout": field_layout});
         self.apply(crate::SET_SYMBOL_FIELDS, params, &format!("setting the fields of {}", symbol.reference))
     }
 
-    /// Draw the wires, place the labels and mark the no-connects.
+    /// Draw the wires, connect touching pins, place the labels and mark the no-connects. A wire
+    /// end on one of `entry_ends`, the wire ends of the planned bus entries, is not counted as
+    /// touching nothing.
+    ///
+    /// A mirrored, quarter-turned symbol whose pose is ambiguous refuses the sheet as
+    /// [`Blocked::Refused`], carrying `report` as it stands so the refusal still lists what the
+    /// import would leave out or change. Any other error is [`Blocked::Failed`].
+    #[allow(clippy::too_many_arguments)]
     fn wire(
         &mut self,
         schematic: &Schematic,
@@ -993,8 +1218,10 @@ impl Builder {
         placed: &[Placed],
         converted: &BTreeMap<&str, symbols::Converted>,
         pins: &LibraryPins,
+        entry_ends: &BTreeSet<Point>,
         report: &mut Report,
-    ) -> Result<(), CommandError> {
+        progress: &mut dyn FnMut(Progress),
+    ) -> Result<(), Blocked> {
         // Where each pin connects, and the pins that share a point.
         let mut pins_at: BTreeMap<Point, Vec<(u64, u64, String)>> = BTreeMap::new();
         for p in placed {
@@ -1014,14 +1241,16 @@ impl Builder {
                     "symbol pin directly touches a hierarchy port at ({:.3}, {:.3}) mm; add a wire between separate endpoints before importing",
                     point.x_nm as f64 / 1e6,
                     point.y_nm as f64 / 1e6
-                )));
+                ))
+                .into());
             }
             if interfaces.insert(point, endpoint).is_some() {
                 return Err(CommandError::InvalidParams(format!(
                     "overlapping hierarchy anchors at ({:.3}, {:.3}) mm",
                     point.x_nm as f64 / 1e6,
                     point.y_nm as f64 / 1e6
-                )));
+                ))
+                .into());
             }
         }
         let mut cuts: BTreeSet<Point> = pins_at.keys().copied().collect();
@@ -1032,24 +1261,20 @@ impl Builder {
         let mut stops = cuts.clone();
         stops.extend(no_connects.iter());
 
-        // Pins that touch another pin connect in KiCad; native pins only connect through wires.
-        let mut refusals = Refusals::default();
-        for (at, here) in &pins_at {
-            let power = |(symbol, _, _): &(u64, u64, String)| {
-                placed
-                    .iter()
-                    .find(|p| p.symbol == *symbol)
-                    .and_then(|p| schematic.symbols.get(p.source))
-                    .is_some_and(|s| converted.get(s.lib_symbol.as_str()).is_some_and(|c| c.power_terminal.is_some()))
-            };
-            let mut ordinary = here.iter().filter(|pin| !power(pin));
-            if let Some((first, _, _)) = ordinary.next()
-                && ordinary.any(|(symbol, _, _)| symbol != first)
-            {
-                refusals.add(format!("pins touch without a wire at ({:.2} mm, {:.2} mm)", at.x_nm as f64 / 1e6, at.y_nm as f64 / 1e6));
+        // Keep the source's exact pin contacts as explicit edges between terminals.
+        let power_symbols: BTreeSet<_> = placed
+            .iter()
+            .filter(|p| converted.get(schematic.symbols[p.source].lib_symbol.as_str()).is_some_and(|c| c.power_terminal.is_some()))
+            .map(|p| p.symbol)
+            .collect();
+        let mut touching = Vec::new();
+        for here in pins_at.values() {
+            let mut ordinary = here.iter().filter(|(symbol, _, _)| !power_symbols.contains(symbol));
+            if let Some((first, _, first_pin)) = ordinary.next() {
+                // Shared pins on the same symbol already connect through their definition.
+                touching.extend(ordinary.filter(|(symbol, _, _)| symbol != first).map(|(symbol, _, pin)| [(*first, first_pin), (*symbol, pin)]));
             }
         }
-        refusals.check()?;
 
         // A wire end touching nothing is legal, but it is also what a pin put in the wrong place
         // would leave behind, so the report counts them.
@@ -1060,7 +1285,14 @@ impl Builder {
         }
         let loose: BTreeSet<Point> = degree
             .iter()
-            .filter(|(p, n)| **n == 1 && !pins_at.contains_key(p) && !interfaces.contains_key(p) && !labels.contains(p) && !no_connects.contains(p))
+            .filter(|(p, n)| {
+                **n == 1
+                    && !pins_at.contains_key(p)
+                    && !interfaces.contains_key(p)
+                    && !labels.contains(p)
+                    && !no_connects.contains(p)
+                    && !entry_ends.contains(p)
+            })
             .map(|(p, _)| *p)
             .collect();
         report.add("wire ends that touch nothing", loose.len());
@@ -1082,17 +1314,23 @@ impl Builder {
                 ));
             }
         }
-        refusals.check()?;
+        if !refusals.is_empty() {
+            return Err(Blocked::Refused(refusals, report.clone()));
+        }
         let routes = wiring::plan(&pieces, &stops);
-        if routes.len() > crate::schematic::wiring::MAX_WIRES {
+        let edge_count = routes.len() + touching.len();
+        if edge_count > crate::schematic::wiring::MAX_WIRES {
             return Err(CommandError::CapExceeded(format!(
                 "This KiCad schematic needs {} native wires; a sheet holds at most {}.",
-                routes.len(),
+                edge_count,
                 crate::schematic::wiring::MAX_WIRES
-            )));
+            ))
+            .into());
         }
         let mut junctions: BTreeMap<Point, u64> = BTreeMap::new();
-        for route in routes {
+        let routed = routes.len();
+        for (done, route) in routes.into_iter().enumerate() {
+            progress(Progress::Wires(done, edge_count));
             let ends = [route.from, route.to];
             let anchors: Vec<Value> = ends
                 .iter()
@@ -1115,21 +1353,26 @@ impl Builder {
             }
         }
 
-        for label in &schematic.labels {
-            let rotation = match label.rotation_mdeg {
-                r if r % 90_000 == 0 => r / 1000,
-                _ => {
-                    report.note("labels at other than a quarter turn placed level");
-                    0
-                }
-            };
-            if label.shape.is_some() {
-                report.note("global label shapes left out");
-            }
-            let style = if label.kind == LabelKind::Global { "global" } else { "local" };
-            let text = label_layout(label, rotation as u16);
-            let params =
+        for (done, [from, to]) in touching.into_iter().enumerate() {
+            progress(Progress::Wires(routed + done, edge_count));
+            let endpoint = |(symbol, number)| json!({"symbol": crate::schematic::symbol_id(symbol), "terminal": number});
+            self.apply(crate::CONNECT_PINS, json!({"from": endpoint(from), "to": endpoint(to)}), "connecting touching pins")?;
+        }
+
+        for (done, label) in schematic.labels.iter().enumerate() {
+            progress(Progress::Labels(done, schematic.labels.len()));
+            let rotation = label_rotation(label, report);
+            let global = label.kind == LabelKind::Global;
+            let style = if global { "global" } else { "local" };
+            let text = label_layout(label, rotation);
+            let mut params =
                 json!({"name": label.name, "style": style, "x_nm": label.at.x_nm, "y_nm": label.at.y_nm, "rotation": rotation, "text": text});
+            if global && let Some(shape) = label.shape.as_deref() {
+                match crate::net_labels::parse_shape(shape) {
+                    Some(known) => params["shape"] = json!(known),
+                    None => report.note("global labels with an unknown shape placed with the plain outline"),
+                }
+            }
             self.apply(crate::net_labels::ADD, params, &format!("placing label {}", label.name))?;
         }
 
@@ -1264,8 +1507,8 @@ fn pins_of(symbol: &PlacedSymbol, pins: &LibraryPins) -> Result<Vec<(String, Poi
 /// identities, the footprint link as an ordinary `KiCad footprint` field (assigning a footprint
 /// is separate work), the other fields by new identities, and the fitting attributes. A kept
 /// value holds at most 2,048 characters and no control characters; one changed to fit is noted
-/// in `report`.
-fn metadata(symbol: &PlacedSymbol, report: &mut Report) -> Result<Value, CommandError> {
+/// in `report`. Power symbols remain schematic net markers and are excluded from the board and BOM.
+fn metadata(symbol: &PlacedSymbol, power: bool, report: &mut Report) -> Result<Value, CommandError> {
     let mut fields = serde_json::Map::new();
     let mut names: BTreeSet<String> = BTreeSet::new();
     for property in &symbol.properties {
@@ -1300,8 +1543,8 @@ fn metadata(symbol: &PlacedSymbol, report: &mut Report) -> Result<Value, Command
     }
     Ok(json!({"fields": fields, "attributes": {
         "do_not_populate": symbol.dnp,
-        "exclude_from_bom": !symbol.in_bom,
-        "exclude_from_board": !symbol.on_board,
+        "exclude_from_bom": power || !symbol.in_bom,
+        "exclude_from_board": power || !symbol.on_board,
         "exclude_from_simulation": symbol.exclude_from_sim,
         "exclude_from_position_files": !symbol.in_pos_files,
     }}))
@@ -1360,16 +1603,37 @@ fn field_layouts(symbol: &PlacedSymbol, native: &SymbolPlacement, report: &mut R
         .collect()
 }
 
+/// A label's quarter turn in degrees; another angle is placed level and noted in the report.
+fn label_rotation(label: &pcbcraft_kicad::schematic::Label, report: &mut Report) -> u16 {
+    match label.rotation_mdeg {
+        r if r % 90_000 == 0 => (r.rem_euclid(360_000) / 1000) as u16,
+        _ => {
+            report.note("labels at other than a quarter turn placed level");
+            0
+        }
+    }
+}
+
 /// Keep an imported net label's authored text size on its existing electrical anchor.
 fn label_layout(label: &pcbcraft_kicad::schematic::Label, rotation: u16) -> Layout {
-    let align = if label.kind == LabelKind::Global {
-        TextAlign::Middle
-    } else if rotation == 180 {
-        TextAlign::End
-    } else {
-        TextAlign::Start
+    let mut layout = Layout { rotation: rotation % 180, height_nm: label.size_nm.clamp(100_000, 10_000_000), ..Layout::default() };
+    if label.kind != LabelKind::Local {
+        return layout;
+    }
+    let flipped = rotation >= 180;
+    layout.align = match label.justify {
+        Justify::Left => TextAlign::Start,
+        Justify::Right => TextAlign::End,
+        Justify::Center if flipped => TextAlign::End,
+        Justify::Center => TextAlign::Start,
     };
-    Layout { rotation: rotation % 180, align, height_nm: label.size_nm.clamp(100_000, 10_000_000), ..Layout::default() }
+    let gap = crate::schematic::GRID_NM / 5;
+    let x = if layout.align == TextAlign::End { -gap } else { gap };
+    let y = if label.justify_top { 1 } else { -1 } * (layout.height_nm / 2 + gap);
+    // Offsets are stored in the anchor's rotated frame. The text itself stays upright.
+    let direction = if flipped { -1 } else { 1 };
+    layout.offset = Some(crate::schematic::Point { x_nm: x * direction, y_nm: y * direction });
+    layout
 }
 
 /// Check that the native project connects exactly the pins KiCad does. Both sides are grouped by

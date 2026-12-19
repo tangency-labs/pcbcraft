@@ -1,0 +1,70 @@
+{
+  "format": "pcbcraft-part/7",
+  "library": "pcbcraft-demos",
+  "id": "usb4105",
+  "revision": 1,
+  "name": "USB-C",
+  "license": "MIT OR Apache-2.0",
+  "source": {
+    "kind": "original",
+    "reference": "PCBcraft examples",
+    "locator": "Demo assembly"
+  },
+  "symbol": {
+    "library": "sensor-demo",
+    "id": "usb4105",
+    "revision": 1
+  },
+  "packages": {
+    "default": {
+      "name": "usb4105",
+      "footprint": {
+        "library": "sensor-demo",
+        "id": "usb4105",
+        "revision": 1
+      },
+      "mapping": {
+        "1": [
+          "A4",
+          "A9"
+        ],
+        "2": [
+          "A6",
+          "B6"
+        ],
+        "3": [
+          "A7",
+          "B7"
+        ],
+        "4": [
+          "A5"
+        ],
+        "5": [
+          "B5"
+        ],
+        "6": [
+          "A1",
+          "A12",
+          "S1",
+          "S2",
+          "S3",
+          "S4"
+        ],
+        "7": [
+          "A8"
+        ],
+        "8": [
+          "B8"
+        ]
+      },
+      "model": {
+        "kind": "library",
+        "definition": {
+          "library": "pcbcraft-demos",
+          "id": "usb4105",
+          "revision": 1
+        }
+      }
+    }
+  }
+}

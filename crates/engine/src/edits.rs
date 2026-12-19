@@ -73,6 +73,70 @@ mod tests {
         }
     }
 
+    /// Settings require an edit session, and recovery only sees effective changes.
+    #[test]
+    fn simulation_setup_changes_are_authorized_and_observed() {
+        use crate::{
+            CommandError, SessionScope, persistence,
+            simulation_setup::{Configuration, SET_SETUP},
+        };
+
+        let mut session = Session::default();
+        session.apply("project.new", &json!({})).unwrap();
+        let snapshot = session.snapshot().unwrap();
+        let sheet = snapshot.sheet_target();
+        let configuration = Configuration { playback_speed: 2.0, ..Configuration::default() };
+
+        let mut read_only = Session::with_scope(SessionScope::ReadOnly);
+        read_only.open_snapshot(snapshot);
+        let revision = read_only.revision();
+        let params = |revision, configuration: &Configuration| json!({"sheet":sheet.id(),"expected_revision":revision,"configuration":configuration});
+        let error = read_only.apply(SET_SETUP, &params(revision, &configuration)).unwrap_err();
+        assert!(matches!(error, CommandError::OutOfScope { .. }));
+        assert_eq!(read_only.revision(), revision);
+        assert!(read_only.project().unwrap().simulation_setup().is_none());
+
+        let log = Arc::new(Log::default());
+        session.observe_edits(Some(log.clone()));
+        let same = session.revision();
+        let invalid = Configuration { playback_speed: 0.0, ..Configuration::default() };
+        assert!(session.apply(SET_SETUP, &params(same, &invalid)).is_err());
+        let committed = session.apply(SET_SETUP, &params(same, &configuration)).unwrap();
+        assert!(matches!(session.apply(SET_SETUP, &params(same, &configuration)), Err(CommandError::StaleRevision { .. })));
+        assert_eq!(session.apply(SET_SETUP, &params(committed, &configuration)).unwrap(), committed);
+        assert_eq!(log.1.lock().unwrap().as_slice(), &[params(same, &configuration)]);
+        assert!(log.0.lock().unwrap().iter().any(|(command, revision)| command == SET_SETUP && *revision == committed));
+        assert!(persistence::encode(session.snapshot().unwrap()).unwrap_err().contains("Simulation setups"));
+    }
+
+    /// A client can change playback from inspection without resetting analysis or probes.
+    #[test]
+    fn simulation_setup_inspection_supports_read_modify_write() {
+        use crate::simulation_setup::SET_SETUP;
+
+        let mut session = Session::default();
+        session.apply("project.new", &json!({})).unwrap();
+        session.apply(crate::sheets::CREATE_SHEET, &json!({"name":"Second","expected_revision":session.revision()})).unwrap();
+        let snapshot = session.snapshot().unwrap();
+        let first = snapshot.sheet_target().id().to_string();
+        let second = snapshot.sheets().nth(1).unwrap().target.id().to_string();
+        let before = json!({"setup":{"stop_ms":50}, "probes":[{"anchor":{"Point":{"x_nm":0,"y_nm":0}},"reading":{"Expression":"V(out)"}}]});
+        session.apply(SET_SETUP, &json!({"sheet":second, "expected_revision":session.revision(), "configuration":before})).unwrap();
+
+        let mut reader = Session::with_scope(crate::SessionScope::ReadOnly);
+        reader.open_snapshot(session.snapshot().unwrap());
+        let state = reader.inspect_with(Default::default(), false);
+        let setups = &state["project"]["simulation_setups"];
+        assert!(setups.get(&first).is_none());
+        let mut configuration = setups[&second].clone();
+        assert_eq!(configuration["setup"]["stop_ms"], 50.0);
+        assert_eq!(configuration["probes"], before["probes"]);
+        configuration["playback_speed"] = json!(2.0);
+        let revision = session.inspect()["revision"].clone();
+        session.apply(SET_SETUP, &json!({"sheet":second, "expected_revision":revision, "configuration":configuration})).unwrap();
+        assert_eq!(session.inspect()["project"]["simulation_setups"][&second], configuration);
+    }
+
     /// Committed edits, undo and opens are reported in order with the revision they produced;
     /// refused commands, no-ops and queries are not, and detaching stops the reports.
     #[test]

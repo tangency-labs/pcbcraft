@@ -95,6 +95,29 @@ pub fn display_quantity(value: &str, unit: &str) -> String {
     format!("{scaled} {prefix}{symbol}")
 }
 
+/// Parse a unitless decimal (optionally scientific) into exactly `10^places` integer
+/// quanta per display unit. Reject negative values, fractional quanta and overflow.
+/// Precision is bounded to 19 places and the untrimmed input to 128 bytes.
+pub fn parse_fixed_u64(text: &str, places: u32) -> Option<u64> {
+    if places > 19 || text.len() > 128 {
+        return None;
+    }
+    shift_decimal(text.trim(), places as i32).ok()?.parse().ok()
+}
+
+/// Display the integer quanta in the same decimal scale without losing any digit.
+/// Scales above 19 places are unsupported; trailing fractional zeros are omitted.
+pub fn format_fixed_u64(value: u64, places: u32) -> Option<String> {
+    let scale = 10_u64.checked_pow(places)?;
+    let whole = value / scale;
+    let remainder = value % scale;
+    if remainder == 0 {
+        return Some(whole.to_string());
+    }
+    let fractional = format!("{remainder:0width$}", width = places as usize);
+    Some(format!("{whole}.{}", fractional.trim_end_matches('0')))
+}
+
 /// Shift decimal text by a power of ten and reject results that are not canonical stored decimals.
 fn normalized_decimal(number: &str, shift: i32) -> Result<String, String> {
     let value = shift_decimal(number, shift)?;
