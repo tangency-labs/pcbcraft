@@ -32,23 +32,21 @@ assembly = load("fast_assembly", root / "fast-assembly.py")
 placement_relay = load("placement_relay", root / "placement-relay.py")
 
 
-def setup_views(interactive):
+def setup_views():
     control.host("ui.prefs", {"design_views_as_tabs": True})
-    if interactive:
-        control.command("view.visual_style", {"style": "shaded"})
+    control.command("view.visual_style", {"style": "shaded"})
     electronics = control.command("tab.view.open", {"kind": "electronics", "window": 0, "reuse": True})["id"]
     model, = [view["id"] for view in control.command("tab.view.list")["views"] if view["kind"] == "model"]
     layout = control.command("tab.view.beside", {"id": model, "edge": "left", "window": 0})
     assert layout["shown"] == 2
-    if interactive:
-        control.command("tab.view.activate", {"id": model})
-        control.command("view.fit")
-        time.sleep(.5)
-        _, parts = bridge.read_exchange(exchange)
-        bounds = json.loads(parts[bridge.BOARD])["bounds_mm"]
-        target = [(lo + hi) / 2 for lo, hi in zip(bounds["min"], bounds["max"], strict=True)]
-        control.host("ui.camera", {"target": target})
-        control.command("tab.view.activate", {"id": electronics})
+    control.command("tab.view.activate", {"id": model})
+    control.command("view.fit")
+    time.sleep(.5)
+    _, parts = bridge.read_exchange(exchange)
+    bounds = json.loads(parts[bridge.BOARD])["bounds_mm"]
+    target = [(lo + hi) / 2 for lo, hi in zip(bounds["min"], bounds["max"], strict=True)]
+    control.host("ui.camera", {"target": target})
+    control.command("tab.view.activate", {"id": electronics})
     control.wait(snapshot.is_file, "initial guest snapshot")
     if open_copy := os.environ.get("PCBCRAFT_PREVIEW_OPEN_COPY"):
         initial = control.guest("project.inspect")["revision"]
@@ -326,7 +324,7 @@ interactive = mode in {"craftx-preview", "craftx-attach"}
 with (proof / "relay.lock").open("a") as lock:
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     if mode != "craftx-attach":
-        setup_views(interactive)
+        setup_views()
     occurrences = json.loads((proof / "placement-occurrences.json").read_text())
     relay = placement_relay.Relay(control, bridge, assembly, proof, snapshot, source, occurrences)
     signal.signal(signal.SIGTERM, stop)
