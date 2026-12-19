@@ -532,6 +532,7 @@ struct VerifyTarget<'a> {
     nets: [usize; 2],
     mover_side: usize,
     layer: Uuid,
+    preexisting_neighboring: &'a BTreeMap<(usize, Uuid, Uuid), f64>,
     preexisting_others: &'a BTreeMap<(usize, usize, Uuid, Uuid), f64>,
 }
 
@@ -563,6 +564,15 @@ fn verify_candidate(
     let after_gap_nm = same_evals.iter().map(|eval| eval.gap_nm).reduce(f64::min);
     if let Some(excess_nm) = max_excess {
         return Ok(VerifyOutcome::StillExceeds { excess_nm, after_length_nm });
+    }
+    for eval in after.evaluations.iter().filter(|eval| eval.violated && eval.limit.layers == ParallelLayers::Neighboring) {
+        let key = (eval.limit.index, eval.layer_ids[0], eval.layer_ids[1]);
+        let before_len = target.preexisting_neighboring.get(&key).copied().unwrap_or(0.);
+        if eval.length_nm > before_len + 1. {
+            return Err(CommandError::InvalidParams(
+                "no room to space outward: moving the track would violate a neighbouring-layer parallel-run limit with the paired net".into(),
+            ));
+        }
     }
     let mover_net = target.nets[target.mover_side];
     let other_net = target.nets[1 - target.mover_side];
@@ -622,6 +632,12 @@ pub(crate) fn plan(source: &crate::board::work::Source, params: &Value) -> Resul
         .map(|limit| limit.gap_nm)
         .collect::<BTreeSet<_>>()
         .into_iter()
+        .collect();
+    let preexisting_neighboring: BTreeMap<(usize, Uuid, Uuid), f64> = analysis
+        .evaluations
+        .iter()
+        .filter(|eval| eval.violated && eval.limit.layers == ParallelLayers::Neighboring)
+        .map(|eval| ((eval.limit.index, eval.layer_ids[0], eval.layer_ids[1]), eval.length_nm))
         .collect();
     let gap_bands = target_gap_bands(&analysis, &violated_same);
     let mover_sides: Vec<usize> = match req.move_side {
@@ -732,14 +748,13 @@ pub(crate) fn plan(source: &crate::board::work::Source, params: &Value) -> Resul
                                 nets: req.nets,
                                 mover_side,
                                 layer,
+                                preexisting_neighboring: &preexisting_neighboring,
                                 preexisting_others: &preexisting_others,
                             };
                             match verify_candidate(source, view, &query, &replace, &verify_target) {
                                 Ok(VerifyOutcome::Pass { after_length_nm, after_gap_nm }) => {
                                     let moved_length_nm = (s1 - s0).round() as i64;
-                                    let net_name = |net: usize| {
-                                        view.net_membership_name(net).unwrap_or_default()
-                                    };
+                                    let net_name = |net: usize| view.net_membership_name(net).unwrap_or_default();
                                     let layer_name = view
                                         .setup()
                                         .and_then(|setup| setup.layers().iter().find(|l| l.id == layer))
