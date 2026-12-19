@@ -499,6 +499,28 @@ fn board_is_resolved_by_uuid_value_not_spelling() {
     assert!(matches!(s.execute(CHECK, &params), Err(CommandError::NotFound(_))));
 }
 
+/// A hatched zone of the reference net is never judged as a plane; one of another net changes
+/// nothing about the answer.
+#[test]
+fn a_hatched_reference_is_reported_as_not_modelled() {
+    let (mut s, layers, nets) = fixture();
+    add_stock(&mut s);
+    add_zone(&mut s, layers[3], nets[0]);
+    let params = |s: &Session| manual(s, json!({"below":{"layer":layers[3],"net":nets[0]}}));
+    let row = |s: &mut Session, params: Value| s.execute(CHECK, &params).unwrap()["reference_copper"]["references"][0].clone();
+    let solid = params(&s);
+    assert_eq!(row(&mut s, solid)["status"], "pending");
+    let zone = view(&s).zones()[0].clone();
+    let options = Options { hatch: Some(crate::board::zones::Hatch { line_width_nm: 250_000, gap_nm: 500_000, angle_mdeg: 0 }), ..zone.options };
+    edit(&mut s, crate::board::zones::SET_ZONE, json!({"zone":zone.id,"options":options}));
+    let current = params(&s);
+    let hatched = row(&mut s, current);
+    assert_eq!(hatched["status"], "unavailable", "{hatched}");
+    assert!(hatched["reason"].as_str().unwrap().contains("hatched zone"), "{hatched}");
+    let other = manual(&s, json!({"below":{"layer":layers[3],"net":nets[1]}}));
+    assert_eq!(row(&mut s, other)["status"], "pending");
+}
+
 /// Request-local `minimum_edge_margin_nm` extends `pcb.check_reference_copper` for both manual
 /// references and saved `ReferenceProfile`s without editing authored bytes or masking gaps.
 #[test]

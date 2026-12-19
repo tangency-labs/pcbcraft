@@ -295,6 +295,14 @@ pub struct ShortNet {
     pub terminals: Vec<TerminalKey>,
 }
 
+/// Unrounded clearance inputs for comparing findings across snapshots. Preserve the
+/// exact floating-point gap while retaining `Eq` and the existing wire format.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ClearanceMeasurement {
+    pub gap_nm_bits: u64,
+    pub required_nm: i64,
+}
+
 /// One finding: what, where (a representative point in board nanometers) and which items.
 /// Items are footprint IDs (`footprint-N`), pads (`footprint-N:pad`), mechanical
 /// openings (`footprint-N:npth:index`, 1-based in the pinned definition), or track/via UUIDs.
@@ -306,6 +314,8 @@ pub struct Violation {
     pub message: String,
     pub at: Point,
     pub items: Vec<String>,
+    #[serde(skip)]
+    pub(crate) clearance: Option<ClearanceMeasurement>,
     /// Conflicting memberships for short and solder-mask bridge findings, the one membership of an
     /// unconnected finding when it resolves, or the two nets of a parallel run; absent from other
     /// kinds. Copper item references above and logical terminals here belong to the checked board
@@ -478,6 +488,7 @@ fn push_unrouted(view: BoardView<'_>, ratsnest: Result<super::ratsnest::Ratsnest
                     message: format!("Unrouted connections were not checked: {reason}"),
                     at: Point { x_nm: 0, y_nm: 0 },
                     items: Vec::new(),
+                    clearance: None,
                     nets: Vec::new(),
                 });
             }
@@ -511,6 +522,7 @@ fn unrouted(name: Option<String>, line: &super::ratsnest::Airwire) -> Violation 
             format!("{}:{}", line.from.footprint, line.from.pad.number.as_str()),
             format!("{}:{}", line.to.footprint, line.to.pad.number.as_str()),
         ],
+        clearance: None,
         nets: vec![ShortNet { net: line.net, name: name.unwrap_or_default(), terminals }],
     }
 }
@@ -574,7 +586,7 @@ fn midpoint(a: Point, b: Point) -> Point {
 
 /// Mark a clearance finding in the gap itself, halfway between the nearest copper of the two
 /// objects, or at the sweep midpoint for circular copper. Canonical name order breaks ties.
-fn clearance_marker(a: &Item, b: &Item) -> Point {
+pub(super) fn clearance_marker(a: &Item, b: &Item) -> Point {
     let (first, second) = if a.name <= b.name { (a, b) } else { (b, a) };
     first.contour.gap_midpoint(&second.contour)
 }
@@ -608,7 +620,8 @@ fn clearance_finding(items: &[Item], decision: super::clearance::Decision) -> Op
     let message = clearance_message(a, b, decision.gap_nm, decision.clearance_nm);
     let mut names = vec![a.name.clone(), b.name.clone()];
     names.sort();
-    Some(Violation { kind: Kind::Clearance, message, at: clearance_marker(a, b), items: names, nets: Vec::new() })
+    let clearance = Some(ClearanceMeasurement { gap_nm_bits: decision.gap_nm.to_bits(), required_nm: decision.clearance_nm });
+    Some(Violation { kind: Kind::Clearance, message, at: clearance_marker(a, b), items: names, clearance, nets: Vec::new() })
 }
 
 /// Format a length for messages in millimeters, independent of the viewer's display units.
@@ -635,6 +648,7 @@ fn capture_class_rules(
                 message: error.to_string(),
                 at: Point { x_nm: 0, y_nm: 0 },
                 items: Vec::new(),
+                clearance: None,
                 nets: Vec::new(),
             });
             return None;
@@ -666,7 +680,7 @@ fn capture_class_rules(
     }
     for ((_, message), items) in conflicts {
         let at = geometry.items.iter().find(|item| items.contains(&item.name)).map_or(Point { x_nm: 0, y_nm: 0 }, |item| item.at);
-        found.push(Violation { kind: Kind::NetClassConflict, message, at, items, nets: Vec::new() });
+        found.push(Violation { kind: Kind::NetClassConflict, message, at, items, clearance: None, nets: Vec::new() });
     }
     Some(context)
 }
@@ -760,7 +774,7 @@ impl BoardView<'_> {
             };
             let mut items = vec![problem.zone.to_string()];
             items.extend(problem.items);
-            found.push(Violation { kind, message: problem.message, at: problem.at, items, nets: Vec::new() });
+            found.push(Violation { kind, message: problem.message, at: problem.at, items, clearance: None, nets: Vec::new() });
         }
     }
 
@@ -841,6 +855,7 @@ impl BoardView<'_> {
                 .map(|arc| arc.id.to_string())
                 .chain(self.teardrops().iter().map(|record| record.id.to_string()))
                 .collect(),
+            clearance: None,
             nets: Vec::new(),
         });
         found.finish(self, effective.clone(), None)
@@ -848,7 +863,7 @@ impl BoardView<'_> {
 
     /// Sync and incremental checks retain identical request provenance and object policy.
     /// Every finding is computed and counted; only `page` of the canonical order is listed.
-    fn check_design_resolved(self, effective: super::rules::Effective, page: Page) -> Report {
+    pub(super) fn check_design_resolved(self, effective: super::rules::Effective, page: Page) -> Report {
         let rules = effective.values;
         let mut found = Findings::new(page.clone());
         let geometry = match self
@@ -917,6 +932,7 @@ impl BoardView<'_> {
                         message: format!("Restricted copper overlaps {}.", hit.text()),
                         at: item.at,
                         items: vec![hit.owner.into(), item.name.clone()],
+                        clearance: None,
                         nets: Vec::new(),
                     }),
                     Err(message) => Self::rule_area_error(message, found),
@@ -926,10 +942,19 @@ impl BoardView<'_> {
     }
 
     fn rule_area_error(message: String, found: &mut Findings) {
-        found.push(Violation { kind: Kind::UnsupportedGeometry, message, at: Point { x_nm: 0, y_nm: 0 }, items: Vec::new(), nets: Vec::new() });
+        found.push(Violation {
+            kind: Kind::UnsupportedGeometry,
+            message,
+            at: Point { x_nm: 0, y_nm: 0 },
+            items: Vec::new(),
+            clearance: None,
+            nets: Vec::new(),
+        });
     }
 
     /// Check authored track/via dimensions without preparing connectivity or changing state.
+    /// A hatched zone whose lines are narrower than the board's minimum track width, which
+    /// import or a later rule change can leave, is reported as a track width finding on the zone.
     fn check_dimensions(self, rules: Rules, context: Option<&super::class_rules::Context>, found: &mut Findings) {
         let tracks = self.tracks().iter().map(|track| (track.id, track.width_nm, midpoint(track.start, track.end)));
         let arcs = self.arc_tracks().iter().map(|arc| (arc.id, arc.width_nm, arc.start));
@@ -941,9 +966,25 @@ impl BoardView<'_> {
                     message: format!("Track is {} wide, below the {} minimum", mm(width as f64), mm(rules.min_track_width_nm as f64)),
                     at,
                     items: vec![id.to_string()],
+                    clearance: None,
                     nets: Vec::new(),
                 });
             }
+        }
+        for zone in self.zones() {
+            let Some(hatch) = zone.options.hatch.filter(|hatch| hatch.line_width_nm < rules.min_track_width_nm) else { continue };
+            found.push(Violation {
+                kind: Kind::TrackWidth,
+                message: format!(
+                    "Hatch lines are {} wide, below the {} minimum",
+                    mm(hatch.line_width_nm as f64),
+                    mm(rules.min_track_width_nm as f64)
+                ),
+                at: zone.points.first().copied().unwrap_or(Point { x_nm: 0, y_nm: 0 }),
+                items: vec![zone.id.to_string()],
+                clearance: None,
+                nets: Vec::new(),
+            });
         }
         for via in self.vias() {
             let rules = context.map_or(rules, |context| context.limits_for(&via.id.to_string(), rules));
@@ -957,6 +998,7 @@ impl BoardView<'_> {
                         message: format!("{name} is {}, outside {} to {}", mm(value as f64), mm(min as f64), mm(max as f64)),
                         at: via.at,
                         items: vec![via.id.to_string()],
+                        clearance: None,
                         nets: Vec::new(),
                     });
                 }
@@ -968,6 +1010,7 @@ impl BoardView<'_> {
                     message: format!("Via annular ring is {}, below the {} minimum", mm(ring as f64), mm(rules.min_annular_ring_nm as f64)),
                     at: via.at,
                     items: vec![via.id.to_string()],
+                    clearance: None,
                     nets: Vec::new(),
                 });
             }
@@ -987,6 +1030,7 @@ impl BoardView<'_> {
                         message: format!("Plated recess annular ring is {}, below the {} minimum", mm(mouth.ring_nm), mm(minimum as f64)),
                         at: mouth.center,
                         items: vec![key],
+                        clearance: None,
                         nets: Vec::new(),
                     });
                 }
@@ -1008,6 +1052,7 @@ impl BoardView<'_> {
                     message: format!("{kind} annular ring is {}, below the {} minimum", mm(ring), mm(minimum as f64)),
                     at: land.center,
                     items: vec![key],
+                    clearance: None,
                     nets: Vec::new(),
                 });
             }
@@ -1088,6 +1133,7 @@ impl BoardView<'_> {
                     ),
                     at: via.at,
                     items: vec![via.id.to_string()],
+                    clearance: None,
                     nets: Vec::new(),
                 });
             }
@@ -1112,6 +1158,7 @@ impl BoardView<'_> {
                     message,
                     at: via.at,
                     items: island.iter().map(|n| items[*n].name.clone()).collect(),
+                    clearance: None,
                     nets: net.map(|net| ShortNet { net, name: name.unwrap_or_default(), terminals: Vec::new() }).into_iter().collect(),
                 });
             }
@@ -1180,6 +1227,7 @@ impl BoardView<'_> {
                     message: format!("Copper island connects intended nets {}", names.join(", ")),
                     at,
                     items: names_of_items,
+                    clearance: None,
                     nets,
                 });
             }
@@ -1200,6 +1248,7 @@ impl BoardView<'_> {
                 message: message.clone(),
                 at: *at,
                 items: ids.iter().map(Uuid::to_string).collect(),
+                clearance: None,
                 nets: Vec::new(),
             });
         }
@@ -1210,6 +1259,7 @@ impl BoardView<'_> {
                     message: "The board has no closed Board Outline".into(),
                     at: Point { x_nm: 0, y_nm: 0 },
                     items: Vec::new(),
+                    clearance: None,
                     nets: Vec::new(),
                 });
             }
@@ -1221,6 +1271,7 @@ impl BoardView<'_> {
                 message: "Closed Board Outline drawings meet; their nesting is ambiguous and they are treated as one union".into(),
                 at: *at,
                 items: drawings.iter().map(Uuid::to_string).collect(),
+                clearance: None,
                 nets: Vec::new(),
             });
         }
@@ -1235,7 +1286,7 @@ impl BoardView<'_> {
                     names.extend(outline.blocking_edge(&item.contour, true).map(|(drawing, _, _)| drawing.to_string()));
                     format!("{subject} lies inside a board cut-out")
                 };
-                found.push(Violation { kind: Kind::OutsideBoard, message, at, items: names, nets: Vec::new() });
+                found.push(Violation { kind: Kind::OutsideBoard, message, at, items: names, clearance: None, nets: Vec::new() });
                 continue;
             }
             let (distance, crosses) = edge_gap(edges, &item.contour);
@@ -1255,6 +1306,7 @@ impl BoardView<'_> {
                     },
                     at: edge_marker(edges, &item.contour).unwrap_or(item.at),
                     items: vec![item.name.clone()],
+                    clearance: None,
                     nets: Vec::new(),
                 });
             }
@@ -1422,6 +1474,47 @@ pub(super) struct OutlineContour {
     curved: bool,
 }
 
+impl OutlineContour {
+    /// The enclosed area along true arcs, or `None` when two edges meet anywhere but at the
+    /// corner neighbours share or an arc does not resolve. Coordinates are taken from the first corner, which
+    /// keeps the products small on boards drawn far from the origin.
+    fn area_nm2(&self) -> Option<f64> {
+        let count = self.edges.len();
+        for (i, &edge) in self.edges.iter().enumerate() {
+            let next = self.edges[(i + 1) % count];
+            // Two edges close a contour between them and share both corners.
+            let corners = if count == 2 { [edge.start(), next.start()] } else { [next.start(); 2] };
+            if neighbours_cross(edge, next, &corners) {
+                return None;
+            }
+            for (j, &other) in self.edges.iter().enumerate().skip(i + 2) {
+                let neighbours = i == 0 && j + 1 == count;
+                if !neighbours && bounds_meet(edge.bounds(), other.bounds()) && contour_edges_meet(edge, other) {
+                    return None;
+                }
+            }
+        }
+        let origin = self.edges.first()?.start();
+        let mut doubled = 0.;
+        for (i, &edge) in self.edges.iter().enumerate() {
+            let (a, b) = (edge.start(), self.edges[(i + 1) % count].start());
+            let cross = i128::from(a.x_nm - origin.x_nm) * i128::from(b.y_nm - origin.y_nm)
+                - i128::from(b.x_nm - origin.x_nm) * i128::from(a.y_nm - origin.y_nm);
+            doubled += cross as f64;
+            if let ContourEdge::Arc(arc) = edge {
+                // The arc adds the circular segment between itself and its chord.
+                let circle = super::arc::geometry::ArcGeometry::from_edge(arc).ok()?;
+                let segment = circle.radius().powi(2) * (circle.sweep() - circle.sweep().sin());
+                doubled += match circle.direction() {
+                    super::arc::Direction::Clockwise => segment,
+                    super::arc::Direction::Counterclockwise => -segment,
+                };
+            }
+        }
+        Some(doubled.abs() / 2.)
+    }
+}
+
 #[cfg(test)]
 impl OutlineContour {
     /// Build a straight-edged closed outline contour and its bounding box for DRC tests.
@@ -1511,6 +1604,97 @@ pub(super) fn contour_edges_meet(u: ContourEdge, v: ContourEdge) -> bool {
             (ContourEdge::Line(p, q), ContourEdge::Arc(arc)) | (ContourEdge::Arc(arc), ContourEdge::Line(p, q)) => segment_meets_arc(p, q, arc),
             (ContourEdge::Arc(x), ContourEdge::Arc(y)) => arcs_meet(x, y),
         }
+}
+
+/// Whether an edge and the one that follows it meet anywhere but at their shared `corners`. An
+/// arc that does not resolve counts as meeting.
+fn neighbours_cross(edge: ContourEdge, next: ContourEdge, corners: &[Point]) -> bool {
+    /// Meeting points closer than this to a corner are that corner after rounding.
+    const CORNER_TOLERANCE_NM: f64 = 1000.;
+    /// Circles whose centres and radii differ by less than this are one circle: an arc's ends may
+    /// lie a nanometre apart in radius.
+    const SAME_CIRCLE_NM: f64 = 2.;
+    /// An edge that passes a circle by less than this touches it. Rounding in the calculation is
+    /// far smaller, and coordinates are whole nanometres.
+    const TOUCH_NM: f64 = 1e-3;
+    let corner = next.start();
+    let resolve = super::arc::geometry::ArcGeometry::from_edge;
+    let apart = |(x, y): (f64, f64)| corners.iter().all(|at| (x - at.x_nm as f64).hypot(y - at.y_nm as f64) > CORNER_TOLERANCE_NM);
+    let on_arc = |arc: &super::arc::geometry::ArcGeometry, (x, y): (f64, f64)| arc.contains_angle((y - arc.center().1).atan2(x - arc.center().0));
+    // The corner lies only within a nanometre of the circle, so both meeting points are solved.
+    let line_meets_arc = |far: Point, arc: ArcEdge| {
+        let Ok(arc) = resolve(arc) else { return true };
+        let (cx, cy) = arc.center();
+        let (x, y) = (corner.x_nm as f64, corner.y_nm as f64);
+        let (dx, dy) = ((far.x_nm - corner.x_nm) as f64, (far.y_nm - corner.y_nm) as f64);
+        let (squared, half) = (dx * dx + dy * dy, (x - cx) * dx + (y - cy) * dy);
+        let from_center = (x - cx).hypot(y - cy);
+        let discriminant = half * half - squared * (from_center - arc.radius()) * (from_center + arc.radius());
+        if discriminant < -2. * squared * arc.radius() * TOUCH_NM {
+            return false; // The line passes the circle.
+        }
+        let root = discriminant.max(0.).sqrt();
+        [-root, root].into_iter().any(|root| {
+            let along = (root - half) / squared;
+            let at = (x + along * dx, y + along * dy);
+            (0. ..=1.).contains(&along) && apart(at) && on_arc(&arc, at)
+        })
+    };
+    match (edge, next) {
+        // Straight neighbours only overlap when the second runs back along the first.
+        (ContourEdge::Line(a, _), ContourEdge::Line(_, b)) => {
+            let [ax, ay, bx, by] = [a.x_nm - corner.x_nm, a.y_nm - corner.y_nm, b.x_nm - corner.x_nm, b.y_nm - corner.y_nm].map(i128::from);
+            ax * by == ay * bx && ax * bx + ay * by > 0
+        }
+        (ContourEdge::Line(far, _), ContourEdge::Arc(arc)) | (ContourEdge::Arc(arc), ContourEdge::Line(_, far)) => line_meets_arc(far, arc),
+        (ContourEdge::Arc(first), ContourEdge::Arc(second)) => {
+            let (Ok(first), Ok(second)) = (resolve(first), resolve(second)) else { return true };
+            let ((ax, ay), (bx, by)) = (first.center(), second.center());
+            let (dx, dy) = (bx - ax, by - ay);
+            let distance = dx.hypot(dy);
+            let (r, s) = (first.radius(), second.radius());
+            if distance <= SAME_CIRCLE_NM && (r - s).abs() <= SAME_CIRCLE_NM {
+                if first.direction() == second.direction() {
+                    // Both run on from the corner until a full turn. Arcs that share both corners
+                    // make up one turn, which centres a nanometre apart can measure as slightly more.
+                    let full_turn = corners.iter().any(|at| *at != corner);
+                    return !full_turn && first.sweep() + second.sweep() > std::f64::consts::TAU + 1e-6;
+                }
+                if distance == 0. {
+                    return true; // The second arc runs straight back along the first.
+                }
+                // Centres are whole nanometres, so distinct circles lie at least one apart and
+                // meet at no more than two points, found below.
+            }
+            if distance > r + s + TOUCH_NM || distance < (r - s).abs() - TOUCH_NM {
+                return false; // The circles lie apart, or one inside the other.
+            }
+            // They meet at two points mirrored over the line of centres, or touch on it.
+            let along = ((distance + (r - s) * (r + s) / distance) / 2.).clamp(-r, r);
+            let aside = ((r - along) * (r + along)).sqrt();
+            [-aside, aside].into_iter().any(|aside| {
+                let at = (ax + (along * dx - aside * dy) / distance, ay + (along * dy + aside * dx) / distance);
+                apart(at) && on_arc(&first, at) && on_arc(&second, at)
+            })
+        }
+    }
+}
+
+/// The area a closed loop of straight edges encloses, whichever way it runs. Each edge counts
+/// from its start to the next edge's start, so an arc counts as its chord; callers pass the
+/// straight loops of [`Outline::long_boundaries`]. Coordinates are taken from the first corner,
+/// which keeps the products small on boards drawn far from the origin.
+fn straight_loop_area_nm2(edges: &[pcbcraft_geometry::planar::Edge]) -> f64 {
+    use pcbcraft_geometry::planar::Edge;
+    let starts: Vec<[f64; 2]> = edges
+        .iter()
+        .map(|edge| match edge {
+            Edge::Line { start_nm } | Edge::Arc { start_nm, .. } => *start_nm,
+        })
+        .collect();
+    let Some(&[ox, oy]) = starts.first() else { return 0. };
+    let doubled: f64 = starts.iter().zip(starts.iter().cycle().skip(1)).map(|(a, b)| (a[0] - ox) * (b[1] - oy) - (b[0] - ox) * (a[1] - oy)).sum();
+    doubled.abs() / 2.
 }
 
 /// Whether two closed contours cross, touch or share any boundary point. Only edges that reach
@@ -1668,6 +1852,45 @@ impl Outline {
             .boolean(&board, Operation::Difference)
             .map_err(|error| error.to_string())?;
         Ok((board, holes))
+    }
+
+    /// The area of the board material in square nanometres, cut-outs removed. Straight outlines
+    /// use [`Self::closed_material`], or [`Self::long_boundaries`] when a contour is too long for
+    /// it. A curved outline is measured contour by contour along its true arcs, so it needs
+    /// contours that neither meet each other nor cross themselves.
+    ///
+    /// # Errors
+    ///
+    /// A sentence saying why the area is not available: no closed outline, an outline that does
+    /// not resolve, or curved contours that meet or cross.
+    pub(super) fn material_area_nm2(&self) -> Result<f64, String> {
+        if self.polygons.is_empty() && self.cutout_error.is_none() {
+            return Err("The board has no closed Board Outline.".into());
+        }
+        if !self.polygons.iter().any(|contour| contour.curved) {
+            if let Some(pieces) = self.long_boundaries()? {
+                let piece = |boundary: &pcbcraft_geometry::planar::Boundary| {
+                    straight_loop_area_nm2(&boundary.outer) - boundary.holes.iter().map(|hole| straight_loop_area_nm2(hole)).sum::<f64>()
+                };
+                return Ok(pieces.iter().map(piece).sum());
+            }
+            let (material, _) = self.closed_material()?;
+            return material.area().map(|area| area.value_nm2).map_err(|error| error.to_string());
+        }
+        if let Some((_, _, error)) = &self.cutout_error {
+            return Err(error.clone());
+        }
+        if self.component_count != self.polygons.len() {
+            return Err("Curved Board Outline drawings meet, so their area is ambiguous.".into());
+        }
+        let mut total = 0.;
+        for (index, contour) in self.polygons.iter().enumerate() {
+            let area = contour.area_nm2().ok_or("A curved Board Outline drawing crosses itself.")?;
+            let Some(start) = contour.edges.first().map(|edge| edge.start()) else { continue };
+            let depth = self.polygons.iter().enumerate().filter(|(other, around)| *other != index && in_contour(start, around)).count();
+            total += if depth % 2 == 0 { area } else { -area };
+        }
+        Ok(total)
     }
 
     /// Whether every core anchor of the copper lies on the board. A point is on the board when
@@ -1899,7 +2122,7 @@ mod parallel_tests;
 
 mod courtyard;
 mod holes;
-pub(in crate::board) use holes::drilled_holes;
+pub(in crate::board) use holes::{drilled_holes, same_net as same_drill_net, violates as violates_drill_spacing};
 mod mask;
 mod mask_bridge;
 mod parallel;
