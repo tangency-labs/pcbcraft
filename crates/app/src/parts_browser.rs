@@ -308,6 +308,7 @@ impl PartsBrowser {
         self.source = None;
         self.focus = false;
         self.rect = Rect::NOTHING;
+        self.panel.cancel_drag();
         egui::DragAndDrop::clear_payload(ctx);
         ctx.request_repaint();
     }
@@ -321,6 +322,7 @@ impl PartsBrowser {
         if self.mode == Mode::Compact {
             if pressed && self.panel.cancel_drag() {
                 ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+                ctx.request_repaint();
                 return true;
             }
             if pressed && self.focused(ctx) {
@@ -349,6 +351,11 @@ impl PartsBrowser {
     /// The expanded catalog owns modal input; compact catalogs leave ordinary canvas tools usable.
     pub(crate) fn is_modal(&self) -> bool {
         self.open && self.mode == Mode::Expanded
+    }
+
+    /// An active compact-header drag owns pointer capture until released or cancelled.
+    pub(crate) fn is_dragging(&self) -> bool {
+        self.open && self.mode == Mode::Compact && self.panel.is_dragging()
     }
 
     /// Repetition is a per-window placement preference shared by parts and named anchors.
