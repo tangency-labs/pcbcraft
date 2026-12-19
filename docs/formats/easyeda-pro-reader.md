@@ -28,10 +28,10 @@ not committed.
   archive entry count, metadata size and row-database size before allocating. The
   declared directory-entry count is checked only for an end record the pinned ZIP
   parser can accept. A ZIP32 end record whose declared directory is too small for its
-  count is accepted only when walking the actual directory headers from its declared
-  offset passes the entry cap, so an earlier record-like byte sequence in an archive
-  comment cannot trigger the cap while an undersized declaration cannot hide an
-  oversized directory.
+  count is resolved by walking the actual directory headers from its declared offset:
+  a walk past the entry cap is refused as oversized even if the record declares fewer
+  entries, while a shorter walk leaves the candidate ineligible, so an earlier
+  record-like byte sequence in an archive comment cannot trigger the cap.
   Fill, pour, region and outline paths accept either an array of sub-paths or one flat
   single-path array, as EasyEDA writes for single-contour shapes.
 - The reader bounds each physical line (16 MiB), record count (1,000,000),
@@ -141,7 +141,7 @@ hands over only the finished project.
   the rounded wire endpoint and the native placed terminal differ, because the contact
   cannot be preserved exactly. A pin under the middle of a wire does not connect in EasyEDA
   and the native wire would connect it, so that case is refused. Pins of two parts at one
-  point connect without a wire.
+  point connect without a wire only when rounding neither creates nor removes that contact.
 
 Left out and reported: sheet frames and title blocks (symbols with no pins), page text,
 graphics, images and other page records, symbol primitives with no counterpart, and text

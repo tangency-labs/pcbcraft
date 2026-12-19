@@ -1278,6 +1278,40 @@ fn wire_page(
             }
         }
     }
+    // Ordinary pins of different parts connect without a wire only where they meet. Rounding
+    // must not join pins whose source points differ or separate pins whose source points match.
+    let mut native_sources: BTreeMap<Point, (BTreeSet<Point>, BTreeSet<u64>)> = BTreeMap::new();
+    let mut source_natives: BTreeMap<Point, (BTreeSet<Point>, BTreeSet<u64>)> = BTreeMap::new();
+    for p in placed.iter().filter(|p| !p.power) {
+        for ((_, native), (_, source)) in p.pins.iter().zip(&p.source_pins) {
+            let native_entry = native_sources.entry(*native).or_default();
+            native_entry.0.insert(*source);
+            native_entry.1.insert(p.symbol);
+            let source_entry = source_natives.entry(*source).or_default();
+            source_entry.0.insert(*native);
+            source_entry.1.insert(p.symbol);
+        }
+    }
+    for (at, (sources, symbols)) in &native_sources {
+        if sources.len() > 1 && symbols.len() > 1 {
+            refusals.add(format!(
+                "page {:?}: ordinary pins of multiple symbols meet at ({:.2}, {:.2}) mm on the placed sheet but not at one point in the EasyEDA source; rounding would join them, so the contact cannot be represented exactly",
+                page.title,
+                at.x_nm as f64 / 1e6,
+                at.y_nm as f64 / 1e6
+            ));
+        }
+    }
+    for (source, (natives, symbols)) in &source_natives {
+        if natives.len() > 1 && symbols.len() > 1 {
+            refusals.add(format!(
+                "page {:?}: ordinary pins of multiple symbols meet at ({:.2}, {:.2}) mm in the EasyEDA source but not at one point on the placed sheet; rounding would separate them, so the contact cannot be represented exactly",
+                page.title,
+                source.x_nm as f64 / 1e6,
+                source.y_nm as f64 / 1e6
+            ));
+        }
+    }
     // Pins of different parts that meet at one point connect without a wire.
     for here in pins_at.values() {
         let mut ordinary = here.iter().filter(|(_, _, power)| !power);
@@ -1617,6 +1651,33 @@ mod tests {
         ));
         let error = import_standalone("Demo", &both).unwrap_err().to_string();
         assert!(error.contains("pin 2") && error.contains("contact cannot be represented"), "{error}");
+    }
+
+    #[test]
+    fn pin_joins_created_or_removed_by_rounding_are_refused() {
+        let rounded = page("")
+            .replace(
+                r#"{"type":"PIN","ticket":6,"id":"p2"}||{"partId":"R.1","x":20,"y":0,"length":10,"rotation":180}|"#,
+                r#"{"type":"PIN","ticket":6,"id":"p2"}||{"partId":"R.1","x":20,"y":0.000002,"length":10,"rotation":180}|"#,
+            )
+            .replace(
+                r#"{"type":"COMPONENT","ticket":32,"id":"c1"}||{"partId":"R.1","x":100,"y":100,"rotation":0,"isMirror":false}|"#,
+                r#"{"type":"COMPONENT","ticket":32,"id":"c1"}||{"partId":"R.1","x":100,"y":300.000002,"rotation":0,"isMirror":false}|"#,
+            )
+            .replace(
+                r#"{"type":"COMPONENT","ticket":35,"id":"c2"}||{"partId":"R.1","x":160,"y":100,"rotation":0,"isMirror":false}|"#,
+                r#"{"type":"COMPONENT","ticket":35,"id":"c2"}||{"partId":"R.1","x":140,"y":300.000006,"rotation":0,"isMirror":false}|"#,
+            );
+        // R1.2 and R2.1 share a native point but have different source points.
+        let error = import_standalone("Demo", &rounded).unwrap_err().to_string();
+        assert!(error.contains("rounding would join them") && error.contains("contact cannot be represented"), "{error}");
+        // R1.2 and R2.1 share a source point but round to different native points.
+        let separated = rounded.replace(
+            r#"{"type":"PIN","ticket":4,"id":"p1"}||{"partId":"R.1","x":-20,"y":0,"length":10,"rotation":0}|"#,
+            r#"{"type":"PIN","ticket":4,"id":"p1"}||{"partId":"R.1","x":-20,"y":-0.000002,"length":10,"rotation":0}|"#,
+        );
+        let error = import_standalone("Demo", &separated).unwrap_err().to_string();
+        assert!(error.contains("rounding would separate them") && error.contains("contact cannot be represented"), "{error}");
     }
 
     #[test]

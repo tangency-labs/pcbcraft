@@ -65,12 +65,13 @@ pub fn read_epru(text: &str) -> Result<Project, Error> {
 /// Candidates whose comment runs past the archive or that the pinned ZIP parser would reject
 /// (multi-disk records, invalid offsets or malformed ZIP64 metadata) are skipped so a fake
 /// record in a comment cannot supply a count. A ZIP32 record whose declared directory is too
-/// small for its count is accepted only when walking the actual directory from its declared
-/// offset passes the entry cap. Returns `None` when no eligible record is found or it is
-/// truncated; the ZIP library then reports the damage itself. The result is advisory only and
-/// is used to refuse oversized directories early. ZIP64 records are indexed once by their end
-/// offset and directory walks reuse cached header counts, so the precheck stays linear in the
-/// archive length and candidate count.
+/// small for its count is resolved by walking the actual directory from its declared offset: a
+/// walk past the entry cap reports an over-cap count even when the record's own count is
+/// smaller, while a shorter walk leaves the candidate ineligible and skipped. Returns `None`
+/// when no eligible record is found or it is truncated; the ZIP library then reports the damage
+/// itself. The result is advisory only and is used to refuse oversized directories early.
+/// ZIP64 records are indexed once by their end offset and directory walks reuse cached header
+/// counts, so the precheck stays linear in the archive length and candidate count.
 fn declared_entry_count(bytes: &[u8]) -> Option<u64> {
     const EOCD: [u8; 4] = [0x50, 0x4b, 0x05, 0x06];
     const LOCATOR: [u8; 4] = [0x50, 0x4b, 0x06, 0x07];
@@ -233,15 +234,15 @@ fn declared_entry_count(bytes: &[u8]) -> Option<u64> {
             continue;
         }
         // A claimed directory too small for its declared headers is not trusted by itself; the
-        // pinned parser still walks headers up to the declared count, so only an actual walk
-        // past the cap accepts the candidate's count. A fake comment record whose offset does
-        // not reach enough real headers is skipped.
+        // pinned parser still walks headers up to the declared count. An actual walk past the
+        // cap is conservatively over-cap even when the record declares fewer entries, while a
+        // fake comment record whose offset does not reach enough real headers is skipped.
         if cd_size < total.saturating_mul(CDFH_FIXED_BYTES as u64) || cd_offset.saturating_add(cd_size) > at as u64 {
             if let Ok(start) = usize::try_from(cd_offset)
                 && start < at
                 && headers_from(start) > MAX_ARCHIVE_ENTRIES
             {
-                return Some(total);
+                return Some(total.max(MAX_ARCHIVE_ENTRIES as u64 + 1));
             }
             continue;
         }
@@ -556,6 +557,12 @@ mod tests {
         assert!(matches!(read_epro2(&bytes), Err(Error::TooLarge(_))));
         let eocd = bytes.len() - 22;
         bytes[eocd + 12..eocd + 16].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(declared_entry_count(&bytes), Some((MAX_ARCHIVE_ENTRIES + 1) as u64));
+        assert!(matches!(read_epro2(&bytes), Err(Error::TooLarge(_))));
+        // An under-cap count with the same undersized declaration is also refused once the
+        // actual directory walk passes the cap.
+        bytes[eocd + 8..eocd + 10].copy_from_slice(&1u16.to_le_bytes());
+        bytes[eocd + 10..eocd + 12].copy_from_slice(&1u16.to_le_bytes());
         assert_eq!(declared_entry_count(&bytes), Some((MAX_ARCHIVE_ENTRIES + 1) as u64));
         assert!(matches!(read_epro2(&bytes), Err(Error::TooLarge(_))));
     }
