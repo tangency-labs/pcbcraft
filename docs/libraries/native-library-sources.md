@@ -1106,9 +1106,11 @@ unconnected** takes a pad only if its previous terminal still has a land.
 **Preview remap** shows the changes without editing. **Apply remap** uses one
 part-document history step. Apply or reset any unapplied fields before previewing
 or applying a remap. A focused metadata field whose value is already saved in the
-draft does not block either action. Use **Pin mapping** to build or repair an
-incomplete map. Publishing a reusable definition is separate from editing it;
-already placed parts do not change without a reviewed adoption.
+draft does not block either action. Apply or cancel a pending remap before saving
+a project-local part so uncommitted remap inputs are not discarded. Use
+**Pin mapping** to build or repair an incomplete map. Publishing a reusable
+definition is separate from editing it; already placed parts do not change
+without a reviewed adoption.
 
 In live MCP, run `app.part_pin_map` with `document`, `expected_revision`,
 `action: "preview"`, and `edit: {package, terminal, old_pad, new_pad, released}`
