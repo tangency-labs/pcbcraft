@@ -1009,6 +1009,21 @@ impl PcbApp {
     /// Live source management invokes the same host operations and confirmations as the ribbon.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn library_workspace_command(&mut self, ctx: &egui::Context, id: &str, params: &Value) -> Result<(), String> {
+        // Refreshing a named source reloads its folder from disk and touches no pane, so a script
+        // can pick up library files written on disk without opening a Library workspace.
+        if id == "app.library_source" && params.get("view").is_none_or(Value::is_null) {
+            let source = params["source"].as_str();
+            return match (params["action"].as_str(), source) {
+                (Some("refresh"), Some(source)) => {
+                    if ["path", "name", "library_id", "license"].iter().any(|field| params.get(*field).is_some()) {
+                        return Err("refresh takes only source; path, name, library_id and license apply to new, add and relocate".into());
+                    }
+                    self.library_source_action(ctx, Action::Refresh, Some(source.to_owned()), None)
+                }
+                (Some("refresh"), None) => Err("refresh without a view needs source, a registration ID from inspect_editor".into()),
+                _ => Err("view is required for this library source action; only refresh with source runs without a Library pane".into()),
+            };
+        }
         let view = ViewId(params["view"].as_u64().unwrap_or(self.views.active.id().0));
         let host = self.views.owner(view).ok_or("Unknown view ID")?;
         if self.views.view(view).is_none_or(|view| view.library.is_none()) {

@@ -2185,6 +2185,58 @@ fn library_source_path_creates_adds_and_relocates_without_a_picker() {
     assert!(matches!(app.dialog, Dialog::AddLibrary(None)));
 }
 
+/// `app.library_source` refresh with a `source` and no `view` reloads that folder from disk
+/// when no pane shows the Library workspace. Every other action still needs a view.
+#[test]
+fn library_source_refresh_runs_without_a_library_pane() {
+    use pcbcraft_engine::authoring::publishing;
+    use std::time::{Duration, Instant};
+    let ctx = egui::Context::default();
+    let mut app = PcbApp::default();
+    app.run("project.new", &json!({}));
+    app.place_library_workspace(&ctx, Placement::Here).unwrap();
+    let view = app.views.active.id().0;
+    let temp = tempfile::tempdir().unwrap();
+    let wait = |app: &mut PcbApp| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.library_sources.busy() && Instant::now() < deadline {
+            app.poll_library_sources(&ctx);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(!app.library_sources.busy(), "library worker did not finish");
+    };
+    let name = |app: &PcbApp, source: &str| {
+        let loaded = app.session.libraries().inspect();
+        loaded.as_array().unwrap().iter().find(|s| s["source"] == source).and_then(|s| s["name"].as_str().map(str::to_owned))
+    };
+    let shelf = temp.path().join("shelf");
+    pcbcraft_storage::library::publishing::create(&shelf, &publishing::new_library("shelf", "Shelf", "MIT OR Apache-2.0").unwrap()).unwrap();
+    let run = |app: &mut PcbApp, params: Value| app.run_window_command(&ctx, "app.library_source", &params);
+    run(&mut app, json!({"view":view,"action":"add","path":shelf.to_str().unwrap()})).unwrap();
+    wait(&mut app);
+    let source = app.library_sources.registered.iter().find(|r| r.path == shelf.to_str().unwrap()).unwrap().source.clone();
+    assert_eq!(name(&app, &source).as_deref(), Some("Shelf"));
+
+    // Leave the Library workspace, then change the library on disk as a script would.
+    app.run_window_command(&ctx, "view.set_workspace", &json!({"view":view,"workspace":"schematic"})).unwrap();
+    assert_eq!(app.workspace_key(), "schematic");
+    std::fs::write(shelf.join("library.json"), publishing::new_library("shelf", "Shelf on disk", "MIT OR Apache-2.0").unwrap()).unwrap();
+    run(&mut app, json!({"action":"refresh","source":source})).unwrap();
+    wait(&mut app);
+    assert_eq!(name(&app, &source).as_deref(), Some("Shelf on disk"));
+
+    for (params, reason) in [
+        (json!({"action":"refresh"}), "needs source"),
+        (json!({"action":"remove","source":source}), "view is required"),
+        (json!({"action":"refresh","source":source,"path":shelf.to_str().unwrap()}), "refresh takes only source"),
+        (json!({"action":"refresh","source":"no-such-source"}), "Unknown library source"),
+    ] {
+        let error = run(&mut app, params.clone()).unwrap_err();
+        assert!(error.contains(reason), "{params}: {error}");
+    }
+    assert_eq!(name(&app, &source).as_deref(), Some("Shelf on disk"));
+}
+
 #[test]
 #[allow(clippy::unwrap_used)]
 fn basic_components_starts_with_complete_chip_parts() {

@@ -979,9 +979,14 @@ mod live {
         WindowCommand {
             id: "app.library_source",
             title: "Manage Library Source",
-            summary: "Run Library workspace source management. New/add/relocate open native pickers unless path names the folder; export uses a native picker; Delete requires the same folder/count confirmation as the GUI. No project edits.",
+            summary: "Run Library workspace source management. New/add/relocate open native pickers unless path names the folder; export uses a native picker; Delete requires the same folder/count confirmation as the GUI. Refresh with an explicit source needs no Library pane: omit view to reload that source's files from disk. No project edits.",
             params: &[
-                VIEW,
+                Param {
+                    name: "view",
+                    summary: "A Library workspace view ID from inspect_editor; required except for refresh with source",
+                    required: false,
+                    kind: Kind::View,
+                },
                 Param {
                     name: "action",
                     summary: "Source operation",

@@ -42123,7 +42123,6 @@
           }
         },
         "required": [
-          "view",
           "action"
         ],
         "type": "object"

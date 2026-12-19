@@ -1141,6 +1141,12 @@ choices; `type` is 0 All, 1 Symbol, 2 Footprint, 3 Generic part, 4 Orderable par
 `app.library_source` uses the same source actions as the ribbon: `add`, `refresh`,
 `relocate`, `remove`, `delete`, `export`, and desktop `new` (a metadata form and folder picker). Add and relocate open a host picker only when `path` is absent (below); export always opens one, and Delete retains
 the ordinary confirmation. Source folder I/O never runs on the editor thread.
+Each action addresses a Library workspace `view`, except `refresh` with an
+explicit `source`: omit `view` and it reloads that registered folder from disk
+without a Library pane, so a script can pick up library files it wrote and then
+preview or apply the new footprint revisions. The command returns when the
+reload starts on a worker; poll `library.available_revisions` or
+`library.search` until the new revision appears before previewing it.
 
 On the desktop, `new`, `add` and `relocate` accept an absolute `path` instead of
 the picker, so an agent can finish the step without a person. `new` with `path`
