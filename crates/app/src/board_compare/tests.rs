@@ -182,6 +182,25 @@ fn a_tool_works_on_the_current_board() {
     assert_eq!(shown(&h), Shown::Earlier);
 }
 
+/// A place chosen in a report of the current board returns the canvas to that board, so the
+/// objects can be seen and are selected.
+#[test]
+fn a_reported_place_is_shown_on_the_current_board() {
+    let (mut h, _folder, copy) = board_and_copy();
+    open(&mut h, &copy).unwrap();
+    settle(&mut h);
+    h.state_mut().views.active.board.compare.shown = Shown::Earlier;
+    h.run();
+    let app = h.state_mut();
+    let target = app.views.active.board.target.unwrap();
+    let track = app.session.project().unwrap().board_view(target).unwrap().tracks()[0].clone();
+    app.focus_reported_items(track.start, target, &[track.id.to_string()]);
+    h.run();
+    let board = &h.state().views.active.board;
+    assert_eq!(board.compare.shown, Shown::Current);
+    assert!(board.tracks.selected.contains(&track.id));
+}
+
 /// The Modify tools and their keys act on the selection of the current board, so they wait
 /// while the canvas shows the earlier one.
 #[test]

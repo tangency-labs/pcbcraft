@@ -1,11 +1,13 @@
 //! Project-owned part groups: named sets of part instances addressed by UUID, with explicit
 //! membership stored by part-instance identity in the project's instance home.
 
+mod candidates;
 mod commands;
 #[cfg(test)]
 mod tests;
 
 use crate::Project;
+pub(crate) use candidates::{MAX_FIELD_NAME_CHARS, validate_field};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, sync::Arc};
 use uuid::Uuid;
@@ -22,6 +24,8 @@ pub const INSPECT: &str = "part_groups.inspect";
 pub const SET_GROUPS: &str = "part_instances.set_groups";
 /// Inspect the group memberships of one part instance, or of every grouped part instance.
 pub const INSPECT_GROUPS: &str = "part_instances.inspect_groups";
+/// List part instances whose named part field matches a value pattern, without editing anything.
+pub const FIND_GROUP_CANDIDATES: &str = "part_instances.find_group_candidates";
 /// Saved catalog version; later property vocabularies arrive under a new version.
 pub const FORMAT: &str = "pcbcraft-part-groups/1";
 /// A project holds at most this many part groups, the same bound as net classes.

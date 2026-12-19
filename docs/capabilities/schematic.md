@@ -56,6 +56,9 @@
 - Modify menu and canvas context menu Align and Distribute line up or space selected symbols on the grid in one undo step,
   moving ground stubs with their symbols, sliding T-junctions along rails and refusing connectivity
   changes unless MCP allows them. See [align and distribute symbols](../schematic/align-distribute.md).
+- **Find and Replace…** and `schematic.replace_text` change text in labels, notes, values and
+  fields on one sheet or all of them. The window first shows the changes and names nets the new
+  text joins or splits; the command does so with `dry_run: true`, and edits at once without it. See [find and replace text](../schematic/find-and-replace.md).
 - **Label Pins…** in the Modify menu and the symbol's context menu, and `schematic.label_pins`, add a
   short wire and a local, global or hierarchical label to many pins of one symbol in one undo step.
   Connected, no-connect and blocked pins are left alone and names that join nets are listed. See

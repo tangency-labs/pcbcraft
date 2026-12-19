@@ -8,7 +8,23 @@ const CAPTURE: &[(&str, usize, &[&str])] = &[
     ("Place", 3, &["Symbol", "Ground", "Text"]),
     ("Connect", 4, &["Wire", "No connect", "Bus", "Net label"]),
     ("Clipboard", 2, &["Copy", "Paste", "Cut", "Paste Options…", "Duplicate"]),
-    ("Modify", 4, &["Move", "Rotate", "Mirror X", "Mirror Y", "Delete", "Slice", "Heal", "Label Pins…", "Clean Up Wires…", "Auto-heal wires"]),
+    (
+        "Modify",
+        4,
+        &[
+            "Move",
+            "Rotate",
+            "Mirror X",
+            "Mirror Y",
+            "Delete",
+            "Slice",
+            "Heal",
+            "Label Pins…",
+            "Clean Up Wires…",
+            "Find and Replace…",
+            "Auto-heal wires",
+        ],
+    ),
     ("PCB", 1, &["Update PCB"]),
 ];
 

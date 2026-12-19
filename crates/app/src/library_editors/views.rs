@@ -233,6 +233,17 @@ impl PcbApp {
             }
         }
     }
+    /// Check the presentation of each live pane, not closed panes retained for property fields.
+    pub(crate) fn has_library_gesture(&self) -> bool {
+        self.views.hosts.values().flat_map(|host| host.layout.visible_views()).any(|view| {
+            let Some(doc) = self.views.view(view).and_then(|v| self.library_editors.documents.get(&v.definition?)) else { return false };
+            if doc.bound_view == Some(view) {
+                doc.tool.has_pending_input()
+            } else {
+                doc.presentations.get(&view).is_some_and(|state| state.tool.has_pending_input())
+            }
+        })
+    }
     /// Drop pointer previews across focus/layout transitions without discarding property fields.
     pub(crate) fn cancel_library_gestures(&mut self) {
         for doc in self.library_editors.documents.values_mut() {
