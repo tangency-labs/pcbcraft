@@ -1174,7 +1174,10 @@ impl Keymap {
             if suppress_altgr_key(*key, normalized, altgr, windows) {
                 continue;
             }
-            if command_only && (!(normalized.ctrl || normalized.command || normalized.mac_cmd) || (normalized.ctrl && normalized.alt)) {
+            if command_only
+                && (!(normalized.ctrl || normalized.command || normalized.mac_cmd)
+                    || (normalized.ctrl && normalized.alt && is_text_producing_key(*key)))
+            {
                 continue;
             }
             if self.matches_key_event_with(id, *key, normalized, mode, ignore, mac) {
@@ -2059,6 +2062,13 @@ fn suppress_altgr_key(key: egui::Key, raw: egui::Modifiers, altgr: bool, windows
     windows && altgr && Modifier::of(key).is_none() && !(key == egui::Key::Backspace && raw.alt)
 }
 
+/// Keys that can produce text (including AltGr characters on European layouts).
+/// Non-text keys such as function and navigation keys cannot produce AltGr text
+/// and remain available as `Ctrl+Alt` commands while typing.
+fn is_text_producing_key(key: egui::Key) -> bool {
+    matches!(key, egui::Key::Space | egui::Key::IntlBackslash) || (egui::Key::Colon..=egui::Key::Z).contains(&key)
+}
+
 /// Whether `AltRight` was already down before the frame's first event.
 fn altgr_at_start(input: &egui::InputState) -> bool {
     input
@@ -2795,6 +2805,56 @@ mod tests {
         .clear();
         use egui::Key::Q;
         assert_eq!(transitions, [(Q, true, false), (Q, false, false), (Q, true, false)]);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn native_repeats_dispatch_updated_logical_key_and_pair_release() {
+        use winit::event::ElementState::{Pressed, Released};
+        use winit::keyboard::{Key as WinitKey, KeyCode, PhysicalKey};
+        let ctx = egui::Context::default();
+        let mut state = keyboard_state(&ctx);
+        let physical = PhysicalKey::Code(KeyCode::Equal);
+        let equals = WinitKey::Character("=".into());
+        let plus = WinitKey::Character("+".into());
+        state.translate_keyboard_input_for_testing(physical, &equals, Some("="), Pressed);
+        state.translate_keyboard_input_for_testing(physical, &equals, Some("="), Pressed);
+        state.set_modifiers_for_testing(egui::Modifiers::SHIFT);
+        state.translate_keyboard_input_for_testing(physical, &plus, Some("+"), Pressed);
+        state.translate_keyboard_input_for_testing(physical, &plus, Some("+"), Pressed);
+        state.set_modifiers_for_testing(egui::Modifiers::NONE);
+        state.translate_keyboard_input_for_testing(physical, &equals, None, Released);
+        let mut transitions = Vec::new();
+        let mut drain = |state: &mut egui_winit::State| {
+            ctx.run_ui(state.egui_input_mut().take(), |ui| {
+                ui.input(|input| {
+                    for event in &input.events {
+                        if let egui::Event::Key { key, pressed, repeat, physical_key: Some(egui::Key::Equals), .. } = event {
+                            transitions.push((*key, *pressed, *repeat));
+                        }
+                    }
+                });
+            })
+            .textures_delta
+            .clear();
+        };
+        drain(&mut state);
+        assert!(ctx.input(|input| input.keys_down.is_empty()), "previous and updated keys must both be released");
+        state.translate_keyboard_input_for_testing(physical, &equals, Some("="), Pressed);
+        drain(&mut state);
+        use egui::Key::{Equals, Plus};
+        assert_eq!(
+            transitions,
+            [
+                (Equals, true, false),
+                (Equals, true, true),
+                (Equals, false, false),
+                (Plus, true, false),
+                (Plus, true, true),
+                (Plus, false, false),
+                (Equals, true, false),
+            ]
+        );
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -3645,9 +3705,25 @@ mod tests {
         // Command chords still work while typing; AltGr chords produce text and do not.
         let mut command = Keymap::default();
         assert!(typing(&command, CTRL_SHIFT, egui::Key::L, false, false));
-        assert_eq!(command.bind(ASSISTANT_NEW_CHAT, "Ctrl+Alt+J", false), Ok(()));
-        assert!(!typing(&command, egui::Modifiers::NONE, egui::Key::J, true, true), "AltGr+J types text");
-        assert!(!typing(&command, egui::Modifiers::CTRL | egui::Modifiers::ALT, egui::Key::J, true, false));
+        let ctrl_alt = egui::Modifiers::CTRL | egui::Modifiers::ALT | egui::Modifiers::COMMAND;
+        for key in [egui::Key::J, egui::Key::Space, egui::Key::IntlBackslash, egui::Key::Num2, egui::Key::Slash] {
+            let binding = key_name(key, ctrl_alt);
+            assert_eq!(command.bind(ASSISTANT_NEW_CHAT, &binding, false), Ok(()));
+            assert!(!typing(&command, egui::Modifiers::NONE, key, true, true), "AltGr+{binding} types text");
+            assert!(!typing(&command, ctrl_alt, key, true, false), "{binding} is ambiguous with AltGr text");
+            assert!(!typing(&command, ctrl_alt, key, false, false), "{binding} stays guarded while typing");
+        }
+        // Non-text keys cannot produce AltGr characters, so explicit Ctrl+Alt commands stay
+        // available while typing; the preceding Windows AltGr guard still blocks AltRight chords.
+        for (binding, key) in [("Ctrl+Alt+F9", egui::Key::F9), ("Ctrl+Alt+PageDown", egui::Key::PageDown)] {
+            assert_eq!(command.bind(ASSISTANT_NEW_CHAT, binding, false), Ok(()));
+            assert!(typing(&command, ctrl_alt, key, false, false), "{binding} works while typing on non-Windows");
+            assert!(typing(&command, ctrl_alt, key, true, false), "{binding} works while typing on Windows");
+            assert!(!typing(&command, egui::Modifiers::NONE, key, true, true), "AltGr guard still blocks {binding}");
+            assert!(!typing(&command, ctrl_alt, key, true, true), "AltGr guard still blocks {binding} with Ctrl+Alt");
+            assert!(!typing(&command, egui::Modifiers::NONE, key, false, false), "plain {key:?} stays with text");
+            assert!(!typing(&command, egui::Modifiers::ALT, key, false, false), "Alt+{key:?} stays with text");
+        }
     }
 
     #[test]

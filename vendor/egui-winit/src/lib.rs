@@ -1015,9 +1015,22 @@ impl State {
                 }
             }
 
-            let key = *self.dispatched_keys.entry(*winit_physical_key).or_insert(active_key);
+            // Repeats use the key reported for this event. If a Shift or layout change altered
+            // the logical key while held, release the previous key so egui does not leave it
+            // stuck in `keys_down`, and store the new key for release pairing.
+            if let Some(previous) = self.dispatched_keys.insert(*winit_physical_key, active_key)
+                && previous != active_key
+            {
+                self.egui_input.events.push(egui::Event::Key {
+                    key: previous,
+                    physical_key,
+                    pressed: false,
+                    repeat: false,
+                    modifiers: self.modifiers,
+                });
+            }
             self.egui_input.events.push(egui::Event::Key {
-                key,
+                key: active_key,
                 physical_key,
                 pressed,
                 repeat: false, // egui will fill this in for us!

@@ -21,9 +21,13 @@ Text widgets and Windows Shift+Delete retain native clipboard handling.
 Track named AltGraph (also physical Right Alt on Windows) until release or
 focus loss. Printable characters go to Text before clipboard and physical-key
 fallback, so e.g. Polish ź cannot trigger X. Track dispatched keys by physical
-identity until release or focus loss: a change in AltGraph state must neither
-strand a key nor turn a text-only press into a key release. Recheck against the app's
-`native_alt_graph_text_reaches_the_field_without_physical_shortcuts` test on updates.
+identity until release or focus loss: each press dispatches its own logical key,
+updates the stored key for release pairing, and releases any previous logical key
+for that physical key if Shift or a layout change altered it while held, while a
+change in AltGraph state neither strands a key nor turns a text-only press into a
+key release. Recheck against the app's
+`native_alt_graph_text_reaches_the_field_without_physical_shortcuts` and
+`native_repeats_dispatch_updated_logical_key_and_pair_release` tests on updates.
 
 ## What changed and why
 
