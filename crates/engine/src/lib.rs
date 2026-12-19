@@ -4699,6 +4699,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     library::sources::COMMANDS[22],
     library::sources::COMMANDS[23],
     library::sources::COMMANDS[24],
+    library::sources::COMMANDS[25],
     library::sources::lifecycle::COMMANDS[0],
     library::sources::lifecycle::COMMANDS[1],
     library::sources::lifecycle::COMMANDS[2],
@@ -8711,6 +8712,7 @@ impl Session {
             | library::sources::PREPARE_MODEL_IMPORT
             | library::sources::PREVIEW_PIN_REMAP
             | library::sources::PREVIEW_PIN_TABLE
+            | library::sources::GENERATE_SYMBOL_FROM_PIN_TABLE
             | library::sources::CHECK_LAND_PATTERN_DEVIATION
             | library::sources::GENERATE_LAND_PATTERN_FOOTPRINT
             | library::check::CHECK
