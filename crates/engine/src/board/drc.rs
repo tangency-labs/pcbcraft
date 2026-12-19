@@ -83,12 +83,18 @@ impl Default for Page {
 pub struct Cursor(Key);
 
 impl Cursor {
-    /// The root ordinal is only a lookup hint. Bind it to the full finding (including
-    /// the face and sorted items) without putting an unbounded item list on the wire.
-    fn bridge_tag(violation: &Violation) -> Vec<String> {
+    /// Bind a compact cursor to the full finding (including sorted items) without putting an
+    /// unbounded item list on the wire.
+    fn compact_tag(violation: &Violation) -> Vec<String> {
         let mut digest = Fingerprint::default();
         digest.add(violation);
         vec![digest.to_string()]
+    }
+
+    /// Whether `kind` stores a fixed-size digest tag in the cursor's `items` slot so large
+    /// component item lists never exceed [`MAX_CURSOR_LEN`].
+    fn is_compact_kind(kind: Kind) -> bool {
+        matches!(kind, Kind::SolderMaskBridge | Kind::JumperNets)
     }
 
     /// Read a cursor as [`Self`] serializes it; text longer than [`MAX_CURSOR_LEN`], invalid
@@ -372,7 +378,8 @@ pub struct Report {
     /// Present when the request named a `fingerprint`: true when this check's findings differ
     /// from that report's (after removing or refilling pours, say), so this page does not
     /// continue it and the caller should read again from the first page. Also true, even
-    /// without a requested fingerprint, when a compact bridge cursor cannot be recovered.
+    /// without a requested fingerprint, when a compact bridge or jumper cursor cannot be
+    /// recovered.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stale: Option<bool>,
     /// Read-only results from the same checked snapshot. Never included in native counts.
@@ -395,8 +402,8 @@ struct Findings {
     total: usize,
     /// Findings at or before the page's `after` cursor; zero in offset mode.
     before: usize,
-    /// Fail closed until replay verifies the compact bridge cursor's identity.
-    stale_bridge: bool,
+    /// Fail closed until replay verifies a compact cursor's identity.
+    stale_compact: bool,
     fingerprint: Fingerprint,
     page: Page,
 }
@@ -404,8 +411,8 @@ struct Findings {
 impl Findings {
     /// Collect findings for one page of the canonical order.
     fn new(page: Page) -> Self {
-        let stale_bridge = page.after.as_ref().is_some_and(|after| after.0.0 == Kind::SolderMaskBridge);
-        Self { page, stale_bridge, ..Self::default() }
+        let stale_compact = page.after.as_ref().is_some_and(|after| Cursor::is_compact_kind(after.0.0));
+        Self { page, stale_compact, ..Self::default() }
     }
 
     /// Retain bounded detail without losing totals; board-level outline findings are reported
@@ -420,8 +427,9 @@ impl Findings {
         self.push_ordered(violation, self.total);
     }
 
-    /// Bridges use the component's snapshot-local index so a compact cursor can recover the
-    /// item tie-breaker from that component before streaming the rest of the board.
+    /// Compact-cursor kinds (`SolderMaskBridge`, `JumperNets`) use a snapshot-local component
+    /// ordinal so a compact cursor can recover the item tie-breaker before streaming findings
+    /// of that kind.
     fn push_ordered(&mut self, violation: Violation, ordinal: usize) {
         let key = (violation.kind, violation.at.x_nm, violation.at.y_nm, violation.items.clone(), ordinal);
         self.fingerprint.add(&violation);
@@ -454,7 +462,7 @@ impl Findings {
         let end = offset.saturating_add(listed.len());
         let more = end < self.total;
         let next = listed.last().filter(|_| more).map(|(key, violation)| {
-            if key.0 == Kind::SolderMaskBridge { Cursor((key.0, key.1, key.2, Cursor::bridge_tag(violation), key.4)) } else { Cursor(key.clone()) }
+            if Cursor::is_compact_kind(key.0) { Cursor((key.0, key.1, key.2, Cursor::compact_tag(violation), key.4)) } else { Cursor(key.clone()) }
         });
         Report {
             rules: effective.values,
@@ -471,7 +479,7 @@ impl Findings {
             next_offset: more.then_some(end),
             next,
             fingerprint: self.fingerprint,
-            stale: if self.stale_bridge { Some(true) } else { requested.map(|requested| requested != self.fingerprint) },
+            stale: if self.stale_compact { Some(true) } else { requested.map(|requested| requested != self.fingerprint) },
             relations: RelationAdvisory::capture(view.project()),
         }
     }
@@ -1266,77 +1274,125 @@ impl BoardView<'_> {
         if !board.definitions.values().any(|definition| !definition.jumper_groups.is_empty()) {
             return;
         }
-        let mut placements = board
+        let placements: Vec<_> = board
             .footprints()
             .iter()
             .filter_map(|footprint| {
                 let definition = board.definition_for(footprint)?;
                 (!definition.jumper_groups.is_empty()).then_some((footprint, definition))
             })
-            .peekable();
-        if placements.peek().is_none() {
+            .collect();
+        if placements.is_empty() {
             return;
         }
         struct DefinitionJumpers<'a> {
             centers: BTreeMap<&'a str, Point>,
             components: Vec<super::pad_groups::JumperComponent<'a>>,
         }
-        let accepted = baseline.map(super::update::Baseline::terminal_net_index);
-        let mut by_definition = BTreeMap::<(&str, &str, u32), DefinitionJumpers<'_>>::new();
-        for (footprint, definition) in placements {
-            let key = (definition.library.as_str(), definition.id.as_str(), definition.revision);
-            let indexed = by_definition.entry(key).or_insert_with(|| {
-                #[cfg(test)]
-                JUMPER_PAD_INDEX_VISITS.with(|visits| visits.set(visits.get() + definition.pads.len()));
-                DefinitionJumpers {
-                    centers: definition.pads.iter().map(|pad| (pad.number.as_str(), pad.center)).collect(),
-                    components: super::pad_groups::jumper_components(&definition.jumper_groups),
-                }
-            });
+        fn index_definition(definition: &super::definition::FootprintDefinition) -> DefinitionJumpers<'_> {
+            #[cfg(test)]
+            JUMPER_PAD_INDEX_VISITS.with(|visits| visits.set(visits.get() + definition.pads.len()));
+            DefinitionJumpers {
+                centers: definition.pads.iter().map(|pad| (pad.number.as_str(), pad.center)).collect(),
+                components: super::pad_groups::jumper_components(&definition.jumper_groups),
+            }
+        }
+        struct PlacementJumpers<'a> {
+            owner: Option<u64>,
+            terminals: Option<BTreeMap<&'a str, &'a str>>,
+            live: Option<BTreeMap<String, crate::Terminal>>,
+            footprint_id: String,
+        }
+        fn placement_jumpers<'a>(project: &crate::Project, footprint: &'a super::Footprint, need_live: bool) -> PlacementJumpers<'a> {
             let owner = footprint.schematic_owner();
-            let terminals = owner.map(|_| footprint.terminals_by_pad());
-            let live = owner.filter(|_| accepted.is_none()).map(|owner| project.first_component_terminals(owner));
-            let footprint_id = format!("footprint-{}", footprint.id);
-            for component in &indexed.components {
-                let mut nets = BTreeMap::<usize, Vec<TerminalKey>>::new();
-                let mut anchor = None;
-                for &pad in &component.pads {
-                    let resolved = if let Some(net) = board.local_nets.pad_net(footprint.id, pad) {
-                        Some((net, None))
-                    } else if let (Some(owner), Some(terminals)) = (owner, &terminals)
-                        && let Some(&pin) = terminals.get(pad)
-                    {
-                        let net = if let Some(accepted) = &accepted {
-                            accepted.get(&(owner, pin)).copied()
-                        } else {
-                            live.as_ref().and_then(|live| live.get(pin)).copied().and_then(|terminal| graph?.net_index_for(terminal))
-                        };
-                        net.map(|net| (net, Some(TerminalKey { component: owner, terminal: pin.to_owned() })))
+            PlacementJumpers {
+                owner,
+                terminals: owner.map(|_| footprint.terminals_by_pad()),
+                live: owner.filter(|_| need_live).map(|owner| project.first_component_terminals(owner)),
+                footprint_id: format!("footprint-{}", footprint.id),
+            }
+        }
+        let accepted = baseline.map(super::update::Baseline::terminal_net_index);
+        let evaluate = |footprint: &super::Footprint,
+                        indexed: &DefinitionJumpers<'_>,
+                        component: &super::pad_groups::JumperComponent<'_>,
+                        placement: &PlacementJumpers<'_>| {
+            let mut nets = BTreeMap::<usize, Vec<TerminalKey>>::new();
+            let mut anchor = None;
+            for &pad in &component.pads {
+                let resolved = if let Some(net) = board.local_nets.pad_net(footprint.id, pad) {
+                    Some((net, None))
+                } else if let (Some(owner), Some(terminals)) = (placement.owner, &placement.terminals)
+                    && let Some(&pin) = terminals.get(pad)
+                {
+                    let net = if let Some(accepted) = &accepted {
+                        accepted.get(&(owner, pin)).copied()
                     } else {
-                        None
+                        placement.live.as_ref().and_then(|live| live.get(pin)).copied().and_then(|terminal| graph?.net_index_for(terminal))
                     };
-                    if let Some((net, terminal)) = resolved {
-                        let entry = nets.entry(net).or_default();
-                        if let Some(terminal) = terminal {
-                            entry.push(terminal);
-                        }
-                        if anchor.is_none()
-                            && let Some(&local) = indexed.centers.get(pad)
-                        {
-                            anchor = Some(footprint.point(local));
-                        }
+                    net.map(|net| (net, Some(TerminalKey { component: owner, terminal: pin.to_owned() })))
+                } else {
+                    None
+                };
+                if let Some((net, terminal)) = resolved {
+                    let entry = nets.entry(net).or_default();
+                    if let Some(terminal) = terminal {
+                        entry.push(terminal);
+                    }
+                    if anchor.is_none()
+                        && let Some(&local) = indexed.centers.get(pad)
+                    {
+                        anchor = Some(footprint.point(local));
                     }
                 }
-                let Some(at) = anchor.filter(|_| nets.len() > 1) else { continue };
-                let nets = short_nets(nets);
-                let names: Vec<_> = nets.iter().map(|net| format!("{} (net {})", net.name, net.net + 1)).collect();
-                let items: Vec<_> = component.pads.iter().map(|pad| format!("{footprint_id}:{pad}")).collect();
-                let message = match component.groups.as_slice() {
-                    [group] => format!("Internal jumper group {group} joins intended nets {}", names.join(", ")),
-                    groups => format!("Internal jumper groups {} join intended nets {}", groups.join(", "), names.join(", ")),
-                };
-                let message = format!("{message} on {}", items.join(", "));
-                found.push(Violation { kind: Kind::JumperNets, message, at, items, clearance: None, nets });
+            }
+            let at = anchor.filter(|_| nets.len() > 1)?;
+            let nets = short_nets(nets);
+            let names: Vec<_> = nets.iter().map(|net| format!("{} (net {})", net.name, net.net + 1)).collect();
+            let items: Vec<_> = component.pads.iter().map(|pad| format!("{}:{pad}", placement.footprint_id)).collect();
+            let message = match component.groups.as_slice() {
+                [group] => format!("Internal jumper group {group} joins intended nets {}", names.join(", ")),
+                groups => format!("Internal jumper groups {} join intended nets {}", groups.join(", "), names.join(", ")),
+            };
+            let message = format!("{message} on {}", items.join(", "));
+            Some(Violation { kind: Kind::JumperNets, message, at, items, clearance: None, nets })
+        };
+        let mut by_definition = BTreeMap::<(&str, &str, u32), DefinitionJumpers<'_>>::new();
+        // Recover a compact jumper cursor's full item tie-breaker before streaming any jumper
+        // findings so equal-anchor components compare against the real pad list.
+        if let Some(target_ordinal) = found.page.after.as_ref().filter(|after| after.0.0 == Kind::JumperNets).map(|after| after.0.4) {
+            let mut slot = 0usize;
+            for &(footprint, definition) in &placements {
+                let key = (definition.library.as_str(), definition.id.as_str(), definition.revision);
+                let indexed = by_definition.entry(key).or_insert_with(|| index_definition(definition));
+                let count = indexed.components.len();
+                if let Some(component) = target_ordinal.checked_sub(slot).and_then(|offset| indexed.components.get(offset)) {
+                    let placement = placement_jumpers(project, footprint, accepted.is_none());
+                    if let Some(violation) = evaluate(footprint, indexed, component, &placement)
+                        && let Some(after) = &mut found.page.after
+                        && after.0.1 == violation.at.x_nm
+                        && after.0.2 == violation.at.y_nm
+                        && after.0.3 == Cursor::compact_tag(&violation)
+                    {
+                        after.0.3 = violation.items;
+                        found.stale_compact = false;
+                    }
+                    break;
+                }
+                slot = slot.saturating_add(count);
+            }
+        }
+        let mut slot = 0usize;
+        for (footprint, definition) in placements {
+            let key = (definition.library.as_str(), definition.id.as_str(), definition.revision);
+            let indexed = by_definition.entry(key).or_insert_with(|| index_definition(definition));
+            let placement = placement_jumpers(project, footprint, accepted.is_none());
+            for component in &indexed.components {
+                let ordinal = slot;
+                slot = slot.saturating_add(1);
+                if let Some(violation) = evaluate(footprint, indexed, component, &placement) {
+                    found.push_ordered(violation, ordinal);
+                }
             }
         }
     }

@@ -496,3 +496,229 @@ fn jumper_definition_pads_are_indexed_once_per_definition() {
     assert_eq!(report.counts.get(&Kind::JumperNets), Some(&1));
     assert_eq!(JUMPER_PAD_INDEX_VISITS.with(|v| v.get()), 128);
 }
+
+/// A 1024-pad footprint joined by overlapping jumper groups keeps its complete pad list in the
+/// `jumper_nets` finding while emitting a compact `next` cursor well below `MAX_CURSOR_LEN` that
+/// resumes identically in sync and resumable DRC without skipping or duplicating findings.
+#[test]
+fn large_overlapping_jumper_component_paginates_within_cursor_limit() {
+    let pad_names: Vec<String> = (1..=1024).map(|i| i.to_string()).collect();
+    let pad_specs: Vec<(&str, i64, i64)> = pad_names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| (name.as_str(), i64::try_from(i % 32).unwrap() * 2_000_000, i64::try_from(i / 32).unwrap() * 2_000_000))
+        .collect();
+    let group_ranges = [(0, 128), (127, 255), (254, 382), (381, 509), (508, 636), (635, 763), (762, 890), (889, 1017), (1016, 1024)];
+    let group_names: Vec<String> = (0..group_ranges.len()).map(|i| format!("g{i}")).collect();
+    let group_slices: Vec<Vec<&str>> =
+        group_ranges.iter().map(|&(start, end)| pad_names[start..end].iter().map(String::as_str).collect()).collect();
+    let group_defs: Vec<(&str, &[&str])> = group_names.iter().zip(&group_slices).map(|(name, pads)| (name.as_str(), pads.as_slice())).collect();
+
+    let wide = footprint_def("jumper-fixture", "jumper-1024", &pad_specs, &group_defs);
+    let tail = two_pad_footprint("jumper-tail", 5_000_000, true);
+    let manifest = json!({
+        "format": crate::library::LIBRARY_FORMAT,
+        "id": "jumper-fixture",
+        "name": "Wire-jumper fixture",
+        "license": "MIT OR Apache-2.0"
+    });
+    let documents = json!({
+        "library.json": manifest.to_string(),
+        "footprints/jumper-1024.json": wide.to_string(),
+        "footprints/jumper-tail.json": tail.to_string()
+    });
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board": true})).unwrap();
+    s.apply("library.load_source", &json!({"source": "jumper-fixture", "documents": documents})).unwrap();
+    s.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers": 2, "expected_revision": s.revision()})).unwrap();
+
+    let unconnected_wide: Vec<&str> = pad_names[2..].iter().map(String::as_str).collect();
+    for (index, (def_id, place_x, unconnected)) in [("jumper-1024", 10_000_000_i64, unconnected_wide.as_slice()), ("jumper-tail", 100_000_000, &[])]
+        .into_iter()
+        .enumerate()
+    {
+        let sym_x = i64::try_from(index).unwrap() * 20_000_000;
+        s.apply(PLACE_RESISTOR, &json!({"x_nm": sym_x, "y_nm": 0, "expected_revision": s.revision()})).unwrap();
+        let symbol = &s.project().unwrap().symbols[index];
+        let (component, pins) = (symbol.component_id(), symbol.pins());
+        for (name, pin) in ["GND_A", "GND_B"].iter().zip(&pins) {
+            s.apply(
+                net_labels::ADD,
+                &json!({"name": name, "style": "global", "x_nm": pin.x_nm, "y_nm": pin.y_nm, "expected_revision": s.revision()}),
+            )
+            .unwrap();
+        }
+        let mut assign = json!({
+            "component": component,
+            "library": "jumper-fixture",
+            "definition": def_id,
+            "definition_revision": 1,
+            "mapping": {"1": "1", "2": "2"},
+            "expected_revision": s.revision()
+        });
+        if !unconnected.is_empty() {
+            assign["unconnected_pads"] = json!(unconnected);
+        }
+        s.apply(ASSIGN_FOOTPRINT, &assign).unwrap();
+        s.apply(
+            PLACE_ASSIGNED_FOOTPRINT,
+            &json!({"component": component, "x_nm": place_x, "y_nm": 10_000_000, "expected_revision": s.revision()}),
+        )
+        .unwrap();
+    }
+    s.apply(INITIALIZE_BASELINE, &json!({"expected_revision": s.revision()})).unwrap();
+
+    let full = s.execute(CHECK_DESIGN, &json!({})).unwrap()["design_check"].clone();
+    assert_eq!(full["counts"]["jumper_nets"], 2, "{full}");
+    let full_violations = full["violations"].as_array().unwrap();
+    let large_idx = full_violations.iter().position(|v| v["kind"] == "jumper_nets" && v["items"].as_array().unwrap().len() == 1024).unwrap();
+    assert!(large_idx + 1 < full_violations.len(), "1024-pad jumper finding must not be the last finding");
+    let fp1 = view(&s).footprints().next().unwrap().id;
+    let large_items = full_violations[large_idx]["items"].as_array().unwrap();
+    assert_eq!(large_items.len(), 1024);
+    assert!(large_items.contains(&json!(format!("{fp1}:1"))));
+    assert!(large_items.contains(&json!(format!("{fp1}:1024"))));
+
+    // Walk every page via `next` cursor in both sync and resumable DRC.
+    let fingerprint = full["fingerprint"].as_str().unwrap().to_owned();
+    let mut after: Option<String> = None;
+    let mut collected = Vec::new();
+    let mut saw_large_cursor = false;
+    loop {
+        let mut params = json!({"limit": 1, "fingerprint": fingerprint});
+        if let Some(cursor) = &after {
+            params["after"] = json!(cursor);
+        }
+        let page = s.execute(CHECK_DESIGN, &params).unwrap()["design_check"].clone();
+        let mut job = s.design_check_job(&params).unwrap();
+        assert!((0..2_000).any(|_| job.step(4096)), "resumable DRC page must finish");
+        assert_eq!(json!(job.take_report().unwrap()), page);
+
+        assert_eq!(page["stale"], json!(false), "{page}");
+        assert_eq!(page["offset"], json!(collected.len()), "{page}");
+        let items = page["violations"].as_array().unwrap();
+        assert_eq!(items.len(), 1, "{page}");
+        if collected.len() == large_idx {
+            let cursor = page["next"].as_str().expect("1024-pad finding must emit a continuation cursor");
+            assert!(cursor.len() <= MAX_CURSOR_LEN, "cursor len {} exceeds {MAX_CURSOR_LEN}", cursor.len());
+            assert!(cursor.len() <= 256, "compact jumper cursor unexpectedly large: {} bytes", cursor.len());
+            assert!(Cursor::parse(cursor).is_some(), "emitted jumper cursor must parse");
+            saw_large_cursor = true;
+        }
+        collected.push(items[0].clone());
+        match page["next"].as_str() {
+            Some(cursor) => {
+                assert!(cursor.len() <= MAX_CURSOR_LEN);
+                assert!(Cursor::parse(cursor).is_some());
+                after = Some(cursor.to_owned());
+            }
+            None => break,
+        }
+    }
+    assert!(saw_large_cursor);
+    assert_eq!(collected, *full_violations);
+
+    // Offset pagination remains available for early pages.
+    let by_offset = s.execute(CHECK_DESIGN, &json!({"offset": large_idx + 1, "limit": 1, "fingerprint": fingerprint})).unwrap();
+    assert_eq!(by_offset["design_check"]["violations"], json!([full_violations[large_idx + 1]]));
+    assert_eq!(by_offset["design_check"]["stale"], json!(false));
+}
+
+/// Compact jumper cursors recover the full pad list before streaming jumper findings (preserving
+/// tie-breaker order when equal-anchor findings are discovered in reverse canonical order) and
+/// fail closed with `stale: true` when the component ordinal shifts, coordinates are tampered,
+/// the ordinal is out of range, or no jumpered footprints remain.
+#[test]
+fn jumper_cursor_resumes_equal_anchor_order_and_marks_stale_on_shift() {
+    // Pad 1 at local (0, 0) stays at (10mm, 10mm) on both top and bottom placements.
+    let fp_def = footprint_def("jumper-fixture", "jumper-anchor", &[("1", 0, 0), ("2", 5_000_000, 0)], &[("j1", &["1", "2"])]);
+    let build = |clean_prefix_count: usize| -> Session {
+        let clean: Vec<[&str; 2]> = (0..clean_prefix_count).map(|_| ["GND_A", "GND_A"]).collect();
+        let mut s = fixture(&fp_def, &clean, true, false);
+        for index in 0..clean_prefix_count {
+            let fp_id = view(&s).footprints().nth(index).unwrap().id;
+            let x_nm = 50_000_000 + i64::try_from(index).unwrap() * 20_000_000;
+            s.apply(
+                SET_FOOTPRINT_TRANSFORM,
+                &json!({"footprint": fp_id, "x_nm": x_nm, "y_nm": 50_000_000, "rotation": 0, "side": "front", "expected_revision": s.revision()}),
+            )
+            .unwrap();
+        }
+        let mut project = s.project().unwrap().clone();
+        let board = Arc::make_mut(&mut project.board);
+        let template = board.footprints()[0].clone();
+        for (id, bottom, reference) in [(3_u64, false, "J3"), (10_u64, true, "J10")] {
+            let mut standalone = template.clone();
+            standalone.id = id;
+            standalone.component = 0;
+            standalone.board_reference = Some(reference.into());
+            standalone.mapping = Some(BTreeMap::new());
+            standalone.unconnected_pads = vec!["1".into(), "2".into()];
+            standalone.x_nm = 10_000_000;
+            standalone.y_nm = 10_000_000;
+            standalone.bottom = bottom;
+            board.append(standalone).unwrap();
+        }
+        let rows = vec![
+            Row::Net { id: 1, name: "LOCAL_A".into() },
+            Row::Net { id: 2, name: "LOCAL_B".into() },
+            Row::Pad { footprint: 3, pad: "1".into(), net: 1 },
+            Row::Pad { footprint: 3, pad: "2".into(), net: 2 },
+            Row::Pad { footprint: 10, pad: "1".into(), net: 1 },
+            Row::Pad { footprint: 10, pad: "2".into(), net: 2 },
+        ];
+        board.local_nets = Arc::new(LocalNets::from_rows(rows, board).unwrap());
+        s.open_snapshot(Arc::new(project));
+        s
+    };
+
+    let mut base = build(1);
+    let full = base.execute(CHECK_DESIGN, &json!({})).unwrap()["design_check"].clone();
+    let violations = full["violations"].as_array().unwrap();
+    let first_jumper_idx = violations.iter().position(|v| v["kind"] == "jumper_nets").unwrap();
+    let pair = &violations[first_jumper_idx..];
+    assert_eq!(pair.len(), 2, "{full}");
+    // Equal anchor `(10mm, 10mm)`: footprint-10 (discovered second) sorts before footprint-3.
+    assert_eq!(pair[0]["at"], pair[1]["at"]);
+    assert_eq!(pair[0]["items"], json!(["footprint-10:1", "footprint-10:2"]));
+    assert_eq!(pair[1]["items"], json!(["footprint-3:1", "footprint-3:2"]));
+
+    let first = base.execute(CHECK_DESIGN, &json!({"offset": first_jumper_idx, "limit": 1})).unwrap()["design_check"].clone();
+    assert_eq!(first["violations"], json!([pair[0]]));
+    let cursor = first["next"].as_str().expect("equal-anchor page must return next cursor").to_owned();
+    let next_params = json!({"after": cursor, "limit": 1, "fingerprint": full["fingerprint"]});
+
+    let second = base.execute(CHECK_DESIGN, &next_params).unwrap()["design_check"].clone();
+    assert_eq!(second["violations"], json!([pair[1]]));
+    assert_eq!(second["offset"], json!(first_jumper_idx + 1));
+    assert_eq!(second["stale"], json!(false));
+    assert!(second["next"].is_null());
+
+    let mut job = base.design_check_job(&next_params).unwrap();
+    assert!((0..1_000).any(|_| job.step(1)));
+    assert_eq!(json!(job.take_report().unwrap()), second);
+
+    // Shifting a non-conflicting jumpered footprint ahead changes the ordinal without changing
+    // the fingerprint; recovery must fail closed with `stale: true` even without `fingerprint`.
+    let mut shifted = build(2);
+    let shifted_report = shifted.execute(CHECK_DESIGN, &json!({"after": cursor, "limit": 1})).unwrap()["design_check"].clone();
+    assert_eq!(shifted_report["fingerprint"], full["fingerprint"]);
+    assert_eq!(shifted_report["stale"], json!(true));
+
+    // Tampered coordinates or out-of-range ordinal fail closed without panicking.
+    let parsed = Cursor::parse(&cursor).unwrap();
+    let mut bad_coord = parsed.clone();
+    bad_coord.0.1 = bad_coord.0.1.wrapping_add(1);
+    let bad_coord_report = base.execute(CHECK_DESIGN, &json!({"after": bad_coord, "limit": 1})).unwrap()["design_check"].clone();
+    assert_eq!(bad_coord_report["stale"], json!(true));
+
+    let mut huge_ord = parsed;
+    huge_ord.0.4 = usize::MAX;
+    let huge_ord_report = base.execute(CHECK_DESIGN, &json!({"after": huge_ord, "limit": 1})).unwrap()["design_check"].clone();
+    assert_eq!(huge_ord_report["stale"], json!(true));
+
+    // Removing all jumpered footprints also marks the compact jumper cursor stale.
+    let mut plain = fixture(&two_pad_footprint("plain-only", 5_000_000, false), &[["GND_A", "GND_B"]], true, false);
+    let plain_report = plain.execute(CHECK_DESIGN, &json!({"after": cursor, "limit": 1})).unwrap()["design_check"].clone();
+    assert_eq!(plain_report["stale"], json!(true));
+}
