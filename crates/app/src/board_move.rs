@@ -73,7 +73,11 @@ struct Draft {
 impl State {
     /// Pending cancellation also owns the current release, preventing a new single-item gesture.
     pub(super) fn active(&self) -> bool {
-        self.draft.is_some() || self.cancelled || self.pending_drag.is_some()
+        self.has_pending_edit() || self.cancelled
+    }
+    /// A cancelled pickup still owns a release, but has no preview left to protect.
+    pub(super) fn has_pending_edit(&self) -> bool {
+        self.draft.is_some() || self.pending_drag.is_some()
     }
     /// Discard preview geometry while preserving selection and the source project.
     pub(super) fn cancel(&mut self) {

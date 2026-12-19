@@ -1007,6 +1007,20 @@ impl Flow {
         }
     }
 
+    /// Stand in for the native chooser while retaining the real request and result slot.
+    #[cfg(test)]
+    pub(super) fn hold_setup_picker(&mut self, ctx: &egui::Context, project: &Project, save: bool) -> impl FnOnce() + use<> {
+        let saved = save.then(|| setup_file::Saved::capture(project, self.setup.clone(), &self.probes));
+        let picker = setup_file::Picker::new(ctx, saved);
+        let (sender, receiver) = mpsc::channel();
+        self.file = Some(receiver);
+        move || {
+            let outcome = if save { setup_file::Outcome::Exported } else { setup_file::Outcome::Cancelled };
+            assert!(sender.send(Ok(outcome)).is_ok());
+            drop(picker);
+        }
+    }
+
     fn setup_files(&mut self, ui: &mut Ui, project: &Project) {
         ui.horizontal_wrapped(|ui| {
             let ready = self.file.is_none();

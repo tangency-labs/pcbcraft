@@ -174,6 +174,8 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::ComponentTable(_) => ("component_table", Some("Component fields"), fixed(dialog_target!("component_table", "close"))),
         Dialog::Variants(_) => ("variants", Some("Assembly variants"), fixed(dialog_target!("variants", "close"))),
         Dialog::Bom(_) => ("bom", Some("Bill of materials"), fixed(dialog_target!("bom", "close"))),
+        Dialog::Statistics(_) => ("statistics", Some("Board statistics"), fixed(dialog_target!("statistics", "close"))),
+        Dialog::FabricationCheck(_) => ("fabrication_check", Some("Fabrication check"), fixed(dialog_target!("fabrication_check", "close"))),
         Dialog::AddLibrary(_) => (ADD_LIBRARY, None, None),
         Dialog::ViaZoneNet(_) => (VIA_ZONE_NET, None, None),
         Dialog::CommandSearch(_) => (COMMAND_SEARCH, Some("Search commands"), None),
@@ -227,6 +229,7 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::ArrangeCircle(edit) => ("arrange_circle", Some("Arrange on Circle"), owned(edit.dismiss_target())),
         Dialog::SelectMatching(edit) => ("select_matching", Some("Select Matching"), owned(edit.dismiss_target())),
         Dialog::ArtworkImport(edit) => ("artwork_import", Some("Import Artwork"), owned(edit.dismiss_target())),
+        Dialog::CopyLayout(edit) => ("copy_layout", Some("Copy Layout to Matching Blocks"), owned(edit.dismiss_target())),
         Dialog::BoardSetup(_) => ("board_setup", Some("Board setup"), fixed(dialog_target!("board_setup", "cancel"))),
         Dialog::SchematicPdf(_) => ("schematic_pdf", Some("Export Schematic PDF"), fixed(dialog_target!("schematic_pdf", "cancel"))),
         Dialog::OutputSetup(draft) => ("output_setup", Some("Output Setup"), owned(draft.dismiss_target())),
@@ -235,6 +238,7 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::Rules(_) => ("rules", Some("Rules"), fixed(dialog_target!("rules", "cancel"))),
         Dialog::Pairs(_) => ("differential_pairs", Some("Differential pairs"), fixed(dialog_target!("differential_pairs", "cancel"))),
         Dialog::EditFields(_) => ("symbol_properties", None, fixed("edit_fields:cancel")),
+        Dialog::LocalFootprint(_) => ("local_footprint", Some("Review loose ends"), fixed(dialog_target!("local_footprint", "cancel"))),
         Dialog::LibraryClose(id) => (
             "library_close",
             Some(if id.is_some() { "Close library item?" } else { "Unsaved library items" }),
@@ -401,6 +405,8 @@ mod tests {
             | Dialog::ComponentTable(_)
             | Dialog::Variants(_)
             | Dialog::Bom(_)
+            | Dialog::Statistics(_)
+            | Dialog::FabricationCheck(_)
             | Dialog::NoConnects(_)
             | Dialog::Sheet(_)
             | Dialog::Text(_)
@@ -436,6 +442,7 @@ mod tests {
             | Dialog::SelectMatching(_)
             | Dialog::Code(_)
             | Dialog::ArtworkImport(_)
+            | Dialog::CopyLayout(_)
             | Dialog::ArrangeCircle(_)
             | Dialog::OutputSetup(_)
             | Dialog::SchematicPdf(_)
@@ -443,6 +450,7 @@ mod tests {
             | Dialog::EditFields(_)
             | Dialog::LibraryArray(_)
             | Dialog::LibraryCourtyard(_)
+            | Dialog::LocalFootprint(_)
             | Dialog::LibraryPinRemap(_)
             | Dialog::LibraryPinTable(_)
             | Dialog::LibraryPinList(_)
