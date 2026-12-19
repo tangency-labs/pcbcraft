@@ -10,7 +10,6 @@ from zipfile import ZipFile
 import visual_silkscreen
 
 root = Path(__file__).resolve().parent
-project_root = root.parents[2]
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--exchange-parts", nargs=3, type=Path, metavar=("PROJECT", "STEP", "META"))
 parser.add_argument("--stem", default="sensor-node-visual", help="New output basename")
@@ -21,7 +20,7 @@ if not 0 < args.header_exposed_mm <= 50:
 if Path(args.stem).name != args.stem or args.stem in ("", ".", ".."):
     parser.error("use a basename for --stem")
 header_exposed_nm = round(args.header_exposed_mm * 1_000_000)
-archive = args.exchange_parts[0] if args.exchange_parts else project_root / "examples/sensor-node.pc"
+archive = args.exchange_parts[0] if args.exchange_parts else root / "sensor-node.pc"
 request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
            "params": {"name": "inspect_project", "arguments": {}}}
 cli_dir = Path(os.environ["PCBCRAFT_PREVIEW_BIN_DIR"])

@@ -7,8 +7,8 @@ import shutil
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
-PIN = "6ebf930e57638b7fc6b53d6da2dc590fc2ed7a80"
-PREVIEW = "90aadac1a075b174cb2039db64464f49f268ba8a"
+PIN = "58a50ee4a26e9792dfcb1810ebbee3724d8daba1"
+PREVIEW = "cdfa21aa91123050ac7c10c681177e59360653d0"
 
 
 def prepare(source, output):

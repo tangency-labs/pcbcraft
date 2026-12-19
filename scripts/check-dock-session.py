@@ -1,14 +1,38 @@
 """Exercise a disposable Sensor node through the native preview's private test endpoints."""
 
 
-def check(control):
+def check(control, proof):
     """Switch tool sets, move a footprint, undock and redock, then undo in the same session."""
     electronics, = [v["id"] for v in control.command("tab.view.list")["views"] if v["kind"] == "electronics"]
     control.command("tab.view.activate", {"id": electronics})
-    for button, workspace in (("schematic", "schematic"), ("pcb", "board")):
+    schematic = {"wire", "label", "text", "mirror"}
+    layout = {"flip", "route", "via", "drag", "measure", "connected", "dimension", "driving-dimension"}
+    for button, workspace, tools, hidden, theme in (
+        ("schematic", "schematic", schematic, layout, "light"),
+        ("pcb", "board", layout, schematic, "dark"),
+    ):
+        control.host("ui.prefs", {"theme": theme})
         control.click("electronics:" + button)
         control.wait(lambda: control.guest("editor.inspect")["workspace"] == workspace, workspace)
 
+        def ribbon_ready():
+            handles = control.host("ui.handles", {"prefix": "electronics:"})
+            rows = handles["handles"] if isinstance(handles, dict) else handles
+            visible = {row["name"].removeprefix("electronics:") for row in rows}
+            return (tools | {"move", "rotate", "undock"}) <= visible and hidden.isdisjoint(visible)
+
+        control.wait(ribbon_ready, f"{workspace} ribbon")
+        control.host("ui.screenshot", {"path": str(proof / f"ribbon-{workspace}.png")})
+
+        section = "ribbon:section:electronics-" + ("connect" if workspace == "schematic" else "route")
+        control.click(section)
+        control.host("ui.screenshot", {"path": str(proof / f"menu-{workspace}.png")})
+        control.click(section)
+
+    control.host("ui.prefs", {"ribbon_labels": False})
+    control.wait(ribbon_ready, "compact ribbon")
+    control.host("ui.screenshot", {"path": str(proof / "ribbon-compact.png")})
+    control.host("ui.prefs", {"ribbon_labels": True})
     connection = control.guest_file.read_bytes()
     before = control.guest("project.inspect")
     board = before["project"]["board"]

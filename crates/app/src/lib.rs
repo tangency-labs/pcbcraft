@@ -892,7 +892,7 @@ impl PcbApp {
     pub fn embedded_example(ctx: &egui::Context) -> Result<Self, String> {
         pcbcraft_chrome::install(ctx);
         let mut app = Self { embedded_example: true, home: true, ..Self::default() };
-        let example = example_projects::find("sensor-node").ok_or("The Sensor node example is missing")?;
+        let example = &example_projects::DOCK_SAMPLE;
         app.files.open_example(example, app.session.revision(), ctx)?;
         Ok(app)
     }

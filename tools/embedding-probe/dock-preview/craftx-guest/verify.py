@@ -204,7 +204,9 @@ def check(relay):
         key: [name for name in names if name.startswith("Silkscreen reference ")]
         for key, names in json.loads(first_parts[bridge.META])["footprint_bodies"].items()
     }
-    assert len(footprint_ink) == 15 and all(footprint_ink.values())
+    placements = json.loads(first_parts[bridge.BOARD])["placements"]
+    assert footprint_ink and set(footprint_ink) == {part["id"] for part in placements}
+    assert all(footprint_ink.values())
     colors = control.command("appearance.list")["bodies"]
     assert original[assembly.SILK_BODY]["visible"] and colors[assembly.SILK_BODY]["color"] == assembly.SILK_COLOR
     r5, = [row["id"] for row in json.loads(first_parts[bridge.BOARD])["placements"] if row["reference"] == "R5"]
@@ -212,7 +214,7 @@ def check(relay):
     dimensions = bool(os.environ.get("SOLIDCRAFT_PCBCRAFT_DIMENSIONS"))
     if os.environ.get("PCBCRAFT_DOCK_PREVIEW"):
         probe = load("dock_check", checkout / "scripts" / "check-dock-session.py")
-        probe.check(control)
+        probe.check(control, proof)
         time.sleep(.75)  # Allow the redocked canvas to settle before projecting picks.
     dimension_samples = check_dimension_ribbon(relay) if dimensions else []
     verify = load("fast_update", root / "check-fast-update.py")

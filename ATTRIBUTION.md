@@ -2326,7 +2326,7 @@ was used; no upstream embedding crate enters the normal app dependency graph.
 
 The isolated guest built by `scripts/dock-guest.py` links the desktop
 `crates/craft-dock` from the local SolidCraft test checkout based on
-`tangency-labs/solidcraft` revision `6ebf930e57638b7fc6b53d6da2dc590fc2ed7a80`
+`tangency-labs/solidcraft` revision `58a50ee4a26e9792dfcb1810ebbee3724d8daba1`
 (MIT OR Apache-2.0, SolidCraft contributors). Its license texts remain in
 that checkout. The preview host adds a panel focus helper for the native
 ribbon. The normal PCBcraft workspace does not depend on this crate.

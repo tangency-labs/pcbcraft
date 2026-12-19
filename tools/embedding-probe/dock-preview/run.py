@@ -20,7 +20,7 @@ TOOLS = HERE / "craftx-guest"
 
 def prepare(folder, env):
     """Build the sample assembly through the same bridge the relay uses for updates."""
-    source = ROOT / "examples/sensor-node.pc"
+    source = HERE / "sensor-node.pc"
     exact = folder / "exact-input.pc"
     shutil.copyfile(source, exact)
     exchange = folder / "board.craftx"

@@ -109,8 +109,8 @@ both-theme captures and the ordinary-editor replay with its baseline mapping.
 
 The [SolidCraft preview](https://github.com/travle1/solidcraft/tree/travle1/pcbcraft-dock-preview)
 adds Electronics alongside Model and keeps Simulation available for FieldCraft.
-Use host commit `90aadac1a075b174cb2039db64464f49f268ba8a`. It builds on
-the desktop `craft-dock` runner at `6ebf930e57638b7fc6b53d6da2dc590fc2ed7a80`.
+Use host commit `cdfa21aa91123050ac7c10c681177e59360653d0`. It builds on
+the desktop `craft-dock` runner at `58a50ee4a26e9792dfcb1810ebbee3724d8daba1`.
 PCBcraft runs in a separate process and owns the editing session. Its isolated
 guest build also produces the visual exporter used by the CraftX relay.
 
@@ -130,11 +130,18 @@ python3 -B tools/embedding-probe/dock-preview/run.py "$CARGO_TARGET_DIR/ci" --ch
 python3 -B tools/embedding-probe/dock-preview/run.py "$CARGO_TARGET_DIR/ci"
 ```
 
-The check drives a visible window and exits. The last command opens a fresh
+The check drives a visible window, captures both Electronics tabs and exits.
+It checks that board tools disappear when Schematic is selected and that
+switching back restores the layout tools. The last command opens a fresh
 Sensor node sample with Model and Electronics side by side. Move a header or
 edit a track in PCB Layout and watch the model after committing the edit.
-Use **Undock PCBcraft** and **Dock PCBcraft** in the SolidCraft ribbon to
-move the same editor between windows. Closing the host ends the demo. Each
+The SolidCraft tab strip switches between **PCB Layout** and **Schematic**.
+Layout groups placement and routing tools alongside reference and driving
+dimensions. **Measure** checks a distance without creating a dimension.
+Schematic groups wiring and labels alongside symbol editing. Click a group
+caption to open its menu. Use **Undock PCBcraft** and **Dock PCBcraft** at
+the right end of the tab strip to move the same editor between windows.
+Closing the host ends the demo. Each
 run prints the directory containing its disposable project files and log.
 
 The host selects board or schematic tools and sends dimension commands to the
@@ -142,3 +149,9 @@ guest. The separate CraftX relay updates the mechanical preview from PCBcraft
 snapshots. Component shapes are illustrative. Reverse mechanical edits, host
 document saving, shared custom keymaps, imported themes and web docking are
 outside this experiment.
+
+The preview pins the original 15-part Sensor node from PCBcraft commit
+`d5b3a940e8` in `tools/embedding-probe/dock-preview/sensor-node.pc`.
+The placement test reads back the two pins of J1, and the track test edits
+a specific 33.5 mm rail. The newer USB-C project on Home has different
+connectors and routing, so the guest and relay both use the pinned copy.
