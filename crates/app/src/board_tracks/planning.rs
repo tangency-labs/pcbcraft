@@ -1477,7 +1477,7 @@ mod tests {
         let repl = Replacement { track: Uuid::from_u128(42), points: vec![Point { x_nm: 0, y_nm: 5_000_000 }, Point { x_nm: 8_000_000, y_nm: 5_000_000 }] };
         let via_move = ViaMove { via: Uuid::from_u128(99), at: Point { x_nm: 3_000_000, y_nm: 4_000_000 } };
         draft.replacements = vec![repl.clone()];
-        draft.via_moves = vec![via_move.clone()];
+        draft.via_moves = vec![via_move];
 
         let mut state = State { draft: Some(draft), mode: Mode::Shove, merge_same_net: true, ..Default::default() };
         let sizes = (250_000, 600_000, 300_000);
@@ -1492,16 +1492,16 @@ mod tests {
         let active = state.draft.as_ref().unwrap();
         assert_eq!(active.mode, Mode::Walkaround);
         assert_eq!(active.points, pts);
-        assert_eq!(active.replacements, [repl.clone()]);
-        assert_eq!(active.via_moves, [via_move.clone()]);
+        assert_eq!(active.replacements.as_slice(), std::slice::from_ref(&repl));
+        assert_eq!(active.via_moves, [via_move]);
 
         // Planning in Walkaround forwards the kept displacements in the Request.
         state.planning.request(active, view.board.target.unwrap(), goal, Bend::default(), sizes, None);
         let req = &state.planning.wanted.as_ref().unwrap().key.request;
         assert_eq!(req.mode, Mode::Walkaround);
         assert_eq!(req.fixed.len(), 3);
-        assert_eq!(req.replacements, [repl.clone()]);
-        assert_eq!(req.via_moves, [via_move.clone()]);
+        assert_eq!(req.replacements.as_slice(), std::slice::from_ref(&repl));
+        assert_eq!(req.via_moves, [via_move]);
 
         // A latched committing action refuses mode switches until completed or canceled.
         state.planning.wanted.as_mut().unwrap().action = Some(Action::Vertex { finish: true });
