@@ -519,11 +519,15 @@ fn check_pair_reply_size(reply: &Value) -> Result<(), Failure> {
     })
 }
 
+fn is_netlist_comparison(body: &Value) -> bool {
+    body["method"] == "engine.execute" && body["params"]["command"] == pcbcraft_engine::netlist::COMPARE_NETLIST
+}
+
 /// Whether the editor runs this request on a background worker instead of answering it in the
 /// frame that receives it. Such a job publishes only through its commit grant or is read-only, so
 /// an expired one has changed nothing.
 fn is_deferred_job(body: &Value) -> bool {
-    CheckKind::from_request(body).is_some() || is_copper_job(body) || is_package_completion(body) || is_pair_job(body)
+    CheckKind::from_request(body).is_some() || is_copper_job(body) || is_package_completion(body) || is_pair_job(body) || is_netlist_comparison(body)
 }
 
 impl std::fmt::Debug for LiveControl {
@@ -956,6 +960,46 @@ impl std::fmt::Debug for RemotePackageCompletion {
 }
 
 impl RemotePackageCompletion {
+    fn busy(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    fn reply_limit(&self) -> usize {
+        #[cfg(test)]
+        if let Some(limit) = self.reply_limit {
+            return limit;
+        }
+        pcbcraft_mcp::live::MAX_REPLY_BYTES
+    }
+}
+
+type NetlistComparisonOutcome = Result<Option<Value>, Failure>;
+
+struct PendingNetlistComparison {
+    source: pcbcraft_engine::netlist::NetlistComparisonSource,
+    _cancel: CancelOnDrop,
+    result: Receiver<NetlistComparisonOutcome>,
+    request: Request,
+    chat: bool,
+    port: u16,
+}
+
+/// One deferred read-only netlist comparison running off the editor thread so multi-input and
+/// full-tree comparisons do not stall the UI frame.
+#[derive(Default)]
+pub(super) struct RemoteNetlistComparison {
+    pending: Option<PendingNetlistComparison>,
+    #[cfg(test)]
+    reply_limit: Option<usize>,
+}
+
+impl std::fmt::Debug for RemoteNetlistComparison {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteNetlistComparison").field("busy", &self.pending.is_some()).finish()
+    }
+}
+
+impl RemoteNetlistComparison {
     fn busy(&self) -> bool {
         self.pending.is_some()
     }
@@ -1689,6 +1733,121 @@ impl PcbApp {
         request.answer(result);
     }
 
+    /// Recognize read-only netlist comparisons so parsing, export and full-tree assembly run off
+    /// the editor thread.
+    pub(super) fn defer_netlist_comparison(&self, body: &Value) -> bool {
+        is_netlist_comparison(body)
+    }
+
+    /// Validate policy, version, scope and parameter shape on the editor thread, move parameter
+    /// payloads out in O(1), and run parsing, export, comparison and reply-size capping on a
+    /// background worker without mutating session state.
+    pub(super) fn start_remote_netlist_comparison(&mut self, ctx: &egui::Context, mut request: Request, chat: bool) {
+        if request.expired() {
+            request.answer(Err(Failure::new(ErrorCode::Cancelled, "Netlist comparison request expired or disconnected")));
+            return;
+        }
+        if self.remote_netlist_comparison.busy() {
+            request.answer(Err(Failure::new(ErrorCode::Busy, "A netlist comparison is already running; retry after it completes")));
+            return;
+        }
+        if let Some(failure) = (LiveEditor { app: self, ctx }).refusal_failure(pcbcraft_engine::netlist::COMPARE_NETLIST) {
+            request.answer(Err(failure));
+            return;
+        }
+        if let Err(failure) = check_deferred_version(pcbcraft_engine::netlist::COMPARE_NETLIST, &request.body()["params"]) {
+            request.answer(Err(failure));
+            return;
+        }
+        let params = request.take_command_params();
+        match self.session.prepare_netlist_comparison_owned(params) {
+            Ok(job) => {
+                let source = job.source().clone();
+                let reply_limit = self.remote_netlist_comparison.reply_limit();
+                let cancel = Arc::new(AtomicBool::new(false));
+                let worker_cancel = Arc::clone(&cancel);
+                let worker_ctx = ctx.clone();
+                let (tx, result) = mpsc::sync_channel(1);
+                match thread::Builder::new().name("pcbcraft-netlist-cmp".to_owned()).spawn(move || {
+                    let outcome = match job.run_cancellable(&worker_cancel) {
+                        Ok(Some(value)) => {
+                            if worker_cancel.load(Ordering::Relaxed) {
+                                Ok(None)
+                            } else {
+                                pcbcraft_mcp::live::comparison_netlist_reply_with_limit(value, reply_limit).map(Some)
+                            }
+                        }
+                        Ok(None) => Ok(None),
+                        Err(error) => Err(Failure::from(error)),
+                    };
+                    let _ = tx.try_send(outcome);
+                    worker_ctx.request_repaint();
+                }) {
+                    Ok(_) => {
+                        let port = self.live_control.as_ref().map_or(0, LiveControl::port);
+                        self.remote_netlist_comparison.pending =
+                            Some(PendingNetlistComparison { source, _cancel: CancelOnDrop(cancel), result, request, chat, port });
+                        ctx.request_repaint();
+                    }
+                    Err(error) => {
+                        request.answer(Err(Failure::new(ErrorCode::Unavailable, format!("Could not start netlist comparison worker: {error}"))));
+                    }
+                }
+            }
+            Err(error) => request.answer(Err(error.into())),
+        }
+    }
+
+    /// Recheck endpoint, turn, modal and snapshot currency before delivering a deferred netlist
+    /// comparison reply. Canceled, stale or refused runs leave the project and history untouched.
+    pub(super) fn poll_remote_netlist_comparison(&mut self, ctx: &egui::Context) {
+        let Some((valid, current)) = self.remote_netlist_comparison.pending.as_ref().map(|pending| {
+            let valid = !pending.request.expired()
+                && if pending.chat {
+                    self.assistant.turn_open() && self.assistant.generation() == Some(pending.request.generation())
+                } else {
+                    self.live_control.as_ref().is_some_and(|live| live.port() == pending.port && live.current() == pending.request.generation())
+                };
+            (valid, pending.source.is_current(&self.session))
+        }) else {
+            return;
+        };
+        if !valid || !current {
+            if let Some(pending) = self.remote_netlist_comparison.pending.take() {
+                let PendingNetlistComparison { request, .. } = pending;
+                request.answer(Err(obsolete(valid, "Netlist comparison canceled, disconnected or stale", self.session.revision())));
+            }
+            return;
+        }
+        let outcome = match self.remote_netlist_comparison.pending.as_ref().map(|pending| pending.result.try_recv()) {
+            Some(Ok(outcome)) => Ok(outcome),
+            Some(Err(mpsc::TryRecvError::Empty)) => {
+                ctx.request_repaint_after(Duration::from_millis(8));
+                return;
+            }
+            Some(Err(mpsc::TryRecvError::Disconnected)) => {
+                Err(Failure::new(ErrorCode::Unavailable, "Netlist comparison worker stopped before completing"))
+            }
+            None => return,
+        };
+        let Some(PendingNetlistComparison { source, request, .. }) = self.remote_netlist_comparison.pending.take() else {
+            return;
+        };
+        let revision = self.session.revision();
+        let refusal = (LiveEditor { app: self, ctx }).refusal_failure(pcbcraft_engine::netlist::COMPARE_NETLIST);
+        let result = if request.expired() {
+            Err(Failure::new(ErrorCode::Cancelled, "Netlist comparison canceled, disconnected or stale"))
+        } else if !source.is_current(&self.session) {
+            Err(Failure::new(ErrorCode::StaleRevision, "Netlist comparison canceled, disconnected or stale")
+                .with_details(serde_json::Map::from_iter([("current_revision".into(), revision.into())])))
+        } else if let Some(failure) = refusal {
+            Err(failure)
+        } else {
+            outcome.and_then(|worker_result| worker_result?.ok_or_else(|| Failure::new(ErrorCode::Cancelled, "Netlist comparison canceled")))
+        };
+        request.answer(result);
+    }
+
     /// Serve the in-app chat's endpoint on the editor thread while a message is being answered:
     /// run the tool calls the person answered, then gate the next request. Reading and allowed commands run through the same
     /// dispatcher as live MCP, with its refusals; the rest wait in the chat for Allow or Deny.
@@ -1766,6 +1925,10 @@ impl PcbApp {
         }
         if self.defer_package_completion(request.body()) {
             self.start_remote_package_completion(ctx, request, true);
+            return;
+        }
+        if self.defer_netlist_comparison(request.body()) {
+            self.start_remote_netlist_comparison(ctx, request, true);
             return;
         }
         let revision = self.session.revision();
@@ -4624,6 +4787,196 @@ mod package_completion_tests {
         assert_eq!(answer["result"]["changes"].as_array().unwrap().len(), 1);
         assert_eq!(answer["result"]["revision"], redo_revision + 1);
         assert_eq!(app.session.revision(), redo_revision + 1);
+    }
+}
+
+#[cfg(test)]
+mod netlist_comparison_tests {
+    use super::*;
+    use pcbcraft_engine::{
+        PLACE_RESISTOR,
+        netlist::{COMPARE_NETLIST, EXPORT_NETLIST, compare::MAX_INPUTS},
+    };
+
+    fn fixture() -> (PcbApp, egui::Context) {
+        let ctx = egui::Context::default();
+        let mut app = PcbApp::default();
+        app.session.apply("project.new", &json!({"name":"Live Compare"})).unwrap();
+        for x in [0, 25_400_000] {
+            let rev = app.session.revision();
+            app.session.apply(PLACE_RESISTOR, &json!({"x_nm":x,"y_nm":0,"expected_revision":rev})).unwrap();
+        }
+        app.live_control = Some(LiveControl::start(&ctx).unwrap());
+        (app, ctx)
+    }
+
+    fn request(app: &PcbApp, body: Value) -> (Request, Receiver<Value>, Arc<RequestAuthority>) {
+        let (reply, receive) = mpsc::sync_channel(1);
+        let authority = Arc::new(RequestAuthority::default());
+        (
+            Request {
+                body,
+                deadline: Instant::now() + Duration::from_secs(10),
+                reply,
+                generation: app.live_control.as_ref().unwrap().current(),
+                authority: authority.clone(),
+                timing: None,
+                warnings: Vec::new(),
+            },
+            receive,
+            authority,
+        )
+    }
+
+    fn poll_until_reply(app: &mut PcbApp, ctx: &egui::Context, reply: &Receiver<Value>) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            app.poll_remote_netlist_comparison(ctx);
+            if let Ok(value) = reply.try_recv() {
+                return value;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for deferred netlist comparison");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Live `project.compare_netlist` runs off the editor thread for both `inputs`+`full` and
+    /// `netlist`, preserves revision/snapshot/Undo history, honours stale/cancel/modal/busy/size
+    /// guards, and supports file-only `inputs` with no open project.
+    #[test]
+    fn deferred_netlist_comparison_runs_off_editor_thread_and_honours_cancel_stale_modal_and_limits() {
+        let (mut app, ctx) = fixture();
+        let before_rename = pcbcraft_engine::persistence::encode_documents(app.session.snapshot().unwrap()).unwrap();
+        app.session.apply("project.rename", &json!({"name":"Undo Guard"})).unwrap();
+        let before = app.session.snapshot().unwrap();
+        let before_bytes = pcbcraft_engine::persistence::encode_documents(before.clone()).unwrap();
+        let revision = app.session.revision();
+        let exported = app.session.execute(EXPORT_NETLIST, &json!({})).unwrap()["netlist"]["files"][0]["contents"].clone();
+
+        let eight_open_body = json!({"method":"engine.execute","params":{"command":COMPARE_NETLIST,"inspect":false,"params":{
+            "inputs":vec!["open"; MAX_INPUTS],"report":"full"}}});
+        assert!(app.defer_netlist_comparison(&eight_open_body));
+        assert!(is_deferred_job(&eight_open_body));
+        let single_body = json!({"method":"engine.execute","params":{"command":COMPARE_NETLIST,"inspect":false,"params":{
+            "netlist":exported,"report":"full"}}});
+        assert!(app.defer_netlist_comparison(&single_body));
+        assert!(is_deferred_job(&single_body));
+
+        let (req, reply, _) = request(&app, eight_open_body.clone());
+        app.start_remote_netlist_comparison(&ctx, req, false);
+        assert!(app.remote_netlist_comparison.busy());
+        let out = poll_until_reply(&mut app, &ctx, &reply);
+        assert_eq!(out["result"]["revision"], revision, "{out}");
+        assert_eq!(out["result"]["comparison"]["matches"], true);
+        assert_eq!(out["result"]["comparison"]["identical"], true);
+        assert_eq!(out["result"]["comparison"]["comparisons"].as_array().unwrap().len(), MAX_INPUTS - 1);
+        assert!(out["result"]["comparison"]["nets"].is_array());
+        assert!(!app.remote_netlist_comparison.busy());
+        assert_eq!(app.session.revision(), revision);
+        assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+        assert_eq!(pcbcraft_engine::persistence::encode_documents(app.session.snapshot().unwrap()).unwrap(), before_bytes);
+
+        // Invalid input combinations are refused synchronously without leaving work pending.
+        for bad in [json!({}), json!({"netlist":exported,"inputs":["open","open"]})] {
+            let body = json!({"method":"engine.execute","params":{"command":COMPARE_NETLIST,"inspect":false,"params":bad}});
+            let (req, reply, _) = request(&app, body);
+            app.start_remote_netlist_comparison(&ctx, req, false);
+            assert!(!app.remote_netlist_comparison.busy());
+            let err = reply.try_recv().unwrap();
+            assert_eq!(err["code"], "invalid_params", "{err}");
+        }
+
+        // Oversized reply limit refuses with `unavailable` and preserves state and Undo history.
+        app.remote_netlist_comparison.reply_limit = Some(64);
+        let (req, reply, _) = request(&app, eight_open_body.clone());
+        app.start_remote_netlist_comparison(&ctx, req, false);
+        let too_big = poll_until_reply(&mut app, &ctx, &reply);
+        assert_eq!(too_big["code"], "unavailable", "{too_big}");
+        assert!(too_big["error"].as_str().unwrap().contains("16 MiB"), "{too_big}");
+        assert!(!app.remote_netlist_comparison.busy());
+        app.remote_netlist_comparison.reply_limit = None;
+
+        // Undo reverts the prior rename and Redo restores it.
+        app.session.apply("edit.undo", &Value::Null).unwrap();
+        assert_eq!(pcbcraft_engine::persistence::encode_documents(app.session.snapshot().unwrap()).unwrap(), before_rename);
+        app.session.apply("edit.redo", &Value::Null).unwrap();
+        assert_eq!(pcbcraft_engine::persistence::encode_documents(app.session.snapshot().unwrap()).unwrap(), before_bytes);
+
+        // Exercise concurrent edit (stale), cancel, deadline, dropped endpoint, modal dialog and busy.
+        for mode in 0..7 {
+            let (mut app, ctx) = fixture();
+            let revision = app.session.revision();
+            let before = app.session.snapshot().unwrap();
+            let (req, reply, authority) = request(&app, eight_open_body.clone());
+            app.start_remote_netlist_comparison(&ctx, req, false);
+            assert!(app.remote_netlist_comparison.busy());
+            match mode {
+                1 => {
+                    app.session.apply("project.rename", &json!({"name":"Concurrent Edit"})).unwrap();
+                }
+                2 => authority.cancel(),
+                3 => app.remote_netlist_comparison.pending.as_mut().unwrap().request.deadline = Instant::now(),
+                4 => app.live_control = None,
+                5 => app.dialog = Dialog::About,
+                6 => {
+                    let (second_req, second_reply, _) = request(&app, eight_open_body.clone());
+                    app.start_remote_netlist_comparison(&ctx, second_req, false);
+                    let busy = second_reply.try_recv().unwrap();
+                    assert_eq!(busy["code"], "busy");
+                }
+                _ => {}
+            }
+            let result = poll_until_reply(&mut app, &ctx, &reply);
+            if mode == 0 || mode == 6 {
+                assert_eq!(result["result"]["revision"], revision, "{mode}: {result}");
+                assert_eq!(result["result"]["comparison"]["matches"], true);
+            } else {
+                let code = match mode {
+                    1 => "stale_revision",
+                    5 => "unavailable",
+                    _ => "cancelled",
+                };
+                assert_eq!(result["code"], code, "{mode}: {result}");
+                if mode == 5 {
+                    assert_eq!(result["details"]["blocker"], "dialog", "{result}");
+                    assert_eq!(result["details"]["dialog"]["kind"], "about", "{result}");
+                }
+            }
+            if mode != 1 {
+                assert_eq!(app.session.revision(), revision);
+                assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+            }
+            assert!(!app.remote_netlist_comparison.busy());
+        }
+
+        // File-only `inputs` (both batch and `pin_map`) run off the editor thread even when no project is open.
+        let ctx = egui::Context::default();
+        let mut empty_app = PcbApp { live_control: Some(LiveControl::start(&ctx).unwrap()), ..Default::default() };
+        let file_only = json!({"method":"engine.execute","params":{"command":COMPARE_NETLIST,"inspect":false,"params":{
+            "inputs":[{"netlist":exported},{"netlist":exported}],"report":"full"}}});
+        let (req, reply, _) = request(&empty_app, file_only);
+        empty_app.start_remote_netlist_comparison(&ctx, req, false);
+        assert!(empty_app.remote_netlist_comparison.busy());
+        let answer = poll_until_reply(&mut empty_app, &ctx, &reply);
+        assert_eq!(answer["result"]["revision"], 0, "{answer}");
+        assert_eq!(answer["result"]["comparison"]["matches"], true);
+        assert_eq!(answer["result"]["comparison"]["identical"], true);
+        assert!(!empty_app.remote_netlist_comparison.busy());
+
+        let doc: Value = serde_json::from_str(exported.as_str().unwrap()).unwrap();
+        let part = doc["components"][0]["id"].as_str().unwrap();
+        let term = doc["components"][0]["terminals"][0]["terminal"].as_str().unwrap();
+        let twin_only = json!({"method":"engine.execute","params":{"command":COMPARE_NETLIST,"inspect":false,"params":{
+            "inputs":[{"netlist":exported},{"netlist":exported}],
+            "pin_map":[{"reference":{"part":part,"terminal":term},"twin":{"part":part,"terminal":term}}]}}});
+        let (req, reply, _) = request(&empty_app, twin_only);
+        empty_app.start_remote_netlist_comparison(&ctx, req, false);
+        assert!(empty_app.remote_netlist_comparison.busy());
+        let answer = poll_until_reply(&mut empty_app, &ctx, &reply);
+        assert_eq!(answer["result"]["revision"], 0, "{answer}");
+        assert_eq!(answer["result"]["comparison"]["matches"], true);
+        assert_eq!(answer["result"]["comparison"]["differences"], json!([]));
+        assert!(!empty_app.remote_netlist_comparison.busy());
     }
 }
 

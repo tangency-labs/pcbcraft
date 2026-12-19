@@ -28,7 +28,7 @@ mod accepted;
 pub mod compare;
 mod integer;
 pub use accepted::EXPORT_BOARD_NETLIST;
-pub use compare::{COMPARE_NETLIST, Comparison, compare};
+pub use compare::{COMPARE_NETLIST, Comparison, NetlistComparisonJob, NetlistComparisonSource, compare};
 
 /// Generate the project's netlist file; edits nothing.
 pub const EXPORT_NETLIST: &str = "project.export_netlist";
