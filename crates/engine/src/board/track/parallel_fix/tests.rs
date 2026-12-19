@@ -532,3 +532,99 @@ fn stepped_copper_job_matches_direct_and_avoids_new_third_net_violation() {
     propose(&mut s3, json!({"nets": nets3, "dry_run": false})).unwrap();
     assert!(parallel_findings(&s3).is_empty());
 }
+
+/// When two horizontal tracks sit 1 nm inside the rule's `gap_nm` (`shift_nm == 1`), moved
+/// segments must still be checked for copper clearance (and straight shifted segments must not
+/// be skipped or misclassified as jogs); a third-net blocker at exact board clearance must refuse
+/// `move_net` with a clearance error while allowing the unblocked side to move by 1 nm.
+#[test]
+fn one_nm_axis_aligned_shift_still_enforces_clearance() {
+    let mut s = fixture_with_pairs(2, &[(55, 5), (55, 25), (55, 1)]);
+    // Net 0 at y = 14.800_000 mm and net 1 at y = 15.249_999 mm -> 199_999 nm copper-edge gap
+    // (1 nm inside the 200_000 nm rule gap, so shift_nm == 1).
+    route(&mut s, 5, &[(8 * MM, 14_800_000), (48 * MM, 14_800_000)]);
+    route(&mut s, 25, &[(8 * MM, 15_249_999), (48 * MM, 15_249_999)]);
+    // Third-net blocker at y = 14.450_000 mm (exact 100_000 nm board clearance above net 0),
+    // spanning x = 23..33 mm so it overlaps both End and Start anchors without violating the 20 mm rule.
+    route_via_x(&mut s, 1, 23 * MM, &[(23 * MM, 14_450_000), (33 * MM, 14_450_000)]);
+    set_rules_with_limits(&mut s, 100_000, &[limit([None, None], "same", 200, 20)]);
+
+    let drc_before = s.check_design(&json!({})).unwrap();
+    let violations_before = drc_before["violations"].as_array().unwrap();
+    assert!(
+        !violations_before.iter().any(|v| v["kind"] == "clearance" || v["kind"] == "short"),
+        "expected clean initial clearance: {violations_before:#?}"
+    );
+    assert_eq!(parallel_findings(&s).len(), 1);
+
+    let net0 = net_target(&s, 0);
+    let net1 = net_target(&s, 1);
+    let err = propose(&mut s, json!({"nets": [net0.clone(), net1.clone()], "move_net": net0})).unwrap_err().to_string();
+    assert!(err.contains("track ") && err.contains("clearance"), "expected clearance refusal on 1 nm shift, got: {err}");
+
+    // Without `move_net`, net 1 shifts downward by 1 nm cleanly and DRC passes with zero clearance/parallel violations.
+    let applied = propose(&mut s, json!({"nets": [net0, net1], "dry_run": false})).unwrap();
+    let proposal = &applied["propose_parallel_run_fix"]["proposal"];
+    assert_eq!(proposal["offset_nm"], 1);
+    assert_eq!(proposal["target_gap_nm"], 200_000);
+    let drc_after = s.check_design(&json!({})).unwrap();
+    let violations_after = drc_after["violations"].as_array().unwrap();
+    assert!(
+        !violations_after.iter().any(|v| v["kind"] == "parallel_run" || v["kind"] == "clearance" || v["kind"] == "short"),
+        "unexpected violations after 1 nm fallback apply: {violations_after:#?}"
+    );
+}
+
+/// Brand-new parallel-run violations of <= 1 nm against a zero-length limit must be refused
+/// (no grace margin unless a pre-existing violation existed) for both third-net regressions and
+/// paired-net other-layer regressions.
+#[test]
+fn brand_new_one_nm_regression_against_zero_length_limit_is_refused() {
+    // Case A: third-net brand-new 1 nm neighbouring-layer regression against a length_nm == 0 limit.
+    let mut s = fixture_with_pairs(2, &[(55, 5), (55, 25), (55, 1)]);
+    let back = copper_layers(&s)[1];
+    route(&mut s, 5, &[(8 * MM, 14_800_000), (48 * MM, 14_800_000)]);
+    route(&mut s, 25, &[(8 * MM, 15_200_000), (48 * MM, 15_200_000)]);
+    route_via_x(&mut s, 1, 28 * MM, &[]);
+    let via_third = Point { x_nm: 28 * MM, y_nm: MM };
+    apply(&mut s, ADD_VIA, json!({"at": via_third, "via_diameter_nm": 600_000, "via_drill_nm": 300_000}));
+    apply(
+        &mut s,
+        ADD_TRACKS,
+        json!({"layer": back, "width_nm": WIDTH, "points": [via_third, Point { x_nm: 28 * MM, y_nm: 14_320_000 }, Point { x_nm: 28 * MM + 1, y_nm: 14_320_000 }]}),
+    );
+    set_rules_with_limits(&mut s, 100_000, &[limit([None, None], "same", 200, 20), limit([None, None], "neighboring", 200, 0)]);
+    assert_eq!(parallel_findings(&s).len(), 1);
+
+    let net0 = net_target(&s, 0);
+    let net1 = net_target(&s, 1);
+    let err = propose(&mut s, json!({"nets": [net0.clone(), net1.clone()], "move_net": net0})).unwrap_err().to_string();
+    assert!(err.contains("parallel-run limit"), "expected third-net parallel-run refusal, got: {err}");
+    propose(&mut s, json!({"nets": [net0, net1], "dry_run": false})).unwrap();
+    assert!(parallel_findings(&s).is_empty());
+
+    // Case B: paired-net brand-new 1 nm neighbouring-layer regression against a length_nm == 0 limit.
+    let mut s2 = fixture(2);
+    let back2 = copper_layers(&s2)[1];
+    route(&mut s2, 5, &[(8 * MM, 14_800_000), (48 * MM, 14_800_000)]);
+    route(&mut s2, 25, &[(8 * MM, 15_200_000), (48 * MM, 15_200_000)]);
+    let via_pair = Point { x_nm: 8 * MM, y_nm: 25 * MM };
+    apply(&mut s2, ADD_VIA, json!({"at": via_pair, "via_diameter_nm": 600_000, "via_drill_nm": 300_000}));
+    apply(
+        &mut s2,
+        ADD_TRACKS,
+        json!({"layer": back2, "width_nm": WIDTH, "points": [via_pair, Point { x_nm: 28 * MM, y_nm: 25 * MM }, Point { x_nm: 28 * MM, y_nm: 14_320_000 }, Point { x_nm: 28 * MM + 1, y_nm: 14_320_000 }]}),
+    );
+    set_rules_with_limits(&mut s2, 100_000, &[limit([None, None], "same", 200, 20), limit([None, None], "neighboring", 200, 0)]);
+    assert_eq!(parallel_findings(&s2).len(), 1);
+
+    let pair0 = net_target(&s2, 0);
+    let pair1 = net_target(&s2, 1);
+    let err2 = propose(&mut s2, json!({"nets": [pair0.clone(), pair1.clone()], "move_net": pair0})).unwrap_err().to_string();
+    assert!(
+        err2.contains("neighbouring-layer parallel-run limit with the paired net"),
+        "expected paired-net neighbouring-layer refusal, got: {err2}"
+    );
+    propose(&mut s2, json!({"nets": [pair0, pair1], "dry_run": false})).unwrap();
+    assert!(parallel_findings(&s2).is_empty());
+}

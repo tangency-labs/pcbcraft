@@ -521,10 +521,22 @@ fn nominal_jog_along(run: &StraightRun, shift_nm: i64) -> i64 {
     if !axis_aligned && shift_nm > 1 { shift_nm - 1 } else { shift_nm }
 }
 
-/// A candidate jogged replacement polyline together with the actual length of the straight
-/// segment placed at the target gap (excluding both transitions).
+/// Role of each segment `(points[i], points[i + 1])` in a [`JogPath`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SegmentRole {
+    /// Unmoved lead-in or lead-out on the original track's centreline.
+    Unmoved,
+    /// Transition leg between the original centreline and the shifted stretch.
+    Jog,
+    /// Straight segment placed at the target offset.
+    Shifted,
+}
+
+/// A candidate jogged replacement polyline together with the role of each segment and the actual
+/// length of the straight segment placed at the target gap (excluding both transitions).
 struct JogPath {
     points: Vec<Point>,
+    roles: Vec<SegmentRole>,
     at_gap_length_nm: i64,
 }
 
@@ -553,33 +565,44 @@ fn build_jog_path(run: &StraightRun, s0: f64, s1: f64, normal: [f64; 2], shift_n
     let p_j1 = offset_point(run.start, u, j1, normal, shift_nm as f64);
     let p_j2 = offset_point(run.start, u, j2, normal, shift_nm as f64);
     let mut points = Vec::with_capacity(6);
-    let push_distinct = |points: &mut Vec<Point>, point: Point| {
+    let mut roles = Vec::with_capacity(5);
+    points.push(run.start);
+    let mut push_segment = |point: Point, role: SegmentRole| {
         if points.last() != Some(&point) {
             points.push(point);
+            roles.push(role);
+            true
+        } else {
+            false
         }
     };
-    push_distinct(&mut points, run.start);
     if j0 > 0.5 {
-        push_distinct(&mut points, offset_point(run.start, u, j0, normal, 0.));
+        push_segment(offset_point(run.start, u, j0, normal, 0.), SegmentRole::Unmoved);
     }
-    push_distinct(&mut points, p_j1);
+    if !push_segment(p_j1, SegmentRole::Jog) {
+        return None;
+    }
     let at_gap_length_nm = if j2 > j1 + 0.5 && p_j2 != p_j1 {
-        push_distinct(&mut points, p_j2);
+        push_segment(p_j2, SegmentRole::Shifted);
         dist_nm(p_j1, p_j2).round() as i64
     } else {
         0
     };
-    if j3 < run.length_nm - 0.5 {
-        push_distinct(&mut points, offset_point(run.start, u, j3, normal, 0.));
+    let jog_in_target = if j3 < run.length_nm - 0.5 { offset_point(run.start, u, j3, normal, 0.) } else { run.end };
+    if !push_segment(jog_in_target, SegmentRole::Jog) {
+        return None;
     }
-    push_distinct(&mut points, run.end);
+    if jog_in_target != run.end {
+        push_segment(run.end, SegmentRole::Unmoved);
+    }
     if points.len() < 3 || points.len() > MAX_PATH_POINTS || points.iter().any(|p| !crate::wire::valid_point(p)) {
         return None;
     }
-    Some(JogPath { points, at_gap_length_nm })
+    debug_assert_eq!(roles.len() + 1, points.len());
+    Some(JogPath { points, roles, at_gap_length_nm })
 }
 
-/// Probe every moved segment of `points` against the board outline, footprint rule areas, and
+/// Probe every moved segment of `jog` against the board outline, footprint rule areas, and
 /// copper clearance on `run.layer`. Returns `Ok(())` when every moved segment fits cleanly, or a
 /// named refusal.
 fn check_candidate_space(
@@ -589,12 +612,15 @@ fn check_candidate_space(
     mover_net: usize,
     other_net: usize,
     same_layer_target: bool,
-    points: &[Point],
+    jog: &JogPath,
 ) -> Result<(), CommandError> {
     let outline = view.outline_edges();
     let edge_clearance = query.authority().rules().values.edge_clearance_nm;
     let run_contours: Vec<PadContour> = run.items.iter().filter_map(|&idx| query.objects().get(idx).map(|obj| obj.contour.clone())).collect();
-    for pair in points.windows(2).filter(|pair| !tune::on_line(run.start, run.end, pair)) {
+    for (pair, &role) in jog.points.windows(2).zip(&jog.roles) {
+        if role == SegmentRole::Unmoved {
+            continue;
+        }
         let contour = PadContour::capsule(pair[0], pair[1], run.width_nm as f64 / 2.);
         if !outline.allows_copper(&contour, edge_clearance) {
             return Err(CommandError::InvalidParams(format!(
@@ -605,7 +631,7 @@ fn check_candidate_space(
         if let Some(area) = query.authority().restricted_area(&contour, &[run.layer], Restriction::Tracks, &[mover_net])? {
             return Err(CommandError::InvalidParams(format!("spacing track {} outward would enter restricted rule area {area}", run.tracks[0])));
         }
-        let is_jog = tune::on_line(run.start, run.end, &[pair[0]]) || tune::on_line(run.start, run.end, &[pair[1]]);
+        let is_jog = role == SegmentRole::Jog;
         let probe = query.probe_membership_excluding(&contour, &[run.layer], &[mover_net], |idx| run.items.contains(&idx))?;
         for decision in probe.decisions {
             let object = &query.objects()[decision.second];
@@ -688,8 +714,7 @@ fn verify_candidate(
         .filter(|eval| eval.violated && !(eval.limit.layers == verify.target.layers && eval.layer_ids == verify.target.layer_ids))
     {
         let key = (eval.limit.index, ViolationTarget { layers: eval.limit.layers, layer_ids: eval.layer_ids });
-        let before_len = verify.preexisting_other_pair.get(&key).copied().unwrap_or(0.);
-        if eval.length_nm > before_len + 1. {
+        if verify.preexisting_other_pair.get(&key).is_none_or(|&before_len| eval.length_nm > before_len + 1.) {
             let kind = match eval.limit.layers {
                 ParallelLayers::Same => "same-layer",
                 ParallelLayers::Neighboring => "neighbouring-layer",
@@ -710,8 +735,7 @@ fn verify_candidate(
         other_net,
     );
     for (key, after_len) in after_others {
-        let before_len = verify.preexisting_others.get(&key).copied().unwrap_or(0.);
-        if after_len > before_len + 1. {
+        if verify.preexisting_others.get(&key).is_none_or(|&before_len| after_len > before_len + 1.) {
             let third = view.net_membership_name(key.1).filter(|n| !n.is_empty()).unwrap_or_else(|| format!("net #{}", key.1));
             return Err(CommandError::InvalidParams(format!(
                 "no room to space outward: moving the track would violate a parallel-run limit with net {third}"
@@ -865,7 +889,7 @@ pub(crate) fn plan(source: &crate::board::work::Source, params: &Value) -> Resul
                                 break;
                             };
                             if let Err(error) =
-                                check_candidate_space(view, &query, run, mover_net, other_net, target.layers == ParallelLayers::Same, &jog.points)
+                                check_candidate_space(view, &query, run, mover_net, other_net, target.layers == ParallelLayers::Same, &jog)
                             {
                                 record_error(error);
                                 break;
