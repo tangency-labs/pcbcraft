@@ -338,19 +338,21 @@ fn hidden_lands_do_not_pick_or_outline() {
     assert!(pick::pad_faces(view, &mesh.stock, 0, Visibility::ALL, &all_ids).is_empty());
     assert_eq!(pick::PAD_FACE_FOOTPRINTS_RESOLVED.with(|c| c.get()), 0);
 
-    // Explicitly omitting mounting-side copper on pad 1 of front_smd prevents clicking pad 1.
-    let front_id = pick::footprint_id(front_smd);
-    let mut omitted = view.pad_properties(&front_id, "1").unwrap().default.clone();
+    // Explicitly omitting mounting-side (F.Cu) copper on TH pad 1 prevents top clicks on pad 1
+    // while keeping bottom clicks on pad 1 and top clicks on pad 2 working.
+    let th_id = pick::footprint_id(th);
+    let mut omitted = view.pad_properties(&th_id, "1").unwrap().default.clone();
     omitted.pad_stack = Some(Box::new(PadStack {
         copper: vec![CopperOverride { layer: CopperSelector::Mounting, feature: LayerFeature::Omitted }],
         ..PadStack::default()
     }));
-    edit(&mut s, "pcb.set_pad_properties", json!({"footprint":front_id,"pad":"1","properties":omitted}));
+    edit(&mut s, "pcb.set_pad_properties", json!({"footprint":th_id,"pad":"1","properties":omitted}));
     let project2 = s.snapshot().unwrap();
     let view2 = project2.board_view(project2.board_target().unwrap()).unwrap();
-    let pads2 = pick::pad_faces(view2, &mesh.stock, u128::MAX, Visibility::ALL, &BTreeSet::from([front_id]));
-    assert_eq!(pick_pt(&pads2, pad_point(view2, front_smd, "1"), 100.), None, "omitted pad 1 must not pick");
-    assert_eq!(pick_pt(&pads2, pad_point(view2, front_smd, "2"), 100.), Some(front_smd), "non-omitted pad 2 still picks");
+    let pads2 = pick::pad_faces(view2, &mesh.stock, u128::MAX, Visibility::ALL, &BTreeSet::from([th_id]));
+    assert_eq!(pick_pt(&pads2, pad_point(view2, th, "1"), 100.), None, "omitted top face of pad 1 must not pick");
+    assert_eq!(pick_pt(&pads2, pad_point(view2, th, "1"), -100.), Some(th), "bottom face of pad 1 still picks");
+    assert_eq!(pick_pt(&pads2, pad_point(view2, th, "2"), 100.), Some(th), "non-omitted pad 2 still picks");
 }
 
 /// Pad fallback uses each layer's resolved copper land (including padstack overrides) and tests
