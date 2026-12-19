@@ -551,13 +551,16 @@ impl PcbApp {
                     if Some(input) != source {
                         return Err("route input changed before publication".into());
                     }
-                    self.session.commit_copper_edit(edit).map_err(|e| e.to_string())
+                    self.session
+                        .commit_copper_edit_with_report(edit)
+                        .map(|(revision, report)| (command, revision, report))
+                        .map_err(|e| e.to_string())
                 });
                 tracks.committed = None;
                 tracks.committed_paths.clear();
                 tracks.committed_move = None;
                 match result {
-                    Ok(_) => {
+                    Ok((command, revision, report)) => {
                         if let Some(mut current) = source {
                             current.revision = self.session.revision();
                             let landing = route
@@ -580,7 +583,10 @@ impl PcbApp {
                         }
                         tracks.retry_route = None;
                         // A published pair or group route ends its draft; a refused one keeps it below.
-                        tracks.pair.published();
+                        let pair_report = (command == pcbcraft_engine::board::track::ROUTE_PAIR)
+                            .then(|| target.zip(report.as_ref()).map(|(board, report)| (board, revision, report)))
+                            .flatten();
+                        tracks.pair.published(pair_report);
                         tracks.bundle.published();
                         self.message = None;
                         changed = true;

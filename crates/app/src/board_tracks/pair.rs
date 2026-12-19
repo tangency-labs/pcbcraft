@@ -288,6 +288,61 @@ impl Target {
     }
 }
 
+/// Measured lengths from a `pcb.route_pair` report, for the status-bar readout: pair name,
+/// each member's uncoupled fan-in/fan-out lengths (start and optional end), coupled lengths and
+/// skew (positive minus negative).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PairLengths {
+    name: String,
+    uncoupled_nm: [(i64, Option<i64>); 2],
+    coupled_nm: [i64; 2],
+    skew_nm: i64,
+}
+
+impl PairLengths {
+    /// Read length measurements from a `route_pair` report; `None` when a required field is absent.
+    fn from_report(report: &Value) -> Option<Self> {
+        let name = report["name"].as_str()?.to_owned();
+        let member = |role: &str| {
+            let row = &report[role];
+            let start = row["fan_in_nm"]["start"].as_i64()?;
+            let end = row["fan_in_nm"]["end"].as_i64();
+            let coupled = row["coupled_nm"].as_i64()?;
+            Some(((start, end), coupled))
+        };
+        let (positive, positive_coupled) = member("positive")?;
+        let (negative, negative_coupled) = member("negative")?;
+        let skew_nm = report["skew_nm"].as_i64()?;
+        Some(Self { name, uncoupled_nm: [positive, negative], coupled_nm: [positive_coupled, negative_coupled], skew_nm })
+    }
+
+    /// Format the pair's uncoupled start and end lengths, coupled length and skew in `unit`.
+    fn format(&self, unit: units::Unit) -> String {
+        let fmt = |nm: i64| units::label(nm, unit);
+        let [(pos_start, pos_end), (neg_start, neg_end)] = self.uncoupled_nm;
+        let end = match (pos_end, neg_end) {
+            (Some(pos), Some(neg)) => format!("+ {} / − {}", fmt(pos), fmt(neg)),
+            (Some(pos), None) => format!("+ {} / − —", fmt(pos)),
+            (None, Some(neg)) => format!("+ — / − {}", fmt(neg)),
+            (None, None) => "—".to_owned(),
+        };
+        let coupled = if self.coupled_nm[0] == self.coupled_nm[1] {
+            fmt(self.coupled_nm[0])
+        } else {
+            format!("+ {} / − {}", fmt(self.coupled_nm[0]), fmt(self.coupled_nm[1]))
+        };
+        format!(
+            "{} · uncoupled start + {} / − {}, end {} · coupled {} · skew {}",
+            self.name,
+            fmt(pos_start),
+            fmt(neg_start),
+            end,
+            coupled,
+            fmt(self.skew_nm),
+        )
+    }
+}
+
 /// Both tracks of the last validated preview, with the request they answer.
 #[derive(Clone, Debug)]
 struct Shown {
@@ -305,6 +360,8 @@ struct Shown {
     width_nm: i64,
     via_diameter_nm: i64,
     via_drill_nm: i64,
+    /// Measured lengths from the dry-run report, when present.
+    lengths: Option<PairLengths>,
 }
 
 impl Shown {
@@ -333,6 +390,7 @@ impl Shown {
             width_nm: report["width_nm"].as_i64()?,
             via_diameter_nm: report["via_diameter_nm"].as_i64().unwrap_or_default(),
             via_drill_nm: report["via_drill_nm"].as_i64().unwrap_or_default(),
+            lengths: PairLengths::from_report(report),
         })
     }
 }
@@ -365,6 +423,8 @@ pub(crate) struct PairTool {
     /// The latest dry-run request, so painting can tell a current preview from an older one.
     requested: Option<Value>,
     shown: Option<Shown>,
+    /// Measured lengths of the last finished pair, kept until the next edit, undo, draft or cancel.
+    committed: Option<(BoardTarget, u64, PairLengths)>,
     /// Leave each vertex on a 45° diagonal, or with 90° corners vertically, first. Toggled with
     /// `/` once the join is fixed.
     diagonal_first: bool,
@@ -406,6 +466,7 @@ impl PairTool {
     pub(super) fn cancel(&mut self) {
         self.tool = false;
         self.notice = None;
+        self.committed = None;
         self.drop_draft();
     }
 
@@ -551,15 +612,54 @@ impl PairTool {
             self.drop_draft();
         } else {
             self.tool = false;
+            self.committed = None;
         }
         true
     }
 
-    /// The published route ends its draft; the tool stays armed for the next pair.
-    pub(super) fn published(&mut self) {
+    /// The published route ends its draft and keeps its length readout while the board stays at
+    /// that revision; the tool stays armed for the next pair.
+    pub(super) fn published(&mut self, committed: Option<(BoardTarget, u64, &Value)>) {
         if self.tool {
             self.drop_draft();
+            self.committed = committed.and_then(|(board, revision, report)| {
+                Some((board, revision, PairLengths::from_report(&report["route_pair"])?))
+            });
         }
+    }
+
+    /// The previewed tracks when they answer the live request or the commit being published, with
+    /// no refusal on the current request.
+    fn shown_current(&self, committing: Option<&Value>, refused: bool) -> Option<&Shown> {
+        let shown = self.shown.as_ref()?;
+        let current = match committing {
+            Some(finished) => same_route(&shown.params, finished),
+            None => Some(&shown.params) == self.requested.as_ref() && !refused,
+        };
+        current.then_some(shown)
+    }
+
+    /// Status-bar length readout for the current validated preview while routing, or for the last
+    /// finished pair while the board stays at its published revision. Stale previews, refusals,
+    /// later edits, undo and board switches return `None`.
+    pub(super) fn readout(
+        &self,
+        committing: Option<&Value>,
+        refused: bool,
+        target: Option<BoardTarget>,
+        revision: u64,
+        unit: units::Unit,
+    ) -> Option<String> {
+        if !self.tool {
+            return None;
+        }
+        if self.draft.is_some() {
+            return self.shown_current(committing, refused)?.lengths.as_ref().map(|lengths| lengths.format(unit));
+        }
+        self.committed
+            .as_ref()
+            .filter(|(board, at, _)| Some(*board) == target && *at == revision)
+            .map(|(_, _, lengths)| lengths.format(unit))
     }
 
     /// Whether a pair route is in progress.
@@ -1298,6 +1398,7 @@ pub(super) fn interact(
             Ok((pair, start, clearance_nm)) => {
                 let points = vec![start.midpoint()];
                 state.pair.drop_draft();
+                state.pair.committed = None;
                 let open = open_pairs(view, &pair);
                 state.pair.draft = Some(Draft {
                     source,
@@ -1473,10 +1574,7 @@ pub(super) fn paint(painter: &egui::Painter, response: &Response, camera: &Camer
     if let Some(draft) = &pair.draft {
         if let Some(shown) = &pair.shown {
             // While a finished route is being published, only its own tracks are current.
-            let current = match state.preparation.committing_params() {
-                Some(finished) => same_route(&shown.params, finished),
-                None => Some(&shown.params) == pair.requested.as_ref() && state.preparation.refusal().is_none(),
-            };
+            let current = pair.shown_current(state.preparation.committing_params(), state.preparation.refusal().is_some()).is_some();
             let dimmed = pcbcraft_chrome::board::deferred_preview_painter(painter);
             let p = if current { painter } else { &dimmed };
             let width = width_px(camera, rect, shown.width_nm);
@@ -1712,5 +1810,65 @@ mod tests {
         assert_eq!(tool.converge, Some("pair"));
         tool.switch_converge();
         assert_eq!(tool.converge, Some("pads"));
+    }
+
+    /// Length readouts parse uncoupled start/end, coupled length and skew in both mm and mil,
+    /// show a dash without end pads, and never prevent preview parsing when a length field is missing.
+    #[test]
+    fn pair_lengths_format_both_ends_missing_end_units_and_missing_fields() {
+        let report = json!({
+            "name": "USB_D",
+            "width_nm": 200_000,
+            "vias": [],
+            "positive": {
+                "points": [{"x_nm": 0, "y_nm": 0}, {"x_nm": 1_000_000, "y_nm": 0}],
+                "sections": [{"layer": "top", "points": [{"x_nm": 0, "y_nm": 0}, {"x_nm": 1_000_000, "y_nm": 0}]}],
+                "arcs": [],
+                "coupled_nm": 16_000_000,
+                "fan_in_nm": {"start": 810_000, "end": 790_000},
+            },
+            "negative": {
+                "points": [{"x_nm": 0, "y_nm": 400_000}, {"x_nm": 1_000_000, "y_nm": 400_000}],
+                "sections": [{"layer": "top", "points": [{"x_nm": 0, "y_nm": 400_000}, {"x_nm": 1_000_000, "y_nm": 400_000}]}],
+                "arcs": [],
+                "coupled_nm": 16_000_000,
+                "fan_in_nm": {"start": 810_000, "end": 800_000},
+            },
+            "skew_nm": -10_000,
+        });
+        let shown = Shown::from_report(json!({}), &report).expect("full report parses");
+        let lengths = shown.lengths.as_ref().expect("lengths present");
+        assert_eq!(
+            lengths.format(units::Unit::Mm),
+            "USB_D · uncoupled start + 0.81 mm / − 0.81 mm, end + 0.79 mm / − 0.8 mm · coupled 16 mm · skew -0.01 mm"
+        );
+        assert_eq!(
+            lengths.format(units::Unit::Mil),
+            format!(
+                "USB_D · uncoupled start + {} / − {}, end + {} / − {} · coupled {} · skew {}",
+                units::label(810_000, units::Unit::Mil),
+                units::label(810_000, units::Unit::Mil),
+                units::label(790_000, units::Unit::Mil),
+                units::label(800_000, units::Unit::Mil),
+                units::label(16_000_000, units::Unit::Mil),
+                units::label(-10_000, units::Unit::Mil),
+            )
+        );
+
+        let mut open = report.clone();
+        open["positive"]["fan_in_nm"]["end"] = Value::Null;
+        open["negative"]["fan_in_nm"]["end"] = Value::Null;
+        open["negative"]["coupled_nm"] = json!(15_800_000);
+        open["skew_nm"] = json!(200_000);
+        let open_lengths = PairLengths::from_report(&open).expect("open end still parses");
+        assert_eq!(
+            open_lengths.format(units::Unit::Mm),
+            "USB_D · uncoupled start + 0.81 mm / − 0.81 mm, end — · coupled + 16 mm / − 15.8 mm · skew 0.2 mm"
+        );
+
+        let mut partial = report;
+        partial.as_object_mut().unwrap().remove("skew_nm");
+        let shown = Shown::from_report(json!({}), &partial).expect("missing length field must not block preview");
+        assert!(shown.lengths.is_none());
     }
 }

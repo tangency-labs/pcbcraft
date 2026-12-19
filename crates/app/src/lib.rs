@@ -2476,6 +2476,13 @@ impl PcbApp {
                         }));
                     }
                     if self.views.active.board.tracks.pair.tool {
+                        if let Some(readout) = self.views.active.board.tracks.pair_readout(
+                            self.views.active.board.target,
+                            self.session.revision(),
+                            self.preferences.units,
+                        ) {
+                            ui.label(readout);
+                        }
                         ui.label(dim(self.views.active.board.tracks.pair.prompt(&self.keymap)));
                     }
                     if self.views.active.board.tracks.bundle.tool {

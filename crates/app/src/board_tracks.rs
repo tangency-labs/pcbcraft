@@ -1027,6 +1027,11 @@ impl State {
             || self.preparation.committing()
             || self.planning.committing()
     }
+    /// Measured uncoupled, coupled and skew lengths for the current validated pair preview or the
+    /// just-finished pair route, formatted in `unit`.
+    pub(crate) fn pair_readout(&self, target: Option<BoardTarget>, revision: u64, unit: units::Unit) -> Option<String> {
+        self.pair.readout(self.preparation.committing_params(), self.preparation.refusal().is_some(), target, revision, unit)
+    }
     /// Current preparation state for the focused route's status bar.
     pub(super) fn preparation_status(&self) -> Option<String> {
         if self.segment.is_some() && self.preparation.shove_landing().is_some() {

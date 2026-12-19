@@ -732,6 +732,12 @@ with `expected_revision`, so the canvas and MCP add the same tracks in one undo 
 
 The preview draws both tracks in their layers' colours, the via pairs, their clearance halo,
 the centerline and markers on the pads.
+While a validated preview is current, and after finishing a pair until the next edit, undo, new
+pair start or leaving the tool, the status bar shows the pair's uncoupled length at each end for
+both members (`—` at the end when routing without end pads), its coupled length and its skew in
+the view's display units, read from the same `pcb.route_pair` report MCP clients receive. Stale
+or refused previews do not show outdated lengths. Length and skew readouts report routed copper
+geometry only and are not proof of controlled impedance or signal integrity.
 When the command refuses the current centerline, its reason is shown in the status bar and the
 last accepted preview stays dimmed. A clicked vertex stays pending until its check passes.
 **Backspace** cancels a pending click without removing an earlier vertex. A result for an older
