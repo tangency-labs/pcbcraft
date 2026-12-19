@@ -181,6 +181,13 @@ impl Draft {
         self.points = points;
     }
 
+    /// The shove mode required to repair a split shove prefix before planning in `self.mode`,
+    /// when `self.mode` cannot recompute the shortened prefix's displacements on its own.
+    fn dirty_repair_mode(&self) -> Option<Mode> {
+        let repair = self.shove_prefix_dirty?;
+        (!self.mode.shoves() || (repair == Mode::ShoveVias && self.mode != Mode::ShoveVias)).then_some(repair)
+    }
+
     /// Record the adopted displacements at the current prefix shape for exact Backspace rollback.
     fn adopt_displacements(&mut self, replacements: Vec<Replacement>, via_moves: Vec<ViaMove>) {
         let shape = (self.points.len(), self.changes.len());
@@ -2082,15 +2089,14 @@ pub(super) fn interact(
         }
 
         if finish || action == Some(RouteAction::Finish) {
-            if let Some(mut draft) = state.draft.take() {
-                if let Some(replan_mode) = draft.shove_prefix_dirty
+            if let Some(draft) = state.draft.take() {
+                if draft.shove_prefix_dirty.is_some()
                     && let Some(&head) = draft.points.last()
                 {
-                    if !draft.mode.shoves() || (replan_mode == Mode::ShoveVias && draft.mode != Mode::ShoveVias) {
-                        draft.mode = replan_mode;
-                    }
-                    state.planning.request(
+                    let repair_mode = draft.dirty_repair_mode().unwrap_or(draft.mode);
+                    state.planning.request_with_mode(
                         &draft,
+                        repair_mode,
                         view.target,
                         head,
                         state.bend(),

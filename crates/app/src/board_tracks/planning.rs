@@ -48,6 +48,20 @@ struct Wanted {
     finish_requested: bool,
     /// Retargeted to a preview's first leg; only a two-point single-leg plan may adopt.
     first_section_replan: bool,
+    /// Target request waiting for a dirty-prefix repair at `head` to supply displacements.
+    repair_followup: Option<Key>,
+}
+/// Cached displacements produced by repairing a split shove prefix at its retained head.
+struct RepairedPrefix {
+    source: ViewInput,
+    board: BoardTarget,
+    prefix: Vec<Point>,
+    prefix_widths: Option<Vec<i64>>,
+    changes: Vec<(usize, String)>,
+    sizes: (i64, i64, i64),
+    mode: Mode,
+    replacements: Vec<Replacement>,
+    via_moves: Vec<ViaMove>,
 }
 #[derive(Clone)]
 struct Ready {
@@ -84,6 +98,8 @@ pub(super) struct Planning {
     ready: Option<Ready>,
     /// Last drawable legal path survives a blocked/exhausted replacement under the same source.
     visible: Option<Ready>,
+    /// Cached head-repair displacements for the current dirty prefix.
+    repaired: Option<RepairedPrefix>,
     generation: u64,
     /// Generation whose displayed geometry was submitted for full command preparation.
     prepared_generation: Option<u64>,
@@ -105,6 +121,7 @@ impl Planning {
         self.wanted = None;
         self.ready = None;
         self.visible = None;
+        self.repaired = None;
         self.prepared_generation = None;
         self.submitted = false;
         self.error = None;
@@ -113,6 +130,22 @@ impl Planning {
     }
     /// Freeze a clicked target until its matching plan completes, or coalesce pointer previews.
     pub(super) fn request(&mut self, draft: &Draft, board: BoardTarget, at: Point, bend: Bend, sizes: (i64, i64, i64), action: Option<Action>) {
+        self.request_with_mode(draft, draft.mode, board, at, bend, sizes, action);
+    }
+    /// Plan for `draft` using an explicit request mode without mutating `draft.mode`.
+    /// When a split shove prefix requires repair in a stronger shove mode before planning in
+    /// `draft.mode`, resolves the prefix at `head` first and forwards the repaired displacements.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn request_with_mode(
+        &mut self,
+        draft: &Draft,
+        mode: Mode,
+        board: BoardTarget,
+        at: Point,
+        bend: Bend,
+        sizes: (i64, i64, i64),
+        action: Option<Action>,
+    ) {
         if self.committing() {
             return;
         }
@@ -121,10 +154,25 @@ impl Planning {
             return;
         };
         let head = draft.points.last().copied().unwrap_or(at);
-        let replacements = draft.replacements.clone();
-        let via_moves = draft.via_moves.clone();
+        let repair_mode = (mode == draft.mode).then(|| draft.dirty_repair_mode()).flatten();
+        let cached_repair = repair_mode.and_then(|needed| {
+            self.repaired.as_ref().filter(|r| {
+                r.source == draft.source
+                    && r.board == board
+                    && r.prefix == draft.points
+                    && r.prefix_widths == draft.segment_widths
+                    && r.changes == draft.changes
+                    && r.sizes == sizes
+                    && r.mode == needed
+            })
+        });
+        let (replacements, via_moves) = if let Some(repaired) = cached_repair {
+            (repaired.replacements.clone(), repaired.via_moves.clone())
+        } else {
+            (draft.replacements.clone(), draft.via_moves.clone())
+        };
         let request = Request {
-            mode: draft.mode,
+            mode,
             merge_same_net: draft.merge_same_net,
             fixed: {
                 let mut pieces: Vec<_> = draft
@@ -183,10 +231,56 @@ impl Planning {
         {
             key.request.previous = ready.plan.points.clone();
         }
+        if let Some(needed) = repair_mode
+            && cached_repair.is_none()
+        {
+            if at == head {
+                key.request.mode = needed;
+                key.request.previous.clear();
+            } else {
+                let mut repair_key = key.clone();
+                repair_key.request.mode = needed;
+                repair_key.request.target = head;
+                repair_key.request.previous.clear();
+                if let Some(wanted) = &mut self.wanted
+                    && wanted.repair_followup.is_some()
+                    && wanted.key == repair_key
+                {
+                    wanted.repair_followup = Some(key);
+                    if action.is_some() {
+                        if self.retryable {
+                            self.error = None;
+                            self.retryable = false;
+                            self.submitted = false;
+                        }
+                        wanted.finish_requested = false;
+                        wanted.first_section_replan = false;
+                    }
+                    wanted.action = action.or(wanted.action.take());
+                    return;
+                }
+                self.queue.cancel();
+                self.generation = self.generation.wrapping_add(1);
+                self.wanted = Some(Wanted {
+                    key: repair_key,
+                    generation: self.generation,
+                    action,
+                    finish_requested: false,
+                    first_section_replan: false,
+                    repair_followup: Some(key),
+                });
+                self.prepared_generation = None;
+                self.submitted = false;
+                self.error = None;
+                self.retryable = false;
+                self.start_inline();
+                return;
+            }
+        }
         if let Some(wanted) = &mut self.wanted {
             // The previous hint may change after a completion, with no actual pointer change.
             let hint = std::mem::replace(&mut key.request.previous, wanted.key.request.previous.clone());
-            if wanted.key == key {
+            if wanted.repair_followup.is_none() && wanted.key == key {
                 if action.is_some() {
                     if self.retryable {
                         self.error = None;
@@ -203,7 +297,8 @@ impl Planning {
         }
         self.queue.cancel();
         self.generation = self.generation.wrapping_add(1);
-        self.wanted = Some(Wanted { key, generation: self.generation, action, finish_requested: false, first_section_replan: false });
+        self.wanted =
+            Some(Wanted { key, generation: self.generation, action, finish_requested: false, first_section_replan: false, repair_followup: None });
         self.prepared_generation = None;
         self.submitted = false;
         self.error = None;
@@ -316,7 +411,8 @@ impl Planning {
     /// Whether the displayed path resolves the current target or its explicit legal adjustment.
     /// Adjusted endpoints can fix ordinary vertices; they cannot authorize a via at the cursor.
     pub(super) fn current_ready(&self) -> bool {
-        matches!((&self.wanted, &self.ready), (Some(w), Some(r)) if w.key == r.key
+        matches!((&self.wanted, &self.ready), (Some(w), Some(r)) if w.repair_followup.is_none()
+            && w.key == r.key
             && (r.plan.outcome == Outcome::Reached || r.plan.adjusted_target.is_some() && !matches!(w.action.as_ref(), Some(Action::Via(_))))
             && (!(w.first_section_replan && w.action.is_some()) || r.plan.points.len() == 2))
     }
@@ -444,6 +540,44 @@ impl Planning {
     fn accept(&mut self, key: Key, result: Result<Option<Plan>, String>) {
         match result {
             Ok(Some(plan)) => {
+                if plan.outcome == Outcome::Reached
+                    && self.wanted.as_ref().is_some_and(|w| w.key == key && w.repair_followup.is_some())
+                {
+                    self.repaired = Some(RepairedPrefix {
+                        source: key.source,
+                        board: key.board,
+                        prefix: key.prefix.clone(),
+                        prefix_widths: key.prefix_widths.clone(),
+                        changes: key.changes.clone(),
+                        sizes: key.sizes,
+                        mode: key.request.mode,
+                        replacements: plan.replacements.clone(),
+                        via_moves: plan.via_moves.clone(),
+                    });
+                    if let Some(mut wanted) = self.wanted.take()
+                        && let Some(mut followup) = wanted.repair_followup.take()
+                    {
+                        followup.request.replacements = plan.replacements;
+                        followup.request.via_moves = plan.via_moves;
+                        self.queue.cancel();
+                        self.generation = self.generation.wrapping_add(1);
+                        self.wanted = Some(Wanted {
+                            key: followup,
+                            generation: self.generation,
+                            action: wanted.action,
+                            finish_requested: wanted.finish_requested,
+                            first_section_replan: wanted.first_section_replan,
+                            repair_followup: None,
+                        });
+                        self.ready = None;
+                        self.prepared_generation = None;
+                        self.submitted = false;
+                        self.error = None;
+                        self.retryable = false;
+                        self.start_inline();
+                        return;
+                    }
+                }
                 let ready = Ready { key, plan };
                 let draws_leg = ready.plan.points.len() >= 2 && matches!(ready.plan.outcome, Outcome::Reached | Outcome::Blocked { .. });
                 let clear_highlight = ready.key.request.mode == Mode::Highlight && ready.plan.outcome == Outcome::Reached;
@@ -515,6 +649,7 @@ impl Planning {
                         action: Some(Action::Vertex { finish }),
                         finish_requested: finish,
                         first_section_replan: true,
+                        repair_followup: None,
                     });
                     self.prepared_generation = None;
                     self.submitted = false;
@@ -1601,5 +1736,64 @@ mod tests {
         assert_eq!(active.shove_prefix_dirty, None);
         assert!(active.replacements.is_empty());
         assert!(active.via_moves.is_empty());
+    }
+
+    /// A failed dirty-prefix repair must not overwrite `draft.mode` or `state.mode`:
+    /// both the selected menu policy and subsequent non-dirty previews stay in Walkaround.
+    #[test]
+    fn refused_dirty_repair_preserves_selected_draft_mode() {
+        let (session, view, mut draft) = fixture();
+        draft.mode = Mode::Shove;
+        let sizes = (250_000, 600_000, 300_000);
+        let p = |x_nm, y_nm| Point { x_nm, y_nm };
+        let (p0, p1, p2, p3) = (p(0, 0), p(2_000_000, 0), p(4_000_000, 0), p(6_000_000, 0));
+        let rail = Replacement { track: Uuid::from_u128(77), points: vec![p(0, 5_000_000), p(8_000_000, 5_000_000)] };
+        draft.adopt_path(vec![p0, p1, p2], sizes.0, None);
+        draft.adopt_displacements(vec![rail], Vec::new());
+
+        let mut state = State { draft: Some(draft), mode: Mode::Shove, ..Default::default() };
+        {
+            let active = state.draft.as_mut().unwrap();
+            active.back_vertex();
+            active.rollback_displacements();
+            assert_eq!(active.shove_prefix_dirty, Some(Mode::Shove));
+        }
+        assert!(state.select_mode(Mode::Walkaround));
+        assert_eq!(state.policy().0, Mode::Walkaround);
+        assert_eq!(state.draft.as_ref().unwrap().mode, Mode::Walkaround);
+
+        // Request a head repair in Shove mode without mutating draft.mode, then refuse it.
+        let active = state.draft.as_ref().unwrap();
+        let repair_mode = active.dirty_repair_mode().unwrap();
+        assert_eq!(repair_mode, Mode::Shove);
+        state.planning.request_with_mode(
+            active,
+            repair_mode,
+            view.board.target.unwrap(),
+            p1,
+            Bend::default(),
+            sizes,
+            Some(Action::Vertex { finish: true }),
+        );
+        let repair_key = state.planning.wanted.as_ref().unwrap().key.clone();
+        assert_eq!(repair_key.request.mode, Mode::Shove);
+        state.planning.accept(repair_key, Err("Blocked repair".into()));
+        let result = state.planning.poll(&session, view.input(&session), Some(&active.layer), sizes, None);
+        assert!(matches!(result, Some(Err(_))));
+
+        // Selected mode in both menu policy and live draft remains Walkaround.
+        assert_eq!(state.policy().0, Mode::Walkaround);
+        assert_eq!(state.draft.as_ref().unwrap().mode, Mode::Walkaround);
+
+        // Once the prefix is clean (e.g. Backspace to origin), a new preview uses Walkaround.
+        {
+            let active = state.draft.as_mut().unwrap();
+            active.back_vertex();
+            active.rollback_displacements();
+            assert_eq!(active.shove_prefix_dirty, None);
+        }
+        let active = state.draft.as_ref().unwrap();
+        state.planning.request(active, view.board.target.unwrap(), p3, Bend::default(), sizes, None);
+        assert_eq!(state.planning.wanted.as_ref().unwrap().key.request.mode, Mode::Walkaround);
     }
 }

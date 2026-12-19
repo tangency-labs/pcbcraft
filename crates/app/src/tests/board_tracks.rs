@@ -10398,12 +10398,20 @@ fn shove_backspace_to_walkaround_finish_revalidates_split_prefix() {
     let shortened = h.state().views.active.board.tracks.fixed_route_points().unwrap().to_vec();
     assert_eq!(shortened.len(), adopted.len() - 1);
 
-    // Switch to Walkaround while dirty: stale displacements stay cleared and Finish must
-    // still replan the dirty prefix in Shove mode instead of committing an unshoved crossing.
+    // Switch to Walkaround while dirty: stale displacements stay cleared, then placing a free
+    // Walkaround leg repairs the shortened prefix first and continues in Walkaround mode.
     right_click_route(&mut h, *shortened.last().unwrap());
     click(&mut h, "Walk around obstacles");
     h.run();
     assert!(h.state().views.active.board.tracks.displacements().0.is_empty(), "split Backspace must not keep stale displacements");
+    let continuation = p(7_620_000, -6_350_000);
+    h.hover_at(at(&h, continuation));
+    h.run_steps(200);
+    click_route(&mut h, continuation);
+    h.run_steps(200);
+    let extended = h.state().views.active.board.tracks.fixed_route_points().unwrap().to_vec();
+    assert!(extended.len() > shortened.len(), "Walkaround leg after split should extend the prefix: {extended:?}");
+    assert_eq!(extended.last().copied(), Some(continuation));
     h.key_press(Key::Enter);
     h.run_steps(200);
     assert_eq!(h.state().message, None);
