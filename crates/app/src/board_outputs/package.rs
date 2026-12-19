@@ -128,6 +128,10 @@ mod native {
         drc: Drc,
         generator_version: String,
         selected_outputs: bool,
+        /// The assembly build a variant export selected; a Base run omits it. Read for shape only:
+        /// the replacement identity is the project, board and recipe.
+        #[serde(default, rename = "variant")]
+        _variant: Option<uuid::Uuid>,
         #[serde(deserialize_with = "keyed_vec")]
         files: Vec<Member>,
     }

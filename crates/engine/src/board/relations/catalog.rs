@@ -394,7 +394,7 @@ struct PadBinding<T> {
     explicitly_unconnected: bool,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, PartialEq, Eq, Serialize)]
 pub(super) struct PadBindingChange {
     old: PadBinding<String>,
     new: PadBinding<String>,
