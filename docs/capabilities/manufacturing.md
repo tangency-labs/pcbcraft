@@ -36,7 +36,8 @@
 - **Assembly drawings** from **Output Setup** and through [`pcb.export_assembly_drawing`](../manufacturing/assembly-drawings.md):
   one vector PDF with a page per side with parts, showing the board outline, that side's fabrication
   outlines, reference designators as searchable text and notes from one chosen User layer. The bottom
-  page is mirrored and titled as the view from below.
+  page is mirrored and titled as the view from below. Parts that Base or a chosen assembly variant
+  does not fit are crossed out.
 - [`pcb.check_fabrication_connectivity`](../manufacturing/fabrication-mcp.md#check-connectivity-against-the-schematic)
   reads a fabrication package's copper plots, board profile and drill files and compares the
   pads they connect with the board's accepted nets. It reports opens, shorts and pads missing
