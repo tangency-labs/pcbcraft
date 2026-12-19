@@ -26,6 +26,7 @@ pub mod definition;
 pub mod diff;
 pub mod drawing;
 pub mod drc;
+pub mod dxf;
 pub mod fabrication;
 pub mod fabrication_profile;
 pub mod fill;
@@ -82,6 +83,7 @@ pub mod round_corners;
 pub mod route;
 pub mod route_length;
 pub mod route_quality;
+pub mod routing_proposal;
 pub mod rules;
 pub mod setup;
 #[cfg(test)]
