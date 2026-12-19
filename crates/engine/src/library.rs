@@ -148,6 +148,22 @@ pub struct SimulationBinding {
     pub parameters: BTreeMap<String, String>,
 }
 
+/// Resolve legacy shipped models before a Project-only fork replaces their identity.
+/// From format 10 onward, only an explicit binding selects a model.
+pub fn simulation_binding(definition: &SymbolDefinition) -> Option<SimulationBinding> {
+    if definition.format_version >= 10 {
+        return definition.simulation.clone();
+    }
+    let model = match (definition.library.as_str(), definition.id.as_str(), definition.revision()) {
+        ("simulation", "voltage-source", 1) | ("simulation-demo", "voltage-pulse", 1) => SimulationModel::VoltageSource,
+        ("simulation", "current-source", 1) => SimulationModel::CurrentSource,
+        ("basic-components", "resistor" | "resistor-iec", _) => SimulationModel::Resistor,
+        ("basic-components", "capacitor", _) => SimulationModel::Capacitor,
+        _ => return None,
+    };
+    Some(SimulationBinding { model, terminals: vec!["1".into(), "2".into()], parameters: BTreeMap::new() })
+}
+
 pub const MAX_SIMULATION_PARAMETERS: usize = 128;
 
 /// Model parameters admit only names and finite SPICE scalars.

@@ -7,9 +7,9 @@ use std::{
 
 use pcbcraft_engine::{
     Project,
-    library::{SYMBOL_FORMAT_V10, SYMBOL_FORMAT_V11, SYMBOL_FORMAT_V12, SimulationBinding, SimulationModel, parts::Quantity},
+    library::{SimulationBinding, SimulationModel, parts::Quantity, simulation_binding},
     netlist::{ComponentKind, Netlist, TerminalRef},
-    schematic::{SymbolDefinition, Wire, WireEndpoint},
+    schematic::{Wire, WireEndpoint},
     wire::path_contains_point,
 };
 use pcbcraft_simulation::{
@@ -150,7 +150,7 @@ pub(super) fn named_sources(project: &Project) -> Vec<NamedSource> {
     project
         .components()
         .filter_map(|part| {
-            let SimulationBinding { model, terminals, .. } = binding(&part.definition)?;
+            let SimulationBinding { model, terminals, .. } = simulation_binding(&part.definition)?;
             let kind = match model {
                 SimulationModel::VoltageSource => SourceKind::Voltage,
                 SimulationModel::CurrentSource => SourceKind::Current,
@@ -192,31 +192,6 @@ fn reference_terminal(netlist: &Netlist, drives: &[Drive]) -> Result<TerminalRef
         return Ok(drive.negative.clone());
     }
     Err("Connect a Ground symbol or label a wire GND or 0 to set the reference node.".into())
-}
-
-/// Use authored model bindings for current definitions. The older assignments
-/// remain readable for already-pinned shipped passives and prototype circuits, and for a
-/// Project-only copy of one, which keeps its origin's identity in `provenance.origin`.
-fn binding(definition: &SymbolDefinition) -> Option<SimulationBinding> {
-    if matches!(definition.format(), SYMBOL_FORMAT_V10 | SYMBOL_FORMAT_V11) {
-        return definition.simulation.clone();
-    }
-    let origin = definition.provenance.as_ref().and_then(|provenance| provenance.origin.as_ref());
-    if definition.format() == SYMBOL_FORMAT_V12 && (definition.simulation.is_some() || origin.is_none()) {
-        return definition.simulation.clone();
-    }
-    let identity = match origin.filter(|_| definition.format() == SYMBOL_FORMAT_V12) {
-        Some(origin) => (origin.library.as_str(), origin.id.as_str(), origin.revision),
-        None => (definition.library.as_str(), definition.id.as_str(), definition.revision()),
-    };
-    let model = match identity {
-        ("simulation", "voltage-source", 1) | ("simulation-demo", "voltage-pulse", 1) => SimulationModel::VoltageSource,
-        ("simulation", "current-source", 1) => SimulationModel::CurrentSource,
-        ("basic-components", "resistor" | "resistor-iec", _) => SimulationModel::Resistor,
-        ("basic-components", "capacitor", _) => SimulationModel::Capacitor,
-        _ => return None,
-    };
-    Some(SimulationBinding { model, terminals: vec!["1".into(), "2".into()], parameters: BTreeMap::new() })
 }
 
 /// Keep schematic connectivity, then omit flagged devices and unused solver nodes.
@@ -290,7 +265,7 @@ pub(super) fn solve(project: &Project, setup: &Setup) -> Result<Run, String> {
         part.definition.power_terminal().is_none() && !source_ids.contains(id.as_str()) && !excluded.contains(&id)
     }) {
         let missing = || format!("{} needs a simulation model.", part.reference());
-        let binding = binding(&part.definition).ok_or_else(missing)?;
+        let binding = simulation_binding(&part.definition).ok_or_else(missing)?;
         let element = match binding.model {
             SimulationModel::Resistor => Element::Resistor { ohms: value(Quantity::Resistance, part.reference(), part.value())? },
             SimulationModel::Capacitor => Element::Capacitor { farads: value(Quantity::Capacitance, part.reference(), part.value())? },
@@ -508,7 +483,10 @@ fn connected(neighbours: &BTreeMap<WireEndpoint, Vec<(WireEndpoint, u64)>>, star
 mod tests {
     use super::*;
     use crate::circuit_flow::{Mode, VoltageSource, Wave};
-    use pcbcraft_engine::{CONNECT_PINS, PLACE_SYMBOL, Session, library::sources::symbol_digest};
+    use pcbcraft_engine::{
+        CONNECT_PINS, PLACE_SYMBOL, Session,
+        library::{SYMBOL_FORMAT_V11, sources::symbol_digest},
+    };
     use serde_json::json;
 
     /// Ambiguous expressions must not borrow one claimant's samples or suppress ID-based probes.
@@ -546,9 +524,7 @@ mod tests {
         }
     }
 
-    /// Power symbols and named wires carry DC through separate drawn islands in either direction.
-    #[test]
-    fn wire_current_follows_ground_symbols_and_named_supply() {
+    fn grounded_resistor() -> (Session, Vec<String>) {
         let mut session = Session::default();
         session.apply("project.new", &json!({})).unwrap();
         let mut symbols = Vec::new();
@@ -595,6 +571,42 @@ mod tests {
                 .unwrap();
         }
 
+        (session, symbols)
+    }
+
+    #[test]
+    fn local_symbol_keeps_legacy_resistor_model_after_two_edits_and_offline_reopen() {
+        use pcbcraft_engine::{
+            authoring::Item,
+            library::sources::APPLY_LOCAL_SYMBOL,
+            persistence::{decode_documents, encode_documents},
+        };
+
+        let (mut session, _) = grounded_resistor();
+        let mut ancestors = Vec::new();
+        for name in ["First drawing", "Second drawing"] {
+            let part = session.project().unwrap().components().find(|part| part.reference() == "R1").unwrap();
+            if ancestors.is_empty() {
+                assert!(part.definition.simulation.is_none());
+            }
+            ancestors.push(format!("library/symbols/{}/{}.r{}.json", part.definition.library, part.definition.id, part.definition.revision()));
+            let mut item = Item::from_symbol(&part.definition).unwrap();
+            item.name = name.into();
+            let params = json!({"instances":[part.id()],"item":item,"expected_revision":session.revision()});
+            session.execute(APPLY_LOCAL_SYMBOL, &params).unwrap();
+        }
+        let documents = encode_documents(session.snapshot().unwrap()).unwrap();
+        assert!(ancestors.iter().all(|path| !documents.contains_key(path)));
+        let reopened = decode_documents(&documents).unwrap();
+        let run = solve(&reopened, &Setup { mode: Mode::Dc, ..Setup::default() }).unwrap();
+        assert!((run.lookup(Signal::Current, "R1", 0).unwrap().re.abs() - 0.005).abs() < 1e-9);
+    }
+
+    /// Power symbols and named wires carry DC through separate drawn islands in either direction.
+    #[test]
+    fn wire_current_follows_ground_symbols_and_named_supply() {
+        let (mut session, symbols) = grounded_resistor();
+        let pin = |index: usize, terminal: &str| json!({"symbol":symbols[index],"terminal":terminal});
         let project = session.project().unwrap();
         let run = solve(project, &Setup { mode: Mode::Dc, ..Setup::default() }).unwrap();
         assert_eq!(run.lookup(Signal::Voltage, "GND", 0), Some(Complex64::ZERO));

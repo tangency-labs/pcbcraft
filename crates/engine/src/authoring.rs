@@ -63,6 +63,7 @@ const PAD_NET_AREA_ITEM_FORMAT: &str = "pcbcraft-library-item/17";
 /// silkscreen artwork and rule areas that allow pad nets are optional here.
 const FINISHED_HOLE_ITEM_FORMAT: &str = "pcbcraft-library-item/18";
 const HISTORY: usize = 64;
+const DEFAULT_LICENSE: &str = "MIT OR Apache-2.0";
 
 /// Explain why a chosen file that failed to decode as an editor item cannot be opened. The
 /// document's `format` names what was chosen instead: a library manifest, a published definition
@@ -670,7 +671,7 @@ impl Item {
             id,
             revision: 1,
             name: if kind == Kind::Symbol { "Custom symbol" } else { "Custom footprint" }.into(),
-            license: "MIT OR Apache-2.0".into(),
+            license: DEFAULT_LICENSE.into(),
             source: "Original user-authored definition".into(),
             reference_prefix: "U".into(),
             default_value: "Custom part".into(),
@@ -807,12 +808,11 @@ impl Item {
         Self::read_symbol(definition, false)
     }
 
-    /// Share reconstruction with explicit forks, limiting legacy lead integration to the copy path.
-    fn read_symbol(definition: &SymbolDefinition, fork: bool) -> Result<Self, String> {
-        let mut item = Self::new(Kind::Symbol)?;
-        item.objects.clear();
-        item.name = copy_name(&definition.name);
-        item.source = format!("Fork of {}/{} at revision {}", definition.library, definition.id, definition.revision());
+    /// Attribute the pinned source, independently of editable draft metadata.
+    pub(crate) fn symbol_license(definition: &SymbolDefinition) -> String {
+        if let Some(provenance) = &definition.provenance {
+            return provenance.license.clone();
+        }
         let original = if definition.library == "starter" { library::compatibility::starter() } else { library::basic_components() }
             .symbol(&definition.id)
             .cloned();
@@ -821,11 +821,16 @@ impl Item {
                 .ok()
                 .is_some_and(|value| serde_json::to_value(library::saved_copy(original)).ok() == Some(value))
         });
-        item.license = definition
-            .provenance
-            .as_ref()
-            .map(|p| p.license.clone())
-            .unwrap_or_else(|| if known_original { item.license.clone() } else { "Not recorded".into() });
+        if known_original { DEFAULT_LICENSE.into() } else { "Not recorded".into() }
+    }
+
+    /// Share reconstruction with explicit forks, limiting legacy lead integration to the copy path.
+    fn read_symbol(definition: &SymbolDefinition, fork: bool) -> Result<Self, String> {
+        let mut item = Self::new(Kind::Symbol)?;
+        item.objects.clear();
+        item.name = copy_name(&definition.name);
+        item.source = format!("Fork of {}/{} at revision {}", definition.library, definition.id, definition.revision());
+        item.license = Self::symbol_license(definition);
         item.reference_prefix = definition.reference_prefix().into();
         item.default_value = definition.default_value().into();
         item.unit = definition.unit_id().into();

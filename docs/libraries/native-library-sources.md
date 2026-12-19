@@ -406,7 +406,10 @@ copy from the symbol now placed.
 
 Apply pins a fresh immutable symbol under `project-<project-uuid>` at revision
 `1` in saved symbol format 12, with the origin's library, ID and revision recorded
-in `provenance.origin`. It updates the selected part instances and all their
+in `provenance.origin`. The origin licence comes from the pinned symbol, not
+editable draft metadata. For older shipped symbols whose simulation model was
+inferred from their library address, the copy saves that binding explicitly so
+later edits still simulate offline. Apply updates the selected instances and their
 placed units in one project undo step, and returns to the schematic. A
 symbol-only instance with a footprint keeps its terminal map, which must still
 cover the copy. For native part instances, an orderable manufacturer part

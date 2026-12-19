@@ -179,7 +179,10 @@ fn native_part_local_symbol_variant_keeps_origin_roundtrips_and_undoes() {
     let before = session.snapshot().unwrap();
     let before_bytes = encode_documents(before.clone()).unwrap();
     let before_rev = session.revision();
-    let draft = forked_edited_symbol(&session, &first);
+    let mut draft = forked_edited_symbol(&session, &first);
+    assert_eq!(draft.license, LICENSE);
+    // An editable draft field must not rewrite attribution of the pinned source.
+    draft.license = "BSD-3-Clause".into();
     let origin_ref = Reference { library: "basic-components".into(), id: "resistor".into(), revision: 3 };
     assert_eq!(draft.forked_symbol.as_ref(), Some(&origin_ref));
     let draft_json = serde_json::to_value(&draft).unwrap();
@@ -218,6 +221,7 @@ fn native_part_local_symbol_variant_keeps_origin_roundtrips_and_undoes() {
     // Variant symbol keeps origin and revision in its record and is saved as format 12.
     let provenance = first_component.definition.provenance.as_ref().unwrap();
     assert_eq!(provenance.library_name, "Project-only");
+    assert_eq!(provenance.license, LICENSE);
     assert_eq!(provenance.origin.as_ref(), Some(&origin_ref));
     assert_eq!(first_component.definition.library, local_lib);
     assert_eq!(first_component.definition.revision(), 1);
@@ -324,6 +328,27 @@ fn shared_instances_take_one_variant_and_stale_or_mixed_sets_are_refused() {
         session.execute(APPLY_LOCAL_SYMBOL, &json!({"instances":[first, second],"item":draft,"expected_revision":session.revision()})).unwrap_err();
     assert!(matches!(&err, CommandError::InvalidParams(msg) if msg.contains("uses another symbol revision")), "{err:?}");
     assert!(Arc::ptr_eq(&mixed, &session.snapshot().unwrap()));
+}
+
+#[test]
+fn invalid_mapping_in_an_unselected_package_refuses_the_whole_edit() {
+    let (mut session, _, first, second) = two_native_parts(false);
+    let draft = forked_edited_symbol(&session, &first);
+    // Simulate a damaged pin in the alternate package, not the active one.
+    let project = Arc::make_mut(session.project.as_mut().unwrap());
+    let instance = Arc::make_mut(&mut project.components).get_mut(&part_instance_key(&first).unwrap()).unwrap();
+    let resolved = Arc::make_mut(&mut instance.part.as_mut().unwrap().resolved);
+    let part = Arc::make_mut(&mut resolved.definition);
+    part.packages.get_mut("alt").unwrap().mapping.insert("1".into(), vec!["missing".into()]);
+    let before = session.snapshot().unwrap();
+    let revision = session.revision();
+    let params = json!({"instances":[first, second],"item":draft,"expected_revision":revision});
+    for command in [PREVIEW_LOCAL_SYMBOL, APPLY_LOCAL_SYMBOL] {
+        let error = session.execute(command, &params).unwrap_err();
+        assert!(matches!(&error, CommandError::InvalidParams(reason) if reason.contains("pad")), "{error:?}");
+        assert_eq!(session.revision(), revision);
+        assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    }
 }
 
 /// An orderable MPN selection names the original part, so applying is refused for every selected

@@ -63,13 +63,20 @@ pub(super) fn run(session: &mut Session, params: &Value, apply: bool) -> Result<
     let mut native = item.export_native().map_err(CommandError::InvalidParams)?;
     keep_pinned_order(&pinned, &mut native);
     let local_library = format!("project-{}", project.id().simple());
-    let provenance = Provenance { library_name: "Project-only".into(), license: item.license.clone(), origin: Some(origin.clone()) };
+    let license = crate::authoring::Item::symbol_license(&pinned);
+    let provenance = Provenance { library_name: "Project-only".into(), license, origin: Some(origin.clone()) };
     provenance.validate().map_err(CommandError::InvalidParams)?;
     let object = native.as_object_mut().ok_or_else(|| CommandError::InvalidParams("Exported symbol must be a JSON object.".into()))?;
     object.insert("library".into(), json!(local_library));
     object.insert("id".into(), json!(format!("symbol-{}", crate::fresh_id()?.simple())));
     object.insert("revision".into(), json!(1));
     object.insert("format".into(), json!(crate::library::SYMBOL_FORMAT_V12));
+    // Legacy models depend on the source address. Persist the binding, not a chain of lookups.
+    if item.simulation.is_none()
+        && let Some(binding) = crate::library::simulation_binding(&pinned)
+    {
+        object.insert("simulation".into(), json!(binding));
+    }
     object.insert("provenance".into(), serde_json::to_value(&provenance).map_err(|error| CommandError::InvalidParams(error.to_string()))?);
     let derived = crate::library::read_saved_copy(native).map_err(CommandError::InvalidParams)?;
     if let Some(reason) = pinned.connection_change(&derived) {
