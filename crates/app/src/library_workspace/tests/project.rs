@@ -267,7 +267,7 @@ fn check_imported_preview(embed: bool) {
     std::fs::write(&path, sheet).unwrap();
     std::fs::write(&pcb, board).unwrap();
     std::fs::write(source.path().join("body.step"), include_bytes!("../../../../geometry/tests/fixtures/step/box.step")).unwrap();
-    let options = pcbcraft_storage::kicad::ModelOptions { embed, directory: None };
+    let options = pcbcraft_storage::kicad::ModelOptions { embed, directories: Vec::new() };
     let project = pcbcraft_storage::kicad::import_with_models(&path, Some(&pcb), None, Some(&options)).unwrap().project;
     let mut h = fixture(1800.);
     h.state_mut().session.open_snapshot(project.clone());

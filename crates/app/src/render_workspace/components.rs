@@ -248,7 +248,7 @@ fn kicad_import_builds_component_surfaces_offline() {
           (model "body.step" (rotate (xyz -90 0 0)))))"#,
     )
     .unwrap();
-    let project = import_with_models(&path, None, None, Some(&ModelOptions { embed: true, directory: None })).unwrap().project;
+    let project = import_with_models(&path, None, None, Some(&ModelOptions { embed: true, directories: Vec::new() })).unwrap().project;
     let linked = import_with_models(&path, None, None, None).unwrap().project;
     source.close().unwrap();
     let mut placement = project.placed_models()[0].placements[0];
@@ -302,7 +302,7 @@ fn kicad_back_connector_pins_follow_the_drill_row() {
           (model "body.step" (offset (xyz 0.5 0 0)))))"#,
     )
     .unwrap();
-    let project = import_with_models(&path, None, None, Some(&ModelOptions { embed: true, directory: None })).unwrap().project;
+    let project = import_with_models(&path, None, None, Some(&ModelOptions { embed: true, directories: Vec::new() })).unwrap().project;
     let placement = project.placed_models()[0].placements[0];
     let transform = pose(placement, 1_600_000, Vec3::new(0., 0., 0.));
     for x in [0., 2.5] {

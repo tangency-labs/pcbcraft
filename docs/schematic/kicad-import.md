@@ -257,9 +257,10 @@ folder or the current machine’s KiCad settings. A one-time override lasts
 only for that import. Home thumbnails use embedded models only.
 
 The importer looks for relative paths and `${KIPRJMOD}` under the board's
-folder. Select **Browse…** or enter an absolute path to override the stock model folder.
-Leave **KiCad 3D model folder path (optional)** blank to discover the paths
-saved in KiCad’s versioned `kicad_common.json` preferences. PCBcraft reads
+folder. Under **KiCad 3D model folders (optional)**, select **Browse…** or enter
+an absolute path, and use **Add folder** for up to eight folders, such as the
+stock library and your own. They are searched from the top. Leave them blank to
+discover the paths saved in KiCad’s versioned `kicad_common.json` preferences. PCBcraft reads
 absolute paths in `environment.vars` whose names end in `_3DMODEL_DIR`,
 including custom names such as `TEAM_3DMODEL_DIR` only when embedding.
 For each name, the newest
@@ -267,10 +268,23 @@ numbered configuration that defines it takes precedence. If a stock variable
 such as `KICAD9_3DMODEL_DIR` or `KICAD_3DMODEL_DIR` has no saved mapping,
 PCBcraft checks the matching process environment variable.
 
-To override all stock paths for one import, enter the absolute folder
-containing the `.3dshapes` directories. **Use this folder by default** saves
-that choice after a successful import. Custom variables still use their own
-folders, and each import asks separately before copying models.
+For stock models, enter the folder containing the `.3dshapes` directories. A
+stock model that none of the folders hold still uses KiCad's configured paths.
+Custom variables keep their own folders.
+
+Parts placed from a personal library often name their model by an absolute path.
+PCBcraft doesn't open that path. It looks for the last parts of the path, longest
+first, inside the folders you chose, so add the folder that holds those models.
+This also finds a library that has moved or comes from another computer.
+
+A reference to a `.wrl` file uses the `.step` or `.stp` file of the same name
+when there is one. Boards made in KiCad 9 and older name stock parts this way,
+while the KiCad 10.0.9 library holds only the STEP files.
+
+**Use these folders by default** saves the list after a successful import. Live
+imports and reopened projects then use it as well. Each import asks separately
+before copying models. On the command line, repeat `--models FOLDER` before the
+source.
 
 Configured folders can include network shares accessible to your account.
 Only `.step` and `.stp` files are embedded. Absolute model paths,

@@ -20,6 +20,12 @@ use std::{
 
 const TOTAL_HASH_BUDGET: u64 = pcbcraft_engine::kicad_import::board::MAX_MODEL_SOURCE_BYTES as u64;
 
+/// Most chosen model folders searched for one import or reopened project.
+pub const MAX_DIRECTORIES: usize = 8;
+
+/// Most trailing parts of an absolute reference that are looked up inside a chosen folder.
+const MAX_TRAILING_PARTS: usize = 8;
+
 /// One bounded source context per board. Only explicit embedding can consult custom directory aliases.
 pub(super) struct ModelFiles {
     folder: Option<PathBuf>,
@@ -36,53 +42,83 @@ impl ModelFiles {
         Self { folder, sizes: BTreeMap::new(), steps: BTreeMap::new(), directories: None, known: BTreeMap::new(), remaining: TOTAL_HASH_BUDGET }
     }
 
-    /// Never expand arbitrary environment variables or follow paths outside the selected root.
+    /// Never expand arbitrary environment variables or follow paths outside the selected roots.
     pub(super) fn lookup(&mut self, source: &str, embed: Option<&super::ModelOptions>) -> Option<ModelFile> {
         let source = source.replace('\\', "/");
-        let directory = embed.and_then(|o| o.directory.as_deref());
-        let copy = embed.is_some_and(|o| o.embed) && is_step(&source);
-        let (root, relative) = self.location(&source, directory, copy, None)?;
+        let directories = embed.map_or(&[][..], |o| &o.directories);
+        let spellings = spellings(&source);
+        let copy = embed.is_some_and(|o| o.embed) && spellings.iter().any(|source| is_step(source));
         let key = source.strip_prefix("${KIPRJMOD}/").unwrap_or(&source);
         if !copy && let Some(found) = self.known.get(key) {
             return found.clone().map(ModelFile::Reference);
         }
-        if copy {
-            let (file, size) = open_model(&root, relative, self.remaining.min(MAX_STEP_BYTES as u64), None)?;
-            let data = read_model(file, size, &mut self.remaining, None)?;
-            return data.trim_ascii_start().starts_with(b"ISO-10303-21;").then_some(ModelFile::Step(data));
+        let mut places = Vec::new();
+        for spelling in spellings.iter().filter(|source| !copy || is_step(source)) {
+            places.extend(self.locations(spelling, directories, copy, None));
         }
-        let asset = self.identify(&root, relative, key);
+        if copy {
+            return places.iter().find_map(|(root, relative)| {
+                let (file, size) = open_model(root, relative, self.remaining.min(MAX_STEP_BYTES as u64), None)?;
+                let data = read_model(file, size, &mut self.remaining, None)?;
+                data.trim_ascii_start().starts_with(b"ISO-10303-21;").then_some(ModelFile::Step(data))
+            });
+        }
+        let asset = places.iter().find_map(|(root, relative)| self.identify(root, relative, key));
         self.known.insert(key.into(), asset.clone());
         asset.map(ModelFile::Reference)
     }
-    /// Only stock variables can use the override or the process environment.
-    fn location<'a>(&mut self, source: &'a str, directory: Option<&Path>, custom: bool, deadline: Option<Instant>) -> Option<(PathBuf, &'a str)> {
-        let (root, relative) = if let Some(relative) = source.strip_prefix("${KIPRJMOD}/") {
-            (self.folder.clone()?, relative)
-        } else if let Some((name, relative)) = source.strip_prefix("${").and_then(|s| s.split_once("}/")) {
-            let stock = pcbcraft_engine::kicad_import::board::stock_model_path(source).is_some();
-            if !stock && !custom {
-                return None;
-            }
-            let root = directory
-                .filter(|_| stock)
-                .map(Path::to_owned)
-                .or_else(|| self.directories.get_or_insert_with(|| super::model_dirs::discover(deadline)).get(name).cloned())
-                .or_else(|| if stock { std::env::var_os(name).map(PathBuf::from) } else { None })?;
-            if !root.is_absolute() || expired(deadline) {
-                return None;
-            }
-            (root.canonicalize().ok()?, relative)
-        } else {
-            (self.folder.clone()?, source)
+
+    /// Where a model may be, as roots and the paths to open inside them, in the order to try.
+    ///
+    /// The chosen directories come first for stock variables, followed by KiCad's settings and
+    /// the process environment, so a personal folder can sit beside the stock library. Project
+    /// files never leave the board's folder. An absolute path is never followed as written: only
+    /// its trailing parts are looked up inside the chosen directories, longest first, which also
+    /// finds a library that moved or that another computer mounts elsewhere.
+    fn locations(&mut self, source: &str, directories: &[PathBuf], custom: bool, deadline: Option<Instant>) -> Vec<(PathBuf, String)> {
+        let chosen = |relatives: &[String], deadline: Option<Instant>| {
+            let roots: Vec<_> = directories
+                .iter()
+                .take(MAX_DIRECTORIES)
+                .filter(|root| root.is_absolute() && !expired(deadline))
+                .filter_map(|root| root.canonicalize().ok())
+                .collect();
+            relatives.iter().flat_map(|relative| roots.iter().map(move |root| (root.clone(), relative.clone()))).collect::<Vec<_>>()
         };
-        if relative.len() > 2048
-            || relative.split('/').any(|part| matches!(part, "" | "." | "..") || part.contains([':', '$']) || part.chars().any(char::is_control))
-        {
-            return None;
+        if let Some(relative) = source.strip_prefix("${KIPRJMOD}/") {
+            return self.folder.clone().filter(|_| is_contained(relative)).map(|root| (root, relative.to_owned())).into_iter().collect();
         }
-        Some((root, relative))
+        if let Some((name, relative)) = source.strip_prefix("${").and_then(|s| s.split_once("}/")) {
+            let stock = pcbcraft_engine::kicad_import::board::stock_model_path(source).is_some();
+            if !(stock || custom) || !is_contained(relative) {
+                return Vec::new();
+            }
+            let mut places = if stock { chosen(&[relative.to_owned()], deadline) } else { Vec::new() };
+            let configured = self
+                .directories
+                .get_or_insert_with(|| super::model_dirs::discover(deadline))
+                .get(name)
+                .cloned()
+                .or_else(|| if stock { std::env::var_os(name).map(PathBuf::from) } else { None })
+                .filter(|root| root.is_absolute() && !expired(deadline))
+                .and_then(|root| root.canonicalize().ok());
+            places.extend(configured.map(|root| (root, relative.to_owned())));
+            return places;
+        }
+        if is_absolute(source) {
+            let parts: Vec<_> = source.split('/').filter(|part| !part.is_empty()).collect();
+            let first = parts.len().saturating_sub(MAX_TRAILING_PARTS);
+            let tails: Vec<_> = (first..parts.len()).map(|start| parts[start..].join("/")).filter(|tail| is_contained(tail)).collect();
+            return chosen(&tails, deadline);
+        }
+        if !is_contained(source) {
+            return Vec::new();
+        }
+        let mut places: Vec<_> = self.folder.clone().map(|root| (root, source.to_owned())).into_iter().collect();
+        places.extend(chosen(&[source.to_owned()], deadline));
+        places
     }
+
     /// Content addresses keep stock assets distinct from same-named local files.
     fn identify(&mut self, root: &Path, relative: &str, key: &str) -> Option<Asset> {
         let ext = Path::new(relative).extension()?.to_str()?.to_ascii_lowercase();
@@ -124,6 +160,25 @@ impl ModelFiles {
     }
 }
 
+/// The files that can supply a reference, best first. Boards from KiCad 9 and older name stock
+/// parts by their VRML file, while the library shipped with KiCad 10.0.9 holds STEP files of the
+/// same names only. STEP is also the geometry the 3D view can draw.
+fn spellings(source: &str) -> Vec<String> {
+    let vrml = source.len().checked_sub(4).filter(|&end| source.get(end..).is_some_and(|ext| ext.eq_ignore_ascii_case(".wrl")));
+    vrml.into_iter().flat_map(|end| [".step", ".stp"].map(|ext| format!("{}{ext}", &source[..end]))).chain([source.to_owned()]).collect()
+}
+
+/// Whether a reference with `/` separators names a place from the root of a disk or share.
+fn is_absolute(source: &str) -> bool {
+    source.starts_with('/') || source.as_bytes().get(1..3) == Some(b":/")
+}
+
+/// Whether a path can only name something below the folder it is opened in.
+fn is_contained(relative: &str) -> bool {
+    relative.len() <= 2048
+        && !relative.split('/').any(|part| matches!(part, "" | "." | "..") || part.contains([':', '$']) || part.chars().any(char::is_control))
+}
+
 fn is_step(source: &str) -> bool {
     Path::new(source).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("step") || ext.eq_ignore_ascii_case("stp"))
 }
@@ -141,7 +196,10 @@ impl Readers {
     fn reserve(&'static self, sources: &mut std::collections::BTreeSet<(String, String, u64)>) -> Option<ReaderPermit> {
         ReaderPermit::acquire(&self.general, 2).or_else(|| {
             // Keep a separate slot for project-relative files when configured shares stall.
-            sources.retain(|(source, _, _)| !source.starts_with("${") || source.starts_with("${KIPRJMOD}/") || source.starts_with("${KIPRJMOD}\\"));
+            sources.retain(|(source, _, _)| {
+                let source = source.replace('\\', "/");
+                !(source.starts_with("${") || is_absolute(&source)) || source.starts_with("${KIPRJMOD}/")
+            });
             if sources.is_empty() {
                 return None;
             }
@@ -165,13 +223,13 @@ impl Drop for ReaderPermit {
 }
 
 /// Recheck linked STEP geometry on an explicit open, never during thumbnail generation.
-pub fn restore_links(project: &mut Arc<pcbcraft_engine::Project>, path: &Path, directory: Option<&Path>) {
+pub fn restore_links(project: &mut Arc<pcbcraft_engine::Project>, path: &Path, directories: &[PathBuf]) {
     let mut sources = project.linked_step_sources();
     if sources.is_empty() {
         return;
     }
     let path = path.to_owned();
-    let directory = directory.map(Path::to_owned);
+    let directories = directories.to_vec();
     // A disconnected network mount can block even canonicalization. Bound both the
     // wait and the number of outstanding readers. No reader retains a project.
     static READERS: Readers = Readers::new();
@@ -198,15 +256,19 @@ pub fn restore_links(project: &mut Arc<pcbcraft_engine::Project>, path: &Path, d
                 break;
             }
             let source = source.replace('\\', "/");
-            if found.contains(&digest) || !is_step(&source) || size > MAX_STEP_BYTES as u64 {
+            if found.contains(&digest) || size > MAX_STEP_BYTES as u64 {
                 continue;
             }
-            if let Some((root, relative)) = files.location(&source, directory.as_deref(), false, Some(deadline))
-                && let Some((file, actual)) = open_model(&root, relative, files.remaining, Some(deadline))
-                && size == actual
-                && let Some(bytes) = read_model(file, size, &mut files.remaining, Some(deadline))
-                && format!("{:x}", Sha256::digest(&bytes)) == digest
-            {
+            let mut places = Vec::new();
+            for spelling in spellings(&source).iter().filter(|source| is_step(source)) {
+                places.extend(files.locations(spelling, &directories, false, Some(deadline)));
+            }
+            let bytes = places.iter().find_map(|(root, relative)| {
+                let (file, actual) = open_model(root, relative, files.remaining, Some(deadline))?;
+                let bytes = (size == actual).then(|| read_model(file, size, &mut files.remaining, Some(deadline))).flatten()?;
+                (format!("{:x}", Sha256::digest(&bytes)) == digest).then_some(bytes)
+            });
+            if let Some(bytes) = bytes {
                 if tx.send((digest.clone(), bytes)).is_err() {
                     break;
                 }
@@ -352,7 +414,9 @@ mod tests {
             matches!(files.lookup(stock,None),Some(ModelFile::Reference(asset)) if asset.sha256==format!("{:x}",Sha256::digest(b"ISO-10303-21; stock")))
         );
         assert!(files.lookup("${TEAM_3DMODEL_DIR}/part.step", None).is_none());
-        let mut lookup = |name: &str, directory| match files.lookup(name, Some(&super::super::ModelOptions { embed: true, directory })) {
+        let mut lookup = |name: &str, directory: Option<PathBuf>| match files
+            .lookup(name, Some(&super::super::ModelOptions { embed: true, directories: directory.into_iter().collect() }))
+        {
             Some(ModelFile::Step(data)) => String::from_utf8(data).unwrap(),
             _ => String::new(),
         };
@@ -370,14 +434,14 @@ mod tests {
         std::fs::create_dir(&root).unwrap();
         let board = directory.path().join("fixture.kicad_pcb");
         std::fs::write(&board, b"board").unwrap();
-        let options = super::super::ModelOptions { embed: true, directory: Some(root.clone()) };
+        let options = super::super::ModelOptions { embed: true, directories: vec![root.clone()] };
         let mut files = ModelFiles::new(&board);
         let bytes = b"ISO-10303-21; fixture";
         std::fs::write(directory.path().join("outside.step"), bytes).unwrap();
         std::fs::write(root.join("body 1.STEP"), bytes).unwrap();
         std::fs::write(root.join("other.step"), b"unrelated").unwrap();
         File::create(root.join("large.step")).unwrap().set_len(MAX_STEP_BYTES as u64 + 1).unwrap();
-        let link = super::super::ModelOptions { embed: false, directory: Some(root.clone()) };
+        let link = super::super::ModelOptions { embed: false, directories: vec![root.clone()] };
         assert!(files.lookup("${KICAD9_3DMODEL_DIR}/../outside.step", Some(&link)).is_none());
         File::create(root.join("huge.step")).unwrap().set_len(MAX_MODEL_BYTES + 1).unwrap();
         assert!(files.lookup("${KICAD9_3DMODEL_DIR}/huge.step", Some(&link)).is_none());
@@ -425,5 +489,60 @@ mod tests {
             std::os::unix::fs::symlink(dir.join("outside.step"), project.join("link.step")).unwrap();
             assert!(files.resolve("link.step").is_none());
         }
+    }
+
+    /// Stock parts and a personal library live in separate folders, and boards often name the
+    /// personal one by the absolute path it had on the computer that placed the part.
+    #[test]
+    fn several_chosen_folders_serve_stock_and_absolute_references() {
+        let dir = tempfile::tempdir().unwrap();
+        let (stock, mine, outside) = (dir.path().join("3dmodels"), dir.path().join("My Parts"), dir.path().join("elsewhere"));
+        for (path, tag) in [
+            (stock.join("Resistor_SMD.3dshapes/R.step"), "resistor"),
+            (stock.join("shared.step"), "stock"),
+            (mine.join("shared.step"), "mine"),
+            (mine.join("usb/plug.step"), "plug"),
+            (mine.join("plug.step"), "other plug"),
+            (outside.join("secret.step"), "secret"),
+        ] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, format!("ISO-10303-21; {tag}")).unwrap();
+        }
+        let board = dir.path().join("fixture.kicad_pcb");
+        std::fs::write(&board, "").unwrap();
+        let found = |source: &str, folders: &[&PathBuf]| {
+            let directories: Vec<PathBuf> = folders.iter().map(|folder| (*folder).clone()).collect();
+            // Linking and embedding must agree on the file.
+            let mut files = ModelFiles::new(&board);
+            files.directories = Some(BTreeMap::new());
+            let linked = files.lookup(source, Some(&super::super::ModelOptions { embed: false, directories: directories.clone() }));
+            let copied = files.lookup(source, Some(&super::super::ModelOptions { embed: true, directories }));
+            match (linked, copied) {
+                (None, None) => None,
+                (Some(ModelFile::Reference(asset)), Some(ModelFile::Step(bytes))) => {
+                    assert_eq!(asset.sha256, format!("{:x}", Sha256::digest(&bytes)), "{source}");
+                    Some(String::from_utf8(bytes).unwrap().trim_start_matches("ISO-10303-21; ").to_owned())
+                }
+                _ => panic!("linking and embedding differ for {source}"),
+            }
+        };
+        let both = [&mine, &stock];
+        assert_eq!(found("${KICAD10_3DMODEL_DIR}/Resistor_SMD.3dshapes/R.step", &both).as_deref(), Some("resistor"));
+        assert_eq!(found("${KICAD10_3DMODEL_DIR}/shared.step", &both).as_deref(), Some("mine"));
+        // Boards from KiCad 9 and older name the VRML file that KiCad 10 no longer ships.
+        assert_eq!(found("${KICAD9_3DMODEL_DIR}/Resistor_SMD.3dshapes/R.wrl", &both).as_deref(), Some("resistor"));
+        assert_eq!(found("/home/someone/KiCad/My Parts/usb/plug.wrl", &both).as_deref(), Some("plug"));
+        assert_eq!(found("${KICAD10_3DMODEL_DIR}/shared.step", &[&stock, &mine]).as_deref(), Some("stock"));
+        // The longest matching tail wins, whatever the path was on the other computer.
+        for source in ["/home/someone/KiCad/My Parts/usb/plug.step", "D:\\KiCad\\My Parts\\usb\\plug.step", "//server/parts/usb/plug.step"] {
+            assert_eq!(found(source, &both).as_deref(), Some("plug"), "{source}");
+        }
+        assert_eq!(found("/old/place/plug.step", &both).as_deref(), Some("other plug"));
+        // An absolute path is never opened where it points, and can't climb out of a folder.
+        let secret = outside.join("secret.step").to_str().unwrap().to_owned();
+        assert_eq!(found(&secret, &both), None);
+        assert_eq!(found(&secret, &[]), None);
+        assert_eq!(found("/parts/../elsewhere/secret.step", &both), None);
+        assert_eq!(found("${KIPRJMOD}/shared.step", &both), None);
     }
 }
