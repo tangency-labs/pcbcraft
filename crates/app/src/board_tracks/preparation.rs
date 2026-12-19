@@ -551,10 +551,7 @@ impl PcbApp {
                     if Some(input) != source {
                         return Err("route input changed before publication".into());
                     }
-                    self.session
-                        .commit_copper_edit_with_report(edit)
-                        .map(|(revision, report)| (command, revision, report))
-                        .map_err(|e| e.to_string())
+                    self.session.commit_copper_edit_with_report(edit).map(|(revision, report)| (command, revision, report)).map_err(|e| e.to_string())
                 });
                 tracks.committed = None;
                 tracks.committed_paths.clear();

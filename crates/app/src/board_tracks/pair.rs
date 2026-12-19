@@ -622,9 +622,7 @@ impl PairTool {
     pub(super) fn published(&mut self, committed: Option<(BoardTarget, u64, &Value)>) {
         if self.tool {
             self.drop_draft();
-            self.committed = committed.and_then(|(board, revision, report)| {
-                Some((board, revision, PairLengths::from_report(&report["route_pair"])?))
-            });
+            self.committed = committed.and_then(|(board, rev, report)| Some((board, rev, PairLengths::from_report(&report["route_pair"])?)));
         }
     }
 
@@ -656,10 +654,7 @@ impl PairTool {
         if self.draft.is_some() {
             return self.shown_current(committing, refused)?.lengths.as_ref().map(|lengths| lengths.format(unit));
         }
-        self.committed
-            .as_ref()
-            .filter(|(board, at, _)| Some(*board) == target && *at == revision)
-            .map(|(_, _, lengths)| lengths.format(unit))
+        self.committed.as_ref().filter(|(board, at, _)| Some(*board) == target && *at == revision).map(|(_, _, lengths)| lengths.format(unit))
     }
 
     /// Whether a pair route is in progress.

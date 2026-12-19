@@ -1324,10 +1324,7 @@ fn usb_pair_from_mcu_to_connector_meets_the_breakout_and_finish_test() {
     let d_minus = promote(&mut h, &mcu_sym, "6");
     let pair_id = nets::new_pair_id().unwrap();
     let revision = h.state().session.revision();
-    h.state_mut().run(
-        nets::CREATE_PAIR,
-        &json!({"pair":pair_id,"name":"USB_D","positive":d_plus,"negative":d_minus,"expected_revision":revision}),
-    );
+    h.state_mut().run(nets::CREATE_PAIR, &json!({"pair":pair_id,"name":"USB_D","positive":d_plus,"negative":d_minus,"expected_revision":revision}));
     assert_eq!(h.state().message, None, "create USB_D pair");
 
     // Assign a net class with explicit width and clearance rules distinct from the board defaults.
