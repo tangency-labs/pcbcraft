@@ -14,11 +14,13 @@ mod bound;
 pub use bound::{ExternalOutput, PreviewFolder, output_filename};
 pub mod conversion;
 mod folder;
+pub mod history;
 pub mod in_place;
 pub mod kicad;
 pub mod layout;
 pub mod library;
 pub mod recovery;
+pub mod spacing_tables;
 pub use folder::{RECOVERY_PENDING, load, load_with_upgrade, save, trash_archived_folder};
 #[cfg(test)]
 mod class_thermal_tests;
@@ -138,6 +140,34 @@ fn retry_after_children(attempt: impl Fn() -> Result<(), TryLockError>) -> Resul
         return attempt();
     }
     result
+}
+
+/// An exclusively locked file handle that explicitly unlocks on drop.
+///
+/// Explicit unlock prevents a concurrently forked child retaining our advisory lock after
+/// this handle drops; closing this process's descriptor alone need not release that lock.
+#[derive(Debug)]
+pub struct LockedFile(File);
+
+impl LockedFile {
+    /// Acquire an exclusive non-blocking advisory lock on `file` and wrap it in a guard
+    /// that unlocks on drop.
+    pub(crate) fn try_lock(file: File) -> Result<Self, TryLockError> {
+        try_lock(&file)?;
+        Ok(Self(file))
+    }
+
+    /// Borrow the underlying locked file for metadata or identity checks.
+    pub(crate) fn as_file(&self) -> &File {
+        &self.0
+    }
+}
+
+impl Drop for LockedFile {
+    /// Release the advisory lock before closing the underlying file descriptor.
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
 }
 
 /// Try to lock `file` exclusively without waiting, as [`File::try_lock`]. Under test, a refusal
@@ -587,7 +617,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("oversized");
         save(&root, None, &encode_documents(project()).unwrap(), &mut |_| Ok(())).unwrap();
-        fs::write(root.join("board.json"), vec![b' '; 17 * 1024 * 1024]).unwrap();
+        fs::write(root.join("board.json"), vec![b' '; pcbcraft_engine::persistence::MAX_DOCUMENT_BYTES + 1]).unwrap();
         let error = open(&root).unwrap_err();
         assert!(error.ends_with("board.json: exceeds size limit"), "{error}");
         assert!(!error.contains(r"\\?\"), "{error}");

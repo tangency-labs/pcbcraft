@@ -265,6 +265,8 @@ fn ambiguous_split_has_explicit_persisted_revision_checked_resolution() {
 
 /// A full registry survives folder/archive round trips; one extra record or a named edit
 /// requiring a new identity is refused without publishing a partial project transaction.
+/// Block preview and insertion both need the same new registry slot, so both must fail
+/// at capacity without changing the project, revision, undo/redo history or update preview.
 #[test]
 fn exhausted_registry_preserves_the_project_revision_history_and_update_preview() {
     assert_eq!(MAX_RECORDS, 4096);
@@ -304,6 +306,29 @@ fn exhausted_registry_preserves_the_project_revision_history_and_update_preview(
     assert_eq!(session.revision(), revision);
     assert_eq!((session.undo.len(), session.redo.len()), (undo, redo));
     assert_eq!(session.board_update_report(), report);
+
+    // Block preview must reconcile the same final candidate as an ordinary insertion.
+    let mut block = Session::default();
+    block.apply("project.new", &json!({})).unwrap();
+    apply(&mut block, crate::net_labels::ADD, json!({"name":"NEW_NET","style":"local","x_nm":0,"y_nm":0}));
+    let request = json!({"name":"Registry cap fixture","expected_revision":block.revision()});
+    let text = block.execute(crate::clipboard::blocks::CAPTURE, &request).unwrap()["block"].clone();
+    for dry_run in [true, false] {
+        let params = json!({"text":text,"x_nm":0,"y_nm":25_400_000,"dry_run":dry_run,"expected_revision":revision});
+        let refused = session.execute(crate::clipboard::blocks::INSERT, &params);
+        assert!(matches!(refused, Err(crate::CommandError::Unavailable(reason)) if reason == "Net identity registry is full."));
+        assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+        assert_eq!(session.revision(), revision);
+        assert_eq!((session.undo.len(), session.redo.len()), (undo, redo));
+        assert_eq!(session.board_update_report(), report);
+
+        let refused = session.apply(crate::clipboard::blocks::INSERT, &params);
+        assert!(matches!(refused, Err(crate::CommandError::Unavailable(reason)) if reason == "Net identity registry is full."));
+        assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+        assert_eq!(session.revision(), revision);
+        assert_eq!((session.undo.len(), session.redo.len()), (undo, redo));
+        assert_eq!(session.board_update_report(), report);
+    }
 }
 
 /// Named singleton records arise on authoring, survive renames, and become retired context when

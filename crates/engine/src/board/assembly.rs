@@ -81,7 +81,8 @@ impl Session {
     /// Base when `variant` is absent or null, else for that variant of the board. An unknown
     /// variant or one with stale choices is refused. An `assembly_profile` UUID applies that
     /// profile's revision adopted by the board to the placement rows; a profile the board has
-    /// not adopted is refused. Without it the placement rows are the generic ones.
+    /// not adopted is refused. Without it the placement rows are the generic ones. Pass the
+    /// fabrication `configuration` to measure them in the selected Gerber profile's frame.
     pub fn export_assembly(&self, params: &Value) -> Result<Vec<Output>, CommandError> {
         self.assembly(params).map(|(_, files)| files)
     }
@@ -101,9 +102,7 @@ impl Session {
     /// Resolve the board, its placement origin, the build and the optional adopted profile, then
     /// generate the three files from that one snapshot. Edits nothing.
     fn assembly(&self, params: &Value) -> Result<(Resolved, Vec<Output>), CommandError> {
-        let project = self.open_project()?;
-        let target = project.resolve_board(params.get("board").and_then(Value::as_str))?;
-        let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
+        let (view, content) = self.output_board(params)?;
         let profile = match params.get("assembly_profile") {
             Some(value) => {
                 let id = serde_json::from_value(value.clone()).map_err(|error| CommandError::InvalidParams(error.to_string()))?;
@@ -111,7 +110,7 @@ impl Session {
             }
             None => None,
         };
-        let origin = view.placement_origin().map_err(CommandError::Unavailable)?;
+        let origin = view.assembly_origin(content.as_ref()).map_err(CommandError::Unavailable)?;
         let project = view.project();
         let variant = project.selected_variant(params)?;
         unsynchronized(project)?;
@@ -123,7 +122,7 @@ impl Session {
 
 /// Refuse a board whose placed parts no longer match the schematic: the BOM would then list
 /// parts the board does not carry, or packages it does not have. Update PCB resolves each.
-fn unsynchronized(project: &Project) -> Result<(), CommandError> {
+pub(super) fn unsynchronized(project: &Project) -> Result<(), CommandError> {
     let reasons = pending_parts(project);
     if reasons.is_empty() {
         return Ok(());
@@ -234,6 +233,17 @@ pub(super) fn refuse_duplicate_references_with<'a>(
 struct Part<'s> {
     part: &'s PartInstance,
     cells: Vec<String>,
+}
+
+/// One part of the BOM, unformatted.
+pub(super) struct BomRow {
+    /// The component's identity, as [`Footprint::schematic_owner`] names it.
+    pub(super) ordinal: u64,
+    pub(super) reference: String,
+    /// Whether the exported build fits it.
+    pub(super) fitted: bool,
+    /// Column header and raw text, in BOM column order.
+    pub(super) cells: Vec<(String, String)>,
 }
 
 /// A BOM as raw cell text: the header, then one row per part or group.
@@ -400,6 +410,26 @@ impl<'a> Tables<'a> {
     fn grid_unchecked(&self, grouped: bool) -> Grid {
         let bom: Vec<_> = self.parts.iter().filter(|part| !part.metadata.attributes.exclude_from_bom).map(|part| self.bom_part(part)).collect();
         if grouped { self.grouped(&bom) } else { self.bom(&bom) }
+    }
+
+    /// The ordinals of the parts this build fits, also of those left out of the BOM.
+    pub(super) fn fitted_parts(&self) -> std::collections::BTreeSet<u64> {
+        self.parts.iter().filter(|part| self.fitted(part)).map(|part| part.ordinal).collect()
+    }
+
+    /// The parts of the per-part BOM with the cells that tell ordered parts apart, for formats
+    /// that write the BOM themselves.
+    pub(super) fn bom_rows(&self) -> Vec<BomRow> {
+        let headers: Vec<_> = self.columns().map(str::to_owned).collect();
+        let listed = self.parts.iter().filter(|part| !part.metadata.attributes.exclude_from_bom);
+        listed
+            .map(|part| BomRow {
+                ordinal: part.ordinal,
+                reference: part.reference().to_owned(),
+                fitted: self.fitted(part),
+                cells: headers.iter().cloned().zip(self.bom_part(part).cells).collect(),
+            })
+            .collect()
     }
 
     /// Value, Footprint, Manufacturer, MPN, the alternates' manufacturer, MPN and note by rank,

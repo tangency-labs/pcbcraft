@@ -313,7 +313,10 @@ holes, airwires, the footprint origin, selection, hover, route clearance markers
 and design rule markers. Each card pictures a
 small board in its colours. The first card, **Follow interface theme**, uses the
 scheme made for the interface theme in use, or **Classic** with a dark interface
-and **Light** with a light one when the theme has none. The built-in schemes are
+and **Light** with a light one when the theme has none. An imported theme that
+sets its own 3D viewport colour, directly or through an option it turns on by
+default, gets a scheme drawn from its colours the same
+way; a colour the file leaves out comes from its light or dark base. The built-in schemes are
 Classic, Dark, Light, Realistic and Colour-blind safe, then one for each of the
 interface themes 1-bit, 1-bit Dark, Akari, Amber Phosphor, Blueprint,
 Catppuccin Mocha, CGA, Clay, Clay Dark, Cupertino, Graphite, Green Phosphor,
@@ -1069,7 +1072,16 @@ them at even angles around a point ([details](pcb/arrange-on-circle.md)). Each i
 undo step. With exactly two selected, **Swap Parts** exchanges their positions, rotations
 and sides in one undo step: each part's origin lands where the other's was. Attached track
 ends follow their pads as in a move, so a swap that would join two nets is refused, and so
-is one with a locked part. With one footprint selected, Properties edits its **X**, **Y** and
+is one with a locked part. **Copy Layout to Matching Blocks…** finds parts elsewhere on the
+board that are connected like the selected ones, and places and routes them the same way.
+Select the laid-out parts with their tracks and vias, choose the blocks in the form and press
+**Copy Layout**. In each block, the part with the most pads stays in place, so put that part
+where you want the block first. Parts that only shared supplies connect, such as
+decoupling capacitors, are matched by their place in the schematic; clear the checkbox if the
+drawing misleads. The form lists parts without a match, which stay where they are, parts outside the
+chosen blocks that driving dimensions move along, and any clearance errors the copy would make. The whole copy is one undo step. See
+[Match repeated blocks](pcb/match-repeated-blocks.md#copy-the-layout). With one footprint
+selected, Properties edits its **X**, **Y** and
 **Rotation** exactly (in the display units and whole degrees) and switches its **Side**
 between Top and Bottom; each change is one undo step through the same transform command
 as M, R and F, keeping the other values. **F** (or **Layout → Modify → Flip**) moves the hovered or selected
@@ -1222,10 +1234,16 @@ and circles along their curves. Compound paths with arcs still use straight
 chords on the canvas. Moving a curved drawing translates its arc centers.
 The 3D viewer samples curved board outlines for the substrate and clips mask
 and silkscreen to the same profile. A circle inside a larger outline leaves
-a through cutout. Boards that combine footprint-owned outline paths and
-curved board outlines still require a straight profile. Exact STEP substrate
-generation refuses curved board outlines, and fabrication export refuses
-curved drawings on any layer.
+a through cutout. If a footprint contributes any outline path, even a closed
+cutout, all open and closed Board Outline drawings must be straight. Exact STEP substrate
+generation refuses curved board outlines. Fabrication export plots closed
+outlines, cut-outs, mask, paste, adhesive and silkscreen curves as native
+Gerber arcs (`G02`/`G03` with `G75*`). Export omits documentation layers.
+Without footprint outline paths, it also omits open Board Outline paths.
+With an open footprint outline segment, all open outline paths must join
+into closed loops. Gerber plots those loops, but export fails if even an
+unrelated outline path has an unmatched endpoint.
+Manufacturing ZIP review displays arcs as short strokes.
 Copper zone fill is unavailable with a curved closed **Board Outline**, including
 curved cut-outs; curved artwork on other layers does not block pouring.
 A closed Board Outline drawn inside another is a cut-out, a hole through the board,
@@ -1241,14 +1259,14 @@ include these graphics, while DRC reports a missing closed outline and copper
 outside it, inside a cut-out or too close to an edge. Routing and teardrops treat a
 cut-out edge like the outer board edge. To edit a closed outer contour
 or cutout, choose **Draw → Corners → Round** or **Chamfer**. You can also
-right-click a corner to edit just that join. Round fits a tangent arc of the
-entered radius between two straight edges. Chamfer cuts back both edges by
-the entered distance. Preview the selected corners before applying them in
+right-click a corner to edit just that join. In the dialog, **Fillet** fits a
+tangent arc of the entered radius between two straight edges. **Chamfer** cuts
+back both edges by the entered distance. Preview the selected corners before applying them in
 one undo step. Leave some straight length between adjacent edits.
 
 Click a rounded corner and edit its radius on the canvas to move both tangent
 points along the adjoining edges. The board stores the resulting arc. Curved
-outlines currently prevent fabrication export and whole-board pours.
+outlines currently prevent whole-board pours, but export as Gerber arcs.
 
 To route copper, select a copper layer such as **Top** and press **X** or use
 **Layout → Route → Track**. Set **Track / line width** in the persistent controls in the display units
@@ -1334,13 +1352,14 @@ the objects the view's selection filters allow, while framing covers them all. I
 changes the project, its revision or Undo history. Each row is a live target named
 `board_drc:{view}:finding:{index}`, where `index` is the finding's position in the
 whole report, counted from 0, so the same name means the same finding on every page. The
-status bar shows the result, and an edit marks it out of date until **Run again**.
+card identifies the checked revision and the status bar summarizes its findings.
+An edit removes the report, its navigation targets and its canvas markers. Choose
+**Run again** to check the new revision.
 The card shows stage progress and **Cancel check** while work is pending. Pan and
 zoom remain usable. **Esc** cancels unfinished work when the canvas owns keyboard
 input; closing the card or leaving its view also cancels it. **Run again** keeps
 only the latest queued request. An edit, rule change or
-project reopening discards obsolete completions, and stale findings stop drawing
-canvas markers. Desktop checks run on bounded workers; the browser advances the
+project reopening discards obsolete completions. Desktop checks run on bounded workers; the browser advances the
 same engine checker in cooperative batches. Live MCP `pcb.check_design` waits for
 its report without blocking editor input, and fails if its source changes or its
 request expires. A headless command still returns its report directly. The card
@@ -1348,7 +1367,7 @@ lists 1,000 findings at a time; `counts` and `total` always cover every finding.
 When there are more, a row above the list shows the listed range and the total, such
 as "1001–2000 of 2500 findings", with **Previous page** and **Next page** (live
 targets `board_drc:{view}:page:previous` and `:next`). The buttons are disabled at
-the first and last page, while a check runs and once the result is out of date. A
+the first and last page respectively and while a check runs. A
 page runs the same read-only check again for the current board and lists the requested
 part of the same finding order, continuing after the last finding of the page before it,
 so the totals stay the same and late pages need no more memory than early ones; an
@@ -1382,10 +1401,12 @@ pads on the corresponding outer copper layer; paste includes only surface-mount 
 not through-hole pads. Neither adds process expansion. Vias receive no automatic mask
 opening, but authored mask artwork can open them. The shape approximations below also
 apply to these openings. Generation needs a board setup and a resolvable origin. Including Board Outline
-requires at least one closed loop. Each closed path, including a
-cutout, gets its own loop in the profile file. Export omits open Board Outline paths
-and leaves them in the design. Repeated generation from the same captured inputs and
-exporter build produces the same archive. The stem determines filenames, and exporter
+requires at least one closed loop. Each closed contour, including a cutout,
+gets its own loop in the profile file. Only closed contours are plotted.
+Footprint outline paths require straight Board Outline drawings, and an open
+footprint segment requires all open outline paths to form closed loops.
+Repeated generation from the same captured inputs and exporter build produces
+the same archive. The stem determines filenames, and exporter
 versions appear in the Gerber header. Saving can be cancelled, busy or fail at the
 destination; generation alone is not a successful save. Run DRC first: outputs do not
 check the design. **Generate assembly drawing** in the same form saves the board's
@@ -1580,22 +1601,54 @@ width into one segment per run, in one undo step. Two segments join only at an
 end where no other track ends and no via or pad touches, so junctions and
 connections stay where they are; locked segments are left alone.
 
+When parts have moved, a route can keep corners and detours it no longer needs.
+Select its tracks (**U** extends the selection along the route) and choose
+**Layout → Modify → Straighten Tracks…**. The dialog lists the length and the
+corners of each net before and after, and the canvas shows the new routes.
+**Straighten** applies them in one undo step; **Cancel** changes nothing. Widths,
+layers and 45° corners stay, and so does every connection to a pad, via, branch
+or zone. Other nets and parts never move. Locked tracks, differential pairs and
+length-matched nets are left alone, and the dialog says so. A net that you tuned
+by hand without a matching group is straightened like any other, so lock its
+tracks first. See [Straighten tracks](pcb/straighten-tracks.md).
+
 When re-routing an existing connection through `pcb.add_tracks`, passing
-`remove_loops: true` deletes the redundant old segments, arcs included (and any now-redundant
-internal vias, reporting any removed authored teardrops in `removed_teardrops`)
-of the cycle closed by the new route in the same undo step, leaving pad
-connectivity and copper outside the cycle unchanged; a ring that already had two
-old paths keeps both. Loop removal keeps and reports old paths that are wider
-than the new route, contain locked copper, or contain an internal via with an
-explicit net assignment (including board-local net assignments) or a test-point
-mark, or a segment whose board-local net no pad, via or new copper on the same
-island also carries (every such old segment is kept, so the island never loses
-that net), or copper that touches a copper pour of the same net (or of a net
-that cannot be confirmed), since the pour may connect it to other pads. Locked
-copper is reported in place of the wider-path reason when a path has both.
-Previewing loop removals without changing the board requires both
-`remove_loops: true` and `dry_run: true`, with `replacements` and `via_moves`
-omitted.
+`remove_loops: true` deletes the redundant old span (and any now-redundant
+internal vias unless `remove_vias: false` is set, reporting any removed authored
+teardrops in `removed_teardrops`) of the cycle closed by the new route in the
+same undo step, splitting straight segments at interior contact points so
+surviving outer tails stay intact (a teardrop on a split segment moves to the
+tail that still ends at its via) while pad connectivity and copper outside the
+cycle remain unchanged; a ring that already had two old paths keeps both. Loop
+removal works alongside `replacements` and `via_moves` (excluding displaced
+copper from loop removal) and keeps and reports old paths that are wider than
+the new route, contain locked copper, contain an internal via with an explicit
+net assignment (including board-local net assignments) or a test-point mark,
+contain a segment whose board-local net no pad, via or new copper on the same
+island also carries (such a segment is kept whenever it would be deleted whole,
+so the island never loses that net; a segment that is only split keeps the
+assignment on its surviving tails), touch a copper pour of the same net (or
+of a net that cannot be confirmed), since the pour may connect them to other
+pads, or (when `remove_vias: false`) contain an internal old via. Locked copper is
+reported in place of the wider-path reason when a path has both. If removing the
+planned paths would disconnect surviving copper, if a materialized split tail
+would touch copper outside the island, or if that split-tail external-copper
+check reaches its narrow-phase pair cap, the island keeps all of its old copper
+instead of failing with `cap_exceeded`. If the split tails would put the board
+above 65,536 tracks, the new route stays and the island keeps all its old
+tracks and vias. Circular tracks can be removed whole (`removed_arcs`), but
+only straight segments can be split.
+
+A split tail that newly violates a footprint rule area rejects the **entire
+route** in preview and on apply, even if the new route itself misses the area.
+This can happen if rounding moves the tail into the area or the tail loses a
+pad-net exception. An exact subsegment can keep an existing violation.
+
+To preview loop removal without changing the board, set both `remove_loops: true`
+and `dry_run: true`. The preview returns the same `loop_removal` diff fields
+(including `split_tracks` and `kept_vias`), but newly allocated IDs are
+provisional. Use `split_tracks[].kept_tracks` from the applied response for
+the actual tail IDs.
 
 The **Tracks** and **Vias**
 selection filters turn picking of each off, by click, drag, U or box, and drop that kind
