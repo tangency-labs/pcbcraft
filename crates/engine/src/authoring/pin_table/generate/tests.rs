@@ -481,3 +481,142 @@ fn composed_pin_numbers_round_trip_across_units_in_table_order() {
     assert_eq!(editor.snapshot().native().unwrap(), original.native().unwrap());
     assert!(!editor.can_undo());
 }
+
+/// Across every layout tier (2.54 mm pitch, 1.27 mm pitch with 2.54 mm or 1.27 mm leads, and
+/// lone 21-pin sides), 32-character pin names and adjacent pin numbers never overlap their
+/// neighbours along the pitch axis, and top/bottom names sit inside the body.
+#[test]
+fn long_pin_names_never_overlap_their_neighbours_in_any_layout() {
+    use crate::{library_graphics::Geometry, schematic::TextAlign};
+
+    let long_name = "W".repeat(MAX_PIN_NAME_CHARS);
+    let make_pins = |counts: [(PinSide, usize); 4]| -> Vec<PlannedPin> {
+        let mut pins = Vec::new();
+        let mut num = 1usize;
+        for (side, count) in counts {
+            for _ in 0..count {
+                pins.push(PlannedPin {
+                    number: format!("P{num}"),
+                    name: Some(long_name.clone()),
+                    electrical_type: ElectricalType::Input,
+                    unit: "u1".into(),
+                    side,
+                });
+                num += 1;
+            }
+        }
+        pins
+    };
+
+    struct LayoutCase {
+        label: &'static str,
+        counts: [(PinSide, usize); 4],
+        pitch: i64,
+        lead: i64,
+    }
+
+    let cases = [
+        LayoutCase {
+            label: "roomy 2.54mm pitch",
+            counts: [(PinSide::Left, 8), (PinSide::Right, 8), (PinSide::Top, 8), (PinSide::Bottom, 8)],
+            pitch: 2 * GRID_NM,
+            lead: 2 * GRID_NM,
+        },
+        LayoutCase {
+            label: "dense 1.27mm pitch, 2.54mm leads",
+            counts: [(PinSide::Left, 15), (PinSide::Right, 15), (PinSide::Top, 15), (PinSide::Bottom, 15)],
+            pitch: GRID_NM,
+            lead: 2 * GRID_NM,
+        },
+        LayoutCase {
+            label: "densest 1.27mm pitch, 1.27mm leads",
+            counts: [(PinSide::Left, 17), (PinSide::Right, 17), (PinSide::Top, 17), (PinSide::Bottom, 17)],
+            pitch: GRID_NM,
+            lead: GRID_NM,
+        },
+        LayoutCase {
+            label: "lone 21-pin top/bottom sides",
+            counts: [(PinSide::Left, 0), (PinSide::Right, 0), (PinSide::Top, 21), (PinSide::Bottom, 21)],
+            pitch: GRID_NM,
+            lead: 2 * GRID_NM,
+        },
+        LayoutCase {
+            label: "lone 21-pin left/right sides",
+            counts: [(PinSide::Left, 21), (PinSide::Right, 21), (PinSide::Top, 0), (PinSide::Bottom, 0)],
+            pitch: GRID_NM,
+            lead: 2 * GRID_NM,
+        },
+    ];
+
+    for case in cases {
+        let label = case.label;
+        let units = layout_units(&make_pins(case.counts)).unwrap();
+        let unit = &units[0];
+        assert_eq!((unit.pin_pitch_nm, unit.lead_length_nm), (case.pitch, case.lead), "{label}");
+
+        for side in [PinSide::Left, PinSide::Right, PinSide::Top, PinSide::Bottom] {
+            let side_pins: Vec<&GeneratedPin> = unit.pins.iter().filter(|p| p.side == side).collect();
+            let vertical_side = matches!(side, PinSide::Top | PinSide::Bottom);
+            let mut name_spans: Vec<(i64, i64)> = Vec::new();
+            let mut number_spans: Vec<(i64, i64)> = Vec::new();
+            let mut lead_axes: Vec<i64> = Vec::new();
+
+            for pin in &side_pins {
+                pin.appearance.validate(pin.at, MAX_PIN_OFFSET_NM).unwrap();
+                let graphics = pin.appearance.graphics(pin.at, &pin.number, pin.name.as_deref());
+                let mut found_number = false;
+                let mut found_name = false;
+                for stroke in &graphics {
+                    let Geometry::Text { at, text, height_nm, rotation, align } = &stroke.geometry else {
+                        continue;
+                    };
+                    let half = height_nm / 2 + stroke.stroke_nm / 2;
+                    if text == &long_name {
+                        found_name = true;
+                        if vertical_side {
+                            assert_eq!(*rotation, 270, "{label} {side:?}: top/bottom names must rotate along the lead");
+                            if side == PinSide::Top {
+                                assert!(at.y_nm > unit.body_min.y_nm, "{label}: top name must sit inside the body");
+                                assert_eq!(*align, TextAlign::End);
+                            } else {
+                                assert!(at.y_nm < unit.body_max.y_nm, "{label}: bottom name must sit inside the body");
+                                assert_eq!(*align, TextAlign::Start);
+                            }
+                            name_spans.push((at.x_nm - half, at.x_nm + half));
+                        } else {
+                            assert_eq!(*rotation, 0, "{label} {side:?}: left/right names stay horizontal");
+                            name_spans.push((at.y_nm - half, at.y_nm + half));
+                        }
+                    } else if text == &pin.number {
+                        found_number = true;
+                        if vertical_side {
+                            assert_eq!(*rotation, 270, "{label} {side:?}: top/bottom numbers rotate along the lead");
+                            number_spans.push((at.x_nm - half, at.x_nm + half));
+                        } else {
+                            number_spans.push((at.y_nm - half, at.y_nm + half));
+                        }
+                    }
+                }
+                assert!(found_name && found_number, "{label} {side:?}: expected both name and number labels");
+                lead_axes.push(if vertical_side { pin.at.x_nm } else { pin.at.y_nm });
+            }
+
+            for pair in name_spans.windows(2) {
+                assert!(pair[0].1 < pair[1].0, "{label} {side:?}: adjacent pin names overlap: {pair:?}");
+            }
+            for pair in number_spans.windows(2) {
+                assert!(pair[0].1 < pair[1].0, "{label} {side:?}: adjacent pin numbers overlap: {pair:?}");
+            }
+            if vertical_side {
+                for (index, &(lo, hi)) in number_spans.iter().enumerate() {
+                    if let Some(&prev_lead) = index.checked_sub(1).and_then(|i| lead_axes.get(i)) {
+                        assert!(prev_lead < lo, "{label} {side:?}: pin number {lo}..{hi} overlaps previous lead {prev_lead}");
+                    }
+                    if let Some(&next_lead) = lead_axes.get(index + 1) {
+                        assert!(hi < next_lead, "{label} {side:?}: pin number {lo}..{hi} overlaps next lead {next_lead}");
+                    }
+                }
+            }
+        }
+    }
+}

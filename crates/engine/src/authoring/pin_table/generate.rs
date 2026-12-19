@@ -9,6 +9,8 @@
 //!
 //! The layout uses a 2.54 mm pin pitch with 2.54 mm leads when the pins fit, then a 1.27 mm
 //! pitch with 2.54 mm leads, then a 1.27 mm pitch with 1.27 mm leads for the densest units.
+//! Top and bottom pin names sit inside the body rotated along their leads so long names never
+//! overlap neighbouring pins.
 //!
 //! The Symbol Editor's Generate symbol and the headless `library.generate_symbol_from_pin_table`
 //! command share the same action: the command returns the unsaved item and its layout.
@@ -25,6 +27,8 @@ use std::collections::{BTreeMap, BTreeSet};
 #[cfg(test)]
 mod tests;
 
+/// Most pins one generated symbol holds, matching native symbol validation.
+pub const MAX_PINS: usize = MAX_TERMINALS;
 /// Most pins one side of a generated unit holds while a neighbouring side also carries pins.
 pub const MAX_PINS_PER_SIDE: usize = 17;
 /// Most pins one side of a generated unit holds when the neighbouring sides carry none.
@@ -39,6 +43,9 @@ const LAYOUTS: [(i64, i64); 3] = [(2, 2), (1, 2), (1, 1)];
 const DENSE_NAME_HEIGHT_NM: i64 = 800_000;
 /// Number label height for units drawn at a 1.27 mm pitch.
 const DENSE_NUMBER_HEIGHT_NM: i64 = 600_000;
+/// Body inset for top and bottom pin names so [`PinAppearance::graphics`] rotates them along
+/// their leads inside the body instead of drawing horizontal names that overlap neighbours.
+const VERTICAL_NAME_OFFSET_NM: i64 = 400_000;
 
 /// One pin placed by symbol generation, with its connection point and lead.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -198,6 +205,7 @@ fn layout_unit<'a>(unit: &str, pins: impl Iterator<Item = (usize, &'a PlannedPin
         length_nm: lead.saturating_mul(GRID_NM),
         name_height_nm: if pitch == 1 { DENSE_NAME_HEIGHT_NM } else { defaults.name_height_nm },
         number_height_nm: if pitch == 1 { DENSE_NUMBER_HEIGHT_NM } else { defaults.number_height_nm },
+        name_offset_nm: matches!(side, PinSide::Top | PinSide::Bottom).then_some(VERTICAL_NAME_OFFSET_NM),
         ..defaults.clone()
     };
     let x_edge = half_width.saturating_add(lead);
