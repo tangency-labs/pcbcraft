@@ -94,3 +94,92 @@ fn the_file_menu_exports_the_board_assembly() {
     h.run();
     assert!(h.query_by_label("Saved STEP assembly").is_some(), "the status bar names the saved file");
 }
+
+/// Open the bundled dual-LED example with a declared thickness and one embedded model asset
+/// removed, so at least one placed footprint is unbound. Returns the harness and the unbound
+/// references in board order.
+fn harness_with_unbound_parts() -> (Harness<'static, PcbApp>, Vec<String>) {
+    let mut h = harness();
+    h.state_mut().automation.observing = true;
+    let project = crate::example_projects::find("dual-led").unwrap().decode().unwrap();
+    let mut session = pcbcraft_engine::Session::default();
+    session.open_snapshot(project);
+    let mut setup = session.inspect()["project"]["board"]["setup"].clone();
+    setup["stackup"]["finished_thickness_nm"] = json!(1_600_000);
+    session.apply(pcbcraft_engine::SET_BOARD_SETUP, &json!({"setup": setup, "expected_revision": session.revision()})).unwrap();
+    let mut documents = pcbcraft_engine::persistence::encode_documents(session.snapshot().unwrap()).unwrap();
+    let asset = documents.keys().find(|path| pcbcraft_engine::persistence::is_model_asset_path(path)).cloned().unwrap();
+    documents.remove(&asset);
+    let damaged = pcbcraft_engine::persistence::decode_documents(&documents).unwrap();
+    let board = damaged.board_view(damaged.board_target().unwrap()).unwrap();
+    let report = step_export::export(&damaged, board, Some(&*h.state().session.model_catalog()), step_export::Options::default()).unwrap();
+    let unbound: Vec<_> = report.unbound.into_iter().map(|part| part.reference).collect();
+    assert!(!unbound.is_empty(), "removing {asset} leaves at least one part unbound");
+    h.state_mut().session.open_snapshot(damaged);
+    h.run();
+    (h, unbound)
+}
+
+/// When an exported board has unbound footprints, the note is shown alongside "Saved STEP
+/// assembly" only after saving completes (never shadowing it in the error slot), and
+/// cancellation or save failure clears the pending note without showing it.
+#[test]
+fn unbound_parts_appear_only_after_saving_and_not_after_cancelling() {
+    let (mut h, unbound) = harness_with_unbound_parts();
+    let unbound_text = format!("No 3D model was written for {}.", unbound.join(", "));
+    let saved_notice = format!("Saved STEP assembly. {unbound_text}");
+
+    // Save completes: nothing appears while the Save dialog is open; once saved, both
+    // "Saved STEP assembly" and the unbound note appear in the status bar with no error.
+    click(&mut h, "File");
+    click_handle(&mut h, "file:export_step");
+    click_handle(&mut h, "dialog:step_export:ok");
+    finish_export(&mut h);
+    assert!(matches!(h.state().dialog, Dialog::None), "{:?}", h.state().dialog);
+    let (name, _) = h.state_mut().fabrication_exports.captured_file.take().expect("the STEP file was handed to the save worker");
+    assert!(h.state().message.is_none(), "unbound parts must not use the error slot: {:?}", h.state().message);
+    assert!(h.query_by_label_contains("No 3D model was written").is_none(), "notice waits until saving completes");
+    h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Saved(name.into()))).unwrap();
+    h.run();
+    assert!(h.state().message.is_none(), "error slot stays clear after save: {:?}", h.state().message);
+    assert!(h.state().step_export_note.is_none());
+    assert!(h.query_by_label(&saved_notice).is_some(), "expected `{saved_notice}` in status bar, got {:?}", h.state().file_notice);
+
+    // Save cancelled: quiet, with neither "Saved STEP assembly" nor "No 3D model was written".
+    click(&mut h, "File");
+    click_handle(&mut h, "file:export_step");
+    click_handle(&mut h, "dialog:step_export:ok");
+    finish_export(&mut h);
+    let _ = h.state_mut().fabrication_exports.captured_file.take().expect("the STEP file was handed to the save worker");
+    h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Cancelled)).unwrap();
+    h.run();
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    assert!(h.state().file_notice.is_none(), "{:?}", h.state().file_notice);
+    assert!(h.state().step_export_note.is_none());
+    assert!(h.query_by_label_contains("No 3D model was written").is_none());
+    assert!(h.query_by_label_contains("Saved STEP assembly").is_none());
+
+    // Save fails: shows only the save error and drops the pending unbound note so a later
+    // board-only save shows plain "Saved STEP assembly".
+    click(&mut h, "File");
+    click_handle(&mut h, "file:export_step");
+    click_handle(&mut h, "dialog:step_export:ok");
+    finish_export(&mut h);
+    let _ = h.state_mut().fabrication_exports.captured_file.take().expect("the STEP file was handed to the save worker");
+    h.state_mut().fabrication_exports.complete_captured(Err("disk full".into())).unwrap();
+    h.run();
+    assert!(h.state().step_export_note.is_none());
+    assert!(h.query_by_label("disk full").is_some());
+    assert!(h.query_by_label_contains("No 3D model was written").is_none());
+
+    click(&mut h, "File");
+    click_handle(&mut h, "file:export_step");
+    click_handle(&mut h, "dialog:step_export:components");
+    click_handle(&mut h, "dialog:step_export:ok");
+    finish_export(&mut h);
+    let (name, _) = h.state_mut().fabrication_exports.captured_file.take().expect("board-only STEP handed to save worker");
+    h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Saved(name.into()))).unwrap();
+    h.run();
+    assert!(h.state().message.is_none());
+    assert!(h.query_by_label("Saved STEP assembly").is_some(), "{:?}", h.state().file_notice);
+}

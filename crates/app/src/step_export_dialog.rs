@@ -164,18 +164,39 @@ impl PcbApp {
         Ok(Running { name: format!("{stem}.step"), directory, _cancel: CancelOnDrop(cancel), result })
     }
 
-    /// Hand a finished export's file to the export slot. Parts with no readable model are named
-    /// in the notice line. Returns why there is no file.
+    /// Hand a finished export's file to the export slot. Any note about placed parts with no
+    /// readable model is kept until saving completes, so cancellation stays quiet and the error
+    /// slot never hides the saved notice. Returns why there is no file.
     fn offer_step(&mut self, ctx: &egui::Context, running: Running, finished: Result<step_export::Export, String>) -> Result<(), String> {
         let export = finished?;
         self.file_notice = None;
         self.fabrication_exports.start_file(ctx, board_outputs::Kind::Step, running.name, export.step, running.directory)?;
-        self.message = (!export.unbound.is_empty()).then(|| {
-            let parts: Vec<_> = export.unbound.iter().map(|part| part.reference.as_str()).collect();
-            format!("No 3D model was written for {}.", parts.join(", "))
-        });
+        self.message = None;
+        self.step_export_note = unbound_note(&export);
         Ok(())
     }
+
+    /// Append any pending STEP export detail to the saved notice once saving completes, and
+    /// drop it on cancellation or failure.
+    pub(super) fn finish_step_export_notice(&mut self) {
+        if self.fabrication_exports.busy() {
+            return;
+        }
+        let Some(note) = self.step_export_note.take() else { return };
+        let saved = format!("Saved {}", board_outputs::Kind::Step.label());
+        if self.file_notice.as_deref() == Some(saved.as_str()) {
+            self.file_notice = Some(format!("{saved}. {note}"));
+        }
+    }
+}
+
+/// Post-save status-bar detail for placed parts that got no 3D model.
+fn unbound_note(export: &step_export::Export) -> Option<String> {
+    if export.unbound.is_empty() {
+        return None;
+    }
+    let parts: Vec<_> = export.unbound.iter().map(|part| part.reference.as_str()).collect();
+    Some(format!("No 3D model was written for {}.", parts.join(", ")))
 }
 
 /// The worker's result once it has reported; a worker that stopped without reporting is an
