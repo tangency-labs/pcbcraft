@@ -5958,6 +5958,7 @@ fn pad_opening_inspection_covers_shapes_process_overrides_and_windowed_paste() -
         copper: CopperBinding::ComponentSide,
         corner_radius_nm,
         drill_nm: None,
+        castellated: false,
         plated_slot: None,
         finished_hole: None,
         machining: Vec::new(),

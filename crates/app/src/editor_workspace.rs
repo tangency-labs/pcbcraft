@@ -1993,6 +1993,13 @@ impl PcbApp {
                 let trial_area = workspace::catalog::uncovered(area, &covered);
                 covered.push(self.voltage_drop_card(ui, trial_area, self.views.active.id()));
             }
+
+            if self.views.active.board.pour_inspector.open {
+                // Keep Pour Inspector clear of existing board cards and consume Up/Down stepping
+                // before the board pane's nudge handler runs in the same frame.
+                let pour_area = workspace::catalog::uncovered(area, &covered);
+                covered.push(self.pour_inspector_panel(ui, pour_area));
+            }
         }
         #[cfg(not(target_arch = "wasm32"))]
         if self.views.active.is_simulation() {

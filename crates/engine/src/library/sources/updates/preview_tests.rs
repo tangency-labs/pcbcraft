@@ -377,6 +377,34 @@ fn footprint_preview_reports_plated_slot_only_changes() {
     assert_eq!(pad["loose_ends"], json!([]));
 }
 
+/// Toggling castellation on a circular plated through-hole pad reports only a `castellated`
+/// change with no loose ends.
+#[test]
+fn footprint_preview_reports_castellation_only_changes() {
+    for (initial, updated) in [(false, true), (true, false)] {
+        let (mut session, _, params) = fixture_with_original(
+            |pad| {
+                pad.width_nm = 1_500_000;
+                pad.height_nm = 1_500_000;
+                pad.shape = PadShape::Circle;
+                pad.corner_radius_nm = 0;
+                pad.copper = CopperBinding::AllCopper;
+                pad.drill_nm = Some(800_000);
+                pad.castellated = initial;
+            },
+            |pad| pad.castellated = updated,
+            false,
+        );
+        let report = session.execute(PREVIEW_FOOTPRINT_REVISION, &params).unwrap();
+        let pad = &report["delta"]["pads"][0];
+        assert_eq!(pad["number"], "2");
+        assert_eq!(pad["changes"], json!(["castellated"]));
+        assert_eq!(pad["loose_ends"], json!([]));
+        assert_eq!(pad["before"]["geometry"].get("castellated").and_then(Value::as_bool).unwrap_or(false), initial);
+        assert_eq!(pad["after"]["geometry"].get("castellated").and_then(Value::as_bool).unwrap_or(false), updated);
+    }
+}
+
 /// A smaller centred aperture, used as a process-opening or copper override in a pad stack.
 fn inset_feature() -> LayerFeature {
     let geometry = LandGeometry { width_nm: 300_000, height_nm: 300_000, rotation: 0, shape: PadShape::Rectangle, corner_radius_nm: 0 };
