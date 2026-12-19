@@ -1116,8 +1116,10 @@ In live MCP, run `app.part_pin_map` with `document`, `expected_revision`,
 `action: "preview"`, and `edit: {package, terminal, old_pad, new_pad, released}`
 (`released` is `"swap"` or `"unconnected"`). Read the `pin_map_review.preview`
 delta in that part document's editor inspection. Use `action: "apply"` with the
-same edit and revision, or `action: "cancel"` without `edit`. If the draft or
-loaded definitions change, preview again before applying.
+same edit and revision, or `action: "cancel"` without `edit`. Preview refuses to
+overwrite pending remap input or a retained review for another edit (including a
+different package); apply or cancel the pending remap first, or re-preview the
+same edit if the draft or loaded definitions change.
 
 Categories are optional typed specification definitions. The bundled starter
 collections do not contain categories; an empty chooser reports that none are

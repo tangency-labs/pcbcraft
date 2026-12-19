@@ -721,3 +721,92 @@ fn save_to_project_preserves_pending_remap_until_applied_or_cancelled() {
     assert_eq!(saved_after_apply.packages[&package].mapping["1"], ["2"]);
     assert_eq!(saved_after_apply.packages[&package].mapping["2"], ["1"]);
 }
+
+/// Live MCP preview cannot displace pending remap input or a retained review for another edit or package.
+#[test]
+fn live_pin_map_preview_preserves_pending_input_and_review() {
+    use egui_kittest::kittest::Queryable;
+    let (mut app, id, _, edit_eight) = fixture(0);
+    let mut record = app.library_editors.parts[&id].session.record().clone();
+    let Record::Part(part) = &mut record else { panic!("missing generic part") };
+    let mut second = part.packages["eight"].clone();
+    second.name = "Second package".into();
+    part.packages.insert("second".into(), second);
+    let ctx = egui::Context::default();
+    app.run_window_command(&ctx, "app.part_edit", &json!({"document":id,"expected_revision":2,"record":record})).unwrap();
+
+    let revision = app.library_editors.parts[&id].session.revision();
+    let before = app.library_editors.parts[&id].session.inspect();
+    let edit_second = PinMapEdit { package: "second".into(), ..edit_eight.clone() };
+    let edit_eight_six = PinMapEdit { new_pad: "6".into(), ..edit_eight.clone() };
+    let preview = |app: &mut PcbApp, edit: &PinMapEdit| {
+        command(app, "app.part_pin_map", json!({"document":id,"expected_revision":revision,"action":"preview","edit":edit}))
+    };
+
+    // 1. Partial unpreviewed GUI input blocks live previews for both the same and another package.
+    let partial = PinMapEdit { new_pad: String::new(), ..edit_eight.clone() };
+    app.library_editors.parts.get_mut(&id).unwrap().pin_map_input = partial.clone();
+    for candidate in [&edit_second, &edit_eight] {
+        let err = preview(&mut app, candidate).unwrap_err();
+        assert!(err.message().contains("Apply or cancel the pending pin-map remap"), "{}", err.message());
+        let doc = &app.library_editors.parts[&id];
+        assert_eq!(doc.pin_map_input, partial);
+        assert!(doc.pin_map_review.is_none());
+        assert_eq!(doc.session.inspect(), before);
+    }
+
+    // 2. Complete unpreviewed input blocks different edits/packages, but allows previewing itself.
+    app.library_editors.parts.get_mut(&id).unwrap().pin_map_input = edit_eight.clone();
+    for candidate in [&edit_second, &edit_eight_six] {
+        let err = preview(&mut app, candidate).unwrap_err();
+        assert!(err.message().contains("Apply or cancel the pending pin-map remap"), "{}", err.message());
+        let doc = &app.library_editors.parts[&id];
+        assert_eq!(doc.pin_map_input, edit_eight);
+        assert!(doc.pin_map_review.is_none());
+    }
+    preview(&mut app, &edit_eight).unwrap();
+    let retained_review = serde_json::to_value(app.library_editors.parts[&id].pin_map_review()).unwrap();
+
+    // 3. Retained preview enforces the same boundary in both GUI and live MCP.
+    let mut host = part_form_harness(egui::vec2(750., 1100.), app, id);
+    host.state_mut().library_editors.parts.get_mut(&id).unwrap().package = Some("second".into());
+    host.run();
+    assert!(host.query_all_by_label("A remap is pending in package eight.").next().is_some());
+    for candidate in [&edit_second, &edit_eight_six] {
+        let err = preview(host.state_mut(), candidate).unwrap_err();
+        assert!(err.message().contains("Apply or cancel the pending pin-map remap"), "{}", err.message());
+        let doc = &host.state().library_editors.parts[&id];
+        assert_eq!(doc.pin_map_input, edit_eight);
+        assert_eq!(serde_json::to_value(doc.pin_map_review()).unwrap(), retained_review);
+        assert_eq!(doc.session.inspect(), before);
+    }
+    // Re-previewing the exact same edit refreshes without displacing input.
+    preview(host.state_mut(), &edit_eight).unwrap();
+    assert_eq!(host.state().library_editors.parts[&id].pin_map_input, edit_eight);
+
+    // 4. After editing the form input to pad 6, a stale preview for pad 5 or another package cannot overwrite it.
+    host.state_mut().library_editors.parts.get_mut(&id).unwrap().pin_map_input = edit_eight_six.clone();
+    for candidate in [&edit_eight, &edit_second] {
+        let err = preview(host.state_mut(), candidate).unwrap_err();
+        assert!(err.message().contains("Apply or cancel the pending pin-map remap"), "{}", err.message());
+        let doc = &host.state().library_editors.parts[&id];
+        assert_eq!(doc.pin_map_input, edit_eight_six);
+        assert_eq!(serde_json::to_value(doc.pin_map_review()).unwrap(), retained_review);
+    }
+    // Previewing the exact current form input refreshes the stale review.
+    preview(host.state_mut(), &edit_eight_six).unwrap();
+    let updated_review = serde_json::to_value(host.state().library_editors.parts[&id].pin_map_review()).unwrap();
+    assert_eq!(updated_review["edit"]["new_pad"], "6");
+
+    // 5. Explicit cancel clears pending state so another package's preview and apply can proceed.
+    command(host.state_mut(), "app.part_pin_map", json!({"document":id,"expected_revision":revision,"action":"cancel"})).unwrap();
+    assert!(!host.state().library_editors.parts[&id].has_pending_pin_map());
+    preview(host.state_mut(), &edit_second).unwrap();
+    command(host.state_mut(), "app.part_pin_map", json!({"document":id,"expected_revision":revision,"action":"apply","edit":edit_second})).unwrap();
+    let doc = &host.state().library_editors.parts[&id];
+    assert_eq!(doc.session.revision(), revision + 1);
+    let Record::Part(part) = doc.session.record() else { panic!("missing generic part") };
+    assert_eq!(part.packages["eight"].mapping["3"], ["3"]);
+    assert_eq!(part.packages["second"].mapping["3"], ["5"]);
+    assert_eq!(part.packages["second"].mapping["5"], ["3"]);
+}

@@ -28,9 +28,26 @@ impl Document {
         self.pin_map_selection.as_ref().filter(|(id, _)| id == package).map_or("", |(_, terminal)| terminal.as_str())
     }
 
+    /// Package that owns the current pending remap input or retained review, if any.
+    fn pending_pin_map_package(&self) -> Option<&str> {
+        (!self.pin_map_input.package.is_empty())
+            .then_some(self.pin_map_input.package.as_str())
+            .or_else(|| self.pin_map_review.as_ref().map(|review| review.edit.package.as_str()))
+    }
+
+    /// Whether previewing `edit` would overwrite pending remap input or a retained review for another edit.
+    fn pin_map_preview_conflicts(&self, edit: &PinMapEdit) -> bool {
+        if self.pin_map_input != PinMapEdit::default() {
+            self.pin_map_input != *edit || self.pin_map_review.as_ref().is_some_and(|review| review.edit.package != edit.package)
+        } else {
+            self.pin_map_review.as_ref().is_some_and(|review| review.edit != *edit)
+        }
+    }
+
     /// Validate without mutation, or apply only the exact retained preview via one engine replacement.
     /// Unapplied fields block preview and apply; already-applied text buffers clear only after a successful apply.
-    /// Refusals preserve the draft and its history; cancellation removes only transient review input.
+    /// Preview never overwrites pending input or a retained review for another edit; refusals preserve the draft,
+    /// its history, and any pending remap, while cancellation removes only transient review input.
     pub(super) fn pin_map_action(&mut self, revision: u64, catalog: &Catalog, action: Action) -> Result<(), String> {
         if revision != self.session.revision() {
             return Err("Part document changed; inspect its current revision.".into());
@@ -40,6 +57,9 @@ impl Document {
         }
         match action {
             Action::Preview(edit) => {
+                if self.pin_map_preview_conflicts(&edit) {
+                    return Err("Apply or cancel the pending pin-map remap before previewing another edit.".into());
+                }
                 let (_, preview) = self.session.prepare_pin_map(revision, catalog, &edit)?;
                 self.pin_map_input = edit.clone();
                 self.pin_map_review = Some(Review { revision, generation: catalog.generation(), edit, preview });
@@ -161,8 +181,8 @@ pub(super) fn form(
             );
             ui.add(egui::Label::new(format!("Pads for terminal {}: {}", row.terminal, pads(&row.pads))).wrap());
         }
-        if !doc.pin_map_input.package.is_empty() && doc.pin_map_input.package != package {
-            ui.label(format!("A remap is pending in package {}.", doc.pin_map_input.package));
+        if let Some(pending) = doc.pending_pin_map_package().filter(|pending| *pending != package) {
+            ui.label(format!("A remap is pending in package {pending}."));
         } else {
             let mut input = doc.pin_map_input.clone();
             if input.package.is_empty() {
