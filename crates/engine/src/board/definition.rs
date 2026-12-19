@@ -1353,12 +1353,17 @@ impl FootprintDefinition {
     /// mounting-face override when they have one, the base land otherwise, nothing when that
     /// copper is omitted), so rounded ends and corners of rotated pads are taken into account.
     pub fn body(&self) -> Option<(BodySource, [Point; 2])> {
-        self.body_with_fabrication_layer(true)
+        self.body_with_fabrication_layer(true, self.pads.iter())
     }
 
     /// Like [`body`](Self::body), including mounting-side fabrication layer artwork only when the
-    /// board stackup has a Fabrication layer on the part's side to draw it on.
-    pub(crate) fn body_with_fabrication_layer(&self, has_fabrication_layer: bool) -> Option<(BodySource, [Point; 2])> {
+    /// board stackup has a Fabrication layer on the part's side to draw it on, and bounding the
+    /// fallback from `pads` so board-local pad overrides are reflected.
+    pub(crate) fn body_with_fabrication_layer<'a>(
+        &self,
+        has_fabrication_layer: bool,
+        pads: impl Iterator<Item = &'a RectPad>,
+    ) -> Option<(BodySource, [Point; 2])> {
         use super::user_artwork::{Artwork as LayerArtwork, LayerRef, LocalSide, TechnicalPurpose};
         let corners = |center: Point, width: i64, height: i64, rotation: u16| {
             let (sin, cos) = f64::from(rotation).to_radians().sin_cos();
@@ -1406,9 +1411,7 @@ impl FootprintDefinition {
                 .collect()
         };
         let bounds = || -> Vec<Point> {
-            self.pads
-                .iter()
-                .filter_map(|pad| pad.mounting_land()?.place(pad.center, &|point| point))
+            pads.filter_map(|pad| pad.mounting_land()?.place(pad.center, &|point| point))
                 .flat_map(|land| {
                     let [left, top, right, bottom] = land.contour().bounds().map(|bound| bound.round() as i64);
                     [Point { x_nm: left, y_nm: top }, Point { x_nm: right, y_nm: bottom }]

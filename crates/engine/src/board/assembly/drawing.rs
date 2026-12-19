@@ -114,9 +114,10 @@ impl Part {
     /// The mounting-side fabrication outlines (definition graphics and layer artwork on the part's
     /// own Fabrication layer, `fabrication` by side, including non-body text) always print. When
     /// the definition's mounting-side body comes from its courtyard instead, the courtyard graphics
-    /// print too; when it comes from its pads and holes, their local bounding box prints as one
-    /// closed rectangle that turns and mirrors with the part. An unset assembly label is centred on
-    /// that same mounting-side body, while an authored label position stays where placed.
+    /// print too; when it comes from the placement's effective pads and the definition's holes and
+    /// slots, their local bounding box prints as one closed rectangle that turns and mirrors with
+    /// the part. An unset assembly label is centred on that same mounting-side body, while an
+    /// authored label position stays where placed.
     ///
     /// A legacy placement without a pinned definition has no body outline and prints its
     /// reference at its origin along the part's rotation, at the default size, as a pinned label
@@ -125,7 +126,8 @@ impl Part {
         use super::super::definition::{AssemblyLabel, BodySource, FootprintDefinition, GraphicPurpose, ResolvedAssemblyLabel};
         let side = if footprint.bottom { Side::Back } else { Side::Front };
         let layer = fabrication[usize::from(footprint.bottom)];
-        let definition = view.footprint_definition(&footprint.id);
+        let placement = view.placement(&footprint.id);
+        let definition = placement.and_then(|placed| view.project().board.definition_for(placed));
         let place = |local| placed_point(footprint.position, footprint.rotation, footprint.bottom, local);
         let drawn = |purpose: GraphicPurpose| {
             footprint
@@ -137,7 +139,10 @@ impl Part {
         let mut outlines: Vec<_> = drawn(GraphicPurpose::Fabrication)
             .chain(footprint.user_graphics.iter().filter(|path| layer == Some(path.layer)).map(|path| (path.points.clone(), path.closed)))
             .collect();
-        let body = definition.and_then(|definition| definition.body_with_fabrication_layer(layer.is_some()));
+        let body = placement.zip(definition).and_then(|(placed, definition)| {
+            let pads = definition.pads.iter().map(|pad| placed.pad_overrides.get(&pad.number).unwrap_or(pad));
+            definition.body_with_fabrication_layer(layer.is_some(), pads)
+        });
         match body {
             Some((BodySource::Courtyard, _)) => outlines.extend(drawn(GraphicPurpose::Courtyard)),
             Some((BodySource::Bounds, [min, max])) => {

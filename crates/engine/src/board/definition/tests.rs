@@ -2331,3 +2331,40 @@ fn opposite_fabrication_artwork_does_not_suppress_fallback_or_shift_body_centre(
     assert_eq!(definition.body(), Some((BodySource::Fabrication, [point(-1_000_000, -500_000), point(3_000_000, 1_500_000)])));
     assert_eq!(definition.assembly_label().position, point(1_000_000, 500_000));
 }
+
+/// When effective placement pads differ from the library pads, `body_with_fabrication_layer`
+/// calculates the `Bounds` fallback from those effective pads together with the definition's
+/// non-plated holes and mechanical slots.
+#[test]
+fn body_with_fabrication_layer_uses_effective_pads_with_holes_and_slots() {
+    let point = |x_nm, y_nm| Point { x_nm, y_nm };
+    let mut definition = (*basic_components("resistor-0402").unwrap()).clone();
+    definition.format = CURRENT_FORMAT.into();
+    definition.graphics.clear();
+    definition.artwork.clear();
+    definition.layer_artwork.clear();
+    definition.non_plated_holes.push(CircularNpth {
+        center: point(-1_500_000, 0),
+        diameter_nm: 500_000,
+        machining: Vec::new(),
+        finished_hole: None,
+    });
+    definition.mechanical_slots.push(MechanicalSlot {
+        center: point(0, 1_000_000),
+        width_nm: 400_000,
+        length_nm: 1_000_000,
+        rotation_mdeg: 0,
+        mounting_mask: false,
+        opposite_mask: false,
+    });
+
+    let mut effective = definition.pads.clone();
+    effective[1].width_nm = 1_200_000;
+    let body = definition.body_with_fabrication_layer(true, effective.iter());
+    let Some((BodySource::Bounds, [min, max])) = body else { panic!("effective pads, hole and slot bound the body: {body:?}") };
+    for (got, want) in [min.x_nm, min.y_nm, max.x_nm, max.y_nm].into_iter().zip([-1_750_000, -300_000, 1_125_000, 1_200_000]) {
+        assert!((got - want).abs() <= 2, "{min:?} {max:?}");
+    }
+    let centre = FootprintDefinition::body_centre_from(body);
+    assert!((centre.x_nm - -312_500).abs() <= 2 && (centre.y_nm - 450_000).abs() <= 2, "{centre:?}");
+}

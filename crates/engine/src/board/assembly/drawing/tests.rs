@@ -1161,3 +1161,120 @@ fn opposite_fabrication_artwork_falls_back_to_courtyard_then_bounds_and_keeps_mo
     let objects = objects(&drawing.bytes);
     assert_eq!(path_counts(&objects, kids(&objects)[0]), (2, 2), "the Board Outline and the mounting-side fabrication outline");
 }
+
+/// A bounds-only footprint with a board-local pad override calculates its fallback rectangle and
+/// unset assembly label centre from the placement's effective pads together with the definition's
+/// non-plated holes and mechanical slots, rotating and mirroring cleanly with the part.
+#[test]
+fn bounds_fallback_uses_effective_pad_overrides_with_holes_and_slots() {
+    use crate::board::definition::{AssemblyLabel, CURRENT_FORMAT, CircularNpth, MechanicalSlot};
+    use crate::board::padstack::SET_PAD_PROPERTIES;
+    let point = |x_nm, y_nm| Point { x_nm, y_nm };
+
+    // Case 1: rotated front bounds-only 0402 whose right pad is widened from 0.6 mm to 1.2 mm.
+    let mut s = outline_source_fixture();
+    let fp_id = view(&s).footprints().nth(2).unwrap().id;
+    let orig_box = view(&s).assembly_parts()[2].outlines[0].0.clone();
+    let [_, orig_top, _, orig_bottom] = extent(&orig_box);
+    let mut widened = view(&s).pad_properties(&fp_id, "2").unwrap().effective.clone();
+    widened.width_nm = 1_200_000;
+    apply(&mut s, SET_PAD_PROPERTIES, json!({"footprint": fp_id, "pad": "2", "properties": widened}));
+
+    let board = view(&s);
+    let footprint = board.footprints().nth(2).unwrap();
+    let parts = board.assembly_parts();
+    let [(rectangle, true)] = parts[2].outlines.as_slice() else { panic!("one closed bounding box: {:?}", parts[2].outlines) };
+    assert_eq!(rectangle.len(), 4);
+    let copper: Vec<Point> = footprint.pads.iter().filter_map(|pad| pad.copper).flatten().collect();
+    let [left, top, right, bottom] = extent(rectangle);
+    for (got, want) in [left, top, right, bottom].into_iter().zip(extent(&copper)) {
+        assert!((got - want).abs() <= 1_000, "the box encloses the overridden pads: {rectangle:?} against {copper:?}");
+    }
+    assert!(
+        ((bottom - top) - (orig_bottom - orig_top) - 300_000).abs() <= 1_000,
+        "widening the rotated pad by 0.6 mm extends the turned box by 0.3 mm: before={}, after={}",
+        orig_bottom - orig_top,
+        bottom - top
+    );
+    let centre = point(left + (right - left) / 2, top + (bottom - top) / 2);
+    let label_at = parts[2].label.as_ref().unwrap().at;
+    assert!(
+        (label_at.x_nm - centre.x_nm).abs() <= 10_000 && (label_at.y_nm - centre.y_nm).abs() <= 10_000,
+        "unset label centres on the updated bounds: {label_at:?} vs {centre:?}"
+    );
+    assert_ne!(label_at, footprint.position, "widening one pad shifts the unset label off the origin");
+
+    // Clearing the pad override restores the library bounds.
+    apply(&mut s, SET_PAD_PROPERTIES, json!({"footprint": fp_id, "pad": "2", "properties": null}));
+    let reset_box = view(&s).assembly_parts()[2].outlines[0].0.clone();
+    let [_, reset_top, _, reset_bottom] = extent(&reset_box);
+    assert!(((reset_bottom - reset_top) - (orig_bottom - orig_top)).abs() <= 1_000, "resetting restores the library bounds");
+
+    // Case 2: mirrored bottom bounds-only part with a pad override, a non-plated hole and a slot.
+    let (mut s, _) = bare_board();
+    outline(&mut s);
+    add_resistor(&mut s, 10_000_000, point(10_000_000, 10_000_000), "back");
+    edit_placed_definition(&mut s, 0, |definition| {
+        definition.format = CURRENT_FORMAT.into();
+        definition.graphics.clear();
+        definition.artwork.clear();
+        definition.layer_artwork.clear();
+        definition.non_plated_holes.push(CircularNpth {
+            center: point(-1_500_000, 0),
+            diameter_nm: 500_000,
+            machining: Vec::new(),
+            finished_hole: None,
+        });
+        definition.mechanical_slots.push(MechanicalSlot {
+            center: point(0, 1_000_000),
+            width_nm: 400_000,
+            length_nm: 1_000_000,
+            rotation_mdeg: 0,
+            mounting_mask: false,
+            opposite_mask: false,
+        });
+    });
+    let bottom_id = view(&s).footprints().next().unwrap().id;
+    let mut widened = view(&s).pad_properties(&bottom_id, "2").unwrap().effective.clone();
+    widened.width_nm = 1_200_000;
+    apply(&mut s, SET_PAD_PROPERTIES, json!({"footprint": bottom_id, "pad": "2", "properties": widened}));
+
+    let board = view(&s);
+    let footprint = board.footprints().next().unwrap();
+    let position = footprint.position;
+    let parts = board.assembly_parts();
+    let [(rectangle, true)] = parts[0].outlines.as_slice() else { panic!("one closed bounding box: {:?}", parts[0].outlines) };
+    let [left, top, right, bottom] = extent(rectangle);
+    // Local bounds [-1.75 mm, +1.125 mm] x [-0.3 mm, +1.2 mm], mirrored in X for the bottom side.
+    let expected = [position.x_nm - 1_125_000, position.y_nm - 300_000, position.x_nm + 1_750_000, position.y_nm + 1_200_000];
+    for (got, want) in [left, top, right, bottom].into_iter().zip(expected) {
+        assert!((got - want).abs() <= 1_000, "mirrored box encloses overridden pad, hole and slot: {rectangle:?} vs {expected:?}");
+    }
+    for corner in footprint.pads.iter().filter_map(|pad| pad.copper).flatten() {
+        assert!(
+            corner.x_nm >= left - 1_000 && corner.x_nm <= right + 1_000 && corner.y_nm >= top - 1_000 && corner.y_nm <= bottom + 1_000,
+            "placed copper {corner:?} must lie inside fallback rectangle {rectangle:?}"
+        );
+    }
+    let centre = point(left + (right - left) / 2, top + (bottom - top) / 2);
+    let label_at = parts[0].label.as_ref().unwrap().at;
+    assert!((label_at.x_nm - centre.x_nm).abs() <= 10_000 && (label_at.y_nm - centre.y_nm).abs() <= 10_000, "{label_at:?} vs {centre:?}");
+    let drawing = board.assembly_drawing(None).unwrap();
+    assert_eq!(drawing.sides, [Side::Back]);
+    let objects = objects(&drawing.bytes);
+    assert_eq!(path_counts(&objects, kids(&objects)[0]), (2, 2), "the Board Outline and the mirrored box");
+
+    // An authored assembly label position still stays fixed when a pad override is active.
+    let authored = point(-200_000, 150_000);
+    edit_placed_definition(&mut s, 0, |definition| {
+        definition.assembly_label = Some(AssemblyLabel { position: Some(authored), ..Default::default() });
+    });
+    let board = view(&s);
+    assert!(board.pad_properties(&bottom_id, "2").unwrap().overridden);
+    let parts = board.assembly_parts();
+    assert_eq!(
+        parts[0].label.as_ref().unwrap().at,
+        point(position.x_nm + 200_000, position.y_nm + 150_000),
+        "authored label position survives active pad override"
+    );
+}
