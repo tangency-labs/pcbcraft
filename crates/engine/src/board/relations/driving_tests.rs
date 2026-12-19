@@ -285,7 +285,7 @@ fn driving_rows_need_board_format_80_and_one_driver_per_axis() {
 
 /// Format 80 carries every format 75 and 79 record alongside driving relations, while formats
 /// 75 and 79 themselves refuse driving rows; switching the last driving relation back to a
-/// reference selects format 95 until the last relation is deleted.
+/// reference selects format 96 until the last relation is deleted.
 #[test]
 fn driving_rows_combine_with_format_75_and_79_records() {
     let mut s = fixture(false);
@@ -432,19 +432,19 @@ fn driving_rows_with_an_island_area_limit_select_format_82() {
     };
     let error = as_header("pcbcraft-board/80");
     assert!(
-        error.contains("min_unconnected_island_area_nm2 requires board format 73, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94 or 95"),
+        error.contains("min_unconnected_island_area_nm2 requires board format 73, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95 or 96"),
         "{error}"
     );
     for header in ["pcbcraft-board/73", "pcbcraft-board/81"] {
         let error = as_header(header);
         assert!(
-            error.contains("driving relations require board format 80, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93 or 94"),
+            error.contains("driving relations require board format 80, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94 or 95"),
             "{header}: {error}"
         );
     }
 
     // Clearing the limit leaves only the driving row: format 80. Making the row a reference
-    // leaves the limit plus a reference relation: format 95 (and deleting the relation returns 73).
+    // leaves the limit plus a reference relation: format 96 (and deleting the relation returns 73).
     let cleared = crate::board::zones::Options { min_unconnected_island_area_nm2: 0, ..s.project().unwrap().board.zones[0].options.clone() };
     run(&mut s, crate::board::zones::SET_ZONE, json!({"zone":zone,"options":cleared})).unwrap();
     assert_eq!(board_format(&s), "pcbcraft-board/80");
@@ -453,7 +453,7 @@ fn driving_rows_with_an_island_area_limit_select_format_82() {
     edit(&mut s, &relation, json!({"driving":false})).unwrap();
     assert_eq!(board_format(&s), crate::persistence::RELATIONS_BOARD_FORMAT);
 
-    // Before format 95, both zone options selected 82 even with only reference dimensions.
+    // Before format 96, both zone options selected 82 even with only reference dimensions.
     let options = crate::board::zones::Options { min_width_nm: 150_000, ..s.project().unwrap().board.zones[0].options.clone() };
     run(&mut s, crate::board::zones::SET_ZONE, json!({"zone":zone,"options":options})).unwrap();
     let current = bytes(&s);

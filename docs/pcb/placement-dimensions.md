@@ -254,21 +254,22 @@ dimension-connected group as one rigid body:
 For boards with dimensions, the first applicable feature in this list selects
 the board format:
 
-- Non-default readable reference text (94), pair members or pair skew limits in
-  matching groups (93), parallel run rules (92), or code drawings (91).
+- A hatched copper zone (95), non-default readable reference text (94), pair
+  members or pair skew limits in matching groups (93), parallel run rules (92),
+  or code drawings (91).
 - [Keep layout](#keep-layout) (90) or path members in matching groups (89).
   Least movement does not store a setting or change the format or bytes.
 - A minimum solder mask sliver (88), a dimension on a slanted edge (87),
   via stitch groups (86), or drawing arcs (85).
 - Reference intent with exact lineage (84) or other reference intent (83).
 
-Otherwise, boards with only reference dimensions save as `pcbcraft-board/95`.
+Otherwise, boards with only reference dimensions save as `pcbcraft-board/96`.
 Boards with a driving dimension save as `pcbcraft-board/80`, or
 `pcbcraft-board/82` when a zone also sets an unconnected-island area limit.
 Boards without dimensions keep their earlier format and bytes.
 
 If a board with reference dimensions predates format 59, save a copy in a
-release with reference dimensions but without format 95 before upgrading.
-If a format 95 folder save was interrupted, keep the journal and reopen with
-a build that reads format 95, even if the board file still looks older. See
+release with reference dimensions but without format 96 before upgrading.
+If a format 96 folder save was interrupted, keep the journal and reopen with
+a build that reads format 96, even if the board file still looks older. See
 [native project storage](../formats/native-project-storage.md#reference-only-board-relations).

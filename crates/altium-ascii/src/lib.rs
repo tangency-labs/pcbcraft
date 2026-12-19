@@ -8,6 +8,7 @@
 //! raw bytes. [`values`] decodes them into exact lengths, angles, flags, words and text.
 //! [`inventory`] counts every record kind and, on read kinds, every property, and says whether
 //! the importer reads each one.
+//! [`known_loss`] routes records with caller-defined omissions to replacement sources.
 //! [`schematic_nets`] reads net membership from a limited single-sheet schematic subset.
 //!
 //! ```
@@ -25,5 +26,6 @@
 
 pub mod framing;
 pub mod inventory;
+pub mod known_loss;
 pub mod schematic_nets;
 pub mod values;

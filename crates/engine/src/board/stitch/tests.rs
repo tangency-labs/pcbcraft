@@ -498,7 +498,7 @@ fn stitch_groups_coexist_with_driving_relations() {
     assert_eq!(encode_documents(decode_documents(&grouped).unwrap()).unwrap(), grouped);
     assert!(refuses_stitch_groups(relabel(&grouped, "pcbcraft-board/80")));
 
-    // Removing the group leaves a reference dimension and a multi-layer zone: format 95.
+    // Removing the group leaves a reference dimension and a multi-layer zone: format 96.
     // Removing the reference dimension too returns the board to format 70.
     run(&mut s, REMOVE_STITCH_GROUP, json!({"group": group})).unwrap();
     let after_remove = encode_documents(s.snapshot().unwrap()).unwrap();
@@ -724,7 +724,7 @@ fn stitch_groups_coexist_with_curved_drawings() {
 /// the via member. Every earlier header refuses the member (including the reference-intent
 /// headers 83 and 84; the curved-drawing header 85 is checked with a drawing arc in
 /// `stitch_groups_coexist_with_curved_drawings`), format 86 refuses a board without a group,
-/// format 87 refuses a grouped board without a slanted dimension witness, and a header above 94
+/// format 87 refuses a grouped board without a slanted dimension witness, and a header above 96
 /// is reported as newer.
 #[test]
 fn grouped_boards_use_a_header_above_format_85() {
@@ -757,8 +757,8 @@ fn grouped_boards_use_a_header_above_format_85() {
         Err(error) if error.contains("relation witnesses on slanted edges require pcbcraft-board/87")
     ));
     assert!(matches!(
-        relabel(&grouped, "pcbcraft-board/96"),
-        Err(error) if error.contains("saved by a newer PCBCraft in format pcbcraft-board/96; this version reads formats up to pcbcraft-board/95")
+        relabel(&grouped, "pcbcraft-board/97"),
+        Err(error) if error.contains("saved by a newer PCBCraft in format pcbcraft-board/97; this version reads formats up to pcbcraft-board/96")
     ));
 }
 
