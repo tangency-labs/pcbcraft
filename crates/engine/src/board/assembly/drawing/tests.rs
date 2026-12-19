@@ -1092,6 +1092,7 @@ fn opposite_fabrication_artwork_falls_back_to_courtyard_then_bounds_and_keeps_mo
     });
     let board = view(&s);
     let footprint = board.footprints().next().unwrap();
+    let position = footprint.position;
     let fab_layer = board.layers().iter().find(|layer| layer.purpose == LayerPurpose::Fabrication && layer.side == Some(Side::Front)).unwrap().id;
     let note_paths: Vec<_> =
         footprint.user_graphics.iter().filter(|path| path.layer == fab_layer).map(|path| (path.points.clone(), path.closed)).collect();
@@ -1105,7 +1106,7 @@ fn opposite_fabrication_artwork_falls_back_to_courtyard_then_bounds_and_keeps_mo
     assert_eq!(courtyard.len(), 1);
     let parts = board.assembly_parts();
     assert_eq!(parts[0].outlines, [note_paths.as_slice(), courtyard.as_slice()].concat(), "courtyard prints alongside non-body text");
-    let expected_courtyard = point(footprint.position.x_nm + COURTYARD_CENTRE.x_nm, footprint.position.y_nm + COURTYARD_CENTRE.y_nm);
+    let expected_courtyard = point(position.x_nm + COURTYARD_CENTRE.x_nm, position.y_nm + COURTYARD_CENTRE.y_nm);
     assert_eq!(parts[0].label.as_ref().unwrap().at, expected_courtyard, "unset label centres on the courtyard");
 
     // An authored label position still wins over the courtyard fallback.
@@ -1116,7 +1117,7 @@ fn opposite_fabrication_artwork_falls_back_to_courtyard_then_bounds_and_keeps_mo
     let parts = view(&s).assembly_parts();
     assert_eq!(
         parts[0].label.as_ref().unwrap().at,
-        point(footprint.position.x_nm + authored.x_nm, footprint.position.y_nm + authored.y_nm),
+        point(position.x_nm + authored.x_nm, position.y_nm + authored.y_nm),
         "authored label position survives"
     );
 
