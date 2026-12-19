@@ -211,6 +211,7 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::Text(_) => ("text", None, fixed("sheet_text_properties:cancel")),
         Dialog::Footprint(_) => ("footprint_assignment", Some("Assign Footprint"), fixed("footprint_assignment:close")),
         Dialog::BoardUpdate(_) => ("board_update", None, fixed("board_update:close")),
+        Dialog::BoardRenumber(edit) => ("board_renumber", Some("Renumber by Position"), owned(edit.dismiss_target())),
         Dialog::Annotate(_) => ("annotate", Some("Annotate Schematic"), fixed("annotation_review:close")),
         Dialog::BoardColor(edit) => ("board_color", None, owned(edit.dismiss_target())),
         #[cfg(not(target_arch = "wasm32"))]
@@ -237,6 +238,7 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::BoardRules(_) => ("board_rules", Some("Board Rules"), fixed(dialog_target!("board_rules", "cancel"))),
         Dialog::Rules(_) => ("rules", Some("Rules"), fixed(dialog_target!("rules", "cancel"))),
         Dialog::Pairs(_) => ("differential_pairs", Some("Differential pairs"), fixed(dialog_target!("differential_pairs", "cancel"))),
+        Dialog::MatchingGroups(_) => ("matching_groups", Some("Matching groups"), fixed(dialog_target!("matching_groups", "cancel"))),
         Dialog::EditFields(_) => ("symbol_properties", None, fixed("edit_fields:cancel")),
         Dialog::LocalFootprint(_) => ("local_footprint", Some("Review loose ends"), fixed(dialog_target!("local_footprint", "cancel"))),
         Dialog::LibraryClose(id) => (
@@ -414,8 +416,10 @@ mod tests {
             | Dialog::Rules(_)
             | Dialog::BoardRules(_)
             | Dialog::Pairs(_)
+            | Dialog::MatchingGroups(_)
             | Dialog::Annotate(_)
             | Dialog::BoardUpdate(_)
+            | Dialog::BoardRenumber(_)
             | Dialog::BoardSetup(_) => Checked::Harness,
             Dialog::DeleteLibrary(_)
             | Dialog::NativePart(_)

@@ -1643,6 +1643,7 @@ fn primitive(item: &Item, kind: Place, start: Point, end: Point) -> Result<Primi
                 opposite_copper: None,
                 pad_stack: None,
                 process: None,
+                castellated: false,
                 finished_hole: None,
             },
         },

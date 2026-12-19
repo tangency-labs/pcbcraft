@@ -1758,4 +1758,7 @@ and any violations in existing copper. Rule edits make previous checks and route
 drafts out of date. See [board-rules.md](pcb/board-rules.md) for units, local size
 choices, provenance and file compatibility. **Analyze → Rules → Differential pairs…**
 [authors pair intent](pcb/net-class-editor.md#differential-pairs) independently of board
-rules and does not change routing.
+rules and does not change routing. **Analyze → Matching Groups** in the PCB editor
+[edits length-matching groups](pcb/net-class-editor.md#matching-groups) of nets and
+pairs, with each member's routed length, deviation, pair skew and status from the
+matching-group report.

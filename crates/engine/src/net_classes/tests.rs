@@ -50,12 +50,15 @@ fn hole_limits_version_only_the_affected_catalog_and_project() {
         edit(&mut session, UPDATE, json!({"class":id,"name":"Power","rules":rules})).unwrap();
         let saved = encode_documents(session.snapshot().unwrap()).unwrap();
         let custom = entry(&session);
-        assert_eq!(custom["format"], "pcbcraft-project/79");
+        assert_eq!(custom["format"], "pcbcraft-project/80");
+        assert!(custom.get("comments").is_none());
+        assert!(!persistence::project_owns_comments(&saved[ENTRY_POINT]));
         assert_eq!(custom["net_classes"]["format"], HOLE_FORMAT);
         assert_eq!(custom["net_classes"]["definitions"][0]["rules"], rules);
         round_trip(&session);
         for (path, old) in [
             ("/format", plain["format"].clone()),
+            ("/format", json!("pcbcraft-project/79")),
             ("/net_classes/format", json!(FORMAT)),
             ("/net_classes/format", json!(THERMAL_FORMAT)),
             ("/net_classes/format", json!(PAIR_FORMAT)),
@@ -87,6 +90,55 @@ fn hole_limits_version_only_the_affected_catalog_and_project() {
     edit(&mut session, UPDATE, json!({"class":id,"name":"Power","rules":{},"thermal":{}})).unwrap();
     assert_eq!(entry(&session)["net_classes"]["format"], FORMAT);
     assert_eq!(entry(&session)["format"], plain["format"]);
+    round_trip(&session);
+
+    // Review comments coexist with class hole overrides under project/80 via `"comments": true`,
+    // and clearing the override drops back to project/79 without losing comments or ownership.
+    session
+        .execute(
+            crate::review_comments::ADD,
+            &json!({"at":{"x_nm":0,"y_nm":0},"text":"check drill","author":"Ada","expected_revision":session.revision()}),
+        )
+        .unwrap();
+    let with_comment_only = encode_documents(session.snapshot().unwrap()).unwrap();
+    let comment_entry = entry(&session);
+    assert_eq!(comment_entry["format"], "pcbcraft-project/79");
+    assert!(comment_entry.get("comments").is_none());
+    assert!(persistence::project_owns_comments(&with_comment_only[ENTRY_POINT]));
+    let mut bad_flag_in_79 = with_comment_only.clone();
+    let mut flagged_79 = comment_entry.clone();
+    flagged_79["comments"] = json!(true);
+    bad_flag_in_79.insert(ENTRY_POINT.into(), serde_json::to_vec_pretty(&flagged_79).unwrap());
+    assert!(decode_documents(&bad_flag_in_79).is_err());
+
+    edit(&mut session, UPDATE, json!({"class":id,"name":"Power","rules":{"min_plated_drill_nm":400_000}})).unwrap();
+    let with_both = encode_documents(session.snapshot().unwrap()).unwrap();
+    let both_entry = entry(&session);
+    assert_eq!(both_entry["format"], "pcbcraft-project/80");
+    assert_eq!(both_entry["comments"], json!(true));
+    assert!(persistence::project_owns_comments(&with_both[ENTRY_POINT]));
+    round_trip(&session);
+    assert_eq!(decode_documents(&with_both).unwrap().review_comments().len(), 1);
+    for bad in [Some(json!(false)), None] {
+        let mut invalid = with_both.clone();
+        let mut mutated = both_entry.clone();
+        match bad {
+            Some(value) => mutated["comments"] = value,
+            None => {
+                mutated.as_object_mut().unwrap().remove("comments");
+            }
+        }
+        invalid.insert(ENTRY_POINT.into(), serde_json::to_vec_pretty(&mutated).unwrap());
+        assert!(decode_documents(&invalid).is_err());
+    }
+
+    edit(&mut session, UPDATE, json!({"class":id,"name":"Power","rules":{}})).unwrap();
+    let back_to_79 = encode_documents(session.snapshot().unwrap()).unwrap();
+    let back_entry = entry(&session);
+    assert_eq!(back_entry["format"], "pcbcraft-project/79");
+    assert!(back_entry.get("comments").is_none());
+    assert!(persistence::project_owns_comments(&back_to_79[ENTRY_POINT]));
+    assert_eq!(decode_documents(&back_to_79).unwrap().review_comments().len(), 1);
     round_trip(&session);
 }
 
