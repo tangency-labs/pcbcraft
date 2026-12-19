@@ -131,7 +131,15 @@ fn progressive_preview_picks_and_frames_visible_bodies() {
     let bodies = state.bodies.take().unwrap();
     let part = bodies.footprint_bounds(front);
     let (bounds, thickness, _) = state.mesh.as_ref().unwrap();
-    let frame = pack_scene(*bounds, state.stock, *thickness, GpuScene::default(), Some(Arc::new((*bodies).clone())));
+    let frame = pack_scene(
+        app.session.snapshot().unwrap(),
+        request,
+        *bounds,
+        state.stock,
+        *thickness,
+        GpuScene::default(),
+        Some(Arc::new((*bodies).clone())),
+    );
     assert!(!frame.scene.tris.is_empty());
     let (_sender, receiver) = mpsc::channel();
     let (frames, partial) = mpsc::sync_channel(1);
@@ -146,12 +154,12 @@ fn progressive_preview_picks_and_frames_visible_bodies() {
     fit_clear(&mut state.camera, &part, canvas, canvas);
     let board = app.session.project().unwrap().board_view(request.target).unwrap();
     let all_ids: BTreeSet<String> = board.footprint_ids().collect();
-    let pads = pick::pad_faces(board, &state.stock, &all_ids);
+    let pads = pick::pad_faces(board, &state.stock, request.visible_layers, request.visibility, &all_ids);
     let (origin, direction) = state.camera.ray(400., 300., 800., 600.);
     assert_eq!(pick::pick(origin, direction, None, &pads, None), None, "between the pads");
     pick::PAD_FACE_FOOTPRINTS_RESOLVED.with(|count| count.set(0));
-    assert_eq!(state.pick_at(board, canvas, canvas.center()), Some(front));
-    assert_eq!(state.selection_boxes(board, &BTreeSet::from([front])), vec![part]);
+    assert_eq!(state.pick_at(canvas, canvas.center()), Some(front));
+    assert_eq!(state.selection_boxes(&BTreeSet::from([front])), vec![part]);
     assert_eq!(pick::PAD_FACE_FOOTPRINTS_RESOLVED.with(|count| count.get()), 0, "bodied parts must not resolve board pads");
 }
 
@@ -165,7 +173,7 @@ fn lands_stand_in_for_hidden_bodies_on_their_own_face() {
     let project = s.snapshot().unwrap();
     let view = project.board_view(project.board_target().unwrap()).unwrap();
     let all_ids: BTreeSet<String> = view.footprint_ids().collect();
-    let pads = pick::pad_faces(view, &mesh.stock, &all_ids);
+    let pads = pick::pad_faces(view, &mesh.stock, u128::MAX, Visibility::ALL, &all_ids);
     let center = mesh.stock.center();
     for pad in &pads {
         let face = if pad.footprint == back { board.min.z } else { board.max.z };
@@ -190,7 +198,7 @@ fn lands_stand_in_for_hidden_bodies_on_their_own_face() {
     assert!(boxes[0].min.x <= x && x <= boxes[0].max.x && boxes[0].min.y <= y && y <= boxes[0].max.y, "{boxes:?}");
     let only_back = BTreeSet::from([pick::footprint_id(back)]);
     pick::PAD_FACE_FOOTPRINTS_RESOLVED.with(|count| count.set(0));
-    let back_pads = pick::pad_faces(view, &mesh.stock, &only_back);
+    let back_pads = pick::pad_faces(view, &mesh.stock, u128::MAX, Visibility::ALL, &only_back);
     assert!(!back_pads.is_empty());
     assert!(back_pads.iter().all(|pad| pad.footprint == back));
     assert_eq!(pick::PAD_FACE_FOOTPRINTS_RESOLVED.with(|count| count.get()), 1, "only requested unbodied footprint is resolved");
@@ -220,36 +228,381 @@ fn selection_boxes_resolve_only_unbodied_highlighted_footprints() {
     assert_ne!(bare, front);
     assert_ne!(bare, back);
     let state = app.views.active.render.as_ref().unwrap();
-    let board = app.session.project().unwrap().board_view(state.target.unwrap()).unwrap();
     let count = || pick::PAD_FACE_FOOTPRINTS_RESOLVED.with(|count| count.get());
     let reset = || pick::PAD_FACE_FOOTPRINTS_RESOLVED.with(|count| count.set(0));
 
     // Selecting only bodied footprints skips board pad resolution completely.
     reset();
-    let bodied_boxes = state.selection_boxes(board, &BTreeSet::from([front, back]));
+    let bodied_boxes = state.selection_boxes(&BTreeSet::from([front, back]));
     assert_eq!(bodied_boxes.len(), 2);
     assert_eq!(count(), 0);
 
     // Selecting a mix of bodied and unbodied resolves only the unbodied footprint.
     reset();
-    let mixed_boxes = state.selection_boxes(board, &BTreeSet::from([front, bare]));
+    let mixed_boxes = state.selection_boxes(&BTreeSet::from([front, bare]));
     assert_eq!(mixed_boxes.len(), 2);
     assert_eq!(count(), 1);
 
     // Picking resolves only unbodied placements (1 of 3), skipping the two bodied parts.
     let canvas = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800., 600.));
     reset();
-    let _ = state.pick_at(board, canvas, canvas.center());
+    let _ = state.pick_at(canvas, canvas.center());
     assert_eq!(count(), 1);
 
     // When all bodies are hidden, selecting one footprint still resolves only that footprint.
     let mut hidden_bodies = state.fork();
     hidden_bodies.mesh = state.mesh.clone();
     hidden_bodies.stock = state.stock;
+    hidden_bodies.frame_source = state.frame_source.clone();
     reset();
-    let single_pad_box = hidden_bodies.selection_boxes(board, &BTreeSet::from([front]));
+    let single_pad_box = hidden_bodies.selection_boxes(&BTreeSet::from([front]));
     assert_eq!(single_pad_box.len(), 1);
     assert_eq!(count(), 1);
+}
+
+/// Hidden pad categories, hidden copper layers and explicit copper omissions must not pick or
+/// produce selection boxes for unbodied footprints.
+#[test]
+fn hidden_lands_do_not_pick_or_outline() {
+    use pcbcraft_engine::board::padstack::{CopperOverride, CopperSelector, LayerFeature, PadStack};
+
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    edit(&mut s, "pcb.initialize_board_setup", json!({"copper_layers":2}));
+    outline(&mut s, [[-20_000_000, -20_000_000], [60_000_000, -20_000_000], [60_000_000, 40_000_000], [-20_000_000, 40_000_000]]);
+
+    // Place a front SMD, a back SMD and a through-hole header, all without 3D models.
+    let place = |s: &mut Session, definition: &str, x_nm: i64, y_nm: i64| {
+        edit(s, pcbcraft_engine::PLACE_RESISTOR, json!({"x_nm":x_nm,"y_nm":y_nm}));
+        let symbol = s.project().unwrap().symbols().last().unwrap().id();
+        edit(
+            s,
+            pcbcraft_engine::PLACE_FOOTPRINT,
+            json!({"symbol":symbol,"definition":definition,"mapping":{"1":"1","2":"2"},"x_nm":x_nm,"y_nm":y_nm}),
+        );
+        pick::footprint_number(&last_footprint(s)).unwrap()
+    };
+    let front_smd = place(&mut s, "resistor-0402", 0, 0);
+    let back_smd = place(&mut s, "resistor-0402", 20_000_000, 0);
+    edit(
+        &mut s,
+        "pcb.set_footprint_transform",
+        json!({"footprint":pick::footprint_id(back_smd),"x_nm":20_000_000,"y_nm":0,"rotation":0,"side":"back"}),
+    );
+    let th = place(&mut s, "header-1x02-254", 40_000_000, 0);
+
+    let mesh = preview(&s, &mut None, false);
+    let board_box = substrate(&mesh);
+    let project = s.snapshot().unwrap();
+    let view = project.board_view(project.board_target().unwrap()).unwrap();
+    let center = mesh.stock.center();
+    let all_ids: BTreeSet<String> = view.footprint_ids().collect();
+
+    let pad_point = |view: BoardView<'_>, number: u64, pad_num: &str| {
+        let fp = view.footprints().find(|fp| pick::footprint_number(&fp.id) == Some(number)).unwrap();
+        let pad = fp.pads.iter().find(|pad| pad.number == pad_num).unwrap();
+        // Offset onto the annular ring for drilled pads so the hit lands on copper, not the hole.
+        let dx_nm = pad.drill_nm.map_or(0, |d| (d + pad.size_nm.0) / 4);
+        ((pad.center.x_nm + dx_nm) as f64 * 1e-6 - center.x, -(pad.center.y_nm as f64) * 1e-6 - center.y)
+    };
+    let pick_pt = |pads: &[pick::PadFace], (x, y): (f64, f64), z: f64| {
+        let dir = if z > 0. { -Vec3::Z } else { Vec3::Z };
+        pick::pick(Vec3::new(x, y, z), dir, None, pads, Some(&board_box))
+    };
+
+    // Hiding SMD pads suppresses SMD picks and boxes while keeping through-hole picks intact.
+    let no_smd = pick::pad_faces(view, &mesh.stock, u128::MAX, Visibility { smd: false, ..Visibility::ALL }, &all_ids);
+    assert_eq!(pick_pt(&no_smd, pad_point(view, front_smd, "1"), 100.), None);
+    assert_eq!(pick_pt(&no_smd, pad_point(view, back_smd, "1"), -100.), None);
+    assert!(pick::footprint_boxes(None, &no_smd, &BTreeSet::from([front_smd])).is_empty());
+    assert_eq!(pick_pt(&no_smd, pad_point(view, th, "1"), 100.), Some(th));
+
+    // Hiding through-hole pads suppresses TH picks while keeping SMD picks intact.
+    let no_th = pick::pad_faces(view, &mesh.stock, u128::MAX, Visibility { through_hole: false, ..Visibility::ALL }, &all_ids);
+    assert_eq!(pick_pt(&no_th, pad_point(view, th, "1"), 100.), None);
+    assert_eq!(pick_pt(&no_th, pad_point(view, th, "1"), -100.), None);
+    assert!(pick::footprint_boxes(None, &no_th, &BTreeSet::from([th])).is_empty());
+    assert_eq!(pick_pt(&no_th, pad_point(view, front_smd, "1"), 100.), Some(front_smd));
+
+    // Hiding F.Cu (layer bit 0) hides front SMD and front TH face, while B.Cu (bit 1) stays active.
+    let back_only_layers = super::super::scene::layer_bit(1);
+    let back_only = pick::pad_faces(view, &mesh.stock, back_only_layers, Visibility::ALL, &all_ids);
+    assert_eq!(pick_pt(&back_only, pad_point(view, front_smd, "1"), 100.), None);
+    assert!(pick::footprint_boxes(None, &back_only, &BTreeSet::from([front_smd])).is_empty());
+    assert_eq!(pick_pt(&back_only, pad_point(view, back_smd, "1"), -100.), Some(back_smd));
+    assert_eq!(pick_pt(&back_only, pad_point(view, th, "1"), 100.), None, "F.Cu hidden");
+    assert_eq!(pick_pt(&back_only, pad_point(view, th, "1"), -100.), Some(th), "B.Cu still visible");
+
+    // Hiding all copper layers does no footprint resolution and returns nothing.
+    pick::PAD_FACE_FOOTPRINTS_RESOLVED.with(|c| c.set(0));
+    assert!(pick::pad_faces(view, &mesh.stock, 0, Visibility::ALL, &all_ids).is_empty());
+    assert_eq!(pick::PAD_FACE_FOOTPRINTS_RESOLVED.with(|c| c.get()), 0);
+
+    // Explicitly omitting mounting-side copper on pad 1 of front_smd prevents clicking pad 1.
+    let front_id = pick::footprint_id(front_smd);
+    let mut omitted = view.pad_properties(&front_id, "1").unwrap().default.clone();
+    omitted.pad_stack = Some(Box::new(PadStack {
+        copper: vec![CopperOverride { layer: CopperSelector::Mounting, feature: LayerFeature::Omitted }],
+        ..PadStack::default()
+    }));
+    edit(&mut s, "pcb.set_pad_properties", json!({"footprint":front_id,"pad":"1","properties":omitted}));
+    let project2 = s.snapshot().unwrap();
+    let view2 = project2.board_view(project2.board_target().unwrap()).unwrap();
+    let pads2 = pick::pad_faces(view2, &mesh.stock, u128::MAX, Visibility::ALL, &BTreeSet::from([front_id]));
+    assert_eq!(pick_pt(&pads2, pad_point(view2, front_smd, "1"), 100.), None, "omitted pad 1 must not pick");
+    assert_eq!(pick_pt(&pads2, pad_point(view2, front_smd, "2"), 100.), Some(front_smd), "non-omitted pad 2 still picks");
+}
+
+/// Pad fallback uses each layer's resolved copper land (including padstack overrides) and tests
+/// the actual land contour minus any round drill or plated slot opening.
+#[test]
+fn pad_fallback_uses_resolved_overrides_and_exact_land_shapes() {
+    use pcbcraft_engine::board::{
+        definition::PadShape,
+        padstack::{CopperOverride, CopperSelector, LandGeometry, LayerFeature, OffsetLand, PadStack},
+        slot::PlatedSlot,
+    };
+    use pcbcraft_engine::schematic::Point;
+
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    edit(&mut s, "pcb.initialize_board_setup", json!({"copper_layers":2}));
+    outline(&mut s, [[-20_000_000, -20_000_000], [60_000_000, -20_000_000], [60_000_000, 40_000_000], [-20_000_000, 40_000_000]]);
+
+    let place = |s: &mut Session, definition: &str, x_nm: i64, y_nm: i64| {
+        edit(s, pcbcraft_engine::PLACE_RESISTOR, json!({"x_nm":x_nm,"y_nm":y_nm}));
+        let symbol = s.project().unwrap().symbols().last().unwrap().id();
+        edit(
+            s,
+            pcbcraft_engine::PLACE_FOOTPRINT,
+            json!({"symbol":symbol,"definition":definition,"mapping":{"1":"1","2":"2"},"x_nm":x_nm,"y_nm":y_nm}),
+        );
+        pick::footprint_number(&last_footprint(s)).unwrap()
+    };
+    let smd = place(&mut s, "resistor-1206", 0, 0);
+    let th = place(&mut s, "header-1x02-254", 30_000_000, 0);
+
+    // SMD pad 1: 1.0 mm default circle with a 2.0 mm mounting-side circle override.
+    // SMD pad 2: 1.0 mm default circle with no override (preserves default-land path).
+    let smd_id = pick::footprint_id(smd);
+    let view = s.project().unwrap().board_view(s.project().unwrap().board_target().unwrap()).unwrap();
+    let mut smd_p1 = view.pad_properties(&smd_id, "1").unwrap().default.clone();
+    smd_p1.width_nm = 1_000_000;
+    smd_p1.height_nm = 1_000_000;
+    smd_p1.shape = PadShape::Circle;
+    smd_p1.corner_radius_nm = 0;
+    smd_p1.process = None;
+    smd_p1.finished_hole = None;
+    smd_p1.pad_stack = Some(Box::new(PadStack {
+        copper: vec![CopperOverride {
+            layer: CopperSelector::Mounting,
+            feature: LayerFeature::Shape {
+                land: OffsetLand {
+                    geometry: LandGeometry { width_nm: 2_000_000, height_nm: 2_000_000, rotation: 0, shape: PadShape::Circle, corner_radius_nm: 0 },
+                    offset: Point { x_nm: 0, y_nm: 0 },
+                },
+            },
+        }],
+        ..PadStack::default()
+    }));
+    let mut smd_p2 = view.pad_properties(&smd_id, "2").unwrap().default.clone();
+    smd_p2.width_nm = 1_000_000;
+    smd_p2.height_nm = 1_000_000;
+    smd_p2.shape = PadShape::Circle;
+    smd_p2.corner_radius_nm = 0;
+    smd_p2.process = None;
+    smd_p2.finished_hole = None;
+
+    // TH pad 1: 2.4 x 1.6 mm oval with a 1.4 x 0.6 mm plated slot.
+    // TH pad 2: 2.0 mm circle with a 1.0 mm round drill.
+    let th_id = pick::footprint_id(th);
+    let mut th_p1 = view.pad_properties(&th_id, "1").unwrap().default.clone();
+    th_p1.width_nm = 2_400_000;
+    th_p1.height_nm = 1_600_000;
+    th_p1.shape = PadShape::Oval;
+    th_p1.corner_radius_nm = 0;
+    th_p1.drill_nm = None;
+    th_p1.plated_slot = Some(PlatedSlot::new(600_000, 1_400_000, 0).unwrap());
+    th_p1.process = None;
+    th_p1.finished_hole = None;
+    let mut th_p2 = view.pad_properties(&th_id, "2").unwrap().default.clone();
+    th_p2.width_nm = 2_000_000;
+    th_p2.height_nm = 2_000_000;
+    th_p2.shape = PadShape::Circle;
+    th_p2.corner_radius_nm = 0;
+    th_p2.drill_nm = Some(1_000_000);
+    th_p2.plated_slot = None;
+    th_p2.process = None;
+    th_p2.finished_hole = None;
+
+    edit(&mut s, "pcb.set_pad_properties", json!({"footprint":smd_id,"pad":"1","properties":smd_p1}));
+    edit(&mut s, "pcb.set_pad_properties", json!({"footprint":smd_id,"pad":"2","properties":smd_p2}));
+    edit(&mut s, "pcb.set_pad_properties", json!({"footprint":th_id,"pad":"1","properties":th_p1}));
+    edit(&mut s, "pcb.set_pad_properties", json!({"footprint":th_id,"pad":"2","properties":th_p2}));
+
+    let mesh = preview(&s, &mut None, false);
+    let board_box = substrate(&mesh);
+    let center = mesh.stock.center();
+    let project = s.snapshot().unwrap();
+    let view = project.board_view(project.board_target().unwrap()).unwrap();
+    let all_ids: BTreeSet<String> = view.footprint_ids().collect();
+    let pads = pick::pad_faces(view, &mesh.stock, u128::MAX, Visibility::ALL, &all_ids);
+
+    let pad_center = |number: u64, pad_num: &str| {
+        let fp = view.footprints().find(|fp| pick::footprint_number(&fp.id) == Some(number)).unwrap();
+        let pad = fp.pads.iter().find(|pad| pad.number == pad_num).unwrap();
+        (pad.center.x_nm as f64 * 1e-6 - center.x, -(pad.center.y_nm as f64) * 1e-6 - center.y)
+    };
+    let pick_at = |(x, y): (f64, f64), dx: f64, dy: f64| pick::pick(Vec3::new(x + dx, y + dy, 100.), -Vec3::Z, None, &pads, Some(&board_box));
+
+    // 2 mm mounting-side override on SMD pad 1: hits at 0.75 mm, misses in square corner (0.85, 0.85).
+    let c1 = pad_center(smd, "1");
+    assert_eq!(pick_at(c1, -0.75, 0.0), Some(smd), "click on 2 mm mounting override must hit");
+    assert_eq!(pick_at(c1, -0.85, 0.85), None, "corner of bounding square outside 2 mm circle must miss");
+
+    // Selection box covers the full 2 mm override (extends 1.0 mm past pad 1's center).
+    let smd_boxes = pick::footprint_boxes(None, &pads, &BTreeSet::from([smd]));
+    assert_eq!(smd_boxes.len(), 1);
+    assert!(smd_boxes[0].min.x <= c1.0 - 0.99 && smd_boxes[0].max.y >= c1.1 + 0.99, "{:?} vs {c1:?}", smd_boxes[0]);
+
+    // Default-land path on SMD pad 2 (1 mm circle, radius 0.5 mm): hits at 0.3 mm, misses outside.
+    let c2 = pad_center(smd, "2");
+    assert_eq!(pick_at(c2, 0.3, 0.0), Some(smd), "default land hits inside 0.5 mm radius");
+    assert_eq!(pick_at(c2, 0.45, 0.45), None, "corner of bounding square outside 1 mm circle must miss");
+
+    // Drilled circular TH pad 2 (2 mm land, 1 mm drill): hole misses, ring hits, square corner misses.
+    let t2 = pad_center(th, "2");
+    assert_eq!(pick_at(t2, 0.0, 0.0), None, "empty center of 1 mm drill must miss");
+    assert_eq!(pick_at(t2, 0.75, 0.0), Some(th), "annular ring copper must hit");
+    assert_eq!(pick_at(t2, 0.85, 0.85), None, "corner outside circular land must miss");
+
+    // Slotted oval TH pad 1 (2.4 x 1.6 mm oval, 1.4 x 0.6 mm slot): slot interior misses, copper hits.
+    let t1 = pad_center(th, "1");
+    assert_eq!(pick_at(t1, 0.4, 0.0), None, "inside plated slot opening must miss");
+    assert_eq!(pick_at(t1, 1.0, 0.0), Some(th), "copper outside slot must hit");
+}
+
+/// Moving an unbodied footprint while a replacement 3D frame is still building must keep both
+/// picking and selection boxes aligned with the retained displayed frame, including partial frames.
+#[test]
+fn unbodied_fallback_stays_aligned_with_displayed_frame_during_rebuild() {
+    let mut h = harness();
+    h.state_mut().start_new_project_in(crate::editor_view::Workspace::Board);
+    populate(&mut h.state_mut().session);
+    edit(&mut h.state_mut().session, pcbcraft_engine::PLACE_RESISTOR, json!({"x_nm":20_000_000,"y_nm":20_000_000}));
+    let bare_symbol = h.state().session.project().unwrap().symbols().last().unwrap().id();
+    edit(
+        &mut h.state_mut().session,
+        pcbcraft_engine::PLACE_FOOTPRINT,
+        json!({"symbol":bare_symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":20_000_000,"y_nm":20_000_000}),
+    );
+    let bare_id = last_footprint(&h.state().session);
+    let bare = pick::footprint_number(&bare_id).unwrap();
+    let ctx = h.ctx.clone();
+    h.state_mut().place_render(&ctx, Placement::Beside).unwrap();
+    wait_for_preview(&mut h);
+
+    let canvas = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800., 600.));
+    let project_pad = |state: &State, board: BoardView<'_>| {
+        let center = state.stock.center();
+        let fp = board.footprints().find(|fp| pick::footprint_number(&fp.id) == Some(bare)).unwrap();
+        let pad = &fp.pads[0];
+        let pt = Vec3::new(pad.center.x_nm as f64 * 1e-6 - center.x, -(pad.center.y_nm as f64) * 1e-6 - center.y, state.stock.max.z - center.z);
+        let bounds = state.mesh.as_ref().unwrap().0;
+        let (x, y, _) = state.camera.to_screen(pt, 800., 600., bounds.diagonal()).unwrap();
+        (pt, canvas.min + egui::vec2(x as f32, y as f32))
+    };
+
+    {
+        let app = h.state_mut();
+        let state = app.views.active.render.as_mut().unwrap();
+        let bounds = state.mesh.as_ref().unwrap().0;
+        state.camera.set_view(StandardView::Top);
+        fit_clear(&mut state.camera, &bounds, canvas, canvas);
+    }
+    let old_snapshot = h.state().session.snapshot().unwrap();
+    let target = h.state().views.active.render.as_ref().unwrap().target.unwrap();
+    let (old_pt, old_screen) = project_pad(h.state().views.active.render.as_ref().unwrap(), old_snapshot.board_view(target).unwrap());
+    let old_boxes = h.state().views.active.render.as_ref().unwrap().selection_boxes(&BTreeSet::from([bare]));
+    assert_eq!(old_boxes.len(), 1);
+    assert_eq!(h.state().views.active.render.as_ref().unwrap().pick_at(canvas, old_screen), Some(bare));
+
+    // Move the unbodied footprint to an intermediate position and capture a snapshot for a partial frame.
+    edit(
+        &mut h.state_mut().session,
+        "pcb.set_footprint_transform",
+        json!({"footprint":bare_id,"x_nm":35_000_000,"y_nm":20_000_000,"rotation":0,"side":"front"}),
+    );
+    let mid_snapshot = h.state().session.snapshot().unwrap();
+    let mid_rev = h.state().session.revision();
+
+    // Move again to the final position without letting the 3D worker publish a new frame yet.
+    edit(
+        &mut h.state_mut().session,
+        "pcb.set_footprint_transform",
+        json!({"footprint":bare_id,"x_nm":50_000_000,"y_nm":20_000_000,"rotation":0,"side":"front"}),
+    );
+    let new_snapshot = h.state().session.snapshot().unwrap();
+    let (mid_pt, mid_screen) = project_pad(h.state().views.active.render.as_ref().unwrap(), mid_snapshot.board_view(target).unwrap());
+    let (new_pt, new_screen) = project_pad(h.state().views.active.render.as_ref().unwrap(), new_snapshot.board_view(target).unwrap());
+
+    // While the old frame is still retained, clicking old_screen hits and new_screen misses, and
+    // selection_boxes stays aligned with old_pt.
+    let state = h.state().views.active.render.as_ref().unwrap();
+    assert_eq!(state.pick_at(canvas, old_screen), Some(bare), "still-displayed old pad must remain pickable");
+    assert_eq!(state.pick_at(canvas, new_screen), None, "unrendered new position must not pick yet");
+    let retained_boxes = state.selection_boxes(&BTreeSet::from([bare]));
+    assert_eq!(retained_boxes, old_boxes, "selection box must stay on the displayed frame");
+    assert!((retained_boxes[0].center().x - old_pt.x).abs() < 2.0);
+
+    // Adopt a partial frame built from mid_snapshot while session is already at new_snapshot
+    // (temporarily matching the session revision in request so poll_render accepts the partial frame).
+    {
+        let app = h.state_mut();
+        let state = app.views.active.render.as_mut().unwrap();
+        let mut partial_req = state.request.unwrap();
+        partial_req.revision = app.session.revision();
+        state.request = Some(partial_req);
+        let (bounds, thickness, _) = state.mesh.as_ref().unwrap();
+        let partial_mesh = pack_scene(
+            Arc::clone(&mid_snapshot),
+            partial_req,
+            *bounds,
+            state.stock,
+            *thickness,
+            GpuScene::default(),
+            state.bodies.clone(),
+        );
+        let (_sender, receiver) = mpsc::channel();
+        let (frames, partial) = mpsc::sync_channel(1);
+        app.render_worker.pending =
+            Some(PreviewJob { request: partial_req, receiver, partial, progress: Progress::new(&ctx, app.views.host, "Loading 3D components…") });
+        frames.send((partial_mesh, None)).unwrap();
+        app.poll_render(&ctx);
+    }
+    let state = h.state().views.active.render.as_ref().unwrap();
+    assert!(state.displayed.is_none(), "partial frame is not complete");
+    assert_ne!(mid_rev, h.state().session.revision());
+    assert_eq!(state.pick_at(canvas, mid_screen), Some(bare), "partial frame picks at its own snapshot");
+    assert_eq!(state.pick_at(canvas, old_screen), None);
+    assert_eq!(state.pick_at(canvas, new_screen), None);
+    let partial_boxes = state.selection_boxes(&BTreeSet::from([bare]));
+    assert_eq!(partial_boxes.len(), 1);
+    assert!((partial_boxes[0].center().x - mid_pt.x).abs() < 2.0, "{partial_boxes:?} vs {mid_pt:?}");
+
+    // Drop the synthetic pending job and let the real preview rebuild settle to the final revision.
+    {
+        let app = h.state_mut();
+        app.render_worker.pending = None;
+        app.views.active.render.as_mut().unwrap().request = None;
+    }
+    wait_for_preview(&mut h);
+    let state = h.state().views.active.render.as_ref().unwrap();
+    assert_eq!(state.pick_at(canvas, new_screen), Some(bare), "rebuilt frame picks at the new position");
+    assert_eq!(state.pick_at(canvas, old_screen), None);
+    let final_boxes = state.selection_boxes(&BTreeSet::from([bare]));
+    assert_eq!(final_boxes.len(), 1);
+    assert!((final_boxes[0].center().x - new_pt.x).abs() < 2.0, "{final_boxes:?} vs {new_pt:?}");
 }
 
 /// The box a selection highlights and frames follows its part through a move and its undo.

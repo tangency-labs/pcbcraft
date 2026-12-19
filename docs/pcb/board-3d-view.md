@@ -83,16 +83,19 @@ A desktop 3D render pane shares its board's selection with PCB Layout:
 - `view.select_footprints` addressed to the pane selects in PCB Layout as a
   click does, with the same checks and messages. Reference selection
   (`element: "reference"`) needs a PCB view.
-- `inspect_editor` reports the outlined footprint IDs as the pane's
-  `selected_footprints`.
+- `inspect_editor` reports the board's shared selection projected to the pane as
+  `selected_footprints` (logical selection, even before the preview finishes
+  building geometry to outline or frame; check `status: "ready"` first).
 
 Picking uses each part's 3D body. A part with no displayed body, because it has
 no model, its model could not be read or **Components** is hidden, is picked by
-its pads on the face it is mounted on. The substrate hides parts and pads behind
-it unless **Substrate** is hidden; cut-outs in the outline don't let a click
-through. Selection is view state only: it doesn't change the project or add an
-undo step. Selecting from 3D needs a PCB Layout pane of that board in the
-project window; otherwise the pane says so.
+its visible copper pad lands on the displayed frame (respecting pad visibility
+filters, visible copper layers, per-layer padstack overrides and drill or slot
+openings). The substrate hides parts and pads behind it unless **Substrate** is
+hidden; cut-outs in the outline don't let a click through. Selection is view
+state only: it doesn't change the project or add an undo step. Selecting from 3D
+needs a PCB Layout pane of that board in the project window; otherwise the pane
+says so.
 
 ## Headless CLI and MCP snapshots
 

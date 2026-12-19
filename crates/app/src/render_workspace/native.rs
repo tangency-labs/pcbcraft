@@ -91,6 +91,8 @@ impl Progress {
 }
 
 struct Mesh {
+    project: Arc<Project>,
+    request: Request,
     bodies: Option<Arc<Bodies>>,
     bounds: Bounds,
     /// The substrate's box before centring, whose centre is the scene origin.
@@ -102,6 +104,9 @@ struct Mesh {
 #[derive(Default)]
 pub(crate) struct State {
     bodies: Option<Arc<Bodies>>,
+    /// The immutable project snapshot and presentation request that produced the displayed mesh
+    /// (including partial frames while component loading or replacement work is under way).
+    frame_source: Option<(Arc<Project>, Request)>,
     target: Option<BoardTarget>,
     layers: Option<BTreeSet<Uuid>>,
     surface_layers: BTreeSet<Uuid>,
@@ -214,6 +219,7 @@ impl State {
             self.displayed = None;
             self.mesh = None;
             self.bodies = None;
+            self.frame_source = None;
             self.stock = Bounds::EMPTY;
             self.frame = None;
             self.partial_fit = None;
@@ -332,10 +338,19 @@ impl State {
         (self.mesh.is_some() && !self.stock.is_empty()).then(|| Bounds { min: self.stock.min - center, max: self.stock.max - center })
     }
 
+    /// The immutable board view and presentation of the frame currently on screen.
+    fn displayed_frame(&self) -> Option<(BoardView<'_>, Request)> {
+        let (project, request) = self.frame_source.as_ref()?;
+        Some((project.board_view(request.target)?, *request))
+    }
+
     /// The footprint whose displayed part is under `pointer` on `canvas`, seen through this
-    /// pane's camera. The substrate hides what is behind it unless it is hidden itself.
-    fn pick_at(&self, board: BoardView<'_>, canvas: Rect, pointer: egui::Pos2) -> Option<u64> {
+    /// pane's camera. Uses the displayed frame's snapshot, layer visibility and visibility
+    /// filters so picking matches what is on screen, including during partial frames and
+    /// replacement rebuilds. The substrate hides what is behind it unless it is hidden itself.
+    fn pick_at(&self, canvas: Rect, pointer: egui::Pos2) -> Option<u64> {
         let substrate = self.substrate()?;
+        let (board, frame) = self.displayed_frame()?;
         let (origin, direction) = self.camera.ray(
             f64::from(pointer.x - canvas.left()),
             f64::from(pointer.y - canvas.top()),
@@ -345,14 +360,15 @@ impl State {
         let bodied = self.bodies.as_deref().map(Bodies::footprints).unwrap_or_default();
         let unbodied: BTreeSet<String> =
             board.footprint_ids().filter(|id| pick::footprint_number(id).is_some_and(|footprint| !bodied.contains(&footprint))).collect();
-        let pads = pick::pad_faces(board, &self.stock, &unbodied);
-        pick::pick(origin, direction, self.bodies.as_deref(), &pads, self.visibility.substrate.then_some(&substrate))
+        let pads = pick::pad_faces(board, &self.stock, frame.visible_layers, frame.visibility, &unbodied);
+        pick::pick(origin, direction, self.bodies.as_deref(), &pads, frame.visibility.substrate.then_some(&substrate))
     }
 
-    /// The box around each of `footprints` as displayed: its bodies, or its lands without one.
+    /// The box around each of `footprints` as displayed: its bodies, or its visible lands
+    /// without one, resolved from the displayed frame's snapshot and presentation.
     /// Avoids board geometry resolution when every highlighted footprint already has a body, and
     /// resolves only unbodied highlighted footprints otherwise.
-    fn selection_boxes(&self, board: BoardView<'_>, footprints: &BTreeSet<u64>) -> Vec<Bounds> {
+    fn selection_boxes(&self, footprints: &BTreeSet<u64>) -> Vec<Bounds> {
         if footprints.is_empty() || self.substrate().is_none() {
             return Vec::new();
         }
@@ -369,7 +385,8 @@ impl State {
         if missing.is_empty() {
             return boxes;
         }
-        let pads = pick::pad_faces(board, &self.stock, &missing);
+        let Some((board, frame)) = self.displayed_frame() else { return boxes };
+        let pads = pick::pad_faces(board, &self.stock, frame.visible_layers, frame.visibility, &missing);
         pick::footprint_boxes(self.bodies.as_deref(), &pads, footprints)
     }
 
@@ -532,15 +549,23 @@ fn build_progressive(
             if last.is_some_and(|time| time.elapsed() < Duration::from_millis(150)) {
                 return;
             }
-            send(pack_scene(bounds, stock, thickness, scene.clone(), Some(Arc::new(partial.clone()))));
+            send(pack_scene(Arc::clone(project), request, bounds, stock, thickness, scene.clone(), Some(Arc::new(partial.clone()))));
             last = Some(Instant::now());
         })
     });
-    Ok(pack_scene(bounds, stock, thickness, scene, bodies))
+    Ok(pack_scene(Arc::clone(project), request, bounds, stock, thickness, scene, bodies))
 }
 
 /// Append component geometry in the same order for intermediate and complete frames.
-fn pack_scene(mut bounds: Bounds, stock: Bounds, thickness: Thickness, mut scene: GpuScene, bodies: Option<Arc<Bodies>>) -> Mesh {
+fn pack_scene(
+    project: Arc<Project>,
+    request: Request,
+    mut bounds: Bounds,
+    stock: Bounds,
+    thickness: Thickness,
+    mut scene: GpuScene,
+    bodies: Option<Arc<Bodies>>,
+) -> Mesh {
     if let Some(bodies) = &bodies {
         let slot = solidcraft_viewport_gpu::view::PaletteIndex(super::scene::Material::Component as u32);
         bodies.visit(|points, normal, color| {
@@ -551,7 +576,7 @@ fn pack_scene(mut bounds: Bounds, stock: Bounds, thickness: Thickness, mut scene
             }
         });
     }
-    Mesh { bodies, bounds, stock, thickness, scene }
+    Mesh { project, request, bodies, bounds, stock, thickness, scene }
 }
 
 impl PcbApp {
@@ -560,7 +585,7 @@ impl PcbApp {
         state.inspect(progress)
     }
 
-    /// Describe 3D pane `id`, including the footprints whose parts it highlights.
+    /// Describe 3D pane `id`, including the logical footprint selection projected to its board.
     pub(crate) fn inspect_render(&self, id: ViewId, state: &State) -> serde_json::Value {
         let mut inspection = self.inspect_render_state(state);
         inspection["selected_footprints"] = serde_json::json!(self.views.render_highlight(id, &self.session));
@@ -579,10 +604,8 @@ impl PcbApp {
         pointer: egui::Pos2,
         modifiers: egui::Modifiers,
     ) -> Result<(), String> {
-        let snapshot = self.session.snapshot();
         let state = self.views.view(id).and_then(|view| view.render.as_ref()).ok_or("Choose a 3D render pane.")?;
-        let board = snapshot.as_deref().zip(state.target).and_then(|(project, target)| project.board_view(target));
-        let hit = board.and_then(|board| state.pick_at(board, canvas, pointer));
+        let hit = state.pick_at(canvas, pointer);
         let current = self.views.render_highlight(id, &self.session);
         let Some(selection) = pick::clicked_selection(&current, hit, modifiers).filter(|selection| hit.is_some() || *selection != current) else {
             return Ok(());
@@ -599,10 +622,8 @@ impl PcbApp {
         if highlight.is_empty() {
             return Err("Select something in this view first".into());
         }
-        let snapshot = self.session.snapshot();
         let state = self.views.view_mut(id).and_then(|view| view.render.as_mut()).ok_or("The addressed view closed")?;
-        let board = snapshot.as_deref().zip(state.target).and_then(|(project, target)| project.board_view(target));
-        let frame = pick::union(&board.map_or_else(Vec::new, |board| state.selection_boxes(board, &highlight)));
+        let frame = pick::union(&state.selection_boxes(&highlight));
         if frame.is_empty() {
             return Err("The 3D view has not shown the selected parts yet".into());
         }
@@ -728,6 +749,7 @@ impl PcbApp {
                     state.bodies = mesh.bodies;
                     state.empty = mesh.scene.tris.is_empty();
                     state.stock = mesh.stock;
+                    state.frame_source = Some((mesh.project, mesh.request));
                     state.mesh = Some((mesh.bounds, mesh.thickness, Arc::new(Mutex::new(Some(mesh.scene)))));
                     state.error = None;
                     if let Some(pipeline) = pipeline {
@@ -737,6 +759,9 @@ impl PcbApp {
                 Err(error) => {
                     state.displayed = None;
                     state.mesh = None;
+                    state.bodies = None;
+                    state.frame_source = None;
+                    state.stock = Bounds::EMPTY;
                     state.error = Some(error);
                 }
             }
@@ -1103,11 +1128,9 @@ impl PcbApp {
             } else {
                 gpu::paint(ui, canvas, &state.camera, bounds, state.key, scene, pipeline);
             }
-            if let Some(board) = board {
-                let boxes = state.selection_boxes(board, &highlight);
-                for outline in selection_outlines(canvas, &state.camera, &scene_bounds, &boxes) {
-                    painter.add(egui::Shape::convex_polygon(outline, tokens.accent.gamma_multiply(0.2), egui::Stroke::new(1.5, tokens.accent)));
-                }
+            let boxes = state.selection_boxes(&highlight);
+            for outline in selection_outlines(canvas, &state.camera, &scene_bounds, &boxes) {
+                painter.add(egui::Shape::convex_polygon(outline, tokens.accent.gamma_multiply(0.2), egui::Stroke::new(1.5, tokens.accent)));
             }
             // Keep the same compass and input in both rendering modes.
             let (right, up, back) = state.camera.basis();

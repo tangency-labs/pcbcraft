@@ -2,12 +2,21 @@
 //!
 //! Everything here is in the scene frame the view draws: board/1 millimetres (Y up) around the
 //! centre of the substrate's box. A part is picked by its bodies; a part that shows no body (no
-//! model, a model that could not be read, or the Components filter off) is picked by its pad
-//! lands on the face it sits on, and a through-hole land on both faces. The board hides what is
-//! behind it: a hit beyond the point where the ray enters the substrate's box is discarded. The
-//! box ignores outline cut-outs, so a part seen through a cut-out is not picked.
+//! model, a model that could not be read, or the Components filter off) is picked by its visible
+//! copper pad lands on the displayed frame (respecting pad visibility filters, visible copper
+//! layers, per-layer padstack overrides and drill/slot openings). The board hides what is behind
+//! it: a hit beyond the point where the ray enters the substrate's box is discarded. The box
+//! ignores outline cut-outs, so a part seen through a cut-out is not picked.
 use super::components::Bodies;
-use pcbcraft_engine::board::view::BoardView;
+use pcbcraft_chrome::render_workspace::Visibility;
+use pcbcraft_engine::{
+    board::{
+        definition::CopperBinding,
+        slot::ResolvedPlatedSlot,
+        view::{BoardView, CopperLayers, PadLand},
+    },
+    schematic::Point,
+};
 use solidcore_record::Vec3;
 use solidcraft_viewport::vec::{Bounds, Vec3Ops};
 use std::collections::BTreeSet;
@@ -80,21 +89,70 @@ pub(super) fn ray_triangle(origin: Vec3, direction: Vec3, [a, b, c]: [Vec3; 3]) 
 }
 
 /// One pad land of a footprint on one board face, in the scene frame.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct PadFace {
     pub(super) footprint: u64,
     pub(super) corners: [Vec3; 4],
+    shape: PadFaceShape,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum PadFaceShape {
+    /// Planar quad defined directly by `corners` (used by geometry unit tests).
+    #[cfg(test)]
+    Quad,
+    /// Resolved copper land with board-to-scene centring and any through-hole opening excluded.
+    Land { center: Vec3, land: PadLand, drill_center: Point, drill_nm: Option<i64>, plated_slot: Option<ResolvedPlatedSlot> },
+}
+
+/// Whether `point` lies strictly inside a plated through-slot opening.
+fn in_slot(slot: ResolvedPlatedSlot, point: Point) -> bool {
+    let [a, b] = slot.cap_centres();
+    let (ax, ay) = (a.x_nm as f64, a.y_nm as f64);
+    let (bx, by) = (b.x_nm as f64, b.y_nm as f64);
+    let (px, py) = (point.x_nm as f64, point.y_nm as f64);
+    let (abx, aby) = (bx - ax, by - ay);
+    let len2 = abx * abx + aby * aby;
+    let t = if len2 > 0.0 { ((px - ax) * abx + (py - ay) * aby) / len2 }.clamp(0.0, 1.0);
+    let (dx, dy) = (px - (ax + abx * t), py - (ay + aby * t));
+    let radius = slot.width_nm() as f64 * 0.5;
+    dx * dx + dy * dy < radius * radius
 }
 
 impl PadFace {
-    /// Where the ray meets the land. The four corners may come in any order: the land is their
-    /// convex hull, which the four triangles through three of the corners cover.
+    /// Where the ray meets the land's copper on its face. First tests the bounding quad
+    /// `corners` (which may come in any order: the four triangles through three of the corners
+    /// cover their convex hull), then verifies the hit lies on the resolved land contour and
+    /// outside any round drill or plated slot opening.
     fn hit(&self, origin: Vec3, direction: Vec3) -> Option<f64> {
         let [a, b, c, d] = self.corners;
-        [[a, b, c], [a, b, d], [a, c, d], [b, c, d]]
+        let distance = [[a, b, c], [a, b, d], [a, c, d], [b, c, d]]
             .into_iter()
             .filter_map(|triangle| ray_triangle(origin, direction, triangle))
-            .min_by(f64::total_cmp)
+            .min_by(f64::total_cmp)?;
+        match &self.shape {
+            #[cfg(test)]
+            PadFaceShape::Quad => Some(distance),
+            PadFaceShape::Land { center, land, drill_center, drill_nm, plated_slot } => {
+                let hit = origin + direction * distance;
+                let point = Point { x_nm: ((hit.x + center.x) * 1e6).round() as i64, y_nm: (-(hit.y + center.y) * 1e6).round() as i64 };
+                if !land.contains_point(point) {
+                    return None;
+                }
+                if let Some(diameter_nm) = drill_nm {
+                    let dx = (point.x_nm - drill_center.x_nm) as f64;
+                    let dy = (point.y_nm - drill_center.y_nm) as f64;
+                    let radius = *diameter_nm as f64 * 0.5;
+                    if dx * dx + dy * dy < radius * radius {
+                        return None;
+                    }
+                }
+                if plated_slot.is_some_and(|slot| in_slot(slot, point)) {
+                    return None;
+                }
+                Some(distance)
+            }
+        }
     }
 }
 
@@ -103,36 +161,66 @@ std::thread_local! {
     pub(super) static PAD_FACE_FOOTPRINTS_RESOLVED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// The pad lands of the canonical footprints in `ids`, on the faces they sit on. `stock` is the
-/// substrate's box in board/1 millimetres before centring, as the view builds it: its top is
-/// the front face and its bottom the back face. Only `ids` are resolved from `board`; an empty
-/// set does no geometry work. A land without copper corners uses its authored size around its
-/// centre; a legacy centre-only marker has no land.
-pub(super) fn pad_faces(board: BoardView<'_>, stock: &Bounds, ids: &BTreeSet<String>) -> Vec<PadFace> {
-    if stock.is_empty() || ids.is_empty() {
+/// The visible copper pad lands of the canonical footprints in `ids`, resolved per copper layer
+/// with the same visibility filters, copper-layer bitmask and padstack overrides as the 3D
+/// copper renderer. `stock` is the substrate's box in board/1 millimetres before centring: its
+/// top is the front face and its bottom the back face. Only `ids` are resolved from `board`; an
+/// empty set or hidden pad filters do no geometry work.
+pub(super) fn pad_faces(board: BoardView<'_>, stock: &Bounds, visible_layers: u128, visibility: Visibility, ids: &BTreeSet<String>) -> Vec<PadFace> {
+    if stock.is_empty() || ids.is_empty() || (!visibility.smd && !visibility.through_hole) {
+        return Vec::new();
+    }
+    let stack = super::copper::layers(board);
+    let thickness_nm = ((stock.max.z - stock.min.z) / super::copper::MM_PER_NM).round() as i64;
+    let visible = super::copper::visible_faces(&stack, thickness_nm, 0.0, visible_layers);
+    if !stack.is_empty() && visible.is_empty() {
         return Vec::new();
     }
     let center = stock.center();
     let (front, back) = (stock.max.z - center.z, stock.min.z - center.z);
     let mut faces = Vec::new();
+    let push_face = |faces: &mut Vec<PadFace>,
+                     footprint: u64,
+                     z: f64,
+                     land: PadLand,
+                     drill_center: Point,
+                     drill_nm: Option<i64>,
+                     plated_slot: Option<ResolvedPlatedSlot>| {
+        let corners = land.bounds_points().map(|p| Vec3::new(p.x_nm as f64 * 1e-6 - center.x, -(p.y_nm as f64) * 1e-6 - center.y, z));
+        faces.push(PadFace { footprint, corners, shape: PadFaceShape::Land { center, land, drill_center, drill_nm, plated_slot } });
+    };
     for footprint in board.footprints_for_ids(ids) {
         #[cfg(test)]
         PAD_FACE_FOOTPRINTS_RESOLVED.with(|count| count.set(count.get() + 1));
         let Some(number) = footprint_number(&footprint.id) else { continue };
         for pad in &footprint.pads {
-            let points = match pad.copper {
-                Some(corners) => corners.map(|point| (point.x_nm, point.y_nm)),
-                None if pad.size_nm.0 > 0 && pad.size_nm.1 > 0 => {
-                    let (x, y, w, h) = (pad.center.x_nm, pad.center.y_nm, pad.size_nm.0 / 2, pad.size_nm.1 / 2);
-                    [(x - w, y - h), (x + w, y - h), (x + w, y + h), (x - w, y + h)]
+            let shown = if pad.through_hole { visibility.through_hole } else { visibility.smd };
+            if !shown {
+                continue;
+            }
+            match &pad.copper_layers {
+                Some(CopperLayers::Resolved { layers, .. }) => {
+                    for &layer_id in layers {
+                        let Some(&face) = visible.get(&layer_id) else { continue };
+                        let Some(land) = pad.copper_land_on(layer_id) else { continue };
+                        let z = stock.max.z + face.z - center.z;
+                        push_face(&mut faces, number, z, land, pad.center, pad.drill_nm, pad.plated_slot);
+                    }
                 }
-                None => continue,
-            };
-            let through = pad.through_hole || pad.drill_nm.is_some();
-            let sides = [(!footprint.bottom || through).then_some(front), (footprint.bottom || through).then_some(back)];
-            for z in sides.into_iter().flatten() {
-                let corners = points.map(|(x, y)| Vec3::new(x as f64 * 1e-6 - center.x, -(y as f64) * 1e-6 - center.y, z));
-                faces.push(PadFace { footprint: number, corners });
+                Some(CopperLayers::Unconfigured { binding }) if stack.is_empty() => {
+                    let Some(land) = pad.default_copper_land() else { continue };
+                    match binding {
+                        CopperBinding::AllCopper => {
+                            push_face(&mut faces, number, front, land.clone(), pad.center, pad.drill_nm, pad.plated_slot);
+                            push_face(&mut faces, number, back, land, pad.center, pad.drill_nm, pad.plated_slot);
+                        }
+                        CopperBinding::ComponentSide => {
+                            let z = if footprint.bottom { back } else { front };
+                            push_face(&mut faces, number, z, land, pad.center, pad.drill_nm, pad.plated_slot);
+                        }
+                    }
+                }
+                _ => continue,
             }
         }
     }
@@ -253,15 +341,16 @@ mod tests {
         let square = |footprint, z| PadFace {
             footprint,
             corners: [Vec3::new(-1., -1., z), Vec3::new(1., 1., z), Vec3::new(1., -1., z), Vec3::new(-1., 1., z)],
+            shape: PadFaceShape::Quad,
         };
         let board = Bounds { min: Vec3::new(-5., -5., -0.8), max: Vec3::new(5., 5., 0.8) };
         let (top, bottom) = (square(1, 0.8), square(2, -0.8));
         let from_above = (Vec3::new(0.5, -0.5, 50.), -Vec3::Z);
         let from_below = (Vec3::new(0.5, -0.5, -50.), Vec3::Z);
-        assert_eq!(pick(from_above.0, from_above.1, None, &[top, bottom], Some(&board)), Some(1));
-        assert_eq!(pick(from_below.0, from_below.1, None, &[top, bottom], Some(&board)), Some(2));
-        assert_eq!(pick(from_above.0, from_above.1, None, &[bottom], Some(&board)), None, "the board hides the back face");
-        assert_eq!(pick(from_above.0, from_above.1, None, &[bottom], None), Some(2), "a hidden substrate hides nothing");
+        assert_eq!(pick(from_above.0, from_above.1, None, &[top.clone(), bottom.clone()], Some(&board)), Some(1));
+        assert_eq!(pick(from_below.0, from_below.1, None, &[top.clone(), bottom.clone()], Some(&board)), Some(2));
+        assert_eq!(pick(from_above.0, from_above.1, None, &[bottom.clone()], Some(&board)), None, "the board hides the back face");
+        assert_eq!(pick(from_above.0, from_above.1, None, &[bottom.clone()], None), Some(2), "a hidden substrate hides nothing");
         assert_eq!(pick(Vec3::new(3., 3., 50.), -Vec3::Z, None, &[top, bottom], Some(&board)), None);
     }
 
