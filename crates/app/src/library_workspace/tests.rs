@@ -1311,14 +1311,25 @@ fn add_connection_connects_git_library_for_workspace_and_parts_catalog() {
     assert!(h.state().library_sources.registered.is_empty());
     assert!(h.state().session.libraries().search("Git fixture resistor", Some(Kind::Part)).is_empty());
 
-    // Connecting again and clicking Save registers the source in Library workspace and Parts Catalog.
+    // Connecting again and clicking Save verifies the cache on a background worker and registers
+    // the source in Library workspace and Parts Catalog.
     click(&mut h, "Add connection +");
     click(&mut h, "Git");
     set_field(&mut h, "Repository URL or absolute path (no credentials)", &origin_text);
     set_field(&mut h, "Branch (refs/heads/…) or tag (refs/tags/…)", "refs/heads/stable");
     set_field(&mut h, "Library subfolder (optional)", "native");
     test_and_wait(&mut h);
-    click(&mut h, "Save");
+    h.get_by_label("Save").click();
+    let start = std::time::Instant::now();
+    loop {
+        h.step();
+        if !h.state().library_sources.busy() && matches!(h.state().dialog, Dialog::None) {
+            break;
+        }
+        assert!(start.elapsed() < std::time::Duration::from_secs(10), "timed out waiting for Git save");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    h.run();
     assert!(matches!(h.state().dialog, Dialog::None));
     assert_eq!(h.state().library_sources.registered.len(), 1);
 

@@ -778,12 +778,13 @@ pub fn add_choices(ui: &mut Ui) -> (bool, bool) {
 }
 
 /// Available provider choices for **Add connection +**, with no disabled placeholder rows.
-pub fn connection_choices(ui: &mut Ui, providers: &[&str]) -> Option<usize> {
+/// Each entry supplies `(label, handle)` so the menu row publishes a stable live MCP target.
+pub fn connection_choices(ui: &mut Ui, providers: &[(&str, &str)]) -> Option<usize> {
     ui.set_min_width(Tokens::get().control_height * 8.0);
     ui.spacing_mut().item_spacing.y = 0.0;
     let mut chosen = None;
-    for (index, &label) in providers.iter().enumerate() {
-        if crate::MenuItem::new(label).show(ui) {
+    for (index, &(label, handle)) in providers.iter().enumerate() {
+        if crate::MenuItem::new(label).named(handle).show(ui) {
             chosen = Some(index);
         }
     }

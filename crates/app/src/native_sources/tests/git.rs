@@ -802,33 +802,88 @@ fn staged_git_preview_survives_prune_and_verifies_cache_before_save() {
     assert!(app.library_sources.git.staged_preview.is_none(), "orphaned preview must not stay pinned");
     assert!(cache_file.is_file());
 
-    // 4. Save refuses when the staged cache file has local edits or is missing on disk,
-    //    leaving existing registrations, catalog generation and the edited file unchanged.
+    // 4. An orphaned background Save (with no open AddConnection preview dialog) leaves
+    //    registrations, catalog generation and staged_preview untouched.
     let before_generation = app.session.libraries().generation();
     let Staged::Git(staged) = &preview.staged;
+    app.start_git_save(&ctx, staged).unwrap();
+    let start = std::time::Instant::now();
+    while app.library_sources.busy() {
+        assert!(start.elapsed().as_secs() < 10, "timed out waiting for orphaned Git save");
+        app.poll_library_sources(&ctx);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    app.poll_library_sources(&ctx);
+    assert!(app.library_sources.registered.is_empty());
+    assert_eq!(app.session.libraries().generation(), before_generation);
+    assert!(app.library_sources.git.staged_preview.is_none());
+
+    // 5. Background Save refuses when the staged cache file has local edits or is missing on disk,
+    //    and cancellation preserves existing registrations, catalog generation and the edited file.
     let saved_bytes = fs::read(&cache_file).unwrap();
+    let run_background_save = |app: &mut PcbApp, cancel_immediately: bool| {
+        if let Dialog::AddConnection(flow) = &mut app.dialog {
+            flow.begin_save_for_test();
+        }
+        app.start_git_save(&ctx, staged).unwrap();
+        assert!(app.library_sources.busy(), "Save verification must run on a background worker");
+        if cancel_immediately {
+            app.library_sources.cancel_git().unwrap();
+        }
+        let start = std::time::Instant::now();
+        while app.library_sources.busy() {
+            assert!(start.elapsed().as_secs() < 10, "timed out waiting for background Git save");
+            app.poll_library_sources(&ctx);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        app.poll_library_sources(&ctx);
+    };
+
+    // Re-stage a live preview dialog so poll_library_sources delivers background Save outcomes to it.
+    app.dialog = Dialog::AddConnection(Box::new(Flow::for_provider(Provider::Git)));
+    let generation = app.session.libraries().generation();
+    let source_id = app.library_sources.next_source(&app.session);
+    app.library_sources.start_git_preview(&ctx, generation, source_id, snapshot.selection.clone()).unwrap();
+    let start = std::time::Instant::now();
+    while app.library_sources.busy() {
+        assert!(start.elapsed().as_secs() < 10, "timed out waiting for preview before save checks");
+        app.poll_library_sources(&ctx);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(matches!(&app.dialog, Dialog::AddConnection(flow) if flow.has_staged_preview()));
 
     fs::write(&cache_file, "local edit").unwrap();
-    let edited_err = app.save_git_connection(&ctx, staged).unwrap_err();
+    run_background_save(&mut app, false);
+    let Dialog::AddConnection(flow) = &app.dialog else { panic!("dialog must stay open on edited cache error") };
+    let edited_err = flow.save_error().expect("expected edited cache save error");
     assert!(edited_err.contains("local edits"), "unexpected edit error: {edited_err}");
     assert!(app.library_sources.registered.is_empty());
     assert_eq!(app.session.libraries().generation(), before_generation);
     assert_eq!(fs::read_to_string(&cache_file).unwrap(), "local edit");
 
     fs::remove_file(&cache_file).unwrap();
-    let missing_err = app.save_git_connection(&ctx, staged).unwrap_err();
+    run_background_save(&mut app, false);
+    let Dialog::AddConnection(flow) = &app.dialog else { panic!("dialog must stay open on missing cache error") };
+    let missing_err = flow.save_error().expect("expected missing cache save error");
     assert!(missing_err.contains("unavailable"), "unexpected missing error: {missing_err}");
     assert!(app.library_sources.registered.is_empty());
     assert_eq!(app.session.libraries().generation(), before_generation);
 
-    // 5. Restoring the intact cache file lets Save succeed, clears staged_preview (now protected
-    //    via registered), survives subsequent pruning and reopens offline.
+    // Cancelling an in-flight background Save leaves registrations and catalog unchanged.
     fs::write(&cache_file, &saved_bytes).unwrap();
-    app.library_sources.git.staged_preview = Some(snapshot);
-    let saved_id = app.save_git_connection(&ctx, staged).unwrap();
+    run_background_save(&mut app, true);
+    let Dialog::AddConnection(flow) = &app.dialog else { panic!("dialog must stay open on cancelled save") };
+    assert!(flow.save_error().is_some_and(|e| e.contains("cancelled")));
+    assert!(app.library_sources.registered.is_empty());
+    assert_eq!(app.session.libraries().generation(), before_generation);
+    assert!(app.library_sources.git.staged_preview.is_some());
+
+    // 6. With the intact cache file restored, background Save succeeds, closes the dialog, clears
+    //    staged_preview (now protected via registered), survives pruning and reopens offline.
+    run_background_save(&mut app, false);
+    assert!(matches!(app.dialog, Dialog::None));
     assert!(app.library_sources.git.staged_preview.is_none());
     assert_eq!(app.library_sources.registered.len(), 1);
-    assert_eq!(app.library_sources.registered[0].source, saved_id);
     let saved_snapshot = snapshot_details(&app.library_sources.registered[0].path).unwrap();
     lease.prune(&app.library_sources.cleanup_roots(None).unwrap(), &cancel);
     assert_eq!(saved_snapshot.reopen(&cache).unwrap().items().len(), 4);
