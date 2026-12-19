@@ -689,6 +689,9 @@ fn bom_export_requires_an_explicit_recipe_after_recipe_deletion() {
         table.placement_preview_csv.clone()
     };
     let recipe = |h: &Harness<'_, PcbApp>| h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Recipe").value();
+    // Live MCP exports are refused while the dialog is open, so take the no-recipe ones first.
+    let generic = command(&mut h, EXPORT_ASSEMBLY, json!({"dry_run":true})).unwrap();
+    let base = mcp_archive(&mut h);
     click_tab(&mut h, "Analyze");
     live_click(&mut h, "toolbar:Reports:BOM");
     live_click(&mut h, "dialog:bom:recipe");
@@ -711,9 +714,6 @@ fn bom_export_requires_an_explicit_recipe_after_recipe_deletion() {
     live_click(&mut h, "dialog:bom:close");
     live_click(&mut h, "toolbar:Reports:BOM");
     assert_eq!(recipe(&h).as_deref(), Some("Missing recipe"), "reopening keeps the missing choice");
-
-    let generic = command(&mut h, EXPORT_ASSEMBLY, json!({"dry_run":true})).unwrap();
-    let base = mcp_archive(&mut h);
     live_click(&mut h, "dialog:bom:recipe");
     live_click(&mut h, "dialog:bom:recipe:");
     assert_eq!(recipe(&h).as_deref(), Some("None (default / custom)"));
