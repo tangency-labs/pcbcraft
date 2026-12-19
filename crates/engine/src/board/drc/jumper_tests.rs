@@ -647,7 +647,7 @@ fn jumper_cursor_resumes_equal_anchor_order_and_marks_stale_on_shift() {
         let mut project = s.project().unwrap().clone();
         let board = Arc::make_mut(&mut project.board);
         let template = board.footprints()[0].clone();
-        for (id, bottom, reference) in [(3_u64, false, "J3"), (10_u64, true, "J10")] {
+        for (id, bottom, reference) in [(20_u64, false, "J20"), (100_u64, true, "J100")] {
             let mut standalone = template.clone();
             standalone.id = id;
             standalone.component = 0;
@@ -662,10 +662,10 @@ fn jumper_cursor_resumes_equal_anchor_order_and_marks_stale_on_shift() {
         let rows = vec![
             Row::Net { id: 1, name: "LOCAL_A".into() },
             Row::Net { id: 2, name: "LOCAL_B".into() },
-            Row::Pad { footprint: 3, pad: "1".into(), net: 1 },
-            Row::Pad { footprint: 3, pad: "2".into(), net: 2 },
-            Row::Pad { footprint: 10, pad: "1".into(), net: 1 },
-            Row::Pad { footprint: 10, pad: "2".into(), net: 2 },
+            Row::Pad { footprint: 20, pad: "1".into(), net: 1 },
+            Row::Pad { footprint: 20, pad: "2".into(), net: 2 },
+            Row::Pad { footprint: 100, pad: "1".into(), net: 1 },
+            Row::Pad { footprint: 100, pad: "2".into(), net: 2 },
         ];
         board.local_nets = Arc::new(LocalNets::from_rows(rows, board).unwrap());
         s.open_snapshot(Arc::new(project));
@@ -678,10 +678,10 @@ fn jumper_cursor_resumes_equal_anchor_order_and_marks_stale_on_shift() {
     let first_jumper_idx = violations.iter().position(|v| v["kind"] == "jumper_nets").unwrap();
     let pair = &violations[first_jumper_idx..];
     assert_eq!(pair.len(), 2, "{full}");
-    // Equal anchor `(10mm, 10mm)`: footprint-10 (discovered second) sorts before footprint-3.
+    // Equal anchor `(10mm, 10mm)`: footprint-100 (discovered second) sorts before footprint-20.
     assert_eq!(pair[0]["at"], pair[1]["at"]);
-    assert_eq!(pair[0]["items"], json!(["footprint-10:1", "footprint-10:2"]));
-    assert_eq!(pair[1]["items"], json!(["footprint-3:1", "footprint-3:2"]));
+    assert_eq!(pair[0]["items"], json!(["footprint-100:1", "footprint-100:2"]));
+    assert_eq!(pair[1]["items"], json!(["footprint-20:1", "footprint-20:2"]));
 
     let first = base.execute(CHECK_DESIGN, &json!({"offset": first_jumper_idx, "limit": 1})).unwrap()["design_check"].clone();
     assert_eq!(first["violations"], json!([pair[0]]));
