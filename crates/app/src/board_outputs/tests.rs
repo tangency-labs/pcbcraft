@@ -356,7 +356,9 @@ fn package_publish_busy_slot_refuses_second_publish_and_reports_outcomes() {
             "Finish the current fabrication export first."
         );
         assert_eq!(
-            exports.start_package_replace(&ctx, view, opening, folder.clone(), run.clone(), None).unwrap_err(),
+            exports
+                .start_package_replace(&ctx, view, opening, folder.clone(), package::PackageGeneration::dummy_for_test(), run.clone(), None)
+                .unwrap_err(),
             "Finish the current fabrication export first."
         );
         assert_eq!(
@@ -386,6 +388,69 @@ fn package_destinations_exclude_the_working_folder_and_aliases() {
     }
     check_package_destination(&parent.path().join("working-sibling"), Some(&root)).unwrap();
     check_package_destination(&sheets.join("pkg"), None).unwrap();
+}
+
+/// The folder picker avoids defaulting to the project's parent when `<parent>/<stem>`
+/// would target the open project directory itself, while keeping other sibling stems convenient.
+#[test]
+fn package_picker_initial_directory_avoids_targeting_project_root() {
+    let parent = tempfile::tempdir().unwrap();
+    let root = parent.path().join("controller");
+    fs::create_dir(&root).unwrap();
+    assert_eq!(package_picker_initial_directory(None, "controller"), None);
+    assert_eq!(package_picker_initial_directory(Some(&root), "controller"), None);
+    assert_eq!(package_picker_initial_directory(Some(&root), "controller-fab"), Some(parent.path().to_owned()));
+}
+
+/// Updating the coordinated working folder after export setup prevents publication from
+/// landing inside the newly adopted project directory.
+#[cfg(target_os = "linux")]
+#[test]
+fn coordinated_working_folder_blocks_publish_into_newly_adopted_project() {
+    use std::os::unix::fs::PermissionsExt;
+    let parent = tempfile::Builder::new().permissions(fs::Permissions::from_mode(0o700)).tempdir().unwrap();
+    fs::set_permissions(parent.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let adopted_root = parent.path().join("adopted-project");
+    let sheets = adopted_root.join("sheets");
+    fs::create_dir_all(&sheets).unwrap();
+    fs::set_permissions(&adopted_root, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&sheets, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let mut session = Session::default();
+    session.apply("project.new", &serde_json::json!({"name":"Outputs","create_board":true})).unwrap();
+    session.apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &serde_json::json!({"copper_layers":2,"expected_revision":session.revision()})).unwrap();
+    let target = session.project().unwrap().board_target().unwrap();
+    let layers = session.project().unwrap().board_view(target).unwrap().layers();
+    let top = layers.iter().find(|layer| layer.purpose == pcbcraft_engine::board::setup::LayerPurpose::Copper).unwrap().id;
+    let recipe = uuid::Uuid::from_u128(0x43);
+    session
+        .apply(
+            pcbcraft_engine::SET_OUTPUT_RECIPE,
+            &serde_json::json!({
+                "recipe": recipe,
+                "expected_revision": session.revision(),
+                "content": {
+                    "name": "Fabrication",
+                    "board": target.board,
+                    "units": "mm",
+                    "file_stem": "pkg",
+                    "gerber_layers": [top],
+                    "drill": false
+                }
+            }),
+        )
+        .unwrap();
+    let run = session.export_fabrication_recipe(&serde_json::json!({"board": target.board, "recipe": recipe})).unwrap();
+
+    // Initially untitled (no working folder), then a folder save adopts `adopted_root`.
+    let working_folder = std::sync::RwLock::new(None);
+    *working_folder.write().unwrap() = Some(adopted_root.clone());
+    let view = crate::editor_view::ViewId(1);
+    let opening = session.history_root_revision();
+    let err = publish_package_at(view, opening, sheets.join("pkg"), run, package::PackageMode::Create, None, &working_folder).unwrap_err();
+    assert!(err.contains("outside the open project"), "{err}");
+    assert!(!sheets.join("pkg").exists());
+    assert_eq!(fs::read_dir(&sheets).unwrap().count(), 0);
 }
 
 /// Output Setup's folder-publish availability disables with the platform stub reason on non-Linux

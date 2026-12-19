@@ -115,7 +115,7 @@ fn isolated_writer() {
     let (_, new) = runs();
     assert!(boundary <= new.files().len() + 1);
     let stage = Stage::begin(&root, &root.join("fab")).unwrap();
-    populate(&stage.package(), &new, 0o600, |written, _| {
+    populate(stage.slot_fd(), &stage.package_display_path(), &new, 0o600, |written, _| {
         if written == boundary {
             // This hook runs after the staged write. Stay inside it, holding the staging
             // lock, until the parent kills this child, disconnects, or the socket times out.

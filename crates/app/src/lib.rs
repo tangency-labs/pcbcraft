@@ -1303,6 +1303,11 @@ impl PcbApp {
 
     /// Start a save or download for the current snapshot and report setup failures.
     fn save_project_file(&mut self, encoding: Option<SaveFormat>, ctx: &egui::Context) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.fabrication_exports.package_busy() {
+            self.message = Some("Finish the current fabrication export first.".into());
+            return;
+        }
         self.message = self.files.save(&self.session, encoding, ctx).err();
         self.file_notice = None;
     }
@@ -1718,6 +1723,10 @@ impl PcbApp {
     /// Save/download availability belongs to the whole open project, even if the active view's
     /// sheet was deleted. A pending file operation still prevents starting another save.
     fn can_save_project(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.fabrication_exports.package_busy() {
+            return false;
+        }
         !self.files.busy() && self.session.project().is_some()
     }
 
@@ -4308,6 +4317,7 @@ impl PcbApp {
     /// An edit that leaves a named net unlabelled shows its `net_names_lost` status warning.
     #[cfg(not(target_arch = "wasm32"))]
     fn run_live_request(&mut self, ctx: &egui::Context, mut request: live_control::Request) {
+        self.discard_stale_package_replacement();
         if self.defer_design_check(ctx, request.body()) {
             self.start_remote_check(ctx, request, false);
             return;
@@ -4331,6 +4341,7 @@ impl PcbApp {
         }
         if self.session.revision() != revision {
             self.views.sync(&self.session);
+            self.discard_stale_package_replacement();
             let title = request.body()["params"]["command"].as_str().and_then(command).map_or("Edit", |command| command.title);
             self.message = None;
             self.file_notice = Some(format!("{title} through MCP"));
@@ -4355,6 +4366,18 @@ impl PcbApp {
         // The desktop command line's open starts once, before this frame's poll can report it.
         #[cfg(not(target_arch = "wasm32"))]
         self.begin_startup_open(ctx);
+        #[cfg(not(target_arch = "wasm32"))]
+        let update = if let Some(mut working_folder) = self.fabrication_exports.working_folder_guard() {
+            let update = self.files.poll(&mut self.session, ctx);
+            *working_folder = self.files.archive_source(&self.session).map(std::path::Path::to_owned);
+            update
+        } else {
+            // Defer adopting a completed save/open while a package folder worker is inside its
+            // stage-through-commit boundary so the two never cross each other without blocking UI.
+            ctx.request_repaint_after(std::time::Duration::from_millis(8));
+            None
+        };
+        #[cfg(target_arch = "wasm32")]
         let update = self.files.poll(&mut self.session, ctx);
         // Validate automatic ZIP reads against the project adopted this tick, even when
         // both workers finish before the same frame and the review pane survives the switch.
@@ -4439,6 +4462,7 @@ impl PcbApp {
     #[cfg(not(target_arch = "wasm32"))]
     fn native_project_tick(&mut self, ctx: &egui::Context, now: std::time::Duration) {
         self.project_file_tick(ctx);
+        self.discard_stale_package_replacement();
         self.autosave_tick(ctx, now);
         self.poll_remote_check(ctx);
         self.poll_remote_copper(ctx);
@@ -4506,9 +4530,10 @@ impl PcbApp {
             }
             #[cfg(not(target_arch = "wasm32"))]
             Some(board_outputs::Completed {
-                result: Ok(board_outputs::Outcome::PackageExists { view, opening, destination, run, error }), ..
+                result: Ok(board_outputs::Outcome::PackageExists { view, opening, destination, generation, run, error }),
+                ..
             }) => {
-                self.pending_package = Some(Box::new(output_setup::ReplacePackage::new(view, opening, destination, *run, error)));
+                self.pending_package = Some(Box::new(output_setup::ReplacePackage::new(view, opening, destination, generation, *run, error)));
             }
             #[cfg(any(test, target_arch = "wasm32"))]
             Some(board_outputs::Completed { kind, result: Ok(board_outputs::Outcome::DownloadRequested) }) => {

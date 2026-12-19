@@ -763,11 +763,13 @@ fn output_setup_publishes_and_replaces_fabrication_package_folder() {
     click(&mut h, "Publish as folder…");
     let app = h.state_mut();
     let (_, run, _) = app.fabrication_exports.captured_package.take().unwrap();
+    let current_gen = crate::board_outputs::package::inspect_package_generation(&destination).unwrap();
     app.dialog = Dialog::About;
     let collision = crate::board_outputs::Outcome::PackageExists {
         view: app.views.active.id(),
         opening: app.session.history_root_revision(),
         destination: destination.clone(),
+        generation: current_gen,
         run: Box::new(run),
         error: "Package already exists".into(),
     };
@@ -783,6 +785,90 @@ fn output_setup_publishes_and_replaces_fabrication_package_folder() {
     wait_idle(&mut h);
     assert!(matches!(h.state().dialog, Dialog::None));
     assert_eq!(h.state().file_notice.as_deref(), Some("Saved fabrication package folder"));
+
+    // Cancelling Replace clears the copied Create error from the status bar without clearing an
+    // unrelated newer status message.
+    for keep_unrelated in [false, true] {
+        click_ribbon(&mut h, "Configure fabrication outputs", "Fabrication", "Output Setup");
+        h.get_by_role_and_label(egui::Role::ComboBox, "Recipe").click();
+        h.run();
+        click(&mut h, "Fabrication");
+        click(&mut h, "Publish as folder…");
+        let app = h.state_mut();
+        let (_, run, _) = app.fabrication_exports.captured_package.take().unwrap();
+        let collision = crate::board_outputs::Outcome::PackageExists {
+            view: app.views.active.id(),
+            opening: app.session.history_root_revision(),
+            destination: destination.clone(),
+            generation: crate::board_outputs::package::PackageGeneration::dummy_for_test(),
+            run: Box::new(run),
+            error: "Package already exists".into(),
+        };
+        app.fabrication_exports.complete_captured(Ok(collision)).unwrap();
+        h.run();
+        assert!(matches!(h.state().dialog, Dialog::ReplacePackage(_)));
+        assert_eq!(h.state().message.as_deref(), Some("Package already exists"));
+        if keep_unrelated {
+            h.state_mut().message = Some("Newer unrelated error".into());
+        }
+        click(&mut h, "Cancel");
+        assert!(matches!(h.state().dialog, Dialog::None));
+        if keep_unrelated {
+            assert_eq!(h.state().message.as_deref(), Some("Newer unrelated error"));
+            h.state_mut().message = None;
+        } else {
+            assert_eq!(h.state().message, None);
+        }
+    }
+
+    // A saved recipe with a non-canonical but API-valid stem (`rev--b`) stays enabled for folder
+    // publish without forcing a save, and dispatches under that exact stored stem.
+    let board_id = h.state().session.project().unwrap().board_target().unwrap().board;
+    let preserved_id = uuid::Uuid::from_u128(0xbeef);
+    let rev = h.state().session.revision();
+    let copper_layer = h
+        .state()
+        .session
+        .project()
+        .and_then(|p| p.board_view(p.board_target()?))
+        .unwrap()
+        .layers()
+        .iter()
+        .find(|layer| layer.purpose == pcbcraft_engine::board::setup::LayerPurpose::Copper)
+        .unwrap()
+        .id;
+    h.state_mut()
+        .session
+        .apply(
+            pcbcraft_engine::SET_OUTPUT_RECIPE,
+            &json!({
+                "recipe": preserved_id,
+                "expected_revision": rev,
+                "content": {
+                    "name": "Double Dash",
+                    "board": board_id,
+                    "units": "mm",
+                    "file_stem": "rev--b",
+                    "gerber_layers": [copper_layer],
+                    "drill": true
+                }
+            }),
+        )
+        .unwrap();
+    h.run();
+    click_ribbon(&mut h, "Configure fabrication outputs", "Fabrication", "Output Setup");
+    h.get_by_role_and_label(egui::Role::ComboBox, "Recipe").click();
+    h.run();
+    click(&mut h, "Double Dash");
+    assert!(
+        !h.get_by_label("Publish as folder…").accesskit_node().is_disabled(),
+        "saved recipe with stored stem `rev--b` must remain publishable without saving"
+    );
+    click(&mut h, "Publish as folder…");
+    let (dispatched_stem, _, _) = h.state_mut().fabrication_exports.captured_package.take().unwrap();
+    assert_eq!(dispatched_stem, "rev--b");
+    h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Cancelled)).unwrap();
+    h.run();
 
     // PublishedWithWarning keeps the saved notice plus the warning; Err shows the error.
     click_ribbon(&mut h, "Configure fabrication outputs", "Fabrication", "Output Setup");
@@ -869,12 +955,20 @@ fn project_new_discards_deferred_and_open_package_replacement_prompts() {
     let destination = std::path::PathBuf::from("stale-replace-package");
     let error = "Package already exists";
 
+    let generation = crate::board_outputs::package::PackageGeneration::dummy_for_test();
+
     // 1. Deferred prompt while another modal is open is discarded once `project.new` runs, and
     //    stays discarded even after closing the modal or undoing `project.new`.
     let (mut h, view, opening, run) = setup_captured();
     h.state_mut().dialog = Dialog::About;
-    let collision =
-        crate::board_outputs::Outcome::PackageExists { view, opening, destination: destination.clone(), run: Box::new(run), error: error.into() };
+    let collision = crate::board_outputs::Outcome::PackageExists {
+        view,
+        opening,
+        destination: destination.clone(),
+        generation: generation.clone(),
+        run: Box::new(run),
+        error: error.into(),
+    };
     h.state_mut().fabrication_exports.complete_captured(Ok(collision)).unwrap();
     h.run();
     assert!(matches!(h.state().dialog, Dialog::About));
@@ -902,8 +996,14 @@ fn project_new_discards_deferred_and_open_package_replacement_prompts() {
     h.state_mut().run("project.new", &json!({"name": "Replacement", "create_board": true}));
     assert_eq!(h.state().session.history_root_revision(), opening);
     assert_eq!(h.state().views.active.id(), view);
-    let collision =
-        crate::board_outputs::Outcome::PackageExists { view, opening, destination: destination.clone(), run: Box::new(run), error: error.into() };
+    let collision = crate::board_outputs::Outcome::PackageExists {
+        view,
+        opening,
+        destination: destination.clone(),
+        generation: generation.clone(),
+        run: Box::new(run),
+        error: error.into(),
+    };
     h.state_mut().fabrication_exports.complete_captured(Ok(collision)).unwrap();
     h.run();
     assert!(matches!(h.state().dialog, Dialog::None));
@@ -913,7 +1013,14 @@ fn project_new_discards_deferred_and_open_package_replacement_prompts() {
     // 3. An already-open `ReplacePackage` modal is dismissed and its stale error cleared when
     //    `project.new` replaces the project directly.
     let (mut h, view, opening, run) = setup_captured();
-    let collision = crate::board_outputs::Outcome::PackageExists { view, opening, destination, run: Box::new(run), error: error.into() };
+    let collision = crate::board_outputs::Outcome::PackageExists {
+        view,
+        opening,
+        destination: destination.clone(),
+        generation: generation.clone(),
+        run: Box::new(run),
+        error: error.into(),
+    };
     h.state_mut().fabrication_exports.complete_captured(Ok(collision)).unwrap();
     h.run();
     assert!(matches!(h.state().dialog, Dialog::ReplacePackage(_)));
@@ -925,6 +1032,61 @@ fn project_new_discards_deferred_and_open_package_replacement_prompts() {
     assert!(matches!(h.state().dialog, Dialog::None), "open ReplacePackage dialog must dismiss on project.new");
     assert_eq!(h.state().message, None, "dismissing stale ReplacePackage must clear its error banner");
     assert!(!h.state().fabrication_exports.busy());
+
+    // 4. Logic-only pass window: after About closes and before the next painted frame, running
+    //    `project.new` and `edit.undo` through `run_live_request` with no frame between them must
+    //    discard the deferred prompt so the next painted frame never revives it.
+    let (mut h, view, opening, run) = setup_captured();
+    h.state_mut().dialog = Dialog::About;
+    let collision = crate::board_outputs::Outcome::PackageExists {
+        view,
+        opening,
+        destination,
+        generation,
+        run: Box::new(run),
+        error: error.into(),
+    };
+    h.state_mut().fabrication_exports.complete_captured(Ok(collision)).unwrap();
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::About));
+    assert!(h.state().pending_package.is_some());
+    // Close About without painting a frame, then dispatch `project.new` and `edit.undo` live.
+    h.state_mut().dialog = Dialog::None;
+    let ctx = h.ctx.clone();
+    let rev = h.state().session.revision();
+    let (new_reply, _drop_new) = h.state_mut().begin_test_live_request(
+        &ctx,
+        json!({
+            "method": "engine.execute",
+            "params": {
+                "command": "project.new",
+                "params": {"name": "Replacement", "create_board": true, "expected_revision": rev},
+                "inspect": false,
+                "version": pcbcraft_engine::COMMAND_API_VERSION
+            }
+        }),
+    );
+    let new_value = new_reply.recv().unwrap();
+    assert!(new_value.get("error").is_none(), "{new_value}");
+    assert!(h.state().pending_package.is_none(), "logic-only project.new must discard deferred replacement prompt");
+    let (undo_reply, _drop_undo) = h.state_mut().begin_test_live_request(
+        &ctx,
+        json!({
+            "method": "engine.execute",
+            "params": {
+                "command": "edit.undo",
+                "params": {},
+                "inspect": false,
+                "version": pcbcraft_engine::COMMAND_API_VERSION
+            }
+        }),
+    );
+    let undo_value = undo_reply.recv().unwrap();
+    assert!(undo_value.get("error").is_none(), "{undo_value}");
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::None), "next painted frame must not revive a prompt discarded before undo");
+    assert!(h.state().pending_package.is_none());
+    assert_eq!(h.state().message, None);
 }
 
 /// On non-Linux native targets, Output Setup keeps "Publish as folder…" visible but disabled

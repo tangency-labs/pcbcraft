@@ -1,141 +1,341 @@
-//! Private, destination-scoped staging with a nonblocking parent lock.
+//! Private, destination-scoped staging with a nonblocking parent lock and descriptor-relative I/O.
 
 use rustix::{
-    fs::{FlockOperation, Mode, OFlags, flock, open},
+    fs::{
+        AtFlags, Dir, FileType, FlockOperation, Mode, OFlags, Stat, chmodat, fchmod, flock, fstat, mkdirat, open, openat, readlinkat, statat,
+        symlinkat, unlinkat,
+    },
+    io::Errno,
     process::geteuid,
 };
 use sha2::{Digest, Sha256};
 use std::{
-    fs::{self, File, Permissions},
+    ffi::{OsStr, OsString},
+    fs::File,
     io,
-    os::unix::{
-        ffi::OsStrExt,
-        fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink},
-    },
+    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
 };
 
 const PREFIX: &str = ".pcbcraft-fabrication-v1-";
+const MAX_ANCESTOR_STEPS: usize = 4096;
 
 /// The marker precedes any staged directory; it stays until directory cleanup succeeds.
-/// All publisher calls hold the same parent lock from marker inspection through cleanup.
+/// All publisher calls hold the same parent lock from marker inspection through cleanup,
+/// and bind every staging, cleanup, commit and sync operation to that opened parent fd.
 pub(super) struct Stage {
-    marker: PathBuf,
-    directory: PathBuf,
-    tag: PathBuf,
     lock: File,
+    slot: Option<File>,
+    marker_name: String,
+    dir_name: String,
+    tag: String,
+    display_parent: PathBuf,
 }
 
 impl Stage {
-    /// Under the parent lock, recover only the marked slot for this exact destination name.
+    /// Under the parent lock, validate the parent directory and optional project-exclusion
+    /// boundary, then recover only the marked slot for this exact destination name.
     /// Never scan for temporary directories or adopt an unmarked, occupied slot.
     pub(super) fn begin(parent: &Path, destination: &Path) -> io::Result<Self> {
+        Self::begin_with_excluded_root(parent, destination, None)
+    }
+
+    /// Open, validate and lock `parent`, check that the opened parent handle and destination
+    /// entry sit outside `excluded_root`, and prepare the private marked staging slot strictly
+    /// through descriptor-relative operations on that parent fd.
+    pub(super) fn begin_with_excluded_root(parent: &Path, destination: &Path, excluded_root: Option<&Path>) -> io::Result<Self> {
         let name = destination.file_name().ok_or_else(|| io::Error::other("A fabrication package needs a destination folder name."))?;
+        validate_leaf_name(name)?;
         let bytes = name.as_bytes();
         if bytes.get(..PREFIX.len()).is_some_and(|prefix| prefix.eq_ignore_ascii_case(PREFIX.as_bytes())) {
             return Err(io::Error::other("The fabrication package name is reserved for staging."));
         }
         // Require a directory at open, before even a malformed path can block on a FIFO.
         let lock = File::from(open(parent, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())?);
-        let parent_meta = lock.metadata()?;
-        if parent_meta.uid() != geteuid().as_raw() || parent_meta.mode() & 0o022 != 0 {
+        let parent_stat = fstat(&lock)?;
+        if parent_stat.st_uid != geteuid().as_raw() || parent_stat.st_mode & 0o022 != 0 {
             return Err(io::Error::other("The fabrication destination parent must be a directory owned by this user and not writable by others."));
         }
         flock(&lock, FlockOperation::NonBlockingLockExclusive)
             .map_err(|error| io::Error::other(format!("Could not lock the fabrication destination parent (busy or unsupported): {error}")))?;
+        if let Some(root) = excluded_root {
+            ensure_outside_project(&lock, name, root)?;
+        }
         let key = format!("{PREFIX}{:x}", Sha256::digest(bytes));
-        let stage = Self {
-            marker: parent.join(format!("{key}.owner")),
-            directory: parent.join(format!("{key}.stage")),
-            tag: PathBuf::from(format!("{key}.pcbcraft-owned")),
-            lock,
-        };
-        match metadata(&stage.marker)? {
-            Some(_) => stage.clean()?,
-            None if metadata(&stage.directory)?.is_some() => return Err(unknown_stage(&stage.directory)),
+        let marker_name = format!("{key}.owner");
+        let dir_name = format!("{key}.stage");
+        let tag = format!("{key}.pcbcraft-owned");
+        let display_parent = parent.to_owned();
+        match stat_at(&lock, &marker_name)? {
+            Some(_) => clean_at(&lock, &marker_name, &dir_name, &tag, &display_parent)?,
+            None if stat_at(&lock, &dir_name)?.is_some() => return Err(unknown_stage(&display_parent.join(&dir_name))),
             None => {}
         }
         // Atomic creation of the marker binds the otherwise unused slot before creating it.
-        symlink(&stage.tag, &stage.marker)?;
-        if let Err(error) = fs::DirBuilder::new().mode(0o700).create(&stage.directory) {
+        symlinkat(&tag, &lock, &marker_name)?;
+        if let Err(error) = mkdirat(&lock, &dir_name, Mode::from_raw_mode(0o700)) {
             // A failed mkdir didn't grant ownership of a directory that might have appeared.
-            return Err(match fs::remove_file(&stage.marker) {
+            let error = io::Error::from(error);
+            return Err(match unlinkat(&lock, &marker_name, AtFlags::empty()) {
                 Ok(()) => error,
                 Err(cleanup) => io::Error::other(format!("{error}; staging marker cleanup failed: {cleanup}")),
             });
         }
-        if let Err(error) = fs::set_permissions(&stage.directory, Permissions::from_mode(0o700)) {
-            // Keep the marked slot for recovery if cleanup cannot complete.
-            return Err(match stage.clean() {
-                Ok(()) => error,
-                Err(cleanup) => io::Error::other(format!("{error}; staging cleanup failed: {cleanup}")),
-            });
-        }
-        Ok(stage)
+        let slot = match open_and_chmod_dir_at(&lock, &dir_name, 0o700) {
+            Ok(slot) => slot,
+            Err(error) => {
+                // Keep the marked slot for recovery if cleanup cannot complete.
+                return Err(match clean_at(&lock, &marker_name, &dir_name, &tag, &display_parent) {
+                    Ok(()) => error,
+                    Err(cleanup) => io::Error::other(format!("{error}; staging cleanup failed: {cleanup}")),
+                });
+            }
+        };
+        Ok(Self { lock, slot: Some(slot), marker_name, dir_name, tag, display_parent })
     }
 
-    /// The directory that becomes visible in the single rename or exchange.
-    pub(super) fn package(&self) -> PathBuf {
-        self.directory.join("package")
+    /// The validated, exclusively locked parent directory handle.
+    pub(super) fn parent_fd(&self) -> &File {
+        &self.lock
+    }
+
+    /// The private marked `.stage` directory handle opened through `parent_fd`.
+    pub(super) fn slot_fd(&self) -> &File {
+        self.slot.as_ref().expect("staging slot remains open until cleanup")
+    }
+
+    /// Re-verify that this bound parent handle and destination leaf remain outside `excluded_root`.
+    pub(super) fn verify_outside_project(&self, dest_name: &OsStr, excluded_root: Option<&Path>) -> io::Result<()> {
+        if let Some(root) = excluded_root {
+            ensure_outside_project(&self.lock, dest_name, root)?;
+        }
+        Ok(())
+    }
+
+    /// Display/inspection path of the staged package directory (never used for production I/O).
+    pub(super) fn package_display_path(&self) -> PathBuf {
+        self.display_parent.join(&self.dir_name).join("package")
     }
 
     /// Reclaim a marked slot only if it still holds the expected private shape. Keep both
     /// marker and unexpected data on refusal. The marker alone is also a valid state.
-    pub(super) fn clean(&self) -> io::Result<()> {
-        let uid = geteuid().as_raw();
-        let marker = fs::symlink_metadata(&self.marker)?;
-        if !marker.is_symlink() || marker.uid() != uid || fs::read_link(&self.marker)? != self.tag {
-            return Err(unknown_stage(&self.marker));
-        }
-        if let Some(dir) = metadata(&self.directory)? {
-            let parent = self.lock.metadata()?;
-            if !dir.is_dir() || dir.uid() != uid || dir.mode() & 0o077 != 0 || dir.dev() != parent.dev() {
-                return Err(unknown_stage(&self.directory));
-            }
-            if remove_inaccessible_setup_directory(&self.directory, &dir)? {
-                return fs::remove_file(&self.marker);
-            }
-            for item in fs::read_dir(&self.directory)? {
-                let item = item?;
-                let package = fs::symlink_metadata(item.path())?;
-                if item.file_name() != "package" || !package.is_dir() || package.uid() != uid || package.dev() != dir.dev() {
-                    return Err(unknown_stage(&item.path()));
-                }
-                if remove_inaccessible_setup_directory(&item.path(), &package)? {
-                    continue;
-                }
-                for member in fs::read_dir(item.path())? {
-                    let member = member?;
-                    let meta = fs::symlink_metadata(member.path())?;
-                    if !meta.is_file() || meta.uid() != uid || meta.dev() != dir.dev() {
-                        return Err(unknown_stage(&member.path()));
-                    }
-                }
-            }
-            fs::remove_dir_all(&self.directory)?;
-        }
-        fs::remove_file(&self.marker)
+    pub(super) fn clean(&mut self) -> io::Result<()> {
+        let _ = self.slot.take();
+        clean_at(&self.lock, &self.marker_name, &self.dir_name, &self.tag, &self.display_parent)
     }
+}
+
+/// Reject traversal or separator syntax in a single directory leaf name.
+pub(super) fn validate_leaf_name(name: &OsStr) -> io::Result<()> {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes == b"." || bytes == b".." || bytes.contains(&b'/') || bytes.contains(&0) {
+        return Err(io::Error::other("A fabrication package needs a single destination folder name."));
+    }
+    Ok(())
+}
+
+/// Open a newly created private subdirectory through `parent_fd` without following symlinks and
+/// install `mode` on that handle. Falls back to `chmodat` after `statat` verification only if a
+/// restrictive umask stripped owner read/execute bits between `mkdirat` and `openat`.
+pub(super) fn open_and_chmod_dir_at(parent_fd: &File, name: &str, mode: u32) -> io::Result<File> {
+    let uid = geteuid().as_raw();
+    let parent_stat = fstat(parent_fd)?;
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let file = match openat(parent_fd, name, flags, Mode::empty()) {
+        Ok(fd) => File::from(fd),
+        Err(Errno::ACCESS) => {
+            let stat = statat(parent_fd, name, AtFlags::SYMLINK_NOFOLLOW)?;
+            if FileType::from_raw_mode(stat.st_mode) != FileType::Directory || stat.st_uid != uid || stat.st_dev != parent_stat.st_dev {
+                return Err(io::Error::other("Expected a private staging directory."));
+            }
+            chmodat(parent_fd, name, Mode::from_raw_mode(mode), AtFlags::empty())?;
+            File::from(openat(parent_fd, name, flags, Mode::empty())?)
+        }
+        Err(error) => return Err(io::Error::from(error)),
+    };
+    let stat = fstat(&file)?;
+    if FileType::from_raw_mode(stat.st_mode) != FileType::Directory || stat.st_uid != uid || stat.st_dev != parent_stat.st_dev {
+        return Err(io::Error::other("Expected a private staging directory."));
+    }
+    fchmod(&file, Mode::from_raw_mode(mode))?;
+    Ok(file)
+}
+
+/// Verify that `parent_fd` and any existing entry at `dest_name` inside `parent_fd` lie outside
+/// `project_root`, using only opened directory descriptors and upward `..` ancestry confirmation.
+pub(super) fn ensure_outside_project(parent_fd: &File, dest_name: &OsStr, project_root: &Path) -> io::Result<()> {
+    validate_leaf_name(dest_name)?;
+    let root_fd = File::from(
+        open(project_root, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())
+            .map_err(|error| io::Error::other(format!("Cannot verify {}: {error}", project_root.display())))?,
+    );
+    let root_stat = fstat(&root_fd)?;
+    let root_id = (root_stat.st_dev, root_stat.st_ino);
+    check_dir_outside_root(parent_fd, root_id)?;
+    let Some(dest_stat) = stat_at_os(parent_fd, dest_name)? else {
+        return Ok(());
+    };
+    if (dest_stat.st_dev, dest_stat.st_ino) == root_id {
+        return Err(outside_project_error());
+    }
+    if matches!(FileType::from_raw_mode(dest_stat.st_mode), FileType::Directory | FileType::Symlink) {
+        match openat(parent_fd, dest_name, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty()) {
+            Ok(dest_fd) => {
+                let dest_dir = File::from(dest_fd);
+                check_dir_outside_root(&dest_dir, root_id)?;
+            }
+            Err(Errno::NOTDIR | Errno::NOENT | Errno::LOOP) => {}
+            Err(error) => return Err(io::Error::from(error)),
+        }
+    }
+    Ok(())
+}
+
+/// Walk upward from `dir_fd` via `openat("..")`, refusing if any ancestor matches `root_id`,
+/// then re-confirm each climbed directory's immediate `..` parent top-down so a concurrent move
+/// into the project during the walk fails closed.
+fn check_dir_outside_root(dir_fd: &File, root_id: (u64, u64)) -> io::Result<()> {
+    let identity = |file: &File| -> io::Result<(u64, u64)> {
+        let stat = fstat(file)?;
+        Ok((stat.st_dev, stat.st_ino))
+    };
+    let mut current = dir_fd.try_clone()?;
+    let mut climbed = Vec::new();
+    for _ in 0..MAX_ANCESTOR_STEPS {
+        let here = identity(&current)?;
+        if here == root_id {
+            return Err(outside_project_error());
+        }
+        let up = File::from(openat(&current, "..", OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())?);
+        let up_id = identity(&up)?;
+        if up_id == here {
+            for (child, expected_parent) in climbed.into_iter().rev() {
+                let confirmed = File::from(openat(&child, "..", OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())?);
+                let confirmed_id = identity(&confirmed)?;
+                if confirmed_id == root_id {
+                    return Err(outside_project_error());
+                }
+                if confirmed_id != expected_parent {
+                    return Err(io::Error::other("Fabrication destination ancestry changed during verification."));
+                }
+            }
+            return Ok(());
+        }
+        climbed.push((current, up_id));
+        current = up;
+    }
+    Err(io::Error::other("Fabrication destination ancestry exceeded depth limit."))
+}
+
+fn outside_project_error() -> io::Error {
+    io::Error::other("Choose a fabrication package folder outside the open project.")
+}
+
+/// Reclaim a marked slot strictly through `parent_fd`. Keep both marker and unexpected data on
+/// refusal. The marker alone is also a valid state.
+fn clean_at(parent_fd: &File, marker_name: &str, dir_name: &str, tag: &str, display_parent: &Path) -> io::Result<()> {
+    let uid = geteuid().as_raw();
+    let marker_path = display_parent.join(marker_name);
+    let marker = statat(parent_fd, marker_name, AtFlags::SYMLINK_NOFOLLOW)?;
+    if FileType::from_raw_mode(marker.st_mode) != FileType::Symlink || marker.st_uid != uid {
+        return Err(unknown_stage(&marker_path));
+    }
+    let link = readlinkat(parent_fd, marker_name, Vec::new())?;
+    if link.as_bytes() != tag.as_bytes() {
+        return Err(unknown_stage(&marker_path));
+    }
+    let dir_path = display_parent.join(dir_name);
+    if let Some(dir) = stat_at(parent_fd, dir_name)? {
+        let parent_stat = fstat(parent_fd)?;
+        if FileType::from_raw_mode(dir.st_mode) != FileType::Directory || dir.st_uid != uid || dir.st_mode & 0o077 != 0 || dir.st_dev != parent_stat.st_dev
+        {
+            return Err(unknown_stage(&dir_path));
+        }
+        if remove_inaccessible_setup_directory_at(parent_fd, dir_name, &dir, &dir_path)? {
+            unlinkat(parent_fd, marker_name, AtFlags::empty())?;
+            return Ok(());
+        }
+        let slot_fd = File::from(openat(parent_fd, dir_name, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())?);
+        let slot_stat = fstat(&slot_fd)?;
+        if slot_stat.st_dev != dir.st_dev || slot_stat.st_ino != dir.st_ino || slot_stat.st_uid != uid || slot_stat.st_mode & 0o077 != 0 {
+            return Err(unknown_stage(&dir_path));
+        }
+        for item_name in read_dir_names(&slot_fd)? {
+            let item_path = dir_path.join(&item_name);
+            if item_name.as_bytes() != b"package" {
+                return Err(unknown_stage(&item_path));
+            }
+            let package = statat(&slot_fd, "package", AtFlags::SYMLINK_NOFOLLOW)?;
+            if FileType::from_raw_mode(package.st_mode) != FileType::Directory || package.st_uid != uid || package.st_dev != dir.st_dev {
+                return Err(unknown_stage(&item_path));
+            }
+            if remove_inaccessible_setup_directory_at(&slot_fd, "package", &package, &item_path)? {
+                continue;
+            }
+            let package_fd =
+                File::from(openat(&slot_fd, "package", OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())?);
+            let package_stat = fstat(&package_fd)?;
+            if package_stat.st_dev != package.st_dev || package_stat.st_ino != package.st_ino || package_stat.st_uid != uid {
+                return Err(unknown_stage(&item_path));
+            }
+            let members = read_dir_names(&package_fd)?;
+            for member_name in &members {
+                let meta = statat(&package_fd, member_name.as_os_str(), AtFlags::SYMLINK_NOFOLLOW)?;
+                if FileType::from_raw_mode(meta.st_mode) != FileType::RegularFile || meta.st_uid != uid || meta.st_dev != dir.st_dev {
+                    return Err(unknown_stage(&item_path.join(member_name)));
+                }
+            }
+            for member_name in &members {
+                unlinkat(&package_fd, member_name.as_os_str(), AtFlags::empty())?;
+            }
+            drop(package_fd);
+            unlinkat(&slot_fd, "package", AtFlags::REMOVEDIR)?;
+        }
+        drop(slot_fd);
+        unlinkat(parent_fd, dir_name, AtFlags::REMOVEDIR)?;
+    }
+    unlinkat(parent_fd, marker_name, AtFlags::empty())?;
+    Ok(())
+}
+
+/// Enumerate every entry name directly inside an already-opened directory fd, skipping `.` and `..`.
+pub(super) fn read_dir_names(dir_fd: &File) -> io::Result<Vec<OsString>> {
+    let iter_fd = openat(dir_fd, ".", OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())?;
+    let mut dir = Dir::new(iter_fd)?;
+    let mut names = Vec::new();
+    while let Some(entry) = dir.next() {
+        let entry = entry?;
+        let raw = entry.file_name().to_bytes();
+        if raw == b"." || raw == b".." {
+            continue;
+        }
+        names.push(OsStr::from_bytes(raw).to_os_string());
+    }
+    Ok(names)
 }
 
 /// A restrictive umask can mask owner access between mkdir and chmod. For a slot or
-/// inner directory already recognized by its caller, let rmdir verify emptiness without
-/// traversal. Refuse anything it cannot remove, without changing its permissions.
-fn remove_inaccessible_setup_directory(path: &Path, metadata: &fs::Metadata) -> io::Result<bool> {
-    if metadata.mode() & 0o500 == 0o500 {
+/// inner directory already recognized by its caller, let `unlinkat(REMOVEDIR)` verify emptiness
+/// without traversal. Refuse anything it cannot remove, without changing its permissions.
+fn remove_inaccessible_setup_directory_at(parent_fd: &File, name: &str, stat: &Stat, display: &Path) -> io::Result<bool> {
+    if stat.st_mode & 0o500 == 0o500 {
         return Ok(false);
     }
-    fs::remove_dir(path)
-        .map_err(|error| io::Error::other(format!("Could not remove inaccessible fabrication staging at {}: {error}", path.display())))?;
+    unlinkat(parent_fd, name, AtFlags::REMOVEDIR)
+        .map_err(|error| io::Error::other(format!("Could not remove inaccessible fabrication staging at {}: {error}", display.display())))?;
     Ok(true)
 }
 
-/// Look up a leaf without following links; only actual absence is a missing slot.
-fn metadata(path: &Path) -> io::Result<Option<fs::Metadata>> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => Ok(Some(meta)),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(err),
+/// Look up a leaf inside `parent_fd` without following links; only actual absence is `Ok(None)`.
+fn stat_at(parent_fd: &File, name: &str) -> io::Result<Option<Stat>> {
+    stat_at_os(parent_fd, OsStr::new(name))
+}
+
+fn stat_at_os(parent_fd: &File, name: &OsStr) -> io::Result<Option<Stat>> {
+    match statat(parent_fd, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) => Ok(Some(stat)),
+        Err(Errno::NOENT) => Ok(None),
+        Err(error) => Err(io::Error::from(error)),
     }
 }
 
