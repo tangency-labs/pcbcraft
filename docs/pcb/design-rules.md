@@ -147,25 +147,53 @@ recovery entry if either its recovery snapshot or its final replayed state holds
 one (even if a later journaled edit removed the last net-scoped rule). A refused
 open does not delete the project or recovery entry.
 
-- **From a saved project:** Open the project in a build that reads `/2`, and use
-  Save As to write a separate compatibility copy at a new destination while
-  keeping the original untouched.
-- **From a recovery entry:** Recover the entry in a build that reads `/2`.
-  Before editing any rules, use Save As to write a first, unchanged recovery
-  export holding the latest work. On desktop, completing that first Save As of
-  the current recovered state adopts that destination and starts removing the
-  source recovery entry
-  ([opening abandoned work](../formats/native-project-storage.md#opening-abandoned-work)),
-  so this first export becomes the only durable copy of the original net-scoped
-  definitions. Confirm that the save succeeded and verify that this unchanged
-  export opens intact with its net-scoped rules in a `/2` build before
-  converting anything. Then use Save As again to write a separate compatibility
-  copy at a second destination—do not edit the first export in place and
-  overwrite it with Save.
+- **From a saved project:** Open the project in a build that reads `/2`, use
+  Save As to write a separate compatibility copy at a new destination, and
+  confirm that the save succeeded before editing so ordinary Save writes only to
+  the compatibility copy while keeping the original untouched.
+- **From a recovery entry:** Recover the entry in a build that reads `/2`. On
+  desktop, completing a first Save As of the current recovered state adopts that
+  destination and starts removing the source recovery entry
+  ([opening abandoned work](../formats/native-project-storage.md#opening-abandoned-work));
+  [headless recovery](../automation/headless-mcp.md#headless-recovery)
+  `file.save_as` writes a copy without deleting the source entry.
+  - **If replay stopped early (partial recovery, such as at a damaged journal
+    record):** The desktop reports partial recovery, and the export contains
+    only the last readable state, not necessarily the latest work. A successful
+    desktop Save As still starts deleting the source recovery entry, so do not
+    complete desktop Save As until you have preserved the source entry (for
+    example, by closing without saving and backing up its files from the
+    [recovery store](../formats/native-project-storage.md#unsaved-work-recovery-store),
+    or by exporting with headless recovery) if you need to inspect its
+    remaining journal.
+  - **If the recovered final state still holds net-scoped rules:** Before
+    editing any rules, use Save As to write a first, unchanged recovery export
+    holding the recovered final state. On desktop, once that Save As completes
+    and removes the source entry, this first export becomes the only durable
+    copy of those recovered net-scoped definitions. Confirm that the save
+    succeeded and verify that this unchanged export opens intact in a `/2`
+    build matching the recovered final state before converting anything. Then
+    use Save As again to write a separate compatibility copy at a second
+    destination, confirm that the second save succeeded, and convert only that
+    second copy—do not edit the first export in place and overwrite it with
+    Save.
+  - **If a later journaled edit removed the last net-scoped rule:** Recovery
+    replays the journal and returns the final replayed state, so the recovered
+    project and its export contain no net-scoped rules and do not preserve the
+    earlier snapshot's removed net-scoped definitions. On desktop, completing
+    that first Save As still starts removing the source recovery entry. Do not
+    complete that Save As if you still need the earlier snapshot definitions
+    (preserve the source entry first, or export with headless recovery).
+    Otherwise, use Save As to save the recovered final state, confirm that the
+    save succeeded, and verify that the export matches the recovered final
+    state and opens in the `/1` build; because no net-scoped rules remain, it
+    already writes `/1` (or omits `design_rules` if no rules remain) and needs
+    no second compatibility copy.
 
-In the compatibility copy, remove each rule with a `nets` term, or replace its
-`nets` term with a board or class term, and save that copy. It then uses `/1`;
-verify that it opens in the `/1` build. Removing only the `nets` term can make a
-rule apply to more objects, so check each replacement before saving. Keep the
-original project (or the verified first recovery export), which still holds the
-net-scoped definitions.
+When converting a compatibility copy that holds net-scoped rules, remove each
+rule with a `nets` term, or replace its `nets` term with a board or class term,
+and save that copy. It then uses `/1` (or omits `design_rules` if no rules
+remain); verify that it opens in the `/1` build. Removing only the `nets` term
+can make a rule apply to more objects, so check each replacement before saving.
+Keep the original project (or, when the recovered final state held net-scoped
+rules, the verified first recovery export) untouched.
