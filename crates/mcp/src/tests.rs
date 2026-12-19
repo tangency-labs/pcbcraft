@@ -5641,11 +5641,51 @@ fn an_open_editor_neither_lists_nor_runs_the_kicad_import() {
     assert!(imported["report"].is_array(), "{imported}");
 }
 
-/// Headless MCP retains the Altium omission report even when project inspection is disabled.
+/// Headless MCP retains the Altium omission report even when project inspection is disabled,
+/// while an open editor omits the command from discovery and refuses to run it.
 #[test]
 fn altium_headless_import_returns_report_without_inspection() {
+    use crate::{
+        Failure,
+        live::{Editor, call_editor},
+    };
     use pcbcraft_engine::altium_import::IMPORT;
+
+    struct BusyEditor(Session);
+    impl Editor for BusyEditor {
+        fn session(&mut self) -> &mut Session {
+            &mut self.0
+        }
+        fn refusal(&self, _command: &str) -> Option<String> {
+            Some("Finish the current dialog".to_owned())
+        }
+        fn window_commands(&self) -> Vec<Value> {
+            Vec::new()
+        }
+        fn inspect(&self) -> Value {
+            Value::Null
+        }
+        fn run_window_command(&mut self, _id: &str, _params: &Value) -> Result<(), Failure> {
+            Err("not a window command".into())
+        }
+    }
+
     let text = include_str!("../../engine/tests/fixtures/altium-synthetic.SchDoc");
+    let mut editor = BusyEditor(Session::default());
+    editor.0.apply("project.new", &json!({})).unwrap();
+    let before = editor.0.inspect();
+    let catalog = call_editor(&mut editor, &json!({"method":"engine.commands","params":{}})).unwrap();
+    let ids: Vec<&str> = catalog.as_array().unwrap().iter().filter_map(|command| command["id"].as_str()).collect();
+    assert!(ids.contains(&"project.new") && !ids.contains(&IMPORT));
+    for method in ["engine.execute", "engine.execute_versioned"] {
+        let mut request = json!({"method":method,"params":{"command":IMPORT,"params":{"text":text},"version":pcbcraft_engine::command_api::COMMAND_API_VERSION}});
+        crate::live::normalize_request(&mut request).unwrap();
+        let error = call_editor(&mut editor, &request).unwrap_err();
+        assert_eq!(error.code(), "unavailable");
+        assert!(error.message().contains("headless"), "{error}");
+    }
+    assert_eq!(editor.0.inspect(), before);
+
     let mut s = server();
     let reply = call(&mut s, "execute", json!({"command":IMPORT,"params":{"text":text},"inspect":false}));
     let data = body(&reply);

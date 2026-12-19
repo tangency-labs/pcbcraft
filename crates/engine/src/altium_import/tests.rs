@@ -57,6 +57,13 @@ fn creates_editable_project_and_reports_omissions() -> Result<(), Box<dyn std::e
     assert!(project.connectivity().nets.iter().any(|net| net.len() == 2));
     assert!(imported.report.notes().any(|(what, count)| what.contains("power port graphics") && count == 1));
     assert!(imported.report.notes().any(|(what, count)| what.contains("case variants") && count == 1));
+    let power_sheet = SHEET.replacen("ELECTRICAL=4", "ELECTRICAL=7", 1);
+    let power_imported = import(&power_sheet, "Power pin")?;
+    assert!(power_imported.report.notes().any(|(what, count)| what.contains("power pins") && count == 1));
+    let mut shared = crate::kicad_import::Report::default();
+    shared.note("shared report path");
+    let altium_report: Report = shared;
+    assert_eq!(altium_report.to_json(), json!([{"what": "shared report path", "count": 1}]));
     Ok(())
 }
 
@@ -70,11 +77,19 @@ fn refuses_wrong_or_ambiguous_input_without_replacing_project() -> Result<(), Bo
         (format!("{SHEET}|RECORD=41|TEXT=binary\0invalid\n"), "binary data"),
         (SHEET.replacen("PINLENGTH=5", "PINLENGTH=oops", 1), "whole number"),
         (SHEET.replacen("PARTCOUNT=2", "PARTCOUNT=2|COMPONENTKIND=1", 1), "standard component"),
+        (SHEET.replacen("PARTCOUNT=2", "PARTCOUNT=2|ISMIRRORED=T", 1), "mirrored components"),
         (SHEET.replacen("PINLENGTH=5", "PINLENGTH=5|CONNECTTO=GND", 1), "hidden-pin"),
         (format!("{SHEET}|RECORD=25|LOCATION.X=10|LOCATION.Y=30|TEXT=ALONE\n"), "connected labels disagree"),
         (SHEET.replacen("PARTCOUNT=2", "PARTCOUNT=3", 1), "single-unit"),
         (SHEET.replacen("PINCONGLOMERATE=0", "PINCONGLOMERATE=4", 1), "unsupported or hidden pin flags"),
         (format!("{SHEET}|RECORD=999|TEXT=unrecognized\n"), "could change schematic connectivity"),
+        (format!("{SHEET}|RECORD=27|LOCATIONCOUNT=2|X1=12|Y1=30|X2=20|Y2=30\n"), "collinear wires overlap"),
+        (format!("{SHEET}|RECORD=25|LOCATION.X=15|LOCATION.Y=30|TEXT=CROSS\n"), "ambiguous contact"),
+        (format!("{SHEET}|RECORD=29|LOCATION.X=99|LOCATION.Y=99\n"), "junction is not on a wire"),
+        (format!("{SHEET}|RECORD=25|LOCATION.X=99|LOCATION.Y=99|TEXT=FLOATING\n"), "net marker is not on a wire"),
+        (format!("{SHEET}|RECORD=27|LOCATIONCOUNT=2|X1=80|Y1=80|X2=90|Y2=80\n"), "wire or label group has no terminal"),
+        (SHEET.replacen("LOCATION.X=35|LOCATION.Y=30|PINLENGTH=5", "LOCATION.X=15|LOCATION.Y=30|PINLENGTH=5", 1), "coincident pin ends"),
+        (SHEET.replacen("TEXT=ALONE", "TEXT=netc21_1", 1), "authored and automatic net names collide"),
     ];
     for (text, reason) in inputs {
         let result = session.execute(IMPORT, &json!({"text":text}));
@@ -90,6 +105,11 @@ fn refuses_wrong_or_ambiguous_input_without_replacing_project() -> Result<(), Bo
 fn bounded_input_and_single_undoable_import() -> Result<(), Box<dyn std::error::Error>> {
     let oversized = " ".repeat(MAX_TEXT_BYTES + 1);
     assert!(matches!(import(&oversized, "Too big"), Err(CommandError::CapExceeded(_))));
+    let mut too_many_parts = String::from("|HEADER=Cap test\n");
+    for _ in 0..513 {
+        too_many_parts.push_str("|RECORD=1|PARTCOUNT=2|CURRENTPARTID=1|DISPLAYMODECOUNT=1|LOCATION.X=0|LOCATION.Y=0\n");
+    }
+    assert!(matches!(import(&too_many_parts, "Too many parts"), Err(CommandError::CapExceeded(_))));
     let mut session = Session::default();
     session.apply("project.new", &json!({"name":"Previous"}))?;
     let reply = session.execute(IMPORT, &json!({"name":"Synthetic", "text":SHEET}))?;
