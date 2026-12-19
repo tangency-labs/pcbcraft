@@ -822,7 +822,11 @@ mod tests {
         assert_eq!(group.meet(&uniform(&[200_000; 3], 100_000, 0, 100_000)), meeting(100_000, true, 100_000), "the middle track lies 100 µm off");
         let even = OpenGroup { ends: vec![p(0, 0), p(700_000, 0), p(300_000, 0)], ..group.clone() };
         assert_eq!(even.meet(&uniform(&widths, 100_000, 0, 100_000)), meeting(100_000, false, 0));
-        assert_eq!(even.meet(&uniform(&widths, 100_010, 6, 90_000)), meeting(99_994, false, 0), "laid exactly where the old ones lie");
+        assert_eq!(
+            even.meet(&uniform(&widths, 100_010, 6, 90_000)),
+            Some(Ok(Meeting { gaps_nm: [99_994, 100_010], ends: false, room_nm: 0 })),
+            "laid exactly where the old ones lie; without a pair the gap within pairs stays as asked"
+        );
         assert!(even.meet(&uniform(&widths, 100_000, 6, 100_000)).unwrap().is_err(), "rounded bends need 6 nm more");
         let pair = OpenGroup { ends: vec![p(0, 0), p(300_000, 0)], ..group.clone() };
         assert_eq!(pair.meet(&uniform(&[200_000; 2], 100_000, 6, 100_000)), meeting(100_000, false, 0), "two tracks can lie wider apart");
