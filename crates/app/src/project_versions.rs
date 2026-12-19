@@ -298,8 +298,7 @@ fn copy_destination(saved: &Path, entry: &Entry) -> Option<PathBuf> {
     let parent = saved.parent()?;
     let archive = saved.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("pc"));
     let name = if archive { saved.file_stem()? } else { saved.file_name()? }.to_string_lossy();
-    let short = entry.id.get(..8).unwrap_or(&entry.id);
-    let name = format!("{name} (earlier version {short})");
+    let name = format!("{name} (earlier version {})", short_id(entry));
     Some(parent.join(if entry.format == "archive" { format!("{name}.pc") } else { name }))
 }
 
@@ -331,9 +330,15 @@ fn age(then: u64, now: u64) -> String {
     }
 }
 
-/// What a local version is called: when a later save replaced it.
+/// What a local version is called: the start of its ID, which its copy's name repeats, and when
+/// a later save replaced it, so saves made close together stay distinguishable.
 fn local_title(entry: &Entry, now: u64) -> String {
-    format!("Saved version, replaced {}", age(entry.saved_until, now))
+    format!("Version {}, replaced {}", short_id(entry), age(entry.saved_until, now))
+}
+
+/// The first eight characters of a local version's ID, or the whole ID when it is shorter.
+fn short_id(entry: &Entry) -> &str {
+    entry.id.get(..8).unwrap_or(&entry.id)
 }
 
 /// How a local version is stored, as its copy will be.
