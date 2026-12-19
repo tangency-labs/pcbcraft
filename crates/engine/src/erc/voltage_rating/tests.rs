@@ -438,3 +438,27 @@ fn rules_and_review_comments_are_saved_together() {
     assert_eq!((&header(&left)["format"], header(&left).get("comments")), (&json!("pcbcraft-project/79"), None));
     assert!(project_owns_comments(&left[ENTRY_POINT]));
 }
+
+/// Rules and decoupling settings are saved together in the rules' format, which takes the decoupling
+/// record as optional. Without rules the decoupling format is enough.
+#[test]
+fn rules_and_decoupling_are_saved_together() {
+    use crate::{decoupling, persistence::has_current_write_formats};
+    let save = |session: &Session| encode_documents(session.snapshot().unwrap()).unwrap();
+    let mut session = session();
+    place(&mut session, "rated", 0, ["VCC", "GND"]);
+    apply(&mut session, decoupling::EDIT, json!({"default_max_distance_nm":3_000_000})).unwrap();
+    let alone = save(&session);
+    apply(&mut session, SET, rules(50)).unwrap();
+    let saved = save(&session);
+    let entry: Json = serde_json::from_slice(&saved[ENTRY_POINT]).unwrap();
+    assert_eq!(entry["format"], json!("pcbcraft-project/81"));
+    assert_eq!(entry["decoupling"], json!({"max_distance_nm":3_000_000}));
+    let opened = decode_documents(&saved).unwrap();
+    assert!(has_current_write_formats(&saved, &opened));
+    crate::assert_same_content(&session.snapshot().unwrap(), &opened);
+    assert_eq!(encode_documents(opened).unwrap(), saved);
+    apply(&mut session, SET, json!({"rules":[]})).unwrap();
+    let header = |documents: &crate::persistence::Documents| serde_json::from_slice::<Json>(&documents[ENTRY_POINT]).unwrap()["format"].clone();
+    assert_eq!((header(&alone), header(&save(&session))), (json!("pcbcraft-project/80"), json!("pcbcraft-project/80")));
+}

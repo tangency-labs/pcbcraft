@@ -557,6 +557,9 @@ impl Encoder {
         if !project.simulation_setups.is_empty() {
             return Err("Simulation setups require split documents or a packed archive.".into());
         }
+        if !project.decoupling.is_empty() {
+            return Err("Decoupling ties require split documents or a packed archive.".into());
+        }
         if !project.erc_waivers.is_empty() {
             return Err("ERC waivers require split documents or a packed archive.".into());
         }
@@ -1201,6 +1204,7 @@ fn validate_with_hierarchy(
         pin_functions: Arc::default(),
         units: Arc::new(units),
         page_reference_settings: None,
+        decoupling: Arc::default(),
         rating_rules: Arc::default(),
         erc_waivers: Arc::default(),
         page_references: Arc::default(),

@@ -794,7 +794,7 @@ fn artwork_fields(ui: &mut Ui, edit: &mut Edit, layers: &[LayerChoice], chosen: 
 
 /// A labelled dropdown over typed `choices` (value, stable key, label), published as `handle`
 /// with each option as `{handle}:{key}`. Returns true when the user picked another value.
-fn pick<T: Copy + PartialEq>(ui: &mut Ui, label: &str, value: &mut T, choices: &[(T, &str, &str)], handle: &str) -> bool {
+pub(super) fn pick<T: Copy + PartialEq>(ui: &mut Ui, label: &str, value: &mut T, choices: &[(T, &str, &str)], handle: &str) -> bool {
     let options: Vec<(&str, String)> = choices.iter().map(|(_, key, text)| (*key, (*text).to_owned())).collect();
     let mut key = choices.iter().find(|(option, _, _)| *option == *value).map_or_else(String::new, |(_, key, _)| (*key).to_owned());
     properties::named_choice(ui, label, handle, &mut key, &options, handle);

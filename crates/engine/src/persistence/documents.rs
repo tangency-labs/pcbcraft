@@ -85,14 +85,17 @@ pub const PAGE_REFERENCE_PROJECT_FORMAT: &str = "pcbcraft-project/78";
 /// comment on, also after the last one is deleted, because the project then still owns its
 /// `comments` folder. Earlier readers report a newer file instead of dropping the comments.
 pub(crate) const COMMENT_PROJECT_FORMAT: &str = "pcbcraft-project/79";
-/// Project/79 with every one of its records optional, plus the required `rating_rules` list. Written
+/// Project/79 with every one of its records optional, plus the required `decoupling` ties. Written
+/// only while the project has ties or a default distance.
+pub const DECOUPLING_PROJECT_FORMAT: &str = "pcbcraft-project/80";
+/// Project/80 with every one of its records optional, plus the required `rating_rules` list. Written
 /// only while the project has rating rules.
 pub const RATING_PROJECT_FORMAT: &str = "pcbcraft-project/81";
 /// Project/81 with every one of its records optional, rating rules included, plus the required
 /// `erc_waivers` list. Written only while the project has ERC waivers.
 pub const WAIVER_PROJECT_FORMAT: &str = "pcbcraft-project/82";
 /// Formats after project/79. They own the `comments` folder only when their `comments` field is true.
-const COMMENT_FLAG_FORMATS: &[&str] = &[RATING_PROJECT_FORMAT, WAIVER_PROJECT_FORMAT];
+const COMMENT_FLAG_FORMATS: &[&str] = &[DECOUPLING_PROJECT_FORMAT, RATING_PROJECT_FORMAT, WAIVER_PROJECT_FORMAT];
 /// Project-relative file owned by an entry point with authored Simulation settings.
 pub const SIMULATION_SETUP_PATH: &str = "simulation.json";
 const SIMULATION_SETUP_FORMAT: &str = "pcbcraft-project-simulation/1";
@@ -443,6 +446,7 @@ pub fn project_owns_variants(entry: &[u8]) -> bool {
                     | ALTERNATES_PROJECT_FORMAT
                     | PAGE_REFERENCE_PROJECT_FORMAT
                     | COMMENT_PROJECT_FORMAT
+                    | DECOUPLING_PROJECT_FORMAT
                     | RATING_PROJECT_FORMAT
                     | WAIVER_PROJECT_FORMAT
             ) && header.assembly_variants.is_some())
@@ -450,7 +454,7 @@ pub fn project_owns_variants(entry: &[u8]) -> bool {
 }
 
 /// Whether this entry point claims the Simulation setup member of its folder or archive:
-/// `pcbcraft-project/74` always does, and `/75`, `/76`, `/78`, `/79`, `/81` and `/82` do when their
+/// `pcbcraft-project/74` always does, and `/75`, `/76`, `/78`, `/79`, `/80`, `/81` and `/82` do when their
 /// `simulation_setup` field is true.
 pub fn project_owns_simulation_setup(entry: &[u8]) -> bool {
     #[derive(Deserialize)]
@@ -467,6 +471,7 @@ pub fn project_owns_simulation_setup(entry: &[u8]) -> bool {
                     | ALTERNATES_PROJECT_FORMAT
                     | PAGE_REFERENCE_PROJECT_FORMAT
                     | COMMENT_PROJECT_FORMAT
+                    | DECOUPLING_PROJECT_FORMAT
                     | RATING_PROJECT_FORMAT
                     | WAIVER_PROJECT_FORMAT
             ) && header.simulation_setup == Some(true))
@@ -474,7 +479,7 @@ pub fn project_owns_simulation_setup(entry: &[u8]) -> bool {
 }
 
 /// Whether this entry point owns the top-level `comments` folder: `pcbcraft-project/79` always
-/// does, and `/81` and `/82` do when their `comments` field is true. In other projects that folder
+/// does, and `/80`, `/81` and `/82` do when their `comments` field is true. In other projects that folder
 /// belongs to the user.
 pub fn project_owns_comments(entry: &[u8]) -> bool {
     #[derive(Deserialize)]
@@ -511,6 +516,7 @@ struct EnvelopeNeeds {
     alternates: bool,
     page_references: bool,
     comments: bool,
+    decoupling: bool,
     rating_rules: bool,
     erc_waivers: bool,
 }
@@ -521,6 +527,8 @@ fn project_write_format_for(needs: &EnvelopeNeeds) -> &'static str {
         WAIVER_PROJECT_FORMAT
     } else if needs.rating_rules {
         RATING_PROJECT_FORMAT
+    } else if needs.decoupling {
+        DECOUPLING_PROJECT_FORMAT
     } else if needs.comments {
         COMMENT_PROJECT_FORMAT
     } else if needs.page_references {
@@ -569,6 +577,7 @@ fn project_write_format(project: &Project) -> &'static str {
         alternates: project.components.values().any(|part| !part.alternates.is_empty()),
         page_references: project.page_reference_settings.is_some(),
         comments: project.owns_comments,
+        decoupling: !project.decoupling.is_empty(),
         rating_rules: !project.rating_rules.is_empty(),
         erc_waivers: !project.erc_waivers.is_empty(),
     })
@@ -678,6 +687,9 @@ struct ProjectDocument {
     /// After project/79 only: true when the project owns its `comments` folder, otherwise omitted.
     #[serde(default, deserialize_with = "present")]
     comments: Option<bool>,
+    /// Project/80, which requires it, and later: the pins that decoupling capacitors serve.
+    #[serde(default, deserialize_with = "present")]
+    decoupling: Option<crate::decoupling::Decoupling>,
     /// Project/81, which requires it, and later: the voltage rating rules.
     #[serde(default, deserialize_with = "present")]
     rating_rules: Option<crate::erc::voltage_rating::Rules>,
@@ -789,6 +801,7 @@ impl ProjectDocument {
             | ALTERNATES_PROJECT_FORMAT
             | PAGE_REFERENCE_PROJECT_FORMAT
             | COMMENT_PROJECT_FORMAT
+            | DECOUPLING_PROJECT_FORMAT
             | RATING_PROJECT_FORMAT
             | WAIVER_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
             OUTPUT_RECIPE_PROJECT_FORMAT => ASSEMBLY_PROFILE_PROJECT_FORMAT,
@@ -1120,9 +1133,10 @@ fn decode_comments(documents: &Documents, owned: bool) -> Result<crate::review_c
 /// reads each `comments/<id>.json` as one review comment. A header without any comment document is
 /// accepted as a project without comments. It is also written after the last comment is deleted,
 /// so a comment that another branch adds is still read after a merge.
-/// Project/81 accepts every project/79 record, each optional, and requires `rating_rules`. Project/82
-/// makes that optional too and requires `erc_waivers`. Both own the comment documents only when their
-/// `comments` field is true; false is refused, and so is the field in project/79 and earlier.
+/// Project/80 accepts every project/79 record, each optional, and requires `decoupling`. Project/81
+/// makes that optional too and requires `rating_rules`, and project/82 makes both optional and
+/// requires `erc_waivers`. They own the comment documents only when their `comments` field is true;
+/// false is refused, and so is the field in project/79 and earlier.
 /// Board format 24 requires explicit via intent and accepts optional extended stack fields
 /// and assembly profile adoptions. Earlier headers refuse via intent.
 /// Board format 25 requires a thermal/insulation material report and accepts assigned vias,
@@ -1164,9 +1178,10 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     // with thermal settings; its `simulation_setup` field says whether the setup document exists.
     // Project/76 accepts every project/75 record, class thermal settings optional too, and requires
     // a component with alternate parts. Project/78 makes those optional as well and requires
-    // `page_references`. Project/79 makes that optional too and owns the review comments. Project/81
+    // `page_references`. Project/79 makes that optional too and owns the review comments. Project/80
     // takes every one of those records as optional, its `comments` field says whether it owns the
-    // review comments, and it requires `rating_rules`.
+    // review comments, and it requires `decoupling`. Project/81 does the same with the ties optional
+    // too, and requires `rating_rules`.
     // Project/82 does the same with the rating rules optional too, and requires `erc_waivers`.
     let waiver_format = project.format == WAIVER_PROJECT_FORMAT;
     let erc_waivers = match (waiver_format, project.erc_waivers.take()) {
@@ -1189,6 +1204,17 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         (false, None) => crate::erc::voltage_rating::Rules::default(),
         (required, _) => check_project_field(&project.format, "rating_rules", required, !required).map(|()| Default::default())?,
     };
+    let decoupling_format = rating_format || project.format == DECOUPLING_PROJECT_FORMAT;
+    let decoupling = match (decoupling_format, project.decoupling.take()) {
+        (true, None) if rating_format => crate::decoupling::Decoupling::default(),
+        (true, Some(ties)) if !ties.is_empty() => {
+            ties.validate().map_err(|error| format!("{ENTRY_POINT}: {error}."))?;
+            ties
+        }
+        (true, Some(_)) => return Err(format!("{ENTRY_POINT}: decoupling must hold a tie or a default distance.")),
+        (false, None) => crate::decoupling::Decoupling::default(),
+        (required, _) => check_project_field(&project.format, "decoupling", required, !required).map(|()| Default::default())?,
+    };
     let comment_format = project.format == COMMENT_PROJECT_FORMAT;
     let owns_comments = match (project.format.as_str(), project.comments) {
         (COMMENT_PROJECT_FORMAT, None) => true,
@@ -1201,7 +1227,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     };
     let page_reference_format = project.format == PAGE_REFERENCE_PROJECT_FORMAT;
     // The formats that accept every earlier record, each of them optional.
-    let open_format = page_reference_format || comment_format || rating_format;
+    let open_format = page_reference_format || comment_format || decoupling_format;
     let page_references = match (open_format, project.page_references.take()) {
         (true, Some(settings)) => Some(settings.validate().map_err(|error| format!("{ENTRY_POINT}: {error}."))?),
         (false, None) => None,
@@ -1218,6 +1244,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             | ALTERNATES_PROJECT_FORMAT
             | PAGE_REFERENCE_PROJECT_FORMAT
             | COMMENT_PROJECT_FORMAT
+            | DECOUPLING_PROJECT_FORMAT
             | RATING_PROJECT_FORMAT
             | WAIVER_PROJECT_FORMAT,
             Some(true),
@@ -1227,6 +1254,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             | ALTERNATES_PROJECT_FORMAT
             | PAGE_REFERENCE_PROJECT_FORMAT
             | COMMENT_PROJECT_FORMAT
+            | DECOUPLING_PROJECT_FORMAT
             | RATING_PROJECT_FORMAT
             | WAIVER_PROJECT_FORMAT,
             Some(false),
@@ -1257,7 +1285,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         }
         (true, false) | (false, true) => {
             return Err(format!(
-                "{SIMULATION_SETUP_PATH} and {SIMULATION_SETUP_PROJECT_FORMAT}, or simulation_setup in {CLASS_THERMAL_PROJECT_FORMAT}, {PAGE_REFERENCE_PROJECT_FORMAT}, {COMMENT_PROJECT_FORMAT}, {RATING_PROJECT_FORMAT} or {WAIVER_PROJECT_FORMAT}, require each other."
+                "{SIMULATION_SETUP_PATH} and {SIMULATION_SETUP_PROJECT_FORMAT}, or simulation_setup in {CLASS_THERMAL_PROJECT_FORMAT}, {PAGE_REFERENCE_PROJECT_FORMAT}, {COMMENT_PROJECT_FORMAT}, {DECOUPLING_PROJECT_FORMAT}, {RATING_PROJECT_FORMAT} or {WAIVER_PROJECT_FORMAT}, require each other."
             ));
         }
         (false, false) => Default::default(),
@@ -1956,6 +1984,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         pin_functions: Arc::default(),
         units: Arc::default(),
         page_reference_settings: None,
+        decoupling: Arc::default(),
         rating_rules: Arc::default(),
         erc_waivers: Arc::default(),
         page_references: Arc::default(),
@@ -3083,6 +3112,20 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     project_data.review_comments = Arc::new(review_comments);
     project_data.owns_comments = owns_comments;
     project_data.page_reference_settings = page_references;
+    // A tie goes with its capacitor, so one without it is damaged. Its part may be gone: the
+    // design check reports that. A gone part was allocated once, so its number is at or below the
+    // watermark; a higher one could be given to a new part, which would then take over the tie.
+    if let Some(tie) = decoupling.ties.iter().find(|tie| !project_data.components.contains_key(&tie.capacitor)) {
+        return Err(format!("{ENTRY_POINT}: the decoupling tie of component-{} names no existing capacitor.", tie.capacitor));
+    }
+    let high_water = project_data.allocation_high_water();
+    if let Some(tie) = decoupling.ties.iter().find(|tie| tie.part > high_water && !project_data.components.contains_key(&tie.part)) {
+        return Err(format!(
+            "{ENTRY_POINT}: the decoupling tie of component-{} names component-{}, above the numeric ID watermark.",
+            tie.capacitor, tie.part
+        ));
+    }
+    project_data.decoupling = Arc::new(decoupling);
     project_data.rating_rules = Arc::new(rating_rules);
     project_data.erc_waivers = Arc::new(erc_waivers);
     project_data.layout = storage_layout;
@@ -3432,6 +3475,36 @@ fn parse<T: serde::de::DeserializeOwned>(documents: &Documents, path: &str) -> R
     serde_json::from_slice(bytes).map_err(|error| format!("{path}: {error}"))
 }
 
+/// Open the decoupling record: the default limit and, when there are ties, the start of their
+/// list. [`write_decoupling_tie`] writes one tie per line, so a changed tie changes one line, and
+/// [`write_decoupling_tail`] closes the record.
+fn write_decoupling_head(out: &mut Vec<u8>, decoupling: &crate::decoupling::Decoupling) -> Result<(), String> {
+    out.extend_from_slice(b"  \"decoupling\": {");
+    if let Some(limit) = decoupling.max_distance_nm {
+        let comma = if decoupling.ties.is_empty() { "" } else { "," };
+        write!(out, "\n    \"max_distance_nm\": {limit}{comma}").map_err(|error| error.to_string())?;
+    }
+    if !decoupling.ties.is_empty() {
+        out.extend_from_slice(b"\n    \"ties\": [\n");
+    }
+    Ok(())
+}
+
+/// Write tie `index` of the decoupling record on its own line, with a comma unless it is the last.
+fn write_decoupling_tie(out: &mut Vec<u8>, decoupling: &crate::decoupling::Decoupling, index: usize) -> Result<(), String> {
+    let Some(tie) = decoupling.ties.get(index) else { return Ok(()) };
+    let comma = if index + 1 == decoupling.ties.len() { "" } else { "," };
+    writeln!(out, "      {}{comma}", json(tie)?).map_err(|error| error.to_string())
+}
+
+/// Close the decoupling record opened by [`write_decoupling_head`].
+fn write_decoupling_tail(out: &mut Vec<u8>, decoupling: &crate::decoupling::Decoupling) {
+    if !decoupling.ties.is_empty() {
+        out.extend_from_slice(b"    ]");
+    }
+    out.extend_from_slice(b"\n  },\n");
+}
+
 /// Write a list of project records with one record per line, so a changed record changes one line.
 fn write_records(out: &mut Vec<u8>, name: &str, records: &[impl Serialize]) -> Result<(), String> {
     writeln!(out, "  \"{name}\": [").map_err(|error| error.to_string())?;
@@ -3731,6 +3804,8 @@ pub struct DocumentsEncoder {
     dependency_encoding: crate::part_instances::storage::DependencyEncoding,
     /// The last variant substitute whose pinned records are stored (variant index, ordinal).
     substitute_cursor: Option<(usize, u64)>,
+    /// The next decoupling tie to write in the `DECOUPLING_TIES` phase.
+    decoupling_tie: usize,
     profile_validation: crate::board::assembly_profile::CatalogValidation,
     profile_encoding: crate::board::assembly_profile::CatalogEncoding,
     board_rows: BoardRows,
@@ -3789,6 +3864,7 @@ impl DocumentsEncoder {
             registry_validation: crate::nets::RegistryValidation::default(),
             dependency_encoding: crate::part_instances::storage::DependencyEncoding::default(),
             substitute_cursor: None,
+            decoupling_tie: 0,
             profile_validation: crate::board::assembly_profile::CatalogValidation::default(),
             profile_encoding: crate::board::assembly_profile::CatalogEncoding::default(),
             board_rows: BoardRows::default(),
@@ -3883,6 +3959,40 @@ impl DocumentsEncoder {
     #[cfg(test)]
     pub(crate) fn board_drawing_checks_progress(&self) -> Option<usize> {
         (self.phase == 31 && self.board_checks.phase == BOARD_DRAWING_CHECK_PHASE).then_some(self.board_checks.index)
+    }
+
+    /// Write the project fields after the decoupling record, open the components list and
+    /// continue with the variant substitutes.
+    fn finish_project_fields(&mut self) -> Result<(), String> {
+        let p = &self.project;
+        let sheets = p
+            .sheets
+            .iter()
+            .map(|sheet| SheetReference { id: sheet.sheet_id, name: sheet.sheet_name.clone(), file: format!("sheets/{}.json", sheet.sheet_id) })
+            .collect::<Vec<_>>();
+        if !p.rating_rules.is_empty() {
+            write_records(&mut self.bytes, "rating_rules", &p.rating_rules)?;
+        }
+        if !p.erc_waivers.is_empty() {
+            write_records(&mut self.bytes, "erc_waivers", &p.erc_waivers)?;
+        }
+        // /75, /76 and /78 to /82 own the setup document only through this flag; /74 owns it implicitly.
+        if (p.net_classes.has_thermal()
+            || self.header.has_alternates
+            || p.page_reference_settings.is_some()
+            || p.owns_comments
+            || !p.decoupling.is_empty()
+            || !p.rating_rules.is_empty()
+            || !p.erc_waivers.is_empty())
+            && !p.simulation_setups.is_empty()
+        {
+            self.bytes.extend_from_slice(b"  \"simulation_setup\": true,\n");
+        }
+        write_parameters(&mut self.bytes, &p.parameters)?;
+        write!(self.bytes, "  \"sheets\": {},\n  \"components\": [\n", json(&sheets)?).map_err(|e| e.to_string())?;
+        self.substitute_cursor = None;
+        self.phase = VARIANT_SUBSTITUTES;
+        Ok(())
     }
 
     /// Advance within the caller's record budget, checking the active buffer against the document byte limit.
@@ -4083,6 +4193,7 @@ impl DocumentsEncoder {
                         alternates: self.header.has_alternates,
                         page_references: p.page_reference_settings.is_some(),
                         comments: p.owns_comments,
+                        decoupling: !p.decoupling.is_empty(),
                         rating_rules: !p.rating_rules.is_empty(),
                         erc_waivers: !p.erc_waivers.is_empty(),
                     });
@@ -4136,15 +4247,6 @@ impl DocumentsEncoder {
                 }
                 38 => {
                     let p = &self.project;
-                    let sheets = p
-                        .sheets
-                        .iter()
-                        .map(|sheet| SheetReference {
-                            id: sheet.sheet_id,
-                            name: sheet.sheet_name.clone(),
-                            file: format!("sheets/{}.json", sheet.sheet_id),
-                        })
-                        .collect::<Vec<_>>();
                     let recipes = p.output_recipes();
                     if !recipes.is_empty() {
                         self.bytes.extend_from_slice(b"  \"output_recipes\": [\n");
@@ -4164,31 +4266,31 @@ impl DocumentsEncoder {
                     if let Some(settings) = p.page_reference_settings {
                         writeln!(self.bytes, "  \"page_references\": {},", json(&settings)?).map_err(|e| e.to_string())?;
                     }
-                    // /81 and /82 own the `comments` folder only through this flag; /79 owns it implicitly.
-                    if p.owns_comments && (!p.rating_rules.is_empty() || !p.erc_waivers.is_empty()) {
+                    // /80 to /82 own the `comments` folder only through this flag; /79 owns it implicitly.
+                    if p.owns_comments && (!p.decoupling.is_empty() || !p.rating_rules.is_empty() || !p.erc_waivers.is_empty()) {
                         self.bytes.extend_from_slice(b"  \"comments\": true,\n");
                     }
-                    if !p.rating_rules.is_empty() {
-                        write_records(&mut self.bytes, "rating_rules", &p.rating_rules)?;
+                    let ties = !p.decoupling.is_empty();
+                    if ties {
+                        write_decoupling_head(&mut self.bytes, &p.decoupling)?;
                     }
-                    if !p.erc_waivers.is_empty() {
-                        write_records(&mut self.bytes, "erc_waivers", &p.erc_waivers)?;
+                    self.decoupling_tie = 0;
+                    if ties {
+                        self.phase = DECOUPLING_TIES;
+                    } else {
+                        self.finish_project_fields()?;
                     }
-                    // /75, /76, /78, /79, /81 and /82 own the setup document only through this flag; /74 owns it implicitly.
-                    if (p.net_classes.has_thermal()
-                        || self.header.has_alternates
-                        || p.page_reference_settings.is_some()
-                        || p.owns_comments
-                        || !p.rating_rules.is_empty()
-                        || !p.erc_waivers.is_empty())
-                        && !p.simulation_setups.is_empty()
-                    {
-                        self.bytes.extend_from_slice(b"  \"simulation_setup\": true,\n");
+                }
+                DECOUPLING_TIES => {
+                    // One tie per step, then the record's end and the remaining project fields.
+                    let decoupling = &self.project.decoupling;
+                    if self.decoupling_tie < decoupling.ties.len() {
+                        write_decoupling_tie(&mut self.bytes, decoupling, self.decoupling_tie)?;
+                        self.decoupling_tie += 1;
+                    } else {
+                        write_decoupling_tail(&mut self.bytes, decoupling);
+                        self.finish_project_fields()?;
                     }
-                    write_parameters(&mut self.bytes, &p.parameters)?;
-                    write!(self.bytes, "  \"sheets\": {},\n  \"components\": [\n", json(&sheets)?).map_err(|e| e.to_string())?;
-                    self.substitute_cursor = None;
-                    self.phase = VARIANT_SUBSTITUTES;
                 }
                 VARIANT_SUBSTITUTES => {
                     // One pinned dependency of one variant substitute per step, then its symbol,
@@ -4985,6 +5087,8 @@ const BOARD_MATCHING_GROUPS: u8 = 44;
 const SHEET_BUSES: u8 = 46;
 const SHEET_BUS_ENTRIES: u8 = 47;
 const VARIANT_SUBSTITUTES: u8 = 49;
+/// Writes one decoupling tie of the project document per step.
+const DECOUPLING_TIES: u8 = 50;
 
 /// The first variant substitute after `after` (a variant index and component ordinal), in
 /// variant order and then component order, or the first of all for None.
