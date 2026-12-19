@@ -174,6 +174,8 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::ComponentTable(_) => ("component_table", Some("Component fields"), fixed(dialog_target!("component_table", "close"))),
         Dialog::Variants(_) => ("variants", Some("Assembly variants"), fixed(dialog_target!("variants", "close"))),
         Dialog::Bom(_) => ("bom", Some("Bill of materials"), fixed(dialog_target!("bom", "close"))),
+        Dialog::Statistics(_) => ("statistics", Some("Board statistics"), fixed(dialog_target!("statistics", "close"))),
+        Dialog::FabricationCheck(_) => ("fabrication_check", Some("Fabrication check"), fixed(dialog_target!("fabrication_check", "close"))),
         Dialog::AddLibrary(_) => (ADD_LIBRARY, None, None),
         Dialog::ViaZoneNet(_) => (VIA_ZONE_NET, None, None),
         Dialog::CommandSearch(_) => (COMMAND_SEARCH, Some("Search commands"), None),
@@ -209,6 +211,7 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::Text(_) => ("text", None, fixed("sheet_text_properties:cancel")),
         Dialog::Footprint(_) => ("footprint_assignment", Some("Assign Footprint"), fixed("footprint_assignment:close")),
         Dialog::BoardUpdate(_) => ("board_update", None, fixed("board_update:close")),
+        Dialog::BoardRenumber(edit) => ("board_renumber", Some("Renumber by Position"), owned(edit.dismiss_target())),
         Dialog::Annotate(_) => ("annotate", Some("Annotate Schematic"), fixed("annotation_review:close")),
         Dialog::BoardColor(edit) => ("board_color", None, owned(edit.dismiss_target())),
         #[cfg(not(target_arch = "wasm32"))]
@@ -235,7 +238,9 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::BoardRules(_) => ("board_rules", Some("Board Rules"), fixed(dialog_target!("board_rules", "cancel"))),
         Dialog::Rules(_) => ("rules", Some("Rules"), fixed(dialog_target!("rules", "cancel"))),
         Dialog::Pairs(_) => ("differential_pairs", Some("Differential pairs"), fixed(dialog_target!("differential_pairs", "cancel"))),
+        Dialog::MatchingGroups(_) => ("matching_groups", Some("Matching groups"), fixed(dialog_target!("matching_groups", "cancel"))),
         Dialog::EditFields(_) => ("symbol_properties", None, fixed("edit_fields:cancel")),
+        Dialog::LocalFootprint(_) => ("local_footprint", Some("Review loose ends"), fixed(dialog_target!("local_footprint", "cancel"))),
         Dialog::LibraryClose(id) => (
             "library_close",
             Some(if id.is_some() { "Close library item?" } else { "Unsaved library items" }),
@@ -402,6 +407,8 @@ mod tests {
             | Dialog::ComponentTable(_)
             | Dialog::Variants(_)
             | Dialog::Bom(_)
+            | Dialog::Statistics(_)
+            | Dialog::FabricationCheck(_)
             | Dialog::NoConnects(_)
             | Dialog::Sheet(_)
             | Dialog::Text(_)
@@ -409,8 +416,10 @@ mod tests {
             | Dialog::Rules(_)
             | Dialog::BoardRules(_)
             | Dialog::Pairs(_)
+            | Dialog::MatchingGroups(_)
             | Dialog::Annotate(_)
             | Dialog::BoardUpdate(_)
+            | Dialog::BoardRenumber(_)
             | Dialog::BoardSetup(_) => Checked::Harness,
             Dialog::DeleteLibrary(_)
             | Dialog::NativePart(_)
@@ -445,6 +454,7 @@ mod tests {
             | Dialog::EditFields(_)
             | Dialog::LibraryArray(_)
             | Dialog::LibraryCourtyard(_)
+            | Dialog::LocalFootprint(_)
             | Dialog::LibraryPinRemap(_)
             | Dialog::LibraryPinTable(_)
             | Dialog::LibraryPinList(_)

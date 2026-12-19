@@ -25,6 +25,11 @@ pub const UPDATE: &str = "rules.update";
 pub const REMOVE: &str = "rules.remove";
 /// Read the project's rules without changing history.
 pub const INSPECT: &str = "rules.inspect";
+/// Discover rule kinds and their authoritative records without evaluating a design.
+pub const KINDS: &str = "rules.kinds";
+
+mod kinds;
+pub use kinds::catalogue;
 
 /// Decode a record only from a JSON object; derived Serde struct decoders also accept positional arrays.
 fn object<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> Result<T, D::Error> {

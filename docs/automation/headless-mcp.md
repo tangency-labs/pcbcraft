@@ -93,6 +93,12 @@ report without changing copper, revision or undo. A stale revision returns `stal
 [Unroute one connection](../pcb/unroute.md#unroute-one-connection) for the
 behavior and other refusal cases.
 
+`pcb.escape_pads` takes `board`, `expected_revision` and an ordered list of
+`pads`. It returns `escape.escaped` with `exit_layer`, `endpoint` and track
+geometry, and `escape.refused` with reasons, even with inspection disabled.
+[Preview and apply signal escapes](../pcb/fanout.md#escape-picked-signal-pads)
+without targeting a plane.
+
 `pcb.fanout_pads` takes `board`, `expected_revision`, and either `pads` (pad
 addresses) or `footprint` with optional `nets`. It adds a stub and a through via
 from each pad to its net's inner-layer zone in one undo step. `execute` returns
@@ -944,6 +950,21 @@ by default, and:
 | `board` | Board UUID. Required when the project has several boards. |
 | `layers` | UUIDs of the layers to show. By default all except fabrication and courtyard, as in a new board view. |
 | `side` | `top` (default) or `bottom`. From the bottom, x runs from right to left. |
+| `compare_to` | Absolute path to an earlier copy of this project (folder or `.pc` archive). Edit scope only, because this opens another file. |
+
+For example, to see changes including unsaved edits, call `execute` with:
+
+```json
+{"command":"pcb.render_layout","params":{"compare_to":"/absolute/path/earlier.pc"}}
+```
+
+This draws the [board comparison](../pcb/board-object-diff.md) over the current
+layout without saving either copy. The view still fits the current board; use
+`region` to include old positions outside it. In a comparison, `layers` accepts
+UUIDs from either copy. Selecting only a removed layer shows its change marks
+but leaves the result's current-board `layers` list empty.
+Omit `compare_to` or set it to `null`
+for an ordinary layout picture, also available in `--read-only` sessions.
 
 The shown copper layer nearest to the viewer is drawn in front; the result names
 it as `active_layer` and lists the shown `layers`. Zones are filled for the

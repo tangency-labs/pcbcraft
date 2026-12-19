@@ -581,6 +581,9 @@ fn length_edit(
         if let Some(error) = &draft.error {
             ui.label(pcbcraft_chrome::shell::error(error.as_str()));
         }
+        if !retain_hidden && response.has_focus() && draft.edited && (draft.text != shown || mixed) {
+            super::mark_property_edit(ui);
+        }
         if response.has_focus() || draft.text != shown || draft.error.is_some() {
             ui.data_mut(|data| data.insert_temp(id, draft.clone()));
         } else {

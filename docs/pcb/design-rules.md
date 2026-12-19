@@ -15,6 +15,32 @@ object. This lookup does not combine rules for pairs of objects or change
 routing and design checks; those consumers still use their existing defaults
 and class resolution.
 
+## Find the owner of a rule kind
+
+Run `rules.kinds` with `{}` in an open project, including a schematic without
+boards. This read-only command returns `revision`, `format` (`pcbcraft-rule-kinds/1`),
+`evaluation` (`not_evaluated`) and a stable list `kinds`. Look up the `kind`
+key, not its position. Each entry names one `owner` (the record family for
+this kind), its `targets`, `unit` (null for references and sets) and the
+`authoring_command` to use. A null command reserves vocabulary only: the kind
+cannot be authored through the catalogue or passed to `rules.create`.
+
+- `design_rule` lists the dimensions below with inclusive `minimum` and
+  `maximum` input bounds and a `role` of minimum, maximum or preference.
+  It describes scoped rules, not the source of a resolved value. Existing net
+  classes and board defaults still have their own commands.
+- `electrical_intent` includes working voltage on a net or net class.
+  Impedance, length and delay targets are reserved.
+- `matching_group` points to [board matching groups](../formats/matching-groups.md)
+  for length tolerance and intra-pair skew. These limits are not pair-class defaults.
+- `pair_class` reserves pair targets, and `routing_policy` reserves layer,
+  via and reference-net requirements. A logical reference requirement is
+  distinct from [board reference planes](reference-planes.md).
+
+Discovery does not inspect assignments, resolve conflicts or verify physical
+support. Neither a width nor a layer name establishes impedance, delay or
+reference coverage. Use the owner's inspection command for actual records.
+
 ## The rule record
 
 | Field | Meaning |
