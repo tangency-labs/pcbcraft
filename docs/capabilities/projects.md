@@ -27,7 +27,8 @@
 - Browser [recovery of unsaved
   work](../formats/native-project-storage.md#browser-recovery-of-unsaved-work): each tab keeps a copy
   of its unsaved project in browser storage, and the next start offers Recover or Discard. A
-  download does not remove it; a full or unavailable store stops recording with one notice.
+  download does not remove it; a full or unavailable store, or a browser without Web Locks, stops
+  recording with one notice.
 - Desktop [saved-version
   history](../formats/native-project-storage.md#local-history-of-saved-versions) with headless list,
   restore and export.
@@ -155,7 +156,8 @@ because the browser cannot confirm a durable write, so the page's leave warning
 and the tab's recovery copy stay until the project is replaced. Browser recovery
 copies live in one browser profile's local storage, typically about 5 MB per site;
 they are not shared between browsers or devices, and clearing site data removes
-them. The desktop Assistant and
+them. Recovery needs the Web Locks API, which browsers offer only on HTTPS or
+`localhost` pages. The desktop Assistant and
 local MCP listener are not available in the browser build.
 
 The board walkthrough, polished demo and fresh-user onboarding acceptance in [#90](https://github.com/tangency-labs/pcbcraft/issues/90)

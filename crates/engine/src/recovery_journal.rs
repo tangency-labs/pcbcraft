@@ -128,10 +128,15 @@ pub fn read_frame_bounded(reader: &mut impl Read, max_bytes: usize) -> Result<Op
 }
 
 /// The start of a journal: the version line and the framed `header`. Records follow as
-/// [`frame`]s of [`encode_record`] payloads.
+/// [`frame`]s of [`encode_record`] payloads. A header longer than [`MAX_HEADER_BYTES`], which
+/// no reader accepts, is an error.
 pub fn journal_start(header: &Header) -> Result<Vec<u8>, String> {
+    let payload = serde_json::to_vec(header).map_err(|e| e.to_string())?;
+    if payload.len() > MAX_HEADER_BYTES {
+        return Err("Recovery header exceeds its size limit.".to_owned());
+    }
     let mut journal = MAGIC.to_vec();
-    journal.extend(frame(&serde_json::to_vec(header).map_err(|e| e.to_string())?)?);
+    journal.extend(frame(&payload)?);
     Ok(journal)
 }
 
@@ -143,8 +148,9 @@ pub fn encode_snapshot(header: &Header, packed: &[u8]) -> Result<Vec<u8>, String
 }
 
 /// Encode an edit as metadata followed by the bytes of each written document. Documents equal
-/// in `before` and `after` are left out. Return `None` if the payload needs a snapshot,
-/// before copying potentially large model assets into a buffer the reader would reject.
+/// in `before` and `after` are left out. Return `None` if the payload needs a snapshot: if it
+/// would exceed `limit` or [`MAX_FRAME_BYTES`], whichever is smaller, checked before copying
+/// potentially large model assets into a buffer the reader would reject.
 pub fn encode_record(
     edit: &CommittedEdit,
     before: &Documents,
@@ -153,6 +159,7 @@ pub fn encode_record(
     after_sha256: &str,
     limit: usize,
 ) -> Result<Option<Vec<u8>>, String> {
+    let limit = limit.min(MAX_FRAME_BYTES);
     let changed: Vec<(&String, &Vec<u8>)> = after.iter().filter(|(path, bytes)| before.get(*path) != Some(*bytes)).collect();
     let data_len = changed.iter().fold(4usize, |len, (_, bytes)| len.saturating_add(bytes.len()));
     if data_len > limit {
@@ -367,5 +374,37 @@ mod tests {
         let (mut kept, mut sha256, mut commands) = (base.clone(), header.base_sha256.clone(), Vec::new());
         let stop = replay(&mut journal.as_slice(), "g2", &mut kept, &mut sha256, &mut commands).unwrap();
         assert_eq!((stop, kept), (Some(Stop::OtherSnapshot), base));
+    }
+
+    /// A header of exactly `MAX_HEADER_BYTES` is written and read back; one byte more is refused
+    /// by the writer, as every reader refuses it.
+    #[test]
+    fn header_limit_is_enforced_when_writing() {
+        let empty = serde_json::to_vec(&Header { generation: String::new(), base_sha256: String::new() }).unwrap().len();
+        let header = |bytes: usize| Header { generation: "g".repeat(bytes - empty), base_sha256: String::new() };
+        let at_limit = journal_start(&header(MAX_HEADER_BYTES)).unwrap();
+        assert_eq!(read_header(at_limit.as_slice()).unwrap().generation.len(), MAX_HEADER_BYTES - empty);
+        let snapshot = encode_snapshot(&header(MAX_HEADER_BYTES), b"").unwrap();
+        assert_eq!(read_header(snapshot.as_slice()).unwrap().generation.len(), MAX_HEADER_BYTES - empty);
+        assert!(journal_start(&header(MAX_HEADER_BYTES + 1)).is_err());
+        assert!(encode_snapshot(&header(MAX_HEADER_BYTES + 1), b"").is_err());
+    }
+
+    /// A record that would not fit one frame asks for a snapshot even when the caller's limit is
+    /// larger than a frame.
+    #[test]
+    fn record_over_the_frame_limit_needs_a_snapshot() {
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"name":"Large"})).unwrap();
+        let project = session.snapshot().unwrap();
+        let before = Documents::new();
+        // Zeroed memory: never written, so the test does not touch 64 MiB.
+        let after = Documents::from([("project.json".to_owned(), vec![0; MAX_FRAME_BYTES])]);
+        let edit = CommittedEdit { command: PLACE_SYMBOL.into(), params: json!({}), revision: 1, project };
+        let encoded = encode_record(&edit, &before, "before", &after, "after", 2 * MAX_FRAME_BYTES).unwrap();
+        assert!(encoded.is_none());
+        let small = Documents::from([("project.json".to_owned(), b"{}".to_vec())]);
+        let payload = encode_record(&edit, &before, "before", &small, "after", 2 * MAX_FRAME_BYTES).unwrap().unwrap();
+        assert!(frame(&payload).is_ok());
     }
 }

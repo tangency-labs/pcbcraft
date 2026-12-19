@@ -2785,14 +2785,25 @@ projects and downloads are never touched.
 or when it is closed or replaced after **Don't Save**. A download is not a real
 save, because the browser cannot confirm the file was kept: the entry stays and
 keeps recording, like the page's leave warning. Closing or reloading the tab, a
-crash or a killed browser leave the entry for the next start. When the offer
-lists entries, it first removes entries no open tab holds that last changed
-more than 14 days ago or have no snapshot, then all but the newest 8.
+crash or a killed browser leave the entry for the next start. When storage
+refuses to remove an entry the tab no longer keeps, the tab tries again on each
+later frame, also after recording stopped, until the removal succeeds. When the
+offer lists entries, it first removes entries no open tab holds that last
+changed more than 14 days ago, have no snapshot or have a damaged time, then all
+but the newest 8. It takes each such entry's lock first and removes the entry
+only if, read again under that lock, it is still due for removal, so an entry
+another tab has claimed in the meantime is kept. A removal that fails on
+**Discard** is reported in the dialog; whatever was not removed stays for a later
+**Discard** or for retention.
 
-**Tabs.** Each tab holds a Web Lock named for its token while it is open, and a tab holds one named for an entry it
-recovers or discards. The offer does not list, recover or remove entries
-another open tab holds, nor the tab's own. A browser without Web Locks cannot
-tell, so it offers every entry but the tab's own. Entries are not synchronized
+**Tabs.** Each tab holds a Web Lock named for its token while it is open, and a
+tab holds one named for an entry it recovers, discards or removes for retention.
+The offer does not list, recover or remove entries another open tab holds, nor
+the tab's own. Without the Web Locks API (browsers offer it only on HTTPS or
+`localhost` pages) a tab cannot tell which entries are in use, so recovery is
+off: the tab neither records nor offers entries, and the status bar says once,
+when there is unsaved work, "Unsaved work isn’t being kept for recovery: this
+browser can't coordinate recovery between tabs". Entries are not synchronized
 between tabs, browser profiles or devices.
 
 **Storage limits.** Local storage usually holds about 5 MB of text per site,

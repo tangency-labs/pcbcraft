@@ -18,12 +18,13 @@
 //! removed before the new journal header is written, so a tab that dies between two writes
 //! leaves the last complete state: either the old snapshot and its journal, or the new snapshot
 //! whose generation the old header does not name. A failed write keeps the last complete entry,
-//! stops recording for this tab and leaves one notice; editing goes on.
+//! stops recording for this tab and leaves one notice; editing goes on. An entry the tab no
+//! longer needs but could not remove is removed again on later frames until that succeeds.
 //!
-//! Each tab holds a Web Lock named for its own token, and a tab that recovers an entry holds a
-//! lock named for that entry, so other tabs never offer, recover or remove an entry that is
-//! still in use. A browser without the Web Locks API cannot tell, so all entries but the tab's
-//! own are offered there.
+//! Each tab holds a Web Lock named for its own token, and a tab that recovers, discards or
+//! removes an expired entry holds a lock named for that entry, so other tabs never offer,
+//! recover or remove an entry that is still in use. A browser without the Web Locks API cannot
+//! tell which entries are in use, so recovery is off there.
 #![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 
 use std::{
@@ -46,8 +47,12 @@ use pcbcraft_engine::{
 pub(crate) const PREFIX: &str = "pcbcraft.recovery/";
 /// Start of the status-bar notice once recording stops.
 pub(crate) const OFF: &str = "Unsaved work isn’t being kept for recovery";
-/// Shown when a tab cannot reach browser storage at all.
-pub(crate) const UNAVAILABLE: &str = "Browser storage is unavailable, so unsaved work can't be recovered in this tab.";
+/// Why recording is off when the tab cannot reach browser storage at all.
+pub(crate) const NO_STORAGE: &str = "browser storage is unavailable";
+/// Why recording is off when the browser has no Web Locks to tell which tab uses an entry.
+pub(crate) const NO_LOCKS: &str = "this browser can't coordinate recovery between tabs";
+/// Shown by the offer when either is missing.
+pub(crate) const UNAVAILABLE: &str = "Browser storage or Web Locks are unavailable, so unsaved work can't be recovered in this tab.";
 /// Shown when an entry is in use by another tab, already taken or gone.
 const BUSY: &str = "The recovery entry is busy or no longer available. List entries again.";
 /// A record may hold at least this many bytes even when the snapshot is smaller.
@@ -62,14 +67,34 @@ const RETENTION_ENTRIES: usize = 8;
 /// Entry ids are a project UUID, a tab token and a time stamp.
 const MAX_ID_LEN: usize = 80;
 
+/// A value as read from storage.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Item {
+    Missing,
+    Bytes(Vec<u8>),
+    /// Storage answered, but the value is not one this module writes.
+    Damaged(String),
+}
+
 /// The browser's key-value storage, or a stand-in for tests. Values are bytes; failures are
 /// messages for the person.
 pub(crate) trait Store: Send + Sync + std::fmt::Debug {
-    fn get(&self, key: &str) -> Result<Option<Vec<u8>>, String>;
+    /// Read `key`. `Err` means storage could not be read at all.
+    fn read(&self, key: &str) -> Result<Item, String>;
     fn set(&self, key: &str, bytes: &[u8]) -> Result<(), String>;
-    fn remove(&self, key: &str);
+    /// Remove `key`; a key that is already gone is removed.
+    fn remove(&self, key: &str) -> Result<(), String>;
     /// Every key that starts with [`PREFIX`].
     fn keys(&self) -> Result<Vec<String>, String>;
+
+    /// Read `key`, with a damaged value as an error.
+    fn get(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
+        match self.read(key)? {
+            Item::Missing => Ok(None),
+            Item::Bytes(bytes) => Ok(Some(bytes)),
+            Item::Damaged(error) => Err(error),
+        }
+    }
 }
 
 pub(crate) type Shared = Arc<dyn Store>;
@@ -174,26 +199,36 @@ fn scan(store: &dyn Store) -> Result<BTreeMap<String, Stored>, String> {
         let entry = entries.entry(id.to_owned()).or_default();
         match part {
             "pc" => entry.snapshot = true,
-            "time" => entry.time = store.get(&name)?.and_then(|bytes| String::from_utf8(bytes).ok()?.parse().ok()),
+            // A damaged time is the entry's own problem: it reads as no time, which retention removes.
+            "time" => {
+                entry.time = match store.read(&name)? {
+                    Item::Bytes(bytes) => String::from_utf8(bytes).ok().and_then(|text| text.parse().ok()),
+                    Item::Missing | Item::Damaged(_) => None,
+                }
+            }
             _ => {}
         }
     }
     Ok(entries)
 }
 
-/// Remove every key of entry `id`.
+/// Remove every key of entry `id`. Every key is tried; the first failure is returned.
 fn remove_entry(store: &dyn Store, id: &str) -> Result<(), String> {
     let start = key(id, "");
+    let mut failed = None;
     for name in store.keys()?.iter().filter(|name| name.starts_with(&start)) {
-        store.remove(name);
+        if let Err(error) = store.remove(name) {
+            failed.get_or_insert(error);
+        }
     }
-    Ok(())
+    failed.map_or(Ok(()), Err)
 }
 
-/// Remove entries no tab holds that are older than the retention age, have no snapshot, or are
-/// beyond the newest [`RETENTION_ENTRIES`].
-fn prune(store: &dyn Store, held: &dyn Fn(&str) -> bool) -> Result<(), String> {
+/// The entries retention removes now: entries no tab holds that are older than the retention
+/// age, have no snapshot, or are beyond the newest [`RETENTION_ENTRIES`].
+pub(crate) fn retention_candidates(store: &dyn Store, held: &dyn Fn(&str) -> bool) -> Result<Vec<String>, String> {
     let now = now_millis() / 1000;
+    let mut expired = Vec::new();
     let mut kept = Vec::new();
     for (id, stored) in scan(store)? {
         if in_use(&id, held) {
@@ -201,12 +236,23 @@ fn prune(store: &dyn Store, held: &dyn Fn(&str) -> bool) -> Result<(), String> {
         }
         match stored.time {
             Some(time) if stored.snapshot && now.saturating_sub(time) <= RETENTION_SECONDS => kept.push((time, id)),
-            _ => remove_entry(store, &id)?,
+            _ => expired.push(id),
         }
     }
     kept.sort_unstable_by(|a, b| b.cmp(a));
-    for (_, id) in kept.iter().skip(RETENTION_ENTRIES) {
-        remove_entry(store, id)?;
+    expired.extend(kept.into_iter().skip(RETENTION_ENTRIES).map(|(_, id)| id));
+    Ok(expired)
+}
+
+/// Remove the retention candidates whose entry lock this tab took for removal (`locked`). The
+/// candidates are found again now, under those locks, so an entry another tab claimed or wrote
+/// since they were first read is kept: a claim holds the entry lock, which this tab then could
+/// not take.
+fn prune(store: &dyn Store, held: &dyn Fn(&str) -> bool, locked: &dyn Fn(&str) -> bool) -> Result<(), String> {
+    for id in retention_candidates(store, held)? {
+        if locked(&id) {
+            remove_entry(store, &id)?;
+        }
     }
     Ok(())
 }
@@ -248,8 +294,9 @@ struct Live {
 }
 
 impl Live {
-    /// Write the first snapshot of a new entry. A failure removes what was written.
-    fn start(store: &dyn Store, tab: &str, project: Arc<Project>, root: u64) -> Result<Self, String> {
+    /// Write the first snapshot of a new entry. A failure removes what was written, or leaves
+    /// the id in `leftover` when that removal fails too.
+    fn start(store: &dyn Store, tab: &str, project: Arc<Project>, root: u64, leftover: &mut Vec<String>) -> Result<Self, String> {
         let documents = encode_documents(Arc::clone(&project))?;
         let mut live = Self {
             id: new_entry_id(project.id(), tab),
@@ -268,6 +315,7 @@ impl Live {
             // Nothing of a first snapshot that failed is worth keeping.
             if let Err(cleanup) = remove_entry(store, &live.id) {
                 log::warn!("recovery: could not remove a failed entry: {cleanup}");
+                leftover.push(live.id);
             }
             return Err(error);
         }
@@ -285,8 +333,10 @@ impl Live {
             return Err("the recovery snapshot does not match the project".to_owned());
         }
         store.set(&key(&self.id, "pc"), &snapshot)?;
+        // A record left behind would follow the new header, so a failed removal stops here: the
+        // old header names the old generation, and recovery reads the new snapshot alone.
         for index in 0..self.records {
-            store.remove(&record_key(&self.id, index));
+            store.remove(&record_key(&self.id, index))?;
         }
         self.records = 0;
         let start = journal::journal_start(&header)?;
@@ -343,21 +393,36 @@ pub(crate) struct Recorder {
     pending: Arc<Pending>,
     attached: bool,
     entry: Option<Live>,
+    /// Entries of this tab it no longer keeps but could not remove; removal is tried again on
+    /// every frame, also once recording has stopped, until it succeeds.
+    leftover: Vec<String>,
     notice: Option<String>,
-    /// Browser storage could not be opened, which is said once there is work to keep.
-    unavailable: bool,
+    /// Why there is no store, which is said once there is work to keep.
+    off: Option<&'static str>,
 }
 
 impl Default for Recorder {
     fn default() -> Self {
-        Self { store: None, tab: tab().to_owned(), pending: Arc::default(), attached: false, entry: None, notice: None, unavailable: false }
+        Self {
+            store: None,
+            tab: tab().to_owned(),
+            pending: Arc::default(),
+            attached: false,
+            entry: None,
+            leftover: Vec::new(),
+            notice: None,
+            off: None,
+        }
     }
 }
 
 impl Recorder {
-    /// Record into `store`, or only report that recovery is off when there is none.
-    pub(crate) fn new(store: Option<Shared>) -> Self {
-        Self { unavailable: store.is_none(), store, ..Self::default() }
+    /// Record into `store`, or only report why recovery is off when there is none.
+    pub(crate) fn new(store: Result<Shared, &'static str>) -> Self {
+        match store {
+            Ok(store) => Self { store: Some(store), ..Self::default() },
+            Err(reason) => Self { off: Some(reason), ..Self::default() },
+        }
     }
 
     /// The notice for the status bar once recording stopped, shown until the tab closes.
@@ -374,11 +439,16 @@ impl Recorder {
     /// real save; a download does not change it.
     pub(crate) fn tick(&mut self, session: &mut Session, dirty: bool) {
         let Some(store) = self.store.clone() else {
-            if self.unavailable && dirty && self.notice.is_none() && session.project().is_some() {
-                self.notice = Some(format!("{OFF}: browser storage is unavailable"));
+            if let Some(reason) = self.off
+                && dirty
+                && self.notice.is_none()
+                && session.project().is_some()
+            {
+                self.notice = Some(format!("{OFF}: {reason}"));
             }
             return;
         };
+        self.leftover.retain(|id| remove_entry(store.as_ref(), id).is_err());
         if !self.attached {
             self.attached = true;
             session.observe_edits(Some(self.pending.clone()));
@@ -390,12 +460,14 @@ impl Recorder {
             && let Err(error) = remove_entry(store.as_ref(), &live.id)
         {
             log::warn!("recovery: could not remove the entry of a saved or closed project: {error}");
+            self.leftover.push(live.id);
         }
         let Some(project) = current.filter(|_| self.notice.is_none()) else { return };
         let result = match &mut self.entry {
             Some(live) if Arc::ptr_eq(&live.recorded, &project) => Ok(()),
             Some(live) => live.record(store.as_ref(), Arc::clone(&project), edit.as_ref().filter(|edit| Arc::ptr_eq(&edit.project, &project))),
-            None => Live::start(store.as_ref(), &self.tab, project, session.history_root_revision()).map(|live| self.entry = Some(live)),
+            None => Live::start(store.as_ref(), &self.tab, project, session.history_root_revision(), &mut self.leftover)
+                .map(|live| self.entry = Some(live)),
         };
         if let Err(error) = result {
             log::warn!("recovery: {error}");
@@ -430,12 +502,17 @@ pub(crate) struct Claim {
 }
 
 impl Claim {
-    /// Remove the claimed entry after an explicit discard, or once this tab's own entry holds
-    /// the recovered work.
+    /// Remove the claimed entry after an explicit discard and give up the claim, whether or not
+    /// every key could be removed.
     pub(crate) fn discard(mut self) -> Result<(), String> {
-        let removed = remove_entry(self.store.as_ref(), &self.id);
+        let removed = self.remove();
         release(&std::mem::take(&mut self.id));
         removed
+    }
+
+    /// Remove the claimed entry and keep the claim, so a failed removal can be tried again.
+    pub(crate) fn remove(&self) -> Result<(), String> {
+        remove_entry(self.store.as_ref(), &self.id)
     }
 }
 
@@ -456,9 +533,14 @@ fn release(id: &str) {
 fn release(_id: &str) {}
 
 /// List entries no other tab holds, for all projects or one project UUID, newest first. Entries
-/// past retention are removed first.
-pub(crate) fn list(store: &Shared, project_id: Option<&str>, held: &dyn Fn(&str) -> bool) -> Result<Vec<Entry>, String> {
-    prune(store.as_ref(), held)?;
+/// past retention whose entry lock this tab took (`locked`, see [`prune`]) are removed first.
+pub(crate) fn list(
+    store: &Shared,
+    project_id: Option<&str>,
+    held: &dyn Fn(&str) -> bool,
+    locked: &dyn Fn(&str) -> bool,
+) -> Result<Vec<Entry>, String> {
+    prune(store.as_ref(), held, locked)?;
     let mut entries: Vec<Entry> = scan(store.as_ref())?
         .into_iter()
         .filter(|(id, stored)| stored.snapshot && !in_use(id, held))
@@ -482,8 +564,8 @@ fn claim(store: &Shared, id: &str, held: &dyn Fn(&str) -> bool) -> Result<Claim,
     Ok(claim)
 }
 
-/// Read entry `id`: its snapshot, then each journal record that continues it. A torn or
-/// inconsistent record ends replay with the state before it; an unreadable snapshot or an
+/// Read entry `id`: its snapshot, then each journal record that continues it. A torn, damaged
+/// or inconsistent record ends replay with the state before it; an unreadable snapshot or an
 /// unsupported journal is an error that keeps the entry.
 pub(crate) fn recover(store: &Shared, id: &str, held: &dyn Fn(&str) -> bool) -> Result<(Claim, Recovered), String> {
     let claim = claim(store, id, held)?;
@@ -491,14 +573,23 @@ pub(crate) fn recover(store: &Shared, id: &str, held: &dyn Fn(&str) -> bool) -> 
     let (header, mut documents) = journal::decode_snapshot(&snapshot)?;
     let mut sha256 = journal::documents_sha256(&documents);
     let mut commands = Vec::new();
-    let stop = match store.get(&key(id, "journal"))? {
-        None => None,
-        Some(mut bytes) => {
+    let stop = match store.read(&key(id, "journal"))? {
+        Item::Missing => None,
+        Item::Damaged(reason) => Some(Stop::Header(reason)),
+        Item::Bytes(mut bytes) => {
+            let mut damaged = None;
             for index in 0.. {
-                let Some(frame) = store.get(&record_key(id, index))? else { break };
-                bytes.extend(frame);
+                match store.read(&record_key(id, index))? {
+                    Item::Missing => break,
+                    Item::Bytes(frame) => bytes.extend(frame),
+                    Item::Damaged(reason) => {
+                        damaged = Some(Stop::Unreadable { index, reason });
+                        break;
+                    }
+                }
             }
-            journal::replay(&mut bytes.as_slice(), &header.generation, &mut documents, &mut sha256, &mut commands)?
+            // Replay that reads every record before a damaged one ends there.
+            journal::replay(&mut bytes.as_slice(), &header.generation, &mut documents, &mut sha256, &mut commands)?.or(damaged)
         }
     };
     let project = decode_documents(&documents)?;
@@ -518,22 +609,26 @@ pub(crate) struct Base64Values<S>(pub(crate) S);
 pub(crate) trait TextStore: Send + Sync + std::fmt::Debug {
     fn get(&self, key: &str) -> Result<Option<String>, String>;
     fn set(&self, key: &str, value: &str) -> Result<(), String>;
-    fn remove(&self, key: &str);
+    /// Remove `key`; a key that is already gone is removed.
+    fn remove(&self, key: &str) -> Result<(), String>;
     fn keys(&self, prefix: &str) -> Result<Vec<String>, String>;
 }
 
 impl<S: TextStore> Store for Base64Values<S> {
-    fn get(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
+    fn read(&self, key: &str) -> Result<Item, String> {
         let engine = base64::engine::general_purpose::STANDARD;
-        self.0.get(key)?.map(|text| engine.decode(text).map_err(|error| format!("{key}: {error}"))).transpose()
+        Ok(match self.0.get(key)? {
+            None => Item::Missing,
+            Some(text) => engine.decode(text).map_or_else(|error| Item::Damaged(format!("{key}: {error}")), Item::Bytes),
+        })
     }
 
     fn set(&self, key: &str, bytes: &[u8]) -> Result<(), String> {
         self.0.set(key, &base64::engine::general_purpose::STANDARD.encode(bytes))
     }
 
-    fn remove(&self, key: &str) {
-        self.0.remove(key);
+    fn remove(&self, key: &str) -> Result<(), String> {
+        self.0.remove(key)
     }
 
     fn keys(&self) -> Result<Vec<String>, String> {
@@ -566,6 +661,11 @@ export function recoveryAvailable() {
     return storage() !== null;
 }
 
+export function recoveryLocks() {
+    const locks = navigator.locks;
+    return !!locks && typeof locks.request === 'function' && typeof locks.query === 'function';
+}
+
 export function recoveryGet(key) {
     return opened().getItem(key);
 }
@@ -581,7 +681,12 @@ export function recoverySet(key, value) {
 }
 
 export function recoveryRemove(key) {
-    try { const store = storage(); if (store) store.removeItem(key); } catch (error) {}
+    const store = opened();
+    try {
+        store.removeItem(key);
+    } catch (error) {
+        throw String((error && error.message) || error);
+    }
 }
 
 export function recoveryKeys(prefix) {
@@ -597,7 +702,7 @@ export function recoveryKeys(prefix) {
 const released = new Map();
 
 export function recoveryHold(name) {
-    if (!navigator.locks) return Promise.resolve(true);
+    if (!navigator.locks) return Promise.resolve(false);
     return new Promise((resolve) => {
         navigator.locks.request(name, {ifAvailable: true}, (lock) => {
             if (!lock) { resolve(false); return null; }
@@ -613,21 +718,23 @@ export function recoveryRelease(name) {
 }
 
 export function recoveryHeld() {
-    if (!navigator.locks || !navigator.locks.query) return Promise.resolve('');
+    if (!navigator.locks || !navigator.locks.query) return Promise.reject('this browser can\\'t coordinate recovery between tabs');
     return navigator.locks.query()
         .then((state) => (state.held || []).map((lock) => lock.name).join('\\n'))
-        .catch(() => '');
+        .catch((error) => { throw String((error && error.message) || error); });
 }
 ")]
     extern "C" {
         #[wasm_bindgen(js_name = recoveryAvailable)]
         fn available_js() -> bool;
+        #[wasm_bindgen(js_name = recoveryLocks)]
+        fn locks_js() -> bool;
         #[wasm_bindgen(catch, js_name = recoveryGet)]
         fn get_js(key: &str) -> Result<Option<String>, JsValue>;
         #[wasm_bindgen(catch, js_name = recoverySet)]
         fn set_js(key: &str, value: &str) -> Result<(), JsValue>;
-        #[wasm_bindgen(js_name = recoveryRemove)]
-        fn remove_js(key: &str);
+        #[wasm_bindgen(catch, js_name = recoveryRemove)]
+        fn remove_js(key: &str) -> Result<(), JsValue>;
         #[wasm_bindgen(catch, js_name = recoveryKeys)]
         fn keys_js(prefix: &str) -> Result<String, JsValue>;
         #[wasm_bindgen(js_name = recoveryHold)]
@@ -643,6 +750,8 @@ export function recoveryHeld() {
         static HELD: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
         /// Lock names this tab holds.
         static OWN: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+        /// Entries whose lock this tab took to remove them for retention.
+        static PRUNING: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
     }
 
     fn message(error: &JsValue) -> String {
@@ -665,8 +774,8 @@ export function recoveryHeld() {
             set_js(key, value).map_err(|error| message(&error))
         }
 
-        fn remove(&self, key: &str) {
-            remove_js(key);
+        fn remove(&self, key: &str) -> Result<(), String> {
+            remove_js(key).map_err(|error| message(&error))
         }
 
         fn keys(&self, prefix: &str) -> Result<Vec<String>, String> {
@@ -675,9 +784,16 @@ export function recoveryHeld() {
         }
     }
 
-    /// The tab's local storage, unless the browser does not offer it here.
-    pub(crate) fn store() -> Option<Shared> {
-        available_js().then(|| Arc::new(Base64Values(LocalStorage)) as Shared)
+    /// The tab's local storage, unless the browser does not offer it here or has no Web Locks to
+    /// tell which tab uses an entry; the error says which.
+    pub(crate) fn store() -> Result<Shared, &'static str> {
+        if !available_js() {
+            return Err(super::NO_STORAGE);
+        }
+        if !locks_js() {
+            return Err(super::NO_LOCKS);
+        }
+        Ok(Arc::new(Base64Values(LocalStorage)) as Shared)
     }
 
     /// Hold this tab's own lock until the page goes away.
@@ -699,20 +815,61 @@ export function recoveryHeld() {
         }
     }
 
-    /// Claim entry `claim` when given, then read which locks are held now. A claim another tab
-    /// holds is refused.
-    pub(crate) async fn prepare(claim: Option<&str>) -> Result<(), String> {
-        if let Some(id) = claim {
-            let name = super::entry_lock(id);
-            let granted = JsFuture::from(hold_js(&name)).await.ok().and_then(|granted| granted.as_bool()).unwrap_or(false);
-            if !granted {
-                return Err(super::BUSY.into());
-            }
-            OWN.with_borrow_mut(|own| own.insert(name));
-        }
-        let names = JsFuture::from(held_js()).await.ok().and_then(|names| names.as_string()).unwrap_or_default();
+    /// Take lock `name` if no one holds it, this tab included.
+    async fn hold(name: &str) -> bool {
+        JsFuture::from(hold_js(name)).await.ok().and_then(|granted| granted.as_bool()).unwrap_or(false)
+    }
+
+    /// Read which locks are held now. A failure is an error, never "nothing is held".
+    async fn refresh_held() -> Result<(), String> {
+        let names = JsFuture::from(held_js()).await.map_err(|error| message(&error))?.as_string().unwrap_or_default();
         HELD.with_borrow_mut(|held| *held = names.split('\n').filter(|name| !name.is_empty()).map(str::to_owned).collect());
         Ok(())
+    }
+
+    /// Claim entry `claim` when given, then read which locks are held now. A claim another tab
+    /// holds is refused, and a claim is given up again when the locks cannot be read.
+    pub(crate) async fn prepare(claim: Option<&str>) -> Result<(), String> {
+        let name = claim.map(super::entry_lock);
+        if let Some(name) = &name {
+            if !hold(name).await {
+                return Err(super::BUSY.into());
+            }
+            OWN.with_borrow_mut(|own| own.insert(name.clone()));
+        }
+        let refreshed = refresh_held().await;
+        if let (Err(_), Some(name)) = (&refreshed, &name) {
+            release(name);
+        }
+        refreshed
+    }
+
+    /// Take the entry lock of each entry retention would remove now, then read which locks are
+    /// held. An entry another tab claimed in the meantime keeps its lock there, so this tab
+    /// does not get it and [`super::list`] does not remove the entry. [`end_retention`] gives
+    /// the locks up.
+    pub(crate) async fn prepare_retention(store: &Shared) -> Result<(), String> {
+        refresh_held().await?;
+        for id in super::retention_candidates(store.as_ref(), &held)? {
+            let name = super::entry_lock(&id);
+            if hold(&name).await {
+                OWN.with_borrow_mut(|own| own.insert(name));
+                PRUNING.with_borrow_mut(|pruning| pruning.insert(id));
+            }
+        }
+        refresh_held().await
+    }
+
+    /// Whether this tab holds entry `id`'s lock to remove it for retention.
+    pub(crate) fn pruning(id: &str) -> bool {
+        PRUNING.with_borrow(|pruning| pruning.contains(id))
+    }
+
+    /// Give up the entry locks taken for retention.
+    pub(crate) fn end_retention() {
+        for id in PRUNING.with_borrow_mut(std::mem::take) {
+            release(&super::entry_lock(&id));
+        }
     }
 }
 

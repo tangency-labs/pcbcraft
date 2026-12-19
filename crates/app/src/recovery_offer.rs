@@ -51,8 +51,9 @@ mod backend {
     pub(super) type Store = Shared;
     pub(super) type StoreRef = Shared;
 
+    /// Retention removes only the entries whose locks the worker took ([`super::Hold::Retention`]).
     pub(super) fn list(store: &Shared, project_id: Option<&str>) -> Result<Vec<Entry>, String> {
-        browser::list(store, project_id, &web::held)
+        browser::list(store, project_id, &web::held, &web::pruning)
     }
 
     pub(super) fn recover(store: &Shared, id: &str) -> Result<(Claim, Recovered), String> {
@@ -70,6 +71,19 @@ mod backend {
 }
 
 type Reply<T> = Receiver<Result<T, String>>;
+
+/// The locks the browser takes before an operation runs. The desktop operation takes its own
+/// locks, so there this says nothing.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+enum Hold {
+    /// Only the desktop's post-save cleanup runs with nothing to take.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    Nothing,
+    /// The lock of the entry the operation decides on.
+    Entry(String),
+    /// The locks of the entries retention removes before listing.
+    Retention(backend::Store),
+}
 
 #[derive(Debug)]
 enum Job {
@@ -122,6 +136,9 @@ pub(super) struct Startup {
     error: Option<String>,
     auto_offer: AutoOffer,
     source: Option<(u64, uuid::Uuid, Claim)>,
+    /// Removing the browser source failed once; later attempts stay quiet.
+    #[cfg(target_arch = "wasm32")]
+    source_failed: bool,
 }
 
 impl Startup {
@@ -149,11 +166,11 @@ impl Startup {
         let job = match command {
             backend::LIST => {
                 let project_id = argument.map(str::to_owned);
-                Job::List(worker(ctx, None, move || backend::list(&dir, project_id.as_deref()))?)
+                Job::List(worker(ctx, Hold::Retention(dir.clone()), move || backend::list(&dir, project_id.as_deref()))?)
             }
             backend::RECOVER => {
                 let id = id()?;
-                Job::Recover { reply: worker(ctx, Some(id.clone()), move || prepare_open(&dir, &id))?, revision, cancelled: false }
+                Job::Recover { reply: worker(ctx, Hold::Entry(id.clone()), move || prepare_open(&dir, &id))?, revision, cancelled: false }
             }
             backend::DISCARD => {
                 let id = id()?;
@@ -161,7 +178,7 @@ impl Startup {
                     return Err("Confirm this recovery entry before discarding it.".into());
                 }
                 self.confirm = None;
-                Job::Discard(worker(ctx, Some(id.clone()), move || backend::discard(&dir, &id))?)
+                Job::Discard(worker(ctx, Hold::Entry(id.clone()), move || backend::discard(&dir, &id))?)
             }
             _ => return Err(format!("Unknown recovery command `{command}`.")),
         };
@@ -187,7 +204,7 @@ impl Startup {
     pub(super) fn saved(&mut self, session: &pcbcraft_engine::Session, ctx: &egui::Context) {
         self.keep_only_current(session);
         if let Some((_, _, claim)) = self.source.take() {
-            match worker(ctx, None, move || backend::discard_claim(claim)) {
+            match worker(ctx, Hold::Nothing, move || backend::discard_claim(claim)) {
                 Ok(reply) => self.cleanup = Some(reply),
                 Err(error) => log::warn!("Could not start removing the saved recovery entry: {error}"),
             }
@@ -210,14 +227,21 @@ impl Startup {
 
     /// In the browser, the source of recovered work is removed as soon as this tab's own entry
     /// holds the recovered project, so a later start offers the work once, not twice. Saving
-    /// in the browser is a download, which never removes it otherwise.
+    /// in the browser is a download, which never removes it otherwise. A failed removal keeps
+    /// the claim, and with it the entry's lock, and is tried again on the next frame.
     #[cfg(target_arch = "wasm32")]
     pub(super) fn kept_elsewhere(&mut self, stored: Option<(uuid::Uuid, u64)>) {
-        if stored.is_some()
-            && let Some((_, _, claim)) = self.source.take_if(|(root, id, _)| stored == Some((*id, *root)))
-            && let Err(error) = claim.discard()
-        {
-            log::warn!("Could not remove the recovered entry: {error}");
+        let Some((root, id, claim)) = &self.source else { return };
+        if stored != Some((*id, *root)) {
+            return;
+        }
+        match claim.remove() {
+            Ok(()) => self.source = None,
+            Err(error) if !self.source_failed => {
+                log::warn!("Could not remove the recovered entry, trying again: {error}");
+                self.source_failed = true;
+            }
+            Err(_) => {}
         }
     }
 
@@ -262,11 +286,11 @@ impl Startup {
 
 /// Run only a single supplied operation and wake the UI on completion. If the editor closes,
 /// dropping the receiver also drops a successful but unadopted claim, preserving the entry.
-/// The desktop operation takes its own entry lock; `_claim` matters only in the browser.
+/// The desktop operation takes its own entry lock; `_hold` matters only in the browser.
 #[cfg(not(target_arch = "wasm32"))]
 fn worker<T: Send + 'static>(
     ctx: &egui::Context,
-    _claim: Option<String>,
+    _hold: Hold,
     operation: impl FnOnce() -> Result<T, String> + Send + 'static,
 ) -> Result<Reply<T>, String> {
     let (send, reply) = mpsc::channel();
@@ -281,21 +305,23 @@ fn worker<T: Send + 'static>(
     Ok(reply)
 }
 
-/// The browser runs the operation on the page's own thread once it has taken the Web Lock for
-/// entry `claim`, when given, and read which entries other tabs hold.
+/// The browser runs the operation on the page's own thread once it has taken the Web Locks
+/// `hold` names and read which entries other tabs hold. Locks taken for retention are given up
+/// when the operation ends; a claimed entry's lock goes with its [`Claim`].
 #[cfg(target_arch = "wasm32")]
-fn worker<T: 'static>(
-    ctx: &egui::Context,
-    claim: Option<String>,
-    operation: impl FnOnce() -> Result<T, String> + 'static,
-) -> Result<Reply<T>, String> {
+fn worker<T: 'static>(ctx: &egui::Context, hold: Hold, operation: impl FnOnce() -> Result<T, String> + 'static) -> Result<Reply<T>, String> {
+    use crate::browser_recovery::web;
+
     let (send, reply) = mpsc::channel();
     let wake = ctx.clone();
     wasm_bindgen_futures::spawn_local(async move {
-        let result = match crate::browser_recovery::web::prepare(claim.as_deref()).await {
-            Ok(()) => operation(),
-            Err(error) => Err(error),
+        let prepared = match &hold {
+            Hold::Nothing => web::prepare(None).await,
+            Hold::Entry(id) => web::prepare(Some(id.as_str())).await,
+            Hold::Retention(store) => web::prepare_retention(store).await,
         };
+        let result = prepared.and_then(|()| operation());
+        web::end_retention();
         let _ = send.send(result);
         wake.request_repaint();
     });
@@ -414,6 +440,10 @@ impl PcbApp {
             return;
         }
         self.recovery.source = Some((self.session.history_root_revision(), opening.project_id, opening.claim));
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.recovery.source_failed = false;
+        }
         self.views.bind_opened_project(&self.session);
         for view in self.views.all_mut() {
             view.fit_opened_project();

@@ -7,8 +7,9 @@ use serde_json::{Value, json};
 #[derive(Clone, Debug, Default)]
 struct Memory(Arc<Mutex<State>>);
 
-/// The stored values, and the most characters the store holds when it is limited.
-type State = (BTreeMap<String, String>, Option<usize>);
+/// The stored values, the most characters the store holds when it is limited, and whether it
+/// refuses to remove keys.
+type State = (BTreeMap<String, String>, Option<usize>, bool);
 
 impl Memory {
     fn used(values: &BTreeMap<String, String>) -> usize {
@@ -32,6 +33,11 @@ impl Memory {
     fn put(&self, key: &str, value: String) {
         self.0.lock().unwrap().0.insert(key.to_owned(), value);
     }
+
+    /// Refuse, or again allow, removing keys, as storage that became unavailable does.
+    fn refuse_removal(&self, refuse: bool) {
+        self.0.lock().unwrap().2 = refuse;
+    }
 }
 
 impl TextStore for Memory {
@@ -49,8 +55,13 @@ impl TextStore for Memory {
         Ok(())
     }
 
-    fn remove(&self, key: &str) {
-        self.0.lock().unwrap().0.remove(key);
+    fn remove(&self, key: &str) -> Result<(), String> {
+        let mut state = self.0.lock().unwrap();
+        if state.2 {
+            return Err("browser storage is unavailable".into());
+        }
+        state.0.remove(key);
+        Ok(())
     }
 
     fn keys(&self, prefix: &str) -> Result<Vec<String>, String> {
@@ -64,10 +75,12 @@ fn shared(memory: &Memory) -> Shared {
 
 /// The recorder of another tab, which this test process plays.
 fn other_tab(store: Shared, tab: &str) -> Recorder {
-    Recorder { tab: tab.to_owned(), ..Recorder::new(Some(store)) }
+    Recorder { tab: tab.to_owned(), ..Recorder::new(Ok(store)) }
 }
 
 const NOBODY: &dyn Fn(&str) -> bool = &|_| false;
+/// This tab took the lock of every entry retention removes.
+const ALL: &dyn Fn(&str) -> bool = &|_| true;
 
 fn at(x: i64, y: i64) -> Value {
     json!({"x_nm": x * GRID_NM, "y_nm": y * GRID_NM})
@@ -134,17 +147,17 @@ fn ten_unsaved_edits_survive_a_killed_tab() {
     // Killed: the recorder and the session go away without removing anything.
     drop((recorder, session));
 
-    let entries = list(&store, None, NOBODY).unwrap();
+    let entries = list(&store, None, NOBODY, ALL).unwrap();
     assert_eq!(entries.iter().map(|entry| entry.id.as_str()).collect::<Vec<_>>(), [id.as_str()]);
     let project_id = id_parts(&id).0.unwrap();
-    assert_eq!(list(&store, Some(project_id), NOBODY).unwrap().len(), 1);
-    assert!(list(&store, Some("00000000-0000-0000-0000-000000000000"), NOBODY).unwrap().is_empty());
+    assert_eq!(list(&store, Some(project_id), NOBODY, ALL).unwrap().len(), 1);
+    assert!(list(&store, Some("00000000-0000-0000-0000-000000000000"), NOBODY, ALL).unwrap().is_empty());
     let (claim, recovered) = recover(&store, &id, NOBODY).unwrap();
     assert_eq!(recovered.stop, None);
     assert_eq!(encode_documents(recovered.project).unwrap(), expected);
     // A recovered entry stays until it is discarded or its work is kept elsewhere.
     drop(claim);
-    assert_eq!(list(&store, None, NOBODY).unwrap().len(), 1);
+    assert_eq!(list(&store, None, NOBODY, ALL).unwrap().len(), 1);
 }
 
 /// The stored keys are the desktop format: the snapshot is a desktop `.pc` and the header and
@@ -190,7 +203,7 @@ fn discard_leaves_no_recovery_copy() {
     discard(&store, &a_id, NOBODY).unwrap();
     assert!(memory.keys().iter().all(|key| !key.contains(&a_id)));
     assert!(memory.keys().iter().any(|key| key.contains(&b_id)));
-    assert_eq!(list(&store, None, NOBODY).unwrap().iter().map(|entry| entry.id.clone()).collect::<Vec<_>>(), [b_id]);
+    assert_eq!(list(&store, None, NOBODY, ALL).unwrap().iter().map(|entry| entry.id.clone()).collect::<Vec<_>>(), [b_id]);
     assert_eq!(discard(&store, &a_id, NOBODY).unwrap_err(), BUSY);
 }
 
@@ -206,7 +219,7 @@ fn only_a_real_save_or_close_removes_the_entry() {
     ten_edits(&mut session, &mut recorder);
     // A download changes nothing the recorder sees: the project is still unsaved.
     recorder.tick(&mut session, true);
-    assert_eq!(list(&store, None, NOBODY).unwrap().len(), 1);
+    assert_eq!(list(&store, None, NOBODY, ALL).unwrap().len(), 1);
     // A real save makes the project clean.
     recorder.tick(&mut session, false);
     assert!(memory.keys().is_empty());
@@ -214,11 +227,11 @@ fn only_a_real_save_or_close_removes_the_entry() {
     // Edits after the save start a new entry; closing the project without saving removes it.
     session.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":40 * GRID_NM,"expected_revision":session.revision()})).unwrap();
     recorder.tick(&mut session, true);
-    assert_eq!(list(&store, None, NOBODY).unwrap().len(), 1);
+    assert_eq!(list(&store, None, NOBODY, ALL).unwrap().len(), 1);
     let mut replaced = new_project("Other");
     std::mem::swap(&mut session, &mut replaced);
     recorder.tick(&mut session, true);
-    let entries = list(&store, None, NOBODY).unwrap();
+    let entries = list(&store, None, NOBODY, ALL).unwrap();
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].project_id.as_deref(), Some(session.project().unwrap().id().to_string().as_str()));
 }
@@ -327,15 +340,15 @@ fn entries_in_use_are_not_offered() {
     let id = writer.entry.as_ref().unwrap().id.clone();
     let open = tab_lock("0000beef");
     let writing = |name: &str| name == open;
-    assert!(list(&store, None, &writing).unwrap().is_empty());
+    assert!(list(&store, None, &writing, ALL).unwrap().is_empty());
     assert_eq!(recover(&store, &id, &writing).unwrap_err(), BUSY);
     assert_eq!(discard(&store, &id, &writing).unwrap_err(), BUSY);
     let claimed = entry_lock(&id);
-    assert!(list(&store, None, &|name: &str| name == claimed).unwrap().is_empty());
-    let mut own = Recorder::new(Some(store.clone()));
+    assert!(list(&store, None, &|name: &str| name == claimed, ALL).unwrap().is_empty());
+    let mut own = Recorder::new(Ok(store.clone()));
     let mut mine = new_project("Mine");
     own.tick(&mut mine, true);
-    assert_eq!(list(&store, None, NOBODY).unwrap().iter().map(|entry| entry.id.clone()).collect::<Vec<_>>(), [id]);
+    assert_eq!(list(&store, None, NOBODY, ALL).unwrap().iter().map(|entry| entry.id.clone()).collect::<Vec<_>>(), [id]);
 }
 
 /// Listing removes entries no tab holds past the retention age, without a snapshot, or beyond
@@ -359,7 +372,7 @@ fn listing_applies_retention() {
     store.set(&key(stale, "pc"), b"old").unwrap();
     let headless = "00000000-0000-0000-0000-000000000002-0000dddd-1";
     store.set(&key(headless, "journal"), b"torn").unwrap();
-    let entries = list(&store, None, NOBODY).unwrap();
+    let entries = list(&store, None, NOBODY, ALL).unwrap();
     assert_eq!(
         entries.iter().map(|entry| entry.id.clone()).collect::<Vec<_>>(),
         ids.iter().rev().take(RETENTION_ENTRIES).cloned().collect::<Vec<_>>()
@@ -367,10 +380,16 @@ fn listing_applies_retention() {
     assert!(memory.keys().iter().all(|key| !key.contains(stale) && !key.contains(headless) && !key.contains(&ids[0]) && !key.contains(&ids[1])));
 }
 
-/// Without browser storage, editing goes on and the tab says once that recovery is off.
+/// Without browser storage, or without Web Locks, editing goes on and the tab says once that
+/// recovery is off.
 #[test]
 fn unavailable_store_says_recovery_is_off_once_there_is_work() {
-    let mut recorder = Recorder::new(None);
+    let mut unlocked = Recorder::new(Err(NO_LOCKS));
+    let mut session = new_project("Unlocked");
+    unlocked.tick(&mut session, true);
+    assert_eq!(unlocked.notice(), Some(format!("{OFF}: this browser can't coordinate recovery between tabs").as_str()));
+
+    let mut recorder = Recorder::new(Err(NO_STORAGE));
     let mut session = Session::default();
     recorder.tick(&mut session, false);
     assert_eq!(recorder.notice(), None);
@@ -380,4 +399,128 @@ fn unavailable_store_says_recovery_is_off_once_there_is_work() {
     session.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
     recorder.tick(&mut session, true);
     assert_eq!(recorder.stored(), None);
+}
+
+/// Retention removes an entry only under its entry lock, after finding it again: an entry
+/// another tab claimed after the candidates were first read keeps its keys, and so does one
+/// that changed since.
+#[test]
+fn retention_keeps_an_entry_claimed_after_it_was_read() {
+    let memory = Memory::default();
+    let store = shared(&memory);
+    let stale = "00000000-0000-0000-0000-000000000001-0000cccc-1";
+    let gone = "00000000-0000-0000-0000-000000000002-0000dddd-1";
+    for id in [stale, gone] {
+        store.set(&key(id, "time"), (now_millis() / 1000 - RETENTION_SECONDS - 60).to_string().as_bytes()).unwrap();
+        store.set(&key(id, "pc"), b"old").unwrap();
+    }
+    assert_eq!(retention_candidates(store.as_ref(), NOBODY).unwrap(), [stale, gone]);
+    // Another tab claims `stale` next, so this tab gets only the lock of `gone`.
+    let claimed = entry_lock(stale);
+    let held = |name: &str| name == claimed;
+    assert!(list(&store, None, &held, &|id: &str| id == gone).unwrap().is_empty());
+    assert!(memory.keys().iter().any(|key| key.contains(stale)));
+    assert!(memory.keys().iter().all(|key| !key.contains(gone)));
+    // Locked, but written again before it is found again: no longer past retention, so kept.
+    store.set(&key(stale, "time"), (now_millis() / 1000).to_string().as_bytes()).unwrap();
+    assert_eq!(list(&store, None, NOBODY, ALL).unwrap().len(), 1);
+    assert!(memory.keys().iter().any(|key| key.contains(stale)));
+}
+
+/// An entry the recorder no longer keeps but could not remove is removed on a later frame,
+/// also after recording stopped, without starting to record again.
+#[test]
+fn failed_cleanup_is_tried_again_until_it_succeeds() {
+    let memory = Memory::default();
+    let store = shared(&memory);
+    let mut session = new_project("Saved");
+    let mut recorder = other_tab(store.clone(), "0000beef");
+    recorder.tick(&mut session, true);
+    assert!(!memory.keys().is_empty());
+    // Saved while storage refuses removal.
+    memory.refuse_removal(true);
+    recorder.tick(&mut session, false);
+    recorder.tick(&mut session, false);
+    assert_eq!(recorder.stored(), None);
+    assert!(!memory.keys().is_empty());
+    memory.refuse_removal(false);
+    recorder.tick(&mut session, false);
+    assert!(memory.keys().is_empty());
+    assert_eq!(recorder.notice(), None);
+
+    // A first snapshot without room, whose cleanup is refused too, leaves its time key.
+    let memory = Memory::default();
+    memory.fill_up(200);
+    memory.refuse_removal(true);
+    let mut recorder = other_tab(shared(&memory), "0000beef");
+    let mut session = new_project("Failed");
+    recorder.tick(&mut session, true);
+    assert!(recorder.notice().unwrap().starts_with(OFF));
+    assert_eq!(memory.keys().len(), 1);
+    memory.refuse_removal(false);
+    recorder.tick(&mut session, true);
+    recorder.tick(&mut session, true);
+    assert!(memory.keys().is_empty());
+    assert_eq!(recorder.stored(), None);
+}
+
+/// A removal storage refuses is an error: a rebase keeps the old journal header, so the new
+/// snapshot is recovered alone, and Discard says it failed and leaves the entry offered.
+#[test]
+fn failed_removal_is_reported() {
+    let memory = Memory::default();
+    let store = shared(&memory);
+    let mut session = new_project("Kept");
+    let mut recorder = other_tab(store.clone(), "0000beef");
+    recorder.tick(&mut session, true);
+    ten_edits(&mut session, &mut recorder);
+    let id = recorder.entry.as_ref().unwrap().id.clone();
+    assert!(recorder.entry.as_ref().unwrap().records > 0);
+    let header = store.get(&key(&id, "journal")).unwrap();
+    memory.refuse_removal(true);
+    assert!(recorder.entry.as_mut().unwrap().rebase(store.as_ref()).is_err());
+    assert_eq!(store.get(&key(&id, "journal")).unwrap(), header);
+    drop(recorder);
+    let (claim, recovered) = recover(&store, &id, NOBODY).unwrap();
+    assert_eq!(recovered.stop, Some(Stop::OtherSnapshot));
+    assert_eq!(encode_documents(recovered.project).unwrap(), documents(&session));
+    drop(claim);
+    assert_eq!(discard(&store, &id, NOBODY).unwrap_err(), "browser storage is unavailable");
+    memory.refuse_removal(false);
+    assert_eq!(list(&store, None, NOBODY, ALL).unwrap().len(), 1);
+    discard(&store, &id, NOBODY).unwrap();
+    assert!(memory.keys().is_empty());
+}
+
+/// A value that is not Base64 is damage to its own entry: a damaged record ends replay before
+/// it, and a damaged time does not keep other entries from the offer.
+#[test]
+fn damaged_values_stay_with_their_entry() {
+    let memory = Memory::default();
+    let store = shared(&memory);
+    let mut session = new_project("Damaged");
+    let mut recorder = other_tab(store.clone(), "0000beef");
+    recorder.tick(&mut session, true);
+    session.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+    recorder.tick(&mut session, true);
+    let complete = documents(&session);
+    session.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":20 * GRID_NM,"expected_revision":session.revision()})).unwrap();
+    recorder.tick(&mut session, true);
+    let id = recorder.entry.as_ref().unwrap().id.clone();
+    assert!(memory.keys().contains(&record_key(&id, 1)));
+    drop(recorder);
+    memory.put(&record_key(&id, 1), "not Base64!".into());
+    let (claim, recovered) = recover(&store, &id, NOBODY).unwrap();
+    assert!(matches!(recovered.stop, Some(Stop::Unreadable { index: 1, .. })));
+    assert_eq!(encode_documents(recovered.project).unwrap(), complete);
+    drop(claim);
+
+    let mut other = new_project("Other");
+    let mut writer = other_tab(store.clone(), "0000aaaa");
+    writer.tick(&mut other, true);
+    let other_id = writer.entry.as_ref().unwrap().id.clone();
+    drop(writer);
+    memory.put(&key(&id, "time"), "not Base64!".into());
+    let entries = list(&store, None, NOBODY, ALL).unwrap();
+    assert_eq!(entries.iter().map(|entry| entry.id.clone()).collect::<Vec<_>>(), [other_id]);
 }

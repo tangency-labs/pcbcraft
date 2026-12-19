@@ -833,7 +833,7 @@ impl PcbApp {
             #[cfg(not(target_arch = "wasm32"))]
             recovery: recovery_offer::Startup::start((!cfg!(test)).then(pcbcraft_storage::recovery::default_dir).flatten(), &cc.egui_ctx),
             #[cfg(target_arch = "wasm32")]
-            recovery: recovery_offer::Startup::start(browser_recovery::web::store(), &cc.egui_ctx),
+            recovery: recovery_offer::Startup::start(browser_recovery::web::store().ok(), &cc.egui_ctx),
             #[cfg(target_arch = "wasm32")]
             browser_recovery: {
                 browser_recovery::web::hold_tab();
