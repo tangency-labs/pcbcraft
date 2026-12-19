@@ -82,6 +82,7 @@ pub mod round_corners;
 pub mod route;
 pub mod route_length;
 pub mod route_quality;
+pub mod routing_proposal;
 pub mod rules;
 pub mod setup;
 #[cfg(test)]
@@ -90,6 +91,7 @@ pub mod silkscreen;
 pub mod slot;
 pub mod spacing_tables;
 pub mod specctra;
+pub mod statistics;
 pub mod stitch;
 pub mod teardrop;
 pub mod test_points;

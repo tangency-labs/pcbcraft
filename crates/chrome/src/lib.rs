@@ -36,6 +36,7 @@ pub mod net_label;
 pub mod paper;
 pub mod part_form;
 pub mod pcb_update;
+pub mod pour_inspector;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod preview;
 pub mod properties;
@@ -47,6 +48,7 @@ pub mod selection;
 pub mod selection_filters;
 pub mod settings;
 pub mod shell;
+pub mod shortcuts;
 pub mod theme;
 pub mod theme_picker;
 mod titlebar;

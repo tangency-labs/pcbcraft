@@ -31,10 +31,14 @@ impl ProjectFiles {
     }
 
     /// Hold an open-picker job pending until the test cancels it, without starting an OS dialog.
-    pub(crate) fn stall_open_picker(&mut self, revision: u64) -> impl FnOnce() -> bool + use<> {
+    pub(crate) fn stall_open_picker(&mut self, ctx: &egui::Context, revision: u64) -> impl FnOnce() -> bool + use<> {
         let (send, receiver) = mpsc::channel();
         self.job = Some(Job { receiver, revision, operation: "open", destination: None });
-        move || send.send(Ok(Outcome::Cancelled)).is_ok()
+        let picker = crate::native_picker::NativePicker::start(ctx);
+        move || {
+            drop(picker);
+            send.send(Ok(Outcome::Cancelled)).is_ok()
+        }
     }
 
     /// Send later saves to a stand-in the test finishes, instead of a worker with a native picker.
