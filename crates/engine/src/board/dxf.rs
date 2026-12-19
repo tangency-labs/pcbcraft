@@ -419,10 +419,7 @@ impl BoardView<'_> {
         if options.layers.is_empty() && !options.holes {
             return Err("Choose at least one layer or the holes to export.".into());
         }
-        let origin = match options.origin {
-            Some(anchor) => self.resolve_output_origin(Some((anchor, Source::OutputSetup)), None)?,
-            None => self.placement_origin()?,
-        };
+        let origin = self.resolve_output_origin(options.origin.map(|anchor| (anchor, Source::OutputSetup)), None)?;
         let sources =
             Sources { view: self, placer: Placer(origin.frame()), footprints: self.footprints().collect(), drawings: self.drawings().to_vec() };
         let mut taken = vec!["0".to_owned()];
