@@ -27,8 +27,11 @@ not committed.
   `.epru` row database, ignores auxiliary members such as images, and bounds the
   archive entry count, metadata size and row-database size before allocating. The
   declared directory-entry count is checked only for an end record the pinned ZIP
-  parser can accept (including a directory large enough for its declared headers), so
-  an earlier record-like byte sequence in an archive comment cannot trigger the cap.
+  parser can accept. A ZIP32 end record whose declared directory is too small for its
+  count is accepted only when walking the actual directory headers from its declared
+  offset passes the entry cap, so an earlier record-like byte sequence in an archive
+  comment cannot trigger the cap while an undersized declaration cannot hide an
+  oversized directory.
   Fill, pour, region and outline paths accept either an array of sub-paths or one flat
   single-path array, as EasyEDA writes for single-contour shapes.
 - The reader bounds each physical line (16 MiB), record count (1,000,000),

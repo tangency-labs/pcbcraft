@@ -64,26 +64,46 @@ pub fn read_epru(text: &str) -> Result<Project, Error> {
 ///
 /// Candidates whose comment runs past the archive or that the pinned ZIP parser would reject
 /// (multi-disk records, invalid offsets or malformed ZIP64 metadata) are skipped so a fake
-/// record in a comment cannot supply a count. Returns `None` when no eligible record is found
-/// or it is truncated; the ZIP library then reports the damage itself. The result is advisory
-/// only and is used to refuse oversized directories early.
+/// record in a comment cannot supply a count. A ZIP32 record whose declared directory is too
+/// small for its count is accepted only when walking the actual directory from its declared
+/// offset passes the entry cap. Returns `None` when no eligible record is found or it is
+/// truncated; the ZIP library then reports the damage itself. The result is advisory only and
+/// is used to refuse oversized directories early. ZIP64 records are indexed once by their end
+/// offset and directory walks reuse cached header counts, so the precheck stays linear in the
+/// archive length and candidate count.
 fn declared_entry_count(bytes: &[u8]) -> Option<u64> {
     const EOCD: [u8; 4] = [0x50, 0x4b, 0x05, 0x06];
     const LOCATOR: [u8; 4] = [0x50, 0x4b, 0x06, 0x07];
     const ZIP64_EOCD: [u8; 4] = [0x50, 0x4b, 0x06, 0x06];
+    const CDFH: [u8; 4] = [0x50, 0x4b, 0x01, 0x02];
     // Smallest ZIP64 end record size the pinned parser accepts.
     const ZIP64_MIN_RECORD: u64 = 40;
     // Signature plus record-size field, and the complete fixed ZIP64 end record.
     const ZIP64_OVERHEAD: u64 = 12;
     const ZIP64_FIXED_BYTES: usize = 56;
     // Smallest central-directory file header: 4 signature bytes plus 42 fixed bytes.
-    const CDFH_FIXED_BYTES: u64 = 46;
+    const CDFH_FIXED_BYTES: usize = 46;
     let u16_at = |at: usize| bytes.get(at..at + 2).map(|b| u64::from(u16::from_le_bytes([b[0], b[1]])));
     let u32_at = |at: usize| bytes.get(at..at + 4).map(|b| u64::from(u32::from_le_bytes([b[0], b[1], b[2], b[3]])));
     let u64_at = |at: usize| bytes.get(at..at + 8).map(|b| u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]));
-    // Index ZIP64 end-record signatures once so overlapping EOCD candidates do not rescan bytes.
-    let zip64_signatures: Vec<usize> =
-        bytes.windows(ZIP64_EOCD.len()).enumerate().filter_map(|(at, window)| (window == ZIP64_EOCD).then_some(at)).collect();
+    // Index ZIP64 end records once by the offset where each record ends so overlapping EOCD
+    // candidates resolve their locator with one lookup instead of rescanning signatures.
+    let mut zip64_records: Vec<(usize, usize)> = Vec::new();
+    for (at, window) in bytes.windows(ZIP64_EOCD.len()).enumerate() {
+        if window != ZIP64_EOCD || at + ZIP64_FIXED_BYTES > bytes.len() {
+            continue;
+        }
+        let Some(record_size) = u64_at(at + 4) else { continue };
+        let Some(end) =
+            (at as u64).checked_add(ZIP64_OVERHEAD).and_then(|end| end.checked_add(record_size)).and_then(|end| usize::try_from(end).ok())
+        else {
+            continue;
+        };
+        if record_size >= ZIP64_MIN_RECORD && end <= bytes.len() {
+            zip64_records.push((end, at));
+        }
+    }
+    zip64_records.sort_unstable_by_key(|&(end, at)| (end, at));
     // Resolve the entry count from a ZIP64 end record named by a locator before `eocd`.
     // Returns `None` when the locator or record is ineligible and the parser skips the EOCD.
     let zip64_count = |eocd: usize| -> Option<u64> {
@@ -95,28 +115,82 @@ fn declared_entry_count(bytes: &[u8]) -> Option<u64> {
             return None;
         }
         let start = usize::try_from(record_offset).ok()?;
-        let first = zip64_signatures.partition_point(|&at| at < start);
-        for &at in &zip64_signatures[first..] {
-            if at >= locator {
+        let first = zip64_records.partition_point(|&(end, _)| end < locator);
+        for &(end, at) in &zip64_records[first..] {
+            if end != locator {
                 break;
             }
-            if at + ZIP64_FIXED_BYTES <= bytes.len() {
-                let record_size = u64_at(at + 4)?;
-                let expected = (locator - at) as u64;
-                if record_size >= ZIP64_MIN_RECORD && record_size.saturating_add(ZIP64_OVERHEAD) == expected {
-                    let disk_number = u32_at(at + 16)?;
-                    let record_disk = u32_at(at + 20)?;
-                    let on_disk = u64_at(at + 24)?;
-                    let files = u64_at(at + 32)?;
-                    let directory_offset = u64_at(at + 48)?;
-                    let has_room = (at as u64) >= files.saturating_mul(46).saturating_add(directory_offset);
-                    if disk_number == 0 && record_disk == disk_with_central_directory && on_disk == files && has_room {
-                        return Some(files);
-                    }
+            if at < start || at >= locator {
+                continue;
+            }
+            let record_size = u64_at(at + 4)?;
+            let expected = (locator - at) as u64;
+            if record_size >= ZIP64_MIN_RECORD && record_size.saturating_add(ZIP64_OVERHEAD) == expected {
+                let disk_number = u32_at(at + 16)?;
+                let record_disk = u32_at(at + 20)?;
+                let on_disk = u64_at(at + 24)?;
+                let files = u64_at(at + 32)?;
+                let directory_offset = u64_at(at + 48)?;
+                let has_room = (at as u64) >= files.saturating_mul(CDFH_FIXED_BYTES as u64).saturating_add(directory_offset);
+                if disk_number == 0 && record_disk == disk_with_central_directory && on_disk == files && has_room {
+                    return Some(files);
                 }
             }
         }
         None
+    };
+    // Count consecutive headers in the central directory starting at `start`, capped one past the
+    // entry limit. Completed walks cache every header offset they visited, so overlapping walks
+    // and repeated comment candidates share their work.
+    let mut header_counts = std::collections::BTreeMap::<usize, usize>::new();
+    let mut headers_from = |start: usize| -> usize {
+        if let Some(&known) = header_counts.get(&start) {
+            return known;
+        }
+        let mut path = Vec::new();
+        let mut at = start;
+        let mut suffix = None;
+        while path.len() <= MAX_ARCHIVE_ENTRIES {
+            if let Some(&known) = header_counts.get(&at) {
+                suffix = Some(known);
+                break;
+            }
+            let Some(end) = at.checked_add(CDFH_FIXED_BYTES) else {
+                suffix = Some(0);
+                break;
+            };
+            let Some(fixed) = bytes.get(at..end) else {
+                suffix = Some(0);
+                break;
+            };
+            if !fixed.starts_with(&CDFH) {
+                suffix = Some(0);
+                break;
+            }
+            let name = u16_at(at + 28).unwrap_or(0) as usize;
+            let extra = u16_at(at + 30).unwrap_or(0) as usize;
+            let comment = u16_at(at + 32).unwrap_or(0) as usize;
+            let Some(advance) = CDFH_FIXED_BYTES.checked_add(name).and_then(|n| n.checked_add(extra)).and_then(|n| n.checked_add(comment)) else {
+                suffix = Some(0);
+                break;
+            };
+            let Some(next) = at.checked_add(advance).filter(|&next| next <= bytes.len()) else {
+                suffix = Some(0);
+                break;
+            };
+            path.push(at);
+            at = next;
+        }
+        if path.len() > MAX_ARCHIVE_ENTRIES {
+            header_counts.insert(start, MAX_ARCHIVE_ENTRIES + 1);
+            return MAX_ARCHIVE_ENTRIES + 1;
+        }
+        let mut total = suffix.unwrap_or(0);
+        for offset in path.into_iter().rev() {
+            total = total.saturating_add(1).min(MAX_ARCHIVE_ENTRIES + 1);
+            header_counts.insert(offset, total);
+        }
+        total
     };
     // The record is at least 22 bytes and may be followed by a comment of up to 65535 bytes.
     let last = bytes.len().checked_sub(22)?;
@@ -158,9 +232,17 @@ fn declared_entry_count(bytes: &[u8]) -> Option<u64> {
         if total != 0 && cd_offset >= at as u64 {
             continue;
         }
-        // A claimed directory must be able to hold its fixed-size headers and end before this
-        // candidate; otherwise the parser rejects this candidate and tries the next record.
-        if cd_size < total.saturating_mul(CDFH_FIXED_BYTES) || cd_offset.saturating_add(cd_size) > at as u64 {
+        // A claimed directory too small for its declared headers is not trusted by itself; the
+        // pinned parser still walks headers up to the declared count, so only an actual walk
+        // past the cap accepts the candidate's count. A fake comment record whose offset does
+        // not reach enough real headers is skipped.
+        if cd_size < total.saturating_mul(CDFH_FIXED_BYTES as u64) || cd_offset.saturating_add(cd_size) > at as u64 {
+            if let Ok(start) = usize::try_from(cd_offset)
+                && start < at
+                && headers_from(start) > MAX_ARCHIVE_ENTRIES
+            {
+                return Some(total);
+            }
             continue;
         }
         return Some(total);
@@ -456,7 +538,7 @@ mod tests {
     }
 
     /// A central directory that actually holds more entries than the cap is refused before it
-    /// is indexed.
+    /// is indexed, even when its end record understates the directory size.
     #[test]
     fn epro2_refuses_a_declared_entry_count_over_the_cap() {
         use std::io::Write;
@@ -469,9 +551,69 @@ mod tests {
         for index in 0..MAX_ARCHIVE_ENTRIES {
             writer.start_file(format!("extra-{index}.txt"), options).unwrap();
         }
-        let bytes = writer.finish().unwrap().into_inner();
+        let mut bytes = writer.finish().unwrap().into_inner();
         assert_eq!(declared_entry_count(&bytes), Some((MAX_ARCHIVE_ENTRIES + 1) as u64));
         assert!(matches!(read_epro2(&bytes), Err(Error::TooLarge(_))));
+        let eocd = bytes.len() - 22;
+        bytes[eocd + 12..eocd + 16].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(declared_entry_count(&bytes), Some((MAX_ARCHIVE_ENTRIES + 1) as u64));
+        assert!(matches!(read_epro2(&bytes), Err(Error::TooLarge(_))));
+    }
+
+    /// A comment candidate with an undersized declaration that points at a small real directory
+    /// is still ineligible; the genuine end record remains readable.
+    #[test]
+    fn epro2_skips_an_undersized_comment_record_pointing_at_a_small_directory() {
+        let head = concat!(r#"{"type":"DOCHEAD","ticket":1}||{"docType":"PCB","uuid":"0123456789abcdef"}|"#, "\n").as_bytes();
+        let mut bytes = archive(&[("A.epru", head)]);
+        let eocd = bytes.len() - 22;
+        let cd_offset = bytes[eocd + 16..eocd + 20].to_vec();
+        let mut fake = [0u8; 22];
+        fake[..4].copy_from_slice(&[0x50, 0x4b, 0x05, 0x06]);
+        fake[8..10].copy_from_slice(&2000u16.to_le_bytes());
+        fake[10..12].copy_from_slice(&2000u16.to_le_bytes());
+        fake[16..20].copy_from_slice(&cd_offset);
+        bytes[eocd + 20..eocd + 22].copy_from_slice(&22u16.to_le_bytes());
+        bytes.extend_from_slice(&fake);
+        assert_eq!(declared_entry_count(&bytes), Some(1));
+        assert!(read_epro2(&bytes).is_ok());
+    }
+
+    /// A ZIP64 end record and locator still resolve to their declared entry count.
+    #[test]
+    fn epro2_reads_a_zip64_end_record() {
+        let head = concat!(r#"{"type":"DOCHEAD","ticket":1}||{"docType":"PCB","uuid":"0123456789abcdef"}|"#, "\n").as_bytes();
+        let mut bytes = archive(&[("A.epru", head)]);
+        let eocd = bytes.len() - 22;
+        let cd_size = u32::from_le_bytes(bytes[eocd + 12..eocd + 16].try_into().unwrap());
+        let cd_offset = u32::from_le_bytes(bytes[eocd + 16..eocd + 20].try_into().unwrap());
+        bytes.truncate(eocd);
+        let zip64_start = bytes.len() as u64;
+        let mut zip64 = [0u8; 56];
+        zip64[..4].copy_from_slice(&[0x50, 0x4b, 0x06, 0x06]);
+        zip64[4..12].copy_from_slice(&44u64.to_le_bytes());
+        zip64[12..14].copy_from_slice(&45u16.to_le_bytes());
+        zip64[14..16].copy_from_slice(&45u16.to_le_bytes());
+        zip64[24..32].copy_from_slice(&1u64.to_le_bytes());
+        zip64[32..40].copy_from_slice(&1u64.to_le_bytes());
+        zip64[40..48].copy_from_slice(&u64::from(cd_size).to_le_bytes());
+        zip64[48..56].copy_from_slice(&u64::from(cd_offset).to_le_bytes());
+        bytes.extend_from_slice(&zip64);
+        let mut locator = [0u8; 20];
+        locator[..4].copy_from_slice(&[0x50, 0x4b, 0x06, 0x07]);
+        locator[8..16].copy_from_slice(&zip64_start.to_le_bytes());
+        locator[16..20].copy_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&locator);
+        let mut final_eocd = [0u8; 22];
+        final_eocd[..4].copy_from_slice(&[0x50, 0x4b, 0x05, 0x06]);
+        final_eocd[8..10].copy_from_slice(&u16::MAX.to_le_bytes());
+        final_eocd[10..12].copy_from_slice(&u16::MAX.to_le_bytes());
+        final_eocd[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
+        final_eocd[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
+        bytes.extend_from_slice(&final_eocd);
+        assert_eq!(declared_entry_count(&bytes), Some(1));
+        let project = read_epro2(&bytes).unwrap();
+        assert_eq!(project.documents.len(), 1);
     }
 
     /// A fake end record inside the ZIP comment does not make a valid archive look oversized.

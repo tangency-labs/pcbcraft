@@ -1217,14 +1217,14 @@ fn wire_page(
     }
     // A pin joins a wire only at a wire end; a pin under a wire's interior stays apart.
     let ends: BTreeSet<Point> = segments.iter().flat_map(|(a, b)| [*a, *b]).collect();
-    // A source wire end that touches a pin must still touch its placed terminal, and rounding
-    // must not move a terminal onto a wire end it did not touch in source. An unchanged contact
-    // or no contact on either side is accepted.
+    // A source wire end that touches a pin must still touch its placed terminal at the same
+    // point, and rounding must not move a terminal onto a wire end it did not touch in source.
+    // An unchanged contact or no contact on either side is accepted.
     for p in placed {
         for ((terminal, source), (_, native)) in p.source_pins.iter().zip(&p.pins) {
-            if ends.contains(source) != ends.contains(native) {
+            if ends.contains(source) != ends.contains(native) || (ends.contains(source) && source != native) {
                 refusals.add(format!(
-                    "page {:?}: pin {terminal} of symbol {} is at ({:.2}, {:.2}) mm in the EasyEDA source and at ({:.2}, {:.2}) mm on the placed sheet, but a wire end touches only one of them; the contact cannot be represented exactly",
+                    "page {:?}: pin {terminal} of symbol {} is at ({:.2}, {:.2}) mm in the EasyEDA source and at ({:.2}, {:.2}) mm on the placed sheet, but the wire-end contacts differ; the contact cannot be represented exactly",
                     page.title,
                     crate::schematic::symbol_id(p.symbol),
                     source.x_nm as f64 / 1e6,
@@ -1606,6 +1606,16 @@ mod tests {
             r#"{"type":"LINE","ticket":42,"id":"l1"}||{"lineGroup":"w1","startX":120,"startY":300.000006,"endX":140,"endY":300.000006}|"#,
         );
         let error = import_standalone("Demo", &created).unwrap_err().to_string();
+        assert!(error.contains("pin 2") && error.contains("contact cannot be represented"), "{error}");
+        // Wire ends at both the source and native points touch different wires and must not pass.
+        let mut both = removed.clone();
+        both.push_str(concat!(
+            r#"{"type":"WIRE","ticket":45,"id":"w3"}||{}|"#,
+            "\n",
+            r#"{"type":"LINE","ticket":46,"id":"l3"}||{"lineGroup":"w3","startX":160,"startY":300.000006,"endX":120,"endY":300.000006}|"#,
+            "\n",
+        ));
+        let error = import_standalone("Demo", &both).unwrap_err().to_string();
         assert!(error.contains("pin 2") && error.contains("contact cannot be represented"), "{error}");
     }
 
