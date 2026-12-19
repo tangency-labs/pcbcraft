@@ -2074,9 +2074,10 @@ impl Session {
     ///
     /// 1. All of them are tried together as one batch on the live catalog. A library that breaks a
     ///    part, symbol category or manufacturer record that already resolves is taken out. When
-    ///    members fail to validate on the batch, all of them are taken out at once and the rest is
-    ///    tried again together. The batch is installed as a whole once every member validates on it.
-    ///    Two members that dispute each other both fail, so neither is chosen.
+    ///    members fail to validate on the batch, all of them are taken out at once, together with
+    ///    every member that disputes one of them, and the rest is tried again together. The batch is
+    ///    installed as a whole once every member validates on it. Of two members that dispute each
+    ///    other, either both stay or both leave, so the batch never chooses one of them.
     /// 2. Each library still left is tried alone on the resulting catalog. It is installed when it
     ///    validates alone and no other library that validates alone in the same pass disputes it.
     ///    Two such libraries that dispute each other both stay out.
@@ -2121,10 +2122,16 @@ impl Session {
 
     /// Stage `ids` one after another on the live catalog and publish the result once every staged
     /// library validates on it. A library that cannot be staged is left out. When staged libraries
-    /// fail to validate, all of them are taken out at once, together with every staged library that
-    /// a snapshot refused by the catalog itself (for example for its size) disputes, so a refusal
-    /// never chooses between two disputing libraries. The rest is staged again together. Every
-    /// further round has fewer libraries, so `ids.len()` rounds always suffice; that is the cap.
+    /// fail to validate, all of them are taken out at once. So is every staged library that disputes,
+    /// in either direction, a library taken out this way or refused by the catalog itself (for example
+    /// for its size), repeated until no staged library disputes one that left. Validation can miss a
+    /// dispute (a field meaning is not compared on a category whose key already conflicts), so this
+    /// keeps the batch from choosing between two disputing libraries whatever validation notices. A
+    /// library that breaks a live record is not counted: it never validates alone, so it cannot be
+    /// chosen. The rest is staged again together. Every further round has fewer libraries, so
+    /// `ids.len()` rounds always suffice; that is the cap. Each id leaves in at most one round and is
+    /// compared with at most `ids.len()` staged libraries, so a call makes at most `ids.len()^2`
+    /// dispute comparisons.
     fn restore_git_together(
         &mut self,
         mut ids: Vec<String>,
@@ -2160,12 +2167,18 @@ impl Session {
                     failed.insert(id.clone());
                 }
             }
-            for id in &refused {
-                let dispute = deferred[id].git_dispute();
+            // Every library that left this round takes out the staged ones that dispute it.
+            let mut left: Vec<String> = failed.iter().chain(&refused).cloned().collect();
+            while let Some(id) = left.pop() {
+                let dispute = deferred[&id].git_dispute();
                 for peer in &staged {
-                    if let Some(record) = dispute(&deferred[peer]) {
+                    if failed.contains(peer) {
+                        continue;
+                    }
+                    if let Some(record) = dispute(&deferred[peer]).or_else(|| deferred[peer].git_dispute()(&deferred[&id])) {
                         errors.insert(peer.clone(), format!("Conflicting {record} in cached library {id}. Refresh or remove one of them."));
                         failed.insert(peer.clone());
+                        left.push(peer.clone());
                     }
                 }
             }
