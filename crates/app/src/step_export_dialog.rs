@@ -1,6 +1,17 @@
 //! "Export STEP…" in the File menu: choose what the assembly holds, then save the STEP file
 //! that `pcb.export_step` writes. The board solid and each placed part's bound 3D model are one
 //! assembly whose parts are named by reference designator.
+//!
+//! Export captures the project snapshot and the installed model catalog, then reads the models,
+//! builds the solids and writes the STEP text on a worker thread, so the editor keeps drawing.
+//! The form stays open with a progress line until the worker reports; its bytes then go to the
+//! export slot's save dialog, or its refusal to the form's error line. Cancel closes the form at
+//! once and drops a running export's result.
+
+use std::{
+    path::PathBuf,
+    sync::mpsc::{self, Receiver, TryRecvError},
+};
 
 use crate::{Dialog, PcbApp, ViewId, board_outputs, dialog_target, render_workspace::step_export};
 use pcbcraft_chrome::{automation, controls, shell};
@@ -14,6 +25,26 @@ pub(super) struct Edit {
     pub(super) options: step_export::Options,
     /// Why the last attempt gave no file.
     error: Option<String>,
+    /// The export running on its worker, if any.
+    running: Option<Running>,
+}
+
+/// An export on its worker thread, with where its file is offered when it finishes.
+#[derive(Debug)]
+struct Running {
+    /// The suggested file name, `<project>.step`.
+    name: String,
+    /// The folder the save dialog opens in.
+    directory: Option<PathBuf>,
+    result: Receiver<Result<step_export::Export, String>>,
+}
+
+#[cfg(test)]
+impl Edit {
+    /// Whether an export is still running on its worker.
+    pub(super) fn running(&self) -> bool {
+        self.running.is_some()
+    }
 }
 
 impl PcbApp {
@@ -30,25 +61,40 @@ impl PcbApp {
         if !self.can_export_step() {
             return;
         }
-        self.dialog = Dialog::StepExport(Box::new(Edit { view: self.views.active.id(), options: step_export::Options::default(), error: None }));
+        self.dialog =
+            Dialog::StepExport(Box::new(Edit { view: self.views.active.id(), options: step_export::Options::default(), error: None, running: None }));
     }
 
-    /// Draw the form. Export hands the STEP file to the export slot and closes the form; a
+    /// Draw the form. Export starts the worker and keeps the form open with a progress line; a
+    /// finished export hands the STEP file to the export slot and closes the form, and a
     /// refusal, such as a board without an outline, keeps it open with the reason.
     pub(super) fn step_export_dialog(&mut self, ctx: &egui::Context, mut edit: Box<Edit>) {
-        let idle = !self.fabrication_exports.busy();
+        if let Some(running) = edit.running.take() {
+            match finished(&running.result) {
+                None => edit.running = Some(running),
+                Some(result) => match self.offer_step(ctx, running, result) {
+                    Ok(()) => return,
+                    Err(error) => edit.error = Some(error),
+                },
+            }
+        }
+        let idle = !self.fabrication_exports.busy() && edit.running.is_none();
         let (mut export, mut cancel) = (false, false);
         let body = |ui: &mut egui::Ui, edit: &mut Box<Edit>| {
-            let options = &mut edit.options;
-            let components = controls::checkbox(ui, &mut options.include_components, "Component models");
-            automation::publish(ui, &components, dialog_target!("step_export", "components"));
-            let copper = controls::checkbox(ui, &mut options.include_copper, "Outer copper layers");
-            automation::publish(ui, &copper, dialog_target!("step_export", "copper"));
-            let dnp = controls::checkbox(ui, &mut options.exclude_dnp, "Leave out do-not-populate parts");
-            automation::publish(ui, &dnp, dialog_target!("step_export", "exclude_dnp"));
+            ui.add_enabled_ui(edit.running.is_none(), |ui| {
+                let options = &mut edit.options;
+                let components = controls::checkbox(ui, &mut options.include_components, "Component models");
+                automation::publish(ui, &components, dialog_target!("step_export", "components"));
+                let copper = controls::checkbox(ui, &mut options.include_copper, "Outer copper layers");
+                automation::publish(ui, &copper, dialog_target!("step_export", "copper"));
+                let dnp = controls::checkbox(ui, &mut options.exclude_dnp, "Leave out do-not-populate parts");
+                automation::publish(ui, &dnp, dialog_target!("step_export", "exclude_dnp"));
+            });
         };
         let closing = shell::form_dialog_width(ctx, "step_export", "Export STEP", 400., &mut edit, body, |ui, edit| {
-            if let Some(error) = &edit.error {
+            if edit.running.is_some() {
+                ui.label("Writing the STEP assembly…");
+            } else if let Some(error) = &edit.error {
                 ui.label(shell::error(error.as_str()));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -64,30 +110,60 @@ impl PcbApp {
             return;
         }
         if export {
-            match self.export_step(ctx, &edit) {
-                Ok(()) => return,
+            edit.error = None;
+            match self.start_step_export(ctx, edit.options) {
+                Ok(running) => edit.running = Some(running),
                 Err(error) => edit.error = Some(error),
             }
         }
         self.dialog = Dialog::StepExport(edit);
     }
 
-    /// Write the assembly and start saving it. Returns why there is no file. Parts with no
-    /// readable model are named in the notice line.
-    pub(super) fn export_step(&mut self, ctx: &egui::Context, edit: &Edit) -> Result<(), String> {
+    /// Capture the snapshot, board, model catalog and file name, and start the export on a
+    /// worker. Nothing is read or written on this thread. Returns why no export started.
+    fn start_step_export(&self, ctx: &egui::Context, options: step_export::Options) -> Result<Running, String> {
         let project = self.session.snapshot().ok_or("No project is open.")?;
         let target = project.board_target().ok_or("The project has no board.")?;
-        let board = project.board_view(target).ok_or("The project has no board.")?;
         let catalog = self.session.model_catalog();
-        let export = step_export::export(&project, board, Some(&*catalog), edit.options).map_err(|error| error.to_string())?;
         let stem = output_recipe::default_file_stem(self.files.project_file_name(&self.session).unwrap_or(&project.name));
         let directory = self.files.project_directory(&self.session).map(std::path::Path::to_owned);
+        let (send, result) = mpsc::sync_channel(1);
+        let ctx = ctx.clone();
+        std::thread::Builder::new()
+            .name("pcbcraft-step-export".into())
+            .spawn(move || {
+                let export = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<step_export::Export, String> {
+                    let board = project.board_view(target).ok_or("The project has no board.")?;
+                    step_export::export(&project, board, Some(&*catalog), options).map_err(|error| error.to_string())
+                }))
+                .unwrap_or_else(|_| Err("The STEP export stopped before it completed.".into()));
+                let _ = send.send(export);
+                ctx.request_repaint();
+            })
+            .map_err(|error| format!("Could not start the STEP export. {error}"))?;
+        Ok(Running { name: format!("{stem}.step"), directory, result })
+    }
+
+    /// Hand a finished export's file to the export slot. Parts with no readable model are named
+    /// in the notice line. Returns why there is no file.
+    fn offer_step(&mut self, ctx: &egui::Context, running: Running, finished: Result<step_export::Export, String>) -> Result<(), String> {
+        let export = finished?;
         self.file_notice = None;
-        self.fabrication_exports.start_file(ctx, board_outputs::Kind::Step, format!("{stem}.step"), export.step, directory)?;
+        self.fabrication_exports.start_file(ctx, board_outputs::Kind::Step, running.name, export.step, running.directory)?;
         self.message = (!export.unbound.is_empty()).then(|| {
             let parts: Vec<_> = export.unbound.iter().map(|part| part.reference.as_str()).collect();
             format!("No 3D model was written for {}.", parts.join(", "))
         });
         Ok(())
+    }
+}
+
+/// The worker's result once it has reported; a worker that stopped without reporting is an
+/// error. `None` while it still runs.
+fn finished(result: &Receiver<Result<step_export::Export, String>>) -> Option<Result<step_export::Export, String>> {
+    match result.try_recv() {
+        Ok(result) => Some(result),
+        Err(TryRecvError::Empty) => None,
+        Err(TryRecvError::Disconnected) => Some(Err("The STEP export stopped before reporting its result.".into())),
     }
 }
