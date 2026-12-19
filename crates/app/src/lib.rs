@@ -123,6 +123,7 @@ mod path_edit;
 #[cfg(feature = "performance-harness")]
 pub mod performance;
 mod placement_filters;
+mod precision;
 mod preferences;
 mod project_browser;
 mod project_files;
