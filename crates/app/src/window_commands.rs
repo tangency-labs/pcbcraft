@@ -39,6 +39,9 @@ impl PcbApp {
             Panel::Properties => {
                 if !open {
                     self.views.active.panels[crate::workspace_panels::PROPERTIES].cancel_drag();
+                    if let Some(inspector) = &mut self.views.active.schematic.properties.wire_appearance {
+                        inspector.clear_width_focus();
+                    }
                 }
                 self.properties_open = open;
             }
@@ -151,7 +154,49 @@ impl PcbApp {
                 return Err("Unknown persistent net on this view's board".into());
             }
         }
-        view.board.ratsnest_nets.apply(change)
+        let show_all = matches!(change, RatsnestChange::All);
+        view.board.ratsnest_nets.apply(change)?;
+        if show_all {
+            view.board.ratsnest_classes.show_all();
+        }
+        Ok(())
+    }
+
+    /// Change one board view's per-net-class ratsnest visibility filter, as the Net Inspector's
+    /// class eye toggles do. `action` is `hide`, `show`, `only` or `all`; every action except
+    /// `all` requires `class` (a defined net-class UUID, or for `show` one still listed by the
+    /// filter). Per-class airwire colours are preserved. Project data, revisions and Undo are
+    /// never touched.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn set_ratsnest_class(&mut self, id: crate::ViewId, action: &str, class: Option<uuid::Uuid>) -> Result<(), String> {
+        use crate::editor_view::RatsnestClassChange;
+        let change = match (action, class) {
+            ("all", None) => RatsnestClassChange::All,
+            ("all", Some(_)) => return Err("`all` shows every net class; omit `class`".into()),
+            ("hide" | "show" | "only", None) => return Err("Choose a net-class UUID".into()),
+            ("hide", Some(class)) => RatsnestClassChange::Hide(class),
+            ("show", Some(class)) => RatsnestClassChange::Show(class),
+            ("only", Some(class)) => RatsnestClassChange::Only(class),
+            _ => return Err("`action` must be hide, show, only or all".into()),
+        };
+        let session = &self.session;
+        let view = self.views.view_mut(id).filter(|view| view.workspace == crate::Workspace::Board).ok_or("The addressed view must show a board")?;
+        let board = view
+            .board
+            .target
+            .and_then(|target| session.project().and_then(|project| project.board_view(target)))
+            .ok_or("The view's board is unavailable")?;
+        if !board.has_accepted_connectivity() {
+            return Err("This board has no accepted connectivity".into());
+        }
+        if let RatsnestClassChange::Hide(class) | RatsnestClassChange::Show(class) | RatsnestClassChange::Only(class) = change {
+            let defined = board.net_classes().get(class).is_some();
+            let listed = matches!(change, RatsnestClassChange::Show(_)) && view.board.ratsnest_classes.classes().contains(&class);
+            if !defined && !listed {
+                return Err("Unknown net class in this project".into());
+            }
+        }
+        view.board.ratsnest_classes.apply_live(change, board.net_classes())
     }
 
     /// Fit the addressed view to the project on its next paint, clear of every visible card.
@@ -456,7 +501,7 @@ mod live {
                                 "required": ["net_ties", "jumper_groups"]
                             }
                         }],
-                        "description": "A typed authoring Action: insert primitive; replace object/primitive; replace_many primitives map keyed by ID; resize_rectangle object/min/max resizes one rectangle and moves the symbol pins whose lead ends on a side that moves, by that side's change, unless optional shape_only is true; edit_pins changes [{change:\"replace\",unit,object,primitive} | {change:\"insert\",unit,primitive} | {change:\"delete\",unit,object}] for symbol pins in any unit as one step, keeping terminal numbers (renumber with app.library_pin_remap); delete objects; transform objects with transform {pivot,offset,quarter_turns,mirror_x,mirror_y}; set_origin at; duplicate objects/offset; paste primitives array/offset; array objects/columns/rows/column_step/row_step and optional numbering {mode:\"ball_grid\",skip_jedec}; circular_array objects (footprint pads) and circle {center,radius_nm,count,start_degrees,direction:\"clockwise\"|\"counterclockwise\",rotate}, where the selected pads become the first copy at start_degrees (whole degrees counterclockwise from +X) and rotate turns each copy with its place; metadata name/license/source/reference_prefix/default_value with optional symbol_settings, footprint_reference, courtyard_required (footprints only) and assembly_label (footprints only: omit to keep the current settings; null or {} resets them to the defaults; otherwise an object with optional position {x_nm,y_nm} (each within ±100 mm), rotation in whole degrees 0-359 and size {height_nm,stroke_width_nm} with a height up to 10 mm and a stroke up to half of it; this edit form differs from the published footprint record, which omits empty settings); set_simulation_parameters requires parameters, a complete name-to-SPICE-scalar map for an existing semiconductor model; set_user_artwork user_layers/layer_artwork; set_footprint_outline outline_cutouts/optional outline_segments; set_footprint_fields fields; set_footprint_process optional process; set_footprint_assets assets/imported_body_models/reference_images; set_footprint_pad_groups net_ties/jumper_groups; set_footprint_rule_areas rule_areas (an area's optional allow_pad_nets lists pads of this footprint whose nets may enter it); set_mechanical_slots mechanical_slots; generate_courtyard clearance_nm (required) and optional source/stroke_nm/replace_existing/discard_height_bands (replacing keeps the one height band the replaced courtyards share; different bands are refused unless discard_height_bands is true); undo/redo. Courtyard outline/artwork primitives accept optional height_min_nm/height_max_nm (integral nm in 0..=100_000_000, min <= max, canonicalized to integer). Points are {x_nm,y_nm}; inspect_editor includes typed primitives."
+                        "description": "A typed authoring Action: insert primitive; replace object/primitive; replace_many primitives map keyed by ID; resize_rectangle object/min/max resizes one rectangle and moves the symbol pins whose lead ends on a side that moves, by that side's change, unless optional shape_only is true; edit_pins changes [{change:\"replace\",unit,object,primitive} | {change:\"insert\",unit,primitive} | {change:\"delete\",unit,object}] for symbol pins in any unit as one step, keeping terminal numbers (renumber with app.library_pin_remap); delete objects; transform objects with transform {pivot,offset,quarter_turns,mirror_x,mirror_y}; set_origin at; duplicate objects/offset; paste primitives array/offset; array objects/columns/rows/column_step/row_step and optional numbering {mode:\"ball_grid\",skip_jedec}; circular_array objects (footprint pads) and circle {center,radius_nm,count,start_degrees,direction:\"clockwise\"|\"counterclockwise\",rotate}, where the selected pads become the first copy at start_degrees (whole degrees counterclockwise from +X) and rotate turns each copy with its place; metadata name/license/source/reference_prefix/default_value with optional symbol_settings, footprint_reference, courtyard_required (footprints only) and assembly_label (footprints only: omit to keep the current settings; null or {} resets them to the defaults; otherwise an object with optional position {x_nm,y_nm} (each within ±100 mm), rotation in whole degrees 0-359 and size {height_nm,stroke_width_nm} with a height up to 10 mm and a stroke up to half of it; this edit form differs from the published footprint record, which omits empty settings); set_simulation_parameters requires parameters, a complete name-to-SPICE-scalar map for an existing semiconductor model; set_user_artwork user_layers/layer_artwork; set_footprint_outline outline_cutouts/optional outline_segments; set_footprint_fields fields; set_footprint_process optional process; set_footprint_assets assets/imported_body_models/reference_images; set_footprint_pad_groups net_ties/jumper_groups; set_footprint_rule_areas rule_areas (an area's optional allow_pad_nets lists pads of this footprint whose nets may enter it); set_mechanical_slots mechanical_slots; generate_courtyard clearance_nm (required) and optional source/stroke_nm/replace_existing/discard_height_bands (replacing keeps the one height band the replaced courtyards share; different bands are refused unless discard_height_bands is true); undo/redo. A pad with a drill or plated slot, and a non_plated_hole's hole, accept optional finished_hole {tolerance:{plus_nm,minus_nm},press_fit:true} with at least one of the two (press_fit on plated holes only). Courtyard outline/artwork primitives accept optional height_min_nm/height_max_nm (integral nm in 0..=100_000_000, min <= max, canonicalized to integer). Points are {x_nm,y_nm}; inspect_editor includes typed primitives."
                     })
                 }
                 Self::View | Self::Window | Self::Arrangement | Self::LibraryDocument | Self::LibraryRevision | Self::LibraryPrimitive => {
@@ -1097,6 +1142,15 @@ mod live {
             params: &[Param { name: "document", summary: "Runtime library document ID", required: true, kind: Kind::LibraryDocument }],
         },
         WindowCommand {
+            id: "app.library_apply_local_footprint",
+            title: "Apply Local Footprint Variant",
+            summary: "Apply a forked footprint draft to its part instance. Runs in one project undo step and returns to the layout.",
+            params: &[
+                Param { name: "document", summary: "Runtime library document ID", required: true, kind: Kind::LibraryDocument },
+                Param { name: "expected_revision", summary: "Current authoring document revision", required: true, kind: Kind::LibraryRevision },
+            ],
+        },
+        WindowCommand {
             id: "app.library_fork_selected",
             title: "Edit Definition Copy",
             summary: "Fork the focused symbol or footprint selection under a new identity, leaving its source and project instances unchanged.",
@@ -1451,6 +1505,36 @@ mod live {
                     required: false,
                     kind: Kind::Object,
                 },
+            ],
+        },
+        WindowCommand {
+            id: "view.set_ratsnest_class",
+            title: "Net Class Ratsnest Visibility",
+            summary: "Hide or show one net class's ratsnest lines in this PCB view, show only that class's, or show every class's again while keeping per-class colors. DRC, copper and connectivity are unchanged; no project data or undo.",
+            params: &[
+                VIEW,
+                Param {
+                    name: "action",
+                    summary: "hide, show, only (hide every other net class) or all (clear the class visibility filter)",
+                    required: true,
+                    kind: Kind::Choice(&["hide", "show", "only", "all"]),
+                },
+                Param {
+                    name: "class",
+                    summary: "Defined net-class UUID in this project; required except for all",
+                    required: false,
+                    kind: Kind::Object,
+                },
+            ],
+        },
+        WindowCommand {
+            id: "view.set_ratsnest_class_color",
+            title: "Net Class Ratsnest Color",
+            summary: "Set or reset one net class's ratsnest color in this PCB view, stored in the view setup separate from design data. DRC, copper and undo are unchanged.",
+            params: &[
+                VIEW,
+                Param { name: "class", summary: "Defined net-class UUID in this project", required: true, kind: Kind::Object },
+                Param { name: "color", summary: "Opaque #RRGGBB or null to use the default ratsnest color", required: true, kind: Kind::Color },
             ],
         },
         WindowCommand {
@@ -2013,7 +2097,7 @@ mod live {
                 .filter(|choice| choice.source != pcbcraft_chrome::canvas_scheme_picker::Source::Follow)
                 .map(|choice| json!({"id": choice.id, "name": choice.name, "dark": choice.dark, "saved": choice.source == pcbcraft_chrome::canvas_scheme_picker::Source::Saved}))
                 .collect::<Vec<_>>(),
-            "canvas_scheme_file": pcbcraft_chrome::canvas_scheme::to_value(preferences.resolved_canvas_scheme(pcbcraft_chrome::theme::is_dark())),
+            "canvas_scheme_file": pcbcraft_chrome::canvas_scheme::to_value(&preferences.resolved_canvas_scheme(pcbcraft_chrome::theme::is_dark())),
             "themes": pcbcraft_chrome::theme_picker::choices(&preferences.custom_themes, true)
                 .into_iter()
                 .filter(|choice| choice.source != pcbcraft_chrome::theme_picker::Source::Mode)
@@ -2358,6 +2442,11 @@ mod live {
                     // `only` lists the nets still drawn; otherwise `nets` lists the hidden ones.
                     entry["board"]["ratsnest_nets"] =
                         json!({"only": view.board.ratsnest_nets.only(), "nets": view.board.ratsnest_nets.nets()});
+                    entry["board"]["ratsnest_classes"] = json!({
+                        "only": view.board.ratsnest_classes.only(),
+                        "classes": view.board.ratsnest_classes.classes(),
+                        "colors": view.board.ratsnest_classes.colors_hex(),
+                    });
                     entry["board"]["selected_straight_track"] = json!(view.board.target
                         .and_then(|target| app.session.project()?.board_view(target))
                         .and_then(|board| crate::board_clipboard::selected_straight_track(view, board)));
@@ -2727,6 +2816,18 @@ mod live {
                         .map(|net| uuid::Uuid::parse_str(net.as_str().unwrap_or_default()).map_err(|_| "Expected a persistent net UUID"))
                         .transpose()?;
                     self.set_ratsnest_net(view, params["action"].as_str().unwrap_or_default(), net)?;
+                }
+                ("view.set_ratsnest_class", Some((view, _)), _) => {
+                    let class = params
+                        .get("class")
+                        .map(|class| uuid::Uuid::parse_str(class.as_str().unwrap_or_default()).map_err(|_| "Expected a net-class UUID"))
+                        .transpose()?;
+                    self.set_ratsnest_class(view, params["action"].as_str().unwrap_or_default(), class)?;
+                }
+                ("view.set_ratsnest_class_color", Some((view, _)), _) => {
+                    let class = uuid::Uuid::parse_str(params["class"].as_str().unwrap_or_default()).map_err(|_| "Expected a net-class UUID")?;
+                    let rgb = params["color"].as_str().map(crate::board_appearance::parse_color).transpose()?;
+                    self.set_ratsnest_class_color(view, class, rgb)?;
                 }
                 ("view.set_net_names_visibility", Some((view, _)), _) => {
                     let state =
