@@ -2020,6 +2020,7 @@ fn curved_board_76_coexists_with_63_through_67_and_downgrades_cleanly() {
         json!({
             "layer": copper_layer,
             "target": {"kind": "derived", "anchor": net_anchor},
+            "options": crate::board::zones::Options::default(),
             "points": zone_exterior,
             "holes": [zone_hole]
         }),

@@ -6738,6 +6738,7 @@ mod tests {
                     "layer": copper_layer,
                     "target": { "kind": "derived", "anchor": nets["nets"][0]["anchor"] },
                     "points": square,
+                    "options": crate::board::zones::Options::default(),
                     "expected_revision": session.revision(),
                 }),
             )
