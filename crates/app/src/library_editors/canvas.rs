@@ -99,6 +99,24 @@ pub(super) enum Tool {
         revision: u64,
     },
 }
+impl Tool {
+    /// Focus changes discard these previews. Arming a tool without a first point is safe.
+    pub(super) fn has_pending_input(&self) -> bool {
+        match self {
+            Self::Select | Self::Draw { start: None, .. } => false,
+            Self::Polyline { points, .. } | Self::Courtyard { points, .. } => !points.is_empty(),
+            Self::Draw { start: Some(_), .. }
+            | Self::MoveGroup { .. }
+            | Self::Paste { .. }
+            | Self::Box { .. }
+            | Self::DragCourtyardVertex { .. }
+            | Self::EditPath { .. }
+            | Self::ResizeShape { .. }
+            | Self::VertexMenu { .. }
+            | Self::Move { .. } => true,
+        }
+    }
+}
 /// Grid colour for a definition kind: the canvas scheme's grid on a footprint's board canvas and
 /// the schematic grid colour on a symbol's canvas, matching the workspaces that use them.
 pub(crate) fn grid_ink(kind: Kind) -> egui::Color32 {
@@ -1625,6 +1643,7 @@ fn primitive(item: &Item, kind: Place, start: Point, end: Point) -> Result<Primi
                 opposite_copper: None,
                 pad_stack: None,
                 process: None,
+                castellated: false,
                 finished_hole: None,
             },
         },

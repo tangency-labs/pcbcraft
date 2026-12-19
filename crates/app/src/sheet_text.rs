@@ -4,7 +4,7 @@ use crate::{
     Dialog, PcbApp, ViewInput,
     schematic_canvas::{Camera, Click, Tool},
 };
-use egui::{Key, Modifiers, Painter, Pos2, Rect, Response, Ui};
+use egui::{Key, Painter, Pos2, Rect, Response, Ui};
 use pcbcraft_chrome::{MenuItem, Tokens, shell, units};
 use pcbcraft_engine::{
     Project, SheetTarget,
@@ -334,7 +334,7 @@ pub(super) fn input(
             return Some(Some(Click::TextAction(text, action)));
         }
     }
-    if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Delete) || i.consume_key(Modifiers::NONE, Key::Backspace)) {
+    if keymap.consume_schematic_delete(ui.ctx()) {
         return Some(Some(Click::TextAction(text, Action::Delete)));
     }
     if hovered && response.double_clicked() {
@@ -534,6 +534,8 @@ impl PcbApp {
             edit.focused = false;
             self.dialog = Dialog::Text(Box::new(edit.clone()));
         }
+        self.views.active.schematic.properties.changed_inspector =
+            (edit.read().as_ref() != Ok(&current.text)).then(|| (edit.source, self.views.active.schematic.selection.clone()));
         self.views.active.schematic.properties.text_draft = Some(edit);
         Some(rect)
     }

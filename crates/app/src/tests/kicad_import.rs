@@ -21,6 +21,74 @@ fn source(dir: &Path, hierarchy: bool) -> PathBuf {
     root
 }
 
+/// A takeover must cancel the shortcut draft before even a same-frame settings flush. Exercise
+/// both the open window and its suspended form, including a capture still in progress.
+#[test]
+fn import_and_library_dialogs_restore_applied_shortcuts() -> Result<(), String> {
+    use crate::kicad_import_ui::Status;
+    let dir = tempfile::tempdir().unwrap();
+    let path = source(dir.path(), false);
+    for suspended in [false, true] {
+        for route in ["start", "options", "failure", "completion", "new", "add"] {
+            let mut h = harness();
+            let ctx = h.ctx.clone();
+            let app = h.state_mut();
+            if matches!(route, "new" | "add") {
+                app.open_library_workspace(&ctx);
+            }
+            if route == "completion" {
+                app.run_window_command(&ctx, "file.import_kicad", &json!({"path": path}))?;
+            }
+            assert_eq!(app.keymap.bind(keymap::SCHEMATIC_DRAW_WIRE, "F6", false), Ok(()));
+            let applied = app.keymap.clone();
+            app.open_preferences();
+            assert_eq!(app.keymap.bind(keymap::SCHEMATIC_DRAW_WIRE, "J", false), Ok(()));
+            if suspended {
+                app.open_assistant_settings(assistant::SettingsRequest::Add(Box::default()));
+                assert!(matches!(app.dialog, Dialog::Agent { return_to: Some(_), .. }));
+            }
+            app.keymap.start_capture(keymap::SCHEMATIC_DRAW_WIRE, 0);
+            assert!(app.keymap.capturing());
+            match route {
+                "start" => {
+                    app.run_window_command(&ctx, "file.import_kicad", &json!({"path": path}))?;
+                    assert!(matches!(app.dialog, Dialog::KiCadImport(Status::Loading)));
+                }
+                "options" | "failure" => {
+                    app.pick_kicad_source();
+                    assert!(matches!(app.dialog, Dialog::KiCadImport(Status::Options { .. })));
+                    if route == "failure" {
+                        // A busy worker refuses the picker synchronously, without native UI.
+                        app.automation.observing = true;
+                        let _pending = app.files.stall("open", None, app.session.revision());
+                        h.run();
+                        click_handle(&mut h, "file:import:kicad:choose");
+                        assert!(matches!(h.state().dialog, Dialog::KiCadImport(Status::Failed(_))));
+                    }
+                }
+                "completion" => {
+                    finish_file(&mut h);
+                    assert!(matches!(h.state().dialog, Dialog::KiCadImport(Status::Imported(_))));
+                }
+                action => {
+                    app.run_window_command(&ctx, "app.library_source", &json!({"view": app.views.active.id().0, "action": action}))?;
+                    assert!(matches!((action, &app.dialog), ("new", Dialog::NewLibrary(_)) | ("add", Dialog::AddLibrary(None))));
+                }
+            }
+            let app = h.state_mut();
+            assert!(!app.keymap.capturing(), "{route}, suspended={suspended}");
+            assert_eq!(app.keymap.custom, applied.custom);
+            let mut storage = MemoryStorage::default();
+            eframe::App::save(app, &mut storage);
+            assert_eq!(storage.0.get(keymap::STORAGE_KEY), Some(&applied.to_text()));
+            if route == "start" {
+                finish_file(&mut h);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Check that live automation can discover the same control driven on the canvas.
 fn assert_handle(h: &mut Harness<'_, PcbApp>, handle: &str) {
     let ctx = h.ctx.clone();

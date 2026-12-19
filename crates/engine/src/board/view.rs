@@ -109,6 +109,8 @@ pub struct PadView {
     /// Tolerance and press-fit of the plated drill or slot, from the footprint definition.
     pub finished_hole: Option<super::finished_hole::FinishedHole>,
     pub through_hole: bool,
+    /// Circular plated through-hole pad marked castellated (half-cut at board outline).
+    pub castellated: bool,
     /// Snapshot-local connectivity label, matching Net Inspector; not a persisted net identity.
     pub net: Option<String>,
     /// Accepted board membership, or whole-project connectivity index on a legacy board.
@@ -654,6 +656,11 @@ impl<'a> BoardView<'a> {
         self.project.board.footprints().iter().map(|footprint| format!("footprint-{}", footprint.id))
     }
 
+    /// The stored position of one canonical placement, without resolving its geometry.
+    pub(crate) fn footprint_position(self, id: &str) -> Option<crate::schematic::Point> {
+        self.placement(id).map(|footprint| footprint.reference_point())
+    }
+
     /// Read the stored lock of a canonical placement without resolving geometry or net membership.
     /// Unknown IDs and noncanonical aliases return `None`.
     pub fn footprint_locked(self, id: &str) -> Option<bool> {
@@ -912,6 +919,7 @@ impl<'a> BoardView<'a> {
                                 .and_then(|slot| slot.resolve(center, footprint.rotation, footprint.bottom)),
                             finished_hole: physical.and_then(|p| footprint.library_pad(definition, p).finished_hole),
                             through_hole: physical.is_some_and(|p| p.copper == super::definition::CopperBinding::AllCopper),
+                            castellated: physical.is_some_and(|p| p.castellated),
                             net,
                             net_membership,
                         }

@@ -465,10 +465,10 @@ fn replace(path: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 /// Use a nonblocking and independent lock, even when an explicit history command is running.
-fn lock(path: &Path) -> Result<File, String> {
+fn lock(path: &Path) -> Result<crate::LockedFile, String> {
     let file = super::open_lock_file(path).map_err(error)?;
-    match file.try_lock() {
-        Ok(()) => Ok(file),
+    match crate::LockedFile::try_lock(file) {
+        Ok(locked) => Ok(locked),
         Err(TryLockError::WouldBlock) => Err("Local history is busy; try again later.".to_owned()),
         Err(TryLockError::Error(e)) => Err(error(e)),
     }

@@ -281,9 +281,9 @@ fn curved_board_format_preserves_pad_and_via_marks_across_clear_and_undo() {
 
 /// Circular-arc drawing edges enforce the shared 1 nm circle contract, step board storage lazily
 /// to pcbcraft-board/85 and board clipboard to pcbcraft-clipboard/14, translate and rotate arc
-/// centers on move and paste, include arc extrema in outline bounds, and refuse chorded Gerber.
+/// centers on move and paste, include arc extrema in outline bounds, and export native Gerber arcs.
 #[test]
-fn curved_drawing_validation_format_clipboard_move_and_fabrication_refusal() {
+fn curved_drawing_validation_format_clipboard_move_and_fabrication() {
     let mut s = session(true, false);
     let layer = edge(&s);
     let p = |x: i64, y: i64| json!({"x_nm":x,"y_nm":y});
@@ -363,9 +363,11 @@ fn curved_drawing_validation_format_clipboard_move_and_fabrication_refusal() {
     // Outline bounds include the vertical cardinal extrema of the circle.
     assert_eq!(view.outline_bounds(), Some((Point { x_nm: 15_000_000, y_nm: 10_000_000 }, Point { x_nm: 25_000_000, y_nm: 20_000_000 })));
 
-    // Fabrication refuses curved drawings instead of emitting chorded Gerber.
-    let fab_err = view.fabrication_outputs().unwrap_err();
-    assert!(fab_err.contains("curved drawings"), "{fab_err}");
+    // Fabrication exports the closed curved outline as native Gerber arcs with G75.
+    let outputs = view.fabrication_outputs().unwrap();
+    let profile = outputs.iter().find(|file| file.name.ends_with("-Outline.gbr")).unwrap();
+    assert!(profile.contents.contains("G75*\n"));
+    assert_eq!(profile.contents.lines().filter(|line| *line == "G02*").count(), 2);
 
     // Board storage steps lazily to pcbcraft-board/85 and round-trips byte-identically.
     let after = encode_documents(s.snapshot().unwrap()).unwrap();
@@ -799,10 +801,9 @@ fn a_code_survives_storage_and_reaches_the_silkscreen_gerber() {
         documents.insert(path.clone(), serde_json::to_vec(&board).unwrap());
         decode_documents(&documents).unwrap_err()
     };
-    assert!(
-        relabelled(&saved, "pcbcraft-board/85")
-            .contains("code drawings require board format pcbcraft-board/91, pcbcraft-board/92, pcbcraft-board/93 or pcbcraft-board/94")
-    );
+    assert!(relabelled(&saved, "pcbcraft-board/85").contains(
+        "code drawings require board format pcbcraft-board/91, pcbcraft-board/92, pcbcraft-board/93, pcbcraft-board/94 or pcbcraft-board/95"
+    ));
     let mut limited = Session::default();
     limited.open_snapshot(s.snapshot().unwrap());
     let runs = json!([{"classes":[null, null],"layers":"same","gap_nm":300_000,"length_nm":20_000_000}]);
@@ -813,10 +814,9 @@ fn a_code_survives_storage_and_reaches_the_silkscreen_gerber() {
     let both = encode_documents(limited.snapshot().unwrap()).unwrap();
     assert_eq!(serde_json::from_slice::<Value>(&both[&path]).unwrap()["format"], "pcbcraft-board/92", "a limit carries the code");
     assert_eq!(encode_documents(decode_documents(&both).unwrap()).unwrap(), both);
-    assert!(
-        relabelled(&empty, "pcbcraft-board/91")
-            .contains("code drawings require board format pcbcraft-board/91, pcbcraft-board/92, pcbcraft-board/93 or pcbcraft-board/94")
-    );
+    assert!(relabelled(&empty, "pcbcraft-board/91").contains(
+        "code drawings require board format pcbcraft-board/91, pcbcraft-board/92, pcbcraft-board/93, pcbcraft-board/94 or pcbcraft-board/95"
+    ));
     // A saved centre at the end of the integer range is refused before the bounds are added to it.
     for (axis, value) in [("x_nm", i64::MIN), ("y_nm", i64::MAX)] {
         let mut documents = saved.clone();

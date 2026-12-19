@@ -160,8 +160,8 @@ drawing UUID. The canvas draws and frames these circles from their analytic geom
 Physical outer edges force routing inside; holes force routing outside. Partial or
 mixed curved guide chains and general curved-drawing editing remain separate.
 
-Curved Board Outlines retain the current substrate-generation, zone-fill and
-fabrication refusals documented in [the layout workflow](../pcb-layout-workflow.md).
+Curved Board Outlines export as native Gerber arcs. Restrictions on exact STEP
+substrates and whole-board pours still apply; see [the editor guide](../editor-guide.md#pcb-layout).
 The routing demo does not make those outputs release-ready. Older application
 versions can refuse the project's curved-drawing format.
 
