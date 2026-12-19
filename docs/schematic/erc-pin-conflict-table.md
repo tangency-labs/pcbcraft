@@ -8,7 +8,8 @@ plus the 5 hierarchical sheet interface directions from
 pairs).
 
 > **Scope and status:** This document describes the default conflict table data
-> model and its documented rationale. Per-net ERC evaluation, project-file
+> model and its documented rationale. The `multiply_driven` rule evaluates driver
+> pairs per resolved net. Other type conflicts, project-file
 > storage and editing commands, the per-pin "electrical type not set" warning
 > for connected `unspecified` pins and the GUI grid editor remain follow-up work
 > under [#47](https://github.com/tangency-labs/pcbcraft/issues/47).

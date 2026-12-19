@@ -182,7 +182,7 @@ fn pin_function_preview_and_apply_refuse_native_project_overflow() {
 
     let mut session = fixture(false);
     let mut project = session.project().unwrap().clone();
-    extend_fixture(&mut project, 140);
+    extend_fixture(&mut project, MAX_DOCUMENT_BYTES.div_ceil(64 * 2048));
     for part in Arc::make_mut(&mut project.components).values_mut() {
         for index in 1..=64 {
             part.metadata.fields.insert(uuid::Uuid::from_u128(index).to_string(), Field { name: format!("Padding {index}"), value: String::new() });
@@ -493,6 +493,7 @@ fn pin_function_storage_preserves_differential_pairs() {
         assert_eq!(encode_documents(reopened).unwrap(), docs);
         session.apply(SET, &params(&session, Value::Null)).unwrap();
         assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
+        crate::design_rules::tests::rules_ride_along(&mut session);
     }
 }
 
@@ -519,6 +520,7 @@ fn pin_function_storage_with_designator_lock_keeps_the_current_header() {
         assert!(reopened.components().next().unwrap().designator_locked());
         assert_eq!(encode_documents(reopened).unwrap(), docs);
         assert_eq!(encode_documents(decode_packed(&encode_packed(saved).unwrap()).unwrap().project).unwrap(), docs);
+        crate::design_rules::tests::rules_ride_along(&mut session);
     }
 }
 

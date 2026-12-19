@@ -459,6 +459,16 @@ fn limits_round_trip_and_clear() {
     let header = "\"format\": \"pcbcraft-board/92\"";
     assert!(text.contains(header) && text.contains("\"parallel_runs\":["), "{text}");
     assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
+    // Readability takes precedence without losing the format-92 rules.
+    let mut readable = (*s.snapshot().unwrap()).clone();
+    std::sync::Arc::make_mut(&mut readable.board).silkscreen =
+        Some(crate::board::silkscreen::Settings { text_readability: crate::board::silkscreen::TextReadability::BottomOrLeft, ..Default::default() });
+    let combined = encode_documents(std::sync::Arc::new(readable)).unwrap();
+    let combined_board: Value = serde_json::from_slice(&combined[&path]).unwrap();
+    assert_eq!(combined_board["format"], "pcbcraft-board/94");
+    assert_eq!(combined_board["rules"]["parallel_runs"].as_array().unwrap().len(), 1);
+    assert_eq!(encode_documents(decode_documents(&combined).unwrap()).unwrap(), combined);
+
     let mut relabelled = saved.clone();
     relabelled.insert(path.clone(), text.replacen(header, "\"format\": \"pcbcraft-board/90\"", 1).into_bytes());
     assert!(decode_documents(&relabelled).unwrap_err().contains("parallel run limits require board format pcbcraft-board/92"));

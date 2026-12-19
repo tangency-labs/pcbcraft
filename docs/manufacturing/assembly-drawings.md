@@ -41,7 +41,12 @@ selection and view do not change the document, and the same board gives the same
 ## Refusals
 
 The command is refused, and returns no file, when the board has no closed Board
-Outline, when no part is placed, or when `notes_layer` is not a User layer of the board.
+Outline, when no part is placed, when a schematic label is ambiguous, or when
+`notes_layer` is not a User layer of the board. If a placed part shares its
+reference with another live part (even an unplaced one), repair the duplicate
+in **Annotate**. Deleting a symbol can leave its footprint and label on the
+board. If that label repeats another schematic footprint's label, apply
+**Update PCB** to remove the pending footprint before exporting.
 
 ## Not yet available
 

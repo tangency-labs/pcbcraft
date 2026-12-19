@@ -31,7 +31,12 @@ fn at(s: &Session, point: Point) -> [i64; 2] {
 /// at the position the drill files use.
 #[test]
 fn holes_vias_and_unconnected_pads_get_one_record_each() {
-    let hole = |x_nm, y_nm, diameter_nm| crate::board::definition::CircularNpth { center: Point { x_nm, y_nm }, diameter_nm, machining: Vec::new() };
+    let hole = |x_nm, y_nm, diameter_nm| crate::board::definition::CircularNpth {
+        center: Point { x_nm, y_nm },
+        diameter_nm,
+        machining: Vec::new(),
+        finished_hole: None,
+    };
     let s = drill_fixture(&[hole(5_000_000, 3_000_000, 3_200_000)]);
     let (text, records) = netlist(&s).unwrap();
     assert!(text.lines().all(|line| line.len() == 80) && text.ends_with(&format!("999{}\n", " ".repeat(77))));
@@ -117,8 +122,12 @@ fn a_netlist_that_could_approve_the_wrong_board_is_refused() {
 /// of that plating could not be checked: with one drill file gone, and with all of them gone.
 #[test]
 fn holes_without_a_drill_file_are_reported() {
-    let hole =
-        crate::board::definition::CircularNpth { center: Point { x_nm: 5_000_000, y_nm: 3_000_000 }, diameter_nm: 3_200_000, machining: Vec::new() };
+    let hole = crate::board::definition::CircularNpth {
+        center: Point { x_nm: 5_000_000, y_nm: 3_000_000 },
+        diameter_nm: 3_200_000,
+        machining: Vec::new(),
+        finished_hole: None,
+    };
     let s = drill_fixture(&[hole]);
     let mut configuration = full_recipe(&s, "kit");
     configuration["test_netlist"] = json!(true);
@@ -164,8 +173,12 @@ fn the_package_reviewer_checks_the_netlist_against_the_drill_files() {
 /// The format cannot state a hole above 25.39 mm, so the file is refused, naming the hole.
 #[test]
 fn a_hole_the_format_cannot_state_is_refused() {
-    let hole =
-        |diameter_nm| crate::board::definition::CircularNpth { center: Point { x_nm: 0, y_nm: 30_000_000 }, diameter_nm, machining: Vec::new() };
+    let hole = |diameter_nm| crate::board::definition::CircularNpth {
+        center: Point { x_nm: 0, y_nm: 30_000_000 },
+        diameter_nm,
+        machining: Vec::new(),
+        finished_hole: None,
+    };
     assert!(netlist(&drill_fixture(&[hole(25_000_000)])).is_ok());
     let error = netlist(&drill_fixture(&[hole(30_000_000)])).unwrap_err();
     assert!(error.contains("holes up to 25.39 mm") && error.contains("cut-out"), "{error}");

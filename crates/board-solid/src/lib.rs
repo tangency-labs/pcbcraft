@@ -5,6 +5,8 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 pub mod assembly;
+pub mod measure;
+pub mod section;
 
 use pcbcraft_engine::board::{
     arc::Direction,
@@ -239,6 +241,12 @@ fn board_profile(board: BoardView<'_>, profile: Profile) -> Result<(Thickness, V
     let thickness =
         board.setup().and_then(|setup| setup.stackup().finished_thickness_nm).map_or(Thickness::NominalFallback, Thickness::SpecifiedFinishedNm);
     let outline = outline_paths(board, profile)?;
+    Ok((thickness, outline, round_drills(board)))
+}
+
+/// Round openings shared by exact solids, display meshes and measurements, before tessellation.
+/// Centres are in board/1 XY nanometres; the top surface is at Z = 0. Slots are not round drills.
+pub fn round_drills(board: BoardView<'_>) -> Vec<RoundDrill> {
     let vias = board.vias().iter().map(|via| RoundDrill { center: board1_point(via.at), diameter_nm: via.drill_nm });
     let footprints = board.footprints().flat_map(|footprint| {
         let pads = footprint.pads.into_iter().filter_map(|pad| Some(RoundDrill { center: board1_point(pad.center), diameter_nm: pad.drill_nm? }));
@@ -246,8 +254,7 @@ fn board_profile(board: BoardView<'_>, profile: Profile) -> Result<(Thickness, V
             footprint.non_plated_holes.into_iter().map(|hole| RoundDrill { center: board1_point(hole.center), diameter_nm: hole.diameter_nm });
         pads.chain(holes)
     });
-    let drills: Vec<_> = vias.chain(footprints).collect();
-    Ok((thickness, outline, drills))
+    vias.chain(footprints).collect()
 }
 
 /// Convert an editor point to board/1 XY in nanometres. Exchange and display share the

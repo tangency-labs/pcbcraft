@@ -8,8 +8,9 @@
 //! copper when the effective rules set them. Rule values resolve saved board defaults and bounded request-local
 //! overrides through the shared resolver. Results are deterministic, so the same board and rules
 //! give the same report. Analytic zone fill shares connectivity and spacing checks.
-//! Silkscreen clearance uses the plotted same-side solder-mask openings, and the optional
-//! minimum solder mask sliver measures the strips of mask left between those openings.
+//! Silkscreen clearance and solder-mask bridge checks use the plotted same-side solder-mask
+//! openings, and the optional minimum solder mask sliver measures the strips of mask left between
+//! those openings.
 use super::{
     clearance::{BoardGeometry, Object as Item},
     footprint_rule_area::{CopperKeepouts, Restriction},
@@ -82,6 +83,14 @@ impl Default for Page {
 pub struct Cursor(Key);
 
 impl Cursor {
+    /// The root ordinal is only a lookup hint. Bind it to the full finding (including
+    /// the face and sorted items) without putting an unbounded item list on the wire.
+    fn bridge_tag(violation: &Violation) -> Vec<String> {
+        let mut digest = Fingerprint::default();
+        digest.add(violation);
+        vec![digest.to_string()]
+    }
+
     /// Read a cursor as [`Self`] serializes it; text longer than [`MAX_CURSOR_LEN`], invalid
     /// base64, or a payload that is not a canonical key is `None`.
     pub fn parse(text: &str) -> Option<Self> {
@@ -256,6 +265,9 @@ pub enum Kind {
     SilkscreenClearance,
     /// A mask opening could not be resolved or measured.
     SilkscreenUnavailable,
+    /// One solder-mask opening, or merged openings on the same face, exposes copper of two or more
+    /// different nets.
+    SolderMaskBridge,
     /// Two plotted openings on one mask face leave a strip of mask narrower than the optional
     /// minimum solder mask sliver, without overlapping or touching.
     MaskSliver,
@@ -294,9 +306,10 @@ pub struct Violation {
     pub message: String,
     pub at: Point,
     pub items: Vec<String>,
-    /// Conflicting memberships for short findings, the one membership of an unconnected finding
-    /// when it resolves, or the two nets of a parallel run; absent from other kinds. Copper item references above and
-    /// logical terminals here belong to the checked board snapshot.
+    /// Conflicting memberships for short and solder-mask bridge findings, the one membership of an
+    /// unconnected finding when it resolves, or the two nets of a parallel run; absent from other
+    /// kinds. Copper item references above and logical terminals here belong to the checked board
+    /// snapshot.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub nets: Vec<ShortNet>,
 }
@@ -340,7 +353,8 @@ pub struct Report {
     pub fingerprint: Fingerprint,
     /// Present when the request named a `fingerprint`: true when this check's findings differ
     /// from that report's (after removing or refilling pours, say), so this page does not
-    /// continue it and the caller should read again from the first page.
+    /// continue it and the caller should read again from the first page. Also true, even
+    /// without a requested fingerprint, when a compact bridge cursor cannot be recovered.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stale: Option<bool>,
     /// Read-only results from the same checked snapshot. Never included in native counts.
@@ -363,6 +377,8 @@ struct Findings {
     total: usize,
     /// Findings at or before the page's `after` cursor; zero in offset mode.
     before: usize,
+    /// Fail closed until replay verifies the compact bridge cursor's identity.
+    stale_bridge: bool,
     fingerprint: Fingerprint,
     page: Page,
 }
@@ -370,7 +386,8 @@ struct Findings {
 impl Findings {
     /// Collect findings for one page of the canonical order.
     fn new(page: Page) -> Self {
-        Self { page, ..Self::default() }
+        let stale_bridge = page.after.as_ref().is_some_and(|after| after.0.0 == Kind::SolderMaskBridge);
+        Self { page, stale_bridge, ..Self::default() }
     }
 
     /// Retain bounded detail without losing totals; board-level outline findings are reported
@@ -382,7 +399,13 @@ impl Findings {
         if violation.kind == Kind::AmbiguousOutline && !self.ambiguous_outlines.insert(violation.items.clone()) {
             return;
         }
-        let key = (violation.kind, violation.at.x_nm, violation.at.y_nm, violation.items.clone(), self.total);
+        self.push_ordered(violation, self.total);
+    }
+
+    /// Bridges use the component's snapshot-local index so a compact cursor can recover the
+    /// item tie-breaker from that component before streaming the rest of the board.
+    fn push_ordered(&mut self, violation: Violation, ordinal: usize) {
+        let key = (violation.kind, violation.at.x_nm, violation.at.y_nm, violation.items.clone(), ordinal);
         self.fingerprint.add(&violation);
         *self.counts.entry(violation.kind).or_default() += 1;
         self.total += 1;
@@ -412,7 +435,9 @@ impl Findings {
         let listed: Vec<_> = self.listed.into_iter().skip(skip).take(limit).collect();
         let end = offset.saturating_add(listed.len());
         let more = end < self.total;
-        let next = listed.last().filter(|_| more).map(|(key, _)| Cursor(key.clone()));
+        let next = listed.last().filter(|_| more).map(|(key, violation)| {
+            if key.0 == Kind::SolderMaskBridge { Cursor((key.0, key.1, key.2, Cursor::bridge_tag(violation), key.4)) } else { Cursor(key.clone()) }
+        });
         Report {
             rules: effective.values,
             hole_spacing: effective.hole_spacing,
@@ -428,7 +453,7 @@ impl Findings {
             next_offset: more.then_some(end),
             next,
             fingerprint: self.fingerprint,
-            stale: requested.map(|requested| requested != self.fingerprint),
+            stale: if self.stale_bridge { Some(true) } else { requested.map(|requested| requested != self.fingerprint) },
             relations: RelationAdvisory::capture(view.project()),
         }
     }
@@ -755,6 +780,53 @@ impl BoardView<'_> {
         self.check_design_resolved(effective, Page::default())
     }
 
+    /// Clearance findings of routed copper, pads and openings that involve an object for which
+    /// `edited` holds, under the board's own rules and net classes. Returns how many there are and
+    /// the first `limit` of them, ordered by items, place and message; no more are kept in memory.
+    /// Zone fills and the other design rules are not checked. Objects listed in `names` go by the name given
+    /// there, in `edited` and in the findings. Names also decide the order of the two nets in the
+    /// text and which of two equally near places is marked, so findings do not depend on IDs that
+    /// are renamed.
+    pub(crate) fn clearance_findings(
+        self,
+        names: &BTreeMap<String, String>,
+        edited: impl Fn(&str) -> bool,
+        limit: usize,
+    ) -> Result<(usize, Vec<Violation>), String> {
+        self.require_post_machining_support()?;
+        self.require_pad_group_drc_support()?;
+        self.require_no_teardrops()?;
+        let mut geometry = BoardGeometry::try_with_arcs(self)?;
+        for item in &mut geometry.items {
+            if let Some(name) = names.get(&item.name) {
+                item.name.clone_from(name);
+            }
+        }
+        let effective = self.effective_rules();
+        let class_rules = capture_class_rules(self, &geometry, &effective, &mut Findings::default());
+        let findings = geometry
+            .clearance_pairs(effective.values.clearance_nm, class_rules.as_ref())
+            .filter(|decision| [decision.first, Some(decision.second)].into_iter().flatten().any(|index| edited(&geometry.items[index].name)))
+            .filter_map(|mut decision| {
+                if let Some(first) = decision.first.filter(|&first| geometry.items[first].name > geometry.items[decision.second].name) {
+                    (decision.first, decision.second) = (Some(decision.second), first);
+                }
+                clearance_finding(&geometry.items, decision)
+            });
+        let (mut total, mut first) = (0, BTreeMap::new());
+        for finding in findings {
+            let key = (finding.items.clone(), finding.at.x_nm, finding.at.y_nm, finding.message.clone(), total);
+            total += 1;
+            if first.len() < limit || first.last_key_value().is_some_and(|(last, _)| key < *last) {
+                first.insert(key, finding);
+                if first.len() > limit {
+                    first.pop_last();
+                }
+            }
+        }
+        Ok((total, first.into_values().collect()))
+    }
+
     /// Report an unavailable check without publishing partial findings; its single finding is
     /// listed only when `page` covers canonical position 0.
     fn unsupported_geometry(self, effective: &super::rules::Effective, page: Page, message: String) -> Report {
@@ -821,7 +893,9 @@ impl BoardView<'_> {
         }
         let mut silk = silk.finish(self, self.silkscreen().pad_clearance_nm, &mut found);
         while !silk.step(4096, &mut found) {}
-        let mut slivers = mask::SliverCheck::new(silk.into_openings(), &effective.solder_mask);
+        let mut mask_bridge = mask_bridge::Check::new(self, silk.into_openings(), &geometry, fill.as_deref(), &mut found);
+        while !mask_bridge.step(self, &geometry, fill.as_deref(), 4096, &mut found) {}
+        let mut slivers = mask::SliverCheck::new(mask_bridge.into_openings(), &effective.solder_mask);
         while !slivers.step(4096, &mut found) {}
         let mut drills = holes::HoleCheck::new(self, &geometry, holes, &effective.hole_spacing);
         while !drills.step(&geometry, 4096, &mut found) {}
@@ -1511,6 +1585,35 @@ impl Outline {
         Some(components)
     }
 
+    /// The pieces of a board with a contour too long for [`Self::closed_material`], which takes up
+    /// to 256 vertices. Joined footprint outline paths can be longer. `None` when every contour is
+    /// short enough or one is curved; `closed_material` then gives the result or the reason.
+    ///
+    /// # Errors
+    /// Refuses an outline whose cut-outs do not fit it, and contours that cross or touch.
+    pub(super) fn long_boundaries(&self) -> Result<Option<Vec<pcbcraft_geometry::planar::Boundary>>, String> {
+        use pcbcraft_geometry::{
+            planar::{Boundary, Edge},
+            substrate::{self, BoardPoint, OutlinePath},
+        };
+        let contours: Vec<_> = self.closed_components().into_iter().flatten().flatten().collect();
+        if contours.iter().all(|points| points.len() <= 256) {
+            return Ok(None);
+        }
+        if let Some((_, _, error)) = &self.cutout_error {
+            return Err(error.clone());
+        }
+        let paths: Vec<_> = contours
+            .iter()
+            .map(|points| OutlinePath { points: points.iter().map(|point| BoardPoint([point.x_nm, point.y_nm])).collect(), closed: true })
+            .collect();
+        let edges = |points: &[BoardPoint]| points.iter().map(|BoardPoint(at)| Edge::Line { start_nm: at.map(|nm| nm as f64) }).collect::<Vec<_>>();
+        let pieces = substrate::outline_pieces(&paths).map_err(|error| error.to_string())?;
+        Ok(Some(
+            pieces.iter().map(|piece| Boundary { outer: edges(&piece.outer), holes: piece.holes.iter().map(|hole| edges(hole)).collect() }).collect(),
+        ))
+    }
+
     /// Resolve closed material and enclosed voids using the same even-odd rule as copper checks.
     pub(super) fn closed_material(&self) -> Result<(Regions, Regions), String> {
         use pcbcraft_geometry::planar::Operation;
@@ -1788,6 +1891,8 @@ pub(crate) mod short_tests;
 mod hole_tests;
 
 #[cfg(test)]
+mod mask_bridge_tests;
+#[cfg(test)]
 mod mask_tests;
 #[cfg(test)]
 mod parallel_tests;
@@ -1796,6 +1901,7 @@ mod courtyard;
 mod holes;
 pub(in crate::board) use holes::drilled_holes;
 mod mask;
+mod mask_bridge;
 mod parallel;
 pub(crate) mod placement;
 mod silkscreen;
@@ -1827,3 +1933,6 @@ pub use incremental_copper::CopperCheck;
 
 mod incremental_placement;
 pub use incremental_placement::{PlacementCheck, PlacementReuse};
+
+#[cfg(test)]
+mod live_equivalence_tests;

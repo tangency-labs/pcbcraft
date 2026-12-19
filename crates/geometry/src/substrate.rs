@@ -168,13 +168,18 @@ impl SlotDrill {
 /// Assemble and validate outline centerlines, returning each exterior and cutout as a
 /// closed contour without a repeated endpoint. Contours must be closed and must not touch.
 pub fn outline_contours(paths: &[OutlinePath]) -> Result<Vec<Vec<BoardPoint>>> {
-    let regions = outline_regions(closed_loops(paths)?)?;
-    Ok(regions.into_iter().flat_map(|region| std::iter::once(region.outer).chain(region.holes)).collect())
+    Ok(outline_pieces(paths)?.into_iter().flat_map(|region| std::iter::once(region.outer).chain(region.holes)).collect())
+}
+
+/// Assemble and validate outline centerlines like [`outline_contours`], keeping each piece of
+/// material with its own cutouts.
+pub fn outline_pieces(paths: &[OutlinePath]) -> Result<Vec<Region>> {
+    outline_regions(closed_loops(paths)?)
 }
 
 /// Assemble the validated material exteriors without returning holes.
 pub fn outline_exteriors(paths: &[OutlinePath]) -> Result<Vec<Vec<BoardPoint>>> {
-    Ok(outline_regions(closed_loops(paths)?)?.into_iter().map(|region| region.outer).collect())
+    Ok(outline_pieces(paths)?.into_iter().map(|region| region.outer).collect())
 }
 
 /// Check that every added cutout is a distinct void and leaves the existing exteriors intact.
@@ -348,10 +353,11 @@ pub fn tessellate_colored(body: &Body, chord_nm: i64) -> Result<ColoredMesh> {
     kernel::colored_mesh(&body.solid, chord_nm)
 }
 
-/// Simple contours with explicitly classified exterior/interior loops for the kernel adapter.
-#[derive(Debug)]
+/// One piece of board material: its exterior and the cutouts inside it, as simple contours
+/// without a repeated endpoint.
+#[derive(Clone, Debug)]
 #[cfg_attr(all(target_arch = "wasm32", not(feature = "wasm-kernel")), allow(dead_code))]
-pub(super) struct Region {
+pub struct Region {
     pub outer: Vec<BoardPoint>,
     pub holes: Vec<Vec<BoardPoint>>,
 }
