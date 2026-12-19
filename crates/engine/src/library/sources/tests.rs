@@ -1276,7 +1276,7 @@ fn git_history_merge_enforces_revision_cap_on_manifest_only_snapshot() {
     let mut files = documents();
     files.retain(|path, _| path == "library.json");
     let mut record: Value = serde_json::from_str(&model("local-demo", 'a')).unwrap();
-    for revision in 1..=MAX_FILES {
+    for revision in 1..MAX_FILES {
         record["revision"] = json!(revision);
         files.insert(format!("models/sot-23.r{revision}.json"), record.to_string());
     }
@@ -1285,6 +1285,12 @@ fn git_history_merge_enforces_revision_cap_on_manifest_only_snapshot() {
     catalog.install("personal", initial.clone()).unwrap();
     let existing_key = initial.items()[0].key.clone();
     let existing_hex = format!("{:x}", initial.items()[0].digest);
+
+    files.retain(|path, _| path == "library.json");
+    record["revision"] = json!(MAX_FILES);
+    files.insert(format!("models/sot-23.r{MAX_FILES}.json"), record.to_string());
+    catalog.install("personal", Arc::new(NativeSource::load(&files).unwrap())).unwrap();
+    assert_eq!(catalog.observed["personal"].len(), MAX_FILES);
 
     // A manifest-only Git snapshot retaining an already-observed key fits within MAX_FILES.
     let manifest_only: Documents = Documents::from([("library.json".into(), files["library.json"].clone())]);
