@@ -57,6 +57,7 @@ pub mod sheet_split;
 pub mod sheet_text;
 pub mod sheets;
 pub mod simulation_setup;
+pub mod version_restore;
 pub mod wire;
 pub use board::assembly::EXPORT_ASSEMBLY;
 pub use board::assembly::bom::{
