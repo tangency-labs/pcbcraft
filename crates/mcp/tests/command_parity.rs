@@ -1007,11 +1007,12 @@ fn bus_selection_cases(coverage: &mut Coverage) {
     s.execute("project.new", &json!({"create_board":true})).unwrap();
     let sheet = s.project().unwrap().sheet_target();
     let board = s.project().unwrap().board_target().unwrap().board;
+    let g = pcbcraft_engine::schematic::GRID_NM;
     for (row, name) in ["D0", "D1"].into_iter().enumerate() {
-        let y_sch = (row as i64) * 10 * pcbcraft_engine::schematic::GRID_NM;
+        let y_sch = (row as i64) * 10 * g;
         seed(&mut s, "schematic.place_resistor", json!({"sheet":sheet.id(),"x_nm":0,"y_nm":y_sch}));
         let left = s.project().unwrap().for_sheet(sheet).unwrap().symbols().last().unwrap().clone();
-        seed(&mut s, "schematic.place_resistor", json!({"sheet":sheet.id(),"x_nm":20 * pcbcraft_engine::schematic::GRID_NM,"y_nm":y_sch}));
+        seed(&mut s, "schematic.place_resistor", json!({"sheet":sheet.id(),"x_nm":20 * g,"y_nm":y_sch}));
         let right = s.project().unwrap().for_sheet(sheet).unwrap().symbols().last().unwrap().clone();
         for pin in [left.terminals()[1], right.terminals()[0]] {
             let at = s.project().unwrap().for_sheet(sheet).unwrap().terminal_position(pin).unwrap();
@@ -1019,10 +1020,14 @@ fn bus_selection_cases(coverage: &mut Coverage) {
         }
         let y_board = 5_000_000 + (row as i64) * 2_000_000;
         for (symbol, x_nm) in [(left.id(), 5_000_000_i64), (right.id(), 15_000_000_i64)] {
-            seed(&mut s, "pcb.place_footprint", json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":x_nm,"y_nm":y_board}));
+            seed(
+                &mut s,
+                "pcb.place_footprint",
+                json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":x_nm,"y_nm":y_board}),
+            );
         }
     }
-    seed(&mut s, "schematic.place_net_label", json!({"sheet":sheet.id(),"name":"D[0..1]","style":"bus","x_nm":0,"y_nm":-20 * pcbcraft_engine::schematic::GRID_NM}));
+    seed(&mut s, "schematic.place_net_label", json!({"sheet":sheet.id(),"name":"D[0..1]","style":"bus","x_nm":0,"y_nm":-20 * g}));
     seed(&mut s, "pcb.initialize_board_setup", json!({"copper_layers":2,"resolve_existing_footprints":true}));
     seed(&mut s, "pcb.initialize_baseline", json!({}));
     coverage.run(
