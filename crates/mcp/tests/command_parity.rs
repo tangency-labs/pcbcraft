@@ -881,7 +881,9 @@ fn board_cases(coverage: &mut Coverage) {
                 json!({"drawing":drawing,"style":"chamfer","size_nm":2_000_000,"corners":[0],"expected_revision":null}),
             ),
             ("pcb.export_assembly_drawing", Payload("file"), json!({})),
+            ("pcb.export_dxf", Payload("dxf"), json!({})),
             ("pcb.export_fabrication", Payload("fabrication"), json!({})),
+            ("pcb.export_fabrication_drawing", Payload("file"), json!({})),
             ("pcb.export_ipc2581", Payload("ipc2581"), json!({})),
             ("pcb.export_specctra_dsn", Payload("specctra_dsn"), json!({})),
             (
@@ -1168,6 +1170,8 @@ fn replication_cases(coverage: &mut Coverage) {
             ("pcb.copy_block_layout", EditWith(&["dragged_tracks", "courtyard_overlaps", "block_layout"]), copy),
         ],
     );
+    let tie = json!({"ties":[{"capacitor":components[0],"part":components[1],"pins":["1"]}],"expected_revision":null});
+    coverage.run(&s, &[("decoupling.edit", EditReport("decoupling"), tie), ("decoupling.inspect", Payload("decoupling"), json!({}))]);
 }
 
 /// Compare circular arc transforms on a seeded arc board without affecting straight-copper cases.

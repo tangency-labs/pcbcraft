@@ -167,6 +167,7 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             netlist::EXPORT_BOARD_NETLIST
             | CHECK_ASSEMBLY
             | board::fill::INSPECT_FILL
+            | board::dxf::EXPORT_DXF
             | board::specctra::EXPORT_SPECCTRA_DSN
             | board::fabrication::ipc2581::EXPORT_IPC2581 => {
                 json!({"board":board})
@@ -220,6 +221,7 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             | crate::BOM
             | crate::CHECK_BOM
             | crate::COMPARE_BOM
+            | crate::decoupling::INSPECT
             | crate::erc::voltage_rating::INSPECT => json!({}),
             crate::EXPORT_BOM => json!({"format":"xlsx","grouped":true}),
             clipboard_text::LABELS => json!({"text":"N1","style":"local","spacing_nm":2_540_000,"expected_revision":revision}),
@@ -312,9 +314,10 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             board::region::INSPECT_REGION => {
                 json!({"bounds":{"min":{"x_nm":-100_000_000,"y_nm":-100_000_000},"max":{"x_nm":100_000_000,"y_nm":100_000_000}},"layer":layer})
             }
+            board::fabrication::drawing::EXPORT_FABRICATION_DRAWING => json!({"board":board}),
             board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING => {
                 // A read refused the same way on both hosts: the fixture board has no placed
-                // part. The successful runs are in board::assembly::drawing::tests.
+                // part and no outline. The successful runs are in the tests of each drawing.
                 let params = json!({"board":board});
                 let expected = control.execute(id, &params).unwrap_err();
                 assert_ne!(expected.code(), ErrorCode::OutOfScope, "{id}: {expected}");
