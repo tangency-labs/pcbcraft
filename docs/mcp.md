@@ -329,6 +329,9 @@ the paper's `top_left_nm` and `bottom_right_nm`.
 `sheet.set_template` gives a sheet a frame template (`template`
 `{library, name, revision}` from `template.list`) or a plain border (`template:
 null`); the paper stays put. `template.list` needs no open project.
+`comment.add`, `comment.reply`, `comment.set_resolved`, `comment.delete` and
+`comment.list` keep [review comments](review-comments.md) pinned to parts, pins,
+nets, tracks, zones or spots.
 `simulation.set_setup` replaces one sheet’s saved Simulation settings in both
 desktop and headless sessions. Pass the sheet UUID, the current
 `expected_revision` and a `configuration` object containing `setup`, `probes`

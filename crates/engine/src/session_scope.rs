@@ -88,6 +88,7 @@ pub fn is_read_command(id: &str) -> bool {
             | board::clipboard::COPY
             | sheets::page::LIST_TEMPLATES
             | crate::erc::voltage_rating::INSPECT
+            | crate::review_comments::LIST
             | parameters::LIST
             | parameters::RESOLVE
             | annotation::PREVIEW
@@ -101,6 +102,7 @@ pub fn is_read_command(id: &str) -> bool {
             | PREVIEW_UPDATE
             | CANCEL_UPDATE
             | board::back_annotation::PREVIEW_REFERENCE_RENAME
+            | board::back_annotation::PREVIEW_REFERENCE_RENUMBER
             | PREVIEW_BOARD_SETUP
             | CANCEL_BOARD_SETUP_PREVIEW
             | INSPECT_LAYER_GROUPS

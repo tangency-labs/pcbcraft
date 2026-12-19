@@ -9,6 +9,7 @@ use pcbcraft_engine::board::{
     correspondence::Source,
     setup::{Layer, LayerPurpose, Stratum},
 };
+pub(crate) mod pour_inspector;
 pub(super) mod properties;
 use properties::{copper_properties, footprint_transform};
 
@@ -39,6 +40,7 @@ impl PcbApp {
         let input = self.views.active.input(&self.session);
         let inspection_labels = crate::inspection_selection::labels(&self.session, &self.views.active.inspection);
         let can_close_project = self.can_close_document();
+        let can_renumber = crate::board_renumber::source_available(&self.views.active);
         let state = &mut self.views.active.board;
         let browser_selection = state.probe_footprints();
         let Some(target) = state.target.and_then(|target| project.board_view(target)) else {
@@ -74,6 +76,7 @@ impl PcbApp {
                         &self.views.active.inspection,
                         &state.hidden_layers,
                         can_close_project,
+                        can_renumber,
                     );
                 },
             )
