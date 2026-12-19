@@ -1306,6 +1306,7 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
         &[
             "library.compare_parts",
             "library.load_source",
+            "library.part_pin_map",
             "library.prepare_model_import",
             "library.prepare_part_publication",
             "library.prepare_publication",

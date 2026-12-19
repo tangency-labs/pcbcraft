@@ -1436,6 +1436,7 @@ fn native_source_search_and_placement_share_the_mcp_session() {
         "library.list_sources",
         "library.load_source",
         "library.parse_quantity",
+        "library.part_pin_map",
         "library.prepare_model_import",
         "library.prepare_part_publication",
         "library.prepare_publication",
@@ -4851,6 +4852,21 @@ fn native_part_selection_and_compatibility_are_available_through_mcp() {
         "execute",
         json!({"command":"library.resolve_part","params":{"library":"parts-demo","definition":"resistor","definition_revision":1}}),
     ));
+    let mut map_request = json!({"command":"library.part_pin_map","inspect":false,"params":{
+        "library":"parts-demo","definition":"resistor","definition_revision":1,"package":"0603"
+    }});
+    let map = body(&call(&mut s, "execute", map_request.clone()));
+    assert_eq!(map["rows"].as_array().unwrap().len(), 2);
+    assert_eq!(map["rows"][0]["terminal"], "1");
+    assert_eq!(map["rows"][0]["type"], "passive");
+    assert_eq!(map["rows"][0]["pads"], json!(["1"]));
+    assert_eq!(map["unconnected_pads"], json!([]));
+    for (param, invalid) in [("package", json!("wrong")), ("definition_revision", json!(2))] {
+        let original = std::mem::replace(&mut map_request["params"][param], invalid);
+        assert_eq!(call(&mut s, "execute", map_request.clone())["isError"], true);
+        map_request["params"][param] = original;
+    }
+    assert_eq!(body(&call(&mut s, "inspect_project", json!({}))), created);
     let manufacturers =
         body(&call(&mut s, "execute", json!({"command":"library.search","params":{"kind":"manufacturer_part","query":"TEST-R100M"}})));
     let placed = body(&call(

@@ -901,10 +901,11 @@ diagnostics rather than silently choosing another revision.
 | Command | Parameters and result |
 | --- | --- |
 | `library.resolve_part` | `library`, `definition`, `definition_revision`. Returns the exact part, symbol, category and package footprints after semantic validation. |
+| `library.part_pin_map` | `library`, `definition`, `definition_revision`, `package`. Returns the [validated terminal rows and unconnected pads](part-schema.md#part-fields) without changing the project. |
 | `library.parse_quantity` | `quantity`, `value`. Normalizes compatible unit-aware input into exact canonical base-unit JSON. |
 | `library.compare_parts` | `candidates` (exactly two `part` or `manufacturer_part` keys, each with a category), optional typed `requirements` and optional `present` (field IDs that must have a value). Returns the shared `category` (or `null`), each candidate's `categories` entry, each candidate's part, manufacturer, MPN and packages, then one row per field of either category with `defined`, both values, `same`, the requirement and a `pass`, `fail` or `unknown` result per candidate. |
 
-All three are read-only shared engine operations and need no open project.
+These are read-only shared engine operations and need no open project.
 A comparison covers loaded sources only, and each candidate needs a category.
 The candidates may come from different libraries and categories. Rows list the
 first candidate's category fields, then the second's other fields. `defined`
@@ -1076,7 +1077,8 @@ corrected before it can publish. This flow changes reusable source definitions;
 reviewed adoption by already placed project instances belongs to #312.
 
 Live MCP exposes `app.part_new`, `app.part_orderable`, `app.part_edit`,
-`app.part_history`, `app.part_reference` and `app.part_focus`, using explicit
+`app.part_history`, `app.part_reference`, `app.part_pin_map` and
+`app.part_focus`, using explicit
 document IDs and captured revisions from `inspect_editor.library_editors.part_documents`.
 `app.library_publish`, `app.library_catalog_edit` and `app.library_close` also
 accept these documents. `library.prepare_part_publication` prepares validated
@@ -1094,6 +1096,33 @@ is chosen. Category and generic-part
 changes clear only their dependent values. Re-selecting the same exact address
 is a no-op. `library.search` accepts `include_older: true` to browse the same
 available, unambiguous exact revisions through MCP; default search stays latest-only.
+
+In a generic part document, expand **Terminal pin map** to review the logical
+terminal, name, electrical type, and mapped pads. Select a row to see its
+full pad list below the table and prefill the terminal ID. Specify the current
+pad and replacement pad. **Swap pads** exchanges ownership; if the
+replacement was unconnected, the old pad becomes unconnected. **Mark old pad
+unconnected** takes a pad only if its previous terminal still has a land.
+**Preview remap** shows the changes without editing. **Apply remap** uses one
+part-document history step. Apply or reset any unapplied fields before previewing
+or applying a remap. A focused metadata field whose value is already saved in the
+draft does not block either action. Apply or cancel a pending remap before saving
+a project-local part so uncommitted remap inputs are not discarded. Use
+**Pin mapping** to build or repair an incomplete map. Publishing a reusable
+definition is separate from editing it; already placed parts do not change
+without a reviewed adoption.
+
+In live MCP, run `app.part_pin_map` with `document`, `expected_revision`,
+`action: "preview"`, and `edit: {package, terminal, old_pad, new_pad, released}`
+(`released` is `"swap"` or `"unconnected"`). Read the `pin_map_review.preview`
+delta in that part document's editor inspection. Use `action: "apply"` with the
+same edit and revision, or `action: "cancel"` without `edit`. Preview refuses to
+overwrite pending remap input or a retained review for another edit (including a
+different package); apply or cancel the pending remap first. Previewing an edit
+that matches the current pending input is allowed without cancelling and
+replaces any retained review in the same package (for example after editing the
+replacement pad, or if the draft or loaded definitions change); when no pending
+input is present, re-previewing the same retained review edit is also allowed.
 
 Categories are optional typed specification definitions. The bundled starter
 collections do not contain categories; an empty chooser reports that none are
