@@ -43,6 +43,7 @@ pub fn is_copper_edit(command: &str) -> bool {
             | MERGE_TRACKS
             | unroute::UNROUTE_CONNECTION
             | fanout::FANOUT_PADS
+            | ESCAPE_PADS
     )
 }
 
@@ -308,6 +309,7 @@ pub struct CopperEditJob {
     via_next: usize,
     assigned: BTreeMap<Uuid, crate::nets::NetAddress>,
     finalize: Option<PendingFinalize>,
+    escape_documents: Option<Box<crate::persistence::DocumentsEncoder>>,
     drag: Option<crate::board::route::Search>,
     displacements: Option<replacements::Changes>,
     check_route_vias: bool,
@@ -517,6 +519,7 @@ impl Session {
             via_next: 0,
             assigned: BTreeMap::new(),
             finalize: None,
+            escape_documents: None,
             drag: None,
             displacements: None,
             check_route_vias: false,
@@ -621,12 +624,13 @@ impl Session {
     }
 }
 impl CopperEditJob {
-    /// Whether this replacement, straightening, pair, bundle or radius route job is a dry run, whose validated candidate is dropped
+    /// Whether this routing job is a dry run whose validated candidate is dropped
     /// before the result so committing it changes no board, revision or history.
     fn is_replacement_dry_run(&self) -> bool {
         matches!(
             self.command,
-            REPLACE_TRACK_PATH
+            ESCAPE_PADS
+                | REPLACE_TRACK_PATH
                 | super::straighten::STRAIGHTEN_TRACKS
                 | super::pair_route::ROUTE_PAIR
                 | super::bundle_route::ROUTE_BUNDLE
@@ -751,9 +755,9 @@ impl CopperEditJob {
     }
 
     /// Prepare the shared clearance query, then plan the fan-out in bounded units (one per
-    /// candidate spot) so the host can cancel between batches. Hand an applied candidate to the
-    /// shared contact and class-rule phases; a preview or an edit with nothing to apply
-    /// finishes here with its report.
+    /// candidate spot) so the host can cancel between batches. Hand candidates, including
+    /// signal escape previews, to the shared contact and class-rule phases. Plane previews
+    /// and edits with nothing to apply finish here with their report.
     fn advance_fanout(&mut self, budget: usize) -> Result<bool, CommandError> {
         if self.fanout.is_none() {
             let query = match self.context.replacement_source.try_lock() {
@@ -763,7 +767,14 @@ impl CopperEditJob {
             };
             let Some(query) = query else { return Ok(false) };
             let source = &self.context.source;
-            self.fanout = Some(fanout::Planning::new(source.snapshot.clone(), source.target(), query, self.params.clone(), self.canceled.clone()));
+            self.fanout = Some(fanout::Planning::new(
+                source.snapshot.clone(),
+                source.target(),
+                query,
+                self.params.clone(),
+                self.canceled.clone(),
+                self.command,
+            ));
             return Ok(false);
         }
         let Some(planning) = self.fanout.as_mut() else { return Ok(false) };
@@ -794,6 +805,9 @@ impl CopperEditJob {
     }
     /// Report work progress without treating partial validation as a valid candidate.
     pub fn progress(&self) -> Progress {
+        if self.escape_documents.is_some() {
+            return Progress { stage: "Checking project size", completed: 0, total: 1 };
+        }
         if self.command == super::straighten::STRAIGHTEN_TRACKS && self.phase == 0 {
             return Progress { stage: "Straightening tracks", completed: self.work, total: self.work.saturating_add(1) };
         }
@@ -803,8 +817,12 @@ impl CopperEditJob {
         if self.phase == PHASE_LOOP_REMOVAL {
             return Progress { stage: "Removing redundant loops", completed: self.work, total: self.work.saturating_add(1) };
         }
-        if self.command == fanout::FANOUT_PADS && self.phase == 0 {
-            return Progress { stage: "Planning fan-out", completed: self.work, total: self.work.saturating_add(1) };
+        if matches!(self.command, fanout::FANOUT_PADS | ESCAPE_PADS) && self.phase == 0 {
+            return Progress {
+                stage: if self.command == ESCAPE_PADS { "Planning signal escapes" } else { "Planning fan-out" },
+                completed: self.work,
+                total: self.work.saturating_add(1),
+            };
         }
         if self.command == unroute::UNROUTE_CONNECTION && (self.phase == 0 || self.phase == PHASE_DONE) {
             let done = self.phase == PHASE_DONE;
@@ -869,6 +887,7 @@ impl CopperEditJob {
     /// `Ok(None)` like other cancelled snapshot jobs.
     fn finish_canceled(&mut self) -> bool {
         self.fanout = None;
+        self.escape_documents = None;
         self.regeneration = None;
         self.finalize = None;
         self.loop_planner = None;
@@ -885,7 +904,7 @@ impl CopperEditJob {
     /// [`Self::cancellation`] finishes the job without a result, including when it was set while
     /// this step ran and the step failed or completed.
     pub fn step(&mut self, budget: usize) -> bool {
-        if self.phase == PHASE_DONE {
+        if self.phase == PHASE_DONE && self.escape_documents.is_none() {
             return true;
         }
         if budget == 0 {
@@ -897,7 +916,13 @@ impl CopperEditJob {
         if let Some(search) = self.stop.take() {
             return search.step(self, budget);
         }
-        let advanced = self.advance(budget);
+        // Both the ordinary and regenerated paths have now finalized the candidate. Check
+        // the native folder in batches before exposing either a preview or an applied edit.
+        let advanced = if let Some(encoder) = &mut self.escape_documents {
+            encoder.step(budget).map(|documents| documents.is_some()).map_err(CommandError::InvalidParams)
+        } else {
+            self.advance(budget).map(|done| done && self.escape_documents.is_none())
+        };
         if self.canceled.load(Ordering::Acquire) {
             return self.finish_canceled();
         }
@@ -914,6 +939,9 @@ impl CopperEditJob {
                 true
             }
         };
+        if done {
+            self.escape_documents = None;
+        }
         if done && let Some(search) = self.cursor.take() {
             return search.advance(self);
         }
@@ -922,6 +950,9 @@ impl CopperEditJob {
     /// Consume the complete validated candidate once. Pending work returns None and failed
     /// validation returns its ordinary command error, never a partially accepted route.
     pub fn take_result(&mut self) -> Result<Option<PreparedCopperEdit>, CommandError> {
+        if self.escape_documents.is_some() {
+            return Ok(None);
+        }
         self.result.take().transpose()
     }
     /// Whether a connected Highlight collisions drag asked to keep overlapping copper as warnings.
@@ -1037,7 +1068,7 @@ impl CopperEditJob {
             removed_teardrops.sort_unstable();
             report.removed_teardrops = removed_teardrops;
         }
-        (loop_removal, dry_run)
+        (loop_removal, dry_run || self.is_replacement_dry_run())
     }
 
     /// Finish the existing path immediately after its own checks. Compound routes reach this
@@ -1072,6 +1103,11 @@ impl CopperEditJob {
             )?;
             candidate = Some(Arc::new(prepared));
             prepared_highest = Some(highest);
+        }
+        if self.command == ESCAPE_PADS
+            && let Some(project) = &candidate
+        {
+            self.escape_documents = Some(Box::new(crate::persistence::DocumentsEncoder::size_preflight(project.clone())));
         }
         // A dry run passes the same transaction checks as an applied replacement, then
         // publishes nothing: no revision, history or observer change.
@@ -1248,6 +1284,7 @@ impl CopperEditJob {
                 | super::pair_route::ROUTE_PAIR
                 | super::bundle_route::ROUTE_BUNDLE
                 | fanout::FANOUT_PADS
+                | ESCAPE_PADS
                 | ALIGN_FOOTPRINTS
                 | crate::board::radius_route::ROUTE_RADIUS
                 | crate::board::circular_guide::ROUTE_GUIDE
@@ -1501,7 +1538,7 @@ impl CopperEditJob {
         if matches!(self.command, MERGE_TRACKS | super::straighten::STRAIGHTEN_TRACKS) && self.phase == 0 {
             return self.advance_merge(budget);
         }
-        if self.command == fanout::FANOUT_PADS && self.phase == 0 {
+        if matches!(self.command, fanout::FANOUT_PADS | ESCAPE_PADS) && self.phase == 0 {
             return self.advance_fanout(budget);
         }
         if self.phase == 0 && self.command == RESHAPE_TRACKS && self.params.get("mode").is_some() && self.displacements.is_none() {
@@ -2153,13 +2190,17 @@ impl CopperEditJob {
                 };
                 // A replacement dry run that passed regeneration and the final checks publishes nothing.
                 let keep = !self.is_replacement_dry_run();
+                let project = Arc::new(finalize.project);
+                if self.command == ESCAPE_PADS {
+                    self.escape_documents = Some(Box::new(crate::persistence::DocumentsEncoder::size_preflight(project.clone())));
+                }
                 self.result = Some(Ok(PreparedCopperEdit {
                     shove_landing: None,
                     stop_landing: None,
                     displacements: if self.command == RESHAPE_TRACKS { self.displacements.take() } else { None },
                     clearance_collisions: std::mem::take(&mut self.clearance_collisions),
                     source: source.clone(),
-                    candidate: keep.then(|| Arc::new(finalize.project)),
+                    candidate: keep.then_some(project),
                     prepared_highest: keep.then_some(finalize.highest),
                     command: self.command,
                     params: self.params.clone(),

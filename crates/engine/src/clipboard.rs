@@ -223,6 +223,8 @@ impl Fragment {
         fragment.pin_functions = Arc::default();
         fragment.rating_rules = Arc::default();
         fragment.simulation_setups = Arc::default();
+        fragment.review_comments = Arc::default();
+        fragment.owns_comments = false;
         fragment.page_reference_settings = None;
         fragment.sheets = Arc::new(sheets);
         fragment.sheet_index = 0;

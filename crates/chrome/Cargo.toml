@@ -19,6 +19,7 @@ solidcraft-ui-registry = { workspace = true }
 solidcraft-theme = { workspace = true }
 solidcraft-look = { workspace = true }
 egui = { workspace = true }
+epaint_default_fonts = { version = "=0.37.0", features = ["monochrome_emoji_fonts"] }
 egui_extras = { version = "=0.37.0", default-features = false, features = ["svg"] }
 serde = { workspace = true }
 serde_json = { workspace = true }

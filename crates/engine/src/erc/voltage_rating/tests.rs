@@ -334,3 +334,66 @@ fn a_derated_limit_is_exact() {
     assert_eq!(super::hundredths(super::quanta("6.3").unwrap() * 50), "3.15");
     assert_eq!(super::hundredths(-150), "-0.0000000000000000015");
 }
+
+/// Review comments beside voltage rating rules are owned through the `comments` field of the entry point, which
+/// stays after the last comment is deleted. `false` is refused, and so are comments without the
+/// field. Once the voltage rating rules are gone, the comment format owns them without it.
+#[test]
+fn rules_and_review_comments_are_saved_together() {
+    use crate::{
+        persistence::{Documents, ENTRY_POINT, decode_documents, encode_documents, has_current_write_formats, project_owns_comments},
+        review_comments::{ADD, DELETE},
+    };
+    let save = |session: &Session| encode_documents(session.snapshot().unwrap()).unwrap();
+    let header = |documents: &Documents| serde_json::from_slice::<Json>(&documents[ENTRY_POINT]).unwrap();
+    let mut session = session();
+    place(&mut session, "rated", 0, ["VCC", "GND"]);
+    apply(&mut session, SET, rules(50)).unwrap();
+    let alone = save(&session);
+    assert!(header(&alone).get("comments").is_none() && !project_owns_comments(&alone[ENTRY_POINT]));
+
+    let params = json!({"at":{"x_nm":0,"y_nm":0},"text":"Check","author":"Ada","expected_revision":session.revision()});
+    let id = session.execute(ADD, &params).unwrap()["comment"].as_str().unwrap().to_owned();
+    let path = format!("comments/{id}.json");
+    let saved = save(&session);
+    assert_eq!((&header(&saved)["format"], &header(&saved)["comments"]), (&json!("pcbcraft-project/81"), &json!(true)));
+    assert!(saved.contains_key(&path) && project_owns_comments(&saved[ENTRY_POINT]));
+    let opened = decode_documents(&saved).unwrap();
+    assert!(has_current_write_formats(&saved, &opened));
+    crate::assert_same_content(&session.snapshot().unwrap(), &opened);
+    assert_eq!(encode_documents(opened).unwrap(), saved);
+
+    let refused = |change: &dyn Fn(&mut Json)| {
+        let mut documents = saved.clone();
+        let mut entry = header(&saved);
+        change(&mut entry);
+        documents.insert(ENTRY_POINT.into(), serde_json::to_vec(&entry).unwrap());
+        (project_owns_comments(&documents[ENTRY_POINT]), decode_documents(&documents).unwrap_err())
+    };
+    let remove = |entry: &mut Json, field: &str| {
+        entry.as_object_mut().unwrap().remove(field);
+    };
+    let (owned, error) = refused(&|entry| entry["comments"] = json!(false));
+    assert!(!owned && error.contains("comments is true or omitted"), "{error}");
+    let (owned, error) = refused(&|entry| remove(entry, "comments"));
+    assert!(!owned && error.contains("review comments require"), "{error}");
+    for earlier in ["pcbcraft-project/78", "pcbcraft-project/79"] {
+        let (_, error) = refused(&|entry| {
+            entry["format"] = json!(earlier);
+            remove(entry, "rating_rules");
+        });
+        assert!(error.contains("comments not allowed"), "{earlier}: {error}");
+    }
+
+    let params = json!({"comment":id,"expected_revision":session.revision()});
+    session.execute(DELETE, &params).unwrap();
+    let emptied = save(&session);
+    assert!(!emptied.contains_key(&path) && project_owns_comments(&emptied[ENTRY_POINT]));
+    assert_eq!(emptied[ENTRY_POINT], saved[ENTRY_POINT]);
+    assert_eq!(encode_documents(decode_documents(&emptied).unwrap()).unwrap(), emptied);
+
+    apply(&mut session, SET, json!({"rules":[]})).unwrap();
+    let left = save(&session);
+    assert_eq!((&header(&left)["format"], header(&left).get("comments")), (&json!("pcbcraft-project/79"), None));
+    assert!(project_owns_comments(&left[ENTRY_POINT]));
+}
