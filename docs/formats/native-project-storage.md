@@ -2542,8 +2542,10 @@ retains the normalized documents (for example, the old `project.pc` entry is
 restored as `project.json`), not the original legacy file layout. Use an unused
 destination outside existing project folders, then open the restored copy to
 inspect it. Neither command overwrites a current project or adopts the copy into
-a running editor. History browsing in the app and over MCP is not yet
-available.
+a running editor. On the desktop, the Local History tab of **File → Version
+History…** lists the same versions and restores one as a copy beside the saved
+project; live MCP clients use `file.versions` and `file.restore_local_version`
+(see [the live MCP guide](../mcp.md)). Headless MCP does not offer local history yet.
 
 ## Unsaved-work recovery store
 

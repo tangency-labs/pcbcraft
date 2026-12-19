@@ -1733,6 +1733,27 @@ the folder after archiving. If the folder is in a Git working tree, contains oth
 files, or has changed on disk, PCBcraft saves the archive and explains why it
 kept the original folder. On Windows, a folder that can't go to the Recycle Bin,
 for example on a network drive, is also kept instead of being deleted.
+
+**File → Version History…** has two tabs. It opens on **Local History**, which lists the
+versions that earlier saves replaced. PCBcraft keeps them on this computer whether or not
+Git is installed or the project is in a repository; see [local history of saved
+versions](formats/native-project-storage.md#local-history-of-saved-versions) for how many
+are kept and for how long. Each row shows the start of the version's ID, when a later save replaced that
+version and whether it was a folder or a `.pc` archive. Choose one, and the dialog says where **Restore
+as Copy** will write it: a separate project beside the open one, named after it and the
+version, such as `Board (earlier version 3f2a9c1b)`. The open project and its files are not
+changed; open the copy with **File → Open** to look at it. A project that has never been
+saved has nowhere to write the copy yet.
+
+**Git History** lists the Git commits that changed the open project, newest first, with
+their tags, author and date. Choose one and press **Restore** to bring back the whole
+project as it was in that commit. This restore replaces the open project's content in
+one undo step, and the saved files change only when you save. PCBcraft uses the installed
+`git` to read the local repository. It creates no commits and changes no branch. The
+project must be saved in a Git repository; commits that changed only other files are not
+listed. When Git is missing or the project is not in a repository, this tab says so and
+Local History still works.
+
 Ordinary hand-zipped project folders open too, including those without a manifest.
 The browser uploads and downloads current `.pc` archives. Version 0.1.0 breaks
 older project layouts; see the [release notes](../CHANGELOG.md).
