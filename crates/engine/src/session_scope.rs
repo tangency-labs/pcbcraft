@@ -87,6 +87,7 @@ pub fn is_read_command(id: &str) -> bool {
             | clipboard::blocks::CAPTURE
             | board::clipboard::COPY
             | sheets::page::LIST_TEMPLATES
+            | crate::review_comments::LIST
             | parameters::LIST
             | parameters::RESOLVE
             | annotation::PREVIEW
@@ -100,6 +101,7 @@ pub fn is_read_command(id: &str) -> bool {
             | PREVIEW_UPDATE
             | CANCEL_UPDATE
             | board::back_annotation::PREVIEW_REFERENCE_RENAME
+            | board::back_annotation::PREVIEW_REFERENCE_RENUMBER
             | PREVIEW_BOARD_SETUP
             | CANCEL_BOARD_SETUP_PREVIEW
             | INSPECT_LAYER_GROUPS
@@ -134,6 +136,7 @@ pub fn is_read_command(id: &str) -> bool {
             | INSPECT_PAD_OPENINGS
             | EXPORT_ASSEMBLY
             | board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING
+            | board::fabrication::drawing::EXPORT_FABRICATION_DRAWING
             | board::specctra::EXPORT_SPECCTRA_DSN
             | board::fabrication::ipc2581::EXPORT_IPC2581
             | board::fabrication::review::connectivity::CHECK_CONNECTIVITY
