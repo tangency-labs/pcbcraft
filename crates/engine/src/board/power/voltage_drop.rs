@@ -49,38 +49,54 @@ pub(crate) enum Barrel {
     /// Both plating bounds apply: the pessimistic (thin wall) and optimistic (thick
     /// wall) resistance in ohms.
     Range { pessimistic_ohm: f64, optimistic_ohm: f64 },
-    /// The published plating range does not cover this drill — at or below twice its
-    /// ceiling the wall would close the hole — so the barrel is reported unknown
-    /// rather than guessed in either direction.
+    /// The finished hole diameter, barrel height or resistivity is non-positive or
+    /// non-finite, so no valid plated barrel exists and the barrel is reported
+    /// unsupported rather than guessed.
     Unsupported,
+}
+
+/// Whether a finished hole diameter can carry a plated barrel.
+///
+/// Throughout PCBCraft (`-PTH.drl`, `-Via-Protection.csv`, capability and DRC checks),
+/// `via.drill_nm` is the finished hole diameter after plating (the inner bore).
+/// Copper plating of wall thickness `t` extends outward from radius `d/2` to `d/2 + t`,
+/// so any positive finished hole diameter forms a valid hollow cylinder without plugging.
+pub(crate) fn via_drill_is_feasible(drill_nm: i64) -> bool {
+    drill_nm > 0
+}
+
+/// Annular copper cross-sectional area of one plated through via barrel, in square
+/// nanometres, for finished hole diameter `drill_nm` (`d`) and wall plating thickness
+/// `plating_nm` (`t`).
+///
+/// Copper extends from radius `d/2` to `d/2 + t`, giving
+/// `A = π · ((d/2 + t)² − (d/2)²) = π · t · (d + t)` (mean diameter `d + t`, matching
+/// Infineon AN52209 equation 17). Both barrel resistance and barrel ampacity share this
+/// geometry.
+fn via_barrel_area_nm2(drill_nm: i64, plating_nm: i64) -> f64 {
+    let drill = drill_nm as f64;
+    let plating = plating_nm as f64;
+    std::f64::consts::PI * plating * (drill + plating)
 }
 
 /// The barrel resistance of one plated through via, bounded by the published wall
 /// plating range.
 ///
-/// The barrel is a hollow cylinder: `R = ρ·h / (π·t·(d−t))` with drill `d`, plating `t`
-/// and span `h`, the exact annulus behind the thin-wall approximation `π·d·t` published
-/// in public via-resistance references. Drills at or below twice the plating ceiling
-/// cannot carry the ceiling as a wall, so they report [`Barrel::Unsupported`] instead of
-/// a bound computed for a barrel that cannot exist. The model ignores the annular rings
-/// as parallel copper, which raises both bounds; the method block names that.
-/// Whether a drill can carry the published plating range without plugging;
-/// drills at or below twice the plating ceiling cannot.
-pub(crate) fn via_drill_is_feasible(drill_nm: i64) -> bool {
-    drill_nm > 2 * VIA_PLATING_RANGE_NM.1
-}
-
+/// The barrel is a hollow cylinder around finished hole diameter `d` with wall
+/// thickness `t` and span `h`, so copper extends from radius `d/2` to `d/2 + t` and
+/// `R = ρ·h / (π·t·(d + t))`. Non-positive finished hole diameters or spans report
+/// [`Barrel::Unsupported`]. The model ignores the annular rings as parallel copper,
+/// which raises both bounds; the method block names that.
 pub(crate) fn via_barrel_bounds_ohm(drill_nm: i64, height_nm: i64, rise_k: f64) -> Barrel {
-    if !via_drill_is_feasible(drill_nm) {
+    let rho = copper_rho_ohm_m(rise_k);
+    if !via_drill_is_feasible(drill_nm) || height_nm <= 0 || !rho.is_finite() || rho <= 0.0 {
         return Barrel::Unsupported;
     }
     let (thin, thick) = VIA_PLATING_RANGE_NM;
+    let height_m = height_nm as f64 * 1e-9;
     let barrel = |plating_nm: i64| {
-        let metres = 1e-9;
-        let drill = drill_nm as f64 * metres;
-        let plating = plating_nm as f64 * metres;
-        let height = height_nm as f64 * metres;
-        copper_rho_ohm_m(rise_k) * height / (std::f64::consts::PI * plating * (drill - plating))
+        let area_m2 = via_barrel_area_nm2(drill_nm, plating_nm) * 1e-18;
+        rho * height_m / area_m2
     };
     Barrel::Range { pessimistic_ohm: barrel(thin), optimistic_ohm: barrel(thick) }
 }
@@ -92,24 +108,24 @@ pub(crate) enum BarrelCapacity {
     /// Pessimistic (thin wall, lower ampacity) and optimistic (thick wall, higher
     /// ampacity) barrel current limits in amperes.
     Range { pessimistic_a: f64, optimistic_a: f64 },
-    /// The drill cannot carry the published plating range or the rise is nonpositive.
+    /// The finished hole diameter is non-positive or the temperature rise is
+    /// non-positive or non-finite.
     Unsupported,
 }
 
 /// Current-carrying capacity of one plated through via barrel under IPC-2221
 /// external-layer coefficients (`k = 0.048`, `I = k · ΔT^0.44 · A_mil^0.725`),
-/// using the exact annular barrel cross-section `A = π · t · (d − t)` over the
-/// published plating range [`VIA_PLATING_RANGE_NM`].
+/// using the same finished-hole barrel cross-section `A = π · t · (d + t)` as
+/// [`via_barrel_bounds_ohm`] over [`VIA_PLATING_RANGE_NM`].
 pub(crate) fn via_barrel_capacity_bounds_a(drill_nm: i64, rise_k: f64) -> BarrelCapacity {
     if !via_drill_is_feasible(drill_nm) || !rise_k.is_finite() || rise_k <= 0.0 {
         return BarrelCapacity::Unsupported;
     }
     let (thin, thick) = VIA_PLATING_RANGE_NM;
-    let mils = pcbcraft_units::NM_PER_MIL as f64;
+    let nm_per_mil = pcbcraft_units::NM_PER_MIL as f64;
+    let nm2_per_mil2 = nm_per_mil * nm_per_mil;
     let capacity = |plating_nm: i64| {
-        let drill_mil = drill_nm as f64 / mils;
-        let plating_mil = plating_nm as f64 / mils;
-        let area_mil_sq = std::f64::consts::PI * plating_mil * (drill_mil - plating_mil);
+        let area_mil_sq = via_barrel_area_nm2(drill_nm, plating_nm) / nm2_per_mil2;
         super::IPC2221_K_OUTER * rise_k.powf(super::RISE_EXPONENT) * area_mil_sq.powf(super::AREA_EXPONENT)
     };
     BarrelCapacity::Range { pessimistic_a: capacity(thin), optimistic_a: capacity(thick) }

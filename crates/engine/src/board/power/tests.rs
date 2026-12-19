@@ -57,7 +57,7 @@ fn mixed_plating_can_overload_a_via_below_limit_in_both_uniform_scenarios() {
     use voltage_drop::{Barrel, BarrelCapacity, Load, NetworkEdge, solve_network};
 
     let [small, large, top, bottom] = [1, 2, 3, 4].map(Uuid::from_u128);
-    let drills = BTreeMap::from([(small, 300_000), (large, 1_140_000)]);
+    let drills = BTreeMap::from([(small, 300_000), (large, 1_260_000)]);
     let mut edges = Vec::new();
     for (&object, &drill) in &drills {
         let Barrel::Range { pessimistic_ohm, optimistic_ohm } = voltage_drop::via_barrel_bounds_ohm(drill, 1_600_000, 10.) else {
@@ -173,7 +173,7 @@ fn via_peak_moves_between_transitions_with_plating() {
         layer: layers[from],
         barrel_to: Some(layers[to]),
         pessimistic_ohm: 1.,
-        optimistic_ohm: 20. * 280. / (35. * 265.),
+        optimistic_ohm: 20. * 320. / (35. * 335.),
     };
     let graph = RoutedGraph {
         node_count: 3,
@@ -219,7 +219,7 @@ fn via_peak_moves_between_transitions_with_plating() {
     assert_eq!(row["share"], json!({"optimistic": 0.5, "pessimistic": 1.0}));
     let detail = &findings.iter().find(|f| f["items"][0] == json!(via)).unwrap()["detail"];
     assert!(close(detail["current_a"]["pessimistic"].as_f64().unwrap(), 1.98));
-    assert!(close(detail["current_a"]["optimistic"].as_f64().unwrap(), 2.43));
+    assert!(close(detail["current_a"]["optimistic"].as_f64().unwrap(), 2.5229));
     assert_eq!(detail["optimistic_transition"], row["optimistic_transition"]);
 }
 
@@ -1401,7 +1401,7 @@ pub(crate) mod command {
             assert_eq!(report["status"], "calculated", "reasons: {}", report["reasons"]);
             let rho = 1.724e-8 * 1.0393;
             let tracks = rho * ((2. * (a.y_nm as f64) + (b.x_nm - a.x_nm) as f64) * 1e-9) / (0.0002 * 0.000035);
-            let barrel = |plating: f64| rho * 1.55e-3 / (std::f64::consts::PI * plating * (300e-6 - plating));
+            let barrel = |plating: f64| rho * 1.55e-3 / (std::f64::consts::PI * plating * (300e-6 + plating));
             let expected_low = 0.5 * (tracks + 2. * barrel(35e-6));
             let expected_high = 0.5 * (tracks + 2. * barrel(20e-6));
             let low: f64 = report["loads"][0]["drop_v"]["optimistic"]["value"].as_str().unwrap().parse().unwrap();
@@ -1409,6 +1409,7 @@ pub(crate) mod command {
             assert!((low - expected_low).abs() < 1e-12, "low was {low}, expected {expected_low}");
             assert!((high - expected_high).abs() < 1e-12, "high was {high}, expected {expected_high}");
             assert!(high > low);
+            assert_eq!(report["method"]["via"]["barrel_formula"], "R = rho * h / (pi * t * (d + t))");
             let kinds: Vec<&str> = report["edges"].as_array().unwrap().iter().map(|edge| edge["kind"].as_str().unwrap()).collect();
             assert!(kinds.contains(&"via_barrel"));
             assert_eq!(report["islands"], json!([]));
@@ -1423,6 +1424,65 @@ pub(crate) mod command {
             objects.extend(board.vias().iter().map(|via| via.id));
             objects.sort();
             assert_eq!(islands[1]["objects"], json!(objects));
+        }
+
+        /// A minimum-size 50 um finished hole via is not rejected by an inward-plating
+        /// cutoff and reports both resistance drop and barrel capacity from A = pi*t*(d+t).
+        #[test]
+        fn minimum_finished_hole_via_is_calculated() {
+            let mut session = routed_fixture();
+            let board = view(&session).target.board;
+            let layers = copper_layers(&session);
+            known_thickness(&mut session, board);
+            let (_, pads, target) = net_pads(&session);
+            let (source, load) = (pads[0].1.clone(), pads[2].1.clone());
+            let (a, b) = (pads[0].2, pads[2].2);
+            let mid_a = crate::schematic::Point { x_nm: a.x_nm, y_nm: 0 };
+            let mid_b = crate::schematic::Point { x_nm: b.x_nm, y_nm: 0 };
+            for at in [mid_a, mid_b] {
+                session
+                    .apply(
+                        crate::ADD_VIA,
+                        &json!({"board":board,"at":at,"via_diameter_nm":200_000,"via_drill_nm":50_000,"expected_revision":session.revision()}),
+                    )
+                    .unwrap();
+            }
+            session
+                .apply(
+                    ADD_TRACKS,
+                    &json!({"board":board,"layer":layers[0],"points":[a,mid_a],"width_nm":200_000,"expected_revision":session.revision()}),
+                )
+                .unwrap();
+            session
+                .apply(
+                    ADD_TRACKS,
+                    &json!({"board":board,"layer":layers[1],"points":[mid_a,mid_b],"width_nm":200_000,"expected_revision":session.revision()}),
+                )
+                .unwrap();
+            session
+                .apply(
+                    ADD_TRACKS,
+                    &json!({"board":board,"layer":layers[0],"points":[mid_b,b],"width_nm":200_000,"expected_revision":session.revision()}),
+                )
+                .unwrap();
+            let reply = drop_query(&mut session, &target, &source, &[(load.clone(), "0.5")]).unwrap();
+            let report = &reply["voltage_drop"];
+            assert_eq!(report["status"], "calculated", "reasons: {}", report["reasons"]);
+            let rho = 1.724e-8 * 1.0393;
+            let tracks = rho * ((2. * (a.y_nm as f64) + (b.x_nm - a.x_nm) as f64) * 1e-9) / (0.0002 * 0.000035);
+            let barrel = |plating: f64| rho * 1.55e-3 / (std::f64::consts::PI * plating * (50e-6 + plating));
+            let expected_low = 0.5 * (tracks + 2. * barrel(35e-6));
+            let expected_high = 0.5 * (tracks + 2. * barrel(20e-6));
+            let low: f64 = report["loads"][0]["drop_v"]["optimistic"]["value"].as_str().unwrap().parse().unwrap();
+            let high: f64 = report["loads"][0]["drop_v"]["pessimistic"]["value"].as_str().unwrap().parse().unwrap();
+            assert!((low - expected_low).abs() < 1e-12, "low was {low}, expected {expected_low}");
+            assert!((high - expected_high).abs() < 1e-12, "high was {high}, expected {expected_high}");
+            let vias = report["vias"].as_array().unwrap();
+            assert_eq!(vias.len(), 2);
+            let cap_pess: f64 = vias[0]["capacity_a"]["pessimistic"]["value"].as_str().unwrap().parse().unwrap();
+            let cap_opt: f64 = vias[0]["capacity_a"]["optimistic"]["value"].as_str().unwrap().parse().unwrap();
+            assert!((cap_pess - 0.53162921).abs() < 1e-6, "pessimistic capacity was {cap_pess}");
+            assert!((cap_opt - 0.91821432).abs() < 1e-6, "optimistic capacity was {cap_opt}");
         }
 
         /// A load with no copper path from the source is unsupported, not zero.
@@ -2258,7 +2318,7 @@ pub(crate) mod command {
             let large_i: f64 = large["current_a"]["pessimistic"]["value"].as_str().unwrap().parse().unwrap();
             assert!(large_i > small_i, "expected 0.8 mm via ({large_i}) to carry more than 0.3 mm via ({small_i})");
 
-            // Now test straddling on a single 0.3 mm via (capacity 1.452 – 2.094 A at 10 K) at 1.7 A.
+            // Now test straddling on a single 0.3 mm finished hole via (capacity 1.600 – 2.482 A at 10 K) at 1.7 A.
             let board = view(&session).target.board;
             session
                 .apply(

@@ -64,7 +64,7 @@ pub(crate) struct RoutedGraph {
     pub edges: Vec<GraphEdge>,
     /// Node index of each pad on the net, keyed by its geometry name `footprint:pad`.
     pub pads: BTreeMap<String, usize>,
-    /// Drill diameter in nanometres for each feasible via on the net, keyed by via UUID.
+    /// Finished hole diameter in nanometres for each feasible via on the net, keyed by via UUID.
     pub via_drills_nm: BTreeMap<Uuid, i64>,
     /// Model refusals — parallel-shaped boundaries the analysis will not guess
     /// around. One refusal leaves the net `unsupported`.
@@ -413,7 +413,7 @@ pub(crate) fn build(
     let mut drills: BTreeMap<Uuid, i64> = BTreeMap::new();
     for via in &topology.vias {
         if !super::via_drill_is_feasible(via.drill_nm) {
-            topology.builder.refusal("a via drill is too small for the published plating range");
+            topology.builder.refusal("a via finished hole diameter must be positive");
             continue;
         }
         drills.insert(via.id, via.drill_nm);
@@ -445,7 +445,7 @@ pub(crate) fn build(
                     continue;
                 };
                 let super::Barrel::Range { pessimistic_ohm, optimistic_ohm } = super::via_barrel_bounds_ohm(drill_nm, height_nm, rise_k) else {
-                    topology.builder.refusal("a via drill is too small for the published plating range");
+                    topology.builder.refusal("a via barrel geometry is unsupported");
                     continue;
                 };
                 kept.push((edge.from, edge.to, graph_edge(pessimistic_ohm, optimistic_ohm)));

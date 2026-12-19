@@ -674,17 +674,18 @@ impl Session {
                         ]
                     },
                     "via": {
-                        "barrel_formula": "R = rho * h / (pi * t * (d - t))",
+                        "barrel_formula": "R = rho * h / (pi * t * (d + t))",
                         "capacity_formula": "I = k * temperature_rise^0.44 * area_mil^0.725",
                         "capacity_k_outer": IPC2221_K_OUTER,
                         "plating_range_nm": [voltage_drop::VIA_PLATING_RANGE_NM.0, voltage_drop::VIA_PLATING_RANGE_NM.1],
-                        "drill_floor": "drills at or below twice the plating ceiling report an unsupported barrel",
+                        "drill_floor": "d is the finished hole diameter after plating (plating extends outward from d/2 to d/2 + t); any positive finished hole is supported",
                         "annular_rings": "not modeled; both bounds are raised accordingly",
                         "parallel_vias": "solved by exact resistive nodal analysis when non-via copper forms a forest",
                         "sources": [
                             "https://www.poe-pcba.com/blogs-detail/pcb-knowledge-blog/pcb-via-plating-thickness",
                             "https://jlcpcb.com/blog/pcb-plating-thickness",
                             "IPC-2221B figure 6-4 current-capacity chart",
+                            "Infineon AN52209 equation 17 (finished hole barrel mean diameter d + t)",
                             "https://a2z.tools/pcb-via-current-calculator"
                         ]
                     },
