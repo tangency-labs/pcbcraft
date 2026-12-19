@@ -97,12 +97,21 @@ pub(super) struct PadFace {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+struct PadFaceLand {
+    center: Vec3,
+    land: PadLand,
+    drill_center: Point,
+    drill_nm: Option<i64>,
+    plated_slot: Option<ResolvedPlatedSlot>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 enum PadFaceShape {
     /// Planar quad defined directly by `corners` (used by geometry unit tests).
     #[cfg(test)]
     Quad,
     /// Resolved copper land with board-to-scene centring and any through-hole opening excluded.
-    Land { center: Vec3, land: PadLand, drill_center: Point, drill_nm: Option<i64>, plated_slot: Option<ResolvedPlatedSlot> },
+    Land(Box<PadFaceLand>),
 }
 
 /// Whether `point` lies strictly inside a plated through-slot opening.
@@ -133,7 +142,8 @@ impl PadFace {
         match &self.shape {
             #[cfg(test)]
             PadFaceShape::Quad => Some(distance),
-            PadFaceShape::Land { center, land, drill_center, drill_nm, plated_slot } => {
+            PadFaceShape::Land(face) => {
+                let PadFaceLand { center, land, drill_center, drill_nm, plated_slot } = face.as_ref();
                 let hit = origin + direction * distance;
                 let point = Point { x_nm: ((hit.x + center.x) * 1e6).round() as i64, y_nm: (-(hit.y + center.y) * 1e6).round() as i64 };
                 if !land.contains_point(point) {
@@ -187,7 +197,8 @@ pub(super) fn pad_faces(board: BoardView<'_>, stock: &Bounds, visible_layers: u1
                      drill_nm: Option<i64>,
                      plated_slot: Option<ResolvedPlatedSlot>| {
         let corners = land.bounds_points().map(|p| Vec3::new(p.x_nm as f64 * 1e-6 - center.x, -(p.y_nm as f64) * 1e-6 - center.y, z));
-        faces.push(PadFace { footprint, corners, shape: PadFaceShape::Land { center, land, drill_center, drill_nm, plated_slot } });
+        let shape = PadFaceShape::Land(Box::new(PadFaceLand { center, land, drill_center, drill_nm, plated_slot }));
+        faces.push(PadFace { footprint, corners, shape });
     };
     for footprint in board.footprints_for_ids(ids) {
         #[cfg(test)]
@@ -349,8 +360,8 @@ mod tests {
         let from_below = (Vec3::new(0.5, -0.5, -50.), Vec3::Z);
         assert_eq!(pick(from_above.0, from_above.1, None, &[top.clone(), bottom.clone()], Some(&board)), Some(1));
         assert_eq!(pick(from_below.0, from_below.1, None, &[top.clone(), bottom.clone()], Some(&board)), Some(2));
-        assert_eq!(pick(from_above.0, from_above.1, None, &[bottom.clone()], Some(&board)), None, "the board hides the back face");
-        assert_eq!(pick(from_above.0, from_above.1, None, &[bottom.clone()], None), Some(2), "a hidden substrate hides nothing");
+        assert_eq!(pick(from_above.0, from_above.1, None, std::slice::from_ref(&bottom), Some(&board)), None, "the board hides the back face");
+        assert_eq!(pick(from_above.0, from_above.1, None, std::slice::from_ref(&bottom), None), Some(2), "a hidden substrate hides nothing");
         assert_eq!(pick(Vec3::new(3., 3., 50.), -Vec3::Z, None, &[top, bottom], Some(&board)), None);
     }
 
