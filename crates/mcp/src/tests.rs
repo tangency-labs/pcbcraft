@@ -2175,6 +2175,46 @@ fn headless_read_only_inspects_layer_groups() {
     assert_eq!(body(&call(&mut s, "inspect_project", json!({}))), before);
 }
 
+/// Headless MCP exposes the same outline report, dry-run behavior and topology refusal
+/// as the editor command, without changing the stored board on a failed request.
+#[test]
+fn headless_selected_outline_validates_and_preserves_sources() {
+    use pcbcraft_engine::{ADD_DRAWING, INITIALIZE_BOARD_SETUP, SET_BOARD_SETUP, SET_OUTLINE_FROM_DRAWINGS, SessionScope};
+    let mut editor = Session::default();
+    editor.apply("project.new", &json!({"create_board":true})).unwrap();
+    editor.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":editor.revision()})).unwrap();
+    let mut setup = json!(editor.project().unwrap().board_setup().unwrap());
+    let layer = "00000000-0000-0000-0000-00006d656368";
+    setup["layers"].as_array_mut().unwrap().push(json!({"id":layer,"name":"Mechanical 1","purpose":"mechanical"}));
+    editor.apply(SET_BOARD_SETUP, &json!({"setup":setup,"expected_revision":editor.revision()})).unwrap();
+    let p = |x_nm, y_nm| json!({"x_nm":x_nm,"y_nm":y_nm});
+    for points in [
+        [p(0, 0), p(10_000_000, 0), p(10_000_000, 10_000_000), p(0, 10_000_000)],
+        [p(0, 0), p(10_000_000, 10_000_000), p(0, 10_000_000), p(10_000_000, 0)],
+    ] {
+        editor
+            .apply(ADD_DRAWING, &json!({"layer":layer,"points":points,"closed":true,"stroke_nm":150_000,"expected_revision":editor.revision()}))
+            .unwrap();
+    }
+    let view = editor.project().unwrap().boards().next().unwrap();
+    let board = editor.project().unwrap().board_target().unwrap().board;
+    let id = |second_y| view.drawings().into_iter().find(|d| d.layer.to_string() == layer && d.points[1].y_nm == second_y).unwrap().id;
+    let (square, bow_tie) = (id(0), id(10_000_000));
+    let mut server = Server::new(Box::new(Headless::with_scope(SessionScope::Edit, editor.snapshot())));
+    let before = body(&call(&mut server, "inspect_project", json!({})));
+    let args = |drawing, dry_run| json!({"command":SET_OUTLINE_FROM_DRAWINGS,"inspect":false,"params":{"board":board,"drawings":[drawing],"dry_run":dry_run,"expected_revision":before["revision"]}});
+    let refused = call(&mut server, "execute", args(bow_tie, false));
+    assert_eq!(refused["isError"], true);
+    assert!(refused["structuredContent"]["error"]["message"].as_str().unwrap().contains("crosses or overlaps itself"));
+    let preview = body(&call(&mut server, "execute", args(square, true)));
+    assert_eq!(preview["outline_from_drawings"]["dry_run"], true);
+    assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);
+    let applied = body(&call(&mut server, "execute", args(square, false)));
+    assert_eq!(applied["outline_from_drawings"]["dry_run"], false);
+    assert_eq!(applied["outline_from_drawings"]["loops"], preview["outline_from_drawings"]["loops"]);
+    assert_eq!(applied["revision"], json!(before["revision"].as_u64().unwrap() + 1));
+}
+
 /// A read-only MCP session runs the library check in both return modes. The report is the
 /// engine checker's report for the same capture, and the project is unchanged afterwards.
 #[test]
