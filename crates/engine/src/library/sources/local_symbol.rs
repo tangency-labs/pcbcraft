@@ -41,7 +41,10 @@ pub(super) fn run(session: &mut Session, params: &Value, apply: bool) -> Result<
         return Err(CommandError::InvalidParams("Project-only symbol variants apply only to symbol items.".into()));
     }
 
-    let pinned = instances.first().map(|instance| instance.definition.clone()).ok_or_else(|| CommandError::InvalidParams("Select unique part instance IDs.".into()))?;
+    let pinned = instances
+        .first()
+        .map(|instance| instance.definition.clone())
+        .ok_or_else(|| CommandError::InvalidParams("Select unique part instance IDs.".into()))?;
     if let Some(other) = instances.iter().find(|instance| instance.definition != pinned) {
         return Err(CommandError::InvalidParams(format!(
             "{} uses another symbol revision; select part instances that share one symbol.",
@@ -87,7 +90,10 @@ pub(super) fn run(session: &mut Session, params: &Value, apply: bool) -> Result<
                 )));
             }
             if selection.resolved.symbol.as_ref() != Some(&pinned) {
-                return Err(CommandError::InvalidParams(format!("{}: the placed symbol does not match its pinned native part.", instance.reference())));
+                return Err(CommandError::InvalidParams(format!(
+                    "{}: the placed symbol does not match its pinned native part.",
+                    instance.reference()
+                )));
             }
             let old_part = &selection.resolved.definition;
             let origin_key = Key { library: old_part.library.clone(), kind: Kind::Part, id: old_part.id.clone(), revision: old_part.revision };

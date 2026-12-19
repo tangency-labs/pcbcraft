@@ -670,7 +670,9 @@ impl PcbApp {
                             library_action = Some(LibraryAction::EditLibrary);
                         }
                         if pcbcraft_chrome::controls::named_button(ui, can_choose, "Edit symbol in this project…", format!("{scope}:edit_copy"))
-                            .on_hover_text("Copy this symbol for this part only. Apply to part instance in the Symbol Editor; libraries do not change.")
+                            .on_hover_text(
+                                "Copy this symbol for this part only. Apply to part instance in the Symbol Editor; libraries do not change.",
+                            )
                             .on_disabled_hover_text(pending)
                             .clicked()
                         {
