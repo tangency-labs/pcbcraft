@@ -59,16 +59,18 @@ enum Membership {
     BoardLocal(usize),
 }
 
-/// Resolve a verified set through a mapped member, not the baseline's transient net ordinal.
-fn jumper_intent<'a>(view: BoardView<'a>, by_terminal: &BTreeMap<(u64, &str), usize>) -> BTreeMap<(u64, &'a str), usize> {
+/// Resolve a verified set through its mapped members, not the baseline's transient net ordinal.
+/// A set lends a net to its unmapped pads only when every mapped member resolves to that net.
+pub(super) fn jumper_intent<'a>(view: BoardView<'a>, by_terminal: &BTreeMap<(u64, &str), usize>) -> BTreeMap<(u64, &'a str), usize> {
     let board = &view.project().board;
     let mut inherited = BTreeMap::new();
     for (id, sets) in accepted_jumpers(view) {
         let Some(placement) = board.placement(id) else { continue };
         let terminals = placement.terminals_by_pad();
         for set in sets {
-            let mapped = set.pads.iter().find_map(|pad| by_terminal.get(&(placement.component, *terminals.get(pad)?)));
-            if let Some(&net) = mapped {
+            let mut mapped = set.pads.iter().filter_map(|pad| by_terminal.get(&(placement.component, *terminals.get(pad)?)).copied());
+            let Some(net) = mapped.next() else { continue };
+            if mapped.all(|other| other == net) {
                 inherited.extend(set.pads.into_iter().map(|pad| ((id, pad), net)));
             }
         }

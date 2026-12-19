@@ -120,6 +120,38 @@ fn unmapped_jumper_member_inherits_the_accepted_net() {
     );
 }
 
+/// A verified set lends a net to its unmapped pad only when every mapped member agrees on it.
+#[test]
+fn jumper_members_on_different_nets_lend_no_intent() {
+    use crate::board::pad_groups::Group;
+    let session = routed_fixture();
+    let mut project = session.snapshot().unwrap();
+    let board = Arc::make_mut(&mut Arc::make_mut(&mut project).board);
+    let key = board.footprints()[0].key().unwrap();
+    let definition = Arc::make_mut(board.definitions.get_mut(&key).unwrap());
+    let mut auxiliary = definition.pads[0].clone();
+    auxiliary.number = "9".into();
+    auxiliary.center.y_nm += 3_000_000;
+    definition.pads.push(auxiliary);
+    definition.jumper_groups = vec![Group { id: "bridge".into(), pads: vec!["1".into(), "2".into(), "9".into()] }];
+    let (id, component) = (board.footprints[0].id, board.footprints[0].component);
+    // Pads 1 and 2 map to terminals 2 and 1. Leaving terminal 2 out of the accepted rows
+    // verifies the set through pad 2 alone, so the intent map decides what pad 9 inherits.
+    let baseline = Arc::make_mut(board.baseline.as_mut().unwrap());
+    for row in &mut baseline.nets {
+        row.terminals.retain(|key| key.component != component || key.terminal != "2");
+    }
+    let view = project.board_view(project.board_target().unwrap()).unwrap();
+    let inherited = |pads: &[(&'static str, usize)]| {
+        let by_terminal: std::collections::BTreeMap<_, _> = pads.iter().map(|&(terminal, net)| ((component, terminal), net)).collect();
+        super::copper::jumper_intent(view, &by_terminal).get(&(id, "9")).copied()
+    };
+    assert_eq!(inherited(&[("1", 4), ("2", 7)]), None);
+    assert_eq!(inherited(&[("1", 4), ("2", 4)]), Some(4));
+    assert_eq!(inherited(&[("1", 4)]), Some(4));
+    assert_eq!(inherited(&[]), None);
+}
+
 #[test]
 fn local_track_assignment_conflicts_with_a_contacted_schematic_pad() {
     use crate::board::local_nets::{LocalNets, Row};
