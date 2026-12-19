@@ -89,7 +89,7 @@ struct Draft {
     source: ViewInput,
     mode: Mode,
     /// When Backspace splits a multi-segment shove adoption, stores the shove mode needed to
-    /// recompute displacements for the shortened prefix on Finish.
+    /// recompute displacements before extending or finishing the shortened prefix.
     shove_prefix_dirty: Option<Mode>,
     merge_same_net: bool,
     replacements: Vec<Replacement>,
@@ -181,13 +181,6 @@ impl Draft {
         self.points = points;
     }
 
-    /// The shove mode required to repair a split shove prefix before planning in `self.mode`,
-    /// when `self.mode` cannot recompute the shortened prefix's displacements on its own.
-    fn dirty_repair_mode(&self) -> Option<Mode> {
-        let repair = self.shove_prefix_dirty?;
-        (!self.mode.shoves() || (repair == Mode::ShoveVias && self.mode != Mode::ShoveVias)).then_some(repair)
-    }
-
     /// Record the adopted displacements at the current prefix shape for exact Backspace rollback.
     fn adopt_displacements(&mut self, replacements: Vec<Replacement>, via_moves: Vec<ViaMove>) {
         let shape = (self.points.len(), self.changes.len());
@@ -212,7 +205,7 @@ impl Draft {
     /// Roll displacements back to the latest snapshot at or before the current prefix shape.
     /// Landing on an exact adoption boundary restores its snapshot cleanly; splitting a
     /// multi-segment adoption whose displacements changed rolls back to the prior snapshot
-    /// and retains the shove mode required to recompute the shortened prefix on Finish.
+    /// and retains the shove mode required to recompute the shortened prefix.
     fn rollback_displacements(&mut self) {
         let shape = (self.points.len(), self.changes.len());
         if shape.0 <= 1 {
@@ -1031,6 +1024,12 @@ impl State {
     #[cfg(test)]
     pub(crate) fn fixed_route_points(&self) -> Option<&[Point]> {
         self.draft.as_ref().map(|draft| draft.points.as_slice())
+    }
+
+    /// Fixed moves only, excluding speculative repairs and pointer previews.
+    #[cfg(test)]
+    pub(crate) fn fixed_replacements(&self) -> &[Replacement] {
+        self.draft.as_ref().map_or(&[], |draft| &draft.replacements)
     }
 
     /// Current displayed route path (fixed prefix plus previewed tail) for interactive tests.
@@ -2093,10 +2092,8 @@ pub(super) fn interact(
                 if draft.shove_prefix_dirty.is_some()
                     && let Some(&head) = draft.points.last()
                 {
-                    let repair_mode = draft.dirty_repair_mode().unwrap_or(draft.mode);
-                    state.planning.request_with_mode(
+                    state.planning.request(
                         &draft,
-                        repair_mode,
                         view.target,
                         head,
                         state.bend(),

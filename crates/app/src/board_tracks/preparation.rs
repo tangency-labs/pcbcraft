@@ -468,9 +468,14 @@ impl PcbApp {
             let validation = tracks.planning.validation_current().then(|| tracks.preparation.validation()).flatten();
             if let Some(result) = tracks.planning.poll(&self.session, source, layer.as_deref(), sizes, validation) {
                 match result {
-                    Ok(planning::Adoption { points, narrowed, replacements, via_moves, action }) => {
+                    Ok(planning::Adoption { points, narrowed, replacements, via_moves, action, repaired_prefix }) => {
                         if let Some(mut draft) = tracks.draft.take().filter(|draft| Some(draft.source) == source) {
                             let original = matches!(action, planning::Action::CircleEntry).then(|| draft.clone());
+                            // Backspace from the new leg must return to the repaired head, not the
+                            // older snapshot preceding the split. Neither step publishes separately.
+                            if let Some(prefix) = repaired_prefix {
+                                draft.adopt_displacements(prefix.replacements, prefix.via_moves);
+                            }
                             draft.adopt_path(points, sizes.0, narrowed);
                             tracks.last_preview = None;
                             self.message = None;

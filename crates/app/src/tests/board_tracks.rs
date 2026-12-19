@@ -10361,6 +10361,13 @@ fn shove_to_walkaround_backspace_rolls_back_undone_displacement() {
 /// stale or unvalidated displacements.
 #[test]
 fn shove_backspace_to_walkaround_finish_revalidates_split_prefix() {
+    check_split_prefix(None);
+    check_split_prefix(Some(false));
+    check_split_prefix(Some(true));
+}
+
+/// Finish at the retained head, after a free click, or directly from the off-head menu.
+fn check_split_prefix(menu_finish: Option<bool>) {
     let mut h = routable();
     let p = |x_nm, y_nm| Point { x_nm, y_nm };
     let layer = layer_named(&h, "Top");
@@ -10403,20 +10410,34 @@ fn shove_backspace_to_walkaround_finish_revalidates_split_prefix() {
     right_click_route(&mut h, *shortened.last().unwrap());
     click(&mut h, "Walk around obstacles");
     h.run();
-    assert!(h.state().views.active.board.tracks.displacements().0.is_empty(), "split Backspace must not keep stale displacements");
+    assert!(h.state().views.active.board.tracks.fixed_replacements().is_empty(), "split Backspace must not keep stale displacements");
+    assert_eq!(shortened.last().unwrap().y_nm, rail.start.y_nm);
     let continuation = p(7_620_000, -6_350_000);
-    h.hover_at(at(&h, continuation));
-    h.run_steps(200);
-    click_route(&mut h, continuation);
-    h.run_steps(200);
-    let extended = h.state().views.active.board.tracks.fixed_route_points().unwrap().to_vec();
-    assert!(extended.len() > shortened.len(), "Walkaround leg after split should extend the prefix: {extended:?}");
-    assert_eq!(extended.last().copied(), Some(continuation));
-    h.key_press(Key::Enter);
+    match menu_finish {
+        None => h.key_press(Key::Enter),
+        Some(false) => {
+            h.hover_at(at(&h, continuation));
+            h.run_steps(200);
+            click_route(&mut h, continuation);
+            h.run_steps(200);
+            let extended = h.state().views.active.board.tracks.fixed_route_points().unwrap();
+            assert!(extended.starts_with(&shortened));
+            assert_eq!(extended.last().copied(), Some(continuation));
+            assert_eq!(h.state().session.revision(), revision);
+            h.key_press(Key::Enter);
+        }
+        Some(true) => {
+            right_click_route(&mut h, continuation);
+            click(&mut h, "Finish track");
+        }
+    }
     h.run_steps(200);
     assert_eq!(h.state().message, None);
     assert_eq!(h.state().session.revision(), revision + 1);
     assert_ne!(tracks(&h).iter().find(|t| t.id == rail.id).unwrap(), &rail, "shortened crossing prefix must displace the rail");
+    if menu_finish.is_some() {
+        assert!(tracks(&h).iter().any(|t| t.end == continuation));
+    }
 
     h.state_mut().run("edit.undo", &json!({}));
     h.run();
