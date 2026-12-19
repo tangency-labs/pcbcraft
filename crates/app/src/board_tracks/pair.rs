@@ -567,6 +567,12 @@ impl PairTool {
         self.draft.is_some()
     }
 
+    /// A changed ribbon field needs its focus-loss pass, even before pickup. Disarming
+    /// hides both fields without that pass, so their old flags no longer own input.
+    pub(super) fn has_pending_edit(&self) -> bool {
+        self.routing() || (self.tool && self.editing.into_iter().zip(self.edited).any(|(editing, edited)| editing && edited))
+    }
+
     /// Forget explicit width and gap choices, after a board or rule change.
     pub(super) fn reset_sizes(&mut self) {
         self.width_override = None;
