@@ -178,6 +178,35 @@ A zone on several copper layers applies its minimum width to each layer's fill
 separately, so a neck on any of its layers is removed there.
 The default of 0 leaves existing fills unchanged.
 
+### Hatched fill
+
+**Fill** in zone Properties is **Solid** by default. **Hatched** fills the zone with a grid of lines,
+as flexible circuits and touch sensors need. Two sets of parallel lines cross at right angles and
+leave square openings:
+
+- **Hatch line width** is the width of each line. It cannot be below the zone's own **Minimum copper width**.
+  A new grid, or a changed one, cannot be below the board's minimum track width either. Lines that
+  are narrower anyway, from an imported zone or a later rule change, stay until the grid is edited,
+  and DRC reports them as a track width finding on the zone.
+- **Hatch gap** is the side of one opening.
+- **Hatch angle** turns the grid counterclockwise, from 0 to under 90 degrees.
+
+A solid border one line wide, or up to 3 µm wider, follows the edge of the zone and every clearance in it, and surrounds the
+zone's own pads and vias, so no line ends free. An opening that a border leaves with less than 15% of
+its area is filled. One that the border leaves with an edge too short for a Gerber file is cut up to
+0.04 mm smaller on each side, or filled. Hatching only removes copper from a finished solid fill and never divides an
+island, so the same pads and vias stay connected. The grid starts at the board's zero point, so
+neighbouring zones with the same settings line up. Other zones treat a hatched zone as its solid
+outline and do not pour into the openings.
+
+DRC, connectivity, the 3D view and the Gerber files use the hatched copper. Minimum island areas count
+the copper left after hatching. One island can have up to 6000 openings. A finer grid leaves the
+board's copper unpoured, with a message that names the limit; DRC reports it on that zone. **Cancel**
+also stops a hatched pour while its grid is being laid out, before any opening is cut. The [reference copper check](reference-copper-check.md) does not
+judge a hatched zone, and the [impedance estimate](impedance.md) gives no value for a track over one. The
+[voltage drop analysis](voltage-drop.md) joins everything on an island without resistance, which is
+less accurate for a grid than for solid copper.
+
 ### Island removal
 
 A zone has three island settings in Properties, all off by default:
@@ -377,7 +406,8 @@ Options contain `priority`, optional `clearance_nm`, `thermal_gap_nm`,
 `spoke_width_nm`, `connection` (`thermal`, `solid`, `none`),
 `min_island_area_nm2`, optional `remove_unconnected_islands` and optional
 `min_unconnected_island_area_nm2` (0 to 10^18 nm², 0 meaning off) and optional
-`min_width_nm` (0, or 10000–10000000 nm). The commands refuse a nonzero
+`min_width_nm` (0, or 10000–10000000 nm) and optional `hatch` (`line_width_nm` and `gap_nm`,
+each 10000–10000000 nm, and optional `angle_mdeg`, 0 to 89999). The commands refuse a nonzero
 `min_unconnected_island_area_nm2` together with
 `remove_unconnected_islands: true`. Omitted options on creation use priority 0,
 inherited clearance, 0.3 mm gap/spoke width, thermal connections, zero minimum
@@ -391,12 +421,26 @@ fill. Headless execution completes synchronously; the live editor schedules work
 and returns its pending state. `pcb.inspect_zone_fill` reports pending, ready, unfilled or
 unavailable without starting work; it is a query, so a read-only
 [headless session](../automation/headless-mcp.md) can run it. A ready result lists, for each zone
-and each of its layers, the `layer`, its
-retained island count, `dropped` count and `removed` islands (`reason`,
+and each of its layers, `id`, `net`, `layer`, `priority`, its
+retained island count (`islands`), `dropped` count, `coverage_percent` (exact filled area
+divided by the on-board outline area, clamped to 0–100), `stitching_vias` (distinct net-filtered
+vias whose copper annulus touches a retained island) and `removed` islands (`reason`,
 `area_nm2`, `bounds_nm` as minimum x, minimum y, maximum x, maximum y). A zone
 whose settings, with class thermal settings applied, are valid but probably unintended also lists `warnings`, each with
 a stable `reason` and a `message`; the list is omitted when empty. Neither command dirties native files or adds
 a document undo entry.
+
+In PCB Layout, **View → Panels → Pours** opens the read-only **Pour Inspector** displaying a
+compact board overview above a table of each copper pour's net, layer, priority, pieces, coverage
+percentage and stitching via count from the same fill summary. The overview shows the board
+outline and pours across all copper layers. It outlines the selected pour in its layer color and
+marks the visible canvas region with a dashed rectangle when zoomed in. Filled copper appears
+when available and within the overview's mesh budget. Large pours that exceed the budget still
+show their outlines. Click a row or use Up or Down to
+highlight a pour on the canvas and in the overview without panning. Click the overview to center
+the canvas on that pour at the current zoom. If its layer is hidden, only the highlighted pour is
+temporarily shown. Stepping to another pour or closing the inspector clears that preview without
+changing layer visibility or the board.
 
 ### Fill geometry
 

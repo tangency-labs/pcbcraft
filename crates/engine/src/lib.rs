@@ -47,6 +47,7 @@ pub mod pin_functions;
 #[cfg(feature = "plugins")]
 pub mod plugin_host;
 pub mod query;
+pub mod review_comments;
 pub mod schematic;
 pub mod schematic_pdf;
 pub mod selection;
@@ -56,6 +57,7 @@ pub mod sheet_split;
 pub mod sheet_text;
 pub mod sheets;
 pub mod simulation_setup;
+pub mod version_restore;
 pub mod wire;
 pub use board::assembly::EXPORT_ASSEMBLY;
 pub use board::assembly::bom::{
@@ -79,8 +81,9 @@ pub use board::rules::SET_RULES;
 pub use board::stitch::{REMOVE_STITCH_GROUP, SET_VIA_STITCH_GROUP};
 pub use board::test_points::{SET_TEST_POINT, choose::CHOOSE_TEST_POINTS};
 pub use board::track::{
-    ADD_TRACKS, ADD_VIA, ADD_VIA_ARRAY, DELETE_TRACKS, FANOUT_PADS, MERGE_TRACKS, MOVE_TRACKS, REPLACE_TRACK_PATH, RESHAPE_TRACKS, ROUTE_BUNDLE,
-    ROUTE_PAIR, SET_COPPER_LOCKED, SET_TRACK_WIDTH, SET_VIA_SIZE, STRAIGHTEN_TRACKS, TUNE_PAIR_LENGTH, TUNE_TRACK_LENGTH, UNROUTE_CONNECTION,
+    ADD_TRACKS, ADD_VIA, ADD_VIA_ARRAY, DELETE_TRACKS, ESCAPE_PADS, FANOUT_PADS, MERGE_TRACKS, MOVE_TRACKS, REPLACE_TRACK_PATH, RESHAPE_TRACKS,
+    ROUTE_BUNDLE, ROUTE_PAIR, SET_COPPER_LOCKED, SET_TRACK_WIDTH, SET_VIA_SIZE, STRAIGHTEN_TRACKS, TUNE_PAIR_LENGTH, TUNE_TRACK_LENGTH,
+    UNROUTE_CONNECTION,
 };
 pub use board::via_nets::SET_VIA_NET;
 pub use board::via_protection::SET_VIA_PROTECTION;
@@ -250,6 +253,14 @@ enum ParamKind {
     PartMetadata,
     SimulationSource,
     SimulationSetup,
+    /// A review comment by UUID.
+    CommentId,
+    /// What a review comment or reply says.
+    CommentText,
+    /// The name shown with a review comment or reply.
+    CommentAuthor,
+    /// The object a review comment follows.
+    CommentObject,
     /// Bulk component edit rows, one per `component-N`.
     PartFieldEdits,
     OptionalNativeId,
@@ -338,6 +349,8 @@ enum ParamKind {
     PadAddress,
     /// Pads to fan out, each a footprint ID and a pad number.
     FanoutPads,
+    /// Ordered, distinct pad addresses for signal escape.
+    EscapePads,
     /// Which way a fan-out via may leave its pad.
     FanoutDirection,
     /// Text to find on schematic sheets: one line, not empty.
@@ -744,6 +757,10 @@ impl ParamKind {
             Self::PartMetadata => schematic::fields::metadata_schema(),
             Self::SimulationSource => schematic::source::schema(),
             Self::SimulationSetup => simulation_setup::configuration_schema(),
+            Self::CommentId => json!({"type":"string","format":"uuid"}),
+            Self::CommentText => json!({"type":"string","minLength":1,"maxLength":review_comments::MAX_TEXT}),
+            Self::CommentAuthor => json!({"type":"string","minLength":1,"maxLength":review_comments::MAX_AUTHOR}),
+            Self::CommentObject => review_comments::Object::schema(),
             Self::PartFieldEdits => part_instances::fields::edits_schema(),
             Self::UnconnectedPads => {
                 json!({"type":"array","maxItems":board::definition::MAX_PADS,"uniqueItems":true,"items":{"type":"string","pattern":"^[A-Za-z0-9+_-]{1,8}$"}})
@@ -1196,6 +1213,7 @@ impl ParamKind {
             Self::PadNumber => json!({"type":"integer", "enum":[1, 2]}),
             Self::PadAddress => board::track::pad_address_schema(),
             Self::FanoutPads => board::track::fanout::pads_schema(),
+            Self::EscapePads => board::track::fanout::escape_pads_schema(),
             Self::FanoutDirection => board::track::fanout::direction_schema(),
             Self::FindText => schematic::replace_text::text_schema(false),
             Self::ReplacementText => schematic::replace_text::text_schema(true),
@@ -1414,6 +1432,12 @@ impl ParamKind {
                 .ok_or("must contain valid component fields and attributes"),
             Self::SimulationSetup if value.is_object() => Ok(()),
             Self::SimulationSetup => Err("must be a Simulation configuration object"),
+            Self::CommentId if value.as_str().is_some_and(|id| uuid::Uuid::parse_str(id).is_ok()) => Ok(()),
+            Self::CommentId => Err("must identify a review comment by UUID"),
+            Self::CommentText => value.as_str().ok_or("must be a string").and_then(review_comments::check_text),
+            Self::CommentAuthor => value.as_str().ok_or("must be a string").and_then(review_comments::check_author),
+            Self::CommentObject if serde_json::from_value::<review_comments::Object>(value.clone()).is_ok() => Ok(()),
+            Self::CommentObject => Err("must name one object, such as {\"symbol\":\"symbol-4\"} or {\"track\":\"<uuid>\"}"),
             Self::SimulationSource => serde_json::from_value::<Option<schematic::source::SourceSettings>>(value.clone())
                 .map(|_| ())
                 .map_err(|_| "must contain valid independent source settings or null"),
@@ -2208,6 +2232,7 @@ impl ParamKind {
             Self::PadNumber if matches!(value.as_u64(), Some(1 | 2)) => Ok(()),
             Self::PadAddress if board::track::pad_address(value).is_some() => Ok(()),
             Self::FanoutPads => board::track::fanout::validate_pads(value),
+            Self::EscapePads => board::track::fanout::validate_escape_pads(value),
             Self::SidewaysSteps => board::track::validate_sideways_steps(value),
             Self::FanoutDirection => board::track::fanout::validate_direction(value),
             Self::FindText => schematic::replace_text::validate_text(value, false),
@@ -2416,6 +2441,8 @@ impl Command {
     /// `add_length_nm` alone, `target_length_nm` alone, or `group` with `member`.
     /// `pcb.route_pair` takes both end pads or neither.
     /// `pcb.estimate_impedance` takes either `track` alone or `side` with `width_nm`.
+    /// `comment.add` takes `sheet` or `board` but not both, and needs `at` without an object or
+    /// for a net.
     /// `pcb.calculate_impedance` takes either a `cross_section` without the stackup inputs, or
     /// `signal_layer`, `reference_layers` and `topology` without a `cross_section`.
     fn parameter_schema(&self, omit: Option<&str>) -> Value {
@@ -2523,6 +2550,11 @@ impl Command {
             // End pads fan out both tracks or neither.
             schema["dependentRequired"] = json!({"end_positive": ["end_negative"], "end_negative": ["end_positive"]});
         }
+        if self.id == review_comments::ADD {
+            schema["not"] = review_comments::add_place_exclusion();
+            schema["if"] = review_comments::add_needs_at();
+            schema["then"] = json!({"required": ["at"]});
+        }
         if self.id == STRAIGHTEN_TRACKS {
             schema["oneOf"] = json!([{"required": ["tracks"]}, {"required": ["target"]}]);
         }
@@ -2613,7 +2645,7 @@ const SYMBOL_FIELD_EDITS: [&str; 9] =
 /// Assign a pinned generic footprint and record its physical pad mapping.
 pub const PLACE_FOOTPRINT: &str = "pcb.place_footprint";
 pub use board::assignment::{ASSIGN_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINTS};
-pub use board::back_annotation::PREVIEW_REFERENCE_RENAME;
+pub use board::back_annotation::{APPLY_REFERENCE_RENAME, PREVIEW_REFERENCE_RENAME, PREVIEW_REFERENCE_RENUMBER};
 pub use board::near::PLACE_NEAR_PAD;
 pub use board::replication::layout::COPY_BLOCK_LAYOUT;
 pub use board::transform::circle::{self as footprint_circle, ARRANGE_ON_CIRCLE};
@@ -4071,6 +4103,22 @@ const CATALOG: &[Command] = &[
         ],
     },
     Command {
+        id: PREVIEW_REFERENCE_RENUMBER,
+        title: "Preview Board Renumbering",
+        summary: "Preview renumbering by board position. Review the changes and pass the returned token to Apply at this revision.",
+        params: &[Param { required: true, name: "board", summary: "UUID of the physical board", kind: ParamKind::BoardId }, EXPECTED_REVISION],
+    },
+    Command {
+        id: APPLY_REFERENCE_RENAME,
+        title: "Apply Board Renumbering",
+        summary: "Apply reviewed board renumbering. Rename shared parts in one undo step without moving board objects.",
+        params: &[
+            Param { required: true, name: "board", summary: "UUID of the physical board", kind: ParamKind::BoardId },
+            Param { required: true, name: "token", summary: "Exact proposal from pcb.preview_reference_renumber", kind: ParamKind::Text },
+            EXPECTED_REVISION,
+        ],
+    },
+    Command {
         id: PREVIEW_REFERENCE_RENAME,
         title: "Preview Board Reference Rename",
         summary: "Preview a schematic reference rename for a placed footprint. Addresses the part by placed footprint identity and does not edit the project. Printed text is not a part reference.",
@@ -4654,6 +4702,11 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     library::sources::lifecycle::COMMANDS[0],
     library::sources::lifecycle::COMMANDS[1],
     library::sources::lifecycle::COMMANDS[2],
+    review_comments::COMMANDS[0],
+    review_comments::COMMANDS[1],
+    review_comments::COMMANDS[2],
+    review_comments::COMMANDS[3],
+    review_comments::COMMANDS[4],
     part_instances::commands::COMMANDS[0],
     part_instances::commands::COMMANDS[1],
     part_instances::fields::COMMAND,
@@ -6508,7 +6561,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: board::fill::INSPECT_FILL,
         title: "Inspect Zone Fill",
-        summary: "Inspect pending, ready, unfilled or unavailable fill for the current board source without starting calculation or editing. With geometry, a ready result also returns the retained fill boundaries in nanometres, optionally filtered by zone and region and bounded by max_points.",
+        summary: "Inspect pending, ready, unfilled or unavailable fill for the current board source without starting calculation or editing, including per-zone priority, island count, exact copper coverage percentage and stitching via count. With geometry, a ready result also returns the retained fill boundaries in nanometres, optionally filtered by zone and region and bounded by max_points.",
         params: &[
             BOARD,
             Param {
@@ -7140,6 +7193,38 @@ evaluates one width or gap trial; returns one status, the method block, the cove
             Param { name: "from", required: true, summary: "Pad whose routed arm should be removed", kind: ParamKind::PadAddress },
             Param { name: "to", required: true, summary: "Pad on the retained side of the connection", kind: ParamKind::PadAddress },
             Param { name: "dry_run", required: false, summary: "Return the validated deletion without editing the board", kind: ParamKind::Flag },
+        ],
+    },
+    Command {
+        id: ESCAPE_PADS,
+        title: "Escape Signal Pads",
+        summary: "Escape selected signal pads in order. Reach a free channel or another routing layer via a through via. Preview with dry_run, then apply at the reviewed revision in one Undo. Returns an exit_layer and endpoint per escape or a refusal reason per blocked pad.",
+        params: &[
+            Param { required: true, summary: "Required board UUID from inspection", ..BOARD },
+            EXPECTED_REVISION,
+            Param { name: "pads", required: true, summary: "Signal pads to escape in order", kind: ParamKind::EscapePads },
+            Param {
+                name: "direction",
+                required: false,
+                summary: "auto (default: outward, sideways, then outward diagonals), outward, left, right, up (-Y) or down (+Y)",
+                kind: ParamKind::FanoutDirection,
+            },
+            Param {
+                name: "max_reach_nm",
+                required: false,
+                summary: "Pad edge to array edge on the surface, or extra via distance past minimum clearance; 0 to 5000000, default 1000000",
+                kind: ParamKind::FanoutReach,
+            },
+            Param { name: "width_nm", required: false, summary: "Stub width; default from the net class or the board", kind: ParamKind::TrackWidth },
+            Param {
+                name: "via_diameter_nm",
+                required: false,
+                summary: "Via pad diameter; default from the net class or the board",
+                kind: ParamKind::ViaDiameter,
+            },
+            Param { name: "via_drill_nm", required: false, summary: "Via drill; default from the net class or the board", kind: ParamKind::ViaDrill },
+            Param { name: "all_or_nothing", required: false, summary: "Apply nothing if any pad is refused", kind: ParamKind::Flag },
+            Param { name: "dry_run", required: false, summary: "Report the planned stubs and vias without editing the board", kind: ParamKind::Flag },
         ],
     },
     Command {
@@ -7861,6 +7946,11 @@ pub struct Project {
     output_recipes: Arc<Vec<board::output_recipe::Recipe>>,
     /// Sheet-owned analysis settings and probes. Solver output is transient.
     simulation_setups: Arc<simulation_setup::Configurations>,
+    /// Review comments pinned to sheets and the board, each stored as its own document.
+    review_comments: Arc<review_comments::Comments>,
+    /// Whether the stored project owns its `comments` folder. It stays set after the last comment
+    /// is deleted, so a comment merged in from another branch is still read.
+    owns_comments: bool,
     /// Authored assembly variants of the board, sorted by stable variant ID and shared by Undo.
     assembly_variants: Arc<Vec<board::assembly::variants::Variant>>,
     /// Authored part groups, independent of membership.
@@ -8489,6 +8579,7 @@ impl Session {
     /// captured name. Storage adoption remains across Undo, preserves each snapshot's board
     /// identity/absence and retains a later root/folder choice made since the save began.
     /// Later created sheets retain their inspected compatibility IDs through occurrence adoption.
+    /// A saved claim on the `comments` folder also remains across Undo.
     /// The captured snapshot is replaced by the saved Arc so dirty-state comparisons stay valid.
     /// When both Arcs are already the same, only other history snapshots may need adoption.
     /// If anything changes, the edit observer is told the current project as a new root.
@@ -8536,7 +8627,9 @@ impl Session {
                 }
                 next.numeric_id_high_water = Some(next.allocation_high_water().max(saved.allocation_high_water()));
             }
+            next.owns_comments |= saved.owns_comments;
             if occurrences_adopted
+                || next.owns_comments != project.owns_comments
                 || next.name != project.name
                 || next.layout != project.layout
                 || next.numeric_id_high_water != project.numeric_id_high_water
@@ -8669,6 +8762,11 @@ impl Session {
             | library::sources::PREVIEW_FOOTPRINT_REVISION
             | library::sources::lifecycle::ADOPT
             | library::sources::lifecycle::INSPECT
+            | review_comments::ADD
+            | review_comments::REPLY
+            | review_comments::SET_RESOLVED
+            | review_comments::DELETE
+            | review_comments::LIST
             | library::sources::PREVIEW_LOCAL_FOOTPRINT
             | library::sources::APPLY_LOCAL_FOOTPRINT
             | pin_functions::SET
@@ -8740,6 +8838,8 @@ impl Session {
             | INITIALIZE_UPDATE_BASELINE
             | PREVIEW_UPDATE
             | PREVIEW_REFERENCE_RENAME
+            | PREVIEW_REFERENCE_RENUMBER
+            | APPLY_REFERENCE_RENAME
             | APPLY_UPDATE
             | APPLY_FOOTPRINT_REVISION
             | CANCEL_UPDATE
@@ -8847,6 +8947,7 @@ impl Session {
             | SET_VIA_SIZE
             | DELETE_TRACKS
             | UNROUTE_CONNECTION
+            | ESCAPE_PADS
             | FANOUT_PADS
             | SET_COPPER_LOCKED
             | SET_TEST_POINT
@@ -9002,6 +9103,10 @@ impl Session {
             if !p.part_groups.groups.is_empty() { inspected["part_groups"] = json!(p.part_groups()); }
             if !p.output_recipes().is_empty() { inspected["output_recipes"] = json!(p.output_recipes()); }
             if !p.simulation_setups.is_empty() { inspected["simulation_setups"] = json!(p.simulation_setups.as_ref()); }
+            if !p.review_comments.is_empty() {
+                let resolved = p.review_comments.values().filter(|comment| comment.resolved).count();
+                inspected["review_comments"] = json!({"open":p.review_comments.len() - resolved,"resolved":resolved});
+            }
             let duplicates = p.duplicate_references();
             if !duplicates.is_empty() { inspected["duplicate_references"] = json!(duplicates); }
             if !p.net_registry.records.is_empty() {
@@ -9159,6 +9264,10 @@ impl Session {
             self.validate_project_command(id, params)?;
             return self.preview_annotation(params);
         }
+        if id == PREVIEW_REFERENCE_RENUMBER {
+            self.validate_project_command(id, params)?;
+            return self.reference_batch(params).map(|(report, _)| report);
+        }
         if id == PREVIEW_REFERENCE_RENAME {
             self.validate_project_command(id, params)?;
             return self.preview_reference_rename(params);
@@ -9227,6 +9336,14 @@ impl Session {
         }
         if id == library::sources::lifecycle::INSPECT {
             return self.inspect_lifecycle(params);
+        }
+        if review_comments::is_command(id) {
+            let before = self.revision();
+            let result = self.comment_command(id, params)?;
+            if self.revision() != before {
+                self.report_committed(id, params);
+            }
+            return Ok(result);
         }
         if id == kicad_import::IMPORT {
             let report = self.import_kicad(params)?;
@@ -9567,8 +9684,8 @@ impl Session {
         if id == UNROUTE_CONNECTION {
             return self.unroute_connection(params);
         }
-        if id == FANOUT_PADS {
-            return self.fanout_pads(params);
+        if matches!(id, ESCAPE_PADS | FANOUT_PADS) {
+            return self.plan_pads(id, params);
         }
         if id == PREVIEW_BOARD_SETUP {
             return self.preview_board_setup_with_commit(params, || Ok(()));
@@ -10094,6 +10211,10 @@ impl Session {
             self.adopt_lifecycle(params)?;
             return Ok(self.revision);
         }
+        if review_comments::is_command(id) {
+            self.comment_command(id, params)?;
+            return Ok(self.revision);
+        }
         if id == library::sources::lifecycle::INSPECT {
             self.inspect_lifecycle(params)?;
             return Ok(self.revision);
@@ -10145,6 +10266,8 @@ impl Session {
                     | board::specctra::EXPORT_SPECCTRA_DSN
                     | board::fabrication::ipc2581::EXPORT_IPC2581
                     | PREVIEW_REFERENCE_RENAME
+                    | PREVIEW_REFERENCE_RENUMBER
+                    | APPLY_REFERENCE_RENAME
                     | board::reference_check::CHECK
                     // Reads model bytes only, never copper, so arcs and teardrops never block it.
                     | board::model_states::INSPECT_MODEL_STATES
@@ -10190,6 +10313,8 @@ impl Session {
             INITIALIZE_UPDATE_BASELINE
                 | PREVIEW_UPDATE
                 | PREVIEW_REFERENCE_RENAME
+                | PREVIEW_REFERENCE_RENUMBER
+                | APPLY_REFERENCE_RENAME
                 | APPLY_UPDATE
                 | APPLY_FOOTPRINT_REVISION
                 | PLACE_ASSIGNED_FOOTPRINT
@@ -10284,6 +10409,7 @@ impl Session {
                 | SET_VIA_SIZE
                 | DELETE_TRACKS
                 | UNROUTE_CONNECTION
+                | ESCAPE_PADS
                 | FANOUT_PADS
                 | SET_COPPER_LOCKED
                 | SET_TEST_POINT
@@ -10417,6 +10543,8 @@ impl Session {
                 | INITIALIZE_UPDATE_BASELINE
                 | PREVIEW_UPDATE
                 | PREVIEW_REFERENCE_RENAME
+                | PREVIEW_REFERENCE_RENUMBER
+                | APPLY_REFERENCE_RENAME
                 | APPLY_UPDATE
                 | APPLY_FOOTPRINT_REVISION
                 | CANCEL_UPDATE
@@ -10514,6 +10642,8 @@ impl Session {
                     lifecycle: Arc::default(),
                     output_recipes: Arc::default(),
                     simulation_setups: Arc::default(),
+                    review_comments: Arc::default(),
+                    owns_comments: false,
                     assembly_variants: Arc::default(),
                     part_groups: Arc::default(),
                     part_group_memberships: Arc::default(),
@@ -10740,6 +10870,10 @@ impl Session {
             ASSIGN_FOOTPRINT => self.assign_footprint(params)?,
             INITIALIZE_UPDATE_BASELINE => self.initialize_update_baseline(params)?,
             PREVIEW_UPDATE => self.preview_board_update(params)?,
+            PREVIEW_REFERENCE_RENUMBER => {
+                self.reference_batch(params)?;
+            }
+            APPLY_REFERENCE_RENAME => self.apply_reference_batch(params)?,
             PREVIEW_REFERENCE_RENAME => {
                 self.preview_reference_rename(params)?;
             }
@@ -10986,8 +11120,8 @@ impl Session {
             UNROUTE_CONNECTION => {
                 self.unroute_connection(params)?;
             }
-            FANOUT_PADS => {
-                self.fanout_pads(params)?;
+            ESCAPE_PADS | FANOUT_PADS => {
+                self.plan_pads(id, params)?;
             }
             ADD_TRACKS | ADD_VIA | ADD_VIA_ARRAY | MOVE_TRACKS | RESHAPE_TRACKS | SET_TRACK_WIDTH | SET_VIA_NET | SET_VIA_SIZE | DELETE_TRACKS => {
                 self.edit_tracks(id, params)?;

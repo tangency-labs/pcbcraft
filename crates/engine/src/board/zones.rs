@@ -88,6 +88,23 @@ pub struct Options {
     /// which already removes every unconnected island.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub min_unconnected_island_area_nm2: u64,
+    /// Fill with a grid of lines instead of solid copper; omitted when solid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hatch: Option<Hatch>,
+}
+
+/// The grid of a hatched fill. Two sets of parallel lines cross at right angles and leave square
+/// openings. The zone's edge, every clearance and the zone's own pads keep a solid border one
+/// line wide.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Hatch {
+    pub line_width_nm: i64,
+    /// Side of one opening.
+    pub gap_nm: i64,
+    /// Counterclockwise angle of the first set of lines, from 0 up to a quarter turn.
+    #[serde(default)]
+    pub angle_mdeg: i32,
 }
 /// Serde omits a disabled minimum width or unconnected-island area limit, so boards that do not
 /// use them keep their bytes.
@@ -110,6 +127,7 @@ impl Default for Options {
             remove_unconnected_islands: false,
             min_width_nm: 0,
             min_unconnected_island_area_nm2: 0,
+            hatch: None,
         }
     }
 }
@@ -131,6 +149,14 @@ impl Options {
                 "Zone settings need priority 0–1000, dimensions 10000–10000000 nm, a minimum width of 0 or 10000–10000000 nm, and island area at most 1 m²."
                     .into(),
             );
+        }
+        if let Some(hatch) = self.hatch {
+            if !dimension(hatch.line_width_nm) || !dimension(hatch.gap_nm) || !(0..90_000).contains(&hatch.angle_mdeg) {
+                return Err("A hatched fill needs a line width and gap of 10000–10000000 nm and an angle from 0 to under 90 degrees.".into());
+            }
+            if hatch.line_width_nm < self.min_width_nm {
+                return Err("The hatch lines are narrower than the zone's minimum copper width.".into());
+            }
         }
         if self.remove_unconnected_islands && self.min_unconnected_island_area_nm2 > 0 {
             return Err("Zone settings remove every unconnected island, so the unconnected island area limit must be 0.".into());
@@ -804,6 +830,7 @@ impl Session {
                         .map_err(|e| CommandError::InvalidParams(e.to_string()))?
                         .unwrap_or_default(),
                 };
+                require_hatch_width(&next, params["board"].as_str(), z.options.hatch)?;
                 created =
                     Some(self.add_zone_to_candidate(
                         next,
@@ -827,7 +854,12 @@ impl Session {
                     zone.holes = serde_json::from_value(v.clone()).map_err(|e| CommandError::InvalidParams(e.to_string()))?;
                 }
                 if let Some(v) = params.get("options") {
+                    let before = zone.options.hatch;
                     zone.options = serde_json::from_value(v.clone()).map_err(|e| CommandError::InvalidParams(e.to_string()))?;
+                    // Imported lines may be narrower; other settings of such a zone stay editable.
+                    if zone.options.hatch != before {
+                        require_hatch_width(original, params["board"].as_str(), zone.options.hatch)?;
+                    }
                 }
                 zones.sort_by_key(|z| z.id);
             }
@@ -873,10 +905,30 @@ pub(crate) fn set_layer_selector() -> Value {
     json!({"required":["layer","layers"]})
 }
 
+/// Refuse hatch lines narrower than the narrowest track the rules of `board` (or of the only
+/// board, when `None`) allow. A solid fill always passes.
+///
+/// # Errors
+/// An unknown board, or hatch lines below the board's minimum track width.
+pub(super) fn require_hatch_width(project: &Project, board: Option<&str>, hatch: Option<Hatch>) -> Result<(), CommandError> {
+    let target = project.resolve_board(board)?;
+    let Some(view) = project.board_view(target) else { return Ok(()) };
+    let minimum = view.effective_rules().values.min_track_width_nm;
+    match hatch {
+        Some(hatch) if hatch.line_width_nm < minimum => Err(CommandError::InvalidParams(format!(
+            "Hatch lines of {} mm are narrower than the board's minimum track width of {} mm.",
+            hatch.line_width_nm as f64 / 1e6,
+            minimum as f64 / 1e6
+        ))),
+        _ => Ok(()),
+    }
+}
+
 /// Shared command schema for complete settings; runtime validation enforces the same bounds.
 pub(crate) fn options_schema() -> Value {
     let dimension = json!({"type":"integer","minimum":super::track::MIN_WIDTH_NM,"maximum":super::track::MAX_WIDTH_NM});
-    json!({"type":"object","additionalProperties":false,"required":["priority","thermal_gap_nm","spoke_width_nm","connection","min_island_area_nm2"],"properties":{"priority":{"type":"integer","minimum":0,"maximum":1000},"clearance_nm":dimension,"thermal_gap_nm":dimension,"spoke_width_nm":dimension,"connection":{"enum":["thermal","solid","none"]},"min_island_area_nm2":{"type":"integer","minimum":0,"maximum":MAX_ISLAND_AREA_NM2},"remove_unconnected_islands":{"type":"boolean"},"min_width_nm":{"anyOf":[{"const":0},dimension]},"min_unconnected_island_area_nm2":{"type":"integer","minimum":0,"maximum":MAX_ISLAND_AREA_NM2}}})
+    let hatch = json!({"type":"object","additionalProperties":false,"required":["line_width_nm","gap_nm"],"description":"Fill with crossing lines instead of solid copper","properties":{"line_width_nm":dimension,"gap_nm":dimension,"angle_mdeg":{"type":"integer","minimum":0,"maximum":89_999}}});
+    json!({"type":"object","additionalProperties":false,"required":["priority","thermal_gap_nm","spoke_width_nm","connection","min_island_area_nm2"],"properties":{"priority":{"type":"integer","minimum":0,"maximum":1000},"clearance_nm":dimension,"thermal_gap_nm":dimension,"spoke_width_nm":dimension,"connection":{"enum":["thermal","solid","none"]},"min_island_area_nm2":{"type":"integer","minimum":0,"maximum":MAX_ISLAND_AREA_NM2},"remove_unconnected_islands":{"type":"boolean"},"min_width_nm":{"anyOf":[{"const":0},dimension]},"min_unconnected_island_area_nm2":{"type":"integer","minimum":0,"maximum":MAX_ISLAND_AREA_NM2},"hatch":hatch}})
 }
 
 #[cfg(test)]

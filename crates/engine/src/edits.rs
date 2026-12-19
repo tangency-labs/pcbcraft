@@ -12,7 +12,9 @@ use crate::Project;
 /// One command that changed the project, reported after the session has adopted its result.
 #[derive(Clone, Debug)]
 pub struct CommittedEdit {
-    /// Catalog id of the command, such as `schematic.place_symbol` or `edit.undo`.
+    /// Catalog ID such as `edit.undo`, or an engine-only operation label such as
+    /// `pcb.apply_routing_proposal`. Look up the value with [`crate::command`]: `Some`
+    /// identifies a catalog command; `None` identifies an engine-only notification.
     pub command: String,
     /// The parameters the command was given, as received.
     pub params: Value,
