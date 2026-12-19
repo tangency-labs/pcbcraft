@@ -199,6 +199,9 @@ pub struct Preferences {
     /// The unit lengths and coordinates are shown in, and that numbers typed without a unit are
     /// read in. It changes only what is shown, never stored geometry or the project.
     pub units: Unit,
+    /// The name shown with the person's review comments, remembered from the last one written.
+    /// It is never filled in from the computer's account.
+    pub comment_author: String,
     /// How the workspace shell is framed: Floating keeps the ribbon, workspace tile and
     /// edge-anchored cards as separate cards with gaps and shadows, while Compact joins them to
     /// the window edge and each other. Cards placed over the canvas always float, and each view
@@ -258,6 +261,7 @@ impl Default for Preferences {
             keep_wires_on_delete: true,
             selection_follow: SelectionFollow::default(),
             units: Unit::default(),
+            comment_author: String::new(),
             panel_style: PanelStyle::default(),
             panel_placement: PanelPlacement::default(),
             autosave_minutes: DEFAULT_SNAPSHOT_MINUTES,
@@ -1871,6 +1875,7 @@ mod tests {
             keep_wires_on_delete: true,
             selection_follow: SelectionFollow::SecondaryFollowsPrimary,
             units: Unit::Mm,
+            comment_author: "Ada".into(),
             panel_style: PanelStyle::Compact,
             panel_placement: PanelPlacement::FocusedPane,
             autosave_minutes: 10,
@@ -2288,6 +2293,7 @@ mod tests {
             keep_wires_on_delete: true,
             selection_follow: SelectionFollow::Both,
             units: Unit::Mm,
+            comment_author: "Ada".into(),
             panel_style: PanelStyle::Compact,
             panel_placement: PanelPlacement::FocusedPane,
             autosave_minutes: 10,
@@ -2327,6 +2333,8 @@ mod tests {
             Preferences {
                 schematic_grid_nm: 10 * grid::NM_PER_MIL,
                 board_grid_nm: 25 * grid::NM_PER_MIL,
+                // The name on comments is typed beside them, not on a page.
+                comment_author: "Ada".into(),
                 auto_heal_wires: false,
                 keep_wires_on_delete: true,
                 autosave_minutes: expected_autosave,
@@ -2341,6 +2349,7 @@ mod tests {
             Preferences {
                 schematic_grid_nm: 10 * grid::NM_PER_MIL,
                 board_grid_nm: 25 * grid::NM_PER_MIL,
+                comment_author: "Ada".into(),
                 autosave_minutes: expected_autosave,
                 save_to_project_minutes: expected_save_to_project,
                 open_manufacturing_after_export: false,

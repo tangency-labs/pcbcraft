@@ -361,7 +361,9 @@ board's `pour_keepouts` field in `project.inspect`.
 
 A zone's minimum fill thickness becomes its
 [**Minimum copper width**](../pcb/copper-zone-outlines.md), so the pour drops the same thin
-necks and slivers. A value outside 0.01–10 mm, or one that is not a single
+necks and slivers. Thermal spokes, including a pad's narrower spoke-width
+override, are drawn at least that wide, so the trim keeps each pad's thermal
+connection. A value outside 0.01–10 mm, or one that is not a single
 non-negative length, is reported and left out; the zone itself is still imported.
 
 The import carries authored intent. Cached KiCad fill and outline smoothing are
