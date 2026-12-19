@@ -18,6 +18,13 @@ on it and an ID read before initializing still addresses the same layer. A
 complete `setup` supplied by the caller is adopted as given: keep those layer IDs
 in it to preserve them. Only the board document changes.
 
+## Board reference renumbering
+
+[`pcb.preview_reference_renumber`](../pcb/single-board-update.md#renumber-by-board-position)
+returns `back_annotation_preview` with the project and board IDs, ordered changes
+and a review token. Call `pcb.apply_reference_rename` with that `token` and the
+same explicit `board` and `expected_revision` to apply the entire batch or none.
+
 ## Board reference rename preview
 
 [`pcb.preview_reference_rename`](../pcb/single-board-update.md#preview-a-reference-rename-from-the-board)
@@ -98,6 +105,29 @@ profile to the [placement file](../manufacturing/bom-and-placement.md#assembly-p
 only when its `assembly_profile` names it. No import/export wrapper or
 profile-management UI is provided here.
 
+## Installed height check
+
+Run `pcb.check_heights` through `execute`, including in a read-only session:
+
+```json
+{"command":"pcb.check_heights","params":{"max_nm":2000000,"heights":{"footprint-1":2300000},"side":"front","area":{"min":{"x_nm":0,"y_nm":0},"max":{"x_nm":10000000,"y_nm":8000000}}}}
+```
+
+Supply `board` by UUID or omit it for the single board. `max_nm` and the
+`heights` object are required. Map up to 4096 placed footprint IDs from that
+board to installed heights measured outward from the mounting face. The limit
+and heights are whole nonnegative nanometers within the board coordinate range.
+Unknown IDs are errors. Omit unavailable measurements, not the placement itself.
+Optional filters intersect: `group` is a project part-group UUID, `side` is
+`front` or `back`, and `area` is a positive rectangle including its edges.
+It selects footprint origins, not body intersections.
+
+`height_check` contains the board target, `max_nm` and matching `rows` in placement
+order. Each row reports board, footprint, origin, side and `outcome`:
+`within_limit` (including equality), `exceeds_limit`, or `unknown` for an omitted
+height. Only known rows include `height_nm`. The query saves no rule or heights,
+does not derive dimensions from artwork and does not verify solid clearance.
+
 ## Assembly orientation check
 
 `pcb.check_assembly` checks the addressed board, or the only board when `board` is
@@ -136,6 +166,10 @@ or generate a fixture report. On a board with relations, changing test-point mar
 is a metadata-only edit and is never refused as `affected_short`.
 [Native storage](../formats/native-project-storage.md#test-point-records)
 describes the saved records and compatibility.
+
+`pcb.choose_test_points` marks points for many nets in one step. It picks from the
+pads and vias that meet the given probe limits and lists the nets it could not
+serve. See [choosing test points](../pcb/test-points.md).
 
 ## Via protection
 
@@ -240,6 +274,21 @@ The rules, in this order, are:
   position. The result includes at most 256 detailed findings, with the exact
   `total_findings` and a `truncated` flag.
 
+- `undriven_input`: `result.undriven_input_check` warns once per wired or named net
+  with an `input` but no `output`, `bidirectional`, `tri_state`, `open_collector`,
+  `open_emitter` or `power_out` driver. The selected function determines the
+  type, falling back to the primary type. Each finding names the net and
+  lists up to 64 receiving terminals with sheet positions, `total_receivers`
+  and `receivers_truncated`. The report keeps up to 256 findings with exact
+  totals. Pins sharing a contact without a wire or name stay in the no-connect check.
+- `multiply_driven`: `result.multiply_driven_check` checks the same six physical
+  driver types against the [default conflict table](../schematic/erc-pin-conflict-table.md).
+  A net gets one finding at the highest non-OK severity, with `conflicting_pairs`
+  listing the type pairs. Sheet interfaces connect nets without adding drivers.
+  Each finding lists up to 64 involved `drivers` with sheet positions,
+  `total_drivers` and `drivers_truncated`. The report keeps up to 256 findings
+  with exact `total_findings` and `total_errors`.
+
 Two runs on one revision return identical bytes.
 
 `schematic.erc_report` reads the cached report without running anything.
@@ -317,6 +366,10 @@ when more matches or split aliases remain. It returns data with `inspect: false`
 and does not edit the project. See
 [pattern candidates](../formats/net-class-assignments.md#pattern-candidates)
 for applying reviewed choices with `nets.set_properties`.
+`part_instances.find_group_candidates` likewise previews part instances whose named
+part field matches a value pattern, with their complete group sets, and does not edit
+the project. See [field candidates](../formats/part-groups.md#field-candidates) for
+applying reviewed choices with `part_instances.set_groups`.
 `nets.set_classes` replaces the full class set with revision checking and promotes
 an eligible derived target in the same history step. The assignment query retains
 its payload with `inspect: false`. See the [assignment contract](../formats/net-class-assignments.md)
@@ -420,15 +473,20 @@ check's report order (by `at` point, then `items`) and stops at the first 256
 entries in that order, with `count` and `truncated` as for `dragged_tracks`. A move that
 changes nothing reports `count: 0`.
 
+[`pcb.copy_block_layout`](../pcb/match-repeated-blocks.md#copy-the-layout) moves parts
+without their tracks, because it brings its own copper: `dragged_tracks` is empty, and
+tracks left behind are listed in `block_layout.detached_copper`.
+
 With the default `inspect: true`, `dragged_tracks` and `courtyard_overlaps` are
 added beside the project inspection. With `inspect: false` the result is only
 `revision`, `dragged_tracks` and `courtyard_overlaps`, plus `placement` for
-`pcb.place_near_pad` and `pcb.arrange_on_circle`. Undo restores the tracks with
-the footprints in one step.
+`pcb.place_near_pad` and `pcb.arrange_on_circle`, and `block_layout` for
+`pcb.copy_block_layout`. Undo restores the tracks with the footprints in one step.
 
-For `pcb.set_footprint_transform`, `pcb.align_footprints`, `pcb.swap_footprints` and
-`pcb.arrange_on_circle`, `dry_run: true` plans the move and refuses it exactly as
-the edit would (a stale revision, a locked footprint or a new short), then returns `revision`,
+For `pcb.set_footprint_transform`, `pcb.align_footprints`, `pcb.swap_footprints`,
+`pcb.arrange_on_circle` and `pcb.copy_block_layout`, `dry_run: true` plans the move and
+refuses it exactly as the edit would (a stale revision, a locked footprint or a new short),
+then returns `revision`,
 `"dry_run": true`, `dragged_tracks` and `courtyard_overlaps` without the
 project inspection. The project, revision and Undo/Redo do not change.
 
@@ -647,8 +705,8 @@ The project netlist and `effective_fields` stay in project inspection.
 
 `pcb.edit_outline_corners` takes a closed `drawing` UUID, `expected_revision`,
 `style` and a positive integer `size_nm`. For `"chamfer"` the size is the
-distance along each line. For `"round"` it is the tangent arc radius on
-Board Outline. Supply an optional `board` UUID and zero-based `corners` array
+distance along each line. For `"fillet"` (also accepted as `"round"`) it is
+the tangent arc radius on Board Outline. The response echoes the supplied style. Supply an optional `board` UUID and zero-based `corners` array
 or omit the array to edit every join between straight edges.
 
 With `dry_run: true` the command previews the edit without changing history.
@@ -657,7 +715,7 @@ Both preview and commit return `revision` and `outline_corners` with `drawing`,
 `arcs`, even with `inspect: false`. Arc indices address the `after` vertices.
 All corners commit in one Undo step. Overlapping trims, invalid joins and
 stale revisions leave the drawing unchanged. Rounded outlines use the existing
-arc format and currently block fabrication export and whole-board pours.
+arc format and export as native Gerber arcs. They still block whole-board pours.
 
 ## Artwork import
 

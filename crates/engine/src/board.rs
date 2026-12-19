@@ -13,6 +13,7 @@ pub mod assembly;
 pub mod assembly_profile;
 pub mod assignment;
 pub(crate) mod back_annotation;
+pub mod census;
 pub mod circular_guide;
 pub mod class_rules;
 pub mod class_thermal;
@@ -28,10 +29,12 @@ pub mod drc;
 pub mod fabrication;
 pub mod fabrication_profile;
 pub mod fill;
+pub mod finished_hole;
 pub mod footprint_assets;
 pub(crate) mod footprint_delta;
 pub mod footprint_rule_area;
 pub mod geometry;
+pub mod height;
 pub mod identity;
 pub mod impedance;
 pub mod land_pattern;
@@ -79,13 +82,16 @@ pub mod round_corners;
 pub mod route;
 pub mod route_length;
 pub mod route_quality;
+pub mod routing_proposal;
 pub mod rules;
 pub mod setup;
 #[cfg(test)]
 mod side_tests;
 pub mod silkscreen;
 pub mod slot;
+pub mod spacing_tables;
 pub mod specctra;
+pub mod statistics;
 pub mod stitch;
 pub mod teardrop;
 pub mod test_points;
@@ -395,6 +401,15 @@ impl Footprint {
         };
         Some(self.point(local))
     }
+    /// The footprint definition's own version of a pad that may be overridden on this board.
+    /// Process settings and finished-hole requirements come from it, as an override has neither.
+    fn library_pad<'a>(&self, definition: Option<&'a definition::FootprintDefinition>, pad: &'a definition::RectPad) -> &'a definition::RectPad {
+        if !self.pad_overrides.contains_key(&pad.number) {
+            return pad;
+        }
+        definition.and_then(|definition| definition.pads.iter().find(|candidate| candidate.number == pad.number)).unwrap_or(pad)
+    }
+
     /// Resolve mechanical openings using the same mirror-then-rotate placement transform as pads.
     fn non_plated_holes<'a>(&'a self, definition: &'a definition::FootprintDefinition) -> impl Iterator<Item = definition::CircularNpth> + 'a {
         definition.non_plated_holes.iter().map(move |hole| definition::CircularNpth { center: self.point(hole.center), ..hole.clone() })
@@ -454,6 +469,9 @@ impl Footprint {
                         let (_, length_nm, _) = slot.dimensions();
                         record["plated_slot"] = json!({"width_nm":resolved.width_nm(),"length_nm":length_nm,
                             "rotation_mdeg":slot.placement_angle(self.rotation,self.bottom),"cap_centres":resolved.cap_centres()});
+                    }
+                    if let Some(hole) = self.library_pad(definition, physical).finished_hole {
+                        record["finished_hole"] = json!(hole);
                     }
                 }
                 record

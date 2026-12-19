@@ -49,6 +49,9 @@ pub(super) struct Draft {
     user_layers: Vec<Layer>,
     /// The chosen notes layer; never saved in a recipe.
     notes: Option<Uuid>,
+    /// Whether to open the Manufacturing workspace once the ZIP finishes saving; saved per user,
+    /// never in a recipe or project.
+    open_in_viewer: bool,
 }
 
 impl Draft {
@@ -120,9 +123,16 @@ fn output_stem(name: &str) -> Result<String, String> {
     output_recipe::file_stem_from_name(name_without_extension)
 }
 
-/// Draw the fields using the existing Craft form and selection controls. Returns whether
-/// **Generate assembly drawing** was clicked; it is enabled only when `idle`.
-fn form(ui: &mut Ui, draft: &mut Draft, idle: bool) -> bool {
+/// The drawing PDFs the form can generate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Printed {
+    Fabrication,
+    Assembly,
+}
+
+/// Draw the fields using the existing Craft form and selection controls. Returns the drawing whose
+/// **Generate** button was clicked; both buttons are enabled only when `idle`.
+fn form(ui: &mut Ui, draft: &mut Draft, idle: bool) -> Option<Printed> {
     let mut picked = draft.recipe;
     let recipe_keys: Vec<_> = draft.recipes.iter().map(|entry| entry.id.to_string()).collect();
     let options: Vec<_> = std::iter::once((None, "new", "New recipe"))
@@ -200,9 +210,21 @@ fn form(ui: &mut Ui, draft: &mut Draft, idle: bool) -> bool {
         ui.label(shell::dim("Component outlines and pin flashes, one file per populated side"));
     });
     ui.label(shell::dim("Gerber X2, optional X3 assembly layers and Excellon · millimeters"));
+    if !crate::IN_BROWSER {
+        ui.horizontal_wrapped(|ui| {
+            controls::named_checkbox(ui, &mut draft.open_in_viewer, "Open in Manufacturing after an output run", format!("{scope}:open_in_viewer"));
+        });
+    }
     if changed {
         draft.feedback = None;
     }
+    ui.separator();
+    ui.label(egui::RichText::new("Fabrication drawing").strong());
+    let fabrication = ui.horizontal_wrapped(|ui| {
+        let clicked = controls::named_button(ui, idle, "Generate fabrication drawing", format!("{scope}:fabrication_drawing")).clicked();
+        ui.label(shell::dim("PDF with the outline, drill table and stackup"));
+        clicked
+    });
     ui.separator();
     ui.label(egui::RichText::new("Assembly drawing").strong());
     let keys: Vec<_> = draft.user_layers.iter().map(|layer| layer.id.to_string()).collect();
@@ -215,7 +237,7 @@ fn form(ui: &mut Ui, draft: &mut Draft, idle: bool) -> bool {
         ui.label(shell::dim("One PDF page per side with parts"));
         clicked
     });
-    generate.inner
+    if fabrication.inner { Some(Printed::Fabrication) } else { generate.inner.then_some(Printed::Assembly) }
 }
 
 /// Group the physical board and surface films, keeping both groups reachable in narrow windows.
@@ -350,6 +372,7 @@ impl PcbApp {
             feedback: None,
             user_layers,
             notes: None,
+            open_in_viewer: self.preferences.open_manufacturing_after_export,
         }));
     }
 
@@ -362,7 +385,7 @@ impl PcbApp {
         let stale = self.session.revision() != draft.revision;
         let idle = !stale && !self.fabrication_exports.busy();
         let mut action = shell::FormAction::None;
-        let mut drawing = false;
+        let mut drawing = None;
         let closing = shell::form_dialog_width(
             ctx,
             "output_setup",
@@ -401,8 +424,8 @@ impl PcbApp {
         if closing || action == shell::FormAction::Cancel {
             return;
         }
-        if drawing {
-            match self.generate_assembly_drawing(ctx, &draft) {
+        if let Some(printed) = drawing {
+            match self.generate_drawing(ctx, &draft, printed) {
                 Ok(()) => return,
                 Err(error) => self.message = Some(error),
             }
@@ -441,7 +464,9 @@ impl PcbApp {
 
     /// Capture the complete ZIP before handing it to the existing single export slot.
     /// An unmodified saved recipe runs through the captured recipe path; unsaved drafts use
-    /// their inline configuration directly.
+    /// their inline configuration directly. Once the export is queued, the "Open in Manufacturing
+    /// after an output run" checkbox value is remembered in the per-user preference, even if the
+    /// later save is cancelled or fails; a refused start leaves the preference unchanged.
     fn generate_output_zip(&mut self, ctx: &Context, draft: &Draft, content: &Content) -> Result<(), String> {
         if self.fabrication_exports.busy() {
             return Err("Finish the current fabrication export first.".into());
@@ -455,20 +480,25 @@ impl PcbApp {
         let archive = self.session.export_fabrication_archive(&params).map_err(|error| error.to_string())?;
         let source = board_outputs::Source { board: draft.board, opening: draft.opening, kind: board_outputs::Kind::Fabrication };
         let directory = self.files.project_directory(&self.session).map(std::path::Path::to_owned);
-        self.fabrication_exports.start(ctx, source, archive_name(&content.file_stem), archive, directory)?;
+        self.fabrication_exports.start(ctx, source, archive_name(&content.file_stem), archive, directory, draft.open_in_viewer)?;
+        self.preferences.open_manufacturing_after_export = draft.open_in_viewer;
         self.message = None;
         Ok(())
     }
 
-    /// Draw the form's board through `BoardView::assembly_drawing`, the function behind the
-    /// `pcb.export_assembly_drawing` command, with the chosen notes layer, then hand the PDF to
-    /// the export slot. A refusal returns the engine's reason; nothing is saved or edited.
-    fn generate_assembly_drawing(&mut self, ctx: &Context, draft: &Draft) -> Result<(), String> {
+    /// Draw the form's board with the functions behind `pcb.export_fabrication_drawing` and
+    /// `pcb.export_assembly_drawing`, the latter with the chosen notes layer, then hand the PDF
+    /// to the export slot. A refusal returns the engine's reason; nothing is saved or edited.
+    fn generate_drawing(&mut self, ctx: &Context, draft: &Draft, printed: Printed) -> Result<(), String> {
         let board = self.session.project().and_then(|project| project.board_view(draft.board)).ok_or("The board is no longer available.")?;
-        let drawing = board.assembly_drawing(draft.notes).map_err(|error| error.to_string())?;
+        let (kind, name, bytes) = match printed {
+            Printed::Fabrication => board.fabrication_drawing().map(|drawing| (board_outputs::Kind::FabricationDrawing, drawing.name, drawing.bytes)),
+            Printed::Assembly => board.assembly_drawing(draft.notes).map(|drawing| (board_outputs::Kind::Drawing, drawing.name, drawing.bytes)),
+        }
+        .map_err(|error| error.to_string())?;
         let directory = self.files.project_directory(&self.session).map(std::path::Path::to_owned);
         self.file_notice = None;
-        self.fabrication_exports.start_file(ctx, board_outputs::Kind::Drawing, drawing.name, drawing.bytes, directory)?;
+        self.fabrication_exports.start_file(ctx, kind, name, bytes, directory)?;
         self.message = None;
         Ok(())
     }

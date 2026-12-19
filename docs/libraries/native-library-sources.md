@@ -270,11 +270,12 @@ and `pcb.apply_footprint_revision`, naming `pcb.initialize_board_setup`, because
 placed pad stack needs a copper stackup. A geometry-identical revision
 has no pad rows.
 
-A `loose_ends` row means an existing straight or circular track cap or through via touches
-the old pad on shared copper but would no longer touch its same-number
+A `loose_ends` row means a straight track, circular track cap or through via touches
+the old pad on shared copper but would lose that contact with its same-number
 counterpart. Each row labels the copper ID and end (`track_start`, `track_end`,
-`arc_start`, `arc_end` or `via`), its existing board
-position and its track layer, if applicable. `gap_nm` measures separation between
+`arc_start`, `arc_end` or `via`), its existing board position and its track layer,
+if applicable. When neither straight track end touched the old pad, a lost
+`track_shaft` contact instead lists the old pad center and the track layer. `gap_nm` measures separation between
 filled outer contours, not pad center displacement. It is null if the pad is
 removed or no longer shares a copper layer. This native approximation ignores
 bores in pads and vias: a cap inside a bore may count as old contact without
@@ -335,6 +336,54 @@ a relation, including another one. Apply then returns `unavailable` with
 `details.reason` `affected_short`, and `details.rows.nets` names the two nets
 instead of relations. Nothing changes; resolve the short before you apply again.
 The desktop worker runs the same check before it checks save limits.
+
+## Project-only footprint variants
+
+To customize one part instance without changing any external library or sibling
+instances, select a placed footprint linked to that instance in Layout and choose
+**Edit copy**. A board-only footprint also opens in the Footprint Editor, but has
+no part instance to apply to. Edit the linked copy's physical geometry while
+keeping the exact pad identities, then choose **Apply to part instance** in the
+Footprint Editor's Library menu or Library ribbon tab (or run
+`app.library_apply_local_footprint` in live MCP, or `library.preview_local_footprint`
+/ `library.apply_local_footprint` in headless or live MCP).
+
+**Edit copy** records the exact source library, footprint ID and revision in the
+`forked_footprint` field of the draft. Preview and Apply reject that draft if the
+instance now uses another footprint, even at the current project revision. The
+draft stays open. Renaming the instance does not invalidate the copy. Reopening
+the project, even from an identical saved copy, requires a new **Edit copy**.
+If this draft has an unconfirmed external publication, use **Publish** again to
+verify the captured revision before applying the draft to the part instance.
+
+If the part instance was deleted but its footprint is still on the board pending
+**Update PCB**, you can edit a copy but cannot apply it to the deleted instance.
+The editor previews the change before applying. If pads will lose contact with
+routing, review the listed loose ends and choose **Apply anyway** to leave that
+copper disconnected or **Cancel** to keep editing. The live window command
+`app.library_apply_local_footprint` refuses edits that need this review without
+opening a dialog. Use the Footprint Editor to review them. Preview and Apply both refuse
+changes that exceed the project's document limit.
+
+On success, **Apply to part instance** closes the draft and leaves Home,
+returning to the original Layout pane even if it is detached. If that pane
+closed, the editor prefers a surviving Layout pane, then a pane showing the
+draft. If neither exists, it switches another open pane to Layout.
+
+Applying a variant pins a fresh immutable footprint under `project-<project-uuid>`
+at revision `1` with origin provenance recorded in `source.reference` and updates
+the targeted part instance in one project undo step. For native part instances,
+an orderable manufacturer part selection must be cleared first; applying then
+derives a Project-only generic part revision that preserves
+the symbol, category, fixed parameters, terminal mappings and unrelated packages
+while pointing the selected package to the local footprint. Both records appear
+under **Project-only** in the Library browser, survive offline folder and archive
+round trips, and cannot be published back to external `project-*` destinations.
+An independent **Edit copy** inside the Footprint Editor clears the local target
+so ordinary external publishing stays separate. Locked placements, footprints with
+pad test-point marks or board-local pad overrides, and placements whose pinned package or terminal map disagrees
+with the current assignment or accepted baseline must be unlocked, cleared, or
+reconciled before previewing or applying a local variant.
 
 ## Adopt compatible revisions
 
@@ -499,12 +548,13 @@ Every footprint format this build reads is accepted, including footprints with
 plated slots, opposite-side copper (`pcbcraft-footprint/8`), per-layer pad
 stacks (`pcbcraft-footprint/9`), polygon pads (`pcbcraft-footprint/10`), assembly label settings
 (`pcbcraft-footprint/21`), courtyard height metadata (`pcbcraft-footprint/22`),
-filled silkscreen artwork (`pcbcraft-footprint/23`) and rule areas that allow pad nets (`pcbcraft-footprint/24`). Format `pcbcraft-footprint/7` and later accept
+filled silkscreen artwork (`pcbcraft-footprint/23`), rule areas that allow pad nets (`pcbcraft-footprint/24`),
+hole tolerances and press-fit (`pcbcraft-footprint/25`), and castellated pads (`pcbcraft-footprint/26`). Format `pcbcraft-footprint/7` and later accept
 any supported mix of holes and optional orientation metadata;
 `pcbcraft-footprint/6` refuses orientation metadata, formats 8 and 9 must
-match their authored pad-stack fields, only `pcbcraft-footprint/21` to `/24`
+match their authored pad-stack fields, only `pcbcraft-footprint/21` to `/26`
 accept `assembly_label` (with optional per-layer pad stacks), and only
-`pcbcraft-footprint/22` and `/23` accept courtyard height bands and `courtyard_required`. An older format
+`pcbcraft-footprint/22` to `/26` accept courtyard height bands and `courtyard_required`. An older format
 must match the authored holes. Part documents and
 drafts must meet the [native format requirements](part-schema.md#native-format-requirements),
 including the format-specific rules for symbols, ratings and descriptive metadata.

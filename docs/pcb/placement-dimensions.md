@@ -256,7 +256,8 @@ even when it also has a driving dimension, via stitch groups, drawing arcs,
 reference intent or exact lineage. A board whose rules set a minimum solder mask
 sliver saves as `pcbcraft-board/88` instead, which accepts all of these. A board set to
 [Keep layout](#keep-layout) saves as `pcbcraft-board/90`, which accepts all of these too; a
-board with Least movement does not store the setting and keeps its format and bytes. Without either, via stitch groups save
+board with Least movement does not store the setting and keeps its format and bytes. With readable reference text enabled, `pcbcraft-board/94` carries all these records, and with a hatched zone `pcbcraft-board/95` does.
+Without those features, via stitch groups save
 as `pcbcraft-board/86`, then drawing arcs as `pcbcraft-board/85`, then
 reference intent as `pcbcraft-board/83` (or `pcbcraft-board/84` with exact
 lineage), ahead of the driving formats. Otherwise a board with a driving dimension

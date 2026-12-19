@@ -73,7 +73,11 @@ struct Draft {
 impl State {
     /// Pending cancellation also owns the current release, preventing a new single-item gesture.
     pub(super) fn active(&self) -> bool {
-        self.draft.is_some() || self.cancelled || self.pending_drag.is_some()
+        self.has_pending_edit() || self.cancelled
+    }
+    /// A cancelled pickup still owns a release, but has no preview left to protect.
+    pub(super) fn has_pending_edit(&self) -> bool {
+        self.draft.is_some() || self.pending_drag.is_some()
     }
     /// Discard preview geometry while preserving selection and the source project.
     pub(super) fn cancel(&mut self) {
@@ -392,8 +396,9 @@ impl PcbApp {
             target: Some(target),
             active_layer: view.board.active_layer.clone(),
             hidden_layers: view.board.hidden_layers.clone(),
-            // Previews draw the same airwires the view does, per-net filter included.
+            // Previews draw the same airwires the view does, per-net and per-class filters included.
             ratsnest_nets: view.board.ratsnest_nets.clone(),
+            ratsnest_classes: view.board.ratsnest_classes.clone(),
             selection: items.footprints,
             ..Default::default()
         };
