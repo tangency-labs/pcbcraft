@@ -878,3 +878,61 @@ three decimals. First and repeat refer to ERC calls on the same decoded snapshot
 
 Interactive ERC navigator rendering, compositor presentation and per-operation
 allocator counts remain unmeasured by this CPU diagnostic.
+
+## 3D board view diagnostics
+
+`board_perf render3d ARTIFACT ENVIRONMENT_JSON ITERATIONS REPORT` measures the CPU
+work behind the desktop 3D view on a saved, populated board, and emits a
+`pcbcraft-performance-3d/1` report with raw samples and nearest-rank quantiles.
+It runs the view's own substrate, scene, component, cache and ray-trace code on the
+decoded project, without a window or GPU device. The run accepts 1–200 iterations.
+It refuses an artifact without placed component models embedded in the project,
+because it draws with an empty library catalog, as a project opened offline would.
+
+Generate the board once and keep its bytes. `populated-3d-v1` creates an eight-layer
+300 × 250 mm board with a 1.6 mm declared finished thickness, an outline slot,
+four plated 3 mm holes, 1,530 inner-layer tracks and 1,500 parts. The parts
+alternate between two packages bound to small STEP solids (a box and a cylinder),
+and are placed in pairs on alternate sides. The bodies are larger than the
+footprint pitch, so neighboring solids overlap. The recipe embeds both models and
+removes the library before saving. `populated-3d-small-v1` builds the same board
+with 16 parts for tests.
+
+```sh
+cargo build --locked --release -p pcbcraft-app --features performance-harness --example board_perf
+target/release/examples/board_perf generate populated-3d-v1 "$(git rev-parse HEAD)" populated-3d-v1.json
+target/release/examples/board_perf render3d populated-3d-v1.json native-env.json 20 render3d-populated.json
+```
+
+Each iteration times these boundaries in order:
+
+| Metric | Boundary |
+| --- | --- |
+| `render3d.substrate` | The display substrate, with holes and slots, at the desktop chord tolerance |
+| `render3d.first_frame.cold_tessellation` | A new preview cache with an empty tessellation directory: substrate, board passes, STEP import of every model, placement and the packed scene |
+| `render3d.first_frame.cached_tessellation` | The same on a new preview cache whose directory an earlier build filled, as when a project is reopened |
+| `render3d.scene.cached` | A rebuild on the warm preview cache after a color change; board passes and bodies are reused |
+| `render3d.bodies.reuse` | Component bodies rebuilt from the previous build's model triangles, as after a move and undo |
+| `render3d.trace_scene` | The ray tracer's product scene, with the bodies of the first frame |
+| `render3d.snapshot.iso` | A headless isometric snapshot at the default 800 × 600 size; snapshots draw the bare board |
+| `render3d.measure.drills` | Exact drill centers for indexed measurements |
+| `render3d.section.z_mid` | A section at mid-thickness through the substrate and each placed body |
+
+Outside the timers, the harness checks that the cold, cached and rebuilt scenes pack
+identical vertex bytes. It also checks that every build and the reused bodies have
+the same component triangle counts above and below the board, that the ray-traced
+scene contains components, that the snapshot has board pixels and that the section
+cuts the substrate. `geometry.observed` records the packed scene size, component
+triangles by side, placements skipped at the viewer's triangle cap, ray-traced and
+substrate triangle counts, drills, section segments and cut bodies, and the number
+of stored tessellations.
+
+Tessellated models go to a temporary directory, never the user's cache, but opening a
+preview cache still prunes the user's `step-meshes` directory as the desktop does.
+
+The report does not measure GPU upload, compositor presentation, orbit frame rate,
+intermediate progressive frames, ray-trace convergence or process memory. A
+first-frame or orbit target on a reference GPU therefore needs a separate rendered
+run; these CPU samples bound only the work before upload. No `render3d` samples are
+recorded here yet; record them from a release run with the environment metadata
+described in [Record native evidence](#record-native-evidence).

@@ -21,6 +21,9 @@ use std::{
 };
 use uuid::Uuid;
 
+#[cfg(feature = "performance-harness")]
+pub(crate) mod bench;
+
 /// A job may publish only to the original view, board and immutable project revision.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Request {

@@ -16,6 +16,8 @@ pub mod pointer;
 pub mod project;
 #[cfg(not(target_arch = "wasm32"))]
 mod remote;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod render3d;
 pub mod rendered;
 mod replay;
 mod report;
