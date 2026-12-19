@@ -15,7 +15,11 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
 /// Use only this pane's selection, never the hovered pad or cross-probe highlights.
+/// Selected reference text counts as another selection, so it hides the action in both forms.
 pub(super) fn selection(state: &BoardState, board: BoardTarget, inspection: &[Source]) -> Option<Value> {
+    if state.reference.selected.is_some() {
+        return None;
+    }
     if inspection.is_empty() {
         return Some(json!({"board":board.board,"footprint":crate::board_clipboard::single_footprint(state)?}));
     }

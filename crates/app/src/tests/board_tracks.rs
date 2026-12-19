@@ -5977,6 +5977,21 @@ fn fanout_canvas_reviews_pads_and_footprint_before_one_undoable_edit() {
     h.run();
     let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
     let revision = h.state().session.revision();
+    // Selected reference text beside pads or the footprint hides the action; pads alone keep it.
+    {
+        let view = &mut h.state_mut().views.active;
+        view.inspection = vec![Source::Pad(PadTarget { board, pad: Pad::parse(&id, "1").unwrap().on_board(board.board) })];
+        view.board.reference.selected = Some(id.clone());
+        assert!(crate::board_fanout::selection(&view.board, board, &view.inspection).is_none());
+        view.inspection.clear();
+        view.board.selection.insert(id.clone());
+        assert!(crate::board_fanout::selection(&view.board, board, &view.inspection).is_none());
+        view.board.reference.selected = None;
+        view.board.selection.clear();
+        view.inspection = vec![Source::Pad(PadTarget { board, pad: Pad::parse(&id, "1").unwrap().on_board(board.board) })];
+        assert!(crate::board_fanout::selection(&view.board, board, &view.inspection).is_some());
+        view.inspection.clear();
+    }
     for button in ["Cancel", "Apply"] {
         let view = &mut h.state_mut().views.active;
         let mut params = json!({"board":board.board,"expected_revision":revision,"dry_run":true});
