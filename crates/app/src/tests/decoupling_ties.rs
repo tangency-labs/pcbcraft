@@ -141,3 +141,82 @@ fn other_parts_open_nothing() {
     h.state_mut().begin_decoupling();
     assert!(matches!(h.state().dialog, Dialog::None));
 }
+
+/// The two resistors joined pin 1 to pin 1 and pin 2 to pin 2, the first tied to both pins of the
+/// second with a 1 mm limit so that it counts as a capacitor, and only `select` selected.
+/// Returns the harness with the parts' IDs and references.
+fn properties_for<'a>(select: usize) -> (Harness<'a, PcbApp>, Vec<String>, Vec<String>) {
+    let mut h = super::board_tracks::routable_two_nets();
+    h.state_mut().preferences.units = Unit::Mm;
+    let project = h.state().session.project().unwrap();
+    let parts: Vec<_> = project.symbols().iter().map(|symbol| symbol.component_id()).collect();
+    let references: Vec<_> = parts.iter().map(|id| project.components().find(|part| part.id() == *id).unwrap().reference().to_owned()).collect();
+    let revision = h.state().session.revision();
+    let tie = json!([{"capacitor":parts[0],"part":parts[1],"pins":["1","2"],"max_distance_nm":1_000_000}]);
+    h.state_mut().run(EDIT, &json!({"ties":tie,"expected_revision":revision}));
+    assert_eq!(h.state().message, None);
+    let project = h.state().session.project().unwrap();
+    let board = project.board_view(project.board_target().unwrap()).unwrap();
+    let ids = project.boards().next().unwrap().footprints().map(|footprint| footprint.id.clone()).collect();
+    let footprint = board.footprints_for_ids(&ids).find(|footprint| footprint.component == parts[select]).unwrap().id;
+    h.state_mut().views.active.board.selection = [footprint].into();
+    h.run();
+    (h, parts, references)
+}
+
+/// A selected capacitor shows what it decouples and the measured distance under Placement
+/// constraints in Properties, with the pin picker, the limit and Clear tie.
+#[test]
+fn properties_show_the_tie_of_a_selected_capacitor() {
+    let (h, _, references) = properties_for(0);
+    h.get_by_label("Placement constraints");
+    // The readout, and the picker showing the stored two-pin tie.
+    assert!(h.query_all_by_label(&format!("{} pins 1, 2", references[1])).next().is_some());
+    h.get_by_label_contains("over 1");
+    h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Pin");
+    h.get_by_label("Max distance (mm)");
+    assert!(!h.get_by_label("Clear tie").accesskit_node().is_disabled());
+}
+
+/// A pin chosen in Properties replaces the tie in one undo step and keeps its limit; a new limit
+/// and Clear tie are one step each too.
+#[test]
+fn properties_edit_the_tie_one_step_at_a_time() {
+    let (mut h, parts, references) = properties_for(0);
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let revision = h.state().session.revision();
+    h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Pin").click();
+    h.run();
+    h.get_by_label_contains(&format!("{} pin 1", references[1])).click();
+    h.run();
+    assert_eq!((h.state().message.clone(), h.state().session.revision()), (None, revision + 1));
+    let tie = h.state().session.project().unwrap().decoupling().ties[0].clone();
+    assert_eq!((format!("component-{}", tie.part), tie.pins, tie.max_distance_nm), (parts[1].clone(), vec!["1".into()], Some(1_000_000)));
+    h.state_mut().run("edit.undo", &json!({}));
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+    h.run();
+
+    let revision = h.state().session.revision();
+    enter(&mut h, "Max distance (mm)", "20");
+    h.key_press(Key::Enter);
+    h.run();
+    assert_eq!((h.state().message.clone(), h.state().session.revision()), (None, revision + 1));
+    let tie = h.state().session.project().unwrap().decoupling().ties[0].clone();
+    assert_eq!((tie.pins, tie.max_distance_nm), (vec!["1".into(), "2".into()], Some(20_000_000)));
+    assert!(h.query_by_label_contains("over ").is_none(), "the new limit allows this distance");
+
+    let revision = h.state().session.revision();
+    click(&mut h, "Clear tie");
+    assert_eq!(h.state().session.revision(), revision + 1);
+    assert!(h.state().session.project().unwrap().decoupling().is_empty());
+}
+
+/// With the part selected, Properties lists the capacitors tied to its pins and their distances.
+#[test]
+fn properties_list_the_capacitors_of_a_part() {
+    let (h, _, _) = properties_for(1);
+    h.get_by_label("Placement constraints");
+    h.get_by_label("Decoupled by");
+    h.get_by_label_contains("pins 1, 2 · ");
+    assert!(h.query_by_label("Clear tie").is_none(), "the part has no tie of its own to clear");
+}

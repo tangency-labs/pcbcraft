@@ -37,6 +37,20 @@ The list shows how far each capacitor is now. **OK** stores the ties in one undo
 While a tied capacitor or its part is selected or moved, a dashed line joins it to the nearest of
 its pins and shows the distance. The line is red when the capacitor is too far away.
 
+### In Properties
+
+Select one capacitor and look under **Placement constraints** in Properties. **Decouples** names the
+part and pin it serves, or **Not set**, and **Distance** shows how far it is once both parts are
+placed. **Pin** lists the pins of the parts it shares a net with, other than ground pins; choosing
+one ties the capacitor to that pin and keeps its own limit. **Max distance** sets the tie's own
+limit; blank uses the project default. **Clear tie** removes the tie. Each change is one undo step,
+through the same `decoupling.edit` command as the form above. A tie with several pins shows as it
+is stored until you choose one pin. Use **Layout › Modify › Decoupling…** for several capacitors
+at once, for several pins, or for the default distance.
+
+Select the part instead, and **Placement constraints** lists the capacitors tied to its pins with
+their distances.
+
 ## How the distance is measured
 
 From pad edge to pad edge, in a straight line, between a pad of the capacitor and a pad of the pin

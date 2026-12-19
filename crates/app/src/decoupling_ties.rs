@@ -14,13 +14,16 @@ use pcbcraft_engine::{
 };
 use serde_json::{Value, json};
 
+mod constraints;
+pub(super) use constraints::placement_constraints;
+
 /// Shown in place of the distances once the project changed under the form.
 const STALE: &str = "The project changed. Cancel and open Decoupling again.";
 /// The part choice that takes the ties away.
 const NONE: &str = "none";
 
-/// One selected capacitor.
-#[derive(Debug)]
+/// One capacitor with the parts it could serve, as the form and board Properties edit it.
+#[derive(Clone, Debug)]
 struct Capacitor {
     /// `component-N`.
     id: String,
@@ -34,6 +37,24 @@ struct Capacitor {
 }
 
 impl Capacitor {
+    /// Read capacitor `id` (`component-N`) with the parts it could serve (`choices`, from
+    /// [`decoupling::choices`]) and its stored tie. A stored part that no longer shares a net is
+    /// still offered, with only the stored pins it still has; the others are listed as unavailable.
+    fn read(project: &pcbcraft_engine::Project, id: String, reference: String, mut choices: Vec<Choice>) -> Self {
+        let stored = project.decoupling().ties.iter().find(|tie| format!("component-{}", tie.capacitor) == id);
+        let limit_nm = stored.and_then(|tie| tie.max_distance_nm);
+        let tie = stored.map(|tie| (format!("component-{}", tie.part), tie.pins.clone()));
+        if let Some((part, pins)) = &tie
+            && !choices.iter().any(|choice| choice.part == *part)
+            && let Some(component) = project.components().find(|component| component.id() == *part)
+        {
+            let pin = |number: &String| decoupling::PinChoice { number: number.clone(), name: None, supply: true, ground: false };
+            let kept = pins.iter().filter(|number| component.definition.pin_index(number).is_some()).map(pin).collect();
+            choices.push(Choice { part: part.clone(), reference: component.reference().to_owned(), pins: kept });
+        }
+        Self { id, reference, choices, tie, limit_nm }
+    }
+
     /// The pins that a tie to `part` starts with: the stored ones for the same part, else the
     /// suggested ones. `None` when the capacitor shares no supply net with the part.
     fn pins(&self, part: &str) -> Option<Vec<String>> {
@@ -204,11 +225,19 @@ fn describe(capacitor: &Capacitor, rows: &[Value], unit: Unit) -> (String, Strin
     };
     let pins: Vec<&str> = row["pins"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
     let target = format!("{} {}", row["part_reference"].as_str().unwrap_or("Deleted part"), pins.join(", "));
-    let (state, over) = match (row["state"].as_str(), row["distance_nm"].as_i64()) {
+    let (state, over) = state_text(row["state"].as_str(), row["distance_nm"].as_i64(), row["max_distance_nm"].as_i64(), unit);
+    (capacitor.reference.clone(), format!("{target} · {state}"), over)
+}
+
+/// The words for a tie's state as [`decoupling::State`] names it (`measured`, `no_shared_net`,
+/// ...), with the measured distance and the limit that applies, and whether it is a problem:
+/// over the limit, not on the same net, unmeasurable or with its part deleted. Any other state,
+/// or a measured one without a distance, reads "not placed".
+fn state_text(state: Option<&str>, distance_nm: Option<i64>, limit_nm: Option<i64>, unit: Unit) -> (String, bool) {
+    match (state, distance_nm) {
         (Some("measured"), Some(distance)) => {
-            let limit = row["max_distance_nm"].as_i64();
             let shown = units::label(distance, unit);
-            match limit.filter(|limit| distance > *limit) {
+            match limit_nm.filter(|limit| distance > *limit) {
                 Some(limit) => (format!("{shown}, over {}", units::label(limit, unit)), true),
                 None => (shown, false),
             }
@@ -217,8 +246,33 @@ fn describe(capacitor: &Capacitor, rows: &[Value], unit: Unit) -> (String, Strin
         (Some("unmeasured"), _) => ("cannot be measured".into(), true),
         (Some("part_missing"), _) => ("part deleted".into(), true),
         _ => ("not placed".into(), false),
+    }
+}
+
+/// [`state_text`] for a tie measured on the board.
+fn row_state_text(row: &Row, unit: Unit) -> (String, bool) {
+    let (state, distance) = match &row.state {
+        State::Measured { distance_nm, .. } => ("measured", Some(*distance_nm)),
+        State::NoSharedNet => ("no_shared_net", None),
+        State::Unmeasured => ("unmeasured", None),
+        State::PartMissing => ("part_missing", None),
+        State::NotPlaced => ("not_placed", None),
     };
-    (capacitor.reference.clone(), format!("{target} · {state}"), over)
+    state_text(Some(state), distance, row.max_distance_nm, unit)
+}
+
+/// A pin as the pickers list it: its number, then its name when it has one.
+fn pin_label(pin: &decoupling::PinChoice) -> String {
+    pin.name.as_ref().map_or_else(|| pin.number.clone(), |name| format!("{} {name}", pin.number))
+}
+
+/// The pins of `choice` to offer, as (number, label), when `chosen` are chosen already. Ground
+/// pins are left out unless chosen, so a chosen one can be taken away; a chosen pin the part no
+/// longer offers, such as one gone from a new symbol, is listed last as unavailable.
+fn pin_options(choice: &Choice, chosen: &[String]) -> Vec<(String, String)> {
+    let offered = choice.pins.iter().filter(|pin| !pin.ground || chosen.contains(&pin.number)).map(|pin| (pin.number.clone(), pin_label(pin)));
+    let gone = chosen.iter().filter(|number| !choice.pins.iter().any(|pin| pin.number == **number));
+    offered.chain(gone.map(|number| (number.clone(), format!("{number} (unavailable)")))).collect()
 }
 
 impl PcbApp {
@@ -255,22 +309,7 @@ impl PcbApp {
         let capacitors: Vec<_> = selected
             .into_iter()
             .zip(decoupling::choices(project, &ids))
-            .map(|((id, reference), mut choices)| {
-                let stored = ties.ties.iter().find(|tie| format!("component-{}", tie.capacitor) == id);
-                let limit_nm = stored.and_then(|tie| tie.max_distance_nm);
-                let tie = stored.map(|tie| (format!("component-{}", tie.part), tie.pins.clone()));
-                if let Some((part, pins)) = &tie
-                    && !choices.iter().any(|choice| choice.part == *part)
-                {
-                    // Only the pins the part still has: the form lists the others as unavailable.
-                    if let Some(component) = project.components().find(|component| component.id() == *part) {
-                        let pin = |number: &String| decoupling::PinChoice { number: number.clone(), name: None, supply: true, ground: false };
-                        let kept = pins.iter().filter(|number| component.definition.pin_index(number).is_some()).map(pin).collect();
-                        choices.push(Choice { part: part.clone(), reference: component.reference().to_owned(), pins: kept });
-                    }
-                }
-                Capacitor { id, reference, choices, tie, limit_nm }
-            })
+            .map(|((id, reference), choices)| Capacitor::read(project, id, reference, choices))
             .collect();
         let offered = |part: &&String| capacitors.iter().any(|capacitor| capacitor.choices.iter().any(|choice| choice.part == **part));
         let tied = capacitors.first().and_then(|first| first.tie.as_ref()).map(|(part, _)| part);
@@ -408,13 +447,7 @@ fn fields(ui: &mut Ui, edit: &mut Edit, scope: &str) {
     if let [only] = edit.capacitors.as_slice()
         && let Some(choice) = only.choices.iter().find(|choice| choice.part == edit.part)
     {
-        let label = |pin: &decoupling::PinChoice| pin.name.as_ref().map_or_else(|| pin.number.clone(), |name| format!("{} {name}", pin.number));
-        let chosen = |number: &String| edit.pins.contains(number);
-        // Ground pins are not offered, but one that is chosen already stays so it can be removed.
-        let offered = choice.pins.iter().filter(|pin| !pin.ground || chosen(&pin.number)).map(|pin| (pin.number.clone(), label(pin)));
-        // So does a chosen pin that the part no longer offers, such as one gone from a new symbol.
-        let gone = edit.pins.iter().filter(|number| !choice.pins.iter().any(|pin| pin.number == **number));
-        let owned: Vec<(String, String)> = offered.chain(gone.map(|number| (number.clone(), format!("{number} (unavailable)")))).collect();
+        let owned = pin_options(choice, &edit.pins);
         let options: Vec<(&str, String)> = owned.iter().map(|(number, text)| (number.as_str(), text.clone())).collect();
         properties::named_multi_choice(ui, "Pins", (scope, "pins"), &mut edit.pins, &options, &format!("{scope}:pins"));
     }
