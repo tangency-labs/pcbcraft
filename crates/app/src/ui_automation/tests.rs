@@ -3440,7 +3440,7 @@ fn named_via_protection_choice_sets_and_restores_the_board_default() {
 #[test]
 fn named_test_point_choices_edit_the_selected_via_and_pad() {
     use pcbcraft_engine::{
-        ADD_VIA, INITIALIZE_BOARD_SETUP,
+        ADD_VIA,
         board::{
             Pad,
             correspondence::{PadTarget, Source},
@@ -3448,13 +3448,14 @@ fn named_test_point_choices_edit_the_selected_via_and_pad() {
         },
     };
     for (width, theme) in [(1600., crate::ThemeChoice::Dark), (760., crate::ThemeChoice::Light)] {
-        let mut h = ready_board();
-        h.set_size(egui::vec2(width, 1000.));
+        let mut h = crate::tests::fill_harness();
+        h.set_size(egui::vec2(width, 1050.));
         h.state_mut().preferences.theme = theme;
+        h.state_mut().browser.open = false;
+        let ctx = h.ctx.clone();
+        h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+        h.state_mut().automation.observing = true;
         let session = &mut h.state_mut().session;
-        session
-            .apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":session.revision()}))
-            .unwrap();
         session.apply(ADD_VIA, &json!({"at":{"x_nm":2_540_000,"y_nm":20_000_000},"expected_revision":session.revision()})).unwrap();
         let board = session.project().unwrap().boards().next().unwrap();
         let (target, via) = (board.target, board.vias()[0].id);
