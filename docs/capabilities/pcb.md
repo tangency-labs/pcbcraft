@@ -109,6 +109,25 @@
   or footprints that [share chosen properties](../pcb/select-matching.md) with one object.
 - Modify › Merge Tracks and `pcb.merge_tracks` merge collinear and stacked duplicate segments with
   free shared ends in one undo step.
+- Reviewable routing proposals (engine API `board::routing_proposal::RoutingProposal`) project added tracks
+  and through vias onto the shared disposable clearance overlay, compare candidate DRC findings
+  against the captured snapshot without editing, and commit all added copper in a single undo
+  step. Each proposal can add up to 8,192 tracks and through vias combined, subject to the
+  remaining board limits. Overlay preview returns an error instead of a partial report if it
+  would retain more than 65,536 obstacle decisions across all probes, including clean contacts.
+  Existing circular arcs stay in place and participate in clearance and
+  connectivity checks. The overlay report follows declared and contacted nets through both new and existing
+  routes and checks class spacing even for the first assigned via on an unplaced net. A via
+  inside an authored zone on any layer needs an explicit net unless the completed route already
+  gives it one. A source hint alone cannot supply that connection. Recapture after removing or refilling pours
+  before previewing a candidate. Apply checks the final copper against source net intent (not
+  display labels). It rejects new net connections to unassigned pads and bridges between separate
+  unassigned pad islands, including through existing stubs. It requires current authority, matching
+  board limits, free via centers and an unambiguous closed outline with resolved footprint cutouts.
+  Shorts, new violations and incomplete DRC comparisons prevent publication, even when the same
+  outline ambiguity appears before and after the proposed edit.
+  Diagnostic rule overrides can be previewed but cannot change the limits used for apply.
+  Removing pours after apply keeps them off through undo and redo until an explicit refill.
 - Modify › Straighten Tracks… and `pcb.straighten_tracks` remove detours and needless corners from
   selected tracks, or from a whole net through the command, between the points a route must keep.
   The change of each net is shown first. See [Straighten tracks](../pcb/straighten-tracks.md).

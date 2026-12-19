@@ -498,7 +498,7 @@ impl<'a> BoardView<'a> {
         for tie in &self.project().decoupling.ties {
             let (Some(row), Some(Placed { view: footprint, .. })) = (self.measure(tie, &placed), placed.get(&tie.capacitor)) else { continue };
             let name = &row.capacitor_reference;
-            let mut push = |kind, message, at, items| found.push(Violation { kind, message, at, items, nets: Vec::new() });
+            let mut push = |kind, message, at, items| found.push(Violation { kind, message, at, items, clearance: None, nets: Vec::new() });
             let own = || vec![footprint.id.clone()];
             // A part that is not placed yet gives no finding, also for its missing pins.
             if !row.missing_pins.is_empty() && !matches!(row.state, State::NotPlaced) {
