@@ -297,6 +297,7 @@ fn step_results_and_total_reply_are_bounded() {
 
 #[test]
 fn batch_commit_is_journaled_as_execute_batch_and_auto_fills_revision() {
+    #[derive(Debug)]
     struct Recorder(Arc<Mutex<Vec<CommittedEdit>>>);
     impl EditObserver for Recorder {
         fn opened(&self, _: Arc<Project>) {}

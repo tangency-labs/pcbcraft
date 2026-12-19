@@ -229,11 +229,14 @@ impl SessionHost {
 
     fn commit(&mut self) -> Result<()> {
         let transaction = self.transaction.take().ok_or_else(|| refused("no active transaction"))?;
-        let mut live = self.session()?;
-        if self.is_cancelled() {
-            return Err(HostError::Cancelled);
-        }
-        self.committed = transaction.adopt(&mut live, self.origin, &self.origin_params)?;
+        let committed = {
+            let mut live = self.session()?;
+            if self.is_cancelled() {
+                return Err(HostError::Cancelled);
+            }
+            transaction.adopt(&mut live, self.origin, &self.origin_params)?
+        };
+        self.committed = committed;
         Ok(())
     }
 }
