@@ -433,10 +433,51 @@ fn offline_restore_keeps_a_dependent_pair_blocked_by_a_disputing_library_until_r
 #[test]
 fn offline_restore_isolates_a_peer_conflict_from_a_dependent_pair() {
     let mut session = Session::default();
-    let folder = resistor_documents();
-    session.install_library_source("folder", Arc::new(NativeSource::load(&folder).unwrap())).unwrap();
+    let mut deferred = dependent_pair(&mut session);
+    for (id, source) in &deferred {
+        assert!(session.install_library_source(id, source.clone()).is_err());
+    }
     let reference = json!({"library":"parts-demo","definition":"resistor","definition_revision":1});
     let before = session.execute("library.resolve_part", &reference).unwrap();
+    let errors = session.restore_git_sources(&mut deferred);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors["middle"].contains("Conflicting type definitions"));
+    // The library that breaks the folder part stays cached and is retried on the next change.
+    assert_eq!(deferred.keys().collect::<Vec<_>>(), ["middle"]);
+    assert_eq!(session.execute("library.resolve_part", &reference).unwrap(), before);
+    for id in ["resistor", "additional"] {
+        session.execute("library.resolve_part", &json!({"library":"pair-demo","definition":id,"definition_revision":1})).unwrap();
+    }
+}
+
+/// I5 Joint load: a cached library that only fails to validate, and disputes nothing, is taken out
+/// of the batch, and the pair that needs each other still restores together in the same call.
+#[test]
+fn offline_restore_loads_a_dependent_pair_beside_a_broken_library() {
+    let mut session = Session::default();
+    let mut deferred = dependent_pair(&mut session);
+    deferred.remove("middle");
+    let orphan = snapshot(vec![example_part("broken", "missing")]);
+    assert!(deferred.values().all(|source| !orphan.git_rivals()(source) && !source.git_rivals()(&orphan)));
+    deferred.insert("orphan".into(), orphan);
+    let reference = json!({"library":"parts-demo","definition":"resistor","definition_revision":1});
+    let before = session.execute("library.resolve_part", &reference).unwrap();
+    let (errors, passes) = restore_checked(&mut session, &mut deferred);
+    assert_eq!(errors.keys().collect::<Vec<_>>(), ["orphan"], "{errors:?}");
+    assert!(errors["orphan"].contains("Unavailable Footprint"), "{errors:?}");
+    assert_eq!(deferred.keys().collect::<Vec<_>>(), ["orphan"]);
+    assert_eq!(passes, 2);
+    assert_eq!(session.execute("library.resolve_part", &reference).unwrap(), before);
+    for id in ["resistor", "additional"] {
+        session.execute("library.resolve_part", &json!({"library":"pair-demo","definition":id,"definition_revision":1})).unwrap();
+    }
+}
+
+/// Install the folder library in `session` and return three cached Git libraries: `left` and
+/// `right` need each other, and `middle` would break the folder part with a field conflict.
+fn dependent_pair(session: &mut Session) -> BTreeMap<String, Arc<NativeSource>> {
+    let folder = resistor_documents();
+    session.install_library_source("folder", Arc::new(NativeSource::load(&folder).unwrap())).unwrap();
     let mut category: Value = serde_json::from_str(&folder["categories/resistor.json"]).unwrap();
     category["id"] = json!("incompatible-field");
     category["fields"]["pcbcraft:resistance"]["value_type"] = json!({"type":"quantity","quantity":"voltage","unit":"V"});
@@ -457,19 +498,7 @@ fn offline_restore_isolates_a_peer_conflict_from_a_dependent_pair() {
     let mut part: Value = serde_json::from_str(&left["parts/resistor.json"]).unwrap();
     part["id"] = json!("additional");
     right.insert("parts/additional.json".into(), part.to_string());
-    let mut deferred: BTreeMap<String, _> = BTreeMap::from([("left".into(), git(left)), ("middle".into(), conflict), ("right".into(), git(right))]);
-    for (id, source) in &deferred {
-        assert!(session.install_library_source(id, source.clone()).is_err());
-    }
-    let errors = session.restore_git_sources(&mut deferred);
-    assert_eq!(errors.len(), 1, "{errors:?}");
-    assert!(errors["middle"].contains("Conflicting type definitions"));
-    // The library that breaks the folder part stays cached and is retried on the next change.
-    assert_eq!(deferred.keys().collect::<Vec<_>>(), ["middle"]);
-    assert_eq!(session.execute("library.resolve_part", &reference).unwrap(), before);
-    for id in ["resistor", "additional"] {
-        session.execute("library.resolve_part", &json!({"library":"pair-demo","definition":id,"definition_revision":1})).unwrap();
-    }
+    BTreeMap::from([("left".into(), git(left)), ("middle".into(), conflict), ("right".into(), git(right))])
 }
 
 /// Run one offline restore and check I1 Publication and I6 No side effects on it. Every library
@@ -646,6 +675,82 @@ fn offline_restore_leaves_the_project_pins_and_caches_unchanged() {
     let (errors, _) = restore_checked(&mut session, &mut deferred);
     assert_eq!(errors.len(), 2, "{errors:?}");
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), saved);
+}
+
+/// I3 No arbitration under the catalog budget: `a` and `b` each fit and validate alone and dispute
+/// each other, but the two do not fit together. Refusing `b` for its size in the batch does not
+/// choose `a`: both stay out with a conflict status, and the generation is unchanged.
+#[test]
+fn offline_restore_does_not_choose_a_rival_that_the_budget_admits_first() {
+    let mut rival = resistor_documents();
+    let mut part: Value = serde_json::from_str(&rival["parts/resistor.json"]).unwrap();
+    part["name"] = json!("Conflicting resistor");
+    rival.insert("parts/resistor.json".into(), part.to_string());
+    let (a, b) = (git(resistor_documents()), git(rival));
+    assert!(a.git_rivals()(&b));
+    let mut session = Session::default();
+    let live: usize = session.libraries().sources.values().map(|source| source.bytes()).sum();
+    let (small, large) = (a.bytes().min(b.bytes()), a.bytes().max(b.bytes()));
+    Arc::make_mut(&mut session.libraries).budget = Some(live + large + small - 1);
+    assert!(session.libraries().check_budget("probe", large).is_ok());
+    assert!(session.libraries().check_budget("probe", small + large).is_err());
+    let mut deferred = BTreeMap::from([("a".into(), a), ("b".into(), b)]);
+    let generation = session.libraries().generation();
+    let (errors, passes) = restore_checked(&mut session, &mut deferred);
+    assert_eq!(passes, 1);
+    assert_eq!(deferred.len(), 2);
+    assert!(errors["a"].starts_with("Conflicting Part parts-demo/resistor r1 in cached library b"), "{errors:?}");
+    assert!(errors["b"].starts_with("Conflicting Part parts-demo/resistor r1 in cached library a"), "{errors:?}");
+    assert_eq!(session.libraries().generation(), generation);
+}
+
+/// Rule step 4: a cached library that conflicts with a record of a live library, which no resolving
+/// consumer uses, stays out with a status that names the record and the live library holding it.
+/// The forms cover a different content, a conflicting revision history and a different lifecycle
+/// assertion.
+#[test]
+fn offline_restore_names_the_live_record_and_library_a_cached_library_conflicts_with() {
+    let symbol = || example("symbols/resistor.json", |_| {});
+    let assertion = |reason: &str| {
+        let assertion = lifecycle::Assertion {
+            format: lifecycle::FORMAT.into(),
+            address: Reference { library: "parts-demo".into(), id: "drawing-assessment".into(), revision: 1 },
+            target: Key { library: "parts-demo".into(), kind: Kind::Symbol, id: "resistor".into(), revision: 1 },
+            scheme: lifecycle::Policy::standard().scheme,
+            state: "draft".into(),
+            reason: reason.into(),
+            provenance: lifecycle::Provenance { publisher: "Parts demo".into() },
+        };
+        ("lifecycle-assertions/drawing-assessment.r1.json".to_string(), assertion.encode().unwrap())
+    };
+    let with_history = |source: Arc<NativeSource>| {
+        let mut source = (*source).clone();
+        source.extend_git_history(GitHistory::default()).unwrap();
+        Arc::new(source)
+    };
+    let cases = [
+        (snapshot(vec![symbol()]), snapshot(vec![rival("symbols/resistor.json")]), "Conflicting Git revision Symbol parts-demo/resistor r1"),
+        (
+            with_history(snapshot(vec![symbol()])),
+            with_history(snapshot(vec![rival("symbols/resistor.json")])),
+            "Conflicting Git revision history across sources: Symbol parts-demo/resistor r1",
+        ),
+        (
+            snapshot(vec![symbol(), assertion("Pending review")]),
+            snapshot(vec![symbol(), assertion("Different review")]),
+            "Conflicting Git lifecycle assertion parts-demo/drawing-assessment r1",
+        ),
+    ];
+    for (live, cached, conflict) in cases {
+        let mut session = Session::default();
+        session.install_library_source("live", live).unwrap();
+        let mut deferred = BTreeMap::from([("cached".into(), cached)]);
+        let generation = session.libraries().generation();
+        let (errors, _) = restore_checked(&mut session, &mut deferred);
+        assert!(errors["cached"].contains(&format!("{conflict} in library source live")), "{errors:?}");
+        assert_eq!(deferred.len(), 1);
+        assert_eq!(session.libraries().generation(), generation);
+    }
 }
 
 #[test]
