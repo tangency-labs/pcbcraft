@@ -28,6 +28,7 @@ mod board_dimension;
 mod board_dimensions;
 mod board_drawing;
 mod board_drc;
+mod board_dxf;
 mod board_fills;
 mod board_measure;
 mod board_move;
@@ -114,6 +115,7 @@ mod net_labels;
 mod no_connect;
 #[cfg(not(target_arch = "wasm32"))]
 mod offscreen;
+mod output_fields;
 mod output_setup;
 mod pad_properties;
 mod page_references;
@@ -467,6 +469,8 @@ enum Dialog {
     /// Disposable layer/stackup edits retain their originating board and revision.
     BoardSetup(Box<board_setup::Edit>),
     OutputSetup(Box<output_setup::Draft>),
+    /// The layers and units of a DXF export; nothing is stored in the project.
+    Dxf(Box<board_dxf::Draft>),
     /// Sheets and print colours of a schematic PDF.
     SchematicPdf(Box<schematic_pdf_export::Edit>),
     BoardProperties(Box<board_properties::Edit>),
@@ -3947,6 +3951,7 @@ impl PcbApp {
             Dialog::ArrangeCircle(edit) => self.arrange_circle_dialog(ctx, edit),
             Dialog::BoardSetup(edit) => self.board_setup_dialog(ctx, edit),
             Dialog::OutputSetup(draft) => self.output_setup_dialog(ctx, draft),
+            Dialog::Dxf(draft) => self.dxf_dialog(ctx, draft),
             Dialog::SchematicPdf(edit) => self.schematic_pdf_dialog(ctx, edit),
             Dialog::BoardProperties(edit) => self.board_properties_dialog(ctx, edit),
             Dialog::BoardRules(edit) => self.board_rules_dialog(ctx, edit),
