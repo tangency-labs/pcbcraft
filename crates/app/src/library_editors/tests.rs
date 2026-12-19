@@ -4050,7 +4050,7 @@ fn fork_and_apply_local_symbol_returns_to_schematic_and_preserves_siblings() {
         first.definition.provenance.as_ref().and_then(|p| p.origin.as_ref()),
         Some(&pcbcraft_engine::library::parts::Reference { library: "basic-components".into(), id: "resistor".into(), revision: 3 })
     );
-    assert_eq!(first.definition.pins.iter().find(|pin| pin.number == "1").unwrap().name.as_deref(), Some("IN"));
+    assert_eq!(first.definition.pins().iter().find(|pin| pin.number == "1").unwrap().name.as_deref(), Some("IN"));
     assert_eq!(second.definition.library, "basic-components");
     assert_eq!(second.definition.id, "resistor");
     assert_eq!(second.definition.revision(), 3);
