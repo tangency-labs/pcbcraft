@@ -90,6 +90,10 @@ fn guide(request: &Request, samples: &[Point]) -> Option<Vec<Point>> {
 /// Reject a malformed trace request before any guide or search work.
 fn validate(query: &ClearanceQuery, request: &Request, samples: &[Point], budget: usize) -> Result<(), CommandError> {
     super::validate(query, request, budget)?;
+    query.validate_layers(&[request.layer])?;
+    if let Some((_, origin_layer)) = request.origin {
+        query.validate_layers(&[origin_layer])?;
+    }
     if request.mode != Mode::Walkaround {
         return Err(CommandError::InvalidParams("A pointer trace is followed in walkaround mode only.".into()));
     }

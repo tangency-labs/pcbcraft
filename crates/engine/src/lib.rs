@@ -6535,7 +6535,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
             Param {
                 name: "trace",
                 required: false,
-                summary: "Trace mode: recorded pointer samples between from and to, followed in 45° legs with mitred corners within one track width, walking round copper they cross. Walkaround mode and the diagonal posture only; not with previous",
+                summary: "Trace mode: recorded pointer samples between from and to; builds a 45° mitred guide within one track width of the samples, while obstacle detours can leave that band before rejoining. Walkaround mode and the diagonal posture only; not with previous",
                 kind: ParamKind::PreviousRoute,
             },
             Param {

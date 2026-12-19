@@ -179,6 +179,24 @@ fn trace_requests_are_validated_before_planning() {
     assert!(refused(&request, &[p(i64::MAX, 0)]));
     assert!(refused(&Request { width_nm: 1, ..request.clone() }, &trace));
     assert!(s.plan_trace(&q, &request, &trace, 0, &|| false).is_err());
+    // Invalid copper layers must be rejected even with empty `fixed` and an unbuildable guide.
+    let direct_refused = |request: &Request, samples: &[Point]| {
+        matches!(crate::board::route::trace(&q, request, samples, DEFAULT_BUDGET, &|| false), Err(CommandError::InvalidParams(_)))
+    };
+    let foreign = Uuid::from_u128(0xdead_beef);
+    let outline = view(&s).layers().into_iter().find(|l| l.purpose == crate::board::setup::LayerPurpose::Outline).unwrap().id;
+    let reversal = super::request(&s, p(0, 0), p(1_000_000, 0));
+    let reversal_samples = [p(10_000_000, 0)];
+    for invalid_layer in [foreign, outline] {
+        let bad = Request { layer: invalid_layer, ..reversal.clone() };
+        assert!(refused(&bad, &reversal_samples));
+        assert!(direct_refused(&bad, &reversal_samples));
+        let bad_origin = Request { origin: Some((reversal.head, invalid_layer)), ..reversal.clone() };
+        assert!(refused(&bad_origin, &reversal_samples));
+        assert!(direct_refused(&bad_origin, &reversal_samples));
+    }
+    let unbuildable = s.plan_trace(&q, &reversal, &reversal_samples, DEFAULT_BUDGET, &|| false).unwrap();
+    assert_eq!((unbuildable.outcome, unbuildable.probes, unbuildable.points), (Outcome::Incomplete, 0, vec![reversal.head]));
     let too_long = vec![request.head; MAX_PATH_POINTS + 1];
     let mut command = |extra: Value| {
         let mut params = json!({"from":request.head,"to":request.target,"layer":layer,"trace":trace});
