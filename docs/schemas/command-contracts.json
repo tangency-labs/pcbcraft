@@ -15049,6 +15049,19 @@
         "type": "object"
       }
     },
+    "pcb.export_fabrication_drawing": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
     "pcb.export_ipc2581": {
       "params": {
         "additionalProperties": false,

@@ -55,6 +55,8 @@ pub(super) enum Kind {
     Drawing,
     /// One DXF drawing, or a ZIP of one drawing per layer.
     Dxf,
+    /// One fabrication drawing PDF from Output Setup.
+    FabricationDrawing,
     /// One board statistics file from the statistics window.
     Statistics,
     /// The schematic PDF from the File menu.
@@ -70,6 +72,7 @@ impl Kind {
             Self::Bom => "BOM file",
             Self::Drawing => "assembly drawing",
             Self::Dxf => "DXF",
+            Self::FabricationDrawing => "fabrication drawing",
             Self::Statistics => "board statistics",
             Self::Schematic => "schematic PDF",
         }
@@ -83,6 +86,7 @@ impl Kind {
             Self::Bom => "BOM export",
             Self::Drawing => "assembly drawing export",
             Self::Dxf => "DXF export",
+            Self::FabricationDrawing => "fabrication drawing export",
             Self::Statistics => "board statistics export",
             Self::Schematic => "schematic PDF export",
         }
@@ -384,6 +388,7 @@ fn native(kind: Kind, name: &str, bytes: &[u8], directory: Option<&Path>) -> Res
         Kind::Bom => ("Save BOM", "BOM file"),
         Kind::Drawing => ("Save assembly drawing", "PDF document"),
         Kind::Dxf => ("Save DXF", if extension == "dxf" { "DXF drawing" } else { "Zip archive" }),
+        Kind::FabricationDrawing => ("Save fabrication drawing", "PDF document"),
         Kind::Statistics => ("Save board statistics", "Report file"),
         Kind::Schematic => ("Save schematic PDF", "PDF document"),
     };
