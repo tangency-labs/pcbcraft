@@ -29,9 +29,10 @@ pub const MAX_BATCH_REPLY_BYTES: usize = 262_144;
 
 /// Outer envelope reserve (revision/committed/error wrapper) charged against [`MAX_BATCH_REPLY_BYTES`].
 const OUTER_OVERHEAD: usize = 2048;
-/// Per-step fixed JSON envelope reserve for a truncated or not-run step entry (excluding command string).
-const MIN_STEP_OVERHEAD: usize = 112;
-/// Maximum byte length kept for an error message when bounding error payloads.
+/// Per-step fixed JSON envelope reserve for a truncated, not-run, or minimal error step entry
+/// (excluding the JSON-encoded command string): `<= 45` B step wrapper + `<= 100` B minimal error + margin.
+const MIN_STEP_OVERHEAD: usize = 176;
+/// Maximum JSON-encoded byte length (including quotes and escapes) kept for bounded error messages.
 const MAX_ERROR_MESSAGE_BYTES: usize = 512;
 
 /// Timing for one executed step of an ordered batch.
@@ -80,6 +81,17 @@ pub struct BatchFailure {
     pub code: ErrorCode,
     pub message: String,
     pub details: Map<String, Value>,
+}
+
+impl BatchFailure {
+    /// Serialize the failure into the MCP error payload shape (`{code, message, details}`).
+    pub fn to_json(&self) -> Value {
+        json!({
+            "code": self.code.as_str(),
+            "message": self.message,
+            "details": self.details,
+        })
+    }
 }
 
 struct BatchStep {
@@ -197,7 +209,7 @@ fn run_parsed(
                 };
                 let _ = host.rollback_transaction();
                 record_report(timings, host.report());
-                let error_budget = available.saturating_sub(step.encoded_command_bytes.saturating_add(64));
+                let error_budget = available.saturating_sub(step.encoded_command_bytes.saturating_add(48));
                 let bounded_err = bound_step_error(code, &message, &details, error_budget);
                 step_entries.push(json!({"index": index, "command": step.command, "ok": false, "error": bounded_err}));
                 for (later_index, later) in request.steps.iter().enumerate().skip(index + 1) {
@@ -228,7 +240,8 @@ fn parse(params: &Value) -> Result<BatchRequest, BatchFailure> {
         return Err(invalid_params("batch arguments must be an object"));
     };
     if let Some(unknown) = obj.keys().find(|key| !matches!(key.as_str(), "expected_revision" | "steps")) {
-        return Err(invalid_params(format!("`{EXECUTE_BATCH}` has no argument `{unknown}`")));
+        let shown = truncate_json_str(unknown, MAX_COMMAND_NAME_BYTES);
+        return Err(invalid_params(format!("`{EXECUTE_BATCH}` has no argument `{shown}`")));
     }
     let Some(steps_val) = obj.get("steps") else {
         return Err(invalid_params(format!("`{EXECUTE_BATCH}` needs `steps`")));
@@ -257,7 +270,8 @@ fn parse(params: &Value) -> Result<BatchRequest, BatchFailure> {
             return Err(invalid_params(format!("step {index} must be an object")));
         };
         if let Some(unknown) = step_obj.keys().find(|key| !matches!(key.as_str(), "command" | "args")) {
-            return Err(invalid_params(format!("step {index} has unknown field `{unknown}`")));
+            let shown = truncate_json_str(unknown, MAX_COMMAND_NAME_BYTES);
+            return Err(invalid_params(format!("step {index} has unknown field `{shown}`")));
         }
         let Some(cmd) = step_obj.get("command").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
             return Err(invalid_params(format!("step {index} needs a non-empty string `command`")));
@@ -304,13 +318,29 @@ fn json_byte_len(value: &Value) -> usize {
     serde_json::to_vec(value).map_or(usize::MAX, |bytes| bytes.len())
 }
 
-fn truncate_str(text: &str, max_bytes: usize) -> String {
-    if text.len() <= max_bytes {
-        return text.to_owned();
+fn json_char_len(ch: char) -> usize {
+    match ch {
+        '"' | '\\' | '\x08' | '\x0c' | '\n' | '\r' | '\t' => 2,
+        c if (c as u32) < 0x20 => 6,
+        c => c.len_utf8(),
     }
-    let mut end = max_bytes;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
+}
+
+/// Truncate `text` on a char boundary so its JSON-encoded string (including quotes and escapes)
+/// fits in `max_json_bytes` bytes. Returns `""` when `max_json_bytes < 2`.
+fn truncate_json_str(text: &str, max_json_bytes: usize) -> String {
+    let Some(content_budget) = max_json_bytes.checked_sub(2) else {
+        return String::new();
+    };
+    let mut used = 0usize;
+    let mut end = 0usize;
+    for (idx, ch) in text.char_indices() {
+        let ch_len = json_char_len(ch);
+        if used.saturating_add(ch_len) > content_budget {
+            break;
+        }
+        used += ch_len;
+        end = idx + ch.len_utf8();
     }
     text[..end].to_owned()
 }
@@ -336,16 +366,18 @@ fn bound_step_error(code: ErrorCode, message: &str, details: &Value, max_bytes: 
         return candidate;
     }
     let details_bytes = json_byte_len(details);
-    let short_message = truncate_str(message, MAX_ERROR_MESSAGE_BYTES);
-    let trimmed = json!({
+    let minimal = json!({"code": code.as_str(), "message": "", "details": {"truncated": true, "bytes": details_bytes}});
+    let minimal_bytes = json_byte_len(&minimal);
+    if minimal_bytes >= cap {
+        return minimal;
+    }
+    let msg_json_budget = (cap - minimal_bytes).saturating_add(2).min(MAX_ERROR_MESSAGE_BYTES);
+    let short_message = truncate_json_str(message, msg_json_budget);
+    json!({
         "code": code.as_str(),
         "message": short_message,
         "details": {"truncated": true, "bytes": details_bytes},
-    });
-    if json_byte_len(&trimmed) <= cap {
-        return trimmed;
-    }
-    json!({"code": code.as_str(), "message": truncate_str(message, 64), "details": {"truncated": true, "bytes": details_bytes}})
+    })
 }
 
 fn not_run_entry(index: usize, cmd: &str) -> Value {
@@ -384,7 +416,7 @@ fn step_failed(index: usize, cmd: &str, code: ErrorCode, message: &str, step_det
         details.insert("current_revision".into(), json!(current));
     }
     details.insert("steps".into(), Value::Array(steps));
-    let summary = truncate_str(message, MAX_ERROR_MESSAGE_BYTES);
+    let summary = truncate_json_str(message, MAX_ERROR_MESSAGE_BYTES);
     BatchFailure { code, message: format!("batch step {index} (`{cmd}`) failed: {summary}"), details }
 }
 
@@ -395,7 +427,7 @@ fn from_begin_error(error: HostError) -> BatchFailure {
         HostError::CommandFailed { reason, .. } => reason,
         other => other.to_string(),
     };
-    BatchFailure { code: ErrorCode::Unavailable, message: truncate_str(&message, MAX_ERROR_MESSAGE_BYTES), details }
+    BatchFailure { code: ErrorCode::Unavailable, message: truncate_json_str(&message, MAX_ERROR_MESSAGE_BYTES), details }
 }
 
 fn from_commit_error(error: HostError, steps: Vec<Value>) -> BatchFailure {
@@ -414,7 +446,7 @@ fn from_commit_error(error: HostError, steps: Vec<Value>) -> BatchFailure {
             let mut details = Map::new();
             details.insert("committed".into(), Value::Bool(false));
             details.insert("steps".into(), Value::Array(steps));
-            BatchFailure { code: ErrorCode::Unavailable, message: truncate_str(&other.to_string(), MAX_ERROR_MESSAGE_BYTES), details }
+            BatchFailure { code: ErrorCode::Unavailable, message: truncate_json_str(&other.to_string(), MAX_ERROR_MESSAGE_BYTES), details }
         }
     }
 }

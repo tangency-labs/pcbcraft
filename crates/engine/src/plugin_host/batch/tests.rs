@@ -349,3 +349,127 @@ fn empty_and_malformed_requests_refuse_before_begin() {
         before.assert_unchanged(&session);
     }
 }
+
+#[test]
+fn multi_edit_without_id_allocation_preserves_monotonic_revision() {
+    let mut session = open_session();
+    let before = SnapshotState::capture(&session);
+
+    let outcome = execute_batch(
+        &mut session,
+        &json!({
+            "expected_revision": before.revision,
+            "steps": [
+                {"command": "project.rename", "args": {"name": "First Rename"}},
+                {"command": "project.rename", "args": {"name": "Second Rename"}}
+            ]
+        }),
+    )
+    .unwrap();
+
+    assert!(outcome.committed);
+    let step0_rev = outcome.steps[0]["result"]["revision"].as_u64().unwrap();
+    let step1_rev = outcome.steps[1]["result"]["revision"].as_u64().unwrap();
+    assert_eq!(step0_rev, before.revision + 1);
+    assert_eq!(step1_rev, before.revision + 2);
+    assert_eq!(outcome.revision, step1_rev);
+    assert_eq!(session.revision(), step1_rev);
+    assert_eq!(session.undo.len(), before.undo + 1);
+
+    let after = session.execute("project.rename", &json!({"name": "Live After"})).unwrap();
+    let after_rev = after["revision"].as_u64().unwrap();
+    assert_eq!(after_rev, outcome.revision + 1);
+
+    // Undo once reverts the live edit; a second Undo reverts both batch renames together.
+    session.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(session.project().unwrap().name, "Second Rename");
+    session.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(session.project().unwrap().name, "Initial");
+    session.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(session.project().unwrap().name, "Second Rename");
+}
+
+#[test]
+fn truncate_json_str_bounds_escaped_and_multibyte_strings() {
+    let controls: String = (0u8..=0x1f).map(char::from).chain(['"', '\\', '\x7f']).collect();
+    let repeated_controls = controls.repeat(40);
+    let multibyte = "é€😀".repeat(80);
+    let ascii = "a".repeat(600);
+
+    for sample in [ascii.as_str(), repeated_controls.as_str(), multibyte.as_str()] {
+        assert!(truncate_json_str(sample, 0).is_empty());
+        assert!(truncate_json_str(sample, 1).is_empty());
+        for cap in [2, 3, 7, 8, 16, 64, MAX_COMMAND_NAME_BYTES, MAX_ERROR_MESSAGE_BYTES] {
+            let truncated = truncate_json_str(sample, cap);
+            let encoded = json_byte_len(&Value::String(truncated));
+            assert!(encoded <= cap, "encoded {encoded} > cap {cap}");
+        }
+    }
+}
+
+#[test]
+fn batch_failure_replies_stay_within_reply_byte_cap() {
+    let mut session = open_session();
+    let before = SnapshotState::capture(&session);
+
+    // 1. Oversized unknown top-level key (> 262 KiB).
+    let huge_top_key = "k".repeat(MAX_BATCH_REPLY_BYTES + 1024);
+    let mut top_req = serde_json::Map::new();
+    top_req.insert("steps".into(), json!([{"command": INSPECT_SHEET}]));
+    top_req.insert(huge_top_key, json!(1));
+    let err = execute_batch(&mut session, &Value::Object(top_req)).unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidParams);
+    let top_bytes = json_byte_len(&err.to_json());
+    assert!(top_bytes <= MAX_BATCH_REPLY_BYTES, "top-level unknown key reply {top_bytes} > {MAX_BATCH_REPLY_BYTES}");
+    before.assert_unchanged(&session);
+
+    // 2. Oversized unknown step field with control characters that expand 6x in JSON.
+    let huge_step_key = "\u{0001}".repeat(MAX_BATCH_REPLY_BYTES / 2);
+    let mut step_obj = serde_json::Map::new();
+    step_obj.insert("command".into(), json!(INSPECT_SHEET));
+    step_obj.insert(huge_step_key, json!(1));
+    let err = execute_batch(&mut session, &json!({"steps": [Value::Object(step_obj)]})).unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidParams);
+    let step_key_bytes = json_byte_len(&err.to_json());
+    assert!(step_key_bytes <= MAX_BATCH_REPLY_BYTES, "step unknown key reply {step_key_bytes} > {MAX_BATCH_REPLY_BYTES}");
+    before.assert_unchanged(&session);
+
+    // 3. 256-step batch whose first 255 steps exhaust the reply budget before step 255 fails
+    // with a long JSON-escaped error message.
+    let mut small = open_session();
+    for i in 0..3 {
+        let rev = small.revision();
+        small.execute(PLACE_SYMBOL, &json!({"definition": "resistor", "x_nm": i * 2_540_000, "y_nm": 0, "expected_revision": rev})).unwrap();
+    }
+    let small_before = SnapshotState::capture(&small);
+    let mut escaped_args = serde_json::Map::new();
+    escaped_args.insert("name".into(), json!("NeverApplied"));
+    escaped_args.insert("\u{0001}".repeat(5000), json!(1));
+    let mut steps: Vec<Value> = (0..MAX_BATCH_STEPS - 1).map(|_| json!({"command": INSPECT_SHEET})).collect();
+    steps.push(json!({"command": "project.rename", "args": Value::Object(escaped_args)}));
+
+    let err = execute_batch(&mut small, &json!({"steps": steps})).unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidParams);
+    assert_eq!(err.details["committed"], false);
+    assert_eq!(err.details["failed_step"], MAX_BATCH_STEPS - 1);
+    let reply_steps = err.details["steps"].as_array().unwrap();
+    assert_eq!(reply_steps.len(), MAX_BATCH_STEPS);
+    assert!(
+        reply_steps[..MAX_BATCH_STEPS - 1].iter().any(|step| step["result"]["truncated"] == true),
+        "prior steps should fill the reply budget before the final step fails"
+    );
+    let step_err_bytes = json_byte_len(&reply_steps[MAX_BATCH_STEPS - 1]["error"]);
+    assert!(step_err_bytes <= MAX_STEP_RESULT_BYTES, "step error {step_err_bytes} > {MAX_STEP_RESULT_BYTES}");
+    let failure_bytes = json_byte_len(&err.to_json());
+    assert!(failure_bytes <= MAX_BATCH_REPLY_BYTES, "failure reply {failure_bytes} > {MAX_BATCH_REPLY_BYTES}");
+    small_before.assert_unchanged(&small);
+
+    // 4. Direct tight-budget check on `bound_step_error` with worst-case error code and 6x-escaped message.
+    let escaped_msg = "\u{0001}".repeat(2000);
+    let big_details = json!({"payload": "x".repeat(5000)});
+    for cap in [100, 112, 128, 160, 256, MAX_STEP_RESULT_BYTES] {
+        let bounded = bound_step_error(ErrorCode::ConnectionFailed, &escaped_msg, &big_details, cap);
+        let bytes = json_byte_len(&bounded);
+        assert!(bytes <= cap, "bound_step_error exceeded cap {cap}: {bytes} bytes");
+    }
+}

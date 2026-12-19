@@ -159,7 +159,17 @@ pub(crate) fn check_arguments(name: &str, args: &Value) -> Result<(), String> {
     let args = args.as_object().ok_or("arguments must be an object")?;
     let schema = &tool["inputSchema"];
     for (key, value) in args {
-        let kind = schema["properties"][key]["type"].as_str().ok_or_else(|| format!("`{name}` has no argument `{key}`"))?;
+        let kind = schema["properties"][key]["type"].as_str().ok_or_else(|| {
+            if name == EXECUTE_BATCH && key.len() > 128 {
+                let mut end = 128;
+                while end > 0 && !key.is_char_boundary(end) {
+                    end -= 1;
+                }
+                format!("`{name}` has no argument `{}`", &key[..end])
+            } else {
+                format!("`{name}` has no argument `{key}`")
+            }
+        })?;
         let fits = match kind {
             "string" => value.is_string(),
             "object" => value.is_object(),
