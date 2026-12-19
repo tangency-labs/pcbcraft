@@ -16,7 +16,7 @@
 use super::course::{Candidates, EndPads, Hit, NoEnd, Pad, Refusal, Sizes, Style, corner_arc, course_to, grid_from, pad_at, same_route, with_arcs};
 use super::open_pairs::{Approach, Meeting, OpenGroup, open_groups};
 use super::planning::Bend;
-use super::radius_step::{CornerRadius, Note, label_at};
+use super::radius_step::{CornerRadius, GapSteps, Note, label_at, stepped_gap};
 use super::*;
 use pcbcraft_engine::{
     ROUTE_BUNDLE,
@@ -181,13 +181,16 @@ pub(crate) struct BundleTool {
     board_gap_nm: i64,
     width_override: Option<i64>,
     gap_override: Option<i64>,
+    /// Steps of the gap that wait to be applied.
+    pub(crate) gap: GapSteps,
     /// Corner radius of the innermost track.
     pub(crate) radius: CornerRadius,
     /// Whether the next leg steps sideways and keeps its direction, instead of turning.
     offset: bool,
     note: Note,
-    /// The keys of the larger and the smaller radius and of the sideways step, as the menu shows them.
-    keys: [String; 3],
+    /// The keys of the larger and the smaller radius, of the sideways step and of the larger and the
+    /// smaller gap, as the menu shows them.
+    keys: [String; 5],
     /// Ribbon field text, whether the field is being edited and whether its text was changed
     /// since it took focus, per [`Size`].
     pub(crate) text: [String; 3],
@@ -221,6 +224,7 @@ impl BundleTool {
         self.requested = None;
         self.shown = None;
         self.radius.forget_steps();
+        self.gap.forget();
         self.note = Note::default();
     }
 
@@ -238,22 +242,47 @@ impl BundleTool {
         self.note.show(if corners == Posture::Orthogonal { "90° corners" } else { "45° corners" }, ctx);
     }
 
-    /// Apply this frame's corner radius steps, as [`super::pair::PairTool::step_radius`] does for a pair.
-    pub(crate) fn step_radius(&mut self, response: &Response, enabled: bool, unit: units::Unit, keymap: &crate::keymap::Keymap) {
+    /// Apply this frame's steps of the corner radius, as [`super::pair::PairTool::step_radius`] does
+    /// for a pair, and of the track gap. Steps taken while a click waits for its dry run are dropped.
+    pub(crate) fn step_sizes(&mut self, response: &Response, enabled: bool, unit: units::Unit, keymap: &crate::keymap::Keymap) {
         if !self.tool || !enabled || self.pending.is_some() {
             if self.tool && enabled {
                 self.radius.discard_input(response);
+                self.gap.take(response);
             } else {
                 self.radius.forget_steps();
             }
+            self.gap.forget();
             return;
         }
-        self.keys = [crate::keymap::BOARD_RADIUS_UP, crate::keymap::BOARD_RADIUS_DOWN, crate::keymap::BOARD_ROUTE_OFFSET]
-            .map(|id| keymap.display_or_empty(id));
+        self.keys = [
+            crate::keymap::BOARD_RADIUS_UP,
+            crate::keymap::BOARD_RADIUS_DOWN,
+            crate::keymap::BOARD_ROUTE_OFFSET,
+            crate::keymap::BOARD_GAP_UP,
+            crate::keymap::BOARD_GAP_DOWN,
+        ]
+        .map(|id| keymap.display_or_empty(id));
+        let steps = self.gap.take(response);
+        if steps != 0 {
+            let label = self.step_gap(steps, unit);
+            self.text[1] = units::edit_label(self.gap_nm(), unit);
+            self.note.show(label, &response.ctx);
+        }
         if let Some(label) = self.radius.step(response, self.widest_nm(), unit) {
             self.text[2] = units::edit_label(self.radius.nm, unit);
             self.note.show(label, &response.ctx);
         }
+    }
+
+    /// Move the gap by `steps` round numbers in `unit`, no closer than the gap the rules give. Back
+    /// there, the gap follows the rules again. Returns what to show at the pointer.
+    fn step_gap(&mut self, steps: i32, unit: units::Unit) -> String {
+        let (before, smallest) = (self.gap_nm(), self.rule_gap_nm());
+        let gap = stepped_gap(before, steps, smallest, unit);
+        self.gap_override = (gap != smallest).then_some(gap);
+        let name = if steps < 0 && gap == before { "Smallest gap" } else { "Gap" };
+        format!("{name} {}", units::label(gap, unit))
     }
 
     /// Find the pads where every track of the route in progress finds its end, if not yet done.
@@ -317,6 +346,12 @@ impl BundleTool {
         self.draft.is_some()
     }
 
+    /// The latest dry-run request.
+    #[cfg(test)]
+    pub(crate) fn requested(&self) -> Option<&Value> {
+        self.requested.as_ref()
+    }
+
     /// Fixed centerline vertices of the draft, and whether a click waits for its dry run.
     #[cfg(test)]
     pub(crate) fn fixed_centerline(&self) -> (Vec<Point>, bool) {
@@ -340,6 +375,8 @@ impl BundleTool {
                 key(crate::keymap::BOARD_ROUTE_OFFSET, "offset"),
                 key(crate::keymap::BOARD_RADIUS_DOWN, "smaller radius"),
                 key(crate::keymap::BOARD_RADIUS_UP, "larger radius"),
+                key(crate::keymap::BOARD_GAP_DOWN, "smaller gap"),
+                key(crate::keymap::BOARD_GAP_UP, "larger gap"),
             ]
             .concat()
         };
@@ -394,11 +431,16 @@ impl BundleTool {
         self.widths().into_iter().max().or(self.width_override).unwrap_or(self.board_width_nm)
     }
 
-    /// The gap of the next request: the one chosen, or the largest clearance of the picked nets. Rules
-    /// without a clearance give the width of the widest track, as tracks may not touch.
+    /// The gap of the next request: the one chosen, or the one the rules give.
     fn gap_nm(&self) -> i64 {
+        self.gap_override.unwrap_or_else(|| self.rule_gap_nm())
+    }
+
+    /// The largest clearance of the picked nets. Rules without a clearance give the width of the
+    /// widest track, as tracks may not touch.
+    fn rule_gap_nm(&self) -> i64 {
         let clearance = self.clearance_nm().unwrap_or(self.board_gap_nm);
-        self.gap_override.unwrap_or(if clearance > 0 { clearance } else { self.widest_nm() })
+        if clearance > 0 { clearance } else { self.widest_nm() }
     }
 
     /// What a ribbon field shows: the dimension the next request uses, or "By net" for the width
@@ -630,18 +672,19 @@ enum BundleAction {
     Offset,
     /// Step the corner radius: up as positive.
     Radius(i32),
+    /// Step the track gap: up as positive.
+    Gap(i32),
     Cancel,
 }
 
 /// Present the tool's commands in the shared canvas menu. Escape cancels the same step as the canvas
-/// shortcut. `progress` is what [`BundleTool::progress`] gives. `keys` are the shortcuts of the larger
-/// and the smaller corner radius and of the switch between angle and offset. `corners` are the
+/// shortcut. `progress` is what [`BundleTool::progress`] gives. `keys` are [`BundleTool::keys`]. `corners` are the
 /// corners of the next leg and the key that switches them.
 fn bundle_menu(
     ui: &mut Ui,
     progress: (usize, bool),
     offset: bool,
-    keys: &[String; 3],
+    keys: &[String; 5],
     (corners, corners_key): (Posture, &str),
 ) -> Option<BundleAction> {
     if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
@@ -666,6 +709,11 @@ fn bundle_menu(
         return Some(BundleAction::Offset);
     }
     menu::separator(ui);
+    for (label, shortcut, steps) in [("Larger track gap", &keys[3], 1), ("Smaller track gap", &keys[4], -1)] {
+        if MenuItem::new(label).shortcut(shortcut).show(ui) {
+            return Some(BundleAction::Gap(steps));
+        }
+    }
     for (label, shortcut, steps) in [("Larger corner radius", &keys[0], 1), ("Smaller corner radius", &keys[1], -1)] {
         if MenuItem::new(label).shortcut(shortcut).show(ui) {
             return Some(BundleAction::Radius(steps));
@@ -839,6 +887,11 @@ pub(super) fn interact(
     }
     if let Some(BundleAction::Radius(steps)) = action {
         state.bundle.radius.steps += steps;
+        ui.ctx().request_repaint();
+        return out;
+    }
+    if let Some(BundleAction::Gap(steps)) = action {
+        state.bundle.gap.steps += steps;
         ui.ctx().request_repaint();
         return out;
     }

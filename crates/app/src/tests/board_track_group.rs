@@ -4,6 +4,7 @@ use super::board_pair_route::{BYSTANDER, PITCH, click_board, crowded_board, foot
 use super::board_tracks::{at, tracks};
 use super::*;
 use crate::board_tracks::bundle::{BundleTool, Size};
+use pcbcraft_chrome::units::Unit;
 use pcbcraft_engine::{ROUTE_BUNDLE, persistence::encode_documents, schematic::Point};
 
 /// The tool's state in the active view.
@@ -255,6 +256,41 @@ fn a_group_takes_a_radius_and_steps_sideways_while_routing() {
     // The step is taken late, so it ends in an arc at the last vertex.
     let up = board.iter().map(|arc| arc.start.y_nm.min(arc.end.y_nm)).min().unwrap();
     assert!((up + 5_080_000).abs() <= 2, "the tracks end beside the last vertex, to whole nanometres: {up}");
+}
+
+/// The gap keys and the wheel with Alt and Shift change the gap of the live preview without moving
+/// the pointer, dropping the draft, zooming or changing the radius. Steps down stop at the clearance.
+#[test]
+fn the_track_gap_steps_while_the_preview_is_live() {
+    let mut h = armed();
+    pick_left(&mut h);
+    previewed(&mut h, p(0, -2_540_000));
+    let gap = |h: &Harness<'_, PcbApp>| {
+        let tool = group(h);
+        assert_eq!(tool.progress().0, 2);
+        (tool.label(Size::Gap, Unit::Mm), tool.requested().unwrap()["gap_nm"].as_i64().unwrap())
+    };
+    let first = gap(&h);
+    h.key_press_modifiers(Modifiers::ALT, Key::Period);
+    h.run();
+    let larger = gap(&h);
+    assert!(larger.1 > first.1 && larger.0 != first.0, "{first:?} {larger:?}");
+    let (zoom, radius) = (h.state().views.active.camera.zoom(), group(&h).label(Size::Radius, Unit::Mm));
+    h.event(egui::Event::MouseWheel {
+        source: egui::MouseWheelSource::Unknown,
+        unit: egui::MouseWheelUnit::Line,
+        delta: egui::vec2(0., 2.),
+        phase: egui::TouchPhase::Move,
+        modifiers: Modifiers::ALT | Modifiers::SHIFT,
+    });
+    h.run();
+    assert!(gap(&h).1 > larger.1);
+    assert_eq!((h.state().views.active.camera.zoom(), group(&h).label(Size::Radius, Unit::Mm)), (zoom, radius));
+    for _ in 0..5 {
+        h.key_press_modifiers(Modifiers::ALT, Key::Comma);
+        h.run();
+    }
+    assert_eq!(gap(&h), first, "steps down stop at the clearance");
 }
 
 /// A pad of another net can be picked until the route leaves its pads. Then the far pads of the picked

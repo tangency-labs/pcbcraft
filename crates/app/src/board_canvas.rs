@@ -344,7 +344,7 @@ pub(super) fn show(
     // A pending commit keeps the sizes it was made with, as the ribbon fields do.
     let radius_enabled = enabled && !state.tracks.committing();
     state.tracks.pair.step_radius(&response, radius_enabled, unit, keymap);
-    state.tracks.bundle.step_radius(&response, radius_enabled, unit, keymap);
+    state.tracks.bundle.step_sizes(&response, radius_enabled, unit, keymap);
     state.tracks.step_corner_radius(&response, radius_enabled, unit, keymap);
     camera.navigate_board(&response, rect, project, navigation_enabled && !egui::Popup::is_any_open(ui.ctx()), navigation);
     let placement_enabled = enabled;

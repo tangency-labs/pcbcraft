@@ -3177,12 +3177,17 @@ impl PcbApp {
         self.select(selected);
     }
 
-    /// Read the armed pair or bundle tool's keys into its requests: the sideways step, corner
+    /// Read the armed pair or bundle tool's keys into its requests: a group's track gap, the sideways step, corner
     /// radius and corner shortcuts, then Enter or End to finish, as KiCad's pair router does,
     /// Backspace and `/`. V requests a via pair or explains the single-layer limit for a group.
     /// A pair in progress or a group with a picked pad gets these keys before board shortcuts.
     fn pair_tool_keys(&mut self, ctx: &egui::Context, route_keys: Modifiers) {
         let group = self.views.active.board.tracks.bundle.tool;
+        if group {
+            let larger = self.keymap.consume(ctx, keymap::BOARD_GAP_UP);
+            let smaller = self.keymap.consume(ctx, keymap::BOARD_GAP_DOWN);
+            self.views.active.board.tracks.bundle.gap.steps += i32::from(larger) - i32::from(smaller);
+        }
         if ctx.input_mut(|input| self.keymap.consume_in_input_allowing_ctrl_bypass(input, keymap::BOARD_ROUTE_OFFSET, true)) {
             let tracks = &mut self.views.active.board.tracks;
             if group { tracks.bundle.toggle_offset(ctx) } else { tracks.pair.toggle_offset(ctx) }

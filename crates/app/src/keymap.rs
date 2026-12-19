@@ -96,6 +96,10 @@ pub const BOARD_ROUTE_OFFSET: &str = "board.route_offset";
 pub const BOARD_RADIUS_UP: &str = "board.corner_radius_up";
 /// Make the corner radius smaller while routing; below half the track width the corners are sharp.
 pub const BOARD_RADIUS_DOWN: &str = "board.corner_radius_down";
+/// Make the gap between the tracks of a group larger while routing.
+pub const BOARD_GAP_UP: &str = "board.group_gap_up";
+/// Make the gap between the tracks of a group smaller while routing, down to the clearance.
+pub const BOARD_GAP_DOWN: &str = "board.group_gap_down";
 /// Switch between 45° and 90° corners while routing.
 pub const BOARD_ROUTE_CORNERS: &str = "board.route_corners";
 pub const BOARD_VIEW_PRESET_ALL: &str = "board.view_preset_all";
@@ -375,6 +379,9 @@ pub const SHORTCUTS: &[ShortcutSpec] = &[
     spec(BOARD_ROUTE_OFFSET, "Board", "Turn or step sideways while routing", &["O"], Scope::Board),
     spec(BOARD_RADIUS_UP, "Board", "Larger corner radius while routing", &["Period"], Scope::Board),
     spec(BOARD_RADIUS_DOWN, "Board", "Smaller corner radius while routing", &["Comma"], Scope::Board),
+    // Alt keeps these on the same keys in layouts where Shift turns the period into another character.
+    spec(BOARD_GAP_UP, "Board", "Larger track gap while routing a group", &["Alt+Period"], Scope::Board),
+    spec(BOARD_GAP_DOWN, "Board", "Smaller track gap while routing a group", &["Alt+Comma"], Scope::Board),
     spec(BOARD_ROUTE_CORNERS, "Board", "Switch 45° and 90° corners while routing", &["Ctrl+Slash"], Scope::Board),
     spec(BOARD_VIEW_PRESET_ALL, "Board", "View preset: all layers", &[], Scope::Board),
     spec(BOARD_VIEW_PRESET_TOP, "Board", "View preset: top side", &[], Scope::Board),
@@ -516,7 +523,16 @@ impl Keymap {
         }
         // Saved shortcuts take priority over newly introduced routing defaults.
         let mut suppressed = Vec::new();
-        for id in [BOARD_ROUTE_PAIR, BOARD_ROUTE_GROUP, BOARD_ROUTE_OFFSET, BOARD_RADIUS_UP, BOARD_RADIUS_DOWN, BOARD_ROUTE_CORNERS] {
+        for id in [
+            BOARD_ROUTE_PAIR,
+            BOARD_ROUTE_GROUP,
+            BOARD_ROUTE_OFFSET,
+            BOARD_RADIUS_UP,
+            BOARD_RADIUS_DOWN,
+            BOARD_GAP_UP,
+            BOARD_GAP_DOWN,
+            BOARD_ROUTE_CORNERS,
+        ] {
             let defaults = keymap.keys(id);
             if !keymap.custom.contains_key(id)
                 && SHORTCUTS.iter().any(|spec| {

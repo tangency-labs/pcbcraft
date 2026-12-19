@@ -872,7 +872,9 @@ on the view's copper worker, and finishing is one undo step.
    the group then stays as it is. The centerline starts in the middle of the pads and takes the same
    keys as [a pair](#interactive-pair-routing): **/** flips the posture, **Ctrl+/** switches 45° and 90°
    corners, **O** steps sideways, and **.**, **,** or the wheel
-   over the canvas with **Alt** held change the corner radius. As for a pair, the route ends at the
+   over the canvas with **Alt** held change the corner radius. **Alt+.** and **Alt+,**, or the wheel
+   with **Alt** and **Shift** held, make the track gap larger and smaller in round numbers, down to the
+   clearance of the picked nets. As for a pair, the route ends at the
    pointer and stops short of it where a step has no room. A vertex is fixed only once the dry run
    for that click passes; a refused click, such as one back along the last run, keeps the route as it
    was and shows why.
@@ -897,7 +899,9 @@ can vias be ends.
 
 **Track width**, **Track gap** and **Corner radius** take the place of the track and via sizes in the
 ribbon. Each net keeps the width of its own rules until you enter one; the field reads *By net* while
-they differ. The gap starts as the largest clearance of the picked nets. The live MCP targets are
+they differ. The gap starts as the largest clearance of the picked nets. That is the closest the rules
+allow; single-ended buses usually want more room against crosstalk. A chosen gap is kept for later
+groups in this view until the board or its rules change. The live MCP targets are
 `toolbar:Route:menu:Track group`, `routing_size:{view}:group_width`, `group_gap` and `group_radius`, and
 the `canvas_menu:{view}:route_bundle:…` rows.
 
