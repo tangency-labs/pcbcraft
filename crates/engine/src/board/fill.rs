@@ -445,7 +445,8 @@ fn zone_fill(
     let mut thermals = Vec::new();
     let mut thermal_pads = Vec::new();
     // Net-class thermal intent replaces the zone's own connection, gap and spoke width; pad and
-    // footprint overrides still win in `Process::resolve`. Clearances above are unaffected.
+    // footprint overrides still win in `Process::resolve`, which also raises every spoke to the
+    // zone's minimum width so the trim below keeps it. Clearances above are unaffected.
     let thermal_options = view.project().effective_zone_options(zone)?;
     let scope =
         objects.iter().enumerate().filter(|(_, obstacle)| obstacle.net == Some(zone.net) && obstacle.object.layers.contains(&layer) && obstacle.pad);
