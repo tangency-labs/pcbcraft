@@ -23,7 +23,7 @@ fn git(folder: &Path, arguments: &[&str]) -> String {
 
 fn commit(folder: &Path, message: &str) -> String {
     git(folder, &["add", "-A"]);
-    git(folder, &["commit", "-q", "--allow-empty-message", "-m", message]);
+    git(folder, &["commit", "-q", "--allow-empty-message", "--date=2026-01-31T12:00:00+01:00", "-m", message]);
     git(folder, &["rev-parse", "HEAD"]).trim().to_owned()
 }
 
@@ -83,7 +83,7 @@ fn committed_versions_are_listed_and_read() {
     let names: Vec<_> = listed.versions.iter().map(|version| (version.commit.as_str(), version.message.as_str())).collect();
     assert_eq!(names, [(two.as_str(), ""), (one.as_str(), "First layout")]);
     assert_eq!(listed.versions[1].author, "Ada");
-    assert_eq!(listed.versions[1].date.len(), "2026-01-31T12:00:00+01:00".len());
+    assert_eq!(listed.versions[1].date, "2026-01-31T12:00:00+01:00");
     let mut tags = listed.versions[1].tags.clone();
     tags.sort();
     assert_eq!(tags, ["release/1", "v1"]);
