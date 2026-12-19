@@ -508,6 +508,7 @@ impl PairTool {
             return;
         }
         self.offset = !self.offset;
+        self.requested = None;
         let label = if self.offset { "Sideways offset" } else { "Angle" };
         self.note.show(label, ctx);
     }
@@ -539,7 +540,11 @@ impl PairTool {
         }
         self.keys = [crate::keymap::BOARD_RADIUS_UP, crate::keymap::BOARD_RADIUS_DOWN, crate::keymap::BOARD_ROUTE_OFFSET]
             .map(|id| keymap.display_or_empty(id));
+        let before = self.radius.nm;
         if let Some(label) = self.radius.step(response, self.width_nm, unit) {
+            if self.radius.nm != before {
+                self.requested = None;
+            }
             self.refit_stub();
             self.text[2] = units::edit_label(self.radius.nm, unit);
             self.note.show(label, &response.ctx);
@@ -639,19 +644,21 @@ impl PairTool {
 
     /// Status-bar length readout for the current validated preview while routing, or for the last
     /// finished pair while the board stays at its published revision. Stale previews, refusals,
-    /// later edits, undo and board switches return `None`.
+    /// later edits, undo, layer changes and board switches return `None`.
     pub(super) fn readout(
         &self,
-        committing: Option<&Value>,
-        refused: bool,
-        target: Option<BoardTarget>,
-        revision: u64,
+        (committing, refused): (Option<&Value>, bool),
+        (source, active_layer): (Option<ViewInput>, Option<&str>),
+        (target, revision): (Option<BoardTarget>, u64),
         unit: units::Unit,
     ) -> Option<String> {
         if !self.tool {
             return None;
         }
-        if self.draft.is_some() {
+        if let Some(draft) = &self.draft {
+            if Some(draft.source) != source || Some(draft.current_layer()) != active_layer {
+                return None;
+            }
             return self.shown_current(committing, refused)?.lengths.as_ref().map(|lengths| lengths.format(unit));
         }
         self.committed.as_ref().filter(|(board, at, _)| Some(*board) == target && *at == revision).map(|(_, _, lengths)| lengths.format(unit))
@@ -677,8 +684,12 @@ impl PairTool {
     /// Show the board's preferred width and clearance until a pickup reads the pair's class
     /// rules; explicit choices keep priority.
     pub(super) fn defaults(&mut self, width_nm: i64, gap_nm: i64) {
+        let before = (self.width_nm, self.gap_nm);
         self.width_nm = self.width_override.unwrap_or(width_nm);
         self.gap_nm = self.gap_override.unwrap_or_else(|| default_gap(gap_nm));
+        if (self.width_nm, self.gap_nm) != before {
+            self.requested = None;
+        }
     }
 
     /// The width, gap or corner radius the next request uses.
@@ -712,7 +723,8 @@ impl PairTool {
     /// not above zero or beyond the board coordinate range, which `pcb.route_pair` refuses, or for a
     /// radius below zero or above the command's limit.
     pub(crate) fn select(&mut self, size: Size, value: i64) -> Result<(), String> {
-        if !matches!(size, Size::Radius) && self.size(size) != value && self.draft.as_ref().is_some_and(|draft| draft.points.len() > 3) {
+        let changed = self.size(size) != value;
+        if !matches!(size, Size::Radius) && changed && self.draft.as_ref().is_some_and(|draft| draft.points.len() > 3) {
             return Err("Backspace to the pair join before changing the width or gap.".into());
         }
         match size {
@@ -723,18 +735,27 @@ impl PairTool {
             Size::Gap if value > MAX_CENTER_NM => Err(format!("Pair gap must be at most {MAX_CENTER_NM} nm.")),
             Size::Radius => {
                 self.radius.select(value)?;
+                if changed {
+                    self.requested = None;
+                }
                 self.refit_stub();
                 Ok(())
             }
             Size::Width => {
                 self.width_nm = value;
                 self.width_override = Some(value);
+                if changed {
+                    self.requested = None;
+                }
                 self.refit_stub();
                 Ok(())
             }
             Size::Gap => {
                 self.gap_nm = value;
                 self.gap_override = Some(value);
+                if changed {
+                    self.requested = None;
+                }
                 self.refit_stub();
                 Ok(())
             }
@@ -1264,6 +1285,7 @@ pub(super) fn interact(
     if state.pair.pending_via.is_some() {
         if keys.backspace || action == Some(PairAction::Back) {
             state.pair.pending_via = None;
+            state.pair.requested = None;
             state.preparation.cancel();
         } else {
             settle_via(state, view.target.board, &mut out);
@@ -1274,6 +1296,7 @@ pub(super) fn interact(
         *finish |= keys.finish || action == Some(PairAction::Finish);
         if keys.backspace || action == Some(PairAction::Back) {
             state.pair.pending = None;
+            state.pair.requested = None;
             state.preparation.cancel();
         } else {
             settle_click(state, view.target.board, &mut out);
@@ -1286,9 +1309,11 @@ pub(super) fn interact(
         } else {
             state.pair.diagonal_first = !state.pair.diagonal_first;
         }
+        state.pair.requested = None;
     }
     if keys.corners || action == Some(PairAction::Corners) {
         let corners = state.switch_corners();
+        state.pair.requested = None;
         state.pair.note_corners(corners, ui.ctx());
     }
     if action == Some(PairAction::Offset) {
@@ -1297,6 +1322,9 @@ pub(super) fn interact(
     }
     if let Some(PairAction::Radius(steps)) = action {
         state.pair.radius.steps += steps;
+        if steps != 0 {
+            state.pair.requested = None;
+        }
         ui.ctx().request_repaint();
         return out;
     }
@@ -1306,6 +1334,7 @@ pub(super) fn interact(
         state.preparation.cancel();
         state.pair.target = None;
         state.pair.off_route = None;
+        state.pair.requested = None;
         if draft.back_vertex() {
             out.switch_layer = Some(draft.current_layer().to_owned());
         }

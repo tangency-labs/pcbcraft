@@ -1108,7 +1108,13 @@ fn a_refused_via_step_preserves_the_pair_prefix_and_layer() {
 /// The active board's pair length readout in its current display unit.
 fn pair_readout(h: &Harness<'_, PcbApp>) -> Option<String> {
     let state = h.state();
-    state.views.active.board.tracks.pair_readout(state.views.active.board.target, state.session.revision(), state.preferences.units)
+    state.views.active.board.tracks.pair_readout(
+        state.views.active.input(&state.session),
+        state.views.active.board.active_layer.as_deref(),
+        state.views.active.board.target,
+        state.session.revision(),
+        state.preferences.units,
+    )
 }
 
 /// Expected readout text formatted from a `pcb.route_pair` report in `unit`.
@@ -1429,4 +1435,141 @@ fn usb_pair_from_mcu_to_connector_meets_the_breakout_and_finish_test() {
     h.run();
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before, "one Undo removes both legs");
     assert_eq!(pair_readout(&h), None, "undo clears the readout");
+}
+
+/// While a pair draft is open, an edit, undo or external layer change suppresses the preview
+/// readout immediately—before the next canvas pass drops the draft—so the status bar never flashes
+/// lengths from a superseded revision or layer.
+#[test]
+fn stale_draft_readout_is_suppressed_before_next_interact_on_edit_undo_and_layer_change() {
+    let mut h = pair_board(true);
+    let top = layer_named(&h, "Top");
+    let bottom = layer_named(&h, "Bottom");
+
+    // 1. An edit while a preview is open suppresses pair_readout before canvas interact runs.
+    start_pair(&mut h);
+    click_board(&mut h, p(0, -1_270_000));
+    hover_until_previewed(&mut h, p(0, -2_540_000));
+    h.run();
+    let shown = pair_readout(&h).expect("preview readout is visible");
+    assert!(h.query_by_label(shown.as_str()).is_some());
+
+    h.state_mut().run("project.rename", &json!({"name":"Changed elsewhere"}));
+    assert!(h.state().views.active.board.tracks.pair.routing(), "draft is still open before the next canvas pass");
+    assert_eq!(pair_readout(&h), None, "revision change suppresses preview readout immediately");
+    h.step();
+    assert!(h.query_by_label(shown.as_str()).is_none(), "status bar does not flash stale lengths on the edit frame");
+    assert!(!h.state().views.active.board.tracks.pair.routing(), "canvas pass drops the stale draft");
+
+    // 2. Undo while a preview is open suppresses the status bar readout on that same frame.
+    let left = footprint_at(&h, 0);
+    click_board(&mut h, pad_center(&h, &left, "2"));
+    click_board(&mut h, p(0, -1_270_000));
+    hover_until_previewed(&mut h, p(0, -2_540_000));
+    h.run();
+    let shown = pair_readout(&h).expect("preview readout before undo");
+    assert!(h.query_by_label(shown.as_str()).is_some());
+
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    h.step();
+    assert!(h.query_by_label(shown.as_str()).is_none(), "status bar does not flash stale lengths on the Undo frame");
+    assert_eq!(pair_readout(&h), None);
+    h.run();
+
+    // 3. An external active-layer change suppresses pair_readout before canvas interact drops the draft.
+    click_board(&mut h, pad_center(&h, &left, "2"));
+    click_board(&mut h, p(0, -1_270_000));
+    hover_until_previewed(&mut h, p(0, -2_540_000));
+    h.run();
+    let shown = pair_readout(&h).expect("preview readout before layer change");
+    assert_eq!(h.state().views.active.board.active_layer.as_deref(), Some(top.as_str()));
+
+    h.state_mut().views.active.board.active_layer = Some(bottom);
+    assert!(h.state().views.active.board.tracks.pair.routing(), "draft is still open before the next canvas pass");
+    assert_eq!(pair_readout(&h), None, "layer change suppresses preview readout immediately");
+    h.step();
+    assert!(h.query_by_label(shown.as_str()).is_none(), "status bar does not flash stale lengths on the layer-change frame");
+    assert!(!h.state().views.active.board.tracks.pair.routing(), "canvas pass drops the draft on layer change");
+}
+
+/// Removing a via pair with Backspace, changing width/gap/radius with `PairTool::select`, or
+/// toggling sideways offset invalidates the preview readout immediately before any new dry run
+/// completes.
+#[test]
+fn pair_readout_clears_immediately_on_via_backspace_size_select_and_offset_toggle() {
+    use crate::board_tracks::pair::Size;
+    let mut h = pair_board(true);
+    let top = layer_named(&h, "Top");
+    let bottom = layer_named(&h, "Bottom");
+
+    // 1. Backspace removing a via pair clears the stale preview readout immediately.
+    start_pair(&mut h);
+    click_board(&mut h, p(0, -1_270_000));
+    click_board(&mut h, p(0, -2_540_000));
+    via_pair_at(&mut h, p(2_540_000, -2_540_000));
+    hover_until_previewed(&mut h, p(5_080_000, -2_540_000));
+    h.run();
+    let via_shown = pair_readout(&h).expect("preview readout on bottom layer after via pair");
+    assert_eq!(h.state().views.active.board.active_layer.as_deref(), Some(bottom.as_str()));
+    assert!(h.query_by_label(via_shown.as_str()).is_some());
+
+    // Keep the pointer outside the canvas so Backspace cannot immediately start a new hover dry run.
+    h.hover_at(egui::pos2(2., 2.));
+    h.run();
+    assert_eq!(pair_readout(&h).as_deref(), Some(via_shown.as_str()), "last preview stays current while pointer leaves canvas");
+
+    h.key_press(Key::Backspace);
+    h.step();
+    assert_eq!(h.state().views.active.board.active_layer.as_deref(), Some(top.as_str()), "Backspace returns view to Top");
+    assert!(h.state().views.active.board.tracks.pair.layer_changes().is_some_and(<[_]>::is_empty));
+    assert_eq!(pair_readout(&h), None, "Backspace removing a via pair clears the stale preview readout");
+    assert!(h.query_by_label(via_shown.as_str()).is_none(), "status bar does not show deleted via-pair lengths");
+    h.step();
+    assert_eq!(pair_readout(&h), None, "readout stays cleared on the following frame too");
+    assert!(h.query_by_label(via_shown.as_str()).is_none());
+
+    // 2. Changing width, gap or corner radius clears the preview readout immediately before the new dry run finishes.
+    h.key_press(Key::Escape);
+    h.run();
+    let left = footprint_at(&h, 0);
+    click_board(&mut h, pad_center(&h, &left, "2"));
+    click_board(&mut h, p(0, -1_270_000));
+    let preview_pt = p(3_810_000, -3_810_000);
+    for (size, delta) in [(Size::Width, 50_000), (Size::Gap, 50_000), (Size::Radius, 200_000)] {
+        hover_until_previewed(&mut h, preview_pt);
+        h.run();
+        let before = pair_readout(&h).expect("validated preview before size change");
+        assert!(h.query_by_label(before.as_str()).is_some());
+        let next = h.state().views.active.board.tracks.pair.size(size) + delta;
+
+        h.state_mut().views.active.board.tracks.pair.select(size, next).unwrap();
+        assert_eq!(pair_readout(&h), None, "{size:?} change clears preview readout immediately before next dry run");
+        h.step();
+        assert!(h.query_by_label(before.as_str()).is_none(), "status bar does not flash stale lengths after {size:?} change");
+
+        // Re-selecting an unchanged value preserves a validated preview.
+        hover_until_previewed(&mut h, preview_pt);
+        h.run();
+        let after = pair_readout(&h).expect("validated preview after size change");
+        h.state_mut().views.active.board.tracks.pair.select(size, next).unwrap();
+        assert_eq!(pair_readout(&h).as_deref(), Some(after.as_str()), "unchanged {size:?} keeps current preview readout");
+    }
+
+    // 3. Toggling sideways offset clears the preview readout immediately before the new dry run finishes.
+    hover_until_previewed(&mut h, preview_pt);
+    h.run();
+    let before_offset = pair_readout(&h).expect("validated preview before offset toggle");
+    assert!(h.query_by_label(before_offset.as_str()).is_some());
+    let ctx = h.ctx().clone();
+    h.state_mut().views.active.board.tracks.pair.toggle_offset(&ctx);
+    assert_eq!(pair_readout(&h), None, "toggle_offset clears preview readout immediately before next dry run");
+    h.step();
+    assert!(h.query_by_label(before_offset.as_str()).is_none(), "status bar does not show pre-offset lengths on the toggle frame");
+
+    hover_until_previewed(&mut h, preview_pt);
+    h.run();
+    let offset_shown = pair_readout(&h).expect("validated preview with offset enabled");
+    h.key_press(Key::O);
+    h.step();
+    assert!(h.query_by_label(offset_shown.as_str()).is_none(), "status bar does not flash stale lengths on the O shortcut frame");
 }
