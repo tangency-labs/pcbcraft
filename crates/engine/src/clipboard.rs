@@ -222,6 +222,8 @@ impl Fragment {
         fragment.part_group_memberships = Arc::default();
         fragment.pin_functions = Arc::default();
         fragment.simulation_setups = Arc::default();
+        fragment.review_comments = Arc::default();
+        fragment.owns_comments = false;
         fragment.page_reference_settings = None;
         fragment.sheets = Arc::new(sheets);
         fragment.sheet_index = 0;

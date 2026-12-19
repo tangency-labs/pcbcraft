@@ -1996,6 +1996,7 @@ fn convert_pad(
         opposite_copper: None,
         pad_stack: (stack != PadStack::default()).then(|| Box::new(stack)),
         process: convert_pad_process(pad.pad_process, bottom, version),
+        castellated: false,
         finished_hole: None,
     };
     if !native.valid() {
@@ -3247,6 +3248,72 @@ mod tests {
             assert!(imported.report.notes().any(|(note, _)| left_out(note)), "{policy}");
             assert!(imported.project.boards().next().unwrap().zones().is_empty(), "{policy}");
         }
+    }
+
+    /// A hatched zone keeps its line width, gap and angle, and the report names the settings left
+    /// out, including a moved grid origin. One without both lengths, or with an unknown fill mode,
+    /// is left out.
+    #[test]
+    fn imports_the_grid_of_a_hatched_zone() {
+        let source_with = |fill: &str, extra: &str| {
+            format!(
+                r#"{}{OUTLINE}
+                (zone (net "joined") (layer "F.Cu") (name "Grid") {extra}
+                  (fill yes {fill} (thermal_gap 0.3) (thermal_bridge_width 0.4))
+                  (polygon (pts (xy 7 8) (xy 23 8) (xy 23 14) (xy 7 14)))))"#,
+                ROUTED_BOARD.strip_suffix(')').unwrap()
+            )
+        };
+        let source = |fill: &str| source_with(fill, "");
+        for (orientation, angle) in [("", 0), ("(hatch_orientation 45)", 45_000), ("(hatch_orientation -20)", 70_000), ("(hatch_orientation 90)", 0)]
+        {
+            let fill = format!("(mode hatch) (hatch_thickness 0.3) (hatch_gap 0.9) {orientation} (hatch_min_hole_area 0.15)");
+            let imported = import(super::super::import(SCHEMATIC, "Hatched zone").unwrap(), &source(&fill)).unwrap();
+            assert!(imported.report.notes().any(|(note, _)| note.contains("Grid") && note.contains("minimum opening area left out")));
+            let view = imported.project.boards().next().unwrap();
+            let [zone] = view.zones() else { panic!("expected one imported zone") };
+            assert_eq!(zone.options.hatch, Some(board::zones::Hatch { line_width_nm: 300_000, gap_nm: 900_000, angle_mdeg: angle }), "{orientation}");
+            assert!(!imported.report.notes().any(|(note, _)| note.contains("grid position")));
+        }
+        let fill = "(mode hatch) (hatch_thickness 0.3) (hatch_gap 0.9)";
+        let moved = source_with(fill, r#"(property (layer "F.Cu") (hatch_position (xy 0.2 0.3)))"#);
+        let imported = import(super::super::import(SCHEMATIC, "Hatched zone").unwrap(), &moved).unwrap();
+        assert!(imported.report.notes().any(|(note, _)| note.contains("Grid") && note.contains("hatch grid position left out")));
+        assert!(imported.project.boards().next().unwrap().zones()[0].options.hatch.is_some());
+        for (fill, reason) in [
+            ("(mode hatch) (hatch_gap 0.9)", "hatched fill has no line width"),
+            ("(mode hatch) (hatch_thickness 0.3)", "hatched fill has no gap"),
+            ("(mode dots)", "unknown fill mode"),
+        ] {
+            let imported = import(super::super::import(SCHEMATIC, "Hatched zone").unwrap(), &source(fill)).unwrap();
+            assert!(imported.report.notes().any(|(note, _)| note.contains(reason)), "{fill}");
+            assert!(imported.project.boards().next().unwrap().zones().is_empty(), "{fill}");
+        }
+    }
+
+    /// Hatched zones that fill the native zone capacity ahead of a solid zone in the file do not
+    /// displace it: the solid zone is imported and the last hatched one is reported left out.
+    #[test]
+    fn hatched_zones_do_not_take_capacity_from_a_later_solid_zone() {
+        let zone = |x: f64, y: f64, fill: &str| {
+            format!(
+                r#"(zone (net "joined") (layer "F.Cu") (fill yes {fill})
+                  (polygon (pts (xy {x} {y}) (xy {} {y}) (xy {} {}) (xy {x} {}))))"#,
+                x + 0.8,
+                x + 0.8,
+                y + 0.3,
+                y + 0.3
+            )
+        };
+        let hatched = (0..board::zones::MAX_ZONES)
+            .map(|index| zone(7.0 + (index % 16) as f64, 8.0 + (index / 16) as f64 * 0.375, "(mode hatch) (hatch_thickness 0.3) (hatch_gap 0.9)"))
+            .collect::<String>();
+        let source = format!("{}{OUTLINE}{hatched}{})", ROUTED_BOARD.strip_suffix(')').unwrap(), zone(20.0, 13.0, ""));
+        let imported = import(super::super::import(SCHEMATIC, "Hatched zones").unwrap(), &source).unwrap();
+        let zones = imported.project.boards().next().unwrap().zones();
+        assert_eq!(zones.len(), board::zones::MAX_ZONES);
+        assert_eq!(zones.iter().filter(|zone| zone.options.hatch.is_none()).count(), 1);
+        assert_eq!(imported.report.notes().filter(|(note, _)| note.contains("native board zone capacity reached")).count(), 1);
     }
 
     /// Saved reference geometry can corroborate contacts or report a changed physical partition.

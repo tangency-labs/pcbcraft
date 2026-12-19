@@ -78,6 +78,9 @@ pub fn check_package_completion_reply_size_limit(request: &Value, report: &Value
 /// report. Keep the transport limit out of desktop file saves and headless commands.
 fn check_report_reply_size(id: &str, request: &Value, reply: &Value, max_bytes: usize) -> Result<(), Failure> {
     let guidance = match id {
+        pcbcraft_engine::part_groups::FIND_GROUP_CANDIDATES => {
+            "Part-group candidate preview exceeds the live reply limit; use a narrower field value pattern."
+        }
         pcbcraft_engine::board::fill::INSPECT_FILL => {
             "The zone fill inspection exceeds the 16 MiB live reply limit. Lower `max_points`, or narrow the query with `zones` or `region`."
         }
@@ -716,7 +719,7 @@ pub fn call_editor_with_package_commit_timed(
 /// beyond it they fail and leave the project as it was. The netlist, Specctra and IPC-2581
 /// exports and the netlist comparison fail with their own message when their file is too large for
 /// a live reply. An unknown method is an invalid request.
-fn call_editor_with_commit_limit(
+pub(crate) fn call_editor_with_commit_limit(
     editor: &mut dyn Editor,
     request: &Value,
     reply_limit: usize,
@@ -852,7 +855,7 @@ fn call_editor_with_commit_limit(
 
 /// Timed counterpart to [`call_editor_with_commit_limit`] used only when live timing is active.
 #[cfg(not(target_arch = "wasm32"))]
-fn call_editor_with_commit_limit_timed(
+pub(crate) fn call_editor_with_commit_limit_timed(
     editor: &mut dyn Editor,
     request: &Value,
     reply_limit: usize,
@@ -1082,7 +1085,12 @@ fn call_editor_with_commit_limit_timed(
                         ));
                     }
                 }
-                if matches!(id, pcbcraft_engine::board::fill::INSPECT_FILL | pcbcraft_engine::schematic_pdf::EXPORT_PDF) {
+                if matches!(
+                    id,
+                    pcbcraft_engine::board::fill::INSPECT_FILL
+                        | pcbcraft_engine::schematic_pdf::EXPORT_PDF
+                        | pcbcraft_engine::part_groups::FIND_GROUP_CANDIDATES
+                ) {
                     let size_start = Instant::now();
                     let checked = check_report_reply_size(id, request, &result, reply_limit);
                     timing.reply_size_check_ns = timing.reply_size_check_ns.saturating_add(elapsed_ns(size_start));

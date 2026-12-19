@@ -9,6 +9,8 @@ use crate::{
 use serde_json::{Value, json};
 use std::sync::Arc;
 
+mod candidates;
+
 /// Apply a revision-checked command exactly as GUI and MCP callers do.
 fn apply(session: &mut Session, command: &str, mut params: Value) {
     if !matches!(command, "project.new" | "edit.undo" | "edit.redo") {
@@ -41,7 +43,8 @@ fn parts(count: usize, board: bool) -> (Session, Vec<String>) {
     let mut session = Session::default();
     apply(&mut session, "project.new", json!({"create_board":board}));
     for index in 0..count {
-        apply(&mut session, crate::PLACE_RESISTOR, json!({"x_nm":index as i64*25_400_000,"y_nm":0}));
+        let (col, row) = (index % 32, index / 32);
+        apply(&mut session, crate::PLACE_RESISTOR, json!({"x_nm":col as i64*25_400_000,"y_nm":row as i64*25_400_000}));
     }
     let part_instances = session.project().unwrap().part_instance_addresses().collect();
     (session, part_instances)
@@ -171,19 +174,25 @@ fn legacy_memberships_keep_their_bytes_above_four_thousand_records() {
     }
 }
 
+/// Place a full sheet, discarding placement history one row at a time.
+fn maximum_parts(board: bool) -> Session {
+    let (mut s, _) = parts(0, board);
+    for index in 0..crate::schematic::MAX_SYMBOLS {
+        let spacing = 12 * crate::schematic::GRID_NM;
+        apply(&mut s, crate::PLACE_RESISTOR, json!({"x_nm":(index % 64) as i64*spacing,"y_nm":(index / 64) as i64*spacing}));
+        if index % 64 == 63 {
+            s.open_snapshot(s.snapshot().unwrap());
+        }
+    }
+    s
+}
+
 /// Dense accepted membership, including the full 4096-by-256 space, saves through both native
 /// homes under the existing byte limits. Canonical compact output is byte-identical after reopen.
 #[test]
 fn maximum_memberships_save_and_reload_in_both_storage_homes() {
     for board in [false, true] {
-        let (mut s, _) = parts(0, board);
-        for index in 0..crate::schematic::MAX_SYMBOLS {
-            let spacing = 12 * crate::schematic::GRID_NM;
-            apply(&mut s, crate::PLACE_RESISTOR, json!({"x_nm":(index % 64) as i64*spacing,"y_nm":(index / 64) as i64*spacing}));
-            if index % 64 == 63 {
-                s.open_snapshot(s.snapshot().unwrap());
-            }
-        }
+        let mut s = maximum_parts(board);
         let ids: Vec<_> = s.project().unwrap().part_instance_addresses().collect();
         let groups: Vec<_> = (0..MAX_GROUPS).map(|index| create(&mut s, &format!("Group {index}"))).collect();
         s.open_snapshot(s.snapshot().unwrap());

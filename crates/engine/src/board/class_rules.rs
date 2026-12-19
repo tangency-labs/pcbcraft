@@ -362,7 +362,9 @@ impl NetRules {
                 by_membership.entry(membership).or_default().insert(id);
             }
         }
-        let intent = project.board_intent_memberships();
+        // The caller can supply the first assignment before the board contains any vias.
+        // Resolve its synthetic membership exactly as the candidate geometry will.
+        let intent = if assigned.peek().is_some() { project.accepted_net_memberships() } else { Default::default() };
         for address in assigned {
             #[cfg(test)]
             VIA_TARGETS.set(VIA_TARGETS.get() + 1);

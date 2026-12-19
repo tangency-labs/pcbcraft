@@ -614,6 +614,45 @@ fn native_library_close_preserves_unsaved_authoring() -> eframe::Result {
     Ok(())
 }
 
+/// Closing the polygon commits one revision; Escape leaves revision zero. Both release review.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn automatic_review_waits_for_polygon_pad_vertices() {
+    use crate::tests::manufacturing::{assert_canvas_review, finish_canvas_export, pending_canvas_export};
+    use pcbcraft_engine::schematic::Point;
+
+    for commit in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = pending_canvas_export();
+        h.set_size(egui::vec2(1600., 900.));
+        h.state_mut().new_library_item(Kind::Footprint);
+        h.run();
+        let editor = h.state().views.active.id();
+        let id = h.state().library_editors.active.unwrap();
+        h.state_mut().library_editors.documents.get_mut(&id).unwrap().camera.set_zoom(8.);
+        crate::tests::click(&mut h, "Polygon pad");
+        assert!(!h.state().has_library_gesture());
+        let area = h.get_by_label("Library canvas").rect();
+        let vertex = |h: &mut Harness<'_, PcbApp>, x_nm, y_nm| {
+            let position = h.state().library_editors.documents[&id].camera.screen(Point { x_nm, y_nm }, area);
+            crate::tests::same_frame_click(h, position);
+        };
+        vertex(&mut h, -600_000, -600_000);
+        vertex(&mut h, 600_000, -600_000);
+        vertex(&mut h, 600_000, 600_000);
+        finish_canvas_export(&mut h, dir.path());
+        assert!(matches!(&h.state().library_editors.documents[&id].tool, canvas::Tool::Polyline { points, .. } if points.len() == 3));
+        if commit {
+            vertex(&mut h, -600_000, 600_000);
+            vertex(&mut h, -600_000, -600_000);
+        } else {
+            h.key_press(egui::Key::Escape);
+        }
+        assert_canvas_review(&mut h, editor);
+        assert_eq!(h.state().library_editors.documents[&id].session.revision(), u64::from(commit));
+    }
+}
+
 /// The shared toolbar arms a real pad placement and closing the outline commits one insertion.
 #[test]
 fn footprint_editor_draws_a_numbered_polygon_pad() {
@@ -910,6 +949,8 @@ fn board_only_reference_image_opens_from_its_offline_pinned_footprint() {
     h.run();
     let editors = &h.state().library_editors;
     let editor = &editors.documents[&editors.active.unwrap()];
+    assert!(editor.local_target.is_none());
+    assert!(!h.state().can_apply_local_footprint(editors.active.unwrap()));
     let item = editor.session.snapshot();
     assert_eq!(item.assets, pinned.assets);
     assert_eq!(item.reference_images, pinned.reference_images);
@@ -2742,6 +2783,7 @@ fn definition_menus_separate_file_operations_from_library_actions() {
         for label in ["Preview pin table…", "Remap pins…"] {
             assert_eq!(h.query_by_label(label).is_some(), kind == Kind::Symbol, "{label}");
         }
+        assert_eq!(h.query_by_label("Apply to part instance").is_some(), kind == Kind::Footprint, "Apply to part instance");
     }
 }
 
@@ -3046,6 +3088,914 @@ fn expanded_library_properties_clear_status_only_after_a_successful_apply() {
     assert!(h.query_by_label("Old library notice").is_none());
 }
 
+/// Forking a placed footprint from the board layout remembers its part instance, applies the edited
+/// local variant back in one undoable step, returns to the layout, and leaves sibling instances untouched.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn fork_and_apply_local_footprint_returns_to_layout_and_preserves_siblings() {
+    let mut app = PcbApp::default();
+    let ctx = Context::default();
+    app.run("project.new", &json!({"name":"Local footprint test","create_board":true}));
+    for x_nm in [0, 10_000_000] {
+        app.run(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm":x_nm,"y_nm":0,"expected_revision":app.session.revision()}));
+        let component = app.session.project().unwrap().components().last().unwrap().id();
+        app.run(
+            pcbcraft_engine::ASSIGN_FOOTPRINT,
+            &json!({
+                "component": component,
+                "library": "basic-components",
+                "definition": "resistor-0603",
+                "definition_revision": 4,
+                "mapping": {"1": "1", "2": "2"},
+                "expected_revision": app.session.revision(),
+            }),
+        );
+        app.run(
+            pcbcraft_engine::PLACE_ASSIGNED_FOOTPRINT,
+            &json!({"component":component,"x_nm":x_nm,"y_nm":0,"expected_revision":app.session.revision()}),
+        );
+    }
+    let view = app.views.active.id();
+    app.run_window_command(&ctx, "view.set_workspace", &json!({"view":view.0,"workspace":"board"})).unwrap();
+    let view = app.views.active.id();
+    let footprints: Vec<_> = {
+        let project = app.session.project().unwrap();
+        let target = project.board_target().unwrap();
+        project.board_view(target).unwrap().footprints().map(|fp| (fp.id, fp.component)).collect()
+    };
+    assert_eq!(footprints.len(), 2);
+    app.run_window_command(&ctx, "view.select_footprints", &json!({"view":view.0,"footprints":[footprints[0].0]})).unwrap();
+
+    let project_rev_before = app.session.revision();
+    app.run_window_command(&ctx, "app.library_fork_selected", &json!({"kind":"footprint","view":view.0})).unwrap();
+    let doc_id = app.library_editors.active.unwrap();
+    assert!(app.library_editors.documents[&doc_id].local_target.is_some());
+
+    // Edit pad "1" width inside the Footprint Editor.
+    let (pad_obj, mut pad) = app.library_editors.documents[&doc_id]
+        .session
+        .snapshot()
+        .objects
+        .iter()
+        .find_map(|(&id, primitive)| match primitive {
+            pcbcraft_engine::authoring::Primitive::Pad { pad } if pad.number == "1" => Some((id, pad.clone())),
+            _ => None,
+        })
+        .unwrap();
+    let original_width = pad.width_nm;
+    pad.width_nm += 350_000;
+    let doc_rev = app.library_editors.documents[&doc_id].session.revision();
+    app.run_window_command(
+        &ctx,
+        "app.library_edit",
+        &json!({
+            "document": doc_id,
+            "expected_revision": doc_rev,
+            "action": Action::Replace { object: pad_obj, primitive: pcbcraft_engine::authoring::Primitive::Pad { pad } },
+        }),
+    )
+    .unwrap();
+
+    // Independent Edit copy inside the Footprint Editor clears local_target so external publish stays separate.
+    app.run_window_command(&ctx, "app.library_copy", &json!({"document":doc_id})).unwrap();
+    let copy_id = app.library_editors.active.unwrap();
+    assert_ne!(copy_id, doc_id);
+    assert!(app.library_editors.documents[&copy_id].local_target.is_none());
+    let copy_err = app.run_window_command(&ctx, "app.library_apply_local_footprint", &json!({"document":copy_id,"expected_revision":0})).unwrap_err();
+    assert!(copy_err.contains("Fork a footprint from the layout with Edit copy"), "{copy_err}");
+    app.run_window_command(&ctx, "app.library_close", &json!({"document":copy_id,"discard":true})).unwrap();
+
+    // Apply the layout-forked document to its part instance; returns to the board layout.
+    let doc_rev = app.library_editors.documents[&doc_id].session.revision();
+    app.run_window_command(&ctx, "app.library_apply_local_footprint", &json!({"document":doc_id,"expected_revision":doc_rev})).unwrap();
+    assert_eq!(app.session.revision(), project_rev_before + 1);
+    assert_eq!(app.views.active.workspace, crate::Workspace::Board);
+    assert!(app.views.active.definition.is_none());
+    assert!(!app.library_editors.documents.contains_key(&doc_id));
+
+    // Target instance received the project-local footprint; sibling retains the original.
+    let project = app.session.project().unwrap();
+    let assignments = project.footprint_assignments();
+    let first_assignment = assignments.iter().find(|a| a["component"] == footprints[0].1).unwrap();
+    let second_assignment = assignments.iter().find(|a| a["component"] == footprints[1].1).unwrap();
+    assert!(first_assignment["library"].as_str().unwrap().starts_with("project-"));
+    assert_eq!(second_assignment["library"], "basic-components");
+    let local_def =
+        project.footprint_catalog().into_iter().find(|d| d.library == first_assignment["library"] && d.id == first_assignment["definition"]).unwrap();
+    assert_eq!(local_def.pads.iter().find(|p| p.number == "1").unwrap().width_nm, original_width + 350_000);
+
+    // One project Undo restores the original footprint assignment.
+    app.run("edit.undo", &json!({}));
+    let assignments = app.session.project().unwrap().footprint_assignments();
+    let restored = assignments.iter().find(|a| a["component"] == footprints[0].1).unwrap();
+    assert_eq!(restored["library"], "basic-components");
+}
+
+/// Renaming the part instance after forking a footprint from the layout still reports
+/// the live reference in the desktop status notice when the local variant is applied.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn apply_local_footprint_notice_uses_live_reference_after_rename() {
+    let mut app = PcbApp::default();
+    let ctx = Context::default();
+    app.run("project.new", &json!({"name":"Local footprint rename test","create_board":true}));
+    app.run(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":app.session.revision()}));
+    let (component, symbol_id) = {
+        let project = app.session.project().unwrap();
+        let component = project.components().last().unwrap().id();
+        let symbol_id = project.symbols().last().unwrap().id();
+        (component, symbol_id)
+    };
+    app.run(
+        pcbcraft_engine::ASSIGN_FOOTPRINT,
+        &json!({
+            "component": component,
+            "library": "basic-components",
+            "definition": "resistor-0603",
+            "definition_revision": 4,
+            "mapping": {"1": "1", "2": "2"},
+            "expected_revision": app.session.revision(),
+        }),
+    );
+    app.run(pcbcraft_engine::PLACE_ASSIGNED_FOOTPRINT, &json!({"component":component,"x_nm":0,"y_nm":0,"expected_revision":app.session.revision()}));
+    let view = app.views.active.id();
+    app.run_window_command(&ctx, "view.set_workspace", &json!({"view":view.0,"workspace":"board"})).unwrap();
+    let view = app.views.active.id();
+    let footprint_id = {
+        let project = app.session.project().unwrap();
+        let target = project.board_target().unwrap();
+        project.board_view(target).unwrap().footprints().next().unwrap().id
+    };
+    app.run_window_command(&ctx, "view.select_footprints", &json!({"view":view.0,"footprints":[footprint_id]})).unwrap();
+    app.run_window_command(&ctx, "app.library_fork_selected", &json!({"kind":"footprint","view":view.0})).unwrap();
+    let doc_id = app.library_editors.active.unwrap();
+    assert_eq!(app.library_editors.documents[&doc_id].local_target.as_ref().unwrap().reference, "R1");
+
+    // Edit pad "1" width inside the Footprint Editor, then rename the part instance before applying.
+    let (pad_obj, mut pad) = app.library_editors.documents[&doc_id]
+        .session
+        .snapshot()
+        .objects
+        .iter()
+        .find_map(|(&id, primitive)| match primitive {
+            pcbcraft_engine::authoring::Primitive::Pad { pad } if pad.number == "1" => Some((id, pad.clone())),
+            _ => None,
+        })
+        .unwrap();
+    pad.width_nm += 250_000;
+    let doc_rev = app.library_editors.documents[&doc_id].session.revision();
+    app.run_window_command(
+        &ctx,
+        "app.library_edit",
+        &json!({
+            "document": doc_id,
+            "expected_revision": doc_rev,
+            "action": Action::Replace { object: pad_obj, primitive: pcbcraft_engine::authoring::Primitive::Pad { pad } },
+        }),
+    )
+    .unwrap();
+    app.run(
+        pcbcraft_engine::SET_SYMBOL_FIELDS,
+        &json!({
+            "symbol": symbol_id,
+            "reference": "R42",
+            "value": "10k",
+            "expected_revision": app.session.revision(),
+        }),
+    );
+    assert_eq!(app.session.project().unwrap().components().last().unwrap().reference(), "R42");
+
+    let doc_rev = app.library_editors.documents[&doc_id].session.revision();
+    app.run_window_command(&ctx, "app.library_apply_local_footprint", &json!({"document":doc_id,"expected_revision":doc_rev})).unwrap();
+    assert_eq!(app.message.as_deref(), Some("Applied Project-only footprint variant to R42."));
+    let assignments = app.session.project().unwrap().footprint_assignments();
+    let applied = assignments.iter().find(|a| a["component"] == component).unwrap();
+    assert!(applied["library"].as_str().unwrap().starts_with("project-"));
+}
+
+/// Applying a layout-forked footprint from a detached board window via live MCP or from another
+/// window's Footprint Editor frame must restore the caller's bound host and panels while returning
+/// the detached view to its board layout, leaving Home and focusing its viewport.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn apply_local_footprint_in_detached_window_preserves_caller_host_and_panels() {
+    let mut app = PcbApp::default();
+    let ctx = Context::default();
+    app.run("project.new", &json!({"name":"Detached local footprint test","create_board":true}));
+    app.run(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":app.session.revision()}));
+    let component = app.session.project().unwrap().components().last().unwrap().id();
+    app.run(
+        pcbcraft_engine::ASSIGN_FOOTPRINT,
+        &json!({
+            "component": component,
+            "library": "basic-components",
+            "definition": "resistor-0603",
+            "definition_revision": 4,
+            "mapping": {"1": "1", "2": "2"},
+            "expected_revision": app.session.revision(),
+        }),
+    );
+    app.run(pcbcraft_engine::PLACE_ASSIGNED_FOOTPRINT, &json!({"component":component,"x_nm":0,"y_nm":0,"expected_revision":app.session.revision()}));
+
+    // Keep the main window on Schematic with distinctive panel state, and detach a board view.
+    let main_host = app.views.main;
+    let main_view = app.views.active.id();
+    assert_eq!(app.views.active.workspace, crate::Workspace::Schematic);
+    app.properties_open = true;
+    app.ribbon_tab = 2;
+
+    let detached_view = app.views.open_beside(main_view).unwrap();
+    app.run_window_command(&ctx, "view.detach", &json!({"view":detached_view.0})).unwrap();
+    let detached_host = app.views.owner(detached_view).unwrap();
+    assert_ne!(detached_host, main_host);
+    assert_eq!(app.views.host, main_host);
+
+    app.run_window_command(&ctx, "view.set_workspace", &json!({"view":detached_view.0,"workspace":"board"})).unwrap();
+    let detached_view = app.views.hosts[&detached_host].focused;
+    let footprint_id = {
+        let project = app.session.project().unwrap();
+        let target = project.board_target().unwrap();
+        project.board_view(target).unwrap().footprints().next().unwrap().id
+    };
+    app.run_window_command(&ctx, "view.select_footprints", &json!({"view":detached_view.0,"footprints":[footprint_id]})).unwrap();
+
+    // Fork from the detached board view; main host remains bound and intact.
+    app.run_window_command(&ctx, "app.library_fork_selected", &json!({"kind":"footprint","view":detached_view.0})).unwrap();
+    assert_eq!(app.views.host, main_host);
+    assert_eq!(app.views.active.id(), main_view);
+    let doc_id = app.views.view(detached_view).unwrap().definition.unwrap();
+    assert_eq!(app.library_editors.documents[&doc_id].local_target.as_ref().unwrap().return_view, detached_view);
+
+    // Edit pad "1" width inside the forked footprint document.
+    let (pad_obj, mut pad) = app.library_editors.documents[&doc_id]
+        .session
+        .snapshot()
+        .objects
+        .iter()
+        .find_map(|(&id, primitive)| match primitive {
+            pcbcraft_engine::authoring::Primitive::Pad { pad } if pad.number == "1" => Some((id, pad.clone())),
+            _ => None,
+        })
+        .unwrap();
+    let original_width = pad.width_nm;
+    pad.width_nm += 400_000;
+    let doc_rev = app.library_editors.documents[&doc_id].session.revision();
+    app.run_window_command(
+        &ctx,
+        "app.library_edit",
+        &json!({
+            "document": doc_id,
+            "expected_revision": doc_rev,
+            "action": Action::Replace { object: pad_obj, primitive: pcbcraft_engine::authoring::Primitive::Pad { pad } },
+        }),
+    )
+    .unwrap();
+
+    // Home in the main window disables detached workspaces until Apply returns to Layout.
+    app.run_window_command(&ctx, "app.set_home", &json!({"shown":true})).unwrap();
+    assert!(app.home);
+    // Apply via live MCP while main_host is bound (detached return_view lives in detached_host).
+    let doc_rev = app.library_editors.documents[&doc_id].session.revision();
+    ctx.set_embed_viewports(false);
+    let mut apply_result = None;
+    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        ui.ctx().show_viewport_deferred(crate::editor_windows::viewport(detached_host), egui::ViewportBuilder::default(), |_, _| {});
+        let ui_ctx = ui.ctx().clone();
+        apply_result = Some(pcbcraft_mcp::live::call_editor(
+            &mut crate::live_control::LiveEditor { app: &mut app, ctx: &ui_ctx },
+            &json!({
+                "method": "engine.execute",
+                "params": {
+                    "command": "app.library_apply_local_footprint",
+                    "params": {"document": doc_id, "expected_revision": doc_rev},
+                },
+            }),
+        ));
+    });
+    output.textures_delta.clear();
+    apply_result.unwrap().unwrap();
+    assert!(!app.home, "the focused detached Layout must be usable");
+
+    // Main host, its active view, and its panels must remain intact without leaking detached_host.
+    assert_eq!(app.views.host, main_host);
+    assert_eq!(app.views.active.id(), main_view);
+    assert_eq!(app.views.active.workspace, crate::Workspace::Schematic);
+    assert!(app.properties_open);
+    assert_eq!(app.ribbon_tab, 2);
+
+    // Detached return_view returned to Board without a definition binding and received Focus.
+    let returned = app.views.view(detached_view).unwrap();
+    assert_eq!(returned.workspace, crate::Workspace::Board);
+    assert!(returned.definition.is_none());
+    assert!(returned.library.is_none());
+    assert_eq!(app.views.hosts[&detached_host].focused, detached_view);
+    assert!(
+        output
+            .viewport_output
+            .get(&crate::editor_windows::viewport(detached_host))
+            .is_some_and(|vp| vp.commands.contains(&egui::ViewportCommand::Focus)),
+        "expected Focus viewport command for detached host"
+    );
+    assert!(!app.library_editors.documents.contains_key(&doc_id));
+    let project = app.session.project().unwrap();
+    let assignments = project.footprint_assignments();
+    let applied = assignments.iter().find(|a| a["component"] == component).unwrap();
+    assert!(applied["library"].as_str().unwrap().starts_with("project-"));
+    let local_def = project.footprint_catalog().into_iter().find(|d| d.library == applied["library"] && d.id == applied["definition"]).unwrap();
+    assert_eq!(local_def.pads.iter().find(|p| p.number == "1").unwrap().width_nm, original_width + 400_000);
+
+    // Also verify applying from a different host's live Footprint Editor frame (main window showing
+    // a draft forked from detached_view) keeps the rendering host bound throughout the frame.
+    app.run("edit.undo", &json!({}));
+    let footprint_id = {
+        let project = app.session.project().unwrap();
+        let target = project.board_target().unwrap();
+        project.board_view(target).unwrap().footprints().next().unwrap().id
+    };
+    app.run_window_command(&ctx, "view.select_footprints", &json!({"view":detached_view.0,"footprints":[footprint_id]})).unwrap();
+    app.run_window_command(&ctx, "app.library_fork_selected", &json!({"kind":"footprint","view":detached_view.0})).unwrap();
+    let second_doc = app.views.view(detached_view).unwrap().definition.unwrap();
+    app.place_library_document(&ctx, second_doc, pcbcraft_chrome::workspace::Placement::Here).unwrap();
+    assert_eq!(app.views.active.id(), main_view);
+    assert_eq!(app.views.active.definition, Some(second_doc));
+
+    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    egui::Context::set_immediate_viewport_renderer(|ctx, mut viewport| {
+        let mut input = egui::RawInput {
+            viewport_id: viewport.ids.this,
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1100.0, 760.0))),
+            time: Some(ctx.input(|i| i.time)),
+            ..Default::default()
+        };
+        input.viewports.insert(viewport.ids.this, egui::ViewportInfo { parent: Some(egui::ViewportId::ROOT), ..Default::default() });
+        let mut output = ctx.run_ui(input, |ui| (viewport.viewport_ui_cb)(ui));
+        output.textures_delta.clear();
+    });
+    h.ctx.set_embed_viewports(false);
+    h.run();
+    h.get_by_role_and_label(egui::Role::Button, "Library").click();
+    h.run();
+    crate::tests::click(&mut h, "Apply to part instance");
+    h.run();
+
+    assert_eq!(h.state().views.host, main_host);
+    assert_eq!(h.state().views.active.id(), main_view);
+    assert!(h.state().views.active.definition.is_none());
+    assert!(h.state().properties_open);
+    assert_eq!(h.state().ribbon_tab, 2);
+    let returned = h.state().views.view(detached_view).unwrap();
+    assert_eq!(returned.workspace, crate::Workspace::Board);
+    assert!(returned.definition.is_none());
+    assert!(!h.state().library_editors.documents.contains_key(&second_doc));
+}
+
+/// Returning to a layout view that switched to Schematic while the footprint draft was open
+/// must switch back through `EditorView::switch`, restoring the parked board camera and
+/// preserving board view state such as hidden layers instead of triggering a binding reset.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn apply_local_footprint_restores_board_camera_and_hidden_layers_after_schematic_switch() {
+    let mut app = PcbApp::default();
+    let ctx = Context::default();
+    app.run("project.new", &json!({"name":"Schematic switch return test","create_board":true}));
+    app.run(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":app.session.revision()}));
+    let component = app.session.project().unwrap().components().last().unwrap().id();
+    app.run(
+        pcbcraft_engine::ASSIGN_FOOTPRINT,
+        &json!({
+            "component": component,
+            "library": "basic-components",
+            "definition": "resistor-0603",
+            "definition_revision": 4,
+            "mapping": {"1": "1", "2": "2"},
+            "expected_revision": app.session.revision(),
+        }),
+    );
+    app.run(pcbcraft_engine::PLACE_ASSIGNED_FOOTPRINT, &json!({"component":component,"x_nm":0,"y_nm":0,"expected_revision":app.session.revision()}));
+
+    let return_view = app.views.active.id();
+    app.run_window_command(&ctx, "view.set_workspace", &json!({"view":return_view.0,"workspace":"board"})).unwrap();
+    let return_view = app.views.active.id();
+    let hidden_layer = crate::editor_view::RATSNEST_KEY.to_owned();
+    let board_center = pcbcraft_engine::schematic::Point { x_nm: 10_000_000, y_nm: -5_000_000 };
+    let board_zoom = 2.5_f32;
+    app.views.active.board.hidden_layers.insert(hidden_layer.clone());
+    app.views.active.camera.set_zoom(board_zoom);
+    app.views.active.camera.center_on(board_center);
+    let saved_center = app.views.active.camera.center();
+    let saved_zoom = app.views.active.camera.zoom();
+    assert!((saved_center.x_nm - board_center.x_nm).abs() <= 100);
+    assert!((saved_center.y_nm - board_center.y_nm).abs() <= 100);
+
+    let footprint_id = {
+        let project = app.session.project().unwrap();
+        let target = project.board_target().unwrap();
+        project.board_view(target).unwrap().footprints().next().unwrap().id
+    };
+    app.run_window_command(&ctx, "view.select_footprints", &json!({"view":return_view.0,"footprints":[footprint_id]})).unwrap();
+    app.run_window_command(&ctx, "app.library_fork_selected", &json!({"kind":"footprint","view":return_view.0})).unwrap();
+    let doc_id = app.views.view(return_view).unwrap().definition.unwrap();
+
+    // Switch the return view itself to Schematic with a distinct camera while the forked draft stays open.
+    app.views.switch_workspace(return_view, crate::Workspace::Schematic, &app.session);
+    {
+        let switched = app.views.view_mut(return_view).unwrap();
+        assert_eq!(switched.workspace, crate::Workspace::Schematic);
+        assert!(!switched.auxiliary());
+        switched.camera.set_zoom(0.5);
+        switched.camera.center_on(pcbcraft_engine::schematic::Point { x_nm: -40_000_000, y_nm: 30_000_000 });
+        assert_ne!(switched.camera.center(), saved_center);
+        assert_ne!(switched.camera.zoom().to_bits(), saved_zoom.to_bits());
+    }
+
+    let doc_rev = app.library_editors.documents[&doc_id].session.revision();
+    app.run_window_command(&ctx, "app.library_apply_local_footprint", &json!({"document":doc_id,"expected_revision":doc_rev})).unwrap();
+
+    assert_eq!(app.views.active.id(), return_view);
+    let returned = app.views.view(return_view).unwrap();
+    assert_eq!(returned.workspace, crate::Workspace::Board);
+    assert!(!returned.auxiliary());
+    assert!(returned.board.hidden_layers.contains(&hidden_layer));
+    assert_eq!(returned.camera.center(), saved_center);
+    assert_eq!(returned.camera.zoom().to_bits(), saved_zoom.to_bits());
+}
+
+/// Returning to a layout view that opened an auxiliary overlay (Manufacturing or 3D Render) or
+/// Home while the footprint draft was open must clear those overlays through `EditorView::switch`
+/// and show the board layout again without losing board layer visibility.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn apply_local_footprint_clears_auxiliary_overlays_on_return_view() {
+    let mut app = PcbApp::default();
+    let ctx = Context::default();
+    app.run("project.new", &json!({"name":"Auxiliary overlay return test","create_board":true}));
+    app.run(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":app.session.revision()}));
+    let component = app.session.project().unwrap().components().last().unwrap().id();
+    app.run(
+        pcbcraft_engine::ASSIGN_FOOTPRINT,
+        &json!({
+            "component": component,
+            "library": "basic-components",
+            "definition": "resistor-0603",
+            "definition_revision": 4,
+            "mapping": {"1": "1", "2": "2"},
+            "expected_revision": app.session.revision(),
+        }),
+    );
+    app.run(pcbcraft_engine::PLACE_ASSIGNED_FOOTPRINT, &json!({"component":component,"x_nm":0,"y_nm":0,"expected_revision":app.session.revision()}));
+
+    let return_view = app.views.active.id();
+    app.run_window_command(&ctx, "view.set_workspace", &json!({"view":return_view.0,"workspace":"board"})).unwrap();
+    let return_view = app.views.active.id();
+    let hidden_layer = crate::editor_view::RATSNEST_KEY.to_owned();
+    app.views.active.board.hidden_layers.insert(hidden_layer.clone());
+
+    let footprint_id = {
+        let project = app.session.project().unwrap();
+        let target = project.board_target().unwrap();
+        project.board_view(target).unwrap().footprints().next().unwrap().id
+    };
+    app.run_window_command(&ctx, "view.select_footprints", &json!({"view":return_view.0,"footprints":[footprint_id]})).unwrap();
+    app.run_window_command(&ctx, "app.library_fork_selected", &json!({"kind":"footprint","view":return_view.0})).unwrap();
+    let doc_id = app.views.view(return_view).unwrap().definition.unwrap();
+
+    // Open Manufacturing overlay and Home on the return view before applying the local variant.
+    app.place_manufacturing(&ctx, pcbcraft_chrome::workspace::Placement::Here).unwrap();
+    assert!(app.views.active.manufacturing.is_some());
+    assert!(app.views.active.auxiliary());
+    app.home = true;
+
+    let doc_rev = app.library_editors.documents[&doc_id].session.revision();
+    app.run_window_command(&ctx, "app.library_apply_local_footprint", &json!({"document":doc_id,"expected_revision":doc_rev})).unwrap();
+
+    let returned = app.views.view(return_view).unwrap();
+    assert_eq!(returned.workspace, crate::Workspace::Board);
+    assert!(returned.manufacturing.is_none());
+    assert!(returned.render.is_none());
+    assert!(returned.library.is_none());
+    assert!(returned.definition.is_none());
+    assert!(!returned.auxiliary());
+    assert!(!app.home);
+    assert!(returned.board.hidden_layers.contains(&hidden_layer));
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        app.run("edit.undo", &json!({}));
+        let footprint_id = {
+            let project = app.session.project().unwrap();
+            let target = project.board_target().unwrap();
+            project.board_view(target).unwrap().footprints().next().unwrap().id
+        };
+        app.run_window_command(&ctx, "view.select_footprints", &json!({"view":return_view.0,"footprints":[footprint_id]})).unwrap();
+        app.run_window_command(&ctx, "app.library_fork_selected", &json!({"kind":"footprint","view":return_view.0})).unwrap();
+        let second_doc = app.views.view(return_view).unwrap().definition.unwrap();
+
+        app.place_render(&ctx, pcbcraft_chrome::workspace::Placement::Here).unwrap();
+        assert!(app.views.active.render.is_some());
+        assert!(app.views.active.auxiliary());
+
+        let doc_rev = app.library_editors.documents[&second_doc].session.revision();
+        app.run_window_command(&ctx, "app.library_apply_local_footprint", &json!({"document":second_doc,"expected_revision":doc_rev})).unwrap();
+
+        let returned = app.views.view(return_view).unwrap();
+        assert_eq!(returned.workspace, crate::Workspace::Board);
+        assert!(returned.render.is_none());
+        assert!(returned.manufacturing.is_none());
+        assert!(returned.library.is_none());
+        assert!(returned.definition.is_none());
+        assert!(!returned.auxiliary());
+        assert!(returned.board.hidden_layers.contains(&hidden_layer));
+    }
+}
+
+/// Fork two independently addressed drafts of the same placed resistor, leaving the second active.
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::unwrap_used)]
+fn two_local_footprint_drafts() -> (PcbApp, Context, u64, u64) {
+    let mut app = PcbApp::default();
+    let ctx = Context::default();
+    app.run("project.new", &json!({"name":"Local footprint drafts","create_board":true}));
+    app.run(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":app.session.revision()}));
+    let component = app.session.project().unwrap().components().last().unwrap().id();
+    app.run(
+        pcbcraft_engine::ASSIGN_FOOTPRINT,
+        &json!({
+            "component": component,
+            "library": "basic-components",
+            "definition": "resistor-0603",
+            "definition_revision": 4,
+            "mapping": {"1": "1", "2": "2"},
+            "expected_revision": app.session.revision(),
+        }),
+    );
+    app.run(pcbcraft_engine::PLACE_ASSIGNED_FOOTPRINT, &json!({"component":component,"x_nm":0,"y_nm":0,"expected_revision":app.session.revision()}));
+
+    let board_view = app.views.active.id();
+    app.run_window_command(&ctx, "view.set_workspace", &json!({"view":board_view.0,"workspace":"board"})).unwrap();
+    let board_view = app.views.active.id();
+    let footprint_id = {
+        let project = app.session.project().unwrap();
+        let target = project.board_target().unwrap();
+        project.board_view(target).unwrap().footprints().next().unwrap().id
+    };
+
+    // Fork two copies of footprint A for the same part instance.
+    app.run_window_command(&ctx, "view.select_footprints", &json!({"view":board_view.0,"footprints":[footprint_id]})).unwrap();
+    app.run_window_command(&ctx, "app.library_fork_selected", &json!({"kind":"footprint","view":board_view.0})).unwrap();
+    let first_doc = app.library_editors.active.unwrap();
+    app.run_window_command(&ctx, "app.library_focus", &json!({})).unwrap();
+    app.run_window_command(&ctx, "view.select_footprints", &json!({"view":board_view.0,"footprints":[footprint_id]})).unwrap();
+    app.run_window_command(&ctx, "app.library_fork_selected", &json!({"kind":"footprint","view":board_view.0})).unwrap();
+    let second_doc = app.library_editors.active.unwrap();
+    assert_ne!(first_doc, second_doc);
+    (app, ctx, first_doc, second_doc)
+}
+
+/// An accepted baseline retains the old placement until Update PCB, not its deleted component.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn local_footprint_requires_a_live_component_before_and_after_fork() {
+    let (mut app, ctx, _, id) = two_local_footprint_drafts();
+    let view = app.library_editors.documents[&id].local_target.as_ref().unwrap().return_view;
+    let symbol = app.session.project().unwrap().symbols().last().unwrap().id();
+    app.session.apply(pcbcraft_engine::INITIALIZE_UPDATE_BASELINE, &json!({"expected_revision":app.session.revision()})).unwrap();
+    assert!(app.can_apply_local_footprint(id));
+    app.session.apply(pcbcraft_engine::DELETE_SYMBOL, &json!({"symbol":symbol,"expected_revision":app.session.revision()})).unwrap();
+    assert!(!app.can_apply_local_footprint(id));
+    let footprint = app.session.project().unwrap().boards().next().unwrap().footprints().next().unwrap().id;
+    app.run_window_command(&ctx, "app.library_focus", &json!({})).unwrap();
+    app.run_window_command(&ctx, "view.select_footprints", &json!({"view":view.0,"footprints":[footprint]})).unwrap();
+    app.run_window_command(&ctx, "app.library_fork_selected", &json!({"kind":"footprint","view":view.0})).unwrap();
+    let copy = app.library_editors.active.unwrap();
+    assert!(app.library_editors.documents[&copy].local_target.is_none());
+    assert!(!app.can_apply_local_footprint(copy));
+}
+
+/// A reopened snapshot has the same persistent IDs but is not the opening that authorized the draft.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn local_footprint_rejects_another_opening_of_the_same_project() {
+    let (mut app, ctx, _, id) = two_local_footprint_drafts();
+    assert!(app.can_apply_local_footprint(id));
+    let before = app.session.snapshot().unwrap();
+    app.session.open_snapshot(before.clone());
+    assert!(!app.can_apply_local_footprint(id));
+    let revision = app.library_editors.documents[&id].session.revision();
+    let error = app.apply_local_footprint_document(&ctx, id, Some(revision)).unwrap_err();
+    assert!(error.contains("reopened"), "{error}");
+    assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+    assert!(app.library_editors.documents.contains_key(&id));
+}
+
+/// Moving a connected pad leaves the draft open until the displayed loss is approved.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn local_footprint_loose_ends_require_confirmation() {
+    check_local_footprint_review(false);
+    check_local_footprint_review(true);
+}
+
+/// Exercise a cap and an interior contact separately through live and interactive Apply.
+#[cfg(not(target_arch = "wasm32"))]
+fn check_local_footprint_review(shaft: bool) {
+    let (mut app, ctx, _, id) = two_local_footprint_drafts();
+    let (object, mut pad) = app.library_editors.documents[&id]
+        .session
+        .snapshot()
+        .objects
+        .iter()
+        .find_map(|(&id, primitive)| match primitive {
+            pcbcraft_engine::authoring::Primitive::Pad { pad } if pad.number == "1" => Some((id, pad.clone())),
+            _ => None,
+        })
+        .unwrap();
+    app.session
+        .apply(
+            pcbcraft_engine::INITIALIZE_BOARD_SETUP,
+            &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":app.session.revision()}),
+        )
+        .unwrap();
+    let top = app.session.project().unwrap().boards().next().unwrap().layers().into_iter().find(|layer| layer.name == "Top").unwrap().id;
+    let mut start = pad.center;
+    let mut end = pad.center;
+    if shaft {
+        start.x_nm -= 3_000_000;
+        end.x_nm += 3_000_000;
+    } else {
+        end.y_nm -= 3_000_000;
+    }
+    app.session
+        .apply(pcbcraft_engine::ADD_TRACKS, &json!({"layer":top,"width_nm":100_000,"points":[start,end],"expected_revision":app.session.revision()}))
+        .unwrap();
+    pad.center.y_nm += 3_000_000;
+    let revision = app.library_editors.documents[&id].session.revision();
+    app.library_editors.edit(id, revision, Action::Replace { object, primitive: pcbcraft_engine::authoring::Primitive::Pad { pad } }).unwrap();
+    let before = app.session.snapshot().unwrap();
+    let revision = app.library_editors.documents[&id].session.revision();
+    let error = pcbcraft_mcp::live::call_editor(
+        &mut crate::live_control::LiveEditor { app: &mut app, ctx: &ctx },
+        &json!({"method":"engine.execute","params":{
+            "command":"app.library_apply_local_footprint","inspect":false,"params":{"document":id,"expected_revision":revision}
+        }}),
+    )
+    .unwrap_err();
+    assert!(format!("{error:?}").contains("Review loose ends"), "{error:?}");
+    assert!(matches!(app.dialog, Dialog::None));
+    assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+    for confirm in [false, true] {
+        app.apply_local_footprint_document(&ctx, id, None).unwrap();
+        let Dialog::LocalFootprint(review) = std::mem::take(&mut app.dialog) else { panic!("missing loose-end review") };
+        assert_eq!(review.rows.len(), 1);
+        assert!(review.rows[0].contains(if shaft { "Pad 1: track_shaft" } else { "Pad 1: track_start" }));
+        assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+        assert!(app.library_editors.documents.contains_key(&id));
+        if confirm {
+            app.review_local_footprint(&ctx, id, Some(review.draft_revision), Some(&review)).unwrap();
+        }
+    }
+    assert!(!app.library_editors.documents.contains_key(&id));
+    assert!(!Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+}
+
+/// Local Apply must leave an uncertain external publication verifiable. Only the other draft can
+/// commit, close and report its engine call to the desktop recovery timer.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn apply_local_footprint_preserves_unconfirmed_publication_and_times_only_the_commit() {
+    use pcbcraft_engine::authoring::publishing as engine;
+
+    let (mut app, ctx, other, id) = two_local_footprint_drafts();
+    let draft = app.library_editors.documents[&id].session.snapshot();
+    let revision = app.library_editors.documents[&id].session.revision();
+    let manifest = engine::new_library("workshop", "Workshop", "MIT OR Apache-2.0").unwrap();
+    let prepared = engine::prepare(draft.clone(), &manifest, 0, None, false).unwrap();
+    assert!(app.can_apply_local_footprint(id));
+    app.library_editors.publisher.recovery = Some(publishing::Request {
+        document: id,
+        source: "workshop-source".into(),
+        path: "workshop".into(),
+        generation: app.session.libraries().generation(),
+        prepared: publishing::Capture::Drawing(prepared),
+    });
+    let captured = app.library_editors.publisher.inspect();
+    assert!(!app.can_apply_local_footprint(id));
+    assert!(app.can_apply_local_footprint(other));
+
+    // Consume setup timings before checking the two commands, without waiting for a long edit.
+    app.autosave_tick(&ctx, std::time::Duration::ZERO);
+    let before = app.session.snapshot().unwrap();
+    let project_revision = app.session.revision();
+    let error = pcbcraft_mcp::live::call_editor(
+        &mut crate::live_control::LiveEditor { app: &mut app, ctx: &ctx },
+        &json!({"method":"engine.execute","params":{
+            "command":"app.library_apply_local_footprint","params":{"document":id,"expected_revision":revision}
+        }}),
+    )
+    .unwrap_err();
+    assert!(error.message().contains("verify the captured publication"), "{error}");
+    assert_eq!(app.session.revision(), project_revision);
+    assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+    assert!(Arc::ptr_eq(&draft, &app.library_editors.documents[&id].session.snapshot()));
+    assert_eq!(app.library_editors.publisher.inspect(), captured);
+    assert!(app.autosave.pending_command_duration().is_zero());
+
+    let other_revision = app.library_editors.documents[&other].session.revision();
+    app.run_window_command(&ctx, "app.library_apply_local_footprint", &json!({"document":other,"expected_revision":other_revision})).unwrap();
+    assert_eq!(app.session.revision(), project_revision + 1);
+    assert!(!app.autosave.pending_command_duration().is_zero());
+    assert!(!app.library_editors.documents.contains_key(&other));
+    assert!(Arc::ptr_eq(&draft, &app.library_editors.documents[&id].session.snapshot()));
+    assert_eq!(app.library_editors.publisher.inspect(), captured);
+}
+
+/// A draft forked from footprint A must be rejected without closing it if the part instance's
+/// source footprint has since been replaced by variant B, while still allowing reference renames
+/// and unrelated project edits when footprint A is still active.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn preview_and_apply_local_footprint_reject_stale_draft_when_source_footprint_changes() {
+    let (mut app, ctx, first_doc, second_doc) = two_local_footprint_drafts();
+    let (component, symbol_id) = {
+        let project = app.session.project().unwrap();
+        (project.components().last().unwrap().id(), project.symbols().last().unwrap().id())
+    };
+
+    // Give each draft a distinct pad 1 width while keeping the same pad numbers.
+    let widen_pad = |app: &mut PcbApp, doc_id: u64, delta_nm: i64| -> i64 {
+        let (pad_obj, mut pad) = app.library_editors.documents[&doc_id]
+            .session
+            .snapshot()
+            .objects
+            .iter()
+            .find_map(|(&id, primitive)| match primitive {
+                pcbcraft_engine::authoring::Primitive::Pad { pad } if pad.number == "1" => Some((id, pad.clone())),
+                _ => None,
+            })
+            .unwrap();
+        pad.width_nm += delta_nm;
+        let next_width = pad.width_nm;
+        let doc_rev = app.library_editors.documents[&doc_id].session.revision();
+        app.run_window_command(
+            &ctx,
+            "app.library_edit",
+            &json!({
+                "document": doc_id,
+                "expected_revision": doc_rev,
+                "action": Action::Replace { object: pad_obj, primitive: pcbcraft_engine::authoring::Primitive::Pad { pad } },
+            }),
+        )
+        .unwrap();
+        next_width
+    };
+    let width_b = widen_pad(&mut app, first_doc, 200_000);
+    let width_c = widen_pad(&mut app, second_doc, 500_000);
+
+    // Apply the first copy -> creates variant B and closes first_doc.
+    let first_rev = app.library_editors.documents[&first_doc].session.revision();
+    app.run_window_command(&ctx, "app.library_apply_local_footprint", &json!({"document":first_doc,"expected_revision":first_rev})).unwrap();
+    assert!(!app.library_editors.documents.contains_key(&first_doc));
+    let rev_after_b = app.session.revision();
+    let assignment_b = app.session.project().unwrap().footprint_assignments().into_iter().find(|a| a["component"] == component).unwrap();
+
+    // The same Edit copy envelope must be rejected by both engine commands at B's current revision.
+    let second_rev = app.library_editors.documents[&second_doc].session.revision();
+    let draft = app.library_editors.documents[&second_doc].session.snapshot();
+    let params = json!({"part_instance":component,"item":draft.as_ref(),"expected_revision":rev_after_b});
+    let before = app.session.snapshot().unwrap();
+    for command in ["library.preview_local_footprint", "library.apply_local_footprint"] {
+        let error = app.session.execute(command, &params).unwrap_err();
+        assert!(error.to_string().contains("stale"), "{command}: {error}");
+        assert_eq!(app.session.revision(), rev_after_b);
+        assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+        assert!(Arc::ptr_eq(&draft, &app.library_editors.documents[&second_doc].session.snapshot()));
+    }
+
+    // Applying through the editor must also leave the second draft open.
+    let err = app
+        .run_window_command(&ctx, "app.library_apply_local_footprint", &json!({"document":second_doc,"expected_revision":second_rev}))
+        .unwrap_err();
+    assert!(err.contains("stale"), "expected stale-draft error, got: {err}");
+    assert!(app.library_editors.documents.contains_key(&second_doc), "stale draft must stay open");
+    assert_eq!(app.session.revision(), rev_after_b);
+    let project = app.session.project().unwrap();
+    let still_b = project.footprint_assignments().into_iter().find(|a| a["component"] == component).unwrap();
+    assert_eq!(still_b["library"], assignment_b["library"]);
+    assert_eq!(still_b["definition"], assignment_b["definition"]);
+    let def_b = project.footprint_catalog().into_iter().find(|d| d.library == still_b["library"] && d.id == still_b["definition"]).unwrap();
+    assert_eq!(def_b.pads.iter().find(|p| p.number == "1").unwrap().width_nm, width_b);
+
+    // Undoing variant B restores footprint A; renaming R1 -> R99 and placing an unrelated resistor
+    // still lets second_doc apply cleanly because footprint A is active again.
+    app.run("edit.undo", &json!({}));
+    app.run(
+        pcbcraft_engine::SET_SYMBOL_FIELDS,
+        &json!({"symbol":symbol_id,"reference":"R99","value":"10k","expected_revision":app.session.revision()}),
+    );
+    app.run(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm":20_000_000,"y_nm":0,"expected_revision":app.session.revision()}));
+    let params = json!({"part_instance":component,"item":draft.as_ref(),"expected_revision":app.session.revision()});
+    let preview = app.session.execute("library.preview_local_footprint", &params).unwrap();
+    assert_eq!(preview["reference"], "R99");
+    assert_eq!(preview["applied"], false);
+    let second_rev = app.library_editors.documents[&second_doc].session.revision();
+    app.run_window_command(&ctx, "app.library_apply_local_footprint", &json!({"document":second_doc,"expected_revision":second_rev})).unwrap();
+    assert_eq!(app.message.as_deref(), Some("Applied Project-only footprint variant to R99."));
+    assert!(!app.library_editors.documents.contains_key(&second_doc));
+    let project = app.session.project().unwrap();
+    let applied_c = project.footprint_assignments().into_iter().find(|a| a["component"] == component).unwrap();
+    let def_c = project.footprint_catalog().into_iter().find(|d| d.library == applied_c["library"] && d.id == applied_c["definition"]).unwrap();
+    assert_eq!(def_c.pads.iter().find(|p| p.number == "1").unwrap().width_nm, width_c);
+}
+
+/// Applying a forked footprint draft after its original split Layout pane has been closed must
+/// still return to Layout in a surviving pane (preferring a surviving Layout pane and its camera
+/// when one exists, or switching the surviving Schematic pane to Layout otherwise).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn apply_local_footprint_returns_to_layout_after_original_pane_closes() {
+    let mut app = PcbApp::default();
+    let ctx = Context::default();
+    app.run("project.new", &json!({"name":"Closed return pane test","create_board":true}));
+    app.run(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":app.session.revision()}));
+    let component = app.session.project().unwrap().components().last().unwrap().id();
+    app.run(
+        pcbcraft_engine::ASSIGN_FOOTPRINT,
+        &json!({
+            "component": component,
+            "library": "basic-components",
+            "definition": "resistor-0603",
+            "definition_revision": 4,
+            "mapping": {"1": "1", "2": "2"},
+            "expected_revision": app.session.revision(),
+        }),
+    );
+    app.run(pcbcraft_engine::PLACE_ASSIGNED_FOOTPRINT, &json!({"component":component,"x_nm":0,"y_nm":0,"expected_revision":app.session.revision()}));
+
+    // Keep main_view on Schematic, open a split Layout pane, fork from it, then close the split pane.
+    let main_view = app.views.active.id();
+    assert_eq!(app.views.active.workspace, crate::Workspace::Schematic);
+    let split_view = app.views.open_beside(main_view).unwrap();
+    app.run_window_command(&ctx, "view.set_workspace", &json!({"view":split_view.0,"workspace":"board"})).unwrap();
+    let split_view = app.views.hosts[&app.views.main].focused;
+    let footprint_id = {
+        let project = app.session.project().unwrap();
+        let target = project.board_target().unwrap();
+        project.board_view(target).unwrap().footprints().next().unwrap().id
+    };
+    app.run_window_command(&ctx, "view.select_footprints", &json!({"view":split_view.0,"footprints":[footprint_id]})).unwrap();
+    app.run_window_command(&ctx, "app.library_fork_selected", &json!({"kind":"footprint","view":split_view.0})).unwrap();
+    let doc_id = app.views.view(split_view).unwrap().definition.unwrap();
+    assert_eq!(app.library_editors.documents[&doc_id].local_target.as_ref().unwrap().return_view, split_view);
+
+    app.views.close_view(split_view);
+    app.sync_library_bindings();
+    assert!(app.views.owner(split_view).is_none());
+    assert!(app.library_editors.documents.contains_key(&doc_id));
+    assert_eq!(app.views.active.id(), main_view);
+    assert_eq!(app.views.active.workspace, crate::Workspace::Schematic);
+
+    let doc_rev = app.library_editors.documents[&doc_id].session.revision();
+    app.run_window_command(&ctx, "app.library_apply_local_footprint", &json!({"document":doc_id,"expected_revision":doc_rev})).unwrap();
+    assert!(!app.library_editors.documents.contains_key(&doc_id));
+    assert_eq!(app.views.active.id(), main_view);
+    assert_eq!(app.views.active.workspace, crate::Workspace::Board);
+    assert!(!app.views.active.auxiliary());
+
+    // When another surviving Layout pane exists beside a Schematic pane, closing the forked pane
+    // returns to that surviving Layout pane and preserves its camera without switching Schematic.
+    app.run("edit.undo", &json!({}));
+    app.views.switch_workspace(main_view, crate::Workspace::Schematic, &app.session);
+    let survivor_board = app.views.open_beside(main_view).unwrap();
+    app.run_window_command(&ctx, "view.set_workspace", &json!({"view":survivor_board.0,"workspace":"board"})).unwrap();
+    let survivor_board = app.views.hosts[&app.views.main].focused;
+    let board_center = pcbcraft_engine::schematic::Point { x_nm: 12_000_000, y_nm: -4_000_000 };
+    app.views.view_mut(survivor_board).unwrap().camera.set_zoom(2.0);
+    app.views.view_mut(survivor_board).unwrap().camera.center_on(board_center);
+    let saved_center = app.views.view(survivor_board).unwrap().camera.center();
+    let saved_zoom = app.views.view(survivor_board).unwrap().camera.zoom();
+
+    let forked_pane = app.views.open_beside(survivor_board).unwrap();
+    let footprint_id = {
+        let project = app.session.project().unwrap();
+        let target = project.board_target().unwrap();
+        project.board_view(target).unwrap().footprints().next().unwrap().id
+    };
+    app.run_window_command(&ctx, "view.select_footprints", &json!({"view":forked_pane.0,"footprints":[footprint_id]})).unwrap();
+    app.run_window_command(&ctx, "app.library_fork_selected", &json!({"kind":"footprint","view":forked_pane.0})).unwrap();
+    let second_doc = app.views.view(forked_pane).unwrap().definition.unwrap();
+
+    app.views.close_view(forked_pane);
+    app.sync_library_bindings();
+    assert!(app.views.owner(forked_pane).is_none());
+
+    let doc_rev = app.library_editors.documents[&second_doc].session.revision();
+    app.run_window_command(&ctx, "app.library_apply_local_footprint", &json!({"document":second_doc,"expected_revision":doc_rev})).unwrap();
+    assert_eq!(app.views.active.id(), survivor_board);
+    assert_eq!(app.views.active.workspace, crate::Workspace::Board);
+    assert_eq!(app.views.active.camera.center(), saved_center);
+    assert_eq!(app.views.active.camera.zoom().to_bits(), saved_zoom.to_bits());
+    assert_eq!(app.views.view(main_view).unwrap().workspace, crate::Workspace::Schematic);
+}
+
 /// A symbol document opened from a saved file keeps its library identity without a published
 /// address. It blocks deleting that symbol, as it already blocks opening a second copy (#707).
 #[cfg(all(any(unix, windows), not(target_arch = "wasm32")))]
@@ -3329,7 +4279,24 @@ fn library_quick_actions_show_the_keys_their_dispatch_uses() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn save_undo_and_redo_keys_keep_library_and_project_documents_apart() {
+    library_and_project_history_keys_stay_apart(false);
+}
+
+/// With Save, Undo and Redo remapped, the new keys in a definition editor act on the library
+/// document only and leave the open project unchanged, the same new keys in the project act on
+/// the project only, and the old default keys no longer act in either.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn remapped_save_undo_and_redo_keys_keep_library_and_project_documents_apart() {
+    library_and_project_history_keys_stay_apart(true);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// Exercise default (`false`) or remapped (`true`) Save, Undo and Redo, checking that
+/// library operations leave project contents and history alone and vice versa.
+fn library_and_project_history_keys_stay_apart(remap: bool) {
     type ProjectState = (u64, Option<Arc<pcbcraft_engine::Project>>, bool, bool, bool);
+    type Chord = (egui::Modifiers, egui::Key);
     fn project(h: &Harness<'_, PcbApp>) -> ProjectState {
         let app = h.state();
         (
@@ -3346,10 +4313,18 @@ fn save_undo_and_redo_keys_keep_library_and_project_documents_apart() {
     fn symbols(h: &Harness<'_, PcbApp>) -> usize {
         h.state().session.project().map_or(0, |project| project.symbols().len())
     }
-    fn press(h: &mut Harness<'_, PcbApp>, modifiers: egui::Modifiers, key: egui::Key) {
+    fn press(h: &mut Harness<'_, PcbApp>, (modifiers, key): Chord) {
         h.key_press_modifiers(modifiers, key);
         h.run();
     }
+
+    let ctrl = egui::Modifiers::COMMAND;
+    let defaults: [Chord; 4] = [(ctrl, egui::Key::S), (ctrl, egui::Key::Z), (ctrl, egui::Key::Y), (ctrl | egui::Modifiers::SHIFT, egui::Key::Z)];
+    let (save, undo, redo): (Chord, Chord, Chord) = if remap {
+        ((egui::Modifiers::NONE, egui::Key::F6), (egui::Modifiers::NONE, egui::Key::F7), (egui::Modifiers::NONE, egui::Key::F8))
+    } else {
+        (defaults[0], defaults[1], defaults[2])
+    };
 
     let mut h = crate::tests::harness();
     h.state_mut().files.use_stand_in();
@@ -3360,6 +4335,17 @@ fn save_undo_and_redo_keys_keep_library_and_project_documents_apart() {
     h.state_mut().run("edit.undo", &json!({}));
     h.run();
     assert_eq!(symbols(&h), 1);
+    if remap {
+        let keymap = h.state_mut().keymap_mut();
+        keymap.bind(crate::keymap::FILE_SAVE, "F6", false).unwrap();
+        keymap.bind(crate::keymap::EDIT_UNDO, "F7", false).unwrap();
+        keymap.bind(crate::keymap::EDIT_REDO, "F8", false).unwrap();
+        h.run();
+        let keymap = &h.state().keymap;
+        assert_eq!(keymap.keys(crate::keymap::FILE_SAVE), vec!["F6"]);
+        assert_eq!(keymap.keys(crate::keymap::EDIT_UNDO), vec!["F7"]);
+        assert_eq!(keymap.keys(crate::keymap::EDIT_REDO), vec!["F8"], "the remap replaces both default Redo keys");
+    }
 
     choose_workspace(&mut h, "Footprint Editor");
     let id = h.state().library_editors.active.unwrap();
@@ -3372,18 +4358,37 @@ fn save_undo_and_redo_keys_keep_library_and_project_documents_apart() {
     let project_before = project(&h);
     assert!(project_before.2 && project_before.3, "the project has undo and redo steps");
 
-    press(&mut h, egui::Modifiers::COMMAND, egui::Key::Z);
+    let library = |h: &Harness<'_, PcbApp>| {
+        let doc = &h.state().library_editors.documents[&id];
+        (doc.session.revision(), doc.session.snapshot(), doc.session.can_undo(), doc.session.can_redo())
+    };
+    let same_library =
+        |a: &(u64, Arc<_>, bool, bool), b: &(u64, Arc<_>, bool, bool)| a.0 == b.0 && Arc::ptr_eq(&a.1, &b.1) && a.2 == b.2 && a.3 == b.3;
+
+    if remap {
+        // The old default keys no longer act in the definition editor.
+        let library_before = library(&h);
+        for chord in defaults {
+            press(&mut h, chord);
+            assert!(same_library(&library(&h), &library_before), "old {chord:?} leaves the library document alone after the remap");
+            assert!(matches!(h.state().dialog, Dialog::None), "old {chord:?} opens no dialog after the remap");
+            assert!(same_project(&project(&h), &project_before), "old {chord:?} in the library editor leaves the project alone");
+            assert!(!h.state().files.busy());
+        }
+    }
+
+    press(&mut h, undo);
     let doc = &h.state().library_editors.documents[&id];
     assert_eq!(doc.session.snapshot().native().unwrap(), original.native().unwrap(), "Undo reverts the library edit");
     assert!(doc.session.can_redo());
     assert!(same_project(&project(&h), &project_before), "library Undo leaves the project alone");
 
-    press(&mut h, egui::Modifiers::COMMAND, egui::Key::Y);
+    press(&mut h, redo);
     let doc = &h.state().library_editors.documents[&id];
     assert_eq!(doc.session.snapshot().native().unwrap(), edited.native().unwrap(), "Redo reapplies the library edit");
     assert!(same_project(&project(&h), &project_before), "library Redo leaves the project alone");
 
-    press(&mut h, egui::Modifiers::COMMAND, egui::Key::S);
+    press(&mut h, save);
     assert!(matches!(h.state().dialog, Dialog::LibraryPublish(_)), "library Save publishes the library item");
     assert!(same_project(&project(&h), &project_before), "library Save neither saves nor changes the project");
     assert!(!h.state().files.busy());
@@ -3392,27 +4397,31 @@ fn save_undo_and_redo_keys_keep_library_and_project_documents_apart() {
 
     // The reverse: the same keys in the project leave the library document alone.
     choose_workspace(&mut h, "Schematic");
-    let library = |h: &Harness<'_, PcbApp>| {
-        let doc = &h.state().library_editors.documents[&id];
-        (doc.session.revision(), doc.session.snapshot(), doc.session.can_undo(), doc.session.can_redo())
-    };
     let library_before = library(&h);
-    let unchanged = |h: &Harness<'_, PcbApp>| {
-        let now = library(h);
-        now.0 == library_before.0 && Arc::ptr_eq(&now.1, &library_before.1) && now.2 == library_before.2 && now.3 == library_before.3
-    };
+    let unchanged = |h: &Harness<'_, PcbApp>| same_library(&library(h), &library_before);
+
+    if remap {
+        // The old default keys no longer act in the project either.
+        let project_now = project(&h);
+        for chord in defaults {
+            press(&mut h, chord);
+            assert!(same_project(&project(&h), &project_now), "old {chord:?} leaves the project alone after the remap");
+            assert!(!h.state().files.busy(), "old {chord:?} starts no project save after the remap");
+            assert!(unchanged(&h), "old {chord:?} in the project leaves the library document alone");
+        }
+    }
     let revision = h.state().session.revision();
 
-    press(&mut h, egui::Modifiers::COMMAND, egui::Key::Z);
+    press(&mut h, undo);
     assert_eq!(symbols(&h), 0, "project Undo removes the first resistor");
     assert_ne!(h.state().session.revision(), revision);
     assert!(unchanged(&h), "project Undo leaves the library document alone");
 
-    press(&mut h, egui::Modifiers::COMMAND, egui::Key::Y);
+    press(&mut h, redo);
     assert_eq!(symbols(&h), 1, "project Redo restores the first resistor");
     assert!(unchanged(&h), "project Redo leaves the library document alone");
 
-    press(&mut h, egui::Modifiers::COMMAND, egui::Key::S);
+    press(&mut h, save);
     assert!(h.state().files.stand_in_waiting(), "project Save starts a project save");
     assert!(!matches!(h.state().dialog, Dialog::LibraryPublish(_)), "project Save does not publish the library item");
     assert!(unchanged(&h), "project Save leaves the library document alone");
