@@ -380,6 +380,7 @@ fn named_plane_generation_reviews_nondefault_ordinary_options() {
         thermal_gap_nm: 508_000,
         spoke_width_nm: 275_000,
         min_island_area_nm2: 999_999_999_999_999_999,
+        hatch: None,
     };
     let args = json!({"board":f.board,"layer":layer,"expected_revision":revision,"options":options});
     let expected: PlaneZoneReview = serde_json::from_value(rpc(&mut h, PREVIEW_PLANE_ZONE, args.clone()).unwrap()).unwrap();

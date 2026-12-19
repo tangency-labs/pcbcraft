@@ -312,16 +312,52 @@ optional. Its editable draft uses `pcbcraft-library-item/17`. Other footprints
 keep their format and bytes. KiCad keepouts have no such exception, so an
 imported area starts without one.
 
+## Hole tolerance and press-fit
+
+A pad with a drill or a plated slot can state what the hole must hold after
+plating. A non-plated hole can have a tolerance too, as alignment pins need:
+
+```json
+"finished_hole": {
+  "tolerance": {"plus_nm": 90000, "minus_nm": 60000},
+  "press_fit": true
+}
+```
+
+- `tolerance` is the allowed deviation from the hole size, 0 to 1 mm in each
+  direction and above 0 in at least one. The minus value is smaller than the
+  hole. On a slot it applies to the width.
+- `press_fit` says that a contact is pressed into the hole without solder. It
+  needs a plated hole.
+- Leave out what does not apply; a hole without requirements has no
+  `finished_hole`. Non-plated slots cannot have one.
+
+In the Footprint Editor, select a pad with a hole or a non-plated hole and turn
+on **Hole tolerance** or **Press-fit**. KiCad import does not set them.
+
+Holes of one size with different requirements become
+[separate drill tools](../manufacturing/drill-files.md#hole-tolerance-and-press-fit).
+A pad changed on one board keeps the requirements of its footprint, and
+`pcb.set_pad_properties` refuses to change them there.
+
+A footprint with such a hole uses
+[`pcbcraft-footprint/25`](../schemas/footprint-v25.schema.json): format 24 plus
+`finished_hole`, with filled silkscreen and
+[rule areas that allow pad nets](#allow-the-nets-of-some-pads) optional. Its
+editable draft uses `pcbcraft-library-item/18`. Other footprints keep their
+format and bytes.
+
 ## Reference assets
 
 Format 14 stores model offsets, rotations, scales, opacity and visibility.
 KiCad import retains the written model path and transform as provenance.
-Desktop and CLI import identify regular model files under the selected KiCad
-board's directory by their SHA-256 and retain relative links. The import report
-identifies model files that still need an explicit binding. References through
-KiCad's 3D model directory variable, `${KICAD_3DMODEL_DIR}` or a versioned
-`${KICAD10_3DMODEL_DIR}`, have their own report line because the import does not
-yet resolve them ([#1190](https://github.com/tangency-labs/pcbcraft/issues/1190)).
+Desktop and CLI import identify regular board-local and stock KiCad model
+files by SHA-256 and retain links by default. Stock assets use the project
+library’s content address, with the original variable in `source_path` and
+the expected size in the project library document. Desktop users can also
+[embed STEP files](../schematic/kicad-import.md#step-models) from the board
+folder and stock KiCad model directories as packaged footprint assets.
+Unresolved directory variables have their own line in the import report.
 The `set_footprint_assets` action edits the asset catalog, model placements
 and reference-image records together. Validation checks that every asset ID
 matches its reference type and that file locators are portable relative paths. Explicit component model selection remains on the

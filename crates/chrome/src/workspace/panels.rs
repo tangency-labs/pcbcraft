@@ -108,6 +108,11 @@ impl Panel {
         true
     }
 
+    /// Whether a header move or floating edge resize is currently captured.
+    pub fn is_dragging(&self) -> bool {
+        self.drag.is_some() || self.resize.is_some()
+    }
+
     /// Escape or focus loss restores placement and dimensions from before a header or edge drag.
     pub fn cancel_drag(&mut self) -> bool {
         if let Some(resize) = self.resize.take() {
@@ -200,8 +205,8 @@ impl Panel {
                     ui.ctx().request_repaint();
                 }
             }
-            if response.drag_stopped() {
-                self.resize = None;
+            if response.drag_stopped() && self.resize.take().is_some() {
+                ui.ctx().request_repaint();
             }
         }
     }
@@ -235,13 +240,12 @@ impl Panel {
             let at = drag.at + (pointer - drag.pointer) - canvas.min.to_vec2();
             self.state.at = Some([at.x, at.y]);
         }
-        if response.drag_stopped()
-            && self.drag.take().is_some()
-            && let Some(pointer) = response.interact_pointer_pos()
-        {
-            let position = Self::snap(canvas, pointer);
-            if position != Position::Floating {
-                self.set_position(position, None);
+        if response.drag_stopped() && self.drag.take().is_some() {
+            if let Some(pointer) = response.interact_pointer_pos() {
+                let position = Self::snap(canvas, pointer);
+                if position != Position::Floating {
+                    self.set_position(position, None);
+                }
             }
             response.ctx.request_repaint();
         }
@@ -319,10 +323,10 @@ impl Panel {
         toolbar: impl FnOnce(&mut Ui),
         add: impl FnOnce(&mut Ui),
     ) -> (Rect, bool) {
-        if !ui.is_enabled()
-            || ui.ctx().input(|i| i.key_pressed(egui::Key::Escape) || i.events.iter().any(|event| matches!(event, egui::Event::WindowFocused(false))))
-        {
-            self.cancel_drag();
+        let cancel = !ui.is_enabled()
+            || ui.ctx().input(|i| i.key_pressed(egui::Key::Escape) || i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false))));
+        if cancel && self.cancel_drag() {
+            ui.ctx().request_repaint();
         }
         let floating = self.state.position == Position::Floating;
         let area = if floating { canvas } else { dock };
@@ -330,7 +334,9 @@ impl Panel {
         let compact = !floating && super::PanelStyle::compact(ui.ctx());
         let gap = if fill_slot || compact { 0.0 } else { FLOATING_GAP };
         if area.height() < super::panel_min_height(compact) || !area.is_positive() {
-            self.cancel_drag();
+            if self.cancel_drag() {
+                ui.ctx().request_repaint();
+            }
             return (Rect::NOTHING, false);
         }
         let requested = if slot && floating { self.state.size.unwrap_or([width, 440.0]) } else { [width, 440.0] };

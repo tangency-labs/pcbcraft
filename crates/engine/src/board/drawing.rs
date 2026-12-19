@@ -203,10 +203,15 @@ impl BoardView<'_> {
             .filter(|drawing| layers.iter().any(|layer| layer.id == drawing.layer && layer.purpose == LayerPurpose::Outline))
             .chain(self.footprint_outline().filter(|drawing| !drawing.closed))
             .collect();
+        Self::drawing_bounds(&outline)
+    }
+
+    /// Bounds of the supplied paths, including extrema between arc endpoints.
+    pub(super) fn drawing_bounds(outline: &[Drawing]) -> Option<(Point, Point)> {
         let first = outline.iter().find_map(|drawing| drawing.points.first().copied())?;
         let mut min = first;
         let mut max = first;
-        for drawing in &outline {
+        for drawing in outline {
             for p in &drawing.points {
                 min = Point { x_nm: min.x_nm.min(p.x_nm), y_nm: min.y_nm.min(p.y_nm) };
                 max = Point { x_nm: max.x_nm.max(p.x_nm), y_nm: max.y_nm.max(p.y_nm) };

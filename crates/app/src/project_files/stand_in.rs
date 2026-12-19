@@ -31,10 +31,14 @@ impl ProjectFiles {
     }
 
     /// Hold an open-picker job pending until the test cancels it, without starting an OS dialog.
-    pub(crate) fn stall_open_picker(&mut self, revision: u64) -> impl FnOnce() -> bool + use<> {
+    pub(crate) fn stall_open_picker(&mut self, ctx: &egui::Context, revision: u64) -> impl FnOnce() -> bool + use<> {
         let (send, receiver) = mpsc::channel();
         self.job = Some(Job { receiver, revision, operation: "open", destination: None });
-        move || send.send(Ok(Outcome::Cancelled)).is_ok()
+        let picker = crate::native_picker::NativePicker::start(ctx);
+        move || {
+            drop(picker);
+            send.send(Ok(Outcome::Cancelled)).is_ok()
+        }
     }
 
     /// Send later saves to a stand-in the test finishes, instead of a worker with a native picker.
@@ -60,11 +64,12 @@ impl ProjectFiles {
         let Some(StandInSave { snapshot, previous, format, send }) = self.stand_in.as_mut().and_then(|stand_in| stand_in.pending.take()) else {
             return;
         };
-        let result = match previous {
-            Some(previous) if format.is_none() => native::save(snapshot, Some(previous), None),
-            previous => native::save_new(snapshot, previous.as_ref(), format.unwrap_or_default(), path),
-        };
-        let _ = send.send(result);
+        if previous.is_some() && format.is_none() {
+            native::history::save_and_report(snapshot, previous, None, send, || {});
+        } else {
+            let result = native::save_new(snapshot, previous.as_ref(), format.unwrap_or_default(), path);
+            let _ = send.send(result);
+        }
     }
 
     /// End the waiting save as a dismissed picker (`None`) or a failure with that message.

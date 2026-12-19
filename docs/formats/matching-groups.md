@@ -165,7 +165,7 @@ A refused edit changes nothing. Validation refusals use the code
 A malformed parameter shape is `invalid_params` without a reason. An unknown
 `group` or `board` is `not_found`, a 257th group on a board is `cap_exceeded`,
 and a stale `expected_revision` is `stale_revision`. An edit whose saved board
-document would exceed the 16 MiB native limit is `invalid_params`; a dry run
+document would exceed the 18 MiB native limit is `invalid_params`; a dry run
 runs the same exact size check and reports the same refusal.
 
 ### Live editor
@@ -347,8 +347,10 @@ members use the same array; a pair member stores only its `kind` and `pair` UUID
 board with a path member saves as
 [`pcbcraft-board/89`](native-project-storage.md#matching-group-path-members), and one with
 a pair member or `max_pair_skew_nm` as
-[`pcbcraft-board/93`](native-project-storage.md#matching-group-pair-members), so builds
-that only read earlier formats report a newer board file. `max_pair_skew_nm` is written after `tolerance` only when set,
+[`pcbcraft-board/93`](native-project-storage.md#matching-group-pair-members), unless
+another record needs a later format: a board with both kinds of member saves as `/93`,
+and one that also has a [hatched zone](native-project-storage.md#hatched-zones) as
+`/95`. Builds that only read earlier formats report a newer board file. `max_pair_skew_nm` is written after `tolerance` only when set,
 so groups without it keep their bytes. The reader applies the same rules as the
 commands, apart from those that check what an edit adds or depend on the pair
 records (`inactive_net`, `unknown_pad`, `pad_without_net`, `no_series_chain`,

@@ -1,6 +1,6 @@
-//! The BOM table from Analyze > Reports in both design workspaces. It shows the engine's
-//! `project.bom` rows from the schematic, so no board is needed: per part or grouped, for Base
-//! or one assembly variant, sortable like the component fields table. Compared with another
+//! The BOM table from Analyze > Reports in both design workspaces. It calls `Session::bom_view`
+//! each frame for live schematic rows, prefix counts and numeric totals. No board is needed.
+//! Rows can be per part or grouped, for Base or one assembly variant, sortable like the component fields table. Compared with another
 //! build or a BOM file saved earlier it lists the engine's `project.compare_bom` changes
 //! instead. **Problems** lists the engine's `project.check_bom` findings, and choosing one goes
 //! to its parts. It saves the shown table
@@ -21,11 +21,12 @@ use pcbcraft_engine::{
     BOM, CHECK_BOM, Project,
     board::assembly::bom::check::{Level, Rule},
     board::assembly::bom::compare::MAX_TEXT_BYTES,
+    board::assembly::bom::{BomCategory, BomView, FieldTotal},
     board::{assembly::archive_name, view::BoardTarget},
 };
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     sync::{
         Arc,
         mpsc::{Receiver, TryRecvError},
@@ -115,6 +116,10 @@ pub(super) struct Table {
     profile: String,
     /// `parts`, `grouped` or [`PROBLEMS`].
     rows: String,
+    /// `categories` (grouped by designator prefix) or `flat`.
+    view: String,
+    /// Collapsed category keys when `view == "categories"`.
+    collapsed: BTreeSet<String>,
     /// The level of each of the BOM check's rules, in their order.
     levels: [String; Rule::ALL.len()],
     /// Names of the fields every part must fill, separated by commas.
@@ -137,6 +142,8 @@ impl Default for Table {
             build: String::new(),
             profile: String::new(),
             rows: "parts".into(),
+            view: "categories".into(),
+            collapsed: BTreeSet::new(),
             levels: Rule::ALL.map(|rule| rule.default_level().id().to_owned()),
             required: String::new(),
             compare: COMPARE_NONE.into(),
@@ -206,19 +213,11 @@ impl Table {
         })
     }
 
-    /// The table's rows: the BOM, or its changes since the chosen build or file. A comparison is
+    /// Problems or changes since the chosen build or file. A comparison is
     /// kept until the project or a choice changes, because a saved file is read again for each.
-    fn shown(&mut self, session: &mut pcbcraft_engine::Session) -> Shown {
+    fn report(&mut self, session: &mut pcbcraft_engine::Session) -> Shown {
         if self.checking() {
             return self.problems(session);
-        }
-        if !self.comparing() {
-            let params = self.params().unwrap_or_default();
-            let reply = session.execute(BOM, &params).map_err(|error| error.to_string())?;
-            let rows: Vec<Vec<String>> = reply["rows"].as_array().map_or_else(Vec::new, |rows| rows.iter().map(strings).collect());
-            let quantity: usize = rows.iter().filter_map(|cells| cells.last()?.parse::<usize>().ok()).sum();
-            let summary = format!("{} rows · {quantity} parts", rows.len());
-            return Ok((strings(&reply["columns"]), rows, summary));
         }
         let (project, revision) = (opened(session), session.revision());
         let file = self.earlier.as_ref().filter(|_| self.compare == COMPARE_FILE).map(|earlier| earlier.text.clone());
@@ -324,10 +323,22 @@ impl PcbApp {
         if !compare_options.iter().any(|(id, _)| *id == table.compare) {
             table.compare = COMPARE_NONE.into();
         }
-        let shown = table.shown(&mut self.session);
-        let (headers, mut rows, summary) = match &shown {
-            Ok((headers, rows, summary)) => (headers.clone(), rows.clone(), Ok(summary.clone())),
-            Err(error) => (Vec::new(), Vec::new(), Err(error.clone())),
+        let mut view = None;
+        let (headers, mut rows, summary) = if table.comparing() || table.checking() {
+            match table.report(&mut self.session) {
+                Ok((headers, rows, summary)) => (headers, rows, Ok(summary)),
+                Err(error) => (Vec::new(), Vec::new(), Err(error)),
+            }
+        } else {
+            match self.session.bom_view(&table.params().unwrap_or_default()) {
+                Ok(bom) => {
+                    let summary = format!("{} rows · {} parts", bom.totals.row_count, bom.totals.quantity);
+                    let headers = bom.columns.clone();
+                    view = Some(bom);
+                    (headers, Vec::new(), Ok(summary))
+                }
+                Err(error) => (Vec::new(), Vec::new(), Err(error.to_string())),
+            }
         };
         // The BOM itself says when it has problems, so they are seen before it is exported.
         let listing = summary.is_ok() && !table.comparing() && !table.checking();
@@ -336,22 +347,28 @@ impl PcbApp {
             table.sort = ColumnSort::default();
             table.sorted.clone_from(&headers);
         }
-        table.sort.apply(&mut rows, |cells, column| cells.get(column).map_or("", String::as_str));
-        let entries: Vec<TableEntry> = rows
-            .iter()
-            .enumerate()
-            .map(|(index, cells)| TableEntry {
-                key: index.to_string(),
-                cells: cells.iter().take(headers.len()).cloned().collect(),
-                selected: false,
-                branch: None,
-                nested: false,
-            })
-            .collect();
+        let (entries, toggle_keys) = if let Some(view) = &view {
+            build_entries(view, &table)
+        } else {
+            table.sort.apply(&mut rows, |cells, column| cells.get(column).map_or("", String::as_str));
+            let entries: Vec<TableEntry> = rows
+                .iter()
+                .enumerate()
+                .map(|(index, cells)| TableEntry {
+                    key: index.to_string(),
+                    cells: cells.iter().take(headers.len()).cloned().collect(),
+                    selected: false,
+                    branch: None,
+                    nested: false,
+                })
+                .collect();
+            (entries, Vec::new())
+        };
         let header_refs: Vec<&str> = headers.iter().map(String::as_str).collect();
         let build_options: Vec<(&str, String)> = builds.iter().map(|(id, name)| (id.as_str(), name.clone())).collect();
         let profile_options: Vec<(&str, String)> = profiles.iter().map(|(id, name)| (id.as_str(), name.clone())).collect();
         let row_options = [("parts", "Per part".to_owned()), ("grouped", "Grouped".to_owned()), (PROBLEMS, "Problems".to_owned())];
+        let view_options = [("categories", "By prefix".to_owned()), ("flat", "Flat".to_owned())];
         let level_options = Level::ALL.map(|level| {
             let name = match level {
                 Level::Error => "Error",
@@ -381,6 +398,16 @@ impl PcbApp {
                 }
                 if !table.comparing() {
                     properties::named_choice(ui, "Rows", "bom_rows", &mut table.rows, &row_options, crate::dialog_target!("bom", "rows"));
+                }
+                if !table.comparing() && !table.checking() {
+                    properties::named_choice(
+                        ui,
+                        "Categories",
+                        "bom_categories",
+                        &mut table.view,
+                        &view_options,
+                        crate::dialog_target!("bom", "categories"),
+                    );
                 }
                 if table.checking() {
                     for (rule, level) in Rule::ALL.into_iter().zip(&mut table.levels) {
@@ -425,8 +452,19 @@ impl PcbApp {
                 // A problem is a sentence; the other cells of the list are short.
                 let columns: Vec<_> =
                     header_refs.iter().map(|header| (*header, if checking && *header == PROBLEM_HEADER { 6. } else { 1. })).collect();
-                chosen =
-                    tables::weighted_sortable_table(ui, "bom_table", &columns, &mut table.sort, &entries, empty, height).filter(|_| table.checking());
+                let clicked = tables::weighted_sortable_table(ui, "bom_table", &columns, &mut table.sort, &entries, empty, height);
+                if checking {
+                    chosen = clicked;
+                } else if let Some(Some(category)) = clicked.and_then(|index| toggle_keys.get(index))
+                    && !table.collapsed.remove(category)
+                {
+                    table.collapsed.insert(category.clone());
+                }
+                if let Some(view) = &view
+                    && !view.totals.fields.is_empty()
+                {
+                    ui.label(totals_summary(&view.totals.fields));
+                }
                 properties::named_choice(ui, "Format", "bom_format", &mut table.format, &format_options, crate::dialog_target!("bom", "format"));
                 if board {
                     properties::named_choice(
@@ -439,9 +477,13 @@ impl PcbApp {
                     );
                 }
                 ui.horizontal(|ui| {
-                    export =
-                        controls::named_button(ui, idle && shown.is_ok() && !table.checking(), "Export file", crate::dialog_target!("bom", "export"))
-                            .clicked();
+                    export = controls::named_button(
+                        ui,
+                        idle && summary.is_ok() && !table.checking(),
+                        "Export file",
+                        crate::dialog_target!("bom", "export"),
+                    )
+                    .clicked();
                     assembly = controls::named_button(ui, idle && board, "Export assembly ZIP", crate::dialog_target!("bom", "assembly")).clicked();
                 });
                 close = controls::named_button(ui, true, "Close", crate::dialog_target!("bom", "close")).clicked();
@@ -505,10 +547,10 @@ impl PcbApp {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let (send, result) = mpsc::sync_channel(1);
-            let ctx = ctx.clone();
+            let picker = crate::native_picker::NativePicker::start(ctx);
             let started = std::thread::Builder::new().name("bom-file".into()).spawn(move || {
                 let _ = send.send(pick_bom_file());
-                ctx.request_repaint();
+                drop(picker);
             });
             started.map_err(|error| format!("Could not open the file chooser: {error}"))?;
             self.bom_file = Some(FileJob { project: opened(&self.session), result });
@@ -572,7 +614,7 @@ impl PcbApp {
         let source = board_outputs::Source { board, opening: self.session.history_root_revision(), kind: board_outputs::Kind::Assembly };
         let directory = self.files.project_directory(&self.session).map(std::path::Path::to_owned);
         self.file_notice = None;
-        self.fabrication_exports.start(ctx, source, name, archive, directory)
+        self.fabrication_exports.start(ctx, source, name, archive, directory, false)
     }
 }
 
@@ -641,7 +683,93 @@ fn profile_choices(project: &Project, board: Option<BoardTarget>) -> Vec<(String
     choices
 }
 
-/// The string items of a JSON array; anything else is empty.
-fn strings(value: &Value) -> Vec<String> {
-    value.as_array().map_or_else(Vec::new, |items| items.iter().map(|item| item.as_str().unwrap_or_default().to_owned()).collect())
+/// Stable key for a category header row, distinct for prefix categories and the catch-all.
+fn category_key(category: &BomCategory) -> String {
+    format!("category:{}:{}", if category.catch_all { "other" } else { "prefix" }, category.category)
+}
+
+/// Label for a category header row: the category name and its row count.
+fn category_label(category: &BomCategory) -> String {
+    let unit = if category.row_count == 1 { "row" } else { "rows" };
+    format!("{} ({} {unit})", category.category, category.row_count)
+}
+
+/// Build the table entries and optional category toggle key per display row.
+fn build_entries(view: &BomView, table: &Table) -> (Vec<TableEntry>, Vec<Option<String>>) {
+    if table.view == "flat" {
+        let mut rows: Vec<(usize, &[String])> = view.rows.iter().enumerate().map(|(index, cells)| (index, cells.as_slice())).collect();
+        table.sort.apply(&mut rows, |(_, cells), column| cells.get(column).map_or("", String::as_str));
+        let entries = rows
+            .into_iter()
+            .map(|(index, cells)| TableEntry { key: format!("row:{index}"), cells: cells.to_vec(), selected: false, branch: None, nested: false })
+            .collect::<Vec<_>>();
+        let toggles = vec![None; entries.len()];
+        return (entries, toggles);
+    }
+
+    let mut entries = Vec::new();
+    let mut toggles = Vec::new();
+    for category in &view.categories {
+        let key = category_key(category);
+        let expanded = !table.collapsed.contains(&key);
+        let mut cells = vec![String::new(); view.columns.len()];
+        if let Some(first) = cells.first_mut() {
+            *first = category_label(category);
+        }
+        for (column, header) in view.columns.iter().enumerate() {
+            if let Some(subtotal) = category.subtotals.get(header) {
+                cells[column] = subtotal.value.clone();
+            }
+        }
+        if cells.len() > 1
+            && let Some(last) = cells.last_mut()
+        {
+            *last = category.quantity.to_string();
+        }
+        entries.push(TableEntry { key: key.clone(), cells, selected: false, branch: Some(expanded), nested: false });
+        toggles.push(Some(key));
+        if expanded {
+            let mut rows: Vec<(usize, &[String])> = category.rows.iter().map(|&index| (index, view.rows[index].as_slice())).collect();
+            table.sort.apply(&mut rows, |(_, cells), column| cells.get(column).map_or("", String::as_str));
+            for (index, cells) in rows {
+                entries.push(TableEntry { key: format!("row:{index}"), cells: cells.to_vec(), selected: false, branch: None, nested: true });
+                toggles.push(None);
+            }
+        }
+    }
+    if !view.rows.is_empty() && !view.totals.fields.is_empty() {
+        let mut cells = vec![String::new(); view.columns.len()];
+        if let Some(first) = cells.first_mut() {
+            *first = "Total".into();
+        }
+        for (column, header) in view.columns.iter().enumerate() {
+            if let Some(total) = view.totals.fields.get(header) {
+                cells[column] = total.value.clone();
+            }
+        }
+        if cells.len() > 1
+            && let Some(last) = cells.last_mut()
+        {
+            *last = view.totals.quantity.to_string();
+        }
+        entries.push(TableEntry { key: "bom:total".into(), cells, selected: false, branch: None, nested: false });
+        toggles.push(None);
+    }
+    (entries, toggles)
+}
+
+/// Summary below either BOM layout when at least one custom field is numeric.
+fn totals_summary(fields: &BTreeMap<String, FieldTotal>) -> String {
+    let parts: Vec<String> =
+        fields
+            .iter()
+            .map(|(header, total)| {
+                if total.missing > 0 {
+                    format!("{header}: {} ({} missing)", total.value, total.missing)
+                } else {
+                    format!("{header}: {}", total.value)
+                }
+            })
+            .collect();
+    format!("Totals · {}", parts.join(" · "))
 }
