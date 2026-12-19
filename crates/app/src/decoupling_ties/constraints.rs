@@ -101,16 +101,17 @@ pub(crate) fn placement_constraints(
             let noun = if row.pins.len() == 1 { "pin" } else { "pins" };
             let (state, over) = row_state_text(row, unit);
             let text = format!("{noun} {} · {state}", row.pins.join(", "));
-            properties::field(ui, &row.capacitor_reference, |ui| ui.label(state_text(text, over)));
+            properties::field(ui, &row.capacitor_reference, |ui| ui.add(state_label(text, over)));
         }
     });
     edit
 }
 
 /// A measured state at the size of the other values, in the error colour when the capacitor is too far away.
-fn state_text(text: String, over: bool) -> egui::RichText {
+/// A long one takes a second line, as it would otherwise widen the panel.
+fn state_label(text: String, over: bool) -> egui::Label {
     let text = egui::RichText::new(text);
-    if over { text.color(Tokens::get().error) } else { text }
+    egui::Label::new(if over { text.color(Tokens::get().error) } else { text }).wrap()
 }
 
 /// The reference of part `id` (`component-N`): from the capacitor's choices, else the project,
@@ -143,7 +144,7 @@ fn capacitor_fields(
     properties::field(ui, "Decouples", |ui| ui.label(stored.as_deref().unwrap_or("Not set")));
     if let Some(row) = row {
         let (state, over) = row_state_text(row, unit);
-        properties::field(ui, "Distance", |ui| ui.label(state_text(state, over)));
+        properties::field(ui, "Distance", |ui| ui.add(state_label(state, over)));
     }
 
     // One pin per entry, of every part the capacitor shares a net with.
