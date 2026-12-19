@@ -862,3 +862,34 @@ fn wide_gaps_and_kept_starts_are_refused_without_room() {
     let error = refused(&mut f, params);
     assert!(error.contains("too tight for 4 tracks") && error.contains("leave out keep_start_spacing"), "{error}");
 }
+
+/// Time dry runs of the largest group, with sharp and with rounded bends, between spread pads.
+/// Run it alone with `--ignored --nocapture`; it prints milliseconds and asserts no time.
+#[test]
+#[ignore = "timing diagnostic"]
+fn time_the_largest_group() {
+    let mut f = fixture(MAX_NETS, 1_200_000, p(100 * MM, 25 * MM));
+    let centerline = [p(30 * MM, 23_600_000), p(40 * MM, 23_600_000), p(60 * MM, 43_600_000), p(75 * MM, 43_600_000)];
+    for radius_nm in [None, Some(MM)] {
+        let mut params = request(&f, &centerline);
+        params["ends"] = json!(f.ends);
+        params["dry_run"] = json!(true);
+        if let Some(radius_nm) = radius_nm {
+            params["corner_radius_nm"] = json!(radius_nm);
+        }
+        let first = route(&mut f.s, params.clone()).unwrap();
+        let mut times: Vec<f64> = (0..200)
+            .map(|_| {
+                let params = params.clone();
+                let started = std::time::Instant::now();
+                let reply = route(&mut f.s, params).unwrap();
+                let took = started.elapsed().as_secs_f64() * 1e3;
+                assert_eq!(reply["route_bundle"]["nets"], first["route_bundle"]["nets"]);
+                took
+            })
+            .collect();
+        times.sort_by(f64::total_cmp);
+        println!("group of {MAX_NETS}, radius {radius_nm:?}: p50 {:.3} ms, p95 {:.3} ms, max {:.3} ms", times[100], times[190], times[199]);
+        println!("samples {times:?}");
+    }
+}
