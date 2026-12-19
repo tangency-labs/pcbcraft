@@ -1709,7 +1709,8 @@ impl Session {
     /// the opening that exported it, any later revision makes the report stale. Across openings,
     /// including other sessions and reopenings of the same file, only a changed board digest does,
     /// so revisions this session spent on other projects never stale an unchanged board.
-    /// Reject reports without valid staleness metadata.
+    /// Reject reports without valid staleness metadata. Hex digits are compared without regard
+    /// to case, so an uppercase digest or opening is checked like its lowercase form.
     pub fn check_test_point_report_staleness(&self, board: Option<&str>, report: &mut Value) -> Result<bool, CommandError> {
         let project = self.open_project()?;
         let target = project.resolve_board(board)?;
@@ -1723,11 +1724,13 @@ impl Session {
             .get("board_digest")
             .and_then(Value::as_str)
             .filter(is_sha256_hex)
+            .map(str::to_ascii_lowercase)
             .ok_or_else(|| CommandError::InvalidParams("expected a test-point report SHA-256 board_digest".into()))?;
         let opening = header
             .get("opening")
             .and_then(Value::as_str)
             .filter(is_sha256_hex)
+            .map(str::to_ascii_lowercase)
             .ok_or_else(|| CommandError::InvalidParams("expected a test-point report opening".into()))?;
         // A session that has not exported a report has no salt, so no report is from this opening.
         let same_opening = self.test_point_report_identity.get().is_some_and(|salt| opening == self.test_point_report_opening(salt));
