@@ -1972,8 +1972,27 @@ mod live {
         WindowCommand {
             id: "file.versions",
             title: "Version History",
-            summary: "Open Version History: the commits and tags of the Git repository that changed the saved project, newest first. Poll inspect_editor's `versions` until `busy` is false, then read `versions.versions` or `versions.error`.",
+            summary: "Open Version History on its Local History tab. Local History lists the versions that earlier saves of the open project replaced, kept on this computer without Git: poll inspect_editor's `versions.local` until `busy` is false, then read `versions.local.versions` or `versions.local.error`. Git History lists the commits and tags of the Git repository that changed the saved project, newest first: poll `versions` until `busy` is false, then read `versions.versions` or `versions.error`, which explains why there is no list when Git is missing, the project is not in a repository or not saved.",
             params: &[],
+        },
+        WindowCommand {
+            id: "file.restore_local_version",
+            title: "Restore Local Version as Copy",
+            summary: "Write a version from Local History as a separate project at an unused destination, as Restore as Copy does. The open project and its files are not changed. Version History shows its Local History tab while the copy is written; poll inspect_editor's `versions.local` until `busy` is false, then read `copied` or `error`. Each listed version's `copy_to` is the destination Restore as Copy would use.",
+            params: &[
+                Param {
+                    name: "id",
+                    summary: "The version ID, as `versions.local.versions` lists it after file.versions",
+                    required: true,
+                    kind: Kind::Text(64),
+                },
+                Param {
+                    name: "destination",
+                    summary: "Absolute path of the new project folder or .pc archive; it must not exist yet",
+                    required: true,
+                    kind: Kind::Path,
+                },
+            ],
         },
         WindowCommand {
             id: "file.restore_version",
@@ -3170,6 +3189,10 @@ mod live {
                 ("file.close", _, _) => self.request_close_document(ctx)?,
                 ("file.versions", _, _) => self.show_versions(ctx)?,
                 ("file.restore_version", _, _) => self.restore_version(params["commit"].as_str().unwrap_or_default(), ctx)?,
+                ("file.restore_local_version", _, _) => {
+                    let destination = std::path::PathBuf::from(params["destination"].as_str().unwrap_or_default());
+                    self.restore_local_version(params["id"].as_str().unwrap_or_default(), destination, ctx)?
+                }
                 ("file.save", _, _) => {
                     if self.session.project().is_none() {
                         return Err("No project is open.".to_owned());

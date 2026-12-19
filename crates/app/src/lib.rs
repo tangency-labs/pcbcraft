@@ -439,7 +439,7 @@ enum Dialog {
     /// Custom tool dimensions and optional reusable presets, independent of board setup.
     RoutingSize(board_presets::Edit),
     ViewPreset(board_view_presets::Edit),
-    /// The Git versions of the open project.
+    /// The saved versions of the open project: its Local History and Git History tabs.
     #[cfg(not(target_arch = "wasm32"))]
     Versions(Box<project_versions::Edit>),
     /// Board outline corner chamfer preview and commit dialog.
