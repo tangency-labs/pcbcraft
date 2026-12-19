@@ -2,7 +2,10 @@
 use super::*;
 use crate::{
     ADD_VIA, SET_TEST_POINT, SET_VIA_PROTECTION,
-    board::track::tests::{routed_fixture, view},
+    board::{
+        test_points::ProbeFaces,
+        track::tests::{routed_fixture, view},
+    },
 };
 
 /// The parameters of a permissive request: nothing but solder mask and parts can refuse.
