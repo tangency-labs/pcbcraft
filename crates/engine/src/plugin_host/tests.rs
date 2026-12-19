@@ -249,6 +249,8 @@ fn committed_revision_stays_at_or_above_observed_scratch_revisions() {
     let after = live.lock().unwrap().execute("project.rename", &json!({"name":"After"})).unwrap()["revision"].as_u64().unwrap();
     assert_eq!(after, second + 1);
     assert!(after > first && after > second);
+    assert!(host.outcome.committed);
+    assert_eq!(host.outcome.revision, second);
 }
 
 #[test]

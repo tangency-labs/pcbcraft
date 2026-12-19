@@ -229,6 +229,28 @@ fn human_edit_during_batch_gives_stale_revision_and_changes_nothing() {
 }
 
 #[test]
+fn human_edit_between_reads_invalidates_the_batch_without_adding_history() {
+    let live = Arc::new(Mutex::new(open_session()));
+    let mut human_edit = None;
+    let params = json!({"steps": [{"command": INSPECT_SHEET}, {"command": INSPECT_SHEET}]});
+    let err = execute_batch_inner(Arc::clone(&live), &params, None, |index| {
+        if index == 0 {
+            let mut session = live.lock().unwrap();
+            session.execute("project.rename", &json!({"name": "HumanName"})).unwrap();
+            human_edit = Some(SnapshotState::capture(&session));
+        }
+    })
+    .unwrap_err();
+
+    let after = live.lock().unwrap();
+    assert_eq!(err.code, ErrorCode::StaleRevision);
+    assert_eq!(err.details["committed"], false);
+    assert_eq!(err.details["current_revision"], after.revision());
+    assert_eq!(err.details["steps"][1]["ok"], true);
+    human_edit.unwrap().assert_unchanged(&after);
+}
+
+#[test]
 fn over_cap_257_steps_refused_before_any_step_runs() {
     let mut session = open_session();
     let before = SnapshotState::capture(&session);

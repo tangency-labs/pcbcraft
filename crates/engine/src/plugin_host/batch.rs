@@ -161,7 +161,7 @@ fn run_parsed(
     mut timings: Option<&mut BatchTimings>,
     mut after_step: impl FnMut(usize),
 ) -> Result<BatchOutcome, BatchFailure> {
-    let mut host = SessionHost::new(Arc::clone(&live), "", Arc::new(AtomicBool::new(false)), |_| {})
+    let mut host = SessionHost::new(live, "", Arc::new(AtomicBool::new(false)), |_| {})
         .without_step_inspection()
         .with_origin(EXECUTE_BATCH, json!({"steps": request.steps.len()}));
 
@@ -223,9 +223,7 @@ fn run_parsed(
     match host.commit_transaction() {
         Ok(()) => {
             record_report(timings, host.report());
-            let committed = host.committed();
-            let revision = live.lock().map_or(base_revision, |session| session.revision());
-            Ok(BatchOutcome { revision, committed, steps: step_entries })
+            Ok(BatchOutcome { revision: host.outcome.revision, committed: host.outcome.committed, steps: step_entries })
         }
         Err(host_error) => {
             record_report(timings, host.report());

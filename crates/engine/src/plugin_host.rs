@@ -55,8 +55,14 @@ pub struct SessionHost {
     cancelled: Arc<AtomicBool>,
     sink: Box<dyn FnMut(Event<'_>) + Send>,
     transaction: Option<Transaction>,
-    committed: bool,
+    outcome: CommitOutcome,
     report: RunReport,
+}
+
+#[derive(Default)]
+struct CommitOutcome {
+    revision: u64,
+    committed: bool,
 }
 
 struct Transaction {
@@ -137,10 +143,7 @@ impl Transaction {
         if !candidate.same_document(&self.base) {
             return Err(refused("a plugin cannot replace the open project"));
         }
-        if self.scratch.revision() == self.revision {
-            return Ok(false);
-        }
-
+        // Read-only results also describe the captured snapshot, not a later live edit.
         // A metadata-only save can swap snapshots without advancing the revision.
         // Independent catalogs can have equal generations; Arc<()> equality is not identity.
         if live.revision() != self.revision
@@ -156,6 +159,9 @@ impl Transaction {
             // cannot equal a `<project id>:<root revision>` document id.
             let actual = token(live).unwrap_or_else(|| DesignToken { document_id: CLOSED.into(), revision: live.revision().to_string() });
             return Err(HostError::StaleRevision { expected, actual });
+        }
+        if self.scratch.revision() == self.revision {
+            return Ok(false);
         }
         // Keep the adopted revision at least as high as any revision the plugin observed
         // in the scratch session so a later live edit never reuses an observed number.
@@ -182,7 +188,7 @@ impl SessionHost {
             cancelled,
             sink: Box::new(sink),
             transaction: None,
-            committed: false,
+            outcome: CommitOutcome::default(),
             report: RunReport::default(),
         }
     }
@@ -215,11 +221,6 @@ impl SessionHost {
         self.transaction.as_mut().and_then(|tx| tx.last_error.take())
     }
 
-    /// Whether the most recent `commit_transaction` adopted edits into the live session.
-    pub(crate) fn committed(&self) -> bool {
-        self.committed
-    }
-
     /// Most recent run, retained through commit or rollback until the next begin.
     pub fn report(&self) -> RunReport {
         self.report
@@ -231,14 +232,15 @@ impl SessionHost {
 
     fn commit(&mut self) -> Result<()> {
         let transaction = self.transaction.take().ok_or_else(|| refused("no active transaction"))?;
-        let committed = {
+        self.outcome = {
             let mut live = self.session()?;
             if self.is_cancelled() {
                 return Err(HostError::Cancelled);
             }
-            transaction.adopt(&mut live, self.origin, &self.origin_params)?
+            let committed = transaction.adopt(&mut live, self.origin, &self.origin_params)?;
+            // Sample under the adoption guard: another editor may acquire it immediately after us.
+            CommitOutcome { revision: live.revision(), committed }
         };
-        self.committed = committed;
         Ok(())
     }
 }
@@ -263,7 +265,7 @@ impl PluginHost for SessionHost {
         if self.transaction.is_some() {
             return Err(refused("transaction already active"));
         }
-        self.committed = false;
+        self.outcome = CommitOutcome::default();
         let start = Instant::now();
         let transaction = self.session().and_then(|live| Transaction::capture(&live));
         self.report = RunReport { begin: start.elapsed(), ..RunReport::default() };
