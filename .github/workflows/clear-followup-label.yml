@@ -10,10 +10,7 @@ permissions: {}
 
 jobs:
   clear-label:
-    if: github.event.workflow_run.event == 'pull_request' && !endsWith(github.event.workflow_run.display_title, ' (labels)')
-    concurrency:
-      group: clear-followup-label-${{ github.event.workflow_run.head_repository.id }}-${{ github.event.workflow_run.head_sha }}
-      cancel-in-progress: false
+    if: github.event.workflow_run.event == 'pull_request'
     permissions:
       pull-requests: write
     runs-on: ubuntu-latest
@@ -103,7 +100,7 @@ jobs:
                   raise SystemExit(result.stderr.strip() or f"Failed to remove label from PR #{number} (exit {result.returncode}).")
 
           def originating_pr(repository, event):
-              """Match PR CI by exact source and GitHub association or the CI test merge."""
+              """Resolve one PR open at request time, then check it still has the same revision."""
               run = event.get("workflow_run") or {}
               source = run.get("head_repository") or {}
               owner = (source.get("owner") or {}).get("login")
@@ -115,27 +112,34 @@ jobs:
                   return None
 
               # Fork runs often omit pull_requests. Never infer the PR from its branch alone.
-              # CI names the synthetic merge SHA, which changes with the target base.
+              # Include closed PRs so closing the origin cannot redirect its run to another base.
+              # GitHub supplies these REST timestamps as UTC ISO 8601 strings with second precision.
               associated = {pr["number"] for pr in run.get("pull_requests") or []}
-              merge = re.fullmatch(r"CI: ([0-9a-f]{40})", run.get("display_title") or "")
-              if not merge:
+              requested = run.get("created_at")
+              if not requested:
                   return None
               raw = subprocess.check_output(
                   ["gh", "api", "-X", "GET", f"repos/{repository}/pulls",
-                   "-f", "state=open", "-f", f"head={owner}:{branch}", "-F", "per_page=100"],
+                   "-f", "state=all", "-f", f"head={owner}:{branch}", "-F", "per_page=100"],
                   text=True,
               )
               candidates = json.loads(raw)
               if len(candidates) >= 100:
                   return None
               matches = [
-                  pr["number"] for pr in candidates
-                  if pr["state"] == "open" and pr["base"]["repo"]["id"] == base["id"]
+                  pr for pr in candidates
+                  if pr["base"]["repo"]["id"] == base["id"]
                   and (pr["head"].get("repo") or {}).get("id") == source["id"]
-                  and pr["head"]["ref"] == branch and pr["head"]["sha"] == run["head_sha"]
-                  and (pr["number"] in associated if associated else pr.get("merge_commit_sha") == merge[1])
+                  and pr["head"]["ref"] == branch
+                  and (pr["number"] in associated if associated else
+                       pr["created_at"] <= requested and (not pr["closed_at"] or pr["closed_at"] >= requested))
               ]
-              return matches[0] if len(matches) == 1 else None
+              if len(matches) != 1:
+                  return None
+              pr = matches[0]
+              if pr["state"] != "open" or pr["head"]["sha"] != run["head_sha"]:
+                  return None
+              return pr["number"]
 
           def main():
               repository = os.environ.get("GITHUB_REPOSITORY", "")

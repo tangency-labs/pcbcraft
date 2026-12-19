@@ -54,7 +54,7 @@ def make_event(fork=True):
         "workflow_run": {
             "event": "pull_request",
             "path": ".github/workflows/ci.yml",
-            "display_title": "CI: " + "b" * 40,
+            "created_at": "2026-12-18T15:00:00Z",
             "head_repository": {"id": FORK_ID if fork else REPOSITORY_ID, "owner": {"login": "author"}},
             "head_sha": "a" * 40,
             "head_branch": "fix/board",
@@ -68,7 +68,7 @@ def candidate(fork=True):
         "number": 698, "state": "open",
         "base": {"repo": {"id": REPOSITORY_ID}},
         "head": {"repo": {"id": FORK_ID if fork else REPOSITORY_ID}, "ref": "fix/board", "sha": "a" * 40},
-        "merge_commit_sha": "b" * 40,
+        "created_at": "2026-12-17T15:00:00Z", "closed_at": None,
     }
 
 
@@ -113,7 +113,7 @@ class ClearFollowupLabelWorkflowTests(unittest.TestCase):
         def read(args, **kwargs):
             if args[2] == "graphql":
                 return replies.pop(0)
-            self.assertEqual(args[2:], ["-X", "GET", f"repos/{repository}/pulls", "-f", "state=open",
+            self.assertEqual(args[2:], ["-X", "GET", f"repos/{repository}/pulls", "-f", "state=all",
                                         "-f", "head=author:fix/board", "-F", "per_page=100"])
             return lookup
 
@@ -304,16 +304,29 @@ class ClearFollowupLabelWorkflowTests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 self.mod["main"]()
 
-    def test_missing_association_requires_the_same_test_merge(self):
-        """The merge SHA distinguishes a fork PR from another base with the same head."""
+    def test_fork_branch_reuse_does_not_redirect_cleanup(self):
+        """A closed origin must still disambiguate PRs targeting different bases."""
         event = make_event()
         event["workflow_run"]["pull_requests"] = None
-        other = {**candidate(), "number": 799, "merge_commit_sha": "c" * 40}
-        deleted, _, _ = self.run_workflow(event=event, candidates=[other, candidate()])
+        pr = candidate()
+        other = {**pr, "number": 799, "state": "closed", "closed_at": "2026-12-18T15:00:01Z"}
+        for rows in ([pr, other], [other], [{**pr, "created_at": "2026-12-18T15:00:01Z"}],
+                     [pr, {**other, "head": {**pr["head"], "sha": "c" * 40}}]):
+            with self.subTest(rows=rows):
+                self.assertEqual(self.run_workflow(event=event, candidates=rows)[0], [])
+        other["closed_at"] = "2026-12-18T14:59:59Z"
+        deleted, _, _ = self.run_workflow(event=event, candidates=[other, pr])
+        self.assertEqual(deleted, [f"repos/{REPOSITORY}/issues/698/labels/review%3A%20needs%20follow-up"])
+
+    def test_association_disambiguates_without_trusting_ci_title(self):
+        event = make_event(False)
+        event["workflow_run"]["display_title"] = "changed by contributor"
+        pr = candidate(False)
+        deleted, _, _ = self.run_workflow(event=event, candidates=[pr, {**pr, "number": 799}])
         self.assertEqual(deleted, [f"repos/{REPOSITORY}/issues/698/labels/review%3A%20needs%20follow-up"])
 
     def test_only_the_originating_pr_can_be_targeted(self):
-        for changes in ({"event": "push"}, {"path": "other"}, {"display_title": "CI: " + "b" * 40 + " (labels)"},
+        for changes in ({"event": "push"}, {"path": "other"}, {"created_at": None},
                         {"head_repository": None}, {"pull_requests": [{"number": 699}]}, {"head_sha": "c" * 40}):
             event = make_event()
             event["workflow_run"].update(changes)
@@ -324,7 +337,7 @@ class ClearFollowupLabelWorkflowTests(unittest.TestCase):
 
         # Even a sole open PR from the same fork and commit may target another base.
         pr = candidate()
-        for rows in ([], [{**pr, "merge_commit_sha": "c" * 40}], [{**pr, "merge_commit_sha": None}],
+        for rows in ([], [pr] * 100,
                      [{**pr, "base": {"repo": {"id": 99}}}], [pr, {**pr, "number": 699}],
                      [{**pr, "head": {**pr["head"], "repo": None}}]):
             with self.subTest(rows=rows):
@@ -343,7 +356,8 @@ class ClearFollowupLabelWorkflowTests(unittest.TestCase):
         self.assertIn("workflows: [CI]", WORKFLOW_TEXT)
         self.assertIn("types: [requested]", WORKFLOW_TEXT)
         self.assertNotIn("pull_request_target:", WORKFLOW_TEXT)
-        self.assertIn("github.event.workflow_run.head_sha", WORKFLOW_TEXT)
+        self.assertNotIn("concurrency:", WORKFLOW_TEXT)
+        self.assertNotIn("display_title", WORKFLOW_TEXT)
         self.assertNotIn("pull_request.head", WORKFLOW_TEXT)
         self.assertNotIn("secrets.", WORKFLOW_TEXT)
         self.assertRegex(WORKFLOW_TEXT, r"(?m)^permissions:\s*\{\}\s*$")

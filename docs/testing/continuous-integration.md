@@ -36,11 +36,12 @@ It reads PR metadata without checking out contributor code or using CI
 artifacts. New and reopened issues trigger triage directly.
 
 The **Clear follow-up label** workflow listens for PR CI requests through
-`workflow_run` and skips runs marked `(labels)`. It matches the source repository,
-branch and head commit to an open PR in this repository. When GitHub omits the
-associated PRs on a fork run, the merge SHA in CI's `CI: <sha>` run name must
-also match the current test merge. An ambiguous or stale lookup skips cleanup.
-A subsequent PR CI request can pick up a missed transition.
+`workflow_run`. Each request runs independently. The job checks GitHub's PR
+association when available. For forks without an association it looks for a
+single PR from the same repository and branch open at the time of the request,
+including PRs closed since then. The PR must still be open at the same head
+commit. Ambiguous matches, stale revisions and branch histories of 100 or more
+PRs skip cleanup. A later CI request can retry a missed transition.
 
 The trusted job has only `pull-requests: write` and must never check out or run
 contributor code, consume PR artifacts or interpolate PR data into shell
