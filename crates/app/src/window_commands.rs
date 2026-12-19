@@ -1979,6 +1979,42 @@ mod live {
             ],
         },
         WindowCommand {
+            id: "file.versions",
+            title: "Version History",
+            summary: "Open Version History on its Local History tab. Local History lists the versions that earlier saves of the open project replaced, kept on this computer without Git: poll inspect_editor's `versions.local` until `busy` is false, then read `versions.local.versions` or `versions.local.error`. Git History lists the commits and tags of the Git repository that changed the saved project, newest first: poll `versions` until `busy` is false, then read `versions.versions` or `versions.error`, which explains why there is no list when Git is missing, the project is not in a repository or not saved.",
+            params: &[],
+        },
+        WindowCommand {
+            id: "file.restore_local_version",
+            title: "Restore Local Version as Copy",
+            summary: "Write a version from Local History as a separate project at an unused destination, as Restore as Copy does. The open project and its files are not changed. Version History shows its Local History tab while the copy is written; poll inspect_editor's `versions.local` until `busy` is false, then read `copied` or `error`. Each listed version's `copy_to` is the destination Restore as Copy would use.",
+            params: &[
+                Param {
+                    name: "id",
+                    summary: "The version ID, as `versions.local.versions` lists it after file.versions",
+                    required: true,
+                    kind: Kind::Text(64),
+                },
+                Param {
+                    name: "destination",
+                    summary: "Absolute path of the new project folder or .pc archive; it must not exist yet",
+                    required: true,
+                    kind: Kind::Path,
+                },
+            ],
+        },
+        WindowCommand {
+            id: "file.restore_version",
+            title: "Restore Version",
+            summary: "Replace the open project's content with a version from its Git repository, in one undo step. The saved files stay as they are until the next save. Version History is open while the version is read. Keep `version_restore.operation.id` from this command's reply, which carries inspect_editor unless `inspect` is false, and poll until `version_restore.last.id` equals it: `last.status` is `done` with the new `revision`, or `failed` or `cancelled` with the `error`. A greater `last.id` means a later restore replaced the result.",
+            params: &[Param {
+                name: "commit",
+                summary: "The full commit ID, as inspect_editor lists it after file.versions",
+                required: true,
+                kind: Kind::Text(64),
+            }],
+        },
+        WindowCommand {
             id: "file.open",
             title: "Open",
             summary: "Open a project folder, entry point or .pc archive in place of the current project, as File › Open does without the picker. Refused while the current project has unsaved changes. Keep the reply's file.operation.id and poll inspect_editor: read file.last.status only when file.last.id equals it; a greater file.last.id means a later job replaced the result, which is then unavailable.",
@@ -2492,6 +2528,11 @@ mod live {
         });
         // Added outside the literal above, which is near serde_json's macro recursion limit.
         inspection["view_presets"] = app.view_presets.inspect();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            inspection["versions"] = app.inspect_versions();
+            inspection["version_restore"] = app.inspect_version_restores();
+        }
         // The dialog report is desktop-only, like live control; the browser build reports null.
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -3156,6 +3197,12 @@ mod live {
                     }
                 }
                 ("file.close", _, _) => self.request_close_document(ctx)?,
+                ("file.versions", _, _) => self.show_versions(ctx)?,
+                ("file.restore_version", _, _) => self.restore_version(params["commit"].as_str().unwrap_or_default(), ctx)?,
+                ("file.restore_local_version", _, _) => {
+                    let destination = std::path::PathBuf::from(params["destination"].as_str().unwrap_or_default());
+                    self.restore_local_version(params["id"].as_str().unwrap_or_default(), destination, ctx)?
+                }
                 ("file.save", _, _) => {
                     if self.session.project().is_none() {
                         return Err("No project is open.".to_owned());
