@@ -274,6 +274,12 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
                 }
                 continue;
             }
+            board::back_annotation::PREVIEW_REFERENCE_RENUMBER => {
+                let params = json!({"board":board,"expected_revision":revision});
+                let expected = control.execute(id, &params);
+                assert_eq!(reader.execute(id, &params).map_err(|e| e.to_string()), expected.map_err(|e| e.to_string()));
+                continue;
+            }
             board::back_annotation::PREVIEW_REFERENCE_RENAME => {
                 // A read: this fixture has no placed footprint, so both hosts must give the same
                 // lookup failure, never a scope refusal. The successful read-only preview is in
