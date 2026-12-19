@@ -1358,6 +1358,19 @@ pub fn zone_hatch(p: &Painter, points: &[Pos2], color: Color32) {
     zone_hatch_with_holes(p, points, &[], color);
 }
 
+/// Highlight a pour's closed outline or hole ring on the board canvas while stepping through
+/// the Pour Inspector. Draws a translucent halo under a crisp selection-accented stroke without
+/// edit handles so highlighting reads clearly over copper fills and never implies a mutable edit
+/// selection.
+pub fn pour_highlight_outline(p: &Painter, points: Vec<Pos2>, color: Color32) {
+    if points.len() < 2 {
+        return;
+    }
+    let accent = selected_copper(color, canvas_scheme::active().selection);
+    p.add(egui::Shape::closed_line(points.clone(), Stroke::new(5.0, accent.gamma_multiply(0.32))));
+    p.add(egui::Shape::closed_line(points, Stroke::new(2.2, accent)));
+}
+
 /// Hatch the material between the exterior and any interior zone boundaries.
 pub fn zone_hatch_with_holes(p: &Painter, points: &[Pos2], holes: &[Vec<Pos2>], color: Color32) {
     zone_hatch_segments_with_holes(points, holes, p.clip_rect(), |segment| {

@@ -47,6 +47,37 @@ fn accept(session: &mut Session) {
     apply(session, APPLY_UPDATE, json!({"plan_token":report["board_update_preview"]["plan_token"]}));
 }
 
+/// A reference-only acceptance must not downgrade history to the live untyped format.
+#[test]
+fn renumber_preserves_accepted_quantity_after_clearing_requirements() {
+    let mut session = typed_part(Quantity::Capacitance, Some("100n"));
+    let symbol = session.project().unwrap().symbols()[0].id();
+    apply(&mut session, crate::SET_SYMBOL_FIELDS, json!({"symbol":symbol,"reference":"R9"}));
+    apply(&mut session, INITIALIZE_BASELINE, json!({}));
+    let project = session.project().unwrap();
+    let board = project.board_target().unwrap().board.to_string();
+    let component = project.components().next().unwrap().id();
+    let mut expected = (**project.board.baseline.as_ref().unwrap()).clone();
+    assert!(expected.nets.is_empty());
+    assert_eq!(expected.format, "pcbcraft-board-baseline/3");
+    let accepted = expected.components.values_mut().next().unwrap();
+    assert!(accepted.primary_quantity.is_some());
+    accepted.reference = "R1".into();
+    apply(&mut session, SET_PART, json!({"component":component,"requirements":{}}));
+    let params = json!({"board":board,"expected_revision":session.revision()});
+    let preview = session.execute(crate::PREVIEW_REFERENCE_RENUMBER, &params).unwrap();
+    let review = &preview["back_annotation_preview"];
+    assert_eq!(review["changes"][0]["before"], "R9");
+    assert_eq!(review["changes"][0]["after"], "R1");
+    apply(&mut session, crate::APPLY_REFERENCE_RENAME, json!({"board":board,"token":review["token"]}));
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    session.open_snapshot(decode_documents(&saved).unwrap());
+    assert_eq!(session.project().unwrap().board.baseline.as_deref(), Some(&expected));
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), saved);
+    session.execute(PREVIEW_UPDATE, &json!({"board":board,"expected_revision":session.revision()})).unwrap();
+    assert!(session.cached_board_update().unwrap().changes.is_noop());
+}
+
 /// Typed history survives every supported source-deletion path, codecs and undo/redo;
 /// last-visible quantities follow edits made after the accepted capture.
 #[test]
