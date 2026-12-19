@@ -13,6 +13,38 @@ use crate::{
 use serde_json::json;
 
 #[test]
+fn pour_center_avoids_concavities_holes_and_removed_copper() {
+    let session = fixture(Connection::Solid, 0);
+    let mut zone = view(&session).zones()[0].clone();
+    let mm = |[x, y]: [i64; 2]| Point { x_nm: x * 1_000_000, y_nm: y * 1_000_000 };
+    zone.points = [[0, 0], [40, 0], [40, 4], [4, 4], [4, 40], [0, 40]].map(mm).to_vec();
+    zone.holes.clear();
+    let target = pour_center(&zone, None).unwrap();
+    assert!(target.x_nm < 4_000_000 || target.y_nm < 4_000_000);
+    assert_eq!(zone_material(&zone).unwrap().contains([target.x_nm, target.y_nm]).unwrap(), Some(true));
+
+    zone.points = [[0, 0], [40, 0], [40, 40], [0, 40]].map(mm).to_vec();
+    assert_eq!(pour_center(&zone, None), Some(mm([20, 20])));
+    zone.holes.push([[15, 15], [25, 15], [25, 25], [15, 25]].map(mm).to_vec());
+    let target = pour_center(&zone, None).unwrap();
+    assert_eq!(zone_material(&zone).unwrap().contains([target.x_nm, target.y_nm]).unwrap(), Some(true));
+
+    let region = Regions::circle([5_000_000, 5_000_000], 2_000_000).unwrap();
+    let mesh = region.display_mesh(5_000).unwrap();
+    let fill = ZoneFill {
+        id: zone.id,
+        net: zone.net,
+        layer: zone.layers[0],
+        islands: vec![Island { region, mesh, contacts: vec![] }],
+        dropped: 0,
+        removed: vec![],
+        clearance_nm: 0,
+    };
+    let target = pour_center(&zone, Some(&fill)).unwrap();
+    assert_eq!(fill.islands[0].region.contains([target.x_nm, target.y_nm]).unwrap(), Some(true));
+}
+
+#[test]
 fn resolved_copper_keeps_the_ring_hole_when_filling_and_checking_island_contacts() {
     let material = Arc::new(Regions::circular_ring([0, 0], 2_000_000.0, 500_000.0).unwrap());
     let at = Point { x_nm: 0, y_nm: 0 };

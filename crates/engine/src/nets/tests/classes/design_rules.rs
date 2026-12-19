@@ -186,3 +186,53 @@ fn current_width_uses_one_owner_and_prefers_finished_copper() {
     assert_eq!(resolved["value_nm"], 900_000);
     assert_eq!(resolved["derived"]["value_nm"], finished["value_nm"]);
 }
+
+/// The worked example: 3 A at a 10 K rise on outer copper resolves to about 1.367 mm over
+/// 35 µm of stated base foil and about 0.999 mm over a 47.9 µm minimum finished thickness,
+/// and the report names the method, constants, copper basis and both intent inputs.
+#[test]
+fn three_amp_class_target_resolves_the_worked_example_widths() {
+    let (mut s, pins) = circuit(2, true);
+    connect(&mut s, &pins[0], &pins[1]);
+    let power = class(&mut s, "Power", json!({}));
+    let net = assign(&mut s, &pins[0], &[power]);
+    apply(&mut s, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
+    let project = s.project().unwrap();
+    let board = project.board_target().unwrap().board;
+    let target = json!({"kind":"net_class","project":project.id(),"class":power});
+    let mut setup = serde_json::to_value(project.board_setup().unwrap()).unwrap();
+    let layer = setup["stackup"]["strata"][0]["layer"].clone();
+    let query = json!({"resolve":{"board":board,"net":net,"layer":layer,"kind":"min_track_width_nm","mode":"full"}});
+    let intent = json!({"maximum_continuous_current":{"value":"3","unit":"A"},"allowed_temperature_rise":{"value":"10","unit":"K"}});
+    apply(&mut s, crate::nets::intent::SET, json!({"version":1,"target":target,"intent":intent}));
+    let within_one_percent = |value: &Value, expected: f64| (value.as_i64().unwrap() as f64 - expected).abs() <= expected * 0.01;
+
+    setup["stackup"]["layer_groups"] = json!([]);
+    setup["stackup"]["strata"][0]["base_copper"] = json!({"thickness_nm":35_000});
+    apply(&mut s, crate::SET_BOARD_SETUP, json!({"board":board,"setup":setup}));
+    let stated = s.execute(INSPECT, &query).unwrap();
+    assert!(stated["winner"].is_null());
+    assert!(within_one_percent(&stated["value_nm"], 1_367_000.), "{stated}");
+    assert_eq!(stated["value_nm"], stated["derived"]["value_nm"]);
+    let derived = &stated["derived"];
+    assert_eq!(derived["method"], "IPC-2221A Figure 6-4");
+    assert_eq!(derived["status"], "unverified");
+    assert_eq!(derived["constants"], json!({"outer_k":0.048,"inner_k":0.024,"rise_exponent":0.44,"area_exponent":0.725}));
+    assert_eq!(derived["current_a"], "3");
+    assert_eq!(derived["rise_k"], "10");
+    assert_eq!(derived["layer"], query["resolve"]["layer"]);
+    assert_eq!(derived["copper_class"], "outer");
+    assert_eq!(derived["thickness_nm"], 35_000);
+    assert_eq!(derived["thickness_source"], "stated_base");
+    assert!(derived["thickness_basis"].is_null());
+    assert_eq!(derived["source"]["net_classes"], json!([power]));
+
+    setup["stackup"]["strata"][0]["thickness_nm"] = json!(47_900);
+    setup["stackup"]["strata"][0]["thickness_basis"] = json!("minimum");
+    apply(&mut s, crate::SET_BOARD_SETUP, json!({"board":board,"setup":setup}));
+    let finished = s.execute(INSPECT, &query).unwrap();
+    assert!(within_one_percent(&finished["value_nm"], 999_000.), "{finished}");
+    assert_eq!(finished["derived"]["thickness_nm"], 47_900);
+    assert_eq!(finished["derived"]["thickness_source"], "finished");
+    assert_eq!(finished["derived"]["thickness_basis"], "minimum");
+}

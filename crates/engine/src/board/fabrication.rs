@@ -26,6 +26,7 @@
 //! zone fill is a dark region on its copper layer, with its zone's net; see [`pours`] for the
 //! contour form and its error bound. Export refuses a board whose pours were removed, are
 //! still being poured or failed, rather than writing stale or missing copper.
+pub mod drawing;
 mod drill_chart;
 mod file_attributes;
 pub mod ipc2581;
@@ -44,6 +45,11 @@ pub use self::drill_chart::{DrillChart, DrillChartRow};
 use self::object_attributes::{Object, RoutedNets};
 pub use self::outline_view::OutlineView;
 pub use self::run::{CapturedRun, DrcFreshness, GeneratedRun, RunRecord};
+/// The current UTC time as `YYYY-MM-DDThh:mm:ssZ`, or `None` when the clock has no such time.
+pub(crate) fn utc_now() -> Option<String> {
+    run::format_utc(web_time::SystemTime::now())
+}
+
 use super::{
     arc::{ArcTrack, Direction},
     assembly::variants::Variant,

@@ -3997,6 +3997,7 @@ version = "0.3.0"
 dependencies = [
  "egui",
  "egui_extras",
+ "epaint_default_fonts",
  "pcbcraft-text",
  "pcbcraft-units",
  "serde",

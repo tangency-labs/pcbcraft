@@ -13,6 +13,7 @@ use uuid::Uuid;
 use web_time::SystemTime;
 
 mod capture_time;
+pub(super) use capture_time::format_utc;
 
 /// An immutable input for one fabrication run. It holds the source alive even if the
 /// session is edited or closed; dropping it without running produces no output.
@@ -287,8 +288,14 @@ impl CapturedRun {
 }
 
 /// Hash the logical folder encoding in sorted path order, framing each UTF-8 path and
-/// document by its byte length. Container metadata and filesystem state are not inputs.
-fn snapshot_digest(project: Arc<Project>) -> Result<sha2::digest::Output<Sha256>, String> {
+/// document by its byte length. Container metadata and filesystem state are not inputs, and neither
+/// are review comments: they are no part of any output, so writing one keeps the source revision.
+fn snapshot_digest(mut project: Arc<Project>) -> Result<sha2::digest::Output<Sha256>, String> {
+    if project.owns_comments {
+        let project = Arc::make_mut(&mut project);
+        project.review_comments = Arc::default();
+        project.owns_comments = false;
+    }
     let mut digest = Sha256::new();
     digest.update(b"pcbcraft:fabrication-snapshot:1\0");
     for (path, bytes) in encode_documents(project)? {
