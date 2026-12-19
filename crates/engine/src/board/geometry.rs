@@ -1477,16 +1477,21 @@ impl RadialJoin {
         cross_int(v, self.ray) == 0 && if self.ray.0 != 0 { self.contains_fraction(v.0, self.ray.0) } else { self.contains_fraction(v.1, self.ray.1) }
     }
 
-    /// Check exact contact with a closed integer segment, including collinear overlap.
-    fn meets_segment(self, a: Point, b: Point) -> bool {
+    /// Locate a nonparallel crossing after exact clipping to both segments. Collinear
+    /// overlap is covered by the endpoint and sweep tests in `any_segment_arc_contact`.
+    fn segment_crossing(self, a: Point, b: Point) -> Option<XY> {
         let dir = relative(b, a);
         let v = relative(a, self.center);
         let den = cross_int(self.ray, dir);
         if den == 0 {
-            return self.contains(a) || self.contains(b) || point_on_segment(self.end, a, b);
+            return None;
         }
         let segment = cross_int(v, self.ray);
-        (0..=den.abs()).contains(&(segment * den.signum())) && self.contains_fraction(cross_int(v, dir), den)
+        if !(0..=den.abs()).contains(&(segment * den.signum())) || !self.contains_fraction(cross_int(v, dir), den) {
+            return None;
+        }
+        let t = segment as f64 / den as f64;
+        Some((a.x_nm as f64 + t * dir.0 as f64, a.y_nm as f64 + t * dir.1 as f64))
     }
 
     /// Compare `a * sqrt(radius_sq / end_sq)` with `b` without rounding the projected end.
@@ -1698,11 +1703,19 @@ pub(crate) fn point_on_segment(p: Point, a: Point, b: Point) -> bool {
 
 /// Segment contact with the sweep or its radial join, not with a padded arc.
 pub(crate) fn segment_meets_arc(a: Point, b: Point, arc: ArcEdge) -> bool {
-    if on_sweep_circle(a, arc)
-        || on_sweep_circle(b, arc)
-        || point_on_segment(arc.start, a, b)
-        || point_on_segment(arc.end, a, b)
-        || RadialJoin::of(arc).is_some_and(|join| join.meets_segment(a, b))
+    any_segment_arc_contact(a, b, arc, |_| true)
+}
+
+/// Return whether any contact with the sweep or radial join satisfies `accept`.
+/// A shared endpoint may be visited more than once. Stop at the first accepted contact.
+pub(super) fn any_segment_arc_contact(a: Point, b: Point, arc: ArcEdge, mut accept: impl FnMut(XY) -> bool) -> bool {
+    let join = RadialJoin::of(arc);
+    let on_arc = |p| on_sweep_circle(p, arc) || join.is_some_and(|j| j.contains(p));
+    if (on_arc(a) && accept(point_xy(a)))
+        || (on_arc(b) && accept(point_xy(b)))
+        || (point_on_segment(arc.start, a, b) && accept(point_xy(arc.start)))
+        || (point_on_segment(arc.end, a, b) && accept(point_xy(arc.end)))
+        || join.and_then(|j| j.segment_crossing(a, b)).is_some_and(&mut accept)
     {
         return true;
     }
@@ -1725,6 +1738,7 @@ pub(crate) fn segment_meets_arc(a: Point, b: Point, arc: ArcEdge) -> bool {
         }
         let t = (side as f64 * root - along as f64) / len_sq as f64;
         ray_in_arc(arc, fx as f64 + t * dx as f64, fy as f64 + t * dy as f64)
+            && accept((a.x_nm as f64 + t * dx as f64, a.y_nm as f64 + t * dy as f64))
     })
 }
 

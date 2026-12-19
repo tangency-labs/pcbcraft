@@ -15,7 +15,7 @@ use crate::{
     board::{
         arc::geometry::ArcGeometry,
         drc::{ContourEdge, contour_edge_crossings, contour_edges_meet},
-        geometry::{ArcEdge, segment_meets_arc},
+        geometry::{ArcEdge, any_segment_arc_contact, segment_meets_arc},
         setup::LayerPurpose,
         view::BoardView,
     },
@@ -473,6 +473,7 @@ impl RoundedRect {
                 }
             }
         }
+        check_extent(&after_points, usize::from(is_y), name, size_nm)?;
         Ok((after_points, after_arcs, size_nm))
     }
 }
@@ -529,46 +530,14 @@ fn point_on_contour_edge(point: (f64, f64), edge: ContourEdge) -> bool {
     }
 }
 
-/// Collect representative contact points where segment `p`-`q` meets arc `arc`.
+/// Collect only actual contacts with the circular sweep and its closing radial join.
 fn line_arc_contacts(p: Point, q: Point, arc: ArcEdge) -> Vec<(f64, f64)> {
-    let Ok(geom) = ArcGeometry::from_edge(arc) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    let (cx, cy) = geom.center();
-    let r = geom.radius();
-    let (dx, dy) = (q.x_nm as f64 - p.x_nm as f64, q.y_nm as f64 - p.y_nm as f64);
-    let a = dx * dx + dy * dy;
-    if a > 0.0 {
-        let (fx, fy) = (p.x_nm as f64 - cx, p.y_nm as f64 - cy);
-        let half = fx * dx + fy * dy;
-        let c = fx * fx + fy * fy - r * r;
-        let disc = half * half - a * c;
-        if disc >= -2.0 * a * r * CONTACT_MATCH_TOL_NM {
-            let root = disc.max(0.0).sqrt();
-            for sign in [-1.0, 1.0] {
-                let t = (-half + sign * root) / a;
-                if (-1e-9..=1.0 + 1e-9).contains(&t) {
-                    let t = t.clamp(0.0, 1.0);
-                    let at = (p.x_nm as f64 + t * dx, p.y_nm as f64 + t * dy);
-                    if geom.distance_to_point(at) <= 1.0 {
-                        out.push(at);
-                    }
-                }
-            }
-        }
-    }
-    for pt in [(p.x_nm as f64, p.y_nm as f64), (q.x_nm as f64, q.y_nm as f64)] {
-        if geom.distance_to_point(pt) <= 1.0 {
-            out.push(pt);
-        }
-    }
-    for pt in [(arc.start.x_nm as f64, arc.start.y_nm as f64), (arc.end.x_nm as f64, arc.end.y_nm as f64)] {
-        if point_to_segment_distance(pt, p, q) <= 1.0 {
-            out.push(pt);
-        }
-    }
-    out
+    let mut contacts = Vec::new();
+    any_segment_arc_contact(p, q, arc, |at| {
+        contacts.push(at);
+        false
+    });
+    contacts
 }
 
 /// Collect representative contact points where two contour edges meet. For collinear or concentric
@@ -714,17 +683,29 @@ fn validate_rounded_outline(
                 )));
             }
         }
-        if !had_contact {
-            if contour_inside(other.points[0], &before_edges) != contour_inside(other.points[0], &after_edges) {
-                return Err(CommandError::InvalidParams(
-                    "The edit would move a cut-out or another board outline across this outline; the outline was not changed.".into(),
-                ));
-            }
-            if other.closed && contour_inside(before.points[0], &other_edges) != contour_inside(after.points[0], &other_edges) {
-                return Err(CommandError::InvalidParams(
-                    "The edit would change which board outline encloses this one; the outline was not changed.".into(),
-                ));
-            }
+        // A touching vertex may separate in either direction. Include arc interiors
+        // because both ends of a semicircle can lie on the original side.
+        let changed_nesting = if had_contact {
+            let midpoints = other.arcs.iter().filter_map(|arc| other.arc_geometry(arc).ok().map(|g| g.midpoint()));
+            other.closed
+                && other
+                    .points
+                    .iter()
+                    .copied()
+                    .chain(midpoints)
+                    .any(|p| contour_inside(p, &before_edges).zip(contour_inside(p, &after_edges)).is_some_and(|(was, now)| was != now))
+        } else {
+            contour_inside(other.points[0], &before_edges) != contour_inside(other.points[0], &after_edges)
+        };
+        if changed_nesting {
+            return Err(CommandError::InvalidParams(
+                "The edit would move a cut-out or another board outline across this outline; the outline was not changed.".into(),
+            ));
+        }
+        if !had_contact && other.closed && contour_inside(before.points[0], &other_edges) != contour_inside(after.points[0], &other_edges) {
+            return Err(CommandError::InvalidParams(
+                "The edit would change which board outline encloses this one; the outline was not changed.".into(),
+            ));
         }
     }
     Ok(())
@@ -743,6 +724,14 @@ pub fn segment_length_nm(a: Point, b: Point) -> i64 {
     let dx = (i128::from(b.x_nm) - i128::from(a.x_nm)) as f64;
     let dy = (i128::from(b.y_nm) - i128::from(a.y_nm)) as f64;
     dx.hypot(dy).round() as i64
+}
+
+/// Reject a side move if a retained vertex leaves the actual span different from the request.
+fn check_extent(points: &[Point], axis: usize, name: &str, size_nm: i64) -> Result<(), CommandError> {
+    if extent(points, axis).is_some_and(|(low, high)| i128::from(high) - i128::from(low) == i128::from(size_nm)) {
+        return Ok(());
+    }
+    Err(CommandError::InvalidParams(format!("{name} {size_nm} nm would fold the outline over itself; the moved side would pass the fixed half.")))
 }
 
 /// The drawing's extent along X (`axis` 0) or Y (`axis` 1) as `(min, max)`; `None` when empty.
@@ -805,12 +794,7 @@ fn compute(points: &[Point], edit: DimensionEdit) -> Result<(Vec<Point>, Option<
                 }
                 *value = next as i64;
             }
-            let (new_low, new_high) = extent(&after, axis).unwrap_or((low, high));
-            if i128::from(new_high) - i128::from(new_low) != i128::from(size_nm) {
-                return Err(CommandError::InvalidParams(format!(
-                    "{name} {size_nm} nm would fold the outline over itself; the moved side would pass the fixed half."
-                )));
-            }
+            check_extent(&after, axis, name, size_nm)?;
             Ok((after, Some(size_nm)))
         }
         DimensionEdit::Corner { vertex, at } => {

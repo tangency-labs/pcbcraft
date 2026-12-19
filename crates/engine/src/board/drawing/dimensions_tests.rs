@@ -509,6 +509,104 @@ fn rounded_rectangle_rejects_new_crossings_on_touching_neighbors() {
     assert_rounded_rect_tangent(&drawing_of(&s, board), 85, 50, &[2, 2, 2, 2]);
 }
 
+/// A tolerated fillet endpoint can overhang the nominal setback on either resize axis.
+#[test]
+fn rounded_rectangle_rejects_extent_past_fixed_fillet() {
+    for (dimension, direction) in [("width", "clockwise"), ("height", "counterclockwise")] {
+        let mut s = configured_session();
+        let outline = layer(&s, LayerPurpose::Outline);
+        let points = [(0, 250), (252, 1), (500, 2), (500, 500), (0, 500)].map(|(x, y)| {
+            let (x_nm, y_nm) = if dimension == "width" { (x, y) } else { (y, x) };
+            Point { x_nm, y_nm }
+        });
+        s.apply(
+            ADD_DRAWING,
+            &json!({
+                "layer": outline, "points": points, "closed": true, "expected_revision": s.revision(),
+                "arcs": [{"edge": 0, "center": {"x_nm": 250, "y_nm": 250}, "direction": direction}]
+            }),
+        )
+        .unwrap();
+        let rect = s.project().unwrap().boards().next().unwrap().drawings()[0].id;
+        assert!(rounded_rect(&drawing_of(&s, rect)).is_some());
+        let before = bytes(&s);
+        let rev = s.revision();
+        let err = set(&mut s, rect, json!({"dimension": dimension, "value_nm": 251})).unwrap_err();
+        assert!(err.to_string().contains("251 nm"), "{err}");
+        assert_eq!(s.revision(), rev);
+        assert_eq!(bytes(&s), before);
+    }
+}
+
+/// Only the start of this 5 nm arc touches the top edge. The end is 1 nm clear.
+#[test]
+fn rounded_rectangle_preserves_tangent_with_nearby_arc_end() {
+    let mut s = configured_session();
+    let outline = layer(&s, LayerPurpose::Outline);
+    let board = add(&mut s, outline, &[(0, 0), (80, 0), (80, 50), (0, 50)], true);
+    round_corners(&mut s, board, 2, None);
+    s.apply(
+        ADD_DRAWING,
+        &json!({
+            "layer": outline, "closed": false, "expected_revision": s.revision(),
+            "points": [pt(40, 0), {"x_nm": 40 * MM + 3, "y_nm": -1}],
+            "arcs": [{"edge": 0, "center": {"x_nm": 40 * MM, "y_nm": -5}, "direction": "counterclockwise"}]
+        }),
+    )
+    .unwrap();
+    set(&mut s, board, json!({"dimension": "width", "value_nm": 85 * MM})).unwrap();
+    assert_rounded_rect_tangent(&drawing_of(&s, board), 85, 50, &[2, 2, 2, 2]);
+}
+
+/// The segment crosses the closing radius halfway between the circle and authored end.
+#[test]
+fn line_arc_contacts_locates_a_fractional_radial_crossing() {
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let arc = ArcEdge { center: p(0, 0), start: p(0, -5), end: p(6, 0), direction: crate::board::arc::Direction::Clockwise };
+    assert_eq!(line_arc_contacts(p(5, -1), p(6, 1), arc), vec![(5.5, 0.)]);
+}
+
+/// The first vertex touches the side. The other vertices distinguish separation from enclosure.
+#[test]
+fn rounded_rectangle_cannot_swallow_or_eject_a_touching_contour() {
+    for (x, refused, allowed) in [(90, 95, 75), (70, 65, 85)] {
+        let mut s = configured_session();
+        let outline = layer(&s, LayerPurpose::Outline);
+        let board = add(&mut s, outline, &[(0, 0), (80, 0), (80, 50), (0, 50)], true);
+        round_corners(&mut s, board, 2, None);
+        add(&mut s, outline, &[(80, 25), (x, 20), (x, 30)], true);
+        let before = bytes(&s);
+        let rev = s.revision();
+        assert!(set(&mut s, board, json!({"dimension": "width", "value_nm": refused * MM})).is_err());
+        assert_eq!(s.revision(), rev);
+        assert_eq!(bytes(&s), before);
+        set(&mut s, board, json!({"dimension": "width", "value_nm": allowed * MM})).unwrap();
+        assert_rounded_rect_tangent(&drawing_of(&s, board), allowed, 50, &[2, 2, 2, 2]);
+    }
+}
+
+/// Both vertices of this exterior half-disc touch the side, but its arc lies outside.
+#[test]
+fn rounded_rectangle_cannot_enclose_a_semicircle_sharing_its_side() {
+    let mut s = configured_session();
+    let outline = layer(&s, LayerPurpose::Outline);
+    let board = add(&mut s, outline, &[(0, 0), (80, 0), (80, 50), (0, 50)], true);
+    round_corners(&mut s, board, 2, None);
+    s.apply(
+        ADD_DRAWING,
+        &json!({
+            "layer": outline, "closed": true, "expected_revision": s.revision(),
+            "points": [pt(80, 20), pt(80, 30)],
+            "arcs": [{"edge": 0, "center": pt(80, 25), "direction": "clockwise"}]
+        }),
+    )
+    .unwrap();
+    let rev = s.revision();
+    assert!(set(&mut s, board, json!({"dimension": "width", "value_nm": 90 * MM})).is_err());
+    assert_eq!(s.revision(), rev);
+    set(&mut s, board, json!({"dimension": "width", "value_nm": 75 * MM})).unwrap();
+}
+
 /// An exact rounded rectangle resized to a tiny valid width (3 nm with a 2 nm top-left fillet)
 /// stays recognized and editable on subsequent dimension commands.
 #[test]

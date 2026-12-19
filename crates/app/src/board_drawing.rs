@@ -490,28 +490,39 @@ fn hit(pointer: Pos2, camera: &Camera, rect: Rect, view: BoardView<'_>, drawing:
 /// nearest straight side (so dragging an arc or tangent join still translates the whole outline).
 fn rounded_rect_edge_hit(pointer: Pos2, camera: &Camera, rect: Rect, drawing: &Drawing) -> Option<Handle> {
     let rr = pcbcraft_engine::board::drawing::dimensions::rounded_rect(drawing)?;
-    let pt = camera.unsnapped(pointer, rect);
+    let screen = |point| camera.screen(point, rect);
     let scale = camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32;
     let arc_tol = 5. + drawing.stroke_nm.unwrap_or_default() as f32 * scale * 0.5;
     let arc_distance = drawing
         .arcs
         .iter()
-        .filter_map(|arc| drawing.arc_geometry(arc).ok())
-        .map(|a| a.distance_to_point((pt.x_nm as f64, pt.y_nm as f64)) * f64::from(scale))
-        .fold(f64::INFINITY, f64::min);
+        .filter_map(|arc| {
+            let geometry = drawing.arc_geometry(arc).ok()?;
+            // Use the same projected joins as the sides. Converting the pointer back to
+            // integer board coordinates can move it several nanometres at high zoom.
+            let ends = pointer.distance(screen(geometry.start_point())).min(pointer.distance(screen(geometry.end_point())));
+            let mut radial = pointer - screen(arc.center);
+            if camera.mirrored() {
+                radial.x = -radial.x;
+            }
+            let distance = if geometry.contains_angle(f64::from(radial.y).atan2(f64::from(radial.x))) {
+                ends.min((radial.length() - geometry.radius() as f32 * scale).abs())
+            } else {
+                ends
+            };
+            Some(distance)
+        })
+        .fold(f32::INFINITY, f32::min);
     let edge_tol = drawing.stroke_nm.map_or(6., |w| (w as f32 * scale / 2.).max(6.));
     let n = drawing.points.len();
     let side = (0..n)
         .filter(|&i| rr.side_of_edge(i).is_some())
         .filter_map(|i| {
-            let (_, distance) =
-                crate::path_edit::projection(pointer, camera.screen(drawing.points[i], rect), camera.screen(drawing.points[(i + 1) % n], rect));
+            let (_, distance) = crate::path_edit::projection(pointer, screen(drawing.points[i]), screen(drawing.points[(i + 1) % n]));
             (distance <= edge_tol).then_some((i, distance))
         })
         .min_by(|a, b| a.1.total_cmp(&b.1));
-    // Arc priority on a tie (with a 0.01 px epsilon for screen-to-nm round-trip rounding) keeps
-    // whole-outline translation at the tangent join.
-    if arc_distance <= f64::from(arc_tol) && side.is_none_or(|(_, d)| arc_distance <= f64::from(d) + 1e-2) {
+    if arc_distance <= arc_tol && side.is_none_or(|(_, d)| arc_distance <= d) {
         return None;
     }
     side.map(|(i, _)| Handle::Edge(i))
@@ -1621,6 +1632,39 @@ mod tests {
         // Pointer right on the tangent join (0 == 0 tie): arc wins -> whole-outline translate.
         let on_join = camera.screen(pt(4_000_000, 0), rect);
         assert!(rounded_rect_edge_hit(on_join, &camera, rect, drawing).is_none());
+    }
+
+    /// A displayed join far from the origin must still tie with its side at maximum zoom.
+    #[test]
+    fn rounded_rect_high_zoom_join_moves_outline_but_nearby_side_resizes() {
+        let pt = |x_nm, y_nm| Point { x_nm, y_nm };
+        let join = pt(200_000_000, 0);
+        let drawing = Drawing {
+            id: uuid::Uuid::nil(),
+            layer: uuid::Uuid::nil(),
+            points: vec![pt(198_000_000, 2_000_000), join, pt(208_000_000, 0), pt(208_000_000, 10_000_000), pt(198_000_000, 10_000_000)],
+            arcs: vec![pcbcraft_engine::board::drawing::DrawingArc {
+                edge: 0,
+                center: pt(200_000_000, 2_000_000),
+                direction: pcbcraft_engine::board::arc::Direction::Clockwise,
+            }],
+            closed: true,
+            filled: false,
+            stroke_nm: None,
+            text: None,
+            code: None,
+        };
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(600., 600.));
+        let mut camera = Camera::default();
+        camera.set_zoom(1024.);
+        for mirrored in [false, true] {
+            camera.set_mirrored(mirrored);
+            camera.center_on(join);
+            let at = camera.screen(join, rect);
+            assert!(rounded_rect_edge_hit(at, &camera, rect, &drawing).is_none());
+            let along = at + egui::vec2(if mirrored { -1. } else { 1. }, 0.);
+            assert!(matches!(rounded_rect_edge_hit(along, &camera, rect, &drawing), Some(Handle::Edge(1))));
+        }
     }
 
     /// Dragging a rounded side captures the grab offset at pointer press so a parallel drag with

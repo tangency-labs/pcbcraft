@@ -93,18 +93,25 @@ shows what will move. Press **Enter** to apply it in one undo step or **Escape**
 to cancel. Double-click a corner to chamfer it. Width and height also remain
 available in **Properties**.
 
+An axis-aligned rectangle keeps its width and height controls after you round
+one or more corners. Drag a straight side to resize it with the opposite side
+fixed. Drag a rounded corner or the point where it meets a straight side to
+move the whole outline. Resizing preserves each radius and must leave some
+straight length on every side.
+
 Drag a dimension line or its value to reposition it in the current view.
 The arrows flip when space gets tight. Click the rim of a circular cutout
 made from two semicircles to see its diameter. Measurement
 positions are temporary and leave the saved board and undo history alone.
 
-Width keeps the left side (right in a flipped view) and moves vertices past
-the midpoint on the other side. Height keeps the top and moves vertices below
-the midpoint. Changing an edge length moves only its second corner along the
-edge, so the adjoining edge may change angle. An edit that crosses the outline,
-collapses an edge, or touches, crosses or swallows another outline or cutout
-leaves the board unchanged. The project saves the resulting geometry. These
-edits do not constrain later drags.
+On a straight-sided outline, width keeps the left side (right in a flipped
+view) and moves vertices past the midpoint on the other side. Height keeps
+the top and moves vertices below the midpoint. Changing an edge length moves
+only its second corner along the edge, so the adjoining edge may change angle.
+An edit that crosses the outline, collapses an edge, creates a new contact
+or changes which contours enclose one another leaves the board unchanged.
+The project saves the resulting geometry. These edits do not constrain later
+drags.
 
 Copper connectivity is derived from overlap on shared layers. Track edits and
 footprint transforms refuse new shorts in the copper they touch. DRC separately
