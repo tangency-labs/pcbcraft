@@ -739,7 +739,7 @@ fn historical_members_use_canonical_lookup_on_a_large_registry() {
 
 /// Grow the board document to exactly `MAX_DOCUMENT_BYTES - slack` bytes with accepted-history
 /// display names, without patching any production limit. The session needs an accepted baseline.
-fn fill_board(session: &Session, slack: usize) -> Arc<crate::Project> {
+pub(in crate::board) fn fill_board(session: &Session, slack: usize) -> Arc<crate::Project> {
     use crate::{board::update, persistence::MAX_DOCUMENT_BYTES};
     let mut project = session.project().unwrap().clone();
     let target = MAX_DOCUMENT_BYTES - slack;

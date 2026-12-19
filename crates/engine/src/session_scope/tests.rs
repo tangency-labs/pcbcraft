@@ -226,6 +226,7 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             clipboard::COPY => json!({"items":{"symbols":[symbol.id()],"wires":[]},"expected_revision":revision}),
             clipboard::blocks::CAPTURE => json!({"name":"Single part","items":{"symbols":[symbol.id()],"wires":[]},"expected_revision":revision}),
             board::clipboard::COPY => json!({"items":{"drawings":[drawing]},"expected_revision":revision}),
+            crate::review_comments::LIST => json!({}),
             parameters::LIST => json!({"scope":"project"}),
             parameters::RESOLVE => json!({"text":"@project.Revision"}),
             annotation::PREVIEW => json!({"expected_revision":revision}),
@@ -272,6 +273,12 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
                 for error in [reader.execute(id, &params).unwrap_err(), reader.apply(id, &params).unwrap_err()] {
                     assert_eq!((error.code(), error.to_string()), (expected.code(), expected.to_string()), "{id}");
                 }
+                continue;
+            }
+            board::back_annotation::PREVIEW_REFERENCE_RENUMBER => {
+                let params = json!({"board":board,"expected_revision":revision});
+                let expected = control.execute(id, &params);
+                assert_eq!(reader.execute(id, &params).map_err(|e| e.to_string()), expected.map_err(|e| e.to_string()));
                 continue;
             }
             board::back_annotation::PREVIEW_REFERENCE_RENAME => {
