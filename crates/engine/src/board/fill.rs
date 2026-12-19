@@ -1040,12 +1040,13 @@ pub(super) fn diagnostics_for_fill(view: BoardView<'_>, geometry: &BoardGeometry
     let inspect = || -> Result<Vec<Problem>, String> {
         let mut problems = fill.problems.clone();
         // A successful, source-matched pour has already applied the authoring clearance
-        // and edge inset, including the numerical reserve. Repeat the geometric checks only
-        // where a request asks for more than the corresponding cuts guaranteed.
+        // and edge inset, including the numerical reserve. Recheck curved edges even at
+        // the authored rule, so a pour touching a flattened cut-out is reported directly.
         let authored_rules = view.effective_rules().values;
         let objects = if rules.clearance_nm > authored_rules.clearance_nm { obstacles(view, geometry)? } else { Vec::new() };
         // Measure from the same flattened board as the fill, widened by its chord error.
-        let inset = (rules.edge_clearance_nm > authored_rules.edge_clearance_nm)
+        let curved = view.authored_outline().into_iter().chain(view.footprint_outline()).any(|d| d.closed && !d.arcs.is_empty());
+        let inset = (curved || rules.edge_clearance_nm > authored_rules.edge_clearance_nm)
             .then(|| {
                 let (board, chord_error_nm) = board_region(view)?;
                 board.offset(-(rules.edge_clearance_nm + chord_error_nm)).map_err(|e| e.to_string())

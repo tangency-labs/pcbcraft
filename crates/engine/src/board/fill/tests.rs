@@ -161,6 +161,22 @@ fn fill_closer_to_a_curved_cutout_than_the_rule_is_reported_by_drc() {
     assert!(zone_edge_findings(&stricter) > 0, "{stricter:#?}");
 }
 
+/// Put a deliberately bad island tangent to the exact cut-out at (11 mm, 15 mm).
+/// Even without a stricter rule, the zone check must report the contact.
+#[test]
+fn fill_touching_a_circular_cutout_is_an_edge_violation() {
+    let mut s = fixture(Connection::Solid, 0);
+    add_closed_curved_drawing(&mut s, LayerPurpose::Outline);
+    let v = view(&s);
+    let mut fill = compute(v).unwrap();
+    let zone = &mut Arc::make_mut(&mut fill).zones[0];
+    zone.islands[0].region = Regions::circle([11_500_000, 15_000_000], 1_000_000).unwrap();
+    let id = zone.id;
+    let (geometry, _, _) = BoardGeometry::try_with_physical_islands(v).unwrap();
+    let problems = diagnostics_for_fill(v, &geometry, v.effective_rules().values, &fill);
+    assert!(problems.iter().any(|problem| problem.zone == id && problem.kind == ProblemKind::BoardEdge));
+}
+
 /// A curved outline that needs more flattened points than the board allows leaves fill
 /// unavailable with the reason, rather than a coarser pour.
 #[test]
