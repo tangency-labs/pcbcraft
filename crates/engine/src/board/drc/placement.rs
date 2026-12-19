@@ -113,7 +113,12 @@ impl BoardView<'_> {
     }
 }
 
-fn outline_conflict_with(outline: &Outline, target: &FootprintView<'_>, courtyard: Option<&Courtyard>, check_origin_fallback: bool) -> Option<String> {
+fn outline_conflict_with(
+    outline: &Outline,
+    target: &FootprintView<'_>,
+    courtyard: Option<&Courtyard>,
+    check_origin_fallback: bool,
+) -> Option<String> {
     if let Some((_, _, error)) = &outline.cutout_error {
         // As for copper, an unresolved outline leaves no spot that is known to be on the board.
         return Some(format!("board outline cannot be checked: {}", error.trim_end_matches('.')));

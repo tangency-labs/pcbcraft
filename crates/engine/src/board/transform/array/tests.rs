@@ -617,11 +617,7 @@ fn multi_pin_header_array_has_no_schematic_overlaps_or_pin_shorts() {
         }
     }
     assert_eq!(pin_coords.len(), 48);
-    assert!(
-        project.connectivity().nets.is_empty(),
-        "unwired arrayed headers must not short onto any shared net: {:?}",
-        project.connectivity().nets
-    );
+    assert!(project.connectivity().nets.is_empty(), "unwired arrayed headers must not short onto any shared net: {:?}", project.connectivity().nets);
 }
 
 /// When existing schematic sheet content spans near all four sheet limits so no disjoint region
