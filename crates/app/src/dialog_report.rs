@@ -268,7 +268,6 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         #[cfg(not(target_arch = "wasm32"))]
         Dialog::ModelImport(_) => ("model_import", Some("Import 3D model"), fixed("model_import:cancel")),
         Dialog::SaveChanges(_) => ("save_changes", None, fixed("file:unsaved:cancel")),
-        #[cfg(not(target_arch = "wasm32"))]
         Dialog::Recovery => ("recovery", Some("Recover unsaved work"), fixed("startup_recovery:keep")),
         Dialog::SaveEncoding => {
             ("save_as", Some(if crate::IN_BROWSER { "Download Project" } else { "Save Project As" }), fixed("file:save_as:cancel"))
@@ -308,7 +307,6 @@ impl PcbApp {
         {
             dismiss = fixed("part_publish:cancel");
         }
-        #[cfg(not(target_arch = "wasm32"))]
         if matches!(self.dialog, Dialog::Recovery) && self.recovery.confirming_discard() {
             dismiss = fixed("startup_recovery:confirm_back");
         }
@@ -399,13 +397,12 @@ mod tests {
             | Dialog::LibraryProperties(..)
             | Dialog::SaveChanges(_)
             | Dialog::NewLibrary(_)
-            | Dialog::Report(_) => Checked::Constructed,
+            | Dialog::Report(_)
+            | Dialog::Recovery => Checked::Constructed,
             #[cfg(not(target_arch = "wasm32"))]
             Dialog::KiCadImport(crate::kicad_import_ui::Status::Loading) => Checked::FileJob,
             #[cfg(not(target_arch = "wasm32"))]
-            Dialog::KiCadImport(_) | Dialog::Recovery | Dialog::ArchiveFolder { .. } | Dialog::LocalMcp { .. } | Dialog::Updates => {
-                Checked::Constructed
-            }
+            Dialog::KiCadImport(_) | Dialog::ArchiveFolder { .. } | Dialog::LocalMcp { .. } | Dialog::Updates => Checked::Constructed,
             Dialog::Preferences(_)
             | Dialog::ComponentTable(_)
             | Dialog::Variants(_)
