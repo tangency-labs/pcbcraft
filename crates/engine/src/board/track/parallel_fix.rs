@@ -225,8 +225,9 @@ fn select_violated_target(
     }
     let all_targets: BTreeSet<ViolationTarget> =
         violated.iter().map(|eval| ViolationTarget { layers: eval.limit.layers, layer_ids: eval.layer_ids }).collect();
-    if track_layers.len() == 1 {
-        let layer = *track_layers.iter().next().unwrap();
+    if track_layers.len() == 1
+        && let Some(&layer) = track_layers.iter().next()
+    {
         let target = ViolationTarget { layers: ParallelLayers::Same, layer_ids: [layer, layer] };
         if all_targets.contains(&target) {
             return Ok(target);
@@ -331,8 +332,15 @@ fn candidate_runs(view: BoardView<'_>, target: ViolationTarget, stretches: &[Tra
         ParallelLayers::Same => vec![target.layer_ids[0]],
         ParallelLayers::Neighboring => vec![target.layer_ids[0], target.layer_ids[1]],
     };
+    struct UnlockedTrack<'a> {
+        track: &'a Track,
+        item: usize,
+        from: f64,
+        to: f64,
+        len: f64,
+    }
     let tracks = view.tracks();
-    let mut by_layer: BTreeMap<Uuid, Vec<(&Track, usize, f64, f64, f64)>> = BTreeMap::new();
+    let mut by_layer: BTreeMap<Uuid, Vec<UnlockedTrack<'_>>> = BTreeMap::new();
     let mut locked_layers: BTreeSet<Uuid> = BTreeSet::new();
     let mut first_locked: Option<Uuid> = None;
     for (&id, &(item, from, to, len)) in &per_track {
@@ -348,7 +356,7 @@ fn candidate_runs(view: BoardView<'_>, target: ViolationTarget, stretches: &[Tra
             locked_layers.insert(track.layer);
             continue;
         }
-        by_layer.entry(track.layer).or_default().push((track, item, from, to, len));
+        by_layer.entry(track.layer).or_default().push(UnlockedTrack { track, item, from, to, len });
     }
     if by_layer.is_empty() {
         if let Some(id) = first_locked {
@@ -362,7 +370,7 @@ fn candidate_runs(view: BoardView<'_>, target: ViolationTarget, stretches: &[Tra
         // If all participating tracks on this layer are unlocked and form one collinear unbranched
         // chain of uniform width, try replacing the whole chain first so split segments work seamlessly.
         if !locked_layers.contains(&layer) && unlocked.len() > 1 {
-            let ids: Vec<Uuid> = unlocked.iter().map(|(t, ..)| t.id).collect();
+            let ids: Vec<Uuid> = unlocked.iter().map(|entry| entry.track.id).collect();
             if let Ok(replace_path::ResolvedChain { order, ends: (start, end), width_nm: Some(width_nm) }) = replace_path::resolve_chain(tracks, &ids)
             {
                 let collinear = order.iter().all(|id| {
@@ -377,12 +385,12 @@ fn candidate_runs(view: BoardView<'_>, target: ViolationTarget, stretches: &[Tra
                     let mut f_min = f64::INFINITY;
                     let mut f_max = f64::NEG_INFINITY;
                     let mut items = BTreeSet::new();
-                    for (track, item, from, to, _) in &unlocked {
-                        items.insert(*item);
-                        let tu = unit_dir(track.start, track.end);
-                        for s in [*from, *to] {
-                            let px = track.start.x_nm as f64 + tu[0] * s;
-                            let py = track.start.y_nm as f64 + tu[1] * s;
+                    for entry in &unlocked {
+                        items.insert(entry.item);
+                        let tu = unit_dir(entry.track.start, entry.track.end);
+                        for s in [entry.from, entry.to] {
+                            let px = entry.track.start.x_nm as f64 + tu[0] * s;
+                            let py = entry.track.start.y_nm as f64 + tu[1] * s;
                             let proj = (px - start.x_nm as f64) * u[0] + (py - start.y_nm as f64) * u[1];
                             f_min = f_min.min(proj);
                             f_max = f_max.max(proj);
@@ -395,20 +403,20 @@ fn candidate_runs(view: BoardView<'_>, target: ViolationTarget, stretches: &[Tra
             }
         }
         // Single-track candidates ordered by descending facing length, breaking ties deterministically by UUID.
-        unlocked.sort_by(|a, b| b.4.total_cmp(&a.4).then_with(|| a.0.id.cmp(&b.0.id)));
-        for (track, item, from, to, _) in unlocked {
-            let len = dist_nm(track.start, track.end);
+        unlocked.sort_by(|a, b| b.len.total_cmp(&a.len).then_with(|| a.track.id.cmp(&b.track.id)));
+        for entry in unlocked {
+            let len = dist_nm(entry.track.start, entry.track.end);
             if len <= 1. {
                 continue;
             }
-            let f_min = from.clamp(0., len);
-            let f_max = to.clamp(f_min, len);
+            let f_min = entry.from.clamp(0., len);
+            let f_max = entry.to.clamp(f_min, len);
             runs.push(StraightRun {
-                tracks: vec![track.id],
-                items: BTreeSet::from([item]),
-                start: track.start,
-                end: track.end,
-                width_nm: track.width_nm,
+                tracks: vec![entry.track.id],
+                items: BTreeSet::from([entry.item]),
+                start: entry.track.start,
+                end: entry.track.end,
+                width_nm: entry.track.width_nm,
                 layer,
                 facing_span: [f_min, f_max],
                 length_nm: len,
