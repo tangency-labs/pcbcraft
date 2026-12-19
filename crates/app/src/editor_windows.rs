@@ -625,6 +625,9 @@ impl PcbApp {
             Dialog::ArtworkImport(edit) => {
                 self.views.bind(edit.view);
             }
+            Dialog::TestPoints(edit) => {
+                self.views.bind(edit.view);
+            }
             Dialog::CopyLayout(edit) => {
                 self.views.bind(edit.view);
             }

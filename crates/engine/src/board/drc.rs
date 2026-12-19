@@ -982,6 +982,7 @@ impl BoardView<'_> {
                 ),
                 at: zone.points.first().copied().unwrap_or(Point { x_nm: 0, y_nm: 0 }),
                 items: vec![zone.id.to_string()],
+                clearance: None,
                 nets: Vec::new(),
             });
         }
@@ -2121,7 +2122,7 @@ mod parallel_tests;
 
 mod courtyard;
 mod holes;
-pub(in crate::board) use holes::drilled_holes;
+pub(in crate::board) use holes::{drilled_holes, same_net as same_drill_net, violates as violates_drill_spacing};
 mod mask;
 mod mask_bridge;
 mod parallel;
