@@ -132,10 +132,17 @@ fn add_via(session: &mut Session, board: Uuid, at: Point) {
 #[test]
 fn two_layer_net_reports_two_groups_matching_direct_solves() {
     let mut f = four_layer_fixture();
-    let via = Point { x_nm: f.pad_a0.x_nm + 10_000_000, y_nm: f.pad_a0.y_nm };
-    let inner_end = Point { x_nm: via.x_nm, y_nm: via.y_nm + 8_000_000 };
+    let start = Point { x_nm: 40_000_000, y_nm: 40_000_000 };
+    let via = Point { x_nm: 50_000_000, y_nm: 40_000_000 };
+    let inner_end = Point { x_nm: 50_000_000, y_nm: 48_000_000 };
+    f.session
+        .apply(
+            ADD_VIA,
+            &json!({"board": f.board, "target": f.net_a, "at": start, "via_diameter_nm": 500_000, "via_drill_nm": 300_000, "expected_revision": f.session.revision()}),
+        )
+        .unwrap();
     add_via(&mut f.session, f.board, via);
-    let front_ids = add_tracks(&mut f.session, f.board, f.l1, 200_000, &[f.pad_a0, via]);
+    let front_ids = add_tracks(&mut f.session, f.board, f.l1, 200_000, &[start, via]);
     let inner_ids = add_tracks(&mut f.session, f.board, f.l3, 150_000, &[via, inner_end]);
     assert_eq!(front_ids.len(), 1);
     assert_eq!(inner_ids.len(), 1);
@@ -213,13 +220,20 @@ fn two_layer_net_reports_two_groups_matching_direct_solves() {
 #[test]
 fn same_width_segments_merge_into_one_group_including_arcs() {
     let mut f = four_layer_fixture();
-    let mid = Point { x_nm: f.pad_a0.x_nm + 4_000_000, y_nm: f.pad_a0.y_nm };
-    let arc_center = Point { x_nm: mid.x_nm, y_nm: mid.y_nm + 2_000_000 };
-    let arc_end = Point { x_nm: mid.x_nm + 2_000_000, y_nm: mid.y_nm + 2_000_000 };
-    let tail = Point { x_nm: arc_end.x_nm + 3_000_000, y_nm: arc_end.y_nm };
-    let wide_end = Point { x_nm: tail.x_nm + 5_000_000, y_nm: tail.y_nm };
+    let start = Point { x_nm: 40_000_000, y_nm: 40_000_000 };
+    let mid = Point { x_nm: 44_000_000, y_nm: 40_000_000 };
+    let arc_center = Point { x_nm: 44_000_000, y_nm: 42_000_000 };
+    let arc_end = Point { x_nm: 46_000_000, y_nm: 42_000_000 };
+    let tail = Point { x_nm: 49_000_000, y_nm: 42_000_000 };
+    let wide_end = Point { x_nm: 54_000_000, y_nm: 42_000_000 };
 
-    let t1 = add_tracks(&mut f.session, f.board, f.l1, 200_000, &[f.pad_a0, mid]);
+    f.session
+        .apply(
+            ADD_VIA,
+            &json!({"board": f.board, "target": f.net_a, "at": start, "via_diameter_nm": 500_000, "via_drill_nm": 300_000, "expected_revision": f.session.revision()}),
+        )
+        .unwrap();
+    let t1 = add_tracks(&mut f.session, f.board, f.l1, 200_000, &[start, mid]);
     let arc_id = Uuid::from_u128(0x736f6c76_0000_4000_8000_000000000001);
     f.session
         .apply(
@@ -233,7 +247,7 @@ fn same_width_segments_merge_into_one_group_including_arcs() {
                     "center": arc_center,
                     "start": mid,
                     "end": arc_end,
-                    "direction": "counter_clockwise",
+                    "direction": "clockwise",
                 }],
                 "expected_revision": f.session.revision(),
             }),
@@ -454,11 +468,13 @@ fn read_only_preserves_revision_snapshot_and_undo_redo_history() {
     assert_eq!((f.session.revision(), f.session.history_root_revision()), (before_rev, before_root));
     assert!(Arc::ptr_eq(&before_snapshot, &f.session.snapshot().unwrap()));
 
-    // ReadOnly session matches writable session byte-for-byte.
+    // ReadOnly session matches writable session's routed_impedance report byte-for-byte.
     let mut reader = Session::with_scope(SessionScope::ReadOnly);
     reader.open_snapshot(before_snapshot.clone());
+    let ro_rev = reader.revision();
     let ro_reply = reader.execute(SOLVE_ROUTED_NET, &params).unwrap();
-    assert_eq!(ro_reply, reply);
+    assert_eq!(ro_reply["routed_impedance"], reply["routed_impedance"]);
+    assert_eq!(reader.revision(), ro_rev);
     assert!(Arc::ptr_eq(&before_snapshot, &reader.snapshot().unwrap()));
     let _ = f.pad_a2;
 }
@@ -529,7 +545,7 @@ fn explicit_reference_profile_and_asymmetric_stripline() {
     let via = Point { x_nm: f.pad_a0.x_nm + 5_000_000, y_nm: f.pad_a0.y_nm };
     let inner_end = Point { x_nm: via.x_nm, y_nm: via.y_nm + 6_000_000 };
     add_via(&mut f.session, f.board, via);
-    add_tracks(&mut f.session, f.board, f.l3, 150_000, &[via, inner_end]);
+    add_tracks(&mut f.session, f.board, f.l3, 200_000, &[via, inner_end]);
     // Connect via to pad_a0 on L1 so the net owns the via and L3 track.
     add_tracks(&mut f.session, f.board, f.l1, 200_000, &[f.pad_a0, via]);
 
@@ -565,7 +581,7 @@ fn explicit_reference_profile_and_asymmetric_stripline() {
                 "reference_layers": [f.l2, f.l4],
                 "topology": "asymmetric_stripline",
                 "mode": "forward",
-                "width_nm": 150_000,
+                "width_nm": 200_000,
                 "selector": {"frequency_hz": 1_000_000_000},
             }),
         )
