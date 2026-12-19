@@ -30,8 +30,6 @@ struct FourLayerFixture {
     net_b: Value,
     pad_a0: Point,
     pad_a2: Point,
-    pad_b0: Point,
-    pad_b1: Point,
 }
 
 /// Build a 4-layer routed fixture through shared production commands:
@@ -83,7 +81,7 @@ fn four_layer_fixture() -> FourLayerFixture {
     let (_, pads_a, net_a) = net_pads(&session);
     let (pad_a0, pad_a2) = (pads_a[0].2, pads_a[2].2);
 
-    // Second net connects terminal 2 of footprint-2 and footprint-3.
+    // Second persistent net (distinct from net_a).
     let project = session.project().unwrap();
     let other_record = project
         .net_registry
@@ -92,16 +90,6 @@ fn four_layer_fixture() -> FourLayerFixture {
         .find(|record| json!(record.id) != net_a["net"])
         .expect("second persistent net");
     let net_b = json!({"kind": "persistent", "project": project.id, "scope": project.net_scope(), "net": other_record.id});
-    let pad_pos = |fp: &str, pad: &str| {
-        view(&session)
-            .footprints()
-            .find(|f| f.id == fp)
-            .and_then(|f| f.pads.into_iter().find(|p| p.number == pad))
-            .expect("pad placed")
-            .center
-    };
-    let pad_b0 = pad_pos("footprint-2", "2");
-    let pad_b1 = pad_pos("footprint-3", "2");
 
     FourLayerFixture {
         session,
@@ -114,8 +102,6 @@ fn four_layer_fixture() -> FourLayerFixture {
         net_b,
         pad_a0,
         pad_a2,
-        pad_b0,
-        pad_b1,
     }
 }
 
@@ -367,18 +353,28 @@ fn unknown_net_not_found_and_empty_net_gives_no_groups() {
 #[test]
 fn coupling_is_geometry_only_and_bounded() {
     let mut f = four_layer_fixture();
-    // Route net A horizontally on L1 (width 200_000 nm) at y = pad_a0.y_nm.
-    let a_end = Point { x_nm: f.pad_a0.x_nm + 10_000_000, y_nm: f.pad_a0.y_nm };
-    add_tracks(&mut f.session, f.board, f.l1, 200_000, &[f.pad_a0, a_end]);
+    // Place isolated via anchors far from all footprints so pad geometry cannot interfere.
+    let a_start = Point { x_nm: 50_000_000, y_nm: 50_000_000 };
+    let a_end = Point { x_nm: 60_000_000, y_nm: 50_000_000 };
+    f.session
+        .apply(
+            ADD_VIA,
+            &json!({"board": f.board, "target": f.net_a, "at": a_start, "via_diameter_nm": 500_000, "via_drill_nm": 300_000, "expected_revision": f.session.revision()}),
+        )
+        .unwrap();
+    add_tracks(&mut f.session, f.board, f.l1, 200_000, &[a_start, a_end]);
 
     // Route net B on L1 parallel to net A at center-to-center 350_000 nm (edge-to-edge = 150_000 nm).
-    let parallel_y = f.pad_a0.y_nm + 350_000;
-    let b_start = Point { x_nm: f.pad_a0.x_nm + 2_000_000, y_nm: parallel_y };
-    let b_end = Point { x_nm: f.pad_a0.x_nm + 8_000_000, y_nm: parallel_y };
-    // Connect net B from pad_b0 to the parallel run via a detour below, staying far away except the parallel segment.
-    let b_elbow_a = Point { x_nm: f.pad_b0.x_nm, y_nm: f.pad_a0.y_nm + 5_000_000 };
-    let b_elbow_b = Point { x_nm: b_start.x_nm, y_nm: f.pad_a0.y_nm + 5_000_000 };
-    add_tracks(&mut f.session, f.board, f.l1, 200_000, &[f.pad_b0, b_elbow_a, b_elbow_b, b_start, b_end]);
+    let b_via = Point { x_nm: 52_000_000, y_nm: 55_000_000 };
+    let b_start = Point { x_nm: 52_000_000, y_nm: 50_350_000 };
+    let b_end = Point { x_nm: 58_000_000, y_nm: 50_350_000 };
+    f.session
+        .apply(
+            ADD_VIA,
+            &json!({"board": f.board, "target": f.net_b, "at": b_via, "via_diameter_nm": 500_000, "via_drill_nm": 300_000, "expected_revision": f.session.revision()}),
+        )
+        .unwrap();
+    add_tracks(&mut f.session, f.board, f.l1, 200_000, &[b_via, b_start, b_end]);
 
     let default_reply = f.session.execute(SOLVE_ROUTED_NET, &json!({"board": f.board, "target": f.net_a})).unwrap();
     let coupling = &default_reply["routed_impedance"]["groups"][0]["coupling"];
@@ -399,7 +395,6 @@ fn coupling_is_geometry_only_and_bounded() {
         let err = f.session.execute(SOLVE_ROUTED_NET, &json!({"board": f.board, "target": f.net_a, "search_nm": bad})).unwrap_err();
         assert!(matches!(err, CommandError::InvalidParams(_)), "{bad}: {err:?}");
     }
-    let _ = f.pad_b1;
 }
 
 /// Hatched zones on a reference plane make both outer microstrip above it and inner stripline
