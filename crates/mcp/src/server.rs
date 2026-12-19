@@ -14,12 +14,12 @@ use crate::backend::Backend;
 use pcbcraft_engine::{ADD_DRAWING, SET_DRAWING, board::drawing::DrawingArc, error_codes::ErrorCode};
 
 #[cfg(not(target_arch = "wasm32"))]
-use crate::timing::{CallRecord, CallStart, PhaseDetails, SessionKind, duration_ns, elapsed_ns};
+use crate::timing::{CallRecord, CallStart, PhaseDetails, SessionKind, StepTiming, duration_ns, elapsed_ns};
 use crate::{
     Failure,
     guide::{WORKFLOW_GUIDE_URI, workflow_guide},
     timing::TimingSink,
-    tools::{call_tool, check_arguments, failure, tool_definitions},
+    tools::{batch_tool_definition, call_tool, check_arguments, failure, tool_definitions},
 };
 use serde::{
     Deserializer,
@@ -406,10 +406,11 @@ impl Server {
             let (method, tool, command) = call_labels(&msg);
             let mut details = PhaseDetails::default();
             let outcome = self.handle_message_timed(msg, None, &mut details);
+            let steps = self.backend.take_step_timings();
             if let Some((reply, ok)) = outcome {
                 let total_ns = elapsed_ns(started.instant);
                 let session = self.session_kind();
-                sink.record(&CallRecord::new(method, tool, command, session, ok, started, total_ns, details, 0, 0));
+                sink.record(&CallRecord::new(method, tool, command, session, ok, started, total_ns, details, 0, 0).with_steps(steps));
                 return Some(reply);
             }
             return None;
@@ -457,7 +458,7 @@ impl Server {
                 }))
             }
             "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({"tools": tool_definitions()})),
+            "tools/list" => Ok(json!({"tools": self.listed_tools()})),
             "tools/call" => {
                 let name = params.get("name").and_then(Value::as_str).ok_or((INVALID_PARAMS, "missing tool `name`".to_string()))?;
                 let args = match params.get("arguments") {
@@ -580,6 +581,7 @@ impl Server {
                              command: Option<String>,
                              ok: bool,
                              mut details: PhaseDetails,
+                             steps: Vec<StepTiming>,
                              output: Option<&mut dyn Write>|
          -> std::io::Result<Option<String>> {
             let serialize_start = Instant::now();
@@ -592,7 +594,10 @@ impl Server {
             }
             let total_ns = elapsed_ns(started_at.instant);
             if let Some(sink) = &sink {
-                sink.record(&CallRecord::new(method, tool, command, session, ok, started_at, total_ns, details, request_bytes, encoded.len()));
+                sink.record(
+                    &CallRecord::new(method, tool, command, session, ok, started_at, total_ns, details, request_bytes, encoded.len())
+                        .with_steps(steps),
+                );
             }
             Ok(Some(encoded))
         };
@@ -606,6 +611,7 @@ impl Server {
                 None,
                 false,
                 details,
+                Vec::new(),
                 output,
             );
         }
@@ -620,11 +626,29 @@ impl Server {
         match parsed {
             Ok(Value::Array(batch)) if batch.is_empty() => {
                 let details = PhaseDetails { stdio_read_ns, parse_ns, ..PhaseDetails::default() };
-                finish_single(error(Value::Null, INVALID_REQUEST, "empty batch"), "<batch>".to_owned(), None, None, false, details, output)
+                finish_single(
+                    error(Value::Null, INVALID_REQUEST, "empty batch"),
+                    "<batch>".to_owned(),
+                    None,
+                    None,
+                    false,
+                    details,
+                    Vec::new(),
+                    output,
+                )
             }
             Ok(Value::Array(batch)) if batch.len() > MAX_BATCH => {
                 let details = PhaseDetails { stdio_read_ns, parse_ns, ..PhaseDetails::default() };
-                finish_single(error(Value::Null, INVALID_REQUEST, "batch too large"), "<batch>".to_owned(), None, None, false, details, output)
+                finish_single(
+                    error(Value::Null, INVALID_REQUEST, "batch too large"),
+                    "<batch>".to_owned(),
+                    None,
+                    None,
+                    false,
+                    details,
+                    Vec::new(),
+                    output,
+                )
             }
             Ok(Value::Array(batch)) => {
                 // The frame's parse time: the decode above, plus the raw reparse when it runs.
@@ -649,6 +673,7 @@ impl Server {
                                 None,
                                 false,
                                 details,
+                                Vec::new(),
                                 output,
                             );
                         }
@@ -665,6 +690,7 @@ impl Server {
                     started: CallStart,
                     total_ns: u64,
                     details: PhaseDetails,
+                    steps: Vec<StepTiming>,
                 }
 
                 let mut replies = Vec::new();
@@ -682,7 +708,9 @@ impl Server {
                     } else {
                         None
                     };
-                    if let Some((reply, ok)) = self.handle_message_timed(msg, raw_error, &mut details) {
+                    let outcome = self.handle_message_timed(msg, raw_error, &mut details);
+                    let steps = self.backend.take_step_timings();
+                    if let Some((reply, ok)) = outcome {
                         replies.push(reply);
                         entries.push(BatchEntry {
                             method,
@@ -692,6 +720,7 @@ impl Server {
                             started: item_start,
                             total_ns: elapsed_ns(item_start.instant),
                             details,
+                            steps,
                         });
                     }
                 }
@@ -731,18 +760,21 @@ impl Server {
                         // whitespace included) once, whether or not the raw-entry check ran.
                         let req_b = if idx == 0 { request_bytes } else { 0 };
                         let rep_b = if count == 1 || idx == 0 { encoded.len() } else { 0 };
-                        sink.record(&CallRecord::new(
-                            entry.method,
-                            entry.tool,
-                            entry.command,
-                            session,
-                            entry.ok,
-                            entry.started,
-                            entry.total_ns,
-                            entry.details,
-                            req_b,
-                            rep_b,
-                        ));
+                        sink.record(
+                            &CallRecord::new(
+                                entry.method,
+                                entry.tool,
+                                entry.command,
+                                session,
+                                entry.ok,
+                                entry.started,
+                                entry.total_ns,
+                                entry.details,
+                                req_b,
+                                rep_b,
+                            )
+                            .with_steps(entry.steps),
+                        );
                     }
                 }
                 Ok(Some(encoded))
@@ -753,8 +785,10 @@ impl Server {
                 let raw_start = Instant::now();
                 let raw_error = raw_duplicate_error(&msg, trimmed);
                 details.parse_ns = details.parse_ns.saturating_add(elapsed_ns(raw_start));
-                match self.handle_message_timed(msg, raw_error, &mut details) {
-                    Some((reply, ok)) => finish_single(reply, method, tool, command, ok, details, output),
+                let outcome = self.handle_message_timed(msg, raw_error, &mut details);
+                let steps = self.backend.take_step_timings();
+                match outcome {
+                    Some((reply, ok)) => finish_single(reply, method, tool, command, ok, details, steps, output),
                     None => Ok(None),
                 }
             }
@@ -767,6 +801,7 @@ impl Server {
                     None,
                     false,
                     details,
+                    Vec::new(),
                     output,
                 )
             }
@@ -845,7 +880,7 @@ impl Server {
             }
             "tools/list" => {
                 let started = Instant::now();
-                let value = json!({"tools": tool_definitions()});
+                let value = json!({"tools": self.listed_tools()});
                 details.serialize_ns = details.serialize_ns.saturating_add(elapsed_ns(started));
                 Ok((value, true))
             }
@@ -927,6 +962,16 @@ impl Server {
             }
             _ => Err((METHOD_NOT_FOUND, format!("method `{method}` not found"))),
         }
+    }
+
+    /// Tools advertised by `tools/list`: the shared base tools plus `engine.execute_batch`
+    /// when the serving backend supports ordered batches.
+    fn listed_tools(&self) -> Vec<Value> {
+        let mut tools = tool_definitions();
+        if self.backend.supports_execute_batch() {
+            tools.push(batch_tool_definition());
+        }
+        tools
     }
 }
 

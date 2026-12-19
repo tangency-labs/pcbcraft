@@ -23,6 +23,12 @@ use std::time::Instant;
 /// Most command IDs accepted in one `describe_commands` call.
 pub const MAX_DESCRIBE_COMMANDS: usize = 64;
 
+/// Tool name for ordered command batches (RFC `docs/RFC/plugin-host.md` §11 question 8).
+pub const EXECUTE_BATCH: &str = "engine.execute_batch";
+
+/// Most steps accepted in one `engine.execute_batch` call.
+pub const MAX_BATCH_STEPS: usize = 256;
+
 /// What a tool may do, for the client's approval prompts (MCP tool annotations). Clients that
 /// auto-approve on these hints must not be told less than the truth.
 #[derive(Clone, Copy)]
@@ -117,10 +123,43 @@ pub fn tool_definitions() -> Vec<Value> {
     ]
 }
 
+/// The headless-only ordered batch tool, listed only when the serving backend supports it.
+pub(crate) fn batch_tool_definition() -> Value {
+    tool(
+        EXECUTE_BATCH,
+        "Run a command batch",
+        "Run 1 to 256 allowlisted commands in order inside one transaction (headless sessions only in this release). All steps succeed together as one Undo/Redo step, or the first failing step rolls back everything and marks later steps `not_run`. A reads-only batch adds no history (`committed: false`). Returns `{revision, committed, steps: [{index, command, ok, result | error | not_run}]}`; each step result is bounded to 4 KiB and the total batch reply to 256 KiB (larger step results become `{truncated: true, bytes}`).",
+        json!({
+            "expected_revision": {"type": "integer", "minimum": 0},
+            "steps": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": MAX_BATCH_STEPS,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "command": {"type": "string"},
+                        "args": {"type": "object"}
+                    },
+                    "required": ["command"],
+                    "additionalProperties": false
+                }
+            }
+        }),
+        &["steps"],
+        Effect::Edits,
+    )
+}
+
 /// Check a call against its tool's schema: no unknown arguments, required ones there, right types.
 pub(crate) fn check_arguments(name: &str, args: &Value) -> Result<(), String> {
     let tools = tool_definitions();
-    let tool = tools.iter().find(|t| t["name"] == name).ok_or_else(|| format!("unknown tool `{name}`"))?;
+    let batch_tool = (name == EXECUTE_BATCH).then(batch_tool_definition);
+    let tool = tools
+        .iter()
+        .find(|t| t["name"] == name)
+        .or(batch_tool.as_ref())
+        .ok_or_else(|| format!("unknown tool `{name}`"))?;
     let args = args.as_object().ok_or("arguments must be an object")?;
     let schema = &tool["inputSchema"];
     for (key, value) in args {
@@ -138,6 +177,9 @@ pub(crate) fn check_arguments(name: &str, args: &Value) -> Result<(), String> {
         }
         if name == "execute" && key == "version" && value.as_u64().is_none_or(|version| version == 0) {
             return Err("`version` must be a positive integer".into());
+        }
+        if name == EXECUTE_BATCH && key == "expected_revision" && value.as_u64().is_none() {
+            return Err("`expected_revision` must be a non-negative integer".into());
         }
         if name == "describe_commands" && key == "commands" {
             parse_command_ids(value)?;
@@ -520,6 +562,13 @@ pub fn call_tool(backend: &mut dyn Backend, name: &str, args: &Value, mut record
         "describe_command" => describe_command(backend, args["command"].as_str().unwrap_or_default(), recorder),
         "describe_commands" => describe_commands(backend, args, recorder),
         "execute" => execute(backend, args, recorder),
+        EXECUTE_BATCH => {
+            let result = on_backend(backend, recorder, |backend| backend.execute_batch(args.clone()));
+            measure(recorder, serialize_slot, || match result {
+                Ok(value) => text(&value),
+                Err(error) => failure(&error),
+            })
+        }
         "cross_probe" | "resolve_counterparts" | "inspect_project" | "inspect_editor" => {
             let (method, params) = match name {
                 "cross_probe" => ("project.cross_probe", args.clone()),

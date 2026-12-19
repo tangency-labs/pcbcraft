@@ -3,6 +3,8 @@
 //! Only capture, design-token reads and adoption need the live session. Guest commands and the
 //! caller's event sink all run without holding the live lock. No runtime is needed here.
 
+mod batch;
+
 use std::{
     sync::{
         Arc, Mutex, MutexGuard,
@@ -11,16 +13,20 @@ use std::{
     time::Duration,
 };
 
+pub use batch::{
+    BatchFailure, BatchOutcome, BatchStepTiming, BatchTimings, EXECUTE_BATCH, MAX_BATCH_REPLY_BYTES, MAX_BATCH_STEPS, MAX_COMMAND_NAME_BYTES,
+    MAX_STEP_RESULT_BYTES, execute_batch, execute_batch_shared, execute_batch_timed,
+};
 pub use craft_plugin::PluginHost;
 use craft_plugin::{CommandSchema, DesignToken, Effect, FileGrant, HostError, LogLevel, Result, RunUsage};
 use serde_json::{Value, json};
 use web_time::Instant;
 
-use crate::{PLACE_SYMBOL, Project, Session, annotation, command, is_read_command, schematic::sheet_inspect::INSPECT_SHEET};
+use crate::{CommandError, PLACE_SYMBOL, Project, Session, annotation, command, is_read_command, schematic::sheet_inspect::INSPECT_SHEET};
 
 /// Review additions for effects outside the open project, not just session scope.
 /// In particular, an editable session could replace the entire project or load a library.
-const COMMANDS: &[&str] = &[INSPECT_SHEET, "project.rename", PLACE_SYMBOL, annotation::PREVIEW, annotation::APPLY];
+pub const COMMANDS: &[&str] = &[INSPECT_SHEET, "project.rename", PLACE_SYMBOL, annotation::PREVIEW, annotation::APPLY];
 
 /// Notifications delivered synchronously to the caller, not stored in the project.
 #[derive(Debug, PartialEq)]
@@ -43,10 +49,13 @@ pub struct RunReport {
 /// the approved package hash, never a value taken from command arguments.
 pub struct SessionHost {
     live: Arc<Mutex<Session>>,
-    package_hash: String,
+    origin: &'static str,
+    origin_params: Value,
+    inspect_edits: bool,
     cancelled: Arc<AtomicBool>,
     sink: Box<dyn FnMut(Event<'_>) + Send>,
     transaction: Option<Transaction>,
+    committed: bool,
     report: RunReport,
 }
 
@@ -57,6 +66,7 @@ struct Transaction {
     catalog_identity: Arc<()>,
     scratch: Session,
     poisoned: bool,
+    last_error: Option<CommandError>,
 }
 
 /// The `actual` document id of a stale adoption whose live project was closed.
@@ -95,22 +105,31 @@ impl Transaction {
             catalog_identity: live.libraries.cache_identity(),
             scratch,
             poisoned: false,
+            last_error: None,
         })
     }
 
-    fn execute(&mut self, name: &str, args: &Value) -> Result<Value> {
+    fn execute(&mut self, name: &str, args: &Value, inspect_edits: bool) -> Result<Value> {
+        self.last_error = None;
         if self.poisoned {
             return Err(refused("an earlier command failed"));
         }
         if !COMMANDS.contains(&name) {
             return Err(HostError::PermissionDenied { permission: format!("command {name} is not exposed to plugins") });
         }
-        self.scratch
-            .execute(name, args)
-            .map_err(|error| HostError::CommandFailed { command: name.into(), reason: format!("{}: {error}", error.code()) })
+        let result = if inspect_edits || is_read_command(name) || crate::is_document_preview(name, args) {
+            self.scratch.execute(name, args)
+        } else {
+            self.scratch.execute_without_inspection(name, args)
+        };
+        result.map_err(|error| {
+            let mapped = HostError::CommandFailed { command: name.into(), reason: format!("{}: {error}", error.code()) };
+            self.last_error = Some(error);
+            mapped
+        })
     }
 
-    fn adopt(&self, live: &mut Session, package_hash: &str) -> Result<()> {
+    fn adopt(&self, live: &mut Session, origin: &str, origin_params: &Value) -> Result<bool> {
         if self.poisoned {
             return Err(refused("a command failed"));
         }
@@ -119,7 +138,7 @@ impl Transaction {
             return Err(refused("a plugin cannot replace the open project"));
         }
         if self.scratch.revision() == self.revision {
-            return Ok(());
+            return Ok(false);
         }
 
         // A metadata-only save can swap snapshots without advancing the revision.
@@ -140,8 +159,8 @@ impl Transaction {
         }
         let highest = candidate.highest_id();
         live.publish_change_checked(candidate, highest, |_| Ok::<_, HostError>(()))?;
-        live.report_committed("plugin.run", &json!({"package_hash":package_hash}));
-        Ok(())
+        live.report_committed(origin, origin_params);
+        Ok(true)
     }
 }
 
@@ -152,7 +171,51 @@ impl SessionHost {
         cancelled: Arc<AtomicBool>,
         sink: impl FnMut(Event<'_>) + Send + 'static,
     ) -> Self {
-        Self { live, package_hash: package_hash.into(), cancelled, sink: Box::new(sink), transaction: None, report: RunReport::default() }
+        let package_hash = package_hash.into();
+        Self {
+            live,
+            origin: "plugin.run",
+            origin_params: json!({"package_hash": package_hash}),
+            inspect_edits: true,
+            cancelled,
+            sink: Box::new(sink),
+            transaction: None,
+            committed: false,
+            report: RunReport::default(),
+        }
+    }
+
+    /// Omit full project inspections on edit commands so bounded callers receive compact replies.
+    pub(crate) fn without_step_inspection(mut self) -> Self {
+        self.inspect_edits = false;
+        self
+    }
+
+    /// Label the recovery journal entry produced when this run adopts edits.
+    pub(crate) fn with_origin(mut self, command: &'static str, params: Value) -> Self {
+        self.origin = command;
+        self.origin_params = params;
+        self
+    }
+
+    /// Revision captured when the active transaction began.
+    pub(crate) fn base_revision(&self) -> Option<u64> {
+        self.transaction.as_ref().map(|tx| tx.revision)
+    }
+
+    /// Current revision of the active scratch session.
+    pub(crate) fn scratch_revision(&self) -> Option<u64> {
+        self.transaction.as_ref().map(|tx| tx.scratch.revision())
+    }
+
+    /// Take the typed engine error from the most recent failed `run_command`.
+    pub(crate) fn take_last_error(&mut self) -> Option<CommandError> {
+        self.transaction.as_mut().and_then(|tx| tx.last_error.take())
+    }
+
+    /// Whether the most recent `commit_transaction` adopted edits into the live session.
+    pub(crate) fn committed(&self) -> bool {
+        self.committed
     }
 
     /// Most recent run, retained through commit or rollback until the next begin.
@@ -170,7 +233,8 @@ impl SessionHost {
         if self.is_cancelled() {
             return Err(HostError::Cancelled);
         }
-        transaction.adopt(&mut live, &self.package_hash)
+        self.committed = transaction.adopt(&mut live, self.origin, &self.origin_params)?;
+        Ok(())
     }
 }
 
@@ -194,6 +258,7 @@ impl PluginHost for SessionHost {
         if self.transaction.is_some() {
             return Err(refused("transaction already active"));
         }
+        self.committed = false;
         let start = Instant::now();
         let transaction = self.session().and_then(|live| Transaction::capture(&live));
         self.report = RunReport { begin: start.elapsed(), ..RunReport::default() };
@@ -203,8 +268,9 @@ impl PluginHost for SessionHost {
 
     fn run_command(&mut self, name: &str, args: &Value) -> Result<Value> {
         let start = Instant::now();
+        let inspect_edits = self.inspect_edits;
         let transaction = self.transaction.as_mut().ok_or_else(|| refused("no active transaction"))?;
-        let result = transaction.execute(name, args);
+        let result = transaction.execute(name, args, inspect_edits);
         transaction.poisoned |= result.is_err();
         self.report.commands += start.elapsed();
         result

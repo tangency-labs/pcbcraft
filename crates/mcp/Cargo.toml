@@ -10,6 +10,10 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Ordered batch execution (`engine.execute_batch`) over the engine's plugin host adapter (no Wasmtime).
+plugin-host = ["pcbcraft-engine/plugin-host"]
+
 [dependencies]
 craft-control = { path = "../craft-control" }
 pcbcraft-engine = { workspace = true }

@@ -956,3 +956,29 @@ edge of the image is `region.max.x_nm`.
 Personal settings, such as a custom paper colour or layer colours, are not used.
 For a board picture in 3D see [`pcb.render_snapshot`](../pcb/board-3d-view.md), and for the
 live editor window [`ui.screenshot`](ui-automation.md).
+
+## Ordered batches
+
+`engine.execute_batch` runs an ordered list of allowlisted commands on the open
+project inside one shared plugin-host transaction (headless sessions only in
+this release; live editor sessions do not list it and return `unavailable`).
+
+- **Input:** `{expected_revision?: integer, steps: [{command: string, args?: object}]}`
+  with 1 to 256 steps. More than 256 steps are refused before any step runs with
+  `cap_exceeded` (`details: {limit: 256, steps: N, committed: false}`).
+- **Revision and atomicity:** `expected_revision` is checked against the live
+  session at transaction begin; if omitted on a step whose command declares
+  `expected_revision`, the batch fills in the scratch session's current
+  revision. A stale revision at begin or adoption returns `stale_revision` with
+  `current_revision` and changes nothing. A refused step rolls back the entire
+  batch, reports `failed_step`, and marks later steps `{index, command, ok: false, not_run: true}`.
+  Successful edits adopt as one Undo and one Redo step; a reads-only batch
+  returns `committed: false` and adds no history.
+- **Bounded result:** `{revision, committed, steps: [{index, command, ok, result | error | not_run}]}`.
+  Each step's `result` (or `error`) is capped at 4 KiB (`4096` bytes) and the
+  total batch reply payload at 256 KiB (`262144` bytes); oversized step results
+  become `{"truncated": true, "bytes": N}`.
+- **Timing:** When `PCBCRAFT_MCP_TIMING` is set, the record adds
+  `batch_begin_ns`, `batch_steps_ns` and `batch_commit_ns` under `details` and
+  per-step `{index, command, ns, ok}` entries under `steps` without altering any
+  reply byte.

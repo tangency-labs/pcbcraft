@@ -1,0 +1,441 @@
+//! Ordered command batch (`engine.execute_batch`) running through [`SessionHost`].
+//!
+//! No second editing path exists here: every batch opens a [`SessionHost`] transaction, runs
+//! each step in order through [`PluginHost::run_command`] (so the same allowlist, poison latch
+//! and scratch session apply), and adopts once via [`PluginHost::commit_transaction`].
+
+use std::{
+    sync::{Arc, Mutex, atomic::AtomicBool},
+    time::Duration,
+};
+
+use craft_plugin::{HostError, PluginHost};
+use serde_json::{Map, Value, json};
+use web_time::Instant;
+
+use super::{COMMANDS, RunReport, SessionHost};
+use crate::{CommandError, EXPECTED_REVISION, Session, command, error_codes::ErrorCode};
+
+/// Tool and journal command name (RFC `docs/RFC/plugin-host.md` §11 question 8).
+pub const EXECUTE_BATCH: &str = "engine.execute_batch";
+/// Maximum number of steps accepted in a single batch call.
+pub const MAX_BATCH_STEPS: usize = 256;
+/// Maximum JSON-encoded byte size of one step's `command` string.
+pub const MAX_COMMAND_NAME_BYTES: usize = 128;
+/// Maximum JSON-encoded byte size of one step's `result` (or `error`) payload.
+pub const MAX_STEP_RESULT_BYTES: usize = 4096;
+/// Maximum JSON-encoded byte size of the entire batch reply payload.
+pub const MAX_BATCH_REPLY_BYTES: usize = 262_144;
+
+/// Outer envelope reserve (revision/committed/error wrapper) charged against [`MAX_BATCH_REPLY_BYTES`].
+const OUTER_OVERHEAD: usize = 2048;
+/// Per-step fixed JSON envelope reserve for a truncated or not-run step entry (excluding command string).
+const MIN_STEP_OVERHEAD: usize = 112;
+/// Maximum byte length kept for an error message when bounding error payloads.
+const MAX_ERROR_MESSAGE_BYTES: usize = 512;
+
+/// Timing for one executed step of an ordered batch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BatchStepTiming {
+    pub index: usize,
+    pub command: String,
+    pub duration: Duration,
+    pub ok: bool,
+}
+
+/// Disjoint phase timings and per-step durations captured during one batch run.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BatchTimings {
+    pub begin: Duration,
+    pub steps_total: Duration,
+    pub commit: Duration,
+    pub steps: Vec<BatchStepTiming>,
+}
+
+/// Successful batch execution outcome.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BatchOutcome {
+    /// Live session revision after the batch (unchanged for a reads-only batch).
+    pub revision: u64,
+    /// Whether edits were adopted into the live session (`false` for a reads-only batch).
+    pub committed: bool,
+    /// Bounded per-step entries in request order.
+    pub steps: Vec<Value>,
+}
+
+impl BatchOutcome {
+    /// Serialize the outcome into the MCP reply shape.
+    pub fn to_json(&self) -> Value {
+        json!({
+            "revision": self.revision,
+            "committed": self.committed,
+            "steps": self.steps,
+        })
+    }
+}
+
+/// Coded refusal from parsing, starting, executing or adopting a batch.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BatchFailure {
+    pub code: ErrorCode,
+    pub message: String,
+    pub details: Map<String, Value>,
+}
+
+struct BatchStep {
+    command: String,
+    args: Value,
+    encoded_command_bytes: usize,
+}
+
+struct BatchRequest {
+    expected_revision: Option<u64>,
+    steps: Vec<BatchStep>,
+}
+
+/// Restores a temporarily moved-out [`Session`] on drop, even if a step panics.
+struct RestoreGuard<'a> {
+    target: &'a mut Session,
+    live: Arc<Mutex<Session>>,
+}
+
+impl Drop for RestoreGuard<'_> {
+    fn drop(&mut self) {
+        let mut guard = self.live.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::mem::swap(&mut *guard, self.target);
+    }
+}
+
+/// Run an ordered batch against `session` without collecting timing records.
+pub fn execute_batch(session: &mut Session, params: &Value) -> Result<BatchOutcome, BatchFailure> {
+    execute_batch_on_session(session, params, None)
+}
+
+/// Run an ordered batch against `session`, recording begin, per-step and adoption durations.
+pub fn execute_batch_timed(session: &mut Session, params: &Value, timings: &mut BatchTimings) -> Result<BatchOutcome, BatchFailure> {
+    execute_batch_on_session(session, params, Some(timings))
+}
+
+/// Run an ordered batch against a shared live session behind a mutex.
+pub fn execute_batch_shared(live: Arc<Mutex<Session>>, params: &Value, timings: Option<&mut BatchTimings>) -> Result<BatchOutcome, BatchFailure> {
+    execute_batch_inner(live, params, timings, |_| {})
+}
+
+fn execute_batch_on_session(session: &mut Session, params: &Value, timings: Option<&mut BatchTimings>) -> Result<BatchOutcome, BatchFailure> {
+    // Parse before touching or swapping the live session so malformed/over-cap inputs do no work.
+    let request = parse(params)?;
+    let placeholder = Session::empty_with_libraries(session.libraries.clone());
+    let moved = std::mem::replace(session, placeholder);
+    let live = Arc::new(Mutex::new(moved));
+    let guard = RestoreGuard { target: session, live: Arc::clone(&live) };
+    let outcome = run_parsed(live, &request, timings, |_| {});
+    drop(guard);
+    outcome
+}
+
+fn execute_batch_inner(
+    live: Arc<Mutex<Session>>,
+    params: &Value,
+    timings: Option<&mut BatchTimings>,
+    after_step: impl FnMut(usize),
+) -> Result<BatchOutcome, BatchFailure> {
+    let request = parse(params)?;
+    run_parsed(live, &request, timings, after_step)
+}
+
+fn run_parsed(
+    live: Arc<Mutex<Session>>,
+    request: &BatchRequest,
+    mut timings: Option<&mut BatchTimings>,
+    mut after_step: impl FnMut(usize),
+) -> Result<BatchOutcome, BatchFailure> {
+    let mut host = SessionHost::new(Arc::clone(&live), "", Arc::new(AtomicBool::new(false)), |_| {})
+        .without_step_inspection()
+        .with_origin(EXECUTE_BATCH, json!({"steps": request.steps.len()}));
+
+    if let Err(error) = host.begin_transaction() {
+        record_report(timings.as_deref_mut(), host.report());
+        return Err(from_begin_error(error));
+    }
+
+    let base_revision = host.base_revision().unwrap_or(0);
+    if let Some(expected) = request.expected_revision
+        && expected != base_revision
+    {
+        let _ = host.rollback_transaction();
+        record_report(timings.as_deref_mut(), host.report());
+        let steps = request.steps.iter().enumerate().map(|(index, step)| not_run_entry(index, &step.command)).collect();
+        return Err(stale_failure(base_revision, steps));
+    }
+
+    let min_step_bytes: Vec<usize> = request.steps.iter().map(|step| step.encoded_command_bytes.saturating_add(MIN_STEP_OVERHEAD)).collect();
+    let mut used_bytes = OUTER_OVERHEAD;
+    let mut remaining_min: usize = min_step_bytes.iter().copied().sum();
+    let mut step_entries = Vec::with_capacity(request.steps.len());
+
+    for (index, step) in request.steps.iter().enumerate() {
+        remaining_min = remaining_min.saturating_sub(min_step_bytes[index]);
+        let step_args = prepare_step_args(&step.command, &step.args, host.scratch_revision());
+        let step_start = timings.as_ref().map(|_| Instant::now());
+        let step_result = host.run_command(&step.command, &step_args);
+        if let (Some(t), Some(started)) = (timings.as_deref_mut(), step_start) {
+            t.steps.push(BatchStepTiming { index, command: step.command.clone(), duration: started.elapsed(), ok: step_result.is_ok() });
+        }
+
+        let available = MAX_BATCH_REPLY_BYTES.saturating_sub(used_bytes.saturating_add(remaining_min));
+        match step_result {
+            Ok(value) => {
+                let (entry, entry_bytes) = bounded_ok_entry(index, &step.command, value, available);
+                used_bytes = used_bytes.saturating_add(entry_bytes);
+                step_entries.push(entry);
+                after_step(index);
+            }
+            Err(host_error) => {
+                let (code, message, details) = match host.take_last_error() {
+                    Some(cmd_error) => (cmd_error.code(), cmd_error.to_string(), cmd_error.details()),
+                    None => map_host_error(&step.command, host_error),
+                };
+                let _ = host.rollback_transaction();
+                record_report(timings.as_deref_mut(), host.report());
+                let error_budget = available.saturating_sub(step.encoded_command_bytes.saturating_add(64));
+                let bounded_err = bound_step_error(code, &message, &details, error_budget);
+                step_entries.push(json!({"index": index, "command": step.command, "ok": false, "error": bounded_err}));
+                for (later_index, later) in request.steps.iter().enumerate().skip(index + 1) {
+                    step_entries.push(not_run_entry(later_index, &later.command));
+                }
+                return Err(step_failed(index, &step.command, code, &message, &details, step_entries));
+            }
+        }
+    }
+
+    match host.commit_transaction() {
+        Ok(()) => {
+            record_report(timings.as_deref_mut(), host.report());
+            let committed = host.committed();
+            let revision = live.lock().map_or(base_revision, |session| session.revision());
+            Ok(BatchOutcome { revision, committed, steps: step_entries })
+        }
+        Err(host_error) => {
+            record_report(timings.as_deref_mut(), host.report());
+            Err(from_commit_error(host_error, step_entries))
+        }
+    }
+}
+
+/// Validate batch input before starting a transaction or running any step.
+fn parse(params: &Value) -> Result<BatchRequest, BatchFailure> {
+    let Some(obj) = params.as_object() else {
+        return Err(invalid_params("batch arguments must be an object"));
+    };
+    if let Some(unknown) = obj.keys().find(|key| !matches!(key.as_str(), "expected_revision" | "steps")) {
+        return Err(invalid_params(format!("`{EXECUTE_BATCH}` has no argument `{unknown}`")));
+    }
+    let Some(steps_val) = obj.get("steps") else {
+        return Err(invalid_params(format!("`{EXECUTE_BATCH}` needs `steps`")));
+    };
+    let Some(raw_steps) = steps_val.as_array() else {
+        return Err(invalid_params("`steps` must be an array"));
+    };
+    if raw_steps.len() > MAX_BATCH_STEPS {
+        return Err(cap_exceeded(raw_steps.len()));
+    }
+    if raw_steps.is_empty() {
+        return Err(invalid_params("`steps` must contain at least one step"));
+    }
+
+    let expected_revision = match obj.get("expected_revision") {
+        None => None,
+        Some(value) => match value.as_u64() {
+            Some(rev) => Some(rev),
+            None => return Err(invalid_params("`expected_revision` must be a non-negative integer")),
+        },
+    };
+
+    let mut steps = Vec::with_capacity(raw_steps.len());
+    for (index, raw) in raw_steps.iter().enumerate() {
+        let Some(step_obj) = raw.as_object() else {
+            return Err(invalid_params(format!("step {index} must be an object")));
+        };
+        if let Some(unknown) = step_obj.keys().find(|key| !matches!(key.as_str(), "command" | "args")) {
+            return Err(invalid_params(format!("step {index} has unknown field `{unknown}`")));
+        }
+        let Some(cmd) = step_obj.get("command").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+            return Err(invalid_params(format!("step {index} needs a non-empty string `command`")));
+        };
+        let encoded_command_bytes = json_byte_len(&Value::String(cmd.to_owned()));
+        if encoded_command_bytes > MAX_COMMAND_NAME_BYTES {
+            return Err(invalid_params(format!("step {index} `command` exceeds {MAX_COMMAND_NAME_BYTES} bytes")));
+        }
+        let args = match step_obj.get("args") {
+            None => json!({}),
+            Some(val) if val.is_object() => val.clone(),
+            Some(_) => return Err(invalid_params(format!("step {index} `args` must be an object"))),
+        };
+        steps.push(BatchStep { command: cmd.to_owned(), args, encoded_command_bytes });
+    }
+
+    Ok(BatchRequest { expected_revision, steps })
+}
+
+/// Fill in the scratch session's current `expected_revision` for an allowlisted command that
+/// declares one when the step omitted it, keeping any caller-supplied value untouched.
+fn prepare_step_args(cmd: &str, args: &Value, scratch_revision: Option<u64>) -> Value {
+    let mut prepared = args.clone();
+    if COMMANDS.contains(&cmd)
+        && command(cmd).is_some_and(|entry| entry.params.iter().any(|param| param.name == EXPECTED_REVISION.name))
+        && let Some(map) = prepared.as_object_mut()
+        && !map.contains_key(EXPECTED_REVISION.name)
+        && let Some(revision) = scratch_revision
+    {
+        map.insert(EXPECTED_REVISION.name.into(), json!(revision));
+    }
+    prepared
+}
+
+fn record_report(timings: Option<&mut BatchTimings>, report: RunReport) {
+    if let Some(t) = timings {
+        t.begin = report.begin;
+        t.steps_total = report.commands;
+        t.commit = report.commit;
+    }
+}
+
+fn json_byte_len(value: &Value) -> usize {
+    serde_json::to_vec(value).map_or(usize::MAX, |bytes| bytes.len())
+}
+
+fn truncate_str(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_owned()
+}
+
+fn bounded_ok_entry(index: usize, cmd: &str, value: Value, available_bytes: usize) -> (Value, usize) {
+    let raw_bytes = json_byte_len(&value);
+    if raw_bytes <= MAX_STEP_RESULT_BYTES {
+        let candidate = json!({"index": index, "command": cmd, "ok": true, "result": value});
+        let candidate_bytes = json_byte_len(&candidate).saturating_add(1);
+        if candidate_bytes <= available_bytes {
+            return (candidate, candidate_bytes);
+        }
+    }
+    let truncated = json!({"index": index, "command": cmd, "ok": true, "result": {"truncated": true, "bytes": raw_bytes}});
+    let truncated_bytes = json_byte_len(&truncated).saturating_add(1);
+    (truncated, truncated_bytes)
+}
+
+fn bound_step_error(code: ErrorCode, message: &str, details: &Value, max_bytes: usize) -> Value {
+    let cap = max_bytes.min(MAX_STEP_RESULT_BYTES);
+    let candidate = json!({"code": code.as_str(), "message": message, "details": details});
+    if json_byte_len(&candidate) <= cap {
+        return candidate;
+    }
+    let details_bytes = json_byte_len(details);
+    let short_message = truncate_str(message, MAX_ERROR_MESSAGE_BYTES);
+    let trimmed = json!({
+        "code": code.as_str(),
+        "message": short_message,
+        "details": {"truncated": true, "bytes": details_bytes},
+    });
+    if json_byte_len(&trimmed) <= cap {
+        return trimmed;
+    }
+    json!({"code": code.as_str(), "message": truncate_str(message, 64), "details": {"truncated": true, "bytes": details_bytes}})
+}
+
+fn not_run_entry(index: usize, cmd: &str) -> Value {
+    json!({"index": index, "command": cmd, "ok": false, "not_run": true})
+}
+
+fn invalid_params(message: impl Into<String>) -> BatchFailure {
+    let mut details = Map::new();
+    details.insert("committed".into(), Value::Bool(false));
+    BatchFailure { code: ErrorCode::InvalidParams, message: message.into(), details }
+}
+
+fn cap_exceeded(steps: usize) -> BatchFailure {
+    let mut details = Map::new();
+    details.insert("limit".into(), json!(MAX_BATCH_STEPS));
+    details.insert("steps".into(), json!(steps));
+    details.insert("committed".into(), Value::Bool(false));
+    BatchFailure { code: ErrorCode::CapExceeded, message: format!("a batch takes at most {MAX_BATCH_STEPS} steps; split it"), details }
+}
+
+fn stale_failure(current: u64, steps: Vec<Value>) -> BatchFailure {
+    let mut details = Map::new();
+    details.insert("committed".into(), Value::Bool(false));
+    details.insert("current_revision".into(), json!(current));
+    details.insert("steps".into(), Value::Array(steps));
+    BatchFailure { code: ErrorCode::StaleRevision, message: CommandError::StaleRevision { current }.to_string(), details }
+}
+
+fn step_failed(index: usize, cmd: &str, code: ErrorCode, message: &str, step_details: &Value, steps: Vec<Value>) -> BatchFailure {
+    let mut details = Map::new();
+    details.insert("committed".into(), Value::Bool(false));
+    details.insert("failed_step".into(), json!(index));
+    if code == ErrorCode::StaleRevision
+        && let Some(current) = step_details.get("current_revision").and_then(Value::as_u64)
+    {
+        details.insert("current_revision".into(), json!(current));
+    }
+    details.insert("steps".into(), Value::Array(steps));
+    let summary = truncate_str(message, MAX_ERROR_MESSAGE_BYTES);
+    BatchFailure { code, message: format!("batch step {index} (`{cmd}`) failed: {summary}"), details }
+}
+
+fn from_begin_error(error: HostError) -> BatchFailure {
+    let mut details = Map::new();
+    details.insert("committed".into(), Value::Bool(false));
+    let message = match error {
+        HostError::CommandFailed { reason, .. } => reason,
+        other => other.to_string(),
+    };
+    BatchFailure { code: ErrorCode::Unavailable, message: truncate_str(&message, MAX_ERROR_MESSAGE_BYTES), details }
+}
+
+fn from_commit_error(error: HostError, steps: Vec<Value>) -> BatchFailure {
+    match error {
+        HostError::StaleRevision { actual, .. } => {
+            let current = actual.revision.parse::<u64>().unwrap_or(0);
+            stale_failure(current, steps)
+        }
+        HostError::Cancelled => {
+            let mut details = Map::new();
+            details.insert("committed".into(), Value::Bool(false));
+            details.insert("steps".into(), Value::Array(steps));
+            BatchFailure { code: ErrorCode::Cancelled, message: "batch cancelled".into(), details }
+        }
+        other => {
+            let mut details = Map::new();
+            details.insert("committed".into(), Value::Bool(false));
+            details.insert("steps".into(), Value::Array(steps));
+            BatchFailure { code: ErrorCode::Unavailable, message: truncate_str(&other.to_string(), MAX_ERROR_MESSAGE_BYTES), details }
+        }
+    }
+}
+
+fn map_host_error(cmd: &str, error: HostError) -> (ErrorCode, String, Value) {
+    match error {
+        HostError::PermissionDenied { .. } => {
+            if command(cmd).is_none() {
+                (ErrorCode::UnknownCommand, format!("unknown command `{cmd}`"), json!({}))
+            } else {
+                (ErrorCode::Unavailable, format!("command `{cmd}` is not allowed in a batch"), json!({"reason": "not_allowed_in_batch"}))
+            }
+        }
+        HostError::Cancelled => (ErrorCode::Cancelled, "batch cancelled".into(), json!({})),
+        HostError::StaleRevision { actual, .. } => {
+            let current = actual.revision.parse::<u64>().unwrap_or(0);
+            (ErrorCode::StaleRevision, CommandError::StaleRevision { current }.to_string(), json!({"current_revision": current}))
+        }
+        other => (ErrorCode::Unavailable, other.to_string(), json!({})),
+    }
+}
+
+#[cfg(test)]
+mod tests;

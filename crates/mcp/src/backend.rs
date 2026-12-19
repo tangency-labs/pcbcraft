@@ -20,9 +20,14 @@ use pcbcraft_engine::{
 };
 use serde_json::{Value, json};
 
+#[cfg(all(feature = "plugin-host", not(target_arch = "wasm32")))]
+use crate::timing::duration_ns;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::timing::{EditorTiming, elapsed_ns};
-use crate::{Failure, timing::PhaseDetails};
+use crate::{
+    Failure,
+    timing::{PhaseDetails, StepTiming},
+};
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
 
@@ -203,11 +208,23 @@ pub trait Backend {
         }
         self.call("engine.execute", request).map(|result| (result, Vec::new()))
     }
+    /// Whether this backend offers the headless ordered-batch tool (`engine.execute_batch`).
+    fn supports_execute_batch(&self) -> bool {
+        false
+    }
+    /// Run an ordered list of allowlisted commands as one transaction (`engine.execute_batch`).
+    fn execute_batch(&mut self, _params: Value) -> Result<Value, Failure> {
+        Err(Failure::new(ErrorCode::Unavailable, "ordered batches (`engine.execute_batch`) run only in headless sessions in this release"))
+    }
     /// Enable or disable per-phase backend timing. Off by default.
     fn set_timing_enabled(&mut self, _enabled: bool) {}
     /// Take and clear the phase timings recorded during the most recent backend call, if any.
     fn take_timing(&mut self) -> Option<PhaseDetails> {
         None
+    }
+    /// Take and clear per-step timings from the most recent `engine.execute_batch` call.
+    fn take_step_timings(&mut self) -> Vec<StepTiming> {
+        Vec::new()
     }
 }
 
@@ -512,6 +529,7 @@ pub struct Headless {
     read_copy: Option<ReadCopy>,
     timing_enabled: bool,
     last_timing: Option<PhaseDetails>,
+    last_step_timings: Vec<StepTiming>,
 }
 
 impl Default for Headless {
@@ -525,6 +543,7 @@ impl Default for Headless {
             read_copy: None,
             timing_enabled: false,
             last_timing: None,
+            last_step_timings: Vec::new(),
         }
     }
 }
@@ -638,6 +657,7 @@ impl Headless {
 impl Backend for Headless {
     /// Apply the requested command and return either inspection or the resulting revision.
     fn call(&mut self, method: &str, params: Value) -> Result<Value, Failure> {
+        self.last_step_timings.clear();
         if !self.timing_enabled {
             return self.call_untimed(method, params);
         }
@@ -652,6 +672,52 @@ impl Backend for Headless {
         #[cfg(target_arch = "wasm32")]
         {
             self.call_untimed(method, params)
+        }
+    }
+
+    fn supports_execute_batch(&self) -> bool {
+        cfg!(feature = "plugin-host")
+    }
+
+    fn execute_batch(&mut self, params: Value) -> Result<Value, Failure> {
+        self.last_timing = None;
+        self.last_step_timings.clear();
+        #[cfg(feature = "plugin-host")]
+        {
+            let map_result = |res: Result<pcbcraft_engine::plugin_host::BatchOutcome, pcbcraft_engine::plugin_host::BatchFailure>| match res {
+                Ok(outcome) => Ok(outcome.to_json()),
+                Err(err) => Err(Failure::new(err.code, err.message).with_details(err.details)),
+            };
+            #[cfg(not(target_arch = "wasm32"))]
+            if self.timing_enabled {
+                let total_start = Instant::now();
+                let mut batch_timings = pcbcraft_engine::plugin_host::BatchTimings::default();
+                let result = pcbcraft_engine::plugin_host::execute_batch_timed(&mut self.session, &params, &mut batch_timings);
+                let total_ns = elapsed_ns(total_start);
+                let batch_begin_ns = duration_ns(batch_timings.begin);
+                let batch_steps_ns = duration_ns(batch_timings.steps_total);
+                let batch_commit_ns = duration_ns(batch_timings.commit);
+                let phases_sum = batch_begin_ns.saturating_add(batch_steps_ns).saturating_add(batch_commit_ns);
+                self.last_timing = Some(PhaseDetails {
+                    execute_ns: total_ns.saturating_sub(phases_sum),
+                    batch_begin_ns,
+                    batch_steps_ns,
+                    batch_commit_ns,
+                    ..PhaseDetails::default()
+                });
+                self.last_step_timings = batch_timings
+                    .steps
+                    .into_iter()
+                    .map(|step| StepTiming { index: step.index, command: step.command, ns: duration_ns(step.duration), ok: step.ok })
+                    .collect();
+                return map_result(result);
+            }
+            map_result(pcbcraft_engine::plugin_host::execute_batch(&mut self.session, &params))
+        }
+        #[cfg(not(feature = "plugin-host"))]
+        {
+            let _ = params;
+            Err(Failure::new(ErrorCode::Unavailable, "ordered batches (`engine.execute_batch`) require a headless build with `plugin-host` enabled"))
         }
     }
 
@@ -675,12 +741,18 @@ impl Backend for Headless {
         self.timing_enabled = enabled;
         if !enabled {
             self.last_timing = None;
+            self.last_step_timings.clear();
         }
     }
 
     /// Take and clear the phase timings captured during the previous headless call.
     fn take_timing(&mut self) -> Option<PhaseDetails> {
         self.last_timing.take()
+    }
+
+    /// Take and clear per-step timings captured during the previous `engine.execute_batch` call.
+    fn take_step_timings(&mut self) -> Vec<StepTiming> {
+        std::mem::take(&mut self.last_step_timings)
     }
 
     /// Report the engine's fixed scope, not a client-provided preference.

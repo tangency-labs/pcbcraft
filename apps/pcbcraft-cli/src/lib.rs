@@ -542,6 +542,18 @@ impl Backend for CliHeadless {
     fn take_timing(&mut self) -> Option<pcbcraft_mcp::timing::PhaseDetails> {
         self.inner.take_timing()
     }
+
+    fn supports_execute_batch(&self) -> bool {
+        self.inner.supports_execute_batch()
+    }
+
+    fn execute_batch(&mut self, params: Value) -> Result<Value, Failure> {
+        self.inner.execute_batch(params)
+    }
+
+    fn take_step_timings(&mut self) -> Vec<pcbcraft_mcp::timing::StepTiming> {
+        self.inner.take_step_timings()
+    }
 }
 
 /// Import a KiCad schematic file through the shared engine command and write the result as a
