@@ -8,7 +8,7 @@ use uuid::Uuid;
 use {
     super::{
         native::{MANIFEST, populate, publish_with, rename_package_at, xattr_requires_preservation},
-        staging::Stage,
+        staging::{DirMount, Stage},
     },
     pcbcraft_engine::{
         ADD_TRACKS,
@@ -942,6 +942,55 @@ fn replace_refuses_stale_observed_generation() {
     assert_ne!(fresh, observed_old);
     assert_eq!(publish_package_folder_checked(&destination, &old, PackageMode::Replace, Some(&fresh), None), Ok(PackagePublication::Published));
     assert_eq!(read_package(&destination), expected(&old));
+}
+
+/// `DirMount` relies on Linux `STATX_MNT_ID` when supported so regular files on overlayfs
+/// (whose `st_dev` differs from the overlayfs directory's `st_dev`) stay accepted while cross-
+/// mount entries and bind mounts are rejected, with `st_dev` fallback when `MNT_ID` is absent.
+#[cfg(target_os = "linux")]
+#[test]
+fn dir_mount_uses_mount_id_across_overlayfs_dev_mismatch_and_rejects_other_mounts() {
+    use rustix::fs::{Mode, OFlags, open, openat};
+
+    let dir = private_parent().unwrap();
+    let member_path = dir.path().join("member.gbr");
+    fs::write(&member_path, b"G04 test*\n").unwrap();
+    let dir_fd = File::from(open(dir.path(), OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty()).unwrap());
+    let dir_stat = fstat(&dir_fd).unwrap();
+    let member_fd = File::from(openat(&dir_fd, "member.gbr", OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty()).unwrap());
+    let member_stat = fstat(&member_fd).unwrap();
+
+    let mount = DirMount::from_fd(&dir_fd, &dir_stat).unwrap();
+    assert!(mount.matches_entry(&dir_fd, OsStr::new("member.gbr"), member_stat.st_dev).unwrap());
+    assert!(mount.matches_fd(&member_fd, member_stat.st_dev).unwrap());
+
+    if let Some(mnt_id) = mount.mnt_id() {
+        // On overlayfs, regular files report the underlying layer's st_dev while directories
+        // report the overlayfs superblock st_dev; matching mount IDs must still be accepted.
+        let different_dev = dir_stat.st_dev.wrapping_add(1);
+        assert!(mount.matches_entry(&dir_fd, OsStr::new("member.gbr"), different_dev).unwrap());
+        assert!(mount.matches_fd(&member_fd, different_dev).unwrap());
+
+        // A different mount ID must be rejected even if st_dev matches (e.g. same-fs bind mount).
+        let other_mount = DirMount::from_raw(Some(mnt_id.wrapping_add(1)), dir_stat.st_dev);
+        assert!(!other_mount.matches_entry(&dir_fd, OsStr::new("member.gbr"), dir_stat.st_dev).unwrap());
+        assert!(!other_mount.matches_fd(&member_fd, dir_stat.st_dev).unwrap());
+
+        // A genuinely distinct kernel mount (/proc) must be rejected even with a matching st_dev.
+        if let Ok(proc_fd) = open("/proc", OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty()) {
+            let proc_fd = File::from(proc_fd);
+            let proc_stat = fstat(&proc_fd).unwrap();
+            if DirMount::from_fd(&proc_fd, &proc_stat).unwrap().mnt_id() != Some(mnt_id) {
+                assert!(!mount.matches_fd(&proc_fd, dir_stat.st_dev).unwrap());
+            }
+        }
+    }
+
+    let fallback = DirMount::from_raw(None, dir_stat.st_dev);
+    assert!(fallback.matches_entry(&dir_fd, OsStr::new("member.gbr"), dir_stat.st_dev).unwrap());
+    assert!(fallback.matches_fd(&member_fd, dir_stat.st_dev).unwrap());
+    assert!(!fallback.matches_entry(&dir_fd, OsStr::new("member.gbr"), dir_stat.st_dev.wrapping_add(1)).unwrap());
+    assert!(!fallback.matches_fd(&member_fd, dir_stat.st_dev.wrapping_add(1)).unwrap());
 }
 
 /// Child entry point for a shell-scoped `0002` umask; never mutates the test runner's umask.
