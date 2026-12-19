@@ -1070,14 +1070,13 @@ fn project_new_discards_deferred_and_open_package_replacement_prompts() {
     // Close About without painting a frame, then dispatch `project.new` and `edit.undo` live.
     h.state_mut().dialog = Dialog::None;
     let ctx = h.ctx.clone();
-    let rev = h.state().session.revision();
     let (new_reply, _drop_new) = h.state_mut().begin_test_live_request(
         &ctx,
         json!({
             "method": "engine.execute",
             "params": {
                 "command": "project.new",
-                "params": {"name": "Replacement", "create_board": true, "expected_revision": rev},
+                "params": {"name": "Replacement", "create_board": true},
                 "inspect": false,
                 "version": pcbcraft_engine::command_api::COMMAND_API_VERSION
             }
