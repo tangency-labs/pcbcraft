@@ -46,6 +46,7 @@ pub mod phase_timing;
 pub mod pin_functions;
 #[cfg(feature = "plugins")]
 pub mod plugin_host;
+pub mod project_merge;
 pub mod query;
 pub mod review_comments;
 pub mod schematic;
