@@ -85,6 +85,11 @@ impl LocalNets {
         Some((Self::membership(id), self.names.get(&id)?))
     }
 
+    /// Resolve a placed pad's local net membership without constructing a `Pad`.
+    pub(super) fn pad_net(&self, footprint: u64, pad: &str) -> Option<usize> {
+        self.pads.get(&footprint)?.get(pad).copied().map(Self::membership)
+    }
+
     /// Read a single local display name without constructing the full copper index.
     pub(super) fn name(&self, member: usize) -> Option<&str> {
         let id = u32::try_from(member.checked_sub(MEMBERSHIP_BASE)?).ok()?;
