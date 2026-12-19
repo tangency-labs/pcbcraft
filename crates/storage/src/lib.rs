@@ -143,6 +143,34 @@ fn retry_after_children(attempt: impl Fn() -> Result<(), TryLockError>) -> Resul
     result
 }
 
+/// An exclusively locked file handle that explicitly unlocks on drop.
+///
+/// Explicit unlock prevents a concurrently forked child retaining our advisory lock after
+/// this handle drops; closing this process's descriptor alone need not release that lock.
+#[derive(Debug)]
+pub struct LockedFile(File);
+
+impl LockedFile {
+    /// Acquire an exclusive non-blocking advisory lock on `file` and wrap it in a guard
+    /// that unlocks on drop.
+    pub(crate) fn try_lock(file: File) -> Result<Self, TryLockError> {
+        try_lock(&file)?;
+        Ok(Self(file))
+    }
+
+    /// Borrow the underlying locked file for metadata or identity checks.
+    pub(crate) fn as_file(&self) -> &File {
+        &self.0
+    }
+}
+
+impl Drop for LockedFile {
+    /// Release the advisory lock before closing the underlying file descriptor.
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// Try to lock `file` exclusively without waiting, as [`File::try_lock`]. Under test, a refusal
 /// is checked again after a running child process ends (see `retry_after_children`).
 pub(crate) fn try_lock(file: &File) -> Result<(), TryLockError> {
