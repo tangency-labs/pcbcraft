@@ -13,6 +13,7 @@ pub(crate) struct State {
     pub(super) retry_generation: Option<u64>,
     lease: Option<CacheLease>,
     protected: Vec<Snapshot>,
+    pub(super) staged_preview: Option<Snapshot>,
     skip_cleanup: bool,
     #[cfg(test)]
     pub(super) test_cache: Option<std::path::PathBuf>,
@@ -40,8 +41,9 @@ pub(super) const SHARED_ORIGIN_NOTE: &str = "Shared project files record this re
 /// Validated Git snapshot ready to save when the user confirms the connection preview.
 #[derive(Debug)]
 pub(crate) struct StagedConnection {
-    source: Arc<NativeSource>,
+    snapshot: Snapshot,
     locator: String,
+    name: String,
     generation: u64,
 }
 
@@ -168,8 +170,13 @@ impl Sources {
         }
         let mut roots = snapshots(&self.registered);
         roots.extend_from_slice(&self.git.protected);
+        roots.extend(self.git.staged_preview.iter().cloned());
         roots.extend(previous.cloned());
         Some(roots)
+    }
+
+    pub(super) fn clear_staged_git_preview(&mut self) {
+        self.git.staged_preview = None;
     }
 
     pub(crate) fn git_status(&self) -> serde_json::Value {
@@ -254,6 +261,7 @@ impl Sources {
 
     pub(crate) fn start_git_preview(&mut self, ctx: &egui::Context, generation: u64, source: String, selection: Selection) -> Result<(), String> {
         self.git.preview_outcome = None;
+        self.git.staged_preview = None;
         self.spawn_git_worker(ctx, generation, source, selection, None, true)
     }
 
@@ -268,10 +276,12 @@ impl Sources {
         let outcome = match result {
             Ok(Ok(Some((source, Some(locator), _)))) => {
                 let Some(snapshot) = snapshot_details(&locator) else {
+                    self.git.staged_preview = None;
                     self.git.preview_outcome = Some(PreviewOutcome::Failed("Invalid Git registration".into()));
                     return;
                 };
-                let registration = Registration { source: source_id.clone(), path: locator.clone(), name: source.name().to_owned(), writable: false };
+                let name = source.name().to_owned();
+                let registration = Registration { source: source_id.clone(), path: locator.clone(), name: name.clone(), writable: false };
                 let error = if generation != session.libraries().generation() {
                     Some("Library sources changed during preview; test this connection again".into())
                 } else if !self.fits(&registration) {
@@ -280,23 +290,36 @@ impl Sources {
                     let mut candidate = session.libraries().clone();
                     candidate.install(&source_id, source.clone()).err().map(|e| e.to_string())
                 };
+                self.git.staged_preview = Some(snapshot.clone());
                 PreviewOutcome::Ready(Box::new(Preview {
-                    library_name: source.name().to_owned(),
+                    library_name: name.clone(),
                     library_id: source.library().to_owned(),
-                    origin: snapshot.selection.origin,
-                    folder: snapshot.selection.folder,
-                    reference: snapshot.selection.reference,
-                    revision: snapshot.commit,
+                    origin: snapshot.selection.origin.clone(),
+                    folder: snapshot.selection.folder.clone(),
+                    reference: snapshot.selection.reference.clone(),
+                    revision: snapshot.commit.clone(),
                     item_count: source.items().len(),
                     shared_origin_note: SHARED_ORIGIN_NOTE,
                     error,
-                    staged: Staged::Git(StagedConnection { source, locator, generation }),
+                    staged: Staged::Git(StagedConnection { snapshot, locator, name, generation }),
                 }))
             }
-            Ok(Ok(Some((_, None, _)))) => PreviewOutcome::Failed("Missing Git snapshot locator".into()),
-            Ok(Ok(None)) => PreviewOutcome::Cancelled,
-            Ok(Err(error)) => PreviewOutcome::Failed(error),
-            Err(TryRecvError::Disconnected) => PreviewOutcome::Failed("Library reader disconnected".into()),
+            Ok(Ok(Some((_, None, _)))) => {
+                self.git.staged_preview = None;
+                PreviewOutcome::Failed("Missing Git snapshot locator".into())
+            }
+            Ok(Ok(None)) => {
+                self.git.staged_preview = None;
+                PreviewOutcome::Cancelled
+            }
+            Ok(Err(error)) => {
+                self.git.staged_preview = None;
+                PreviewOutcome::Failed(error)
+            }
+            Err(TryRecvError::Disconnected) => {
+                self.git.staged_preview = None;
+                PreviewOutcome::Failed("Library reader disconnected".into())
+            }
             Err(TryRecvError::Empty) => return,
         };
         self.git.preview_outcome = Some(outcome);
@@ -330,18 +353,22 @@ impl PcbApp {
         if self.session.libraries().generation() != staged.generation {
             return Err("Library sources changed during preview; test this connection again".into());
         }
+        let cache = self.library_sources.git.lease.as_ref().ok_or("Git cache coordination unavailable")?.root.clone();
         let source_id = self.library_sources.next_source(&self.session);
-        let registration =
-            Registration { source: source_id.clone(), path: staged.locator.clone(), name: staged.source.name().to_owned(), writable: false };
+        let registration = Registration { source: source_id.clone(), path: staged.locator.clone(), name: staged.name.clone(), writable: false };
         if !self.library_sources.fits(&registration) {
             return Err(LIST_FULL_MESSAGE.into());
         }
-        self.session.install_library_source(&source_id, staged.source.clone()).map_err(|e| e.to_string())?;
+        // Re-verify the cached snapshot on disk before installing so a missing or locally edited
+        // cache file is refused before changing the catalog or saved registrations.
+        let source = Arc::new(staged.snapshot.reopen(&cache)?);
+        self.session.install_library_source(&source_id, source).map_err(|e| e.to_string())?;
         self.library_sources.deferred.remove(&source_id);
         self.library_sources.failed_names.remove(&source_id);
         self.library_sources.statuses.insert(source_id.clone(), "Available".into());
         self.library_sources.registered.retain(|r| r.source != source_id);
         self.library_sources.registered.push(registration);
+        self.library_sources.clear_staged_git_preview();
         self.repaint_editors(ctx);
         Ok(source_id)
     }

@@ -708,3 +708,128 @@ fn git_worker_preserves_registration_on_auth_error_and_late_cancel() {
         assert!(manager.can_add());
     }
 }
+
+/// A staged Git connection preview is protected from cache pruning while open, released when the
+/// preview ends or is orphaned, and re-verified on disk before Save so a deleted or locally edited
+/// cache file is refused without changing the catalog or saved registrations.
+#[test]
+fn staged_git_preview_survives_prune_and_verifies_cache_before_save() {
+    use crate::native_sources::connection::{Flow, PreviewOutcome, Provider, Staged};
+    use crate::native_sources::git::{CacheLease, snapshot_details};
+
+    let root = tempfile::tempdir().unwrap();
+    let remote = root.path().join("upstream");
+    let cache = root.path().join("snapshots");
+    fs::create_dir(&remote).unwrap();
+    git(&remote, &["init", "--quiet", "--template="], "");
+    for (path, text) in [
+        ("library.json", include_str!("../../../../../examples/native-parts/library.json")),
+        ("symbols/resistor.json", include_str!("../../../../../examples/native-parts/symbols/resistor.json")),
+        ("footprints/resistor-0603.json", include_str!("../../../../../examples/native-parts/footprints/resistor-0603.json")),
+        ("categories/resistor.json", include_str!("../../../../../examples/native-parts/categories/resistor.json")),
+        ("parts/resistor.json", include_str!("../../../../../examples/native-parts/parts/resistor.json")),
+    ] {
+        let path = remote.join("native").join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    revision(&remote, None);
+
+    let selection = Selection { origin: remote.to_str().unwrap().into(), reference: "refs/heads/stable".into(), folder: "native".into() };
+    let lease = CacheLease::open(cache.clone()).unwrap();
+    let ctx = egui::Context::default();
+    let cancel = AtomicBool::new(false);
+
+    let mut app = PcbApp::default();
+    app.set_git_cache_lease(Some(lease.clone()));
+
+    // 1. A ready preview populates staged_preview and keeps its cache file protected from prune().
+    let generation = app.session.libraries().generation();
+    let source_id = app.library_sources.next_source(&app.session);
+    app.library_sources.start_git_preview(&ctx, generation, source_id, selection.clone()).unwrap();
+    let start = std::time::Instant::now();
+    while app.library_sources.busy() {
+        assert!(start.elapsed().as_secs() < 10, "timed out waiting for Git preview");
+        app.library_sources.poll(&mut app.session, &ctx);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let PreviewOutcome::Ready(preview) = app.library_sources.git.preview_outcome.take().expect("preview outcome") else {
+        panic!("expected Ready preview");
+    };
+    let snapshot = app.library_sources.git.staged_preview.clone().expect("staged preview snapshot");
+    let digest = serde_json::to_value(&snapshot).unwrap()["digest"].as_str().unwrap().to_owned();
+    let cache_file = cache.join(&digest);
+    assert!(cache_file.is_file());
+    let roots = app.library_sources.cleanup_roots(None).unwrap();
+    assert!(roots.iter().any(|entry| entry.same_file(&snapshot)));
+    lease.prune(&roots, &cancel);
+    snapshot.reopen(&cache).unwrap();
+
+    // 2. Delivering a preview into Dialog::AddConnection keeps it protected across poll_library_sources;
+    //    closing the dialog clears staged_preview so prune() reclaims the unreferenced cache file.
+    app.dialog = Dialog::AddConnection(Box::new(Flow::for_provider(Provider::Git)));
+    let generation = app.session.libraries().generation();
+    let source_id = app.library_sources.next_source(&app.session);
+    app.library_sources.start_git_preview(&ctx, generation, source_id, selection.clone()).unwrap();
+    assert!(app.library_sources.git.staged_preview.is_none(), "starting a new preview must clear prior staged_preview");
+    let start = std::time::Instant::now();
+    while app.library_sources.busy() {
+        assert!(start.elapsed().as_secs() < 10, "timed out waiting for dialog Git preview");
+        app.poll_library_sources(&ctx);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(matches!(&app.dialog, Dialog::AddConnection(flow) if flow.has_staged_preview()));
+    assert!(app.library_sources.git.staged_preview.is_some());
+    lease.prune(&app.library_sources.cleanup_roots(None).unwrap(), &cancel);
+    snapshot.reopen(&cache).unwrap();
+
+    app.dialog = Dialog::None;
+    app.poll_library_sources(&ctx);
+    assert!(app.library_sources.git.staged_preview.is_none());
+    lease.prune(&app.library_sources.cleanup_roots(None).unwrap(), &cancel);
+    assert!(!cache_file.exists(), "pruning after preview closes must reclaim unreferenced snapshot");
+
+    // 3. An orphaned preview outcome (dialog closed before worker finishes) clears staged_preview.
+    let generation = app.session.libraries().generation();
+    let source_id = app.library_sources.next_source(&app.session);
+    app.library_sources.start_git_preview(&ctx, generation, source_id, selection).unwrap();
+    let start = std::time::Instant::now();
+    while app.library_sources.busy() {
+        assert!(start.elapsed().as_secs() < 10, "timed out waiting for orphaned Git preview");
+        app.poll_library_sources(&ctx);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(app.library_sources.git.staged_preview.is_none(), "orphaned preview must not stay pinned");
+    assert!(cache_file.is_file());
+
+    // 4. Save refuses when the staged cache file has local edits or is missing on disk,
+    //    leaving existing registrations, catalog generation and the edited file unchanged.
+    let before_generation = app.session.libraries().generation();
+    let Staged::Git(staged) = &preview.staged;
+    let saved_bytes = fs::read(&cache_file).unwrap();
+
+    fs::write(&cache_file, "local edit").unwrap();
+    let edited_err = app.save_git_connection(&ctx, staged).unwrap_err();
+    assert!(edited_err.contains("local edits"), "unexpected edit error: {edited_err}");
+    assert!(app.library_sources.registered.is_empty());
+    assert_eq!(app.session.libraries().generation(), before_generation);
+    assert_eq!(fs::read_to_string(&cache_file).unwrap(), "local edit");
+
+    fs::remove_file(&cache_file).unwrap();
+    let missing_err = app.save_git_connection(&ctx, staged).unwrap_err();
+    assert!(missing_err.contains("unavailable"), "unexpected missing error: {missing_err}");
+    assert!(app.library_sources.registered.is_empty());
+    assert_eq!(app.session.libraries().generation(), before_generation);
+
+    // 5. Restoring the intact cache file lets Save succeed, clears staged_preview (now protected
+    //    via registered), survives subsequent pruning and reopens offline.
+    fs::write(&cache_file, &saved_bytes).unwrap();
+    app.library_sources.git.staged_preview = Some(snapshot);
+    let saved_id = app.save_git_connection(&ctx, staged).unwrap();
+    assert!(app.library_sources.git.staged_preview.is_none());
+    assert_eq!(app.library_sources.registered.len(), 1);
+    assert_eq!(app.library_sources.registered[0].source, saved_id);
+    let saved_snapshot = snapshot_details(&app.library_sources.registered[0].path).unwrap();
+    lease.prune(&app.library_sources.cleanup_roots(None).unwrap(), &cancel);
+    assert_eq!(saved_snapshot.reopen(&cache).unwrap().items().len(), 4);
+}
