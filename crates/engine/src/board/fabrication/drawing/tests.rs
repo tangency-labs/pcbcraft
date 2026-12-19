@@ -209,8 +209,9 @@ fn table_words_are_not_broken() {
             let width = share * TABLE_WIDTH - 2. * PADDING[0];
             let unknown = matches!(*heading, "Material" | "Thickness" | "Tolerance").then_some(UNKNOWN);
             let plating = (*heading == "Plating").then_some("Non-plated");
+            let foil = (*heading == "Material").then_some("Copper, foil 0.5 oz");
             assert_eq!(wrap(&mut page, heading, width).unwrap().join(" "), *heading);
-            for text in [unknown, plating].into_iter().flatten() {
+            for text in [unknown, plating, foil].into_iter().flatten() {
                 assert_eq!(wrap(&mut page, text, width).unwrap(), [text], "{heading}");
             }
         }

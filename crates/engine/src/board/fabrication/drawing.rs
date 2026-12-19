@@ -374,10 +374,10 @@ fn stackup_table(setup: Option<&BoardSetup>) -> Table {
     Table {
         title: "Stackup, top to bottom",
         columns: vec![
-            ("Layer", 0.25, TextAlign::Start),
-            ("Material", 0.28, TextAlign::Start),
-            ("Thickness", 0.235, TextAlign::End),
-            ("Tolerance", 0.235, TextAlign::End),
+            ("Layer", 0.228, TextAlign::Start),
+            ("Material", 0.312, TextAlign::Start),
+            ("Thickness", 0.23, TextAlign::End),
+            ("Tolerance", 0.23, TextAlign::End),
         ],
         rows,
     }
