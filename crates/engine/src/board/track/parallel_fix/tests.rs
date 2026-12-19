@@ -163,8 +163,42 @@ fn forty_mm_run_at_015_against_20mm_limit_is_spaced_and_passes() {
     assert_eq!(s.revision(), rev_before + 1, "apply must be exactly one history step");
     let applied_report = &applied["propose_parallel_run_fix"];
     assert_eq!(applied_report["dry_run"], false);
-    assert!(!applied_report["replace_track_path"]["added"].as_array().unwrap().is_empty());
+    let added_ids: BTreeSet<Uuid> = applied_report["replace_track_path"]["added"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| serde_json::from_value(v.clone()).unwrap())
+        .collect();
+    assert!(!added_ids.is_empty());
     assert_eq!(applied_report["proposal"], *proposal);
+
+    // Independently verify the applied board tracks: the moved path must place a full 20 mm
+    // straight segment at >= 0.20 mm copper-edge gap from the opposing net's parallel track,
+    // flanked by two 45-degree transitions.
+    let current_tracks = view(&s).tracks();
+    let other_track = current_tracks
+        .iter()
+        .find(|t| !added_ids.contains(&t.id) && (dist_nm(t.start, t.end) - 40. * MM as f64).abs() < 1.)
+        .expect("unmoved opposing 40 mm track must remain on the board");
+    let added_tracks: Vec<&Track> = current_tracks.iter().filter(|t| added_ids.contains(&t.id)).collect();
+    let at_gap_segments: Vec<&Track> = added_tracks
+        .iter()
+        .copied()
+        .filter(|t| {
+            t.start.y_nm == t.end.y_nm
+                && shifted_edge_gap_to_track(t.start, t.end, t.width_nm, other_track) + 0.01 >= 200_000.
+        })
+        .collect();
+    assert_eq!(at_gap_segments.len(), 1, "expected one straight segment at the 0.20 mm gap: {added_tracks:#?}");
+    assert_eq!(dist_nm(at_gap_segments[0].start, at_gap_segments[0].end).round() as i64, 20 * MM);
+    let gap = shifted_edge_gap_to_track(at_gap_segments[0].start, at_gap_segments[0].end, at_gap_segments[0].width_nm, other_track);
+    assert!((gap - 200_000.).abs() < 1., "expected exact 200_000 nm edge gap, got {gap}");
+    let transitions: Vec<&Track> = added_tracks
+        .iter()
+        .copied()
+        .filter(|t| (t.end.x_nm - t.start.x_nm).abs() == (t.end.y_nm - t.start.y_nm).abs() && t.start != t.end)
+        .collect();
+    assert_eq!(transitions.len(), 2, "expected two 45-degree transition segments: {added_tracks:#?}");
 
     // After apply, the DRC parallel-run check passes and introduces no clearance violations.
     let drc = s.check_design(&json!({})).unwrap();
@@ -256,10 +290,123 @@ fn blocked_side_falls_back_and_no_room_refuses_naming_blocker() {
     assert!(err_both.contains("track ") && err_both.contains("clearance"), "{err_both}");
 }
 
-/// Refusals cover locked tracks, neighbouring-layer limits, arc tracks in the stretch,
-/// differential pairs, and pairs with no violation.
+/// Neighbouring-layer parallel-run violations preview without mutating, apply in one undo step
+/// using the mover's physical layer for clearance checks, place the full excess length at the
+/// target planar gap, pass DRC, and restore cleanly on one Undo. Works for both overlapping and
+/// offset adjacent-layer runs, whether addressed by `nets` or by `tracks` from the DRC finding.
 #[test]
-fn refuses_locked_neighboring_arc_pair_and_no_violation() {
+fn neighboring_layer_violation_previews_applies_passes_drc_and_undoes() {
+    // Case A: Overlapping front/back run (38 mm at 0 nm planar gap vs 0.20 mm / 10 mm limit).
+    let mut nb = fixture(2);
+    let front = copper_layers(&nb)[0];
+    let back = copper_layers(&nb)[1];
+    route(&mut nb, 5, &[(8 * MM, 15 * MM), (48 * MM, 15 * MM)]);
+    route(&mut nb, 25, &[]);
+    let via_at = Point { x_nm: 8 * MM, y_nm: 25 * MM };
+    apply(&mut nb, ADD_VIA, json!({"at": via_at, "via_diameter_nm": 600_000, "via_drill_nm": 300_000}));
+    apply(
+        &mut nb,
+        ADD_TRACKS,
+        json!({"layer": back, "width_nm": WIDTH, "points": [via_at, Point { x_nm: 10 * MM, y_nm: 25 * MM }, Point { x_nm: 10 * MM, y_nm: 15 * MM }, Point { x_nm: 48 * MM, y_nm: 15 * MM }]}),
+    );
+    set_rules_with_limits(&mut nb, 100_000, &[limit([None, None], "neighboring", 200, 10)]);
+    let initial = parallel_findings(&nb);
+    assert_eq!(initial.len(), 1, "expected 1 neighbouring-layer finding: {initial:#?}");
+    let finding_items = initial[0]["items"].clone();
+
+    let rev_before = nb.revision();
+    let tracks_before = view(&nb).tracks().to_vec();
+    let nb_nets = json!([net_target(&nb, 0), net_target(&nb, 1)]);
+
+    // Preview by `nets` and by `tracks` from the DRC finding must both work without mutating.
+    let preview_nets = propose(&mut nb, json!({"nets": nb_nets})).unwrap();
+    let preview_tracks = propose(&mut nb, json!({"tracks": finding_items})).unwrap();
+    assert_eq!(nb.revision(), rev_before);
+    assert_eq!(view(&nb).tracks(), tracks_before.as_slice());
+
+    let proposal = &preview_nets["propose_parallel_run_fix"]["proposal"];
+    assert_eq!(proposal["layers"], "neighboring");
+    assert_eq!(proposal["violation_layers"], json!([front, back]));
+    assert_eq!(proposal["target_gap_nm"], 200_000);
+    assert_eq!(proposal["moved_length_nm"], 28 * MM);
+    assert_eq!(proposal["after"]["passes"], true);
+    assert_eq!(preview_tracks["propose_parallel_run_fix"]["proposal"]["layers"], "neighboring");
+    assert_eq!(preview_tracks["propose_parallel_run_fix"]["proposal"]["target_gap_nm"], 200_000);
+
+    // Apply in one undo step and independently verify the moved segment's planar gap and length.
+    let applied = nb.execute(PROPOSE_PARALLEL_RUN_FIX, &json!({"nets": nb_nets, "dry_run": false, "expected_revision": rev_before})).unwrap();
+    assert_eq!(nb.revision(), rev_before + 1);
+    let added_ids: BTreeSet<Uuid> = applied["propose_parallel_run_fix"]["replace_track_path"]["added"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| serde_json::from_value(v.clone()).unwrap())
+        .collect();
+    let mover_layer: Uuid = serde_json::from_value(applied["propose_parallel_run_fix"]["proposal"]["layer"].clone()).unwrap();
+    let current_tracks = view(&nb).tracks();
+    let opposing = current_tracks
+        .iter()
+        .find(|t| t.layer != mover_layer && t.start.y_nm == 15 * MM && t.end.y_nm == 15 * MM)
+        .expect("opposing track on the adjacent layer must remain");
+    let at_gap: Vec<&Track> = current_tracks
+        .iter()
+        .filter(|t| {
+            added_ids.contains(&t.id)
+                && t.layer == mover_layer
+                && t.start.y_nm == t.end.y_nm
+                && shifted_edge_gap_to_track(t.start, t.end, t.width_nm, opposing) + 0.01 >= 200_000.
+        })
+        .collect();
+    assert_eq!(at_gap.len(), 1, "expected one straight segment on {mover_layer} at >= 0.20 mm planar gap");
+    assert_eq!(dist_nm(at_gap[0].start, at_gap[0].end).round() as i64, 28 * MM);
+
+    let drc = nb.check_design(&json!({})).unwrap();
+    let violations = drc["violations"].as_array().unwrap();
+    assert!(
+        !violations.iter().any(|v| v["kind"] == "parallel_run" || v["kind"] == "clearance" || v["kind"] == "short"),
+        "unexpected violations after neighbouring-layer apply: {violations:#?}"
+    );
+
+    // One Undo restores exact original tracks and finding.
+    nb.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(view(&nb).tracks(), tracks_before.as_slice());
+    assert_eq!(parallel_findings(&nb).len(), 1);
+
+    // Case B: Physical-layer clearance check on mover's layer — block one side of net 0 on `front`,
+    // and verify the planner routes around it cleanly on `front` (opposite side) without violating clearance.
+    let mut blocked = fixture_with_pairs(2, &[(55, 5), (55, 25), (55, 1)]);
+    let front_b = copper_layers(&blocked)[0];
+    let back_b = copper_layers(&blocked)[1];
+    route(&mut blocked, 5, &[(8 * MM, 14_800_000), (48 * MM, 14_800_000)]);
+    route(&mut blocked, 25, &[]);
+    let via_b = Point { x_nm: 8 * MM, y_nm: 25 * MM };
+    apply(&mut blocked, ADD_VIA, json!({"at": via_b, "via_diameter_nm": 600_000, "via_drill_nm": 300_000}));
+    apply(
+        &mut blocked,
+        ADD_TRACKS,
+        json!({"layer": back_b, "width_nm": WIDTH, "points": [via_b, Point { x_nm: 8 * MM, y_nm: 15_200_000 }, Point { x_nm: 48 * MM, y_nm: 15_200_000 }]}),
+    );
+    // Place a blocker track on `front` right above net 0 (y = 14.42 mm) so shifting net 0 upward fails front clearance.
+    route_via_x(&mut blocked, 1, 9 * MM, &[(9 * MM, 14_420_000), (48 * MM, 14_420_000)]);
+    set_rules_with_limits(&mut blocked, 100_000, &[limit([None, None], "neighboring", 200, 20)]);
+    assert_eq!(parallel_findings(&blocked).len(), 1);
+    let move0 = net_target(&blocked, 0);
+    let nets_b = json!([move0.clone(), net_target(&blocked, 1)]);
+    let reply = propose(&mut blocked, json!({"nets": nets_b, "move_net": move0, "dry_run": false})).unwrap();
+    assert_eq!(reply["propose_parallel_run_fix"]["proposal"]["layer"], json!(front_b));
+    assert_eq!(reply["propose_parallel_run_fix"]["proposal"]["moved_length_nm"], 20 * MM);
+    let drc_b = blocked.check_design(&json!({})).unwrap();
+    let violations_b = drc_b["violations"].as_array().unwrap();
+    assert!(
+        !violations_b.iter().any(|v| v["kind"] == "parallel_run" || v["kind"] == "clearance" || v["kind"] == "short"),
+        "unexpected violations after neighbouring-layer fallback apply: {violations_b:#?}"
+    );
+}
+
+/// Refusals cover locked tracks (trying the other side when only one side is locked), arc tracks
+/// in the stretch, differential pairs, and pairs with no violation.
+#[test]
+fn refuses_locked_arc_pair_and_no_violation() {
     // 1. No violation -> refused.
     let mut s = forty_mm_at_015();
     set_rules_with_limits(&mut s, 100_000, &[limit([None, None], "same", 200, 50)]);
@@ -267,33 +414,19 @@ fn refuses_locked_neighboring_arc_pair_and_no_violation() {
     let err = propose(&mut s, json!({"nets": nets})).unwrap_err().to_string();
     assert!(err.contains("do not violate"), "{err}");
 
-    // 2. Locked tracks on both nets -> refused naming locked track.
+    // 2. Locking only net 0's tracks falls back to moving net 1; locking both nets refuses naming a locked track.
     set_rules_with_limits(&mut s, 100_000, &[limit([None, None], "same", 200, 20)]);
-    let all_tracks: Vec<Uuid> = view(&s).tracks().iter().map(|t| t.id).collect();
     let board = view(&s).target.board;
+    let net0_tracks: Vec<Uuid> = view(&s).tracks().iter().filter(|t| t.start.y_nm <= 14_800_000 && t.end.y_nm <= 14_800_000).map(|t| t.id).collect();
+    apply(&mut s, SET_COPPER_LOCKED, json!({"board": board, "tracks": net0_tracks, "locked": true}));
+    let fallback = propose(&mut s, json!({"nets": nets, "dry_run": true})).unwrap();
+    assert_eq!(fallback["propose_parallel_run_fix"]["proposal"]["after"]["passes"], true);
+    let all_tracks: Vec<Uuid> = view(&s).tracks().iter().map(|t| t.id).collect();
     apply(&mut s, SET_COPPER_LOCKED, json!({"board": board, "tracks": all_tracks, "locked": true}));
     let err = propose(&mut s, json!({"nets": nets})).unwrap_err().to_string();
     assert!(err.to_lowercase().contains("locked"), "{err}");
 
-    // 3. Neighbouring-layer violation -> refused clearly.
-    let mut nb = fixture(2);
-    route(&mut nb, 5, &[(8 * MM, 15 * MM), (48 * MM, 15 * MM)]);
-    route(&mut nb, 25, &[]);
-    let via_at = Point { x_nm: 8 * MM, y_nm: 25 * MM };
-    apply(&mut nb, ADD_VIA, json!({"at": via_at, "via_diameter_nm": 600_000, "via_drill_nm": 300_000}));
-    let back = copper_layers(&nb)[1];
-    apply(
-        &mut nb,
-        ADD_TRACKS,
-        json!({"layer": back, "width_nm": WIDTH, "points": [via_at, Point { x_nm: 10 * MM, y_nm: 25 * MM }, Point { x_nm: 10 * MM, y_nm: 15 * MM }, Point { x_nm: 48 * MM, y_nm: 15 * MM }]}),
-    );
-    set_rules_with_limits(&mut nb, 100_000, &[limit([None, None], "neighboring", 200, 10)]);
-    assert_eq!(parallel_findings(&nb).len(), 1);
-    let nb_nets = json!([net_target(&nb, 0), net_target(&nb, 1)]);
-    let err = propose(&mut nb, json!({"nets": nb_nets})).unwrap_err().to_string();
-    assert!(err.contains("neighbouring-layer"), "{err}");
-
-    // 4. Arc track in the violating stretch -> refused clearly.
+    // 3. Arc track in the violating stretch -> refused clearly.
     let mut arc_s = fixture(2);
     let front = copper_layers(&arc_s)[0];
     let p0 = left_pad(&arc_s, 5);
@@ -321,7 +454,7 @@ fn refuses_locked_neighboring_arc_pair_and_no_violation() {
     let err = propose(&mut arc_s, json!({"nets": arc_nets})).unwrap_err().to_string();
     assert!(err.contains("arc"), "{err}");
 
-    // 5. Differential pair -> refused clearly.
+    // 4. Differential pair -> refused clearly.
     let mut pair_s = forty_mm_at_015();
     set_rules_with_limits(&mut pair_s, 100_000, &[limit([None, None], "same", 200, 20)]);
     let symbols: Vec<_> = pair_s.project().unwrap().symbols.iter().map(|symbol| symbol.id()).collect();

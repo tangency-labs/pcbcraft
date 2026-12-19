@@ -1,5 +1,5 @@
-//! Geometric spacing proposal for same-layer parallel-run DRC violations, applied through
-//! [`super::REPLACE_TRACK_PATH`] so the change is one undo step.
+//! Geometric spacing proposal for same-layer and neighbouring-layer parallel-run DRC violations,
+//! applied through [`super::REPLACE_TRACK_PATH`] so the change is one undo step.
 //!
 //! This module builds directly on the saved [`crate::board::rules::ParallelRun`] limits and
 //! [`crate::board::drc::parallel`] analysis. It proposes moving the excess parallel stretch of one
@@ -23,8 +23,8 @@ use crate::{
     nets::ClassTarget,
 };
 
-/// Propose or apply a single-undo-step geometric spacing fix for a same-layer parallel-run DRC
-/// violation between two nets.
+/// Propose or apply a single-undo-step geometric spacing fix for a same-layer or
+/// neighbouring-layer parallel-run DRC violation between two nets.
 pub const PROPOSE_PARALLEL_RUN_FIX: &str = "pcb.propose_parallel_run_fix";
 
 /// Most growth iterations when a rounded 45° transition leaves a small parallel remainder.
@@ -35,9 +35,41 @@ const MAX_OFFSET_NUDGE_NM: i64 = 4;
 /// Parsed request parameters resolved against the captured board snapshot.
 struct ResolvedRequest {
     nets: [usize; 2],
-    layer: Option<Uuid>,
+    explicit_layer: Option<Uuid>,
+    track_layers: BTreeSet<Uuid>,
     move_side: Option<usize>,
     dry_run: bool,
+}
+
+/// One violated parallel-run layer scope: either a single copper layer (`Same`) or one adjacent
+/// pair of copper layers in stack order (`Neighboring`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ViolationTarget {
+    layers: ParallelLayers,
+    /// `[layer, layer]` for `Same`, `[upper, lower]` for `Neighboring`.
+    layer_ids: [Uuid; 2],
+}
+
+impl ViolationTarget {
+    fn sort_key(&self) -> (u8, [Uuid; 2]) {
+        let mode = match self.layers {
+            ParallelLayers::Same => 0,
+            ParallelLayers::Neighboring => 1,
+        };
+        (mode, self.layer_ids)
+    }
+}
+
+impl Ord for ViolationTarget {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.sort_key().cmp(&other.sort_key())
+    }
+}
+
+impl PartialOrd for ViolationTarget {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
 }
 
 /// One straight segment or collinear chain of straight tracks on the mover net that can be
@@ -78,7 +110,7 @@ fn resolve_request(project: &Project, view: BoardView<'_>, query: &ClearanceQuer
     {
         return Err(CommandError::InvalidParams("`layer` must name a copper layer of the board setup".into()));
     }
-    let (nets, inferred_layer) = if has_nets {
+    let (nets, track_layers) = if has_nets {
         let raw = params["nets"].as_array().ok_or_else(|| CommandError::InvalidParams("`nets` must list two scoped net targets".into()))?;
         if raw.len() != 2 {
             return Err(CommandError::InvalidParams("`nets` must list exactly two scoped net targets".into()));
@@ -88,7 +120,7 @@ fn resolve_request(project: &Project, view: BoardView<'_>, query: &ClearanceQuer
         if a == b {
             return Err(CommandError::InvalidParams("`nets` must name two different nets".into()));
         }
-        ([a, b], None)
+        ([a, b], BTreeSet::new())
     } else {
         let ids: Vec<Uuid> = param(params, "tracks")?;
         let unique: BTreeSet<Uuid> = ids.iter().copied().collect();
@@ -130,16 +162,19 @@ fn resolve_request(project: &Project, view: BoardView<'_>, query: &ClearanceQuer
                 found_nets.len()
             )));
         }
-        let inferred = if found_layers.len() == 1 { found_layers.into_iter().next() } else { None };
-        ([found_nets[0], found_nets[1]], inferred)
-    };
-    let layer = match (explicit_layer, inferred_layer) {
-        (Some(explicit), Some(inferred)) if explicit != inferred => {
-            return Err(CommandError::InvalidParams("`layer` does not match the layer of the named tracks".into()));
+        if found_layers.len() > 2 {
+            return Err(CommandError::InvalidParams(
+                "`tracks` must lie on one copper layer or one pair of neighbouring copper layers".into(),
+            ));
         }
-        (Some(explicit), _) => Some(explicit),
-        (None, inferred) => inferred,
+        ([found_nets[0], found_nets[1]], found_layers)
     };
+    if let Some(explicit) = explicit_layer
+        && !track_layers.is_empty()
+        && !track_layers.contains(&explicit)
+    {
+        return Err(CommandError::InvalidParams("`layer` does not match the layer of the named tracks".into()));
+    }
     let move_side = if let Some(value) = params.get("move_net").filter(|value| !value.is_null()) {
         let net = power::resolve_net_membership(project, view, &ClassTarget::parse(value)?)?.0;
         let side = nets
@@ -151,12 +186,30 @@ fn resolve_request(project: &Project, view: BoardView<'_>, query: &ClearanceQuer
         None
     };
     let dry_run = params.get("dry_run").and_then(Value::as_bool).unwrap_or(true);
-    Ok(ResolvedRequest { nets, layer, move_side, dry_run })
+    Ok(ResolvedRequest { nets, explicit_layer, track_layers, move_side, dry_run })
 }
 
-/// Select the single violated same-layer copper layer UUID to resolve, refusing missing
-/// violations, neighbouring-layer-only violations, and ambiguous multi-layer pairs.
-fn select_violated_layer(view: BoardView<'_>, analysis: &PairAnalysis, requested_layer: Option<Uuid>) -> Result<Uuid, CommandError> {
+/// Human-readable description of a violated layer or neighbouring layer pair.
+fn describe_target(view: BoardView<'_>, target: ViolationTarget) -> String {
+    let layer_label = |id: Uuid| {
+        view.setup()
+            .and_then(|setup| setup.layers().iter().find(|layer| layer.id == id))
+            .map_or_else(|| id.to_string(), |layer| format!("{} ({id})", layer.name))
+    };
+    match target.layers {
+        ParallelLayers::Same => layer_label(target.layer_ids[0]),
+        ParallelLayers::Neighboring => format!("{} and {}", layer_label(target.layer_ids[0]), layer_label(target.layer_ids[1])),
+    }
+}
+
+/// Select the single violated copper layer (`Same`) or adjacent layer pair (`Neighboring`) to
+/// resolve, refusing missing violations and ambiguous multi-layer pairs.
+fn select_violated_target(
+    view: BoardView<'_>,
+    analysis: &PairAnalysis,
+    explicit_layer: Option<Uuid>,
+    track_layers: &BTreeSet<Uuid>,
+) -> Result<ViolationTarget, CommandError> {
     if analysis.is_differential_pair {
         return Err(CommandError::InvalidParams(
             "the two nets belong to one differential pair; parallel-run limits never apply between pair members".into(),
@@ -172,56 +225,67 @@ fn select_violated_layer(view: BoardView<'_>, analysis: &PairAnalysis, requested
         }
         return Err(CommandError::InvalidParams("these two nets do not violate any saved parallel-run limit".into()));
     }
-    let same_layers: BTreeSet<Uuid> =
-        violated.iter().filter(|eval| eval.limit.layers == ParallelLayers::Same).map(|eval| eval.layer_ids[0]).collect();
-    if let Some(layer) = requested_layer {
-        if same_layers.contains(&layer) {
-            return Ok(layer);
-        }
-        let has_neighboring_on_layer =
-            violated.iter().any(|eval| eval.limit.layers == ParallelLayers::Neighboring && eval.layer_ids.contains(&layer));
-        if has_neighboring_on_layer {
-            return Err(CommandError::InvalidParams(
-                "neighbouring-layer parallel-run violations are not supported for automatic spacing; move one net manually or change its layer"
-                    .into(),
-            ));
+    let all_targets: BTreeSet<ViolationTarget> =
+        violated.iter().map(|eval| ViolationTarget { layers: eval.limit.layers, layer_ids: eval.layer_ids }).collect();
+    if track_layers.len() == 1 {
+        let layer = *track_layers.iter().next().unwrap();
+        let target = ViolationTarget { layers: ParallelLayers::Same, layer_ids: [layer, layer] };
+        if all_targets.contains(&target) {
+            return Ok(target);
         }
         return Err(CommandError::InvalidParams(format!("these two nets have no same-layer parallel-run violation on layer {layer}")));
     }
-    if same_layers.is_empty() {
+    if track_layers.len() == 2 {
+        if let Some(&target) = all_targets
+            .iter()
+            .find(|target| target.layers == ParallelLayers::Neighboring && target.layer_ids.iter().all(|id| track_layers.contains(id)))
+        {
+            return Ok(target);
+        }
         return Err(CommandError::InvalidParams(
-            "neighbouring-layer parallel-run violations are not supported for automatic spacing; move one net manually or change its layer".into(),
+            "these two nets have no neighbouring-layer parallel-run violation on the named tracks' layers".into(),
         ));
     }
-    if same_layers.len() > 1 {
-        let names: Vec<String> = same_layers
-            .iter()
-            .map(|id| {
-                view.setup()
-                    .and_then(|setup| setup.layers().iter().find(|layer| layer.id == *id))
-                    .map_or_else(|| id.to_string(), |layer| format!("{} ({id})", layer.name))
-            })
-            .collect();
+    if let Some(layer) = explicit_layer {
+        let matching: Vec<ViolationTarget> = all_targets.iter().copied().filter(|target| target.layer_ids.contains(&layer)).collect();
+        if matching.is_empty() {
+            return Err(CommandError::InvalidParams(format!("these two nets have no parallel-run violation on layer {layer}")));
+        }
+        if matching.len() == 1 {
+            return Ok(matching[0]);
+        }
+        let same: Vec<ViolationTarget> = matching.iter().copied().filter(|target| target.layers == ParallelLayers::Same).collect();
+        if same.len() == 1 {
+            return Ok(same[0]);
+        }
+        let names: Vec<String> = matching.into_iter().map(|target| describe_target(view, target)).collect();
         return Err(CommandError::InvalidParams(format!(
-            "these two nets violate parallel-run limits on multiple layers ({}); pass `layer` to choose one",
+            "these two nets violate parallel-run limits on multiple layer pairs involving {layer} ({}); pass `tracks` from the DRC finding to choose one",
             names.join(", ")
         )));
     }
-    same_layers
-        .iter()
+    if all_targets.len() > 1 {
+        let names: Vec<String> = all_targets.into_iter().map(|target| describe_target(view, target)).collect();
+        return Err(CommandError::InvalidParams(format!(
+            "these two nets violate parallel-run limits on multiple layers ({}); pass `layer` or `tracks` to choose one",
+            names.join(", ")
+        )));
+    }
+    all_targets
+        .into_iter()
         .next()
-        .copied()
-        .ok_or_else(|| CommandError::InvalidParams("these two nets do not violate any same-layer parallel-run limit".into()))
+        .ok_or_else(|| CommandError::InvalidParams("these two nets do not violate any saved parallel-run limit".into()))
 }
 
-/// Ordered candidate target gaps (in nanometres) for `same` limits covering this pair, starting at
-/// the widest currently violated limit gap and continuing through any wider applicable limit gap.
-fn target_gap_bands(analysis: &PairAnalysis, violated_same: &[&LimitEvaluation]) -> Vec<i64> {
-    let min_gap = violated_same.iter().map(|eval| eval.limit.gap_nm).max().unwrap_or(0);
+/// Ordered candidate target gaps (in nanometres) for limits matching `target.layers` covering this
+/// pair, starting at the widest currently violated limit gap and continuing through any wider
+/// applicable limit gap.
+fn target_gap_bands(analysis: &PairAnalysis, target: ViolationTarget, violated_target: &[&LimitEvaluation]) -> Vec<i64> {
+    let min_gap = violated_target.iter().map(|eval| eval.limit.gap_nm).max().unwrap_or(0);
     let bands: BTreeSet<i64> = analysis
         .applicable_limits
         .iter()
-        .filter(|limit| limit.layers == ParallelLayers::Same && limit.gap_nm >= min_gap)
+        .filter(|limit| limit.layers == target.layers && limit.gap_nm >= min_gap)
         .map(|limit| limit.gap_nm)
         .collect();
     bands.into_iter().collect()
@@ -246,11 +310,12 @@ fn unit_dir(a: Point, b: Point) -> [f64; 2] {
     [dx / len, dy / len]
 }
 
-/// Build candidate straight runs on `mover_side` from its participating stretches: if all
-/// participating tracks form a single unlocked collinear chain of one width and layer, include
-/// that chain first; also include individual participating tracks in descending order of their
-/// facing length. Refuses if every participating track is locked.
-fn candidate_runs(view: BoardView<'_>, layer: Uuid, stretches: &[TrackStretch]) -> Result<Vec<StraightRun>, CommandError> {
+/// Build candidate straight runs on `mover_side` from its participating stretches on the physical
+/// layer(s) of `target`: for each participating physical layer, if all participating tracks on
+/// that layer form a single unlocked collinear chain of uniform width, include that chain first;
+/// also include individual participating tracks in descending order of their facing length.
+/// Refuses if every participating track is locked.
+fn candidate_runs(view: BoardView<'_>, target: ViolationTarget, stretches: &[TrackStretch]) -> Result<Vec<StraightRun>, CommandError> {
     // Map track UUID -> (geometry item index, min_from, max_to, total_stretch_len).
     let mut per_track: BTreeMap<Uuid, (usize, f64, f64, f64)> = BTreeMap::new();
     for stretch in stretches {
@@ -267,90 +332,103 @@ fn candidate_runs(view: BoardView<'_>, layer: Uuid, stretches: &[TrackStretch]) 
     if per_track.is_empty() {
         return Err(CommandError::InvalidParams("no straight track stretch was found to move".into()));
     }
+    let target_layers: Vec<Uuid> = match target.layers {
+        ParallelLayers::Same => vec![target.layer_ids[0]],
+        ParallelLayers::Neighboring => vec![target.layer_ids[0], target.layer_ids[1]],
+    };
     let tracks = view.tracks();
-    let mut unlocked: Vec<(&Track, usize, f64, f64, f64)> = Vec::new();
+    let mut by_layer: BTreeMap<Uuid, Vec<(&Track, usize, f64, f64, f64)>> = BTreeMap::new();
+    let mut locked_layers: BTreeSet<Uuid> = BTreeSet::new();
     let mut first_locked: Option<Uuid> = None;
     for (&id, &(item, from, to, len)) in &per_track {
         let track = tracks
             .binary_search_by_key(&id, |t| t.id)
             .map(|index| &tracks[index])
             .map_err(|_| CommandError::NotFound(format!("unknown track {id}")))?;
-        if track.layer != layer {
+        if !target_layers.contains(&track.layer) {
             continue;
         }
         if track.locked {
             first_locked.get_or_insert(track.id);
+            locked_layers.insert(track.layer);
             continue;
         }
-        unlocked.push((track, item, from, to, len));
+        by_layer.entry(track.layer).or_default().push((track, item, from, to, len));
     }
-    if unlocked.is_empty() {
+    if by_layer.is_empty() {
         if let Some(id) = first_locked {
             return Err(locks::locked("Track", id));
         }
         return Err(CommandError::InvalidParams("no unlocked straight track on the violated layer was found to move".into()));
     }
     let mut runs = Vec::new();
-    // If all participating tracks on this net are unlocked and form one collinear unbranched chain
-    // of uniform width, try replacing the whole chain first so collinear split segments work seamlessly.
-    if first_locked.is_none() && unlocked.len() > 1 {
-        let ids: Vec<Uuid> = unlocked.iter().map(|(t, ..)| t.id).collect();
-        if let Ok(replace_path::ResolvedChain { order, ends: (start, end), width_nm: Some(width_nm) }) = replace_path::resolve_chain(tracks, &ids) {
-            let collinear = order.iter().all(|id| {
-                tracks
-                    .binary_search_by_key(id, |t| t.id)
-                    .ok()
-                    .is_some_and(|i| cross_i128(start, end, tracks[i].start) == 0 && cross_i128(start, end, tracks[i].end) == 0)
-            });
-            let total_len = dist_nm(start, end);
-            if collinear && total_len > 1. {
-                let u = unit_dir(start, end);
-                let mut f_min = f64::INFINITY;
-                let mut f_max = f64::NEG_INFINITY;
-                let mut items = BTreeSet::new();
-                for (track, item, from, to, _) in &unlocked {
-                    items.insert(*item);
-                    let tu = unit_dir(track.start, track.end);
-                    for s in [*from, *to] {
-                        let px = track.start.x_nm as f64 + tu[0] * s;
-                        let py = track.start.y_nm as f64 + tu[1] * s;
-                        let proj = (px - start.x_nm as f64) * u[0] + (py - start.y_nm as f64) * u[1];
-                        f_min = f_min.min(proj);
-                        f_max = f_max.max(proj);
+    for layer in target_layers {
+        let Some(mut unlocked) = by_layer.remove(&layer) else { continue };
+        // If all participating tracks on this layer are unlocked and form one collinear unbranched
+        // chain of uniform width, try replacing the whole chain first so split segments work seamlessly.
+        if !locked_layers.contains(&layer) && unlocked.len() > 1 {
+            let ids: Vec<Uuid> = unlocked.iter().map(|(t, ..)| t.id).collect();
+            if let Ok(replace_path::ResolvedChain { order, ends: (start, end), width_nm: Some(width_nm) }) =
+                replace_path::resolve_chain(tracks, &ids)
+            {
+                let collinear = order.iter().all(|id| {
+                    tracks
+                        .binary_search_by_key(id, |t| t.id)
+                        .ok()
+                        .is_some_and(|i| cross_i128(start, end, tracks[i].start) == 0 && cross_i128(start, end, tracks[i].end) == 0)
+                });
+                let total_len = dist_nm(start, end);
+                if collinear && total_len > 1. {
+                    let u = unit_dir(start, end);
+                    let mut f_min = f64::INFINITY;
+                    let mut f_max = f64::NEG_INFINITY;
+                    let mut items = BTreeSet::new();
+                    for (track, item, from, to, _) in &unlocked {
+                        items.insert(*item);
+                        let tu = unit_dir(track.start, track.end);
+                        for s in [*from, *to] {
+                            let px = track.start.x_nm as f64 + tu[0] * s;
+                            let py = track.start.y_nm as f64 + tu[1] * s;
+                            let proj = (px - start.x_nm as f64) * u[0] + (py - start.y_nm as f64) * u[1];
+                            f_min = f_min.min(proj);
+                            f_max = f_max.max(proj);
+                        }
                     }
+                    let f_min = f_min.clamp(0., total_len);
+                    let f_max = f_max.clamp(f_min, total_len);
+                    runs.push(StraightRun { tracks: order, items, start, end, width_nm, layer, facing_span: [f_min, f_max], length_nm: total_len });
                 }
-                let f_min = f_min.clamp(0., total_len);
-                let f_max = f_max.clamp(f_min, total_len);
-                runs.push(StraightRun { tracks: order, items, start, end, width_nm, layer, facing_span: [f_min, f_max], length_nm: total_len });
             }
         }
-    }
-    // Single-track candidates ordered by descending facing length, breaking ties deterministically by UUID.
-    unlocked.sort_by(|a, b| b.4.total_cmp(&a.4).then_with(|| a.0.id.cmp(&b.0.id)));
-    for (track, item, from, to, _) in unlocked {
-        let len = dist_nm(track.start, track.end);
-        if len <= 1. {
-            continue;
+        // Single-track candidates ordered by descending facing length, breaking ties deterministically by UUID.
+        unlocked.sort_by(|a, b| b.4.total_cmp(&a.4).then_with(|| a.0.id.cmp(&b.0.id)));
+        for (track, item, from, to, _) in unlocked {
+            let len = dist_nm(track.start, track.end);
+            if len <= 1. {
+                continue;
+            }
+            let f_min = from.clamp(0., len);
+            let f_max = to.clamp(f_min, len);
+            runs.push(StraightRun {
+                tracks: vec![track.id],
+                items: BTreeSet::from([item]),
+                start: track.start,
+                end: track.end,
+                width_nm: track.width_nm,
+                layer,
+                facing_span: [f_min, f_max],
+                length_nm: len,
+            });
         }
-        let f_min = from.clamp(0., len);
-        let f_max = to.clamp(f_min, len);
-        runs.push(StraightRun {
-            tracks: vec![track.id],
-            items: BTreeSet::from([item]),
-            start: track.start,
-            end: track.end,
-            width_nm: track.width_nm,
-            layer,
-            facing_span: [f_min, f_max],
-            length_nm: len,
-        });
     }
     Ok(runs)
 }
 
-/// Outward unit normal(s) perpendicular to `run` pointing away from `other_tracks`, ordered with
-/// the outward side first.
-fn outward_normals(run: &StraightRun, other_tracks: &[&Track]) -> Vec<[f64; 2]> {
+/// Candidate unit normal(s) perpendicular to `run`, ordered with the outward side away from
+/// `other_tracks` first. For neighbouring-layer runs, also includes the opposite side as a
+/// fallback because crossing the opposing track's planar projection on another layer does not
+/// short copper.
+fn candidate_normals(run: &StraightRun, other_tracks: &[&Track], layers: ParallelLayers) -> Vec<[f64; 2]> {
     let u = unit_dir(run.start, run.end);
     let left = [-u[1], u[0]];
     let right = [u[1], -u[0]];
@@ -370,14 +448,55 @@ fn outward_normals(run: &StraightRun, other_tracks: &[&Track]) -> Vec<[f64; 2]> 
         vec![left, right]
     } else if signed_sum > 0. {
         // Other net lies on `left`, so outward is `right`.
-        vec![right]
+        if layers == ParallelLayers::Neighboring { vec![right, left] } else { vec![right] }
+    } else if layers == ParallelLayers::Neighboring {
+        vec![left, right]
     } else {
         vec![left]
     }
 }
 
-/// Perpendicular copper-edge distance from a point on `run` shifted by `shift * normal` to `other`,
-/// or `None` if the shifted segment does not project near `other`.
+/// Minimum shift along `normal` (in whole nanometres, >= 1) so `run`'s facing span reaches at
+/// least `target_gap_nm` planar copper-edge gap from every opposing track in `other_tracks`.
+/// Handles separated same-layer runs as well as overlapping or offset neighbouring-layer runs.
+fn base_shift_along_normal(run: &StraightRun, other_tracks: &[&Track], normal: [f64; 2], target_gap_nm: i64, fallback_gap_nm: f64) -> i64 {
+    let u = unit_dir(run.start, run.end);
+    let [f0, f1] = run.facing_span;
+    let mut needed = 0.0_f64;
+    let mut any = false;
+    for other in other_tracks {
+        let half_sum = (run.width_nm as f64 + other.width_nm as f64) / 2.;
+        let project = |p: Point| {
+            let dx = p.x_nm as f64 - run.start.x_nm as f64;
+            let dy = p.y_nm as f64 - run.start.y_nm as f64;
+            (dx * u[0] + dy * u[1], dx * normal[0] + dy * normal[1])
+        };
+        let (a_along, a_norm) = project(other.start);
+        let (b_along, b_norm) = project(other.end);
+        let lo = a_along.min(b_along);
+        let hi = a_along.max(b_along);
+        if hi < f0 - 1. || lo > f1 + 1. {
+            continue;
+        }
+        let max_norm = if (b_along - a_along).abs() <= 1e-6 {
+            a_norm.max(b_norm)
+        } else {
+            let t_lo = ((f0 - a_along) / (b_along - a_along)).clamp(0., 1.);
+            let t_hi = ((f1 - a_along) / (b_along - a_along)).clamp(0., 1.);
+            let n0 = a_norm + (b_norm - a_norm) * t_lo;
+            let n1 = a_norm + (b_norm - a_norm) * t_hi;
+            n0.max(n1)
+        };
+        needed = needed.max(max_norm + half_sum + target_gap_nm as f64);
+        any = true;
+    }
+    if !any {
+        needed = target_gap_nm as f64 - fallback_gap_nm;
+    }
+    (needed.ceil() as i64).max(1)
+}
+
+/// Planar copper-edge distance between a shifted straight segment `(p0, p1)` and `other`.
 fn shifted_edge_gap_to_track(p0: Point, p1: Point, width_nm: i64, other: &Track) -> f64 {
     let seg = PadContour::capsule(p0, p1, width_nm as f64 / 2.);
     let other_cap = PadContour::capsule(other.start, other.end, other.width_nm as f64 / 2.);
@@ -393,27 +512,35 @@ fn offset_point(start: Point, u: [f64; 2], along: f64, normal: [f64; 2], shift: 
     }
 }
 
+/// Nominal along-track length of one 45° transition leg for `shift_nm`. For non-axis-aligned
+/// tracks, shrinking by 1 nm keeps the jog strictly steeper than 45° after integer rounding.
+fn nominal_jog_along(run: &StraightRun, shift_nm: i64) -> i64 {
+    let axis_aligned = run.start.x_nm == run.end.x_nm || run.start.y_nm == run.end.y_nm;
+    if !axis_aligned && shift_nm > 1 { shift_nm - 1 } else { shift_nm }
+}
+
+/// A candidate jogged replacement polyline together with the actual length of the straight
+/// segment placed at the target gap (excluding both transitions).
+struct JogPath {
+    points: Vec<Point>,
+    at_gap_length_nm: i64,
+}
+
 /// Build the 45°-jogged polyline for shifting `[s0, s1]` along `run` outward by `shift_nm`.
 /// Returns `None` if the interval is too narrow for valid distinct points or leaves board bounds.
-fn build_jog_path(run: &StraightRun, s0: f64, s1: f64, normal: [f64; 2], shift_nm: i64) -> Option<Vec<Point>> {
+fn build_jog_path(run: &StraightRun, s0: f64, s1: f64, normal: [f64; 2], shift_nm: i64) -> Option<JogPath> {
     let span = s1 - s0;
     if shift_nm <= 0 || span <= 2. {
         return None;
     }
     let u = unit_dir(run.start, run.end);
-    // Use an exact 45° jog when it fits inside the shifted span; otherwise clamp the jog leg so
+    // Use the nominal 45° jog when it fits inside the shifted span; otherwise clamp the jog leg so
     // the transitions stay strictly steeper than 45° (and therefore never count as parallel).
     let max_jog = ((span - 2.) / 2.).floor() as i64;
     if max_jog < 1 {
         return None;
     }
-    let mut jog_along = shift_nm.min(max_jog);
-    // For non-axis-aligned tracks, shrinking `jog_along` by 1 nm makes the jog angle slightly
-    // above 45° so integer-nanometre rounding cannot drop the angle below 45°.
-    let axis_aligned = run.start.x_nm == run.end.x_nm || run.start.y_nm == run.end.y_nm;
-    if !axis_aligned && jog_along == shift_nm && jog_along > 1 {
-        jog_along -= 1;
-    }
+    let jog_along = nominal_jog_along(run, shift_nm).min(max_jog);
     let j0 = s0;
     let j1 = s0 + jog_along as f64;
     let j2 = s1 - jog_along as f64;
@@ -421,6 +548,8 @@ fn build_jog_path(run: &StraightRun, s0: f64, s1: f64, normal: [f64; 2], shift_n
     if j2 < j1 {
         return None;
     }
+    let p_j1 = offset_point(run.start, u, j1, normal, shift_nm as f64);
+    let p_j2 = offset_point(run.start, u, j2, normal, shift_nm as f64);
     let mut points = Vec::with_capacity(6);
     let push_distinct = |points: &mut Vec<Point>, point: Point| {
         if points.last() != Some(&point) {
@@ -431,10 +560,13 @@ fn build_jog_path(run: &StraightRun, s0: f64, s1: f64, normal: [f64; 2], shift_n
     if j0 > 0.5 {
         push_distinct(&mut points, offset_point(run.start, u, j0, normal, 0.));
     }
-    push_distinct(&mut points, offset_point(run.start, u, j1, normal, shift_nm as f64));
-    if j2 > j1 + 0.5 {
-        push_distinct(&mut points, offset_point(run.start, u, j2, normal, shift_nm as f64));
-    }
+    push_distinct(&mut points, p_j1);
+    let at_gap_length_nm = if j2 > j1 + 0.5 && p_j2 != p_j1 {
+        push_distinct(&mut points, p_j2);
+        dist_nm(p_j1, p_j2).round() as i64
+    } else {
+        0
+    };
     if j3 < run.length_nm - 0.5 {
         push_distinct(&mut points, offset_point(run.start, u, j3, normal, 0.));
     }
@@ -442,17 +574,19 @@ fn build_jog_path(run: &StraightRun, s0: f64, s1: f64, normal: [f64; 2], shift_n
     if points.len() < 3 || points.len() > MAX_PATH_POINTS || points.iter().any(|p| !crate::wire::valid_point(p)) {
         return None;
     }
-    Some(points)
+    Some(JogPath { points, at_gap_length_nm })
 }
 
 /// Probe every moved segment of `points` against the board outline, footprint rule areas, and
-/// copper clearance. Returns `Ok(())` when every moved segment fits cleanly, or a named refusal.
+/// copper clearance on `run.layer`. Returns `Ok(())` when every moved segment fits cleanly, or a
+/// named refusal.
 fn check_candidate_space(
     view: BoardView<'_>,
     query: &ClearanceQuery,
     run: &StraightRun,
     mover_net: usize,
     other_net: usize,
+    same_layer_target: bool,
     points: &[Point],
 ) -> Result<(), CommandError> {
     let outline = view.outline_edges();
@@ -481,10 +615,12 @@ fn check_candidate_space(
                 )));
             }
             if decision.clearance_violation {
-                // If the tracks already stood closer than board clearance to the opposing net, a
-                // 45° jog starting on the original centreline begins at that existing gap and moves
-                // monotonically away; allow it only when it does not come closer than the original track.
-                let monotonic_jog_away = is_jog
+                // If same-layer tracks already stood closer than board clearance to the opposing
+                // net, a 45° jog starting on the original centreline begins at that existing gap
+                // and moves monotonically away; allow it only when it does not come closer than
+                // the original track.
+                let monotonic_jog_away = same_layer_target
+                    && is_jog
                     && object.intended_nets.as_slice() == [other_net]
                     && run_contours.iter().map(|c| c.gap(&object.contour)).reduce(f64::min).is_some_and(|orig| decision.gap_nm + 1. >= orig);
                 if !monotonic_jog_away {
@@ -502,11 +638,9 @@ fn check_candidate_space(
 }
 
 /// Self-verify a candidate `replace_track_path` edit in memory: run contact preservation, project
-/// the candidate board's geometry, verify that every same-layer parallel-run limit between `nets`
-/// on `layer` passes, and ensure no third-net parallel-run violation is introduced or worsened.
-/// Returns `Ok(Some(after_length_nm))` on pass, `Ok(None)` with remaining excess if only the target
-/// pair still has a small parallel remainder (so the caller can grow the shifted span), or `Err` on
-/// contact / third-net / structural failure.
+/// the candidate board's geometry, verify that every parallel-run limit between `nets` on
+/// `target` passes, and ensure no other pair-layer or third-net parallel-run violation is
+/// introduced or worsened.
 enum VerifyOutcome {
     Pass { after_length_nm: f64, after_gap_nm: Option<f64> },
     StillExceeds { excess_nm: f64, after_length_nm: f64 },
@@ -515,8 +649,8 @@ enum VerifyOutcome {
 struct VerifyTarget<'a> {
     nets: [usize; 2],
     mover_side: usize,
-    layer: Uuid,
-    preexisting_neighboring: &'a BTreeMap<(usize, Uuid, Uuid), f64>,
+    target: ViolationTarget,
+    preexisting_other_pair: &'a BTreeMap<(usize, ViolationTarget), f64>,
     preexisting_others: &'a BTreeMap<(usize, usize, Uuid, Uuid), f64>,
 }
 
@@ -525,7 +659,7 @@ fn verify_candidate(
     view: BoardView<'_>,
     query: &ClearanceQuery,
     replace: &Value,
-    target: &VerifyTarget<'_>,
+    verify: &VerifyTarget<'_>,
 ) -> Result<VerifyOutcome, CommandError> {
     let edit = edit_candidate(&source.snapshot, REPLACE_TRACK_PATH, replace, None)?;
     if let Some(mut contacts) = edit.contact_check {
@@ -536,27 +670,38 @@ fn verify_candidate(
     let cand_geom = BoardGeometry::try_with_arcs(cand_view).map_err(CommandError::Unavailable)?;
     let cand_net_rules = NetRules::new(cand_view, source.effective.clone())?;
     let cand_class_rules = cand_net_rules.as_ref().map(|r| r.capture(cand_view, &cand_geom)).transpose()?;
-    let after = drc::parallel::analyze_pair(cand_view, &cand_geom, cand_class_rules.as_ref(), &source.effective.parallel_runs, target.nets);
-    let same_evals: Vec<&LimitEvaluation> =
-        after.evaluations.iter().filter(|eval| eval.limit.layers == ParallelLayers::Same && eval.layer_ids[0] == target.layer).collect();
+    let after = drc::parallel::analyze_pair(cand_view, &cand_geom, cand_class_rules.as_ref(), &source.effective.parallel_runs, verify.nets);
+    let target_evals: Vec<&LimitEvaluation> = after
+        .evaluations
+        .iter()
+        .filter(|eval| eval.limit.layers == verify.target.layers && eval.layer_ids == verify.target.layer_ids)
+        .collect();
     let max_excess =
-        same_evals.iter().filter(|eval| eval.violated).map(|eval| (eval.length_nm - eval.limit.length_nm as f64).max(0.)).reduce(f64::max);
-    let after_length_nm = same_evals.iter().map(|eval| eval.length_nm).reduce(f64::max).unwrap_or(0.);
-    let after_gap_nm = same_evals.iter().map(|eval| eval.gap_nm).reduce(f64::min);
+        target_evals.iter().filter(|eval| eval.violated).map(|eval| (eval.length_nm - eval.limit.length_nm as f64).max(0.)).reduce(f64::max);
+    let after_length_nm = target_evals.iter().map(|eval| eval.length_nm).reduce(f64::max).unwrap_or(0.);
+    let after_gap_nm = target_evals.iter().map(|eval| eval.gap_nm).reduce(f64::min);
     if let Some(excess_nm) = max_excess {
         return Ok(VerifyOutcome::StillExceeds { excess_nm, after_length_nm });
     }
-    for eval in after.evaluations.iter().filter(|eval| eval.violated && eval.limit.layers == ParallelLayers::Neighboring) {
-        let key = (eval.limit.index, eval.layer_ids[0], eval.layer_ids[1]);
-        let before_len = target.preexisting_neighboring.get(&key).copied().unwrap_or(0.);
+    for eval in after
+        .evaluations
+        .iter()
+        .filter(|eval| eval.violated && !(eval.limit.layers == verify.target.layers && eval.layer_ids == verify.target.layer_ids))
+    {
+        let key = (eval.limit.index, ViolationTarget { layers: eval.limit.layers, layer_ids: eval.layer_ids });
+        let before_len = verify.preexisting_other_pair.get(&key).copied().unwrap_or(0.);
         if eval.length_nm > before_len + 1. {
-            return Err(CommandError::InvalidParams(
-                "no room to space outward: moving the track would violate a neighbouring-layer parallel-run limit with the paired net".into(),
-            ));
+            let kind = match eval.limit.layers {
+                ParallelLayers::Same => "same-layer",
+                ParallelLayers::Neighboring => "neighbouring-layer",
+            };
+            return Err(CommandError::InvalidParams(format!(
+                "no room to space outward: moving the track would violate a {kind} parallel-run limit with the paired net"
+            )));
         }
     }
-    let mover_net = target.nets[target.mover_side];
-    let other_net = target.nets[1 - target.mover_side];
+    let mover_net = verify.nets[verify.mover_side];
+    let other_net = verify.nets[1 - verify.mover_side];
     let after_others = drc::parallel::net_violations_excluding(
         cand_view,
         &cand_geom,
@@ -566,7 +711,7 @@ fn verify_candidate(
         other_net,
     );
     for (key, after_len) in after_others {
-        let before_len = target.preexisting_others.get(&key).copied().unwrap_or(0.);
+        let before_len = verify.preexisting_others.get(&key).copied().unwrap_or(0.);
         if after_len > before_len + 1. {
             let third = view.net_membership_name(key.1).filter(|n| !n.is_empty()).unwrap_or_else(|| format!("net #{}", key.1));
             return Err(CommandError::InvalidParams(format!(
@@ -578,8 +723,9 @@ fn verify_candidate(
 }
 
 /// Plan a geometric parallel-run spacing proposal against the snapshot a copper job captured, on
-/// the job's worker: resolve the violated pair, choose the target gap band and minimal shifted
-/// stretch, check clearance/outline/rule-area/contacts, and self-verify against
+/// the job's worker: resolve the violated pair (same-layer or neighbouring-layer), choose the
+/// target gap band and minimal shifted stretch with room for both transitions, check
+/// clearance/outline/rule-area/contacts on the mover's physical layer, and self-verify against
 /// [`crate::board::drc::parallel`]. Returns the `pcb.replace_track_path` parameters and the
 /// proposal report; nothing is published here.
 pub(crate) fn plan(source: &crate::board::work::Source, params: &Value) -> Result<tune::TunePlan, CommandError> {
@@ -587,33 +733,36 @@ pub(crate) fn plan(source: &crate::board::work::Source, params: &Value) -> Resul
     let query = ClearanceQuery::for_source(source)?;
     let req = resolve_request(&source.snapshot, view, &query, params)?;
     let analysis = drc::parallel::analyze_pair(view, query.geometry(), query.authority().class_rules(), &source.effective.parallel_runs, req.nets);
-    let layer = select_violated_layer(view, &analysis, req.layer)?;
-    let violated_same: Vec<&LimitEvaluation> =
-        analysis.evaluations.iter().filter(|eval| eval.violated && eval.limit.layers == ParallelLayers::Same && eval.layer_ids[0] == layer).collect();
-    // Refuse if either net's participating stretch contains an arc track (v1 straight tracks only).
-    if violated_same.iter().any(|eval| eval.stretches.iter().flatten().any(|s| s.arc_id.is_some())) {
+    let target = select_violated_target(view, &analysis, req.explicit_layer, &req.track_layers)?;
+    let violated_target: Vec<&LimitEvaluation> = analysis
+        .evaluations
+        .iter()
+        .filter(|eval| eval.violated && eval.limit.layers == target.layers && eval.layer_ids == target.layer_ids)
+        .collect();
+    // Refuse if either net's participating stretch contains an arc track (straight tracks only).
+    if violated_target.iter().any(|eval| eval.stretches.iter().flatten().any(|s| s.arc_id.is_some())) {
         return Err(CommandError::InvalidParams(
             "arc tracks in parallel-run stretches are not supported for automatic spacing; only straight tracks can be spaced".into(),
         ));
     }
-    let before_length_nm = violated_same.iter().map(|eval| eval.length_nm).reduce(f64::max).unwrap_or(0.);
-    let before_gap_nm = violated_same.iter().map(|eval| eval.gap_nm).reduce(f64::min).unwrap_or(0.);
-    let initial_excess_nm = violated_same.iter().map(|eval| (eval.length_nm - eval.limit.length_nm as f64).max(0.)).reduce(f64::max).unwrap_or(0.);
-    let applicable_same_gaps: Vec<i64> = analysis
+    let before_length_nm = violated_target.iter().map(|eval| eval.length_nm).reduce(f64::max).unwrap_or(0.);
+    let before_gap_nm = violated_target.iter().map(|eval| eval.gap_nm).reduce(f64::min).unwrap_or(0.);
+    let initial_excess_nm = violated_target.iter().map(|eval| (eval.length_nm - eval.limit.length_nm as f64).max(0.)).reduce(f64::max).unwrap_or(0.);
+    let applicable_gaps: Vec<i64> = analysis
         .applicable_limits
         .iter()
-        .filter(|limit| limit.layers == ParallelLayers::Same)
+        .filter(|limit| limit.layers == target.layers)
         .map(|limit| limit.gap_nm)
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    let preexisting_neighboring: BTreeMap<(usize, Uuid, Uuid), f64> = analysis
+    let preexisting_other_pair: BTreeMap<(usize, ViolationTarget), f64> = analysis
         .evaluations
         .iter()
-        .filter(|eval| eval.violated && eval.limit.layers == ParallelLayers::Neighboring)
-        .map(|eval| ((eval.limit.index, eval.layer_ids[0], eval.layer_ids[1]), eval.length_nm))
+        .filter(|eval| eval.violated && !(eval.limit.layers == target.layers && eval.layer_ids == target.layer_ids))
+        .map(|eval| ((eval.limit.index, ViolationTarget { layers: eval.limit.layers, layer_ids: eval.layer_ids }), eval.length_nm))
         .collect();
-    let gap_bands = target_gap_bands(&analysis, &violated_same);
+    let gap_bands = target_gap_bands(&analysis, target, &violated_target);
     let mover_sides: Vec<usize> = match req.move_side {
         Some(side) => vec![side],
         None => vec![0, 1],
@@ -630,13 +779,13 @@ pub(crate) fn plan(source: &crate::board::work::Source, params: &Value) -> Resul
         for &mover_side in &mover_sides {
             let mover_net = req.nets[mover_side];
             let other_net = req.nets[1 - mover_side];
-            let mover_stretches: Vec<TrackStretch> = violated_same.iter().flat_map(|eval| eval.stretches[mover_side].iter().copied()).collect();
+            let mover_stretches: Vec<TrackStretch> = violated_target.iter().flat_map(|eval| eval.stretches[mover_side].iter().copied()).collect();
             let other_track_ids: BTreeSet<Uuid> =
-                violated_same.iter().flat_map(|eval| eval.stretches[1 - mover_side].iter().filter_map(|s| s.track_id)).collect();
+                violated_target.iter().flat_map(|eval| eval.stretches[1 - mover_side].iter().filter_map(|s| s.track_id)).collect();
             let other_tracks: Vec<&Track> =
                 other_track_ids.iter().filter_map(|id| view.tracks().binary_search_by_key(id, |t| t.id).ok().map(|i| &view.tracks()[i])).collect();
 
-            let runs = match candidate_runs(view, layer, &mover_stretches) {
+            let runs = match candidate_runs(view, target, &mover_stretches) {
                 Ok(runs) => runs,
                 Err(error) => {
                     record_error(error);
@@ -653,23 +802,31 @@ pub(crate) fn plan(source: &crate::board::work::Source, params: &Value) -> Resul
             );
 
             for run in &runs {
-                let normals = outward_normals(run, &other_tracks);
-                let run_gap = other_tracks
-                    .iter()
-                    .map(|other| shifted_edge_gap_to_track(run.start, run.end, run.width_nm, other))
-                    .reduce(f64::min)
-                    .unwrap_or(before_gap_nm);
-                let base_shift_nm = ((target_gap_nm as f64 - run_gap).ceil() as i64).max(1);
+                let other_layer = match target.layers {
+                    ParallelLayers::Same => run.layer,
+                    ParallelLayers::Neighboring => {
+                        if run.layer == target.layer_ids[0] {
+                            target.layer_ids[1]
+                        } else {
+                            target.layer_ids[0]
+                        }
+                    }
+                };
+                let run_other_tracks: Vec<&Track> = other_tracks.iter().copied().filter(|t| t.layer == other_layer).collect();
+                if run_other_tracks.is_empty() {
+                    continue;
+                }
+                let normals = candidate_normals(run, &run_other_tracks, target.layers);
                 let u = unit_dir(run.start, run.end);
 
                 for normal in normals {
                     // Compensate for integer rounding on diagonal tracks so the shifted centreline
-                    // genuinely reaches at least `target_gap_nm` edge-to-edge against `other_tracks`.
-                    let mut shift_nm = base_shift_nm;
+                    // genuinely reaches at least `target_gap_nm` edge-to-edge against `run_other_tracks`.
+                    let mut shift_nm = base_shift_along_normal(run, &run_other_tracks, normal, target_gap_nm, before_gap_nm);
                     for _ in 0..MAX_OFFSET_NUDGE_NM {
                         let p_a = offset_point(run.start, u, run.facing_span[0], normal, shift_nm as f64);
                         let p_b = offset_point(run.start, u, run.facing_span[1], normal, shift_nm as f64);
-                        let achieved = other_tracks
+                        let achieved = run_other_tracks
                             .iter()
                             .map(|other| shifted_edge_gap_to_track(p_a, p_b, run.width_nm, other))
                             .reduce(f64::min)
@@ -680,9 +837,13 @@ pub(crate) fn plan(source: &crate::board::work::Source, params: &Value) -> Resul
                         shift_nm += 1;
                     }
 
+                    let jog_along = nominal_jog_along(run, shift_nm);
                     for anchor in [Anchor::End, Anchor::Start] {
-                        let mut move_len = initial_excess_nm.max(2. * shift_nm as f64 + 2.).min(run.length_nm);
+                        // Reserve room for both transitions in addition to the excess so the full
+                        // excess length sits at `target_gap_nm` wherever track length permits.
+                        let mut target_offset_len = initial_excess_nm.max(1.);
                         for _step in 0..MAX_STRETCH_GROWTH_STEPS {
+                            let move_len = (target_offset_len + 2. * jog_along as f64).min(run.length_nm);
                             let (s0, s1) = match anchor {
                                 Anchor::End => {
                                     let s1 = run.facing_span[1].min(run.length_nm);
@@ -697,20 +858,22 @@ pub(crate) fn plan(source: &crate::board::work::Source, params: &Value) -> Resul
                                     (s0, s1)
                                 }
                             };
-                            let Some(points) = build_jog_path(run, s0, s1, normal, shift_nm) else {
+                            let Some(jog) = build_jog_path(run, s0, s1, normal, shift_nm) else {
                                 record_error(CommandError::InvalidParams(format!(
                                     "track {} is too short to accommodate a 45-degree spacing transition of {} nm",
                                     run.tracks[0], shift_nm
                                 )));
                                 break;
                             };
-                            if let Err(error) = check_candidate_space(view, &query, run, mover_net, other_net, &points) {
+                            if let Err(error) =
+                                check_candidate_space(view, &query, run, mover_net, other_net, target.layers == ParallelLayers::Same, &jog.points)
+                            {
                                 record_error(error);
                                 break;
                             }
                             let mut replace = json!({
                                 "tracks": run.tracks,
-                                "points": points,
+                                "points": jog.points,
                                 "dry_run": req.dry_run,
                             });
                             for key in ["board", "expected_revision"] {
@@ -721,31 +884,37 @@ pub(crate) fn plan(source: &crate::board::work::Source, params: &Value) -> Resul
                             let verify_target = VerifyTarget {
                                 nets: req.nets,
                                 mover_side,
-                                layer,
-                                preexisting_neighboring: &preexisting_neighboring,
+                                target,
+                                preexisting_other_pair: &preexisting_other_pair,
                                 preexisting_others: &preexisting_others,
                             };
                             match verify_candidate(source, view, &query, &replace, &verify_target) {
                                 Ok(VerifyOutcome::Pass { after_length_nm, after_gap_nm }) => {
-                                    let moved_length_nm = (s1 - s0).round() as i64;
                                     let net_name = |net: usize| view.net_membership_name(net).unwrap_or_default();
-                                    let layer_name = view
-                                        .setup()
-                                        .and_then(|setup| setup.layers().iter().find(|l| l.id == layer))
-                                        .map_or_else(String::new, |l| l.name.clone());
+                                    let layer_name = |id: Uuid| {
+                                        view.setup()
+                                            .and_then(|setup| setup.layers().iter().find(|l| l.id == id))
+                                            .map_or_else(String::new, |l| l.name.clone())
+                                    };
+                                    let (layers_mode, violation_layers) = match target.layers {
+                                        ParallelLayers::Same => ("same", vec![target.layer_ids[0]]),
+                                        ParallelLayers::Neighboring => ("neighboring", vec![target.layer_ids[0], target.layer_ids[1]]),
+                                    };
                                     let report = json!({
                                         "dry_run": req.dry_run,
                                         "proposal": {
                                             "net": {"net": mover_net, "name": net_name(mover_net)},
                                             "other_net": {"net": other_net, "name": net_name(other_net)},
-                                            "layer": layer,
-                                            "layer_name": layer_name,
+                                            "layer": run.layer,
+                                            "layer_name": layer_name(run.layer),
+                                            "layers": layers_mode,
+                                            "violation_layers": violation_layers,
                                             "tracks": run.tracks,
-                                            "points": points,
-                                            "moved_length_nm": moved_length_nm,
+                                            "points": jog.points,
+                                            "moved_length_nm": jog.at_gap_length_nm,
                                             "offset_nm": shift_nm,
                                             "target_gap_nm": target_gap_nm,
-                                            "gap_bands_nm": applicable_same_gaps,
+                                            "gap_bands_nm": applicable_gaps,
                                             "before": {
                                                 "length_nm": before_length_nm.round() as i64,
                                                 "gap_nm": before_gap_nm.round() as i64,
@@ -767,7 +936,7 @@ pub(crate) fn plan(source: &crate::board::work::Source, params: &Value) -> Resul
                                         )));
                                         break;
                                     }
-                                    move_len = (move_len + excess_nm.ceil() + 2. * shift_nm as f64).min(run.length_nm);
+                                    target_offset_len += excess_nm.ceil().max(1.);
                                 }
                                 Err(error) => {
                                     record_error(error);
@@ -787,10 +956,10 @@ pub(crate) fn plan(source: &crate::board::work::Source, params: &Value) -> Resul
 }
 
 impl Session {
-    /// Plan or apply a geometric spacing proposal for a same-layer parallel-run DRC violation;
-    /// see [`plan`]. Runs as one copper job through [`REPLACE_TRACK_PATH`] so applying is one
-    /// undo step and `dry_run` (default `true`) validates and self-checks without changing the
-    /// board, revision or history.
+    /// Plan or apply a geometric spacing proposal for a same-layer or neighbouring-layer
+    /// parallel-run DRC violation; see [`plan`]. Runs as one copper job through
+    /// [`REPLACE_TRACK_PATH`] so applying is one undo step and `dry_run` (default `true`)
+    /// validates and self-checks without changing the board, revision or history.
     pub(crate) fn propose_parallel_run_fix(&mut self, params: &Value) -> Result<Value, CommandError> {
         let mut job = self.prepare_copper_edit(PROPOSE_PARALLEL_RUN_FIX, params)?;
         while !job.step(usize::MAX) {}

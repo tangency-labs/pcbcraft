@@ -5699,7 +5699,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: PROPOSE_PARALLEL_RUN_FIX,
         title: "Propose Parallel Run Spacing Fix",
-        summary: "Propose or apply a geometric spacing fix for a same-layer parallel-run DRC violation between two nets, in one undo step through pcb.replace_track_path. Moves the excess parallel stretch of one net's straight track run outward with 45-degree transitions to the smallest applicable gap at which the violated saved parallel-run limit(s) stop applying, checks clearance, board edge, footprint rule areas and contacts, and self-verifies the result against the parallel-run check. This is a geometric spacing helper and estimates no coupling or crosstalk. Refused with the board unchanged if no same-layer violation exists, the tracks are locked, neighbouring layers or arc tracks are involved, the two nets are a differential pair, or no room is available (naming the blocking object). Defaults to dry_run: true; pass dry_run: false to apply.",
+        summary: "Propose or apply a geometric parallel-run spacing fix. Resolves a same-layer or neighbouring-layer parallel-run DRC violation between two nets in one undo step through pcb.replace_track_path by shifting one net's straight run outward (with 45-degree transitions) to the smallest applicable gap at which the violated saved limit(s) stop applying. Checks copper clearance, board edge clearance, footprint rule areas, contacts, and parallel-run regressions before returning. This is a geometric spacing helper and estimates no coupling or crosstalk. Requires a qualifying violation and a movable straight run with room; defaults to dry_run: true, or pass dry_run: false to apply.",
         params: &[
             BOARD,
             EXPECTED_REVISION,
@@ -5718,7 +5718,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
             Param {
                 name: "layer",
                 required: false,
-                summary: "Copper layer UUID when the two nets violate parallel-run limits on more than one layer",
+                summary: "Copper layer UUID when the two nets violate parallel-run limits on more than one layer or layer pair",
                 kind: ParamKind::DrawingId,
             },
             Param {

@@ -132,27 +132,31 @@ This is a limit on geometry. It does not estimate crosstalk, and routing does no
 ### Resolving a parallel run
 
 `pcb.propose_parallel_run_fix` proposes (and, with `dry_run: false`, applies in one undo step
-through `pcb.replace_track_path`) a geometric spacing fix for a same-layer `parallel_run` DRC
-violation between two nets.
+through `pcb.replace_track_path`) a geometric spacing fix for a same-layer or
+neighbouring-layer `parallel_run` DRC violation between two nets.
 
 - **Addressing:** identify the pair with `nets` (two distinct scoped net targets) or `tracks`
   (distinct track UUIDs from both nets, such as the `items` list of a `parallel_run` finding).
-  Pass `layer` when the same two nets violate limits on more than one copper layer, and
-  optional `move_net` to choose which net to move.
+  Pass `layer` (or `tracks`) when the same two nets violate limits on more than one copper layer
+  or layer pair, and optional `move_net` to choose which net to move.
 - **Target gap band:** each saved `ParallelRun` rule carries one `gap_nm` where the rule stops
-  applying (copper edges at `gap_nm` or farther pass). When several same-layer limits apply to
-  the pair, the proposal picks the smallest applicable gap band at which every violated limit
-  passes.
-- **Minimal stretch:** only the excess parallel length (with 45° transitions) is shifted
-  outward to the target gap. The proposal checks copper clearance, board edge clearance,
-  footprint rule areas, contact preservation and third-net parallel-run limits, and
-  self-verifies the resulting geometry against the parallel-run check before returning.
+  applying (copper edges at `gap_nm` or farther pass). When several limits for the violated
+  layer mode apply to the pair, the proposal picks the smallest applicable gap band at which
+  every violated limit passes.
+- **Minimal stretch:** where track length permits, the proposal reserves room for both 45°
+  transitions in addition to the excess length so the full excess sits at the target gap, and
+  reports the actual straight at-gap length (`moved_length_nm`). It checks copper clearance,
+  board edge clearance, footprint rule areas, contact preservation and parallel-run
+  regressions on the mover's physical layer, and self-verifies the resulting geometry against
+  the parallel-run check before returning.
 - **Dry run first:** `dry_run` defaults to `true`, returning the proposed path, before/after
   parallel lengths and target gap without changing the board, revision or history. Passing
-  `dry_run: false` commits the replacement as one undo step.
-- **Refusals:** the command refuses with the board unchanged when no same-layer violation
-  exists, the tracks are locked, neighbouring layers or arc tracks are involved, the two nets
-  belong to one differential pair, or no clear side has room (naming the blocking object).
+  `dry_run: false` commits one undoable replacement and clears the targeted pair's violation
+  (unrelated findings may remain).
+- **Refusals:** the command requires a qualifying violation and a movable straight run with
+  room, and leaves the board unchanged on refusal (including differential pairs, arc stretches,
+  all movable tracks locked, or no clear side with room; if one side is locked or blocked, it
+  can try the other net unless `move_net` pins the choice).
 
 Like the check itself, this is a geometric spacing helper and estimates no coupling or crosstalk.
 
