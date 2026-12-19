@@ -260,10 +260,8 @@ fn accepts_net_marker_directly_on_pin_without_wire() -> Result<(), Box<dyn std::
     assert!(connectivity.unconnected.is_empty());
     let mut by_name = BTreeMap::new();
     for (index, net) in connectivity.nets.iter().enumerate() {
-        let mut pins: Vec<_> = net
-            .iter()
-            .map(|pin| (project.reference(project.symbol(&symbol_id(pin.symbol)).unwrap()).to_owned(), pin.number().to_owned()))
-            .collect();
+        let mut pins: Vec<_> =
+            net.iter().map(|pin| (project.reference(project.symbol(&symbol_id(pin.symbol)).unwrap()).to_owned(), pin.number().to_owned())).collect();
         pins.sort_unstable();
         by_name.insert(connectivity.net_names(index)[0].to_owned(), pins);
     }
