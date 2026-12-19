@@ -46,7 +46,7 @@ struct LimitDraft {
 /// The facts for `footprint`'s part, read again only when the revision, board or part changed.
 /// One entry per view is kept, so earlier revisions do not pile up.
 fn facts(ui: &Ui, scope: &str, project: &Project, board: BoardView<'_>, footprint: &FootprintView<'_>, revision: u64) -> Facts {
-    let id = egui::Id::new(("decoupling_facts", scope));
+    let id = egui::Id::unique(("decoupling_facts", scope));
     let key = (revision, board.target, footprint.component.clone());
     if let Some(facts) = ui.data(|data| data.get_temp::<Facts>(id)).filter(|facts| facts.key == key) {
         return facts;
@@ -172,7 +172,7 @@ fn capacitor_fields(
         edit = Some(json!({"ties":[{"capacitor":capacitor.id,"part":part,"pins":[pin],"max_distance_nm":capacitor.limit_nm}]}));
     }
 
-    let draft_id = egui::Id::new(("decoupling_limit", scope));
+    let draft_id = egui::Id::unique(("decoupling_limit", scope));
     let model = capacitor.limit_nm.map_or_else(String::new, |limit| units::edit_label(limit, unit));
     let key = (revision, capacitor.id.clone());
     let mut draft = ui.data(|data| data.get_temp::<LimitDraft>(draft_id)).filter(|draft| draft.key == key).unwrap_or_else(|| LimitDraft {
