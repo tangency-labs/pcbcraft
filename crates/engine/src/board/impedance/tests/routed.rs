@@ -49,10 +49,7 @@ fn four_layer_fixture() -> FourLayerFixture {
         )
         .unwrap();
     session
-        .apply(
-            INITIALIZE_BOARD_SETUP,
-            &json!({"copper_layers": 4, "resolve_existing_footprints": true, "expected_revision": session.revision()}),
-        )
+        .apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers": 4, "resolve_existing_footprints": true, "expected_revision": session.revision()}))
         .unwrap();
 
     let mat = material_with_reports("FR4-42", vec![dielectric_report(Some(4_200_000), Some(18_000), Some(1_000_000_000))]);
@@ -83,36 +80,17 @@ fn four_layer_fixture() -> FourLayerFixture {
 
     // Second persistent net (distinct from net_a).
     let project = session.project().unwrap();
-    let other_record = project
-        .net_registry
-        .records
-        .iter()
-        .find(|record| json!(record.id) != net_a["net"])
-        .expect("second persistent net");
+    let other_record = project.net_registry.records.iter().find(|record| json!(record.id) != net_a["net"]).expect("second persistent net");
     let net_b = json!({"kind": "persistent", "project": project.id, "scope": project.net_scope(), "net": other_record.id});
 
-    FourLayerFixture {
-        session,
-        board,
-        l1: layers[0],
-        l2: layers[1],
-        l3: layers[2],
-        l4: layers[3],
-        net_a,
-        net_b,
-        pad_a0,
-        pad_a2,
-    }
+    FourLayerFixture { session, board, l1: layers[0], l2: layers[1], l3: layers[2], l4: layers[3], net_a, net_b, pad_a0, pad_a2 }
 }
 
 /// Add a single polyline of tracks on one layer and return the IDs of newly added tracks.
 fn add_tracks(session: &mut Session, board: Uuid, layer: Uuid, width_nm: i64, points: &[Point]) -> Vec<Uuid> {
     let before = view(session).tracks().len();
     session
-        .apply(
-            ADD_TRACKS,
-            &json!({"board": board, "layer": layer, "points": points, "width_nm": width_nm, "expected_revision": session.revision()}),
-        )
+        .apply(ADD_TRACKS, &json!({"board": board, "layer": layer, "points": points, "width_nm": width_nm, "expected_revision": session.revision()}))
         .unwrap();
     view(session).tracks()[before..].iter().map(|track| track.id).collect()
 }
@@ -533,12 +511,7 @@ fn explicit_reference_profile_and_asymmetric_stripline() {
         ],
     });
     let setup: BoardSetup = serde_json::from_value(setup_json).unwrap();
-    f.session
-        .apply(
-            SET_BOARD_SETUP,
-            &json!({"setup": setup, "reference_intent": intent, "expected_revision": f.session.revision()}),
-        )
-        .unwrap();
+    f.session.apply(SET_BOARD_SETUP, &json!({"setup": setup, "reference_intent": intent, "expected_revision": f.session.revision()})).unwrap();
 
     let via = Point { x_nm: f.pad_a0.x_nm + 5_000_000, y_nm: f.pad_a0.y_nm };
     let inner_end = Point { x_nm: via.x_nm, y_nm: via.y_nm + 6_000_000 };
@@ -605,10 +578,7 @@ fn explicit_reference_profile_and_asymmetric_stripline() {
     // Unknown profile UUID fails with NotFound.
     let missing_prof = f
         .session
-        .execute(
-            SOLVE_ROUTED_NET,
-            &json!({"board": f.board, "target": f.net_a, "profile": Uuid::from_u128(0xdeadbeef_0000_4000_8000_000000000099)}),
-        )
+        .execute(SOLVE_ROUTED_NET, &json!({"board": f.board, "target": f.net_a, "profile": Uuid::from_u128(0xdeadbeef_0000_4000_8000_000000000099)}))
         .unwrap_err();
     assert!(matches!(missing_prof, CommandError::NotFound(_)), "{missing_prof:?}");
 }

@@ -210,8 +210,7 @@ pub(super) fn segments_hit_hatched_zone(view: BoardView<'_>, reference_layer: Uu
         }
         arcs.iter().any(|arc| {
             zone.contains(arc.start)
-                || ArcGeometry::from_track(arc)
-                    .is_ok_and(|geom| edges().any(|(a, b)| 2. * geom.distance_to_segment(*a, *b) < arc.width_nm as f64))
+                || ArcGeometry::from_track(arc).is_ok_and(|geom| edges().any(|(a, b)| 2. * geom.distance_to_segment(*a, *b) < arc.width_nm as f64))
         })
     })
 }
@@ -477,18 +476,7 @@ pub(crate) fn estimate_impedance(project: &Project, params: &Value) -> Result<Va
     estimate_outer_report(
         view,
         setup,
-        OuterEstimateOptions {
-            board,
-            layer,
-            width_nm,
-            track,
-            width_source,
-            hatched_override: None,
-            overrides,
-            requested_cover,
-            target,
-            error_bound,
-        },
+        OuterEstimateOptions { board, layer, width_nm, track, width_source, hatched_override: None, overrides, requested_cover, target, error_bound },
     )
 }
 

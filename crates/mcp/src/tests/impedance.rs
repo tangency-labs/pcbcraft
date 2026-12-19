@@ -4,9 +4,7 @@ use pcbcraft_engine::{
     ADD_TRACKS, ADD_VIA, CONNECT_PINS, INITIALIZE_BOARD_SETUP, PLACE_SYMBOL, SET_BOARD_SETUP, Session, SessionScope,
     board::{
         impedance::{CALCULATE_IMPEDANCE, SOLVE_ROUTED_NET, UNREGISTERED_METHOD, UNVERIFIED_LABEL},
-        materials::{
-            Construction, DielectricReport, DielectricValueKind, Material, MeasurementAxis, ReportBasis, Source as MaterialSource,
-        },
+        materials::{Construction, DielectricReport, DielectricValueKind, Material, MeasurementAxis, ReportBasis, Source as MaterialSource},
         setup::{BoardSetup, CopperRole, Stratum, ThicknessBasis},
     },
 };
@@ -140,9 +138,7 @@ fn routed_net_solve_matches_direct_headless_and_live() {
     let mut editor = Session::default();
     editor.apply("project.new", &json!({"name":"Routed impedance","create_board":true})).unwrap();
     for x in 0..2 {
-        editor
-            .apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":x*25_400_000,"y_nm":0,"expected_revision":editor.revision()}))
-            .unwrap();
+        editor.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":x*25_400_000,"y_nm":0,"expected_revision":editor.revision()})).unwrap();
     }
     let pins: Vec<Value> = editor.project().unwrap().symbols().iter().map(|s| json!({"symbol":s.id(),"terminal":"1"})).collect();
     editor.apply(CONNECT_PINS, &json!({"from":pins[0],"to":pins[1],"expected_revision":editor.revision()})).unwrap();

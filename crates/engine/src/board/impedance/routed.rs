@@ -133,12 +133,7 @@ fn setup_layer_name(setup: &BoardSetup, layer: Uuid) -> String {
 
 /// Resolve the two bracketing reference layers for an inner copper stratum, either from an
 /// explicit board-local reference profile or from the stackup's adjacent copper strata.
-fn resolve_inner_references(
-    setup: &BoardSetup,
-    signal_idx: usize,
-    layer: Uuid,
-    profile: Option<&ReferenceProfile>,
-) -> Result<(Uuid, Uuid), String> {
+fn resolve_inner_references(setup: &BoardSetup, signal_idx: usize, layer: Uuid, profile: Option<&ReferenceProfile>) -> Result<(Uuid, Uuid), String> {
     if let Some(profile) = profile {
         let Some(mapping) = profile.signal(layer) else {
             return Err("the selected reference profile does not define references for this inner signal layer; no registered model".to_owned());
@@ -167,10 +162,7 @@ fn resolve_inner_references(
         signal_neighbors.push(format!("below layer '{}' has role signal", setup_layer_name(setup, *back_ref)));
     }
     if !signal_neighbors.is_empty() {
-        return Err(format!(
-            "inner copper layer lacks bracketing reference planes ({}); no registered model",
-            signal_neighbors.join("; ")
-        ));
+        return Err(format!("inner copper layer lacks bracketing reference planes ({}); no registered model", signal_neighbors.join("; ")));
     }
     Ok((*front_ref, *back_ref))
 }
@@ -188,16 +180,15 @@ fn validate_outer_profile(setup: &BoardSetup, side: Side, layer: Uuid, profile: 
     };
     let Some(chosen) = chosen else {
         return Err(
-            "the selected reference profile does not define the adjacent reference layer for this outer signal layer; no registered model"
-                .to_owned(),
+            "the selected reference profile does not define the adjacent reference layer for this outer signal layer; no registered model".to_owned()
         );
     };
     match expected_ref {
         Some(Stratum::Copper { layer: adj, .. }) if *adj == chosen.layer => Ok(()),
-        _ => Err(
-            "the selected reference profile's reference layer is not immediately adjacent to this outer signal layer; no registered model"
-                .to_owned(),
-        ),
+        _ => {
+            Err("the selected reference profile's reference layer is not immediately adjacent to this outer signal layer; no registered model"
+                .to_owned())
+        }
     }
 }
 
@@ -241,12 +232,7 @@ fn solve_group(
     let strata = &setup.stackup().strata;
     let Some(signal_idx) = copper_stratum_index(setup, group.layer) else {
         let reasons = vec!["layer is not a copper stratum in the board stackup; no registered model".to_owned()];
-        return Ok(GroupOutcome {
-            topology: None,
-            status: "unsupported",
-            result: fallback_group_result(board, "unsupported", &reasons),
-            reasons,
-        });
+        return Ok(GroupOutcome { topology: None, status: "unsupported", result: fallback_group_result(board, "unsupported", &reasons), reasons });
     };
 
     // Outer copper layers -> Hammerstad-Jensen microstrip via the shared estimate_outer_report helper.
@@ -303,18 +289,11 @@ fn solve_group(
     if segments_hit_hatched_zone(view, front_ref, &group.tracks, &group.arcs) || segments_hit_hatched_zone(view, back_ref, &group.tracks, &group.arcs)
     {
         let reasons = vec!["an adjacent reference layer has a hatched zone; stripline requires unbroken reference planes".to_owned()];
-        return Ok(GroupOutcome {
-            topology: None,
-            status: "unsupported",
-            result: fallback_group_result(board, "unsupported", &reasons),
-            reasons,
-        });
+        return Ok(GroupOutcome { topology: None, status: "unsupported", result: fallback_group_result(board, "unsupported", &reasons), reasons });
     }
 
-    let front_adjacent = signal_idx
-        .checked_sub(2)
-        .and_then(|idx| strata.get(idx))
-        .is_some_and(|s| matches!(s, Stratum::Copper { layer, .. } if *layer == front_ref));
+    let front_adjacent =
+        signal_idx.checked_sub(2).and_then(|idx| strata.get(idx)).is_some_and(|s| matches!(s, Stratum::Copper { layer, .. } if *layer == front_ref));
     let back_adjacent = strata.get(signal_idx + 2).is_some_and(|s| matches!(s, Stratum::Copper { layer, .. } if *layer == back_ref));
     let topology = if front_adjacent && back_adjacent {
         let front_h = strata.get(signal_idx - 1).and_then(Stratum::thickness_nm);
@@ -349,8 +328,8 @@ fn solve_group(
         CalculationStatus::Unsupported | CalculationStatus::Qualified | CalculationStatus::External => "unsupported",
     };
     let reasons = evaluated.reasons.clone();
-    let result = serde_json::to_value(&evaluated)
-        .map_err(|error| CommandError::Unavailable(format!("failed to encode impedance result: {error}")))?;
+    let result =
+        serde_json::to_value(&evaluated).map_err(|error| CommandError::Unavailable(format!("failed to encode impedance result: {error}")))?;
     Ok(GroupOutcome { topology: Some(topology), status, reasons, result })
 }
 
@@ -440,8 +419,7 @@ pub(crate) fn solve_routed_net(project: &Project, params: &Value) -> Result<Valu
     let selector = match params.get("selector") {
         Some(value) => {
             check_selector_shape(value).map_err(|message| invalid(&format!("selector {message}")))?;
-            serde_json::from_value::<DielectricSelector>(value.clone())
-                .map_err(|error| invalid(&format!("invalid selector: {error}")))?
+            serde_json::from_value::<DielectricSelector>(value.clone()).map_err(|error| invalid(&format!("invalid selector: {error}")))?
         }
         None => DielectricSelector::default(),
     };
@@ -472,9 +450,7 @@ pub(crate) fn solve_routed_net(project: &Project, params: &Value) -> Result<Valu
     let order = view.setup().map(copper_order).unwrap_or_default();
     let layer_rank = |layer: Uuid| order.iter().position(|id| *id == layer).unwrap_or(usize::MAX);
     let layer_name_for = |layer: Uuid| {
-        view.setup()
-            .and_then(|setup| setup.layers().iter().find(|record| record.id == layer).map(|record| record.name.clone()))
-            .unwrap_or_default()
+        view.setup().and_then(|setup| setup.layers().iter().find(|record| record.id == layer).map(|record| record.name.clone())).unwrap_or_default()
     };
 
     let mut grouped: BTreeMap<(usize, Uuid, i64), SegmentGroup<'_>> = BTreeMap::new();
@@ -555,8 +531,7 @@ pub(crate) fn solve_routed_net(project: &Project, params: &Value) -> Result<Valu
                 not_solved.push(format!("{label} (width {} nm): unsupported — {reason_text}", group.width_nm));
             }
         }
-        let coupling =
-            nearest_other_net_gap(&geometry, membership, group.layer, &group.item_indices, search_nm, &mut remaining_coupling_budget);
+        let coupling = nearest_other_net_gap(&geometry, membership, group.layer, &group.item_indices, search_nm, &mut remaining_coupling_budget);
         let track_ids: Vec<Uuid> = group.tracks.iter().map(|track| track.id).collect();
         let arc_ids: Vec<Uuid> = group.arcs.iter().map(|arc| arc.id).collect();
         group_rows.push(json!({
