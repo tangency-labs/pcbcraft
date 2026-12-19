@@ -164,20 +164,22 @@ elbow to the target. Pass the recorded pointer samples between `from` and `to` a
 
 The samples become a guide in whole nanometres:
 
-1. Repeated, collinear and folded-back samples merge, and Douglas–Peucker reduction
-   drops samples within a quarter of the track width of their chord, so pointer
-   jitter is not copied as zigzags.
+1. Repeated and forward-collinear samples merge (preserving reversals so excursions
+   are not erased), and Douglas–Peucker reduction drops samples within a quarter of
+   the track width of their chord, so pointer jitter is not copied as zigzags.
 2. Each remaining chord becomes a 45° elbow. A chord whose elbow corner lies more
-   than half a track width from it is halved until it does not. Each elbow takes the
-   sense that continues the previous leg when one does, so fewer corners remain.
-3. Every corner of 90° or more is mitred with a 45° (or axis) leg cut at most an
-   eighth of the track width back along each side, and never more than a third of
-   either leg. A 135° corner takes two passes.
+   than half a track width from it is halved until it does not. Each elbow picks the
+   sense that avoids a 180° fold and minimizes the turn against adjacent legs.
+3. Tiny interior legs at sharp corners are absorbed within tolerance, and every
+   corner of 90° or more is mitred with a 45° (or axis) leg cut at most an eighth of
+   the track width back along each side, and never more than a third of either leg.
+   A 135° corner takes two passes.
 
 The guide keeps the trace's first and last points, every leg is horizontal,
 vertical or exactly diagonal, no corner turns by more than 45°, and the guide stays
 within 0.95 track widths of the trace both ways. A guide that would need more than
-256 vertices gives `incomplete` without probing; decimate the samples or split the
+256 vertices, or whose folds or corners cannot be represented within those
+invariants, gives `incomplete` without probing; decimate the samples or split the
 stroke.
 
 The planner then follows the guide with the same exact probes as walkaround. A leg

@@ -2,12 +2,14 @@
 //!
 //! [`trace_guide`] turns pointer samples into a guide polyline in whole nanometres. Douglas–Peucker
 //! reduction drops samples within a quarter of the track width of their chord, each chord becomes
-//! a 45° elbow (halved until its corner lies within half a track width of the chord), and corners
-//! of 90° or more are mitred by at most an eighth of the track width. The guide therefore stays
-//! within 0.95 track widths of the trace both ways, every leg is horizontal, vertical or exactly
-//! diagonal, and no corner turns by more than 45°. The arithmetic is exact integer work except
-//! for ranking candidate samples, which uses only correctly rounded IEEE operations, so the same
-//! samples give the same guide on every platform.
+//! a 45° elbow (halved until its corner lies within half a track width of the chord), tiny
+//! interior legs at sharp corners are absorbed within tolerance, and corners of 90° or more are
+//! mitred by at most an eighth of the track width. The guide therefore stays within 0.95 track
+//! widths of the trace both ways, every leg is horizontal, vertical or exactly diagonal, and no
+//! corner turns by more than 45°. Any stroke whose folds or corners cannot satisfy all of those
+//! invariants returns `None`. The arithmetic is exact integer work except for ranking candidate
+//! samples, which uses only correctly rounded IEEE operations, so the same samples give the same
+//! guide on every platform.
 //!
 //! [`trace`] then follows the guide over a captured board with the walkaround solver's exact
 //! probes: legal legs are kept as traced, and where the trace crosses other copper or the board
@@ -27,15 +29,22 @@ use crate::{
 
 /// Mitre passes over the guide. A 135° corner needs two; the third finishes rounding residue.
 const MITRE_PASSES: usize = 3;
+/// Minimum lattice length of a leg adjacent to a sharp corner so `mitre` can cut it down to 45°
+/// corners in at most two passes without integer division rounding a cut to zero.
+const MIN_MITRE_LEG: i64 = 16;
+/// Maximum tiny-leg absorption passes before mitring. Three passes keep the cumulative absorption
+/// shift within `3 / 200` of the track width (leaving the total deviation below 0.95 widths).
+const ABSORB_PASSES: usize = 3;
 /// Raw elbow vertices tolerated before a trace is reported as needing too many vertices. Collinear
 /// legs merge afterwards, so this bound is generous; it only stops a runaway subdivision early.
 const OCTILINEAR_CAP: usize = MAX_PATH_POINTS * 8;
 
-/// Convert pointer samples into a 45° guide for a track of `width_nm`. Consecutive duplicate,
-/// collinear and folded-back samples are merged first. The first and last samples are kept
-/// exactly. `None` means a sample lies outside the bounded board coordinates, or the guide
-/// would need more than 256 vertices: decimate the trace, or split the gesture into shorter
-/// strokes.
+/// Convert pointer samples into a 45° guide for a track of `width_nm`. Consecutive duplicate and
+/// forward-collinear samples are merged first while preserving reversals so excursions are never
+/// erased. The first and last samples are kept exactly. `None` means a sample lies outside the
+/// bounded board coordinates, a fold or sharp corner cannot be represented in mitred 45° legs
+/// within one track width, or the guide would need more than 256 vertices: decimate the trace,
+/// or split the gesture into shorter strokes.
 pub fn trace_guide(samples: &[Point], width_nm: i64) -> Option<Vec<Point>> {
     if samples.iter().any(|point| !crate::wire::valid_point(point)) {
         return None;
@@ -45,10 +54,14 @@ pub fn trace_guide(samples: &[Point], width_nm: i64) -> Option<Vec<Point>> {
         return Some(points);
     }
     let width_nm = width_nm.max(0);
-    let chords = reduce(&points, width_nm / 4);
+    let chords = straighten(&reduce(&points, width_nm / 4));
+    if chords.len() < 2 {
+        return valid_guide(samples, &chords, width_nm).then_some(chords);
+    }
     let legs = straighten(&octilinear(&chords, width_nm / 2)?);
+    let legs = absorb_short_legs(legs, width_nm / 200);
     let guide = mitre(legs, width_nm / 8);
-    (guide.len() <= MAX_PATH_POINTS).then_some(guide)
+    valid_guide(samples, &guide, width_nm).then_some(guide)
 }
 
 /// Plan a trace-mode route over a captured board: from `request.head` along `samples` to
@@ -110,24 +123,54 @@ impl Session {
     }
 }
 
-/// The signed area of the turn `a`, `b`, `c`, exactly.
-fn cross(a: Point, b: Point, c: Point) -> i128 {
-    i128::from(b.x_nm - a.x_nm) * i128::from(c.y_nm - b.y_nm) - i128::from(b.y_nm - a.y_nm) * i128::from(c.x_nm - b.x_nm)
+/// Whether `a -> b -> c` continues strictly forward along the same line (`b` lies strictly
+/// between `a` and `c`), so dropping `b` leaves the polyline's point set unchanged.
+fn collinear_forward(a: Point, b: Point, c: Point) -> bool {
+    let (ux, uy) = (i128::from(b.x_nm - a.x_nm), i128::from(b.y_nm - a.y_nm));
+    let (vx, vy) = (i128::from(c.x_nm - b.x_nm), i128::from(c.y_nm - b.y_nm));
+    ux * vy == uy * vx && ux * vx + uy * vy > 0
 }
 
-/// Drop repeated points and every vertex between collinear legs, including a fold straight
-/// back along the previous leg. The first and last points never move.
+/// Append `point` to `out`, dropping consecutive duplicates and forward-collinear middle points
+/// while preserving reversals.
+fn push_straight(out: &mut Vec<Point>, point: Point) {
+    if out.last() == Some(&point) {
+        return;
+    }
+    while out.len() >= 2 && collinear_forward(out[out.len() - 2], out[out.len() - 1], point) {
+        out.pop();
+    }
+    out.push(point);
+}
+
+/// Drop repeated points and every vertex lying strictly between forward-collinear neighbours,
+/// preserving reversals so excursions are never silently erased. The first and last points never
+/// move.
 fn straighten(points: &[Point]) -> Vec<Point> {
     let mut out: Vec<Point> = Vec::with_capacity(points.len());
     for &point in points {
-        while out.len() >= 2 && cross(out[out.len() - 2], out[out.len() - 1], point) == 0 {
-            out.pop();
-        }
-        if out.last() != Some(&point) {
-            out.push(point);
-        }
+        push_straight(&mut out, point);
     }
     out
+}
+
+/// The turn between two unit lattice headings in 45° steps, from 0 (straight on) to 4 (back).
+fn turn_steps(inward: Point, outward: Point) -> i64 {
+    let dot = inward.x_nm * outward.x_nm + inward.y_nm * outward.y_nm;
+    let side = inward.x_nm * outward.y_nm - inward.y_nm * outward.x_nm;
+    match (dot.signum(), side) {
+        (1, 0) => 0,
+        (1, _) => 1,
+        (0, _) => 2,
+        (_, 0) => 4,
+        _ => 3,
+    }
+}
+
+/// Exact squared distance between two points.
+fn point_distance_squared(a: Point, b: Point) -> i128 {
+    let (dx, dy) = (i128::from(b.x_nm - a.x_nm), i128::from(b.y_nm - a.y_nm));
+    dx * dx + dy * dy
 }
 
 /// The squared distance from `p` to the segment `a`–`b` as an exact fraction.
@@ -190,13 +233,18 @@ fn elbow_strays(a: Point, b: Point, limit: i128) -> bool {
 }
 
 /// Replace each chord with 45° elbows whose corners lie within `tolerance_nm` of it, halving a
-/// chord until they do. Each elbow takes the sense whose first leg continues the previous leg
-/// when one does, so consecutive chords merge into fewer corners. `None` past [`OCTILINEAR_CAP`].
+/// chord until they do. Each elbow chooses the sense that avoids a 180° reversal and minimizes
+/// the turn against the previous leg (and a fixed-posture following chord), so consecutive
+/// chords merge cleanly without folding back on themselves. `None` past [`OCTILINEAR_CAP`].
 fn octilinear(chords: &[Point], tolerance_nm: i64) -> Option<Vec<Point>> {
     let limit = i128::from(tolerance_nm) * i128::from(tolerance_nm);
     let mut out = vec![chords[0]];
-    for chord in chords.windows(2) {
-        let mut pending = vec![(chord[0], chord[1])];
+    for index in 0..chords.len() - 1 {
+        let next_fixed = chords
+            .get(index + 2)
+            .filter(|&&next| Posture::Diagonal.allows(chords[index + 1], next))
+            .map(|&next| lattice(chords[index + 1], next).1);
+        let mut pending = vec![(chords[index], chords[index + 1])];
         while let Some((a, b)) = pending.pop() {
             if out.len() > OCTILINEAR_CAP {
                 return None;
@@ -208,15 +256,188 @@ fn octilinear(chords: &[Point], tolerance_nm: i64) -> Option<Vec<Point>> {
                 pending.push((a, middle));
                 continue;
             }
-            let heading = (out.len() >= 2).then(|| lattice(out[out.len() - 2], out[out.len() - 1]).1);
-            let continues = |legs: &[Point]| legs.len() >= 2 && heading == Some(lattice(legs[0], legs[1]).1);
             let plain = elbow(a, b, Posture::Diagonal, false);
-            let other = elbow(a, b, Posture::Diagonal, true);
-            let legs = if !continues(&plain) && continues(&other) { other } else { plain };
+            let legs = if plain.len() < 3 {
+                plain
+            } else {
+                let other = elbow(a, b, Posture::Diagonal, true);
+                let prev = (out.len() >= 2).then(|| lattice(out[out.len() - 2], out[out.len() - 1]).1);
+                let next = pending.is_empty().then_some(next_fixed).flatten();
+                let score = |candidate: &[Point]| {
+                    let in_turn = prev.map_or(0, |heading| turn_steps(heading, lattice(candidate[0], candidate[1]).1));
+                    let out_turn = next.map_or(0, |heading| turn_steps(lattice(candidate[1], candidate[2]).1, heading));
+                    (in_turn == 4 || out_turn == 4, in_turn, out_turn)
+                };
+                if score(&other) < score(&plain) { other } else { plain }
+            };
             out.extend(legs.into_iter().skip(1));
         }
     }
     Some(out)
+}
+
+/// Absorb or reroute one interior leg `b -> c` shorter than [`MIN_MITRE_LEG`] when either of its
+/// corners is sharp, keeping every replacement vertex within `sqrt(limit_sq)` of `b` and `c` so
+/// the local Hausdorff shift never exceeds `sqrt(limit_sq)`.
+fn absorb_leg(a: Point, b: Point, c: Point, d: Point, limit_sq: i128) -> Option<Vec<Point>> {
+    let ((len1, h1), (len2, h2), (len3, h3)) = (lattice(a, b), lattice(b, c), lattice(c, d));
+    if len1 == 0 || len2 == 0 || len3 == 0 || len2 >= MIN_MITRE_LEG {
+        return None;
+    }
+    if turn_steps(h1, h2) < 2 && turn_steps(h2, h3) < 2 {
+        return None;
+    }
+    let (h1x, h1y) = (i128::from(h1.x_nm), i128::from(h1.y_nm));
+    let (h3x, h3y) = (i128::from(h3.x_nm), i128::from(h3.y_nm));
+    let det = h1x * h3y - h1y * h3x;
+    if det != 0 {
+        let (dx, dy) = (i128::from(d.x_nm - a.x_nm), i128::from(d.y_nm - a.y_nm));
+        let (sign, denom) = (det.signum(), det.abs());
+        let num1 = (dx * h3y - dy * h3x) * sign;
+        let num3 = (h1x * dy - h1y * dx) * sign;
+        if num1 % denom == 0 && num3 % denom == 0 {
+            let (t1, t3) = (num1 / denom, num3 / denom);
+            if t1 < 0 || t3 < 0 || (t1 == 0 && t3 == 0) {
+                return None;
+            }
+            let x = Point { x_nm: a.x_nm.checked_add(i64::try_from(t1 * h1x).ok()?)?, y_nm: a.y_nm.checked_add(i64::try_from(t1 * h1y).ok()?)? };
+            if crate::wire::valid_point(&x) && point_distance_squared(x, b) <= limit_sq && point_distance_squared(x, c) <= limit_sq {
+                return Some(vec![x]);
+            }
+            return None;
+        }
+        // Two perpendicular diagonals of opposite lattice parity meet at a half-integer: bridge
+        // them with the exact 1-step axial leg between them (45° at both ends).
+        if denom == 2 {
+            let (t1, t3) = ((num1 - 1) / 2, (num3 - 1) / 2);
+            if t1 < 0 || t3 < 0 {
+                return None;
+            }
+            let x1 = Point { x_nm: a.x_nm.checked_add(i64::try_from(t1 * h1x).ok()?)?, y_nm: a.y_nm.checked_add(i64::try_from(t1 * h1y).ok()?)? };
+            let x2 = Point { x_nm: d.x_nm.checked_sub(i64::try_from(t3 * h3x).ok()?)?, y_nm: d.y_nm.checked_sub(i64::try_from(t3 * h3y).ok()?)? };
+            if x1 != x2
+                && (x1 != b || x2 != c)
+                && crate::wire::valid_point(&x1)
+                && crate::wire::valid_point(&x2)
+                && Posture::Diagonal.allows(x1, x2)
+                && point_distance_squared(x1, b) <= limit_sq
+                && point_distance_squared(x2, c) <= limit_sq
+            {
+                return Some(vec![x1, x2]);
+            }
+        }
+        return None;
+    }
+    // Same-direction flanking legs with a tiny perpendicular or backward jog: replace with a 45° jog.
+    if h1 != h3 {
+        return None;
+    }
+    let (dx, dy) = (i128::from(c.x_nm - b.x_nm), i128::from(c.y_nm - b.y_nm));
+    let side = h1x * dy - h1y * dx;
+    if side == 0 {
+        return None;
+    }
+    let k = side.abs();
+    let dot = h1x * dx + h1y * dy;
+    let divisor = h1x * h1x + h1y * h1y;
+    if (k - dot) % divisor != 0 {
+        return None;
+    }
+    let need = (k - dot) / divisor;
+    if need <= 0 {
+        return None;
+    }
+    let (len1, len3) = (i128::from(len1), i128::from(len3));
+    let mut s = (need / 2).min(len1);
+    let t = (need - s).min(len3);
+    if s + t < need {
+        s = (need - t).min(len1);
+    }
+    if s + t != need {
+        return None;
+    }
+    let b2 = Point { x_nm: b.x_nm.checked_sub(i64::try_from(s * h1x).ok()?)?, y_nm: b.y_nm.checked_sub(i64::try_from(s * h1y).ok()?)? };
+    let c2 = Point { x_nm: c.x_nm.checked_add(i64::try_from(t * h1x).ok()?)?, y_nm: c.y_nm.checked_add(i64::try_from(t * h1y).ok()?)? };
+    if b2 != c2
+        && (b2 != b || c2 != c)
+        && crate::wire::valid_point(&b2)
+        && crate::wire::valid_point(&c2)
+        && Posture::Diagonal.allows(b2, c2)
+        && point_distance_squared(b2, b) <= limit_sq
+        && point_distance_squared(c2, c) <= limit_sq
+    {
+        return Some(vec![b2, c2]);
+    }
+    None
+}
+
+/// Absorb or reroute tiny interior legs adjacent to sharp corners within `tolerance_nm` so
+/// integer division in [`mitre`] never silently leaves a sharp corner behind.
+fn absorb_short_legs(mut points: Vec<Point>, tolerance_nm: i64) -> Vec<Point> {
+    let limit_sq = i128::from(tolerance_nm) * i128::from(tolerance_nm);
+    for _ in 0..ABSORB_PASSES {
+        if points.len() < 4 {
+            break;
+        }
+        let mut out = Vec::with_capacity(points.len());
+        let mut index = 0;
+        let mut changed = false;
+        while index < points.len() {
+            if out.last() == Some(&points[index]) {
+                index += 1;
+                continue;
+            }
+            if !out.is_empty() && index + 2 < points.len() {
+                let (a, b, c, d) = (out[out.len() - 1], points[index], points[index + 1], points[index + 2]);
+                if let Some(replacement) = absorb_leg(a, b, c, d, limit_sq) {
+                    for point in replacement {
+                        push_straight(&mut out, point);
+                    }
+                    index += 2;
+                    changed = true;
+                    continue;
+                }
+            }
+            push_straight(&mut out, points[index]);
+            index += 1;
+        }
+        points = out;
+        if !changed {
+            break;
+        }
+    }
+    points
+}
+
+/// Whether `point` lies within `sqrt(limit_sq)` of at least one segment (or sole vertex) of `line`.
+fn within_polyline(point: Point, line: &[Point], limit_sq: i128) -> bool {
+    if line.len() == 1 {
+        return point_distance_squared(point, line[0]) <= limit_sq;
+    }
+    line.windows(2).any(|leg| {
+        let (numerator, denominator) = distance_squared(point, leg[0], leg[1]);
+        numerator <= limit_sq.saturating_mul(denominator)
+    })
+}
+
+/// Verify every invariant promised by [`trace_guide`]: vertex bound, exact endpoints, valid
+/// coordinates, posture legs, strictly 45° corners (no sharp turns or reversals), and every
+/// sample and guide vertex within `width_nm` of the other polyline.
+fn valid_guide(samples: &[Point], guide: &[Point], width_nm: i64) -> bool {
+    if guide.len() > MAX_PATH_POINTS || guide.first() != samples.first() || guide.last() != samples.last() {
+        return false;
+    }
+    if guide.iter().any(|point| !crate::wire::valid_point(point)) {
+        return false;
+    }
+    if !guide.windows(2).all(|leg| Posture::Diagonal.allows(leg[0], leg[1])) {
+        return false;
+    }
+    if !guide.windows(3).all(|corner| turn_steps(lattice(corner[0], corner[1]).1, lattice(corner[1], corner[2]).1) == 1) {
+        return false;
+    }
+    let limit_sq = i128::from(width_nm) * i128::from(width_nm);
+    samples.iter().all(|&point| within_polyline(point, guide, limit_sq)) && guide.iter().all(|&point| within_polyline(point, samples, limit_sq))
 }
 
 /// Whether a corner between unit lattice headings turns by 90° or more without folding back.
@@ -270,16 +491,7 @@ pub(super) mod tests {
 
     /// The turn between two consecutive legs in 45° steps, from 0 (straight on) to 4 (back).
     fn turn(a: Point, b: Point, c: Point) -> i64 {
-        let (inward, outward) = (lattice(a, b).1, lattice(b, c).1);
-        let dot = inward.x_nm * outward.x_nm + inward.y_nm * outward.y_nm;
-        let side = inward.x_nm * outward.y_nm - inward.y_nm * outward.x_nm;
-        match (dot.signum(), side) {
-            (1, 0) => 0,
-            (1, _) => 1,
-            (0, _) => 2,
-            (_, 0) => 4,
-            _ => 3,
-        }
+        turn_steps(lattice(a, b).1, lattice(b, c).1)
     }
 
     /// Distance from a point to a polyline, in nanometres.
@@ -423,5 +635,57 @@ pub(super) mod tests {
         let guide = trace_guide(&corners, crate::board::track::MAX_WIDTH_NM);
         assert!(guide.is_none_or(|guide| guide.first() == Some(&corners[0]) && guide.last() == Some(&corners[2])));
         assert_eq!(distance_squared(p(m, m), p(-m, -m), p(-m, -m)).1, 1);
+    }
+
+    /// Reversals and long noncollinear excursions are preserved instead of erased by
+    /// straightening; unrepresentable 180° or sub-mitre hairpin folds are refused.
+    #[test]
+    fn reversals_and_excursions_are_preserved_or_refused() {
+        // Noncollinear excursion where the straight-first return elbow would fold straight back.
+        let excursion = [p(0, 0), p(10_000_000, 0), p(1_000_000, 100_000)];
+        let guide = trace_guide(&excursion, WIDTH).expect("faithful alternate elbow should represent excursion");
+        assert_follows(&excursion, &guide, WIDTH);
+
+        // Symmetric case: non-posture first chord followed by a pure posture reversal.
+        let symmetric = [p(0, 0), p(10_000_000, 9_900_000), p(1_000_000, 900_000)];
+        let guide = trace_guide(&symmetric, WIDTH).expect("lookahead elbow should avoid 180° fold");
+        assert_follows(&symmetric, &guide, WIDTH);
+
+        // Diagonal excursion where the alternate elbow avoids a 180° fold along the diagonal.
+        let diagonal = [p(0, 0), p(10_000_000, 10_000_000), p(1_000_000, 1_100_000)];
+        let guide = trace_guide(&diagonal, WIDTH).expect("diagonal excursion should mitre cleanly");
+        assert_follows(&diagonal, &guide, WIDTH);
+
+        // Exact 180° fold and 1 nm hairpin fold cannot be represented in 45° legs within width.
+        assert_eq!(trace_guide(&[p(0, 0), p(10_000_000, 0), p(1_000_000, 0)], WIDTH), None);
+        assert_eq!(trace_guide(&[p(0, 0), p(10_000_000, 0), p(0, 0)], WIDTH), None);
+        assert_eq!(trace_guide(&[p(0, 0), p(10_000_000, 0), p(1_000_000, 1)], WIDTH), None);
+    }
+
+    /// A one-nanometre offset (or any tiny generated leg at a sharp corner) never defeats mitring
+    /// or leaves a sharp corner in the returned guide.
+    #[test]
+    fn tiny_generated_legs_do_not_leave_sharp_corners() {
+        for offset_nm in [1, 2, 3, 5, 8, 9, 15] {
+            let stroke = [p(0, 0), p(5_000_000, offset_nm), p(5_000_000, -5_000_000)];
+            let guide = trace_guide(&stroke, WIDTH).expect("tiny offset should absorb and mitre");
+            assert_follows(&stroke, &guide, WIDTH);
+        }
+
+        // Neither elbow sense for the middle chord avoids a 1-step leg at a 135° corner.
+        let double_constrained = [p(0, 5_000_000), p(0, 0), p(5_000_000, 1), p(5_000_000, -5_000_000)];
+        let guide = trace_guide(&double_constrained, WIDTH).expect("interior 1 nm leg should be absorbed");
+        assert_follows(&double_constrained, &guide, WIDTH);
+
+        // Half-integer diagonal-diagonal parity bridge and same-direction 1 nm Z-jog absorb cleanly.
+        let diag_parity = [p(0, 0), p(5_000_000, 5_000_000), p(5_000_001, 5_000_000), p(1, 10_000_000)];
+        let absorbed = absorb_short_legs(diag_parity.to_vec(), WIDTH / 200);
+        assert!(absorbed.windows(3).all(|corner| turn(corner[0], corner[1], corner[2]) == 1), "{absorbed:?}");
+        let z_jog = [p(0, 0), p(5_000_000, 0), p(5_000_000, 1), p(10_000_000, 1)];
+        let absorbed = absorb_short_legs(z_jog.to_vec(), WIDTH / 200);
+        assert!(absorbed.windows(3).all(|corner| turn(corner[0], corner[1], corner[2]) == 1), "{absorbed:?}");
+
+        // A sharp corner that cannot be mitred at zero width is rejected rather than returned sharp.
+        assert_eq!(trace_guide(&[p(0, 0), p(5_000_000, 0), p(5_000_000, 5_000_000)], 0), None);
     }
 }
