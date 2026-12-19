@@ -121,8 +121,11 @@ with a missing-package blocker; recovery does not override that choice.
 Recovery requires pinned packages and captured net display names and does not
 guess between duplicate matches. A `relinked` change gives
 `previous_part_instance` and the live `component`; its accepted metadata is
-shown under the live component key for comparison. Changed nets that touch
-that link share its choice. Apply retains the existing footprint ID, pose,
+shown under the live component key for comparison. Changes to connectivity,
+net origin or authored names that touch that link share its choice. If only
+the displayed name changes, uncheck the paired net removal and addition (or
+pass their shared ID in `exclude_changes`) to repair the link and leave the
+rename for later. Apply retains the existing footprint ID, pose,
 package, lock and board-local geometry, and adopts the new schematic address.
 An accepted relink also restores a missing package assignment at that address,
 whether placed or unplaced; deferred links keep their prior state.

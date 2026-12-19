@@ -43,9 +43,23 @@ impl Selection {
         }
         let before_nets: BTreeSet<_> = before.nets.iter().flat_map(|net| net.terminals.iter()).collect();
         let after_nets: BTreeSet<_> = after.nets.iter().flat_map(|net| net.terminals.iter()).collect();
+        // Compare in live ID space. A display-only replacement still shares one
+        // choice across both net rows, but either name works with either owner.
+        let added: BTreeMap<_, _> = changes.added_nets.iter().map(|net| (net.terminals.as_slice(), net)).collect();
+        let display_only: BTreeSet<_> = changes
+            .removed_nets
+            .iter()
+            .filter(|old| {
+                added
+                    .get(old.terminals.as_slice())
+                    .is_some_and(|new| old.names == new.names && old.origin == new.origin && old.display_name != new.display_name)
+            })
+            .map(|net| net.terminals.as_slice())
+            .collect();
         let mut terminals = BTreeMap::new();
         for (row, net) in changes.removed_nets.iter().chain(&changes.added_nets).enumerate() {
             let row = row + removed_start;
+            let rename = display_only.contains(net.terminals.as_slice());
             for key in &net.terminals {
                 if let Some(other) = terminals.insert(key, row) {
                     groups.join(row, other);
@@ -65,6 +79,9 @@ impl Selection {
                     // A removed singleton may stay with the new package, or an added
                     // one with the old package, if that pin still has multiple lands.
                     let opposite = if row < added_start { after } else { before };
+                    if relinked.contains(&key.component) && rename {
+                        continue;
+                    }
                     if relinked.contains(&key.component)
                         || has_terminal(before) != has_terminal(after)
                         || (net.terminals.len() == 1 && net.names.is_empty() && !multi_land(opposite))

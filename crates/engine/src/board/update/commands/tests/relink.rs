@@ -112,8 +112,7 @@ fn relink_recovers_every_stripped_id_without_additions_or_removals() {
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
 }
 
-/// A regenerated display name remains a separately reported net difference,
-/// grouped with the recovered links so deferring it keeps accepted names intact.
+/// A regenerated display name can be deferred independently of either link.
 #[test]
 fn relink_preserves_review_of_regenerated_net_display_names() {
     let mut session = super::super::super::tests::fixture();
@@ -132,7 +131,32 @@ fn relink_preserves_review_of_regenerated_net_display_names() {
     assert_ne!(removed[0]["display_name"], added[0]["display_name"]);
     let choices = report["change_choices"].as_array().unwrap();
     assert_eq!(choices.len(), 4);
-    assert!(choices.iter().all(|choice| choice["id"] == choices[0]["id"]));
+    let rename = &choices[2]["id"];
+    assert_eq!(rename, &choices[3]["id"]);
+    assert_ne!(rename, &choices[0]["id"]);
+    assert_ne!(rename, &choices[1]["id"]);
+    assert_ne!(choices[0]["id"], choices[1]["id"]);
+    let physical = session.project().unwrap().board.footprints().to_vec();
+    let snapshot = session.snapshot().unwrap();
+    edit(&mut session, APPLY_UPDATE, json!({"plan_token":report["plan_token"],"exclude_changes":[rename]}));
+    let board = &session.project().unwrap().board;
+    assert_eq!(json!(board.baseline.as_ref().unwrap().nets[0]), removed[0]);
+    for (mut expected, id) in physical.into_iter().zip(new) {
+        expected.component = id;
+        assert_eq!(board.footprints().iter().find(|footprint| footprint.component == id), Some(&expected));
+    }
+    let residual = plan(&mut session);
+    assert_eq!(residual["changes"]["components"], json!([]));
+    assert_eq!(residual["changes"]["removed_nets"], report["changes"]["removed_nets"]);
+    assert_eq!(residual["changes"]["added_nets"], report["changes"]["added_nets"]);
+
+    session.open_snapshot(snapshot);
+    let report = recovery(&mut session);
+    let choices = &report["change_choices"];
+    edit(&mut session, APPLY_UPDATE, json!({"plan_token":report["plan_token"],"exclude_changes":[choices[1]["id"],choices[2]["id"]]}));
+    let baseline = session.project().unwrap().board.baseline.as_ref().unwrap();
+    assert_eq!(baseline.nets[0].terminals.iter().map(|key| key.component).collect::<Vec<_>>(), [old[1], new[0]]);
+    assert_eq!(json!(baseline.nets[0].display_name), removed[0]["display_name"]);
 }
 
 /// Explicit conflicting package intent does not establish correspondence by name.
