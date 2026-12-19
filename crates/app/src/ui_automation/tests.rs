@@ -352,7 +352,7 @@ const DISMISS_OPENERS: &[(&str, Opener)] = &[
     ("local_mcp", |h| h.state_mut().dialog = crate::Dialog::LocalMcp { error: None, copied: false }),
     ("preferences", |h| {
         let app = h.state_mut();
-        app.dialog = crate::Dialog::Preferences(crate::preferences::PreferencesWindow::at_shortcuts(app.preferences.clone()));
+        app.dialog = crate::Dialog::Preferences(crate::preferences::PreferencesWindow::at_shortcuts(app.preferences.clone(), &app.keymap));
     }),
     ("new_library", |h| h.state_mut().dialog = crate::Dialog::NewLibrary(Default::default())),
     ("report_issue", |h| h.state_mut().open_report()),
@@ -1349,7 +1349,7 @@ fn click_handle(h: &mut Harness<'_, PcbApp>, handle: &str) {
 
 /// A DRC finding row is a live target scoped to its view. A named click selects and frames the
 /// reported track as a pointer click does, without editing the project; once an edit makes the
-/// result out of date the row stays listed but its target is disabled.
+/// result out of date the row and its target disappear.
 #[test]
 fn named_drc_finding_selects_and_frames_its_track() {
     use pcbcraft_engine::schematic::Point;
@@ -1411,8 +1411,7 @@ fn named_drc_finding_selects_and_frames_its_track() {
     h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":top,"width_nm":250_000,"points":moved,"expected_revision":revision}));
     h.run();
     let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":format!("board_drc:{view}:")})).unwrap();
-    assert!(handles["handles"].as_array().unwrap().iter().any(|target| target["name"] == handle && target["enabled"] == false), "{handles}");
-    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":handle})).unwrap_err().contains("disabled"));
+    assert!(!handles["handles"].as_array().unwrap().iter().any(|target| target["name"] == handle), "{handles}");
 }
 
 /// Wait for the focused view's DRC card to finish its queued check through ordinary frames.
@@ -1431,7 +1430,7 @@ fn finish_card_check(h: &mut Harness<'_, PcbApp>) {
 /// live targets disabled at the ends; each page lists the same findings as `pcb.check_design`
 /// with that offset, with the engine's total. Row targets use the global finding position, so
 /// `finding:1000` on the second page focuses that finding. Enter on a focused page button pages
-/// like a click. An edit disables every paging and row target and a direct page request is
+/// like a click. An edit removes every paging and row target and a direct page request is
 /// refused, and nothing ever edits the project.
 #[test]
 fn named_drc_pages_list_every_finding_with_global_row_targets() {
@@ -1528,15 +1527,14 @@ fn named_drc_pages_list_every_finding_with_global_row_targets() {
     let ends = [Point { x_nm: 0, y_nm: 60_000_000 }, Point { x_nm: 5_000_000, y_nm: 60_000_000 }];
     h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":top,"width_nm":250_000,"points":ends,"expected_revision":revision}));
     h.run();
-    assert_eq!(enabled(&mut h, &previous), Some(false), "an out-of-date result cannot page");
-    assert_eq!(enabled(&mut h, &next), Some(false));
-    assert_eq!(enabled(&mut h, &format!("{prefix}finding:{MAX_LISTED}")), Some(false));
-    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":previous})).unwrap_err().contains("disabled"));
+    assert_eq!(enabled(&mut h, &previous), None);
+    assert_eq!(enabled(&mut h, &next), None);
+    assert_eq!(enabled(&mut h, &format!("{prefix}finding:{MAX_LISTED}")), None);
     let edited = state(&h);
     h.state_mut().page_drc(Vec::new());
     assert_eq!(h.state().message.as_deref(), Some(crate::board_drc::OUT_OF_DATE));
     assert!(!h.state().views.active.board.drc.pending(), "a refused page queues no check");
-    assert_eq!(listed(&h).0, MAX_LISTED, "the displayed page stays");
+    assert!(h.state().views.active.board.drc.report().is_none());
     assert_eq!(state(&h), edited);
 }
 
@@ -1611,7 +1609,7 @@ fn named_drc_finding_honours_selection_filters_for_editing() {
         let before = h.state().session.inspect();
         click_handle(&mut h, &format!("board_drc:{view}:finding:{index}"));
         assert!(corners().all(|at| shown(&h, at)), "both outlines are framed");
-        let markers = h.state().views.active.board.drc.markers(Some(board));
+        let markers = h.state().views.active.board.drc.markers(Some(board), &h.state().session);
         assert_eq!(markers.iter().filter(|(_, focused)| *focused).count(), 1, "the finding stays highlighted");
         assert!(markers[index].1);
         let selected = h.state().views.active.board.drawing.selection();
@@ -3158,6 +3156,80 @@ fn named_update_pcb_creates_board_and_can_close_review() {
     assert!(matches!(h.state().dialog, crate::Dialog::None));
 }
 
+/// Update PCB exposes selectable row checkboxes and disabled blocked choices by report-scoped handles.
+#[test]
+fn named_update_pcb_selective_choices_toggle_and_respect_blockers() {
+    let mut h = ready();
+    let package = h.state().session.project().unwrap().footprint_catalog().into_iter().find(|p| p.id == "resistor-0402").unwrap();
+    let assign = |h: &mut Harness<'_, PcbApp>, component: String| {
+        let revision = h.state().session.revision();
+        h.state_mut()
+            .session
+            .apply(
+                pcbcraft_engine::ASSIGN_FOOTPRINT,
+                &json!({"component":component,"library":package.library,"definition":package.id,"definition_revision":package.revision,"mapping":{"1":"1","2":"2"},"expected_revision":revision}),
+            )
+            .unwrap();
+    };
+    let r1 = h.state().session.project().unwrap().components().next().unwrap().id();
+    assign(&mut h, r1.clone());
+    let mut r2 = String::new();
+    for (x_nm, assigned) in [(10_000_000_i64, true), (20_000_000_i64, false)] {
+        let revision = h.state().session.revision();
+        h.state_mut().session.apply(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm":x_nm,"y_nm":0,"expected_revision":revision})).unwrap();
+        if assigned {
+            r2 = h.state().session.project().unwrap().components().last().unwrap().id();
+            assign(&mut h, r2.clone());
+        }
+    }
+    let app = h.state_mut();
+    app.views.sync(&app.session);
+    h.run();
+
+    let view = h.state().views.active.id();
+    h.state_mut().begin_board_update(view).unwrap();
+    h.run();
+    click_handle(&mut h, "board_update:primary");
+
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"board_update:report:"})).unwrap();
+    let rows = handles["handles"].as_array().unwrap();
+    let enabled_choices: Vec<String> = rows
+        .iter()
+        .filter(|row| row["name"].as_str().is_some_and(|name| name.ends_with(":choice")) && row["enabled"] == true)
+        .filter_map(|row| row["name"].as_str().map(str::to_owned))
+        .collect();
+    let blocked_choices: Vec<String> = rows
+        .iter()
+        .filter(|row| row["name"].as_str().is_some_and(|name| name.ends_with(":choice")) && row["enabled"] == false)
+        .filter_map(|row| row["name"].as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(enabled_choices.len(), 2, "{handles}");
+    assert_eq!(blocked_choices.len(), 1, "{handles}");
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":blocked_choices[0]})).unwrap_err().contains("disabled"));
+
+    click_handle(&mut h, &enabled_choices[1]);
+    click_handle(&mut h, "board_update:place_new");
+    click_handle(&mut h, "board_update:primary");
+
+    let assignments = h.state().session.project().unwrap().footprint_assignments();
+    let accepted: Vec<_> = assignments
+        .iter()
+        .filter(|a| a["placed"] == false && a["pending_update"] != true && a["pending_removal"] != true)
+        .filter_map(|a| a["component"].as_str())
+        .collect();
+    let pending: Vec<_> = assignments.iter().filter(|a| a["pending_update"] == true).filter_map(|a| a["component"].as_str()).collect();
+    assert_eq!(accepted, [r1.as_str()]);
+    assert_eq!(pending, [r2.as_str()]);
+
+    let applied_handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"board_update:report:"})).unwrap();
+    assert!(
+        applied_handles["handles"].as_array().unwrap().iter().all(|row| !row["name"].as_str().is_some_and(|name| name.ends_with(":choice"))),
+        "{applied_handles}"
+    );
+    click_handle(&mut h, "board_update:close");
+    assert!(matches!(h.state().dialog, crate::Dialog::None));
+}
+
 /// Named copper fields retire with their selection and retain the ordinary lock and edit guards.
 #[test]
 fn named_copper_properties_follow_the_current_selection() {
@@ -3925,7 +3997,7 @@ fn named_fabrication_menu_keeps_saved_recipe_identities_distinct() {
 fn named_theme_cards_choose_a_theme_and_follow_cancel_and_apply() {
     pcbcraft_chrome::theme::install_themes();
     let mut h = ready();
-    h.state_mut().dialog = crate::Dialog::Preferences(crate::preferences::PreferencesWindow::new(h.state().preferences.clone()));
+    h.state_mut().dialog = crate::Dialog::Preferences(crate::preferences::PreferencesWindow::new(h.state().preferences.clone(), &h.state().keymap));
     h.run();
     let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"preferences:theme"})).unwrap();
     let names: Vec<_> = handles["handles"].as_array().unwrap().iter().filter_map(|entry| entry["name"].as_str()).collect();
@@ -3961,7 +4033,7 @@ fn named_theme_cards_choose_a_theme_and_follow_cancel_and_apply() {
     assert_eq!(pcbcraft_chrome::Tokens::get(), plain);
 
     // A dark-based built-in theme, kept with Apply.
-    h.state_mut().dialog = crate::Dialog::Preferences(crate::preferences::PreferencesWindow::new(h.state().preferences.clone()));
+    h.state_mut().dialog = crate::Dialog::Preferences(crate::preferences::PreferencesWindow::new(h.state().preferences.clone(), &h.state().keymap));
     h.run();
     click_handle(&mut h, &dark_card);
     click_handle(&mut h, "preferences:apply");
@@ -4020,7 +4092,7 @@ fn canvas_schemes_repaint_the_board_from_mcp_and_their_cards() {
         }
         panic!("{name} never came into view");
     };
-    h.state_mut().dialog = crate::Dialog::Preferences(crate::preferences::PreferencesWindow::new(h.state().preferences.clone()));
+    h.state_mut().dialog = crate::Dialog::Preferences(crate::preferences::PreferencesWindow::new(h.state().preferences.clone(), &h.state().keymap));
     h.run();
     reveal(&mut h, "preferences:canvas_scheme:dark");
     let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"preferences:canvas_scheme"})).unwrap();
@@ -4046,7 +4118,7 @@ fn canvas_schemes_repaint_the_board_from_mcp_and_their_cards() {
     assert_eq!(h.state().preferences.canvas_scheme_id(), "realistic");
     assert!(shows(&h, &realistic, &dark));
 
-    h.state_mut().dialog = crate::Dialog::Preferences(crate::preferences::PreferencesWindow::new(h.state().preferences.clone()));
+    h.state_mut().dialog = crate::Dialog::Preferences(crate::preferences::PreferencesWindow::new(h.state().preferences.clone(), &h.state().keymap));
     h.run();
     reveal(&mut h, "preferences:canvas_scheme:follow");
     click_handle(&mut h, "preferences:canvas_scheme:follow");

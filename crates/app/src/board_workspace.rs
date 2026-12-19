@@ -951,6 +951,8 @@ impl PcbApp {
         let reports = [
             self.bom_tool(),
             self.variants_tool(),
+            self.statistics_tool(),
+            self.fabrication_check_tool(),
             #[cfg(not(target_arch = "wasm32"))]
             RibbonTool {
                 icon: ToolIcon::SplitView,
@@ -965,8 +967,10 @@ impl PcbApp {
         match workspace::ribbon_group(ui, "Reports", &reports) {
             Some(0) => self.open_bom(),
             Some(1) => self.open_variants(),
+            Some(2) => self.open_statistics(),
+            Some(3) => self.open_fabrication_check(),
             #[cfg(not(target_arch = "wasm32"))]
-            Some(2) => {
+            Some(4) => {
                 self.message = self.compare_board(ui.ctx(), view, None).err();
             }
             _ => {}
@@ -1489,7 +1493,7 @@ impl PcbApp {
         let Some(project) = view.board.target.and_then(|target| project.board_view(target)) else {
             return;
         };
-        let markers = view.board.drc.markers(view.board.target);
+        let markers = view.board.drc.markers(view.board.target, &self.session);
         let overlays = crate::board_canvas::Overlays {
             drc: &markers,
             counterparts: &counterparts,
