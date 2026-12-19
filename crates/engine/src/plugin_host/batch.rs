@@ -154,7 +154,7 @@ fn run_parsed(
         .with_origin(EXECUTE_BATCH, json!({"steps": request.steps.len()}));
 
     if let Err(error) = host.begin_transaction() {
-        record_report(timings.as_deref_mut(), host.report());
+        record_report(timings, host.report());
         return Err(from_begin_error(error));
     }
 
@@ -163,7 +163,7 @@ fn run_parsed(
         && expected != base_revision
     {
         let _ = host.rollback_transaction();
-        record_report(timings.as_deref_mut(), host.report());
+        record_report(timings, host.report());
         let steps = request.steps.iter().enumerate().map(|(index, step)| not_run_entry(index, &step.command)).collect();
         return Err(stale_failure(base_revision, steps));
     }
@@ -178,7 +178,7 @@ fn run_parsed(
         let step_args = prepare_step_args(&step.command, &step.args, host.scratch_revision());
         let step_start = timings.as_ref().map(|_| Instant::now());
         let step_result = host.run_command(&step.command, &step_args);
-        if let (Some(t), Some(started)) = (timings.as_deref_mut(), step_start) {
+        if let (Some(t), Some(started)) = (&mut timings, step_start) {
             t.steps.push(BatchStepTiming { index, command: step.command.clone(), duration: started.elapsed(), ok: step_result.is_ok() });
         }
 
@@ -196,7 +196,7 @@ fn run_parsed(
                     None => map_host_error(&step.command, host_error),
                 };
                 let _ = host.rollback_transaction();
-                record_report(timings.as_deref_mut(), host.report());
+                record_report(timings, host.report());
                 let error_budget = available.saturating_sub(step.encoded_command_bytes.saturating_add(64));
                 let bounded_err = bound_step_error(code, &message, &details, error_budget);
                 step_entries.push(json!({"index": index, "command": step.command, "ok": false, "error": bounded_err}));
@@ -210,13 +210,13 @@ fn run_parsed(
 
     match host.commit_transaction() {
         Ok(()) => {
-            record_report(timings.as_deref_mut(), host.report());
+            record_report(timings, host.report());
             let committed = host.committed();
             let revision = live.lock().map_or(base_revision, |session| session.revision());
             Ok(BatchOutcome { revision, committed, steps: step_entries })
         }
         Err(host_error) => {
-            record_report(timings.as_deref_mut(), host.report());
+            record_report(timings, host.report());
             Err(from_commit_error(host_error, step_entries))
         }
     }
