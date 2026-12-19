@@ -172,7 +172,7 @@ fn properties_show_the_tie_of_a_selected_capacitor() {
     h.get_by_label("Placement constraints");
     // The readout, and the picker showing the stored two-pin tie.
     assert!(h.query_all_by_label(&format!("{} pins 1, 2", references[1])).next().is_some());
-    h.get_by_label_contains("over 1");
+    h.get_by_label_contains("over\u{a0}1");
     h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Pin");
     h.get_by_label("Limit (mm)");
     assert!(!h.get_by_label("Clear tie").accesskit_node().is_disabled());
@@ -203,7 +203,7 @@ fn properties_edit_the_tie_one_step_at_a_time() {
     assert_eq!((h.state().message.clone(), h.state().session.revision()), (None, revision + 1));
     let tie = h.state().session.project().unwrap().decoupling().ties[0].clone();
     assert_eq!((tie.pins, tie.max_distance_nm), (vec!["1".into(), "2".into()], Some(20_000_000)));
-    assert!(h.query_by_label_contains("over ").is_none(), "the new limit allows this distance");
+    assert!(h.query_by_label_contains("over\u{a0}").is_none(), "the new limit allows this distance");
 
     let revision = h.state().session.revision();
     click(&mut h, "Clear tie");

@@ -108,8 +108,12 @@ pub(crate) fn placement_constraints(
 }
 
 /// A measured state at the size of the other values, in the error colour when the capacitor is too far away.
-/// A long one takes a second line, as it would otherwise widen the panel.
+/// A long one takes a second line, as it would otherwise widen the panel, with "over 2 mm" in one piece.
 fn state_label(text: String, over: bool) -> egui::Label {
+    let text = match text.split_once(", over ") {
+        Some((state, limit)) => format!("{state}, over\u{a0}{}", limit.replace(' ', "\u{a0}")),
+        None => text,
+    };
     let text = egui::RichText::new(text);
     egui::Label::new(if over { text.color(Tokens::get().error) } else { text }).wrap()
 }
