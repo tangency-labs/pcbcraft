@@ -161,8 +161,8 @@ Each change is one undo step, and repeating the same mark does not advance the
 revision. A marked pad must be a real land, not a legacy placeholder. `pcb.set_test_point`
 is currently refused on boards with stored straight via teardrops (`teardrops`). Inspection
 includes `test_point` on marked pads and vias, and native save/reopen preserves
-it. To relocate a marked object, use Move, not Cut. This records intent only: it does not check probe access
-or generate a fixture report. On a board with relations, changing test-point marks
+it. To relocate a marked object, use Move, not Cut. The marks describe intent,
+not checked probe access. On a board with relations, changing test-point marks
 is a metadata-only edit and is never refused as `affected_short`.
 [Native storage](../formats/native-project-storage.md#test-point-records)
 describes the saved records and compatibility.
@@ -170,6 +170,107 @@ describes the saved records and compatibility.
 `pcb.choose_test_points` marks points for many nets in one step. It picks from the
 pads and vias that meet the given probe limits and lists the nets it could not
 serve. See [choosing test points](../pcb/test-points.md).
+
+## Test-point CSV and JSON report
+
+Execute `pcb.export_test_points` with the board UUID and `purpose: "assembly"`
+or `purpose: "fabrication"`. The result includes `test_points.header`, `test_points.findings`,
+and `test_points.files` with two named UTF-8 outputs: the marked pads and vias CSV,
+and a structured JSON file with the same header, rows, and findings. `dry_run: true`
+returns the same header, file names, and findings without file text. Neither mode
+writes files or advances project history, so a read-only session can run both.
+File names start with the sanitized project name, board name and purpose. When
+these names are long, the project and board names are shortened and followed by an
+eight-character hexadecimal hash of the full names, before the purpose
+(`<project>-<board>-<hash>-<purpose>`), so every returned name fits in 255 bytes.
+
+The CSV holds only the probe rows and their per-row gaps. The board revision,
+origin metadata and finding records, including optional density findings, are only
+in the JSON file and the command result. Save the JSON file when you need them.
+
+The test-point columns are `net_index,net,kind,object,reference,pad,side,x_mm,y_mm,width_mm,height_mm,under_part,nearest_part_gap_mm,nearest_probe_gap_mm`.
+Pads are ordered by footprint identity and pad label (string order, e.g. `1`,
+`10`, `2`), then vias by UUID. Each
+object appears once, including points marked `both`. X is right and Y is up,
+viewed from the top and measured from the same [origin](#placement-origin) as a
+generic placement row. Distances are millimetres to six decimal places; size is
+the pad's nominal land width and height or the via diameter in both columns.
+Via rows leave `reference` and `pad` empty. CSV text fields are quoted when
+needed and rows end with CRLF. By default, an apostrophe prefixes authored
+text that resembles a spreadsheet formula. Use `raw_csv: true` only for
+interchange that needs exact text; the CSV file name then ends in `-raw.csv`.
+Do not open raw CSVs from untrusted projects as spreadsheets with formula
+interpretation enabled. Import authored text columns as text if your spreadsheet
+does not honor the apostrophe prefix.
+
+Probe-access checks compare each probe against other footprints on the same board
+side (using each footprint's courtyard graphic when present, otherwise its body
+outline; `header.part_outline` records `courtyard`, `body`, `mixed`, or `none`)
+and against other probes sharing a board side. Circular outlines use the authored
+radius. Body checks combine ordinary and technical-layer fabrication shapes,
+falling back to silkscreen shapes and then the pad envelope. Text and dimensions
+are not body outlines. Open outline paths use a conservative bounding box.
+Optional parameters are
+`min_probe_spacing_mm` (default `1.27`), `min_part_gap_mm` (default `0.5`),
+`allow_under_part` (default `false`), `max_probes_per_cm2` (default off), and
+`density_cell_mm` (default `10`, rounded to the nearest nanometre with a 1 nm
+minimum; the effective size is reported in the header). Each probe-access finding (`probe_under_part`,
+`probe_too_close_to_part`, `probes_too_close`, `density_exceeded`) carries `x_mm`
+and `y_mm` coordinates for navigation. A probe on the bottom under a top part
+does not trigger a finding. With `allow_under_part: true`, `under_part` remains
+populated and `nearest_part_gap_mm` stays zero for a probe under a part.
+The report omits `probe_under_part` but still checks the nearest same-side part
+that does not contain the probe and reports its gap in `probe_too_close_to_part`.
+At most 1,000
+`probes_too_close` pairs are emitted per report in deterministic row-pair order;
+when additional violating pairs exist, `header.probes_too_close_truncated` is
+`true` while every row still reports `nearest_probe_gap_mm`. Spacing and part
+clearance are checked against the configured whole-nanometre limits before
+rounding distances for display. A gap just below a limit can therefore display
+as equal to it and still trigger a finding; exact equality does not.
+
+The report header records `purpose`, `units` (`mm`), `origin`, `opening` (an
+opaque identity of the session's current opening of the project), `board_revision`
+(current session revision) and a canonical `board_digest` (SHA-256 of board
+inputs), so positions can be reproduced and staleness can be checked.
+
+An exported report always has `header.stale: false`. Editing the board does not
+update a saved report or reply, so the saved flag alone does not show that a
+report is current. Callers must run `Session::check_test_point_report_staleness`
+on the saved JSON or reply; it sets `header.stale` in the value it is given. In
+the opening that exported the report, any later revision makes it stale. In any
+other opening, including another session or a reopening of the same file, only
+changed board inputs make it stale, so revisions spent on other projects do not
+matter.
+
+The one-based `net_index` distinguishes accepted nets that happen to have
+identical names and is local to the accepted snapshot. A point without a
+resolved net still appears, with both net fields blank. A pad with no accepted
+terminal of its own takes the net of its internal jumper group when that group
+has exactly one accepted net. A via's net comes from copper islands connecting
+it to accepted pads (directly or through tracks and other vias), including such
+jumper pads; an explicit via net assignment alone is not used, and a via not
+connected through copper to any pad with an accepted net stays blank. A via
+connected through copper to several accepted nets is reported as
+`ambiguous_via_net` with its net fields left blank. Pending schematic
+connections are not used. A board with placements and no accepted baseline, or
+with an unresolved placement origin, cannot produce the report. When a marked
+via needs net resolution, both export and dry run refuse boards with more than
+256 total pads, tracks and vias (legacy placeholders and zero-pad footprints
+count as one per placement). The same 256-object limit also applies to the sum
+of projected copper lands, tracks and vias: layer overrides can split one pad
+into several lands. Pad-only reports skip both limits. All reports (pad-only,
+via-only, and mixed, in both export and dry run) enforce a synchronous cap of at
+most 8,192 marked test points and a deterministic probe-access work budget
+(8,000,000 units across part-outline projection and spatial clearance/spacing
+queries), refusing boards that exceed either limit rather than blocking the
+caller. Stored circular copper arcs or straight via teardrops also prevent via
+net resolution in either mode. A purpose that does not need a via walk can still
+report from accepted pad membership.
+
+This covers marked test-point export and geometric probe access, not per-net
+coverage, copper exposure, or assembly variants. It does not generate a
+bare-board electrical netlist.
 
 ## Via protection
 

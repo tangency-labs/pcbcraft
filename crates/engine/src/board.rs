@@ -94,6 +94,7 @@ pub mod specctra;
 pub mod statistics;
 pub mod stitch;
 pub mod teardrop;
+pub mod test_point_report;
 pub mod test_points;
 pub mod track;
 pub(crate) mod transform;

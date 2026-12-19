@@ -79,6 +79,7 @@ pub use board::origin::SET_PLACEMENT_ORIGIN;
 pub use board::output_recipe::SET_OUTPUT_RECIPE;
 pub use board::rules::SET_RULES;
 pub use board::stitch::{REMOVE_STITCH_GROUP, SET_VIA_STITCH_GROUP};
+pub use board::test_point_report::EXPORT_TEST_POINTS;
 pub use board::test_points::{SET_TEST_POINT, choose::CHOOSE_TEST_POINTS};
 pub use board::track::{
     ADD_TRACKS, ADD_VIA, ADD_VIA_ARRAY, DELETE_TRACKS, ESCAPE_PADS, FANOUT_PADS, MERGE_TRACKS, MOVE_TRACKS, REPLACE_TRACK_PATH, RESHAPE_TRACKS,
@@ -554,6 +555,10 @@ enum ParamKind {
     PhysicalPadId,
     TestPointPurpose,
     TestPointSides,
+    /// Non-negative finite millimeter threshold for probe-access checks.
+    NonNegativeMillimeters,
+    /// Strictly positive finite number for probe-access density and cell sizing.
+    PositiveNumber,
     /// One board face probed for test: top or bottom.
     TestPointFace,
     /// Test points wanted on each net.
@@ -1010,6 +1015,8 @@ impl ParamKind {
             Self::PhysicalPadId => json!({"type":"string","pattern":"^[A-Za-z0-9_+\\-]{1,8}$"}),
             Self::TestPointPurpose => json!({"type":"string","enum":["assembly","fabrication"]}),
             Self::TestPointSides => json!({"enum":["top","bottom","both",null]}),
+            Self::NonNegativeMillimeters => json!({"type":"number","minimum":0,"maximum":1_000_000}),
+            Self::PositiveNumber => json!({"type":"number","exclusiveMinimum":0,"maximum":1_000_000}),
             Self::TestPointFace => json!({"type":"string","enum":["top","bottom"]}),
             Self::TestPointCount => json!({"type":"integer","minimum":1,"maximum":board::test_points::choose::MAX_PER_NET,"default":1}),
             Self::ViaProtection => board::via_protection::schema(),
@@ -1898,6 +1905,16 @@ impl ParamKind {
             Self::TestPointPurpose => Err("must be assembly or fabrication"),
             Self::TestPointSides if serde_json::from_value::<Option<board::test_points::Sides>>(value.clone()).is_ok() => Ok(()),
             Self::TestPointSides => Err("must be top, bottom, both or null"),
+            Self::NonNegativeMillimeters
+                if value.as_f64().is_some_and(|n| n.is_finite() && (0.0..=board::test_point_report::MAX_PARAM_VALUE).contains(&n)) =>
+            {
+                Ok(())
+            }
+            Self::NonNegativeMillimeters => Err("must be a finite non-negative number up to 1000000"),
+            Self::PositiveNumber if value.as_f64().is_some_and(|n| n.is_finite() && n > 0.0 && n <= board::test_point_report::MAX_PARAM_VALUE) => {
+                Ok(())
+            }
+            Self::PositiveNumber => Err("must be a finite positive number up to 1000000"),
             Self::TestPointFace if matches!(value.as_str(), Some("top" | "bottom")) => Ok(()),
             Self::TestPointFace => Err("must be top or bottom"),
             Self::TestPointCount if value.as_u64().is_some_and(|count| (1..=board::test_points::choose::MAX_PER_NET).contains(&count)) => Ok(()),
@@ -7045,6 +7062,57 @@ evaluates one width or gap trial; returns one status, the method block, the cove
         ],
     },
     Command {
+        id: EXPORT_TEST_POINTS,
+        title: "Export Test-Point Report",
+        summary: "Export marked test points as CSV and JSON. Includes same-side probe-access checks and staleness metadata; edits nothing.",
+        params: &[
+            Param { required: true, ..BOARD },
+            Param { name: "purpose", required: true, summary: "Assembly or fabrication test", kind: ParamKind::TestPointPurpose },
+            Param {
+                name: "dry_run",
+                required: false,
+                summary: "True returns file names, header and findings without file text",
+                kind: ParamKind::Flag,
+            },
+            Param {
+                name: "raw_csv",
+                required: false,
+                summary: "True preserves exact text for interchange; default escapes spreadsheet formulas",
+                kind: ParamKind::Flag,
+            },
+            Param {
+                name: "min_probe_spacing_mm",
+                required: false,
+                summary: "Minimum spacing in mm between probes on the same side (default 1.27)",
+                kind: ParamKind::NonNegativeMillimeters,
+            },
+            Param {
+                name: "min_part_gap_mm",
+                required: false,
+                summary: "Minimum gap in mm from a probe to another same-side part outline (default 0.5)",
+                kind: ParamKind::NonNegativeMillimeters,
+            },
+            Param {
+                name: "allow_under_part",
+                required: false,
+                summary: "True suppresses probe_under_part findings while keeping the under_part column populated (default false)",
+                kind: ParamKind::Flag,
+            },
+            Param {
+                name: "max_probes_per_cm2",
+                required: false,
+                summary: "Optional maximum probe density per square centimeter (default off)",
+                kind: ParamKind::PositiveNumber,
+            },
+            Param {
+                name: "density_cell_mm",
+                required: false,
+                summary: "Square grid cell size in mm used for probe density checks (default 10)",
+                kind: ParamKind::PositiveNumber,
+            },
+        ],
+    },
+    Command {
         id: board::specctra::EXPORT_SPECCTRA_DSN,
         title: "Export Specctra DSN",
         summary: "Generate a Specctra .dsn design of the board for an external autorouter: outline, copper layers, placed footprints with their pads, nets, default rules and net-class rules. Content the file leaves out, such as existing copper, zones and holes, is listed in findings. Edits nothing; execute returns the file's name and text.",
@@ -8419,6 +8487,9 @@ pub struct Session {
     relation_capture: Option<(board::relations::RelationInput, Option<board::relations::Prepared>)>,
     /// Session-local salt for plane reviews, initialized on demand and never persisted or included in history.
     plane_review_identity: std::sync::OnceLock<uuid::Uuid>,
+    /// Session-local salt for test-point report openings, initialized by the first report and
+    /// never persisted or included in history.
+    test_point_report_identity: std::sync::OnceLock<uuid::Uuid>,
     /// One runtime-only setup review, never retained by authored history snapshots.
     setup_preview: Option<board::setup::preview::CachedPreview>,
     /// One runtime-only annotation review, retained across edits to diagnose stale proposals.
@@ -8468,6 +8539,7 @@ impl Default for Session {
             relation_stage: board::relations::RelationStage::Outer,
             relation_capture: None,
             plane_review_identity: std::sync::OnceLock::new(),
+            test_point_report_identity: std::sync::OnceLock::new(),
             setup_preview: None,
             annotation_preview: None,
             erc: None,
@@ -8922,6 +8994,7 @@ impl Session {
             | board::route::PLAN_ROUTE
             | board::route_quality::ROUTE_QUALITY
             | EXPORT_FABRICATION
+            | EXPORT_TEST_POINTS
             | INSPECT_PAD_OPENINGS
             | EXPORT_ASSEMBLY
             | board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING
@@ -9403,6 +9476,10 @@ impl Session {
             self.validate_project_command(id, params)?;
             let setup = self.open_project()?.board_setup().ok_or_else(|| CommandError::Unavailable("initialize board setup first".into()))?;
             return Ok(json!({"revision":self.revision,"layer_groups":setup.layer_groups()}));
+        }
+        if id == EXPORT_TEST_POINTS {
+            self.validate_project_command(id, params)?;
+            return Ok(json!({"revision":self.revision,"test_points":self.test_point_report(params, true)?}));
         }
         if id == board::impedance::CALCULATE_IMPEDANCE {
             self.validate_project_command(id, params)?;
@@ -10247,9 +10324,10 @@ impl Session {
     /// must see the arcs. Copper commands other than the copper edits refuse active teardrops.
     /// Track merge, straightening and unroute refuse active
     /// teardrops at admission for both preview and apply. Fabrication checks its copper support in
-    /// the writer because a configured run can leave copper out. The Specctra export writes no
-    /// routed copper and reports arcs and teardrops among what it leaves out, so it runs on any
-    /// board. State-specific setup diagnostics remain with handlers.
+    /// the writer because a configured run can leave copper out, and the test-point report checks
+    /// copper only when it needs to resolve a marked via. The Specctra export writes no routed
+    /// copper and reports arcs and teardrops among what it leaves out, so it runs on any board.
+    /// State-specific setup diagnostics remain with handlers.
     fn validate_project_command(&self, id: &str, params: &Value) -> Result<(), CommandError> {
         let command = command(id).ok_or_else(|| CommandError::Unknown(id.to_owned()))?;
         check_params(command, params)?;
@@ -10266,6 +10344,7 @@ impl Session {
                     | CHECK_HEIGHTS
                     | board::drc::capability::CHECK_CAPABILITY
                     | EXPORT_FABRICATION
+                    | EXPORT_TEST_POINTS
                     | INSPECT_PAD_OPENINGS
                     | EXPORT_ASSEMBLY
                     | board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING
@@ -10390,6 +10469,7 @@ impl Session {
                 | board::route::PLAN_ROUTE
                 | board::route_quality::ROUTE_QUALITY
                 | EXPORT_FABRICATION
+                | EXPORT_TEST_POINTS
                 | INSPECT_PAD_OPENINGS
                 | EXPORT_ASSEMBLY
                 | board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING
@@ -11062,6 +11142,9 @@ impl Session {
             }
             EXPORT_FABRICATION => {
                 self.export_fabrication(params)?;
+            }
+            EXPORT_TEST_POINTS => {
+                self.test_point_report(params, false)?;
             }
             INSPECT_PAD_OPENINGS => {
                 self.pad_opening_report(params)?;

@@ -3926,6 +3926,31 @@ fn fabrication_files_survive_suppressed_project_inspection() {
     assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);
 }
 
+/// Replace a test-point report's opening identity, which differs between independent sessions,
+/// in its header and in the JSON file text.
+fn without_report_opening(report: &Value) -> Value {
+    let opening = report["header"]["opening"].as_str().expect("test-point report opening");
+    assert_eq!(opening.len(), 64);
+    serde_json::from_str(&report.to_string().replace(opening, "<opening>")).unwrap()
+}
+
+/// The headless MCP tool returns the same CSV and JSON report as the engine dispatcher without
+/// changing history; only the opening identity of each independent session differs.
+#[test]
+fn test_point_report_uses_the_shared_dispatcher() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    let board = session.project().unwrap().board_target().unwrap().board;
+    let mut server = Server::new(Box::new(Headless::with_project(session.snapshot().unwrap())));
+    for dry in [false, true] {
+        let params = json!({"board":board,"purpose":"assembly","dry_run":dry});
+        let expected = session.execute(pcbcraft_engine::EXPORT_TEST_POINTS, &params).unwrap();
+        let response = call(&mut server, "execute", json!({"command":pcbcraft_engine::EXPORT_TEST_POINTS,"params":params,"inspect":false}));
+        assert_ne!(response["isError"], true, "{response}");
+        assert_eq!(without_report_opening(&body(&response)["test_points"]), without_report_opening(&expected["test_points"]));
+    }
+}
+
 /// Running a saved output recipe through MCP `pcb.export_fabrication` writes captured
 /// `.CreationDate` and `.ProjectId` headers and returns provenance without editing the project;
 /// ordinary exports without `recipe` keep omitting those headers, combining `recipe` with

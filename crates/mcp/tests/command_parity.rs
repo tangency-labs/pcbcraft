@@ -332,6 +332,19 @@ impl Coverage {
                     assert_eq!(headless, live);
                     (headless, None)
                 }
+                Payload(payload @ "test_points") => {
+                    // Each session has its own opening identity. Compare everything else,
+                    // including the JSON file text that repeats the header.
+                    let (headless, live) = pair.replies("engine.execute", &request);
+                    let canonical = |reply: Value| -> Value {
+                        let opening = reply[payload]["header"]["opening"].as_str().expect("test-point report opening").to_owned();
+                        assert_eq!(opening.len(), 64, "{id} opening");
+                        serde_json::from_str(&reply.to_string().replace(&opening, "<opening>")).unwrap()
+                    };
+                    let headless = canonical(headless);
+                    assert_eq!(headless, canonical(live), "{id} reply");
+                    (headless, None)
+                }
                 PreparedClipboard { board } => {
                     let (mut headless, mut live) = pair.replies("engine.execute", &request);
                     prepared_clipboard(&mut headless, fixture, board);
@@ -809,6 +822,7 @@ fn board_cases(coverage: &mut Coverage) {
         &[
             ("pcb.check_heights", Payload("height_check"), json!({"board":board,"max_nm":2_000_000,"heights":{}})),
             ("pcb.export_netlist", Payload("netlist"), json!({"board":board,"dry_run":true})),
+            ("pcb.export_test_points", Payload("test_points"), json!({"board":board,"purpose":"assembly"})),
             (
                 "pcb.calculate_impedance",
                 Payload("impedance"),
