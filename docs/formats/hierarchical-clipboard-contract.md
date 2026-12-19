@@ -20,12 +20,12 @@ including with inspection suppressed.
 If any retained STEP file contains non-UTF-8 bytes, both flat and hierarchical
 selections use `pcbcraft-clipboard/16`. Only this version accepts `binary_steps`,
 and it takes precedence even when the selection includes designator locks,
-pinned holes, plated slots or device supply ranges.
+pinned holes, plated slots, device supply ranges or swap groups.
 
-For other selections without locks, pinned holes or rated parts, flat data stays
+For other selections without swap groups, locks, pinned holes or rated parts, flat data stays
 `pcbcraft-clipboard/1`; a rooted hierarchy/interface payload uses
-`pcbcraft-clipboard/2`. Pinned circular non-plated holes use `/6` and plated
-slots use `/7` in either scope. A payload carrying a
+`pcbcraft-clipboard/2`. Without swap groups, pinned circular non-plated holes use `/6` and plated
+slots use `/7` in either scope, and a payload carrying a
 [device supply range](../libraries/part-schema.md#device-supply-range) uses `/8`, or `/10`
 when it also carries plated slots. Without binary STEP files, pinned symbols with swap groups require
 `pcbcraft-clipboard/17`, which supports all of those records in either scope.
