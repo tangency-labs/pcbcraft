@@ -5,7 +5,9 @@ use serde_json::{Value, json};
 
 use super::{body, call, rpc, server};
 use crate::{Backend, EXECUTE_BATCH, Failure, MAX_BATCH_STEPS, Server, tool_definitions};
-use pcbcraft_engine::{ADD_DRAWING, PLACE_SYMBOL, SET_DRAWING, error_codes::ErrorCode, plugin_host::COMMANDS, schematic::sheet_inspect::INSPECT_SHEET};
+use pcbcraft_engine::{
+    ADD_DRAWING, PLACE_SYMBOL, SET_DRAWING, error_codes::ErrorCode, plugin_host::COMMANDS, schematic::sheet_inspect::INSPECT_SHEET,
+};
 
 struct NonBatchBackend;
 
