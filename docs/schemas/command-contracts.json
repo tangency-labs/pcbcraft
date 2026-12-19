@@ -42353,6 +42353,7 @@
               "browser",
               "parts",
               "nets",
+              "comments",
               "properties",
               "selection_filters"
             ],

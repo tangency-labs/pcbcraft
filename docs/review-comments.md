@@ -1,9 +1,27 @@
 # Review comments
 
 A review comment is a note pinned to an object or a spot on a sheet or the board, with
-replies and an open or resolved state. This page covers the commands and the storage from
-the first slice of [#1459](https://github.com/tangency-labs/pcbcraft/issues/1459). There is
-no marker on the canvas and no comment list in the editor yet.
+replies and an open or resolved state.
+
+## In the editor
+
+**View → Panels → Comments** opens the Comments card in the place of Properties, on sheets
+and in PCB Layout. The Net Inspector uses the same place, so opening one closes the other.
+
+- The list shows open, resolved or all comments. Click one to center its object and read the
+  thread. A comment on another sheet or on the board opens that document.
+- **Add comment…** attaches to the selected part, pin, pad, track, via or zone. With nothing
+  selected, click a spot on the canvas. While a net is highlighted, the comment is on that net and
+  marked at the spot. This needs a net that the project stores something about, such as a net
+  class or a pair; on any other net the comment is on the spot. The card shows what the comment
+  will be on.
+- In a thread you can reply, resolve, reopen and delete. Each is one undo step.
+- A speech bubble marks each comment in the list on the canvas. Resolved ones are outlines.
+  Click a bubble to open its thread. Comments on the same point share one bubble with their number, and
+  clicking it lists them. **Show on canvas** hides the bubbles.
+- A comment whose object was deleted stays in the list, as `Deleted footprint` for example.
+
+The name you enter is kept in this computer's preferences for the next comment.
 
 ## Commands
 
