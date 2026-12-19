@@ -473,6 +473,36 @@ fn offline_restore_loads_a_dependent_pair_beside_a_broken_library() {
     }
 }
 
+/// I7 Bounded: the batch is tried at most twice in a pass. `broken` fails to validate, `linked`
+/// only fails once `broken` is gone, and `left` and `right` need each other. The first round takes
+/// out `broken`, the second fails on `linked`, and none of the four loads alone, so the pass
+/// installs nothing. It staged and validated 4 + 3 libraries in the batch and 4 alone: 11, within
+/// the cap of `GIT_RESTORE_CHECKS * 4`. All four stay unavailable with a reason, and the catalog is
+/// unchanged. I5 Joint load: once the user removes `broken`, the next restore installs the pair.
+#[test]
+fn offline_restore_tries_the_batch_twice_per_pass_beside_a_failing_chain() {
+    let mut session = Session::default();
+    let mut deferred = dependent_pair(&mut session);
+    deferred.remove("middle");
+    let (_, footprint) = example("footprints/resistor-0603.json", |footprint| footprint["id"] = json!("chain"));
+    deferred.insert("broken".into(), snapshot(vec![("footprints/chain.json".into(), footprint), example_part("broken", "missing")]));
+    deferred.insert("linked".into(), snapshot(vec![example_part("linked", "chain")]));
+    let generation = session.libraries().generation();
+    let (errors, passes, work) = restore_counted(&mut session, &mut deferred);
+    assert_eq!(errors.keys().collect::<Vec<_>>(), ["broken", "left", "linked", "right"], "{errors:?}");
+    assert_eq!(deferred.len(), 4);
+    assert_eq!(passes, 1);
+    assert_eq!((work.stagings, work.validations), (11, 11));
+    assert_eq!(session.libraries().generation(), generation);
+    deferred.remove("broken");
+    let (errors, _, work) = restore_counted(&mut session, &mut deferred);
+    assert_eq!(errors.keys().collect::<Vec<_>>(), ["linked"], "{errors:?}");
+    assert!(work.validations <= GIT_RESTORE_CHECKS * 3);
+    for id in ["resistor", "additional"] {
+        session.execute("library.resolve_part", &json!({"library":"pair-demo","definition":id,"definition_revision":1})).unwrap();
+    }
+}
+
 /// Install the folder library in `session` and return three cached Git libraries: `left` and
 /// `right` need each other, and `middle` would break the folder part with a field conflict.
 fn dependent_pair(session: &mut Session) -> BTreeMap<String, Arc<NativeSource>> {
@@ -504,13 +534,25 @@ fn dependent_pair(session: &mut Session) -> BTreeMap<String, Arc<NativeSource>> 
 /// Run one offline restore and check I1 Publication and I6 No side effects on it. Every library
 /// it installed validates on the published catalog, and every part that resolved before resolves
 /// to the same definitions. The project, its revision and every cached snapshot left are unchanged,
-/// and each library left has a reason.
+/// and each library left has a reason. I7 Bounded is checked as in [`restore_counted`].
 fn restore_checked(session: &mut Session, deferred: &mut BTreeMap<String, Arc<NativeSource>>) -> (BTreeMap<String, String>, usize) {
+    let (errors, passes, _) = restore_counted(session, deferred);
+    (errors, passes)
+}
+
+/// [`restore_checked`], also returning the most work one pass did. I7 Bounded: with D libraries
+/// deferred, the restore ran at most D passes, and no pass staged or validated more than
+/// `GIT_RESTORE_CHECKS * D` libraries.
+fn restore_counted(session: &mut Session, deferred: &mut BTreeMap<String, Arc<NativeSource>>) -> (BTreeMap<String, String>, usize, RestoreWork) {
     let before = session.libraries().clone();
     let cached = deferred.clone();
     let project = session.snapshot();
     let revision = session.revision();
     let result = session.restore_git_passes(deferred);
+    let cap = cached.len();
+    assert!(result.1 <= cap, "{} passes for {cap} libraries", result.1);
+    assert!(result.2.validations <= GIT_RESTORE_CHECKS * cap, "{:?} for {cap} libraries", result.2);
+    assert!(result.2.stagings <= GIT_RESTORE_CHECKS * cap, "{:?} for {cap} libraries", result.2);
     let after = session.libraries();
     for (id, source) in &cached {
         if let Some(left) = deferred.get(id) {

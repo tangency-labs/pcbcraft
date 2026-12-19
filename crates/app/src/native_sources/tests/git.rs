@@ -355,6 +355,9 @@ fn offline_restore_retries_after_removing_a_deferred_peer() {
     assert_eq!(session.libraries().search("first", Some(Kind::Symbol)).len(), 1);
 }
 
+/// I5 Joint load: a cached dependent that did not load on its own restores once its cached
+/// provider loads, both when the provider is installed later and when the app reopens offline
+/// with both registered, and the placed part still resolves to the same definition.
 #[test]
 fn offline_restore_resolves_mutually_dependent_registrations() {
     check_provider_refresh(false);

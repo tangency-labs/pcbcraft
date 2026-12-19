@@ -55,12 +55,15 @@ project updates separately. The last snapshot reopens from the personal OS cache
 without contacting the remote. Cached sources that do not load on their own are
 first tried together, without any that would break a part that already resolves.
 Sources that fail beside the others are taken out together with every source that
-disputes one of them, and the rest is tried again, so neither of two disputing
+disputes one of them, and the rest is tried once more, so neither of two disputing
 sources is chosen. Each one still left is then tried alone and loads when no other cached source that
 also loads alone disputes it. Two such sources that dispute each other both stay
 unavailable; neither is chosen. This repeats while sources load, so a provider lets
-its dependents load. A source that stays unavailable keeps its cache and shows why. A conflict names the
-record and, when it is known, the source that holds it. Refresh or remove it, or remove the source that disputes it. Each registration remembers up to 8,192 distinct
+its dependents load. Sources that need each other stay unavailable while another
+cached source fails only because a third one failed; remove or refresh the failing
+source. A source that stays unavailable keeps its cache and shows why. A conflict names the
+record. It also names the other source when the restore can tell which one holds it,
+but not when the source would break a record that already resolves. Refresh or remove it, or remove the source that disputes it. Each registration remembers up to 8,192 distinct
 revision fingerprints, including records omitted by later commits. A full history
 refuses new revisions rather than forgetting old ones. A moved tag, unverifiable branch advance, changed
 revision, local cache edit or failed fetch does not replace a working library.
