@@ -771,6 +771,12 @@ optional `footprints` list limits it to airwires touching those parts, and
 flagged by `crossings_complete: false`. It is read-only, runs headless and live, and keeps its
 report with `inspect: false`. See [Placement report](pcb/board-ratsnest.md#placement-report).
 
+`pcb.placement_forces` lists, per placed footprint, the move that makes its airwires to
+other parts shortest: its `position`, `target`, `vector`, `length_nm` and the airwire length
+before and after. `footprints` and `limit` work as for the placement report. It is read-only,
+runs headless and live, and keeps its report with `inspect: false`. See
+[Force vectors](pcb/board-ratsnest.md#force-vectors).
+
 ## Desktop diagnostic logs
 
 Open **Report a bug → Local diagnostics** and set **Log file** to **INFO**

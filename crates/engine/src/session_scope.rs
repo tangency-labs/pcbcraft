@@ -115,6 +115,7 @@ pub fn is_read_command(id: &str) -> bool {
             | board::power::TRACK_CAPACITY
             | board::power::VOLTAGE_DROP
             | board::power::VOLTAGE_DROP_CONTEXT
+            | board::placement_forces::PLACEMENT_FORCES
             | board::placement_report::PLACEMENT_REPORT
             | board::statistics::STATISTICS
             | board::model_states::INSPECT_MODEL_STATES

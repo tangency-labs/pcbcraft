@@ -1310,6 +1310,16 @@ pub(super) fn show(
     if !pad_outlines.is_empty() {
         p.extend(pad_outlines);
     }
+    // Force vectors are advice over the placed parts, from each footprint's origin to where its
+    // airwires would be shortest. A footprint being moved shows its live airwires instead.
+    if state.force_vectors_visible()
+        && let Some(ratsnest) = &ratsnest
+    {
+        let forces = state.placement_forces(project, ratsnest);
+        for force in forces.iter().filter(|force| force.length_nm > 0 && shown.is_none_or(|draft| draft.footprint != force.footprint)) {
+            board::force_vector(&p, camera.screen(force.position, rect), camera.screen(force.target, rect));
+        }
+    }
     // Dimensions follow a moved footprint's shown pose, as its airwires do.
     let moved = shown.and_then(|draft| Some((draft, footprints.iter().find(|footprint| footprint.id == draft.footprint)?)));
     let pose =

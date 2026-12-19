@@ -512,6 +512,84 @@ fn ratsnest_visibility_is_saved_per_view_and_exposed_to_live_control() {
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), bytes);
 }
 
+/// The shafts of the force-vector arrows on the PCB canvas, from footprint origin to arrowhead.
+fn force_vectors(h: &Harness<'_, PcbApp>) -> Vec<[egui::Pos2; 2]> {
+    let canvas = h.get_by_label("PCB canvas").rect();
+    h.output()
+        .shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            egui::Shape::LineSegment { points, stroke }
+                if shape.clip_rect == canvas && stroke.width == 1.5 && stroke.color == pcbcraft_chrome::canvas_scheme::active().ratsnest =>
+            {
+                Some(*points)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Force vectors are a view-local overlay, off by default, shared by the Layers card, its live
+/// target, the window command and editor inspection. Each part of the accepted pair points at
+/// the other, the arrow reaching the position where their airwire is shortest, and showing the
+/// arrows never edits the design or its saved bytes.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn force_vectors_are_view_local_and_exposed_to_live_control() {
+    let mut h = board(true);
+    h.state_mut().automation.observing = true;
+    h.run();
+    let before = h.state().session.inspect();
+    let bytes = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    assert!(!h.state().views.active.board.force_vectors_visible(), "force vectors are off by default");
+    assert!(force_vectors(&h).is_empty());
+    let ctx = h.ctx.clone();
+    let view = h.state().views.active.id().0;
+    let handle = format!("board_layers:{view}:force_vectors");
+    let targets = h.state_mut().automation_command(&ctx, "ui.handles", &json!({"window":0,"prefix":handle})).unwrap();
+    assert!(targets["handles"].as_array().unwrap().iter().any(|target| target["name"] == handle.as_str() && target["enabled"] == true), "{targets}");
+
+    click(&mut h, "Force vectors");
+    assert!(h.state().views.active.board.force_vectors_visible());
+    let arrows = force_vectors(&h);
+    assert_eq!(arrows.len(), 2, "one arrow per connected part: {arrows:?}");
+    // The parts sit side by side with matching pads joined, so each is pulled straight along
+    // the airwire onto the other's pad: the shaft plus its 10 px head spans the airwire.
+    let wire = airwires(&h);
+    assert_eq!(wire.len(), 1);
+    let span = (wire[0][1].x - wire[0][0].x).abs();
+    assert!(span > 20., "the fitted board shows the airwire at a readable size: {span}");
+    assert!(arrows.iter().any(|[from, to]| to.x > from.x), "one part is pulled right: {arrows:?}");
+    assert!(arrows.iter().any(|[from, to]| to.x < from.x), "the other is pulled left: {arrows:?}");
+    for [from, to] in &arrows {
+        assert!((to.y - from.y).abs() < 1., "the pull is horizontal: {from:?} -> {to:?}");
+        assert!(((to.x - from.x).abs() + 10. - span).abs() < 1., "the arrow reaches the shortest position: {from:?} -> {to:?}, span {span}");
+    }
+    for action in ["Isolate active", "Show all"] {
+        click(&mut h, action);
+        assert!(h.state().views.active.board.force_vectors_visible(), "{action} keeps the force vectors");
+    }
+
+    let saved = h.state().views.active.saved_state(&h.state().session).unwrap();
+    let mut restored = crate::editor_view::EditorView::from_state(ViewId(99), &saved, &h.state().session);
+    restored.sync(&h.state().session);
+    assert!(restored.board.force_vectors_visible());
+    let inspect = crate::window_commands::inspect_editor(h.state());
+    let board = inspect["views"].as_array().unwrap().iter().find(|view| view["workspace"] == "board").unwrap();
+    assert_eq!(board["board"]["force_vectors_visible"], true);
+
+    h.state_mut().run_window_command(&ctx, "view.set_force_vectors", &json!({"view":view,"visible":false})).unwrap();
+    h.run();
+    assert!(!h.state().views.active.board.force_vectors_visible());
+    assert!(force_vectors(&h).is_empty());
+    h.state_mut().run_window_command(&ctx, "view.set_force_vectors", &json!({"view":view,"visible":true})).unwrap();
+    h.run();
+    assert_eq!(force_vectors(&h).len(), 2);
+    assert!(h.state_mut().run_window_command(&ctx, "view.set_force_vectors", &json!({"view":999,"visible":true})).is_err());
+    assert_eq!(h.state().session.inspect(), before);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), bytes);
+}
+
 /// Proposed connections are neither drawn nor counted until the board has accepted inputs.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
@@ -524,6 +602,9 @@ fn ratsnest_controls_and_counts_are_unavailable_before_acceptance() {
     let view = h.state().views.active.id().0;
     let before = h.state().session.inspect();
     assert!(h.state_mut().run_window_command(&ctx, "view.set_ratsnest_visibility", &json!({"view":view,"visible":true})).is_err());
+    assert!(h.query_all_by_label("Force vectors").next().is_none());
+    assert!(h.state_mut().run_window_command(&ctx, "view.set_force_vectors", &json!({"view":view,"visible":true})).is_err());
+    assert!(!h.state().views.active.board.force_vectors_visible());
     assert_eq!(h.state().session.inspect(), before);
 }
 

@@ -6338,6 +6338,26 @@ evaluates one width or gap trial; returns one status, the method block, the cove
         ],
     },
     Command {
+        id: board::placement_forces::PLACEMENT_FORCES,
+        title: "Placement Forces",
+        summary: "Suggest where to move each placed footprint, without editing. For each footprint with connections to other parts, the move that makes their total straight length shortest with rotation and side unchanged, its target origin, and the total length before and after, longest move first. Ignores courtyards and other parts.",
+        params: &[
+            BOARD,
+            Param {
+                name: "footprints",
+                required: false,
+                summary: "Only these placed footprints; omit for every footprint on the board",
+                kind: ParamKind::FootprintIds,
+            },
+            Param {
+                name: "limit",
+                required: false,
+                summary: "Most footprints to list, 1 to 1000; default 20",
+                kind: ParamKind::PlacementReportLimit,
+            },
+        ],
+    },
+    Command {
         id: board::placement_report::PLACEMENT_REPORT,
         title: "Placement Report",
         summary: "Report ratsnest length and crossings without editing. Includes total airwire length and count, crossings overall and per net pair, lengths per net and footprint, the longest airwires with their pads, and the distance from each capacitor pad on a supply net to the nearest same-net pad of each IC, for comparing placements before routing.",
@@ -8812,6 +8832,7 @@ impl Session {
             | board::power::TRACK_CAPACITY
             | board::power::VOLTAGE_DROP
             | board::power::VOLTAGE_DROP_CONTEXT
+            | board::placement_forces::PLACEMENT_FORCES
             | board::placement_report::PLACEMENT_REPORT
             | board::statistics::STATISTICS
             | board::model_states::INSPECT_MODEL_STATES
@@ -9392,6 +9413,10 @@ impl Session {
         if id == board::statistics::STATISTICS {
             self.validate_project_command(id, params)?;
             return self.statistics_query(params);
+        }
+        if id == board::placement_forces::PLACEMENT_FORCES {
+            self.validate_project_command(id, params)?;
+            return self.placement_forces_query(params);
         }
         // Returns its own report; running it through apply too would read every model twice.
         if id == board::model_states::INSPECT_MODEL_STATES {
@@ -10249,6 +10274,7 @@ impl Session {
                 | board::power::TRACK_CAPACITY
                 | board::power::VOLTAGE_DROP
                 | board::power::VOLTAGE_DROP_CONTEXT
+                | board::placement_forces::PLACEMENT_FORCES
                 | board::placement_report::PLACEMENT_REPORT
                 | board::statistics::STATISTICS
                 | board::model_states::INSPECT_MODEL_STATES
@@ -10887,6 +10913,9 @@ impl Session {
             }
             board::statistics::STATISTICS => {
                 self.statistics_query(params)?;
+            }
+            board::placement_forces::PLACEMENT_FORCES => {
+                self.placement_forces_query(params)?;
             }
             board::model_states::INSPECT_MODEL_STATES => {
                 self.inspect_model_states(params)?;

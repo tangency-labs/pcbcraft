@@ -19,6 +19,9 @@ pub(super) const NET_COLORS_KEY: &str = "net_colors";
 /// Present when this view dims copper off the active layer. Unlike the other keys it records an
 /// enabled setting, so views saved before the option existed keep full-strength copper.
 pub(super) const DIM_INACTIVE_KEY: &str = "dim_inactive";
+/// Present when this view draws force vectors, the move that would shorten each footprint's
+/// connections most. Like [`DIM_INACTIVE_KEY`] it records an enabled setting: off by default.
+pub(super) const FORCE_VECTORS_KEY: &str = "force_vectors";
 /// Present when this view hides the board's placement dimensions.
 const DIMENSIONS_KEY: &str = "dimensions";
 /// Present when this view hides the board's alignment relations.
@@ -27,7 +30,7 @@ const RELATIONS_KEY: &str = "relations";
 /// Whether a saved presentation key is a view overlay setting rather than a physical layer ID.
 /// Layer actions and layer-list refreshes keep these keys while replacing layer visibility.
 pub(super) fn view_overlay(id: &str) -> bool {
-    matches!(id, RATSNEST_KEY | NET_NAMES_KEY | NET_COLORS_KEY | DIM_INACTIVE_KEY | DIMENSIONS_KEY | RELATIONS_KEY)
+    matches!(id, RATSNEST_KEY | NET_NAMES_KEY | NET_COLORS_KEY | DIM_INACTIVE_KEY | FORCE_VECTORS_KEY | DIMENSIONS_KEY | RELATIONS_KEY)
 }
 
 /// Most persistent nets one view can list in its ratsnest filter, so a saved arrangement stays bounded.
@@ -894,6 +897,9 @@ pub(super) struct BoardState {
     pub(super) movement: crate::board_move::State,
     pub(super) nudge: crate::board_nudge::State,
     pub(super) ratsnest_cache: Option<(ViewInput, Arc<pcbcraft_engine::board::ratsnest::Ratsnest>, Option<Arc<pcbcraft_engine::board::fill::Fill>>)>,
+    /// Force vectors derived from the cached ratsnest, reused while that ratsnest is unchanged.
+    pub(super) force_vectors_cache:
+        Option<(Arc<pcbcraft_engine::board::ratsnest::Ratsnest>, Arc<[pcbcraft_engine::board::placement_forces::PlacementForce]>)>,
     /// Cached live MST previews for active track routing and footprint moves.
     pub(super) live_ratsnest_cache: LiveRatsnestCache,
     pub(super) drawing: crate::board_drawing::State,
@@ -1083,6 +1089,38 @@ impl BoardState {
         } else {
             self.hidden_layers.remove(DIM_INACTIVE_KEY);
         }
+    }
+
+    /// Whether this view draws force vectors. Off by default.
+    pub(super) fn force_vectors_visible(&self) -> bool {
+        self.hidden_layers.contains(FORCE_VECTORS_KEY)
+    }
+
+    /// Show or hide force vectors in this view only. The arrows are advice drawn over the board;
+    /// the document revision, undo history and saved board are unchanged.
+    pub(super) fn set_force_vectors_visible(&mut self, visible: bool) {
+        if visible {
+            self.hidden_layers.insert(FORCE_VECTORS_KEY.into());
+        } else {
+            self.hidden_layers.remove(FORCE_VECTORS_KEY);
+        }
+    }
+
+    /// The force vectors for `ratsnest`, which must be `board`'s current ratsnest. They are
+    /// computed once per ratsnest and reused until the ratsnest is rebuilt.
+    pub(super) fn placement_forces(
+        &mut self,
+        board: pcbcraft_engine::board::view::BoardView<'_>,
+        ratsnest: &Arc<pcbcraft_engine::board::ratsnest::Ratsnest>,
+    ) -> Arc<[pcbcraft_engine::board::placement_forces::PlacementForce]> {
+        if let Some((cached, forces)) = &self.force_vectors_cache
+            && Arc::ptr_eq(cached, ratsnest)
+        {
+            return Arc::clone(forces);
+        }
+        let forces: Arc<[_]> = board.placement_forces(ratsnest, None).into();
+        self.force_vectors_cache = Some((Arc::clone(ratsnest), Arc::clone(&forces)));
+        forces
     }
 
     /// Whether this view draws the board's placement dimensions. On by default.
