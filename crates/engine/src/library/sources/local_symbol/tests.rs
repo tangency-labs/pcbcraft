@@ -13,8 +13,8 @@ use crate::{
         },
         sources::{APPLY_LOCAL_SYMBOL, Documents, LOAD, PREVIEW_LOCAL_SYMBOL, REMOVE, RESOLVE_PART, manufacturer_digest},
     },
-    part_instances::{PLACE_PART, SET_PART},
     part_groups::part_instance_key,
+    part_instances::{PLACE_PART, SET_PART},
     persistence::{decode_documents, decode_packed, encode_documents, encode_packed},
     schematic::{ElectricalType, GRID_NM, Point},
 };
