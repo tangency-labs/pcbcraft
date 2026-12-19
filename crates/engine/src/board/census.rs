@@ -11,7 +11,7 @@ use super::{
     track::{Track, Via},
     view::{BoardTarget, BoardView, CopperLayers},
     work::Source,
-    zones::{Connection, Zone},
+    zones::{Connection, Hatch, Options as ZoneOptions, Zone},
 };
 use crate::{CommandError, Session, schematic::Point};
 use serde::Serialize;
@@ -698,40 +698,62 @@ fn digest_zones(zones: &[Zone]) -> String {
     let mut sorted: Vec<&Zone> = zones.iter().collect();
     sorted.sort_by_key(|zone| zone.id);
     let mut hasher = Sha256::new();
-    hasher.update(b"pcbcraft:census:zones:v1\0");
+    hasher.update(b"pcbcraft:census:zones:v2\0");
     hash_u64(&mut hasher, sorted.len() as u64);
     for zone in sorted {
-        hasher.update(zone.id.as_bytes());
-        hash_u64(&mut hasher, zone.layers.len() as u64);
-        for layer in &zone.layers {
+        let Zone { id, layers, net, points, holes, options } = zone;
+        hasher.update(id.as_bytes());
+        hash_u64(&mut hasher, layers.len() as u64);
+        for layer in layers {
             hasher.update(layer.as_bytes());
         }
-        hasher.update(zone.net.as_bytes());
-        hash_u64(&mut hasher, zone.points.len() as u64);
-        for point in &zone.points {
+        hasher.update(net.as_bytes());
+        hash_u64(&mut hasher, points.len() as u64);
+        for point in points {
             hash_point(&mut hasher, *point);
         }
-        hash_u64(&mut hasher, zone.holes.len() as u64);
-        for hole in &zone.holes {
+        hash_u64(&mut hasher, holes.len() as u64);
+        for hole in holes {
             hash_u64(&mut hasher, hole.len() as u64);
             for point in hole {
                 hash_point(&mut hasher, *point);
             }
         }
-        hasher.update(zone.options.priority.to_le_bytes());
-        hash_opt_i64(&mut hasher, zone.options.clearance_nm);
-        hash_i64(&mut hasher, zone.options.thermal_gap_nm);
-        hash_i64(&mut hasher, zone.options.spoke_width_nm);
-        let connection = match zone.options.connection {
+        let ZoneOptions {
+            priority,
+            clearance_nm,
+            thermal_gap_nm,
+            spoke_width_nm,
+            connection,
+            min_island_area_nm2,
+            remove_unconnected_islands,
+            min_width_nm,
+            min_unconnected_island_area_nm2,
+            hatch,
+        } = options;
+        hasher.update(priority.to_le_bytes());
+        hash_opt_i64(&mut hasher, *clearance_nm);
+        hash_i64(&mut hasher, *thermal_gap_nm);
+        hash_i64(&mut hasher, *spoke_width_nm);
+        let connection = match connection {
             Connection::Thermal => 0u8,
             Connection::Solid => 1u8,
             Connection::None => 2u8,
         };
         hasher.update([connection]);
-        hash_u64(&mut hasher, zone.options.min_island_area_nm2);
-        hasher.update([u8::from(zone.options.remove_unconnected_islands)]);
-        hash_i64(&mut hasher, zone.options.min_width_nm);
-        hash_u64(&mut hasher, zone.options.min_unconnected_island_area_nm2);
+        hash_u64(&mut hasher, *min_island_area_nm2);
+        hasher.update([u8::from(*remove_unconnected_islands)]);
+        hash_i64(&mut hasher, *min_width_nm);
+        hash_u64(&mut hasher, *min_unconnected_island_area_nm2);
+        match hatch {
+            Some(Hatch { line_width_nm, gap_nm, angle_mdeg }) => {
+                hasher.update([1]);
+                hash_i64(&mut hasher, *line_width_nm);
+                hash_i64(&mut hasher, *gap_nm);
+                hasher.update(angle_mdeg.to_le_bytes());
+            }
+            None => hasher.update([0]),
+        }
     }
     finalize_hex(hasher)
 }

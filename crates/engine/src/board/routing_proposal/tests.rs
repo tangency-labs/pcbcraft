@@ -1564,7 +1564,7 @@ fn census_gate_preserves_and_guards_existing_circular_arcs_across_apply() {
 
 #[test]
 fn census_gate_catches_and_rolls_back_tampering_without_partial_edits() {
-    use crate::board::teardrop;
+    use crate::board::{teardrop, zones::Hatch};
 
     let (mut fixture, locked_track, locked_via, _zone_id) = census_gate_fixture();
     let target = fixture.session.project().unwrap().board_target().unwrap();
@@ -1637,6 +1637,13 @@ fn census_gate_catches_and_rolls_back_tampering_without_partial_edits() {
             "mutate existing zone",
             Box::new(move |project| {
                 Arc::make_mut(&mut project.board).zones[0].options.priority += 1;
+            }),
+        ),
+        (
+            "mutate existing zone hatch",
+            Box::new(move |project| {
+                let hatch = Hatch { line_width_nm: 300_000, gap_nm: 500_000, angle_mdeg: 45_000 };
+                Arc::make_mut(&mut project.board).zones[0].options.hatch = Some(hatch);
             }),
         ),
         (
