@@ -589,11 +589,15 @@ impl Session {
         let before = data.clone();
         if command == ADD_DRAWING {
             let layer: Uuid = serde_json::from_value(params["layer"].clone()).map_err(|error| CommandError::InvalidParams(error.to_string()))?;
-            let record = view
-                .layers()
-                .into_iter()
-                .find(|record| record.id == layer && record.purpose != LayerPurpose::Copper)
-                .ok_or_else(|| CommandError::InvalidParams("select a non-copper layer; use pcb.add_tracks for conductive copper".into()))?;
+            // A layer ID from another board (or a stale one) is named as such, not reported as copper.
+            let record = view.layers().into_iter().find(|record| record.id == layer).ok_or_else(|| {
+                CommandError::InvalidParams(format!(
+                    "layer {layer} is not a layer of this board; use a layer ID from this board's layers in inspect_project"
+                ))
+            })?;
+            if record.purpose == LayerPurpose::Copper {
+                return Err(CommandError::InvalidParams("select a non-copper layer; use pcb.add_tracks for conductive copper".into()));
+            }
             if !view.setup().is_some_and(|setup| setup.layers().iter().any(|existing| existing.id == layer))
                 && !data.layers.iter().any(|existing| existing.id == layer)
             {
