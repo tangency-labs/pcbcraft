@@ -556,6 +556,9 @@ impl Encoder {
         if !project.simulation_setups.is_empty() {
             return Err("Simulation setups require split documents or a packed archive.".into());
         }
+        if !project.rating_rules.is_empty() {
+            return Err("Voltage rating rules require split documents or a packed archive.".into());
+        }
         if project.owns_comments {
             return Err("Review comments require split documents or a packed archive.".into());
         }
@@ -1194,6 +1197,7 @@ fn validate_with_hierarchy(
         pin_functions: Arc::default(),
         units: Arc::new(units),
         page_reference_settings: None,
+        rating_rules: Arc::default(),
         page_references: Arc::default(),
         schematic_packages: Arc::default(),
         board: Arc::new(layout),
