@@ -3701,10 +3701,10 @@ fn drc_pad_finding_frames_only_pad_and_track_tighter_than_whole_footprint() {
     assert_eq!(state(&h), before, "focusing a pad finding edits nothing");
 }
 
-/// A DRC finding referencing an arc track UUID frames the arc's full geometric extent rather
-/// than centering on its marker point alone, without adding the arc to editable selection.
+/// A DRC finding referencing an arc track UUID selects the arc and frames its full geometric
+/// extent rather than centering on its marker point alone.
 #[test]
-fn drc_arc_track_finding_frames_arc_extent_without_selecting_arc() {
+fn drc_arc_track_finding_selects_the_arc_and_frames_its_extent() {
     use pcbcraft_engine::board::arc::{ArcTrack, Direction, SET_ARCS, geometry::ArcGeometry};
     let mut h = harness();
     h.set_size(egui::vec2(1400., 900.));
@@ -3751,7 +3751,7 @@ fn drc_arc_track_finding_frames_arc_extent_without_selecting_arc() {
     h.get_all_by_label_contains("Track width ·").next().unwrap().click();
     h.run();
     let app = h.state();
-    assert!(!crate::board_clipboard::any_selected(&app.views.active.board), "arc track is never added to editable selection");
+    assert_eq!(app.views.active.board.tracks.selected, BTreeSet::from([arc.id]), "the arc is selected for editing");
     let camera = &app.views.active.camera;
     for point in [arc.start, midpoint, arc.end] {
         assert!(camera_shows(camera, point), "arc point {point:?} must be framed");
@@ -4256,6 +4256,15 @@ fn drc_browser_zoom_pick_survives_closing_drc_card() {
     h.get_by_label(&label).click();
     h.run();
     assert!(h.state().views.active.camera.has_pending_frame());
+    assert!(h.state().views.active.board.drc.has_deferred_frame_hint());
+
+    // So does a place chosen in another report.
+    h.state_mut().focus_reported_items(fp_pos, board, std::slice::from_ref(&fp));
+    assert!(h.state().views.active.camera.has_pending_frame(), "the report keeps its own deferred frame");
+    assert!(!h.state().views.active.board.drc.has_deferred_frame_hint(), "the report takes the deferred frame over");
+    h.run();
+    h.get_by_label(&label).click();
+    h.run();
     assert!(h.state().views.active.board.drc.has_deferred_frame_hint());
 
     // A zoomed Browser footprint pick in the same covered pane replaces the pending frame and

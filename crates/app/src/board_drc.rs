@@ -555,9 +555,9 @@ fn page_range(report: &Report) -> String {
 }
 
 /// Resolve a finding's reported addresses on `board` into an editing selection. Footprint IDs,
-/// pads and mechanical openings select their owning footprint; track, via, zone and board
-/// graphic UUIDs select those objects. Unknown or malformed addresses, and arc tracks, which are
-/// not individually selectable, are skipped, so a finding never selects unrelated objects.
+/// pads and mechanical openings select their owning footprint; track, circular track, via, zone
+/// and board graphic UUIDs select those objects. Unknown or malformed addresses are skipped, so a
+/// finding never selects unrelated objects.
 fn finding_selection(items: &[String], board: BoardView<'_>) -> BoardSelection {
     let mut selection = BoardSelection::default();
     let mut ids = BTreeSet::new();
@@ -574,6 +574,7 @@ fn finding_selection(items: &[String], board: BoardView<'_>) -> BoardSelection {
         return selection;
     }
     selection.tracks = board.tracks().iter().map(|track| track.id).filter(|id| ids.contains(id)).collect();
+    selection.arcs = board.arc_tracks().iter().map(|arc| arc.id).filter(|id| ids.contains(id)).collect();
     selection.vias = board.vias().iter().map(|via| via.id).filter(|id| ids.contains(id)).collect();
     selection.zones = board.zones().iter().map(|zone| zone.id).filter(|id| ids.contains(id)).collect();
     selection.drawings = board.drawings_for_ids(&ids).into_iter().map(|drawing| drawing.id).collect();
@@ -724,6 +725,39 @@ fn format_hidden_layers_hint(hidden_layers: &[String]) -> Option<String> {
 }
 
 impl crate::PcbApp {
+    /// Select the objects a report names in the active board view and frame them, or center on
+    /// `at` when they have no drawable bounds. Filters, tools in use and hidden layers are
+    /// treated as for a design check finding. A comparison that shows the earlier board returns to
+    /// the current one, which the report describes. A view that shows another board is left alone.
+    pub(super) fn focus_reported_items(&mut self, at: Point, board: BoardTarget, items: &[String]) {
+        let Some(view) = self.session.project().and_then(|project| project.board_view(board)) else { return };
+        if self.views.active.board.target != Some(board) {
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.views.active.board.compare.leave_earlier();
+        let mut editable = finding_selection(items, view);
+        let bounds = self.views.active.camera.board_finding_bounds(view, items);
+        let hidden = finding_hidden_layers(items, view, &self.views.active.board.hidden_layers);
+        let filters = self.views.active.filters;
+        let excluded = filters.retain_board(view, &mut editable);
+        if !crate::board_clipboard::busy(&self.views.active.board) {
+            self.select_board_items(editable);
+            self.views.active.board.filter_hint = filters.excluded_hint(crate::editor_view::Workspace::Board, excluded);
+        }
+        // A frame that a design check finding still waited for is replaced by this one.
+        self.views.active.board.drc.clear_deferred_frame_hint();
+        let camera = &mut self.views.active.camera;
+        if !bounds.is_finite() {
+            camera.center_on(at);
+        } else if !camera.frame_bounds(bounds) {
+            camera.request_frame(bounds);
+        }
+        if !hidden.is_empty() {
+            self.message = Some(format!("Shown objects are on hidden layers: {}.", hidden.join(", ")));
+        }
+    }
+
     /// Select a finding's objects in the active board view, which owns the results card, and
     /// frame their exact reported bounds with Zoom to selection's margin and zoom limits. The
     /// editable selection keeps only what the view's selection filters allow, with the click
@@ -736,7 +770,8 @@ impl crate::PcbApp {
     /// camera moves. Peer views keep their cameras. A result that is out of date, addresses
     /// another board or was replaced is refused with a status message, leaving the camera and
     /// selection alone. `index` is the finding's global position in the canonical order; a
-    /// position outside the listed page is refused the same way. The project, its revision and
+    /// position outside the listed page is refused the same way. A comparison that shows the
+    /// earlier board returns to the current one. The project, its revision and
     /// history never change.
     pub(super) fn focus_drc_finding(&mut self, at: Point, board: BoardTarget, index: usize) {
         let source = self.views.active.id();
@@ -755,6 +790,8 @@ impl crate::PcbApp {
                 return;
             }
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        self.views.active.board.compare.leave_earlier();
         if !crate::board_clipboard::busy(&self.views.active.board)
             && let Some(view) = self.session.project().and_then(|project| project.board_view(board))
         {
@@ -805,6 +842,31 @@ mod tests {
         let selection = finding_selection(&items, board);
         assert_eq!(selection, BoardSelection { tracks: BTreeSet::from([track]), ..Default::default() });
         assert!(finding_selection(&[], board).is_empty());
+    }
+
+    /// A circular track is selected like a straight one, and the Tracks filter covers both.
+    #[test]
+    fn a_reported_circular_track_is_selected_under_the_tracks_filter() {
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"create_board":true})).unwrap();
+        session.apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":session.revision()})).unwrap();
+        let target = session.project().unwrap().board_target().unwrap();
+        let top = session.project().unwrap().board_view(target).unwrap().layers().into_iter().find(|layer| layer.name == "Top").unwrap().id;
+        let at = |x: i64, y: i64| Point { x_nm: x * 1_000_000, y_nm: y * 1_000_000 };
+        session
+            .apply(
+                pcbcraft_engine::board::radius_route::ROUTE_RADIUS,
+                &json!({"board":target.board,"layer":top,"width_nm":250_000,"start":at(10, 10),"tangent":at(12, 10),"toward":at(15, 15),
+                    "radius_nm":5_000_000,"dry_run":false,"expected_revision":session.revision()}),
+            )
+            .unwrap();
+        let board = session.project().unwrap().board_view(target).unwrap();
+        let arc = board.arc_tracks()[0].id;
+        let mut selection = finding_selection(&[arc.to_string()], board);
+        assert_eq!(selection, BoardSelection { arcs: BTreeSet::from([arc]), ..Default::default() });
+        let filters = crate::selection_filters::Filters { tracks: false, ..Default::default() };
+        assert_eq!(filters.retain_board(board, &mut selection), ["tracks"]);
+        assert!(selection.is_empty());
     }
 
     /// Checks for separate views never share a completion generation or a report slot.

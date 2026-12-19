@@ -3,7 +3,7 @@ use crate::{
     Dialog, PcbApp, ViewInput,
     schematic_canvas::{Camera, Click, Tool},
 };
-use egui::{Key, Modifiers, Painter, Pos2, Rect, Response, Ui};
+use egui::{Key, Painter, Pos2, Rect, Response, Ui};
 use pcbcraft_chrome::{MenuItem, Tokens, net_label as chrome, shell};
 use pcbcraft_engine::{
     Project, SheetTarget,
@@ -423,7 +423,7 @@ pub(super) fn input(
             return Some(Some(Click::NetLabelAction(label, action)));
         }
     }
-    if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Delete) || i.consume_key(Modifiers::NONE, Key::Backspace)) {
+    if keymap.consume_schematic_delete(ui.ctx()) {
         return Some(Some(Click::NetLabelAction(label, Action::Delete)));
     }
     if hovered && response.double_clicked() {
