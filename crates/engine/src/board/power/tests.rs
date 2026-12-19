@@ -839,6 +839,137 @@ pub(crate) mod command {
             }
         }
 
+        /// The routed fixture with a fourth resistor whose first terminal joins ACCEPTED, so
+        /// the net has one source pad and three sink pads in a row at the same height.
+        fn four_pad_net() -> crate::Session {
+            use crate::board::assignment::{ASSIGN_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINT};
+            let mut session = crate::board::ratsnest::tests::fixture();
+            let before: Vec<String> = session.project().unwrap().symbols.iter().map(|symbol| symbol.id()).collect();
+            session.apply(crate::PLACE_RESISTOR, &json!({"x_nm":30_000_000,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+            let (symbol, component) = session
+                .project()
+                .unwrap()
+                .symbols
+                .iter()
+                .find(|symbol| !before.contains(&symbol.id()))
+                .map(|symbol| (symbol.id(), symbol.component_id()))
+                .unwrap();
+            let definition = crate::board::definition::basic_components("resistor-0402").unwrap();
+            session
+                .apply(
+                    ASSIGN_FOOTPRINT,
+                    &json!({"component":component,"library":definition.library,"definition":definition.id,
+                    "definition_revision":definition.revision,"mapping":{"1":"2","2":"1"},"expected_revision":session.revision()}),
+                )
+                .unwrap();
+            session
+                .apply(
+                    PLACE_ASSIGNED_FOOTPRINT,
+                    &json!({"component":component,"x_nm":-8_000_000,"y_nm":2_000_000,"expected_revision":session.revision()}),
+                )
+                .unwrap();
+            session
+                .apply(
+                    crate::CONNECT_PINS,
+                    &json!({"from":{"symbol":before[0],"terminal":"1"},"to":{"symbol":symbol,"terminal":"1"},"expected_revision":session.revision()}),
+                )
+                .unwrap();
+            session
+                .apply(
+                    crate::INITIALIZE_BOARD_SETUP,
+                    &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":session.revision()}),
+                )
+                .unwrap();
+            session.apply(crate::board::update::INITIALIZE_BASELINE, &json!({"expected_revision":session.revision()})).unwrap();
+            session
+        }
+
+        /// Three sink pins tap one uniform strip through equal stubs. Each row pairs its drop
+        /// with its pin voltage, and the drops grow with distance from the source as the strip
+        /// current steps down from three loads to one, each within 2 % of the analytic value.
+        #[test]
+        fn three_sink_pins_along_a_uniform_strip() {
+            let mut session = four_pad_net();
+            let board = view(&session).target.board;
+            let layer = copper_layers(&session)[0];
+            known_thickness(&mut session, board);
+            let (_, pads, target) = net_pads(&session);
+            assert_eq!(pads.len(), 4);
+            let centers: Vec<crate::schematic::Point> = pads.iter().map(|(_, _, center)| *center).collect();
+            assert!(centers.iter().all(|center| center.y_nm == centers[0].y_nm), "pads share one row: {centers:?}");
+            let low = centers[0].y_nm - 3_000_000;
+            let foot = |at: crate::schematic::Point| crate::schematic::Point { x_nm: at.x_nm, y_nm: low };
+            // The strip runs below the pad row from the source's stub to the far sink's stub.
+            session
+                .apply(
+                    ADD_TRACKS,
+                    &json!({"board":board,"layer":layer,"points":[centers[0],foot(centers[0]),foot(centers[3]),centers[3]],
+                        "width_nm":200_000,"expected_revision":session.revision()}),
+                )
+                .unwrap();
+            for &center in &centers[1..3] {
+                session
+                    .apply(
+                        ADD_TRACKS,
+                        &json!({"board":board,"layer":layer,"points":[foot(center),center],"width_nm":200_000,"expected_revision":session.revision()}),
+                    )
+                    .unwrap();
+            }
+
+            let source = pads[0].1.clone();
+            let sinks: Vec<Value> = pads[1..].iter().map(|(_, pad, _)| pad.clone()).collect();
+            let loads: Vec<Value> = sinks.iter().map(|pad| json!({"target":pad,"current":{"value":"0.5","unit":"A"}})).collect();
+            let mut request = json!({"target":target,"source":source,"loads":loads,
+                "temperature_rise":{"value":"10","unit":"K"},"source_voltage":{"value":"5","unit":"V"}});
+            let history = (session.revision(), session.undo.len(), session.redo.len());
+            let reply = session.execute(VOLTAGE_DROP, &request).unwrap();
+            let report = &reply["voltage_drop"];
+            assert_eq!(report["status"], "calculated", "reasons: {}", report["reasons"]);
+            assert_eq!(report["source_voltage"], json!({"value":"5","unit":"V","provenance":"request"}));
+            let rows = report["loads"].as_array().unwrap();
+            assert_eq!(rows.len(), 3);
+            assert_pin_voltage(report, 5.);
+
+            // The source stub carries all three loads, each strip span one load fewer than
+            // the last, and every sink stub its own load.
+            let rho = 1.724e-8 * 1.0393;
+            let ohms = |nm: i64| rho * (nm as f64) * 1e-9 / (0.0002 * 0.000035);
+            let stub = ohms(centers[0].y_nm - low);
+            let mut strip = 1.5 * stub;
+            let mut analytic = Vec::with_capacity(3);
+            for (index, span) in centers.windows(2).enumerate() {
+                strip += 0.5 * (3 - index) as f64 * ohms(span[1].x_nm - span[0].x_nm);
+                analytic.push(strip + 0.5 * stub);
+            }
+
+            let mut previous = (0., 5.);
+            for ((row, pad), expected) in rows.iter().zip(&sinks).zip(analytic.iter().copied()) {
+                assert_eq!(row["target"]["footprint"].as_str(), pad["footprint"].as_str());
+                assert_eq!(row["target"]["pad"].as_str(), pad["pad"].as_str());
+                let volts = |key: &str, endpoint: &str| row[key][endpoint]["value"].as_str().unwrap().parse::<f64>().unwrap();
+                for endpoint in ["optimistic", "pessimistic"] {
+                    let drop = volts("drop_v", endpoint);
+                    assert!((drop - expected).abs() <= 0.02 * expected, "{endpoint} drop was {drop}, analytic {expected}");
+                    let pin = volts("sink_voltage_v", endpoint);
+                    assert!((pin - (5. - expected)).abs() <= 0.02 * expected, "{endpoint} pin was {pin}, analytic {}", 5. - expected);
+                }
+                let (drop, pin) = (volts("drop_v", "pessimistic"), volts("sink_voltage_v", "pessimistic"));
+                assert!(drop > previous.0 && pin < previous.1, "farther sinks drop more: {drop} V after {} V", previous.0);
+                previous = (drop, pin);
+            }
+
+            // A negative rail is a signed supply: the same drops, measured down from -5 V.
+            request["source_voltage"] = json!({"value":"-5","unit":"V"});
+            let negative = session.execute(VOLTAGE_DROP, &request).unwrap();
+            let report = &negative["voltage_drop"];
+            assert_eq!(report["source_voltage"], json!({"value":"-5","unit":"V","provenance":"request"}));
+            assert_pin_voltage(report, -5.);
+            for (row, other) in rows.iter().zip(report["loads"].as_array().unwrap()) {
+                assert_eq!(row["drop_v"], other["drop_v"]);
+            }
+            assert_eq!((session.revision(), session.undo.len(), session.redo.len()), history);
+        }
+
         /// Discovery shows how to supply canonical inputs. Refusals identify the value to
         /// normalize without silently accepting alternate spellings or modifying history.
         #[test]
