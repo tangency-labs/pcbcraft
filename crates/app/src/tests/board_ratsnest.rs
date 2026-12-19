@@ -667,3 +667,169 @@ fn placement_preview_respects_net_name_visibility() {
     h.run();
     assert_eq!(pad_labels(&h), visible);
 }
+
+/// Batch renumbering opens a separate preview outside Properties, keeps single-part editing
+/// separate, hides internal IDs behind Details, and matches live MCP Apply byte-for-byte.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn board_batch_properties_and_mcp_accept_the_same_proposal() {
+    let mut h = board(false);
+    let app = h.state_mut();
+    app.browser.open = false;
+    let symbols: Vec<_> = app.session.project().unwrap().symbols().iter().map(|symbol| symbol.id()).collect();
+    app.run(pcbcraft_engine::SET_SYMBOL_FIELDS, &json!({"symbol":symbols[0],"reference":"R9","expected_revision":app.session.revision()}));
+    app.run(pcbcraft_engine::SET_SYMBOL_FIELDS, &json!({"symbol":symbols[1],"reference":"R8","expected_revision":app.session.revision()}));
+    let before = app.session.snapshot().unwrap();
+    let target = before.board_target().unwrap();
+    let sheet_id = before.sheets().next().unwrap().target.id().to_string();
+    let footprint_view = before.board_view(target).unwrap();
+    let first_fp = footprint_view.footprints().next().unwrap();
+    let first_fp_id = first_fp.id.clone();
+    let first_component_id = first_fp.component.clone();
+    app.views.select_board_reference(first_fp_id.clone(), &app.session, app.preferences.selection_follow);
+    h.run();
+    // Single-reference Properties stays focused on that clicked reference, separate from batch renumbering.
+    h.get_by_label("Silkscreen text");
+    h.get_by_label("Rename…");
+    assert!(h.query_by_label("Renumber by position…").is_none());
+
+    click(&mut h, "Board menu");
+    click(&mut h, "Renumber by position…");
+    assert!(matches!(h.state().dialog, Dialog::BoardRenumber(_)));
+    h.get_by_label("Renumber by Position");
+    h.get_by_label("2 reference changes");
+
+    // Aligned Before and After columns inside the separate modal, one row per change,
+    // with Apply and Cancel together.
+    let dialog_rect = pcbcraft_chrome::shell::dialog_rect(&h.ctx, "board_renumber_dialog").unwrap();
+    let in_dialog = |label: &str| {
+        h.query_all_by_label(label)
+            .find(|node| dialog_rect.contains_rect(node.rect()))
+            .unwrap_or_else(|| panic!("expected `{label}` inside {dialog_rect:?}"))
+            .rect()
+    };
+    let before_hdr = in_dialog("Before");
+    let after_hdr = in_dialog("After");
+    let r9 = in_dialog("R9");
+    let r1 = in_dialog("R1");
+    let r8 = in_dialog("R8");
+    let r2 = in_dialog("R2");
+    assert!((before_hdr.left() - r9.left()).abs() <= 1.0 && (before_hdr.left() - r8.left()).abs() <= 1.0);
+    assert!((after_hdr.left() - r1.left()).abs() <= 1.0 && (after_hdr.left() - r2.left()).abs() <= 1.0);
+    assert!(after_hdr.left() > before_hdr.right());
+    assert!((r9.center().y - r1.center().y).abs() <= 2.0);
+    assert!((r8.center().y - r2.center().y).abs() <= 2.0);
+    assert!(r8.top() > r9.bottom());
+
+    let apply_btn = in_dialog("Apply");
+    let cancel_btn = in_dialog("Cancel");
+    assert!((apply_btn.center().y - cancel_btn.center().y).abs() <= 2.0);
+
+    // Internal IDs stay hidden behind Details until expanded.
+    let part_fp_detail = format!("{first_component_id} · {first_fp_id}");
+    let symbol_detail = format!("{sheet_id} · {}", symbols[0]);
+    assert!(h.query_by_label(&part_fp_detail).is_none());
+    assert!(h.query_by_label(&symbol_detail).is_none());
+    click(&mut h, "Details");
+    h.get_by_label(&part_fp_detail);
+    h.get_by_label(&symbol_detail);
+
+    // Cancel discards the preview without changing the design.
+    click(&mut h, "Cancel");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert!(std::sync::Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+
+    // A fresh preview starts with Details collapsed again; Apply commits as one undoable step.
+    click(&mut h, "Board menu");
+    click(&mut h, "Renumber by position…");
+    assert!(h.query_by_label(&part_fp_detail).is_none());
+    click(&mut h, "Apply");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    let gui = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    assert_ne!(gui, encode_documents(before.clone()).unwrap());
+    h.state_mut().run("edit.undo", &json!({}));
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), encode_documents(before).unwrap());
+
+    let ctx = egui::Context::default();
+    let revision = h.state().session.revision();
+    let mut editor = crate::live_control::LiveEditor { app: h.state_mut(), ctx: &ctx };
+    let request =
+        |command: &str, params: serde_json::Value| json!({"method":"engine.execute","params":{"command":command,"params":params,"inspect":false}});
+    let preview = pcbcraft_mcp::live::call_editor(
+        &mut editor,
+        &request(pcbcraft_engine::PREVIEW_REFERENCE_RENUMBER, json!({"board":target.board,"expected_revision":revision})),
+    )
+    .unwrap();
+    let review = &preview["back_annotation_preview"];
+    assert_eq!(review["changes"][0]["before"], "R9");
+    assert_eq!(review["changes"][1]["before"], "R8");
+    pcbcraft_mcp::live::call_editor(
+        &mut editor,
+        &request(pcbcraft_engine::APPLY_REFERENCE_RENAME, json!({"board":target.board,"expected_revision":revision,"token":review["token"]})),
+    )
+    .unwrap();
+    assert_eq!(gui, encode_documents(h.state().session.snapshot().unwrap()).unwrap());
+}
+
+/// A preview from a detached schematic blocks app-bar dialogs and draws in its source window.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn board_batch_detached_schematic_owns_renumber_preview() {
+    let mut h = harness();
+    h.state_mut().run("project.new", &json!({"create_board":true}));
+    h.run();
+    let app = h.state_mut();
+    assert_eq!(app.views.active.workspace, Workspace::Schematic);
+    let view = app.views.active.id();
+    let host = app.views.detach_view(view).unwrap();
+    assert_ne!(host, app.views.main);
+    app.begin_board_renumber(view).unwrap();
+    assert_eq!(app.window_dialog_host(), Some(host));
+    assert_eq!(app.dialog_host(), host);
+}
+
+/// The Browser board menu opens the same preview, intervening edits disable Apply until refreshed,
+/// and engine refusals keep Apply disabled without editing the design.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn board_batch_renumber_dialog_stale_and_error_states() {
+    let mut h = board(false);
+    let app = h.state_mut();
+    let symbol = app.session.project().unwrap().symbols()[0].id();
+    app.run(pcbcraft_engine::SET_SYMBOL_FIELDS, &json!({"symbol":symbol,"reference":"R9","expected_revision":app.session.revision()}));
+    let target = app.session.project().unwrap().board_target().unwrap();
+    let board_row = format!("Board {}", app.session.project().unwrap().board_view(target).unwrap().name());
+    h.run();
+
+    open_browser_row(&mut h, &board_row, "Renumber by position…");
+    assert!(matches!(h.state().dialog, Dialog::BoardRenumber(_)));
+    assert!(!h.get_by_label("Apply").accesskit_node().is_disabled());
+
+    // An intervening edit makes the open preview stale and disables Apply until Preview again.
+    let second = h.state().session.project().unwrap().symbols()[1].id();
+    let revision = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::SET_SYMBOL_FIELDS, &json!({"symbol":second,"reference":"R7","expected_revision":revision}));
+    h.run();
+    h.get_by_label("The design changed after this preview. Preview again before applying.");
+    assert!(h.get_by_label("Apply").accesskit_node().is_disabled());
+    click(&mut h, "Preview again");
+    h.get_by_label("2 reference changes");
+    assert!(!h.get_by_label("Apply").accesskit_node().is_disabled());
+    click(&mut h, "Cancel");
+    assert!(matches!(h.state().dialog, Dialog::None));
+
+    // A locked designator blocks renumbering; the dialog shows the refusal and disables Apply.
+    let revision = h.state().session.revision();
+    let lock = json!({"symbol":symbol,"reference":"R9","designator_locked":true,"expected_revision":revision});
+    h.state_mut().run(pcbcraft_engine::SET_SYMBOL_FIELDS, &lock);
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    let locked = h.state().session.snapshot().unwrap();
+    h.run();
+    open_browser_row(&mut h, &board_row, "Renumber by position…");
+    assert!(matches!(h.state().dialog, Dialog::BoardRenumber(_)));
+    h.get_by_label("R9 has a locked designator");
+    assert!(h.get_by_label("Apply").accesskit_node().is_disabled());
+    click(&mut h, "Cancel");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert!(std::sync::Arc::ptr_eq(&locked, &h.state().session.snapshot().unwrap()));
+}
