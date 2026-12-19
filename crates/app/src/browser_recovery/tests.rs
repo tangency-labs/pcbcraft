@@ -883,7 +883,7 @@ impl TextStore for ShiftingKeys {
     }
 
     fn keys(&self, prefix: &str) -> Result<Vec<String>, String> {
-        Ok(self.memory.keys(prefix)?.into_iter().filter(|name| !name.starts_with(&self.omit_prefix)).collect())
+        Ok(TextStore::keys(&self.memory, prefix)?.into_iter().filter(|name| !name.starts_with(&self.omit_prefix)).collect())
     }
 }
 
