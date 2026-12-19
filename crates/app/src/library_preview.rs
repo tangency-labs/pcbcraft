@@ -109,8 +109,24 @@ impl FootprintProjection {
     }
 }
 
+/// The silkscreen a placement prints, in local footprint coordinates: the definition's own
+/// `silkscreen` paths, then the `REF` sample designator the Footprint Editor previews when the
+/// definition generates a reference. Each path carries the default board silkscreen stroke; the
+/// flag marks the designator strokes. A definition without a reference font yields no designator.
+fn silkscreen_paths(definition: &FootprintDefinition) -> Vec<(Path, bool)> {
+    let style = pcbcraft_engine::board::silkscreen::Settings::default();
+    let path = |points, closed, reference| (Path { points, closed, stroke_nm: style.stroke_width_nm, triangles: Vec::new() }, reference);
+    let mut paths: Vec<_> = definition.silkscreen.iter().map(|silk| path(silk.points.clone(), silk.closed, false)).collect();
+    if definition.reference.is_some() {
+        let (reference, _) = definition.reference_preview("REF", style, pcbcraft_engine::board::DEFAULT_REFERENCE_OFFSET);
+        paths.extend(reference.into_iter().map(|points| path(points, false, true)));
+    }
+    paths
+}
+
 /// Fit all physical features while retaining the existing margins on pads and artwork.
-fn footprint_projection(rect: egui::Rect, definition: &FootprintDefinition, paths: &[Path], zoom: f32, pan: egui::Vec2) -> FootprintProjection {
+/// `paths` are stroked paths (user-layer artwork and silkscreen) that fit to their stroke edge.
+fn footprint_projection(rect: egui::Rect, definition: &FootprintDefinition, paths: &[&Path], zoom: f32, pan: egui::Vec2) -> FootprintProjection {
     let mut extent = definition
         .pads
         .iter()
@@ -153,7 +169,9 @@ fn paint_footprint(painter: &egui::Painter, rect: egui::Rect, definition: &Footp
         pcbcraft_engine::library::sources::inventory::upright_import_labels(artwork.to_mut(), fields.to_mut());
     }
     let paths: Vec<_> = user_artwork::paths(&artwork, &fields, None, |_| true).map(|(_, path)| path).collect();
-    let projection = footprint_projection(rect, definition, &paths, zoom, pan);
+    let silkscreen = silkscreen_paths(definition);
+    let fitted: Vec<_> = paths.iter().chain(silkscreen.iter().map(|(path, _)| path)).collect();
+    let projection = footprint_projection(rect, definition, &fitted, zoom, pan);
     let scale = projection.scale;
     let at = |point| projection.at(point);
     let corners = |center, width: i64, height: i64, rotation: u16| {
@@ -232,6 +250,15 @@ fn paint_footprint(painter: &egui::Painter, rect: egui::Rect, definition: &Footp
         closed: path.closed,
         stroke_width: Some(path.stroke_nm as f32 * scale),
         reference: false,
+    }));
+    graphics.extend(silkscreen.into_iter().map(|(path, reference)| board::GraphicDrawing {
+        triangles: Vec::new(),
+        color: None,
+        points: path.points.into_iter().map(at).collect(),
+        style: board::GraphicStyle::Silkscreen,
+        closed: path.closed,
+        stroke_width: Some(path.stroke_nm as f32 * scale),
+        reference,
     }));
     board::footprint(painter, &pads, &graphics, "", projection.origin, board::copper_color(Some(true)), false, false, false, egui::Vec2::ZERO);
     for hole in &definition.non_plated_holes {
@@ -365,5 +392,36 @@ mod tests {
         let projection = footprint_projection(rect, &definition, &[], 1., egui::Vec2::ZERO);
         let edge = projection.at(center).x + 2_000_000. * projection.scale;
         assert!((edge - rect.right()).abs() < 0.01);
+    }
+
+    /// Silkscreen beyond the pads fits to its stroke edge, and the `REF` designator appears
+    /// only when the definition generates a reference (#1751).
+    #[test]
+    fn silkscreen_and_reference_are_drawn_and_fitted() {
+        use pcbcraft_engine::authoring::{Item, Kind};
+        use pcbcraft_engine::board::definition::SilkPath;
+        use pcbcraft_engine::schematic::Point;
+
+        let mut definition = Item::new(Kind::Footprint).unwrap().footprint().unwrap();
+        definition.graphics.clear();
+        definition.artwork.clear();
+        definition.reference = None;
+        let far = Point { x_nm: 9_000_000, y_nm: 0 };
+        definition.silkscreen = vec![SilkPath { points: vec![Point { x_nm: 9_000_000, y_nm: -1_000_000 }, far], closed: false }];
+
+        let without_reference = silkscreen_paths(&definition);
+        assert_eq!(without_reference.len(), 1);
+        assert!(!without_reference[0].1);
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(200., 200.));
+        let fitted: Vec<_> = without_reference.iter().map(|(path, _)| path).collect();
+        let projection = footprint_projection(rect, &definition, &fitted, 1., egui::Vec2::ZERO);
+        let stroke = pcbcraft_engine::board::silkscreen::Settings::default().stroke_width_nm as f32;
+        let edge = projection.at(far).x + stroke / 2. * projection.scale;
+        assert!((edge - rect.right()).abs() < 0.01);
+
+        definition.reference = Some("pcbcraft-technical-1".into());
+        let with_reference = silkscreen_paths(&definition);
+        assert!(with_reference.iter().skip(1).all(|(path, reference)| *reference && !path.points.is_empty()));
+        assert!(with_reference.len() > 1, "the REF designator adds strokes");
     }
 }
