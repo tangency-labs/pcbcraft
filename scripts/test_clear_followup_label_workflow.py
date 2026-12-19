@@ -42,6 +42,8 @@ def graphql_pr(*, state="OPEN", is_draft=False, labels=(LABEL,), timeline=()):
     return {
         "state": state,
         "isDraft": is_draft,
+        "headRefOid": "a" * 40,
+        "lastReopen": {"nodes": []},
         "labels": {"nodes": [{"name": name} for name in labels]},
         "timelineItems": {"nodes": list(timeline)},
     }
@@ -318,6 +320,23 @@ class ClearFollowupLabelWorkflowTests(unittest.TestCase):
         deleted, _, _ = self.run_workflow(event=event, candidates=[other, pr])
         self.assertEqual(deleted, [f"repos/{REPOSITORY}/issues/698/labels/review%3A%20needs%20follow-up"])
 
+    def test_latest_reopen_and_revision_checked_before_each_delete(self):
+        """REST shows closed_at null for a PR that reopened after this request."""
+        ready = graphql_pr(timeline=(labeled_event(LABEL), ready_event()))
+        for changed in (
+            {**ready, "headRefOid": "c" * 40},
+            {**ready, "lastReopen": {"nodes": [{"createdAt": "2026-12-18T15:00:00Z"}]}},
+            {**ready, "lastReopen": {"nodes": [{"createdAt": "2026-12-18T15:00:01Z"}]}},
+        ):
+            with self.subTest(changed=changed):
+                self.assertEqual(self.run_workflow(pr_data=changed)[0], [])
+                deleted, _, _ = self.run_workflow(
+                    retry_data=changed, delete_responses=[subprocess.CompletedProcess([], 1, "", "gh: HTTP 503")]
+                )
+                self.assertEqual(len(deleted), 1)
+        ready["lastReopen"]["nodes"] = [{"createdAt": "2026-12-18T14:59:59Z"}]
+        self.assertEqual(len(self.run_workflow(pr_data=ready)[0]), 1)
+
     def test_association_disambiguates_without_trusting_ci_title(self):
         event = make_event(False)
         event["workflow_run"]["display_title"] = "changed by contributor"
@@ -356,7 +375,9 @@ class ClearFollowupLabelWorkflowTests(unittest.TestCase):
         self.assertIn("workflows: [CI]", WORKFLOW_TEXT)
         self.assertIn("types: [requested]", WORKFLOW_TEXT)
         self.assertNotIn("pull_request_target:", WORKFLOW_TEXT)
-        self.assertNotIn("concurrency:", WORKFLOW_TEXT)
+        self.assertIn("concurrency:", WORKFLOW_TEXT)
+        self.assertIn("queue: max", WORKFLOW_TEXT)
+        self.assertIn("github.event.workflow_run.head_branch", WORKFLOW_TEXT)
         self.assertNotIn("display_title", WORKFLOW_TEXT)
         self.assertNotIn("pull_request.head", WORKFLOW_TEXT)
         self.assertNotIn("secrets.", WORKFLOW_TEXT)

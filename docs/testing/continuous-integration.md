@@ -36,7 +36,8 @@ It reads PR metadata without checking out contributor code or using CI
 artifacts. New and reopened issues trigger triage directly.
 
 The **Clear follow-up label** workflow listens for PR CI requests through
-`workflow_run`. Each request runs independently. The job checks GitHub's PR
+`workflow_run`. Requests from the same source repository and branch run
+one at a time with up to 100 jobs waiting. The job checks GitHub's PR
 association when available. For forks without an association it looks for a
 single PR from the same repository and branch open at the time of the request,
 including PRs closed since then. The PR must still be open at the same head
@@ -49,7 +50,9 @@ commands. CI provides the trigger only. Readiness comes from the PR timeline,
 and formal reviews remain unchanged.
 
 Before each deletion, including one retry after a transient error, it checks
-that the PR is open, out of Draft and still carries `review: needs follow-up`.
+that the PR is open, out of Draft, at the same head revision and still carries
+`review: needs follow-up`. A reopen at or after the request timestamp skips
+cleanup because GitHub clears the previous closure timestamp on reopen.
 The latest relevant event among the last 100 label additions and readiness
 events must be a readiness event. A later follow-up label takes precedence.
 GitHub deletes by label name, so a manual reapplication between the last read

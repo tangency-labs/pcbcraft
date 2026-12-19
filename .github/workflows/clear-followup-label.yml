@@ -11,6 +11,9 @@ permissions: {}
 jobs:
   clear-label:
     if: github.event.workflow_run.event == 'pull_request'
+    concurrency:
+      group: clear-followup-label-${{ github.event.workflow_run.head_repository.id }}-${{ github.event.workflow_run.head_branch }}
+      queue: max
     permissions:
       pull-requests: write
     runs-on: ubuntu-latest
@@ -34,7 +37,10 @@ jobs:
             query($owner: String!, $name: String!, $number: Int!) {
               repository(owner: $owner, name: $name) {
                 pullRequest(number: $number) {
-                  state isDraft
+                  state isDraft headRefOid
+                  lastReopen: timelineItems(last: 1, itemTypes: [REOPENED_EVENT]) {
+                    nodes { ... on ReopenedEvent { createdAt } }
+                  }
                   labels(first: 100) { nodes { name } }
                   timelineItems(last: 100, itemTypes: [LABELED_EVENT, READY_FOR_REVIEW_EVENT]) {
                     nodes { __typename ... on LabeledEvent { label { name } } ... on ReadyForReviewEvent { __typename } }
@@ -63,7 +69,7 @@ jobs:
                       clear = True
               return matched if clear else None
 
-          def current_label(repository, number):
+          def current_label(repository, number, run):
               """Read live eligibility immediately before a single deletion attempt."""
               owner, name = repository.split("/", 1)
               raw = subprocess.check_output(
@@ -75,12 +81,18 @@ jobs:
               pr_data = ((payload.get("data") or {}).get("repository") or {}).get("pullRequest")
               if payload.get("errors") or not pr_data:
                   raise SystemExit(f"Failed to read PR #{number} metadata from GraphQL.")
+              # Reopening clears REST closed_at. Only accept an uninterrupted open
+              # interval since this request. Same-second events are ambiguous.
+              if pr_data["headRefOid"] != run["head_sha"]:
+                  return None
+              if any(event["createdAt"] >= run["created_at"] for event in pr_data["lastReopen"]["nodes"]):
+                  return None
               return label_to_clear(pr_data)
 
-          def remove_label(repository, number):
+          def remove_label(repository, number, run):
               """Discard stale decisions after backoff, including when the first delete succeeded."""
               for attempt in range(2):
-                  label_name = current_label(repository, number)
+                  label_name = current_label(repository, number, run)
                   if label_name is None:
                       print(f"No eligible follow-up label on PR #{number}.")
                       return False
@@ -151,7 +163,7 @@ jobs:
               if number is None:
                   print("No unique originating PR for this CI request.")
                   return
-              remove_label(repository, number)
+              remove_label(repository, number, event["workflow_run"])
 
           if __name__ == "__main__":
               main()
