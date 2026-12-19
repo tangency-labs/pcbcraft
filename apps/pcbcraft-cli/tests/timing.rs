@@ -98,11 +98,27 @@ fn cli_mcp_timing_env_and_timing_summary_subcommand() {
 
 /// Headless `pcbcraft-cli mcp` lists `engine.execute_batch`, commits two edits as one Undo step,
 /// and records disjoint batch phases without changing stdout.
+fn copy_dir_all(src: &Path, dst: &Path) {
+    std::fs::create_dir_all(dst).unwrap();
+    for entry in std::fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let target = dst.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir_all(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
 #[test]
 fn cli_mcp_execute_batch_lists_tool_and_commits_one_undo_step() {
     let dir = tempfile::tempdir().unwrap();
     let timing_file = dir.path().join("batch.jsonl");
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/app/tests/fixtures/split/two-resistors/project.json");
+    let fixture_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/app/tests/fixtures/split/two-resistors");
+    let project_dir = dir.path().join("project");
+    copy_dir_all(&fixture_dir, &project_dir);
+    let fixture = project_dir.join("project.json");
     let mut transcript = String::new();
     for line in [
         json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
