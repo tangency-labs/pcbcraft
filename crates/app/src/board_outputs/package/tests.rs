@@ -583,9 +583,9 @@ fn an_unmarked_slot_is_not_recovered() {
     let destination = dir.path().join("fab");
     let stage = Stage::begin(dir.path(), &destination).unwrap();
     let slot = stage.package_display_path().parent().unwrap().to_owned();
-    let (cleanup, _lock) = stage.clean();
+    let (cleanup, lock) = stage.clean();
     cleanup.unwrap();
-    drop(stage);
+    drop(lock);
     fs::create_dir(&slot).unwrap();
     fs::write(slot.join("keep"), b"not ours").unwrap();
     let failure = publish_package_folder(&destination, &old, PackageMode::Create).unwrap_err();
