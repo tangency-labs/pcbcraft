@@ -355,6 +355,7 @@ impl PcbApp {
     /// The old project target stays parked in that pane, and neither placement nor closing a
     /// view changes the definition session, save worker or project history.
     pub(crate) fn place_library_document(&mut self, ctx: &Context, document: u64, placement: Placement) -> Result<(), String> {
+        self.require_workspace("symbol_editor")?;
         if !self.library_editors.documents.contains_key(&document) {
             return Err("Unknown library document ID.".into());
         }

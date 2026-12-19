@@ -77,6 +77,8 @@ mod field_actions;
 mod footprint_assignment;
 mod hierarchy;
 mod home;
+#[cfg(all(feature = "experimental-host-pane", not(target_arch = "wasm32")))]
+pub mod hosted_panes;
 mod inline_text;
 mod inspection_selection;
 mod issue_report;
@@ -533,6 +535,12 @@ type FrameState = (u64, Preferences, std::mem::Discriminant<Dialog>, bool, Vec<(
 /// navigation and unfinished input separately; split panes share the project authority.
 #[derive(Debug, Default)]
 pub struct PcbApp {
+    #[cfg(all(feature = "experimental-host-pane", not(target_arch = "wasm32")))]
+    embedded_example: bool,
+    #[cfg(all(feature = "experimental-host-pane", not(target_arch = "wasm32")))]
+    embedded_canvas: bool,
+    #[cfg(all(feature = "experimental-host-pane", not(target_arch = "wasm32")))]
+    hosted_panes: hosted_panes::Host,
     #[cfg(not(target_arch = "wasm32"))]
     automation: ui_automation::Automation,
     clipboard_request: Option<(ViewInput, bool)>,
@@ -765,6 +773,22 @@ const WORKSPACES: workspace::Workspaces<'static> = workspace::Workspaces {
 };
 
 impl PcbApp {
+    /// Install an experimental pane contribution without editing the project or its history.
+    /// The provider owns transport work; its port must never perform blocking UI-thread I/O.
+    #[cfg(all(feature = "experimental-host-pane", not(target_arch = "wasm32")))]
+    pub fn register_hosted_pane(&mut self, contribution: hosted_panes::Contribution, port: hosted_panes::Port) -> Result<String, String> {
+        if !self.views.hosts.contains_key(&editor_layout::HostId::ROOT) {
+            return Err("The experimental pane requires the original native host.".into());
+        }
+        self.hosted_panes.register(contribution, port)
+    }
+
+    /// Withdraw a transient registration and cancel its provider without joining its worker.
+    #[cfg(all(feature = "experimental-host-pane", not(target_arch = "wasm32")))]
+    pub fn unregister_hosted_pane(&mut self, key: &str) -> bool {
+        self.hosted_panes.unregister(key)
+    }
+
     /// The state captured at the start of a frame whose change by its end repaints the editors:
     /// the session revision, preferences, open dialog kind, home view and library editor stamp.
     fn frame_state(&self) -> FrameState {
@@ -859,6 +883,62 @@ impl PcbApp {
     /// Configure window controls in place, avoiding a whole-app move during desktop startup.
     pub fn set_integrated_titlebar(&mut self, enabled: bool) {
         self.integrated_titlebar = enabled;
+    }
+
+    /// Start the windowless experiment with an unsaved copy of the bundled Sensor node.
+    /// The experiment uses egui painting and session defaults, with no desktop settings or
+    /// recovery store. The host can discard the entire temporary session when it closes.
+    #[cfg(all(feature = "experimental-host-pane", not(target_arch = "wasm32")))]
+    pub fn embedded_example(ctx: &egui::Context) -> Result<Self, String> {
+        pcbcraft_chrome::install(ctx);
+        let mut app = Self { embedded_example: true, home: true, ..Self::default() };
+        let example = &example_projects::DOCK_SAMPLE;
+        app.files.open_example(example, app.session.revision(), ctx)?;
+        Ok(app)
+    }
+
+    /// Let the host own the application chrome for this disposable guest.
+    #[cfg(all(feature = "experimental-host-pane", not(target_arch = "wasm32")))]
+    pub fn use_embedded_canvas(&mut self) {
+        self.embedded_canvas = self.embedded_example;
+        self.browser.open = false;
+        self.properties_open = false;
+    }
+
+    /// Switch the guest's existing project view when the host selects a tool set.
+    #[cfg(all(feature = "experimental-host-pane", not(target_arch = "wasm32")))]
+    pub fn select_embedded_view(&mut self, ctx: &egui::Context, schematic: bool) {
+        let workspace = if schematic { Workspace::Schematic } else { Workspace::Board };
+        if self.embedded_canvas && !self.home && self.views.active.workspace != workspace {
+            let _ = self.enter_workspace(ctx, if schematic { "schematic" } else { "board" }, workspace::Placement::Here);
+        }
+    }
+
+    /// Start main's existing Dimension gesture with the mode chosen by the preview host.
+    #[cfg(all(feature = "experimental-host-pane", not(target_arch = "wasm32")))]
+    pub fn start_embedded_dimension(&mut self, driving: bool) {
+        if self.embedded_canvas && self.views.active.workspace == Workspace::Board {
+            self.start_dimension();
+            self.views.active.board.dimension.driving = driving;
+        }
+    }
+
+    /// Whether the embedding host draws the app bar, status and workspace controls.
+    fn embedded_canvas_only(&self) -> bool {
+        #[cfg(all(feature = "experimental-host-pane", not(target_arch = "wasm32")))]
+        if self.embedded_canvas {
+            return true;
+        }
+        false
+    }
+
+    /// Whether this editor can create companion native windows.
+    fn supports_native_windows(&self) -> bool {
+        #[cfg(all(feature = "experimental-host-pane", not(target_arch = "wasm32")))]
+        if self.embedded_example {
+            return false;
+        }
+        !IN_BROWSER
     }
 
     /// Open `path` through the ordinary project-file worker when this window first draws,
@@ -1367,7 +1447,7 @@ impl PcbApp {
         if MenuItem::new("Search Commands…").icon(MenuIcon::Search).shortcut(&search_shortcut).show(ui) {
             self.open_command_search(ui.ctx());
         }
-        if !IN_BROWSER {
+        if self.supports_native_windows() {
             let quit_shortcut = self.keymap.display_or_empty(keymap::FILE_QUIT);
             if MenuItem::new("Quit").named("file:quit").icon(MenuIcon::Close).shortcut(&quit_shortcut).show(ui) {
                 self.request_project_close(ui.ctx());
@@ -1894,7 +1974,12 @@ impl PcbApp {
             tabs,
             &mut tab,
             workspace::RibbonLayout {
-                workspaces: workspace::Workspaces { entries: &entries, search: Some(&search), ..WORKSPACES },
+                workspaces: workspace::Workspaces {
+                    entries: &entries,
+                    native_windows: self.supports_native_windows(),
+                    footer: self.workspace_footer(),
+                    search: Some(&search),
+                },
                 quick: &quick,
                 pinned_fields: if board { self.pinned_board_fields() } else { 0 },
                 controls_label: "Layer & sizes",
@@ -2121,7 +2206,7 @@ impl PcbApp {
                 menu_check: None,
             },
         ];
-        if !IN_BROWSER {
+        if self.supports_native_windows() {
             editors.push(RibbonTool {
                 icon: ToolIcon::EditorWindow,
                 label: if self.views.host != self.views.main { "Dock" } else { "Detach" },
@@ -2147,6 +2232,11 @@ impl PcbApp {
             Some(2) => self.toggle_editor_window(ui.ctx()),
             Some(3) => self.open_editor_window(ui.ctx()),
             _ => {}
+        }
+        #[cfg(all(feature = "experimental-host-pane", not(target_arch = "wasm32")))]
+        if self.views.host == editor_layout::HostId::ROOT {
+            let enabled = matches!(self.dialog, Dialog::None) && !self.files.busy() && !self.project_action_pending();
+            ui.add_enabled_ui(enabled, |ui| self.hosted_panes.ribbon(ui));
         }
     }
 
@@ -3751,7 +3841,7 @@ impl PcbApp {
             if self.keymap.consume(ctx, keymap::FILE_NEW) {
                 self.new_project(ctx);
             }
-            if self.keymap.consume(ctx, keymap::FILE_QUIT) {
+            if self.supports_native_windows() && self.keymap.consume(ctx, keymap::FILE_QUIT) {
                 self.request_project_close(ctx);
             }
         }
@@ -4285,6 +4375,10 @@ impl PcbApp {
             match update {
                 update @ (project_files::Update::Opened | project_files::Update::OpenedExample | project_files::Update::Started) => {
                     self.views.bind_opened_project(&self.session);
+                    #[cfg(feature = "experimental-host-pane")]
+                    if self.embedded_example && matches!(update, project_files::Update::OpenedExample) {
+                        self.views.switch_workspace(self.views.active.id(), Workspace::Board, &self.session);
+                    }
                     for view in self.views.all_mut() {
                         view.fit_opened_project();
                     }
@@ -4375,6 +4469,10 @@ impl PcbApp {
     /// Check once per app, then repaint every editor window when the shared result changes.
     #[cfg(not(target_arch = "wasm32"))]
     fn update_tick(&mut self, ctx: &egui::Context) {
+        #[cfg(feature = "experimental-host-pane")]
+        if self.embedded_example {
+            return;
+        }
         if self.updater.tick(ctx, self.preferences.check_updates_automatically) {
             self.repaint_editors(ctx);
         }
@@ -4387,6 +4485,23 @@ impl PcbApp {
         // The launch splash takes keyboard input before any shortcut dispatch can act on it.
         if let Some(splash) = &mut self.launch_splash {
             splash.take_input(&ctx);
+        }
+        #[cfg(all(feature = "experimental-host-pane", not(target_arch = "wasm32")))]
+        {
+            if !self.views.hosts.contains_key(&editor_layout::HostId::ROOT) {
+                self.hosted_panes = hosted_panes::Host::default();
+            }
+            self.hosted_panes.poll(&ctx);
+            let keymap = &self.keymap;
+            self.hosted_panes.input(
+                &ctx,
+                self.views.host == editor_layout::HostId::ROOT
+                    && !self.home
+                    && matches!(self.dialog, Dialog::None)
+                    && !self.files.busy()
+                    && !self.project_action_pending(),
+                |key, modifiers| keymap.matches_key_event(keymap::FILE_QUIT, key, modifiers),
+            );
         }
         // Apply source availability before restored readers capture their catalog generation.
         self.sync_library_preferences();
@@ -4444,9 +4559,13 @@ impl PcbApp {
             }
         }
         #[cfg(not(target_arch = "wasm32"))]
-        self.root_window_title(&ctx);
+        if self.supports_native_windows() {
+            self.root_window_title(&ctx);
+        }
         #[cfg(not(target_arch = "wasm32"))]
-        self.detached_editor(&ctx);
+        if self.supports_native_windows() {
+            self.detached_editor(&ctx);
+        }
         self.finish_editor_drag(&ctx);
         self.finish_view_actions(&ctx);
         self.poll_copper_preparations(&ctx);
@@ -4492,6 +4611,11 @@ impl PcbApp {
         {
             let now =
                 if _native_framework { self.autosave.now() } else { std::time::Duration::from_secs_f64(ctx.input(|input| input.time).max(0.0)) };
+            #[cfg(feature = "experimental-host-pane")]
+            if !self.embedded_example {
+                self.autosave_tick(&ctx, now);
+            }
+            #[cfg(not(feature = "experimental-host-pane"))]
             self.autosave_tick(&ctx, now);
         }
         if self.frame_changed(&before) {
@@ -4619,16 +4743,22 @@ impl PcbApp {
             && self.window_dialog_host().is_none()
             && self.arrangement_dialog_host().is_none()
             && self.rule_dialog_host().is_none();
-        self.app_bar(ui, enabled);
+        if !self.embedded_canvas_only() {
+            self.app_bar(ui, enabled);
+        }
         let overlay_rect = ui
             .add_enabled_ui(enabled, |ui| {
                 let (overlay_rect, workspace) = if self.home && main {
+                    if self.embedded_canvas_only() {
+                        ui.label("Opening Sensor node…");
+                        return ui.available_rect_before_wrap();
+                    }
                     self.status(ui);
                     let area = ui.available_rect_before_wrap();
                     self.home_page(ui);
                     (area, None)
                 } else {
-                    let ribbon = self.ribbon(ui);
+                    let ribbon = (!self.embedded_canvas_only()).then(|| self.ribbon(ui));
                     self.views.sync(&self.session);
                     if !matches!(self.dialog, Dialog::None) {
                         self.cancel_dialog_gestures();
@@ -4637,14 +4767,20 @@ impl PcbApp {
                         egui::DragAndDrop::clear_payload(&ctx);
                     }
                     self.duplicate_references_notice(ui);
-                    self.status(ui);
+                    if !self.embedded_canvas_only()
+                        || (self.views.active.workspace == Workspace::Board && self.views.active.board.dimension.tool)
+                    {
+                        self.status(ui);
+                    }
                     #[cfg(not(target_arch = "wasm32"))]
                     if self.views.active.is_simulation() {
                         self.simulation_waveform_split(ui);
                     }
                     let workspace = ui.available_rect_before_wrap();
                     self.editor_workspace_with_click(ui, workspace, focus_after_drop);
-                    self.paint_ribbon_background(ribbon);
+                    if let Some(ribbon) = ribbon {
+                        self.paint_ribbon_background(ribbon);
+                    }
                     (workspace, Some(workspace))
                 };
                 #[cfg(not(target_arch = "wasm32"))]
@@ -4698,6 +4834,13 @@ impl eframe::App for PcbApp {
     fn logic(&mut self, ctx: &egui::Context, frame: &mut Frame) {
         if frame.is_logic_only() {
             let _pass = diagnostics::ui_pass(ctx);
+            #[cfg(feature = "experimental-host-pane")]
+            {
+                self.hosted_panes.poll(ctx);
+                if !ctx.input(|input| input.focused) {
+                    self.hosted_panes.input(ctx, false, |_, _| false);
+                }
+            }
             let now = self.autosave.now();
             self.native_project_tick(ctx, now);
         }
@@ -4715,6 +4858,10 @@ impl eframe::App for PcbApp {
         self.frame_inner(ui, !IN_BROWSER);
         #[cfg(not(target_arch = "wasm32"))]
         if !self.views.hosts.contains_key(&editor_layout::HostId::ROOT) {
+            #[cfg(all(feature = "experimental-host-pane", not(target_arch = "wasm32")))]
+            {
+                self.hosted_panes = hosted_panes::Host::default();
+            }
             // Release the native surface after the frame; surviving host/window IDs stay put.
             frame.retire_root_window();
         }

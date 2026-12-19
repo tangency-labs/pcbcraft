@@ -146,6 +146,7 @@ availability by themselves.
 | Sheet paper, title blocks and parameters | [Sheet frames, parameters and templates](design/sheet-frames-and-parameters.md), a proposal for [#46](https://github.com/tangency-labs/pcbcraft/issues/46) |
 | Parametric board (RFC, proposal) | [Parametric board RFC](RFC/parametric-board.md): first the board published to SolidCraft and refreshed in place in an assembly, then outlines linked over the Craft bridge, board parameters, parts held to edges and the update that carries their copper, for [#70](https://github.com/tangency-labs/pcbcraft/issues/70), [#86](https://github.com/tangency-labs/pcbcraft/issues/86) and [#153](https://github.com/tangency-labs/pcbcraft/issues/153) |
 | Plugins on the shared Craft host (RFC, proposal) | [Plugin host RFC](RFC/plugin-host.md): the phase 1 design for [#100](https://github.com/tangency-labs/pcbcraft/issues/100), mapping SolidCraft's `craft-plugin` runtime onto PCBCraft's commands, session and Undo history, with the adapter boundary, first capabilities, dependency plan and PR order |
+| Desktop app embedding (RFC, proposal) | [Desktop embedding RFC](RFC/desktop-embedding.md): PCBcraft host/guest boundaries, upstream protocol gaps, lifecycle and staged acceptance for [#1264](https://github.com/tangency-labs/pcbcraft/issues/1264) |
 | Future multiboard and reusable circuits | [Overview](design/multiboard-and-sheet-instances.md) · [Circuit definitions and instances](design/circuit-instances.md) · [Storage and migration](design/multiboard-storage.md) · [Assembly and outputs](design/multiboard-assembly-and-outputs.md) |
 
 ## Verification and history
@@ -154,6 +155,9 @@ availability by themselves.
 | --- | --- |
 | Schematic-to-board regression | [Single-board forward-update acceptance](testing/single-board-forward-acceptance.md); automated coverage, separate from owner-manual acceptance |
 | Measurement method and limits | [Performance testing](testing/performance-testing.md) · [Coverage record](testing/performance-coverage.md) |
+| Experimental desktop embedding | [Isolated compatibility probe](testing/embedding-probe.md): build the pinned upstream mock apps and GPU tests with PCBcraft's renderer patches; no editor integration |
+| Experimental pane contributions | [Hosted pane adapter](testing/hosted-pane-adapter.md): opt-in editor pane, shared View-ribbon action, bounded provider messages and named UI controls; original mock backend |
+| Experimental cross-process panes | [Cross-process pane experiment](testing/cross-process-pane.md): MockCAE in PCBcraft and the PCBcraft editor in MockCAD |
 | Recorded baseline | [Initial performance baseline](testing/performance-baseline.md), with its original environment and revision |
 | Via displacement and connected drag measurements | [Saved #248 fixtures, matched native replay and results](../tools/performance/baselines/issue248/README.md) |
 | Releases and attribution | [Changelog](../CHANGELOG.md) · [Third-party notices](../ATTRIBUTION.md) |

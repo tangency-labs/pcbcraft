@@ -4,6 +4,31 @@ use pcbcraft_chrome::workspace::{self, Placement};
 use pcbcraft_engine::authoring::Kind;
 
 impl PcbApp {
+    /// Guest navigation offers only the two project editors, including through the command.
+    fn workspace_available(&self, key: &str) -> bool {
+        #[cfg(all(feature = "experimental-host-pane", not(target_arch = "wasm32")))]
+        if self.embedded_example {
+            return matches!(key, "board" | "schematic");
+        }
+        let _ = key;
+        true
+    }
+
+    /// Refuse placement of a workspace outside the guest's exposed project editors.
+    pub(super) fn require_workspace(&self, key: &str) -> Result<(), String> {
+        self.workspace_available(key).then_some(()).ok_or_else(|| "This workspace is unavailable in the embedded editor.".into())
+    }
+
+    /// Iterate the picker catalog in display order for both painting and index resolution.
+    fn workspace_catalog(&self) -> impl Iterator<Item = workspace::Workspace<'static>> + '_ {
+        WORKSPACES.entries.iter().copied().filter(|entry| self.workspace_available(entry.id))
+    }
+
+    /// Describe the session shared by the workspaces offered in this picker.
+    pub(super) fn workspace_footer(&self) -> &'static str {
+        if self.workspace_available("library") { WORKSPACES.footer } else { "Schematic and PCB Layout share this project." }
+    }
+
     /// Identify the visible workspace in the bound host, including definition authoring.
     pub(super) fn workspace_key(&self) -> &'static str {
         if self.views.active.is_simulation() {
@@ -28,10 +53,7 @@ impl PcbApp {
     /// not masquerade as project sheets or physical boards.
     pub(super) fn workspace_entries(&self) -> Vec<workspace::Workspace<'static>> {
         let current = self.workspace_key();
-        WORKSPACES
-            .entries
-            .iter()
-            .copied()
+        self.workspace_catalog()
             .map(|mut entry| {
                 entry.current = entry.id == current && (!matches!(entry.id, "schematic" | "board") || !self.views.active.unavailable());
                 entry
@@ -41,7 +63,8 @@ impl PcbApp {
 
     /// Resolve a presentation index through its stable key before invoking shared navigation.
     pub(super) fn pick_workspace(&mut self, ctx: &egui::Context, pick: workspace::WorkspacePick) {
-        if let Some(entry) = WORKSPACES.entries.get(pick.index) {
+        let entry = self.workspace_catalog().nth(pick.index);
+        if let Some(entry) = entry {
             self.message = self.enter_workspace(ctx, entry.id, pick.placement).err();
         }
     }
@@ -50,8 +73,12 @@ impl PcbApp {
     /// its last document, creating one only on first entry. Successful navigation clears an old
     /// library notice. Refused navigation retains the notice and focus.
     pub(super) fn enter_workspace(&mut self, ctx: &egui::Context, key: &str, placement: Placement) -> Result<(), String> {
+        self.require_workspace(key)?;
         if !matches!(self.dialog, Dialog::None) || self.files.busy() || self.project_action_pending() {
             return Err("Finish the current project operation before switching workspaces.".into());
+        }
+        if placement == Placement::Window && !self.supports_native_windows() {
+            return Err("Native windows are unavailable in this editor.".into());
         }
         match key {
             "library" => self.place_library_workspace(ctx, placement)?,
@@ -61,9 +88,6 @@ impl PcbApp {
             #[cfg(not(target_arch = "wasm32"))]
             "simulate" => self.place_simulation(ctx, placement)?,
             "symbol_editor" | "footprint_editor" => {
-                if placement == Placement::Window && crate::IN_BROWSER {
-                    return Err("Native windows are unavailable in the browser.".into());
-                }
                 let kind = if key == "symbol_editor" { Kind::Symbol } else { Kind::Footprint };
                 let preferred = self.preferred_library_source();
                 self.library_editors.enter(kind)?;

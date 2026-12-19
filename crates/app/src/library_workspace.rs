@@ -227,6 +227,7 @@ impl PcbApp {
     /// does, and return the pane that shows it. The pane becomes active when it is in the bound
     /// window; documents shown in other panes stay open and unchanged.
     pub(crate) fn place_library_view(&mut self, ctx: &egui::Context, source: ViewId, placement: Placement) -> Result<ViewId, String> {
+        self.require_workspace("library")?;
         if placement == Placement::Window && crate::IN_BROWSER {
             return Err("Native windows are unavailable in the browser.".into());
         }
