@@ -518,15 +518,15 @@ fn explicit_null_selectors_and_positional_arrays_are_refused() {
     refuse_entry(bad_record);
 }
 
-/// The kind names a command's published definition schema accepts.
-fn published_kinds(cmd: &crate::Command) -> Vec<Value> {
-    crate::command_api::contract_of(&cmd.to_json())["params"]["properties"]["definition"]["properties"]["kind"]["enum"].as_array().unwrap().clone()
-}
-
 /// Discovery, committed contract schemas and parameter checks agree on scope-set bounds and
 /// per-kind value ranges, including last accepted and first refused values for every kind.
 #[test]
 fn discovery_schema_and_param_checks_match_every_kind_and_scope_bound() {
+    fn published_kinds(cmd: &crate::Command) -> Vec<Value> {
+        let schema = crate::command_api::contract_of(&cmd.to_json());
+        schema["params"]["properties"]["definition"]["properties"]["kind"]["enum"].as_array().unwrap().clone()
+    }
+
     let mut session = board_fixture();
     let rule = create(&mut session, definition("Range check", "clearance_nm", json!({}), 0));
     let create_cmd = crate::command(CREATE).unwrap();
