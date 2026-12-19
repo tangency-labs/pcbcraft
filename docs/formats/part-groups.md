@@ -44,8 +44,9 @@ project format with a reader for the old one.
 | `part_groups.inspect` | No parameters; returns `part_groups` and the unchanged session `revision` |
 | `part_instances.set_groups` | `expected_revision`, `part_instance`, complete `groups` UUID set; replaces that part instance's memberships in one undo step, and an empty set removes them |
 | `part_instances.inspect_groups` | Optional `part_instance` (omit it rather than passing null); returns `part_instance_memberships` for that part instance, or for every grouped part instance, and the unchanged `revision` |
+| `part_instances.find_group_candidates` | `field` and `pattern`; returns `candidates` whose named part field matches, each with `part_instance`, the matching `value` and its complete explicit `groups`, plus the unchanged `revision`; see [field candidates](#field-candidates) |
 
-Both queries return their data through MCP `execute` even with `inspect: false`.
+These queries return their data through MCP `execute` even with `inspect: false`.
 Normal project inspection includes a nonempty `part_groups` catalog. Group sets
 must be unique non-nil UUIDs naming existing groups. Unknown part instances or
 groups, stale revisions and invalid names refuse the whole request; no-op
@@ -63,6 +64,38 @@ For example, after inspecting the current revision:
 
 Use fresh inspected revisions for later edits rather than reusing the example's
 numbers.
+
+## Field candidates
+
+`part_instances.find_group_candidates` lists the part instances whose optional
+part field named exactly `field` (case-sensitive, 1–64 trimmed characters) has a
+value matching `pattern`. The pattern is a whole-value, case-sensitive glob of
+1–200 characters: `*` matches any run of characters (including none), `?` exactly
+one, and every other character only itself. A part instance without that field
+never matches; reference and value are not optional fields. Each candidate
+carries its `part_instance` address, the matching `value` and its current
+complete explicit `groups`, in part-instance order. Live and headless queries
+return only complete previews: if the compact JSON result would exceed 256 KiB,
+they return `cap_exceeded` rather than truncating rows or group lists. Use a
+narrower field value pattern. The live reply, including its envelope, must also
+fit the existing 16 MiB transport limit.
+
+The scan covers the full project limit of 4,096 parts. For each part it checks
+at most 64 optional field names (up to 256 UTF-8 bytes each) and matches at
+most one value (up to 8,192 UTF-8 bytes). The input budget allows one unit per
+part, one per inspected name and one per byte of those names and selected
+values, even at all these maxima. Narrowing the pattern reduces the number of
+rows returned, not the input budget required.
+
+The query is a preview only. It returns the unchanged `revision` and saves no
+filter, history step or dirty state. To apply a reviewed match, send its
+`part_instance` and its `groups` plus the new group to `part_instances.set_groups`,
+with the preview's `revision` as `expected_revision` for the first edit. Each part
+instance is a separate edit and undo step; use the revision each edit returns for
+the next one. If the revision is stale, refresh the preview and review the selection
+again. The result is ordinary explicit membership: later field edits move no part
+instance into or out of a group, and nothing is re-evaluated when the project is
+edited or reopened.
 
 ## Storage
 
@@ -150,7 +183,8 @@ than silently transferring or dropping project-owned intent.
 
 ## Not yet covered
 
-Membership is explicit only. Pattern membership by part parameter or sheet,
+Membership is explicit only; a part-field filter only previews
+[candidates](#field-candidates). Pattern membership by sheet,
 removal with rebinding of members to another group, bulk assignment and rule
 scopes that consume part groups are later work on the same catalog and
 commands. The shared parameter checks for UUID and UUID-set parameters still

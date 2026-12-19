@@ -1689,6 +1689,7 @@ fn convert_pad(pad: &Pad, rules: &Rules, report: &mut Report) -> Result<Converte
         opposite_copper: None,
         pad_stack: any_stack.then(|| Box::new(stack)),
         process: process.filter(|process| *process != Process::default()),
+        castellated: false,
     };
     Ok(ConvertedPad { pad: Some(rect), extra_non_plated, extra_slots })
 }
