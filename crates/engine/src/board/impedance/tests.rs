@@ -1,5 +1,6 @@
 //! Tests for the pure impedance calculation interface, explicit Dk selection and provenance.
 
+mod routed;
 mod stripline;
 
 use super::*;

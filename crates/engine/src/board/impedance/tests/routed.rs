@@ -1,0 +1,604 @@
+//! Tests for `pcb.solve_routed_net`: deterministic grouping, parity with direct single-section
+//! microstrip/stripline solvers, missing/unsupported reporting, geometry-only bounded coupling,
+//! hatched-reference refusal, explicit reference profiles, and strict read-only guarantees.
+
+use super::*;
+use crate::{
+    ADD_TRACKS, ADD_VIA, CONNECT_PINS, PLACE_SYMBOL, SessionScope,
+    board::{
+        arc::SET_ARCS,
+        impedance::{ESTIMATE_IMPEDANCE, SOLVE_ROUTED_NET},
+        power::tests::command::drop_command::net_pads,
+        reference_intent::{ReferenceIntent, ReferenceProfile, ReferenceTarget, SignalReferences},
+        route_length::MEASURE_ROUTES,
+        setup::CopperRole,
+        track::tests::{copper_layers, view},
+        zones::{ADD_ZONE, Hatch, Options as ZoneOptions},
+    },
+    schematic::Point,
+};
+
+struct FourLayerFixture {
+    session: Session,
+    board: Uuid,
+    l1: Uuid,
+    l2: Uuid,
+    l3: Uuid,
+    l4: Uuid,
+    net_a: Value,
+    net_b: Value,
+    pad_a0: Point,
+    pad_a2: Point,
+    pad_b0: Point,
+    pad_b1: Point,
+}
+
+/// Build a 4-layer routed fixture through shared production commands:
+/// L1 (front signal), D1 (150 um), L2 (plane), D2 (150 um), L3 (inner signal), D3 (150 um), L4 (back plane),
+/// with FR4 material (Dk = 4.2 at 1 GHz) and 20 um solder mask (Dk = 3.8) on both outer sides.
+fn four_layer_fixture() -> FourLayerFixture {
+    let mut session = crate::board::ratsnest::tests::fixture();
+    let symbols: Vec<_> = session.project().unwrap().symbols.iter().map(|symbol| symbol.id()).collect();
+    session
+        .apply(
+            CONNECT_PINS,
+            &json!({
+                "from": {"symbol": symbols[1], "terminal": "2"},
+                "to": {"symbol": symbols[2], "terminal": "2"},
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+    session
+        .apply(
+            INITIALIZE_BOARD_SETUP,
+            &json!({"copper_layers": 4, "resolve_existing_footprints": true, "expected_revision": session.revision()}),
+        )
+        .unwrap();
+
+    let mat = material_with_reports("FR4-42", vec![dielectric_report(Some(4_200_000), Some(18_000), Some(1_000_000_000))]);
+    let mat_ref = mat.reference();
+    let mut setup_json = serde_json::to_value(session.project().unwrap().board_setup().unwrap()).unwrap();
+    setup_json["materials"] = json!([mat]);
+    for (idx, role) in [(0, CopperRole::Signal), (2, CopperRole::Plane), (4, CopperRole::Signal), (6, CopperRole::Plane)] {
+        setup_json["stackup"]["strata"][idx]["thickness_nm"] = json!(35_000);
+        setup_json["stackup"]["strata"][idx]["thickness_tolerance_nm"] = json!(3_000);
+        setup_json["stackup"]["strata"][idx]["thickness_basis"] = json!(ThicknessBasis::Nominal);
+        setup_json["stackup"]["strata"][idx]["role"] = json!(role);
+    }
+    for idx in [1, 3, 5] {
+        setup_json["stackup"]["strata"][idx]["thickness_nm"] = json!(150_000);
+        setup_json["stackup"]["strata"][idx]["thickness_tolerance_nm"] = json!(10_000);
+        setup_json["stackup"]["strata"][idx]["construction"] = json!(Construction::Core { material: Some(mat_ref), glass_construction: None });
+    }
+    setup_json["stackup"]["front_solder_mask"] = json!({"thickness_nm": 20_000, "dk_millionths": 3_800_000});
+    setup_json["stackup"]["back_solder_mask"] = json!({"thickness_nm": 20_000, "dk_millionths": 3_800_000});
+    apply_setup(&mut session, setup_json);
+    session.apply(crate::board::update::INITIALIZE_BASELINE, &json!({"expected_revision": session.revision()})).unwrap();
+
+    let board = view(&session).target.board;
+    let layers = copper_layers(&session);
+    assert_eq!(layers.len(), 4);
+    let (_, pads_a, net_a) = net_pads(&session);
+    let (pad_a0, pad_a2) = (pads_a[0].2, pads_a[2].2);
+
+    // Second net connects terminal 2 of footprint-2 and footprint-3.
+    let project = session.project().unwrap();
+    let other_record = project
+        .net_registry
+        .records
+        .iter()
+        .find(|record| json!(record.id) != net_a["net"])
+        .expect("second persistent net");
+    let net_b = json!({"kind": "persistent", "project": project.id, "scope": project.net_scope(), "net": other_record.id});
+    let pad_pos = |fp: &str, pad: &str| {
+        view(&session)
+            .footprints()
+            .find(|f| f.id == fp)
+            .and_then(|f| f.pads.into_iter().find(|p| p.number == pad))
+            .expect("pad placed")
+            .center
+    };
+    let pad_b0 = pad_pos("footprint-2", "2");
+    let pad_b1 = pad_pos("footprint-3", "2");
+
+    FourLayerFixture {
+        session,
+        board,
+        l1: layers[0],
+        l2: layers[1],
+        l3: layers[2],
+        l4: layers[3],
+        net_a,
+        net_b,
+        pad_a0,
+        pad_a2,
+        pad_b0,
+        pad_b1,
+    }
+}
+
+/// Add a single polyline of tracks on one layer and return the IDs of newly added tracks.
+fn add_tracks(session: &mut Session, board: Uuid, layer: Uuid, width_nm: i64, points: &[Point]) -> Vec<Uuid> {
+    let before = view(session).tracks().len();
+    session
+        .apply(
+            ADD_TRACKS,
+            &json!({"board": board, "layer": layer, "points": points, "width_nm": width_nm, "expected_revision": session.revision()}),
+        )
+        .unwrap();
+    view(session).tracks()[before..].iter().map(|track| track.id).collect()
+}
+
+/// Add a through via at `at`.
+fn add_via(session: &mut Session, board: Uuid, at: Point) {
+    session
+        .apply(
+            ADD_VIA,
+            &json!({"board": board, "at": at, "via_diameter_nm": 500_000, "via_drill_nm": 300_000, "expected_revision": session.revision()}),
+        )
+        .unwrap();
+}
+
+/// Route a two-layer net (L1 microstrip 0.2 mm + via + L3 symmetric stripline 0.15 mm) and verify
+/// each group's impedance matches direct single-section solves byte-for-byte (0 ppm difference).
+#[test]
+fn two_layer_net_reports_two_groups_matching_direct_solves() {
+    let mut f = four_layer_fixture();
+    let via = Point { x_nm: f.pad_a0.x_nm + 10_000_000, y_nm: f.pad_a0.y_nm };
+    let inner_end = Point { x_nm: via.x_nm, y_nm: via.y_nm + 8_000_000 };
+    add_via(&mut f.session, f.board, via);
+    let front_ids = add_tracks(&mut f.session, f.board, f.l1, 200_000, &[f.pad_a0, via]);
+    let inner_ids = add_tracks(&mut f.session, f.board, f.l3, 150_000, &[via, inner_end]);
+    assert_eq!(front_ids.len(), 1);
+    assert_eq!(inner_ids.len(), 1);
+
+    let reply = f.session.execute(SOLVE_ROUTED_NET, &json!({"board": f.board, "target": f.net_a})).unwrap();
+    let report = &reply["routed_impedance"];
+    assert_eq!(report["version"], REPORT_VERSION);
+    assert_eq!(report["board"]["board"], json!(f.board));
+    assert_eq!(report["mode"], "single");
+    assert_eq!(report["status"], "estimated");
+    assert_eq!(report["unverified"], true);
+    assert_eq!(report["label"], UNVERIFIED_LABEL);
+    assert_eq!(report["reasons"], json!([]));
+    assert_eq!(report["group_count"], 2);
+    assert_eq!(report["solved_groups"], 2);
+    assert_eq!(report["unsolved_groups"], 0);
+    assert_eq!(report["not_solved"], json!([]));
+    assert_eq!(report["total_length_nm"], 18_000_000);
+
+    // Compare total length with shared pcb.measure_routes.
+    let measured = f.session.execute(MEASURE_ROUTES, &json!({"board": f.board, "target": f.net_a})).unwrap();
+    assert_eq!(report["total_length_nm"], measured["route_length"]["totals"]["length_nm"]);
+
+    let groups = report["groups"].as_array().unwrap();
+    assert_eq!(groups.len(), 2);
+
+    // Group 0: outer layer L1 microstrip -> must match direct pcb.estimate_impedance identically.
+    assert_eq!(groups[0]["layer"], json!(f.l1));
+    assert_eq!(groups[0]["width_nm"], 200_000);
+    assert_eq!(groups[0]["length_nm"], 10_000_000);
+    assert_eq!(groups[0]["tracks"], json!(front_ids));
+    assert_eq!(groups[0]["arcs"], json!([]));
+    assert_eq!(groups[0]["topology"], "surface_microstrip");
+    assert_eq!(groups[0]["status"], "estimated");
+    let direct_outer = f.session.execute(ESTIMATE_IMPEDANCE, &json!({"board": f.board, "track": front_ids[0]})).unwrap();
+    assert_eq!(groups[0]["result"], direct_outer["impedance"]);
+    let z0_outer = groups[0]["result"]["estimate"]["z0_ohms"].as_f64().unwrap();
+    assert!(z0_outer > 20.0 && z0_outer < 120.0, "unexpected outer Z0: {z0_outer}");
+
+    // Group 1: inner layer L3 stripline -> must match direct pcb.calculate_impedance identically.
+    assert_eq!(groups[1]["layer"], json!(f.l3));
+    assert_eq!(groups[1]["width_nm"], 150_000);
+    assert_eq!(groups[1]["length_nm"], 8_000_000);
+    assert_eq!(groups[1]["tracks"], json!(inner_ids));
+    assert_eq!(groups[1]["arcs"], json!([]));
+    assert_eq!(groups[1]["topology"], "symmetric_stripline");
+    assert_eq!(groups[1]["status"], "estimated");
+    let direct_inner = f
+        .session
+        .execute(
+            CALCULATE_IMPEDANCE,
+            &json!({
+                "board": f.board,
+                "signal_layer": f.l3,
+                "reference_layers": [f.l2, f.l4],
+                "topology": "symmetric_stripline",
+                "mode": "forward",
+                "width_nm": 150_000,
+            }),
+        )
+        .unwrap();
+    assert_eq!(groups[1]["result"], direct_inner["impedance"]);
+    let z0_inner = groups[1]["result"]["estimate"]["z0_ohms"].as_f64().unwrap();
+    assert!(z0_inner > 20.0 && z0_inner < 120.0, "unexpected inner Z0: {z0_inner}");
+
+    // Neither top-level nor any group may ever claim qualified or field-solved.
+    let serialized = report.to_string().to_lowercase();
+    assert!(!serialized.contains("\"qualified\""));
+    assert!(!serialized.contains("field-solved"));
+}
+
+/// Multiple straight tracks and a circular arc sharing `(layer, width_nm)` merge into one group,
+/// while a different width on the same layer forms a separate deterministically ordered group,
+/// and total length matches `pcb.measure_routes`.
+#[test]
+fn same_width_segments_merge_into_one_group_including_arcs() {
+    let mut f = four_layer_fixture();
+    let mid = Point { x_nm: f.pad_a0.x_nm + 4_000_000, y_nm: f.pad_a0.y_nm };
+    let arc_center = Point { x_nm: mid.x_nm, y_nm: mid.y_nm + 2_000_000 };
+    let arc_end = Point { x_nm: mid.x_nm + 2_000_000, y_nm: mid.y_nm + 2_000_000 };
+    let tail = Point { x_nm: arc_end.x_nm + 3_000_000, y_nm: arc_end.y_nm };
+    let wide_end = Point { x_nm: tail.x_nm + 5_000_000, y_nm: tail.y_nm };
+
+    let t1 = add_tracks(&mut f.session, f.board, f.l1, 200_000, &[f.pad_a0, mid]);
+    let arc_id = Uuid::from_u128(0x736f6c76_0000_4000_8000_000000000001);
+    f.session
+        .apply(
+            SET_ARCS,
+            &json!({
+                "board": f.board,
+                "arcs": [{
+                    "id": arc_id,
+                    "layer": f.l1,
+                    "width_nm": 200_000,
+                    "center": arc_center,
+                    "start": mid,
+                    "end": arc_end,
+                    "direction": "counter_clockwise",
+                }],
+                "expected_revision": f.session.revision(),
+            }),
+        )
+        .unwrap();
+    let t2 = add_tracks(&mut f.session, f.board, f.l1, 200_000, &[arc_end, tail]);
+    let t3 = add_tracks(&mut f.session, f.board, f.l1, 300_000, &[tail, wide_end]);
+
+    let reply = f.session.execute(SOLVE_ROUTED_NET, &json!({"board": f.board, "target": f.net_a})).unwrap();
+    let report = &reply["routed_impedance"];
+    assert_eq!(report["status"], "estimated");
+    assert_eq!(report["group_count"], 2);
+    let groups = report["groups"].as_array().unwrap();
+
+    // First group: 200_000 nm merges both tracks and the quarter-circle arc.
+    assert_eq!(groups[0]["width_nm"], 200_000);
+    assert_eq!(groups[0]["tracks"].as_array().unwrap().len(), 2);
+    assert!(groups[0]["tracks"].as_array().unwrap().contains(&json!(t1[0])));
+    assert!(groups[0]["tracks"].as_array().unwrap().contains(&json!(t2[0])));
+    assert_eq!(groups[0]["arcs"], json!([arc_id]));
+    let expected_arc_nm = (2_000_000.0 * std::f64::consts::FRAC_PI_2).round() as i64;
+    assert!((groups[0]["length_nm"].as_i64().unwrap() - (4_000_000 + 3_000_000 + expected_arc_nm)).abs() <= 1);
+
+    // Second group: 300_000 nm straight track.
+    assert_eq!(groups[1]["width_nm"], 300_000);
+    assert_eq!(groups[1]["tracks"], json!(t3));
+    assert_eq!(groups[1]["arcs"], json!([]));
+    assert_eq!(groups[1]["length_nm"], 5_000_000);
+
+    // Total length agrees with shared route_length measurement.
+    let measured = f.session.execute(MEASURE_ROUTES, &json!({"board": f.board, "target": f.net_a})).unwrap();
+    let measured_nm = measured["route_length"]["totals"]["length_nm"].as_i64().unwrap();
+    assert!((report["total_length_nm"].as_i64().unwrap() - measured_nm).abs() <= 1);
+}
+
+/// An inner copper layer adjacent to a signal layer (no bracketing reference planes) reports
+/// explicit `unsupported` with a reason and no Z0, keeping the unverified segment visible.
+#[test]
+fn inner_layer_without_reference_planes_reports_unsupported() {
+    let mut f = four_layer_fixture();
+    let mut setup_json = serde_json::to_value(f.session.project().unwrap().board_setup().unwrap()).unwrap();
+    // Change L2 from plane to signal so L3 has no reference plane above it.
+    setup_json["stackup"]["strata"][2]["role"] = json!(CopperRole::Signal);
+    apply_setup(&mut f.session, setup_json);
+
+    let via = Point { x_nm: f.pad_a0.x_nm + 5_000_000, y_nm: f.pad_a0.y_nm };
+    let inner_end = Point { x_nm: via.x_nm, y_nm: via.y_nm + 5_000_000 };
+    add_via(&mut f.session, f.board, via);
+    add_tracks(&mut f.session, f.board, f.l1, 200_000, &[f.pad_a0, via]);
+    add_tracks(&mut f.session, f.board, f.l3, 150_000, &[via, inner_end]);
+
+    let reply = f.session.execute(SOLVE_ROUTED_NET, &json!({"board": f.board, "target": f.net_a})).unwrap();
+    let report = &reply["routed_impedance"];
+    assert_eq!(report["status"], "partial");
+    assert_eq!(report["solved_groups"], 1);
+    assert_eq!(report["unsolved_groups"], 1);
+    assert_eq!(report["not_solved"].as_array().unwrap().len(), 1);
+
+    let groups = report["groups"].as_array().unwrap();
+    assert_eq!(groups[0]["status"], "estimated");
+    assert_eq!(groups[1]["status"], "unsupported");
+    assert!(groups[1]["topology"].is_null());
+    assert!(groups[1]["result"].get("estimate").is_none());
+    let reason = groups[1]["result"]["reasons"][0].as_str().unwrap();
+    assert!(reason.contains("role signal") && reason.contains("no registered model"), "{reason}");
+}
+
+/// A board without an initialized stackup reports `missing_input` with an explicit reason and
+/// no Z0 rather than fabricating a stackup.
+#[test]
+fn no_stackup_reports_missing_setup() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"name": "No stackup", "create_board": true})).unwrap();
+    for x in 0..2 {
+        session
+            .apply(PLACE_SYMBOL, &json!({"definition": "resistor", "x_nm": x * 25_400_000, "y_nm": 0, "expected_revision": session.revision()}))
+            .unwrap();
+    }
+    let pins: Vec<Value> = session.project().unwrap().symbols().iter().map(|s| json!({"symbol": s.id(), "terminal": "1"})).collect();
+    session.apply(CONNECT_PINS, &json!({"from": pins[0], "to": pins[1], "expected_revision": session.revision()})).unwrap();
+    let project = session.project().unwrap();
+    let board = project.board_target().unwrap().board;
+    let target = json!({"kind": "persistent", "project": project.id, "scope": project.net_scope(), "net": project.net_registry.records[0].id});
+
+    let reply = session.execute(SOLVE_ROUTED_NET, &json!({"board": board, "target": target})).unwrap();
+    let report = &reply["routed_impedance"];
+    assert_eq!(report["status"], "missing_input");
+    assert_eq!(report["unverified"], true);
+    assert!(report["reasons"][0].as_str().unwrap().contains("no initialized stackup setup"));
+    assert_eq!(report["groups"], json!([]));
+}
+
+/// Unknown nets fail with `NotFound`, and a known net with no routed copper returns `empty` with
+/// zero groups and zero length.
+#[test]
+fn unknown_net_not_found_and_empty_net_gives_no_groups() {
+    let f = four_layer_fixture();
+    let mut unknown = f.net_a.clone();
+    unknown["net"] = json!(Uuid::from_u128(0xdeadbeef_0000_4000_8000_000000000001));
+    let err = f.session.execute(SOLVE_ROUTED_NET, &json!({"board": f.board, "target": unknown})).unwrap_err();
+    assert!(matches!(err, CommandError::NotFound(_)), "{err:?}");
+
+    let reply = f.session.execute(SOLVE_ROUTED_NET, &json!({"board": f.board, "target": f.net_b})).unwrap();
+    let report = &reply["routed_impedance"];
+    assert_eq!(report["status"], "empty");
+    assert_eq!(report["unverified"], true);
+    assert_eq!(report["group_count"], 0);
+    assert_eq!(report["solved_groups"], 0);
+    assert_eq!(report["unsolved_groups"], 0);
+    assert_eq!(report["total_length_nm"], 0);
+    assert_eq!(report["groups"], json!([]));
+    assert_eq!(report["not_solved"], json!([]));
+}
+
+/// Nearest-neighbour proximity is strictly geometry only (edge-to-edge gap to another net on the
+/// same layer), never computes coupled impedance, and respects the caller's `search_nm` bound.
+#[test]
+fn coupling_is_geometry_only_and_bounded() {
+    let mut f = four_layer_fixture();
+    // Route net A horizontally on L1 (width 200_000 nm) at y = pad_a0.y_nm.
+    let a_end = Point { x_nm: f.pad_a0.x_nm + 10_000_000, y_nm: f.pad_a0.y_nm };
+    add_tracks(&mut f.session, f.board, f.l1, 200_000, &[f.pad_a0, a_end]);
+
+    // Route net B on L1 parallel to net A at center-to-center 350_000 nm (edge-to-edge = 150_000 nm).
+    let parallel_y = f.pad_a0.y_nm + 350_000;
+    let b_start = Point { x_nm: f.pad_a0.x_nm + 2_000_000, y_nm: parallel_y };
+    let b_end = Point { x_nm: f.pad_a0.x_nm + 8_000_000, y_nm: parallel_y };
+    // Connect net B from pad_b0 to the parallel run via a detour below, staying far away except the parallel segment.
+    let b_elbow_a = Point { x_nm: f.pad_b0.x_nm, y_nm: f.pad_a0.y_nm + 5_000_000 };
+    let b_elbow_b = Point { x_nm: b_start.x_nm, y_nm: f.pad_a0.y_nm + 5_000_000 };
+    add_tracks(&mut f.session, f.board, f.l1, 200_000, &[f.pad_b0, b_elbow_a, b_elbow_b, b_start, b_end]);
+
+    let default_reply = f.session.execute(SOLVE_ROUTED_NET, &json!({"board": f.board, "target": f.net_a})).unwrap();
+    let coupling = &default_reply["routed_impedance"]["groups"][0]["coupling"];
+    assert_eq!(coupling["basis"], "geometry_only");
+    assert_eq!(coupling["coupled_impedance_calculated"], false);
+    assert_eq!(coupling["search_nm"], super::routed::DEFAULT_COUPLING_SEARCH_NM);
+    assert_eq!(coupling["nearest_gap_nm"], 150_000);
+    assert_eq!(coupling["truncated"], false);
+
+    // Narrow search radius below 150_000 nm excludes the neighbour cleanly.
+    let tight_reply = f.session.execute(SOLVE_ROUTED_NET, &json!({"board": f.board, "target": f.net_a, "search_nm": 100_000})).unwrap();
+    let tight_coupling = &tight_reply["routed_impedance"]["groups"][0]["coupling"];
+    assert_eq!(tight_coupling["search_nm"], 100_000);
+    assert!(tight_coupling["nearest_gap_nm"].is_null());
+
+    // Out-of-range search_nm is refused at validation.
+    for bad in [json!(0), json!(-1), json!(100_000_001)] {
+        let err = f.session.execute(SOLVE_ROUTED_NET, &json!({"board": f.board, "target": f.net_a, "search_nm": bad})).unwrap_err();
+        assert!(matches!(err, CommandError::InvalidParams(_)), "{bad}: {err:?}");
+    }
+    let _ = f.pad_b1;
+}
+
+/// Hatched zones on a reference plane make both outer microstrip above it and inner stripline
+/// below it report `unsupported` with no Z0.
+#[test]
+fn hatched_reference_plane_reports_unsupported() {
+    let mut f = four_layer_fixture();
+    let via = Point { x_nm: f.pad_a0.x_nm + 6_000_000, y_nm: f.pad_a0.y_nm };
+    let inner_end = Point { x_nm: via.x_nm + 4_000_000, y_nm: via.y_nm };
+    add_via(&mut f.session, f.board, via);
+    add_tracks(&mut f.session, f.board, f.l1, 200_000, &[f.pad_a0, via]);
+    add_tracks(&mut f.session, f.board, f.l3, 150_000, &[via, inner_end]);
+
+    // Cover both tracks on L2 with a hatched copper zone.
+    let min_x = f.pad_a0.x_nm - 2_000_000;
+    let max_x = inner_end.x_nm + 2_000_000;
+    let min_y = f.pad_a0.y_nm - 2_000_000;
+    let max_y = f.pad_a0.y_nm + 2_000_000;
+    let points = [(min_x, min_y), (max_x, min_y), (max_x, max_y), (min_x, max_y)].map(|(x_nm, y_nm)| json!({"x_nm": x_nm, "y_nm": y_nm}));
+    let hatched = ZoneOptions { hatch: Some(Hatch { line_width_nm: 250_000, gap_nm: 500_000, angle_mdeg: 0 }), ..ZoneOptions::default() };
+    f.session
+        .apply(
+            ADD_ZONE,
+            &json!({"board": f.board, "layer": f.l2, "target": f.net_b, "points": points, "options": hatched, "expected_revision": f.session.revision()}),
+        )
+        .unwrap();
+
+    let reply = f.session.execute(SOLVE_ROUTED_NET, &json!({"board": f.board, "target": f.net_a})).unwrap();
+    let report = &reply["routed_impedance"];
+    assert_eq!(report["status"], "unsupported");
+    assert_eq!(report["solved_groups"], 0);
+    assert_eq!(report["unsolved_groups"], 2);
+    for group in report["groups"].as_array().unwrap() {
+        assert_eq!(group["status"], "unsupported");
+        assert!(group["result"].get("estimate").is_none());
+        assert!(group["result"]["reasons"][0].as_str().unwrap().contains("hatched"));
+    }
+}
+
+/// `pcb.solve_routed_net` is strictly read-only: revision, snapshot pointer, inspection, and
+/// undo/redo history are unchanged on both full and `SessionScope::ReadOnly` sessions.
+#[test]
+fn read_only_preserves_revision_snapshot_and_undo_redo_history() {
+    let mut f = four_layer_fixture();
+    let end = Point { x_nm: f.pad_a0.x_nm + 5_000_000, y_nm: f.pad_a0.y_nm };
+    add_tracks(&mut f.session, f.board, f.l1, 200_000, &[f.pad_a0, end]);
+
+    let before_inspect = f.session.inspect();
+    let before_snapshot = f.session.snapshot().unwrap();
+    let before_rev = f.session.revision();
+    let before_root = f.session.history_root_revision();
+
+    let params = json!({"board": f.board, "target": f.net_a});
+    let reply = f.session.execute(SOLVE_ROUTED_NET, &params).unwrap();
+
+    assert_eq!(f.session.inspect(), before_inspect);
+    assert_eq!((f.session.revision(), f.session.history_root_revision()), (before_rev, before_root));
+    assert!(Arc::ptr_eq(&before_snapshot, &f.session.snapshot().unwrap()));
+
+    // ReadOnly session matches writable session byte-for-byte.
+    let mut reader = Session::with_scope(SessionScope::ReadOnly);
+    reader.open_snapshot(before_snapshot.clone());
+    let ro_reply = reader.execute(SOLVE_ROUTED_NET, &params).unwrap();
+    assert_eq!(ro_reply, reply);
+    assert!(Arc::ptr_eq(&before_snapshot, &reader.snapshot().unwrap()));
+    let _ = f.pad_a2;
+}
+
+/// Asymmetric stripline dielectric thicknesses, explicit frequency `selector`, and explicit
+/// board-local `profile` selection/validation all behave deterministically.
+#[test]
+fn explicit_reference_profile_and_asymmetric_stripline() {
+    let mut f = four_layer_fixture();
+    let mat = material_with_reports(
+        "FR4-MultiFreq",
+        vec![
+            dielectric_report(Some(4_200_000), Some(18_000), Some(1_000_000_000)),
+            dielectric_report(Some(4_050_000), Some(20_000), Some(10_000_000_000)),
+        ],
+    );
+    let mat_ref = mat.reference();
+    let mut setup_json = serde_json::to_value(f.session.project().unwrap().board_setup().unwrap()).unwrap();
+    setup_json["materials"] = json!([mat]);
+    setup_json["stackup"]["strata"][1]["construction"] = json!(Construction::Core { material: Some(mat_ref), glass_construction: None });
+    // Asymmetric inner dielectric heights around L3: D2 = 120 um, D3 = 200 um.
+    setup_json["stackup"]["strata"][3]["thickness_nm"] = json!(120_000);
+    setup_json["stackup"]["strata"][3]["construction"] = json!(Construction::Core { material: Some(mat_ref), glass_construction: None });
+    setup_json["stackup"]["strata"][5]["thickness_nm"] = json!(200_000);
+    setup_json["stackup"]["strata"][5]["construction"] = json!(Construction::Core { material: Some(mat_ref), glass_construction: None });
+
+    let ref_net = Uuid::parse_str(f.net_b["net"].as_str().unwrap()).unwrap();
+    let complete_profile_id = Uuid::from_u128(0x70726f66_0000_4000_8000_000000000001);
+    let incomplete_profile_id = Uuid::from_u128(0x70726f66_0000_4000_8000_000000000002);
+    let intent = ReferenceIntent {
+        plane_defaults: Vec::new(),
+        profiles: vec![
+            ReferenceProfile {
+                id: complete_profile_id,
+                name: "Complete".to_owned(),
+                signals: vec![
+                    SignalReferences {
+                        signal_layer: f.l1,
+                        above: None,
+                        below: Some(ReferenceTarget { layer: f.l2, net: ref_net }),
+                    },
+                    SignalReferences {
+                        signal_layer: f.l3,
+                        above: Some(ReferenceTarget { layer: f.l2, net: ref_net }),
+                        below: Some(ReferenceTarget { layer: f.l4, net: ref_net }),
+                    },
+                ],
+            },
+            ReferenceProfile {
+                id: incomplete_profile_id,
+                name: "FrontOnly".to_owned(),
+                signals: vec![SignalReferences {
+                    signal_layer: f.l1,
+                    above: None,
+                    below: Some(ReferenceTarget { layer: f.l2, net: ref_net }),
+                }],
+            },
+        ],
+    };
+    let setup: BoardSetup = serde_json::from_value(setup_json).unwrap();
+    f.session
+        .apply(
+            SET_BOARD_SETUP,
+            &json!({"setup": setup, "reference_intent": intent, "expected_revision": f.session.revision()}),
+        )
+        .unwrap();
+
+    let via = Point { x_nm: f.pad_a0.x_nm + 5_000_000, y_nm: f.pad_a0.y_nm };
+    let inner_end = Point { x_nm: via.x_nm, y_nm: via.y_nm + 6_000_000 };
+    add_via(&mut f.session, f.board, via);
+    add_tracks(&mut f.session, f.board, f.l3, 150_000, &[via, inner_end]);
+    // Connect via to pad_a0 on L1 so the net owns the via and L3 track.
+    add_tracks(&mut f.session, f.board, f.l1, 200_000, &[f.pad_a0, via]);
+
+    // Without selector, both L1 (multiple Dk values) and L3 (ambiguous report) report missing_input.
+    let no_sel = f.session.execute(SOLVE_ROUTED_NET, &json!({"board": f.board, "target": f.net_a})).unwrap();
+    assert_eq!(no_sel["routed_impedance"]["status"], "missing_input");
+    assert_eq!(no_sel["routed_impedance"]["groups"][1]["topology"], "asymmetric_stripline");
+    assert_eq!(no_sel["routed_impedance"]["groups"][1]["status"], "missing_input");
+
+    // With explicit frequency selector + complete profile, L3 solves as asymmetric_stripline matching direct calculate_impedance.
+    let with_sel = f
+        .session
+        .execute(
+            SOLVE_ROUTED_NET,
+            &json!({
+                "board": f.board,
+                "target": f.net_a,
+                "selector": {"frequency_hz": 1_000_000_000},
+                "profile": complete_profile_id,
+            }),
+        )
+        .unwrap();
+    let inner_group = &with_sel["routed_impedance"]["groups"][1];
+    assert_eq!(inner_group["topology"], "asymmetric_stripline");
+    assert_eq!(inner_group["status"], "estimated");
+    let direct_asym = f
+        .session
+        .execute(
+            CALCULATE_IMPEDANCE,
+            &json!({
+                "board": f.board,
+                "signal_layer": f.l3,
+                "reference_layers": [f.l2, f.l4],
+                "topology": "asymmetric_stripline",
+                "mode": "forward",
+                "width_nm": 150_000,
+                "selector": {"frequency_hz": 1_000_000_000},
+            }),
+        )
+        .unwrap();
+    assert_eq!(inner_group["result"], direct_asym["impedance"]);
+
+    // Incomplete profile leaves L3 unsupported with explicit reason.
+    let partial_prof = f
+        .session
+        .execute(
+            SOLVE_ROUTED_NET,
+            &json!({
+                "board": f.board,
+                "target": f.net_a,
+                "selector": {"frequency_hz": 1_000_000_000},
+                "profile": incomplete_profile_id,
+            }),
+        )
+        .unwrap();
+    assert_eq!(partial_prof["routed_impedance"]["groups"][1]["status"], "unsupported");
+    assert!(partial_prof["routed_impedance"]["groups"][1]["result"]["reasons"][0].as_str().unwrap().contains("reference profile"));
+
+    // Unknown profile UUID fails with NotFound.
+    let missing_prof = f
+        .session
+        .execute(
+            SOLVE_ROUTED_NET,
+            &json!({"board": f.board, "target": f.net_a, "profile": Uuid::from_u128(0xdeadbeef_0000_4000_8000_000000000099)}),
+        )
+        .unwrap_err();
+    assert!(matches!(missing_prof, CommandError::NotFound(_)), "{missing_prof:?}");
+}

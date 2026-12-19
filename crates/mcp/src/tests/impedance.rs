@@ -1,10 +1,13 @@
 //! MCP parity tests for read-only `pcb.calculate_impedance` (headless and live editor).
 
 use pcbcraft_engine::{
-    INITIALIZE_BOARD_SETUP, Session, SessionScope,
+    ADD_TRACKS, CONNECT_PINS, INITIALIZE_BOARD_SETUP, PLACE_SYMBOL, SET_BOARD_SETUP, Session, SessionScope,
     board::{
-        impedance::{CALCULATE_IMPEDANCE, UNREGISTERED_METHOD, UNVERIFIED_LABEL},
-        setup::Stratum,
+        impedance::{CALCULATE_IMPEDANCE, SOLVE_ROUTED_NET, UNREGISTERED_METHOD, UNVERIFIED_LABEL},
+        materials::{
+            Construction, DielectricReport, DielectricValueKind, Material, MeasurementAxis, ReportBasis, Source as MaterialSource,
+        },
+        setup::{BoardSetup, CopperRole, Stratum, ThicknessBasis},
     },
 };
 use serde_json::{Value, json};
@@ -128,4 +131,106 @@ fn stripline_estimate_matches_direct_headless_and_live() {
         assert_eq!(body(&call(&mut headless, "execute", call_params.clone())), expected);
         assert_eq!(call_editor(&mut live, &json!({"method":"engine.execute", "params":call_params})).unwrap(), expected);
     }
+}
+
+/// `pcb.solve_routed_net` returns identical results across direct engine, headless read-only MCP
+/// (`inspect: false`) and live editor MCP, and is discoverable in the command catalog.
+#[test]
+fn routed_net_solve_matches_direct_headless_and_live() {
+    let mut editor = Session::default();
+    editor.apply("project.new", &json!({"name":"Routed impedance","create_board":true})).unwrap();
+    for x in 0..2 {
+        editor
+            .apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":x*25_400_000,"y_nm":0,"expected_revision":editor.revision()}))
+            .unwrap();
+    }
+    let pins: Vec<Value> = editor.project().unwrap().symbols().iter().map(|s| json!({"symbol":s.id(),"terminal":"1"})).collect();
+    editor.apply(CONNECT_PINS, &json!({"from":pins[0],"to":pins[1],"expected_revision":editor.revision()})).unwrap();
+    editor
+        .apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":editor.revision()}))
+        .unwrap();
+
+    let mut material = Material::new("FR4-42".to_owned()).unwrap();
+    material.dielectric = vec![DielectricReport {
+        dk_millionths: Some(4_200_000),
+        df_millionths: Some(18_000),
+        frequency_hz: Some(1_000_000_000),
+        method: Some("IPC-TM-650 2.5.5.9".to_owned()),
+        value_kind: Some(DielectricValueKind::Test),
+        basis: ReportBasis::Typical,
+        source: MaterialSource {
+            document: "Synthetic Laminate Datasheet".to_owned(),
+            revision: Some("Rev A".to_owned()),
+            locator: Some("Table 1".to_owned()),
+        },
+        temperature_milli_c: Some(23_000),
+        axis: Some(MeasurementAxis::Z),
+        glass_construction: Some("2116".to_owned()),
+        resin_content_ppm: Some(540_000),
+        specimen_thickness_nm: Some(120_000),
+    }];
+    let mat_ref = material.reference();
+    let mut setup_json = serde_json::to_value(editor.project().unwrap().board_setup().unwrap()).unwrap();
+    setup_json["materials"] = json!([material]);
+    setup_json["stackup"]["strata"][0]["thickness_nm"] = json!(35_000);
+    setup_json["stackup"]["strata"][0]["thickness_basis"] = json!(ThicknessBasis::Nominal);
+    setup_json["stackup"]["strata"][0]["role"] = json!(CopperRole::Signal);
+    setup_json["stackup"]["strata"][1]["thickness_nm"] = json!(150_000);
+    setup_json["stackup"]["strata"][1]["construction"] = json!(Construction::Core { material: Some(mat_ref), glass_construction: None });
+    setup_json["stackup"]["strata"][2]["thickness_nm"] = json!(35_000);
+    setup_json["stackup"]["strata"][2]["thickness_basis"] = json!(ThicknessBasis::Nominal);
+    setup_json["stackup"]["strata"][2]["role"] = json!(CopperRole::Plane);
+    setup_json["stackup"]["front_solder_mask"] = json!({"thickness_nm":20_000,"dk_millionths":3_800_000});
+    let setup: BoardSetup = serde_json::from_value(setup_json).unwrap();
+    editor.apply(SET_BOARD_SETUP, &json!({"setup":setup,"expected_revision":editor.revision()})).unwrap();
+
+    let project = editor.project().unwrap();
+    let board = project.board_target().unwrap().board;
+    let top = match &project.board_setup().unwrap().stackup().strata[0] {
+        Stratum::Copper { layer, .. } => *layer,
+        _ => panic!("expected front copper"),
+    };
+    let target = json!({"kind":"persistent","project":project.id,"scope":project.net_scope(),"net":project.net_registry.records[0].id});
+    let pad_center = project
+        .board_view(project.board_target().unwrap())
+        .unwrap()
+        .footprints()
+        .next()
+        .and_then(|fp| fp.pads.into_iter().find(|p| p.number == "1"))
+        .map(|p| p.center);
+    if let Some(start) = pad_center {
+        editor
+            .apply(
+                ADD_TRACKS,
+                &json!({
+                    "board":board,"layer":top,"width_nm":200_000,
+                    "points":[start, {"x_nm":start.x_nm + 5_000_000,"y_nm":start.y_nm}],
+                    "expected_revision":editor.revision()
+                }),
+            )
+            .unwrap();
+    }
+
+    let params = json!({"board":board,"target":target});
+    let snapshot = editor.snapshot().unwrap();
+    let mut direct = Session::with_scope(SessionScope::ReadOnly);
+    direct.open_snapshot(snapshot.clone());
+    let expected = direct.execute(SOLVE_ROUTED_NET, &params).unwrap();
+    assert_eq!(expected["routed_impedance"]["board"]["board"], json!(board));
+    assert_eq!(expected["routed_impedance"]["unverified"], true);
+    assert_eq!(expected["routed_impedance"]["label"], UNVERIFIED_LABEL);
+
+    let mut headless = Server::new(Box::new(Headless::with_scope(SessionScope::ReadOnly, Some(snapshot.clone()))));
+    let before = body(&call(&mut headless, "inspect_project", json!({})));
+    let call_params = json!({"command": SOLVE_ROUTED_NET, "params": params, "inspect": false});
+    let headless_reply = call(&mut headless, "execute", call_params.clone());
+    assert_ne!(headless_reply["isError"], true, "{headless_reply}");
+    assert_eq!(body(&headless_reply), expected);
+    assert_eq!(body(&call(&mut headless, "inspect_project", json!({}))), before);
+
+    let mut live_session = Session::default();
+    live_session.open_snapshot(snapshot);
+    let mut live = OpenEditor(live_session);
+    let live_reply = call_editor(&mut live, &json!({"method":"engine.execute","params":call_params})).unwrap();
+    assert_eq!(live_reply, expected);
 }

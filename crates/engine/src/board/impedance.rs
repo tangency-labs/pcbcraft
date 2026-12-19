@@ -35,6 +35,7 @@ mod tests;
 
 mod command;
 pub mod microstrip;
+mod routed;
 mod stripline;
 
 pub use stripline::Stripline;
@@ -43,6 +44,8 @@ pub use command::ESTIMATE_IMPEDANCE;
 pub(crate) use command::{
     cover_schema, error_bound_schema, section_schema, target_schema, validate_cover, validate_error_bound, validate_section, validate_target,
 };
+pub use routed::SOLVE_ROUTED_NET;
+pub(crate) use routed::{coupling_search_schema, routed_mode_schema, validate_coupling_search, validate_routed_mode};
 
 /// Read-only command evaluating trace impedance inputs and invoking the registered solver.
 pub const CALCULATE_IMPEDANCE: &str = "pcb.calculate_impedance";
@@ -761,7 +764,7 @@ pub trait ImpedanceSolver {
 }
 
 /// Select the built-in model without treating the caller's preference as provenance.
-fn command_solver(topology: Topology) -> &'static dyn ImpedanceSolver {
+pub(super) fn command_solver(topology: Topology) -> &'static dyn ImpedanceSolver {
     match topology {
         Topology::SymmetricStripline | Topology::AsymmetricStripline => &Stripline,
         _ => &UnimplementedModelSolver,
@@ -1207,7 +1210,7 @@ fn resolve_material_dk<'a>(
 }
 
 /// Locate the physical stratum index of a copper layer in the stackup.
-fn copper_stratum_index(setup: &BoardSetup, layer_id: Uuid) -> Option<usize> {
+pub(super) fn copper_stratum_index(setup: &BoardSetup, layer_id: Uuid) -> Option<usize> {
     setup.stackup().strata.iter().position(|stratum| matches!(stratum, Stratum::Copper { layer, .. } if *layer == layer_id))
 }
 

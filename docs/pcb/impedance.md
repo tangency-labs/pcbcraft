@@ -162,3 +162,41 @@ compared, and that is different from `too_close_to_call`.
   "target": {"min_milliohm": 45000, "max_milliohm": 55000},
   "error_bound_millionths": 20000}}
 ```
+
+## Routed nets (`pcb.solve_routed_net`)
+
+`pcb.solve_routed_net` runs a read-only per-segment impedance solve across one
+addressed routed net without mutating the board, revision or undo history. It
+returns `{revision, routed_impedance}` identically across direct engine calls,
+headless MCP (`inspect: false`) and the live editor.
+
+- **Grouping:** Every non-zero-length straight track and circular arc on the
+  resolved net is grouped deterministically by `(copper layer in stack order,
+  width_nm)`. Each group lists its member track and arc UUIDs and total copper
+  length (matching `pcb.measure_routes`).
+- **Per-group model dispatch:**
+  - Outer copper layers delegate to the same Hammerstad–Jensen coated/uncoated
+    microstrip solver as `pcb.estimate_impedance` (including hatched reference
+    plane checks).
+  - Inner copper layers with bracketing reference planes (from an explicit
+    board-local `profile` or adjacent non-`signal` stackup copper strata,
+    excluding hatched zones) delegate to the same Cohn symmetric/asymmetric
+    stripline solver as `pcb.calculate_impedance`.
+  - Missing stackup setup, missing dielectric/thickness inputs, invalid or
+    missing reference planes, hatched references or layers with no registered
+    model return explicit `missing_input` or `unsupported` statuses with
+    reasons and no `estimate` figure.
+- **Unverified estimate status:** Built-in routed-net solves are closed-form
+  estimates (`status: "estimated"`, `"partial"`, `"missing_input"`,
+  `"unsupported"` or `"empty"` with `unverified: true`). They are never
+  labeled `field-solved` or `qualified`.
+- **Geometry-only neighbour proximity:** Each group's `coupling` object reports
+  the nearest edge-to-edge distance (`nearest_gap_nm`) to other-net copper on
+  the same layer within `search_nm` (default 1 mm, max 100 mm, bounded by an
+  internal evaluation cap with `truncated: true` if hit). It always sets
+  `basis: "geometry_only"` and `coupled_impedance_calculated: false`; no
+  coupled or crosstalk impedance is computed.
+- **Not checked:** Differential impedance, via/pad discontinuities, reference
+  plane fill coverage and return-path continuity, dispersion/loss and coupled
+  impedance remain explicitly listed in `not_checked`.
+
