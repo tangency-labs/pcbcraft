@@ -76,6 +76,8 @@ fn declared_entry_count(bytes: &[u8]) -> Option<u64> {
     // Signature plus record-size field, and the complete fixed ZIP64 end record.
     const ZIP64_OVERHEAD: u64 = 12;
     const ZIP64_FIXED_BYTES: usize = 56;
+    // Smallest central-directory file header: 4 signature bytes plus 42 fixed bytes.
+    const CDFH_FIXED_BYTES: u64 = 46;
     let u16_at = |at: usize| bytes.get(at..at + 2).map(|b| u64::from(u16::from_le_bytes([b[0], b[1]])));
     let u32_at = |at: usize| bytes.get(at..at + 4).map(|b| u64::from(u32::from_le_bytes([b[0], b[1], b[2], b[3]])));
     let u64_at = |at: usize| bytes.get(at..at + 8).map(|b| u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]));
@@ -154,6 +156,11 @@ fn declared_entry_count(bytes: &[u8]) -> Option<u64> {
             continue;
         }
         if total != 0 && cd_offset >= at as u64 {
+            continue;
+        }
+        // A claimed directory must be able to hold its fixed-size headers and end before this
+        // candidate; otherwise the parser rejects this candidate and tries the next record.
+        if cd_size < total.saturating_mul(CDFH_FIXED_BYTES) || cd_offset.saturating_add(cd_size) > at as u64 {
             continue;
         }
         return Some(total);
@@ -448,18 +455,22 @@ mod tests {
         assert!(matches!(read_epro2(&not_utf8), Err(Error::InvalidRecord(_))));
     }
 
-    /// A central directory that declares too many entries is refused before it is indexed.
+    /// A central directory that actually holds more entries than the cap is refused before it
+    /// is indexed.
     #[test]
     fn epro2_refuses_a_declared_entry_count_over_the_cap() {
+        use std::io::Write;
+        use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
         let head = concat!(r#"{"type":"DOCHEAD","ticket":1}||{"docType":"PCB","uuid":"0123456789abcdef"}|"#, "\n").as_bytes();
-        let mut bytes = archive(&[("A.epru", head)]);
-        assert_eq!(declared_entry_count(&bytes), Some(1));
-        let eocd = bytes.len() - 22;
-        // Claim 2000 entries on this disk and in total in the end record; the library would
-        // report a damaged archive.
-        let claimed = 2000u16.to_le_bytes();
-        bytes[eocd + 8..eocd + 10].copy_from_slice(&claimed);
-        bytes[eocd + 10..eocd + 12].copy_from_slice(&claimed);
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        writer.start_file("A.epru", options).unwrap();
+        writer.write_all(head).unwrap();
+        for index in 0..MAX_ARCHIVE_ENTRIES {
+            writer.start_file(format!("extra-{index}.txt"), options).unwrap();
+        }
+        let bytes = writer.finish().unwrap().into_inner();
+        assert_eq!(declared_entry_count(&bytes), Some((MAX_ARCHIVE_ENTRIES + 1) as u64));
         assert!(matches!(read_epro2(&bytes), Err(Error::TooLarge(_))));
     }
 
@@ -495,6 +506,25 @@ mod tests {
         fake[8..10].copy_from_slice(&2000u16.to_le_bytes());
         fake[10..12].copy_from_slice(&2000u16.to_le_bytes());
         // The genuine EOCD comment holds the complete fake record, ending at the file end.
+        bytes[eocd + 20..eocd + 22].copy_from_slice(&22u16.to_le_bytes());
+        bytes.extend_from_slice(&fake);
+        assert_eq!(declared_entry_count(&bytes), Some(1));
+        assert!(read_epro2(&bytes).is_ok());
+    }
+
+    /// A single-disk comment candidate with too many entries is still ineligible when its
+    /// declared directory cannot hold that many fixed headers; the parser falls back to the
+    /// genuine end record.
+    #[test]
+    fn epro2_skips_an_over_cap_comment_record_with_an_impossible_directory() {
+        let head = concat!(r#"{"type":"DOCHEAD","ticket":1}||{"docType":"PCB","uuid":"0123456789abcdef"}|"#, "\n").as_bytes();
+        let mut bytes = archive(&[("A.epru", head)]);
+        let eocd = bytes.len() - 22;
+        let mut fake = [0u8; 22];
+        fake[..4].copy_from_slice(&[0x50, 0x4b, 0x05, 0x06]);
+        // Zero disk fields and offset, matching too many entries with an empty directory.
+        fake[8..10].copy_from_slice(&2000u16.to_le_bytes());
+        fake[10..12].copy_from_slice(&2000u16.to_le_bytes());
         bytes[eocd + 20..eocd + 22].copy_from_slice(&22u16.to_le_bytes());
         bytes.extend_from_slice(&fake);
         assert_eq!(declared_entry_count(&bytes), Some(1));

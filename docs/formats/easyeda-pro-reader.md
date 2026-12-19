@@ -27,8 +27,8 @@ not committed.
   `.epru` row database, ignores auxiliary members such as images, and bounds the
   archive entry count, metadata size and row-database size before allocating. The
   declared directory-entry count is checked only for an end record the pinned ZIP
-  parser can accept, so an earlier record-like byte sequence in an archive comment
-  cannot trigger the cap.
+  parser can accept (including a directory large enough for its declared headers), so
+  an earlier record-like byte sequence in an archive comment cannot trigger the cap.
   Fill, pour, region and outline paths accept either an array of sub-paths or one flat
   single-path array, as EasyEDA writes for single-contour shapes.
 - The reader bounds each physical line (16 MiB), record count (1,000,000),
@@ -98,11 +98,12 @@ hands over only the finished project.
   native canvas, angles counter-clockwise on screen. A pin's `x`/`y` is its connection
   point and its rotation points toward the body (0 right, 90 up, 180 left, 270 down).
   Each page is shifted as a whole and given the smallest paper (A4 to A0, landscape
-  preferred) that holds its retained content—the wires and each placed component's pins
-  and retained symbol drawings (including a conservative bound for symbol text)—with
-  room to spare, so tall pages and large symbol bodies are not left below the default
-  paper. Page text and pinless frames are left out and do not size the paper; retained
-  content larger than A0 is refused. Sheet titles are normalized by removing control
+  preferred) that holds its retained content—the wires and each placed component's pins,
+  retained pin leads and retained symbol drawings (including a conservative bound for
+  symbol text)—with room to spare, so tall pages, long retained pin leads and large
+  symbol bodies are not left below the default paper. A pin lead that is left out still
+  measures only its connection point. Page text and pinless frames are left out and do not
+  size the paper; retained content larger than A0 is refused. Sheet titles are normalized by removing control
   characters, cutting to 200 characters and trimming again, with an empty result
   falling back to `Page N`; normalized titles that repeat ignoring case get a ` (2)`-style
   suffix and each rename is reported. The project name follows the same rule as the board

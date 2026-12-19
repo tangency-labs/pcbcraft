@@ -186,6 +186,9 @@ fn convert_part(
         shared |= !positions.insert(at);
         let mut saved = json!({"terminal": number, "at_nm": [at.0, at.1]});
         if let Some(appearance) = appearance(pin, at, report) {
+            if let Some(tip) = lead_tip(&appearance, at) {
+                include_point(&mut bounds, tip);
+            }
             saved["appearance"] = appearance;
         }
         pins_json.push(saved);
@@ -299,6 +302,19 @@ fn appearance(pin: &SymbolPin, at: (i64, i64), report: &mut Report) -> Option<Va
         "number_height_nm": 1_000_000,
         "name_offset_nm": 508_000,
     }))
+}
+
+/// The body-facing end of a retained native pin lead, or `None` when its appearance is missing
+/// an orientation or length.
+fn lead_tip(appearance: &Value, at: (i64, i64)) -> Option<(i64, i64)> {
+    let length = appearance.get("length_nm")?.as_i64()?;
+    match appearance.get("orientation")?.as_str()? {
+        "right" => Some((at.0.saturating_add(length), at.1)),
+        "left" => Some((at.0.saturating_sub(length), at.1)),
+        "up" => Some((at.0, at.1.saturating_sub(length))),
+        "down" => Some((at.0, at.1.saturating_add(length))),
+        _ => None,
+    }
 }
 
 /// Whether every point lies within a symbol's reach.
@@ -1722,6 +1738,20 @@ mod tests {
             r#"{"partId":"R.1","dotX1":-10,"dotY1":5,"dotX2":10,"dotY2":-5}"#,
             r#"{"partId":"R.1","dotX1":-393,"dotY1":5,"dotX2":393,"dotY2":-5}"#,
         );
+        let imported = import_standalone("Demo", &text).unwrap();
+        let sheet = imported.project.sheets().next().unwrap();
+        let page = imported.project.for_sheet(sheet.target).unwrap().page().unwrap();
+        assert_eq!(page.paper().as_str(), "a3");
+    }
+
+    #[test]
+    fn retained_pin_leads_size_the_paper() {
+        let text = page("")
+            .replace(r#"{"partId":"R.1","x":-20,"y":0,"length":10,"rotation":0}"#, r#"{"partId":"R.1","x":-20,"y":0,"length":373,"rotation":180}"#)
+            .replace(
+                r#"{"type":"COMPONENT","ticket":35,"id":"c2"}||{"partId":"R.1","x":160,"y":100,"rotation":0,"isMirror":false}|"#,
+                r#"{"type":"COMPONENT","ticket":35,"id":"c2"}||{"partId":"R.1","x":600,"y":100,"rotation":0,"isMirror":false}|"#,
+            );
         let imported = import_standalone("Demo", &text).unwrap();
         let sheet = imported.project.sheets().next().unwrap();
         let page = imported.project.for_sheet(sheet.target).unwrap().page().unwrap();
